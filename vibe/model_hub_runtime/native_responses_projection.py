@@ -1,28 +1,32 @@
-"""Release-owned eligibility for the optional native Responses transport; never a caller grant."""
+"""Instance opt-in to a strict first write; neither the switch nor a Source shape proves WS support."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import stat
 from typing import TYPE_CHECKING
+
+from config.paths import get_state_dir
 
 if TYPE_CHECKING:
     from .client import EngineConnection
     from .state import SourceRecord
 
-# No build has completed release qualification. Version strings and Source input cannot opt in.
-QUALIFIED_NATIVE_MANIFESTS: frozenset[str] = frozenset()
+def instance_opted_in() -> bool:
+    # Same owner-operated instance directory as Claude's disable-message-threads;
+    # positive opt-in here. No file contents, caller flag or persisted Source verdict.
+    try:
+        return stat.S_ISREG((get_state_dir() / "enable-responses-continuation").lstat().st_mode)
+    except (OSError, RuntimeError):
+        return False
 
 
-def projected_sources(manifest: str | None, sources) -> frozenset[SourceRecord]:
-    if manifest not in QUALIFIED_NATIVE_MANIFESTS:
-        return frozenset()
-    return frozenset(
-        source
-        for source in sources
-        if source.protocol == "openai_responses"
+def eligible_source(source: SourceRecord) -> bool:
+    return (
+        source.protocol == "openai_responses"
         and source.vendor in {"custom", "openai", "codex"}
         and (not source.allowed_origins or "vibey" in source.allowed_origins)
-        and (source.model_ids or source.route_model_ids)
+        and bool(source.model_ids or source.route_model_ids)
     )
 
 

@@ -3,7 +3,7 @@
 // Settings › Experimental (ui/design: settings/source-filter/*): the renamed experiment
 // keeps its existing route, API and hook directory. Real catalogs guard the displayed name;
 // the former key-only translation stub could not catch a stale name in either language.
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { createInstance } from 'i18next';
 import { Profiler, type ProfilerOnRenderCallback } from 'react';
 import { I18nextProvider } from 'react-i18next';
@@ -58,16 +58,78 @@ afterEach(() => {
 });
 
 describe.each([
-  { lng: 'en', title: 'Information cocoon', use: 'Use information cocoon', onAll: 'On · All sessions', missing: 'Not Found' },
-  { lng: 'zh', title: '信息茧房', use: '启用信息茧房', onAll: '已开启 · 所有会话', missing: '未找到' },
-])('Settings › Experimental ($lng)', ({ lng, title, use, onAll, missing }) => {
-  it('lists the renamed experiment without changing its route or adding a switch', async () => {
-    apiFetch.mockResolvedValue(answer(status(true)));
+  {
+    lng: 'en',
+    title: 'Information cocoon',
+    use: 'Use information cocoon',
+    onAll: 'On · All sessions',
+    missing: 'Not Found',
+    botRepliesTitle: 'Bots reply while working',
+    botRepliesDesc: 'A Bot can answer you while it works, then carry on. Applies to every Bot.',
+    botRepliesSaveFailed: "Couldn't save Bots reply while working. Try again.",
+  },
+  {
+    lng: 'zh',
+    title: '信息茧房',
+    use: '启用信息茧房',
+    onAll: '已开启 · 所有会话',
+    missing: '未找到',
+    botRepliesTitle: '伙伴中途回复',
+    botRepliesDesc: '伙伴干活时可以先回你一条，再接着做。对所有伙伴生效。',
+    botRepliesSaveFailed: '没能保存伙伴中途回复设置，请重试。',
+  },
+])('Settings › Experimental ($lng)', ({ lng, title, use, onAll, missing, botRepliesTitle, botRepliesDesc, botRepliesSaveFailed }) => {
+  it('lists Information cocoon without a switch in its row and shows the global Bots reply while working switch (default off, persists PUT)', async () => {
+    apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === '/api/settings/experimental/source-filter') return answer(status(true));
+      if (path === '/api/settings/experimental/bot-replies' && !init?.method) return answer({ enabled: false });
+      if (path === '/api/settings/experimental/bot-replies' && init?.method === 'PUT') {
+        return answer(JSON.parse(String(init.body)));
+      }
+      return answer({ error: 'unexpected' }, 404);
+    });
     await page(lng);
     const row = await screen.findByRole('link', { name: new RegExp(title) });
     expect(row.getAttribute('href')).toBe('/settings/experimental/source-filter');
     await screen.findByText(onAll);
-    expect(screen.queryByRole('switch')).toBeNull();
+    expect(within(row).queryByRole('switch')).toBeNull();
+
+    await screen.findByText(botRepliesTitle);
+    await screen.findByText(botRepliesDesc);
+    const toggle = screen.getByRole('switch', { name: botRepliesTitle }) as HTMLButtonElement;
+    await waitFor(() => expect(toggle.disabled).toBe(false));
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+
+    fireEvent.click(toggle);
+    await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('true'));
+    expect(apiFetch).toHaveBeenCalledWith(
+      '/api/settings/experimental/bot-replies',
+      expect.objectContaining({ method: 'PUT', body: JSON.stringify({ enabled: true }) }),
+    );
+
+    fireEvent.click(toggle);
+    await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('false'));
+    expect(apiFetch).toHaveBeenLastCalledWith(
+      '/api/settings/experimental/bot-replies',
+      expect.objectContaining({ method: 'PUT', body: JSON.stringify({ enabled: false }) }),
+    );
+  });
+
+  it('keeps Bots reply while working off and reports an error when saving fails', async () => {
+    apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === '/api/settings/experimental/source-filter') return answer(status(false));
+      if (path === '/api/settings/experimental/bot-replies' && !init?.method) return answer({ enabled: false });
+      if (path === '/api/settings/experimental/bot-replies' && init?.method === 'PUT') {
+        return answer({ error: 'failed' }, 500);
+      }
+      return answer({ error: 'unexpected' }, 404);
+    });
+    await page(lng);
+    const toggle = screen.getByRole('switch', { name: botRepliesTitle }) as HTMLButtonElement;
+    await waitFor(() => expect(toggle.disabled).toBe(false));
+    fireEvent.click(toggle);
+    expect((await screen.findByRole('alert')).textContent).toBe(botRepliesSaveFailed);
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
   });
 
   it('uses the new title and switch label while keeping the API and script directory', async () => {

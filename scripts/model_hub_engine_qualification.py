@@ -34,6 +34,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from scripts.model_hub_failure_signature import digest, failure_signature  # noqa: E402
 from core import model_hub_engine_channel as channel  # noqa: E402
 from core.model_hub_engine_manifest import (  # noqa: E402
     EXPECTED_PLATFORMS,
@@ -81,6 +82,8 @@ HARNESS_FILES = (
     "scripts/model_hub_engine_channel.py",
     "scripts/model_hub_engine_qualification.py",
     "scripts/model_hub_engine_qualification_origins.py",
+    "scripts/model_hub_failure_signature.py",
+    "scripts/model_hub_engine_scenario_inventory.py",
     "scripts/model_hub_engine_release_guard.py",
     "scripts/model_hub_hosted_wire_gate.py",
     "scripts/release_asset_download.py",
@@ -504,6 +507,60 @@ def junit_summary(report: Path) -> dict[str, int]:
     return {"tests": len(cases), "failed": failed, "skipped": skipped}
 
 
+def compare_released_cases(baseline: Path, candidate: Path, *, diagnostics: Path | None = None) -> dict[str, list[str]]:
+    """Compare the complete case inventories; a missing test is not a fix."""
+    def observations(report: Path) -> dict[str, tuple[str, ...]]:
+        cases = {}
+        try:
+            root = ElementTree.parse(report).getroot()
+        except (OSError, ElementTree.ParseError) as exc:
+            raise QualificationError('unreadable comparison JUnit') from exc
+        for case in root.iter('testcase'):
+            group, name = case.get('classname'), case.get('name')
+            if not group or not name:
+                raise QualificationError('unnamed comparison case')
+            key = f'{group}::{name}'
+            nodes = [n for n in case if n.tag in {'failure', 'error', 'skipped'}]
+            if key in cases or len(nodes) > 1:
+                raise QualificationError('ambiguous comparison case: ' + key)
+            if nodes:
+                node = nodes[0]
+                if node.tag == 'error':
+                    raise QualificationError('collection/setup/teardown error: ' + key)
+                if node.tag == 'failure':
+                    cases[key] = ('failure', *failure_signature(node))
+                else:
+                    cases[key] = ('skipped', digest([node.get('type'), node.get('message')]))
+            else:
+                cases[key] = ('pass',)
+        if not cases:
+            raise QualificationError('empty comparison JUnit')
+        return cases
+
+    before, after = observations(baseline), observations(candidate)
+    if diagnostics is not None:
+        diagnostics.write_text(json.dumps([
+            {'case': name, 'baseline': before.get(name), 'candidate': after.get(name)}
+            for name in sorted(before.keys() | after.keys())
+            if before.get(name) != ('pass',) or after.get(name) != ('pass',)
+        ], indent=2) + '\n', encoding='utf-8')
+    if before.keys() != after.keys():
+        raise QualificationError('different comparison case inventories')
+    ignored, fixed, regressions = [], [], []
+    for name in sorted(before):
+        if before[name] == after[name]:
+            if after[name][0] == 'failure':
+                ignored.append(name)
+        elif after[name][0] == 'pass':
+            if before[name][0] == 'failure':
+                fixed.append(name)
+        else:
+            regressions.append(name)
+    if regressions:
+        raise QualificationError('new or changed test outcome: ' + ', '.join(regressions))
+    return {'ignored': ignored, 'fixed': fixed}
+
+
 # ----- evidence and untrusted rehearsal results ------------------------------
 
 
@@ -583,7 +640,7 @@ def evidence_problems(
             or item.get("scenario_evidence") != "pass"
             or not isinstance(junit, dict)
             or not junit.get("tests")
-            or junit.get("failed") != 0
+            or junit.get("failed") != len((item.get('comparison') or {}).get('ignored', []))
         ):
             problems.append(f"released_avibe_e2e: the Model Hub E2E did not report a clean run through the released Avibe {released.version} wheel")
     if role_versions := {role: avibe[role].version for role in AVIBE_ROLES if role in avibe}:
@@ -1178,6 +1235,7 @@ def _build_parser() -> argparse.ArgumentParser:
     e2e.add_argument("--harness", type=Path, required=True)
     e2e.add_argument("--origins-dir", type=Path, required=True)
     e2e.add_argument("--junit", type=Path, required=True)
+    e2e.add_argument("--comparison", type=Path)
     e2e.add_argument("--provenance", type=Path, required=True)
     e2e.add_argument("--scenario-evidence", required=True, choices=["pass", "fail"])
     e2e.add_argument("--output", type=Path, required=True)
@@ -1191,6 +1249,13 @@ def _build_parser() -> argparse.ArgumentParser:
     local.add_argument("--asset-dir", type=Path, required=True)
     local.add_argument("--platform", default="linux-amd64")
     local.add_argument("--output", type=Path, required=True)
+
+    compare = command("compare-released", "Require no new released-wheel case failures.", candidate=False)
+    for side in ("baseline", "candidate"):
+        compare.add_argument(f"--{side}", type=Path, required=True)
+        compare.add_argument(f"--{side}-exit", type=int, choices=(0, 1), required=True)
+    compare.add_argument("--diagnostics", type=Path)
+    compare.add_argument("--output", type=Path, required=True)
 
     digest = command("tree-digest", "Print the digest of a directory tree.", candidate=False)
     digest.add_argument("--root", type=Path, required=True)
@@ -1252,6 +1317,19 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "tree-digest":
             print(tree_digest(args.root))
             return 0
+        if args.command == "compare-released":
+            for report, code in ((args.baseline, args.baseline_exit), (args.candidate, args.candidate_exit)):
+                if code != int(junit_summary(report)['failed'] > 0):
+                    raise QualificationError('pytest exit code disagrees with recorded test outcomes')
+            delta = compare_released_cases(args.baseline, args.candidate, diagnostics=args.diagnostics)
+            args.output.write_text(json.dumps(delta, indent=2) + '\n', encoding='utf-8')
+            summary = os.environ.get('GITHUB_STEP_SUMMARY')
+            if summary:
+                from html import escape
+                with open(summary, 'a', encoding='utf-8') as out:
+                    print('### Identical pinned-engine failures ignored', file=out)
+                    print('<pre>' + escape('\n'.join(delta['ignored']) or '(none)') + '</pre>', file=out)
+            return 0
         if args.command == "local-manifest":
             write_local_manifest(args.manifest, args.asset_dir, args.platform, args.output)
             return 0
@@ -1302,6 +1380,8 @@ def main(argv: list[str] | None = None) -> int:
                 scenario_evidence_passed=args.scenario_evidence == "pass",
                 provenance=_read_json(args.provenance),
             )
+            if args.comparison:
+                result['comparison'] = _read_json(args.comparison)
         elif args.command in {"untrusted-rehearsal", "verify-untrusted-rehearsal"}:
             baselines = _read_json(args.baselines)
             if not isinstance(baselines, dict) or not all(

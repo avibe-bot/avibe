@@ -1251,20 +1251,25 @@ fn app_origin_matches(origin: &Url, url: &Url) -> bool {
 }
 
 pub(crate) fn app_runtime(view: &Webview) -> Option<AppRuntime> {
-    let app = view.app_handle();
+    let runtime = app_runtime_at(view.app_handle(), view.label(), &view.url().ok()?)?;
+    runtime.current(view.app_handle()).then_some(runtime)
+}
+
+/// Native WebKit callbacks already hold the document URL. Reading it back
+/// through Tauri here would re-enter the UI event loop.
+pub(crate) fn app_runtime_at(app: &AppHandle, label: &str, actual: &Url) -> Option<AppRuntime> {
     let client = app.try_state::<Client>()?;
-    let actual = view.url().ok()?;
     let state = client.view.presentation.lock().ok()?;
     let origin = match &state.remote {
         Some(remote) => remote.clone(),
         None => client.view.local_origin.lock().ok()?.as_ref()?.navigation_url(),
     };
     drop(state);
-    if !app_origin_matches(&origin, &actual) {
+    if !app_origin_matches(&origin, actual) {
         return None;
     }
     let views = client.view.views.lock().ok()?;
-    let role = views.runtime.as_ref().filter(|role| role.label == view.label())?;
+    let role = views.runtime.as_ref().filter(|role| role.label == label)?;
     let runtime = AppRuntime {
         label: role.label.clone(),
         window: role.window,
@@ -1279,7 +1284,7 @@ pub(crate) fn app_runtime(view: &Webview) -> Option<AppRuntime> {
     // Capture the published source even while another App owns the serializer.
     // This receipt grants no effects: launch waits for that same lock and
     // revalidates the exact role, document and action before using it.
-    runtime.current(app).then_some(runtime)
+    runtime.receipt_current(app).then_some(runtime)
 }
 
 pub(crate) async fn lock_app_runtime(app: &AppHandle) -> Option<tokio::sync::OwnedMutexGuard<()>> {

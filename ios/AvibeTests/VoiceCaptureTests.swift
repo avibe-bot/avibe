@@ -2460,9 +2460,13 @@ final class VoiceCaptureTests: XCTestCase {
         world.audio?.duration = 2
         _ = await controller.toggle()
         let timing = world.instance.timings.first ?? nil
-        for step in ["island=", "session=", "record=", "audio="] {
+        for step in ["island=", "yield=", "session=", "record=", "audio="] {
             XCTAssertTrue(timing?.contains(step) == true, "\(step) in \(timing ?? "nil")")
         }
+        // In the order they happen: the hand-over is apart from the session's activation.
+        let order = ["island=", "yield=", "session=", "record="].compactMap { timing?.range(of: " " + $0) ?? timing?.range(of: $0) }
+        XCTAssertEqual(order.count, 4, timing ?? "nil")
+        XCTAssertEqual(order.map(\.lowerBound), order.map(\.lowerBound).sorted(), timing ?? "nil")
 
         let refused = World()
         refused.prepareErrors = [.mixableBackground: NSError(domain: NSOSStatusErrorDomain, code: 561015905)]
@@ -2474,7 +2478,7 @@ final class VoiceCaptureTests: XCTestCase {
         refused.audio?.duration = 2
         _ = await other.toggle()
         let fallback = refused.instance.timings.first ?? nil
-        for step in ["refused=", "front=", "frontIsland=", "frontSession=", "frontRecord=", "audio="] {
+        for step in ["refused=", "front=", "frontIsland=", "frontYield=", "frontSession=", "frontRecord=", "audio="] {
             XCTAssertTrue(fallback?.contains(step) == true, "\(step) in \(fallback ?? "nil")")
         }
     }

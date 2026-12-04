@@ -184,7 +184,6 @@ const fixtureBot = (handle: string, name: string, emoji: string, hue: number): B
   session_id: `ses_${handle}`,
   builtin: handle === 'main',
   hide_details: true,
-  reply_while_working: false,
 });
 const STRIP_BOTS = [
   fixtureBot('main', 'Vibey', '', 0),
@@ -210,7 +209,6 @@ const stripBots: BotsState = {
   afterWrite: async () => undefined,
   holdOrder: () => () => undefined,
   setHideDetails: async () => true,
-  setReplyWhileWorking: async () => true,
   openProfile: () => undefined,
   profileRequest: null,
   closeProfile: () => undefined,

@@ -5,7 +5,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   hasNativeCapability,
   hasNativeShowHomeScreen,
-  openNativeShowInSafari,
   hasNativeShare,
   hasNativeShareExport,
   hasNativeVoiceHold,
@@ -620,10 +619,9 @@ describe('desktop Show sharing', () => {
 
 
 describe('iOS Show Safari capability', () => {
-  it('only enables the new call on a capable iOS shell', async () => {
+  it('only identifies a capable iOS shell without calling the bridge', () => {
     const oldCall = installBridge();
     expect(hasNativeShowHomeScreen()).toBe(false);
-    await expect(openNativeShowInSafari('ses1', 'https://instance.example/show/ses1/')).resolves.toBe(false);
     expect(oldCall).not.toHaveBeenCalled();
     for (const platform of ['android', 'desktop'] as const) {
       installBridge({ platform, capabilities: { showHomeScreen: 1 } });
@@ -632,10 +630,7 @@ describe('iOS Show Safari capability', () => {
     const call = vi.fn().mockResolvedValue({ opened: true });
     installBridge({ capabilities: { showHomeScreen: 1 }, call });
     expect(hasNativeShowHomeScreen()).toBe(true);
-    await expect(openNativeShowInSafari('ses1', 'https://instance.example/show/ses1/')).resolves.toBe(true);
-    expect(call).toHaveBeenCalledWith('app.openShowInSafari', { sessionId: 'ses1', url: 'https://instance.example/show/ses1/' });
-    call.mockRejectedValue({ code: 'forbidden' });
-    await expect(openNativeShowInSafari('ses1', 'https://evil.example/')).resolves.toBe(false);
+    expect(call).not.toHaveBeenCalled();
   });
 });
 

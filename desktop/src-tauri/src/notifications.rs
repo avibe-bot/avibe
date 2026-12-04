@@ -80,8 +80,8 @@ impl NativeNotificationCatalog {
         .clone()
     }
 
-    /// An answerable question: where it was asked as the title, "waiting for
-    /// your answer" under it, and the message itself as the body.
+    /// An answerable reply: its source as the title, a neutral reply label
+    /// under it, and the message itself as the body.
     fn render_question(&self, source: Option<String>, preview: Option<String>) -> NotificationCopy {
         let copy = &self.answer_requested;
         NotificationCopy {
@@ -678,6 +678,26 @@ mod tests {
                 let generic = catalog.render(intent, None);
                 assert_eq!((generic.title, generic.body), (copy.title, copy.body));
             }
+        }
+    }
+
+    #[test]
+    fn answerable_replies_keep_their_preview_with_neutral_catalog_titles() {
+        for (locale, title, fallback) in [
+            ("en-US", "New reply", "An Agent is waiting for your answer."),
+            ("zh-CN", "新回复", "Agent 在等你回复。"),
+        ] {
+            let catalog = native_catalog_for_locales([locale.to_owned()]).notifications;
+            let preview = "The report is ready. 报告已完成。";
+            let sourced = catalog.render_question(Some("Project · Session".into()), Some(preview.into()));
+            assert_eq!(sourced.title, "Project · Session");
+            assert_eq!(sourced.subtitle.as_deref(), Some(title));
+            assert_eq!(sourced.body, preview);
+            let generic = catalog.render_question(None, Some(preview.into()));
+            assert_eq!(generic.title, title);
+            assert!(generic.subtitle.is_none());
+            assert_eq!(generic.body, preview);
+            assert_eq!(catalog.render_question(None, None).body, fallback);
         }
     }
 

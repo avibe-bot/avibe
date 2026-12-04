@@ -453,7 +453,13 @@ private final class DeviceTestBadgeCenter: AppBadgeCentering {
 private final class DeviceWebViewLoadProbe: NSObject, WKNavigationDelegate {
     private var continuation: CheckedContinuation<Void, Error>?
 
+    @MainActor
     func loadHTML(_ html: String, baseURL: URL, in webView: WKWebView) async throws {
+        let deadline = WebKitReadiness.pageLoadDeadline(page: webView) { [weak self] in
+            self?.continuation?.resume(throwing: $0)
+            self?.continuation = nil
+        }
+        defer { deadline.cancel() }
         try await withCheckedThrowingContinuation { continuation in
             self.continuation = continuation
             webView.loadHTMLString(html, baseURL: baseURL)

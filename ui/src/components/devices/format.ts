@@ -7,8 +7,9 @@ import type { ClientKind, Device, DeviceClient, DeviceConnection, HealthData, Pa
 
 const DAY = 86_400_000;
 
-const startOfDay = (at: number) => {
+const startOfDay = (at: number, offset = 0) => {
   const day = new Date(at);
+  day.setDate(day.getDate() + offset);
   day.setHours(0, 0, 0, 0);
   return day.getTime();
 };
@@ -21,7 +22,7 @@ export function timeParts(iso: string, language: string, now: number = Date.now(
   const time = new Intl.DateTimeFormat(language, { hour: '2-digit', minute: '2-digit', hour12: false }).format(at);
   const date = new Intl.DateTimeFormat(language, { month: 'short', day: 'numeric' }).format(at);
   const today = startOfDay(now);
-  const day = at >= today ? 'today' as const : at >= today - DAY ? 'yesterday' as const : 'other' as const;
+  const day = at >= today ? 'today' as const : at >= startOfDay(now, -1) ? 'yesterday' as const : 'other' as const;
   return { at, time, date, day };
 }
 

@@ -602,7 +602,7 @@ describe('SettingsModelsPage surface branches', () => {
         { name: 'unset', effective_model_id: null, supply_status: null, route_reason: null },
       ],
     };
-    const weibi: Bot = { handle: 'main', display_name: '歪比', avatar: null, role: '', agent_name: 'main', session_id: 'ses_main', builtin: true, hide_details: true, reply_while_working: false };
+    const weibi: Bot = { handle: 'main', display_name: '歪比', avatar: null, role: '', agent_name: 'main', session_id: 'ses_main', builtin: true, hide_details: true };
     const bots = { botForAgent: (name: string | null | undefined) => (name === weibi.agent_name ? weibi : undefined), displayName: (bot: Bot) => bot.display_name } as unknown as BotsState;
     vi.spyOn(modelsApi, 'listSources').mockResolvedValue([retainedSource]);
     vi.spyOn(modelsApi, 'listAgents').mockResolvedValue([vibey]);

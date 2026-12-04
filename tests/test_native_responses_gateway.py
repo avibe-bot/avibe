@@ -13,6 +13,7 @@ import aiohttp
 import pytest
 from websockets.asyncio.server import serve
 
+from config.paths import get_state_dir
 from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway, SETTLED_BY_TERMINAL_RESULT
 from modules.agents.model_hub import ModelHubRuntimeRouter, resolve_model_hub_launch
 from storage import message_deliveries as deliveries
@@ -20,7 +21,6 @@ from storage.settings_service import upsert_scope
 from tests.test_model_hub_l3 import _source
 from tests.test_model_hub_vibey_consumer import _vibey_service
 from tests.test_vibey_agent import NOW, _context, _insert_session, engine  # noqa: F401
-from vibe.model_hub_runtime import native_responses_projection as projection
 from vibe.model_hub_runtime.adapter import CLIProxyEngineAdapter
 from vibe.model_hub_runtime.client import EngineConnection
 from vibe.model_hub_runtime.state import EngineStateStore
@@ -30,9 +30,9 @@ MODEL = "shared-model"
 MANIFEST = "a" * 64
 
 
-def claim(db, session, turn, actor="u1"):
+def claim(db, session, turn, actor="u1", *, platform="telegram", source="user", metadata=None):
     with db.begin() as conn:
-        scope = upsert_scope(conn, platform="telegram", scope_type="channel", native_id="C1", now=NOW)
+        scope = upsert_scope(conn, platform=platform, scope_type="channel", native_id="C1", now=NOW)
         from storage.models import agent_sessions
 
         if conn.execute(agent_sessions.select().where(agent_sessions.c.id == session)).first() is None:
@@ -47,10 +47,11 @@ def claim(db, session, turn, actor="u1"):
             snapshot=deliveries.message_snapshot(
                 scope_id=scope,
                 session_id=session,
-                platform="telegram",
+                platform=platform,
                 author="user",
                 author_id=actor,
-                source="user",
+                source=source,
+                metadata=metadata,
                 message_type="user",
                 text=turn,
             ),
@@ -58,7 +59,7 @@ def claim(db, session, turn, actor="u1"):
         deliveries.claim_start_batch(
             conn, turn_id=turn, session_id=session, backend="vibey", deliveries=[delivery], dispatch_text=turn
         )
-    ctx = _context("telegram", session, turn_id=turn, delivery_id="dlv_" + turn)
+    ctx = _context(platform, session, turn_id=turn, delivery_id="dlv_" + turn)
     ctx.user_id = actor
     return ctx
 
@@ -87,16 +88,28 @@ async def settle(db, router, turn):
 
 
 @asynccontextmanager
-async def fixture_hub(tmp, monkeypatch, *, mode="ok"):
+async def fixture_hub(tmp, monkeypatch, *, mode="ok", with_alternate=False):
     frames = []
     connections = []
     store = EngineStateStore(tmp / "engine-state")
     source = _source("src_native001", "Fixture")
     source.credential_ref = store.store_api_key("synthetic-only", vendor="openai", protocol="openai_responses")
-    service = _vibey_service(tmp, [source])
+    sources = [source]
+    if with_alternate:
+        alternate = _source("src_ordinary002", "Ordinary HTTP fixture")
+        alternate.credential_ref = store.store_api_key("synthetic-alternate", vendor="openai", protocol="openai_responses")
+        sources.append(alternate)
+    service = _vibey_service(tmp, sources)
+    installed = service.adapter.ensure_installed  # Synthetic package boundary shared with the ordinary HTTP fixture.
+    # Only the owner of this synthetic Avibe instance opts in, before constructing its supervisor.
+    state_dir = get_state_dir()  # same per-test instance as the Turn/Delivery SQLite fixture
+    state_dir.mkdir(parents=True, exist_ok=True)
+    if mode != "off":
+        (state_dir / "enable-responses-continuation").touch()
     supervisor = EngineSupervisor(installer=object(), state_store=store)
     adapter = CLIProxyEngineAdapter(supervisor=supervisor)
     service.adapter = adapter
+    monkeypatch.setattr(adapter, "ensure_installed", installed)
     await service._ensure_engine_synced()
     record = store.get_source(source.id)
     assert record is not None
@@ -128,6 +141,8 @@ async def fixture_hub(tmp, monkeypatch, *, mode="ok"):
             assert frame["type"] == "response.create" and frame["model"] == routed
             event = frame["event_id"]
             response = f"resp_{len(frames)}"
+            if callable(mode) and await mode(sock, event):
+                return
             if mode == "consumer" and len(frames) == 5:
                 await sock.send(json.dumps({"type":"native.rejected", "disposition":"parent_rejected", "event_id":event}))
                 await sock.close(code=1008)
@@ -188,8 +203,6 @@ async def fixture_hub(tmp, monkeypatch, *, mode="ok"):
         supervisor._generation = SimpleNamespace(manifest_sha256=MANIFEST)
         supervisor._process = SimpleNamespace(poll=lambda: None)
         supervisor._native_launch = "synthetic-process"
-        if mode != "unqualified":
-            monkeypatch.setattr(projection, "QUALIFIED_NATIVE_MANIFESTS", frozenset({MANIFEST}))
         gateway = ModelHubTurnGateway(service)
         router = ModelHubRuntimeRouter(service=service, turn_gateway=gateway)
         try:
@@ -214,6 +227,14 @@ async def launch(hub, ctx):
     hop = result.to_hop_resolution()
     assert "native_responses_grant" not in hop["request_headers"]
     return hop
+
+
+def assert_http_handback(row):
+    assert set(row) == {"disposition", "require_fresh_grant", "http_handback"}
+    assert row["disposition"] == "not_sent" and row["require_fresh_grant"] is True
+    marker = row["http_handback"]
+    assert isinstance(marker, str) and len(marker) == 32 and set(marker) <= set("0123456789abcdef")
+    return marker
 
 
 async def exchange(client, hop, parent=None, items=("first",), *, grant=None):
@@ -318,10 +339,11 @@ async def test_changed_projection_at_a_native_boundary_never_mints_parent(engine
 
             monkeypatch.setattr(wire, "observe", changed)
         result = (await exchange(client, hop))[-1]
-        expected = (
-            {"disposition": "not_sent", "require_fresh_grant": True} if stage == "ready" else {"disposition": "unknown"}
-        )
-        assert result == expected and len(hub.frames) == (0 if stage == "ready" else 1)
+        if stage == "ready":
+            assert_http_handback(result)
+        else:
+            assert result == {"disposition": "unknown"}
+        assert len(hub.frames) == (0 if stage == "ready" else 1)
         assert hub.service.adapter._transports_idle.is_set()
 
 
@@ -346,9 +368,9 @@ async def test_asyncio_timeout_before_write_returns_native_not_sent(engine, tmp_
                 raise asyncio.TimeoutError()
 
             monkeypatch.setattr(ClientConnection, "recv", timeout)
-        expected = [{"disposition": "not_sent", "require_fresh_grant": True}]
-        assert await exchange(client, hop) == expected
-        assert await exchange(client, hop) == expected
+        first, = await exchange(client, hop)
+        assert_http_handback(first)
+        assert await exchange(client, hop) == [{"disposition": "not_sent", "require_fresh_grant": True}]
         assert not hub.frames and not hub.service.adapter._engine_admission.leases
 
 
@@ -378,7 +400,8 @@ async def test_half_open_native_probe_continues_but_other_session_cannot_share_i
         monkeypatch.setattr(wire, "submit", check_other)
         result = (await exchange(client, first))[-1]
         assert result["disposition"] == "committed"
-        assert refused == [{"disposition": "not_sent", "require_fresh_grant": True}]
+        assert len(refused) == 1
+        assert_http_handback(refused[0])
         assert len(hub.frames) == len(hub.sockets) == 1
         assert source.id not in recovery.annotations(hub.service.store.load())
 
@@ -419,6 +442,28 @@ async def test_native_authority_read_yields_controller_to_another_session(engine
 
 
 @pytest.mark.asyncio
+async def test_duplicate_while_native_owner_is_writing_never_offers_http(engine, tmp_path, monkeypatch):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def held(sock, event):
+        entered.set()
+        await release.wait()
+        return False
+
+    async with fixture_hub(tmp_path, monkeypatch, mode=held) as hub, aiohttp.ClientSession() as client:
+        hop = await launch(hub, claim(engine, "ses_held", "turn_held"))
+        accept(engine, "turn_held")
+        owner = asyncio.create_task(exchange(client, hop))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            assert await exchange(client, hop) == [{"disposition": "not_sent"}]
+        finally:
+            release.set()
+            result = await owner
+        assert result[-1]["disposition"] == "committed" and len(hub.frames) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("with_parent", [False, True], ids=["seed", "continuation"])
 async def test_closed_engine_admission_refuses_before_write_and_requires_fresh_launch(
     engine, tmp_path, monkeypatch, with_parent
@@ -433,12 +478,12 @@ async def test_closed_engine_admission_refuses_before_write_and_requires_fresh_l
         baseline = len(hub.sockets), len(hub.frames)
         admission = hub.service.adapter._engine_admission
         admission.close("engine_withdrawn")
-        expected = [{"disposition": "not_sent", "require_fresh_grant": True}]
         try:
-            assert await exchange(client, hop, parent) == expected
+            refusal, = await exchange(client, hop, parent)
+            assert_http_handback(refusal)
         finally:
             admission.reopen()
-        assert await exchange(client, hop, parent) == expected
+        assert await exchange(client, hop, parent) == [{"disposition": "not_sent", "require_fresh_grant": True}]
         assert (len(hub.sockets), len(hub.frames)) == baseline
         assert not admission.leases and hub.service.adapter._transports_idle.is_set()
         fresh = await launch(hub, ctx)
@@ -493,22 +538,63 @@ async def test_engine_evidence_is_independent_and_no_ambiguous_replay(
         result = (await exchange(client, hop))[-1]
         assert result["disposition"] == disposition and "parent" not in result
         if disposition == "not_sent":
-            assert result["require_fresh_grant"] is True
-            assert await exchange(client, hop) == [result]
+            assert_http_handback(result)
+            assert await exchange(client, hop) == [{"disposition": "not_sent", "require_fresh_grant": True}]
         assert len(hub.frames) == writes and len(hub.sockets) == 1
         assert not hub.service.adapter._engine_admission.leases
 
 
 @pytest.mark.asyncio
-async def test_unqualified_build_never_offers_native(engine, tmp_path, monkeypatch):
-    async with fixture_hub(tmp_path, monkeypatch, mode="unqualified") as hub:
+async def test_default_off_instance_never_offers_native(engine, tmp_path, monkeypatch):
+    async with fixture_hub(tmp_path, monkeypatch, mode="off") as hub:
         hop = await launch(hub, claim(engine, "session_old", "turn_old"))
         assert "native_responses_grant" not in hop
         assert not hub.sockets and not hub.frames
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["cut", "actor", "credential", "session"])
+async def test_local_web_and_harness_continue_the_same_sessions_committed_parent(engine, tmp_path, monkeypatch):
+    async with fixture_hub(tmp_path, monkeypatch) as hub, aiohttp.ClientSession() as client:
+        parent = None
+        for index, (actor, source) in enumerate((("local", "user"), ("scheduler", "harness"), ("local", "user"))):
+            turn = f"turn_owned_{index}"
+            hop = await launch(hub, claim(engine, "ses_owned", turn, actor, platform="avibe", source=source))
+            assert hop.get("native_responses_grant"), (actor, source)
+            accept(engine, turn)
+            result = (await exchange(client, hop, parent, [str(index)]))[-1]
+            assert result["disposition"] == "committed"
+            parent = result["parent"]
+            await settle(engine, hub.controller.model_hub_runtime, turn)
+        assert len(hub.sockets) == 1
+        assert [frame.get("previous_response_id") for frame in hub.frames] == [None, "resp_1", "resp_2"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["no-session", "remote-missing", "remote-mismatch", "delegated", "nested-delegated"])
+async def test_no_grant_without_owned_session_and_current_external_access(engine, tmp_path, monkeypatch, case):
+    from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY as key
+    from core.handlers.model_hub import native_turn_authority as authority
+
+    # A formerly valid external authority no longer resolves on this instance. Owning a
+    # dispatched Turn does not turn that refusal into local owner authority.
+    monkeypatch.setattr(authority, "resource_user_context_from_metadata", lambda _: None)
+    remote = case.startswith("remote-")
+    metadata = {key: {"sub": "other"}}
+    if case in ("no-session", "remote-missing"):
+        metadata = {}
+    elif case == "nested-delegated":
+        metadata = {"scheduled_provenance": {"platform_specific": {"message_metadata": metadata}}}
+    async with fixture_hub(tmp_path, monkeypatch) as hub:
+        ctx = claim(engine, "ses_authority", "turn_authority", "remote:owner" if remote else "task",
+                    platform="avibe", source="user" if remote else "harness", metadata=metadata)
+        if case == "no-session":
+            ctx.platform_specific["agent_session_id"] = "ses_absent"
+        assert "native_responses_grant" not in await launch(hub, ctx)
+        assert not hub.frames and not hub.gateway._native.launches
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["cut", "actor", "credential", "revoked", "generation", "session"])
 async def test_new_authority_never_inherits_old_parent(engine, tmp_path, monkeypatch, change):
     from sqlalchemy import update
     from storage.models import agent_sessions, messages
@@ -525,6 +611,12 @@ async def test_new_authority_never_inherits_old_parent(engine, tmp_path, monkeyp
             source.credential_ref = hub.supervisor.state_store.store_api_key(
                 "synthetic-replaced", vendor="openai", protocol="openai_responses"
             )
+        elif change == "revoked":
+            source = hub.service.store.load().sources[0]
+            hub.service.revocations.add(source.id, source.credential_ref)
+        elif change == "generation":
+            with hub.supervisor._lock:
+                hub.supervisor._next_generation_locked()
         elif change == "cut":
             with engine.begin() as conn:
                 conn.execute(

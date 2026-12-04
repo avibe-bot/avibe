@@ -99,33 +99,60 @@ enum WebKitReadiness {
     /// process is running, and its document is complete and not the initial
     /// `about:blank`. Script evaluated before then waits for the process, so
     /// each check returns once there is one.
+    ///
+    /// One wall-clock bound (`withinLaunch`) covers the whole wait, the
+    /// evaluations and the pauses between them, and when it fires the wait
+    /// fails at once. WebKit has left one evaluation unanswered for over
+    /// 270 s on CI (47089214093), and the `Task.sleep` bound this replaced
+    /// fired 392 s late (47116950334). `budget` is `webContentLaunch` for
+    /// every caller but one, which says why it waits longer.
     @MainActor
     static func waitForDocument(
         in webView: WKWebView,
+        budget: Duration = webContentLaunch,
         file: StaticString = #filePath,
         line: UInt = #line
     ) async throws {
         MainThreadWatchdog.start()
-        let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: webContentLaunch)
-        while clock.now < deadline {
-            let loaded = try? await webView.evaluateJavaScript(
-                """
-                document.readyState === "complete"
-                  && location.href !== "about:blank"
-                """
-            ) as? Bool
-            if loaded == true {
-                return
+        var poll: Task<Void, Never>?
+        defer { poll?.cancel() }
+        do {
+            let _: Bool = try await withinLaunch(
+                budget: budget,
+                onTimeout: WebKitSilent(
+                    message: "WebKit did not load the document within \(budget)."
+                ),
+                page: webView,
+                file: file,
+                line: line
+            ) { done in
+                poll = Task { @MainActor [weak webView] in
+                    while !Task.isCancelled {
+                        let loaded: Bool = await withCheckedContinuation { continuation in
+                            guard let webView else {
+                                continuation.resume(returning: false)
+                                return
+                            }
+                            webView.evaluateJavaScript(
+                                """
+                                document.readyState === "complete"
+                                  && location.href !== "about:blank"
+                                """
+                            ) { value, _ in
+                                continuation.resume(returning: (value as? Bool) ?? false)
+                            }
+                        }
+                        if loaded {
+                            done(true)
+                            return
+                        }
+                        try? await Task.sleep(for: .milliseconds(50))
+                    }
+                }
             }
-            try await Task.sleep(for: .milliseconds(50))
+        } catch {
+            throw WebKitReadinessError.documentNotLoaded
         }
-        XCTFail(
-            "WebKit did not load the document within \(webContentLaunch).",
-            file: file,
-            line: line
-        )
-        throw WebKitReadinessError.documentNotLoaded
     }
     /// A picker route is also the App's bootstrap error fallback. Require
     /// the account and instance snapshot before exercising a signed-in flow.
@@ -210,6 +237,234 @@ enum WebKitReadiness {
         return "stage=\(stage), elapsed=\(started.duration(to: .now)), "
             + "route=\(app.route), account=\(account), instances=\(instances); "
             + requests.summary()
+    }
+
+    // One answer of WebKit, within a web content launch's time, and the page
+    // load that brings up a store before it is asked anything. Shared by the
+    // tests that ask a `WKWebsiteDataStore`'s cookie store directly: such a
+    // store, fresh and with no WebView loaded in it, has gone minutes without
+    // answering on the CI simulator (runs 46658921567, 47012910016,
+    // 47028535877; #4799). Inside the enum, not an extension of it: the PR
+    // test router treats an extension in a shared helper as a possible suite.
+
+    /// What a test is waiting for when WebKit's cookie store has not
+    /// answered it within a web content launch's time.
+    struct CookieStoreSilent: Error, CustomStringConvertible {
+        let asked: String
+        var description: String {
+            "WebKit's cookie store did not answer \(asked) within \(WebKitReadiness.webContentLaunch)"
+        }
+    }
+
+    /// What a test is waiting for when WebKit has not finished an operation
+    /// within a web content launch's time.
+    struct WebKitSilent: Error, CustomStringConvertible {
+        let message: String
+        var description: String { message }
+    }
+
+    /// A one-shot bound on the main queue and the wall clock: a Dispatch
+    /// timer, not Swift concurrency. The `Task.sleep` bounds it replaced
+    /// wake through Swift's executors; on CI one recorded its 120 s failure
+    /// 512 s into the test (47116950334) and another had not fired 492.9 s
+    /// in (47145567707). `expire` runs once on the main actor, unless
+    /// `cancel` came first.
+    @MainActor
+    final class WallClockBound {
+        private var source: DispatchSourceTimer?
+
+        init(after budget: Duration, _ expire: @escaping @MainActor () -> Void) {
+            let source = DispatchSource.makeTimerSource(queue: .main)
+            source.schedule(wallDeadline: .now() + WebKitReadiness.seconds(budget))
+            // The handler keeps this bound until it fires or is cancelled.
+            source.setEventHandler { [self] in
+                MainActor.assumeIsolated {
+                    guard self.source != nil else {
+                        return
+                    }
+                    self.cancel()
+                    expire()
+                }
+            }
+            self.source = source
+            source.resume()
+        }
+
+        /// Idempotent.
+        func cancel() {
+            source?.cancel()
+            source = nil
+        }
+    }
+
+    static func seconds(_ duration: Duration) -> Double {
+        let components = duration.components
+        return Double(components.seconds) + Double(components.attoseconds) / 1e18
+    }
+
+    @MainActor
+    private final class FirstAnswer<Value: Sendable> {
+        var continuation: CheckedContinuation<Value?, Never>?
+        var bound: WallClockBound?
+
+        func settle(_ value: Value?) {
+            bound?.cancel()
+            bound = nil
+            continuation?.resume(returning: value)
+            continuation = nil
+        }
+    }
+
+    /// One answer to `ask` within `budget` of wall-clock time
+    /// (`WallClockBound`). When the bound fires, the test records `error`
+    /// at once, with what each clock last did (`ClockBeats`) and WebKit's
+    /// view of `page`, and this throws `error`.
+    @MainActor
+    static func withinLaunch<Value: Sendable>(
+        budget: Duration = webContentLaunch,
+        onTimeout error: Error,
+        page: WKWebView? = nil,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        _ ask: (@escaping @MainActor @Sendable (Value) -> Void) -> Void
+    ) async throws -> Value {
+        ClockBeats.start()
+        let started = ContinuousClock.now
+        let first = FirstAnswer<Value>()
+        let value: Value? = await withCheckedContinuation { continuation in
+            first.continuation = continuation
+            first.bound = WallClockBound(after: budget) { [weak page] in
+                XCTFail(
+                    "\(error) [\(ClockBeats.summary(since: started, page: page))]",
+                    file: file,
+                    line: line
+                )
+                first.settle(nil)
+            }
+            ask {
+                first.settle($0)
+            }
+        }
+        guard let value else {
+            throw error
+        }
+        return value
+    }
+
+    /// One answer of a WebKit cookie store, or `CookieStoreSilent` naming
+    /// what was asked: a store that stops answering ends the test with its
+    /// name instead of holding it to the execution allowance.
+    @MainActor
+    static func answer<Value: Sendable>(
+        _ asked: String,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        _ ask: (@escaping @MainActor @Sendable (Value) -> Void) -> Void
+    ) async throws -> Value {
+        try await withinLaunch(
+            onTimeout: CookieStoreSilent(asked: asked),
+            file: file,
+            line: line,
+            ask
+        )
+    }
+
+    /// Loads a trivial page in a `WKWebsiteDataStore` so WebKit brings up the
+    /// store's networking session before any cookie IPC, matching production
+    /// order (`InstanceSessionCopy`: the client copies after its document has
+    /// loaded, and the account store already has a live page). The page is
+    /// HTML given with a base URL: nothing is fetched. The caller holds the
+    /// returned WebView for as long as it asks the store anything.
+    @MainActor
+    final class StoreActivation: NSObject, WKNavigationDelegate {
+        private var finish: (@MainActor @Sendable (Result<Void, Error>) -> Void)?
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation?) {
+            finish?(.success(()))
+            finish = nil
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation?, withError error: Error) {
+            finish?(.failure(error))
+            finish = nil
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            didFailProvisionalNavigation navigation: WKNavigation?,
+            withError error: Error
+        ) {
+            finish?(.failure(error))
+            finish = nil
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            finish?(.failure(WebKitSilent(message: "WebKit's web content process terminated during store activation")))
+            finish = nil
+        }
+
+        static func activate(
+            _ store: WKWebsiteDataStore,
+            named label: String,
+            baseURL: URL
+        ) async throws -> WKWebView {
+            let configuration = WKWebViewConfiguration()
+            configuration.websiteDataStore = store
+            let webView = WKWebView(frame: .zero, configuration: configuration)
+            let delegate = StoreActivation()
+            webView.navigationDelegate = delegate
+            defer {
+                webView.navigationDelegate = nil
+                _ = delegate
+            }
+            let result: Result<Void, Error> = try await WebKitReadiness.withinLaunch(
+                onTimeout: WebKitSilent(
+                    message: "WebKit did not load the activation page for the \(label) store within \(WebKitReadiness.webContentLaunch)"
+                ),
+                page: webView
+            ) { done in
+                delegate.finish = done
+                webView.loadHTMLString("<!doctype html><title>ready</title>", baseURL: baseURL)
+            }
+            try result.get()
+            return webView
+        }
+    }
+
+    /// What a test is waiting for when WebKit has not finished loading its
+    /// fixture page within a web content launch's time.
+    struct PageLoadSilent: Error, CustomStringConvertible {
+        var description: String {
+            "WebKit did not finish loading the test page within \(WebKitReadiness.webContentLaunch)"
+        }
+    }
+
+    /// The one bound on a fixture page load: after `webContentLaunch` of
+    /// wall-clock time (`WallClockBound`), the test records `PageLoadSilent`
+    /// with what each clock last did and WebKit's view of `page`, and
+    /// `expire` runs once with it, unless the returned bound was cancelled
+    /// first. A loader arms it before it awaits its continuation and cancels it
+    /// when the wait returns (`defer`), so a later load on the same loader is
+    /// never failed by an earlier one's deadline. `expire` resumes the
+    /// loader's continuation through the loader's own once-only path.
+    @MainActor
+    static func pageLoadDeadline(
+        page: WKWebView? = nil,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        _ expire: @escaping @MainActor (Error) -> Void
+    ) -> WallClockBound {
+        ClockBeats.start()
+        let started = ContinuousClock.now
+        return WallClockBound(after: webContentLaunch) { [weak page] in
+            let error = PageLoadSilent()
+            XCTFail(
+                "\(error) [\(ClockBeats.summary(since: started, page: page))]",
+                file: file,
+                line: line
+            )
+            expire(error)
+        }
     }
 }
 
@@ -374,10 +629,11 @@ final class MainThreadWatchdog: NSObject, XCTestObservation, @unchecked Sendable
     private var started = false
     private var currentTest = "(before the first test)"
 
-    /// Idempotent; call from the main thread.
+    /// Idempotent; call from the main thread. Starts `ClockBeats` too.
     @MainActor
     static func start() {
         shared.startOnce()
+        ClockBeats.start()
     }
 
     @MainActor
@@ -440,5 +696,161 @@ final class MainThreadWatchdog: NSObject, XCTestObservation, @unchecked Sendable
             }
             Thread.sleep(forTimeInterval: 0.25)
         }
+    }
+}
+
+/// What each clock last did, for the failure a WebKit bound records when it
+/// fires (`WebKitReadiness.withinLaunch`, `pageLoadDeadline`). On CI a
+/// `Task.sleep` bound fired 392 s late while WebKit was silent (run
+/// 47116950334), and a shard's run log has lost its last minutes
+/// (47181493079); a failure's text reaches the result bundle either way.
+///
+/// Every 5 s of wall-clock time a timer on a background dispatch queue (no
+/// Swift concurrency, not the main thread) notes a beat, then asks the main
+/// queue, the main actor and Swift's cooperative pool to note the same beat
+/// when each runs it, with how late (`lag`). A main-actor `Task.sleep` loop,
+/// the kind of timer the earlier bounds used, notes its own beats and how
+/// late each woke. It starts with the first bound or watchdog and runs for
+/// the rest of the bundle; it prints nothing.
+final class ClockBeats: @unchecked Sendable {
+    enum Source: String, CaseIterable {
+        case background
+        case mainQueue = "main-queue"
+        case mainActor = "main-actor"
+        case cooperative
+        case mainActorSleep = "main-actor-sleep"
+    }
+
+    private struct Seen {
+        let beat: Int
+        let wall: Date
+        let lag: Double
+    }
+
+    static let interval = 5
+
+    private static let shared = ClockBeats()
+    private let lock = NSLock()
+    private let queue = DispatchQueue(
+        label: "bot.avibe.ios.tests.clock-beats",
+        qos: .userInitiated
+    )
+    /// Only on the main actor.
+    private var timer: DispatchSourceTimer?
+    /// Only on the main actor.
+    private var sleeper: Task<Void, Never>?
+    /// Only on `queue`.
+    private var beats = 0
+    /// Under `lock`.
+    private var seen: [Source: Seen] = [:]
+
+    /// Idempotent.
+    @MainActor
+    static func start() {
+        shared.startOnce()
+    }
+
+    /// One line: when, how long into the wait, each clock's last beat with
+    /// its wall-clock time and lag, and WebKit's view of `page`.
+    @MainActor
+    static func summary(
+        since started: ContinuousClock.Instant,
+        page: WKWebView? = nil
+    ) -> String {
+        shared.describe(since: started, page: page)
+    }
+
+    @MainActor
+    private func startOnce() {
+        guard timer == nil else {
+            return
+        }
+        let priority = Task.currentPriority
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        self.timer = timer
+        timer.setEventHandler { [self] in
+            tick(priority)
+        }
+        timer.schedule(
+            wallDeadline: .now(),
+            repeating: .seconds(Self.interval),
+            leeway: .milliseconds(100)
+        )
+        timer.resume()
+        sleeper = Task { @MainActor [self] in
+            var beat = 0
+            var last = Date()
+            while true {
+                guard (try? await Task.sleep(for: .seconds(Self.interval))) != nil else {
+                    return
+                }
+                beat += 1
+                let now = Date()
+                note(.mainActorSleep, beat, lag: now.timeIntervalSince(last) - Double(Self.interval))
+                last = now
+            }
+        }
+    }
+
+    /// On `queue`.
+    private func tick(_ priority: TaskPriority) {
+        let beat = beats
+        beats += 1
+        let sent = Date()
+        note(.background, beat, lag: 0)
+        DispatchQueue.main.async { [self] in
+            note(.mainQueue, beat, lag: Date().timeIntervalSince(sent))
+        }
+        Task { @MainActor [self] in
+            note(.mainActor, beat, lag: Date().timeIntervalSince(sent))
+        }
+        Task.detached(priority: priority) { [self] in
+            note(.cooperative, beat, lag: Date().timeIntervalSince(sent))
+        }
+    }
+
+    private func note(_ source: Source, _ beat: Int, lag: Double) {
+        let now = Date()
+        lock.lock()
+        seen[source] = Seen(beat: beat, wall: now, lag: lag)
+        lock.unlock()
+    }
+
+    @MainActor
+    private func describe(since started: ContinuousClock.Instant, page: WKWebView?) -> String {
+        lock.lock()
+        let seen = self.seen
+        lock.unlock()
+        let waited = WebKitReadiness.seconds(started.duration(to: .now))
+        var parts = [
+            "clocks at \(Self.wall(Date())), \(String(format: "%.1f", waited)) s into the wait"
+        ]
+        let newest = seen[.background]?.beat
+        for source in Source.allCases {
+            guard let last = seen[source] else {
+                parts.append("\(source.rawValue) none yet")
+                continue
+            }
+            var part = "\(source.rawValue) beat \(last.beat) at \(Self.wall(last.wall)) "
+                + "lag \(String(format: "%.3f", last.lag)) s"
+            if let newest, source != .background, source != .mainActorSleep, newest > last.beat {
+                part += " (\(newest - last.beat) later beats unanswered)"
+            }
+            parts.append(part)
+        }
+        if let page {
+            parts.append(
+                "page loading=\(page.isLoading) progress=\(String(format: "%.2f", page.estimatedProgress))"
+            )
+        }
+        return parts.joined(separator: "; ")
+    }
+
+    private static func wall(_ date: Date) -> String {
+        ISO8601DateFormatter.string(
+            from: date,
+            timeZone: TimeZone(secondsFromGMT: 0)!,
+            formatOptions: [.withInternetDateTime, .withFractionalSeconds]
+        )
     }
 }

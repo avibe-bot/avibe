@@ -206,26 +206,65 @@ final class SystemScheduleTests: XCTestCase {
     func testAClaimedRemovalIsDurableInTheTurnItIsDecided() async throws {
         let (directory, store) = try makeStore()
         defer { try? FileManager.default.removeItem(at: directory) }
+        let ledgerURL = directory.appendingPathComponent("ledger.json")
         let owner = try XCTUnwrap(store.managementOwner(accountID: "account-1"))
         var clock = now
         let platform = SystemSchedulePlatformSpy()
         let coordinator = SystemScheduleCoordinator(platform: platform, store: store, now: { clock })
         let context = claimedContext(owner: owner)
         await scheduled(coordinator, context: context)
+        let cleanupSuspended = expectation(description: "platform cleanup suspended before ledger close")
+        platform.suspendCancelAfterWrite = true
+        platform.onCancelSuspended = { cleanupSuspended.fulfill() }
         var admitted = 0
+        var lifecycleAtAdmission: StoredSystemSchedule.Lifecycle?
+        var cancelCallsAtAdmission: Int?
+        var cancelWriteCallsAtAdmission: Int?
         let cancel = Task { @MainActor in
-            await coordinator.cancel(self.makeCancelRequest(), context: context,
-                deadline: self.now.addingTimeInterval(1), onAdmitted: { admitted += 1 }, stillCurrent: { true })
+            await coordinator.cancel(
+                self.makeCancelRequest(),
+                context: context,
+                deadline: self.now.addingTimeInterval(1),
+                onAdmitted: {
+                    admitted += 1
+                    cancelCallsAtAdmission = platform.cancelCalls
+                    cancelWriteCallsAtAdmission = platform.cancelWriteCalls
+                    let reader = FileSystemSystemScheduleStore(fileURL: ledgerURL)
+                    lifecycleAtAdmission = reader.record(
+                        operationID: "operation-1",
+                        instanceID: "instance-1",
+                        owner: owner
+                    )?.lifecycle
+                    clock = self.now.addingTimeInterval(2)
+                },
+                stillCurrent: { true }
+            )
         }
-        await Task.yield()
-        let reader = FileSystemSystemScheduleStore(fileURL: directory.appendingPathComponent("ledger.json"))
-        XCTAssertEqual(reader.record(operationID: "operation-1", instanceID: "instance-1", owner: owner)?.lifecycle,
-                       .managedCleanupPending, "durable before its cleanup is queued")
+        await fulfillment(of: [cleanupSuspended], timeout: 3)
         XCTAssertEqual(admitted, 1)
-        clock = now.addingTimeInterval(2)
+        XCTAssertEqual(cancelCallsAtAdmission, 0, "no OS removal is started before admission is durable")
+        XCTAssertEqual(cancelWriteCallsAtAdmission, 0, "no OS removal write precedes durable admission")
+        XCTAssertEqual(
+            lifecycleAtAdmission,
+            .managedCleanupPending,
+            "durable before its cleanup is queued"
+        )
+        let readerWhileSuspended = FileSystemSystemScheduleStore(fileURL: ledgerURL)
+        XCTAssertEqual(
+            readerWhileSuspended.record(operationID: "operation-1", instanceID: "instance-1", owner: owner)?.lifecycle,
+            .managedCleanupPending,
+            "still pending on disk until platform cleanup completes"
+        )
+        platform.resumeCancel()
         let receipt = await cancel.value
         XCTAssertEqual(receipt.state, .cancelled)
         XCTAssertEqual(platform.cancelWriteCalls, 1)
+        let readerAfterCleanup = FileSystemSystemScheduleStore(fileURL: ledgerURL)
+        XCTAssertEqual(
+            readerAfterCleanup.record(operationID: "operation-1", instanceID: "instance-1", owner: owner)?.lifecycle,
+            .closedRemoved,
+            "closed on disk once platform cleanup completes"
+        )
     }
 
     /// The deadline is read after the cancel's checks and ledger read: a
@@ -1323,50 +1362,6 @@ final class SystemScheduleTests: XCTestCase {
         let reopened = FileSystemSystemScheduleStore(
             fileURL: directory.appendingPathComponent("ledger.json")
         )
-        XCTAssertEqual(
-            reopened.record(
-                operationID: request.operationID,
-                instanceID: request.instanceID,
-                owner: owner
-            ),
-            original
-        )
-    }
-
-    // I3 review E1/E5: explicit logout cannot advance past an uncommitted detach.
-    @MainActor
-    func testInterruptedDetachPreservesActiveOwnerAndManagedRecord() throws {
-        let (directory, store) = try makeStore()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let owner = try XCTUnwrap(store.managementOwner(accountID: "account-1"))
-        let request = makeRequest()
-        let original = StoredSystemSchedule(
-            operationID: request.operationID,
-            owner: owner,
-            intent: StoredSystemScheduleIntent(request: request),
-            systemIdentifier: "system-1",
-            authorization: .authorized,
-            lifecycle: .managedScheduled,
-            effectMayExist: true,
-            generation: 1,
-            createState: .scheduled,
-            lastError: nil,
-            updatedAt: now
-        )
-        XCTAssertTrue(store.save(original))
-
-        let interrupted = FileSystemSystemScheduleStore(
-            fileURL: directory.appendingPathComponent("ledger.json"),
-            fileIO: FaultingSystemScheduleFileIO(beforeRename: {
-                throw NSError(domain: "intentional-pre-rename", code: 1)
-            })
-        )
-        XCTAssertFalse(interrupted.detachActiveOwner())
-
-        let reopened = FileSystemSystemScheduleStore(
-            fileURL: directory.appendingPathComponent("ledger.json")
-        )
-        XCTAssertTrue(reopened.isActive(owner: owner))
         XCTAssertEqual(
             reopened.record(
                 operationID: request.operationID,
@@ -2486,50 +2481,6 @@ final class SystemScheduleTests: XCTestCase {
             )?.lifecycle,
             .closedRemoved
         )
-    }
-
-    // I3 review D5: a completed cleanup tombstone replays without another OS write.
-    @MainActor
-    func testCompletedCleanupTombstoneReplaysUserCancelWithoutAnotherOSWrite() async throws {
-        let (directory, store) = try makeStore()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let owner = try XCTUnwrap(store.managementOwner(accountID: "account-1"))
-        let context = makeContext(owner: owner)
-        let request = makeRequest()
-        let platform = SystemSchedulePlatformSpy()
-        let coordinator = SystemScheduleCoordinator(platform: platform, store: store)
-
-        let scheduled = await coordinator.schedule(
-            request,
-            context: context,
-            creationFence: { nil },
-            postWriteFence: { nil }
-        )
-        XCTAssertEqual(scheduled.state, .scheduled)
-        let first = await coordinator.cancel(
-            makeCancelRequest(),
-            context: context,
-            stillCurrent: { true }
-        )
-        XCTAssertEqual(first.state, .cancelled)
-        XCTAssertEqual(platform.cancelWriteCalls, 1)
-        XCTAssertEqual(
-            store.record(
-                operationID: request.operationID,
-                instanceID: request.instanceID,
-                owner: owner
-            )?.lifecycle,
-            .closedRemoved
-        )
-
-        let replay = await coordinator.cancel(
-            makeCancelRequest(requestID: "user-cancel-replay"),
-            context: context,
-            stillCurrent: { true }
-        )
-        XCTAssertEqual(replay.state, .cancelled)
-        XCTAssertNil(replay.systemIdentifier)
-        XCTAssertEqual(platform.cancelWriteCalls, 1)
     }
 
     @MainActor

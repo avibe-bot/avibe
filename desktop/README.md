@@ -865,7 +865,14 @@ answers that step natively (`src/macos_new_context.rs`): a request whose
 WebKit `targetFrame` is nil and whose destination is `http(s)` is allowed on to
 the `on_new_window` handler. The decision reads WebKit's own navigation action,
 so it holds for links in frames and under page handlers, injects nothing into
-the page, and leaves every in-window navigation to the unchanged policy.
+the page, and delegates ordinary in-window navigation to the Runtime policy.
+
+In Mac chat, the attachment eye displays static HTML in a sandboxed child
+frame. The native Workbench accepts that frame's exact `about:srcdoc`
+location. The download button saves the attachment to Downloads under its
+server-suggested name and shows the saved name in a toast. A duplicate gets a
+number before its extension. The shell stages the file privately until WebKit
+finishes and the file has the macOS quarantine attribute.
 
 For manual acceptance, use a packaged test install with isolated app config and
 a fake loopback Runtime: set a non-default frame, quit/relaunch, hide/Open, and

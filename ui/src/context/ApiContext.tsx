@@ -1190,12 +1190,7 @@ export type ApiContextType = {
   setBot: (payload: { agent_name: string; display_name: string; avatar?: BotEmojiAvatarInput | null }) => Promise<Bot>;
   updateBot: (
     handle: string,
-    payload: {
-      display_name?: string;
-      avatar?: BotEmojiAvatarInput | null;
-      hide_details?: boolean;
-      reply_while_working?: boolean;
-    },
+    payload: { display_name?: string; avatar?: BotEmojiAvatarInput | null; hide_details?: boolean },
   ) => Promise<Bot>;
   removeBot: (handle: string) => Promise<void>;
   uploadBotAvatar: (handle: string, image: Blob) => Promise<Bot>;
