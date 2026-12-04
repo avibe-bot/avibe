@@ -2426,7 +2426,14 @@ EXPECTED_SIMLOG_PREDICATE = (
     ' OR eventMessage CONTAINS "firstUnlock"'
     ' OR eventMessage CONTAINS "PostInstall"'
     '))'
-    ' OR (process == "Avibe" AND (category == "ScreenTime" OR subsystem BEGINSWITH "com.apple.WebKit"))'
+    ' OR (process == "Avibe" AND ('
+    'category == "ScreenTime"'
+    ' OR eventMessage CONTAINS "ScreenTime"'
+    ' OR eventMessage CONTAINS "unresponsive"'
+    ' OR eventMessage CONTAINS "Unresponsive"'
+    ' OR eventMessage CONTAINS "freez"'
+    ' OR eventMessage CONTAINS "Freez"'
+    '))'
 )
 
 
@@ -3132,5 +3139,151 @@ def test_slow_wait_simulator_log_runs_once_right_after_first_target_when_two_tar
     ]
     out = capsys.readouterr().out
     assert out.count('::group::iOS simulator log during a slow-wait (best effort)') == 1
+
+
+def _parse_simlog_header_counts(header: str) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for key in ('dropped_bytes', 'before_window', 'after_window', 'outside_window', 'over_cap', 'compose_failure'):
+        match = re.search(rf'\b{key}=(\d+)\b', header)
+        assert match is not None, f'missing {key} in header: {header}'
+        counts[key] = int(match.group(1))
+    return counts
+
+
+def test_slow_wait_simulator_log_drops_compose_failure_noise_and_continuations(monkeypatch, capsys):
+    # Predicate drops the blanket WebKit subsystem for Avibe while keeping ScreenTime/freeze/unresponsive clauses.
+    assert 'subsystem BEGINSWITH "com.apple.WebKit"' not in gate.SLOW_WAIT_LOG_PREDICATE
+    assert gate.SLOW_WAIT_LOG_PREDICATE == EXPECTED_SIMLOG_PREDICATE
+
+    monkeypatch.setenv('SIMULATOR_ID', 'toy-device')
+    monkeypatch.setattr(
+        subprocess, 'run',
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=b'', stderr=b''),
+    )
+    _freeze_utc(monkeypatch, datetime(2026, 12, 4, 9, 11, 0, tzinfo=timezone.utc))
+    real_popen = subprocess.Popen
+    note_47296 = (
+        '[popup-test] slow-wait ended: clocks at 2026-12-04T09:09:45.405Z, 473.213 s into the wait'
+    )
+
+    # 1. 11,000 compose-failure lines with 20 real ScreenTimeSettingsAgent/SafeBrowsing/dasd lines scattered in the middle.
+    def popen_11k_compose_failure(cmd, **kwargs):
+        script = (
+            'for i in range(3):\n'
+            '    print(f"2026-12-04 08:59:50.{i:03d} Df dasd[1] pre-window-{i}")\n'
+            'processes = ["ScreenTimeSettingsAgent[10]", "SafeBrowsing[20]", "dasd[30]"]\n'
+            'emitted_real = 0\n'
+            'for i in range(11000):\n'
+            '    if emitted_real < 20 and i == 500 + emitted_real * 500:\n'
+            '        proc = processes[emitted_real % 3]\n'
+            '        print(f"2026-12-04 09:05:{emitted_real:02d}.000 Df {proc} stall-mid-{emitted_real:02d}")\n'
+            '        emitted_real += 1\n'
+            '    print("2026-12-04 09:05:30.000 Df Avibe[99:1] [com.apple.WebKit:Network] <compose failure [shared UUID]>")\n'
+            'for i in range(2):\n'
+            '    print(f"2026-12-04 09:10:46.{i:03d} Df dasd[1] post-window-{i}")\n'
+        )
+        return real_popen([sys.executable, '-c', script], stdout=kwargs.get('stdout'), stderr=kwargs.get('stderr'))
+
+    monkeypatch.setattr(subprocess, 'Popen', popen_11k_compose_failure)
+    gate.dump_slow_wait_simulator_log([note_47296])
+    lines = capsys.readouterr().out.splitlines()
+    start = lines.index('::group::iOS simulator log during a slow-wait (best effort)')
+    end = lines.index('::endgroup::')
+    header, *log_lines = lines[start + 2:end - 1]
+    counts = _parse_simlog_header_counts(header)
+    assert counts == {
+        'dropped_bytes': 0,
+        'before_window': 3,
+        'after_window': 2,
+        'outside_window': 5,
+        'over_cap': 0,
+        'compose_failure': 11000,
+    }
+    assert len(log_lines) == 20
+    for idx in range(20):
+        assert log_lines[idx].endswith(f'stall-mid-{idx:02d}')
+    assert all('<compose failure' not in line for line in log_lines)
+    assert (
+        counts['before_window'] + counts['after_window'] + counts['compose_failure']
+        + counts['over_cap'] + len(log_lines)
+    ) == 11025
+
+    # 2. A compose-failure parent's continuation lines are dropped with it; normal continuations stay; header sums with over_cap.
+    payload_cont = (
+        '2026-12-04 08:59:50.000 Df dasd[1] before-line\n'
+        '2026-12-04 09:02:00.000 Df ScreenTimeSettingsAgent[2] keep-parent\n'
+        '  keep-continuation\n'
+        '2026-12-04 09:02:01.000 Df Avibe[9:1] [com.apple.WebKit:ActivityState] <compose failure [shared UUID]>\n'
+        '  compose-continuation-1\n'
+        '  compose-continuation-2\n'
+        '2026-12-04 09:02:02.000 Df SafeBrowsing[3] after-compose-keep\n'
+        '2026-12-04 09:10:47.000 Df dasd[1] after-line\n'
+    )
+    monkeypatch.setattr(
+        subprocess, 'Popen',
+        lambda cmd, **kw: real_popen(
+            [sys.executable, '-c', f'import sys; sys.stdout.write({payload_cont!r})'],
+            stdout=kw.get('stdout'), stderr=kw.get('stderr'),
+        ),
+    )
+    gate.dump_slow_wait_simulator_log([note_47296])
+    lines = capsys.readouterr().out.splitlines()
+    start = lines.index('::group::iOS simulator log during a slow-wait (best effort)')
+    end = lines.index('::endgroup::')
+    header, *log_lines = lines[start + 2:end - 1]
+    counts = _parse_simlog_header_counts(header)
+    assert counts == {
+        'dropped_bytes': 0,
+        'before_window': 1,
+        'after_window': 1,
+        'outside_window': 2,
+        'over_cap': 0,
+        'compose_failure': 3,
+    }
+    assert log_lines == [
+        '  2026-12-04 09:02:00.000 Df ScreenTimeSettingsAgent[2] keep-parent',
+        '    keep-continuation',
+        '  2026-12-04 09:02:02.000 Df SafeBrowsing[3] after-compose-keep',
+    ]
+    assert (
+        counts['before_window'] + counts['after_window'] + counts['compose_failure']
+        + counts['over_cap'] + len(log_lines)
+    ) == 8
+
+    # 3. All 5 terms non-zero (before, after, compose_failure, over_cap, kept) still sum to total input lines.
+    def popen_all_terms(cmd, **kwargs):
+        script = (
+            'for i in range(2):\n'
+            '    print(f"2026-12-04 08:59:50.{i:03d} Df dasd[1] before-{i}")\n'
+            'for i in range(10):\n'
+            '    print("2026-12-04 09:03:00.000 Df Avibe[9:1] <compose failure [uuid]>")\n'
+            'for i in range(450):\n'
+            '    print(f"2026-12-04 09:04:00.{i:03d} Df ScreenTimeSettingsAgent[2] real-{i:03d}")\n'
+            'for i in range(3):\n'
+            '    print(f"2026-12-04 09:10:47.{i:03d} Df dasd[1] after-{i}")\n'
+        )
+        return real_popen([sys.executable, '-c', script], stdout=kwargs.get('stdout'), stderr=kwargs.get('stderr'))
+
+    monkeypatch.setattr(subprocess, 'Popen', popen_all_terms)
+    gate.dump_slow_wait_simulator_log([note_47296])
+    lines = capsys.readouterr().out.splitlines()
+    start = lines.index('::group::iOS simulator log during a slow-wait (best effort)')
+    end = lines.index('::endgroup::')
+    header, *log_lines = lines[start + 2:end - 1]
+    counts = _parse_simlog_header_counts(header)
+    assert counts == {
+        'dropped_bytes': 0,
+        'before_window': 2,
+        'after_window': 3,
+        'outside_window': 5,
+        'over_cap': 50,
+        'compose_failure': 10,
+    }
+    assert len(log_lines) == 400
+    assert (
+        counts['before_window'] + counts['after_window'] + counts['compose_failure']
+        + counts['over_cap'] + len(log_lines)
+    ) == 465
+
 
 

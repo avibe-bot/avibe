@@ -502,6 +502,7 @@ def surface_gate_notices(log_path: Path, target: str) -> list[str]:
 
 
 SLOW_WAIT_MARKER = '[popup-test] slow-wait'
+SLOW_WAIT_COMPOSE_FAILURE_MARKER = '<compose failure'
 SLOW_WAIT_LOG_PREDICATE = (
     'process == "ScreenTimeSettingsAgent"'
     ' OR subsystem BEGINSWITH "com.apple.ScreenTimeSettings"'
@@ -514,7 +515,14 @@ SLOW_WAIT_LOG_PREDICATE = (
     ' OR eventMessage CONTAINS "firstUnlock"'
     ' OR eventMessage CONTAINS "PostInstall"'
     '))'
-    ' OR (process == "Avibe" AND (category == "ScreenTime" OR subsystem BEGINSWITH "com.apple.WebKit"))'
+    ' OR (process == "Avibe" AND ('
+    'category == "ScreenTime"'
+    ' OR eventMessage CONTAINS "ScreenTime"'
+    ' OR eventMessage CONTAINS "unresponsive"'
+    ' OR eventMessage CONTAINS "Unresponsive"'
+    ' OR eventMessage CONTAINS "freez"'
+    ' OR eventMessage CONTAINS "Freez"'
+    '))'
 )
 SLOW_WAIT_LOG_BOOT_TIMEOUT_S = 60
 SLOW_WAIT_LOG_TIMEOUT_S = 60
@@ -746,15 +754,30 @@ def dump_slow_wait_simulator_log(notes: list[str]) -> None:
         )
         candidate_lines = raw_lines if possible_timezone_mismatch else in_window_lines
 
-        if len(candidate_lines) > SLOW_WAIT_LOG_MAX_LINES:
-            over_cap = len(candidate_lines) - SLOW_WAIT_LOG_MAX_LINES
+        filtered_lines: list[str] = []
+        compose_failure = 0
+        dropping_compose = False
+        for line in candidate_lines:
+            if _parse_simlog_timestamp(line) is not None:
+                dropping_compose = SLOW_WAIT_COMPOSE_FAILURE_MARKER in line
+                if dropping_compose:
+                    compose_failure += 1
+                else:
+                    filtered_lines.append(line)
+            elif dropping_compose or SLOW_WAIT_COMPOSE_FAILURE_MARKER in line:
+                compose_failure += 1
+            else:
+                filtered_lines.append(line)
+
+        if len(filtered_lines) > SLOW_WAIT_LOG_MAX_LINES:
+            over_cap = len(filtered_lines) - SLOW_WAIT_LOG_MAX_LINES
             kept_lines = (
-                candidate_lines[:SLOW_WAIT_LOG_HEAD_LINES]
-                + candidate_lines[-SLOW_WAIT_LOG_TAIL_LINES:]
+                filtered_lines[:SLOW_WAIT_LOG_HEAD_LINES]
+                + filtered_lines[-SLOW_WAIT_LOG_TAIL_LINES:]
             )
         else:
             over_cap = 0
-            kept_lines = candidate_lines
+            kept_lines = filtered_lines
 
         if window_start is not None and window_end is not None:
             window_range = (
@@ -778,7 +801,7 @@ def dump_slow_wait_simulator_log(notes: list[str]) -> None:
                 f'  window=--last {window_minutes}m range={window_range} '
                 f'dropped_bytes={dropped_bytes} before_window={before_window} '
                 f'after_window={after_window} outside_window={outside_window} '
-                f'over_cap={over_cap}{extra_flags} '
+                f'over_cap={over_cap} compose_failure={compose_failure}{extra_flags} '
                 f'predicate={SLOW_WAIT_LOG_PREDICATE}',
                 flush=True,
             )
