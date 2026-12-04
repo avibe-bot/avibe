@@ -18,7 +18,8 @@ class DeviceStorageState:
         from vibe.i18n import t
 
         result = {'state': self.state}
-        if self.state != 'ready':
+        from vibe.binding_admission import reset_in_progress
+        if self.state != 'ready' and not reset_in_progress():
             key = ('device.storageUnusable' if self.state == 'unusable' else
                    'device.restartToLink' if self.quiet else 'device.storageWaiting')
             result['next'] = t(key, language)

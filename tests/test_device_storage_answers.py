@@ -18,14 +18,16 @@ ANSWERS = Path(__file__).parent / 'fixtures/device_storage/answers.json'
 
 
 @pytest.mark.no_sqlite_template
-@pytest.mark.parametrize('state', ['ready', 'waiting', 'unusable'])
-def test_device_storage_answers(tmp_path, monkeypatch, released_device_data, state):
+@pytest.mark.parametrize('case', ['ready', 'waiting', 'unusable', 'reset_pending'])
+def test_device_storage_answers(tmp_path, monkeypatch, released_device_data, case):
     import main
     from core import device_channel_release
     from core.handlers import devices
     from storage.importer import repair_sqlite_state
     from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
-    from vibe import ui_server
+    from vibe import binding_admission, binding_reset
+
+    state = 'unusable' if case == 'reset_pending' else case
 
     instance = tmp_path / 'instance'
     monkeypatch.setenv('AVIBE_HOME', str(instance))
@@ -61,6 +63,10 @@ def test_device_storage_answers(tmp_path, monkeypatch, released_device_data, sta
         else:
             with closing(sqlite3.connect(private)) as db:
                 assert db.execute('SELECT id FROM device_private_devices').fetchall() == old_links
+        if case == 'reset_pending':
+            from config.v2_config import config_file_lock
+            with binding_admission.admitted('reset'), config_file_lock():
+                binding_reset._seal(cfg)
         origin, _ = stack.enter_context(serving_prepared_origin(monkeypatch, prepare))
         with httpx.Client(base_url=origin, trust_env=False) as browser:
             pages = {}
@@ -82,4 +88,7 @@ def test_device_storage_answers(tmp_path, monkeypatch, released_device_data, sta
         # Exclude OS diagnostics and normalize the dynamically assigned process id.
         status = {k: status[k] for k in ('state','running','device_storage')}
         answer = {'devices_page':pages, 'device_list':listing, 'status':status}
-        assert answer == json.loads(ANSWERS.read_text(encoding='utf-8'))[state]
+        if case == 'reset_pending':
+            assert listing['device_storage'] == {'state': 'unusable'}
+            assert all('next' not in page['device_storage'] for page in pages.values())
+        assert answer == json.loads(ANSWERS.read_text(encoding='utf-8'))[case]

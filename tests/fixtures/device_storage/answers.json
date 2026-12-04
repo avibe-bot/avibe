@@ -276,5 +276,93 @@
         "next": "The device data on this Avibe can't be used. Clear it, then link your phone again."
       }
     }
+  },
+  "reset_pending": {
+    "devices_page": {
+      "en": {
+        "mine": [
+          {
+            "id": "host",
+            "kind": "host",
+            "group": "mine",
+            "display_name": "Fixture host",
+            "app_version": "fixture",
+            "account": null,
+            "system_version": null,
+            "signed_in_at": null,
+            "last_active_at": null,
+            "push_only": false,
+            "current_path": null,
+            "current": true,
+            "capabilities": {
+              "push_enabled": false
+            },
+            "functions": [],
+            "network_open": null
+          }
+        ],
+        "others": [],
+        "unattributed": [],
+        "device_storage": {
+          "state": "unusable"
+        },
+        "unlinked_health": [],
+        "recent_sign_outs": [],
+        "bulk_action": null
+      },
+      "zh": {
+        "mine": [
+          {
+            "id": "host",
+            "kind": "host",
+            "group": "mine",
+            "display_name": "Fixture host",
+            "app_version": "fixture",
+            "account": null,
+            "system_version": null,
+            "signed_in_at": null,
+            "last_active_at": null,
+            "push_only": false,
+            "current_path": null,
+            "current": true,
+            "capabilities": {
+              "push_enabled": false
+            },
+            "functions": [],
+            "network_open": null
+          }
+        ],
+        "others": [],
+        "unattributed": [],
+        "device_storage": {
+          "state": "unusable"
+        },
+        "unlinked_health": [],
+        "recent_sign_outs": [],
+        "bulk_action": null
+      }
+    },
+    "device_list": {
+      "devices": [
+        {
+          "id": "host",
+          "kind": "host",
+          "host": true,
+          "name": "Fixture host",
+          "reach": "live",
+          "capabilities": {}
+        }
+      ],
+      "device_storage": {
+        "state": "unusable"
+      }
+    },
+    "status": {
+      "state": "running",
+      "running": true,
+      "device_storage": {
+        "state": "unusable"
+      }
+    }
   }
 }
