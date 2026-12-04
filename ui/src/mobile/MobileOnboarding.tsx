@@ -829,12 +829,12 @@ function EmptyInstances({
           </p>
           {newAccount && onLogout ? (
             <p className="mb-6 text-xs leading-6 text-muted">
-              {t('mobileApp.empty.newAccount')}
+              <span className="mr-1">{t('mobileApp.empty.newAccount')}</span>
               <Button
                 type="button"
                 variant="link"
                 disabled={locked}
-                className="ml-1 h-auto p-0 align-baseline text-xs"
+                className="h-auto p-0 align-baseline text-xs"
                 onClick={onLogout}
               >
                 {signingOut ? t('mobileApp.account.signingOut') : t('mobileApp.empty.newAccountSignOut')}

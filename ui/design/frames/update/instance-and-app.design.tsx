@@ -24,10 +24,13 @@ import type { DesktopClientProjection, DesktopClientState, InstanceUpdateState }
 import { InstanceVersionChipView } from '@/desktop/InstanceVersionChip';
 import type { DesktopUpdateState } from '@/lib/desktopShell';
 
+// Copied from tests/fixtures/windows_pip_self_update.json on backend PR #4894.
+import windowsPipFixture from '@/components/update/__fixtures__/windows_pip_self_update.json';
 import { frames, type FrameSpec } from '../../frame';
 import { agentsApi } from '../agents/fixtures';
 import { copyFor } from '../desktop/instances-fixtures';
 import { Badges, Captioned, Card, States, SubjectsPanel, type PanelState, type Shown, type SubjectLang, type Subjects } from './subjects';
+import { RemoteSelfUpdateBlockedSubjectsFrame, SELF_UPDATE_BLOCK_COPY_KEY } from './surfaces';
 import { settingsFixtures, settingsPage } from '../settings/fixtures';
 import { homeFactsApi, workbenchFixtures } from '../workbench/fixtures';
 
@@ -272,6 +275,36 @@ const designFrames = frames(langs.flatMap((lang): FrameSpec[] => [
         </div>
       );
     },
+  },
+  {
+    name: `windows-pip-self-update-${lang}`,
+    title: `远程 Windows pip 实例无法自更新：实例部分展示桌面端指引且无更新按钮，这台电脑上的应用仍可独立更新 · ${lang}`,
+    width: 384,
+    height: 620,
+    status: 'shipped',
+    themes: ['light', 'dark'],
+    fixtures: {
+      copy: {
+        ...copy(lang),
+        [SELF_UPDATE_BLOCK_COPY_KEY]: {
+          zh: lang === 'en'
+            ? windowsPipFixture.snapshot.self_update_block.message
+            : '这个 Avibe 是用 pip 安装的，在 Windows 上无法自己更新。在 Windows 上请使用 Avibe 桌面端：https://avibe.bot/?lang=zh#download',
+          en: lang === 'en'
+            ? windowsPipFixture.snapshot.self_update_block.message
+            : '这个 Avibe 是用 pip 安装的，在 Windows 上无法自己更新。在 Windows 上请使用 Avibe 桌面端：https://avibe.bot/?lang=zh#download',
+        },
+      },
+    },
+    render: () => (
+      <RemoteSelfUpdateBlockedSubjectsFrame
+        lang={lang}
+        instanceName={INSTANCE}
+        info={windowsPipFixture.snapshot as VersionInfo}
+        appModel={app()}
+        checkedAt={CHECKED_AT}
+      />
+    ),
   },
 ]));
 

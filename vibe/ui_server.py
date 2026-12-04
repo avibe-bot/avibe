@@ -11930,6 +11930,9 @@ async def upgrade():
     target = payload.get("target_version")
     if "target_version" in payload and not (isinstance(target, str) and _RELEASE_VERSION.fullmatch(target)):
         return jsonify({"ok": False, "error": "invalid_request"}), 422
+    # No interruption confirmation or device-hold hint can make this install safe.
+    if refusal := await asyncio.to_thread(api.self_update_refusal):
+        return jsonify(refusal)
     # Missing preserves the released endpoint: old Workbenches continue without
     # acquiring a new confirmation contract.
     if confirm_interrupt is False:

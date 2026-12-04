@@ -47,6 +47,11 @@ export type UpdateHold = {
   label?: string;
 };
 
+export type SelfUpdateBlock = {
+  code: string;
+  message: string;
+};
+
 export type UpgradeOutcomeState =
   | 'installed_restart_pending'
   | 'installed_restart_blocked'
@@ -87,6 +92,8 @@ export type UpdateSnapshot = {
   upgrade_result?: UpgradeOutcome | null;
   /** Active cutover hold preventing later installs on this home. Absent on ordinary builds and when clear. */
   update_hold?: UpdateHold | null;
+  /** Why this installation cannot update itself in place (for example, Windows pip install). Absent when allowed. */
+  self_update_block?: SelfUpdateBlock | null;
   remote_install_allowed?: boolean;
   remote_request?: DesktopRemoteUpdateRequest | null;
   build?: {

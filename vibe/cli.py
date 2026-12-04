@@ -18566,7 +18566,7 @@ def _report_desktop_update_check(*, json_output: bool) -> int:
 
 def cmd_check_update(args=None):
     """Check for available updates."""
-    from vibe.upgrade import is_desktop_managed_runtime
+    from vibe.upgrade import is_desktop_managed_runtime, self_update_block
 
     if is_desktop_managed_runtime():
         return _report_desktop_update_check(json_output=getattr(args, "json", False))
@@ -18581,6 +18581,8 @@ def cmd_check_update(args=None):
                 )
             )
             return 1
+        if info["has_update"] and (block := self_update_block(language="en")):
+            info = {**info, "self_update_block": block}
         _print_cli_payload("update_check", **info, desktop_managed=False)
         return 0
     print(f"Current version: {__version__}")
@@ -18594,7 +18596,10 @@ def cmd_check_update(args=None):
 
     if info["has_update"]:
         print(f"\033[32mNew version available: {info['latest']}\033[0m")
-        print(f"\nRun '\033[1mvibe upgrade\033[0m' to update.")
+        if block := self_update_block(language="en"):
+            print(f"\n{block['message']}")
+        else:
+            print(f"\nRun '\033[1mvibe upgrade\033[0m' to update.")
     else:
         print("\033[32mYou are using the latest version.\033[0m")
 
@@ -18640,6 +18645,7 @@ def cmd_upgrade():
         record_install_blocked_locked,
         record_install_locked,
         restart_is_pending,
+        self_update_block,
         should_skip_show_runtime_prepare,
         upgrade_download_help,
         verify_upgrade_candidate,
@@ -18649,6 +18655,9 @@ def cmd_upgrade():
     if is_desktop_managed_runtime():
         print("This Runtime is managed by the Avibe desktop app. Update the app to update Avibe.")
         return 0
+    if block := self_update_block(language="en"):
+        _emit_upgrade_advisory(block["message"])
+        return 2
     if blocked := blocked_upgrade_for_cli(__version__):
         if blocked.get("startup_refusal"):
             _emit_upgrade_advisory(f"Update installed but not started. {blocked['detail']}")
