@@ -128,5 +128,8 @@ def test_clear_removes_phone_but_never_signs_out_unmutes_or_unsubscribes_other_c
         assert cli_device_channel.cmd_device(args) == 0
         assert [r['kind'] for r in json.loads(capsys.readouterr().out)['devices']] == ['host']
     with serve('ready'):
+        # A host-only list must not merely be an artifact of the unstaged state.
+        assert cli_device_channel.cmd_device(args) == 0
+        assert [r['kind'] for r in json.loads(capsys.readouterr().out)['devices']] == ['host']
         assert enroll(viewer) != epoch  # Same account, same signed app session, new phone link.
         assert_delivery_and_sessions()
