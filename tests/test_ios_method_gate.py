@@ -751,6 +751,24 @@ def test_ios_gate_workflow_is_dispatch_only_and_wires_all_method_gate_env_and_pa
         'ios-gate-rc-proof-${{ github.run_attempt }}',
         'ios-gate-rc-stall-ledger-${{ github.run_attempt }}',
     ]
+    for job_name in ('gate-shard', 'gate-stall-adjudicate', 'gate-stall-retry', 'ios-gate-verdict'):
+        downloads = [s['with'] for s in jobs[job_name]['steps'] if s.get('uses', '').startswith('actions/download-artifact@')]
+        assert any(
+            d.get('artifact-ids') == '${{ needs.gate-build.outputs.products }}'
+            and d.get('path') == '${{ runner.temp }}/gate-input'
+            and 'name' not in d
+            for d in downloads
+        ), (job_name, downloads)
+        assert not any('ios-gate-input-' in str(d.get('name', '')) for d in downloads), (job_name, downloads)
+    retry_downloads = [s['with'] for s in jobs['gate-stall-retry']['steps'] if s.get('uses', '').startswith('actions/download-artifact@')]
+    assert any(
+        d.get('artifact-ids') == '${{ needs.gate-stall-adjudicate.outputs.retry_plan_id }}'
+        and d.get('path') == '${{ runner.temp }}/gate-retry-plan'
+        for d in retry_downloads
+    )
+    verdict_downloads = [s['with'] for s in jobs['ios-gate-verdict']['steps'] if s.get('uses', '').startswith('actions/download-artifact@')]
+    assert any(d.get('artifact-ids') == '${{ needs.gate-stall-adjudicate.outputs.retry_plan_id }}' for d in verdict_downloads)
+    assert any(d.get('artifact-ids') == '${{ needs.gate-stall-retry.outputs.retry_evidence_id }}' for d in verdict_downloads)
 
     # Optional PR dispatch lives in a physically separate workflow that can never mint an RC proof.
     opt = yaml.safe_load((ROOT / '.github/workflows/ios-optional-pr.yml').read_text(encoding='utf-8'))
@@ -3132,5 +3150,99 @@ def test_slow_wait_simulator_log_runs_once_right_after_first_target_when_two_tar
     ]
     out = capsys.readouterr().out
     assert out.count('::group::iOS simulator log during a slow-wait (best effort)') == 1
+
+
+def test_incident_47296832746_negative_control_and_cross_attempt_guards(toy, monkeypatch, tmp_path):
+    """Pin 2026-12-04 17.788963s post-launch unresponsive refusal and cross-attempt anti-pooling guards."""
+    from ios.scripts.xctest_stall_retry import (
+        XCRESULT_CLOCK_NAME,
+        XCRESULT_FIRST_FAILURE_SOURCE,
+        XCRESULT_TEST_START_SOURCE,
+        XCRESULT_TIMING_SCHEMA_VERSION,
+        parse_timing_payload,
+        rc_stalled_failures,
+    )
+
+    method = 'AvibeTests/DirectPathAppTests/testAnAppAlivePastTheConfirmationsLifetimeClosesItsPageAndAsksFirst'
+    err_msg = (
+        'Asynchronous wait failed: Exceeded timeout of 140 seconds, '
+        'with unfulfilled expectations: "session read before another instance opens".'
+    )
+    log_lines = [
+        "Test Case '-[AvibeTests.DirectPathAppTests testAnAppAlivePastTheConfirmationsLifetimeClosesItsPageAndAsksFirst]' started.",
+        '2026-12-04 08:56:18.330815+0000 Avibe[5542:22658] [auth-transport] auth document load started, budget 120000 ms',
+        '2026-12-04 08:56:36.114802+0000 Avibe[5542:22658] [Process] WebContent process (0x1191200c0) took 17.788963 seconds to launch',
+        '2026-12-04 08:58:18.335043+0000 Avibe[5542:22658] [auth-transport] auth document readiness deadline fired',
+        '2026-12-04 08:58:18.337788+0000 Avibe[5542:22658] [auth-transport] auth document failed: Avibe.MobileAccountError/1 after 120006 ms',
+        '2026-12-04 08:58:21.339564+0000 Avibe[5542:22658] [Process] 0x1191200c0 - [PID=10338] WebProcessProxy::didBecomeUnresponsive:',
+        f'<unknown>:0: error: -[AvibeTests.DirectPathAppTests testAnAppAlivePastTheConfirmationsLifetimeClosesItsPageAndAsksFirst] : {err_msg}',
+        "Test Case '-[AvibeTests.DirectPathAppTests testAnAppAlivePastTheConfirmationsLifetimeClosesItsPageAndAsksFirst]' failed (223.976 seconds).",
+        "Test Suite 'Selected tests' failed at 2026-12-04 09:09:01.377.",
+        '** TEST EXECUTE FAILED **',
+    ]
+    timing_doc = {
+        'schema_version': XCRESULT_TIMING_SCHEMA_VERSION,
+        'clock': XCRESULT_CLOCK_NAME,
+        'target': APP,
+        'xcresult_format_version': '3.60',
+        'failed_cases': {
+            method: {
+                'clock': XCRESULT_CLOCK_NAME,
+                'test_start': '2026-12-04T08:55:33.589+0000',
+                'test_start_source': XCRESULT_TEST_START_SOURCE,
+                'first_failure_time': '2026-12-04T08:58:41.185+0000',
+                'first_failure_source': XCRESULT_FIRST_FAILURE_SOURCE,
+                'first_failure_message': err_msg,
+                'host_process': 'Avibe[5542]',
+                'duration_seconds': 223.97579991817474,
+            }
+        },
+    }
+    timings = parse_timing_payload(timing_doc, expected_target=APP)
+    failed, reason = rc_stalled_failures(log_lines, case_timings=timings)
+    assert failed == []
+    assert reason == (
+        'no simulator stall before the first failure of '
+        'DirectPathAppTests.testAnAppAlivePastTheConfirmationsLifetimeClosesItsPageAndAsksFirst'
+    )
+
+    # Raising only the WebContent launch duration to 20.000000s satisfies #4817.
+    qualified_lines = [line.replace('17.788963 seconds to launch', '20.000000 seconds to launch') for line in log_lines]
+    cases, q_reason = rc_stalled_failures(qualified_lines, case_timings=timings)
+    assert q_reason is None and len(cases) == 1 and cases[0].full_id == method
+
+    # Cross-attempt failed-jobs rerun fails closed on plan attempt mismatch.
+    plan_file = toy / 'gate-input/plan.json'
+    monkeypatch.setenv('GITHUB_RUN_ATTEMPT', '3')
+    with pytest.raises(ValueError, match='Different checkout/run/attempt/event/mode/workflow'):
+        gate.load_plan(plan_file, mac=False, checkout_role='trusted')
+
+    # Cross-attempt shard pooling (attempt-1 shards 0,1,2 + attempt-2 shard 3) fails closed in both staging loops.
+    workflow = yaml.safe_load((ROOT / '.github/workflows/ios-gate.yml').read_text(encoding='utf-8'))
+    for job_name in ('gate-stall-adjudicate', 'ios-gate-verdict'):
+        step, = [s for s in workflow['jobs'][job_name]['steps'] if s.get('name') == 'Stage disjoint shard evidence directories']
+        stage_root = tmp_path / f'stage-{job_name}'
+        raw = stage_root / 'gate-evidence-raw'
+        raw.mkdir(parents=True)
+        for shard in (0, 1, 2):
+            (raw / f'ios-gate-evidence-1-{shard}').mkdir()
+        (raw / 'ios-gate-evidence-2-3').mkdir()
+        res = subprocess.run(
+            ['bash', '-e', '-c', step['run']],
+            cwd=stage_root,
+            env={**os.environ, 'RUNNER_TEMP': str(stage_root), 'GITHUB_RUN_ATTEMPT': '2'},
+            capture_output=True, text=True,
+        )
+        assert res.returncode != 0, job_name
+
+    # A spent retry plan from attempt 2 cannot be replayed on attempt 3.
+    monkeypatch.setenv('GITHUB_RUN_ATTEMPT', '2')
+    _mark_shard_failed(toy, 1, B, _stall_log_for_method(B, late_after_failure=True))
+    assert gate.adjudicate(toy) is not None
+    retry_plan_file = toy / 'gate-retry-plan/stall-retry-plan.json'
+    plan_next = json.loads(plan_file.read_bytes())
+    plan_next['identity']['attempt'] = '3'
+    with pytest.raises(ValueError, match='does not match this exact run/attempt/plan/products'):
+        gate.load_retry_plan(plan_next, retry_plan_file, sha(retry_plan_file))
 
 
