@@ -7,6 +7,10 @@ name: desktop-shell
 
 on:
   workflow_call:
+    inputs:
+      cache-maintained:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -391,7 +395,7 @@ jobs:
       # release entry to fit. A cache failure is not a product failure.
       - name: Measure trusted debug dependency cache
         id: cargo-size
-        if: github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.trusted.outputs.fresh != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.trusted.outputs.fresh != 'true' && inputs.cache-maintained
         continue-on-error: true
         shell: bash
         env:
@@ -412,12 +416,16 @@ jobs:
           archive="$RUNNER_TEMP/desktop-debug-deps.tar.gz"
           python ../scripts/desktop_debug_cache.py "$archive"
           bytes=$(wc -c < "$archive" | tr -d ' ')
-          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/caches?per_page=100" --jq '.actions_caches[] | [.ref,.key,.size_in_bytes] | @tsv' > "$RUNNER_TEMP/desktop-cache-inventory.tsv"
-          read -r used own sibling < <(awk -F '\t' -v prefix="desktop-pr-debug-v1-$RUNNER_OS-" '
+          gh api --paginate -H 'Cache-Control: no-cache' "repos/$GITHUB_REPOSITORY/actions/caches?per_page=100" --jq '.actions_caches[] | [.ref,.key,.size_in_bytes] | @tsv' > "$RUNNER_TEMP/desktop-cache-inventory.tsv"
+          case "$RUNNER_OS-$RUNNER_ARCH" in
+            macOS-ARM64) peer=Windows-X64 ;;
+            Windows-X64) peer=macOS-ARM64 ;;
+            *) echo 'Unknown host; leaving cache cold.' >&2; exit 1 ;;
+          esac
+          read -r used own sibling < <(awk -F '\t' -v host="$RUNNER_OS-$RUNNER_ARCH" -v peer="$peer" '
             { total += $3 }
-            $1 == "refs/heads/master" && index($2,"desktop-pr-debug-v1-") == 1 {
-              if (index($2,prefix) == 1) own += $3; else sibling += $3
-            }
+            $1 == "refs/heads/master" && $2 ~ ("^desktop-pr-debug-v1-" host "-[0-9a-f]{64}-[0-9]+-[0-9]+$") { own += $3 }
+            $1 == "refs/heads/master" && $2 ~ ("^desktop-pr-debug-v1-" peer "-[0-9a-f]{64}-[0-9]+-[0-9]+$") { sibling += $3 }
             END { printf "%.0f %.0f %.0f\n", total, own, sibling }' "$RUNNER_TEMP/desktop-cache-inventory.tsv")
           # Margin for two observed ~375 MB manifest writes. Not a global reservation.
           host_limit=550000000
@@ -434,22 +442,9 @@ jobs:
             "$RUNNER_OS" "$RUNNER_ARCH" "$bytes" "$own" "$sibling" "$used" "$reserve" "$headroom" "$host_limit" "$repo_limit" "$reason" | tee -a "$GITHUB_STEP_SUMMARY"
           if [[ "$reason" == fits ]]; then
             echo 'fits=true' >> "$GITHUB_OUTPUT"
-          elif (( bytes > 0 && bytes <= host_limit && own > 0 )); then
-            # Only a measurement travels to maintenance, never the archive.
-            printf '%s\n' "$bytes" > "$RUNNER_TEMP/desktop-debug-measurement.txt"
-            echo "blocked_bytes=$bytes" >> "$GITHUB_OUTPUT"
           else
             echo '::notice::Desktop debug cache not saved: exceeds the measured operating budget.'
           fi
-
-      - name: Publish measured cache pressure for trusted maintenance
-        if: github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.cargo-size.outputs.blocked_bytes != ''
-        continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-        with:
-          name: debug-room-${{ github.run_attempt }}-${{ steps.cargo-key.outputs.key }}-${{ steps.cargo-size.outputs.blocked_bytes }}
-          path: ${{ runner.temp }}/desktop-debug-measurement.txt
-          retention-days: 1
 
       - name: Save trusted desktop debug dependencies
         if: github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.cargo-size.outputs.fits == 'true'
