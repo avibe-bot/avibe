@@ -463,8 +463,9 @@ def test_permissions_026_every_cli_command_declares_a_role_floor():
     # And nothing is classified that the parser cannot reach, so a renamed
     # command cannot leave a floor behind that silently guards nothing.
     assert set(cli._CLI_COMMAND_FLOORS) - reachable == set()
-    # These namespaces are themselves runnable without selecting a leaf.
-    assert set(cli._CLI_COMMAND_FLOORS) & (reachable - commands) == {(), ("remote",), ("who",)}
+    # These namespaces are themselves runnable without selecting a leaf. `device` is one: its own words are the
+    # phone-device leaves, and the Owner floor on the bare path is the optional LAN voice device's.
+    assert set(cli._CLI_COMMAND_FLOORS) & (reachable - commands) == {(), ("device",), ("remote",), ("who",)}
 
 
 @pytest.mark.parametrize(
