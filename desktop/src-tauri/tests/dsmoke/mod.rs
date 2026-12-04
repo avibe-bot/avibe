@@ -1,6 +1,12 @@
 //! Cross-platform hosted desktop main-flow smoke (DSMOKE-001..004) in a real
 //! Tauri WebView (WKWebView on macOS, WebView2 on Windows).
 //!
+//! Compiled only under `#[cfg(test)]` inside `avibe_desktop_lib` so it drives
+//! the shipped `Shell`, `bootstrap_status`, `bootstrap_retry`, `spawn_bootstrap`,
+//! `open_workbench`, `navigation_is_allowed`, `instance_client`, and `updater`
+//! internals directly without adding any test-only exports to the production
+//! library.
+//!
 //! Runs completely hermetic against the real shipped Avibe Python Runtime
 //! (`vibe.ui_server` serving built `ui/dist` + `main.py` Controller +
 //! `ClaudeAgent`) and local `127.0.0.1` loopback auth/updater fixtures, with
@@ -9,18 +15,17 @@
 //! theft), no clipboard access, no production network, and no update
 //! installation.
 //!
-//! When invoked with `AVIBE_DSMOKE_FAKE_CLAUDE=1`, this binary acts as the
-//! deterministic non-echo fake Claude CLI subprocess so `claude_agent_sdk` can
-//! execute a real native binary on both macOS and Windows.
-//!
 //! Each check prints one JSON line with its named ID (`DSMOKE-001`..`DSMOKE-004`
 //! and `-neg` negative controls). Exit code is 0 iff all 8 checks pass.
 
-use async_trait::async_trait;
-use avibe_desktop_lib::{
-    dsmoke_shell,
+use crate::{
+    desktop_context,
     instance_client::{self, NativeClientConfig},
+    navigation_is_allowed,
+    notifications::Notifications,
+    spawn_bootstrap, updater, DeepLinks, Shell, ACTIVITY_IDLE, ACTIVITY_MONITOR,
 };
+use async_trait::async_trait;
 use avibe_runtime_host::{
     download::{self, Length},
     instance_client::{
@@ -33,14 +38,14 @@ use avibe_runtime_host::{
     is_shell_ui_url,
     update::{self, Channel, Manifest},
     update_status::{UpdateStatusPhase, UpdateStatusRecord},
-    BootstrapTrigger, HttpHealthProbe, LaunchError, ResolvedRuntimeLauncher, RuntimeHost, RuntimeHostSettings,
-    RuntimeLauncher,
+    BootstrapLog, BootstrapTrigger, HttpHealthProbe, LaunchError, ResolvedRuntimeLauncher, RuntimeHost,
+    RuntimeHostSettings, RuntimeLauncher,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    io::{BufRead, Read, Write},
+    io::{Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
@@ -81,7 +86,7 @@ const OTHER_TARGET: &str = if cfg!(windows) {
 };
 
 // ---------------------------------------------------------------------------
-// Deterministic native fake-Claude CLI mode (`AVIBE_DSMOKE_FAKE_CLAUDE=1`)
+// Deterministic non-echo reply digest contract shared with `dsmoke_fake_claude`
 // ---------------------------------------------------------------------------
 
 fn sha256_prefix8(input: &str) -> String {
@@ -111,184 +116,6 @@ fn expected_agent_reply(turn_seq: u64, prompt: &str) -> String {
 fn validate_non_echo_reply(prompt: &str, reply: &str, turn_seq: u64) -> bool {
     let expected = expected_agent_reply(turn_seq, prompt);
     !reply.is_empty() && reply != prompt && !reply.contains(prompt) && reply.contains(&expected)
-}
-
-fn emit_fake_claude_line(payload: &Value) {
-    let mut out = std::io::stdout().lock();
-    let _ = serde_json::to_writer(&mut out, payload);
-    let _ = out.write_all(b"\n");
-    let _ = out.flush();
-}
-
-fn read_fake_claude_mode(state_dir: &Path) -> String {
-    let path = state_dir.join("mode.json");
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return "reply".to_owned();
-    };
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return "reply".to_owned();
-    };
-    match val["mode"].as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("error") => "error".to_owned(),
-        _ => "reply".to_owned(),
-    }
-}
-
-fn next_fake_claude_turn_seq(state_dir: &Path) -> u64 {
-    let _ = std::fs::create_dir_all(state_dir);
-    let path = state_dir.join("turns.json");
-    let prev = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v["seq"].as_u64())
-        .unwrap_or(0);
-    let next = prev + 1;
-    let _ = std::fs::write(&path, json!({ "seq": next }).to_string());
-    next
-}
-
-fn extract_user_text(message: &Value) -> String {
-    let content = &message["content"];
-    if let Some(text) = content.as_str() {
-        return text.to_owned();
-    }
-    if let Some(items) = content.as_array() {
-        let mut parts = Vec::new();
-        for item in items {
-            if item["type"].as_str() == Some("text") {
-                if let Some(text) = item["text"].as_str() {
-                    parts.push(text.to_owned());
-                }
-            }
-        }
-        return parts.join("\n");
-    }
-    String::new()
-}
-
-fn run_fake_claude_cli() -> i32 {
-    if std::env::args().skip(1).any(|a| a == "--version" || a == "-v") {
-        println!("2.1.100 (Claude Code)");
-        return 0;
-    }
-
-    let state_dir = match std::env::var_os("AVIBE_FAKE_CLAUDE_STATE_DIR") {
-        Some(dir) => PathBuf::from(dir),
-        None => return 2,
-    };
-    let pid = std::process::id();
-    let now_nanos = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let session_id = format!("fake-claude-{:012x}", (now_nanos ^ u128::from(pid)) & 0xffff_ffff_ffff);
-    let cwd = std::env::current_dir()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let mut initialized = false;
-    let mut uuid_seq: u64 = 0;
-
-    let stdin = std::io::stdin();
-    for line in stdin.lock().lines().map_while(Result::ok) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(frame) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        let Some(msg_type) = frame["type"].as_str() else {
-            continue;
-        };
-        if msg_type == "control_request" {
-            let req_id = frame["request_id"].as_str().unwrap_or_default();
-            let subtype = frame["request"]["subtype"].as_str().unwrap_or_default();
-            emit_fake_claude_line(&json!({
-                "type": "control_response",
-                "response": {
-                    "subtype": "success",
-                    "request_id": req_id,
-                    "response": {
-                        "commands": [],
-                        "output_style": "default",
-                        "available_output_styles": ["default"],
-                    },
-                },
-            }));
-            if subtype == "initialize" && !initialized {
-                initialized = true;
-                emit_fake_claude_line(&json!({
-                    "type": "system",
-                    "subtype": "init",
-                    "session_id": session_id,
-                    "cwd": cwd,
-                    "model": "claude-smoke",
-                    "tools": [],
-                }));
-            }
-            continue;
-        }
-        if msg_type == "user" {
-            if !initialized {
-                initialized = true;
-                emit_fake_claude_line(&json!({
-                    "type": "system",
-                    "subtype": "init",
-                    "session_id": session_id,
-                    "cwd": cwd,
-                    "model": "claude-smoke",
-                    "tools": [],
-                }));
-            }
-            let user_text = extract_user_text(&frame["message"]);
-            let mode = read_fake_claude_mode(&state_dir);
-            if mode == "error" {
-                uuid_seq += 1;
-                emit_fake_claude_line(&json!({
-                    "type": "result",
-                    "subtype": "error_during_execution",
-                    "is_error": true,
-                    "duration_ms": 5,
-                    "duration_api_ms": 5,
-                    "num_turns": 1,
-                    "session_id": session_id,
-                    "result": CONTROLLED_AGENT_ERROR,
-                    "uuid": format!("res-{pid}-{uuid_seq}"),
-                }));
-                continue;
-            }
-            let seq = next_fake_claude_turn_seq(&state_dir);
-            let reply_text = expected_agent_reply(seq, &user_text);
-            uuid_seq += 1;
-            let msg_id = format!("msg-{pid}-{uuid_seq}");
-            let ast_uuid = format!("ast-{pid}-{uuid_seq}");
-            uuid_seq += 1;
-            let res_uuid = format!("res-{pid}-{uuid_seq}");
-            emit_fake_claude_line(&json!({
-                "type": "assistant",
-                "message": {
-                    "id": msg_id,
-                    "role": "assistant",
-                    "model": "claude-smoke",
-                    "content": [{ "type": "text", "text": reply_text }],
-                },
-                "session_id": session_id,
-                "uuid": ast_uuid,
-            }));
-            emit_fake_claude_line(&json!({
-                "type": "result",
-                "subtype": "success",
-                "is_error": false,
-                "duration_ms": 5,
-                "duration_api_ms": 5,
-                "num_turns": 1,
-                "session_id": session_id,
-                "result": reply_text,
-                "uuid": res_uuid,
-            }));
-        }
-    }
-    0
 }
 
 // ---------------------------------------------------------------------------
@@ -1063,7 +890,7 @@ async fn wait_for_persisted_status(
     let deadline = Instant::now() + timeout;
     let mut last = None;
     while Instant::now() < deadline {
-        if let Ok(Some(record)) = avibe_desktop_lib::updater::read_persisted_status(app) {
+        if let Ok(Some(record)) = updater::read_persisted_status(app) {
             if record.phase == expected {
                 return Ok(record);
             }
@@ -1084,12 +911,7 @@ async fn start_loopback_update_check(
 ) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        match avibe_desktop_lib::updater::check_against_loopback_mirror(
-            app.clone(),
-            index_url,
-            releases_base,
-            public_key.to_owned(),
-        ) {
+        match updater::check_against_loopback_mirror(app.clone(), index_url, releases_base, public_key.to_owned()) {
             Ok(()) => return Ok(()),
             Err(err) if err == "update_in_progress" && Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1162,7 +984,7 @@ async fn run_all_cases(
             return Err("main WKWebView data store must be nonpersistent".to_owned());
         }
 
-        if !dsmoke_shell::start_bootstrap(app.clone(), BootstrapTrigger::Launch) {
+        if !spawn_bootstrap(app.clone(), BootstrapTrigger::Launch) {
             return Err("shipped spawn_bootstrap(Launch) did not start".to_owned());
         }
         let dom = poll_js_until(
@@ -1177,7 +999,10 @@ async fn run_all_cases(
         )
         .await?;
         let idle_deadline = Instant::now() + Duration::from_secs(5);
-        while !dsmoke_shell::is_idle(&app) {
+        while !app
+            .try_state::<Shell>()
+            .is_some_and(|shell| shell.activity.load(Ordering::SeqCst) == ACTIVITY_IDLE)
+        {
             if Instant::now() >= idle_deadline {
                 return Err("shipped Shell did not return to idle after Failed bootstrap".to_owned());
             }
@@ -1291,13 +1116,22 @@ async fn run_all_cases(
         )
         .await?;
         let monitor_deadline = Instant::now() + Duration::from_secs(5);
-        while !dsmoke_shell::is_monitoring(&app) {
+        while !app
+            .try_state::<Shell>()
+            .is_some_and(|shell| shell.activity.load(Ordering::SeqCst) == ACTIVITY_MONITOR)
+        {
             if Instant::now() >= monitor_deadline {
                 return Err("shipped open_workbench did not transition Shell to monitoring".to_owned());
             }
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
-        let recorded_origin = dsmoke_shell::active_origin(&app);
+        let recorded_origin = app.try_state::<Shell>().and_then(|shell| {
+            shell
+                .active_origin
+                .lock()
+                .ok()
+                .and_then(|origin| origin.as_ref().map(|value| value.as_str().to_owned()))
+        });
         if recorded_origin.as_deref() != Some(local_origin_str.as_str()) {
             return Err(format!(
                 "shipped set_active_origin recorded {recorded_origin:?}, expected {local_origin_str:?}"
@@ -1642,11 +1476,12 @@ async fn run_all_cases(
             return Err(format!("ReturnLocal failed: {:?}", returned.error));
         }
         // Wait for `main-account-*` teardown to finish so `active_webview` is
-        // back on `main` before evaluating JS on WebView2.
+        // back on the active local Runtime WebView (`main` or `main-runtime-*`)
+        // before evaluating JS on WebView2.
         let active_deadline = Instant::now() + Duration::from_secs(15);
-        while !instance_client::active_webview(&app).is_some_and(|v| v.label() == MAIN_WINDOW) {
+        while !instance_client::active_webview(&app).is_some_and(|v| instance_client::is_current_runtime(&v)) {
             if Instant::now() >= active_deadline {
-                return Err("timed out waiting for active_webview to return to main".to_owned());
+                return Err("timed out waiting for active_webview to return to current runtime".to_owned());
             }
             tokio::time::sleep(Duration::from_millis(60)).await;
         }
@@ -2048,11 +1883,9 @@ async fn run_all_cases(
     all_ok
 }
 
-fn main() {
-    if std::env::var("AVIBE_DSMOKE_FAKE_CLAUDE").ok().as_deref() == Some("1") {
-        std::process::exit(run_fake_claude_cli());
-    }
-
+#[test]
+#[ignore = "real OS WebView main-flow smoke driven by run_desktop_main_flow_smoke.py"]
+fn desktop_main_flow_smoke() {
     let root = PathBuf::from(
         std::env::var_os("AVIBE_DSMOKE_ROOT").expect("AVIBE_DSMOKE_ROOT must point to a disposable temp root"),
     );
@@ -2106,7 +1939,7 @@ fn main() {
     let reply_rx = hub.replies.subscribe();
     let update_rx = hub.updates.subscribe();
 
-    let mut context = tauri::generate_context!();
+    let mut context = desktop_context();
     context.config_mut().build.dev_url = None;
     context.config_mut().app.app_directories_override = Some(AppDirectoriesOverride::Root(data_dir.clone()));
 
@@ -2119,15 +1952,11 @@ fn main() {
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(|invoke| {
-            if invoke.message.command() == "desktop_client_request" {
-                let handler: Box<dyn Fn(tauri::ipc::Invoke) -> bool + Send + Sync> =
-                    Box::new(tauri::generate_handler![desktop_client_request]);
-                handler(invoke)
-            } else {
-                dsmoke_shell::invoke(invoke)
-            }
-        })
+        .invoke_handler(tauri::generate_handler![
+            super::bootstrap_status,
+            super::bootstrap_retry,
+            desktop_client_request
+        ])
         .plugin(
             tauri::plugin::Builder::<_, ()>::new("desktop-main-flow-smoke")
                 .on_page_load(move |view, payload| {
@@ -2160,8 +1989,14 @@ fn main() {
                     if instance_client::presentation_request(view.app_handle(), view.label(), || view.url().ok(), url) {
                         return false;
                     }
-                    let allowed = instance_client::navigation(view.app_handle(), view.label(), url)
-                        .unwrap_or_else(|| dsmoke_shell::navigation_allowed(view.app_handle(), url));
+                    let allowed =
+                        instance_client::navigation(view.app_handle(), view.label(), url).unwrap_or_else(|| {
+                            let active_origin = view
+                                .app_handle()
+                                .try_state::<Shell>()
+                                .and_then(|shell| shell.active_origin.lock().ok().and_then(|active| active.clone()));
+                            navigation_is_allowed(url, active_origin.as_ref())
+                        });
                     if !allowed {
                         let _ = hub_nav
                             .blocked_navs
@@ -2186,9 +2021,9 @@ fn main() {
                 "app_local_data_dir must stay inside disposable root"
             );
 
-            avibe_desktop_lib::updater::init(app.handle())?;
+            updater::init(app.handle())?;
             let hub_upd = hub_setup.clone();
-            app.listen_any(avibe_desktop_lib::updater::STATE_EVENT, move |event| {
+            app.listen_any(updater::STATE_EVENT, move |event| {
                 if let Ok(val) = serde_json::from_str::<Value>(event.payload()) {
                     let _ = hub_upd.updates.send(val);
                 }
@@ -2223,7 +2058,15 @@ fn main() {
                     probe_timeout: Duration::from_secs(2),
                 },
             );
-            let active_origin = dsmoke_shell::attach(app.handle(), host, bundle_setup.clone(), notifications_pref);
+            app.manage(Mutex::new(DeepLinks::default()));
+            let shell = Shell::new(host, BootstrapLog::disabled());
+            assert!(
+                shell.set_bootstrap_url(bundle_setup.clone()),
+                "smoke shell bootstrap URL must be stored"
+            );
+            let active_origin = shell.active_origin.clone();
+            app.manage(shell);
+            app.manage(Notifications::new(notifications_pref));
 
             let store = ConnectionStore::new(app_local.join("connection.json"));
             let record = store.load("Smoke Local").map_err(|e| std::io::Error::other(e.code))?;

@@ -4,8 +4,11 @@ Works on both hosted macOS (WKWebView) and hosted Windows (WebView2):
 - Redirects all user/app/WebView2/Runtime state into a disposable temp root.
 - Starts the real shipped Avibe Python Runtime (`vibe.ui_server` serving built
   `ui/dist` and `main.py` Controller + ClaudeAgent), substituting ONLY the
-  external model CLI via `desktop_main_flow_smoke` in `AVIBE_DSMOKE_FAKE_CLAUDE=1`
-  mode (a native executable on both macOS and Windows).
+  external model CLI via `dsmoke_fake_claude` (a native executable on both
+  macOS and Windows).
+- Runs the `#[cfg(test)]` `dsmoke::desktop_main_flow_smoke` real-WebView test
+  binary on the main thread (`--test-threads=1`) with zero production test
+  exports.
 - Enforces zero non-loopback network egress via `loopback_guard_site`.
 - Verifies all 8 named cases (DSMOKE-001..004 + -neg controls), zero egress
   violations, and exit code 0.
@@ -245,7 +248,6 @@ class IsolatedDesktopRuntime:
                 "AVIBE_LOOPBACK_GUARD_LOG": str(self.egress_log),
                 "AVIBE_LOOPBACK_GUARD_TAG": f"dsmoke:{role_tag}",
                 "AVIBE_SCOPE_NATIVE_INVENTORY": "1",
-                "AVIBE_DSMOKE_FAKE_CLAUDE": "1",
                 "AVIBE_FAKE_CLAUDE_STATE_DIR": str(self.fake_claude_state_dir),
                 "AVIBE_MODELS_DEV_URL": f"{self.control_url}/fixtures/models-dev.json",
                 "AVIBE_BACKEND_MODEL_CATALOG_URL": f"{self.control_url}/fixtures/backend-models.json",
@@ -517,15 +519,54 @@ class IsolatedDesktopRuntime:
             self._sock_dir = None
 
 
+def resolve_lib_test_executable(messages_text: str, target_name: str = "avibe_desktop_lib") -> Path:
+    for raw_line in messages_text.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            payload = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if (
+            isinstance(payload, dict)
+            and payload.get("reason") == "compiler-artifact"
+            and isinstance(payload.get("profile"), dict)
+            and payload["profile"].get("test") is True
+            and isinstance(payload.get("target"), dict)
+            and payload["target"].get("name") == target_name
+            and isinstance(payload.get("executable"), str)
+            and payload["executable"]
+        ):
+            return Path(payload["executable"])
+    raise RuntimeError(f"{target_name} test executable not found in cargo JSON messages")
+
+
+def build_smoke_command(executable: Path, test_name: str | None = None) -> list[str]:
+    cmd = [str(executable.resolve())]
+    if test_name:
+        cmd.extend([test_name, "--ignored", "--exact", "--test-threads=1", "--nocapture"])
+    return cmd
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("executable", type=Path)
+    parser.add_argument("executable", nargs="?", type=Path, default=None)
+    parser.add_argument("--cargo-messages", type=Path, default=None)
+    parser.add_argument("--fake-claude", type=Path, required=True)
+    parser.add_argument("--test-name", default="dsmoke::desktop_main_flow_smoke")
     parser.add_argument("--fixtures", type=Path, required=True)
     parser.add_argument("--repo-root", type=Path, required=True)
     parser.add_argument("--runtime-python", type=Path, required=True)
     parser.add_argument("--log", type=Path, required=True)
     parser.add_argument("--timeout", type=int, default=150)
     args = parser.parse_args()
+
+    executable = args.executable
+    if executable is None:
+        if args.cargo_messages is None:
+            parser.error("either executable or --cargo-messages is required")
+        executable = resolve_lib_test_executable(args.cargo_messages.read_text(encoding="utf-8"))
 
     root = Path(tempfile.mkdtemp(prefix="avibe-dsmoke-"))
     runtime: IsolatedDesktopRuntime | None = None
@@ -535,7 +576,7 @@ def main() -> int:
             root=root,
             repo_root=args.repo_root,
             runtime_python=args.runtime_python,
-            fake_claude_exe=args.executable,
+            fake_claude_exe=args.fake_claude,
             base_env=env,
         )
         runtime.start_ui_only()
@@ -548,7 +589,7 @@ def main() -> int:
             log.flush()
             try:
                 completed = subprocess.run(
-                    [str(args.executable.resolve())],
+                    build_smoke_command(executable, args.test_name or None),
                     env=env,
                     cwd=root,
                     stdout=log,

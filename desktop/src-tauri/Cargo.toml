@@ -235,8 +235,3 @@ required-features = ["app-lock-e2e"]
 name = "show_window_probe"
 path = "examples/show_window_probe.rs"
 required-features = ["show-window-probe"]
-
-[[example]]
-name = "desktop_main_flow_smoke"
-path = "examples/desktop_main_flow_smoke.rs"
-required-features = ["app-lock-e2e"]

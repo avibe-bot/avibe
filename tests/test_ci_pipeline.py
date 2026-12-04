@@ -2059,10 +2059,15 @@ def test_desktop_shell_runs_main_flow_smoke_on_both_platforms_and_fails_closed(t
         for cmd in _extract_cargo_invocations(step.get("run") or "")
     ]
     assert any(
+        sub == "test"
+        and {"--locked", "--workspace", "--all-features", "--lib", "--no-run"}.issubset(args)
+        and "tauri/custom-protocol" in _cargo_option_values(args, "--features", "-F")
+        for sub, args, _ in unconditional_cargo
+    )
+    assert any(
         sub == "build"
         and {"--locked", "--workspace", "--all-features"}.issubset(args)
-        and "tauri/custom-protocol" in _cargo_option_values(args, "--features", "-F")
-        and "desktop_main_flow_smoke" in _cargo_option_values(args, "--example")
+        and "dsmoke_fake_claude" in _cargo_option_values(args, "--example")
         for sub, args, _ in unconditional_cargo
     )
     step_names = [step.get("name") for step in steps]
@@ -2140,3 +2145,22 @@ def test_desktop_shell_runs_main_flow_smoke_on_both_platforms_and_fails_closed(t
             assert rt.runtime_python == Path(os.path.abspath(venv_python))
         finally:
             rt.stop()
+
+    # Cargo JSON message resolution selects the avibe_desktop_lib test harness
+    # executable and build_smoke_command pins single-threaded execution.
+    cargo_jsonl = "\n".join(
+        [
+            json.dumps({"reason": "compiler-artifact", "profile": {"test": False}, "target": {"name": "avibe_desktop_lib"}, "executable": None}),
+            json.dumps({"reason": "compiler-artifact", "profile": {"test": True}, "target": {"name": "avibe_desktop_lib"}, "executable": str(tmp_path / "avibe_desktop_lib-test")}),
+        ]
+    )
+    resolved = runner.resolve_lib_test_executable(cargo_jsonl)
+    assert resolved == tmp_path / "avibe_desktop_lib-test"
+    assert runner.build_smoke_command(resolved, "dsmoke::desktop_main_flow_smoke") == [
+        str(resolved.resolve()),
+        "dsmoke::desktop_main_flow_smoke",
+        "--ignored",
+        "--exact",
+        "--test-threads=1",
+        "--nocapture",
+    ]

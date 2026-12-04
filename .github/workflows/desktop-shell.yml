@@ -297,9 +297,9 @@ jobs:
                 --example show_window_probe \
                 --example composer_caret_probe \
                 --example verify_update \
-              && cargo build --locked --workspace --all-features \
-                --features tauri/custom-protocol \
-                --example desktop_main_flow_smoke \
+                --example dsmoke_fake_claude \
+              && cargo test --locked --workspace --all-features \
+                --features tauri/custom-protocol --lib --no-run \
               && cargo build --locked --workspace
           } || compile_status=$?
           wait "$probes"
@@ -399,11 +399,14 @@ jobs:
           AVIBE_DSMOKE_RUNTIME_PYTHON: ${{ github.workspace }}/.venv/${{ runner.os == 'Windows' && 'Scripts/python.exe' || 'bin/python' }}
         run: |
           set -euo pipefail
-          cargo build --locked --workspace --all-features --features tauri/custom-protocol --example desktop_main_flow_smoke
+          cargo build --locked --workspace --all-features --example dsmoke_fake_claude
+          cargo test --locked --workspace --all-features --features tauri/custom-protocol --lib --no-run --message-format=json > "$RUNNER_TEMP/dsmoke-build.jsonl"
           ext=""
           if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
           python src-tauri/tests/run_desktop_main_flow_smoke.py \
-            "target/debug/examples/desktop_main_flow_smoke$ext" \
+            --cargo-messages "$RUNNER_TEMP/dsmoke-build.jsonl" \
+            --test-name dsmoke::desktop_main_flow_smoke \
+            --fake-claude "target/debug/examples/dsmoke_fake_claude$ext" \
             --fixtures runtime-host/tests/fixtures/updater \
             --repo-root "$AVIBE_DSMOKE_REPO_ROOT" \
             --runtime-python "$AVIBE_DSMOKE_RUNTIME_PYTHON" \
