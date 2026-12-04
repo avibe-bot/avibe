@@ -30,6 +30,18 @@ PRODUCER_JOBS: dict[str, tuple[str, str]] = {
     'macOS-ARM64': ('desktop-shell / macos-26', 'macos-26'),
     'Windows-X64': ('desktop-shell / windows-latest', 'windows-latest'),
 }
+PEER_HOSTS: dict[str, str] = {
+    'macOS-ARM64': 'Windows-X64',
+    'Windows-X64': 'macOS-ARM64',
+}
+
+# Margin for two observed ~375 MB manifest writes. Not a global reservation.
+CACHE_HOST_LIMIT = 550_000_000
+CACHE_HEADROOM = 800_000_000
+CACHE_REPO_LIMIT = 10_000_000_000
+CACHE_LIST_PER_PAGE = 100
+MAX_CACHE_INVENTORY_PAGES = 20
+PREPACK_CONTINUE_EXIT_CODE = 10
 
 ARTIFACT_RETENTION_DAYS = 2
 FRESH_SECONDS = 86400
@@ -72,6 +84,23 @@ class LookupResult:
     api_calls: int
     checked_runs: int
     elapsed_ms: int
+
+
+@dataclass(frozen=True)
+class CacheBudgetDecision:
+    archive_bytes: int
+    own_bytes: int
+    sibling_bytes: int
+    used_bytes: int
+    sibling_reserve: int
+    headroom: int
+    host_limit: int
+    repo_limit: int
+    reason: str
+
+    @property
+    def fits(self) -> bool:
+        return self.reason == 'fits'
 
 
 def parse_timestamp(raw: object) -> datetime | None:
@@ -680,13 +709,164 @@ def _cmd_unpack() -> int:
     return 0
 
 
+def _validate_cache_inventory_row(row: object, seen_ids: set[int]) -> dict:
+    if not isinstance(row, dict):
+        raise ValueError('Invalid cache inventory entry')
+    cache_id = row.get('id')
+    if type(cache_id) is not int or cache_id <= 0:
+        raise ValueError(f'Invalid cache entry id: {cache_id!r}')
+    if cache_id in seen_ids:
+        raise ValueError(f'Duplicate cache entry id in inventory: {cache_id}')
+    ref = row.get('ref')
+    key = row.get('key')
+    size = row.get('size_in_bytes')
+    if not isinstance(ref, str) or not isinstance(key, str):
+        raise ValueError(f'Missing ref or key for cache entry {cache_id}')
+    if type(size) is not int or size < 0:
+        raise ValueError(f'Invalid size_in_bytes for cache entry {cache_id}: {size!r}')
+    seen_ids.add(cache_id)
+    return row
+
+
+def fetch_cache_inventory(*, repo: str, api_get=gh_api_json) -> list[dict]:
+    """Fetch a complete, shift-free, duplicate-free Actions cache inventory."""
+    if not _REPO_RE.fullmatch(repo):
+        raise ValueError(f'Invalid repository: {repo!r}')
+    rows: list[dict] = []
+    seen_ids: set[int] = set()
+    expected_total: int | None = None
+    for page in range(1, MAX_CACHE_INVENTORY_PAGES + 1):
+        query = urlencode({
+            'per_page': CACHE_LIST_PER_PAGE,
+            'page': page,
+            'sort': 'created_at',
+            'direction': 'asc',
+        })
+        payload, _ = api_get(f'repos/{repo}/actions/caches?{query}')
+        total_count = payload.get('total_count')
+        entries = payload.get('actions_caches')
+        if type(total_count) is not int or total_count < 0 or not isinstance(entries, list):
+            raise ValueError('Missing or invalid cache inventory payload')
+        if expected_total is None:
+            expected_total = total_count
+        elif total_count != expected_total:
+            raise ValueError(f'Cache inventory changed during pagination: {expected_total} -> {total_count}')
+        for row in entries:
+            rows.append(_validate_cache_inventory_row(row, seen_ids))
+        if len(rows) == expected_total:
+            return rows
+        if len(rows) > expected_total or not entries:
+            raise ValueError(f'Incomplete cache inventory: got {len(rows)} of {expected_total}')
+    raise ValueError(f'Cache inventory exceeded {MAX_CACHE_INVENTORY_PAGES} pages')
+
+
+def evaluate_cache_budget(rows: list[dict], *, host: str, archive_bytes: int) -> CacheBudgetDecision:
+    """Evaluate the unchanged Actions cache budget for archive_bytes (0 for pre-pack check)."""
+    if host not in PEER_HOSTS:
+        raise ValueError(f'Unknown host; leaving cache cold: {host!r}')
+    if type(archive_bytes) is not int or archive_bytes < 0:
+        raise ValueError(f'Invalid archive_bytes: {archive_bytes!r}')
+    seen_ids: set[int] = set()
+    validated = [_validate_cache_inventory_row(row, seen_ids) for row in rows]
+    peer = PEER_HOSTS[host]
+    own_re = re.compile(rf'^desktop-pr-debug-v1-{re.escape(host)}-[0-9a-f]{{64}}-[0-9]+-[0-9]+$')
+    peer_re = re.compile(rf'^desktop-pr-debug-v1-{re.escape(peer)}-[0-9a-f]{{64}}-[0-9]+-[0-9]+$')
+
+    used = 0
+    own = 0
+    sibling = 0
+    for row in validated:
+        size = row['size_in_bytes']
+        used += size
+        if row['ref'] == MASTER_REF:
+            if own_re.fullmatch(row['key']):
+                own += size
+            if peer_re.fullmatch(row['key']):
+                sibling += size
+
+    reserve = max(0, CACHE_HOST_LIMIT - sibling)
+    reasons: list[str] = []
+    if archive_bytes > CACHE_HOST_LIMIT:
+        reasons.append('archive-over-host-limit')
+    elif own + archive_bytes > CACHE_HOST_LIMIT:
+        reasons.append('existing-host-entries')
+    if used + archive_bytes + reserve + CACHE_HEADROOM > CACHE_REPO_LIMIT:
+        reasons.append('repository-headroom')
+    reason = ','.join(reasons) if reasons else 'fits'
+    return CacheBudgetDecision(
+        archive_bytes=archive_bytes,
+        own_bytes=own,
+        sibling_bytes=sibling,
+        used_bytes=used,
+        sibling_reserve=reserve,
+        headroom=CACHE_HEADROOM,
+        host_limit=CACHE_HOST_LIMIT,
+        repo_limit=CACHE_REPO_LIMIT,
+        reason=reason,
+    )
+
+
+def _cmd_cache_budget(args: list[str]) -> int:
+    if os.environ.get('GITHUB_EVENT_NAME') != 'push' or os.environ.get('GITHUB_REF') != MASTER_REF:
+        raise SystemExit('Trusted debug cache budget check is restricted to master push runs.')
+    if args == ['--prepack']:
+        prepack = True
+        archive_bytes = 0
+    elif len(args) == 2 and args[0] == '--bytes' and _RUN_ID_RE.fullmatch(args[1]):
+        prepack = False
+        archive_bytes = int(args[1])
+    else:
+        raise SystemExit('Usage: ci_desktop_debug_artifact.py cache-budget (--prepack | --bytes <positive-int>)')
+
+    runner_os = os.environ['RUNNER_OS']
+    runner_arch = os.environ['RUNNER_ARCH']
+    host = f'{runner_os}-{runner_arch}'
+    repo = os.environ['GITHUB_REPOSITORY']
+    try:
+        rows = fetch_cache_inventory(repo=repo)
+        decision = evaluate_cache_budget(rows, host=host, archive_bytes=archive_bytes)
+    except (ApiError, ValueError) as exc:
+        print(f'Desktop Cargo {runner_os}/{runner_arch}: cache inventory check failed: {exc}', file=sys.stderr)
+        return 1
+
+    if prepack:
+        if decision.fits:
+            return PREPACK_CONTINUE_EXIT_CODE
+        _write_summary(
+            os.environ.get('GITHUB_STEP_SUMMARY'),
+            f'Desktop Cargo {runner_os}/{runner_arch}: prepack_skip=true compressed_bytes=0 '
+            f'own_bytes={decision.own_bytes} sibling_bytes={decision.sibling_bytes} '
+            f'used_bytes={decision.used_bytes} sibling_reserve={decision.sibling_reserve} '
+            f'headroom={decision.headroom} host_limit={decision.host_limit} '
+            f'repo_limit={decision.repo_limit} budget={decision.reason}',
+        )
+        print('::notice::Desktop debug cache not saved: pre-pack inventory already exceeds the measured operating budget; skipped archive build.')
+        return 0
+
+    _write_summary(
+        os.environ.get('GITHUB_STEP_SUMMARY'),
+        f'Desktop Cargo {runner_os}/{runner_arch}: compressed_bytes={decision.archive_bytes} '
+        f'own_bytes={decision.own_bytes} sibling_bytes={decision.sibling_bytes} '
+        f'used_bytes={decision.used_bytes} sibling_reserve={decision.sibling_reserve} '
+        f'headroom={decision.headroom} host_limit={decision.host_limit} '
+        f'repo_limit={decision.repo_limit} budget={decision.reason}',
+    )
+    if decision.fits:
+        _write_outputs(os.environ.get('GITHUB_OUTPUT'), {'fits': 'true'})
+    else:
+        print('::notice::Desktop debug cache not saved: exceeds the measured operating budget.')
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     if args == ['lookup']:
         return _cmd_lookup()
     if args == ['unpack']:
         return _cmd_unpack()
-    raise SystemExit('Usage: ci_desktop_debug_artifact.py <lookup|unpack>')
+    if args and args[0] == 'cache-budget':
+        return _cmd_cache_budget(args[1:])
+    raise SystemExit('Usage: ci_desktop_debug_artifact.py <lookup|unpack|cache-budget>')
 
 
 if __name__ == '__main__':
