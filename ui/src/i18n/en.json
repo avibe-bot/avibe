@@ -8188,6 +8188,7 @@
     "row": {
       "current": "Current version",
       "offered": "Update to",
+      "latest": "Latest version",
       "latestStable": "Latest stable",
       "checkedAt": "Last checked",
       "package": "Package version"
