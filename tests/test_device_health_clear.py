@@ -131,9 +131,10 @@ def test_current_instance_user_can_erase_but_gains_no_other_device_rights(instal
     monkeypatch.setattr(device_health_transaction, 'changed', lambda: published.append(True))
     swept(store)
     monkeypatch.setattr(mobile_health, 'live_owner', forbidden)  # The list never asks who owns the instance.
+    grants = grant_rows()
     data = listing(browser)
-    assert calls == []  # nor asks the issuer about the caller
-    assert data['health_history'] is True
+    assert calls == [] and grant_rows() == grants
+    assert data['health_history'] is owner
     rows = data['mine'] + data['others'] + data['unattributed']
     assert any(f['kind'] == 'health' for r in rows for f in r['functions']) is owner
     assert not data['unlinked_health']
@@ -174,7 +175,8 @@ def test_absent_store_reports_false_and_is_not_created(install, monkeypatch, tmp
         assert not mobile_store_path().with_name('device-v1.sqlite3').exists()
 
 
-def test_loopback_remains_usable_offline(install, monkeypatch, moved_clear_seed):
+@pytest.mark.parametrize('observed', [False, True], ids=['owner-unknown', 'owner-remembered'])
+def test_loopback_remains_usable_offline(install, monkeypatch, moved_clear_seed, observed):
     from vibe import permissions
 
     store, _, _ = moved_clear_seed()
@@ -182,8 +184,13 @@ def test_loopback_remains_usable_offline(install, monkeypatch, moved_clear_seed)
     def offline(*_):
         raise permissions.PermissionsError('offline')
     monkeypatch.setattr(permissions, 'get_current_permissions', offline)
+    if observed:
+        remember_owner(install)
     browser = ui_server.app.test_client()
-    assert listing(browser, LOCAL_ORIGIN)['health_history'] is True
+    assert counts(store)[1] > 0
+    grants = grant_rows()
+    assert listing(browser, LOCAL_ORIGIN)['health_history'] is observed
+    assert grant_rows() == grants
     assert clear(browser, LOCAL_ORIGIN).status_code == 200
     assert listing(browser, LOCAL_ORIGIN)['health_history'] is False
     assert counts(store) == (0, 0, 0, 0, 0, 1)
@@ -210,9 +217,14 @@ def test_a_devices_read_asks_the_issuer_nothing_and_writes_no_grant(install, mon
     if read == '/api/devices':
         data = response.get_json()
         rows = data['mine'] + data['others'] + data['unattributed']
-        assert data['health_history'] is True
+        assert data['health_history'] is (who != 'member')
         # The owner still sees the Health link on the phone it belongs to; nobody else does.
         assert any(f['kind'] == 'health' for r in rows for f in r['functions']) is (who != 'member')
+        if who == 'member':
+            clear_access = mock_device_access(monkeypatch, {'member': ('member', 'email')})
+            assert clear(browser).status_code == 200
+            assert clear_access == [{'sub': 'member', 'email': 'member@test.invalid'}]
+            assert counts(store) == (0, 0, 0, 0, 0, 1)
 
 
 @pytest.mark.parametrize('told', ['a moment ago', 'ten minutes ago', 'never'])
