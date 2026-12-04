@@ -210,7 +210,7 @@ const designFrames = frames([...states.flatMap((state): FrameSpec[] => [
       checkedAt={CHECKED_AT}
       phone={variant.phone}
       info={windowsPipFixture.snapshot as VersionInfo}
-      zhMessage="这个 Avibe 是用 pip 安装的，在 Windows 上无法自己更新。运行一次安装命令即可更新，数据和设置都会保留：irm https://avibe.bot/install.ps1 | iex"
+      zhMessage="这个 Avibe 是用 pip 安装的，在 Windows 上无法自己更新。在 Windows 上请使用 Avibe 桌面端：https://avibe.bot/#download"
     />
   ),
 }))]);
