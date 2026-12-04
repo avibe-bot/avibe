@@ -1,4 +1,4 @@
-import type { DesktopRemoteUpdateRequest, UpdateSnapshot } from './types';
+import type { DesktopRemoteUpdateRequest, SelfUpdateBlock, UpdateSnapshot } from './types';
 
 // Version helpers every update surface shares. The desktop app stamps SemVer
 // (`3.1.2-rc.3`) and the Runtime reports PEP 440 (`3.1.2rc3`); surfaces show
@@ -101,4 +101,35 @@ export function installRunning(info: UpdateSnapshot | null | undefined): boolean
   if (info.install) return true;
   // Every phase before the request settles, the host's check and its wait for someone there included.
   return Boolean(info.remote_request && !remoteRequestSettled(info.remote_request, info.current));
+}
+
+const SELF_UPDATE_BLOCK_CODES = new Set(['windows_pip_install']);
+
+/** Single predicate for whether an update snapshot carries an active self-update block.
+ *  A block counts only when it has a non-blank message (kept verbatim, without trimming). */
+export function activeSelfUpdateBlock(
+  info: Pick<UpdateSnapshot, 'self_update_block'> | null | undefined,
+): SelfUpdateBlock | null {
+  const block = info?.self_update_block;
+  if (!block || typeof block.message !== 'string' || !block.message.trim()) return null;
+  const code = typeof block.code === 'string' && block.code.trim() ? block.code.trim() : 'self_update_blocked';
+  return { code, message: block.message };
+}
+
+/** Extract a self-update block from a `POST /api/upgrade` refusal payload.
+ *  Accepts the known refusal code or a code the page's own snapshot already carried; any other
+ *  refusal code falls through to the existing "Update failed" handling as a safety allowlist. */
+export function selfUpdateBlockFromUpgradeResult(
+  result: { ok: boolean; code?: string; message?: string } | null | undefined,
+  snapshotBlockCode?: string | null,
+): SelfUpdateBlock | null {
+  if (!result || result.ok) return null;
+  if (typeof result.code !== 'string') return null;
+  const known = SELF_UPDATE_BLOCK_CODES.has(result.code);
+  const matchesSnapshot = typeof snapshotBlockCode === 'string'
+    && snapshotBlockCode.trim() !== ''
+    && result.code === snapshotBlockCode.trim();
+  if (!known && !matchesSnapshot) return null;
+  if (typeof result.message !== 'string' || !result.message.trim()) return null;
+  return { code: result.code, message: result.message };
 }

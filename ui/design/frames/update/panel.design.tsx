@@ -4,12 +4,25 @@
 // host's Runtime relay, `/api/version`). Each phone frame shows the remote Web UI, as
 // a phone reaches the host. The panel is the shipped `UpdatePanel`; each column's
 // model comes from that surface's own source through the shipped mapping.
+import en from '@/i18n/en.json';
+import zh from '@/i18n/zh.json';
 import type { DesktopRemoteUpdateRequest, VersionInfo } from '@/context/ApiContext';
 import type { DesktopUpdateState } from '@/lib/desktopShell';
+// Copied from tests/fixtures/windows_pip_self_update.json on backend PR #4894.
+import windowsPipFixture from '@/components/update/__fixtures__/windows_pip_self_update.json';
 
 import { frames, type FrameSpec } from '../../frame';
 import { IPHONE_17_PRO } from '../../shell/fixtures';
-import { Phone, RestartBlockedFrame, Surfaces, TrustedView, type SurfaceState } from './surfaces';
+import { copyFor } from '../desktop/instances-fixtures';
+import {
+  Phone,
+  RestartBlockedFrame,
+  SELF_UPDATE_BLOCK_COPY_KEY,
+  SelfUpdateBlockedFrame,
+  Surfaces,
+  TrustedView,
+  type SurfaceState,
+} from './surfaces';
 
 // The design clock reads 2026-11-01 08:00Z, so this check was eight minutes ago.
 const CHECKED_AT = '2026-11-01T07:52:00Z';
@@ -194,6 +207,51 @@ const designFrames = frames([...states.flatMap((state): FrameSpec[] => [
       }}
     />
   ),
-}))]);
+})), ...(['zh', 'en'] as const).flatMap((lang): FrameSpec[] => {
+  const suffix = lang === 'zh' ? '' : '-en';
+  const blockText = lang === 'en'
+    ? windowsPipFixture.snapshot.self_update_block.message
+    : '这个 Avibe 是用 pip 安装的，在 Windows 上无法自己更新。在 Windows 上请使用 Avibe 桌面端：https://avibe.bot/?lang=zh#download';
+  const fixtures = {
+    copy: {
+      ...copyFor(lang === 'en' ? en : zh),
+      [SELF_UPDATE_BLOCK_COPY_KEY]: { zh: blockText, en: blockText },
+    },
+  };
+  return [
+    {
+      name: `windows-pip-self-update${suffix}`,
+      title: `更新面板 · Windows pip 安装无法自更新 · 桌面 · ${lang}`,
+      width: 384,
+      height: 440,
+      status: 'shipped',
+      themes: ['light', 'dark'],
+      fixtures,
+      render: () => (
+        <SelfUpdateBlockedFrame
+          checkedAt={CHECKED_AT}
+          phone={false}
+          info={windowsPipFixture.snapshot as VersionInfo}
+        />
+      ),
+    },
+    {
+      name: `windows-pip-self-update-phone${suffix}`,
+      title: `更新面板 · Windows pip 安装无法自更新 · 手机 · ${lang}`,
+      width: IPHONE_17_PRO.width,
+      height: 800,
+      status: 'shipped',
+      themes: ['light', 'dark'],
+      fixtures,
+      render: () => (
+        <SelfUpdateBlockedFrame
+          checkedAt={CHECKED_AT}
+          phone
+          info={windowsPipFixture.snapshot as VersionInfo}
+        />
+      ),
+    },
+  ];
+})]);
 
 export default designFrames;

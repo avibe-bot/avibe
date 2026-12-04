@@ -48,6 +48,28 @@ it("turns gold when the instance or this computer's app can be updated, and stay
   expect(chip().className).toContain('gold');
 });
 
+it('stays plain with no update dot when the remote instance has an active self_update_block, unless this app itself has an update', async () => {
+  api.getVersion.mockResolvedValue({
+    current: '3.2.12',
+    latest: '3.2.13',
+    has_update: true,
+    self_update_block: { code: 'windows_pip_install', message: 'Use the Avibe desktop app: https://avibe.bot/#download' },
+  });
+  const blocked = mount(false);
+  await tick();
+  const btn = screen.getByRole('button', { name: 'alex is on v3.2.12' });
+  expect(btn.className).not.toContain('gold');
+  expect(btn.querySelector('.bg-gold')).toBeNull();
+  blocked.unmount();
+
+  // Still lights when this computer's own desktop app has an update.
+  mount(true);
+  await tick();
+  const appBtn = screen.getByRole('button', { name: 'alex is on v3.2.12' });
+  expect(appBtn.className).toContain('gold');
+  expect(appBtn.querySelector('.bg-gold')).toBeTruthy();
+});
+
 it('reads the version again when the window comes back, and follows an install started elsewhere to its end', async () => {
   api.getVersion.mockResolvedValueOnce(idle);
   mount();

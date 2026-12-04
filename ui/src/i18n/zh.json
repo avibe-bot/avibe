@@ -8188,6 +8188,7 @@
     "row": {
       "current": "当前版本",
       "offered": "可更新到",
+      "latest": "最新版本",
       "latestStable": "最新正式版",
       "checkedAt": "上次检查",
       "package": "包版本"
