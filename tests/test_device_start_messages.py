@@ -113,8 +113,8 @@ def test_all_21_reasons_render_exact_messages_without_internal_terms():
         ({"reason": "private_store_unavailable"}, "Clear Health data in Settings › Devices"),
         (
             {"reason": "device_cut_space_short"},
-            "Device features are not ready: the disk that holds Avibe's data has less than 256 MB free. "
-            "Free some space, then restart Avibe; until then Avibe does not install updates, and "
+            "Device features are not ready: a disk Avibe stores its data on has less than 256 MB free. "
+            "Free some space, then restart Avibe; until then Avibe installs no updates, and "
             "everything else works.",
         ),
         (

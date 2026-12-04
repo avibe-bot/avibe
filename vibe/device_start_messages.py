@@ -188,8 +188,8 @@ _B8_REGISTRY_UNINITIALIZED = (
     "start by themselves when that is done."
 )
 _B9_SPACE_SHORT = (
-    "Device features are not ready: the disk that holds Avibe's data has less than 256 MB free. "
-    "Free some space, then restart Avibe; until then Avibe does not install updates, and "
+    "Device features are not ready: a disk Avibe stores its data on has less than 256 MB free. "
+    "Free some space, then restart Avibe; until then Avibe installs no updates, and "
     "everything else works."
 )
 
