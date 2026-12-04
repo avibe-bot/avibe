@@ -824,3 +824,15 @@ def test_ledger_preserves_unattributed_prior_shard_failure_and_same_sha_red_run_
     assert by_sha[sha_c]["verdict_outcome"] == "passed_on_shard_rerun_unattributed"
     assert by_sha[sha_c]["recurrence"]["recurrence_status"] == "unknown_unattributed_shard_rerun"
     assert any(g["source_sha"] == sha_c for g in doc["unknown_gaps"])
+
+    # If the previous distinct candidate had an unattributed shard/run failure and the next candidate
+    # retries a named method, recurrence MUST be unknown_prior_unattributed_failure (never clean).
+    next_rec = ledger.evaluate_recurrence(
+        [by_sha[sha_c]],
+        current_sha="7" * 40,
+        current_retried_methods=[METHOD_A],
+    )
+    assert next_rec["recurrence_status"] == "unknown_prior_unattributed_failure"
+    assert next_rec["flagged"] is False
+    assert next_rec["previous_candidate_sha"] == sha_c
+    assert "shard 1 attempt 1 timed out" in (next_rec["unknown_reason"] or "")

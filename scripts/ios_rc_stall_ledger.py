@@ -791,6 +791,23 @@ def evaluate_recurrence(
                 prev.get("proof_error") or f"previous RC candidate {prev_sha[:12]} proof missing or unreadable"
             ),
         }
+    prev_unattributed = [u for u in (prev.get("unattributed_prior_failures") or []) if isinstance(u, dict)]
+    if prev_unattributed:
+        reasons = "; ".join(
+            str(u.get("reason") or f"previous RC candidate {prev_sha[:12]} had unattributed shard/run failure")
+            for u in prev_unattributed
+        )
+        return {
+            "recurrence_status": "unknown_prior_unattributed_failure",
+            "flagged": False,
+            "flagged_method": None,
+            "flagged_methods": [],
+            "escalate_to": None,
+            "previous_candidate_sha": prev_sha,
+            "previous_retried_method": prev.get("retried_method"),
+            "previous_retried_methods": prev_methods,
+            "unknown_reason": reasons,
+        }
     if not current_proof_readable:
         return {
             "recurrence_status": "unknown_current_history_incomplete",
