@@ -526,21 +526,34 @@ def _normalize_strict_approvals(value: Any) -> bool:
     return value
 
 
+def _legacy_copy_of(choice: str | int) -> str | int:
+    """The value kept under ``last_grant_ttl`` for a choice, which every older build reads."""
+    return choice if choice in (GRANT_DURATION_ONE_TIME, DEFAULT_GRANT_TTL_SECONDS) else LEGACY_MAX_GRANT_TTL_SECONDS
+
+
+def _valid_stored_choice(value: Any) -> str | int | None:
+    if value is None:
+        return None
+    try:
+        return normalize_grant_duration(value)["last_grant_ttl"]
+    except InvalidGrantError:
+        return None
+
+
 def _stored_last_grant_choice(raw: dict[str, Any]) -> str | int:
     """The remembered choice from a stored settings object, read tolerantly.
 
-    The new key wins; the legacy key is what an older build wrote, or the copy kept for it. A value
-    that is retired or unknown reads as the 5-minute default: it only seeds the card, which the
-    approver confirms, and never becomes a longer grant by itself.
+    ``last_grant_duration`` is the choice and ``last_grant_ttl`` its copy for older builds. When an older
+    build changed the copy and left the choice behind, the copy is newer, so the choice only counts
+    while the copy still matches it. A value that is retired (15 minutes) or unknown reads as the
+    5-minute default: it only seeds the card, which the approver confirms, and never becomes a
+    longer grant by itself.
     """
-    for key in (LAST_GRANT_DURATION_KEY, "last_grant_ttl"):
-        if raw.get(key) is None:
-            continue
-        try:
-            return normalize_grant_duration(raw[key])["last_grant_ttl"]
-        except InvalidGrantError:
-            continue
-    return DEFAULT_GRANT_TTL_SECONDS
+    choice = _valid_stored_choice(raw.get(LAST_GRANT_DURATION_KEY))
+    legacy = raw.get("last_grant_ttl")
+    if choice is not None and (legacy is None or legacy == _legacy_copy_of(choice)):
+        return choice
+    return _valid_stored_choice(legacy) or DEFAULT_GRANT_TTL_SECONDS
 
 
 def _normalize_vault_settings(raw: Any) -> dict[str, Any]:
@@ -559,8 +572,7 @@ def _stored_vault_settings(settings: dict[str, Any]) -> dict[str, Any]:
     every older build still reads (they refuse any other), so a rollback never leaves the settings
     unreadable. The 30-minute and 1-hour choices keep the 15-minute value there."""
     choice = settings["last_grant_ttl"]
-    legacy = choice if choice in (GRANT_DURATION_ONE_TIME, DEFAULT_GRANT_TTL_SECONDS) else LEGACY_MAX_GRANT_TTL_SECONDS
-    return {**settings, "last_grant_ttl": legacy, LAST_GRANT_DURATION_KEY: choice}
+    return {**settings, "last_grant_ttl": _legacy_copy_of(choice), LAST_GRANT_DURATION_KEY: choice}
 
 
 def get_vault_settings(conn: Connection) -> dict[str, Any]:

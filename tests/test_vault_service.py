@@ -1216,14 +1216,43 @@ def test_remembered_choice_stays_readable_by_the_builds_before_it(vault, choice)
     assert vs._normalize_vault_settings(legacy_only)["last_grant_ttl"] == (300 if stored["last_grant_ttl"] == 900 else choice)
 
 
+def test_a_copy_an_older_build_changed_beats_the_choice_it_left_behind():
+    read = lambda stored: vs._normalize_vault_settings(stored)["last_grant_ttl"]  # noqa: E731
+    # The copy still matches the choice: the choice is current.
+    assert read({"last_grant_ttl": 900, vs.LAST_GRANT_DURATION_KEY: 3600}) == 3600
+    assert read({"last_grant_ttl": 300, vs.LAST_GRANT_DURATION_KEY: 300}) == 300
+    # An older build saved 5 minutes or one-time and left a longer choice: the copy is the newer one.
+    assert read({"last_grant_ttl": 300, vs.LAST_GRANT_DURATION_KEY: 3600}) == 300
+    assert read({"last_grant_ttl": "one-time", vs.LAST_GRANT_DURATION_KEY: 1800}) == "one-time"
+    # An older build saved 15 minutes over a longer choice: retired, so 5 minutes, never the stale 1 hour.
+    assert read({"last_grant_ttl": 900, vs.LAST_GRANT_DURATION_KEY: 300}) == 300
+    assert read({"last_grant_ttl": 300, vs.LAST_GRANT_DURATION_KEY: "one-time"}) == 300
+
+
+def test_an_older_build_that_saves_drops_the_new_key(vault):
+    """What a build before this change writes: known keys only, so no stale choice survives."""
+    with vault.begin() as conn:
+        vs.save_vault_settings(conn, {"last_grant_ttl": 3600})
+        stored = _stored_settings(conn)
+        older_save = {k: stored[k] for k in ("unlock_window_seconds", "strict_approvals")} | {"last_grant_ttl": 300}
+        conn.execute(
+            state_meta.update()
+            .where(state_meta.c.key == vs.VAULT_SETTINGS_META_KEY)
+            .values(value_json=json.dumps(older_save))
+        )
+        assert vs.get_vault_settings(conn)["last_grant_ttl"] == 300
+
+
 @pytest.mark.parametrize("stored", [900, 7200, 0, -1, "forever", None, [], True])
 def test_unknown_stored_choice_reads_as_five_minutes_and_never_a_longer_grant(stored):
     for key in ("last_grant_ttl", vs.LAST_GRANT_DURATION_KEY):
         assert vs._normalize_vault_settings({key: stored})["last_grant_ttl"] == 300
     # The same for a default that nobody chose now: it never becomes a longer or a refused grant.
     assert vs.normalize_grant_duration(None, default=stored)["ttl_seconds"] == 300
-    # A valid new key beats an unreadable legacy one, and the reverse.
-    assert vs._normalize_vault_settings({vs.LAST_GRANT_DURATION_KEY: 1800, "last_grant_ttl": stored})["last_grant_ttl"] == 1800
+    # An unreadable copy that does not match the choice is the newer write: 5 minutes, not the old choice.
+    assert vs._normalize_vault_settings({vs.LAST_GRANT_DURATION_KEY: 1800, "last_grant_ttl": stored})["last_grant_ttl"] == (
+        1800 if stored is None else 300
+    )
     assert vs._normalize_vault_settings({vs.LAST_GRANT_DURATION_KEY: stored, "last_grant_ttl": "one-time"})["last_grant_ttl"] == "one-time"
 
 
