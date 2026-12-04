@@ -1294,6 +1294,13 @@ def _positive_int(value: str) -> int:
     return parsed
 
 
+def _notification_limit(value: str) -> int:
+    parsed = _positive_int(value)
+    if parsed > 100:
+        raise argparse.ArgumentTypeError("must be <= 100")
+    return parsed
+
+
 def _task_examples_text() -> str:
     return dedent(
         """\
@@ -16416,6 +16423,15 @@ def cmd_desktop_remove_backends() -> int:
     return 0
 
 
+def cmd_desktop_notifications(limit: int) -> int:
+    """Print recent Desktop notification decisions and current native deliveries."""
+
+    from vibe.desktop_notifications import notification_diagnostics
+
+    print(json.dumps(notification_diagnostics(limit), separators=(",", ":"), ensure_ascii=False))
+    return 0
+
+
 def cmd_vibe():
     """Compatibility default: bare `vibe` starts services and opens the Web UI."""
     return cmd_start()
@@ -19650,6 +19666,8 @@ def build_parser():
     desktop_endpoint_parser = desktop_subparsers.add_parser("endpoint")
     desktop_endpoint_parser.add_argument("--json", action="store_true", required=True, help=argparse.SUPPRESS)
     desktop_subparsers.add_parser("remove-backends")
+    desktop_notifications_parser = desktop_subparsers.add_parser("notifications")
+    desktop_notifications_parser.add_argument("--limit", type=_notification_limit, default=50)
     restart_parser = subparsers.add_parser("restart", help="Restart all services")
     restart_parser.add_argument(
         "--delay-seconds",
@@ -22187,6 +22205,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("status",): None,
     ("desktop", "endpoint"): "member",
     ("desktop", "remove-backends"): "member",
+    ("desktop", "notifications"): "member",
     # Computer Use is admitted as a local member operation, then narrowed by
     # the Controller to the caller's active Session and Turn.
     ("computer", "observe", "apps"): "member",
@@ -22593,6 +22612,8 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
         sys.exit(cmd_desktop_endpoint())
     if args.command == "desktop" and args.desktop_command == "remove-backends":
         sys.exit(cmd_desktop_remove_backends())
+    if args.command == "desktop" and args.desktop_command == "notifications":
+        sys.exit(cmd_desktop_notifications(args.limit))
     if args.command == "restart":
         if _generation_downgrade_blocks("restart", allow_downgrade=args.allow_downgrade):
             sys.exit(1)

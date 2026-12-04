@@ -987,6 +987,28 @@ completion notice. Other turns, independent tasks, failures, and Vault requests
 keep their existing notifications. See
 `../docs/plans/desktop-answer-completion-dedup.md` for correlation and acceptance.
 
+An Agent running inside an installed Desktop package can inspect notification
+outcomes without looking at the screen:
+
+```sh
+vibe desktop notifications --limit 100
+```
+
+The JSON includes recent `delivered`, `suppressed`, and `coalesced` decisions
+from a bounded, rotating shell-owned log, plus the notifications that the signed
+macOS app currently has in Notification Center. Decision records contain only a
+bounded source identifier, a stable reason, and a title category; they never
+contain notification bodies, message previews, commands, output, quick replies,
+or user-authored labels. The native snapshot includes title and subtitle so
+localized copy such as `New reply` / `新回复` can be verified, but omits body and
+`userInfo`.
+
+The standalone CLI does not query macOS notification storage. It writes one
+short-lived UUID-bound request in the Desktop app-data directory, and the signed
+Desktop process answers it through `UNUserNotificationCenter`. A missing or old
+Desktop reports the native snapshot as unavailable while preserving any readable
+decision log. No Full Disk Access or additional system permission is required.
+
 The same shell-owned connection keeps the app icon badge (the macOS Dock and
 supported Linux docks) equal to the Runtime's Avibe inbox `unread_total`. Each
 connect and each SSE frame, heartbeats included, schedules one
