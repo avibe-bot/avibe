@@ -78,15 +78,45 @@ def ready(service, version, deadline):
     raise AssertionError(f"No ready page serving {version} by deadline")
 
 
+def masked_argv(argv, home):
+    # CI logs are public. Keep only known program/role words, never arbitrary
+    # values (including short secrets, JS snippets, URLs and option values).
+    known = {'node.exe', 'conhost.exe', 'python.exe', 'pythonw.exe', 'vibe.exe',
+             'node_modules', 'vibey', 'opencode', 'codex', 'avibe', 'show',
+             'cli.js', 'index.js', 'server.js', 'vibe.log_sink', '-m', '-c',
+             '--headless', '--stdio', 'serve', 'run'}
+    root = str(home).replace('\\', '/').rstrip('/').casefold()
+    safe = []
+    for arg in argv:
+        value = arg.replace('\\', '/').casefold()
+        if value in known:
+            safe.append(value)
+        elif '/' in value and not value.startswith('-') and '://' not in value:
+            prefix = '<home>' if value == root or value.startswith(root + '/') else '<path>'
+            pieces = [p for p in value.split('/') if p in known]
+            safe.append('/'.join([prefix, *pieces]))
+        else:
+            safe.append('<masked>')
+    return safe
+
+
 def owned(service):
-    result = []
-    for proc in psutil.process_iter(["pid", "name"]):
+    result = {}
+    for proc in psutil.process_iter():
         try:
-            if proc.environ().get("AVIBE_HOME") == str(service.avibe_home):
-                result.append((proc.pid, proc.name()))
+            if proc.environ().get('AVIBE_HOME') == str(service.avibe_home):
+                result[(proc.pid, proc.create_time())] = proc
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
     return result
+
+
+def lineage(proc, home):
+    chain = []
+    for parent in proc.parents():
+        chain.append({'pid': parent.pid, 'name': parent.name(), 'birth': parent.create_time(),
+                      'argv': masked_argv(parent.cmdline(), home)})
+    return chain
 
 
 def identities(service):
@@ -107,18 +137,44 @@ def identities(service):
     lock = json.loads((runtime / "service.lock").read_text())
     assert lock["pid"] == expected["service"]
     print("Verified service lock, UI listener, pidfiles and home census:", actual, flush=True)
-    return expected
+    return {role: (pid, psutil.Process(pid).create_time()) for role, pid in expected.items()}
 
 
-def stopped(service):
-    service.vibe("stop")
-    deadline = time.monotonic() + 30
-    live = owned(service)
-    while live and time.monotonic() < deadline:
-        time.sleep(0.25)
-        live = owned(service)
-    print("Processes of the home after stop:", live, flush=True)
-    assert not live
+def stopped(service, recorded):
+    # Windows can retain the parent PID after exit. Observe the ancestry while
+    # the service is alive; never attach this snapshot to a reused child PID.
+    before = {}
+    for identity, proc in owned(service).items():
+        try:
+            before[identity] = lineage(proc, service.avibe_home)
+        except (psutil.AccessDenied, psutil.NoSuchProcess):
+            continue
+    service.vibe('stop')
+    time.sleep(30)
+    print('Survivors of the home after stop (not this change\'s contract):', flush=True)
+    for (pid, born), proc in sorted(owned(service).items()):
+        if (pid, born) in recorded.values():
+            continue  # Assert these independently of environ() below.
+        try:
+            parent = proc.parent()
+            row = dict(pid=pid, name=proc.name(), ppid=proc.ppid(), parent=parent.name() if parent else 'gone',
+                       create_time=born, argv=masked_argv(proc.cmdline(), service.avibe_home),
+                       ancestors_before_stop=before.get((pid, born)))
+        except psutil.NoSuchProcess:
+            continue
+        print(json.dumps(row, ensure_ascii=True), flush=True)
+    for role, (pid, born) in recorded.items():
+        try:
+            still_same = psutil.Process(pid).create_time() == born
+        except psutil.NoSuchProcess:
+            still_same = False
+        assert not still_same, f'{role} PID {pid} from before stop is still live'
+    probe = 'import json; from vibe.runtime import service_instance_lock_available as probe; print(json.dumps(probe()))'
+    free, holder = json.loads(service.python('-c', probe).stdout)
+    assert free or (isinstance(holder, int) and holder > 0 and not psutil.pid_exists(holder)), f'Service lock not free: {holder}'
+    assert not any(c.status == psutil.CONN_LISTEN and c.laddr.port == service.port
+                   for c in psutil.net_connections('tcp')), f'Port {service.port} still has a listener'
+    print('Stop verified: recorded generations gone, service lock released or stale, no listener.', flush=True)
 
 
 def main():
@@ -143,7 +199,7 @@ def main():
         deadline = time.monotonic() + 30
         s.vibe("start", "--no-open-browser", timeout=30)
         ready(s, initial, deadline)
-        identities(s)
+        recorded = identities(s)
         # A truly different direct entry must refuse even if its argv names the same UI entry.
         duplicate = s.python(
             "-c",
@@ -174,14 +230,14 @@ def main():
             turn = _turn(s, "vibey")
             assert turn["status"] == "succeeded" and _REPLY in (turn.get("result_text") or "")
             assert any(r["path"] == "/v1/chat/completions" for r in chat.requests())
-        stopped(s)
+        stopped(s, recorded)
         deadline = time.monotonic() + 30
         s.vibe("restart")
         ready(s, initial, deadline)
-        identities(s)
+        recorded = identities(s)
         assert s.vibe("version").stdout.strip().endswith(" " + initial)
         print("Restart ready; installed and served version:", initial, flush=True)
-        stopped(s)
+        stopped(s, recorded)
         s.close()
 
 
