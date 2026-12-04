@@ -37,6 +37,53 @@ NODE = shutil.which("node")
 SDK_DIRECTORY = Path("vibe/computer_sdk").resolve()
 
 
+def test_invoke_menu_published_declaration_accepts_only_title_paths(tmp_path: Path) -> None:
+    """The published types must admit the documented call, beyond Node runtime tests."""
+    # Prefer the repository's existing compiler when installed; never download
+    # a compiler or add a dependency from this hermetic declaration consumer.
+    local_tsc = Path("ui/node_modules/typescript/bin/tsc").resolve()
+    if local_tsc.is_file() and NODE:
+        compiler = [NODE, str(local_tsc)]
+    elif installed_tsc := shutil.which("tsc"):
+        compiler = [installed_tsc]
+    else:
+        pytest.skip("TypeScript compiler is not installed")
+
+    package = json.loads((SDK_DIRECTORY / "package.json").read_text(encoding="utf-8"))
+    types_entry = package["types"]
+    declared = tmp_path / "sdk" / types_entry
+    declared.parent.mkdir(parents=True)
+    shutil.copyfile(SDK_DIRECTORY / types_entry, declared)
+    consumer = tmp_path / "consumer.ts"
+    consumer.write_text(
+        f'import type {{ WindowHandle, Effect }} from "./sdk/{types_entry}";\n'
+        "declare const window: WindowHandle;\n"
+        'const result: Promise<Effect> = window.invokeMenu(["File", "Save…"]);\n'
+        "void result;\n"
+        '// @ts-expect-error The path is an array, not one joined string.\n'
+        'window.invokeMenu("File > Save…");\n'
+        "// @ts-expect-error Every path segment must be a title string.\n"
+        'window.invokeMenu(["File", 42]);\n',
+        encoding="utf-8",
+    )
+    config = tmp_path / "tsconfig.json"
+    config.write_text(
+        json.dumps({
+            "compilerOptions": {
+                "strict": True, "noEmit": True, "types": [],
+                "target": "ES2022", "module": "ESNext", "moduleResolution": "Bundler",
+            },
+            "files": [consumer.name],
+        }),
+        encoding="utf-8",
+    )
+    checked = subprocess.run(
+        [*compiler, "--project", str(config)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert checked.returncode == 0, checked.stdout + checked.stderr
+
+
 def _result(payload: dict, *, is_error: bool = False, image: bool = False) -> dict:
     content: list[dict] = [
         {"type": "text", "text": "Structured content:\n" + json.dumps(payload)}
