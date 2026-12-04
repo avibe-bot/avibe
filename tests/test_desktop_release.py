@@ -904,7 +904,7 @@ def test_verify_accepts_published_schema_three_windows_without_a_driver(tmp_path
 
 
 @pytest.mark.parametrize("mutation", ["missing", "macos-snapshot", "patch", "target", "upstream", "resigned", "cdhash"])
-def test_windows_release_consumer_requires_exact_source_build_provenance(tmp_path, mutation):
+def test_windows_release_consumer_requires_exact_source_build_provenance(tmp_path, monkeypatch, mutation):
     """Matching release checksums must not conceal wrong-platform or unsigned-contract drift."""
     directory = assemble_assets(tmp_path)
     target = "x86_64-pc-windows-msvc"
@@ -924,8 +924,33 @@ def test_windows_release_consumer_requires_exact_source_build_provenance(tmp_pat
         }[mutation]
         driver[field] = value
     rewrite_record(directory, target, source=source)
-    with pytest.raises(ValueError, match="Cua Driver provenance"):
+    trusted_historical_git(monkeypatch)
+    with pytest.raises(ValueError, match="Windows Cua Driver provenance"):
         release.verify(directory, TAG, SOURCE)
+
+
+@pytest.mark.parametrize("fault", ["altered-old-profile", "tag-source-swap", "missing-tag"])
+def test_historical_windows_schema_four_requires_bound_source_and_rejects_forged_profile(
+    tmp_path, monkeypatch, fault
+):
+    tag, source_sha, installer_hashes = HISTORICAL_RELEASES[-1]
+    directory = public_release_assets(tmp_path, tag, installer_hashes)
+    target = "x86_64-pc-windows-msvc"
+    version = release.desktop_version_from_tag(tag)
+    names = release.asset_names(version, target)
+    if fault == "altered-old-profile":
+        source = json.loads((directory / names[2]).read_text())
+        source["computer_use_driver"]["patch_sha256"] = "0" * 64
+        rewrite_record(directory, target, source=source, version=version)
+    calls = trusted_historical_git(monkeypatch, fault=fault)
+    expected = (
+        "tag.*source" if fault == "tag-source-swap" else
+        "local historical" if fault == "missing-tag" else
+        "Windows Cua Driver provenance"
+    )
+    with pytest.raises(ValueError, match=expected):
+        release.verify(directory, tag, source_sha)
+    assert calls
 
 
 @pytest.mark.parametrize("mutation", [None, "changed-pe", "bad-pe", "cdhash"])
