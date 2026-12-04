@@ -77,6 +77,10 @@ mod probe {
     const RESERVE_DEADLINE: Duration = Duration::from_secs(15);
     /// How much later than the deadline a window may be found closed.
     const DEADLINE_SLACK: Duration = Duration::from_secs(15);
+    /// How long, in ms, an opener may take to see `closed` on its handle once
+    /// the native window is gone: the handle turns when the child's page is
+    /// destroyed, a moment after its window closed.
+    const OPENER_SEES_CLOSED_MS: u64 = 5000;
     const CHILD_CLASS: &std::ffi::CStr = c"AvibeVaultSandboxWebView";
     /// Stands in for the shell's own init scripts: it must run once per
     /// Workbench document and never in a child.
@@ -615,8 +619,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
                 std::thread::sleep(Duration::from_millis(50));
             }
             assert!(samples >= 10, "only {samples} samples of the stuck window");
-            self.eval("probe.report({ case: 'stuck-closed', closed: probe.windows.stuck.closed })");
-            let stuck = self.report("stuck-closed");
+            let stuck = self.opener_sees_closed("stuck-closed", "probe.windows.stuck", OPENER_SEES_CLOSED_MS);
             assert_eq!(stuck["closed"], true, "{stuck}");
 
             // While the main window is hidden, nothing appears; the window is
@@ -1165,10 +1168,8 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
                 );
                 std::thread::sleep(Duration::from_millis(40));
             }
-            self.eval(&format!(
-                "probe.report({{ case: 'refused', name: '{name}', closed: probe.windows['{name}'].closed }})"
-            ));
-            let refused = self.report("refused");
+            let refused =
+                self.opener_sees_closed("refused", &format!("probe.windows['{name}']"), OPENER_SEES_CLOSED_MS);
             assert_eq!(refused["closed"], true, "{what}: {refused}");
         }
 
@@ -1377,19 +1378,9 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
             self.wait_children("the card of a hidden Workbench to close", |children| {
                 children.is_empty()
             });
-            // The page's handle turns `closed` when the card's page is
-            // destroyed, a moment after its window closed. The hidden
-            // Workbench page says how long that took.
-            self.eval(
-                r#"(async () => {
-                    const start = Date.now();
-                    while (!probe.windows.card.closed && Date.now() - start < 5000) {
-                        await new Promise((resolve) => setTimeout(resolve, 50));
-                    }
-                    probe.report({ case: 'opener-hidden', closed: probe.windows.card.closed, after: Date.now() - start });
-                })()"#,
-            );
-            let hidden = self.report("opener-hidden");
+            // The hidden Workbench page says how long its handle took to
+            // turn `closed`.
+            let hidden = self.opener_sees_closed("opener-hidden", "probe.windows.card", OPENER_SEES_CLOSED_MS);
             assert_eq!(hidden["closed"], true, "{hidden}");
             println!(
                 "vault window probe: a hidden Workbench saw its card closed {} ms after it asked",
@@ -1831,6 +1822,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
         /// A sandbox address that redirects elsewhere never shows anything, and
         /// the unanswered window is closed at the deadline.
         fn a_redirect_never_shows(&mut self) {
+            self.the_opener_poll_reads_what_it_sees();
             self.eval(&format!(
                 r#"probe.windows.redirect = window.open('http://localhost:{}/redirect');
                    probe.report({{ case: 'redirect-asked', given: !!probe.windows.redirect }})"#,
@@ -1852,9 +1844,59 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
             // How long it stays before that is not promised; a window that
             // goes early has only gone sooner.
             self.gone_by_the_deadline("a window whose address redirected elsewhere");
-            self.eval("probe.report({ case: 'redirect-closed', closed: probe.windows.redirect.closed })");
-            let redirect = self.report("redirect-closed");
+            let redirect = self.opener_sees_closed("redirect-closed", "probe.windows.redirect", OPENER_SEES_CLOSED_MS);
             assert_eq!(redirect["closed"], true, "{redirect}");
+            println!(
+                "vault window probe: the opener saw the redirected window closed {} ms after its native window was gone",
+                redirect["after"]
+            );
+        }
+
+        /// The page's own view of a window it opened: it holds the handle
+        /// `handle` (a page expression, read once) and reads that handle's
+        /// `closed` until it is true or `limit_ms` have passed on a monotonic
+        /// clock, then reports `case` with the last value read and when.
+        fn opener_sees_closed(&mut self, case: &str, handle: &str, limit_ms: u64) -> Value {
+            self.eval(&format!(
+                r#"(async () => {{
+                    const handle = {handle};
+                    const start = performance.now();
+                    let closed = handle.closed;
+                    while (!closed && performance.now() - start < {limit_ms}) {{
+                        await new Promise((resolve) => setTimeout(resolve, 50));
+                        closed = handle.closed;
+                    }}
+                    probe.report({{ case: '{case}', closed, after: Math.round(performance.now() - start) }});
+                }})()"#
+            ));
+            self.report(case)
+        }
+
+        /// The poll above, on handles whose answer is known: one that never
+        /// closes is reported open, and only once its limit has passed; one
+        /// that closes 200 ms into the poll is reported closed then, not at
+        /// the limit.
+        fn the_opener_poll_reads_what_it_sees(&mut self) {
+            self.eval(
+                r#"probe.windows.never = { closed: false };
+                   probe.windows.later = { get closed() {
+                       this.first ??= performance.now();
+                       return performance.now() - this.first >= 200;
+                   } };"#,
+            );
+            let never = self.opener_sees_closed("poll-never", "probe.windows.never", 300);
+            assert!(
+                never["closed"].as_bool() == Some(false) && never["after"].as_f64().is_some_and(|after| after >= 300.0),
+                "{never}"
+            );
+            let later = self.opener_sees_closed("poll-later", "probe.windows.later", OPENER_SEES_CLOSED_MS);
+            assert!(
+                later["closed"].as_bool() == Some(true)
+                    && later["after"]
+                        .as_f64()
+                        .is_some_and(|after| (200.0..OPENER_SEES_CLOSED_MS as f64).contains(&after)),
+                "{later}"
+            );
         }
 
         /// Every other request for a window still reaches the shell's handler,
