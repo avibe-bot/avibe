@@ -498,6 +498,12 @@ def test_install_census_failure_keeps_only_labels_and_no_extra_install(monkeypat
     class Process:
         pid = 123
 
+        def is_running(self):
+            return True
+
+        def cmdline(self):
+            return ['node.exe', r'C:\private-token\npm-cli.js', 'private-key']
+
         def as_dict(self, *, attrs):
             assert 'cmdline' not in attrs and 'environ' not in attrs
             return dict(name='private-title-or-key', cwd=str(package / 'private-directory'), ppid=10, create_time=7)
@@ -513,7 +519,37 @@ def test_install_census_failure_keeps_only_labels_and_no_extra_install(monkeypat
             raise RuntimeError('original failure')
     output = capsys.readouterr().out
     assert '[123, 10, 7, "<redacted>", "package"]' in output
-    assert 'during-pip' in output and 'private-' not in output
+    assert 'install-cwd-holder during-pip' in output
+    assert '"argv": ["node.exe", "npm-cli.js", "<redacted>"]' in output and 'private-' not in output
+
+
+def test_package_cwd_summary_includes_non_python_holders(monkeypatch, capsys, tmp_path):
+    from types import SimpleNamespace
+
+    package = tmp_path / 'site-packages' / 'vibe'
+    def proc(pid, parent, born, exe, cwd, args):
+        info = dict(name=exe, exe=exe, ppid=parent, create_time=born, cwd=str(cwd), cmdline=args)
+        return SimpleNamespace(pid=pid, info=info, is_running=lambda: True)
+
+    processes = [
+        proc(20, 90, 2, 'cmd.exe', package, ['cmd.exe', '/c', r'C:\private-path\npm.cmd', 'install']),
+        proc(21, 20, 3, 'node.exe', package.with_name('~ibe'), ['node.exe', 'private-key.js']),
+        proc(90, 0, 4, 'pwsh.exe', tmp_path, ['private-value']),  # Reused parent PID.
+    ]
+    monkeypatch.setattr(psutil, 'process_iter', lambda attrs: iter(processes))
+    monkeypatch.setattr(sysconfig, 'get_path', lambda key: str(package.parent))
+    _observe_install(time.monotonic(), tmp_path, failure=True)
+    lines = capsys.readouterr().out.splitlines()
+    summary = next(line for line in lines if line.startswith('install-observation failure'))
+    assert 'package_cwd_hits=2' in summary
+    short = json.loads(summary.split(' rows=')[1])
+    assert [(r['pid'], r['package_hits']) for r in short] == [(20, ['cwd']), (21, ['cwd'])]
+    details = [json.loads(line[line.index('{'):]) for line in lines if line.startswith('install-cwd-holder')]
+    assert [(r['parents'], r['argv']) for r in details] == [
+        ([], ['cmd.exe', '/c', 'npm.cmd', 'install']), (['cmd.exe'], ['node.exe', '<redacted>']),
+    ]
+    assert 'seconds_to_no_observed_package_paths=not established' in lines[-1]
+    assert not any('private-' in line for line in lines)
 
 
 def _install_snapshot(package, home, rows, census, deadline):
@@ -527,7 +563,7 @@ def _install_snapshot(package, home, rows, census, deadline):
         if time.monotonic() >= deadline:
             return False
         info = proc.info
-        census.append(win_observation.process_row(proc.pid, info, wide_roots))
+        census.append(win_observation.process_row(proc, info, wide_roots))
         argv, exe = info['cmdline'], info['exe']
         if Path(exe or '') != Path(sys.executable) and not any('vibe' in s.lower() for s in argv or []):
             continue
@@ -584,13 +620,19 @@ def _observe_install(stopped, home, *, failure=False):
         finished = not worker.is_alive() and complete == [True]
         snapshot = rows.copy()
         elapsed = time.monotonic() - stopped
-        hits = any(row['package_hits'] for row in snapshot)
-        unknown = not finished or any(row['unreadable'] for row in snapshot)
-        print(f"install-observation {'failure' if failure else 'before'} +{elapsed:.3f}s "
-              f"complete={finished} rows={json.dumps(snapshot)}", flush=True)
         all_rows = census.copy()
+        holders = [row for row in all_rows if row[4] in win_observation.PACKAGE_CWDS]
+        selected = {(row['pid'], row['created']) for row in snapshot}
+        # Include even a holder outside the mapped-file scan's selection. Its
+        # cwd is evidence in its own right; do not start another scan or wait.
+        snapshot.extend(dict(pid=pid, ppid=ppid, created=born, exe=exe, cwd=cwd, argv=argv,
+                             package_hits=['cwd']) for pid, ppid, born, exe, cwd, argv in holders
+                        if (pid, born) not in selected)
+        hits = any(row['package_hits'] for row in snapshot)
+        unknown = not finished or any(row.get('unreadable') for row in snapshot)
+        print(f"install-observation {'failure' if failure else 'before'} +{elapsed:.3f}s "
+              f"complete={finished} package_cwd_hits={len(holders)} rows={json.dumps(snapshot)}", flush=True)
         win_observation.print_rows(f"{'failure' if failure else 'before'} +{elapsed:.3f}s complete={finished}", all_rows)
-        hits |= any(row[-1] in ('package', 'package-stash') for row in all_rows)
         left = deadline - time.monotonic()
         if failure or (not hits and not unknown) or left <= 0:
             measured = f'{elapsed:.3f}' if not hits and not unknown else 'not established'

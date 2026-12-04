@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import deque
 from contextlib import contextmanager
 import json
+import ntpath
 import os
 from pathlib import Path
 import subprocess
@@ -40,15 +41,60 @@ def path_roots(package, home):
             (package.parent, 'site-packages'), (home, 'test-home'), (Path.cwd(), 'checkout'))
 
 
-def process_row(pid, info, roots):
-    # cwd=package or package-stash flags a package-directory hit. Never log argv here.
-    return [pid, info['ppid'], info['create_time'], name_label(info['name']), cwd_label(info['cwd'], roots)]
+PACKAGE_CWDS = {'package', 'package-stash'}
+# An arbitrary basename (even a .js filename) can be a credential. Only these
+# literal names/switches/verbs may cross the diagnostic boundary.
+_LAUNCH_FILES = {n for n in _NAMES if n.endswith('.exe')} | {
+    'npm.cmd', 'npx.cmd', 'npm-cli.js', 'npx-cli.js', 'corepack.cjs', 'pnpm.cmd', 'yarn.cmd',
+}
+_LAUNCH_WORDS = {'/c', '/d', '/s', 'npm', 'npx', 'install', 'exec', 'run', 'list', 'view', 'update', '--version'}
+
+
+def _launch_arg(arg):
+    word = arg.lower()
+    if word in _LAUNCH_WORDS:
+        return word
+    base = ntpath.basename(word.strip('"'))
+    return base if base in _LAUNCH_FILES else '<redacted>'
+
+
+def process_row(proc, info, roots):
+    row = [proc.pid, info['ppid'], info['create_time'], name_label(info['name']), cwd_label(info['cwd'], roots)]
+    if row[4] in PACKAGE_CWDS:
+        argv = None
+        try:
+            # Only inspect the process generation that supplied the cwd. Keep
+            # sanitized words now, not a lookup after pip and the holder exit.
+            if proc.is_running():
+                args = info['cmdline'] if 'cmdline' in info else proc.cmdline()
+                if args is not None and proc.is_running():
+                    argv = [_launch_arg(arg) for arg in args[:6]]
+        except (psutil.Error, OSError):
+            pass
+        row.append(argv if argv is not None else '<unreadable>')
+    return row
+
+
+def _parent_names(row, by_pid):
+    names, seen = [], {row[0]}
+    while (parent := by_pid.get(row[1])) is not None and parent[0] not in seen:
+        if parent[2] is None or row[2] is None or parent[2] > row[2]:
+            break  # Missing identity or reused PID, not evidence of ancestry.
+        names.append(parent[3])
+        seen.add(parent[0])
+        row = parent
+    return names
 
 
 def print_rows(label, rows):
     print(f'install-census {label} columns=pid,ppid,created,exe,cwd rows={len(rows)}', flush=True)
     for i in range(0, len(rows), 12):
-        print(f'install-census {label} {json.dumps(rows[i:i + 12])}', flush=True)
+        print(f'install-census {label} {json.dumps([row[:5] for row in rows[i:i + 12]])}', flush=True)
+    by_pid = {row[0]: row for row in rows}
+    for row in rows:
+        if row[4] in PACKAGE_CWDS:
+            detail = dict(pid=row[0], cwd=row[4], exe=row[3], parents=_parent_names(row, by_pid), argv=row[5])
+            print(f'install-cwd-holder {label} {json.dumps(detail)}', flush=True)
 
 
 def defender_status():
@@ -97,7 +143,7 @@ def sample_pip(roots):
                         info = proc.as_dict(attrs=['name', 'cwd', 'ppid', 'create_time'])
                     except psutil.NoSuchProcess:
                         continue
-                    rows.append((time.monotonic(), process_row(proc.pid, info, roots)))
+                    rows.append((time.monotonic(), process_row(proc, info, roots)))
             except (psutil.Error, OSError, ValueError):
                 complete = False
             last.append((start, time.monotonic(), complete, rows))
