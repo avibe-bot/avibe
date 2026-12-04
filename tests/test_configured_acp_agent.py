@@ -140,9 +140,10 @@ async def test_remote_caller_is_session_stable_and_new_authority_reopens(tmp_pat
 
 @pytest.mark.asyncio
 async def test_only_noncontinuable_native_receives_bounded_same_session_history(tmp_path, monkeypatch):
+    from config.paths import get_vibe_remote_dir
     from tests.test_session_backend_handoff import _seed_session
 
-    sid = _seed_session(tmp_path / "home", monkeypatch)
+    sid = _seed_session(get_vibe_remote_dir(), monkeypatch)
     agent, ctl, _ = adapter(tmp_path, {"agentCapabilities": {}})
     target = {
         "agent_session_target": {"id": sid, "native_session_id": "previous", "agent_backend": BACKEND},
@@ -150,8 +151,10 @@ async def test_only_noncontinuable_native_receives_bounded_same_session_history(
     }
     try:
         await agent.handle_message(make_request(message="new input", workdir=tmp_path, platform_specific=target))
+        results = ctl.events("result")
+        assert len(results) == 1 and not results[0][2].get("is_error"), results
         prompt = sessions(tmp_path)["sess-1"]["history"][0]["prompt"]
         assert "Done with the lexer" in prompt and "Keep the old CLI flags" not in prompt
-        assert prompt.endswith("new input") and len(ctl.events("result")) == 1
+        assert prompt.endswith("new input")
     finally:
         await agent.shutdown_runtime()
