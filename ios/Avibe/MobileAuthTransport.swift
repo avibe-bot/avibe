@@ -115,7 +115,7 @@ final class MobileAuthTransport: NSObject, MobileAuthTransporting {
     func verifyOTP(
         email: String,
         code: String
-    ) async throws -> MobileSessionDiscovery {
+    ) async throws -> MobileOTPVerificationDiscovery {
         let response = try await evaluateJSON(
             Self.verifyOTPScript,
             operation: .verifyOTP,
@@ -127,7 +127,10 @@ final class MobileAuthTransport: NSObject, MobileAuthTransporting {
         guard response.boolean("ok") else {
             throw Self.mappedError(for: .verifyOTP, response: response)
         }
-        return try decodeDiscovery(response)
+        return MobileOTPVerificationDiscovery(
+            discovery: try decodeDiscovery(response),
+            accountCreated: response.boolean("accountCreated")
+        )
     }
 
     func signInWithPassword(
@@ -1108,10 +1111,26 @@ extension MobileAuthTransport: WKNavigationDelegate {
               "Verification did not return a session."
             );
           }
+          const createdAt = typeof verified.user?.created_at === "string"
+            ? Date.parse(verified.user.created_at)
+            : NaN;
+          const lastSignInAt = typeof verified.user?.last_sign_in_at === "string"
+            ? Date.parse(verified.user.last_sign_in_at)
+            : NaN;
+          const signInDeltaMs = lastSignInAt - createdAt;
+          const accountCreated = Number.isFinite(createdAt)
+            && Number.isFinite(lastSignInAt)
+            && signInDeltaMs >= -5000
+            && signInDeltaMs <= 60000;
 
         \(callbackBody(tokens: "verified"))
 
+          const discover = async () => {
         \(sessionDiscoveryBody)
+          };
+          const discovered = JSON.parse(await discover());
+          if (discovered.ok) discovered.accountCreated = accountCreated;
+          return JSON.stringify(discovered);
         """
     )
 
