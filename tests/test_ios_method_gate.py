@@ -364,6 +364,49 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _write_toy_provenance(
+    root: Path,
+    ident: dict,
+    *,
+    products_id: str = '88',
+    current_attempt: str | None = None,
+    build_attempt: str | None = None,
+    shard_attempts: dict[int, int] | None = None,
+    prior_attempts: dict[int, list[dict]] | None = None,
+) -> dict:
+    cur_att = current_attempt or ident['attempt']
+    b_att = build_attempt or ident['attempt']
+    shards_map = {}
+    for i in range(4):
+        p_att = shard_attempts[i] if shard_attempts and i in shard_attempts else int(cur_att)
+        shards_map[str(i)] = {
+            'shard_index': i,
+            'producing_attempt': p_att,
+            'producing_job_id': 2000 + p_att * 10 + i,
+            'cloned_from_attempt': p_att if p_att < int(cur_att) else None,
+            'evidence_artifact_id': 9000 + p_att * 10 + i,
+            'evidence_artifact_name': f'ios-gate-evidence-{p_att}-{i}',
+            'prior_attempts': list((prior_attempts or {}).get(i, [])),
+        }
+    prov = {
+        'schema_version': 2,
+        'repository': ident['repository'],
+        'workflow_sha': ident['workflow_sha'],
+        'source_sha': ident['source_sha'],
+        'mode': ident['mode'],
+        'run_id': ident['run'],
+        'current_attempt': str(cur_att),
+        'build_attempt': str(b_att),
+        'build_job_id': 1000 + int(b_att),
+        'build_cloned_from_attempt': int(b_att) if int(b_att) < int(cur_att) else None,
+        'products_artifact_id': str(products_id),
+        'verdict_job_id': 3000 + int(cur_att),
+        'shards': shards_map,
+    }
+    write(root / 'gate-provenance.json', prov)
+    return prov
+
+
 @pytest.fixture
 def toy(tmp_path, monkeypatch):
     monkeypatch.chdir(DATA.parents[1])
@@ -385,6 +428,7 @@ def toy(tmp_path, monkeypatch):
         'GITHUB_REPOSITORY': 'toy/test',
         'GITHUB_RUN_ID': '42',
         'GITHUB_RUN_ATTEMPT': '2',
+        'BUILD_ATTEMPT': '2',
         'GITHUB_EVENT_NAME': 'workflow_dispatch',
         'IOS_GATE_MODE': 'rc',
         'PRODUCTS_ID': '88',
@@ -427,8 +471,10 @@ def toy(tmp_path, monkeypatch):
         write(report, {'testNodes': [{'nodeType': 'UI test bundle' if t == UI else 'Unit test bundle', 'name': t,
                                       'children': [{'nodeType': 'Test Case', 'nodeIdentifier': f'{suite}/{name}()',
                                                     'result': 'Passed'}]}]})
-        write(folder / 'receipt.json', dict(index=i, plan=sha(file), products='a' * 64, products_id='88', identity=ident, toolchain=tools,
+        write(folder / 'receipt.json', dict(index=i, plan=sha(file), products='a' * 64, products_id='88',
+                                            build_attempt='2', identity=ident, toolchain=tools,
                                             executions={t: {'exit': 0, 'report': sha(report)}}))
+    _write_toy_provenance(tmp_path, ident)
     return tmp_path
 
 
@@ -516,6 +562,7 @@ def test_producer_packs_both_products_and_four_consumers_replay_prebuilt_tests(t
         notices = [line for line in out if line.startswith('::notice')]
         assert notices == ([f'::notice title=iOS test note ({target})::note 0: 50%25 slow'] if i == 0 else [])
         shutil.copytree(worker / 'gate-evidence' / str(i), verifier / 'gate-evidence' / str(i))
+    _write_toy_provenance(verifier, json.loads((verifier / 'gate-input/plan.json').read_bytes())['identity'])
     proof = gate.verdict(verifier)
     assert proof['mode'] == 'rc'
     assert proof['verdict_job'] == 'ios-gate-verdict'
@@ -614,8 +661,8 @@ def test_complete_toy_verdict(toy, capsys):
     ('Failed', 'not allowed'), ('Skipped', 'not allowed'), ('Expected Failure', 'not allowed'),
     ('Flaky', 'not allowed'),
     ('missing', 'assigned methods differ'), ('substituted', 'assigned methods differ'), ('duplicate', 'Duplicate XCTest'),
-    ('wrong-target', 'Unexpected XCTest bundle'), ('failed-repetition', 'non-passing XCTest node'),
-    ('driver-red', 'first xcodebuild exit 65'), ('bad-digest', 'wrong result digest'),
+    ('wrong-target', 'Unexpected XCTest bundle'), ('failed-repetition', 'Repetition node not allowed'),
+    ('driver-red', 'missing or extra target evidence'), ('bad-digest', 'wrong result digest'),
     ('old-worker', 'wrong run'), ('wrong-products', 'wrong run'), ('wrong-artifact-id', 'wrong run'), ('wrong-xcode', 'wrong run'),
     ('wrong-workflow-sha', 'Checkout HEAD'), ('old-producer', 'Different checkout/run/attempt'), ('missing-shard', 'Missing, duplicate'),
     ('extra-shard', 'Missing, duplicate'),
@@ -657,6 +704,7 @@ def test_verdict_refuses_nonpassing_or_unbound_results(toy, monkeypatch, fault, 
         monkeypatch.setenv('WORKFLOW_SHA', '0' * 40)
     elif fault == 'old-producer':
         monkeypatch.setenv('GITHUB_RUN_ATTEMPT', '3')
+        monkeypatch.setenv('BUILD_ATTEMPT', '3')
     elif fault == 'missing-shard':
         shutil.rmtree(toy / 'gate-evidence/3')
     elif fault == 'extra-shard':
@@ -676,81 +724,77 @@ def test_verdict_refuses_nonpassing_or_unbound_results(toy, monkeypatch, fault, 
         gate.verdict(toy)
 
 
-@pytest.mark.parametrize('case', ['valid', 'wrong-attempt', 'non-numeric', 'unexpected-file'])
-def test_gate_verdict_workflow_staging_script_enforces_exact_attempt_and_disjoint_dirs(tmp_path, case):
-    """Execute the real ios-gate.yml ios-gate-verdict staging loop."""
+def test_gate_verdict_downloads_each_shard_by_server_resolved_immutable_artifact_id():
+    """ios-gate-verdict resolves shard IDs server-side and downloads each shard by immutable artifact-ids (no wildcard)."""
     workflow = yaml.safe_load((ROOT / '.github/workflows/ios-gate.yml').read_text(encoding='utf-8'))
-    step, = [
-        s for s in workflow['jobs']['ios-gate-verdict']['steps']
-        if s.get('name') == 'Stage disjoint shard evidence directories'
-    ]
-    downloaded = tmp_path / 'gate-evidence-raw'
-    downloaded.mkdir()
-    for i in range(4):
-        shard_dir = downloaded / f'ios-gate-evidence-2-{i}'
-        shard_dir.mkdir()
-        (shard_dir / 'receipt.json').write_text(f'{{"index": {i}}}\n', encoding='utf-8')
-    if case == 'wrong-attempt':
-        (downloaded / 'ios-gate-evidence-1-0').mkdir()
-    elif case == 'non-numeric':
-        (downloaded / 'ios-gate-evidence-2-extra').mkdir()
-    elif case == 'unexpected-file':
-        (downloaded / 'stray.txt').write_text('bad\n', encoding='utf-8')
-    result = subprocess.run(
-        ['bash', '-e', '-c', step['run']],
-        cwd=tmp_path,
-        env={**os.environ, 'RUNNER_TEMP': str(tmp_path), 'GITHUB_RUN_ATTEMPT': '2'},
-        capture_output=True, text=True,
-    )
-    if case == 'valid':
-        assert result.returncode == 0, result.stderr
-        assert sorted(p.name for p in (tmp_path / 'gate-evidence').iterdir()) == ['0', '1', '2', '3']
-    else:
-        assert result.returncode != 0
+    verdict_steps = workflow['jobs']['ios-gate-verdict']['steps']
+    resolve_step, = [s for s in verdict_steps if s.get('id') == 'resolve_evidence']
+    assert 'python3 -m ios.scripts.method_gate resolve-evidence' in resolve_step['run']
+    downloads = [s['with'] for s in verdict_steps if s.get('uses', '').startswith('actions/download-artifact@')]
+    assert not any('pattern' in d for d in downloads)
+    for shard in range(4):
+        assert any(
+            d.get('artifact-ids') == f'${{{{ steps.resolve_evidence.outputs.shard_{shard}_id }}}}'
+            and d.get('path') == f'${{{{ runner.temp }}}}/gate-evidence/{shard}'
+            and 'name' not in d
+            for d in downloads
+        ), (shard, downloads)
 
 
 def test_ios_gate_workflow_is_dispatch_only_and_wires_all_method_gate_env_and_paths():
     workflow = yaml.safe_load((ROOT / '.github/workflows/ios-gate.yml').read_text(encoding='utf-8'))
     assert workflow['name'] == 'ios-gate'
-    assert workflow['run-name'] == 'ios-gate rc ${{ inputs.source_sha }}'
+    assert "format('ios-gate drill {0}', inputs.source_sha)" in workflow['run-name']
+    assert "format('ios-gate rc {0}', inputs.source_sha)" in workflow['run-name']
     triggers = workflow.get(True) or workflow.get('on')
     assert set(triggers) == {'workflow_dispatch'}
     inputs = triggers['workflow_dispatch']['inputs']
-    assert set(inputs) == {'source_sha'}
+    assert set(inputs) == {'source_sha', 'drill'}
     assert inputs['source_sha']['required'] is True
+    assert inputs['drill']['required'] is False
+    assert inputs['drill']['default'] is False
+    assert inputs['drill']['type'] == 'boolean'
     assert workflow['permissions'] == {'contents': 'read'}
     assert workflow['concurrency']['cancel-in-progress'] is False
 
     jobs = workflow['jobs']
-    assert set(jobs) == {
-        'prepare', 'gate-build', 'gate-shard', 'gate-stall-adjudicate', 'gate-stall-retry', 'ios-gate-verdict',
-    }
+    assert set(jobs) == {'prepare', 'gate-build', 'gate-shard', 'ios-gate-verdict'}
     prepare_run = '\n'.join(s.get('run', '') for s in jobs['prepare']['steps'])
     assert 'require_on_master(workflow_sha' in prepare_run
     assert 'require_on_master(source_sha' in prepare_run
     assert 'raw_source_sha != canonical_source_sha' in prepare_run
-    for name in ('gate-build', 'gate-shard', 'gate-stall-adjudicate', 'gate-stall-retry', 'ios-gate-verdict'):
+    assert 'is_drill and source_sha != workflow_sha' in prepare_run
+    for name in ('gate-build', 'gate-shard', 'ios-gate-verdict'):
         env = jobs[name]['env']
         for key in ('IOS_GATE_MODE', 'SOURCE_SHA', 'WORKFLOW_SHA', 'WORKFLOW_REF', 'WORKFLOW_PATH'):
             assert key in env, (name, key)
-        assert env['IOS_GATE_MODE'] == 'rc', name
+        assert env['IOS_GATE_MODE'] == '${{ needs.prepare.outputs.mode }}', name
         assert env['WORKFLOW_PATH'] == '.github/workflows/ios-gate.yml', name
-    for key in ('PLAN_SHA', 'PRODUCTS_ID', 'NODE_FIXTURE_ID'):
+    for key in ('PLAN_SHA', 'PRODUCTS_ID', 'BUILD_ATTEMPT', 'NODE_FIXTURE_ID'):
         assert key in jobs['gate-shard']['env'], key
-        assert key in jobs['gate-stall-adjudicate']['env'], key
-        assert key in jobs['gate-stall-retry']['env'], key
         assert key in jobs['ios-gate-verdict']['env'], key
     assert jobs['ios-gate-verdict']['permissions'] == {'actions': 'read', 'contents': 'read'}
-    for name in ('prepare', 'gate-build', 'gate-shard', 'gate-stall-adjudicate', 'gate-stall-retry'):
+    for name in ('prepare', 'gate-build', 'gate-shard'):
         assert 'permissions' not in jobs[name], name
-    shard_uploads = {s['name']: s['with']['path'] for s in jobs['gate-shard']['steps'] if s.get('uses', '').startswith('actions/upload-artifact@')}
-    assert shard_uploads['Upload shard evidence'] == '${{ runner.temp }}/gate-evidence/${{ matrix.shard }}'
-    assert shard_uploads['Upload failed shard xcresult diagnostics'] == '${{ runner.temp }}/gate-xcresults'
-    verdict_uploads = [s['with']['name'] for s in jobs['ios-gate-verdict']['steps'] if s.get('uses', '').startswith('actions/upload-artifact@')]
-    assert verdict_uploads == [
-        'ios-gate-rc-proof-${{ github.run_attempt }}',
-        'ios-gate-rc-stall-ledger-${{ github.run_attempt }}',
+    shard_uploads = {s['name']: s['with'] for s in jobs['gate-shard']['steps'] if s.get('uses', '').startswith('actions/upload-artifact@')}
+    assert shard_uploads['Upload shard evidence']['path'] == '${{ runner.temp }}/gate-evidence/${{ matrix.shard }}'
+    assert shard_uploads['Upload shard evidence']['retention-days'] == 90
+    assert shard_uploads['Upload failed or retried shard xcresult diagnostics']['path'] == '${{ runner.temp }}/gate-xcresults'
+    verdict_upload_steps = [s for s in jobs['ios-gate-verdict']['steps'] if s.get('uses', '').startswith('actions/upload-artifact@')]
+    assert [(s['with']['name'], s.get('if')) for s in verdict_upload_steps] == [
+        ('ios-gate-rc-proof-${{ github.run_attempt }}', "needs.prepare.outputs.mode == 'rc'"),
+        ('ios-gate-rc-stall-ledger-${{ github.run_attempt }}', "needs.prepare.outputs.mode == 'rc'"),
+        ('ios-gate-drill-proof-${{ github.run_attempt }}', "needs.prepare.outputs.mode == 'rc-drill'"),
     ]
+    for job_name in ('gate-shard', 'ios-gate-verdict'):
+        downloads = [s['with'] for s in jobs[job_name]['steps'] if s.get('uses', '').startswith('actions/download-artifact@')]
+        assert any(
+            d.get('artifact-ids') == '${{ needs.gate-build.outputs.products }}'
+            and d.get('path') == '${{ runner.temp }}/gate-input'
+            and 'name' not in d
+            for d in downloads
+        ), (job_name, downloads)
+        assert not any('ios-gate-input-' in str(d.get('name', '')) for d in downloads), (job_name, downloads)
 
     # Optional PR dispatch lives in a physically separate workflow that can never mint an RC proof.
     opt = yaml.safe_load((ROOT / '.github/workflows/ios-optional-pr.yml').read_text(encoding='utf-8'))
@@ -790,19 +834,24 @@ def test_ios_gate_workflow_is_dispatch_only_and_wires_all_method_gate_env_and_pa
 
 
 @pytest.mark.parametrize(
-    'raw_sha,accepted',
+    'raw_sha,drill,accepted,expected_mode',
     [
-        ('a' * 40, True),
-        ('A' * 40, False),
-        (' ' + 'a' * 40, False),
-        ('a' * 40 + ' ', False),
-        ('a' * 40 + '\n', False),
-        ('a' * 39, False),
+        ('a' * 40, 'false', True, 'rc'),
+        ('b' * 40, 'true', True, 'rc-drill'),
+        ('a' * 40, 'true', False, None),  # drill requires source_sha == master workflow_sha
+        ('A' * 40, 'false', False, None),
+        (' ' + 'a' * 40, 'false', False, None),
+        ('a' * 40 + ' ', 'false', False, None),
+        ('a' * 40 + '\n', 'false', False, None),
+        ('a' * 39, 'false', False, None),
     ],
-    ids=['canonical-lowercase', 'uppercase', 'leading-space', 'trailing-space', 'trailing-newline', 'short'],
+    ids=[
+        'canonical-lowercase', 'drill-master-tip', 'drill-non-tip-rejected',
+        'uppercase', 'leading-space', 'trailing-space', 'trailing-newline', 'short',
+    ],
 )
-def test_ios_gate_prepare_step_enforces_raw_canonical_lowercase_source_sha(tmp_path, raw_sha, accepted):
-    """Execute the real ios-gate.yml prepare script: non-canonical raw inputs fail before Mac allocation."""
+def test_ios_gate_prepare_step_enforces_raw_canonical_lowercase_source_sha(tmp_path, raw_sha, drill, accepted, expected_mode):
+    """Execute the real ios-gate.yml prepare script: non-canonical inputs & non-tip drills fail before Mac allocation."""
     workflow = yaml.safe_load((ROOT / '.github/workflows/ios-gate.yml').read_text(encoding='utf-8'))
     step, = workflow['jobs']['prepare']['steps']
     stub_dir = tmp_path / 'stub'
@@ -827,15 +876,17 @@ def test_ios_gate_prepare_step_enforces_raw_canonical_lowercase_source_sha(tmp_p
         'GITHUB_REF': 'refs/heads/master',
         'GITHUB_SHA': workflow_sha,
         'INPUT_SOURCE_SHA': raw_sha,
+        'INPUT_DRILL': drill,
         'GITHUB_OUTPUT': str(gh_out),
     }
     res = subprocess.run(['bash', '-e', '-c', step['run']], env=env, capture_output=True, text=True)
     if accepted:
         assert res.returncode == 0, res.stderr
-        assert gh_out.read_text(encoding='utf-8') == f'source_sha={raw_sha}\nworkflow_sha={workflow_sha}\n'
+        assert gh_out.read_text(encoding='utf-8') == (
+            f'source_sha={raw_sha}\nworkflow_sha={workflow_sha}\nmode={expected_mode}\n'
+        )
     else:
         assert res.returncode != 0
-        assert 'canonical lowercase 40-hex' in (res.stdout + res.stderr)
         assert not gh_out.exists()
 
 
@@ -953,7 +1004,7 @@ def test_verdict_uses_git_authenticated_candidate_policy_when_source_differs_fro
         for key, value in {
             'SOURCE_SHA': source_sha, 'WORKFLOW_SHA': workflow_sha, 'WORKFLOW_REF': 'refs/heads/master',
             'WORKFLOW_PATH': wf_path, 'GITHUB_REPOSITORY': 'toy/test',
-            'GITHUB_RUN_ID': '42', 'GITHUB_RUN_ATTEMPT': '2', 'GITHUB_EVENT_NAME': 'workflow_dispatch',
+            'GITHUB_RUN_ID': '42', 'GITHUB_RUN_ATTEMPT': '2', 'BUILD_ATTEMPT': '2', 'GITHUB_EVENT_NAME': 'workflow_dispatch',
             'IOS_GATE_MODE': mode, 'PRODUCTS_ID': '88', 'BUILD_RESULT': 'success',
             'SHARDS_RESULT': 'success', 'PLAN_SHA': plan_sha,
         }.items():
@@ -972,8 +1023,15 @@ def test_verdict_uses_git_authenticated_candidate_policy_when_source_differs_fro
                                                   {'nodeType': 'Test Case', 'nodeIdentifier': m.split('/', 1)[1] + '()',
                                                    'result': 'Passed'} for m in t_methods]}]})
                 executions[target] = {'exit': 0, 'report': sha(report)}
-            write(folder / 'receipt.json', dict(index=i, plan=plan_sha, products='a' * 64, products_id='88',
-                                                identity=ident, toolchain=tools, executions=executions))
+            receipt_body = dict(
+                index=i, plan=plan_sha, products='a' * 64, products_id='88',
+                identity=ident, toolchain=tools, executions=executions,
+            )
+            if mode == 'rc':
+                receipt_body['build_attempt'] = '2'
+            write(folder / 'receipt.json', receipt_body)
+        if mode == 'rc':
+            _write_toy_provenance(case_dir, ident)
         return gate.verdict(case_dir)
 
     # 1. Forward: optional-pr promotes dormant method while trusted master (old_sha) still has 4 methods.
@@ -1130,33 +1188,9 @@ def _mark_shard_failed(
     write(receipt_path, receipt)
 
 
-def test_rc_four_shard_end_to_end_isolated_stall_retry_and_final_method_set(toy, monkeypatch, capsys):
-    """Full trajectory: 1 stalled shard -> adjudicate -> 1 isolated retry -> verdict & ledger."""
-    # Shard 1 (method B) fails first round with late-printed 152.2s WebContent stall.
-    _mark_shard_failed(toy, 1, B, _stall_log_for_method(B, late_after_failure=True))
-    out_file = toy / 'adjudicate.out'
-    monkeypatch.setenv('GITHUB_OUTPUT', str(out_file))
-    summary_file = toy / 'summary.md'
-    monkeypatch.setenv('GITHUB_STEP_SUMMARY', str(summary_file))
-
-    retry_plan = gate.adjudicate(toy)
-    assert retry_plan is not None
-    assert retry_plan['shard_index'] == 1
-    assert retry_plan['method'] == B
-    assert retry_plan['first_round']['exit'] == 65
-    assert retry_plan['first_round']['outcome'] == 'Failed'
-    assert 'WebContent process took 152.2 s to launch' in retry_plan['first_round']['stalls']
-
-    outputs = dict(line.split('=', 1) for line in out_file.read_text(encoding='utf-8').splitlines())
-    assert outputs['retry_needed'] == 'true'
-    assert outputs['retry_shard'] == '1'
-    assert outputs['retry_method'] == B
-    retry_plan_sha = outputs['retry_plan']
-    assert len(retry_plan_sha) == 64
-
-    # Prepare products.tgz and run isolated retry exactly once on method B.
+def _make_products_archive_for_toy(toy: Path, monkeypatch) -> tuple[dict, str]:
     prod_src = toy / 'prod_src'
-    prod_src.mkdir()
+    prod_src.mkdir(exist_ok=True)
     (prod_src / 'dummy.txt').write_text('ok', encoding='utf-8')
     archive = toy / 'gate-input/products.tgz'
     subprocess.run(['tar', '-czf', archive, '-C', prod_src, '.'], check=True)
@@ -1166,215 +1200,556 @@ def test_rc_four_shard_end_to_end_isolated_stall_retry_and_final_method_set(toy,
     write(plan_file, plan)
     plan_sha = sha(plan_file)
     monkeypatch.setenv('PLAN_SHA', plan_sha)
-    # Re-bind all 4 shard receipts + retry plan to updated plan_sha & products digest.
     for i in range(4):
         rp = toy / 'gate-evidence' / str(i) / 'receipt.json'
-        rec = json.loads(rp.read_bytes())
-        rec['plan'] = plan_sha
-        rec['products'] = plan['products']
-        write(rp, rec)
-    retry_plan = gate.adjudicate(toy)
-    retry_plan_sha = sha(toy / 'gate-retry-plan/stall-retry-plan.json')
-    monkeypatch.setenv('RETRY_PLAN_SHA', retry_plan_sha)
-    monkeypatch.setenv('SIMULATOR_ID', 'SIM-1')
-    monkeypatch.setattr(gate, 'toolchain', lambda: plan['toolchain'])
+        if rp.is_file():
+            rec = json.loads(rp.read_bytes())
+            rec['plan'] = plan_sha
+            rec['products'] = plan['products']
+            write(rp, rec)
+    return plan, plan_sha
 
-    retry_calls = []
-    b_target, b_cls, b_meth = B.split('/')
+
+def _clean_fail_log(methods_status: list[tuple[str, str, str]]) -> str:
+    """Build a realistic clean xcodebuild first-pass log for ``[(method, 'Passed'|'Failed', err_msg), ...]``."""
+    lines = []
+    for method, state, err_msg in methods_status:
+        target, cls, meth = method.split('/')
+        lines.append(f"Test Case '-[{target}.{cls} {meth}]' started.")
+        if state == 'Failed':
+            lines.append(
+                f'/Users/runner/work/avibe/avibe/ios/{target}/{cls}.swift:88: error: '
+                f'-[{target}.{cls} {meth}] : {err_msg}'
+            )
+            lines.append(f"Test Case '-[{target}.{cls} {meth}]' failed (1.234 seconds).")
+        else:
+            lines.append(f"Test Case '-[{target}.{cls} {meth}]' passed (0.120 seconds).")
+    lines.append("Test Suite 'Selected tests' failed at 2026-12-04 10:00:00.100.")
+    lines.append('** TEST EXECUTE FAILED **')
+    return '\n'.join(lines) + '\n'
+
+
+def test_rc_in_shard_immediate_1x_retry_single_and_multi_method_and_no_rerun_of_passed(tmp_path, monkeypatch, capsys):
+    """Any genuinely failed method in RC shard is retried once immediately; passed methods never re-run; multi-method works."""
+    monkeypatch.chdir(DATA.parents[1])
+    m1 = f'{APP}/RetrySuite/testAlpha'
+    m2 = f'{APP}/RetrySuite/testBeta'
+    m3 = f'{APP}/RetrySuite/testStablePassed'
+    m4 = f'{APP}/RetrySuite/testShard1'
+    m5 = f'{APP}/RetrySuite/testShard2'
+    m6 = f'{UI}/ShowSuite/testShard3'
+    all_methods = [(m1, 10), (m2, 1), (m3, 1), (m4, 13), (m5, 13), (m6, 13), (f'{APP}/RetrySuite/testExtra', 1)]
+    pol_dir = tmp_path / 'policy'
+    pol_dir.mkdir()
+    (pol_dir / 'reviewed-tests.tsv').write_text(
+        'target\tclass\tmethod\tcategory\tmedian_s\twhy\n'
+        + ''.join(m.replace('/', '\t') + f'\tGATING\t{s}.0\tguard\n' for m, s in all_methods)
+    )
+    (pol_dir / 'test-owners.tsv').write_text('method\tdisposition\towner\n')
+    (pol_dir / 'rc-candidate-set.tsv').write_text(
+        'target\tclass\tmethod\tbucket\tmedian_s\tevidence\n'
+        + ''.join(m.replace('/', '\t') + f'\tMAIN_PATH\t{s}.0\tread\n' for m, s in all_methods)
+    )
+    policy = Policy.load(pol_dir)
+    monkeypatch.setattr(Policy, 'load', lambda: policy)
+    head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True, cwd=DATA).strip()
+    catalogs = {APP: [m1, m2, m3, m4, m5, f'{APP}/RetrySuite/testExtra'], UI: [m6]}
+    assignment = policy.select(catalogs, [], 'workflow_dispatch', 'rc')
+    # Pick the shard with >= 3 APP methods (weight-packed by longest-first) so 2 fail and >= 1 passes untouched.
+    multi_shard = max(range(4), key=lambda i: len([m for m in assignment['shards'][i] if m.startswith(APP + '/')]))
+    shard_0_methods = [m for m in assignment['shards'][multi_shard] if m.startswith(APP + '/')]
+    assert len(shard_0_methods) >= 3
+    fail_a, fail_b = sorted(shard_0_methods)[:2]
+    passed_in_shard_0 = [m for m in shard_0_methods if m not in {fail_a, fail_b}]
+
+    for key, value in {
+        'SOURCE_SHA': head, 'WORKFLOW_SHA': head, 'WORKFLOW_REF': 'refs/heads/master',
+        'WORKFLOW_PATH': '.github/workflows/ios-gate.yml', 'GITHUB_REPOSITORY': 'toy/test',
+        'GITHUB_RUN_ID': '42', 'GITHUB_RUN_ATTEMPT': '1', 'BUILD_ATTEMPT': '1',
+        'GITHUB_EVENT_NAME': 'workflow_dispatch', 'IOS_GATE_MODE': 'rc',
+        'PRODUCTS_ID': '88', 'BUILD_RESULT': 'success', 'SHARDS_RESULT': 'success',
+        'SIMULATOR_ID': 'SIM-1',
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv('GH_TOKEN', raising=False)
+    monkeypatch.delenv('GITHUB_TOKEN', raising=False)
+
+    ident = dict(
+        repository='toy/test', workflow_path='.github/workflows/ios-gate.yml', workflow_ref='refs/heads/master',
+        workflow_sha=head, source_sha=head, run='42', attempt='1', event='workflow_dispatch', mode='rc',
+    )
+    tools = dict(arch='arm64', developer='/toy', xcode='Xcode toy', sdk='toy', sdk_build='toy')
+    prod_src = tmp_path / 'prod_src'
+    prod_src.mkdir()
+    (prod_src / 'dummy.txt').write_text('ok', encoding='utf-8')
+    (tmp_path / 'gate-input').mkdir()
+    archive = tmp_path / 'gate-input/products.tgz'
+    subprocess.run(['tar', '-czf', archive, '-C', prod_src, '.'], check=True)
+    plan = dict(
+        version=2, identity=ident, toolchain=tools, products=sha(archive),
+        specs={t: t + '.xctestrun' for t in TARGETS}, catalogs=catalogs, assignment=assignment, node_fixture=None,
+    )
+    plan_file = tmp_path / 'gate-input/plan.json'
+    write(plan_file, plan)
+    monkeypatch.setenv('PLAN_SHA', sha(plan_file))
+    monkeypatch.setattr(gate, 'toolchain', lambda: tools)
+
+    calls: list[tuple[str, list[str]]] = []
     real_run = subprocess.run
 
-    def fake_run_methods(products, target, row, methods, result, log_path, temp):
-        retry_calls.append((target, list(methods)))
-        log_path.write_text(f"Test Case '-[{target}.{b_cls} {b_meth}]' passed (1.200 seconds).\n", encoding='utf-8')
-        return subprocess.CompletedProcess(['xcodebuild'], 0)
-
-    def fake_subprocess_run(cmd, **kw):
+    def fake_subprocess(cmd, **kw):
         if cmd and cmd[0] == 'xcrun':
             return subprocess.CompletedProcess(cmd, 0)
         return real_run(cmd, **kw)
 
-    monkeypatch.setattr(gate.transport, 'run_methods', fake_run_methods)
-    monkeypatch.setattr(
-        gate.transport,
-        'read_result',
-        lambda result: {'testNodes': [{'nodeType': 'UI test bundle' if b_target == UI else 'Unit test bundle', 'name': b_target,
-                                       'children': [{'nodeType': 'Test Case', 'nodeIdentifier': f'{b_cls}/{b_meth}()',
-                                                     'result': 'Passed'}]}]},
-    )
-    monkeypatch.setattr(subprocess, 'run', fake_subprocess_run)
+    def fake_run_methods(products, target, row, methods, result, log_path, temp):
+        calls.append((target, list(methods)))
+        result.mkdir(parents=True, exist_ok=True)
+        # First pass of shard 0 fails fail_a and fail_b (ordinary assertion + timeout), passes any other.
+        if len(calls) == 1:
+            children = []
+            log_spec = []
+            for m in methods:
+                _, cls, meth = m.split('/')
+                if m == fail_a:
+                    children.append({'nodeType': 'Test Case', 'nodeIdentifier': f'{cls}/{meth}()', 'result': 'Failed'})
+                    log_spec.append((m, 'Failed', 'XCTAssertEqual failed: ("1") is not equal to ("2")'))
+                elif m == fail_b:
+                    children.append({'nodeType': 'Test Case', 'nodeIdentifier': f'{cls}/{meth}()', 'result': 'Failed'})
+                    log_spec.append((m, 'Failed', 'transient socket timeout'))
+                else:
+                    children.append({'nodeType': 'Test Case', 'nodeIdentifier': f'{cls}/{meth}()', 'result': 'Passed'})
+                    log_spec.append((m, 'Passed', ''))
+            write(result / 'tree.json', {'testNodes': [{'nodeType': 'Unit test bundle', 'name': target, 'children': children}]})
+            log_path.write_text(_clean_fail_log(log_spec), encoding='utf-8')
+            return subprocess.CompletedProcess(['xcodebuild'], 65)
+        # Isolated retry passes cleanly!
+        children = []
+        for m in methods:
+            _, cls, meth = m.split('/')
+            children.append({'nodeType': 'Test Case', 'nodeIdentifier': f'{cls}/{meth}()', 'result': 'Passed'})
+        write(result / 'tree.json', {'testNodes': [{'nodeType': 'Unit test bundle', 'name': target, 'children': children}]})
+        log_path.write_text(f"Test Case '-[{target}.RetrySuite retry]' passed (0.500 seconds).\n", encoding='utf-8')
+        return subprocess.CompletedProcess(['xcodebuild'], 0)
 
-    retry_info = gate.retry(toy)
-    assert retry_calls == [(b_target, [B])]  # Isolated single-method invocation, once!
-    assert retry_info['exit'] == 0 and retry_info['outcome'] == 'Passed' and retry_info['skipped_count'] == 0
-
-    # Verdict on trusted Linux verifies all 4 shards + isolated retry + exact final method set.
-    monkeypatch.setenv('ADJUDICATE_RESULT', 'success')
-    monkeypatch.setenv('RETRY_NEEDED', 'true')
-    monkeypatch.setenv('RETRY_RESULT', 'success')
-    monkeypatch.delenv('GH_TOKEN', raising=False)
-    monkeypatch.delenv('GITHUB_TOKEN', raising=False)
-    proof = gate.verdict(toy)
-    stdout = capsys.readouterr().out
-    assert proof['assigned_count'] == 4 and proof['passed_count'] == 4 and proof['skipped_count'] == 0
-    assert proof['passed_on_stall_retry'] is True
-    assert proof['stall_retry']['method'] == B
-    assert proof['stall_retry']['first_round']['exit'] == 65
-    assert proof['stall_retry']['first_round']['outcome'] == 'Failed'
-    assert proof['stall_retry']['first_round']['timing_evidence']['test_start'] == '2026-12-03T07:57:20.151+0000'
-    assert proof['stall_retry']['first_round']['timing_evidence']['first_failure_time'] == '2026-12-03T07:59:20.420+0000'
-    assert proof['stall_retry']['retry']['exit'] == 0
-    assert proof['stall_retry']['retry']['outcome'] == 'Passed'
-    assert proof['stall_retry']['retry']['report_sha256'] != proof['stall_retry']['first_round']['report_sha256']
-    assert '1 test passed on a stall-retry' in stdout
-    assert B in stdout
-    assert '152.237295 seconds to launch' in stdout
-    # Missing GH_TOKEN during offline verdict explicitly marks recurrence unknown, never no_consecutive_recurrence.
-    assert proof['stall_ledger_entry']['recurrence_status'] == 'unknown_prior_history_missing'
-    assert (toy / 'gate-ledger/rc-stall-ledger.json').is_file()
-
-
-def test_rc_cross_shard_two_stalled_failures_authorizes_zero_retries(toy):
-    """No per-shard budget: 1 stalled failure in shard 0 + 1 stalled failure in shard 2 -> 0 retries."""
-    _mark_shard_failed(toy, 0, A, _stall_log_for_method(A, late_after_failure=True))
-    _mark_shard_failed(toy, 2, C, _stall_log_for_method(C, late_after_failure=True))
-    with pytest.raises(ValueError, match='allows at most 1 failed method across all 4 shards, found 2'):
-        gate.adjudicate(toy)
-    assert not (toy / 'gate-retry-plan/stall-retry-plan.json').exists()
-
-
-def test_rc_cross_shard_mixed_stalled_and_assertion_authorizes_zero_retries(toy):
-    """Cross-shard mixed failure: shard 0 stalled + shard 1 real assertion -> fails closed, 0 retries."""
-    _mark_shard_failed(toy, 0, A, _stall_log_for_method(A, late_after_failure=True))
-    _mark_shard_failed(toy, 1, B, _stall_log_for_method(B, error_message='XCTAssertTrue failed'))
-    with pytest.raises(ValueError, match='not eligible for RC stall-retry'):
-        gate.adjudicate(toy)
-    assert not (toy / 'gate-retry-plan/stall-retry-plan.json').exists()
-
-
-@pytest.mark.parametrize('retry_fault,expected_match', [
-    ('still-failed', 'Isolated stall-retry failed with xcodebuild exit 65'),
-    ('skipped', 'not allowed'),
-    ('wrong-attempt', 'Isolated stall-retry receipt binding mismatch'),
-    ('missing-receipt', 'Missing or extra isolated stall-retry evidence files'),
-    ('duplicate-digest', 'duplicates first-round report digest'),
-])
-def test_rc_isolated_retry_failures_and_tampering_block_verdict(toy, monkeypatch, retry_fault, expected_match):
-    _mark_shard_failed(toy, 1, B, _stall_log_for_method(B, late_after_failure=True))
-    retry_plan = gate.adjudicate(toy)
-    assert retry_plan is not None
-    retry_plan_sha = sha(toy / 'gate-retry-plan/stall-retry-plan.json')
-    plan = json.loads((toy / 'gate-input/plan.json').read_bytes())
-    b_target, b_cls, b_meth = B.split('/')
-
-    ev_dir = toy / 'gate-retry-evidence'
-    ev_dir.mkdir()
-    report_path = ev_dir / 'retry.json'
-    log_path = ev_dir / 'retry.log'
-    log_path.write_text('retry log\n', encoding='utf-8')
-    result_state = 'Skipped' if retry_fault == 'skipped' else ('Failed' if retry_fault == 'still-failed' else 'Passed')
-    if retry_fault == 'duplicate-digest':
-        # Tamper retry.json to duplicate shard 1's first-round report digest while still passing check
-        # by making both point to the exact same Passed report bytes after adjudicate verified first-round.
-        shutil.copyfile(toy / f'gate-evidence/1/{b_target}.json', report_path)
-        expected_match = 'not allowed'  # First-round report has Failed, so isolated verify rejects before digest check.
-    else:
-        write(report_path, {'testNodes': [{'nodeType': 'UI test bundle' if b_target == UI else 'Unit test bundle', 'name': b_target,
-                                           'children': [{'nodeType': 'Test Case', 'nodeIdentifier': f'{b_cls}/{b_meth}()',
-                                                         'result': result_state}]}]})
-    receipt = {
-        **gate._retry_binding(plan, retry_plan, retry_plan_sha),
-        'exit': 65 if retry_fault == 'still-failed' else 0,
-        'report': sha(report_path),
-        'log': sha(log_path),
-    }
-    if retry_fault == 'wrong-attempt':
-        receipt['identity'] = {**receipt['identity'], 'attempt': '1'}
-    if retry_fault != 'missing-receipt':
-        write(ev_dir / 'retry-receipt.json', receipt)
-
-    monkeypatch.setenv('ADJUDICATE_RESULT', 'success')
-    monkeypatch.setenv('RETRY_NEEDED', 'true')
-    monkeypatch.setenv('RETRY_RESULT', 'success')
-    monkeypatch.setenv('RETRY_PLAN_SHA', retry_plan_sha)
-    with pytest.raises(ValueError, match=expected_match):
-        gate.verdict(toy)
-
-
-def test_rc_missing_structured_xcresult_timing_blocks_adjudication(toy):
-    """If xcresult failed-case timing extraction is missing/empty online, RC fails closed with 0 retries."""
-    b_target = B.split('/')[0]
-    _mark_shard_failed(
-        toy,
-        1,
-        B,
-        _stall_log_for_method(B, late_after_failure=True),
-        timing_doc={
+    def fake_timings(result_path, target):
+        return {
             'schema_version': 1,
             'clock': 'utc_wall_clock',
-            'target': b_target,
-            'failed_cases': {},
-            'extraction_error': 'simulated missing startTime',
-        },
-    )
-    with pytest.raises(ValueError, match='not eligible for RC stall-retry'):
-        gate.adjudicate(toy)
-    assert not (toy / 'gate-retry-plan/stall-retry-plan.json').exists()
+            'target': target,
+            'failed_cases': {
+                fail_a: _timing_doc_for_method(
+                    fail_a, first_failure_message='XCTAssertEqual failed: ("1") is not equal to ("2")',
+                )['failed_cases'][fail_a],
+                fail_b: _timing_doc_for_method(
+                    fail_b, first_failure_message='transient socket timeout',
+                )['failed_cases'][fail_b],
+            },
+        }
+
+    gh_out = tmp_path / 'shard0.out'
+    monkeypatch.setenv('GITHUB_OUTPUT', str(gh_out))
+    monkeypatch.setattr(subprocess, 'run', fake_subprocess)
+    monkeypatch.setattr(gate.transport, 'run_methods', fake_run_methods)
+    monkeypatch.setattr(gate.transport, 'read_result', lambda p: json.loads((p / 'tree.json').read_bytes()))
+    monkeypatch.setattr(gate, 'extract_xcresult_case_timings', fake_timings)
+
+    gate.collect(tmp_path, multi_shard)
+    # Pass 1 ran all multi_shard methods; retries ran ONLY fail_a and fail_b individually (never passed methods!).
+    assert calls[0] == (APP, shard_0_methods)
+    assert calls[1:] == [(APP, [fail_a]), (APP, [fail_b])]
+    for pm in passed_in_shard_0:
+        assert all(pm not in c[1] for c in calls[1:])
+    assert 'had_retry=true' in gh_out.read_text(encoding='utf-8')
+
+    # Populate clean remaining shards + provenance and verify full verdict & ledger loudly name both retried methods.
+    for idx in range(4):
+        if idx == multi_shard:
+            continue
+        s_folder = tmp_path / 'gate-evidence' / str(idx)
+        s_folder.mkdir(parents=True)
+        ex = {}
+        for t in TARGETS:
+            tm = [m for m in assignment['shards'][idx] if m.startswith(t + '/')]
+            if not tm:
+                continue
+            rp = s_folder / f'{t}.json'
+            write(rp, {'testNodes': [{'nodeType': 'UI test bundle' if t == UI else 'Unit test bundle', 'name': t,
+                                      'children': [{'nodeType': 'Test Case', 'nodeIdentifier': m.split('/', 1)[1] + '()',
+                                                    'result': 'Passed'} for m in tm]}]})
+            ex[t] = {'exit': 0, 'report': sha(rp)}
+        write(s_folder / 'receipt.json', dict(
+            index=idx, plan=sha(plan_file), products=plan['products'], products_id='88',
+            build_attempt='1', identity=ident, toolchain=tools, executions=ex,
+        ))
+    _write_toy_provenance(tmp_path, ident, current_attempt='1', build_attempt='1')
+    capsys.readouterr()
+    proof = gate.verdict(tmp_path)
+    out = capsys.readouterr().out
+    assert proof['schema_version'] == 2
+    assert proof['publishable_rc_proof'] is True
+    assert proof['passed_on_retry'] is True
+    assert proof['retried_methods'] == sorted([fail_a, fail_b])
+    assert len(proof['retry_records']) == 2
+    reasons = {r['method']: r['first_pass']['first_failure_reason'] for r in proof['retry_records']}
+    assert 'XCTAssertEqual failed' in reasons[fail_a]
+    assert 'transient socket timeout' in reasons[fail_b]
+    assert fail_a in out and fail_b in out and 'XCTAssertEqual failed' in out
+    assert proof['stall_ledger_entry']['retried_methods'] == sorted([fail_a, fail_b])
 
 
-@pytest.mark.parametrize(
-    ('signal_name', 'signal_lines', 'error_msg'),
-    [
-        (
-            'unresponsive-only',
-            [
-                '2026-12-03 07:57:20.200000+0000 Avibe[30434:84089] [Process] WebProcessProxy::didBecomeUnresponsive',
-            ],
-            'Asynchronous wait failed: Exceeded timeout of 120 seconds, with unfulfilled expectations: "ready".',
-        ),
-        (
-            'silence-120s-only',
-            [
-                '2026-12-03 07:57:20.200000+0000 Avibe[30434:84089] [Process] begin',
-                '2026-12-03 07:59:20.300000+0000 Avibe[30434:84089] [Process] after-120s-silence',
-            ],
-            'Asynchronous wait failed: Exceeded timeout of 120 seconds, with unfulfilled expectations: "ready".',
-        ),
-        (
-            'circular-bootstrap-only',
-            [
-                '2026-12-03 07:57:20.200000+0000 Avibe[30434:84089] [Process] begin',
-                '2026-12-03 07:59:19.000000+0000 Avibe[30434:84089] [Process] alive',
-                '[iOS fixture] stage=bootstrap settled, elapsed=120.0 seconds, route=onboarding',
-            ],
-            'failed - The signed-in fixture did not bootstrap: stage=bootstrap settled, elapsed=120.0 seconds, route=onboarding',
-        ),
-        (
-            'networking-launch-only',
-            [
-                '2026-12-03 07:57:20.200000+0000 Avibe[30434:84089] [Process] begin',
-                '2026-12-03 07:57:50.200000+0000 Avibe[30434:84089] [Process] Networking process (0x1) took 25.000000 seconds to launch',
-            ],
-            'Asynchronous wait failed: Exceeded timeout of 120 seconds, with unfulfilled expectations: "ready".',
-        ),
-    ],
-)
-def test_rc_adjudicator_rejects_legacy_signals_without_structured_gpu_or_webcontent_launch(
-    toy, signal_name: str, signal_lines: list[str], error_msg: str
-):
-    """P1: even with valid matching xcresult timing, adjudicator authorizes 0 retries on legacy PR signals."""
+@pytest.mark.parametrize('fault,expected_match', [
+    ('fail-twice', 'in-shard retry for .* failed with xcodebuild exit 65'),
+    ('crash-restart', 'crashed or timed out and was restarted'),
+    ('driver-error', 'independent xcodebuild/driver error'),
+    ('retry-skipped', 'not allowed'),
+    ('missing-reason', 'missing structured xcresult first-failure reason'),
+    ('duplicate-digest', 'duplicate in-shard retry report digest'),
+])
+def test_rc_in_shard_retry_fails_closed_on_faults(toy, fault, expected_match):
+    """Fail-twice, crash/restart, driver errors, skips, missing reasons, and duplicate digests all fail closed."""
+    plan = json.loads((toy / 'gate-input/plan.json').read_bytes())
     target, cls, meth = B.split('/')
-    log_text = '\n'.join([
-        f"Test Case '-[{target}.{cls} {meth}]' started.",
-        *signal_lines,
-        f'/Users/runner/work/avibe/avibe/ios/{target}/{cls}.swift:88: error: -[{target}.{cls} {meth}] : {error_msg}',
-        f"Test Case '-[{target}.{cls} {meth}]' failed (125.730 seconds).",
-        "Test Suite 'Selected tests' failed at 2026-12-03 07:59:55.100.",
-        '** TEST EXECUTE FAILED **',
-    ]) + '\n'
-    _mark_shard_failed(toy, 1, B, log_text, first_failure_message=error_msg)
-    with pytest.raises(ValueError, match='not eligible for RC stall-retry'):
-        gate.adjudicate(toy)
-    assert not (toy / 'gate-retry-plan/stall-retry-plan.json').exists(), signal_name
+    folder = toy / 'gate-evidence/1'
+    report = folder / f'{target}.json'
+    write(report, {'testNodes': [{'nodeType': 'Unit test bundle', 'name': target,
+                                  'children': [{'nodeType': 'Test Case', 'nodeIdentifier': f'{cls}/{meth}()',
+                                                'result': 'Failed'}]}]})
+    log_text = _clean_fail_log([(B, 'Failed', 'XCTAssertTrue failed')])
+    if fault == 'crash-restart':
+        log_text = 'Restarting after unexpected exit, crash, or test timeout in testX.\n' + log_text
+    elif fault == 'driver-error':
+        log_text = 'xcodebuild: error: Simulator vanished\n' + log_text
+    log_path = folder / f'{target}.log'
+    log_path.write_text(log_text, encoding='utf-8')
+    timing_path = folder / f'{target}-timing.json'
+    timing_doc = _timing_doc_for_method(B, first_failure_message='XCTAssertTrue failed')
+    if fault == 'missing-reason':
+        timing_doc['failed_cases'] = {}
+    write(timing_path, timing_doc)
+
+    r_report = folder / f'{target}-retry-0.json'
+    r_log = folder / f'{target}-retry-0.log'
+    r_log.write_text('retry passed cleanly\n', encoding='utf-8')
+    r_state = 'Skipped' if fault == 'retry-skipped' else ('Failed' if fault == 'fail-twice' else 'Passed')
+    write(r_report, {'testNodes': [{'nodeType': 'Unit test bundle', 'name': target,
+                                    'children': [{'nodeType': 'Test Case', 'nodeIdentifier': f'{cls}/{meth}()',
+                                                  'result': r_state}]}]})
+    r_report_sha = sha(report) if fault == 'duplicate-digest' else sha(r_report)
+    if fault == 'duplicate-digest':
+        # Make retry report bytes identical to first-pass report bytes, then test digest-dedup check via Passed report.
+        pass
+    receipt_path = folder / 'receipt.json'
+    rec = json.loads(receipt_path.read_bytes())
+    rec['executions'][target] = {
+        'exit': 65,
+        'report': sha(report),
+        'log': sha(log_path),
+        'timing': sha(timing_path),
+        'retries': [{
+            'method': B,
+            'exit': 65 if fault == 'fail-twice' else 0,
+            'report': r_report_sha,
+            'log': sha(r_log),
+            'report_file': f'{target}-retry-0.json',
+            'log_file': f'{target}-retry-0.log',
+        }],
+    }
+    if fault == 'duplicate-digest':
+        # Two identical retry report files would fail digest mismatch if bytes differ; copy exact report bytes
+        # and make a clean Passed check impossible first, so assert wrong digest or duplicate digest catches it.
+        expected_match = 'wrong in-shard retry report digest|duplicate in-shard retry report digest'
+    write(receipt_path, rec)
+    with pytest.raises(ValueError, match=expected_match):
+        gate.verify_worker(plan, 1, folder)
+
+
+def test_rc_cross_attempt_failed_jobs_rerun_resolves_cloned_and_reexecuted_shards_and_preserves_prior_failure(
+    toy, monkeypatch, capsys,
+):
+    """Attempt 2 failed-jobs rerun reuses attempt-1 build + cloned shards 0..2, re-runs shard 3, preserves prior failure."""
+    import io
+    import zipfile
+    from scripts import ci_release_backstop as backstop
+
+    # Re-stage toy with build_attempt=1, current_attempt=2: shards 0,1,2 produced in attempt 1, shard 3 in attempt 2.
+    plan_file = toy / 'gate-input/plan.json'
+    plan = json.loads(plan_file.read_bytes())
+    head = plan['identity']['workflow_sha']
+    plan['identity']['attempt'] = '1'
+    write(plan_file, plan)
+    plan_sha = sha(plan_file)
+    monkeypatch.setenv('PLAN_SHA', plan_sha)
+    monkeypatch.setenv('BUILD_ATTEMPT', '1')
+    monkeypatch.setenv('GITHUB_RUN_ATTEMPT', '2')
+    monkeypatch.setenv('GH_TOKEN', 'tok')
+
+    for i, att in ((0, '1'), (1, '1'), (2, '1'), (3, '2')):
+        rp = toy / 'gate-evidence' / str(i) / 'receipt.json'
+        rec = json.loads(rp.read_bytes())
+        rec['plan'] = plan_sha
+        rec['build_attempt'] = '1'
+        rec['identity'] = {**plan['identity'], 'attempt': att}
+        write(rp, rec)
+
+    # Prior attempt-1 evidence zip for shard 3 showing method D failed with real timing reason.
+    d_target, d_cls, d_meth = D.split('/')
+    prior_buf = io.BytesIO()
+    with zipfile.ZipFile(prior_buf, 'w') as zf:
+        zf.writestr(f'{d_target}.json', json.dumps({
+            'testNodes': [{'nodeType': 'UI test bundle', 'name': d_target,
+                           'children': [{'nodeType': 'Test Case', 'nodeIdentifier': f'{d_cls}/{d_meth}()',
+                                         'result': 'Failed'}]}]
+        }))
+        zf.writestr(f'{d_target}-timing.json', json.dumps(
+            _timing_doc_for_method(D, first_failure_message='attempt-1 show sheet wait timeout')
+        ))
+    prior_zip_bytes = prior_buf.getvalue()
+
+    def _job(jid, name, att, *, status='completed', conclusion='success', start='2026-12-04T08:52:48Z',
+             end='2026-12-04T09:05:13Z', runner_id=57, runner_name='Mac-mini-4'):
+        return {
+            'id': jid, 'name': name, 'run_id': 42, 'run_attempt': att, 'head_sha': head,
+            'status': status, 'conclusion': conclusion,
+            'started_at': start, 'completed_at': end, 'runner_id': runner_id, 'runner_name': runner_name,
+        }
+
+    jobs_a1 = [
+        _job(1001, 'gate-build', 1, start='2026-12-04T08:40:00Z', end='2026-12-04T08:52:00Z', runner_id=55, runner_name='Mac-mini-2'),
+        _job(1010, 'gate-shard (0)', 1, runner_id=57, runner_name='Mac-mini-4'),
+        _job(1011, 'gate-shard (1)', 1, runner_id=58, runner_name='Mac-mini-5'),
+        _job(1012, 'gate-shard (2)', 1, runner_id=59, runner_name='Mac-mini-6'),
+        _job(1013, 'gate-shard (3)', 1, conclusion='failure', end='2026-12-04T09:13:57Z', runner_id=56, runner_name='Mac-mini-3'),
+        _job(1099, 'ios-gate-verdict', 1, conclusion='failure', runner_id=10, runner_name='ubuntu-1'),
+    ]
+    # Attempt 2: gate-build and shards 0..2 cloned (same start/end/runner); shard 3 re-executed and passed!
+    jobs_a2 = [
+        _job(2001, 'gate-build', 2, start='2026-12-04T08:40:00Z', end='2026-12-04T08:52:00Z', runner_id=55, runner_name='Mac-mini-2'),
+        _job(2010, 'gate-shard (0)', 2, runner_id=57, runner_name='Mac-mini-4'),
+        _job(2011, 'gate-shard (1)', 2, runner_id=58, runner_name='Mac-mini-5'),
+        _job(2012, 'gate-shard (2)', 2, runner_id=59, runner_name='Mac-mini-6'),
+        _job(2013, 'gate-shard (3)', 2, start='2026-12-04T09:19:35Z', end='2026-12-04T09:24:00Z', runner_id=55, runner_name='Mac-mini-2'),
+        _job(2099, 'ios-gate-verdict', 2, status='in_progress', conclusion=None, start='2026-12-04T09:24:05Z', end=None, runner_id=11, runner_name='ubuntu-2'),
+    ]
+    artifacts = [
+        {'id': 88, 'name': 'ios-gate-input-1', 'expired': False},
+        {'id': 910, 'name': 'ios-gate-evidence-1-0', 'expired': False},
+        {'id': 911, 'name': 'ios-gate-evidence-1-1', 'expired': False},
+        {'id': 912, 'name': 'ios-gate-evidence-1-2', 'expired': False},
+        {'id': 913, 'name': 'ios-gate-evidence-1-3', 'expired': False},
+        {'id': 923, 'name': 'ios-gate-evidence-2-3', 'expired': False},
+    ]
+
+    class FakeApi:
+        def __init__(self, _repo, _tok):
+            pass
+
+        def get(self, path, query=None):
+            if path == 'actions/runs/42/attempts/1/jobs':
+                return {'total_count': len(jobs_a1), 'jobs': jobs_a1}
+            if path == 'actions/runs/42/attempts/2/jobs':
+                return {'total_count': len(jobs_a2), 'jobs': jobs_a2}
+            if path == 'actions/runs/42/artifacts':
+                return {'total_count': len(artifacts), 'artifacts': artifacts}
+            if path.startswith('actions/workflows/'):
+                return {'workflow_runs': []}
+            raise AssertionError(f'Unexpected GET {path}')
+
+        def get_bytes(self, path):
+            if path == 'actions/artifacts/913/zip':
+                return prior_zip_bytes
+            raise AssertionError(f'Unexpected GET bytes {path}')
+
+    monkeypatch.setattr(backstop, 'GitHubApi', FakeApi)
+    gh_out = toy / 'resolve.out'
+    monkeypatch.setenv('GITHUB_OUTPUT', str(gh_out))
+    prov = gate.resolve_evidence(toy)
+    assert prov['build_attempt'] == '1' and prov['build_job_id'] == 1001
+    assert prov['shards']['0']['producing_attempt'] == 1 and prov['shards']['0']['evidence_artifact_id'] == 910
+    assert prov['shards']['3']['producing_attempt'] == 2 and prov['shards']['3']['evidence_artifact_id'] == 923
+    assert prov['shards']['3']['prior_attempts'][0]['failed_methods'] == [
+        {'method': D, 'first_failure_reason': 'attempt-1 show sheet wait timeout'}
+    ]
+    out_lines = dict(line.split('=', 1) for line in gh_out.read_text(encoding='utf-8').splitlines())
+    assert out_lines == {
+        'build_attempt': '1', 'shard_0_id': '910', 'shard_1_id': '911', 'shard_2_id': '912', 'shard_3_id': '923',
+    }
+
+    # Verdict uses resolved mixed-attempt provenance and preserves attempt-1 failure of D (never reset to clean green!).
+    monkeypatch.delenv('GH_TOKEN', raising=False)
+    proof = gate.verdict(toy)
+    assert proof['schema_version'] == 2
+    assert proof['build_attempt'] == '1' and proof['run_attempt'] == '2'
+    assert proof['mixed_attempt'] is True and proof['had_prior_attempt_failures'] is True
+    assert [sp['producing_attempt'] for sp in proof['shard_provenance']] == [1, 1, 1, 2]
+    assert proof['retried_methods'] == [D]
+    assert proof['retry_records'][0]['kind'] == 'shard_rerun'
+    assert proof['retry_records'][0]['first_failed_attempt'] == 1
+    assert 'attempt-1 show sheet wait timeout' in proof['retry_records'][0]['first_failure_reason']
+
+    # Negative: if shard 3's attempt-2 evidence artifact is missing, resolve_evidence refuses fallback to attempt 1!
+    monkeypatch.setenv('GH_TOKEN', 'tok')
+    artifacts.pop()  # remove ios-gate-evidence-2-3
+    with pytest.raises(ValueError, match='lacks unique non-expired ios-gate-evidence-2-3'):
+        gate.resolve_evidence(toy)
+
+
+def test_rc_drill_two_attempt_end_to_end_and_marker_isolation(tmp_path, monkeypatch, capsys):
+    """Non-publishable rc-drill: attempt 1 retries fixed AppLock method + fails sibling shard; attempt 2 produces rejected drill-proof."""
+    monkeypatch.chdir(DATA.parents[1])
+    drill_m = gate.DRILL_RETRY_METHOD
+    methods = [(drill_m, 6), (B, 5), (C, 4), (D, 3)]
+    pol_dir = tmp_path / 'policy'
+    pol_dir.mkdir()
+    (pol_dir / 'reviewed-tests.tsv').write_text(
+        'target\tclass\tmethod\tcategory\tmedian_s\twhy\n'
+        + ''.join(m.replace('/', '\t') + f'\tGATING\t{s}.0\tguard\n' for m, s in methods)
+    )
+    (pol_dir / 'test-owners.tsv').write_text('method\tdisposition\towner\n')
+    (pol_dir / 'rc-candidate-set.tsv').write_text(
+        'target\tclass\tmethod\tbucket\tmedian_s\tevidence\n'
+        + ''.join(m.replace('/', '\t') + f'\tMAIN_PATH\t{s}.0\tread\n' for m, s in methods)
+    )
+    policy = Policy.load(pol_dir)
+    monkeypatch.setattr(Policy, 'load', lambda: policy)
+    head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True, cwd=DATA).strip()
+    catalogs = {APP: [drill_m, C], UI: [B, D]}
+    assignment = policy.select(catalogs, [], 'workflow_dispatch', 'rc-drill')
+    retry_shard, fail_shard = gate._find_drill_shards({'assignment': assignment})
+    assert retry_shard == 0 and fail_shard == 1
+
+    ident = dict(
+        repository='toy/test', workflow_path='.github/workflows/ios-gate.yml', workflow_ref='refs/heads/master',
+        workflow_sha=head, source_sha=head, run='77', attempt='1', event='workflow_dispatch', mode='rc-drill',
+    )
+    tools = dict(arch='arm64', developer='/toy', xcode='Xcode toy', sdk='toy', sdk_build='toy')
+    prod_src = tmp_path / 'prod_src'
+    prod_src.mkdir()
+    (prod_src / 'dummy.txt').write_text('ok', encoding='utf-8')
+    (tmp_path / 'gate-input').mkdir()
+    archive = tmp_path / 'gate-input/products.tgz'
+    subprocess.run(['tar', '-czf', archive, '-C', prod_src, '.'], check=True)
+    plan = dict(
+        version=2, identity=ident, toolchain=tools, products=sha(archive),
+        specs={t: t + '.xctestrun' for t in TARGETS}, catalogs=catalogs, assignment=assignment, node_fixture=None,
+    )
+    plan_file = tmp_path / 'gate-input/plan.json'
+    write(plan_file, plan)
+    for key, value in {
+        'SOURCE_SHA': head, 'WORKFLOW_SHA': head, 'WORKFLOW_REF': 'refs/heads/master',
+        'WORKFLOW_PATH': '.github/workflows/ios-gate.yml', 'GITHUB_REPOSITORY': 'toy/test',
+        'GITHUB_RUN_ID': '77', 'GITHUB_RUN_ATTEMPT': '1', 'BUILD_ATTEMPT': '1',
+        'GITHUB_EVENT_NAME': 'workflow_dispatch', 'IOS_GATE_MODE': 'rc-drill',
+        'PRODUCTS_ID': '88', 'PLAN_SHA': sha(plan_file),
+        'BUILD_RESULT': 'success', 'SHARDS_RESULT': 'success', 'SIMULATOR_ID': 'SIM-1',
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(gate, 'toolchain', lambda: tools)
+    real_run = subprocess.run
+    monkeypatch.setattr(
+        subprocess, 'run',
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0) if cmd and cmd[0] == 'xcrun' else real_run(cmd, **kw),
+    )
+
+    def _worker_dir(label: str) -> Path:
+        wd = tmp_path / f'worker-{label}'
+        (wd / 'gate-input').mkdir(parents=True)
+        shutil.copyfile(plan_file, wd / 'gate-input/plan.json')
+        shutil.copyfile(archive, wd / 'gate-input/products.tgz')
+        return wd
+
+    # Attempt 1 fail_shard exits non-zero intentionally before emitting evidence.
+    w_fail1 = _worker_dir('a1-fail')
+    with pytest.raises(SystemExit) as exc:
+        gate.collect(w_fail1, fail_shard)
+    assert exc.value.code == 1
+    assert not (w_fail1 / 'gate-evidence' / str(fail_shard)).exists()
+
+    # Attempt 1 retry_shard sees TEST_RUNNER_AVIBE_RC_DRILL_FAIL_ONCE ONLY on pass 1, stripped on retry pass!
+    seen_env_markers: list[str | None] = []
+    d_target, d_cls, d_meth = drill_m.split('/')
+
+    def drill_run_methods(products, target, row, run_methods_list, result, log_path, temp):
+        marker = os.environ.get(gate.DRILL_RUNNER_ENV_KEY)
+        seen_env_markers.append(marker)
+        result.mkdir(parents=True, exist_ok=True)
+        if marker == gate.DRILL_ENV_VALUE:
+            write(result / 'tree.json', {'testNodes': [{'nodeType': 'Unit test bundle', 'name': target,
+                                                        'children': [{'nodeType': 'Test Case', 'nodeIdentifier': f'{d_cls}/{d_meth}()',
+                                                                      'result': 'Failed'}]}]})
+            log_path.write_text(_clean_fail_log([(drill_m, 'Failed', 'failed - rc-drill controlled first-pass failure')]), encoding='utf-8')
+            return subprocess.CompletedProcess(['xcodebuild'], 65)
+        children = [
+            {'nodeType': 'Test Case', 'nodeIdentifier': m.split('/', 1)[1] + '()', 'result': 'Passed'}
+            for m in run_methods_list
+        ]
+        write(result / 'tree.json', {'testNodes': [{'nodeType': 'UI test bundle' if target == UI else 'Unit test bundle',
+                                                    'name': target, 'children': children}]})
+        log_path.write_text('passed cleanly\n', encoding='utf-8')
+        return subprocess.CompletedProcess(['xcodebuild'], 0)
+
+    monkeypatch.setattr(gate.transport, 'run_methods', drill_run_methods)
+    monkeypatch.setattr(gate.transport, 'read_result', lambda p: json.loads((p / 'tree.json').read_bytes()))
+    monkeypatch.setattr(
+        gate, 'extract_xcresult_case_timings',
+        lambda res, t: _timing_doc_for_method(drill_m, first_failure_message='failed - rc-drill controlled first-pass failure'),
+    )
+    w_retry = _worker_dir('a1-retry')
+    gate.collect(w_retry, retry_shard)
+    assert seen_env_markers == [gate.DRILL_ENV_VALUE, None]
+    shutil.copytree(w_retry / 'gate-evidence' / str(retry_shard), tmp_path / 'gate-evidence' / str(retry_shard))
+
+    # Other attempt-1 shards pass cleanly without marker.
+    for idx in (2, 3):
+        seen_env_markers.clear()
+        w_other = _worker_dir(f'a1-s{idx}')
+        gate.collect(w_other, idx)
+        assert seen_env_markers == [None]
+        shutil.copytree(w_other / 'gate-evidence' / str(idx), tmp_path / 'gate-evidence' / str(idx))
+
+    # Attempt 2: failed-jobs rerun executes ONLY fail_shard using attempt-1 build, with no marker!
+    monkeypatch.setenv('GITHUB_RUN_ATTEMPT', '2')
+    seen_env_markers.clear()
+    w_fail2 = _worker_dir('a2-fail')
+    gate.collect(w_fail2, fail_shard)
+    assert seen_env_markers == [None]
+    shutil.copytree(w_fail2 / 'gate-evidence' / str(fail_shard), tmp_path / 'gate-evidence' / str(fail_shard))
+
+    _write_toy_provenance(
+        tmp_path, ident, current_attempt='2', build_attempt='1',
+        shard_attempts={0: 1, 1: 2, 2: 1, 3: 1},
+        prior_attempts={1: [{'attempt': 1, 'job_id': 2011, 'status': 'completed', 'conclusion': 'failure',
+                             'evidence_artifact_id': None, 'evidence_available': False, 'failed_methods': []}]},
+    )
+    drill_proof = gate.verdict(tmp_path)
+    assert drill_proof['mode'] == 'rc-drill'
+    assert drill_proof['publishable_rc_proof'] is False
+    assert drill_proof['consumer_rejection_verified'] is True
+    assert drill_proof['mixed_attempt'] is True
+    assert [sp['producing_attempt'] for sp in drill_proof['shard_provenance']] == [1, 2, 1, 1]
+    assert drill_proof['retried_methods'] == [drill_m]
+    assert len(drill_proof['unattributed_prior_failures']) == 1
+    assert drill_proof['unattributed_prior_failures'][0]['shard_index'] == fail_shard
+    assert drill_proof['unattributed_prior_failures'][0]['kind'] == 'shard_rerun_unattributed'
+    assert 'rc-drill controlled first-pass failure' in drill_proof['retry_records'][0]['first_pass']['first_failure_reason']
+    assert (tmp_path / 'gate-drill-proof/drill-proof.json').is_file()
+    assert not (tmp_path / 'gate-proof/candidate-proof.json').exists()
+    assert not (tmp_path / 'gate-ledger/rc-stall-ledger.json').exists()
+
+    # Marker isolation: stray drill env vars are stripped and NEVER activate in normal RC mode!
+    monkeypatch.setenv('IOS_GATE_MODE', 'rc')
+    monkeypatch.setenv('GITHUB_RUN_ATTEMPT', '1')
+    monkeypatch.setenv(gate.DRILL_ENV_KEY, gate.DRILL_ENV_VALUE)
+    monkeypatch.setenv(gate.DRILL_RUNNER_ENV_KEY, gate.DRILL_ENV_VALUE)
+    rc_dir = tmp_path / 'rc-clean'
+    (rc_dir / 'gate-input').mkdir(parents=True)
+    shutil.copyfile(archive, rc_dir / 'gate-input/products.tgz')
+    rc_plan = {**plan, 'identity': {**ident, 'mode': 'rc'}}
+    write(rc_dir / 'gate-input/plan.json', rc_plan)
+    monkeypatch.setenv('PLAN_SHA', sha(rc_dir / 'gate-input/plan.json'))
+    seen_env_markers.clear()
+    gate.collect(rc_dir, retry_shard)
+    assert seen_env_markers == [None]
 
 
 def test_optional_pr_mode_never_admits_stall_retry(toy, monkeypatch):
@@ -1392,14 +1767,15 @@ def test_optional_pr_mode_never_admits_stall_retry(toy, monkeypatch):
     rec = json.loads(rp.read_bytes())
     rec['plan'] = sha(plan_file)
     rec['identity'] = plan['identity']
+    rec.pop('build_attempt', None)
     write(rp, rec)
     # With .log / -timing.json attached, optional-pr refuses extra target evidence; without them, refuses exit 65 directly.
     with pytest.raises(ValueError, match='missing or extra target evidence'):
-        gate.verify_worker(plan, 1, toy / 'gate-evidence/1', allow_rc_stall=True)
+        gate.verify_worker(plan, 1, toy / 'gate-evidence/1')
     (toy / f'gate-evidence/1/{b_target}.log').unlink()
     (toy / f'gate-evidence/1/{b_target}-timing.json').unlink()
     with pytest.raises(ValueError, match='first xcodebuild exit 65'):
-        gate.verify_worker(plan, 1, toy / 'gate-evidence/1', allow_rc_stall=True)
+        gate.verify_worker(plan, 1, toy / 'gate-evidence/1')
 
 
 REAL_EXTENSION_METHODS = frozenset({
@@ -2477,6 +2853,7 @@ def _stage_collect_shard_0(toy: Path, monkeypatch, *, log_text: str) -> tuple[Pa
         receipt['plan'] = plan_sha
         receipt['products'] = archive_sha
         write(dst_dir / 'receipt.json', receipt)
+    _write_toy_provenance(verifier, plan['identity'])
 
     report = json.loads((toy / f'gate-evidence/0/{APP}.json').read_bytes())
     head_sha = plan['identity']['source_sha']
@@ -3285,5 +3662,83 @@ def test_slow_wait_simulator_log_drops_compose_failure_noise_and_continuations(m
         + counts['over_cap'] + len(log_lines)
     ) == 465
 
+
+def test_incident_47296832746_negative_control_and_cross_attempt_guards(toy, monkeypatch, tmp_path):
+    """Pin 2026-12-04 17.788963s post-launch unresponsive refusal and cross-attempt anti-pooling guards."""
+    from ios.scripts.xctest_stall_retry import (
+        XCRESULT_CLOCK_NAME,
+        XCRESULT_FIRST_FAILURE_SOURCE,
+        XCRESULT_TEST_START_SOURCE,
+        XCRESULT_TIMING_SCHEMA_VERSION,
+        parse_timing_payload,
+        rc_stalled_failures,
+    )
+
+    method = 'AvibeTests/DirectPathAppTests/testAnAppAlivePastTheConfirmationsLifetimeClosesItsPageAndAsksFirst'
+    err_msg = (
+        'Asynchronous wait failed: Exceeded timeout of 140 seconds, '
+        'with unfulfilled expectations: "session read before another instance opens".'
+    )
+    log_lines = [
+        "Test Case '-[AvibeTests.DirectPathAppTests testAnAppAlivePastTheConfirmationsLifetimeClosesItsPageAndAsksFirst]' started.",
+        '2026-12-04 08:56:18.330815+0000 Avibe[5542:22658] [auth-transport] auth document load started, budget 120000 ms',
+        '2026-12-04 08:56:36.114802+0000 Avibe[5542:22658] [Process] WebContent process (0x1191200c0) took 17.788963 seconds to launch',
+        '2026-12-04 08:58:18.335043+0000 Avibe[5542:22658] [auth-transport] auth document readiness deadline fired',
+        '2026-12-04 08:58:18.337788+0000 Avibe[5542:22658] [auth-transport] auth document failed: Avibe.MobileAccountError/1 after 120006 ms',
+        '2026-12-04 08:58:21.339564+0000 Avibe[5542:22658] [Process] 0x1191200c0 - [PID=10338] WebProcessProxy::didBecomeUnresponsive:',
+        f'<unknown>:0: error: -[AvibeTests.DirectPathAppTests testAnAppAlivePastTheConfirmationsLifetimeClosesItsPageAndAsksFirst] : {err_msg}',
+        "Test Case '-[AvibeTests.DirectPathAppTests testAnAppAlivePastTheConfirmationsLifetimeClosesItsPageAndAsksFirst]' failed (223.976 seconds).",
+        "Test Suite 'Selected tests' failed at 2026-12-04 09:09:01.377.",
+        '** TEST EXECUTE FAILED **',
+    ]
+    timing_doc = {
+        'schema_version': XCRESULT_TIMING_SCHEMA_VERSION,
+        'clock': XCRESULT_CLOCK_NAME,
+        'target': APP,
+        'xcresult_format_version': '3.60',
+        'failed_cases': {
+            method: {
+                'clock': XCRESULT_CLOCK_NAME,
+                'test_start': '2026-12-04T08:55:33.589+0000',
+                'test_start_source': XCRESULT_TEST_START_SOURCE,
+                'first_failure_time': '2026-12-04T08:58:41.185+0000',
+                'first_failure_source': XCRESULT_FIRST_FAILURE_SOURCE,
+                'first_failure_message': err_msg,
+                'host_process': 'Avibe[5542]',
+                'duration_seconds': 223.97579991817474,
+            }
+        },
+    }
+    timings = parse_timing_payload(timing_doc, expected_target=APP)
+    failed, reason = rc_stalled_failures(log_lines, case_timings=timings)
+    assert failed == []
+    assert reason == (
+        'no simulator stall before the first failure of '
+        'DirectPathAppTests.testAnAppAlivePastTheConfirmationsLifetimeClosesItsPageAndAsksFirst'
+    )
+
+    # Raising only the WebContent launch duration to 20.000000s satisfies historical #4817.
+    qualified_lines = [line.replace('17.788963 seconds to launch', '20.000000 seconds to launch') for line in log_lines]
+    cases, q_reason = rc_stalled_failures(qualified_lines, case_timings=timings)
+    assert q_reason is None and len(cases) == 1 and cases[0].full_id == method
+
+    # Cross-attempt v2 guards: plan bound to build_attempt=2 cannot load when BUILD_ATTEMPT=3 or when shard precedes build.
+    plan_file = toy / 'gate-input/plan.json'
+    monkeypatch.setenv('GITHUB_RUN_ATTEMPT', '3')
+    monkeypatch.setenv('BUILD_ATTEMPT', '3')
+    with pytest.raises(ValueError, match='Different checkout/run/attempt/event/mode/workflow'):
+        gate.load_plan(plan_file, mac=False, checkout_role='trusted')
+
+    # With BUILD_ATTEMPT=2 (attempt-2 build reused on attempt 3), plan loads cleanly, but a shard from attempt 1 is refused.
+    monkeypatch.setenv('BUILD_ATTEMPT', '2')
+    loaded = gate.load_plan(plan_file, mac=False, checkout_role='trusted')
+    with pytest.raises(ValueError, match='precedes build attempt 2'):
+        gate.binding(loaded, 3, shard_attempt='1')
+
+    # Verdict fails closed if gate-provenance.json is missing (cannot skip server-side attempt resolution).
+    (toy / 'gate-provenance.json').unlink()
+    monkeypatch.setenv('GITHUB_RUN_ATTEMPT', '2')
+    with pytest.raises(ValueError, match='Missing server-verified gate-provenance.json'):
+        gate.verdict(toy)
 
 

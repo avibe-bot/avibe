@@ -734,14 +734,18 @@ def main(argv: list[str] | None = None) -> int:
             f"ios_gate_run_attempt={ios_gate.run_attempt}",
             f"ios_rc_set_sha256={ios_gate.rc_set_sha256}",
         ])
-        if is_rc_tag and ios_gate.stall_retry is not None:
-            notice = ios_gate.stall_retry.rc_notice()
-            print(f"::warning title=iOS RC passed on a stall-retry::{notice}")
-            outputs.append(f"ios_gate_stall_retry_method={ios_gate.stall_retry.method}")
+        retry_notice = ios_gate.retry_notice()
+        if is_rc_tag and retry_notice is not None:
+            print(f"::warning title=iOS RC passed on retry::{retry_notice}")
+            if ios_gate.stall_retry is not None:
+                outputs.append(f"ios_gate_stall_retry_method={ios_gate.stall_retry.method}")
+            elif ios_gate.retried_methods:
+                outputs.append(f"ios_gate_stall_retry_method={ios_gate.retried_methods[0]}")
+                outputs.append(f"ios_gate_retried_methods={','.join(ios_gate.retried_methods)}")
             summary = os.environ.get("GITHUB_STEP_SUMMARY")
             if summary:
                 with open(summary, "a", encoding="utf-8") as handle:
-                    handle.write(f"\n**iOS RC stall-retry**: {notice}\n")
+                    handle.write(f"\n**iOS RC retry notice**: {retry_notice}\n")
     github_output = os.environ.get("GITHUB_OUTPUT")
     if github_output:
         with open(github_output, "a", encoding="utf-8") as output:

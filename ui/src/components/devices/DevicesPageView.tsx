@@ -127,6 +127,8 @@ export type DevicesPageViewProps = DevicesPageActions & {
   proxyAccess?: ProxyAccess;
   /** Present only while device features have waited >60 s on another program (`device_channel_wait`). */
   deviceChannelWait?: DeviceChannelWait;
+  /** A quiet home left unmoved at its start: one line above the add-a-device steps says to restart once. */
+  deviceChannelRestart?: boolean;
   /** The device whose detail is open. */
   detail?: string;
   /** A way out was pressed and something would be lost: the confirmation. */
@@ -525,8 +527,8 @@ function DeviceDetail({ device, account, member, healthHistory, actions }: {
  * not in the App Store; there is no Android app, so an Android phone uses the web page from its
  * home screen; Avibe Desktop is downloaded from avibe.bot for Mac and Windows. One code at a time.
  */
-function AddDevice({ kind, host, account, inline = false, actions }: {
-  kind: AddKind; host: string; account?: string; inline?: boolean; actions: DevicesPageActions;
+function AddDevice({ kind, host, account, inline = false, restart = false, actions }: {
+  kind: AddKind; host: string; account?: string; inline?: boolean; restart?: boolean; actions: DevicesPageActions;
 }) {
   const { t } = useTranslation();
   const signIn = (withAccount: TranslationKey, plain: TranslationKey) => (account ? t(withAccount, { account }) : t(plain));
@@ -554,6 +556,9 @@ function AddDevice({ kind, host, account, inline = false, actions }: {
           { id: 'computer', label: t('devices.add.computer') },
         ]}
       />
+      {/* ui/design: settings/devices/empty-restart. A precondition, so first, above the code: only a quiet home left
+          unmoved at its start. */}
+      {restart && kind === 'iphone' && <p className="mt-4 text-[13px] font-medium leading-relaxed text-foreground">{t('errors.restart_to_link_phone')}</p>}
       <div className="mt-4 flex flex-col gap-5 md:flex-row md:items-start">
         {kind === 'computer' ? (
           <div className="flex shrink-0 flex-col gap-2 md:w-[132px]">
@@ -630,7 +635,7 @@ function UnlinkedHealthPanel({ items, canClear = false, onDisconnect, onClearHea
 
 export function DevicesPageView({
   reach, devices, list, activity = [], moreActivity, viewer = 'owner', operate = false, optimize, viewerAccount, bulk = null, unlinkedHealth = [],
-  healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, detail, confirm, busy, view = 'page', add, ...actions
+  healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, deviceChannelRestart = false, detail, confirm, busy, view = 'page', add, ...actions
 }: DevicesPageViewProps) {
   const { t, i18n } = useTranslation();
   // The notice about an address changed elsewhere sends the owner to binding again (and then
@@ -823,7 +828,7 @@ export function DevicesPageView({
         {on && onlyHost && (
           <div className={mine.length > 0 ? 'border-t border-border' : undefined}>
             <div className="px-5 pb-2 pt-4 text-[13px] font-semibold text-foreground">{t('devices.list.add')}</div>
-            <AddDevice inline kind={add ?? 'iphone'} host={reach.host} account={account} actions={actions} />
+            <AddDevice inline kind={add ?? 'iphone'} host={reach.host} account={account} restart={deviceChannelRestart} actions={actions} />
           </div>
         )}
         {/* Who else can get in, where the card asks about devices nobody recognises. Plain: the
@@ -895,7 +900,7 @@ export function DevicesPageView({
         </SettingsPanel>
       )}
 
-      {add && on && !onlyHost && <AddDevice kind={add} host={reach.host} account={account} actions={actions} />}
+      {add && on && !onlyHost && <AddDevice kind={add} host={reach.host} account={account} restart={deviceChannelRestart} actions={actions} />}
       {opened && !confirm && <DeviceDetail device={opened} account={account} member={!owner} healthHistory={healthHistory} actions={actions} />}
       {(opened && confirm === 'health-off' || unlinkedOpen) && (
         <Confirm title={t('devices.confirm.healthOffTitle')} body={t('devices.confirm.healthOffBody')} action={t('devices.confirm.healthOffAction')} {...confirmProps} />

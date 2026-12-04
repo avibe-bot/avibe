@@ -21,15 +21,16 @@ approval remains digest-specific, including released 28-tool versions.
 
 The release verifier keeps current prepared/packaged provenance pinned to the
 current manifest. When verifying a historical macOS driver-schema-2 or Windows
-inner-signed source-schema-5 sidecar whose profile differs, it requires the
-requested release tag to resolve locally to the caller's exact source commit
-and compares the complete profile with that
+inner-signed schema-5 / non-inner-signed schema-4 sidecar whose profile
+differs, it requires the requested release tag to resolve locally to the
+caller's exact source commit and compares the complete profile with that
 commit's source manifest. These two Git reads disable lazy fetching and object
 replacement for their own subprocesses. Missing local history refuses without fetching.
 This verifier-only compatibility path does not admit old profiles during
 preparation or recording, and does not bypass signature or asset-hash checks.
-Windows schema5 retains its complete patch-order/chain and installed-payload
-checks. Older non-inner-signed Windows records keep their original validation.
+Windows inner-signed schema-5 retains its complete patch-order/chain and
+installed-payload checks, and older non-inner-signed schema-4 records retain
+their original patched-driver validation.
 
 ## `avibe-macos-invoke-menu-v4`
 

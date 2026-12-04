@@ -16122,6 +16122,12 @@ def cmd_start(
     # the service and then waits for it to take the lock, and a Ctrl-C in that
     # wait left a live, reserved service that no rollback had been asked about.
     try:
+        from vibe import device_cutover_handoff
+        # Decide before spawn: the service may already be holding the registry
+        # writer by the time start_service returns. This never authorizes a stop.
+        # Keep the lazy import and preflight check outside the startup budget so
+        # startup_deadline begins immediately before start_service.
+        order_ui = device_cutover_handoff.pending_file_move_before_ui()
         service_kwargs = {
             "wait_for_ready": False,
             "start_info": service_start,
@@ -16133,10 +16139,6 @@ def cmd_start(
                 runtime.SERVICE_SLOW_START_TIMEOUT_SECONDS
                 if desktop_ready_timeout is None else desktop_ready_timeout
             )
-        from vibe import device_cutover_handoff
-        # Decide before spawn: the service may already be holding the registry
-        # writer by the time start_service returns. This never authorizes a stop.
-        order_ui = device_cutover_handoff.pending_file_move_before_ui()
         service_pid = runtime.start_service(**service_kwargs)
         started_service_pid = service_start.pid or service_pid
         service_reused = service_start.reused

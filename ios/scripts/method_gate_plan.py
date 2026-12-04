@@ -13,12 +13,13 @@ DATA = Path(__file__).resolve().parents[1] / 'ci'
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TARGETS = tuple(native.SCHEMES)
 IDENTIFIER = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
-SHARDS = {'rc': 4, 'optional-pr': 4}
+SHARDS = {'rc': 4, 'rc-drill': 4, 'optional-pr': 4}
 RC_BUCKETS = frozenset({'MAIN_PATH', 'BOUNDARY_CONFIRMED', 'BOUNDARY_PRESUMED'})
 RC_EXCLUDED_BUCKETS = frozenset({'RETAIN_NOT_AUTOMATIC', 'REMAINING_NIGHTLY_ONLY'})
 ALL_RC_BUCKETS = RC_BUCKETS | RC_EXCLUDED_BUCKETS
 MODE_EVENTS = {
     'rc': frozenset({'workflow_dispatch'}),
+    'rc-drill': frozenset({'workflow_dispatch'}),
     'optional-pr': frozenset({'workflow_dispatch'}),
 }
 DORMANT_FILE = 'dormant-feature-rc.tsv'

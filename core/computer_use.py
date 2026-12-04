@@ -38,7 +38,14 @@ COMPUTER_USE_SCHEMA_VERSION = 1
 # disables admission, JS and Settings without changing macOS or saved opt-in.
 COMPUTER_USE_WINDOWS_SCHEMA_VERSION = 1
 COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256 = (
-    "20bfe2c6c205c22e35465706736704f5f8effbab88a1e79357646f556d9a5cad"
+    "73bfd2054d93bbc57e8ee3a6bb99d5ddda0e25cc08a1d0713c5902eb599e9d15"
+)
+COMPUTER_USE_WINDOWS_APPROVED_TOOL_SNAPSHOT_SHA256 = frozenset(
+    {
+        COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256,
+        # Released Windows 29-tool snapshot with identical driver/tool surface.
+        "20bfe2c6c205c22e35465706736704f5f8effbab88a1e79357646f556d9a5cad",
+    }
 )
 COMPUTER_USE_STATE_DIR_ENV = "AVIBE_COMPUTER_USE_STATE_DIR"
 COMPUTER_USE_STATE_FILE = "computer-use.json"
@@ -94,6 +101,9 @@ COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS: Mapping[str, frozenset[str]] = {
         COMPUTER_USE_TOOL_NAMES
     ),
     COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256: frozenset(COMPUTER_USE_TOOL_NAMES),
+    "20bfe2c6c205c22e35465706736704f5f8effbab88a1e79357646f556d9a5cad": frozenset(
+        COMPUTER_USE_TOOL_NAMES
+    ),
     "f446154884a6ac3e3126c1d6ca4a886c8d1caea7f41449124a9ad5ca47e9c7fe": frozenset(
         COMPUTER_USE_TOOL_NAMES
     ),
@@ -634,7 +644,7 @@ def effective_computer_use_status(
             return ComputerUseStatus("unavailable", reason, state)
         if not _windows_private_artifact_is_safe(target):
             return ComputerUseStatus("unavailable", "state_unverified", state)
-        if state.tool_snapshot.sha256 != COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256:
+        if state.tool_snapshot.sha256 not in COMPUTER_USE_WINDOWS_APPROVED_TOOL_SNAPSHOT_SHA256:
             return ComputerUseStatus("unavailable", "snapshot_invalid", state)
     if not _snapshot_valid(state, checker):
         return ComputerUseStatus("unavailable", "snapshot_invalid", state)

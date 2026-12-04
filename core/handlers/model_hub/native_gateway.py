@@ -186,6 +186,7 @@ class NativeGateway:
                 source.id,
                 launch.source_identity,
                 route.launch,
+                route.engine_version,
                 route.model,
                 route.routed_model,
             )
@@ -395,6 +396,7 @@ class NativeGateway:
                 if (
                     route is None
                     or route.credential_ref != grant.credential_ref
+                    or route.engine_version != binding.engine_version
                     or route.launch != binding.engine_generation
                     or route.routed_model != binding.routed_model
                 ):
@@ -474,7 +476,7 @@ class NativeGateway:
                         raise NotSent
                     owned.callback(service.recovery.release, source.id, gen)
                 if work.ready is None:
-                    work.bind_ready(await wire.negotiate(work, await wire.dial(route), route.routed_model))
+                    work.bind_ready(await wire.negotiate(work, await wire.dial(route), route))
                 event_id = await wire.submit(work, body, work.ready, parent, before_write)
                 terminal.begin_attempt(
                     source_id=binding.source,

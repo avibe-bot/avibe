@@ -104,7 +104,7 @@ def test_mac_only_extension_preserves_every_released_digest_and_old_metadata() -
     windows_bytes = Path("desktop/cua-driver/tools-windows-v0.31.0.json").read_bytes()
     assert hashlib.sha256(windows_bytes).hexdigest() == (
         COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256
-    ) == "20bfe2c6c205c22e35465706736704f5f8effbab88a1e79357646f556d9a5cad"
+    ) == "73bfd2054d93bbc57e8ee3a6bb99d5ddda0e25cc08a1d0713c5902eb599e9d15"
     assert {tool["name"] for tool in json.loads(windows_bytes)["tools"]} == old_names
 
 

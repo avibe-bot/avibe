@@ -209,7 +209,7 @@ def test_rest_vault_settings_roundtrip():
     defaults = client.get("/api/vault/settings")
     saved = client.patch(
         "/api/vault/settings",
-        json={"unlock_window_seconds": 300, "strict_approvals": True, "last_grant_ttl": 900},
+        json={"unlock_window_seconds": 300, "strict_approvals": True, "last_grant_ttl": 1800},
         headers=csrf_headers(client),
     )
 
@@ -219,7 +219,7 @@ def test_rest_vault_settings_roundtrip():
     assert saved.get_json()["settings"] == {
         "unlock_window_seconds": 300,
         "strict_approvals": True,
-        "last_grant_ttl": 900,
+        "last_grant_ttl": 1800,
     }
     assert saved.get_json()["policy"]["windowSeconds"] == 300
     rejected = client.patch(
