@@ -154,6 +154,7 @@ export const devicesApi = {
   revokeHealth: async (id: string) => { await post(`/api/devices/${encodeURIComponent(id)}/health/revoke`); },
   revokeUnlinkedHealth: async (id: string) => { await post(`/api/devices/unlinked-health/${encodeURIComponent(id)}/revoke`); },
   clearHealth: async () => { await post('/api/devices/health/clear'); },
+  clearStorage: async () => { await post('/api/devices/storage/clear'); },
 
   startClaim: async (locale: string) => claimForm(await post('/api/remote-access/claims', { locale })),
   claim: async (id: string) => claimState(await get(`/api/remote-access/claims/${encodeURIComponent(id)}`)),

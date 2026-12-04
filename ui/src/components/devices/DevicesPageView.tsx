@@ -66,6 +66,7 @@ export type DevicesPageActions = {
   onSignOutOthers?: () => void;
   onDisconnectHealth?: (id: string) => void;
   onClearHealth?: () => void;
+  onClearStorage?: () => void;
   onConfirm?: () => void;
   onCancelConfirm?: () => void;
   onDismissNotice?: () => void;
@@ -122,7 +123,7 @@ export type DevicesPageViewProps = DevicesPageActions & {
   /** Something this page asked for did not happen, or its answer never arrived. `offFromAfar`:
    *  remote access was turned off from this remote device and no answer came back, which is what
    *  turning it off does. */
-  problem?: 'functionNeedsDevice' | 'failed' | 'clearFailed' | 'gone' | 'lost' | 'offFromAfar' | 'closedFromAfar' | 'restrictedFromAfar';
+  problem?: 'functionNeedsDevice' | 'failed' | 'storageClearFailed' | 'gone' | 'lost' | 'offFromAfar' | 'closedFromAfar' | 'restrictedFromAfar';
   /** The Owner only: origins an operator's declared reverse proxy lets in without a sign-in. */
   proxyAccess?: ProxyAccess;
   /** Present only while device features have waited >60 s on another program (`device_channel_wait`). */
@@ -148,7 +149,7 @@ const noop = () => undefined;
 const problemKeys = {
   functionNeedsDevice: 'devices.problem.functionNeedsDevice',
   failed: 'devices.problem.failed',
-  clearFailed: 'devices.problem.clearFailed',
+  storageClearFailed: 'devices.problem.storageClearFailed',
   gone: 'devices.problem.gone',
   lost: 'devices.problem.lost',
   offFromAfar: 'devices.problem.offFromAfar',
@@ -706,6 +707,11 @@ export function DevicesPageView({
     ? t('devices.confirm.turnOffBodyFrom', { from: t('devices.confirm.turnOffFrom', { device: selfName }), locked: lockedText, kept })
     : t('devices.confirm.turnOffBodyPlain', { locked: lockedText, kept });
   const unlinkedOpen = typeof confirm === 'object' ? unlinkedHealth.find((each) => each.id === confirm.unlinkedHealth) : undefined;
+  const unbinding = unbind?.state === 'unbinding';
+  // Hide the Health-only clear action while unlinking or while device storage is waiting/unusable
+  // (where POST /api/devices/health/clear answers 503 private_storage_unavailable).
+  const hideHealthClear = unbinding || deviceStorage?.state === 'waiting' || deviceStorage?.state === 'unusable';
+  const visibleHealthHistory = hideHealthClear ? undefined : healthHistory;
   const confirmProps = { busy, onConfirm: actions.onConfirm, onCancel: actions.onCancelConfirm };
   let bulkRow: ReactNode = null;
   if (bulk === 'other_sessions' && signedIn.length > 1) {
@@ -781,13 +787,13 @@ export function DevicesPageView({
           <KeptTail text={deviceStorage.next} />
         </Notice>
       )}
-      {deviceStorage?.state === 'unusable' && deviceStorage.next && (
+      {!unbinding && deviceStorage?.state === 'unusable' && deviceStorage.next && (
         /* ui/design: settings/devices/storage-unusable-phone */
         <Notice
           tone="warning"
           action={(
-            <Button variant="destructive-soft" size="sm" disabled={busy} onClick={actions.onClearHealth}>
-              {t('devices.health.clearAction')}
+            <Button variant="destructive-soft" size="sm" disabled={busy} onClick={actions.onClearStorage}>
+              {t('devices.storage.clearAction')}
             </Button>
           )}
         >
@@ -885,13 +891,13 @@ export function DevicesPageView({
       {unlinkedHealth.length > 0 && (
         <UnlinkedHealthPanel
           items={unlinkedHealth}
-          canClear={healthHistory !== undefined}
+          canClear={visibleHealthHistory !== undefined}
           onDisconnect={actions.onDisconnectHealth}
-          onClearHealth={healthHistory !== undefined ? actions.onClearHealth : undefined}
+          onClearHealth={visibleHealthHistory !== undefined ? actions.onClearHealth : undefined}
         />
       )}
 
-      {healthHistory === true && unlinkedHealth.length === 0 && !devices.some((each) => each.functions.some((fn) => fn.kind === 'health' && fn.on)) && (
+      {visibleHealthHistory === true && unlinkedHealth.length === 0 && !devices.some((each) => each.functions.some((fn) => fn.kind === 'health' && fn.on)) && (
         <SettingsPanel>
           <div className="flex flex-col gap-2 px-5 py-3 md:flex-row md:items-center md:gap-3.5">
             <div className="flex min-w-0 flex-1 items-center gap-3.5">
@@ -923,12 +929,15 @@ export function DevicesPageView({
       )}
 
       {add && on && !onlyHost && <AddDevice kind={add} host={reach.host} account={account} restart={deviceChannelRestart} actions={actions} />}
-      {opened && !confirm && <DeviceDetail device={opened} account={account} member={!owner} healthHistory={healthHistory} actions={actions} />}
+      {opened && !confirm && <DeviceDetail device={opened} account={account} member={!owner} healthHistory={visibleHealthHistory} actions={actions} />}
       {(opened && confirm === 'health-off' || unlinkedOpen) && (
         <Confirm title={t('devices.confirm.healthOffTitle')} body={t('devices.confirm.healthOffBody')} action={t('devices.confirm.healthOffAction')} {...confirmProps} />
       )}
       {confirm === 'health-clear' && (
         <Confirm title={t('devices.confirm.healthClearTitle')} body={t('devices.confirm.healthClearBody')} action={t('devices.confirm.healthClearAction')} {...confirmProps} />
+      )}
+      {confirm === 'storage-clear' && (
+        <Confirm title={t('devices.confirm.storageClearTitle')} body={t('devices.confirm.storageClearBody')} action={t('devices.confirm.storageClearAction')} {...confirmProps} />
       )}
       {confirm === 'turn-off' && (
         <Confirm title={t('devices.confirm.turnOffTitle')} body={turnOffBody} action={t('devices.confirm.turnOffAction')} {...confirmProps} />

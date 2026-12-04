@@ -97,7 +97,7 @@ export function DevicesPage() {
   const [add, setAdd] = useState<AddKind | undefined>();
   const [busy, setBusy] = useState(false);
   const [switching, setSwitching] = useState(false);
-  const [problem, setProblem] = useState<'functionNeedsDevice' | 'failed' | 'clearFailed' | 'gone' | 'lost' | 'offFromAfar' | 'closedFromAfar' | 'restrictedFromAfar' | undefined>();
+  const [problem, setProblem] = useState<'functionNeedsDevice' | 'failed' | 'storageClearFailed' | 'gone' | 'lost' | 'offFromAfar' | 'closedFromAfar' | 'restrictedFromAfar' | undefined>();
   // The callback's own refusal arrives as one allowlisted word in the address, read once here.
   const [returned] = useState(() => returnRefusal(location.search));
   // A bind-again started from the connection page comes back here (the claim's return is one
@@ -444,25 +444,40 @@ export function DevicesPage() {
       return void act(async () => { await api.revokeHealth(opened.id); });
     }
     if (confirm === 'health-clear') {
+      return void act(async () => {
+        await api.clearHealth();
+        setSnapshot((current) => ({
+          ...current,
+          healthHistory: false,
+          unlinkedHealth: [],
+          devices: current.devices.map((each) => ({
+            ...each,
+            functions: each.functions.filter((fn) => fn.kind !== 'health'),
+          })),
+        }));
+        showToast(t('devices.health.clearedToast'), 'success');
+      });
+    }
+    if (confirm === 'storage-clear') {
       return void (async () => {
         setBusy(true);
         setProblem(undefined);
         try {
-          await api.clearHealth();
+          await api.clearStorage();
           setSnapshot((current) => ({
             ...current,
             healthHistory: false,
             unlinkedHealth: [],
-            deviceStorage: current.deviceStorage?.state === 'unusable' ? { state: 'ready' } : current.deviceStorage,
+            deviceStorage: { state: 'ready' },
             devices: current.devices.map((each) => ({
               ...each,
               functions: each.functions.filter((fn) => fn.kind !== 'health'),
             })),
           }));
-          showToast(t('devices.health.clearedToast'), 'success');
+          showToast(t('devices.storage.clearedToast'), 'success');
         } catch (error) {
           if (error instanceof LostAnswer) setProblem('lost');
-          else setProblem('clearFailed');
+          else setProblem('storageClearFailed');
         } finally {
           if (alive.current) {
             setBusy(false);
@@ -588,6 +603,7 @@ export function DevicesPage() {
       onSignOutOthers={() => setConfirm(snapshot.bulk === 'all_remote' ? 'remove-all-remote' : 'remove-others')}
       onDisconnectHealth={(id) => setConfirm({ unlinkedHealth: id })}
       onClearHealth={() => setConfirm('health-clear')}
+      onClearStorage={() => setConfirm('storage-clear')}
       onConfirm={confirmed}
       onCancelConfirm={() => setConfirm(undefined)}
       onDismissNotice={() => { setProblem(undefined); }}
