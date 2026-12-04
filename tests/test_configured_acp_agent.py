@@ -12,10 +12,14 @@ from tests.helpers.antigravity_harness import FakeController, app_config, make_r
 from tests.helpers.fake_acp_server import fake_acp_server_command
 
 
+pytestmark = pytest.mark.usefixtures("configured_service_lock")
+BACKEND = "assistant-1234567890abcdef"
+
+
 def adapter(tmp_path, config=None):
     controller = FakeController(app_config(None))
     argv = tuple(fake_acp_server_command(state_file=tmp_path / "state.json", config=config))
-    return ConfiguredAcpAgent(controller, backend_id="acp-test", argv=argv), controller, argv
+    return ConfiguredAcpAgent(controller, backend_id=BACKEND, argv=argv), controller, argv
 
 
 def sessions(tmp_path):
@@ -127,7 +131,7 @@ async def test_remote_caller_is_session_stable_and_new_authority_reopens(tmp_pat
         after = json.loads(ctl.events("result")[-1][1])
         assert before["AVIBE_SESSION_ID"] == after["AVIBE_SESSION_ID"] == "ses_1"
         assert after["AVIBE_RUN_ID"] is None and after["AVIBE_CALLER_USER_ID"] is None
-        assert after["AVIBE_CALLER_BACKEND"] == "acp-test" and after["AVIBE_CALLER_REMOTE"] == "1"
+        assert after["AVIBE_CALLER_BACKEND"] == BACKEND and after["AVIBE_CALLER_REMOTE"] == "1"
         assert json.loads(before["AVIBE_CALLER_RESOURCE_CONTEXT"])["sub"] == "a"
         assert json.loads(after["AVIBE_CALLER_RESOURCE_CONTEXT"])["sub"] == "b"
     finally:
@@ -136,18 +140,21 @@ async def test_remote_caller_is_session_stable_and_new_authority_reopens(tmp_pat
 
 @pytest.mark.asyncio
 async def test_only_noncontinuable_native_receives_bounded_same_session_history(tmp_path, monkeypatch):
+    from config.paths import get_vibe_remote_dir
     from tests.test_session_backend_handoff import _seed_session
 
-    sid = _seed_session(tmp_path / "home", monkeypatch)
+    sid = _seed_session(get_vibe_remote_dir(), monkeypatch)
     agent, ctl, _ = adapter(tmp_path, {"agentCapabilities": {}})
     target = {
-        "agent_session_target": {"id": sid, "native_session_id": "previous", "agent_backend": "acp-test"},
+        "agent_session_target": {"id": sid, "native_session_id": "previous", "agent_backend": BACKEND},
         "delivery_id": "msg-2",
     }
     try:
         await agent.handle_message(make_request(message="new input", workdir=tmp_path, platform_specific=target))
+        results = ctl.events("result")
+        assert len(results) == 1 and not results[0][2].get("is_error"), results
         prompt = sessions(tmp_path)["sess-1"]["history"][0]["prompt"]
         assert "Done with the lexer" in prompt and "Keep the old CLI flags" not in prompt
-        assert prompt.endswith("new input") and len(ctl.events("result")) == 1
+        assert prompt.endswith("new input")
     finally:
         await agent.shutdown_runtime()

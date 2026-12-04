@@ -92,7 +92,7 @@ def test_desktop_debug_cache_round_trip(tmp_path, monkeypatch, layout, case):
         (profile / path).write_bytes(contents)
 
     monkeypatch.setenv('COPYFILE_DISABLE', '1')  # Exclude host filesystem xattrs from the fixture tar.
-    for key, value in {'RUNNER_TEMP': tmp_path, 'RUNNER_OS': 'fixture', 'RUNNER_ARCH': 'fixture',
+    for key, value in {'RUNNER_TEMP': tmp_path, 'RUNNER_OS': 'macOS', 'RUNNER_ARCH': 'ARM64',
                        'GITHUB_STEP_SUMMARY': tmp_path / 'summary', 'GITHUB_OUTPUT': tmp_path / 'output',
                        'GITHUB_REPOSITORY': 'example/repo'}.items():
         monkeypatch.setenv(key, str(value))
@@ -102,8 +102,9 @@ def test_desktop_debug_cache_round_trip(tmp_path, monkeypatch, layout, case):
     own = 550_000_000 if case == 'both limits' else 0
     other = 9_000_000_000 if case in {'repo full', 'both limits'} else 0
     sibling = 20_000_000
-    inventory.write_text(f'refs/heads/master\tdesktop-pr-debug-v1-fixture-x\t{own}\n'
-                         f'refs/heads/master\tdesktop-pr-debug-v1-sibling-y\t{sibling}\n'
+    digest = 'a' * 64
+    inventory.write_text(f'refs/heads/master\tdesktop-pr-debug-v1-macOS-ARM64-{digest}-1-1\t{own}\n'
+                         f'refs/heads/master\tdesktop-pr-debug-v1-Windows-X64-{digest}-1-1\t{sibling}\n'
                          f'refs/pull/1/merge\tother\t{other}\n')
     script = '''cargo() { [[ "$1" == metadata ]] && echo '{"packages":[]}'; }
     gh() { test "$1" = api && cat "$RUNNER_TEMP/inventory-fixture"; }
@@ -120,15 +121,12 @@ def test_desktop_debug_cache_round_trip(tmp_path, monkeypatch, layout, case):
     size = (tmp_path / 'desktop-debug-deps.tar.gz').stat().st_size
     assert size < len(noise)  # The whole tree cannot meet this fixture bound, even compressed.
     reason = {'repo full': 'repository-headroom', 'both limits': 'existing-host-entries,repository-headroom'}.get(case, 'fits')
-    line = (f'Desktop Cargo fixture/fixture: compressed_bytes={size} own_bytes={own} sibling_bytes={sibling} '
+    line = (f'Desktop Cargo macOS/ARM64: compressed_bytes={size} own_bytes={own} sibling_bytes={sibling} '
             f'used_bytes={own + sibling + other} sibling_reserve=530000000 headroom=800000000 '
             f'host_limit=550000000 repo_limit=10000000000 budget={reason}')
     assert line in result.stdout.splitlines() and line in (tmp_path / 'summary').read_text().splitlines()
-    if case == 'repo full':
+    if case in {'repo full', 'both limits'}:
         assert not (tmp_path / 'output').exists()
-        return
-    if case == 'both limits':
-        assert (tmp_path / 'output').read_text().splitlines() == [f'blocked_bytes={size}']
         return
     assert (tmp_path / 'output').read_text().splitlines() == ['fits=true']
     monkeypatch.chdir(consumer / steps['reuse'].get('working-directory', cwd))

@@ -55,12 +55,23 @@ const KNOWN_HTTP_ERROR_KEYS: ReadonlySet<string> = new Set<AssistantHttpErrorKey
 export class AssistantApiError extends Error {
   readonly status: number;
   readonly errorKey: AssistantHttpErrorKey | null;
+  readonly persisted: boolean;
+  readonly assistantId: string | null;
 
-  constructor(status: number, errorKey: AssistantHttpErrorKey | null) {
+  constructor(
+    status: number,
+    errorKey: AssistantHttpErrorKey | null,
+    options?: { persisted?: boolean; assistantId?: string | null },
+  ) {
     super(`Assistant request failed (${status})`);
     this.name = 'AssistantApiError';
     this.status = status;
     this.errorKey = errorKey;
+    this.persisted = options?.persisted === true;
+    this.assistantId =
+      typeof options?.assistantId === 'string' && options.assistantId.trim()
+        ? options.assistantId.trim()
+        : null;
   }
 }
 
@@ -127,15 +138,48 @@ export function assistantErrorKeyFrom(err: unknown): AssistantHttpErrorKey | nul
   return null;
 }
 
+export function isPersistedAssistantError(err: unknown): boolean {
+  if (err instanceof AssistantApiError) return err.persisted;
+  if (isRecord(err)) {
+    if (err.persisted === true) return true;
+    if ('payload' in err && isRecord(err.payload) && err.payload.persisted === true) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function persistedAssistantIdFrom(err: unknown): string | null {
+  if (err instanceof AssistantApiError) return err.assistantId;
+  if (isRecord(err)) {
+    const direct = typeof err.assistantId === 'string'
+      ? err.assistantId
+      : typeof err.id === 'string'
+        ? err.id
+        : '';
+    if (direct.trim()) return direct.trim();
+    if ('payload' in err && isRecord(err.payload) && typeof err.payload.id === 'string' && err.payload.id.trim()) {
+      return err.payload.id.trim();
+    }
+  }
+  return null;
+}
+
 export async function parseAssistantResponseError(response: Response): Promise<AssistantApiError> {
   let errorKey: AssistantHttpErrorKey | null = null;
+  let persisted = false;
+  let assistantId: string | null = null;
   try {
     const body = await response.json();
     errorKey = parseAssistantErrorKey(body);
+    if (isRecord(body)) {
+      persisted = body.persisted === true;
+      assistantId = typeof body.id === 'string' && body.id.trim() ? body.id.trim() : null;
+    }
   } catch {
     // Ignore empty or non-JSON error bodies so callers fall back cleanly.
   }
-  return new AssistantApiError(response.status, errorKey);
+  return new AssistantApiError(response.status, errorKey, { persisted, assistantId });
 }
 
 export async function mutateCustomAssistantJson<T>(

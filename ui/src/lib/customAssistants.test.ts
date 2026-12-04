@@ -3,8 +3,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   AssistantApiError,
   assistantErrorKeyFrom,
+  isPersistedAssistantError,
   mutateCustomAssistantJson,
   parseAssistantErrorKey,
+  persistedAssistantIdFrom,
   streamAssistantTrial,
 } from './customAssistants';
 
@@ -131,5 +133,40 @@ describe('customAssistants typed non-2xx error parsing', () => {
 
     const result = await streamAssistantTrial({ command: 'gemini --acp', message: 'Hi' });
     expect(result.error).toBe('connection_failed');
+  });
+
+  it('preserves persisted:true and id on 502/503 reconcile failures without leaking raw error keys', async () => {
+    mocks.apiFetch.mockResolvedValueOnce(
+      jsonResponse(503, {
+        ok: false,
+        persisted: true,
+        id: 'acp_kimi',
+        error: 'backend_ipc_unavailable',
+      }),
+    );
+
+    let caught: unknown;
+    try {
+      await mutateCustomAssistantJson('/api/settings/assistants', { method: 'POST', body: '{}' });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(AssistantApiError);
+    const apiErr = caught as AssistantApiError;
+    expect(apiErr.status).toBe(503);
+    expect(apiErr.errorKey).toBeNull();
+    expect(apiErr.persisted).toBe(true);
+    expect(apiErr.assistantId).toBe('acp_kimi');
+    expect(apiErr.message).not.toContain('backend_ipc_unavailable');
+    expect(isPersistedAssistantError(apiErr)).toBe(true);
+    expect(persistedAssistantIdFrom(apiErr)).toBe('acp_kimi');
+
+    // Non-persisted errors remain false / null.
+    const ordinary = new AssistantApiError(502, null);
+    expect(isPersistedAssistantError(ordinary)).toBe(false);
+    expect(persistedAssistantIdFrom(ordinary)).toBeNull();
+    expect(isPersistedAssistantError({ payload: { persisted: true, id: 'acp_goose' } })).toBe(true);
+    expect(persistedAssistantIdFrom({ payload: { persisted: true, id: 'acp_goose' } })).toBe('acp_goose');
   });
 });

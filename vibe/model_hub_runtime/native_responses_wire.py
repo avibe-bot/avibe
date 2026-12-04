@@ -14,6 +14,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
 from core.handlers.model_hub.async_owner import run_owned_in_thread
+from core.handlers.model_hub.native_error import ReceivedUpstreamError
 from core.handlers.model_hub.responses_sockets import AmbiguousWrite, CommittedResponse, NATIVE_PROTOCOL, NotSent
 
 
@@ -150,7 +151,13 @@ async def observe(work, event_id, ready: Ready, parent, emit, recheck):
             if frame["event_id"] != event_id:
                 raise ValueError
             kind = frame["type"]
+            if kind == "native.upstream_error":
+                if terminal is not None or set(frame) != {"type", "event_id", "status", "code", "message"}:
+                    raise ValueError
+                return ReceivedUpstreamError.read(frame)
             if kind == "native.rejected":
+                if set(frame) != {"type", "event_id", "disposition"}:
+                    raise ValueError
                 reason = frame["disposition"]
                 if not visible and (reason == "not_sent" or (reason == "parent_rejected" and parent is not None)):
                     return {"disposition": reason, **({"require_fresh_grant": True} if reason == "not_sent" else {})}

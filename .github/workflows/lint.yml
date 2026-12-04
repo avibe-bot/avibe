@@ -62,13 +62,36 @@ jobs:
           python -m pip install --disable-pip-version-check pytest==9.0.3
           python -m pytest --noconftest -p no:cacheprovider -c /dev/null -q tests/test_repository_guidance.py
 
+  desktop-cache-maintenance:
+    if: github.repository == 'avibe-bot/avibe' && github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    permissions:
+      contents: read
+      actions: write
+    outputs:
+      ready: ${{ steps.retire.outcome == 'success' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: retire
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/ci_desktop_debug_room.py
+
   desktop-shell:
-    needs: changes
+    needs: [changes, desktop-cache-maintenance]
     permissions:
       contents: read
       actions: read  # post-merge cache inventory; no cache-management writes
-    if: fromJSON(needs.changes.outputs.dispatch_jobs)['desktop-shell'] == 'run'
+    # Maintenance is optional; a failed or skipped cleanup must not skip validation.
+    if: "!cancelled() && needs.changes.result == 'success' && fromJSON(needs.changes.outputs.dispatch_jobs)['desktop-shell'] == 'run'"
     uses: ./.github/workflows/desktop-shell.yml
+    with:
+      cache-maintained: ${{ needs.desktop-cache-maintenance.outputs.ready == 'true' }}
 
   manifest-consistency:
     needs: changes
@@ -1627,6 +1650,9 @@ jobs:
           tests/agent_core/tools/test_file_kinds.py tests/agent_core/tools/test_normalize.py
           tests/agent_core/tools/test_args.py tests/agent_core/tools/test_database_file_reads.py
           tests/test_file_browser_backend.py::test_entry_ops_handle_cyclic_symlink
+
+      - name: Verify configured ACP ownership across service lifetimes
+        run: python -m pytest -q -ra tests/test_configured_child_owner.py
 
       - name: Verify Vibey's tool lines
         run: python -m pytest -q -ra tests/test_vibey_agent.py -k relative_tool_path

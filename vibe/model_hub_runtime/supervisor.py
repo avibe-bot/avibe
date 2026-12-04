@@ -42,7 +42,7 @@ from vibe.model_hub_runtime.config import (
 )
 from vibe.model_hub_runtime.environment import engine_subprocess_environment
 from vibe.model_hub_runtime.installer import EngineRuntimeManager
-from vibe.model_hub_runtime.native_responses_projection import NativeRoute, projected_sources
+from vibe.model_hub_runtime.native_responses_projection import NativeRoute, eligible_source, instance_opted_in
 from vibe.model_hub_runtime.state import EngineStateContentError, EngineStateStore, SourceRecord
 
 
@@ -143,6 +143,9 @@ class EngineSupervisor:
         # Monotonic time of the last full health check the running engine passed.
         self._verified_at: float | None = None
         self._record_os_errno: int | None = None
+        # Keep each instance's policy fixed across its render, route checks and outstanding turns.
+        # The next service start samples the owner marker again; ordinary requests never stat files for it.
+        self._native_opt_in = instance_opted_in()
         self._config_generation = 0
         self._native_launch = ""
         self._config_loss_reported = False
@@ -438,12 +441,18 @@ class EngineSupervisor:
             state_store=self.state_store,
             generation=generation,
             engine_version=managed.get("version"),
-            native_sources=self._native_projection(sources),
+            native_responses=self.native_responses_enabled,
         )
 
-    def _native_projection(self, sources):
-        manifest = self._generation.manifest_sha256 if self._generation is not None else None
-        return projected_sources(manifest, sources)
+    @property
+    def native_responses_opted_in(self) -> bool:
+        return self._native_opt_in
+
+    @property
+    def native_responses_enabled(self) -> bool:
+        # Require the actual managed engine generation. No version or manifest grants support.
+        generation = self._generation
+        return self._native_opt_in and generation is not None and bool(generation.manifest_sha256)
 
     def native_route_current(self, route: NativeRoute) -> bool:
         """Non-waiting generation fence for the event-loop handoff after an off-thread snapshot.
@@ -462,10 +471,10 @@ class EngineSupervisor:
     def native_route(self, source_id: str, model: str) -> NativeRoute | None:
         """Snapshot only: do not start or probe an old/stopped engine to discover capability."""
         with self._lock:
-            if not self._native_launch or not self._is_running_locked() or self._connection is None:
+            if not self.native_responses_enabled or not self._native_launch or not self._is_running_locked() or self._connection is None:
                 return None
             source = self.state_store.get_source(source_id)
-            if source is None or not self._native_projection([source]):
+            if source is None or not eligible_source(source):
                 return None
             if (model not in (*source.model_ids, *source.route_model_ids)
                     or self.state_store.credential_metadata(source.credential_ref).get("kind") != "api_key"):
@@ -630,7 +639,7 @@ class EngineSupervisor:
             state_store=self.state_store,
             generation=self._next_generation_locked(),
             engine_version=managed.get("version"),
-            native_sources=self._native_projection(sources),
+            native_responses=self.native_responses_enabled,
         )
         connection = EngineConnection(
             base_url=f"http://127.0.0.1:{port}",

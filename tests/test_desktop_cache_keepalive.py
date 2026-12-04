@@ -336,7 +336,7 @@ def test_pr_shell_cache_is_restore_only_and_cannot_create_pr_entries():
     steps = shell['jobs']['shell']['steps']
     ids = {s['id']: s for s in steps if 'id' in s}
     assert ids['reuse']['if'] == "steps.cargo-read.outputs.cache-hit == 'true'"
-    assert ids['cargo-size']['if'] == "github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.trusted.outputs.fresh != 'true'"
+    assert ids['cargo-size']['if'] == "github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.trusted.outputs.fresh != 'true' && inputs.cache-maintained"
     assert save['with']['key'] == '${{ steps.cargo-key.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}'
     assert save['if'] == "github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.cargo-size.outputs.fits == 'true'"
 

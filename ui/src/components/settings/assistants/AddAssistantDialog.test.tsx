@@ -33,6 +33,7 @@ const renderDialog = (props: Partial<React.ComponentProps<typeof AddAssistantDia
         onClose={props.onClose ?? vi.fn()}
         onSaved={props.onSaved ?? vi.fn()}
         onRemoved={props.onRemoved}
+        onRefresh={props.onRefresh}
         assistant={props.assistant ?? null}
       />
     </I18nextProvider>,
@@ -583,5 +584,96 @@ describe('AddAssistantDialog', () => {
     await waitFor(() => {
       expect(mocks.showToast).toHaveBeenCalledWith('Save failed', 'error');
     });
+  });
+
+  it('closes create, refreshes listing, and warns without claiming runtime apply when persisted:true', async () => {
+    mocks.api.trialCustomAssistant.mockResolvedValue({
+      can_converse: true,
+      can_resume: true,
+      offers_models: true,
+      sign_in: 'usable',
+      error: null,
+      command_name: null,
+      reply: 'Hi',
+      duration_ms: 200,
+      trial_id: 'trl_persisted_create',
+    });
+    mocks.api.createCustomAssistant.mockRejectedValueOnce(
+      new AssistantApiError(502, null, { persisted: true, assistantId: 'acp_gemini_cli' }),
+    );
+    const onRefresh = vi.fn();
+    const onClose = vi.fn();
+    const onSaved = vi.fn();
+    renderDialog({ onRefresh, onClose, onSaved });
+    const dialog = screen.getByRole('dialog');
+
+    fireEvent.click(dialog.querySelector('[data-preset-id="gemini"]') as HTMLButtonElement);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Test connection' }));
+    fireEvent.click(await within(dialog).findByRole('button', { name: 'Save' }));
+
+    await waitFor(() => {
+      expect(onRefresh).toHaveBeenCalledTimes(1);
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+    expect(onSaved).not.toHaveBeenCalled();
+    expect(mocks.api.createCustomAssistant).toHaveBeenCalledTimes(1);
+    expect(mocks.showToast).toHaveBeenCalledWith(
+      "Saved, but Avibe couldn't apply the change to the running service yet.",
+      'error',
+    );
+  });
+
+  it('closes edit and remove, refreshes listing, and warns without claiming runtime apply when persisted:true', async () => {
+    const existing: CustomAssistant = {
+      id: 'acp_gemini_cli',
+      name: 'Gemini CLI',
+      command: 'gemini --acp',
+      enabled: true,
+      capabilities: { can_resume: true, offers_models: true },
+    };
+
+    // Edit rename with persisted:true 503.
+    mocks.api.updateCustomAssistant.mockRejectedValueOnce(
+      new AssistantApiError(503, null, { persisted: true, assistantId: 'acp_gemini_cli' }),
+    );
+    const onRefresh = vi.fn();
+    const onCloseEdit = vi.fn();
+    renderDialog({ assistant: existing, onRefresh, onClose: onCloseEdit });
+    const editDialog = screen.getByRole('dialog');
+    fireEvent.change(within(editDialog).getByLabelText('Assistant name'), { target: { value: 'My Gemini' } });
+    fireEvent.click(within(editDialog).getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => {
+      expect(onRefresh).toHaveBeenCalledTimes(1);
+      expect(onCloseEdit).toHaveBeenCalledTimes(1);
+    });
+    expect(mocks.showToast).toHaveBeenCalledWith(
+      "Saved, but Avibe couldn't apply the change to the running service yet.",
+      'error',
+    );
+
+    cleanup();
+    mocks.showToast.mockClear();
+
+    // Remove with persisted:true 503 refreshes listing and closes dialog.
+    mocks.api.removeCustomAssistant.mockRejectedValueOnce(
+      new AssistantApiError(503, null, { persisted: true, assistantId: 'acp_gemini_cli' }),
+    );
+    const onRefreshRemove = vi.fn();
+    const onCloseRemove = vi.fn();
+    renderDialog({ assistant: existing, onRefresh: onRefreshRemove, onClose: onCloseRemove });
+    const removeDialog = screen.getByRole('dialog');
+    fireEvent.click(within(removeDialog).getByRole('button', { name: 'Remove assistant' }));
+    const confirmButtons = within(removeDialog).getAllByRole('button', { name: 'Remove assistant' });
+    fireEvent.click(confirmButtons[confirmButtons.length - 1]);
+
+    await waitFor(() => {
+      expect(onRefreshRemove).toHaveBeenCalledTimes(1);
+      expect(onCloseRemove).toHaveBeenCalledTimes(1);
+    });
+    expect(mocks.showToast).toHaveBeenCalledWith(
+      "Saved, but Avibe couldn't apply the change to the running service yet.",
+      'error',
+    );
   });
 });

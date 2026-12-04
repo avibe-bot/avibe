@@ -22,6 +22,9 @@ from tests.helpers.antigravity_harness import FakeController, app_config, make_r
 from tests.helpers.fake_acp_server import fake_acp_server_command
 
 
+pytestmark = pytest.mark.usefixtures("configured_service_lock")
+
+
 @pytest.mark.asyncio
 async def test_live_registry_owns_launch_edit_and_retirement(tmp_path):
     engine = get_cached_sqlite_engine(paths.get_sqlite_state_path())
@@ -141,6 +144,8 @@ async def test_teardown_joins_all_owned_peers_before_return(tmp_path, monkeypatc
         with pytest.raises(asyncio.CancelledError):
             await closing
 
+        receipt_dir = paths.get_state_dir() / "configured-acp-children"
+        assert len(list(receipt_dir.rglob("*.json"))) == 4
         if controller_stop:
             controller = Controller.__new__(Controller)
             controller._loop = asyncio.get_running_loop()
@@ -160,6 +165,7 @@ async def test_teardown_joins_all_owned_peers_before_return(tmp_path, monkeypatc
         assert not operation.done()
         release.set()
         await asyncio.wait_for(others_finished.wait(), 8)
+        assert len(list(receipt_dir.rglob("*.json"))) == 1
         assert not operation.done()
         finish_first.set()
         result = await asyncio.wait_for(asyncio.shield(operation), configured.CONTROLLER_SHUTDOWN_SECONDS)
@@ -168,6 +174,7 @@ async def test_teardown_joins_all_owned_peers_before_return(tmp_path, monkeypatc
         else:
             assert result["states"] == {first: "disabled"}
         assert not any(psutil.pid_exists(pid) for pid in pids)
+        assert not list(receipt_dir.rglob("*.json"))
     finally:
         release.set()
         finish_first.set()

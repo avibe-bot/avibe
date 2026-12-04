@@ -1,4 +1,4 @@
-"""Reconstruct a native request's principal and conversation cut from the owning Delivery, not HTTP."""
+"""Bind a native request to the instance's live Session, claimed Turn and conversation cut."""
 
 from __future__ import annotations
 
@@ -21,18 +21,48 @@ class TurnWitness:
     session: str
     turn: str
     delivery: str
-    platform: str
-    actor: str
+    input_provenance: str  # Consistency of this Turn's Delivery across materialization; never part of the socket key.
     cut: str
     predecessor: str | None
+    first_bind_cut: str | None = None  # Expected transition only; never a cut authorized for a send.
+
+    @property
+    def input_owner(self) -> tuple[str, str, str, str]:
+        """The live Turn's input authority, independent of the context it may have edited."""
+        return self.session, self.turn, self.delivery, self.input_provenance
 
 
-def read_witness(session: str, turn: str, delivery: str, platform: str, actor: str) -> TurnWitness | None:
-    """Both launch (claimed snapshot) and request (materialized input) must name the same initiating actor.
+def _input_provenance(conn, session, origin):
+    """Check the authority recorded on this input, including a queued Harness input."""
+    metadata = json.loads(origin["metadata_json"])
+    if not isinstance(metadata, dict):
+        return None
+    platform, actor = origin["platform"], origin["author_id"]
+    remote = platform == "avibe" and isinstance(actor, str) and actor.startswith("remote:")
+    provenance = deliveries.scheduled_delivery_provenance({"source": origin["source"], "metadata": metadata})
+    nested = provenance["platform_specific"].get("message_metadata") if provenance else None
+    key = RESOURCE_USER_CONTEXT_METADATA_KEY
+    snapshots = [m[key] for m in (metadata, nested) if isinstance(m, dict) and key in m]
+    if snapshots:
+        snapshot = snapshots[0]
+        if (not isinstance(snapshot, dict) or any(other != snapshot for other in snapshots[1:])
+                or (remote and (not snapshot.get("sub") or actor != "remote:" + str(snapshot["sub"])))):
+            return None
+        context = resource_user_context_from_metadata({key: snapshot})
+        if context is None:
+            return None
+        require_session_turn_authority(conn, session, authorization_context=context)
+    elif remote:
+        return None  # Never substitute local authority for a recorded remote actor.
+    elif platform == "avibe" and actor == "workbench":
+        require_session_turn_authority(conn, session)
+    facts = (origin["scope_id"], origin["source"], platform, origin["author"], origin["type"], actor, snapshots[:1])
+    return hashlib.sha256(json.dumps(facts, sort_keys=True).encode()).hexdigest()
 
-    Never guess at synthetic/delegated provenance. An unproved case simply retains full HTTP.
-    """
-    if not all(isinstance(v, str) and 0 < len(v) <= 512 for v in (session, turn, delivery, platform, actor)):
+
+def read_witness(session: str, turn: str, delivery: str, require_materialized: bool = False) -> TurnWitness | None:
+    """Admission belongs to the instance's dispatched Turn, not the producer of its input."""
+    if not all(isinstance(v, str) and 0 < len(v) <= 512 for v in (session, turn, delivery)):
         return None
     t, s, d, m, e = session_turns.c, agent_sessions.c, message_deliveries.c, messages.c, agent_events.c
     try:
@@ -69,12 +99,12 @@ def read_witness(session: str, turn: str, delivery: str, platform: str, actor: s
                 .mappings()
                 .first()
             )
-            if row is None:
+            if row is None or (require_materialized and not row["message_id"]):
                 return None
             if row["message_id"]:
                 origin = (
                     conn.execute(
-                        select(m.platform, m.author, m.type, m.author_id, m.scope_id, m.metadata_json).where(
+                        select(m.session_id, m.platform, m.author, m.type, m.author_id, m.scope_id, m.source, m.metadata_json).where(
                             m.id == row["message_id"], m.session_id == session
                         )
                     )
@@ -83,33 +113,14 @@ def read_witness(session: str, turn: str, delivery: str, platform: str, actor: s
                 )
             else:
                 origin = deliveries._verified_snapshot(dict(row))
-            if (
-                not origin
-                or origin["author"] != "user"
-                or origin["type"] != "user"
-                or origin["platform"] != platform
-                or origin["author_id"] != actor
-                or origin["scope_id"] != row["scope_id"]
-            ):
+            if not origin or origin["session_id"] != session or origin["scope_id"] != row["scope_id"]:
                 return None
-            if platform == "avibe":
-                context = None
-                if actor.startswith("remote:"):
-                    metadata = json.loads(origin["metadata_json"])
-                    snapshot = metadata.get(RESOURCE_USER_CONTEXT_METADATA_KEY)
-                    if not isinstance(snapshot, dict) or actor != "remote:" + str(snapshot.get("sub") or ""):
-                        return None
-                    context = resource_user_context_from_metadata(metadata)
-                    if context is None:
-                        return None
-                elif actor != "workbench":
-                    return None
-                require_session_turn_authority(conn, session, authorization_context=context)
-            elif platform not in {"slack", "discord", "telegram", "feishu", "wechat"} or not row["scope_id"]:
+            input_provenance = _input_provenance(conn, session, origin)
+            if input_provenance is None:
                 return None
-            cut = [session, row["scope_id"], row["session_anchor"], row["native_session_id"]]
+            boundaries = []
             for kind in ("context_edit", "context_compaction"):
-                cut.append(
+                boundaries.append(
                     conn.scalar(
                         select(e.id)
                         .where(e.session_id == session, e.event_type == kind, e.context_seq.is_not(None))
@@ -123,14 +134,19 @@ def read_witness(session: str, turn: str, delivery: str, platform: str, actor: s
                 .order_by(t.created_at.desc(), t.id.desc())
                 .limit(1)
             ).first()
+
+            def cut(native_id):
+                parts = [session, row["scope_id"], row["session_anchor"], native_id, *boundaries]
+                return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+
             return TurnWitness(
                 session,
                 turn,
                 delivery,
-                platform,
-                actor,
-                hashlib.sha256(json.dumps(cut).encode()).hexdigest(),
+                input_provenance,
+                cut(row["native_session_id"]),
                 prior.id if prior and prior.terminal_outcome == "completed" else None,
+                cut(session) if not row["native_session_id"] else None,
             )
     except (LookupError, PermissionError, ValueError, TypeError, RuntimeError, SQLAlchemyError, OSError):
         return None
