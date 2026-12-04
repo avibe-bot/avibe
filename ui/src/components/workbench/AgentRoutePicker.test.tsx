@@ -40,7 +40,8 @@ let hubMode: 'hub' | 'direct' = 'direct';
 // Whether the next catalog read finds Model Hub unreadable (the native list, marked unread).
 let hubUnread = false;
 // When set, the test drives the real direct assistant_trial catalog reader end to end.
-let directTrialPayload: PickerAgentCatalog | null = null;
+// `undefined` uses the default stub; `null` simulates a transient unread catalog response.
+let directTrialPayload: PickerAgentCatalog | null | undefined = undefined;
 const updateHomePreferences = vi.fn().mockResolvedValue({
   setup_later_on: null,
   setup_not_needed: [],
@@ -49,7 +50,7 @@ const updateHomePreferences = vi.fn().mockResolvedValue({
 });
 const API = {
   readModelHubAgentCatalogForModelPicker: (backend: string) =>
-    Promise.resolve(directTrialPayload ?? { backend, mode: hubMode }),
+    Promise.resolve(directTrialPayload !== undefined ? directTrialPayload : { backend, mode: hubMode }),
   updateHomePreferences,
 };
 vi.mock('../../context/ApiContext', async (importOriginal) => ({
@@ -95,7 +96,7 @@ vi.mock('../../lib/backendModels', async (importOriginal) => {
       onInitialError?: () => void,
     ) => {
       catalogReads += 1;
-      if (directTrialPayload !== null) {
+      if (directTrialPayload !== undefined) {
         return actual.loadBackendModelsWithRefresh(
           api as Parameters<typeof actual.loadBackendModelsWithRefresh>[0],
           backend,
@@ -243,7 +244,7 @@ describe('AgentRoutePicker', () => {
     sourceNames = null;
     hubMode = 'direct';
     hubUnread = false;
-    directTrialPayload = null;
+    directTrialPayload = undefined;
     catalogReads = 0;
     deferReads = false;
     pendingReads.length = 0;
@@ -1310,7 +1311,7 @@ describe('AgentRoutePicker direct assistant_trial catalog', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     cleanup();
-    directTrialPayload = null;
+    directTrialPayload = undefined;
     catalogReads = 0;
   });
 
@@ -1435,5 +1436,126 @@ describe('AgentRoutePicker direct assistant_trial catalog', () => {
     expect(screen.queryByText('chat.picker.noModels')).toBeNull();
     expect(screen.queryByRole('radiogroup', { name: 'chat.picker.effort' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'chat.picker.addModel' })).toBeNull();
+  });
+
+  it('resolves direct assistant_trial efforts against the inherited Agent model when session model is unset', async () => {
+    directTrialPayload = {
+      backend: 'acp_kimi',
+      mode: 'direct',
+      source: 'assistant_trial',
+      catalog_models: [
+        { id: 'kimi-k2', display_name: 'Kimi K2', reasoning_efforts: ['low', 'high'], routeable: true },
+        { id: 'kimi-lite', display_name: 'Kimi Lite', reasoning_efforts: [], routeable: true },
+      ],
+    };
+    const customAgent = agent({
+      id: 'agt_acp_kimi',
+      name: 'acp_kimi',
+      display_name: 'acp_kimi',
+      backend: 'acp_kimi',
+      backend_display_name: 'Kimi',
+      backend_capabilities: { can_resume: true, offers_models: true },
+      model: 'kimi-k2',
+      reasoning_effort: null,
+    });
+    const onChange = vi.fn();
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter>
+        <AgentRoutePicker
+          presentation="compact"
+          agentLocked
+          value={{
+            agent_name: 'acp_kimi',
+            agent_id: 'agt_acp_kimi',
+            agent_backend: 'acp_kimi',
+            agent_variant: 'acp_kimi',
+            model: null,
+            reasoning_effort: null,
+          }}
+          agents={[customAgent]}
+          onChange={onChange}
+        />
+      </MemoryRouter>,
+    );
+
+    await user.click(await screen.findByRole('button', { name: /Kimi K2/ }));
+    const dialog = await screen.findByRole('dialog');
+    expect(await within(dialog).findByRole('radio', { name: 'chat.picker.effortOptions.low' })).toBeTruthy();
+    expect(within(dialog).getByRole('radio', { name: 'chat.picker.effortOptions.high' })).toBeTruthy();
+    expect(within(dialog).queryByRole('radio', { name: 'chat.picker.effortOptions.medium' })).toBeNull();
+
+    await user.click(within(dialog).getByRole('radio', { name: 'chat.picker.effortOptions.low' }));
+    expect(onChange).toHaveBeenCalledWith({ reasoning_effort: 'low' });
+  });
+
+  it('preserves the last direct assistant_trial catalog on a transient unread failure and retries on next open', async () => {
+    const initialCatalog: PickerAgentCatalog = {
+      backend: 'acp_kimi',
+      mode: 'direct',
+      source: 'assistant_trial',
+      catalog_models: [
+        { id: 'kimi-k2', display_name: 'Kimi K2', reasoning_efforts: ['low', 'high'], routeable: true },
+      ],
+    };
+    directTrialPayload = initialCatalog;
+    const customAgent = agent({
+      id: 'agt_acp_kimi',
+      name: 'acp_kimi',
+      display_name: 'acp_kimi',
+      backend: 'acp_kimi',
+      backend_display_name: 'Kimi',
+      backend_capabilities: { can_resume: true, offers_models: true },
+      model: 'kimi-k2',
+      reasoning_effort: null,
+    });
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter>
+        <AgentRoutePicker
+          presentation="compact"
+          value={{
+            agent_name: 'acp_kimi',
+            agent_id: 'agt_acp_kimi',
+            agent_backend: 'acp_kimi',
+            agent_variant: 'acp_kimi',
+            model: 'kimi-k2',
+            reasoning_effort: null,
+          }}
+          agents={[customAgent]}
+          onChange={vi.fn()}
+        />
+      </MemoryRouter>,
+    );
+
+    // First open loads the persisted direct trial catalog.
+    await user.click(await screen.findByRole('button', { name: /Kimi/ }));
+    let dialog = await screen.findByRole('dialog');
+    expect(await within(dialog).findByRole('button', { name: /Kimi K2/ })).toBeTruthy();
+    expect(within(dialog).getByRole('radio', { name: 'chat.picker.effortOptions.high' })).toBeTruthy();
+    await user.keyboard('{Escape}');
+
+    // Second open encounters a transient read failure (agent === null -> hubUnread).
+    directTrialPayload = null;
+    await user.click(screen.getByRole('button', { name: /Kimi/ }));
+    dialog = await screen.findByRole('dialog');
+    expect(await within(dialog).findByRole('button', { name: /Kimi K2/ })).toBeTruthy();
+    expect(within(dialog).getByRole('radio', { name: 'chat.picker.effortOptions.high' })).toBeTruthy();
+    expect(within(dialog).queryByRole('radio', { name: 'chat.picker.effortOptions.medium' })).toBeNull();
+    await user.keyboard('{Escape}');
+
+    // Third open retries and picks up an updated persisted catalog.
+    directTrialPayload = {
+      backend: 'acp_kimi',
+      mode: 'direct',
+      source: 'assistant_trial',
+      catalog_models: [
+        { id: 'kimi-k2', display_name: 'Kimi K2', reasoning_efforts: ['low', 'high'], routeable: true },
+        { id: 'kimi-k3', display_name: 'Kimi K3', reasoning_efforts: ['xhigh'], routeable: true },
+      ],
+    };
+    await user.click(screen.getByRole('button', { name: /Kimi/ }));
+    dialog = await screen.findByRole('dialog');
+    expect(await within(dialog).findByRole('button', { name: /Kimi K3/ })).toBeTruthy();
   });
 });

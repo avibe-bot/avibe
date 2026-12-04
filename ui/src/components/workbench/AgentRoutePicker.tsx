@@ -195,6 +195,9 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
   // Backends whose catalog Model Hub answered: their effort menus are read on
   // every open, even after one open fell back to the native list.
   const hubBackendsRef = useRef<Set<string>>(new Set());
+  // Backends whose catalog came from a Direct custom-assistant trial: re-read
+  // on every open, and preserve the last authoritative answer across unread failures.
+  const directTrialBackendsRef = useRef<Set<string>>(new Set());
   const surfaceActive = useRouteSurfaceActive();
   const [loadingModels, setLoadingModels] = useState(false);
   // Free-text filter for the model column — long backends (OpenCode) list dozens.
@@ -341,6 +344,7 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
     if (surfaceActive) return;
     loadedModelBackendsRef.current.clear();
     hubBackendsRef.current.clear();
+    directTrialBackendsRef.current.clear();
     setModelsByBackend({});
     setModelLabelsByBackend({});
     setReasoningByBackend({});
@@ -376,16 +380,25 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
       (result) => {
         const { models, modelLabels, reasoningOptions, effortMenus, catalogRefreshPending, catalogSource } = result;
         const knownHub = hubBackendsRef.current.has(backend);
-        // A Hub answer marks the backend as Hub, a confirmed Direct one unmarks it
-        // (back to the per-mount Direct cache); an unread Hub changes neither.
-        if (effortMenus !== undefined) hubBackendsRef.current.add(backend);
-        else if (!result.hubUnread) hubBackendsRef.current.delete(backend);
+        const knownDirectTrial = directTrialBackendsRef.current.has(backend);
+        // A Hub or direct trial answer marks its backend; a confirmed non-trial Direct
+        // answer clears both; an unread failure (`hubUnread`) preserves the last known kind.
+        if (effortMenus !== undefined) {
+          hubBackendsRef.current.add(backend);
+          directTrialBackendsRef.current.delete(backend);
+        } else if (catalogSource === 'assistant_trial') {
+          directTrialBackendsRef.current.add(backend);
+          hubBackendsRef.current.delete(backend);
+        } else if (!result.hubUnread) {
+          hubBackendsRef.current.delete(backend);
+          directTrialBackendsRef.current.delete(backend);
+        }
         reloadOnNextOpen = Boolean(catalogRefreshPending)
           || hubBackendsRef.current.has(backend)
-          || catalogSource === 'assistant_trial';
+          || directTrialBackendsRef.current.has(backend);
         setLoadingModels(false);
-        // A transient Hub failure answers with the native list: the last Hub answer stands.
-        if (!supersedesHubAnswer(result, knownHub)) return;
+        // A transient failure returns the native fallback: the last Hub or trial answer stands.
+        if (!supersedesHubAnswer(result, knownHub || knownDirectTrial)) return;
         setReasoningByBackend((prev) => ({ ...prev, [backend]: reasoningOptions ?? {} }));
         setEffortMenusByBackend((prev) => ({ ...prev, [backend]: effortMenus ?? {} }));
         setCatalogSourceByBackend((prev) => ({ ...prev, [backend]: catalogSource }));
@@ -400,15 +413,17 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
       },
       () => {
         loadedBackends.delete(backend);
-        setModelsByBackend((prev) => ({ ...prev, [backend]: [] }));
-        setCatalogSourceByBackend((prev) => {
-          if (!Object.prototype.hasOwnProperty.call(prev, backend)) return prev;
-          const next = { ...prev };
-          delete next[backend];
-          return next;
-        });
-        // No catalog to consult: the backend's own ladder, as for any unknown model.
-        setReasoningByBackend((prev) => ({ ...prev, [backend]: prev[backend] ?? {} }));
+        if (!directTrialBackendsRef.current.has(backend)) {
+          setModelsByBackend((prev) => ({ ...prev, [backend]: [] }));
+          setCatalogSourceByBackend((prev) => {
+            if (!Object.prototype.hasOwnProperty.call(prev, backend)) return prev;
+            const next = { ...prev };
+            delete next[backend];
+            return next;
+          });
+          // No catalog to consult: the backend's own ladder, as for any unknown model.
+          setReasoningByBackend((prev) => ({ ...prev, [backend]: prev[backend] ?? {} }));
+        }
         setLoadingModels(false);
       },
     );
@@ -460,16 +475,20 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
   // fallback ladder could offer an effort the current model rejects, so the
   // column waits with the model column instead.
   const catalogAnswered = Object.prototype.hasOwnProperty.call(reasoningByBackend, backend);
+  // For a direct assistant_trial catalog, resolve efforts against the inherited
+  // Agent model when the session has no explicit model override (including locked
+  // Bot routes), while keeping empty options when neither supplies a model.
+  const effortLookupModel = isDirectTrialCatalog ? (previewModel ?? effectiveModel) : previewModel;
   const effortOptions = useMemo(
     () => (
       catalogAnswered
       && !assistantOwnedModel
-      && (!isDirectTrialCatalog || Object.prototype.hasOwnProperty.call(backendReasoning, previewModel ?? ''))
+      && (!isDirectTrialCatalog || Object.prototype.hasOwnProperty.call(backendReasoning, effortLookupModel ?? ''))
       && !(compact && open && !agentPage && keyboardNavActive && resolvedHighlightedModel === null)
-        ? resolveEffortOptions(backend, previewModel, backendReasoning)
+        ? resolveEffortOptions(backend, effortLookupModel, backendReasoning)
         : []
     ),
-    [agentPage, assistantOwnedModel, backend, backendReasoning, catalogAnswered, compact, isDirectTrialCatalog, keyboardNavActive, open, previewModel, resolvedHighlightedModel],
+    [agentPage, assistantOwnedModel, backend, backendReasoning, catalogAnswered, compact, effortLookupModel, isDirectTrialCatalog, keyboardNavActive, open, resolvedHighlightedModel],
   );
   const effortMenus = effortMenusByBackend[backend];
   const effortNotOn = (previewModel && effortMenus?.[previewModel]?.not_on) || null;
