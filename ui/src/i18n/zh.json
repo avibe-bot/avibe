@@ -1399,7 +1399,8 @@
           "needs_sign_in": "请先在终端里运行它并登录",
           "invalid_command": "这条命令的引号没有配对。请检查后再试。",
           "trial_busy": "正在测试的助手太多了，请稍等一会儿再试。",
-          "trial_expired": "上次测试已经过去一段时间了。请再测试一次连接，然后保存。"
+          "trial_expired": "上次测试已经过去一段时间了。请再测试一次连接，然后保存。",
+          "persisted_reconcile_failed": "已保存，但暂时未能同步到运行中的服务。"
         }
       },
       "activeAuthOauth": "当前：OAuth",

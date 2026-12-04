@@ -470,6 +470,10 @@
       "agent_no_default_replacement": {
         "message": "The default Agent `{agent}` cannot be archived without another enabled Agent.",
         "hint": "Keep another enabled Agent available when archiving the current default."
+      },
+      "assistant_settings_required": {
+        "message": "Agent `{agent}` is managed in Settings → Backends; rename, enable, disable, or remove it there.",
+        "hint": "Open Settings → Backends to manage this assistant; you can still edit its model, effort, description, and system prompt here."
       }
     },
     "agentLifecycle": {
@@ -488,6 +492,10 @@
       "agent_reference_metadata_invalid": {
         "message": "Avibe cannot update Agent references because a task or watch contains invalid metadata.",
         "hint": "Repair or remove the malformed task or watch metadata, then try again."
+      },
+      "assistant_settings_required": {
+        "message": "Agent `{agent}` is managed in Settings → Backends; rename, enable, disable, or remove it there.",
+        "hint": "Open Settings → Backends to manage this assistant; you can still edit its model, effort, description, and system prompt here."
       }
     },
     "bots": {

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { ChevronRight, Settings2 } from 'lucide-react';
@@ -15,6 +15,7 @@ import { useApi, type CliStatus, type BackendRuntimeInfo, type CustomAssistant }
 import { useToast } from '@/context/ToastContext';
 import { AGENT_BACKENDS, DEFAULT_AGENT_STATE, defaultCliForBackend, getBackendUiMeta } from '@/lib/agentBackends';
 import { configChanges } from '@/lib/configMutations';
+import { isPersistedAssistantError } from '@/lib/customAssistants';
 import { errorMessage } from '@/lib/errorMessage';
 import { AddAssistantDialog } from './assistants/AddAssistantDialog';
 import { AddAssistantEntryRow } from './assistants/AddAssistantEntryRow';
@@ -70,6 +71,27 @@ export const SettingsBackendsPage: React.FC = () => {
   const [supplyBlocks, setSupplyBlocks] = useState<ReadonlyMap<string, HubSupplyBlock>>(() => new Map());
   // Backends with an enabled Agent whose next turn fails for want of a model (the Models page's reading).
   const [withoutModel, setWithoutModel] = useState<ReadonlySet<string>>(() => new Set());
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const refreshCustomAssistants = useCallback(async () => {
+    try {
+      const res = await api.listCustomAssistants?.();
+      if (!mountedRef.current || !res) return;
+      if (res.ok === true && Array.isArray(res.assistants)) {
+        setCustomAssistantsSupported(true);
+        setCustomAssistants(res.assistants);
+      }
+    } catch {
+      // Keep the latest displayed state if the follow-up GET fails.
+    }
+  }, [api]);
 
   const refreshModelAttention = React.useCallback(async () => {
     try {
@@ -181,7 +203,15 @@ export const SettingsBackendsPage: React.FC = () => {
         );
       }
       showToast(t('common.saved'), 'success');
-    } catch {
+    } catch (err) {
+      if (isPersistedAssistantError(err)) {
+        await refreshCustomAssistants();
+        if (mountedRef.current) {
+          showToast(t('settings.backends.addAssistant.errors.persisted_reconcile_failed'), 'error');
+        }
+        return;
+      }
+      if (!mountedRef.current) return;
       setCustomAssistants((prev) =>
         prev.map((item) => (item.id === assistant.id ? assistant : item)),
       );
@@ -328,6 +358,7 @@ export const SettingsBackendsPage: React.FC = () => {
           onClose={() => setAssistantDialog((prev) => ({ ...prev, open: false }))}
           onSaved={handleSavedCustom}
           onRemoved={handleRemovedCustom}
+          onRefresh={refreshCustomAssistants}
         />
       )}
     </SettingsPageShell>

@@ -470,6 +470,10 @@
       "agent_no_default_replacement": {
         "message": "没有其他已启用 Agent 时，无法归档默认 Agent `{agent}`。",
         "hint": "归档当前默认 Agent 前，请保留另一个已启用 Agent。"
+      },
+      "assistant_settings_required": {
+        "message": "Agent `{agent}` 由「设置 → 后端」管理，请前往那里重命名、启用、停用或移除。",
+        "hint": "前往「设置 → 后端」管理此助手；仍可在这里调整它的模型、Effort、描述与系统提示词。"
       }
     },
     "agentLifecycle": {
@@ -488,6 +492,10 @@
       "agent_reference_metadata_invalid": {
         "message": "任务或监控包含无效元数据，Avibe 无法更新 Agent 引用。",
         "hint": "请修复或删除元数据异常的任务或监控，然后重试。"
+      },
+      "assistant_settings_required": {
+        "message": "Agent `{agent}` 由「设置 → 后端」管理，请前往那里重命名、启用、停用或移除。",
+        "hint": "前往「设置 → 后端」管理此助手；仍可在这里调整它的模型、Effort、描述与系统提示词。"
       }
     },
     "bots": {
