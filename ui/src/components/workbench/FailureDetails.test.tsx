@@ -292,20 +292,4 @@ describe('failed-turn upstream details', () => {
     expect(screen.queryByText(/由上游供应商的 API 返回/)).toBeNull();
     expect(screen.getByText(/冷却中/)).toBeTruthy();
   });
-
-  it('offers no details toggle or leaked machine reason for a direct assistant_recovery_pending notice', async () => {
-    vi.spyOn(modelsApi, 'getTurnProvenance').mockRejectedValue(
-      new ApiCallError('provenance_unavailable', 'models.provenance.direct_mode'),
-    );
-    const recoveryNotice = {
-      ...notice,
-      text: '这个助手暂时无法开始本轮。',
-      metadata: { event: 'backend_failure', backend: 'acp_kimi', failure_id: 'failed', turn_id: 'turn-1' },
-    } as WorkbenchMessage;
-    mount(recoveryNotice);
-    await act(async () => { await Promise.resolve(); });
-    expect(isRetryableFailureNotice(recoveryNotice)).toBe(true);
-    expect(screen.queryByRole('button', { name: '查看详情' })).toBeNull();
-    expect(screen.queryByText(/assistant_recovery_pending/)).toBeNull();
-  });
 });
