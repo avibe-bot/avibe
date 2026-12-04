@@ -122,6 +122,13 @@ class AgentArchiveError(ValueError):
         self.agent_name = str(agent_name)
 
 
+class AssistantSettingsRequired(AgentArchiveError):
+    """The configured assistant's identity and enabled state belong to Settings."""
+
+    def __init__(self, *, agent_name: str) -> None:
+        super().__init__(code="assistant_settings_required", agent_name=agent_name)
+
+
 class AgentArchivedEditError(ValueError):
     """An archived Agent is read-only on public mutation surfaces."""
 
@@ -1181,7 +1188,7 @@ class VibeAgentStore:
             if existing.archived_at is not None:
                 raise AgentArchivedEditError(agent_name=name)
             if existing.source == "configured" and enabled is not _UNSET and bool(enabled) != existing.enabled:
-                raise ValueError("assistant_settings_required")
+                raise AssistantSettingsRequired(agent_name=existing.name)
             if only_if_model_unset and _clean_optional(existing.model):
                 # Decided under the write lock, so a model chosen meanwhile stands.
                 return existing
@@ -1260,7 +1267,7 @@ class VibeAgentStore:
                 if agent.archived_at is not None:
                     raise AgentArchivedEditError(agent_name=name)
                 if agent.source == "configured":
-                    raise ValueError("assistant_settings_required")
+                    raise AssistantSettingsRequired(agent_name=agent.name)
                 if is_builtin_default_agent(agent):
                     raise ValueError(f"agent '{agent.name}' is built in and cannot be renamed")
                 if is_bot_agent(agent):
@@ -1336,7 +1343,7 @@ class VibeAgentStore:
                 user_context=user_context,
             )
             if agent.source == "configured" and agent.archived_at is None:
-                raise AgentArchiveError(code="assistant_settings_required", agent_name=agent.name)
+                raise AssistantSettingsRequired(agent_name=agent.name)
             if is_builtin_default_agent(agent):
                 raise AgentArchiveError(
                     code="agent_builtin",

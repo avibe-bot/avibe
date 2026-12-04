@@ -623,9 +623,18 @@ def test_configured_routing_menu_requires_both_enabled_agent_and_live_adapter() 
         assert data.current_agent == key and [m.value for m in data.menus[key].models] == ["peer-model"]
         assert [e.value for e in data.menus[key].efforts["peer-model"]] == ["low"]
         catalog.assert_called_once_with(key)
-        ctl.current = "vibey"
         route.enabled = False
-        assert key not in {a.id for a in asyncio.run(handler._gather_routing_modal_data(context)).agents}
+        from core.vibe_agents import AgentUnavailableError
+
+        # The channel still points at the disabled/deleted assistant. Its Turn
+        # resolver must refuse; opening the form is only a read to choose a replacement.
+        for reason in ("disabled", "missing"):
+            unavailable = AgentUnavailableError("unavailable", agent_name=key, reason=reason)
+            with patch.object(ctl, "resolve_vibe_agent_for_context", side_effect=unavailable):
+                choices = asyncio.run(handler._gather_routing_modal_data(context))
+            assert key not in {a.id for a in choices.agents} and choices.agents
+            assert ctl.current == key
+        ctl.current = "vibey"
         route.enabled = True
         del ctl.agent_service.agents[key]
         assert key not in {a.id for a in asyncio.run(handler._gather_routing_modal_data(context)).agents}

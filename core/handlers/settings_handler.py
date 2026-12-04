@@ -522,7 +522,7 @@ class SettingsHandler(BaseHandler):
         settings_key = self._get_settings_key(context)
         current_routing = self._get_settings_manager(context).get_channel_routing(settings_key)
 
-        from core.vibe_agents import is_selectable_agent
+        from core.vibe_agents import AgentUnavailableError, is_selectable_agent
         from storage.configured_assistants import configured_id
 
         # The Agents the Web route picker lists, on a backend this runtime can run. A Bot's Agent is internal to
@@ -530,7 +530,13 @@ class SettingsHandler(BaseHandler):
         runnable = {backend for backend in self.controller.agent_service.agents if self._is_backend_enabled(backend)}
         store = self.controller.vibe_agent_store
         listed = await asyncio.to_thread(store.list_agents, include_disabled=False)
-        current = self.controller.resolve_vibe_agent_for_context(context, required=False)
+        try:
+            current = self.controller.resolve_vibe_agent_for_context(context, required=False)
+        except AgentUnavailableError as exc:
+            # This is a read-only replacement picker, not execution or a routing write.
+            if not configured_id(exc.agent_name) or exc.reason not in {"disabled", "missing"}:
+                raise
+            current = None
         current_id = current.id if current is not None else ""
         catalog_order = {backend: index for index, backend in enumerate(AGENT_BACKENDS)}
         agents = [

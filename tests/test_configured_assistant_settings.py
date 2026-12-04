@@ -45,9 +45,12 @@ def test_save_requires_matching_trial_and_removal_preserves_routing_identity(tmp
     row = created.get_json()["assistant"]
     key = row["id"]
     assert row["enabled"] and row["capabilities"]["offers_models"] is has_menu
-    from vibe.api import agent_model_options, remove_vibe_agent
+    from vibe.api import agent_model_options, remove_vibe_agent, update_vibe_agent
 
-    assert remove_vibe_agent(key)["code"] == "assistant_settings_required"
+    refusal = remove_vibe_agent(key)
+    assert refusal["code"] == "assistant_settings_required" and not refusal["ok"]
+    assert update_vibe_agent(key, {"enabled": False}) == refusal
+    assert update_vibe_agent(key, {"name": "another-name"}) == refusal
     catalog_path = f"/api/models/agents/{key}/models"
     picker = client.get(catalog_path).get_json()["agent"]
     assert (picker["mode"], picker["source"]) == ("direct", "assistant_trial")

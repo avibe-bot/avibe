@@ -153,6 +153,7 @@ from core.vibe_agents import (
     AgentBotLockedError,
     AgentArchivedEditError,
     AgentArchiveError,
+    AssistantSettingsRequired,
     AgentNameValidationError,
     AgentReferenceRewriteError,
     VibeAgentAccessError,
@@ -2470,6 +2471,8 @@ def update_vibe_agent(name: str, payload: dict, *, user_context: Any = None) -> 
             )
         except AgentNameValidationError as exc:
             return _agent_name_validation_error(exc)
+        except AssistantSettingsRequired as exc:
+            return _agent_archive_error(exc)
         except (AgentArchivedEditError, AgentAlwaysEnabledError, AgentBotLockedError) as exc:
             return _agent_lifecycle_error(exc)
         except AgentReferenceRewriteError as exc:
@@ -2557,6 +2560,15 @@ def session_is_archived(session_id: str) -> Optional[bool]:
     return status == "archived"
 
 
+def _agent_archive_error(exc: AgentArchiveError) -> dict:
+    try:
+        lang = V2Config.load().language
+    except Exception:
+        lang = "en"
+    return {"ok": False, "code": exc.code,
+            "message": backend_t(f"error.agentArchive.{exc.code}.message", lang, agent=exc.agent_name)}
+
+
 def remove_vibe_agent(name: str, *, user_context: Any = None) -> dict:
     store = VibeAgentStore()
     try:
@@ -2565,19 +2577,7 @@ def remove_vibe_agent(name: str, *, user_context: Any = None) -> dict:
         try:
             archived = store.archive(name, user_context=context)
         except AgentArchiveError as exc:
-            try:
-                lang = V2Config.load().language
-            except Exception:
-                lang = "en"
-            return {
-                "ok": False,
-                "code": exc.code,
-                "message": backend_t(
-                    f"error.agentArchive.{exc.code}.message",
-                    lang,
-                    agent=exc.agent_name,
-                ),
-            }
+            return _agent_archive_error(exc)
         except AgentReferenceRewriteError as exc:
             return _agent_reference_rewrite_error(exc)
         if archived is None:
