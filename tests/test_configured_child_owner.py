@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 import sys
+from contextlib import contextmanager
 from functools import partial
 from types import SimpleNamespace
 
@@ -132,6 +133,8 @@ async def test_next_owner_reaps_survivor_after_definition_deletion(tmp_path, mon
                 original(target, **kwargs)
 
             m.setattr(child_owner, "_private", inaccessible)
+            with pytest.raises((PermissionError, RuntimeError)):
+                next_owner.prepare(backend, fingerprint_process_marker(new_process_identity_marker()))
             await asyncio.to_thread(next_owner.sweep)
             assert path.exists() and psutil.Process(pid).create_time() == birth
         for _ in range(6):
@@ -145,6 +148,89 @@ async def test_next_owner_reaps_survivor_after_definition_deletion(tmp_path, mon
             control.terminate()
         await control.wait()
         await peer.close(graceful_timeout=0.1, terminate_timeout=0.1)
+
+
+@pytest.mark.parametrize("payload", [b"{", b"x" * 1025, b"extra-key"])
+def test_invalid_records_neither_authorize_nor_hold_admission(tmp_path, monkeypatch, caplog, payload):
+    previous = child_owner.ConfiguredChildOwner(tmp_path / "receipts")
+    receipt = previous.prepare(BACKEND, fingerprint_process_marker(new_process_identity_marker()))
+    if payload == b"extra-key":
+        data = json.loads(receipt.path.read_text())
+        payload = json.dumps({**data, "command": "private-fixture-canary"}).encode()
+    child_owner.write_atomic(receipt.path, payload)
+    (receipt.path.parent / "private-fixture-canary.json").write_bytes(b"unrelated")
+    monkeypatch.setattr(child_owner, "reap_marked_processes", lambda *a, **kw: pytest.fail("invalid record used"))
+    monkeypatch.setattr(child_owner, "reap_orphaned_process_tree", lambda *a, **kw: pytest.fail("invalid identity used"))
+    successor = child_owner.ConfiguredChildOwner(previous.root)
+    successor.prepare(BACKEND, fingerprint_process_marker(new_process_identity_marker()))
+    for _ in range(3):
+        successor.sweep()
+    assert sum(r.getMessage() == "Ignoring malformed configured ACP receipt" for r in caplog.records) == 1
+    assert "private-fixture-canary" not in caplog.text
+
+
+def test_unconfirmed_receipt_does_not_starve_other_backends_or_exceed_scan_budget(tmp_path, monkeypatch):
+    previous = child_owner.ConfiguredChildOwner(tmp_path / "receipts")
+    stuck = previous.prepare(BACKEND, fingerprint_process_marker(new_process_identity_marker()))
+    for i in range(75):
+        (stuck.path.parent / f"unrelated-{i}").touch()
+    other = previous.prepare("assistant-1111111111111111", fingerprint_process_marker(new_process_identity_marker()))
+    successor = child_owner.ConfiguredChildOwner(previous.root)
+    visits, attempts = [], []
+    orig_scan = os.scandir
+
+    @contextmanager
+    def counted_scan(path):
+        with orig_scan(path) as entries:
+            def counted():
+                for entry in entries:
+                    visits.append(1)
+                    yield entry
+            yield counted()
+
+    def reap(*args, worker_fingerprint):
+        attempts.append(worker_fingerprint)
+        return "unconfirmed" if worker_fingerprint == stuck.fingerprint else "gone"
+
+    monkeypatch.setattr(child_owner, "reap_marked_processes", reap)
+    with monkeypatch.context() as m:
+        m.setattr(os, "scandir", counted_scan)
+        for _ in range(12):
+            v, a = len(visits), len(attempts)
+            successor.sweep()
+            assert len(visits) - v <= 32 and len(attempts) - a <= 1
+            assert stuck.path.exists()
+        assert len(visits) >= 75 and attempts.count(stuck.fingerprint) >= 2
+        assert not other.path.exists()
+    with pytest.raises(RuntimeError, match="pending"):
+        successor.prepare(BACKEND, fingerprint_process_marker(new_process_identity_marker()))
+
+
+@pytest.mark.parametrize("case", ["prior-boot", "near-boot", "windows-later", "windows-rounded"])
+def test_unreadable_occupant_only_releases_on_independent_negative_evidence(tmp_path, monkeypatch, case):
+    if case.startswith("windows") and os.name != "nt":
+        pytest.skip("native Windows birth-time proof")
+    previous = child_owner.ConfiguredChildOwner(tmp_path / "receipts")
+    receipt = previous.prepare(BACKEND, fingerprint_process_marker(new_process_identity_marker()))
+    receipt.bind(child_owner.PersistedProcessIdentity(48210, 1000.0, receipt.fingerprint))
+    monkeypatch.setattr(psutil, "boot_time", lambda: {"prior-boot": 1100, "near-boot": 1001}.get(case, 100))
+    monkeypatch.setattr(psutil, "Process", lambda _: SimpleNamespace(create_time=lambda: 1010 if case == "windows-later" else 1000.1))
+    groups, marked = [], []
+
+    def unreadable(*args, **kwargs):
+        groups.append(1)
+        return "unconfirmed"
+
+    def scan(*args, worker_fingerprint):
+        marked.append(worker_fingerprint)
+        return "gone"
+
+    monkeypatch.setattr(child_owner, "reap_orphaned_process_tree", unreadable)
+    monkeypatch.setattr(child_owner, "reap_marked_processes", scan)
+    child_owner.ConfiguredChildOwner(previous.root).sweep()
+    proven = case in {"prior-boot", "windows-later"}
+    assert (not groups) == proven and receipt.path.exists() != proven
+    assert marked == [receipt.fingerprint]
 
 
 @pytest.mark.asyncio

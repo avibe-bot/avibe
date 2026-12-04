@@ -8,6 +8,7 @@ import logging
 import signal
 from asyncio.subprocess import Process
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -239,6 +240,8 @@ class AcpClient:
                     if identity is not None:
                         await asyncio.to_thread(terminate_process_tree_by_pid, identity.pid, logger, "configured ACP",
                                                 expected_identity=identity, terminate_timeout=terminate_timeout)
+                        with suppress(asyncio.TimeoutError):
+                            await asyncio.wait_for(proc.wait(), timeout=terminate_timeout)
                 else:
                     logger.warning("ACP server did not exit after stdin EOF; sending SIGTERM")
                     signal_process_tree(proc, signal.SIGTERM, logger, "ACP server")

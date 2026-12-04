@@ -731,7 +731,11 @@ def test_file_tools_and_browser_paths_select_windows_agent_additively():
     # Job retention and recovery can fail on Windows even when the POSIX suite passes.
     for path in ('core/agent_core/tools/jobs.py', 'tests/agent_core/tools/test_jobs_retention.py'):
         assert selected(scope(path)) == ({'windows-file-kinds'}, LINUX | {'windows-agent'})
+    for path in ('core/process_isolation.py', 'modules/agents/acp/child_owner.py',
+                 'modules/agents/acp/client.py', 'tests/test_configured_child_owner.py'):
+        assert 'windows-agent' in selected(scope(path))[1], path
     host_steps = workflow()['jobs']['windows-agent']['steps']
+    assert any('tests/test_configured_child_owner.py' in step.get('run', '') for step in host_steps)
     assert any(
         'tests/agent_core/tools/test_jobs_windows.py' in step.get('run', '')
         and 'tests/agent_core/tools/test_jobs_retention.py' in step.get('run', '')
