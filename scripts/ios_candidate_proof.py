@@ -33,13 +33,21 @@ from __future__ import annotations
 import base64
 import csv
 from dataclasses import dataclass
+from decimal import Decimal
 import hashlib
 import io
 import json
+from pathlib import Path
 import re
+import sys
 from typing import Any
 import urllib.parse
 import zipfile
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+from ios.scripts import xctest_stall_retry as stall_retry
 
 IOS_GATE_WORKFLOW = "ios-gate.yml"
 IOS_GATE_WORKFLOW_NAME = "ios-gate"
@@ -59,20 +67,33 @@ MASTER_REF = "refs/heads/master"
 AUTHORIZED_RC_EVENTS = frozenset({"workflow_dispatch"})
 RC_BUILD_JOB = "gate-build"
 RC_SHARD_JOBS = tuple(f"gate-shard ({index})" for index in range(4))
+RC_ADJUDICATE_JOB = "gate-stall-adjudicate"
+RC_RETRY_JOB = "gate-stall-retry"
 RC_VERDICT_JOB = "ios-gate-verdict"
 REQUIRED_RC_JOBS = frozenset({RC_BUILD_JOB, *RC_SHARD_JOBS, RC_VERDICT_JOB})
 NIGHTLY_ONLY_JOBS = frozenset({"guard-shards", "nightly-watcher"})
 BAD_JOB_CONCLUSIONS = frozenset({"failure", "cancelled", "timed_out", "action_required", "stale"})
 RC_PROOF_ARTIFACT_PREFIX = "ios-gate-rc-proof-"
+RC_STALL_RETRY_PLAN_PREFIX = "ios-gate-stall-retry-plan-"
+RC_STALL_RETRY_EVIDENCE_PREFIX = "ios-gate-stall-retry-evidence-"
 RC_PROOF_FILENAME = "candidate-proof.json"
 RC_BUCKETS = frozenset({"MAIN_PATH", "BOUNDARY_CONFIRMED", "BOUNDARY_PRESUMED"})
 RC_EXCLUDED_BUCKETS = frozenset({"RETAIN_NOT_AUTOMATIC", "REMAINING_NIGHTLY_ONLY"})
 ALL_RC_BUCKETS = RC_BUCKETS | RC_EXCLUDED_BUCKETS
-MAX_PROOF_ZIP_BYTES = 1024 * 1024
+MAX_PROOF_ZIP_BYTES = 2 * 1024 * 1024
+MAX_RETRY_EVIDENCE_ZIP_BYTES = 16 * 1024 * 1024
 MIN_RC_CANDIDATE_COUNT = 284
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 SHA64_RE = re.compile(r"^[0-9a-f]{64}$")
 POS_INT_RE = re.compile(r"^[1-9][0-9]*$")
+METHOD_ID_RE = re.compile(r"^(?:AvibeTests|AvibeSheetFixtureTests)/[A-Za-z_][A-Za-z0-9_]*/test[A-Za-z0-9_]*$")
+_WAIT_RAN_OUT_RE = re.compile(
+    r"Asynchronous wait failed: Exceeded timeout|The condition did not become true within"
+)
+_FIXTURE_WAIT_RE = re.compile(
+    r"The signed-in fixture (?:did not bootstrap|settled on another state): "
+    r"stage=bootstrap settled, elapsed=(?P<seconds>\d+(?:\.\d+)?) seconds"
+)
 _JOB_KEY_RE = re.compile(r"^  ([A-Za-z0-9_-]+):\s*(?:#.*)?$")
 _TOP_LEVEL_RE = re.compile(r"^[A-Za-z0-9_-]+:")
 MAX_RC_RUNS_SCANNED = 200
@@ -80,6 +101,50 @@ MAX_RC_RUNS_SCANNED = 200
 
 class IosCandidateProofError(RuntimeError):
     """Raised when a trusted iOS RC candidate proof cannot be verified."""
+
+
+@dataclass(frozen=True)
+class IosStallRetryProof:
+    method: str
+    display_name: str
+    shard_index: int
+    target: str
+    first_round_exit: int
+    first_round_outcome: str
+    first_round_report_sha256: str
+    first_round_log_sha256: str
+    first_error: str
+    stalls: tuple[str, ...]
+    evidence_lines: tuple[str, ...]
+    launch_durations: tuple[str, ...]
+    retry_exit: int
+    retry_outcome: str
+    retry_report_sha256: str
+    retry_log_sha256: str
+    retry_plan_sha256: str
+    recurrence_status: str | None = None
+    flagged: bool = False
+    escalate_to: str | None = None
+    previous_candidate_sha: str | None = None
+    unknown_reason: str | None = None
+
+    def rc_notice(self) -> str:
+        stalls = "; ".join(self.stalls)
+        launches = ", ".join(self.launch_durations) if self.launch_durations else "none"
+        raw_lines = " | ".join(self.evidence_lines)
+        parts = [
+            f"1 test passed on a stall-retry: {self.method}",
+            f"stalls: {stalls}",
+            f"launches: {launches}",
+            f"log: {raw_lines}",
+        ]
+        if self.flagged:
+            prev = f" ({self.previous_candidate_sha[:12]} -> current)" if self.previous_candidate_sha else ""
+            parts.append(f"FLAGGED 2 consecutive RC candidates{prev} -> {self.escalate_to or 'ses3eqbd6mtfe'}")
+        elif self.recurrence_status and self.recurrence_status.startswith("unknown_"):
+            reason = f": {self.unknown_reason}" if self.unknown_reason else ""
+            parts.append(f"ledger recurrence {self.recurrence_status}{reason}")
+        return "; ".join(parts)
 
 
 @dataclass(frozen=True)
@@ -100,12 +165,15 @@ class IosCandidateProof:
     rc_set_sha256: str
     verdict_job_id: int = 0
     prior_non_green_runs: tuple[str, ...] = ()
+    stall_retry: IosStallRetryProof | None = None
 
-    def summary_fragment(self) -> str:
+    def summary_fragment(self, *, include_stall_retry: bool = True) -> str:
         base = (
             f"run {self.run_id} attempt {self.run_attempt}, workflow_sha {self.workflow_sha[:12]}, "
             f"{self.verdict_job}, rc_set_sha256={self.rc_set_sha256}"
         )
+        if include_stall_retry and self.stall_retry is not None:
+            base = f"{base}; {self.stall_retry.rc_notice()}"
         if self.prior_non_green_runs:
             return f"{base}; earlier non-green RC runs on record: {', '.join(self.prior_non_green_runs)}"
         return base
@@ -354,15 +422,341 @@ def _parse_proof_zip(raw_zip: bytes) -> dict[str, Any]:
     return parsed
 
 
+def _is_wait_timeout_error(error: str) -> bool:
+    if _WAIT_RAN_OUT_RE.search(error):
+        return True
+    match = _FIXTURE_WAIT_RE.search(error)
+    return bool(match) and float(match.group("seconds")) >= 60.0
+
+
+def _validate_stall_retry_payload(
+    proof: dict[str, Any],
+) -> IosStallRetryProof | None:
+    flag = proof.get("passed_on_stall_retry")
+    raw = proof.get("stall_retry")
+    if flag is not None and type(flag) is not bool:
+        raise IosCandidateProofError("iOS RC proof passed_on_stall_retry must be a boolean")
+    if flag is True and raw is None:
+        raise IosCandidateProofError("iOS RC proof claims passed_on_stall_retry without first-round and retry evidence")
+    if flag is False and raw is not None:
+        raise IosCandidateProofError("iOS RC proof carries stall_retry evidence while passed_on_stall_retry is false")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise IosCandidateProofError("iOS RC proof stall_retry must be an object")
+    if raw.get("status") != "passed_on_stall_retry":
+        raise IosCandidateProofError(f"Unsupported stall_retry status: {raw.get('status')!r}")
+    method = raw.get("method")
+    display_name = raw.get("display_name")
+    shard_index = raw.get("shard_index")
+    target = raw.get("target")
+    if (
+        not isinstance(method, str)
+        or not METHOD_ID_RE.fullmatch(method)
+        or not isinstance(display_name, str)
+        or not display_name
+        or type(shard_index) is not int
+        or shard_index not in {0, 1, 2, 3}
+        or not isinstance(target, str)
+        or not method.startswith(f"{target}/")
+    ):
+        raise IosCandidateProofError("iOS RC proof stall_retry has invalid method/target/shard identity")
+
+    first_round = raw.get("first_round")
+    retry = raw.get("retry")
+    if not isinstance(first_round, dict) or not isinstance(retry, dict):
+        raise IosCandidateProofError("iOS RC proof stall_retry must include structured first_round and retry receipts")
+
+    fr_exit = first_round.get("exit")
+    fr_outcome = first_round.get("outcome")
+    fr_skipped = first_round.get("skipped_count")
+    fr_report_sha = first_round.get("report_sha256")
+    fr_log_sha = first_round.get("log_sha256")
+    fr_timing_sha = first_round.get("timing_sha256")
+    fr_timing_ev = first_round.get("timing_evidence")
+    fr_error = first_round.get("first_error")
+    fr_stalls = first_round.get("stalls")
+    fr_lines = first_round.get("evidence_lines")
+    fr_launches = first_round.get("launch_durations_s")
+    if (
+        type(fr_exit) is not int
+        or fr_exit != 65
+        or fr_outcome != "Failed"
+        or type(fr_skipped) is not int
+        or fr_skipped != 0
+        or not isinstance(fr_report_sha, str)
+        or not SHA64_RE.fullmatch(fr_report_sha)
+        or not isinstance(fr_log_sha, str)
+        or not SHA64_RE.fullmatch(fr_log_sha)
+        or not isinstance(fr_timing_sha, str)
+        or not SHA64_RE.fullmatch(fr_timing_sha)
+        or not isinstance(fr_timing_ev, dict)
+        or not isinstance(fr_error, str)
+        or not _is_wait_timeout_error(fr_error)
+        or not isinstance(fr_stalls, list)
+        or not fr_stalls
+        or any(not isinstance(s, str) or not s.strip() for s in fr_stalls)
+        or not isinstance(fr_lines, list)
+        or not fr_lines
+        or any(not isinstance(line, str) or not line.strip() for line in fr_lines)
+        or not isinstance(fr_launches, list)
+        or not fr_launches
+    ):
+        raise IosCandidateProofError("iOS RC proof stall_retry first_round receipt is invalid or lacks wait-timeout/stall evidence")
+
+    parsed_timing = stall_retry.CaseEventTiming.from_dict(method, fr_timing_ev)
+    if (
+        parsed_timing is None
+        or not _is_wait_timeout_error(parsed_timing.first_failure_message)
+        or not stall_retry._error_matches_failure_message(fr_error, parsed_timing.first_failure_message)
+    ):
+        raise IosCandidateProofError(
+            "iOS RC proof stall_retry first_round lacks valid same-clock xcresult start/failure event timing"
+        )
+
+    launch_descriptions: list[str] = []
+    for item in fr_launches:
+        if not isinstance(item, dict):
+            raise IosCandidateProofError("iOS RC proof launch_durations_s entry must be an object")
+        proc = item.get("process")
+        secs = item.get("seconds")
+        timing = item.get("timing")
+        line = item.get("line")
+        if (
+            proc not in {"GPU", "WebContent"}
+            or not isinstance(secs, (int, float))
+            or isinstance(secs, bool)
+            or float(secs) < 20.0
+            or timing not in {"before_error", "after_error"}
+            or not isinstance(line, str)
+            or not line.strip()
+        ):
+            raise IosCandidateProofError("iOS RC proof launch_durations_s entry is invalid")
+        delay = item.get("delay_after_failure_s")
+        raw_line = stall_retry._ACTIONS_STAMP.sub("", line.strip())
+        item_host = item.get("host")
+        item_start = item.get("launch_start")
+        item_end = item.get("launch_end")
+        matching_records = [
+            (rec_stamp, rec_host, rec_proc, rec_secs_str)
+            for rec_stamp, rec_host, rec_proc, rec_secs_str in stall_retry.extract_oslog_launch_records(raw_line)
+            if rec_proc == proc
+            and rec_host == item_host
+            and abs(float(rec_secs_str) - float(secs)) <= 1e-5
+            and stall_retry.format_timestamp_utc(rec_stamp) == item_end
+        ]
+        if len(matching_records) != 1:
+            raise IosCandidateProofError(
+                "iOS RC proof launch_durations_s entry does not match a complete OSLog launch record on raw line"
+            )
+        line_stamp, line_host, _rec_proc, rec_secs_str = matching_records[0]
+        if parsed_timing.host_process is not None and line_host != parsed_timing.host_process:
+            raise IosCandidateProofError(
+                "iOS RC proof launch_durations_s host does not match xcresult test host process"
+            )
+        ok, expected_start_iso, expected_end_iso, delay_dec = stall_retry.verify_launch_window(
+            process=proc,
+            duration_str=rec_secs_str,
+            launch_end=line_stamp,
+            test_start=parsed_timing.test_start,
+            first_failure_time=parsed_timing.first_failure_time,
+        )
+        if not ok:
+            raise IosCandidateProofError(
+                "iOS RC proof launch_durations_s fails the exact 4-condition stall timing conjunction"
+            )
+        if item_start != expected_start_iso or item_end != expected_end_iso:
+            raise IosCandidateProofError(
+                "iOS RC proof launch_durations_s launch_start/launch_end does not match raw OSLog line"
+            )
+        if timing == "before_error":
+            if delay_dec > Decimal("0") or delay is not None:
+                raise IosCandidateProofError(
+                    "iOS RC proof before_error launch cannot have launch_end after first_failure_time"
+                )
+        else:
+            if (
+                delay_dec <= Decimal("0")
+                or delay_dec > Decimal("60")
+                or not isinstance(delay, (int, float))
+                or isinstance(delay, bool)
+                or abs(float(delay) - float(delay_dec)) > 1e-5
+            ):
+                raise IosCandidateProofError(
+                    "iOS RC proof after_error launch delay_after_failure_s invalid or out of (0, 60]s bound"
+                )
+        if delay is not None:
+            launch_descriptions.append(f"{proc} {float(secs):.1f}s ({timing}, +{float(delay):.1f}s)")
+        else:
+            launch_descriptions.append(f"{proc} {float(secs):.1f}s ({timing})")
+
+    r_method = retry.get("method")
+    r_exit = retry.get("exit")
+    r_outcome = retry.get("outcome")
+    r_skipped = retry.get("skipped_count")
+    r_report_sha = retry.get("report_sha256")
+    r_log_sha = retry.get("log_sha256")
+    r_plan_sha = retry.get("retry_plan_sha256")
+    if (
+        r_method != method
+        or type(r_exit) is not int
+        or r_exit != 0
+        or r_outcome != "Passed"
+        or type(r_skipped) is not int
+        or r_skipped != 0
+        or not isinstance(r_report_sha, str)
+        or not SHA64_RE.fullmatch(r_report_sha)
+        or not isinstance(r_log_sha, str)
+        or not SHA64_RE.fullmatch(r_log_sha)
+        or not isinstance(r_plan_sha, str)
+        or not SHA64_RE.fullmatch(r_plan_sha)
+        or r_report_sha == fr_report_sha
+    ):
+        raise IosCandidateProofError("iOS RC proof stall_retry isolated retry receipt is invalid")
+
+    ledger_entry = proof.get("stall_ledger_entry")
+    recurrence_status = None
+    flagged = False
+    escalate_to = None
+    previous_candidate_sha = None
+    unknown_reason = None
+    if isinstance(ledger_entry, dict):
+        if isinstance(ledger_entry.get("recurrence_status"), str):
+            recurrence_status = ledger_entry["recurrence_status"]
+        if type(ledger_entry.get("flagged")) is bool:
+            flagged = ledger_entry["flagged"]
+        if isinstance(ledger_entry.get("escalate_to"), str):
+            escalate_to = ledger_entry["escalate_to"]
+        if isinstance(ledger_entry.get("previous_candidate_sha"), str):
+            previous_candidate_sha = ledger_entry["previous_candidate_sha"].lower()
+        if isinstance(ledger_entry.get("unknown_reason"), str):
+            unknown_reason = ledger_entry["unknown_reason"]
+
+    return IosStallRetryProof(
+        method=method,
+        display_name=display_name,
+        shard_index=shard_index,
+        target=target,
+        first_round_exit=fr_exit,
+        first_round_outcome=fr_outcome,
+        first_round_report_sha256=fr_report_sha,
+        first_round_log_sha256=fr_log_sha,
+        first_error=fr_error,
+        stalls=tuple(fr_stalls),
+        evidence_lines=tuple(fr_lines),
+        launch_durations=tuple(launch_descriptions),
+        retry_exit=r_exit,
+        retry_outcome=r_outcome,
+        retry_report_sha256=r_report_sha,
+        retry_log_sha256=r_log_sha,
+        retry_plan_sha256=r_plan_sha,
+        recurrence_status=recurrence_status,
+        flagged=flagged,
+        escalate_to=escalate_to,
+        previous_candidate_sha=previous_candidate_sha,
+        unknown_reason=unknown_reason,
+    )
+
+
+def _verify_retry_evidence_zip(
+    raw_zip: bytes,
+    *,
+    verified: IosCandidateProof,
+) -> None:
+    """Independently verify raw isolated retry evidence zip against ``candidate-proof.json``."""
+    sr = verified.stall_retry
+    assert sr is not None
+    if not raw_zip or len(raw_zip) > MAX_RETRY_EVIDENCE_ZIP_BYTES:
+        raise IosCandidateProofError("iOS RC stall-retry evidence archive is empty or exceeds size bound")
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_zip)) as archive:
+            names = set(archive.namelist())
+            if names != {"retry-receipt.json", "retry.json", "retry.log"}:
+                raise IosCandidateProofError(f"Unexpected stall-retry evidence archive members: {sorted(names)!r}")
+            for member in names:
+                if archive.getinfo(member).file_size > MAX_RETRY_EVIDENCE_ZIP_BYTES:
+                    raise IosCandidateProofError(f"Stall-retry evidence member {member!r} exceeds size bound")
+            receipt_bytes = archive.read("retry-receipt.json")
+            report_bytes = archive.read("retry.json")
+            log_bytes = archive.read("retry.log")
+    except zipfile.BadZipFile:
+        raise IosCandidateProofError("iOS RC stall-retry evidence artifact is not a valid zip archive") from None
+
+    if hashlib.sha256(report_bytes).hexdigest() != sr.retry_report_sha256:
+        raise IosCandidateProofError("Stall-retry evidence retry.json digest does not match candidate-proof.json")
+    if hashlib.sha256(log_bytes).hexdigest() != sr.retry_log_sha256:
+        raise IosCandidateProofError("Stall-retry evidence retry.log digest does not match candidate-proof.json")
+    try:
+        receipt = json.loads(receipt_bytes.decode("utf-8"))
+        report = json.loads(report_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise IosCandidateProofError("Stall-retry evidence JSON is malformed") from None
+    if not isinstance(receipt, dict) or not isinstance(report, dict):
+        raise IosCandidateProofError("Stall-retry evidence JSON must be objects")
+
+    ident = receipt.get("identity")
+    if (
+        not isinstance(ident, dict)
+        or ident.get("source_sha") != verified.source_sha
+        or ident.get("workflow_sha") != verified.workflow_sha
+        or ident.get("run") != str(verified.run_id)
+        or ident.get("attempt") != str(verified.run_attempt)
+        or ident.get("mode") != "rc"
+        or receipt.get("plan") != verified.plan_sha
+        or receipt.get("products") != verified.products_sha
+        or receipt.get("products_id") != verified.products_id
+        or receipt.get("retry_plan_sha") != sr.retry_plan_sha256
+        or receipt.get("shard_index") != sr.shard_index
+        or receipt.get("target") != sr.target
+        or receipt.get("method") != sr.method
+        or type(receipt.get("exit")) is not int
+        or receipt.get("exit") != 0
+        or receipt.get("report") != sr.retry_report_sha256
+        or receipt.get("log") != sr.retry_log_sha256
+    ):
+        raise IosCandidateProofError("Stall-retry retry-receipt.json identity or digests mismatch")
+
+    # Verify the raw isolated xcresult tree itself shows ONLY sr.method Passed, zero skips/failures/flaky.
+    cases: dict[str, list[Any]] = {}
+
+    def visit(node: Any, bundle: str | None = None) -> None:
+        if not isinstance(node, dict):
+            return
+        kind = node.get("nodeType")
+        if kind in ("Unit test bundle", "UI test bundle"):
+            bundle = node.get("name")
+        result = node.get("result")
+        if result in {"Failed", "Skipped", "Expected Failure", "Flaky"}:
+            raise IosCandidateProofError(f"Stall-retry retry.json contains non-passing node: {node.get('name')} ({result})")
+        if kind == "Test Case":
+            if bundle != sr.target:
+                raise IosCandidateProofError(f"Stall-retry retry.json ran unexpected target bundle: {bundle!r}")
+            node_id = str(node.get("nodeIdentifier", "")).removesuffix("()")
+            cases.setdefault(f"{bundle}/{node_id}", []).append(result)
+        for child in node.get("children", []):
+            visit(child, bundle)
+
+    test_nodes = report.get("testNodes")
+    if not isinstance(test_nodes, list):
+        raise IosCandidateProofError("Stall-retry retry.json missing testNodes")
+    for top in test_nodes:
+        visit(top)
+    if cases != {sr.method: ["Passed"]}:
+        raise IosCandidateProofError(f"Stall-retry retry.json final outcomes do not match exact retried method Passed: {cases!r}")
+
+
 def _verify_attempt_jobs(
     jobs: list[dict[str, Any]],
     *,
     run_id: int,
     run_attempt: int,
     workflow_sha: str,
+    has_stall_retry: bool = False,
 ) -> int:
     counts: dict[str, int] = {}
     verdict_job_id = 0
+    retry_job_conclusions: list[str | None] = []
+    adjudicate_count = 0
     for job in jobs:
         name = job.get("name")
         if not isinstance(name, str):
@@ -377,7 +771,7 @@ def _verify_attempt_jobs(
             raise IosCandidateProofError(
                 f"ios-gate run {run_id} attempt {run_attempt} job {name!r} concluded {conclusion!r}"
             )
-        if name in REQUIRED_RC_JOBS:
+        if name in REQUIRED_RC_JOBS or name in {RC_ADJUDICATE_JOB, RC_RETRY_JOB}:
             job_run_id = job.get("run_id")
             if job_run_id is not None and job_run_id != run_id:
                 raise IosCandidateProofError(
@@ -393,6 +787,16 @@ def _verify_attempt_jobs(
                 raise IosCandidateProofError(
                     f"ios-gate run {run_id} attempt {run_attempt} job {name!r} job identity mismatch (head_sha={job_sha!r})"
                 )
+            if name == RC_ADJUDICATE_JOB:
+                adjudicate_count += 1
+                if status != "completed" or conclusion != "success":
+                    raise IosCandidateProofError(
+                        f"ios-gate run {run_id} attempt {run_attempt} job {name!r} is {status}/{conclusion}, expected completed/success"
+                    )
+                continue
+            if name == RC_RETRY_JOB:
+                retry_job_conclusions.append(conclusion if status == "completed" else f"{status}/{conclusion}")
+                continue
             counts[name] = counts.get(name, 0) + 1
             if status != "completed" or conclusion != "success":
                 raise IosCandidateProofError(
@@ -409,6 +813,24 @@ def _verify_attempt_jobs(
             f"ios-gate run {run_id} attempt {run_attempt} missing/duplicate required RC jobs "
             f"(missing={missing}, duplicates={duplicates})"
         )
+    if adjudicate_count > 1:
+        raise IosCandidateProofError(f"ios-gate run {run_id} attempt {run_attempt} duplicate {RC_ADJUDICATE_JOB!r} job")
+    if has_stall_retry:
+        if adjudicate_count != 1:
+            raise IosCandidateProofError(
+                f"ios-gate run {run_id} attempt {run_attempt} stall-retry proof requires unique {RC_ADJUDICATE_JOB!r} job"
+            )
+        if retry_job_conclusions != ["success"]:
+            raise IosCandidateProofError(
+                f"ios-gate run {run_id} attempt {run_attempt} stall-retry proof requires unique completed/success "
+                f"{RC_RETRY_JOB!r} job, got {retry_job_conclusions!r}"
+            )
+    else:
+        if any(c != "skipped" for c in retry_job_conclusions):
+            raise IosCandidateProofError(
+                f"ios-gate run {run_id} attempt {run_attempt} ran {RC_RETRY_JOB!r} ({retry_job_conclusions!r}) "
+                "without declaring stall_retry evidence in candidate-proof.json"
+            )
     return verdict_job_id
 
 
@@ -466,10 +888,13 @@ def _validate_proof_payload(
     rc_count = proof.get("rc_candidate_count")
     assigned = proof.get("assigned_count")
     passed = proof.get("passed_count")
+    skipped = proof.get("skipped_count", 0)
     if (
         type(rc_count) is not int
         or type(assigned) is not int
         or type(passed) is not int
+        or type(skipped) is not int
+        or skipped != 0
         or rc_count != expected_rc_count
         or rc_count < MIN_RC_CANDIDATE_COUNT
         or assigned < rc_count
@@ -477,8 +902,9 @@ def _validate_proof_payload(
     ):
         raise IosCandidateProofError(
             f"iOS RC proof method counts invalid (rc={rc_count!r}, expected_rc={expected_rc_count}, "
-            f"assigned={assigned!r}, passed={passed!r})"
+            f"assigned={assigned!r}, passed={passed!r}, skipped={skipped!r})"
         )
+    stall_retry = _validate_stall_retry_payload(proof)
     return IosCandidateProof(
         run_id=run_id,
         run_attempt=run_attempt,
@@ -494,6 +920,7 @@ def _validate_proof_payload(
         assigned_count=assigned,
         passed_count=passed,
         rc_set_sha256=rc_set_sha256,
+        stall_retry=stall_retry,
     )
 
 
@@ -586,9 +1013,34 @@ def prove_ios_candidate(api: Any, *, repository: str, source_sha: str) -> IosCan
                 expected_rc_count=expected_rc_count,
                 expected_rc_set_sha256=expected_rc_set_sha256,
             )
+            retry_plan_name = f"{RC_STALL_RETRY_PLAN_PREFIX}{attempt}"
+            retry_evidence_name = f"{RC_STALL_RETRY_EVIDENCE_PREFIX}{attempt}"
+            retry_plan_arts = [
+                art for art in artifacts
+                if art.get("name") == retry_plan_name and not art.get("expired", False)
+            ]
+            retry_ev_arts = [
+                art for art in artifacts
+                if art.get("name") == retry_evidence_name and not art.get("expired", False)
+            ]
+            if verified.stall_retry is not None:
+                if len(retry_plan_arts) != 1 or len(retry_ev_arts) != 1 or type(retry_ev_arts[0].get("id")) is not int:
+                    raise IosCandidateProofError(
+                        f"Stall-retry proof requires exact-attempt {retry_plan_name} and {retry_evidence_name}"
+                    )
+                retry_ev_zip = api.get_bytes(f"actions/artifacts/{retry_ev_arts[0]['id']}/zip")
+                _verify_retry_evidence_zip(retry_ev_zip, verified=verified)
+            elif retry_ev_arts:
+                raise IosCandidateProofError(
+                    f"Run carries {retry_evidence_name} without declaring stall_retry in candidate-proof.json"
+                )
             jobs = _paged(api, f"actions/runs/{run_id}/attempts/{attempt}/jobs", query={})
             verdict_job_id = _verify_attempt_jobs(
-                jobs, run_id=run_id, run_attempt=attempt, workflow_sha=workflow_sha,
+                jobs,
+                run_id=run_id,
+                run_attempt=attempt,
+                workflow_sha=workflow_sha,
+                has_stall_retry=(verified.stall_retry is not None),
             )
             return IosCandidateProof(
                 run_id=verified.run_id,
@@ -607,6 +1059,7 @@ def prove_ios_candidate(api: Any, *, repository: str, source_sha: str) -> IosCan
                 rc_set_sha256=verified.rc_set_sha256,
                 verdict_job_id=verdict_job_id,
                 prior_non_green_runs=tuple(prior_non_green),
+                stall_retry=verified.stall_retry,
             )
         except Exception as exc:
             rejection_reasons.append(f"run {run_id} attempt {attempt}: {exc}")

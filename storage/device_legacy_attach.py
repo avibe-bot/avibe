@@ -36,6 +36,24 @@ def _record(reg, key, value, now):
     require(_get(reg, key) == value)
 
 
+def stage_paired_start():
+    """Replay durable schedule dispositions and notice debt before controller startup."""
+    import time
+    from storage import device_legacy_notice
+    from storage.db import get_cached_sqlite_engine
+    from storage.device_cutover import open_paired_source
+
+    engine = get_cached_sqlite_engine()
+    with engine.connect() as reg:
+        reg.exec_driver_sql('BEGIN')
+        source = open_paired_source(reg)
+    prepare(source, engine, int(time.time()))
+    # Staging records debt only. Delivery and receipt reconciliation can retry
+    # independently, and must never start the released callback producer.
+    if device_legacy_notice.stage(source):
+        device_legacy_notice.request_retry(source)
+
+
 def prepare(source: SealedSource, engine, now):
     """Service startup only, before serving. Never hold the registry writer during the scan."""
     if not stage_items(source):

@@ -73,10 +73,16 @@ class SourceProof:
     ios_gate_run_attempt: int | None = None
     ios_rc_set_sha256: str | None = None
     prior_non_green_runs: tuple[str, ...] = ()
+    ios_stall_retry: ios_proof.IosStallRetryProof | None = None
 
     def line(self) -> str:
         if self.ios_gate_run_id is not None:
             rc_digest = f", rc_set_sha256={self.ios_rc_set_sha256}" if self.ios_rc_set_sha256 else ""
+            retry = (
+                f"; {self.ios_stall_retry.rc_notice()}"
+                if self.ios_stall_retry is not None
+                else ""
+            )
             prior = (
                 f"; earlier non-green RC runs on record: {', '.join(self.prior_non_green_runs)}"
                 if self.prior_non_green_runs
@@ -86,7 +92,7 @@ class SourceProof:
                 f"TestFlight source {self.source_sha} verified: it is on master; non-iOS full master "
                 f"backstop run {self.run_id} attempt {self.run_attempt} (event {self.event}) succeeded, "
                 f"and trusted ios-gate RC run {self.ios_gate_run_id} attempt {self.ios_gate_run_attempt} "
-                f"({self.ios_job_name}{rc_digest}) succeeded{prior}."
+                f"({self.ios_job_name}{rc_digest}) succeeded{retry}{prior}."
             )
         return (
             f"TestFlight source {self.source_sha} verified: it is on master; full master backstop "
@@ -265,6 +271,7 @@ def prove_source(api: backstop.GitHubApi, *, source_sha: str) -> SourceProof:
             ios_gate_run_attempt=rc.run_attempt,
             ios_rc_set_sha256=rc.rc_set_sha256,
             prior_non_green_runs=rc.prior_non_green_runs,
+            ios_stall_retry=rc.stall_retry,
         )
 
     # Pre-cutover legacy commits without ios-gate.yml must still prove unique ios-shell / simulator.
@@ -317,6 +324,9 @@ def main(argv: list[str] | None = None) -> int:
         outputs.append(f"ios_gate_run_attempt={proof.ios_gate_run_attempt}")
         if proof.ios_rc_set_sha256:
             outputs.append(f"ios_rc_set_sha256={proof.ios_rc_set_sha256}")
+        if proof.ios_stall_retry is not None:
+            print(f"::warning title=iOS RC passed on a stall-retry::{proof.ios_stall_retry.rc_notice()}")
+            outputs.append(f"ios_gate_stall_retry_method={proof.ios_stall_retry.method}")
     github_output = os.environ.get("GITHUB_OUTPUT")
     if github_output:
         with open(github_output, "a", encoding="utf-8") as output:

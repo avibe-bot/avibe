@@ -16,7 +16,7 @@ def create_command(receipt, ctx, operation, args, device, until):
         object_fields(args, set(), set() if connect else {'metrics'})
         if not connect and device is not None:
             raise MobileError('invalid_payload')
-        health._preflight(ctx,connect=connect,device=device,expected=expected)
+        health._preflight(ctx,connect=connect,device=device,expected=expected,open_source=ctx.open_source)
         # The incarnation must commit before the first accepted request. Do not
         # initialize the private file on a selector refusal or a refresh without a source.
         observation = devices._live_observation()
@@ -29,8 +29,8 @@ def create_command(receipt, ctx, operation, args, device, until):
                 selected = health.sources.current(reg,owner,now).link
                 if selected is None:
                     raise MobileError('not_connected', 409)
-            health._prepare(reg,owner,create=True)
-        with tx.live_writer(receipt=receipt, observation=observation) as w:
+            health._prepare(reg,owner,create=True,source=health.retire.paired(reg,ctx.open_source))
+        with tx.live_writer(receipt=receipt, observation=observation, open_source=ctx.open_source) as w:
             health._session(w.reg,ctx)
             if connect:
                 row, _ = schedule._select_args(w.reg,w.owner,w.now,device,'health',{},ctx.authority)
@@ -73,7 +73,8 @@ def request_hint(ctx,rid, *, open_source=None):
         marker = schedule._incarnation(reg)
         if marker is None:
             return None
-        from storage.device_legacy_provider import serving_errors
+        from storage.device_legacy_provider import serving_errors, serving_resolver
+        open_source = serving_resolver(open_source)
         with (serving_errors() if open_source is not None else nullcontext()), queue.snapshot(
                 marker, source=open_source(reg) if open_source is not None else None) as private:
             row = private.execute('SELECT operation FROM channel_requests WHERE id=? AND instance_id=?',
@@ -88,7 +89,7 @@ def alert_release(ctx, rid, prepared):
         observation = prepared or devices._live_observation()
         reg, owner, now, started = stack.enter_context(devices._observed_transaction(observation))
         health._session(reg,ctx)
-        with tx.private_writer(reg,owner,started=started) as w:
+        with tx.private_writer(reg,owner,started=started,source=health.retire.paired(reg,ctx.open_source)) as w:
             req = queue.find_request(w.private,rid,instance=owner.instance)
             row = schedule._matching_link(reg,owner,w.now,req) if req and req['operation'] == 'health.connect' else None
             if not row:
@@ -100,13 +101,13 @@ def alert_release(ctx, rid, prepared):
 
 @contextmanager
 def stored(ctx, rid, *, receipt=None, show=False):
-    hinted = request_hint(ctx,rid)
+    hinted = request_hint(ctx,rid,open_source=ctx.open_source)
     if hinted not in wire.HEALTH:
         with schedule._release(ctx=ctx,existing_queue=True,receipt=receipt,allow_empty=True) as (reg,private,owner,now,_):
             row, req = schedule._stored_schedule(private,reg,owner,now,rid,show=show)
             yield reg, private, owner, now, row, req
         return
-    with health.admitted(ctx), tx.live_writer(receipt=receipt) as w:
+    with health.admitted(ctx), tx.live_writer(receipt=receipt, open_source=ctx.open_source) as w:
         health._session(w.reg,ctx)
         req = queue.find_request(w.private,rid,instance=w.owner.instance)
         if req is None or req['operation'] != hinted:

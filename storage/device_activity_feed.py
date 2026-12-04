@@ -1,5 +1,6 @@
 """Read-through activity projection. Page the three sources independently after actor scoping."""
 
+from contextlib import closing
 import base64
 from datetime import datetime, timezone
 import json
@@ -58,7 +59,7 @@ def window(cursor, source, quantum, stamp):
     return stamp(ts // quantum * quantum), 2**63 - 1 if ts % quantum or source < src else (key if source == src else 0)
 
 
-def list_page(conn, viewer, context, instance, owner_email, *, limit, raw_cursor, device=None, health_only=False, health_identity=None, source=None):
+def list_page(conn, viewer, context, instance, owner_email, *, limit, raw_cursor, device=None, health_only=False, health_identity=None, source=None, paired_activity=False):
     now = int(time.time())
     live_caller(conn, viewer, now)
     if not 1 <= limit <= 100:
@@ -67,6 +68,28 @@ def list_page(conn, viewer, context, instance, owner_email, *, limit, raw_cursor
     binding, subject, owner, _ = viewer
     cutoff = now - RETENTION_SECONDS
     merged = []
+    unavailable = False
+    deferred = False
+    if paired_activity:
+        from storage.device_cutover import CutoverNotReady, open_paired_source, verified_predecessor
+        # Refusal of the registry itself is never an optional Health failure.
+        try:
+            deferred = verified_predecessor(conn)
+        except CutoverNotReady:
+            raise DeviceError('registry_unavailable', 503) from None
+        from storage.device_health_source import transfer_pending
+        if deferred and health_only:
+            raise DeviceError('device_channel_not_ready', 503)
+        if deferred:
+            from storage.device_legacy_provider import predecessor_health_absent
+            unavailable = not predecessor_health_absent(conn)
+        else:
+            unavailable = transfer_pending(conn)
+        if not deferred and not unavailable:
+            try:
+                source = open_paired_source(conn)
+            except CutoverNotReady:
+                unavailable = True
 
     def add(at, source, k, **fields):
         key = (at, source, k)
@@ -80,7 +103,7 @@ def list_page(conn, viewer, context, instance, owner_email, *, limit, raw_cursor
 
     if not health_only:
         ops, attempts = released_ops, released_attempts
-        if source is not None:
+        if not deferred and (source is not None or paired_activity):
             # The released activity query is read-only. Point it at the two immutable
             # historical relations; do not recreate names usable by a released writer.
             from sqlalchemy import column, table
@@ -182,7 +205,7 @@ def list_page(conn, viewer, context, instance, owner_email, *, limit, raw_cursor
         if health_only:
             raise DeviceError('device_access_forbidden',403)
         health_scope = {}
-    if owner and health_scope and (source is not None or mobile_store_path().exists()):
+    if not deferred and not unavailable and owner and health_scope and (source is not None or mobile_store_path().exists()):
         # Verify the registry association before constructing any private store.
         stmt = select(links.c.mobile_id, links.c.device_id, links.c.linked_at).where(
             links.c.binding == binding, links.c.linked_at.is_not(None)
@@ -196,7 +219,8 @@ def list_page(conn, viewer, context, instance, owner_email, *, limit, raw_cursor
         linked = {r.mobile_id: (r.device_id, r.linked_at) for r in conn.execute(stmt)}
         if linked:
             rows = _private_audits(linked, health_scope, cutoff, limit, cursor, source, required=health_only)
-            for r in rows:
+            unavailable = rows is None
+            for r in rows or ():
                 extra = {}
                 if r["session_id"]:
                     try:
@@ -221,7 +245,10 @@ def list_page(conn, viewer, context, instance, owner_email, *, limit, raw_cursor
     token = (
         base64.urlsafe_b64encode(json.dumps(merged[limit - 1][0]).encode()).decode() if len(merged) > limit else None
     )
-    return {"items": [item for _, item in merged[:limit]], "next_cursor": token}
+    result = {"items": [item for _, item in merged[:limit]], "next_cursor": token}
+    if unavailable:
+        result['health_activity'] = 'unavailable'
+    return result
 
 
 def _private_audits(linked, scope, cutoff, limit, cursor, source, *, required):
@@ -232,7 +259,9 @@ def _private_audits(linked, scope, cutoff, limit, cursor, source, *, required):
         store = source.existing_store() if source is not None else MobileStore()
         if store is None:
             return []
-        with store.transaction(read_only=source is not None) as m:
+        with (closing(store.open_reader(5)) if source is not None else store.transaction()) as m:
+            if source is not None:
+                m.row_factory = sqlite3.Row
             sql = """WITH proof(mid,linked) AS (SELECT key,value FROM json_each(?))
                 SELECT a.id,a.at,a.device_id,a.metrics,a.from_day,a.to_day,a.session_id FROM accesses a
                 JOIN proof ON proof.mid=a.device_id AND a.at>=proof.linked JOIN devices d ON d.id=a.device_id
@@ -251,4 +280,4 @@ def _private_audits(linked, scope, cutoff, limit, cursor, source, *, required):
     except (sqlite3.Error, OSError, CutoverNotReady, MobileError):
         if source is None or required:
             raise
-        return []  # Only the optional private read. Registry and Session ACLs are outside this boundary.
+        return None  # Optional private read failed; never describe it as zero matching audits.

@@ -9,6 +9,7 @@
     "path": "/api/device/v1/requests/claim"
   },
   "response": {
+    "device_channel": 1,
     "requests": []
   },
   "status": 200

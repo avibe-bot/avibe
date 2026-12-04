@@ -4250,8 +4250,12 @@ def handle_exception(e):
 
 
 @app.route("/health")
-def health():
-    return jsonify({"status": "ok"})
+async def health():
+    result = jsonify({"status": "ok"})
+    if _DEVICE_LISTENER is not None and _is_direct_loopback_connection():
+        from vibe.device_listener_readiness import CHALLENGE, acknowledgement
+        result.headers.update(await acknowledgement(_DEVICE_LISTENER, request.headers.get(CHALLENGE)))
+    return result
 
 
 def _web_runtime_status() -> dict:
@@ -6030,6 +6034,32 @@ async def model_hub_hosted_tools_get(starlette_request: FastAPIRequest):
             return _model_hub_success(**await _model_hub_service().hosted_tools_status())
         except ModelHubError as exc:
             return _model_hub_error(exc)
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.get("/api/settings/experimental/bot-replies", include_in_schema=False)
+async def bot_replies_setting_get(starlette_request: FastAPIRequest):
+    async def handler():
+        from storage import bot_reply_setting
+
+        enabled = await _session_db(lambda: _projects_engine().connect(), bot_reply_setting.enabled)
+        return jsonify({"enabled": enabled})
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.put("/api/settings/experimental/bot-replies", include_in_schema=False)
+async def bot_replies_setting_put(starlette_request: FastAPIRequest):
+    async def handler():
+        from storage import bot_reply_setting
+
+        body = request.json
+        if not isinstance(body, dict) or set(body) != {"enabled"} or not isinstance(body["enabled"], bool):
+            return jsonify({"error": "invalid_payload"}), 400
+        enabled = body["enabled"]
+        await _session_db(lambda: _projects_engine().begin(), bot_reply_setting.set_enabled, enabled)
+        return jsonify({"enabled": enabled})
 
     return await _dispatch_native_ui_request(starlette_request, handler)
 
@@ -8591,11 +8621,43 @@ def slack_manifest():
     return jsonify(api.get_slack_manifest())
 
 
+@contextmanager
+def serving_device_listener():
+    global _DEVICE_LISTENER
+    _DEVICE_LISTENER = secrets.token_hex(16) if device_channel_release.SHIPS_V1 else None
+    try:
+        yield
+    finally:
+        _DEVICE_LISTENER = None
+
+
+async def device_listener_ticket():
+    from vibe.device_listener_readiness import ticket
+    listener = _DEVICE_LISTENER
+    if listener is not None:
+        proof = await ticket(listener=listener)
+        if listener == _DEVICE_LISTENER:
+            return proof
+    return None
+
+
+async def device_listener_ready():
+    return bool(await device_listener_ticket())
+
+
 @app.route("/api/version")
-def version():
+async def version():
     from vibe import api
 
-    return jsonify(api.get_version_info())
+    payload = await asyncio.to_thread(api.get_version_info)
+    if not device_channel_release.SHIPS_V1:
+        return jsonify(payload)
+    proved = await device_listener_ready()
+    response = jsonify({**payload, 'device_channel': int(proved)})
+    response.headers['Cache-Control'] = 'no-store'
+    if not proved:
+        response.headers['Retry-After'] = '2'
+    return response
 
 
 _DESKTOP_UPDATE_ACK_TIMEOUT_SECONDS = 10.0
@@ -8953,7 +9015,7 @@ def _save_config_and_runtime_decisions(
             changed_agent_backends,
         )
 
-
+_DEVICE_LISTENER: str | None = None
 _UI_RUNTIME_ACTIVE = False
 
 
@@ -10019,7 +10081,7 @@ def _device_owner_scope(viewer):
 _DEVICE_READ_OWNER_RECENT_SECONDS = 180
 
 
-def _device_read_owner(config, instance, session):
+def _device_read_owner(config, instance, session, *, allow_cold_lookup=True):
     """The instance's owner for a read, and whether the issuer named it recently. No call for a caller.
 
     The owner is the one the issuer last named. A signed-in reader gets it only when it is that
@@ -10035,6 +10097,8 @@ def _device_read_owner(config, instance, session):
     except MobileError:
         owner, age = None, float('inf')
     if session is None:
+        if owner is None and not allow_cold_lookup:
+            return {}, False
         if owner is None:
             try:
                 owner, age = live_owner(config), 0
@@ -10070,7 +10134,8 @@ def _device_read_scope(viewer):
     context = _request_authorization_context()
     config = _load_remote_access_config()
     instance = config.remote_access.vibe_cloud.instance_id if config and viewer[0] else None
-    owner, recent = (_device_read_owner(config, instance, context if remote else None)
+    owner, recent = (_device_read_owner(config, instance, context if remote else None,
+                                        allow_cold_lookup=not device_channel_release.SHIPS_V1)
                      if instance and viewer[2] else ({}, False))
     if remote:
         email = context.email.casefold() if viewer[2] and context.email and context.instance_id == instance else None
@@ -10082,7 +10147,8 @@ def _device_read_scope(viewer):
             and (remote or _is_direct_loopback_connection())):
         try:
             require_health_authority(context)
-            fields = {'health_history': has_health_history()}
+            # A switched read resolves history inside the admitted registry snapshot.
+            fields = {'health_history': None if device_channel_release.SHIPS_V1 else has_health_history()}
         except MobileError:
             pass
     # Without Health admission, or without a Health store, the list names no Health link. (The
@@ -10211,6 +10277,43 @@ def _device_health_access(viewer, *, clearing=False):
 
 
 @contextmanager
+def _paired_device_read(viewer):
+    """Bind a general Devices read to its admitted caller; never refresh a grant here."""
+    from config.v2_config import config_file_lock
+    from core.handlers.devices import _preflight_read
+    from storage.device_functions import DeviceError, live_caller
+    from vibe.authorization import current_invocation_authority
+    from vibe.binding_admission import reset_in_progress
+    from vibe.remote_access import device_binding
+
+    context = _request_authorization_context()
+    denied = DeviceError('device_access_forbidden', 403)
+    if (not context or not context.can_read_instance or current_invocation_authority() is not None
+            or 'X-Avibe-Delegated-Caller' in request.headers or 'X-Vibe-Delegated-Change' in request.headers):
+        raise denied
+    with config_file_lock(), _preflight_read() as conn:
+        config = _load_remote_access_config()
+        if (not config or reset_in_progress() or _device_viewer() != viewer or not viewer[0]
+                or device_binding(config) != viewer[0]):
+            raise denied
+        instance = config.remote_access.vibe_cloud.instance_id
+        if context.is_remote:
+            if not viewer[3] or context.instance_id != instance or context.subject != viewer[1]:
+                raise denied
+        elif viewer[3] or not _is_direct_loopback_connection():
+            raise denied
+        live_caller(conn, viewer, int(time.time()))
+        owner = viewer[2] and context.is_instance_owner
+        identity, recent = (_device_read_owner(config, instance, context if context.is_remote else None,
+                                               allow_cold_lookup=False) if owner else ({}, False))
+        email = (context.email if context.is_remote else identity.get('owner')) if owner else None
+        # Health audit entries need the remembered issuer identity, not a role or an email alone.
+        health = identity if (recent and identity.get('owner_subject') and identity.get('id') == instance
+                              and (not context.is_remote or context.instance_access_source == 'owner')) else {}
+        yield conn, context, (instance, (email or '').casefold() or None), health
+
+
+@contextmanager
 def _paired_device_catalog(viewer, *, write=False, require_health=False):
     """Bind the signed viewer, account and verified storage to this one catalog operation."""
     import sqlite3
@@ -10252,6 +10355,8 @@ def _paired_device_catalog(viewer, *, write=False, require_health=False):
                 owner_email = ((identity or {}).get('owner') if reg is None else context.email) if allowed else None
                 scope = instance, (owner_email or '').casefold() or None
                 health = identity if allowed and identity and identity.get('owner_subject') else {}
+                from storage.device_health_source import require_transfer_settled
+                require_transfer_settled(conn)
                 yield conn, scoped_viewer, health, open_paired_source(conn), scope
     except SQLAlchemyError:
         raise DeviceError('device_access_forbidden',403) from None
@@ -10478,13 +10583,19 @@ async def device_list():
             return *snap, sign_outs, viewer[2]
 
         def paired_catalog(reg, identity):
+            from contextlib import closing
             from storage.device_legacy_provider import catalog_store
             try:
                 with catalog_store(reg) as store:
                     history = False
-                    if store is not None:
-                        with store.transaction(read_only=True) as private:
-                            history = private.execute('SELECT 1 FROM health_days LIMIT 1').fetchone() is not None
+                    if store is not None and identity and identity.get('owner_subject') and identity['id'] == scope[0]:
+                        from storage.device_health_history_owner import HistoryOwner
+                        owner = HistoryOwner.capture(reg, scope[0], identity['owner_subject'], identity.get('owner'))
+                        with closing(store.open_reader(5)) as private:
+                            private.row_factory = sqlite3.Row  # open_reader already pinned this transaction
+                            eligible, params = owner.predicate(private)
+                            history = private.execute('SELECT 1 FROM health_days h JOIN devices d ON d.id=h.device_id '
+                                                      f'WHERE {eligible} LIMIT 1', params).fetchone() is not None
                     return *snapshot(reg, identity or {}, paired_store=store), {'health_history': history}
             except ChannelRegistryUnavailable:
                 raise  # never widen authorization on a registry failure
@@ -10519,6 +10630,11 @@ async def device_list():
             effective = 'unavailable'
         host['functions'] = [{'kind':'computerUse','fixed':True,'can_change':False,'on':status.enabled,'status':effective}]
     fields = await asyncio.to_thread(_device_owner_fields) if owner else {}
+    if caller and device_channel_release.SHIPS_V1:
+        from vibe.device_update_hold import update_hold
+        hold = await asyncio.to_thread(update_hold, include_since=True)
+        if hold and all(key in hold for key in ('pid', 'label', 'since')):
+            fields = {**fields, 'device_channel_wait': {key: hold[key] for key in ('pid', 'label', 'since')}}
     return jsonify({**groups, **fields, **health_fields, 'unlinked_health':unlinked, 'recent_sign_outs':history, 'bulk_action': ('other_sessions' if caller else 'all_remote') if binding else None})
 
 
@@ -10670,8 +10786,12 @@ def device_activity_list(device_id=None):
             scope, health_identity = _device_owner_scope(viewer), _device_health_identity(viewer)
     try:
         options = dict(limit=limit,raw_cursor=request.args.get('cursor'),device=device_id or request.args.get('device_id'),health_only=device_id is not None)
-        if device_channel_release.SHIPS_V1:
-            with _paired_device_catalog(viewer,require_health=device_id is not None) as (conn, viewer, identity, source, scope):
+        if device_channel_release.SHIPS_V1 and device_id is None:
+            with _paired_device_read(viewer) as (conn, context, scope, identity):
+                result = device_activity_feed.list_page(conn, viewer, context, *scope, health_identity=identity,
+                                                        paired_activity=True, **options)
+        elif device_channel_release.SHIPS_V1:
+            with _paired_device_catalog(viewer,require_health=True) as (conn, viewer, identity, source, scope):
                 result = device_activity_feed.list_page(conn,viewer,_request_authorization_context(),*scope,
                                                         health_identity=identity,source=source,**options)
         else:
@@ -10702,6 +10822,9 @@ def device_self_description():
         return jsonify({'error': str(exc)}), 400
     binding, subject, _, caller = viewer
     if has_ticket:
+        if device_channel_release.SHIPS_V1:
+            from vibe.ui_mobile_routes import retired_device_response
+            return retired_device_response()
         from core.mobile_health_contract import MobileError
         from sqlalchemy.exc import SQLAlchemyError
         from storage import device_health_tickets
@@ -13542,7 +13665,7 @@ def bots_update(handle):
     from core.bots import BotService
 
     payload = request.json or {}
-    editable = ("display_name", "avatar", "hide_details", "reply_while_working")
+    editable = ("display_name", "avatar", "hide_details")
     fields = {key: payload[key] for key in editable if key in payload}
     unknown = sorted(set(payload) - set(editable))
     try:
@@ -22843,7 +22966,7 @@ def run_ui_server(host: str, port: int) -> None:
                 ).start()
                 from storage.web_push_cutover import serving_listener
 
-                with serving_listener():
+                with serving_listener(), serving_device_listener():
                     _UI_RUNTIME_ACTIVE = True
                     try:
                         with service_claim_binding.serving(_on_claim_bound):

@@ -1,5 +1,8 @@
 """One authorized snapshot backs both device rows and mutations; callers own the SQLite transaction."""
 
+from contextlib import closing, contextmanager
+import sqlite3
+
 from sqlalchemy import select
 
 from storage import device_functions as gates, device_health_registry as mobile_registry, device_registry
@@ -17,6 +20,13 @@ def _owns_health(row, viewer, owner_email, identity):
 
 
 _RELEASED_STORE = object()
+
+
+@contextmanager
+def _paired_reader(store):
+    with closing(store.open_reader(5)) as reader:
+        reader.row_factory = sqlite3.Row
+        yield reader
 
 
 def snapshot(conn, viewer, instance, owner_email, now, *, paths=None, health_identity=None, paired_store=_RELEASED_STORE):
@@ -60,7 +70,7 @@ def snapshot(conn, viewer, instance, owner_email, now, *, paths=None, health_ide
         if store is _RELEASED_STORE:
             store = MobileStore() if mobile_store_path().exists() else None
     if owner and health_scope and store is not None:
-        with store.transaction(read_only=paired_store is not _RELEASED_STORE) as mobile:
+        with (store.transaction() if paired_store is _RELEASED_STORE else _paired_reader(store)) as mobile:
             for mid, func, legacy in mobile_registry.scoped_rows(mobile, health_scope["id"], health_scope["owner"], health_scope.get("owner_subject"),
                                                                  registry=conn, binding=binding):
                 link = (
@@ -69,11 +79,10 @@ def snapshot(conn, viewer, instance, owner_email, now, *, paths=None, health_ide
                     .first()
                 )
                 row = rows.get(link["device_id"]) if link else None
-                if not row or row["push_only"] or not row["account"] or row["account"]["subject"] != link["subject"]:
-                    unlinked.append(legacy)
-                    continue
-                if not _owns_health(row, viewer, owner_email, health_scope):
-                    unlinked.append(legacy)
+                if (not row or row['push_only'] or not row['account'] or row['account']['subject'] != link['subject']
+                        or not _owns_health(row, viewer, owner_email, health_scope)):
+                    if legacy is not None:
+                        unlinked.append(legacy)
                     continue
                 ids = active_ids.setdefault(row["id"], [])
                 ids.append(mid)
@@ -114,10 +123,9 @@ def _published_health(conn, rows, active, viewer, instance, owner_email, identit
             if conn.scalar(select(state_meta.c.key).where(state_meta.c.key == 'device.health.disconnect.'+legacy['mobile'])):
                 return
             from storage.device_cutover import CutoverNotReady
-            import sqlite3
             import time
             try:
-                with paired_store.transaction(read_only=True) as private:
+                with _paired_reader(paired_store) as private:
                     proved = sources.legacy_device(conn, private, owner, legacy, time.time(), allow_ended=True)
             except (sqlite3.Error, OSError, CutoverNotReady):
                 proved = None  # only this optional private read failed; keep ordinary data and history

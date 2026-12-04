@@ -40,7 +40,14 @@ def bridge_graph(tmp_path, monkeypatch):
     script = ScriptDirectory.from_config(migrations.alembic_config(tmp_path / "historical.sqlite"))
     from storage.migration_policy import classify_migration
 
-    for revision in script.iterate_revisions("head", "20261108_0083"):
+    # This graph models the pre-device representation. Do not execute the
+    # guarded seal here or reclassify it as additive; cover it on the real graph.
+    from storage.device_migration_target import device_boundary
+    cut = device_boundary(script)
+    assert cut is not None and classify_migration(Path(cut.path)).permitted == 'breaking'
+    for successor in script.iterate_revisions('heads', cut.down_revision):
+        (graph / 'versions' / Path(successor.path).name).unlink()
+    for revision in script.iterate_revisions(cut.down_revision, "20261108_0083"):
         if revision.revision == "20261114_0089":
             path = graph / "versions" / Path(revision.path).name
             source = path.read_text()
@@ -136,7 +143,7 @@ def test_compatible_future_open_has_no_startup_mutation_or_receipt_adoption(brid
 
 
 @pytest.mark.parametrize("kind", OPENERS)
-@pytest.mark.parametrize("epoch", ["4", "true", '"1"', "null", "1.0", "-1", "not-json"])
+@pytest.mark.parametrize("epoch", ["5", "true", '"1"', "null", "1.0", "-1", "not-json"])
 def test_incompatible_epoch_refuses_every_opener_before_mutation(bridge_db, kind, epoch):
     _future(bridge_db, epoch=epoch)
     before = _snapshot(bridge_db)
@@ -327,7 +334,7 @@ def test_new_migrations_cannot_escape_the_schema_stamp_epoch_transaction(bridge_
     assert _snapshot(bridge_db)["database.sql"] == before
 
 
-@pytest.mark.parametrize("declared, written", [(2, 1), (None, 2), (4, 4)])
+@pytest.mark.parametrize("declared, written", [(2, 1), (None, 2), (5, 5)])
 def test_epoch_mismatch_or_unsupported_target_rolls_back_before_commit(bridge_db, tmp_path, monkeypatch, declared, written):
     _next_graph(
         tmp_path, monkeypatch,

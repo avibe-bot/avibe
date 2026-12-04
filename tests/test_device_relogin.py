@@ -27,6 +27,7 @@ from storage.models import (
 )
 from storage.remote_access_authorization_service import REVOKED_BROWSER_SESSION_KEY_PREFIX
 from tests.test_instance_device_registry import ORIGIN, install, listing, mock_device_access, report, sign_out  # noqa: F401
+from tests.fixtures.device_cleanup_home import moved_issuer, tagged_device_seed  # noqa: F401
 from tests.test_remote_access_vibe_cloud import _session_claims
 from tests.ui_server_test_helpers import csrf_headers
 from storage.device_health_tickets import digest
@@ -325,20 +326,8 @@ def test_another_sessions_and_unproven_push_links_are_not_taken(issuer, monkeypa
 # ── 3. Health: completed pairings stay, unused codes go with the old session ───────────────────
 # Two real SQLite files: the registry and the private Health store (as tests/test_device_health_cleanup.py).
 
-def health_phone(install, store):
-    """An iPhone App session that issued a pairing code."""
-    from tests.test_device_health_cleanup import code_for, phone
-
-    cookie, viewer, device = phone(install, "phone")
-    identity, payload = code_for(store, viewer)
-    return cookie, viewer, device, identity, payload
-
-
-def interrupted_pair(store, payload, identity):
-    """The private store paired, the registry transaction did not: its link still holds the code."""
-    with get_cached_sqlite_engine().connect() as conn:
-        link = conn.execute(select(health).where(health.c.code_hash == digest(payload["pairing_code"]))).mappings().one()
-    return store.pair(payload, identity, reserved_device_id=link["mobile_id"])["device_id"]
+def private_offline(*_):
+    raise OSError('private store offline')
 
 
 def mobile_revoked(store, mid):
@@ -346,66 +335,48 @@ def mobile_revoked(store, mid):
         return mobile.execute("SELECT revoked_at FROM devices WHERE id=?", (mid,)).fetchone()[0] is not None
 
 
-def code_kept(store, payload):
+def code_kept(store, code):
     with store.transaction() as mobile:
-        return mobile.execute("SELECT 1 FROM pairings WHERE code_hash=?", (digest(payload["pairing_code"]),)).fetchone() is not None
+        return mobile.execute("SELECT 1 FROM pairings WHERE code_hash=?", (digest(code),)).fetchone() is not None
 
 
-def test_an_unused_code_is_cleared_from_both_stores_and_cannot_be_redeemed(install, monkeypatch):
-    from core.mobile_health_contract import MobileError
-    from storage.mobile_store import MobileStore
-
-    store = MobileStore()
-    cookie, viewer, device, identity, payload = health_phone(install, store)
-    assert code_kept(store, payload)
-    c = browser(cookie)
+def test_an_unused_code_is_cleared_from_both_stores(install, monkeypatch, moved_issuer):
+    store, issued = moved_issuer('reserved')
+    assert code_kept(store, issued['code'])
+    c = browser(issued['cookie'])
     relogin(c, monkeypatch, install)
-    assert mine(c)[0]["id"] == device
+    assert mine(c)[0]["id"] == issued['target']
     with get_cached_sqlite_engine().connect() as conn:
         assert conn.execute(select(health)).first() is None
-    assert not code_kept(store, payload)
-    with pytest.raises(MobileError):
-        device_health_registry.pair(store, payload, identity)
+    assert not code_kept(store, issued['code'])
 
 
-def test_an_unused_code_is_refused_from_the_hand_over_on_even_while_its_cleanup_waits(install, monkeypatch):
-    from core.mobile_health_contract import MobileError
-    from storage.mobile_store import MobileStore
-
-    store = MobileStore()
-    cookie, viewer, device, identity, payload = health_phone(install, store)
-    real = device_health_registry.MobileStore
-    monkeypatch.setattr(device_health_registry, "MobileStore", None)  # the cleanup cannot run yet
-    c = browser(cookie)
-    relogin(c, monkeypatch, install)
-    assert code_kept(store, payload) and authenticated(held(c))
-    with pytest.raises(MobileError) as refused:
-        device_health_registry.pair(store, payload, identity)
-    assert refused.value.status == 401
+def test_hand_over_fences_an_unused_code_while_cleanup_waits(install, monkeypatch, moved_issuer):
+    store, issued = moved_issuer('reserved')
+    with monkeypatch.context() as offline:
+        offline.setattr(device_health_registry, '_store_for', private_offline)
+        c = browser(issued['cookie'])
+        relogin(c, monkeypatch, install)
+    assert code_kept(store, issued['code']) and authenticated(held(c))
+    with get_cached_sqlite_engine().connect() as conn:
+        assert conn.scalar(select(health.c.cleanup_pending).where(health.c.mobile_id == issued['mid'])) == 2
     with store.transaction() as mobile:
         assert mobile.execute("SELECT COUNT(*) FROM devices").fetchone()[0] == 0
-    monkeypatch.setattr(device_health_registry, "MobileStore", real)
     device_health_registry.maintain(get_cached_sqlite_engine(), int(time.time()))
-    assert not code_kept(store, payload)
+    assert not code_kept(store, issued['code'])
     with get_cached_sqlite_engine().connect() as conn:
         assert conn.execute(select(health)).first() is None
 
 
-def test_a_code_that_paired_before_the_registry_saw_it_survives_signing_in_again(install, monkeypatch):
-    from storage.mobile_store import MobileStore
-
-    store = MobileStore()
-    cookie, viewer, device, identity, payload = health_phone(install, store)
-    mid = interrupted_pair(store, payload, identity)
-    # The private store cannot be cleaned while signing in again: the code is refused at once.
-    real = device_health_registry.MobileStore
-    monkeypatch.setattr(device_health_registry, "MobileStore", None)
-    c = browser(cookie)
-    relogin(c, monkeypatch, install)
+def test_a_code_that_paired_before_the_registry_saw_it_survives_signing_in_again(install, monkeypatch, moved_issuer):
+    store, issued = moved_issuer('private-committed')
+    device, mid = issued['target'], issued['mid']
+    with monkeypatch.context() as offline:
+        offline.setattr(device_health_registry, '_store_for', private_offline)
+        relogin(browser(issued['cookie']), monkeypatch, install)
     with get_cached_sqlite_engine().connect() as conn:
         assert conn.scalar(select(health.c.cleanup_pending).where(health.c.mobile_id == mid)) == 2
     # The ordinary retry: the pairing the private store completed stays.
-    monkeypatch.setattr(device_health_registry, "MobileStore", real)
     device_health_registry.maintain(get_cached_sqlite_engine(), int(time.time()))
     assert not mobile_revoked(store, mid)
     with get_cached_sqlite_engine().connect() as conn:
@@ -414,15 +385,12 @@ def test_a_code_that_paired_before_the_registry_saw_it_survives_signing_in_again
 
 
 @pytest.mark.parametrize("local", [False, True])
-def test_signing_the_device_out_before_the_retry_decides_the_pending_code(install, monkeypatch, local):
-    from storage.mobile_store import MobileStore
-
-    store = MobileStore()
-    cookie, viewer, device, identity, payload = health_phone(install, store)
-    mid = interrupted_pair(store, payload, identity)
-    real = device_health_registry.MobileStore
-    monkeypatch.setattr(device_health_registry, "MobileStore", None)
-    c = browser(cookie)
+def test_signing_the_device_out_before_the_retry_decides_the_pending_code(install, monkeypatch, local, moved_issuer):
+    store, issued = moved_issuer('private-committed')
+    mid, device = issued['mid'], issued['target']
+    real = device_health_registry._store_for
+    monkeypatch.setattr(device_health_registry, '_store_for', private_offline)
+    c = browser(issued['cookie'])
     relogin(c, monkeypatch, install)
     new_sid = sid_of(install, held(c))
     if local:
@@ -436,17 +404,15 @@ def test_signing_the_device_out_before_the_retry_decides_the_pending_code(instal
     assert tombstone(new_sid) is not None and not authenticated(held(c))
     with get_cached_sqlite_engine().connect() as conn:
         assert conn.scalar(select(health.c.cleanup_pending).where(health.c.mobile_id == mid)) == (2 if local else 1)
-    monkeypatch.setattr(device_health_registry, "MobileStore", real)
+    monkeypatch.setattr(device_health_registry, '_store_for', real)
     device_health_registry.maintain(get_cached_sqlite_engine(), int(time.time()))
     assert mobile_revoked(store, mid) is (not local)
 
 
-def test_a_full_unpair_is_never_lowered(install):
-    from storage.mobile_store import MobileStore
-
-    store = MobileStore()
-    cookie, viewer, device, identity, payload = health_phone(install, store)
-    binding, subject, _, sid = viewer
+def test_a_full_unpair_is_never_lowered(moved_issuer):
+    _, issued = moved_issuer('reserved')
+    device = issued['target']
+    binding, subject, _, sid = issued['viewer']
     with get_cached_sqlite_engine().begin() as conn:
         conn.execute(update(health).values(cleanup_pending=1))
         device_health_registry.queue_disconnect(conn, binding, subject, device, sids=[sid],

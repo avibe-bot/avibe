@@ -14,6 +14,7 @@ from sqlalchemy.exc import DBAPIError, OperationalError
 
 from config import paths
 from storage import loop_writers
+from storage.registry_binding import IncompatibleDatabaseRevisionError, RegistryBinding, RegistryPathError, inspect_registry_path
 
 logger = logging.getLogger(__name__)
 
@@ -35,29 +36,62 @@ def escape_sql_like(value: str) -> str:
     return str(value).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-def _resolve_sqlite_path(db_path: Path | None = None) -> Path:
-    return (db_path or paths.get_sqlite_state_path()).expanduser().resolve()
+def resolve_sqlite_path(db_path: Path | None = None) -> Path:
+    from core import device_channel_release
+
+    try:
+        return inspect_registry_path(db_path or paths.get_sqlite_state_path(),
+                                     require_link_target=device_channel_release.SHIPS_V1)
+    except RegistryPathError as exc:
+        # Keep ordinary store callers' public compatibility exception.
+        raise IncompatibleDatabaseRevisionError(str(exc)) from exc
 
 
 def sqlite_url(db_path: Path | None = None) -> str:
-    path = _resolve_sqlite_path(db_path)
+    path = resolve_sqlite_path(db_path)
     return URL.create("sqlite", database=str(path)).render_as_string(hide_password=False)
 
 
+def bind_registry_engine(engine, binding, *, allow_create):
+    @event.listens_for(engine, 'do_connect')
+    def open_bound(dialect, _record, args, kwargs):
+        return binding.open_writer(dialect.connect, allow_create=allow_create, **kwargs)
+
+
 def create_sqlite_engine(db_path: Path | None = None, *, read_only: bool = False) -> Engine:
+    return _create_sqlite_engine(db_path, read_only=read_only)
+
+
+def _create_sqlite_engine(db_path, *, read_only, binding=None) -> Engine:
     """Open normal state, or existing state without creation or journal changes."""
-    path = _resolve_sqlite_path(db_path)
-    if path.exists() and path.stat().st_size:
+    from core import device_channel_release
+
+    original = db_path or paths.get_sqlite_state_path()
+    if binding is None and device_channel_release.SHIPS_V1 and not read_only:
+        binding = RegistryBinding(original)
+    path = binding.path if binding is not None else resolve_sqlite_path(original)
+    if binding is not None:
+        observed = binding.check()
+    else:
+        try:
+            observed = path.stat()
+        except FileNotFoundError:
+            observed = None
+    if observed is not None and observed.st_size:
         # Explicit-path stores also use this factory, sometimes without the
         # importer. Reject incompatible epochs before even changing WAL mode.
-        from storage.migrations import preflight_database, preflight_for_write
+        from storage.migrations import alembic_config, preflight_database, preflight_for_write
 
-        identity = (path.stat().st_dev, path.stat().st_ino)
+        identity = (observed.st_dev, observed.st_ino)
         with _cached_engine_lock:
             checked = _checked_sqlite_paths.get(path)
         if checked != identity:
             try:
-                decision = preflight_database(path, read_only=True) if read_only else preflight_for_write(path)
+                if binding is not None:
+                    cfg = alembic_config(original, binding=binding)
+                    decision = preflight_for_write(path, cfg=cfg)
+                else:
+                    decision = preflight_database(path, read_only=True) if read_only else preflight_for_write(path)
             except sqlite3.Error as exc:
                 # Factory callers already handle SQLAlchemy's DBAPI error
                 # hierarchy. Preserve it when the earlier raw-SQLite admission
@@ -94,8 +128,20 @@ def create_sqlite_engine(db_path: Path | None = None, *, read_only: bool = False
         connect_args={"factory": loop_writers.CensusConnection},
     )
 
+    if binding is not None:
+        bind_registry_engine(engine, binding, allow_create=True)
+
     @event.listens_for(engine, "connect")
     def _set_sqlite_pragmas(dbapi_connection, _connection_record) -> None:
+        from storage.device_migration_target import check_connection_cut
+
+        # The engine may outlive the factory's inode memo. Inspect the newly
+        # opened handle before changing its journal mode or exposing it.
+        dbapi_connection.execute('BEGIN')
+        try:
+            check_connection_cut(dbapi_connection, path)
+        finally:
+            dbapi_connection.rollback()
         cursor = dbapi_connection.cursor()
         if read_only:
             cursor.execute("PRAGMA query_only = ON")
@@ -152,7 +198,8 @@ def retry_sqlite_write(operation: Callable[[], _T]) -> _T:
 
 
 _cached_engine_lock = RLock()
-_cached_engines: dict[tuple[Path, bool], Engine] = {}
+_cached_engines: dict[tuple[Path, bool, bool], Engine] = {}
+_cached_bindings: dict[tuple[Path, bool, bool], RegistryBinding] = {}
 # Same process-lifetime contract as importer.ensure_sqlite_state. A replacement
 # inode is rechecked; concurrently breaking upgrades require all writers stopped.
 _checked_sqlite_paths: dict[Path, tuple[int, int]] = {}
@@ -167,12 +214,23 @@ def get_cached_sqlite_engine(db_path: Path | None = None, *, read_only: bool = F
     and SQLite connection pool each time. Read-only and writable callers never
     share a pool; both follow the existing process/reset disposal lifecycle.
     """
-    key = (_resolve_sqlite_path(db_path), read_only)
+    from core import device_channel_release
+
+    original = (db_path or paths.get_sqlite_state_path()).expanduser().absolute()
+    bound = device_channel_release.SHIPS_V1 and not read_only
+    key = (original if bound else resolve_sqlite_path(original), read_only, bound)
     with _cached_engine_lock:
         engine = _cached_engines.get(key)
         if engine is None:
-            engine = create_sqlite_engine(key[0], read_only=read_only)
+            if bound:
+                binding = RegistryBinding(original)
+                engine = _create_sqlite_engine(original, read_only=False, binding=binding)
+                _cached_bindings[key] = binding
+            else:
+                engine = create_sqlite_engine(key[0], read_only=read_only)
             _cached_engines[key] = engine
+        elif bound:
+            _cached_bindings[key].check()
         return engine
 
 
@@ -181,12 +239,20 @@ def try_admitted_sqlite_writer():
     """Optional work only: never bootstrap a DB, run cold preflight or wait in the shared pool."""
     from sqlalchemy.pool import NullPool
 
-    path = _resolve_sqlite_path(None)
+    from core import device_channel_release
+
+    original = paths.get_sqlite_state_path().expanduser().absolute()
+    bound = device_channel_release.SHIPS_V1
     if not _cached_engine_lock.acquire(blocking=False):
         raise TimeoutError('database factory busy')
     try:
-        info = path.stat()
-        if ((path, False) not in _cached_engines or
+        key = (original if bound else resolve_sqlite_path(original), False, bound)
+        binding = _cached_bindings.get(key)
+        if bound and (binding is None or binding.identity is None):
+            raise RuntimeError('database not yet admitted for writes')
+        path = binding.path if binding is not None else key[0]
+        info = binding.check() if binding is not None else path.stat()
+        if (key not in _cached_engines or info is None or
                 _checked_sqlite_paths.get(path) != (info.st_dev, info.st_ino)):
             raise RuntimeError('database not yet admitted for writes')
     finally:
@@ -195,9 +261,14 @@ def try_admitted_sqlite_writer():
     # on this inode can get here. No create, migration, journal change or pool wait.
     engine = create_engine(URL.create('sqlite', database=path.as_uri(), query={'mode': 'rw', 'uri': 'true'}),
                            poolclass=NullPool, hide_parameters=True, connect_args={'timeout': 0})
+    if binding is not None:
+        bind_registry_engine(engine, binding, allow_create=False)
     with engine.begin() as conn:
         conn.exec_driver_sql('PRAGMA foreign_keys=ON')
         conn.exec_driver_sql('BEGIN IMMEDIATE')
+        from storage.device_migration_target import check_connection_cut
+
+        check_connection_cut(conn.connection.driver_connection, path)
         yield conn
 
 
@@ -207,11 +278,22 @@ def dispose_cached_sqlite_engines(db_path: Path | None = None) -> None:
         if db_path is None:
             engines = list(_cached_engines.values())
             _cached_engines.clear()
+            _cached_bindings.clear()
             _checked_sqlite_paths.clear()
         else:
-            path = _resolve_sqlite_path(db_path)
-            engines = [_cached_engines.pop(key) for key in ((path, False), (path, True)) if key in _cached_engines]
-            _checked_sqlite_paths.pop(path, None)
+            # Disposing an idle pool is not opening the database. Offline
+            # recovery must be able to evict it even if live storage is gone.
+            path = db_path.expanduser().resolve()
+            original = db_path.expanduser().absolute()
+            targets = {path}
+            targets.update(binding.path for binding in _cached_bindings.values() if binding.original == original)
+            keys = {key for key in _cached_engines if key[0] == original or key[0] in targets}
+            keys.update(key for key, binding in _cached_bindings.items() if binding.path in targets)
+            engines = [_cached_engines.pop(key) for key in keys]
+            for key in keys:
+                _cached_bindings.pop(key, None)
+            for target in targets:
+                _checked_sqlite_paths.pop(target, None)
     for engine in engines:
         engine.dispose()
 

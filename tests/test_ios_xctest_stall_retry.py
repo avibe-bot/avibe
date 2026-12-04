@@ -261,12 +261,23 @@ def test_a_rerun_that_fails_again_fails_the_step(tmp_path: Path) -> None:
 
 
 def test_the_stall_evidence_is_uploaded_for_the_weekly_count() -> None:
-    # The trusted 4-shard ios-gate workflow runs zero automatic stall retries,
-    # and lint.yml runs no iOS simulator jobs at all.
+    # The trusted 4-shard ios-gate workflow runs zero per-shard retries; isolated
+    # single-method retry runs only via gate-stall-adjudicate -> gate-stall-retry
+    # after all 4 shards complete. Optional PR stays zero-retry, and lint.yml runs
+    # no iOS simulator jobs at all.
     ios_gate = yaml.safe_load((ROOT / ".github/workflows/ios-gate.yml").read_text(encoding="utf-8"))
-    assert set(ios_gate["jobs"]) == {"prepare", "gate-build", "gate-shard", "ios-gate-verdict"}
-    for job_name, job in ios_gate["jobs"].items():
-        assert "xctest_stall_retry" not in yaml.safe_dump(job), job_name
+    assert set(ios_gate["jobs"]) == {
+        "prepare",
+        "gate-build",
+        "gate-shard",
+        "gate-stall-adjudicate",
+        "gate-stall-retry",
+        "ios-gate-verdict",
+    }
+    assert "xctest_stall_retry" not in yaml.safe_dump(ios_gate["jobs"]["gate-shard"])
+    opt_pr = yaml.safe_load((ROOT / ".github/workflows/ios-optional-pr.yml").read_text(encoding="utf-8"))
+    assert set(opt_pr["jobs"]) == {"prepare", "gate-build", "gate-shard", "ios-optional-pr-verdict", "fixture-test"}
+    assert "xctest_stall_retry" not in yaml.safe_dump(opt_pr["jobs"]["fixture-test"])
     lint = yaml.safe_load((ROOT / ".github/workflows/lint.yml").read_text(encoding="utf-8"))
     assert "ios-shell" not in lint["jobs"]
     assert "advisory-ios" not in lint["jobs"]
@@ -1231,3 +1242,774 @@ def test_silence_rejects_non_qualifying_failures(lines: list[str], expected_reas
     failed, reason = stalled_failures(lines, 3)
     assert failed == []
     assert reason == expected_reason
+
+
+# ---------------------------------------------------------------------------
+# RC Option A: real hosted log + real xcresult timing fixtures, exact
+# 4-condition conjunction (zero ms tolerance), strict causal attribution,
+# raw unprefixed + prefixed positive controls, and RC all-or-nothing negatives.
+# ---------------------------------------------------------------------------
+
+import json  # noqa: E402
+import plistlib  # noqa: E402
+import shutil as _shutil  # noqa: E402
+import subprocess as _subprocess  # noqa: E402
+import zipfile as _zipfile  # noqa: E402
+
+from xctest_stall_retry import (  # noqa: E402
+    CaseEventTiming,
+    XCRESULT_CLOCK_NAME,
+    XCRESULT_FIRST_FAILURE_SOURCE,
+    XCRESULT_TEST_START_SOURCE,
+    XCRESULT_TIMING_SCHEMA_VERSION,
+    extract_xcresult_case_timings,
+    parse_timing_payload,
+    rc_stalled_failures,
+)
+
+
+def _strip_actions_stamps(lines: list[str]) -> list[str]:
+    import re as _re
+    return [_re.sub(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ", "", line) for line in lines]
+
+
+def _load_real_rc_timings(incident_key: str) -> dict[str, CaseEventTiming]:
+    doc = json.loads(
+        (ROOT / "tests" / "fixtures" / "ios_xctest_rc_stall_real_xcresult_timings.json").read_text(encoding="utf-8")
+    )
+    payload = doc["incidents"][incident_key]["timing_payload"]
+    return parse_timing_payload(payload, expected_target="AvibeTests")
+
+
+@pytest.mark.parametrize("raw_mode", [False, True], ids=["actions-stamped", "raw-unprefixed"])
+def test_rc_classifier_matches_real_hosted_47046112625_gpu_0752_fixture(raw_mode: bool) -> None:
+    """Real job 144077992905 (07:52) + real xcresult 15702316985: 130.7s GPU launch + 140s timeout."""
+    raw = (ROOT / "tests" / "fixtures" / "ios_xctest_rc_stall_47046112625_gpu_0752.txt").read_text(encoding="utf-8").splitlines()
+    if raw_mode:
+        raw = _strip_actions_stamps(raw)
+    lines = [*raw, *SELECTED_END]
+    timings = _load_real_rc_timings("47046112625_gpu_0752")
+
+    failed, reason = rc_stalled_failures(lines, case_timings=timings)
+
+    assert reason is None
+    assert [c.full_id for c in failed] == [
+        "AvibeTests/DirectPathAppTests/testAccountReopenedDuringRefreshPushCleanupBootstrapsSignedOut"
+    ]
+    assert "GPU process took 130.7 s to launch" in failed[0].stalls
+    assert failed[0].event_timing is not None
+    assert failed[0].event_timing.test_start_raw == "2026-12-03T07:49:43.413+0000"
+    assert failed[0].event_timing.first_failure_time_raw == "2026-12-03T07:52:23.956+0000"
+    assert any(
+        le.process == "GPU"
+        and pytest.approx(le.seconds, abs=1e-6) == 130.716002
+        and le.timing == "before_error"
+        and le.host == "Avibe[30434]"
+        and le.launch_start == "2026-12-03T07:50:00.267099+0000"
+        and le.launch_end == "2026-12-03T07:52:10.983101+0000"
+        for le in failed[0].launch_evidence
+    )
+
+
+@pytest.mark.parametrize("raw_mode", [False, True], ids=["actions-stamped", "raw-unprefixed"])
+@pytest.mark.parametrize("drop_bootstrap_line", [False, True], ids=["full-real-log", "late-launch-only-without-bootstrap-line"])
+def test_rc_classifier_matches_real_hosted_47046112625_webcontent_0759_fixture(
+    raw_mode: bool, drop_bootstrap_line: bool
+) -> None:
+    """Real job 144077992905 (07:59) + real xcresult 15702316985: 152.2s WebContent launch +32.009s after failure."""
+    raw = (ROOT / "tests" / "fixtures" / "ios_xctest_rc_stall_47046112625_webcontent_0759.txt").read_text(encoding="utf-8").splitlines()
+    if drop_bootstrap_line:
+        raw = [line for line in raw if "[iOS fixture] stage=bootstrap settled," not in line]
+    if raw_mode:
+        raw = _strip_actions_stamps(raw)
+    lines = [
+        *raw,
+        "Test Case '-[AvibeTests.DirectPathAppTests testAFailedOpenNeverLocksTheUserOutAndRetryTriesEveryWayIn]' passed (29.100 seconds).",
+        *SELECTED_END,
+    ]
+    timings = _load_real_rc_timings("47046112625_webcontent_0759")
+
+    failed, reason = rc_stalled_failures(lines, case_timings=timings)
+
+    assert reason is None
+    assert [c.full_id for c in failed] == [
+        "AvibeTests/DirectPathAppTests/testADropUnderDirectOnlyReopensTheInstanceOnceAndKeepsTheChoice"
+    ]
+    assert "WebContent process took 152.2 s to launch" in failed[0].stalls
+    late = [le for le in failed[0].launch_evidence if le.timing == "after_error"]
+    assert len(late) == 1
+    assert late[0].process == "WebContent"
+    assert late[0].host == "Avibe[30434]"
+    assert pytest.approx(late[0].seconds, abs=1e-6) == 152.237295
+    assert late[0].launch_start == "2026-12-03T07:57:20.191284+0000"
+    assert late[0].launch_end == "2026-12-03T07:59:52.428579+0000"
+    assert late[0].delay_after_failure_s is not None and pytest.approx(late[0].delay_after_failure_s, abs=1e-6) == 32.008579
+    assert "took 152.237295 seconds to launch" in late[0].line
+
+
+@pytest.mark.parametrize("raw_mode", [False, True], ids=["actions-stamped", "raw-unprefixed"])
+def test_rc_classifier_matches_real_hosted_47030117969_held_gate_0435_fixture(raw_mode: bool) -> None:
+    """Real job 143995464759 (held-gate 04:35) + real xcresult 15689015396: 38.1s WebContent launch +7.807s after failure.
+
+    Notably, real launch_start (04:34:39.435617) precedes xcresult test_start
+    (04:34:39.448000) by 12.4 ms, while launch_end (04:35:17.571116) > test_start,
+    launch_start <= first_failure_time (04:35:09.764000), and launch_end <=
+    first_failure_time + 60s. Zero millisecond tolerance is used.
+    """
+    raw = (ROOT / "tests" / "fixtures" / "ios_xctest_rc_stall_47030117969_held_gate_0435.txt").read_text(encoding="utf-8").splitlines()
+    if raw_mode:
+        raw = _strip_actions_stamps(raw)
+    lines = [
+        *raw,
+        "Test Case '-[AvibeTests.DirectPathAppTests testAnEarlierVersionsFaultNoteIsRemovedUnreadAndOnlyWithATransport]' passed (5.321 seconds).",
+        *SELECTED_END,
+    ]
+    timings = _load_real_rc_timings("47030117969_held_gate_0435")
+
+    failed, reason = rc_stalled_failures(lines, case_timings=timings)
+
+    assert reason is None
+    assert [c.full_id for c in failed] == [
+        "AvibeTests/DirectPathAppTests/testAnAutomaticLoadThatMeetsAHeldGateIsMadeOnceWhenTheGateOpens"
+    ]
+    assert failed[0].stalls == ["WebContent process took 38.1 s to launch"]
+    assert len(failed[0].launch_evidence) == 1
+    le = failed[0].launch_evidence[0]
+    assert le.process == "WebContent"
+    assert le.timing == "after_error"
+    assert le.host == "Avibe[32324]"
+    assert pytest.approx(le.seconds, abs=1e-6) == 38.135499
+    assert le.launch_start == "2026-12-03T04:34:39.435617+0000"
+    assert le.launch_end == "2026-12-03T04:35:17.571116+0000"
+    assert le.delay_after_failure_s is not None and pytest.approx(le.delay_after_failure_s, abs=1e-6) == 7.807116
+    assert "took 38.135499 seconds to launch" in le.line
+
+
+def test_rc_classifier_refuses_to_guess_when_structured_xcresult_timings_are_missing() -> None:
+    """Missing structured xcresult event timing fails closed across ALL three real incidents; never falls back to silence/bootstrap/Actions."""
+    gpu_raw = (ROOT / "tests" / "fixtures" / "ios_xctest_rc_stall_47046112625_gpu_0752.txt").read_text(encoding="utf-8").splitlines()
+    failed_gpu, reason_gpu = rc_stalled_failures([*gpu_raw, *SELECTED_END], case_timings=None)
+    assert failed_gpu == []
+    assert reason_gpu is not None and "no simulator stall" in reason_gpu
+
+    wc_raw = (ROOT / "tests" / "fixtures" / "ios_xctest_rc_stall_47046112625_webcontent_0759.txt").read_text(encoding="utf-8").splitlines()
+    wc_lines = [
+        *wc_raw,
+        "Test Case '-[AvibeTests.DirectPathAppTests testAFailedOpenNeverLocksTheUserOutAndRetryTriesEveryWayIn]' passed (29.100 seconds).",
+        *SELECTED_END,
+    ]
+    failed_wc, reason_wc = rc_stalled_failures(wc_lines, case_timings=None)
+    assert failed_wc == []
+    assert reason_wc is not None and "no simulator stall" in reason_wc
+
+    held_raw = (ROOT / "tests" / "fixtures" / "ios_xctest_rc_stall_47030117969_held_gate_0435.txt").read_text(encoding="utf-8").splitlines()
+    held_lines = [
+        *held_raw,
+        "Test Case '-[AvibeTests.DirectPathAppTests testAnEarlierVersionsFaultNoteIsRemovedUnreadAndOnlyWithATransport]' passed (5.321 seconds).",
+        *SELECTED_END,
+    ]
+    failed_hg, reason_hg = rc_stalled_failures(held_lines, case_timings=None)
+    assert failed_hg == []
+    assert reason_hg is not None and "no simulator stall" in reason_hg
+
+
+@pytest.mark.parametrize(
+    ("signal_kind", "extra_lines", "error_msg"),
+    [
+        pytest.param(
+            "webcontent-unresponsive-only",
+            [
+                "2026-12-03 10:00:05.000000+0000 Avibe[500:10] [Process] WebProcessProxy::didBecomeUnresponsive",
+            ],
+            WAIT,
+            id="p1-webcontent-unresponsive-rejected",
+        ),
+        pytest.param(
+            "gpu-unresponsive-only",
+            [
+                "2026-12-03 10:00:05.000000+0000 Avibe[500:10] [Process] GPUProcessProxy::didBecomeUnresponsive",
+            ],
+            WAIT,
+            id="p1-gpu-unresponsive-rejected",
+        ),
+        pytest.param(
+            "oslog-silence-120s-only",
+            [
+                "2026-12-03 10:00:01.000000+0000 Avibe[500:10] [Process] before-silence",
+                "2026-12-03 10:02:15.000000+0000 Avibe[500:10] [Process] after-134s-silence",
+            ],
+            WAIT,
+            id="p1-silence-120s-rejected",
+        ),
+        pytest.param(
+            "circular-slow-bootstrap-only",
+            [
+                "2026-12-03 10:00:01.000000+0000 Avibe[500:10] [Process] begin",
+                "2026-12-03 10:01:59.000000+0000 Avibe[500:10] [Process] still-alive",
+                "[iOS fixture] stage=bootstrap settled, elapsed=120.0 seconds, route=onboarding",
+            ],
+            "failed - The signed-in fixture did not bootstrap: stage=bootstrap settled, elapsed=120.0 seconds, route=onboarding",
+            id="p1-circular-bootstrap-rejected",
+        ),
+        pytest.param(
+            "networking-launch-25s-before-error",
+            [
+                "2026-12-03 10:00:01.000000+0000 Avibe[500:10] [Process] begin",
+                "2026-12-03 10:00:26.000000+0000 Avibe[500:10] [Process] Networking process (0x116198180) took 25.000000 seconds to launch",
+            ],
+            WAIT,
+            id="p1-networking-launch-before-error-rejected",
+        ),
+    ],
+)
+def test_rc_classifier_rejects_legacy_pr_signals_even_with_valid_xcresult_timing(
+    signal_kind: str, extra_lines: list[str], error_msg: str
+) -> None:
+    """P1: RC mode admits ONLY GPU/WebContent launches proven by the 4 inequalities; legacy PR signals are rejected."""
+    lines = [
+        STARTED.format(cls="DirectPathAppTests", method="testTarget"),
+        *extra_lines,
+        ERROR.format(cls="DirectPathAppTests", method="testTarget", message=error_msg),
+        "Test Case '-[AvibeTests.DirectPathAppTests testTarget]' failed (125.000 seconds).",
+        *SELECTED_END,
+    ]
+    timings = _timing_for_test_target(
+        test_start="2026-12-03T10:00:00.000000+0000",
+        first_failure_time="2026-12-03T10:02:20.000000+0000",
+        first_failure_message=error_msg,
+    )
+    failed, reason = rc_stalled_failures(lines, case_timings=timings)
+    assert failed == [], signal_kind
+    assert reason is not None and "no simulator stall" in reason, signal_kind
+
+
+def test_rc_classifier_spliced_oslog_line_uses_launch_records_own_header() -> None:
+    """P3: on a spliced line, launch_end and host come from the OSLog header immediately before the launch text."""
+    # Probe 1: earlier header is at +20s after failure (10:00:50), but the launch record's OWN header is
+    # at +70s after failure (10:01:40, > 60s) -> MUST REJECT.
+    spliced_late = (
+        "2026-12-03 10:00:50.000000+0000 Avibe[500:11] [Proc"
+        "2026-12-03 10:01:40.000000+0000 Avibe[500:10] [Process] "
+        "WebContent process (0x1) took 75.000000 seconds to launch"
+    )
+    timings = _timing_for_test_target(
+        test_start="2026-12-03T10:00:00.000000+0000",
+        first_failure_time="2026-12-03T10:00:30.000000+0000",
+        first_failure_message=WAIT,
+    )
+    lines_late = [
+        STARTED.format(cls="DirectPathAppTests", method="testTarget"),
+        "2026-12-03 10:00:00.100000+0000 Avibe[500:10] [Process] begin",
+        ERROR.format(cls="DirectPathAppTests", method="testTarget", message=WAIT),
+        "Test Case '-[AvibeTests.DirectPathAppTests testTarget]' failed (31.000 seconds).",
+        STARTED.format(cls="DirectPathAppTests", method="testNext"),
+        spliced_late,
+        PASSED.format(cls="DirectPathAppTests", method="testNext"),
+        *SELECTED_END,
+    ]
+    failed, reason = rc_stalled_failures(lines_late, case_timings=timings)
+    assert failed == []
+    assert reason is not None
+
+    # Probe 2: earlier header has matching host Avibe[500], but launch record's OWN header has different host Avibe[999] -> REJECT.
+    spliced_wrong_host = (
+        "2026-12-03 10:00:50.000000+0000 Avibe[500:11] [Proc"
+        "2026-12-03 10:00:55.000000+0000 Avibe[999:10] [Process] "
+        "WebContent process (0x1) took 35.000000 seconds to launch"
+    )
+    lines_wrong_host = [line if line != spliced_late else spliced_wrong_host for line in lines_late]
+    failed_wh, reason_wh = rc_stalled_failures(lines_wrong_host, case_timings=timings)
+    assert failed_wh == []
+    assert reason_wh is not None
+
+    # Probe 3: spliced prefix from earlier record, launch record's OWN header IS valid (+25s, Avibe[500]) -> ACCEPTED with OWN timestamp.
+    spliced_valid = (
+        "2026-12-03 10:00:10.000000+0000 Avibe[999:11] [Proc"
+        "2026-12-03 10:00:55.000000+0000 Avibe[500:10] [Process] "
+        "WebContent process (0x1) took 35.000000 seconds to launch"
+    )
+    lines_valid = [line if line != spliced_late else spliced_valid for line in lines_late]
+    failed_ok, reason_ok = rc_stalled_failures(lines_valid, case_timings=timings)
+    assert reason_ok is None and len(failed_ok) == 1
+    assert failed_ok[0].launch_evidence[0].launch_end == "2026-12-03T10:00:55.000000+0000"
+    assert failed_ok[0].launch_evidence[0].host == "Avibe[500]"
+
+
+def test_rc_classifier_enforces_pre_error_host_when_xcresult_omits_host_process() -> None:
+    """Mutation coverage: even when xcresult timing has host_process=None, different OSLog host is rejected."""
+    timings_no_host = _timing_for_test_target(host_process=None)
+    lines_diff_host = _structured_launch_log(
+        launch_host="Avibe[999:10]",
+        launch_seconds="35.000000",
+        launch_stamp="2026-12-03 10:01:00.000000+0000",
+    )
+    failed_bad, reason_bad = rc_stalled_failures(lines_diff_host, case_timings=timings_no_host)
+    assert failed_bad == []
+    assert reason_bad is not None
+
+    lines_same_host = _structured_launch_log(
+        launch_host="Avibe[500:10]",
+        launch_seconds="35.000000",
+        launch_stamp="2026-12-03 10:01:00.000000+0000",
+    )
+    failed_ok, reason_ok = rc_stalled_failures(lines_same_host, case_timings=timings_no_host)
+    assert reason_ok is None and len(failed_ok) == 1
+
+
+def _timing_for_test_target(
+    *,
+    test_start: str = "2026-12-03T10:00:00.000000+0000",
+    first_failure_time: str = "2026-12-03T10:00:40.000000+0000",
+    first_failure_message: str = WAIT,
+    host_process: str | None = "Avibe[500]",
+    clock: str = XCRESULT_CLOCK_NAME,
+    test_start_source: str = XCRESULT_TEST_START_SOURCE,
+    first_failure_source: str = XCRESULT_FIRST_FAILURE_SOURCE,
+) -> dict[str, CaseEventTiming]:
+    payload: dict[str, object] = {
+        "schema_version": XCRESULT_TIMING_SCHEMA_VERSION,
+        "clock": clock,
+        "target": "AvibeTests",
+        "failed_cases": {
+            "AvibeTests/DirectPathAppTests/testTarget": {
+                "clock": clock,
+                "test_start": test_start,
+                "test_start_source": test_start_source,
+                "first_failure_time": first_failure_time,
+                "first_failure_source": first_failure_source,
+                "first_failure_message": first_failure_message,
+                **({"host_process": host_process} if host_process is not None else {}),
+            }
+        },
+    }
+    return parse_timing_payload(payload, expected_target="AvibeTests")
+
+
+def _structured_launch_log(
+    *,
+    process: str = "WebContent",
+    launch_seconds: str = "20.000000",
+    launch_stamp: str = "2026-12-03 10:01:00.000000+0000",
+    launch_host: str = "Avibe[500:10]",
+    launch_position: str = "after_case",  # "before_case" | "before_error" | "after_case"
+    message: str = WAIT,
+    pre_error_oslog: str | None = "2026-12-03 10:00:10.000000+0000 Avibe[500:10] [Process] wait",
+    duration: str = "40.500",
+) -> list[str]:
+    launch_line = (
+        f"{launch_stamp} {launch_host} [Process] {process} process (0x1160fc0c0) "
+        f"took {launch_seconds} seconds to launch"
+    )
+    lines: list[str] = [
+        STARTED.format(cls="DirectPathAppTests", method="testPrev"),
+        "2026-12-03 09:59:59.000000+0000 Avibe[500:10] [Process] prev",
+    ]
+    if launch_position == "before_case":
+        lines.append(launch_line)
+    lines.append(PASSED.format(cls="DirectPathAppTests", method="testPrev"))
+    lines.append(STARTED.format(cls="DirectPathAppTests", method="testTarget"))
+    if pre_error_oslog is not None:
+        lines.append(pre_error_oslog)
+    if launch_position == "before_error":
+        lines.append(launch_line)
+    lines.append(ERROR.format(cls="DirectPathAppTests", method="testTarget", message=message))
+    lines.append(f"Test Case '-[AvibeTests.DirectPathAppTests testTarget]' failed ({duration} seconds).")
+    lines.append(STARTED.format(cls="DirectPathAppTests", method="testAfter"))
+    if launch_position == "after_case":
+        lines.append(launch_line)
+    lines.append(PASSED.format(cls="DirectPathAppTests", method="testAfter"))
+    lines.extend(SELECTED_END)
+    return lines
+
+
+@pytest.mark.parametrize(
+    ("log_kwargs", "timing_kwargs", "accepted"),
+    [
+        # 1. Exact lower bound duration == 20.000000s, launch_start == first_failure_time (10:00:40),
+        #    launch_end == 10:01:00 (delay 20s <= 60s).
+        pytest.param(
+            {"launch_seconds": "20.000000", "launch_stamp": "2026-12-03 10:01:00.000000+0000"},
+            {},
+            True,
+            id="exact-20s-and-launch-start-at-failure-accepted",
+        ),
+        # 2. Duration 19.999999s (1 microsecond below 20s) -> REJECTED (zero ms tolerance).
+        pytest.param(
+            {"launch_seconds": "19.999999", "launch_stamp": "2026-12-03 10:00:59.999999+0000"},
+            {},
+            False,
+            id="below-20s-by-1us-rejected",
+        ),
+        # 3. Launch started BEFORE test_start (09:59:55) and ended AFTER test_start (10:00:20) -> ACCEPTED
+        #    (no requirement that launch_start > test_start).
+        pytest.param(
+            {"launch_position": "before_error", "launch_seconds": "25.000000", "launch_stamp": "2026-12-03 10:00:20.000000+0000"},
+            {},
+            True,
+            id="started-before-test-start-ended-after-test-start-accepted",
+        ),
+        # 4. Launch started AFTER test_start (10:00:05) and before first_failure_time -> ACCEPTED
+        #    (no requirement that launch_start <= test_start).
+        pytest.param(
+            {"launch_seconds": "45.000000", "launch_stamp": "2026-12-03 10:00:50.000000+0000"},
+            {},
+            True,
+            id="started-after-test-start-before-failure-accepted",
+        ),
+        # 5. launch_end == test_start + 0.000001s (strictly > test_start) -> ACCEPTED.
+        pytest.param(
+            {"launch_position": "before_error", "launch_seconds": "25.000000", "launch_stamp": "2026-12-03 10:00:00.000001+0000"},
+            {},
+            True,
+            id="launch-end-1us-after-test-start-accepted",
+        ),
+        # 6. launch_end == test_start (finished at test_start, not > test_start) -> REJECTED.
+        pytest.param(
+            {"launch_position": "before_error", "launch_seconds": "25.000000", "launch_stamp": "2026-12-03 10:00:00.000000+0000"},
+            {},
+            False,
+            id="launch-end-equal-to-test-start-rejected",
+        ),
+        # 7. launch_end < test_start (finished before test started) -> REJECTED.
+        pytest.param(
+            {"launch_position": "before_error", "launch_seconds": "25.000000", "launch_stamp": "2026-12-03 09:59:59.999999+0000"},
+            {},
+            False,
+            id="launch-end-before-test-start-rejected",
+        ),
+        # 8. Exact +60.000000s delay after first_failure_time (10:01:40 - 10:00:40 == 60s) -> ACCEPTED.
+        pytest.param(
+            {"process": "GPU", "launch_seconds": "80.000000", "launch_stamp": "2026-12-03 10:01:40.000000+0000"},
+            {},
+            True,
+            id="exact-60s-delay-gpu-accepted",
+        ),
+        # 9. +60.000001s delay after first_failure_time (1us over 60s) -> REJECTED (zero ms tolerance).
+        pytest.param(
+            {"process": "GPU", "launch_seconds": "80.000001", "launch_stamp": "2026-12-03 10:01:40.000001+0000"},
+            {},
+            False,
+            id="over-60s-delay-by-1us-rejected",
+        ),
+        # 10. launch_start 1us AFTER first_failure_time (10:01:00.000001 - 20 = 10:00:40.000001 > 10:00:40) -> REJECTED.
+        pytest.param(
+            {"launch_seconds": "20.000000", "launch_stamp": "2026-12-03 10:01:00.000001+0000"},
+            {},
+            False,
+            id="launch-started-1us-after-failure-rejected",
+        ),
+        # 11. Another test's window (next test started at 10:00:45, WebContent took 25s -> launch_start 10:00:45 > 10:00:40) -> REJECTED.
+        pytest.param(
+            {"launch_seconds": "25.000000", "launch_stamp": "2026-12-03 10:01:10.000000+0000"},
+            {},
+            False,
+            id="other-test-window-after-failure-rejected",
+        ),
+        # 12. Launch line logged inside previous test's lines before target started -> REJECTED.
+        pytest.param(
+            {"launch_position": "before_case", "launch_seconds": "25.000000", "launch_stamp": "2026-12-03 10:00:05.000000+0000"},
+            {},
+            False,
+            id="launch-printed-in-previous-test-section-rejected",
+        ),
+        # 13. Networking process -> REJECTED (only GPU/WebContent allowed in post-failure window).
+        pytest.param(
+            {"process": "Networking", "launch_seconds": "30.000000", "launch_stamp": "2026-12-03 10:01:00.000000+0000"},
+            {},
+            False,
+            id="networking-post-failure-rejected",
+        ),
+        # 14. Real assertion + slow launch -> REJECTED in RC mode.
+        pytest.param(
+            {"message": ASSERTION, "launch_seconds": "45.000000", "launch_stamp": "2026-12-03 10:01:00.000000+0000"},
+            {"first_failure_message": ASSERTION},
+            False,
+            id="real-assertion-with-slow-launch-rejected",
+        ),
+        # 15. Different host PID -> REJECTED.
+        pytest.param(
+            {"launch_host": "Avibe[999:10]", "launch_seconds": "35.000000", "launch_stamp": "2026-12-03 10:01:00.000000+0000"},
+            {},
+            False,
+            id="different-host-pid-rejected",
+        ),
+        # 16. Different host process name -> REJECTED.
+        pytest.param(
+            {"launch_host": "OtherApp[500:10]", "launch_seconds": "35.000000", "launch_stamp": "2026-12-03 10:01:00.000000+0000"},
+            {},
+            False,
+            id="different-host-name-rejected",
+        ),
+        # 17. xcresult host_process disagrees with OSLog host -> REJECTED.
+        pytest.param(
+            {"launch_seconds": "35.000000", "launch_stamp": "2026-12-03 10:01:00.000000+0000"},
+            {"host_process": "Avibe[777]"},
+            False,
+            id="xcresult-host-mismatch-rejected",
+        ),
+        # 18. Missing pre-error host OSLog lines -> REJECTED.
+        pytest.param(
+            {"pre_error_oslog": None, "launch_seconds": "35.000000", "launch_stamp": "2026-12-03 10:01:00.000000+0000"},
+            {},
+            False,
+            id="missing-host-oslog-rejected",
+        ),
+        # 19. Ambiguous / untrusted clock source (e.g. Actions console arrival time) -> REJECTED.
+        pytest.param(
+            {"launch_seconds": "35.000000", "launch_stamp": "2026-12-03 10:01:00.000000+0000"},
+            {"clock": "actions_console_arrival"},
+            False,
+            id="untrusted-clock-rejected",
+        ),
+        # 20. Substituted test_start source (OSLog first line instead of XCTest started) -> REJECTED.
+        pytest.param(
+            {"launch_seconds": "35.000000", "launch_stamp": "2026-12-03 10:01:00.000000+0000"},
+            {"test_start_source": "oslog:first_line"},
+            False,
+            id="spoofed-oslog-test-start-source-rejected",
+        ),
+        # 21. Naive timestamp without timezone offset -> REJECTED.
+        pytest.param(
+            {"launch_seconds": "35.000000", "launch_stamp": "2026-12-03 10:01:00.000000+0000"},
+            {"test_start": "2026-12-03T10:00:00.000000"},
+            False,
+            id="naive-timestamp-without-tz-rejected",
+        ),
+        # 22. xcresult first_failure_message does not match log's first error -> REJECTED.
+        pytest.param(
+            {"launch_seconds": "35.000000", "launch_stamp": "2026-12-03 10:01:00.000000+0000"},
+            {"first_failure_message": "Asynchronous wait failed: Exceeded timeout of 999 seconds."},
+            False,
+            id="first-failure-message-mismatch-rejected",
+        ),
+    ],
+)
+def test_rc_four_inequality_boundaries_and_negatives(
+    log_kwargs: dict[str, object],
+    timing_kwargs: dict[str, object],
+    accepted: bool,
+) -> None:
+    lines = _structured_launch_log(**log_kwargs)  # type: ignore[arg-type]
+    timings = _timing_for_test_target(**timing_kwargs)  # type: ignore[arg-type]
+    failed, reason = rc_stalled_failures(lines, case_timings=timings)
+    if accepted:
+        assert reason is None
+        assert [c.name for c in failed] == ["DirectPathAppTests.testTarget"]
+        assert failed[0].launch_evidence
+    else:
+        assert failed == []
+        assert reason is not None
+
+
+def _cas_str(value: str) -> bytes:
+    raw = value.encode("utf-8")
+    return f"[S6:StringK2:_vV{len(raw)}:".encode("ascii") + raw + b"]"
+
+
+def _cas_date(value: str) -> bytes:
+    raw = value.encode("utf-8")
+    return f"[S4:DateK2:_vV{len(raw)}:".encode("ascii") + raw + b"]"
+
+
+def _cas_double(value: float) -> bytes:
+    raw = str(value).encode("ascii")
+    return f"[S6:DoubleK2:_vV{len(raw)}:".encode("ascii") + raw + b"]"
+
+
+def _cas_kv(key: str, val_bytes: bytes) -> bytes:
+    kb = key.encode("ascii")
+    return f"K{len(kb)}:".encode("ascii") + kb + val_bytes
+
+
+def _write_minimal_xcresult(bundle_dir: Path, *, compress_zstd: bool = False) -> None:
+    """Create a realistic minimal fileBacked2 .xcresult bundle matching Xcode 27.2 CAS layout."""
+    data_dir = bundle_dir / "Data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    root_id = "0~ROOTHASH"
+    log_id = "0~LOGHASH"
+    tests_id = "0~TESTSHASH"
+    summary_id = "0~SUMMARYHASH"
+
+    def write_blob(ref_id: str, payload: bytes) -> None:
+        if compress_zstd:
+            zstd_bin = _shutil.which("zstd")
+            if zstd_bin:
+                payload = _subprocess.check_output([zstd_bin, "-c"], input=payload)
+        (data_dir / f"data.{ref_id}").write_bytes(payload)
+
+    info = {
+        "rootId": {"hash": root_id},
+        "storage": {"backend": "fileBacked2", "compression": "standard"},
+        "version": {"major": 3, "minor": 60},
+    }
+    (bundle_dir / "Info.plist").write_bytes(plistlib.dumps(info))
+
+    root_blob = (
+        b"[T[K2:_nV23:ActionsInvocationRecord]"
+        + _cas_kv(
+            "actions",
+            b"[S5:Array[S12:ActionRecord"
+            + _cas_kv(
+                "actionResult",
+                b"[S12:ActionResult"
+                + _cas_kv("logRef", b"[S9:Reference" + _cas_kv("id", _cas_str(log_id)) + b"]")
+                + _cas_kv("testsRef", b"[S9:Reference" + _cas_kv("id", _cas_str(tests_id)) + b"]")
+                + b"]",
+            )
+            + b"]]",
+        )
+        + b"]"
+    )
+    write_blob(root_id, root_blob)
+
+    case_section = (
+        b"[S26:ActivityLogUnitTestSection"
+        + _cas_kv("duration", _cas_double(38.154982))
+        + _cas_kv("startTime", _cas_date("2026-12-03T04:34:39.448+0000"))
+        + _cas_kv("subsections", b"[S5:Array]")
+        + _cas_kv("suiteName", _cas_str("DirectPathAppTests"))
+        + _cas_kv("testName", _cas_str("testAnAutomaticLoadThatMeetsAHeldGateIsMadeOnceWhenTheGateOpens()"))
+        + _cas_kv("title", _cas_str("Run test case testAnAutomaticLoadThatMeetsAHeldGateIsMadeOnceWhenTheGateOpens()"))
+        + b"]"
+    )
+    log_blob = (
+        b"[S18:ActivityLogSection"
+        + _cas_kv("title", _cas_str("Test Avibe"))
+        + _cas_kv(
+            "subsections",
+            b"[S5:Array[S26:ActivityLogUnitTestSection"
+            + _cas_kv("title", _cas_str("Test target AvibeTests"))
+            + _cas_kv(
+                "subsections",
+                b"[S5:Array[S26:ActivityLogUnitTestSection"
+                + _cas_kv("title", _cas_str("Avibe (32324)"))
+                + _cas_kv(
+                    "subsections",
+                    b"[S5:Array[S26:ActivityLogUnitTestSection"
+                    + _cas_kv("suiteName", _cas_str("Selected tests"))
+                    + _cas_kv(
+                        "subsections",
+                        b"[S5:Array[S26:ActivityLogUnitTestSection"
+                        + _cas_kv("suiteName", _cas_str("AvibeTests.xctest"))
+                        + _cas_kv("subsections", b"[S5:Array" + case_section + b"]")
+                        + b"]]",
+                    )
+                    + b"]]",
+                )
+                + b"]]",
+            )
+            + b"]]",
+        )
+        + b"]"
+    )
+    write_blob(log_id, log_blob)
+
+    tests_blob = (
+        b"[S26:ActionTestPlanRunSummaries"
+        + _cas_kv(
+            "summaries",
+            b"[S5:Array[S24:ActionTestPlanRunSummary"
+            + _cas_kv(
+                "testableSummaries",
+                b"[S5:Array[S21:ActionTestableSummary"
+                + _cas_kv("targetName", _cas_str("AvibeTests"))
+                + _cas_kv(
+                    "tests",
+                    b"[S5:Array[S22:ActionTestSummaryGroup"
+                    + _cas_kv(
+                        "subtests",
+                        b"[S5:Array[S18:ActionTestMetadata"
+                        + _cas_kv(
+                            "identifier",
+                            _cas_str("DirectPathAppTests/testAnAutomaticLoadThatMeetsAHeldGateIsMadeOnceWhenTheGateOpens()"),
+                        )
+                        + _cas_kv("summaryRef", b"[S9:Reference" + _cas_kv("id", _cas_str(summary_id)) + b"]")
+                        + _cas_kv("testStatus", _cas_str("Failure"))
+                        + b"]]",
+                    )
+                    + b"]]",
+                )
+                + b"]]",
+            )
+            + b"]]",
+        )
+        + b"]"
+    )
+    write_blob(tests_id, tests_blob)
+
+    summary_blob = (
+        b"[S17:ActionTestSummary"
+        + _cas_kv("duration", _cas_double(38.154982))
+        + _cas_kv(
+            "failureSummaries",
+            b"[S5:Array[S24:ActionTestFailureSummary"
+            + _cas_kv("message", _cas_str("failed - The condition did not become true within 30.0 seconds."))
+            + _cas_kv("timestamp", _cas_date("2026-12-03T04:35:09.764+0000"))
+            + b"][S24:ActionTestFailureSummary"
+            + _cas_kv("message", _cas_str('failed: caught error: "InvalidTransition"'))
+            + _cas_kv("timestamp", _cas_date("2026-12-03T04:35:17.549+0000"))
+            + b"]]",
+        )
+        + _cas_kv("testStatus", _cas_str("Failure"))
+        + b"]"
+    )
+    write_blob(summary_id, summary_blob)
+
+
+@pytest.mark.parametrize("as_zip", [False, True], ids=["dir", "zip"])
+@pytest.mark.parametrize("compress_zstd", [False, True], ids=["raw", "zstd"])
+def test_extract_xcresult_case_timings_parses_filebacked2_bundle(
+    tmp_path: Path, as_zip: bool, compress_zstd: bool
+) -> None:
+    bundle = tmp_path / "AvibeTests.xcresult"
+    _write_minimal_xcresult(bundle, compress_zstd=compress_zstd)
+    target_path = bundle
+    if as_zip:
+        archive = tmp_path / "AvibeTests.xcresult.zip"
+        with _zipfile.ZipFile(archive, "w") as zf:
+            for item in sorted(bundle.rglob("*")):
+                if item.is_file():
+                    zf.write(item, f"AvibeTests.xcresult/{item.relative_to(bundle).as_posix()}")
+        target_path = archive
+
+    payload = extract_xcresult_case_timings(target_path, "AvibeTests")
+    timings = parse_timing_payload(payload, expected_target="AvibeTests")
+    method = "AvibeTests/DirectPathAppTests/testAnAutomaticLoadThatMeetsAHeldGateIsMadeOnceWhenTheGateOpens"
+    assert set(timings) == {method}
+    t = timings[method]
+    assert t.test_start_raw == "2026-12-03T04:34:39.448+0000"
+    assert t.first_failure_time_raw == "2026-12-03T04:35:09.764+0000"
+    assert t.first_failure_message == "failed - The condition did not become true within 30.0 seconds."
+    assert t.host_process == "Avibe[32324]"
+
+
+def test_rc_rejects_direct_path_auth_document_assertion_even_with_webcontent_stall() -> None:
+    """In RC mode, EVERY real assertion blocks (no auth-document assertion rescue)."""
+    lines = [
+        *failure(
+            AUTH_DOC_STALL_METHOD,
+            SLOW_LAUNCH,
+            AUTH_DOC_FAILED_SLOW,
+            message=AUTH_DOC_ONBOARDING_ERROR,
+        ),
+        *SELECTED_END,
+    ]
+    failed, reason = rc_stalled_failures(lines)
+    assert failed == []
+    assert reason == f"the first failure is not a wait that ran out in DirectPathAppTests.{AUTH_DOC_STALL_METHOD}"
+
+
+def test_rc_two_failures_one_unexplained_triggers_zero_retries(tmp_path: Path) -> None:
+    """Two failures (one stalled, one unexplained) produce zero retries."""
+    lines = [
+        *failure("testStalled", SLOW_LAUNCH),
+        *failure("testUnexplained"),
+        *SELECTED_END,
+    ]
+    failed, reason = rc_stalled_failures(lines)
+    assert failed == []
+    assert reason is not None and "2 tests failed" in reason
+
+    result, calls = run_step(tmp_path, [*failure("testStalled", SLOW_LAUNCH), *failure("testUnexplained"), *ENDED])
+    assert result.returncode != 0
+    assert len(calls) == 1  # Zero retry calls!

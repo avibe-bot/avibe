@@ -12,11 +12,24 @@ def run():
     from config import paths
     from core import device_channel_release
     from core.handlers import devices, device_schedule as service
-    from storage.mobile_store import MobileStore, mobile_store_path
+    from contextlib import closing
+    from storage.device_cutover import open_paired_source, require_completed_main
+    from storage.device_private_namespace import SealedConnection
 
-    # Refuse to open any writer unless BOTH paths are the parent's fixture DBs.
-    assert mobile_store_path().resolve() == Path(expected_private).resolve()
-    assert paths.get_sqlite_state_path().resolve() == Path(expected_main).resolve()
+    # Parent and child share a physical home, never a copied pair. A missing
+    # lazy store is valid before the first command, not after a lost witness.
+    main = paths.get_sqlite_state_path().resolve()
+    assert main == Path(expected_main).resolve()
+    private = main.parent / 'mobile' / 'device-v1.sqlite3'
+    assert private == Path(expected_private).resolve()
+    def existing_store():
+        with closing(sqlite3.connect(main.as_uri() + '?mode=ro', uri=True)) as db:
+            db.execute('BEGIN')
+            require_completed_main(db)
+            store = open_paired_source(db).existing_store()
+            assert store is None or store.path == private
+            return store
+    existing_store()
     assert os.environ['AVIBE_SESSION_ID'] == 'source'
     device_channel_release.SHIPS_V1 = True
     service.V2Config = SimpleNamespace(load=lambda: None)
@@ -34,11 +47,11 @@ def run():
     service.present = lambda *args: True  # Presence/proof aren't the boundary under test.
 
     def expire_reserved(_):
-        with MobileStore(existing_only=True).transaction() as db:
+        with existing_store().transaction() as db:
             assert db.execute('UPDATE channel_requests SET deadline=0 WHERE waiter IS NOT NULL').rowcount == 1
     service._wait_sleep = expire_reserved
     original = sqlite3.connect
-    class CrashAtCommit(sqlite3.Connection):
+    class CrashAtCommit(SealedConnection):
         consume = False
         def execute(self, sql, *args, **kwargs):
             cursor = super().execute(sql, *args, **kwargs)

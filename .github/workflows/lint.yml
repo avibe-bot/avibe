@@ -560,6 +560,17 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
+      - uses: ./.github/actions/device-test-seed
+
+      - name: Fetch a release from before SQLite migrations
+        shell: bash
+        run: |
+          # Keep the release-window test's denominator independent on shallow shards.
+          # The required release guard still enumerates every tag with full history.
+          tag=refs/tags/v1.0.0
+          git fetch --no-tags --depth=1 origin "$tag:$tag"
+          test "$(git rev-parse --verify "$tag^{commit}")" = fd7678278c4f703c84f3f026365d57e17e3cd0a6
+
       # Editable installs require the force-included directory, but unit tests
       # build their own UI fixtures and do not need the production bundle.
       - name: Prepare minimal UI asset placeholder
@@ -877,6 +888,10 @@ jobs:
           output="$RUNNER_TEMP/migration-release-guard.log"
           python -m pytest tests/test_migration_release_guard.py tests/test_github_read_retry.py \
             tests/test_device_health_release_compat.py tests/test_device_cutover_released.py \
+            tests/test_device_legacy_cut.py tests/test_device_legacy_notice.py tests/test_device_legacy_attachment.py \
+            tests/test_device_sealed_health_adopt.py tests/test_device_sealed_health_upgrade.py \
+            'tests/test_epoch3_low_space.py::test_low_space_released_home_defers_at_declared_parent[v3.2.9]' \
+            'tests/test_device_guarded_restart.py::test_upgrade_job_stops_and_starts_without_a_device_census[v3.2.7]' \
             tests/test_mobile_health_history.py::test_actual_4509_store_roundtrip_when_release_source_is_available -ra | tee "$output"
           # The release-history properties skip themselves when no tags are reachable so
           # the sharded unit job stays green on its shallow checkout. This job is the one
@@ -1439,6 +1454,7 @@ jobs:
       - name: Verify owner-private Model Hub state
         run: python -m pytest tests/test_private_fs.py tests/test_model_hub_state_private.py -q -ra
 
+      - uses: ./.github/actions/device-test-seed
       - name: Verify shared publication leases on native Windows
         shell: pwsh
         run: |

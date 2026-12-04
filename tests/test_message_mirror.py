@@ -408,23 +408,24 @@ def test_persist_agent_reuses_cached_sqlite_engine(isolated_state, monkeypatch):
     import storage.db as sqlite_db
 
     sqlite_db.dispose_cached_sqlite_engines()
-    create_calls = 0
-    real_create = sqlite_db.create_sqlite_engine
+    engine_allocations = []
+    real_factory = sqlite_db._create_sqlite_engine
 
-    def counting_create(db_path=None, *, read_only=False):
-        nonlocal create_calls
-        create_calls += 1
-        return real_create(db_path, read_only=read_only)
+    def record_allocation(*args, **kwargs):
+        engine = real_factory(*args, **kwargs)
+        engine_allocations.append(engine)
+        return engine
 
-    monkeypatch.setattr(sqlite_db, "create_sqlite_engine", counting_create)
+    monkeypatch.setattr(sqlite_db, "_create_sqlite_engine", record_allocation)
     ctx = _slack_ctx()
 
     persist_agent_message(ctx, "assistant", "first stream chunk")
     persist_agent_message(ctx, "assistant", "second stream chunk")
 
-    assert create_calls == 1
+    assert len(engine_allocations) == 1
+    assert sqlite_db.get_cached_sqlite_engine() is engine_allocations[0]
 
-    engine = real_create()
+    engine = sqlite_db.create_sqlite_engine()
     try:
         with engine.connect() as conn:
             rows = (

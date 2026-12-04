@@ -25,8 +25,10 @@ def write(engine):
 
 
 @pytest.fixture
-def engine(monkeypatch):
+def engine(monkeypatch, request):
     from core import device_channel_release
+    if getattr(request, 'param', None) == 'guarded':
+        request.getfixturevalue('released_device_data')()
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
     ensure_sqlite_state()
     engine = get_cached_sqlite_engine()
@@ -227,6 +229,7 @@ def test_withdrawal_does_not_restart_the_issuance_window(engine):
     assert issue(engine, now=160)[1]
 
 
+@pytest.mark.parametrize('engine', ['guarded'], indirect=True)
 @pytest.mark.parametrize('ships', [False, True])
 @pytest.mark.parametrize('operation', ['list', 'settings', 'cookie', 'binding'])
 def test_existing_registry_paths_use_only_legacy_sql(engine, monkeypatch, ships, operation):

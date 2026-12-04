@@ -1,0 +1,23 @@
+2026-12-03T07:57:17.9927000Z 2026-12-03 07:57:17.988747+0000 Avibe[30434:84089] [general] Failed to terminate process: Error Domain=com.apple.extensionKit.errorDomain Code=18 "(null)" UserInfo={NSUnderlyingError=0x70139936f0 {Error Domain=RBSRequestErrorDomain Code=3 "No such process found" UserInfo={NSLocalizedFailureReason=No such process found}}}
+2026-12-03T07:57:20.1323040Z [iOS fixture] stage=store removal, identifier=5596680D-3397-491F-B046-56A573433A8E, removed=false, WebKit did not answer within 10.0 seconds: left to a later removal
+2026-12-03T07:57:20.1447840Z Test Case '-[AvibeTests.DirectPathAppTests testADropOverASignInPageReopensOnlyWhenTheInstanceIsBack]' passed (32.036 seconds).
+2026-12-03T07:57:20.1450200Z Test Case '-[AvibeTests.DirectPathAppTests testADropUnderDirectOnlyReopensTheInstanceOnceAndKeepsTheChoice]' started.
+2026-12-03T07:57:20.1528540Z 2026-12-03 07:57:20.147979+0000 Avibe[30434:114902] [] nw_listener_socket_inbox_create_socket setsockopt SO_NECP_LISTENUUID failed [2: No such file or directory]
+2026-12-03T07:57:20.2200880Z 2026-12-03 07:57:20.209104+0000 Avibe[30434:84089] [auth-transport] auth document load started, budget 120000 ms
+2026-12-03T07:57:25.9980690Z 2026-12-03 07:57:25.987694+0000 Avibe[30434:84089] [general] Failed to terminate process: Error Domain=com.apple.extensionKit.errorDomain Code=18 "(null)" UserInfo={NSUnderlyingError=0x7013990000 {Error Domain=RBSRequestErrorDomain Code=3 "No such process found" UserInfo={NSLocalizedFailureReason=No such process found}}}
+2026-12-03T07:59:20.2780810Z 2026-12-03 07:59:20.218853+0000 Avibe[30434:84089] [auth-transport] auth document readiness deadline fired
+2026-12-03T07:59:20.2942290Z 2026-12-03 07:59:20.219800+0000 Avibe[30434:84089] [auth-transport] auth document failed: Avibe.MobileAccountError/1 after 120010 ms
+2026-12-03T07:59:20.3226390Z [iOS fixture] stage=bootstrap settled, elapsed=120.0869735 seconds, route=onboarding(Avibe.MobileOnboardingStartScreen.instances), account=nil, instances=[]; requests=[]
+2026-12-03T07:59:20.5646760Z /Users/runner/work/avibe/avibe/ios/AvibeTests/DirectPathAppTests.swift:8716: error: -[AvibeTests.DirectPathAppTests testADropUnderDirectOnlyReopensTheInstanceOnceAndKeepsTheChoice] : failed - The signed-in fixture did not bootstrap: stage=bootstrap settled, elapsed=120.0869735 seconds, route=onboarding(Avibe.MobileOnboardingStartScreen.instances), account=nil, instances=[]; requests=[]; expected account=account-1, instances=["instance-1", "instance-2"]
+2026-12-03T07:59:20.7031930Z /Users/runner/work/avibe/avibe/ios/AvibeTests/DirectPathAppTests.swift:8716: error: -[AvibeTests.DirectPathAppTests testADropUnderDirectOnlyReopensTheInstanceOnceAndKeepsTheChoice] : failed: caught error: "InvalidTransition { 
+2026-12-03T07:59:20.7033170Z   phase: idle
+2026-12-03T07:59:20.7342080Z   targetPhase: failed(deinit)
+2026-12-03T07:59:20.7564410Z }"
+2026-12-03T07:59:20.7670650Z [iOS fixture] stage=App views invalidated before store removal
+2026-12-03T07:59:25.8653560Z [iOS fixture] stage=store removal, identifier=7A18582F-50AC-4BCC-99CD-4208B2C75226, removed=false, WebKit still holds it: left to a later removal
+2026-12-03T07:59:25.8778680Z Test Case '-[AvibeTests.DirectPathAppTests testADropUnderDirectOnlyReopensTheInstanceOnceAndKeepsTheChoice]' failed (125.730 seconds).
+2026-12-03T07:59:25.8802170Z Test Case '-[AvibeTests.DirectPathAppTests testAFailedOpenNeverLocksTheUserOutAndRetryTriesEveryWayIn]' started.
+2026-12-03T07:59:25.8853090Z 2026-12-03 07:59:25.878428+0000 Avibe[30434:115930] [] nw_listener_socket_inbox_create_socket setsockopt SO_NECP_LISTENUUID failed [2: No such file or directory]
+2026-12-03T07:59:25.9646980Z 2026-12-03 07:59:25.931823+0000 Avibe[30434:84089] [auth-transport] auth document load started, budget 120000 ms
+2026-12-03T07:59:52.9732130Z 2026-12-03 07:59:52.428579+0000 Avibe[30434:84089] [Process] WebContent process (0x1160fc0c0) took 152.237295 seconds to launch
+2026-12-03T07:59:53.1344690Z 2026-12-03 07:59:52.543815+0000 Avibe[30434:84089] [cfprefsd] WebContent[44093] Couldn't open /var/run/com.apple.security.cryptexd/mnt/com.apple.iPhoneOS.SimulatorRuntime-v24.2.8117.0.8FOl2m/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 27.2.simruntime/Contents/Resources/RuntimeRoot/System/Library/ExtensionKit/Extensions/WebContentExtension.appex/Library/Managed Preferences/mobile/com.apple.Accessibility.plist due to No such file or directory

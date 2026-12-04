@@ -324,9 +324,9 @@ def test_only_listener_recovers_unreadable_receipt_by_retiring_mixed_grants(monk
     config = _bind(_unbound())
     config.ui.trusted_public_origins = ['https://work.example.test']
     config.save()
-    engine = get_cached_sqlite_engine()
     with cutover.listener_publications():
         cutover.reconcile_startup(config)
+    engine = get_cached_sqlite_engine()
     with engine.begin() as conn:
         anon = push.upsert_subscription(conn, user_key='local', payload=_payload('anon'))
         off = push.upsert_subscription(conn, user_key='local', payload=_payload('off'))

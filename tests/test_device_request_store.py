@@ -8,12 +8,12 @@ import pytest
 
 from core.mobile_health_contract import MobileError
 from storage import device_request_store as q
-from storage.mobile_store import MobileStore
+from tests.fixtures.device_moved_home import moved_device_source, tagged_device_seed  # noqa: F401
 
 
 @pytest.fixture
-def queue(tmp_path):
-    store = MobileStore(tmp_path / 'private' / 'mobile.sqlite3')
+def queue(moved_device_source):
+    store = moved_device_source.mobile_store()
     q.install(store)
     return store
 

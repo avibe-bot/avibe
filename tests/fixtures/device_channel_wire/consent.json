@@ -1,9 +1,9 @@
 {
   "request": {
     "body": {
-      "approval": "Hc5Qbu70LHgdhqyQ6ewOalBNaLSvWn_dygAdt2QSmEA",
-      "id": "dreq_bd41365282eea0107ac17081e41869ff",
-      "lease_token": "IhZNLyV8jDopWG8K-zhDoW57pJGfXCh8hHCYMhpkmu8",
+      "approval": "jC-wGXAc0mzUxVVzFb7yMC6dBdmcTM6evuBrYgWbOHs",
+      "id": "dreq_002a68c1ff3453859daa1efa37704cd7",
+      "lease_token": "Nbbo5vEFgk3QD6PPl-GRkc0MrcI9rnnyn-A9INAW7po",
       "metrics": [
         "steps"
       ]
@@ -12,7 +12,8 @@
     "path": "/api/device/v1/requests/consent"
   },
   "response": {
-    "grant_id": "3a86c1edb2979c3bcd1cd68a6f2d0f64"
+    "device_channel": 1,
+    "grant_id": "da0143825fafcc11c427d20e25b7cde0"
   },
   "status": 200
 }

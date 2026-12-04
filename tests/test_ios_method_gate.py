@@ -696,12 +696,14 @@ def test_ios_gate_workflow_is_dispatch_only_and_wires_all_method_gate_env_and_pa
     assert workflow['concurrency']['cancel-in-progress'] is False
 
     jobs = workflow['jobs']
-    assert set(jobs) == {'prepare', 'gate-build', 'gate-shard', 'ios-gate-verdict'}
+    assert set(jobs) == {
+        'prepare', 'gate-build', 'gate-shard', 'gate-stall-adjudicate', 'gate-stall-retry', 'ios-gate-verdict',
+    }
     prepare_run = '\n'.join(s.get('run', '') for s in jobs['prepare']['steps'])
     assert 'require_on_master(workflow_sha' in prepare_run
     assert 'require_on_master(source_sha' in prepare_run
     assert 'raw_source_sha != canonical_source_sha' in prepare_run
-    for name in ('gate-build', 'gate-shard', 'ios-gate-verdict'):
+    for name in ('gate-build', 'gate-shard', 'gate-stall-adjudicate', 'gate-stall-retry', 'ios-gate-verdict'):
         env = jobs[name]['env']
         for key in ('IOS_GATE_MODE', 'SOURCE_SHA', 'WORKFLOW_SHA', 'WORKFLOW_REF', 'WORKFLOW_PATH'):
             assert key in env, (name, key)
@@ -709,12 +711,20 @@ def test_ios_gate_workflow_is_dispatch_only_and_wires_all_method_gate_env_and_pa
         assert env['WORKFLOW_PATH'] == '.github/workflows/ios-gate.yml', name
     for key in ('PLAN_SHA', 'PRODUCTS_ID', 'NODE_FIXTURE_ID'):
         assert key in jobs['gate-shard']['env'], key
+        assert key in jobs['gate-stall-adjudicate']['env'], key
+        assert key in jobs['gate-stall-retry']['env'], key
         assert key in jobs['ios-gate-verdict']['env'], key
+    assert jobs['ios-gate-verdict']['permissions'] == {'actions': 'read', 'contents': 'read'}
+    for name in ('prepare', 'gate-build', 'gate-shard', 'gate-stall-adjudicate', 'gate-stall-retry'):
+        assert 'permissions' not in jobs[name], name
     shard_uploads = {s['name']: s['with']['path'] for s in jobs['gate-shard']['steps'] if s.get('uses', '').startswith('actions/upload-artifact@')}
     assert shard_uploads['Upload shard evidence'] == '${{ runner.temp }}/gate-evidence/${{ matrix.shard }}'
     assert shard_uploads['Upload failed shard xcresult diagnostics'] == '${{ runner.temp }}/gate-xcresults'
     verdict_uploads = [s['with']['name'] for s in jobs['ios-gate-verdict']['steps'] if s.get('uses', '').startswith('actions/upload-artifact@')]
-    assert verdict_uploads == ['ios-gate-rc-proof-${{ github.run_attempt }}']
+    assert verdict_uploads == [
+        'ios-gate-rc-proof-${{ github.run_attempt }}',
+        'ios-gate-rc-stall-ledger-${{ github.run_attempt }}',
+    ]
 
     # Optional PR dispatch lives in a physically separate workflow that can never mint an RC proof.
     opt = yaml.safe_load((ROOT / '.github/workflows/ios-optional-pr.yml').read_text(encoding='utf-8'))
@@ -722,14 +732,30 @@ def test_ios_gate_workflow_is_dispatch_only_and_wires_all_method_gate_env_and_pa
     assert opt['run-name'] == 'ios-optional-pr ${{ inputs.source_sha }}'
     opt_triggers = opt.get(True) or opt.get('on')
     assert set(opt_triggers) == {'workflow_dispatch'}
-    assert set(opt_triggers['workflow_dispatch']['inputs']) == {'source_sha'}
+    opt_inputs = opt_triggers['workflow_dispatch']['inputs']
+    assert set(opt_inputs) == {'source_sha', 'only_fixture_test'}
+    assert opt_inputs['source_sha']['required'] is True
+    assert opt_inputs['only_fixture_test']['required'] is False
+    assert opt_inputs['only_fixture_test']['default'] == ''
+    assert opt_inputs['only_fixture_test']['type'] == 'string'
     assert opt['permissions'] == {'contents': 'read'}
     assert opt['concurrency']['cancel-in-progress'] is False
     opt_jobs = opt['jobs']
-    assert set(opt_jobs) == {'prepare', 'gate-build', 'gate-shard', 'ios-optional-pr-verdict'}
+    assert set(opt_jobs) == {'prepare', 'gate-build', 'gate-shard', 'ios-optional-pr-verdict', 'fixture-test'}
     for name in ('gate-build', 'gate-shard', 'ios-optional-pr-verdict'):
         assert opt_jobs[name]['env']['IOS_GATE_MODE'] == 'optional-pr', name
         assert opt_jobs[name]['env']['WORKFLOW_PATH'] == '.github/workflows/ios-optional-pr.yml', name
+    fixture_job = opt_jobs['fixture-test']
+    assert fixture_job['runs-on'] == 'xcode-27'
+    assert 'strategy' not in fixture_job
+    assert 'permissions' not in fixture_job
+    assert fixture_job['env']['IOS_GATE_MODE'] == 'optional-pr-fixture'
+    assert fixture_job['env']['WORKFLOW_PATH'] == '.github/workflows/ios-optional-pr.yml'
+    fixture_uploads = [s['with']['name'] for s in fixture_job['steps'] if s.get('uses', '').startswith('actions/upload-artifact@')]
+    assert fixture_uploads == [
+        'ios-optional-pr-fixture-evidence-${{ github.run_attempt }}',
+        'ios-optional-pr-fixture-xcresult-${{ github.run_attempt }}',
+    ]
     opt_uploads = [s['with']['name'] for s in opt_jobs['ios-optional-pr-verdict']['steps'] if s.get('uses', '').startswith('actions/upload-artifact@')]
     assert opt_uploads == ['ios-optional-pr-proof-${{ github.run_attempt }}']
 
@@ -982,6 +1008,372 @@ def test_no_workflow_has_automatic_ios_simulator_triggers():
                 assert "github.event_name == 'workflow_dispatch'" in str(job.get('if', ''))
                 continue
             assert events == {'workflow_dispatch'}, f'{path.name}:{job_name} has automatic simulator trigger {events}'
+
+
+def _stall_log_for_method(
+    method: str,
+    *,
+    late_after_failure: bool = True,
+    process: str = 'WebContent',
+    launch_seconds: str = '152.237295',
+    error_message: str = 'Asynchronous wait failed: Exceeded timeout of 120 seconds, with unfulfilled expectations: "ready".',
+    host: str = 'Avibe[30434:84089]',
+    launch_host: str | None = None,
+    launch_stamp: str = '2026-12-03 07:59:52.428579+0000',
+) -> str:
+    target, cls, meth = method.split('/')
+    lhost = launch_host or host
+    launch_line = f'{launch_stamp} {lhost} [Process] {process} process (0x1160fc0c0) took {launch_seconds} seconds to launch'
+    lines = [
+        f"Test Case '-[{target}.{cls} {meth}]' started.",
+        f'2026-12-03 07:57:20.147979+0000 {host} [auth-transport] auth document load started, budget 120000 ms',
+        f'2026-12-03 07:59:20.219800+0000 {host} [auth-transport] auth document failed: Avibe.MobileAccountError/1 after 120010 ms',
+    ]
+    if not late_after_failure:
+        lines.append(launch_line)
+    lines.append(f'/Users/runner/work/avibe/avibe/ios/{target}/{cls}.swift:88: error: -[{target}.{cls} {meth}] : {error_message}')
+    lines.append(f"Test Case '-[{target}.{cls} {meth}]' failed (125.730 seconds).")
+    if late_after_failure:
+        lines.append(launch_line)
+    lines.extend([
+        "Test Suite 'Selected tests' failed at 2026-12-03 07:59:55.100.",
+        '** TEST EXECUTE FAILED **',
+    ])
+    return '\n'.join(lines) + '\n'
+
+
+def _timing_doc_for_method(
+    method: str,
+    *,
+    test_start: str = '2026-12-03T07:57:20.151+0000',
+    first_failure_time: str = '2026-12-03T07:59:20.420+0000',
+    first_failure_message: str = 'Asynchronous wait failed: Exceeded timeout of 120 seconds, with unfulfilled expectations: "ready".',
+    host_process: str = 'Avibe[30434]',
+) -> dict:
+    target = method.split('/')[0]
+    return {
+        'schema_version': 1,
+        'clock': 'utc_wall_clock',
+        'target': target,
+        'xcresult_format_version': '3.60',
+        'failed_cases': {
+            method: {
+                'clock': 'utc_wall_clock',
+                'test_start': test_start,
+                'test_start_source': 'xcresult:ActivityLogUnitTestSection.startTime',
+                'first_failure_time': first_failure_time,
+                'first_failure_source': 'xcresult:ActionTestSummary.failureSummaries[0].timestamp',
+                'first_failure_message': first_failure_message,
+                'host_process': host_process,
+            }
+        },
+    }
+
+
+def _mark_shard_failed(
+    toy: Path,
+    shard_index: int,
+    method: str,
+    log_text: str,
+    *,
+    xcresult_state: str = 'Failed',
+    timing_doc: dict | None = None,
+    first_failure_message: str = 'Asynchronous wait failed: Exceeded timeout of 120 seconds, with unfulfilled expectations: "ready".',
+) -> None:
+    target, suite, name = method.split('/')
+    folder = toy / 'gate-evidence' / str(shard_index)
+    report = folder / f'{target}.json'
+    write(report, {'testNodes': [{'nodeType': 'UI test bundle' if target == UI else 'Unit test bundle', 'name': target,
+                                  'children': [{'nodeType': 'Test Case', 'nodeIdentifier': f'{suite}/{name}()',
+                                                'result': xcresult_state}]}]})
+    log_file = folder / f'{target}.log'
+    log_file.write_text(log_text, encoding='utf-8')
+    timing_file = folder / f'{target}-timing.json'
+    write(
+        timing_file,
+        timing_doc if timing_doc is not None else _timing_doc_for_method(method, first_failure_message=first_failure_message),
+    )
+    receipt_path = folder / 'receipt.json'
+    receipt = json.loads(receipt_path.read_bytes())
+    receipt['executions'][target] = {
+        'exit': 65,
+        'report': sha(report),
+        'log': sha(log_file),
+        'timing': sha(timing_file),
+    }
+    write(receipt_path, receipt)
+
+
+def test_rc_four_shard_end_to_end_isolated_stall_retry_and_final_method_set(toy, monkeypatch, capsys):
+    """Full trajectory: 1 stalled shard -> adjudicate -> 1 isolated retry -> verdict & ledger."""
+    # Shard 1 (method B) fails first round with late-printed 152.2s WebContent stall.
+    _mark_shard_failed(toy, 1, B, _stall_log_for_method(B, late_after_failure=True))
+    out_file = toy / 'adjudicate.out'
+    monkeypatch.setenv('GITHUB_OUTPUT', str(out_file))
+    summary_file = toy / 'summary.md'
+    monkeypatch.setenv('GITHUB_STEP_SUMMARY', str(summary_file))
+
+    retry_plan = gate.adjudicate(toy)
+    assert retry_plan is not None
+    assert retry_plan['shard_index'] == 1
+    assert retry_plan['method'] == B
+    assert retry_plan['first_round']['exit'] == 65
+    assert retry_plan['first_round']['outcome'] == 'Failed'
+    assert 'WebContent process took 152.2 s to launch' in retry_plan['first_round']['stalls']
+
+    outputs = dict(line.split('=', 1) for line in out_file.read_text(encoding='utf-8').splitlines())
+    assert outputs['retry_needed'] == 'true'
+    assert outputs['retry_shard'] == '1'
+    assert outputs['retry_method'] == B
+    retry_plan_sha = outputs['retry_plan']
+    assert len(retry_plan_sha) == 64
+
+    # Prepare products.tgz and run isolated retry exactly once on method B.
+    prod_src = toy / 'prod_src'
+    prod_src.mkdir()
+    (prod_src / 'dummy.txt').write_text('ok', encoding='utf-8')
+    archive = toy / 'gate-input/products.tgz'
+    subprocess.run(['tar', '-czf', archive, '-C', prod_src, '.'], check=True)
+    plan_file = toy / 'gate-input/plan.json'
+    plan = json.loads(plan_file.read_bytes())
+    plan['products'] = sha(archive)
+    write(plan_file, plan)
+    plan_sha = sha(plan_file)
+    monkeypatch.setenv('PLAN_SHA', plan_sha)
+    # Re-bind all 4 shard receipts + retry plan to updated plan_sha & products digest.
+    for i in range(4):
+        rp = toy / 'gate-evidence' / str(i) / 'receipt.json'
+        rec = json.loads(rp.read_bytes())
+        rec['plan'] = plan_sha
+        rec['products'] = plan['products']
+        write(rp, rec)
+    retry_plan = gate.adjudicate(toy)
+    retry_plan_sha = sha(toy / 'gate-retry-plan/stall-retry-plan.json')
+    monkeypatch.setenv('RETRY_PLAN_SHA', retry_plan_sha)
+    monkeypatch.setenv('SIMULATOR_ID', 'SIM-1')
+    monkeypatch.setattr(gate, 'toolchain', lambda: plan['toolchain'])
+
+    retry_calls = []
+    b_target, b_cls, b_meth = B.split('/')
+    real_run = subprocess.run
+
+    def fake_run_methods(products, target, row, methods, result, log_path, temp):
+        retry_calls.append((target, list(methods)))
+        log_path.write_text(f"Test Case '-[{target}.{b_cls} {b_meth}]' passed (1.200 seconds).\n", encoding='utf-8')
+        return subprocess.CompletedProcess(['xcodebuild'], 0)
+
+    def fake_subprocess_run(cmd, **kw):
+        if cmd and cmd[0] == 'xcrun':
+            return subprocess.CompletedProcess(cmd, 0)
+        return real_run(cmd, **kw)
+
+    monkeypatch.setattr(gate.transport, 'run_methods', fake_run_methods)
+    monkeypatch.setattr(
+        gate.transport,
+        'read_result',
+        lambda result: {'testNodes': [{'nodeType': 'UI test bundle' if b_target == UI else 'Unit test bundle', 'name': b_target,
+                                       'children': [{'nodeType': 'Test Case', 'nodeIdentifier': f'{b_cls}/{b_meth}()',
+                                                     'result': 'Passed'}]}]},
+    )
+    monkeypatch.setattr(subprocess, 'run', fake_subprocess_run)
+
+    retry_info = gate.retry(toy)
+    assert retry_calls == [(b_target, [B])]  # Isolated single-method invocation, once!
+    assert retry_info['exit'] == 0 and retry_info['outcome'] == 'Passed' and retry_info['skipped_count'] == 0
+
+    # Verdict on trusted Linux verifies all 4 shards + isolated retry + exact final method set.
+    monkeypatch.setenv('ADJUDICATE_RESULT', 'success')
+    monkeypatch.setenv('RETRY_NEEDED', 'true')
+    monkeypatch.setenv('RETRY_RESULT', 'success')
+    monkeypatch.delenv('GH_TOKEN', raising=False)
+    monkeypatch.delenv('GITHUB_TOKEN', raising=False)
+    proof = gate.verdict(toy)
+    stdout = capsys.readouterr().out
+    assert proof['assigned_count'] == 4 and proof['passed_count'] == 4 and proof['skipped_count'] == 0
+    assert proof['passed_on_stall_retry'] is True
+    assert proof['stall_retry']['method'] == B
+    assert proof['stall_retry']['first_round']['exit'] == 65
+    assert proof['stall_retry']['first_round']['outcome'] == 'Failed'
+    assert proof['stall_retry']['first_round']['timing_evidence']['test_start'] == '2026-12-03T07:57:20.151+0000'
+    assert proof['stall_retry']['first_round']['timing_evidence']['first_failure_time'] == '2026-12-03T07:59:20.420+0000'
+    assert proof['stall_retry']['retry']['exit'] == 0
+    assert proof['stall_retry']['retry']['outcome'] == 'Passed'
+    assert proof['stall_retry']['retry']['report_sha256'] != proof['stall_retry']['first_round']['report_sha256']
+    assert '1 test passed on a stall-retry' in stdout
+    assert B in stdout
+    assert '152.237295 seconds to launch' in stdout
+    # Missing GH_TOKEN during offline verdict explicitly marks recurrence unknown, never no_consecutive_recurrence.
+    assert proof['stall_ledger_entry']['recurrence_status'] == 'unknown_prior_history_missing'
+    assert (toy / 'gate-ledger/rc-stall-ledger.json').is_file()
+
+
+def test_rc_cross_shard_two_stalled_failures_authorizes_zero_retries(toy):
+    """No per-shard budget: 1 stalled failure in shard 0 + 1 stalled failure in shard 2 -> 0 retries."""
+    _mark_shard_failed(toy, 0, A, _stall_log_for_method(A, late_after_failure=True))
+    _mark_shard_failed(toy, 2, C, _stall_log_for_method(C, late_after_failure=True))
+    with pytest.raises(ValueError, match='allows at most 1 failed method across all 4 shards, found 2'):
+        gate.adjudicate(toy)
+    assert not (toy / 'gate-retry-plan/stall-retry-plan.json').exists()
+
+
+def test_rc_cross_shard_mixed_stalled_and_assertion_authorizes_zero_retries(toy):
+    """Cross-shard mixed failure: shard 0 stalled + shard 1 real assertion -> fails closed, 0 retries."""
+    _mark_shard_failed(toy, 0, A, _stall_log_for_method(A, late_after_failure=True))
+    _mark_shard_failed(toy, 1, B, _stall_log_for_method(B, error_message='XCTAssertTrue failed'))
+    with pytest.raises(ValueError, match='not eligible for RC stall-retry'):
+        gate.adjudicate(toy)
+    assert not (toy / 'gate-retry-plan/stall-retry-plan.json').exists()
+
+
+@pytest.mark.parametrize('retry_fault,expected_match', [
+    ('still-failed', 'Isolated stall-retry failed with xcodebuild exit 65'),
+    ('skipped', 'not allowed'),
+    ('wrong-attempt', 'Isolated stall-retry receipt binding mismatch'),
+    ('missing-receipt', 'Missing or extra isolated stall-retry evidence files'),
+    ('duplicate-digest', 'duplicates first-round report digest'),
+])
+def test_rc_isolated_retry_failures_and_tampering_block_verdict(toy, monkeypatch, retry_fault, expected_match):
+    _mark_shard_failed(toy, 1, B, _stall_log_for_method(B, late_after_failure=True))
+    retry_plan = gate.adjudicate(toy)
+    assert retry_plan is not None
+    retry_plan_sha = sha(toy / 'gate-retry-plan/stall-retry-plan.json')
+    plan = json.loads((toy / 'gate-input/plan.json').read_bytes())
+    b_target, b_cls, b_meth = B.split('/')
+
+    ev_dir = toy / 'gate-retry-evidence'
+    ev_dir.mkdir()
+    report_path = ev_dir / 'retry.json'
+    log_path = ev_dir / 'retry.log'
+    log_path.write_text('retry log\n', encoding='utf-8')
+    result_state = 'Skipped' if retry_fault == 'skipped' else ('Failed' if retry_fault == 'still-failed' else 'Passed')
+    if retry_fault == 'duplicate-digest':
+        # Tamper retry.json to duplicate shard 1's first-round report digest while still passing check
+        # by making both point to the exact same Passed report bytes after adjudicate verified first-round.
+        shutil.copyfile(toy / f'gate-evidence/1/{b_target}.json', report_path)
+        expected_match = 'not allowed'  # First-round report has Failed, so isolated verify rejects before digest check.
+    else:
+        write(report_path, {'testNodes': [{'nodeType': 'UI test bundle' if b_target == UI else 'Unit test bundle', 'name': b_target,
+                                           'children': [{'nodeType': 'Test Case', 'nodeIdentifier': f'{b_cls}/{b_meth}()',
+                                                         'result': result_state}]}]})
+    receipt = {
+        **gate._retry_binding(plan, retry_plan, retry_plan_sha),
+        'exit': 65 if retry_fault == 'still-failed' else 0,
+        'report': sha(report_path),
+        'log': sha(log_path),
+    }
+    if retry_fault == 'wrong-attempt':
+        receipt['identity'] = {**receipt['identity'], 'attempt': '1'}
+    if retry_fault != 'missing-receipt':
+        write(ev_dir / 'retry-receipt.json', receipt)
+
+    monkeypatch.setenv('ADJUDICATE_RESULT', 'success')
+    monkeypatch.setenv('RETRY_NEEDED', 'true')
+    monkeypatch.setenv('RETRY_RESULT', 'success')
+    monkeypatch.setenv('RETRY_PLAN_SHA', retry_plan_sha)
+    with pytest.raises(ValueError, match=expected_match):
+        gate.verdict(toy)
+
+
+def test_rc_missing_structured_xcresult_timing_blocks_adjudication(toy):
+    """If xcresult failed-case timing extraction is missing/empty online, RC fails closed with 0 retries."""
+    b_target = B.split('/')[0]
+    _mark_shard_failed(
+        toy,
+        1,
+        B,
+        _stall_log_for_method(B, late_after_failure=True),
+        timing_doc={
+            'schema_version': 1,
+            'clock': 'utc_wall_clock',
+            'target': b_target,
+            'failed_cases': {},
+            'extraction_error': 'simulated missing startTime',
+        },
+    )
+    with pytest.raises(ValueError, match='not eligible for RC stall-retry'):
+        gate.adjudicate(toy)
+    assert not (toy / 'gate-retry-plan/stall-retry-plan.json').exists()
+
+
+@pytest.mark.parametrize(
+    ('signal_name', 'signal_lines', 'error_msg'),
+    [
+        (
+            'unresponsive-only',
+            [
+                '2026-12-03 07:57:20.200000+0000 Avibe[30434:84089] [Process] WebProcessProxy::didBecomeUnresponsive',
+            ],
+            'Asynchronous wait failed: Exceeded timeout of 120 seconds, with unfulfilled expectations: "ready".',
+        ),
+        (
+            'silence-120s-only',
+            [
+                '2026-12-03 07:57:20.200000+0000 Avibe[30434:84089] [Process] begin',
+                '2026-12-03 07:59:20.300000+0000 Avibe[30434:84089] [Process] after-120s-silence',
+            ],
+            'Asynchronous wait failed: Exceeded timeout of 120 seconds, with unfulfilled expectations: "ready".',
+        ),
+        (
+            'circular-bootstrap-only',
+            [
+                '2026-12-03 07:57:20.200000+0000 Avibe[30434:84089] [Process] begin',
+                '2026-12-03 07:59:19.000000+0000 Avibe[30434:84089] [Process] alive',
+                '[iOS fixture] stage=bootstrap settled, elapsed=120.0 seconds, route=onboarding',
+            ],
+            'failed - The signed-in fixture did not bootstrap: stage=bootstrap settled, elapsed=120.0 seconds, route=onboarding',
+        ),
+        (
+            'networking-launch-only',
+            [
+                '2026-12-03 07:57:20.200000+0000 Avibe[30434:84089] [Process] begin',
+                '2026-12-03 07:57:50.200000+0000 Avibe[30434:84089] [Process] Networking process (0x1) took 25.000000 seconds to launch',
+            ],
+            'Asynchronous wait failed: Exceeded timeout of 120 seconds, with unfulfilled expectations: "ready".',
+        ),
+    ],
+)
+def test_rc_adjudicator_rejects_legacy_signals_without_structured_gpu_or_webcontent_launch(
+    toy, signal_name: str, signal_lines: list[str], error_msg: str
+):
+    """P1: even with valid matching xcresult timing, adjudicator authorizes 0 retries on legacy PR signals."""
+    target, cls, meth = B.split('/')
+    log_text = '\n'.join([
+        f"Test Case '-[{target}.{cls} {meth}]' started.",
+        *signal_lines,
+        f'/Users/runner/work/avibe/avibe/ios/{target}/{cls}.swift:88: error: -[{target}.{cls} {meth}] : {error_msg}',
+        f"Test Case '-[{target}.{cls} {meth}]' failed (125.730 seconds).",
+        "Test Suite 'Selected tests' failed at 2026-12-03 07:59:55.100.",
+        '** TEST EXECUTE FAILED **',
+    ]) + '\n'
+    _mark_shard_failed(toy, 1, B, log_text, first_failure_message=error_msg)
+    with pytest.raises(ValueError, match='not eligible for RC stall-retry'):
+        gate.adjudicate(toy)
+    assert not (toy / 'gate-retry-plan/stall-retry-plan.json').exists(), signal_name
+
+
+def test_optional_pr_mode_never_admits_stall_retry(toy, monkeypatch):
+    plan_file = toy / 'gate-input/plan.json'
+    plan = json.loads(plan_file.read_bytes())
+    plan['identity']['mode'] = 'optional-pr'
+    plan['identity']['workflow_path'] = '.github/workflows/ios-optional-pr.yml'
+    write(plan_file, plan)
+    monkeypatch.setenv('PLAN_SHA', sha(plan_file))
+    monkeypatch.setenv('IOS_GATE_MODE', 'optional-pr')
+    monkeypatch.setenv('WORKFLOW_PATH', '.github/workflows/ios-optional-pr.yml')
+    _mark_shard_failed(toy, 1, B, _stall_log_for_method(B, late_after_failure=True))
+    b_target = B.split('/')[0]
+    rp = toy / 'gate-evidence/1/receipt.json'
+    rec = json.loads(rp.read_bytes())
+    rec['plan'] = sha(plan_file)
+    rec['identity'] = plan['identity']
+    write(rp, rec)
+    # With .log / -timing.json attached, optional-pr refuses extra target evidence; without them, refuses exit 65 directly.
+    with pytest.raises(ValueError, match='missing or extra target evidence'):
+        gate.verify_worker(plan, 1, toy / 'gate-evidence/1', allow_rc_stall=True)
+    (toy / f'gate-evidence/1/{b_target}.log').unlink()
+    (toy / f'gate-evidence/1/{b_target}-timing.json').unlink()
+    with pytest.raises(ValueError, match='first xcodebuild exit 65'):
+        gate.verify_worker(plan, 1, toy / 'gate-evidence/1', allow_rc_stall=True)
 
 
 REAL_EXTENSION_METHODS = frozenset({
@@ -1449,3 +1841,481 @@ def test_ios_workflows_external_action_pins_match_distinct_repo_workflow(tmp_pat
     )
     with pytest.raises(ValueError, match='unpinned or non-40-hex'):
         verify_ios_workflow_action_pins(sandbox)
+
+
+SHOW_HOME_CLASS_METHOD = 'ShowHomeScreenUITests.testSharePanelShowsTextOnlyHomeScreenGuidance'
+
+
+def test_optional_fixture_tsv_resolution_positive_and_negative_controls(tmp_path):
+    """Positive & negative controls for ios-optional-pr only_fixture_test TSV resolution."""
+    from ios.scripts import optional_fixture_test as opt_fix
+
+    owners_text = (DATA / 'test-owners.tsv').read_text(encoding='utf-8')
+    reviewed_text = (DATA / 'reviewed-tests.tsv').read_text(encoding='utf-8')
+
+    # Positive control: live repo TSV resolves exact target Class.method cleanly.
+    resolved = opt_fix.resolve_fixture_test(
+        SHOW_HOME_CLASS_METHOD,
+        owners_text,
+        reviewed_tsv_text=reviewed_text,
+        source_sha='a' * 40,
+    )
+    assert resolved == opt_fix.ResolvedFixtureTest(
+        only_fixture_test=SHOW_HOME_CLASS_METHOD,
+        full_method=SHOW_HOME,
+        target='AvibeSheetFixtureTests',
+        cls='ShowHomeScreenUITests',
+        method='testSharePanelShowsTextOnlyHomeScreenGuidance',
+        scheme='AvibeSheetFixture',
+        owner='ios/scripts/show_home_fixture.py',
+        node_mode='setup',
+        grant_microphone_bundle_id='bot.avibe.ios.sheet-fixture',
+    )
+
+    # Positive control: Git blob resolution against real HEAD reads TSVs purely as Git data.
+    head_sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+    git_resolved = opt_fix.resolve_fixture_from_git(ROOT, head_sha, SHOW_HOME_CLASS_METHOD)
+    assert git_resolved == resolved
+
+    # Negative controls: wrong kind (external, retired, retained-nightly, reviewed GATING/NIGHTLY).
+    for bad_method, expected_err in (
+        ('RealBundleCaptureUITests.testRealBundledPageCaptureMatrix', "disposition 'external'"),
+        ('DirectIrohInteropTests.testEngine', "disposition 'external'"),
+        ('DirectPublicBackendTests.testOnlyPublicUnicastIPv4AddressesAreAllowed', "disposition 'retired'"),
+        ('DirectPathAppTests.testAReplacementAnswerCountsTheDirectRelayOnTheIrohTransportsPathOnce', "disposition 'retained-nightly'"),
+        ('NavigationPolicyTests.testConfiguredOriginRequiresHTTPSAndCanonicalizesToOrigin', 'not a fixture method'),
+    ):
+        with pytest.raises(ValueError, match=expected_err):
+            opt_fix.resolve_fixture_test(bad_method, owners_text, reviewed_tsv_text=reviewed_text)
+
+    # Negative controls: unknown / missing row never falls back to RC.
+    for unknown in ('ShowHomeScreenUITests.testDoesNotExist', 'UnknownSuite.testMissing'):
+        with pytest.raises(ValueError, match='Unknown only_fixture_test.*refusing to fall back'):
+            opt_fix.resolve_fixture_test(unknown, owners_text, reviewed_tsv_text=reviewed_text)
+
+    # Negative controls: missing row when removed from test-owners.tsv.
+    owners_without_show_home = '\n'.join(
+        line for line in owners_text.splitlines() if SHOW_HOME not in line
+    ) + '\n'
+    with pytest.raises(ValueError, match='Unknown only_fixture_test'):
+        opt_fix.resolve_fixture_test(SHOW_HOME_CLASS_METHOD, owners_without_show_home, reviewed_tsv_text=reviewed_text)
+
+    # Negative controls: unsupported kind=fixture owners fail closed with clear reason.
+    for unsupported_method, bad_owner in (
+        ('NativeScreenCaptureTests.testCaptureNativeScreens', 'scripts/ci_native_pr_tests.py'),
+        ('ShowShareForegroundTests.testRealShowControlsPresentTheSystemSheetInBothLanguagesAndThemes', 'ios/scripts/show_share_foreground.mjs'),
+    ):
+        with pytest.raises(ValueError, match=f'Unsupported fixture owner.*{re.escape(bad_owner)}'):
+            opt_fix.resolve_fixture_test(unsupported_method, owners_text, reviewed_tsv_text=reviewed_text)
+
+    # Negative control: custom unknown owner and incompatible target/prefix for show_home_fixture.py.
+    extra_unknown_owner = owners_text + 'AvibeSheetFixtureTests/ShowHomeScreenUITests/testCustom\tfixture\tios/scripts/custom.py\n'
+    with pytest.raises(ValueError, match='Unsupported fixture owner'):
+        opt_fix.resolve_fixture_test('ShowHomeScreenUITests.testCustom', extra_unknown_owner, reviewed_tsv_text=reviewed_text)
+
+    wrong_prefix_owner = owners_text + 'AvibeSheetFixtureTests/OtherUITests/testWrongPrefix\tfixture\tios/scripts/show_home_fixture.py\n'
+    with pytest.raises(ValueError, match='incompatible with owner'):
+        opt_fix.resolve_fixture_test('OtherUITests.testWrongPrefix', wrong_prefix_owner, reviewed_tsv_text=reviewed_text)
+
+    # Negative controls: ambiguous Class.method (duplicate across targets in test-owners.tsv OR across test-owners + reviewed-tests).
+    ambiguous_owners = (
+        owners_text
+        + 'AvibeTests/ShowHomeScreenUITests/testSharePanelShowsTextOnlyHomeScreenGuidance\tfixture\tios/scripts/show_home_fixture.py\n'
+    )
+    with pytest.raises(ValueError, match='Ambiguous only_fixture_test'):
+        opt_fix.resolve_fixture_test(SHOW_HOME_CLASS_METHOD, ambiguous_owners, reviewed_tsv_text=reviewed_text)
+
+    ambiguous_reviewed = (
+        reviewed_text
+        + 'AvibeTests\tShowHomeScreenUITests\ttestSharePanelShowsTextOnlyHomeScreenGuidance\tGATING\t1.0\tdup\n'
+    )
+    with pytest.raises(ValueError, match='Ambiguous only_fixture_test'):
+        opt_fix.resolve_fixture_test(SHOW_HOME_CLASS_METHOD, owners_text, reviewed_tsv_text=ambiguous_reviewed)
+
+    # Negative controls: injection / filter expressions / whitespace / bad syntax rejected before TSV lookup.
+    for bad_input in (
+        '',
+        '   ',
+        f' {SHOW_HOME_CLASS_METHOD}',
+        f'{SHOW_HOME_CLASS_METHOD} ',
+        f'{SHOW_HOME_CLASS_METHOD}\n',
+        SHOW_HOME,
+        'ShowHomeScreenUITests.*',
+        'ShowHomeScreenUITests',
+        'ShowHomeScreenUITests.helperNotStartingWithTest',
+        'ShowHomeScreenUITests.testFoo;id',
+        '$(whoami).testFoo',
+        '-only-testing:AvibeTests',
+    ):
+        with pytest.raises(ValueError, match='Invalid only_fixture_test'):
+            opt_fix.resolve_fixture_test(bad_input, owners_text, reviewed_tsv_text=reviewed_text)
+
+    # Negative control: malformed TSV header and missing TSV on a git commit fail closed.
+    with pytest.raises(ValueError, match='Wrong TSV header'):
+        opt_fix.resolve_fixture_test(SHOW_HOME_CLASS_METHOD, 'bad\theader\n')
+    bare_repo = tmp_path / 'empty-git'
+    bare_repo.mkdir()
+    subprocess.run(['git', 'init', '-q'], cwd=bare_repo, check=True)
+    subprocess.run(['git', 'config', 'user.email', 'test@example.com'], cwd=bare_repo, check=True)
+    subprocess.run(['git', 'config', 'user.name', 'Test'], cwd=bare_repo, check=True)
+    (bare_repo / 'README.md').write_text('no tsv\n', encoding='utf-8')
+    subprocess.run(['git', 'add', 'README.md'], cwd=bare_repo, check=True)
+    subprocess.run(['git', 'commit', '-q', '-m', 'init'], cwd=bare_repo, check=True)
+    empty_sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=bare_repo, text=True).strip()
+    with pytest.raises(ValueError, match='Missing ios/ci/test-owners.tsv'):
+        opt_fix.resolve_fixture_from_git(bare_repo, empty_sha, SHOW_HOME_CLASS_METHOD)
+
+
+def test_optional_fixture_workflow_job_graph_mutual_exclusion_and_trusted_boundaries(tmp_path):
+    """Execute real ios-optional-pr prepare step and verify mutually exclusive Mac job graphs."""
+    wf_text = (ROOT / '.github/workflows/ios-optional-pr.yml').read_text(encoding='utf-8')
+    wf = yaml.safe_load(wf_text)
+    jobs = wf['jobs']
+
+    # 1. Execute the real prepare dispatch step for empty, named, and whitespace-only inputs.
+    dispatch_step = next(s for s in jobs['prepare']['steps'] if s.get('id') == 'dispatch')
+    source_sha = 'a' * 40
+    workflow_sha = 'b' * 40
+    for raw_input, exp_needs_resolve, exp_mode in (
+        ('', 'false', 'shards'),
+        (SHOW_HOME_CLASS_METHOD, 'true', ''),
+        ('   ', 'true', ''),
+    ):
+        gh_out = tmp_path / f'dispatch-{abs(hash(raw_input))}'
+        env = {
+            **os.environ,
+            'GITHUB_EVENT_NAME': 'workflow_dispatch',
+            'GITHUB_REF': 'refs/heads/master',
+            'GITHUB_SHA': workflow_sha,
+            'INPUT_SOURCE_SHA': source_sha,
+            'INPUT_ONLY_FIXTURE_TEST': raw_input,
+            'GITHUB_OUTPUT': str(gh_out),
+        }
+        res = subprocess.run(['bash', '-e', '-c', dispatch_step['run']], env=env, capture_output=True, text=True)
+        assert res.returncode == 0, res.stderr
+        outs = dict(line.split('=', 1) for line in gh_out.read_text(encoding='utf-8').splitlines())
+        assert outs['source_sha'] == source_sha
+        assert outs['workflow_sha'] == workflow_sha
+        assert outs['needs_fixture_resolve'] == exp_needs_resolve
+        assert outs['execution_mode'] == exp_mode
+
+    # 2. Verify Mac job graph mutual exclusion between empty (shards) and named (fixture) modes.
+    mac_jobs = {name for name, cfg in jobs.items() if cfg.get('runs-on') == 'xcode-27'}
+    assert mac_jobs == {'gate-build', 'gate-shard', 'fixture-test'}
+    assert 'strategy' not in jobs['fixture-test']
+    assert jobs['gate-shard']['strategy']['matrix'] == {'shard': [0, 1, 2, 3]}
+
+    def eval_job_if(expr: str, *, prepare_result: str, execution_mode: str, gate_build_result: str = 'skipped',
+                    gate_build_plan: str = '', gate_build_products: str = '') -> bool:
+        py_expr = ' '.join(expr.split())
+        replacements = {
+            'always()': 'True',
+            "needs.prepare.result == 'success'": repr(prepare_result == 'success'),
+            "needs.prepare.outputs.execution_mode == 'shards'": repr(execution_mode == 'shards'),
+            "needs.prepare.outputs.execution_mode == 'fixture'": repr(execution_mode == 'fixture'),
+            "needs.gate-build.result == 'success'": repr(gate_build_result == 'success'),
+            "needs.gate-build.outputs.plan != ''": repr(gate_build_plan != ''),
+            "needs.gate-build.outputs.products != ''": repr(gate_build_products != ''),
+            '&&': 'and',
+            '||': 'or',
+        }
+        for token, val in replacements.items():
+            py_expr = py_expr.replace(token, val)
+        assert set(re.findall(r'[A-Za-z_][A-Za-z0-9_.-]*', py_expr)) <= {'True', 'False', 'and', 'or'}, py_expr
+        return bool(eval(py_expr, {'__builtins__': {}}))  # noqa: S307
+
+    # Empty input (execution_mode='shards'): gate-build + gate-shard + verdict run; fixture-test skipped.
+    assert eval_job_if(jobs['gate-build']['if'], prepare_result='success', execution_mode='shards') is True
+    assert eval_job_if(
+        jobs['gate-shard']['if'], prepare_result='success', execution_mode='shards',
+        gate_build_result='success', gate_build_plan='p' * 64, gate_build_products='123',
+    ) is True
+    assert eval_job_if(jobs['ios-optional-pr-verdict']['if'], prepare_result='success', execution_mode='shards') is True
+    assert eval_job_if(jobs['fixture-test']['if'], prepare_result='success', execution_mode='shards') is False
+
+    # Named input (execution_mode='fixture'): ONLY fixture-test (single Mac) runs; 0 gate-build/shard/verdict jobs.
+    assert eval_job_if(jobs['fixture-test']['if'], prepare_result='success', execution_mode='fixture') is True
+    assert eval_job_if(jobs['gate-build']['if'], prepare_result='success', execution_mode='fixture') is False
+    assert eval_job_if(jobs['gate-shard']['if'], prepare_result='success', execution_mode='fixture') is False
+    assert eval_job_if(jobs['ios-optional-pr-verdict']['if'], prepare_result='success', execution_mode='fixture') is False
+
+    # Prepare failure: ZERO Mac jobs and ZERO verdict jobs run.
+    for jname in ('gate-build', 'gate-shard', 'ios-optional-pr-verdict', 'fixture-test'):
+        assert eval_job_if(jobs[jname]['if'], prepare_result='failure', execution_mode='') is False, jname
+
+    # 3. Trusted validator boundary: input passed only as env data, never interpolated into run:,
+    #    and validator runs isolated (`python3 -I`) from trusted workflow_sha checkout, never candidate.
+    for jname, jcfg in jobs.items():
+        for step in jcfg.get('steps', []):
+            run_body = step.get('run', '')
+            assert 'inputs.only_fixture_test' not in run_body, (jname, step.get('name'))
+    resolve_checkout = next(
+        s for s in jobs['prepare']['steps'] if s.get('uses', '').startswith('actions/checkout@')
+    )
+    assert resolve_checkout['with']['ref'] == '${{ steps.dispatch.outputs.workflow_sha }}'
+    resolve_step = next(s for s in jobs['prepare']['steps'] if s.get('id') == 'resolve_fixture')
+    assert 'python3 -I ios/scripts/optional_fixture_test.py resolve' in resolve_step['run']
+
+    fixture_checkouts = [s for s in jobs['fixture-test']['steps'] if s.get('uses', '').startswith('actions/checkout@')]
+    assert [(s['with']['path'], s['with']['ref']) for s in fixture_checkouts] == [
+        ('candidate', '${{ needs.prepare.outputs.source_sha }}'),
+        ('trusted', '${{ needs.prepare.outputs.workflow_sha }}'),
+    ]
+    fixture_runs = [s.get('run', '') for s in jobs['fixture-test']['steps']]
+    assert any(
+        'python3 -I "$GITHUB_WORKSPACE/trusted/ios/scripts/optional_fixture_test.py" build --candidate "$GITHUB_WORKSPACE/candidate"'
+        in r for r in fixture_runs
+    )
+    assert any(
+        'python3 -I "$GITHUB_WORKSPACE/trusted/ios/scripts/optional_fixture_test.py" run --candidate "$GITHUB_WORKSPACE/candidate"'
+        in r for r in fixture_runs
+    )
+    assert 'ios-gate-rc-proof-' not in wf_text
+
+
+def test_optional_fixture_single_mac_run_and_xcresult_positive_and_negative_controls(tmp_path, monkeypatch, capsys):
+    """Positive & negative controls for single-Mac fixture execution and strict xcresult verification."""
+    from contextlib import contextmanager
+    from ios.scripts import optional_fixture_test as opt_fix
+
+    # 1. Create a real candidate git repo containing the real ios/ci TSVs.
+    cand = tmp_path / 'candidate'
+    shutil.copytree(DATA, cand / 'ios/ci')
+    subprocess.run(['git', 'init', '-q'], cwd=cand, check=True)
+    subprocess.run(['git', 'config', 'user.email', 'test@example.com'], cwd=cand, check=True)
+    subprocess.run(['git', 'config', 'user.name', 'Test'], cwd=cand, check=True)
+    subprocess.run(['git', 'add', 'ios/ci'], cwd=cand, check=True)
+    subprocess.run(['git', 'commit', '-q', '-m', 'candidate'], cwd=cand, check=True)
+    source_sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=cand, text=True).strip()
+    workflow_sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+
+    outer_sim = '11111111-1111-4111-8111-111111111111'
+    owned_sim = '22222222-2222-4222-8222-222222222222'
+    summary_file = tmp_path / 'summary.md'
+    for k, v in {
+        'GITHUB_EVENT_NAME': 'workflow_dispatch',
+        'GITHUB_REPOSITORY': 'avibe-bot/avibe',
+        'GITHUB_RUN_ID': '9001',
+        'GITHUB_RUN_ATTEMPT': '1',
+        'WORKFLOW_REF': 'refs/heads/master',
+        'WORKFLOW_PATH': '.github/workflows/ios-optional-pr.yml',
+        'IOS_GATE_MODE': 'optional-pr-fixture',
+        'SOURCE_SHA': source_sha,
+        'WORKFLOW_SHA': workflow_sha,
+        'INPUT_ONLY_FIXTURE_TEST': SHOW_HOME_CLASS_METHOD,
+        'FIXTURE_METHOD': SHOW_HOME,
+        'FIXTURE_TARGET': 'AvibeSheetFixtureTests',
+        'FIXTURE_SCHEME': 'AvibeSheetFixture',
+        'FIXTURE_OWNER': 'ios/scripts/show_home_fixture.py',
+        'FIXTURE_NODE_MODE': 'setup',
+        'SIMULATOR_ID': outer_sim,
+        'GITHUB_STEP_SUMMARY': str(summary_file),
+    }.items():
+        monkeypatch.setenv(k, v)
+
+    temp = tmp_path / 'runner-temp'
+    products = temp / opt_fix.transport.PRODUCTS
+    products.mkdir(parents=True)
+    (products / 'AvibeSheetFixture.xctestrun').write_text('stub', encoding='utf-8')
+
+    passing_report = {
+        'testNodes': [{
+            'nodeType': 'UI test bundle',
+            'name': 'AvibeSheetFixtureTests',
+            'result': 'Passed',
+            'children': [{
+                'nodeType': 'Test Case',
+                'nodeIdentifier': 'ShowHomeScreenUITests/testSharePanelShowsTextOnlyHomeScreenGuidance()',
+                'result': 'Passed',
+            }],
+        }],
+    }
+
+    seen_simctl: list[list[str]] = []
+    seen_xcodebuild: list[tuple[list[str], dict[str, str]]] = []
+    node_verified: list[tuple[str, Path, bool]] = []
+
+    def fake_verify_node(env, *, expected_version, root, require_vite):
+        node_verified.append((expected_version, Path(root), require_vite))
+        return Path('/fake/node')
+
+    @contextmanager
+    def fake_show_home_env(required, env, tmp_dir):
+        assert required == [SHOW_HOME]
+        assert Path.cwd().resolve() == cand.resolve()
+        yield {
+            **env,
+            'SIMULATOR_ID': owned_sim,
+            'TEST_RUNNER_AVIBE_FIXTURE_SHOW_HOME_URL': 'https://127.0.0.1:43210/e2e/show-home-native/fixture.html',
+        }
+
+    orig_run = subprocess.run
+
+    def fake_subproc_run(cmd, **kwargs):
+        if cmd[0] == 'git':
+            return orig_run(cmd, **kwargs)
+        if cmd[:2] == ['xcrun', 'simctl']:
+            seen_simctl.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0)
+        if cmd[:4] == ['xcrun', 'xcresulttool', 'get', 'test-results']:
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(passing_report), stderr='')
+        raise AssertionError(f'Unexpected subprocess.run: {cmd}')
+
+    def fake_run_logged(cmd, env, log_path):
+        seen_xcodebuild.append((list(cmd), dict(env)))
+        log_path.write_text('Test Case passed\n', encoding='utf-8')
+        xcresult = Path(cmd[cmd.index('-resultBundlePath') + 1])
+        xcresult.mkdir(parents=True, exist_ok=True)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(opt_fix.transport, 'verify_node_fixture_runtime', fake_verify_node)
+    monkeypatch.setattr(opt_fix.transport, 'runfile', lambda prods, target: 'AvibeSheetFixture.xctestrun')
+    monkeypatch.setattr(opt_fix.show_home_fixture, 'show_home_env', fake_show_home_env)
+    monkeypatch.setattr(opt_fix.subprocess, 'run', fake_subproc_run)
+    monkeypatch.setattr(opt_fix.native, 'run_logged', fake_run_logged)
+
+    record = opt_fix.run_single_fixture_test(cand, temp)
+    assert record['rc_proof'] is False
+    assert record['mode'] == 'optional-pr-fixture'
+    assert record['source_sha'] == source_sha
+    assert record['method'] == SHOW_HOME
+    assert record['executed'] == 1
+    assert record['outcome'] == 'Passed'
+    assert record['node_fixture_mode'] == 'setup'
+    assert node_verified == [('v26.13.1', cand, True)]
+    assert seen_simctl == [
+        ['xcrun', 'simctl', 'bootstatus', owned_sim, '-b'],
+        ['xcrun', 'simctl', 'privacy', owned_sim, 'grant', 'microphone', 'bot.avibe.ios.sheet-fixture'],
+    ]
+    assert len(seen_xcodebuild) == 1
+    xb_cmd, xb_env = seen_xcodebuild[0]
+    assert f'-only-testing:{SHOW_HOME}' in xb_cmd
+    assert xb_cmd[xb_cmd.index('-destination') + 1] == f'platform=iOS Simulator,id={owned_sim}'
+    assert xb_env['TEST_RUNNER_AVIBE_FIXTURE_SHOW_HOME_URL'].endswith('/fixture.html')
+    assert not any('install' in c for c in seen_simctl), 'Single-fixture AvibeSheetFixture must not install Avibe.app'
+    assert (temp / 'fixture-evidence/optional-fixture-result.json').is_file()
+    assert not (temp / 'fixture-evidence/candidate-proof.json').exists()
+    out = capsys.readouterr().out
+    assert source_sha in out and SHOW_HOME in out and 'executed=1' in out and 'outcome=Passed' in out
+    summary_text = summary_file.read_text(encoding='utf-8')
+    assert source_sha in summary_text and SHOW_HOME in summary_text and 'Not RC Proof' in summary_text
+
+    # 2. Negative control: Node fixture runtime failure fails BEFORE entering show_home_env.
+    entered = False
+
+    @contextmanager
+    def forbid_show_home_env(*args, **kwargs):
+        nonlocal entered
+        entered = True
+        yield {}
+
+    monkeypatch.setattr(opt_fix.transport, 'verify_node_fixture_runtime', lambda *a, **kw: (_ for _ in ()).throw(ValueError('Missing ui/node_modules/vite')))
+    monkeypatch.setattr(opt_fix.show_home_fixture, 'show_home_env', forbid_show_home_env)
+    with pytest.raises(ValueError, match='Missing ui/node_modules/vite'):
+        opt_fix.run_single_fixture_test(cand, temp)
+    assert not entered
+
+    # 3. Negative control: zero execution inside run_single_fixture_test writes failed receipt and raises.
+    monkeypatch.setattr(opt_fix.transport, 'verify_node_fixture_runtime', fake_verify_node)
+    monkeypatch.setattr(opt_fix.show_home_fixture, 'show_home_env', fake_show_home_env)
+    empty_report = {'testNodes': [{'nodeType': 'UI test bundle', 'name': 'AvibeSheetFixtureTests', 'children': []}]}
+    monkeypatch.setattr(
+        opt_fix.subprocess,
+        'run',
+        lambda cmd, **kw: (
+            subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(empty_report), stderr='')
+            if cmd[:4] == ['xcrun', 'xcresulttool', 'get', 'test-results']
+            else fake_subproc_run(cmd, **kw)
+        ),
+    )
+    with pytest.raises(ValueError, match='Zero XCTest cases executed'):
+        opt_fix.run_single_fixture_test(cand, temp)
+    failed_doc = json.loads((temp / 'fixture-evidence/optional-fixture-result.json').read_text(encoding='utf-8'))
+    assert failed_doc['outcome'] == 'Failed' and failed_doc['executed'] == 0 and 'Zero XCTest' in failed_doc['error']
+
+
+@pytest.mark.parametrize('fault,expected_match', [
+    ('zero-empty-children', 'Zero XCTest cases executed'),
+    ('zero-empty-nodes', 'Zero XCTest cases executed'),
+    ('wrong-method', 'Executed wrong XCTest case'),
+    ('wrong-bundle', 'Unexpected XCTest bundle'),
+    ('duplicate-same-method', 'Expected exactly 1 executed XCTest case.*found 2'),
+    ('extra-other-method', 'Expected exactly 1 executed XCTest case.*found 2'),
+    ('skipped', 'non-passing XCTest node.*Skipped'),
+    ('failed', 'non-passing XCTest node.*Failed'),
+    ('expected-failure', 'non-passing XCTest node.*Expected Failure'),
+    ('flaky', 'non-passing XCTest node.*Flaky'),
+    ('failed-repetition', 'non-passing XCTest node.*Failed'),
+    ('failure-message-node', 'non-passing XCTest node.*Failure Message'),
+    ('xcodebuild-nonzero', 'xcodebuild exited 65'),
+    ('missing-xcresult', 'missing xcresult bundle'),
+    ('xcresulttool-nonzero', 'xcresulttool exited 1'),
+    ('malformed-xcresult', 'Malformed xcresult JSON'),
+])
+def test_optional_fixture_xcresult_verifier_rejects_every_non_passing_or_ambiguous_case(fault, expected_match):
+    """Strict fail-closed xcresult verification: zero execution, wrong/duplicate method, skip/fail, or tool error must fail."""
+    from ios.scripts import optional_fixture_test as opt_fix
+
+    case = {
+        'nodeType': 'Test Case',
+        'nodeIdentifier': 'ShowHomeScreenUITests/testSharePanelShowsTextOnlyHomeScreenGuidance()',
+        'result': 'Passed',
+    }
+    report: object = {
+        'testNodes': [{
+            'nodeType': 'UI test bundle',
+            'name': 'AvibeSheetFixtureTests',
+            'result': 'Passed',
+            'children': [case],
+        }],
+    }
+    xb_code = 0
+    xc_exists = True
+    tool_code = 0
+
+    if fault == 'zero-empty-children':
+        report['testNodes'][0]['children'] = []
+    elif fault == 'zero-empty-nodes':
+        report = {'testNodes': []}
+    elif fault == 'wrong-method':
+        case['nodeIdentifier'] = 'ShowHomeScreenUITests/testSomeOtherMethod()'
+    elif fault == 'wrong-bundle':
+        report['testNodes'][0]['name'] = 'AvibeTests'
+    elif fault == 'duplicate-same-method':
+        report['testNodes'][0]['children'].append(dict(case))
+    elif fault == 'extra-other-method':
+        report['testNodes'][0]['children'].append({
+            'nodeType': 'Test Case',
+            'nodeIdentifier': 'OtherUITests/testExtra()',
+            'result': 'Passed',
+        })
+    elif fault == 'skipped':
+        case['result'] = 'Skipped'
+    elif fault == 'failed':
+        case['result'] = 'Failed'
+    elif fault == 'expected-failure':
+        case['result'] = 'Expected Failure'
+    elif fault == 'flaky':
+        case['result'] = 'Flaky'
+    elif fault == 'failed-repetition':
+        case['children'] = [{'nodeType': 'Repetition', 'name': 'Repetition 1', 'result': 'Failed'}]
+    elif fault == 'failure-message-node':
+        case['children'] = [{'nodeType': 'Failure Message', 'name': 'Assertion failed'}]
+    elif fault == 'xcodebuild-nonzero':
+        xb_code = 65
+    elif fault == 'missing-xcresult':
+        xc_exists = False
+    elif fault == 'xcresulttool-nonzero':
+        tool_code = 1
+    elif fault == 'malformed-xcresult':
+        report = {'notTestNodes': []}
+
+    with pytest.raises(ValueError, match=expected_match):
+        opt_fix.verify_single_fixture_execution(
+            expected_method=SHOW_HOME,
+            expected_target='AvibeSheetFixtureTests',
+            xcodebuild_returncode=xb_code,
+            xcresult_exists=xc_exists,
+            xcresulttool_returncode=tool_code,
+            report=report,
+        )

@@ -1045,6 +1045,66 @@ def test_a_copy_written_before_the_counter_existed_is_never_offered(tmp_path: Pa
     assert backups.find_restorable_backup(backups_dir, written_at_or_after=0) is None
 
 
+@pytest.mark.parametrize('live_state', ['corrupt', 'newer'])
+def test_restore_real_epoch_three_parent_over_unusable_live_main(restore_state_dir, live_state):
+    from contextlib import closing
+    from storage import migrations
+    from storage.device_migration_target import device_boundary
+
+    db = restore_state_dir / 'vibe.sqlite'
+    graph = migrations._script_directory(migrations.alembic_config(db))
+    parent = device_boundary(graph).down_revision
+    run_migrations(db, revision=parent)
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [(parent,)]
+        assert conn.execute("SELECT value_json FROM state_meta WHERE key='compatibility_epoch'").fetchall() == [('3',)]
+    point = create_sqlite_migration_backup(db)
+    if live_state == 'corrupt':
+        damaged = b'unreadable live registry, preserve for recovery'
+        db.write_bytes(damaged)
+    else:
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("UPDATE alembic_version SET version_num='20991231_9999'")
+    displaced = backups.restore_sqlite_backup(point, db)
+    assert displaced is not None
+    if live_state == 'corrupt':
+        assert displaced.read_bytes() == damaged
+    else:
+        with closing(sqlite3.connect(displaced)) as conn:
+            assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [('20991231_9999',)]
+    for image in (db, point / 'vibe.sqlite'):
+        with closing(sqlite3.connect(image)) as conn:
+            assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [(parent,)]
+            assert conn.execute("SELECT value_json FROM state_meta WHERE key='compatibility_epoch'").fetchall() == [('3',)]
+
+
+@pytest.mark.parametrize('sealed_evidence', [False, True])
+def test_unstamped_rollback_point_requires_no_cut_evidence(restore_state_dir, sealed_evidence):
+    from contextlib import closing
+    from storage.device_cutover import MAIN_TABLES, PREFIX
+    from storage.migrations import IncompatibleDatabaseRevisionError
+
+    db = restore_state_dir / 'vibe.sqlite'
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute('CREATE TABLE payload(value TEXT)')
+        conn.execute("INSERT INTO payload VALUES ('before')")
+        if sealed_evidence:
+            conn.execute(f'CREATE TABLE {PREFIX}{next(iter(MAIN_TABLES))}(id TEXT)')
+    point = create_sqlite_migration_backup(db)
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE payload SET value='after'")
+    if sealed_evidence:
+        with pytest.raises(IncompatibleDatabaseRevisionError, match='This backup cannot be restored'):
+            backups.restore_sqlite_backup(point, db)
+        expected = 'after'
+    else:
+        assert backups.restore_sqlite_backup(point, db) is not None
+        expected = 'before'
+    with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True)) as conn:
+        assert conn.execute('SELECT value FROM payload').fetchall() == [(expected,)]
+        assert not conn.execute("SELECT 1 FROM sqlite_schema WHERE name IN ('alembic_version','state_meta')").fetchall()
+
+
 def test_restoring_a_rollback_point_destroys_neither_side(restore_state_dir: Path) -> None:
     # A restore is a swap, and the property is that both sides survive it. The
     # database being rolled back FROM is the only copy of whatever the failing
@@ -1179,7 +1239,8 @@ def test_failed_restore_names_only_the_next_eligible_older_copy(restore_state_di
     # even an eligible suggestion must never trigger an automatic second restore.
     db_path = restore_state_dir / "vibe.sqlite"
     copies = []
-    for index, revision in enumerate(("a", "a", "b", "b")):
+    # Two known pre-cut stamps; sequence, not revision, orders the copies.
+    for index, revision in enumerate(("20260806_0047",) * 2 + ("20260811_0051",) * 2):
         _stamp(db_path, revision)
         copies.append(create_sqlite_migration_backup(
             db_path, now=datetime(2026, 8, 4 - index, tzinfo=timezone.utc)
@@ -1226,9 +1287,11 @@ def test_staging_io_failure_preserves_actual_backup_verification(restore_state_d
     # Target I/O faults must neither disqualify a healthy copy nor erase known
     # corruption. Exercise every prior-result class, not only a fresh clone.
     db_path = restore_state_dir / "vibe.sqlite"
-    _stamp(db_path, "old")
+    _stamp(db_path, "20260806_0047")
 
-    def clone(source, destination):
+    def clone(source, destination, *, strict=False, binding=None):
+        if binding is not None:
+            assert source == binding.path and binding.check() is not None
         if previous == "passed":
             return False  # Exercise a real online-copy verification at creation.
         shutil.copyfile(source, destination)
@@ -1250,7 +1313,7 @@ def test_staging_io_failure_preserves_actual_backup_verification(restore_state_d
             backups.restore_sqlite_backup(older, db_path)
     prior = json.loads((older / "manifest.json").read_text())["verification"]
     assert prior["status"] == previous
-    _stamp(db_path, "new")
+    _stamp(db_path, "20260811_0051")
     damaged = create_sqlite_migration_backup(db_path)
     before = db_path.read_bytes()
     connect = sqlite3.connect

@@ -10,9 +10,10 @@ from core import device_channel_release
 from core.handlers import device_schedule, mobile_health
 from core.mobile_health_contract import ChannelRegistryUnavailable, MobileError
 from storage import device_channel_registry as registry
-from storage.mobile_store import MobileStore
+from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
+from tests.fixtures.device_serving_origin import serving_device_origin  # noqa: F401
 from tests.test_device_channel_registry import engine as engine, issue, redeem, write
-from tests.test_device_channel_schedule_flow import create, flow as flow, retained_result
+from tests.test_device_channel_schedule_flow import create, paired_store, retained_result, started_flow as started_flow
 from tests.test_device_channel_service import enrollment as enrollment
 from tests.test_device_link_read_proof import channel as channel, clock as clock, enroll, store as store
 from tests.test_instance_device_registry import ORIGIN, client, install as install, sign_out
@@ -21,16 +22,17 @@ from tests.test_mobile_health_owner_subject import new_pair, subject_identity
 from vibe import ui_device_channel_routes as routes
 
 
-def test_equivalent_saved_fire_at_is_not_receipt_conflict(flow):
-    ctx, _, _, post = flow
+@pytest.mark.no_sqlite_template
+def test_equivalent_saved_fire_at_is_not_receipt_conflict(started_flow):
+    ctx, _, _, post = started_flow
     create(ctx)
     packet = retained_result(post)
-    assert post(routes.RESULT_PATH, packet).json() == {'state':'done'}
-    with MobileStore(existing_only=True).transaction() as db:
+    assert post(routes.RESULT_PATH, packet).json() == {'device_channel': 1, 'state':'done'}
+    with paired_store().transaction() as db:
         saved = json.loads(db.execute('SELECT receipt FROM channel_requests WHERE id=?', (packet['id'],)).fetchone()[0])
         saved['fireAt'] = saved['fireAt'].replace('Z','+00:00')
         db.execute('UPDATE channel_requests SET receipt=? WHERE id=?', (json.dumps(saved),packet['id']))
-    assert post(routes.RESULT_PATH, packet).json() == {'state':'done'}
+    assert post(routes.RESULT_PATH, packet).json() == {'device_channel': 1, 'state':'done'}
 
 
 @pytest.mark.parametrize('saved,status', [('bad',503), (None,503), ('0'*32,409)])
@@ -49,13 +51,17 @@ def test_rotation_classifies_saved_epoch_before_consumption(engine,saved,status)
     assert redeem(engine,code,new,old=old,now=104)['link_epoch'] == epoch
 
 
-@pytest.mark.parametrize('ships,stage', [(True,'reserve'),(True,'publish'),(False,'off')])
-def test_live_health_reconciles_independently_of_channel_reader(channel,store,monkeypatch,ships,stage):
+@pytest.mark.parametrize('ships,stage,channel', [(True,'reserve','started'),(True,'publish','started'),
+                                               (False,'off','released')], indirect=['channel'])
+def test_live_health_reconciles_independently_of_channel_reader(channel,request,monkeypatch,ships,stage):
+    from storage.mobile_store import MobileStore
     _, _, calls = channel
     enroll(channel)
-    new_pair(store, subject_identity())
     calls.clear()
     monkeypatch.setattr(device_channel_release,'SHIPS_V1',ships)
+    # An OFF reader belongs on its compatible registry, never on a cut pair.
+    store = request.getfixturevalue('store') if ships else MobileStore()
+    new_pair(store, subject_identity())
     reads, reconciled = [], []
     read = registry.read_links
     def reader(*a,**kw):
@@ -182,7 +188,7 @@ def test_settings_writer_leaves_operation_errors_unchanged(engine):
 
 
 @pytest.mark.parametrize('cancel',[False, True])
-def test_poll_signal_does_not_need_a_spare_executor_worker(monkeypatch,cancel):
+def test_poll_signal_does_not_need_a_spare_executor_worker(monkeypatch, cancel, serving_device_origin):
     async def exercise():
         loop = asyncio.get_running_loop()
         loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
@@ -199,12 +205,18 @@ def test_poll_signal_does_not_need_a_spare_executor_worker(monkeypatch,cancel):
                 if cancel:
                     await asyncio.Future()
                 return {'type':'http.disconnect'}
-        observed = []
-        def poll(*_,detached):
+        # Cancelling the ASGI task need not join the already-running poll thread.
+        observed = loop.create_future()
+        from storage.device_cutover import open_paired_source
+        def poll(*_, detached, open_source, recheck):
+            assert open_source is open_paired_source
             loop.call_soon_threadsafe(started.set)
             assert release.wait(4)
-            observed.append(detached.is_set())
-        task = asyncio.create_task(routes._attached_claim(Request(),poll,None,{}))
+            loop.call_soon_threadsafe(observed.set_result, detached.is_set())
+        from vibe.ui_server import device_listener_ticket
+        ticket = await device_listener_ticket()
+        assert ticket and ticket[2] == serving_device_origin
+        task = asyncio.create_task(routes._attached_claim(Request(),poll,None,{},open_source=open_paired_source, ticket=ticket))
         await asyncio.wait_for(started.wait(),2)
         if cancel:
             task.cancel()
@@ -213,5 +225,5 @@ def test_poll_signal_does_not_need_a_spare_executor_worker(monkeypatch,cancel):
         finally:
             release.set()
             await asyncio.gather(task,return_exceptions=True)
-        assert observed == [True]
+        assert await asyncio.wait_for(observed, 2) is True
     asyncio.run(exercise())

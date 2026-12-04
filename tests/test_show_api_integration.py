@@ -189,7 +189,12 @@ async def test_real_vite_handler_imports_shipped_vault_adapter(tmp_path, monkeyp
     runtime = Path(configured).resolve()
     assert subprocess.check_output(["git", "-C", str(runtime), "rev-parse", "HEAD"], text=True).strip() == RUNTIME_SHA
     runtime_cli = runtime / "packages/runtime/dist/cli.js"
+    # Both the server and the Vite child must use the same disposable, non-default store.
+    instance = tmp_path / "show-instance"
+    instance.mkdir(mode=0o700)
+    monkeypatch.setenv("AVIBE_HOME", str(instance))
     ingress = create_ingress(tmp_path)
+    assert paths.get_sqlite_state_path().resolve().is_relative_to(instance.resolve())
     (ingress.workspace / "api/vault.ts").write_text(textwrap.dedent('''\
         export async function POST(request: Request, context) {
           const { vaultFetch } = await import(/* @vite-ignore */ process.env.AVIBE_SHOW_SERVER_MODULE!)

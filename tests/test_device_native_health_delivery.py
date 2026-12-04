@@ -6,6 +6,7 @@ import threading
 import time
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from core import device_channel_release, device_poll_wake, inbox_events, scheduled_tasks
@@ -17,6 +18,7 @@ from storage.db import get_cached_sqlite_engine
 from storage.mobile_store import MobileStore
 from storage.models import agent_runs, agent_sessions
 from tests.device_channel_fixture import accept_instance_account, enable_channel
+from tests.fixtures.device_legacy_upgrade import seal_home  # noqa: F401
 from tests.test_device_health_cleanup import install  # noqa: F401
 from tests.test_device_health_consent import phones  # noqa: F401
 from tests.test_device_health_publication import index, legacy_phone
@@ -29,13 +31,21 @@ MANIFEST = dict(contract=1, app_version='1', os_version='1', timezone='UTC', cap
 
 
 @pytest.fixture
-def delivery(phones, monkeypatch, tmp_path):
-    store, add = phones
+def delivery_pair(phones, install, monkeypatch):
+    from tests.fixtures.device_serving_origin import serving_paired_origin
     enable_channel(monkeypatch)
+    with serving_paired_origin(monkeypatch, install) as (origin, controller):
+        with httpx.Client(base_url=origin, trust_env=False, timeout=40) as native:
+            yield native, controller
+
+
+@pytest.fixture
+def delivery(phones, monkeypatch, tmp_path, delivery_pair):
+    store, add = phones
     monkeypatch.setattr(inbox_events, 'is_controller_process', lambda: True)  # never publish to a real service
     phone = add('member', 'target').enroll()
     accept_instance_account(phone.ctx.instance_id, 'member', 'viewer')
-    with live_writer() as w:
+    with phone.writer() as w:
         owner = w.owner
     # B's already established, independently eligible scheduling proof. No service IPC.
     proof = SimpleNamespace(instance_id=owner.instance, owner_subject=owner.subject, binding=owner.binding,
@@ -50,7 +60,7 @@ def delivery(phones, monkeypatch, tmp_path):
         db.execute(agent_sessions.insert().values(id='origin', agent_backend='fixture', agent_variant='default',
                    scope_id=project_access_service.project_scope_id(project), session_anchor='origin', native_session_id='origin', status='active', metadata_json='{}',
                    created_at=stamp, updated_at=stamp))
-    return store, phone, ui_server.app.test_client()
+    return store, phone, delivery_pair[0]
 
 
 def bearer(phone):
@@ -61,7 +71,8 @@ def result(claim, receipt):
     return {**{k: claim[k] for k in ('id', 'operation', 'lease_token', 'generation', 'item_id')}, 'receipt': receipt}
 
 
-def test_signed_partial_consent_first_manifest_and_exact_legacy_receipt(delivery, install, monkeypatch):
+@pytest.mark.parametrize('phones', ['paired'], indirect=True)
+def test_signed_partial_consent_first_manifest_and_exact_legacy_receipt(delivery, install, monkeypatch, delivery_pair):
     store, p, native = delivery
     # Model the switch preserving a released ID, not its provenance or a synthetic grant.
     new = queue._enqueue
@@ -92,6 +103,8 @@ def test_signed_partial_consent_first_manifest_and_exact_legacy_receipt(delivery
     gid = committed.json()['grant_id']
     manifest = native.put(routes.MANIFEST_PATH, headers=auth, json={**MANIFEST, 'capabilities': {}}).json()
     assert manifest['grant_id'] == gid and manifest['history'] == {'version':1, 'from':None, 'complete':False, 'accepted_seq':0}
+    with store.transaction(read_only=True) as private:
+        assert private.execute('SELECT applied FROM channel_health_proposals WHERE id=?', (gid,)).fetchone()[0] == 1
     receipt = result(claim, {'outcome':'succeeded', 'result':{'metrics':{'steps':'empty'}}})
     assert post(routes.RESULT_PATH, receipt).json()['code'] == 'incomplete_window'
     today = datetime.now(timezone.utc).date().isoformat()
@@ -109,34 +122,56 @@ def test_signed_partial_consent_first_manifest_and_exact_legacy_receipt(delivery
                              .where(agent_sessions.c.id == 'origin'))
         _restrict_project_to(db, scope_id.rsplit('::', 1)[-1], 'elsewhere@example.invalid')
     assert native.put(routes.MANIFEST_PATH, headers=auth, json=MANIFEST).json()['grant_id'] == gid
-    assert post(routes.CLAIM_PATH, {**POLL,'request_id':preserved}).json() == {'requests':[]}
-    assert post(routes.PROGRESS_PATH, {**scope, 'phase':'waiting_for_user'}).json() == {'state':'waiting_for_user'}
-    assert post(routes.RESULT_PATH, receipt).json() == {'state':'done'}
-    assert post(routes.RESULT_PATH, receipt).json() == {'state':'done'}
+    assert post(routes.CLAIM_PATH, {**POLL,'request_id':preserved}).json() == {'requests':[], 'device_channel':1}
+    assert post(routes.PROGRESS_PATH, {**scope, 'phase':'waiting_for_user'}).json() == {'state':'waiting_for_user', 'device_channel':1}
+    assert post(routes.RESULT_PATH, receipt).json() == {'state':'done', 'device_channel':1}
+    assert post(routes.RESULT_PATH, receipt).json() == {'state':'done', 'device_channel':1}
     out_of_scope = result(claim, {'outcome':'succeeded', 'result':{'metrics':{'sleep':'empty'}}})
     assert post(routes.RESULT_PATH, out_of_scope).json()['code'] == 'invalid_payload'
     conflict = result(claim, {'outcome':'failed', 'error':{'code':'internal'}})
     assert post(routes.RESULT_PATH, conflict).json()['code'] == 'receipt_conflict'
-    tasks = scheduled_tasks.TaskExecutionStore()
-    assert recovery.recover(tasks)[1] and not recovery.recover(tasks)[1]
-    with get_cached_sqlite_engine().connect() as db:
-        assert db.execute(agent_runs.select().where(agent_runs.c.source_actor=='device:'+preserved)).mappings().one()['id'] == stable
+    import asyncio
+    scheduler = scheduled_tasks.ScheduledTaskService(delivery_pair[1], request_store=scheduled_tasks.TaskExecutionStore())
+    # The callback is owed. Point ingress at a bound but non-listening socket: neither a
+    # stale wake nor periodic reconciliation may turn the obligation into a Run here.
+    import socket
+    with socket.socket() as unavailable, monkeypatch.context() as moved:
+        unavailable.bind(('127.0.0.1', 0))
+        moved.setenv('VIBE_UI_PORT', str(unavailable.getsockname()[1]))
+        moved.setattr(scheduler, '_request_mobile_probe', lambda **_: pytest.fail('unproved wake queued delivery'))
+        asyncio.run(scheduler._device_channel_wake())
+        asyncio.run(scheduler._reconcile_device_channel())
+        with get_cached_sqlite_engine().connect() as db:
+            assert db.execute(agent_runs.select().where(agent_runs.c.source_actor=='device:'+preserved)).first() is None
+        with store.transaction(read_only=True) as db:
+            pending = queue.lookup(db, p.epoch, preserved)
+            assert pending['callback_run'] == stable and pending['continuation'] not in {'sent', 'consumed'}
+    for _ in range(2):
+        asyncio.run(scheduler._reconcile_device_channel())
+        with get_cached_sqlite_engine().connect() as db:
+            run = db.execute(agent_runs.select().where(agent_runs.c.source_actor=='device:'+preserved)).mappings().one()
+            assert (run['id'], run['source_kind'], run['session_id']) == (stable, 'callback', 'origin')
+        with store.transaction(read_only=True) as db:
+            req = queue.lookup(db, p.epoch, preserved)
+            assert (req['continuation'], req['callback_run']) == ('sent', stable)
 
 
+@pytest.mark.parametrize('phones', ['paired'], indirect=True)
 def test_conflicting_success_after_failure_checks_only_this_connects_approval(delivery):
     _, phone, native = delivery
     claim, _, _ = phone.setup(['steps'])
     def submit(receipt):
         return native.post(routes.RESULT_PATH, headers=bearer(phone), json=result(claim, receipt))
     failure = {'outcome':'failed', 'error':{'code':'internal'}}
-    assert submit(failure).json() == {'state':'failed'}
+    assert submit(failure).json() == {'state':'failed', 'device_channel':1}
     phone.setup(['sleep'])  # sleep is now confirmed, but was never approved for the first attempt
-    assert submit(failure).json() == {'state':'failed'}
+    assert submit(failure).json() == {'state':'failed', 'device_channel':1}
     for metric, expected in [('sleep', 'invalid_payload'), ('steps', 'receipt_conflict')]:
         reply = submit({'outcome':'succeeded','result':{'metrics':{metric:'empty'}}})
         assert reply.json()['code'] == expected
 
 
+@pytest.mark.parametrize('phones', ['paired'], indirect=True)
 def test_old_health_offer_cannot_settle_or_disclose_the_replacement(delivery, phones):
     _, phone, native = delivery
     winner = phone.claim(phone.enqueue())
@@ -149,41 +184,45 @@ def test_old_health_offer_cannot_settle_or_disclose_the_replacement(delivery, ph
         reply = native.post(routes.RESULT_PATH, headers=bearer(caller), json=result(claim, failure))
         return reply.status_code, reply.json()
 
-    assert submit(old) == (409, {'ok': False, 'code': 'claim_mismatch'})
-    assert submit(fresh) == (200, {'state': 'failed'})
-    assert submit(old) == (410, {'ok': False, 'code': 'request_terminal'})
-    assert submit({**old, 'generation': 2}) == (409, {'ok': False, 'code': 'claim_mismatch'})
-    assert submit(fresh) == (200, {'state': 'failed'})
+    assert submit(old) == (409, {'ok': False, 'code': 'claim_mismatch', 'device_channel': 1})
+    assert submit(fresh) == (200, {'state': 'failed', 'device_channel': 1})
+    assert submit(old) == (410, {'ok': False, 'code': 'request_terminal', 'device_channel': 1})
+    assert submit({**old, 'generation': 2}) == (409, {'ok': False, 'code': 'claim_mismatch', 'device_channel': 1})
+    assert submit(fresh) == (200, {'state': 'failed', 'device_channel': 1})
     _, add = phones
     other = add('owner', 'other').enroll()
-    assert submit(old, other) == (404, {'ok': False, 'code': 'request_not_found'})
+    assert submit(old, other) == (404, {'ok': False, 'code': 'request_not_found', 'device_channel': 1})
 
 
-def test_adoption_uses_indexed_prior_and_returns_existing_history(phones, monkeypatch):
+def test_adoption_uses_indexed_prior_and_returns_existing_history(phones, monkeypatch, delivery_pair):
     store, add = phones
-    enable_channel(monkeypatch)
     monkeypatch.setattr(inbox_events, 'is_controller_process', lambda: True)
     p = add('owner', 'legacy')
     old, identity = legacy_phone(store,p)
     store.upload(store.authenticate(old['credential'],identity), dict(upload_payload(names=['steps'],seq=5), stream='recent'))
-    index(store)  # the explicit switch primitive, never called by traffic
+    index(store)
     raw, code = p.admission()
-    native = ui_server.app.test_client()
+    native, _ = delivery_pair
     reply = native.post(routes.REDEEM_PATH, headers={'Authorization':'Bearer '+old['credential']},
                         json={'code':code,'credential':raw})
-    assert reply.status_code == 200 and reply.json()['device_id'] == p.device
-    manifest = native.put(routes.MANIFEST_PATH, headers={'Authorization':'Bearer '+raw}, json=MANIFEST)
-    assert manifest.status_code == 200 and manifest.json()['history']['from'] and manifest.json()['grant_id']
+    assert reply.status_code == 200
+    assert reply.json()['device_id'] == p.device
+    reported = native.put(routes.MANIFEST_PATH, headers={'Authorization':'Bearer '+raw}, json=MANIFEST)
+    assert reported.status_code == 200
+    manifest = reported.json()
+    assert manifest['link_epoch'] == reply.json()['link_epoch']
+    assert manifest['history']['from'] and manifest['grant_id']
 
 
-@pytest.mark.parametrize('enabled', [False, True])
-def test_ingress_rejects_locally_before_cloud_or_private_open(install, monkeypatch, enabled):
+@pytest.mark.parametrize('proved', [False, True])
+def test_ingress_rejects_locally_before_cloud_or_private_open(install, monkeypatch, proved, request):
     from storage.importer import ensure_sqlite_state
     ensure_sqlite_state()
-    if enabled:
-        enable_channel(monkeypatch)
+    assert device_channel_release.SHIPS_V1 is True
+    if proved:
+        c, _ = request.getfixturevalue('delivery_pair')
     else:
-        assert not device_channel_release.SHIPS_V1
+        c = ui_server.app.test_client()
     def forbidden(*a, **kw):
         pytest.fail('unadmitted request opened private storage or contacted Cloud')
     monkeypatch.setattr(devices,'live_owner',forbidden)
@@ -191,7 +230,6 @@ def test_ingress_rejects_locally_before_cloud_or_private_open(install, monkeypat
     monkeypatch.setattr(queue,'snapshot',forbidden)
     auth = {'Authorization': 'Bearer '+secrets.token_urlsafe(32)}
     lease = secrets.token_urlsafe(32)
-    c = ui_server.app.test_client()
     for method, path, data in [('PUT',routes.MANIFEST_PATH,MANIFEST), ('PUT',routes.DAYS_PATH,{}),
             ('POST',routes.CONSENT_PATH,dict(id='r',lease_token=lease,metrics=['steps'],approval=lease)),
             ('POST',routes.REDEEM_PATH,dict(code=lease,credential=lease)), ('POST',routes.CLAIM_PATH,POLL),
@@ -199,11 +237,14 @@ def test_ingress_rejects_locally_before_cloud_or_private_open(install, monkeypat
             ('POST',routes.RESULT_PATH,dict(id='r',lease_token=lease,item_id=None,operation='health.connect',
                                           generation=1,receipt={'outcome':'failed','error':{'code':'internal'}}))]:
         response = c.request(method, path, headers=auth, json=data)
-        if enabled:
-            assert response.status_code == 401 and response.headers['cache-control'] == 'no-store'
+        assert response.headers['cache-control'] == 'no-store'
+        if proved:
+            assert response.status_code == 401 and response.json()['device_channel'] == 1
         else:
-            assert path not in {r.path for r in ui_server.app.routes} and response.status_code != 200
-    if enabled:
+            assert response.status_code == 503 and response.json() == {
+                'ok': False, 'code': 'device_channel_not_ready', 'device_channel': 0,
+            }
+    if proved:
         response = c.put(routes.DAYS_PATH, headers={**auth,'Content-Type':'application/json'}, content=b' '* (256*1024+1))
         assert response.status_code == 413
 
@@ -281,6 +322,42 @@ def test_only_the_owning_family_expires_work_and_ready_health_is_not_skipped(del
         assert queue.lookup(db,p.epoch,old)['state'] == 'expired'
 
 
+def test_parked_http_claim_rechecks_origin_before_leasing(delivery, monkeypatch):
+    import asyncio
+    import socket
+    _, phone, native = delivery
+    loops = []
+    ticket = ui_server.device_listener_ticket
+
+    async def observe_ticket():
+        loops.append(asyncio.get_running_loop())
+        return await ticket()
+
+    monkeypatch.setattr(ui_server, 'device_listener_ticket', observe_ticket)
+    parked = threading.Event()
+    original = device_poll_wake.wait
+
+    def wait(*args):
+        parked.set()
+        return original(*args)
+
+    monkeypatch.setattr(device_poll_wake, 'wait', wait)
+    with ThreadPoolExecutor(1) as pool:
+        held = pool.submit(native.post, routes.CLAIM_PATH, headers=bearer(phone), json={**POLL, 'wait_seconds': 15})
+        assert parked.wait(5)
+        with socket.socket() as absent, monkeypatch.context() as moved:
+            absent.bind(('127.0.0.1', 0))
+            moved.setenv('VIBE_UI_PORT', str(absent.getsockname()[1]))
+            rid = phone.enqueue()
+            refusal = held.result(5)
+            assert refusal.status_code == 503 and refusal.json() == {
+                'ok': False, 'code': 'device_channel_not_ready', 'device_channel': 0}
+            assert int(refusal.headers['Retry-After']) > 0
+            assert len(loops) >= 2 and all(loop is loops[0] for loop in loops)
+    claim, = native.post(routes.CLAIM_PATH, headers=bearer(phone), json={**POLL, 'request_id': rid}).json()['requests']
+    assert claim['id'] == rid
+
+
 def test_parked_poll_observes_only_committed_enqueue(delivery, monkeypatch):
     _, p, _ = delivery
     condition = device_poll_wake._condition
@@ -305,11 +382,12 @@ def test_parked_poll_observes_only_committed_enqueue(delivery, monkeypatch):
 
 
 @pytest.mark.parametrize('archived', [False, True])
+@pytest.mark.parametrize('phones', ['paired'], indirect=True)
 def test_restart_reconciles_covered_sibling_before_its_deadline(delivery, archived):
     store, p, native = delivery
     first = p.enqueue()
     sibling = p.enqueue(session='origin')
-    winner, = schedule.claim_once(p.token, {**POLL, 'request_id':first})['requests']
+    winner, = native.post(routes.CLAIM_PATH, headers=bearer(p), json={**POLL, 'request_id':first}).json()['requests']
     names = list(METRICS)
     p.consume(winner, names, p.approve(winner,names))
     # No consent replay, manifest, upload or intervening claim materializes the publication.
@@ -318,15 +396,15 @@ def test_restart_reconciles_covered_sibling_before_its_deadline(delivery, archiv
         assert before['deadline'] > time.time() and before['state'] == 'waiting_for_device'
     stale = {**result(winner, {'outcome': 'failed', 'error': {'code': 'internal'}}), 'id': sibling}
     pending = native.post(routes.RESULT_PATH, headers=bearer(p), json=stale)
-    assert (pending.status_code, pending.json()) == (409, {'ok': False, 'code': 'claim_mismatch'})
+    assert (pending.status_code, pending.json()) == (409, {'ok': False, 'code': 'claim_mismatch', 'device_channel': 1})
     # Only the recovery writer may commit the sibling's cancellation here.
     if archived:
         with get_cached_sqlite_engine().begin() as db:
             db.execute(agent_sessions.update().where(agent_sessions.c.id == 'origin').values(status='archived'))
     tasks = scheduled_tasks.TaskExecutionStore()
-    assert recovery.recover(tasks)[1] is not archived and not recovery.recover(tasks)[1]
+    assert recovery.recover_paired(tasks)[1] is not archived and not recovery.recover_paired(tasks)[1]
     closed = native.post(routes.RESULT_PATH, headers=bearer(p), json=stale)
-    assert (closed.status_code, closed.json()) == (410, {'ok': False, 'code': 'request_terminal'})
+    assert (closed.status_code, closed.json()) == (410, {'ok': False, 'code': 'request_terminal', 'device_channel': 1})
     with store.transaction(read_only=True) as db:
         after = queue.lookup(db,p.epoch,sibling)
         assert (after['operation'], after['state'], after['reason'], after['receipt'], after['callback_run'], after['continuation']) == (
@@ -334,6 +412,7 @@ def test_restart_reconciles_covered_sibling_before_its_deadline(delivery, archiv
 
 
 @pytest.mark.parametrize('suspended', [False, True])
+@pytest.mark.parametrize('phones', ['paired'], indirect=True)
 def test_granted_manifest_uses_final_proof_and_activity_sample(delivery, monkeypatch, suspended):
     from storage import device_channel_registry as registry, mobile_health_history as history
     from core.handlers import device_health_transaction as tx
@@ -361,13 +440,14 @@ def test_granted_manifest_uses_final_proof_and_activity_sample(delivery, monkeyp
             assert registry.known_device(db,p.token,wall+2)['last_seen'] == wall+1
 
 
+@pytest.mark.parametrize('phones', ['paired'], indirect=True)
 def test_ungranted_connect_requires_readable_grant_revision(delivery):
     from storage import device_channel_registry as registry
     _, p, native = delivery
     rid = p.enqueue()
-    claim, = schedule.claim_once(p.token, POLL)['requests']
+    claim, = native.post(routes.CLAIM_PATH, headers=bearer(p), json=POLL).json()['requests']
     progress = dict(id=rid, lease_token=claim['lease_token'], phase='waiting_for_user')
-    assert native.post(routes.PROGRESS_PATH, headers=bearer(p), json=progress).json() == {'state':'waiting_for_user'}
+    assert native.post(routes.PROGRESS_PATH, headers=bearer(p), json=progress).json() == {'state':'waiting_for_user', 'device_channel':1}
     with get_cached_sqlite_engine().begin() as db:
         db.execute(registry.links.update().where(registry.links.c.epoch == p.epoch).values(grant_revision='invalid'))
     for path, data in [(routes.PROGRESS_PATH, progress),
@@ -409,7 +489,7 @@ def test_first_manifest_fails_closed_if_committed_proposal_cannot_be_recovered(d
     with store.transaction() as db:
         db.execute('DELETE FROM channel_health_proposals WHERE id=?', (gid,))
     reply = native.put(routes.MANIFEST_PATH, headers=bearer(p), json=MANIFEST)
-    assert reply.status_code == 503 and reply.json() == {'ok':False, 'code':'private_storage_unavailable'}
+    assert reply.status_code == 503 and reply.json() == {'ok':False, 'code':'private_storage_unavailable', 'device_channel':1}
 
 
 def test_live_scan_reselects_after_concurrent_cancellation(delivery, monkeypatch):

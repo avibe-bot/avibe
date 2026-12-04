@@ -3469,6 +3469,12 @@
     "experimental": {
       "subtitle": "These features are on trial and may change between versions.",
       "loadFailed": "Could not load the information cocoon. Try again.",
+      "botReplies": {
+        "title": "Bots reply while working",
+        "description": "A Bot can answer you while it works, then carry on. Applies to every Bot.",
+        "loadFailed": "Could not load Bots reply while working. Try again.",
+        "saveFailed": "Couldn't save Bots reply while working. Try again."
+      },
       "sourceFilter": {
         "title": "Information cocoon",
         "summary": "Run your scripts on Vibey's web search, web fetch, file reads and command results.",
@@ -5620,8 +5626,6 @@
       "cancelSend": "Don't send",
       "hideDetails": "Hide details",
       "hideDetailsFailed": "Couldn't save Hide details. Try again.",
-      "replyWhileWorking": "Reply while working",
-      "replyWhileWorkingFailed": "Couldn't save Reply while working. Try again.",
       "editProfile": "Edit profile",
       "reset": "Reset conversation",
       "resetConfirmBody": "A reset only clears {{name}}'s current context. Its long-term memory is kept and the chat history stays; it looks things up from there when it needs to.",
@@ -6161,6 +6165,7 @@
     "scrollToBottom": "Scroll to latest",
     "streaming": "Streaming",
     "thinking": "Thinking…",
+    "midTurnReplyTag": "mid-task reply",
     "modelRecovery": {
       "waitingSeconds": "Waiting to retry in about {{seconds}}s",
       "waiting": "Waiting to retry…",
