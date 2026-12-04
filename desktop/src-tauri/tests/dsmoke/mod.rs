@@ -1303,32 +1303,40 @@ async fn run_all_cases(
             return Err(format!("account webview left account page: {still_acct}"));
         }
 
-        let submitted_email = eval_js(
-            &app,
-            &hub,
-            &format!(
-                "const input = document.querySelector('input[type=email]'); \
-                 if (!input) return false; \
-                 Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, {SMOKE_EMAIL:?}); \
-                 input.dispatchEvent(new Event('input', {{ bubbles: true }})); \
-                 await new Promise((r) => setTimeout(r, 0)); \
-                 const form = document.querySelector('form'); \
-                 if (!form) return false; \
-                 form.requestSubmit(); \
-                 return true;"
-            ),
-        )
-        .await?;
-        if submitted_email.as_bool() != Some(true) {
-            return Err("failed to submit email form".to_owned());
-        }
+        let submit_email_js = format!(
+            "const input = document.querySelector('input[type=email]'); \
+             if (!input) return false; \
+             Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, {SMOKE_EMAIL:?}); \
+             input.dispatchEvent(new Event('input', {{ bubbles: true }})); \
+             const form = document.querySelector('form'); \
+             if (!form) return false; \
+             const waitBtn = Date.now() + 3000; \
+             while (Date.now() < waitBtn) {{ \
+               const submit = form.querySelector('button[type=submit]'); \
+               if (!submit || !submit.disabled) break; \
+               await new Promise((r) => setTimeout(r, 40)); \
+             }} \
+             await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); \
+             form.requestSubmit(); \
+             return true;"
+        );
         let deadline = Instant::now() + Duration::from_secs(20);
+        let mut next_submit = Instant::now();
+        let mut attempts = 0u32;
         while coordinator.state().account.status != AccountStatus::Verifying {
             if Instant::now() >= deadline {
                 return Err(format!(
-                    "coordinator did not reach Verifying: {:?}",
+                    "coordinator did not reach Verifying after {attempts} attempt(s): {:?}",
                     coordinator.state().account.status
                 ));
+            }
+            if Instant::now() >= next_submit && attempts < 3 {
+                attempts += 1;
+                let submitted = eval_js(&app, &hub, &submit_email_js).await?;
+                if submitted.as_bool() != Some(true) && coordinator.state().account.status != AccountStatus::Verifying {
+                    return Err("failed to submit email form".to_owned());
+                }
+                next_submit = Instant::now() + Duration::from_secs(3);
             }
             tokio::time::sleep(Duration::from_millis(80)).await;
         }
