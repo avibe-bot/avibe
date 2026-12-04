@@ -375,6 +375,44 @@ index 0f56175afdbfb766dccbe69048eb3fcee0208ac7..a9591a7ddcf2033419fafd207a094a98
  		turn.ExpectedModel = strings.TrimPrefix(model, prefix+"/")
  		authorized := func() bool {
  			got, e := h.authenticateResponsesWebsocketTurn(c, c.Request, raw, requested, false)
+diff --git a/sdk/api/handlers/openai/openai_responses_native_conformance_test.go b/sdk/api/handlers/openai/openai_responses_native_conformance_test.go
+index 9c83b088516ec4a4f8713ce10ed39bbaaf0402a1..112f2a54c5d045f9fc02e92e49dcbcc64c2da445 100644
+--- a/sdk/api/handlers/openai/openai_responses_native_conformance_test.go
++++ b/sdk/api/handlers/openai/openai_responses_native_conformance_test.go
+@@ -10,6 +10,7 @@ import (
+ 	"testing"
+ 	"time"
+ 
++	"github.com/MoeForge/moego/json"
+ 	"github.com/MoeForge/moego/ojson"
+ 	"github.com/gin-gonic/gin"
+ 	"github.com/google/uuid"
+@@ -67,6 +68,9 @@ func TestNativeResponsesRouteConformance(t *testing.T) {
+ 					creates.Add(1)
+ 					sizes <- len(b)
+ 					g := func(k string) string { return ojson.GetBytesNoCopy(b, k).String() }
++					if _, err := uuid.Parse(g("event_id")); err != nil {
++						t.Error("v1 peer did not receive the local event_id")
++					}
+ 					if g("model") != "sample" || g("type") != "response.create" || (i == 2 && g("previous_response_id") != "resp-1") {
+ 						wrong.Add(1)
+ 					}
+@@ -177,6 +181,15 @@ func TestNativeResponsesRouteConformance(t *testing.T) {
+ 			}
+ 			get := func(b []byte, k string) string { return ojson.GetBytesNoCopy(b, k).String() }
+ 			ready := next()
++			var fields map[string]json.RawMessage
++			if err := json.Unmarshal(ready, &fields); err != nil || len(fields) != 6 {
++				t.Fatal("unexpected v1 READY shape")
++			}
++			for _, key := range []string{"type", "generation", "auth_index", "registration_epoch", "credential_version", "model"} {
++				if _, exists := fields[key]; !exists {
++					t.Fatalf("missing v1 READY key %s", key)
++				}
++			}
+ 			a, _ := m.GetByID(ids["a"])
+ 			if get(ready, "type") != "native.ready" || get(ready, "auth_index") != a.Index || get(ready, "model") != "a/sample" || sockets.Load() != 0 {
+ 				t.Fatal("invalid admission")
 diff --git a/sdk/api/handlers/openai/openai_responses_native_v2_test.go b/sdk/api/handlers/openai/openai_responses_native_v2_test.go
 new file mode 100644
 index 0000000000000000000000000000000000000000..9f597b375bd3aff7df058b3c1572f66db68eccf8
@@ -642,7 +680,7 @@ index 0000000000000000000000000000000000000000..9f597b375bd3aff7df058b3c1572f66d
 +	}
 +}
 diff --git a/sdk/cliproxy/executor/native_turn.go b/sdk/cliproxy/executor/native_turn.go
-index 8f078a47365b3390504103290737e3e075ec9197..e1ecc23c807361ed44d7c861eb99d584ccb8f3c8 100644
+index 8f078a47365b3390504103290737e3e075ec9197..77a547d9a6b0ea322c544a30d690be41d0c285af 100644
 --- a/sdk/cliproxy/executor/native_turn.go
 +++ b/sdk/cliproxy/executor/native_turn.go
 @@ -2,6 +2,7 @@ package executor
@@ -785,9 +823,9 @@ index 8f078a47365b3390504103290737e3e075ec9197..e1ecc23c807361ed44d7c861eb99d584
 +			return false
 +		}
 +		t.terminal = t.responseID
-+	case "response.in_progress":
++	case "response.in_progress", "response.queued":
 +		return response == t.responseID
-+	case "response.output_item.added", "response.output_item.done", "response.content_part.added", "response.content_part.done", "response.output_text.delta", "response.output_text.done", "response.function_call_arguments.delta", "response.function_call_arguments.done", "response.refusal.delta", "response.refusal.done", "response.reasoning_summary_part.added", "response.reasoning_summary_part.done", "response.reasoning_summary_text.delta", "response.reasoning_summary_text.done", "response.reasoning_text.delta", "response.reasoning_text.done", "response.web_search_call.in_progress", "response.web_search_call.searching", "response.web_search_call.completed", "response.output_text.annotation.added":
++	case "response.output_item.added", "response.output_item.done", "response.content_part.added", "response.content_part.done", "response.output_text.delta", "response.output_text.done", "response.function_call_arguments.delta", "response.function_call_arguments.done", "response.custom_tool_call_input.delta", "response.custom_tool_call_input.done", "response.refusal.delta", "response.refusal.done", "response.reasoning_summary_part.added", "response.reasoning_summary_part.done", "response.reasoning_summary_text.delta", "response.reasoning_summary_text.done", "response.reasoning_text.delta", "response.reasoning_text.done", "response.web_search_call.in_progress", "response.web_search_call.searching", "response.web_search_call.completed", "response.output_text.annotation.added":
 +		i := ojson.GetBytesNoCopy(raw, "output_index")
 +		item, outerItem := get("item.id"), get("item_id")
 +		if item != "" && outerItem != "" && item != outerItem {
@@ -818,3 +856,70 @@ index 8f078a47365b3390504103290737e3e075ec9197..e1ecc23c807361ed44d7c861eb99d584
  }
  
  // NativeUpstreamError contains only bounded local renderings, never provider text.
+diff --git a/sdk/cliproxy/executor/native_turn_test.go b/sdk/cliproxy/executor/native_turn_test.go
+index 8982f3cb836c92f2e39553edb4e36cffec7b6aa0..3d591b747bdfac4d8c36473c36f8920f889fcac1 100644
+--- a/sdk/cliproxy/executor/native_turn_test.go
++++ b/sdk/cliproxy/executor/native_turn_test.go
+@@ -1,6 +1,61 @@
+ package executor
+ 
+-import "testing"
++import (
++	"bytes"
++	"testing"
++)
++
++func TestNativeProviderCreateChangesOnlyTopLevelID(t *testing.T) {
++	const id = "a57e09c2-72c3-40ee-9270-b2dd9274e722"
++	newTurn := func() *NativeTurn { n := NewNativeTurn("index", "", id, nil); n.ProviderScoped = true; return n }
++	const first = `{"type":"response.create",`
++	const rest = `"input":[{"event_id":"item-id","content":"preserve spacing:  a  b"}], "instructions":"help","tools":[{"type":"function","name":"f"}],"store":false,"unknown":{"n":1.00}}`
++	wire := first + `"event_id":"` + id + `",` + rest
++	n := newTurn()
++	got, ok := n.ProviderCreate([]byte(wire))
++	if !ok || !bytes.Equal(got, []byte(first+rest)) {
++		t.Fatal("projection changed bytes outside the local event_id member")
++	}
++	if _, ok := n.ProviderCreate([]byte(wire)); ok {
++		t.Fatal("repeated projection accepted")
++	}
++	for _, bad := range []string{first + rest, first + `"event_id":12,` + rest, first + `"event_id":"other",` + rest} {
++		if _, ok := newTurn().ProviderCreate([]byte(bad)); ok {
++			t.Fatal("invalid local correlation accepted")
++		}
++	}
++}
++
++func TestNativeOrderedCustomToolAndQueued(t *testing.T) {
++	socket := new(int)
++	n := NewNativeTurn("idx", "", "local", nil)
++	n.ProviderScoped = true
++	p, ok := n.ProviderCreate([]byte(`{"event_id":"local","type":"response.create"}`))
++	if !ok || !n.Claim(socket, "auth", "idx", "model", "account", 1, 1, p) {
++		t.Fatal("claim")
++	}
++	queued := []byte(`{"type":"response.queued","response":{"id":"r"}}`)
++	if n.Observe(socket, queued) {
++		t.Fatal("queued event opened a turn")
++	}
++	if !n.Observe(socket, []byte(`{"type":"response.created","response":{"id":"r"}}`)) {
++		t.Fatal("created")
++	}
++	if !n.Observe(socket, queued) || n.Observe(socket, []byte(`{"type":"response.queued","response":{"id":"other"}}`)) {
++		t.Fatal("queued response identity")
++	}
++	for _, frame := range []string{`{"type":"response.output_item.added","output_index":0,"item":{"type":"custom_tool_call","id":"ct1"}}`, `{"type":"response.custom_tool_call_input.delta","output_index":0,"item_id":"ct1","delta":"a"}`, `{"type":"response.custom_tool_call_input.done","output_index":0,"item_id":"ct1","input":"a"}`} {
++		if !n.Observe(socket, []byte(frame)) {
++			t.Fatal("ordered custom tool frame rejected")
++		}
++	}
++	if n.Observe(socket, []byte(`{"type":"response.custom_tool_call_input.delta","output_index":0,"item_id":"ct2","delta":"x"}`)) {
++		t.Fatal("conflicting custom tool item accepted")
++	}
++	if !n.Observe(socket, []byte(`{"type":"response.completed","response":{"id":"r","status":"completed"}}`)) || n.Observe(socket, queued) {
++		t.Fatal("terminal boundary")
++	}
++}
+ 
+ func TestNativeTurnRefusalClosesWriteGate(t *testing.T) {
+ 	turn := NewNativeTurn("index", "", "event", nil)

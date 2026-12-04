@@ -85,7 +85,7 @@
       },
       {
         "path": "patches/model-hub-cpa-v8.1.12/native-provider-boundary-v2.patch",
-        "sha256": "05c4b2ccc9949d3137dcb8b22005f66edd0bc60d73ec6111bcc2613150d9ef90"
+        "sha256": "d279d9656d70f066297f225bb3339dd0973b4e9bf0d2412acaa6f95e500e35f1"
       }
     ],
     "source_date_epoch": 0
