@@ -246,3 +246,81 @@ def test_flip_and_verify_fail_unless_exactly_one_declaration(tmp_path):
         assert flip.returncode != 0, name
         assert "Expected exactly one shipsV1 declaration" in flip.stderr, name
         assert not after.startswith("0:"), name
+
+
+def _extract_shape_check_script() -> str:
+    run_script = _step_run("Run RealInstanceGateUITests")
+    match = re.search(r"<<'SHAPE_PY'\n(.*?)\nSHAPE_PY\n", run_script + "\n", re.S)
+    assert match, "Expected SHAPE_PY credential shape check in Run RealInstanceGateUITests"
+    return match.group(1)
+
+
+def _run_shape_check(email: str, password: str) -> subprocess.CompletedProcess:
+    script = _extract_shape_check_script()
+    return subprocess.run(
+        [sys.executable, "-"],
+        input=script,
+        env={
+            "TEST_RUNNER_GATE_EMAIL": email,
+            "TEST_RUNNER_GATE_PASSWORD": password,
+        },
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_credential_shape_check_stays_secret_safe_and_diagnoses_inputs():
+    _, wf = _load_workflow()
+    steps = wf["jobs"]["gate"]["steps"]
+    secret_steps = [
+        step
+        for step in steps
+        if any(name in yaml.safe_dump(step) for name in SECRET_NAMES)
+        or "secrets." in yaml.safe_dump(step)
+    ]
+    assert [step["name"] for step in secret_steps] == ["Run RealInstanceGateUITests"]
+
+    run_script = secret_steps[0]["run"]
+    assert "${{" not in run_script
+    assert "set -x" not in run_script
+    assert "set -o xtrace" not in run_script
+    assert not re.search(r'echo\s+["\']?\$TEST_RUNNER_GATE_(EMAIL|PASSWORD)', run_script)
+    assert not re.search(r'printf\b[^\n]*TEST_RUNNER_GATE_(EMAIL|PASSWORD)', run_script)
+    assert run_script.index("SHAPE_PY") < run_script.index("/usr/bin/xcodebuild")
+
+    # Valid email + clean password: exits 0, logs booleans/length classes only.
+    sample_email = "gate-user@example.test"
+    sample_pw = "CorrectHorseBattery99!"
+    ok = _run_shape_check(sample_email, sample_pw)
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    assert (
+        "email_shape: length_class=6-253, one_at=true, dot_after_at=true, "
+        "has_whitespace_or_control=false, has_quote_or_angle=false, ascii_only=true"
+    ) in ok.stdout
+    assert "password_shape: length_class=6-253, has_leading_or_trailing_whitespace=false" in ok.stdout
+    assert sample_email not in ok.stdout and sample_email not in ok.stderr
+    assert sample_pw not in ok.stdout and sample_pw not in ok.stderr
+
+    # Password edge whitespace is flagged without leaking the password.
+    pw_ws_val = "  edge-secret-pw  "
+    pw_ws = _run_shape_check(sample_email, pw_ws_val)
+    assert pw_ws.returncode == 0
+    assert "has_leading_or_trailing_whitespace=true" in pw_ws.stdout
+    assert "edge-secret-pw" not in pw_ws.stdout and "edge-secret-pw" not in pw_ws.stderr
+
+    # Malformed emails fail before xcodebuild with ::error:: naming only failed checks.
+    bad_cases = [
+        ("missing-at.example.test", ["one_at=false", "dot_after_at=false"]),
+        ("two@@example.test", ["one_at=false", "dot_after_at=false"]),
+        ("user@localhost", ["dot_after_at=false"]),
+        ("user@example.test\n", ["has_whitespace_or_control=true"]),
+        (" user@example.test", ["has_whitespace_or_control=true"]),
+    ]
+    for bad_email, expected_tokens in bad_cases:
+        res = _run_shape_check(bad_email, sample_pw)
+        assert res.returncode == 1, bad_email
+        assert "::error::" in res.stdout, bad_email
+        for token in expected_tokens:
+            assert token in res.stdout, (bad_email, token, res.stdout)
+        assert bad_email.strip() not in res.stdout and bad_email.strip() not in res.stderr
+        assert sample_pw not in res.stdout and sample_pw not in res.stderr
