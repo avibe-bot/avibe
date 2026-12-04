@@ -2107,7 +2107,11 @@ def test_migration_release_guard_lanes_cover_exact_suite_and_fail_closed(tmp_pat
     t_empty.write_text("x = 1\n", encoding="utf-8")
 
     launcher = str(ROOT / "scripts/ci_migration_release_guard_lanes.py")
-    base_env = {**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_ADDOPTS": ""}
+    base_env = {
+        **{k: v for k, v in os.environ.items() if k != "AVIBE_CI_JUNIT_DIR"},
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+        "PYTEST_ADDOPTS": "",
+    }
 
     ok = subprocess.run(
         [sys.executable, launcher, "--lane", str(t_pass_a), "--lane", str(t_pass_b)],
@@ -2170,18 +2174,30 @@ def test_migration_release_guard_lanes_cover_exact_suite_and_fail_closed(tmp_pat
     )
     assert dup.returncode == 2
 
-    # SIGTERM cancellation forwards to owned lane process groups, including grandchildren.
+    # SIGTERM cancellation escalates across owned lane process groups, including a stubborn grandchild
+    # that ignores SIGTERM and closes stdio so the relay thread sees EOF as soon as pytest exits.
     if os.name == "posix":
         import signal
         import time
+        import psutil
 
         pid_file = tmp_path / "grandchild.pid"
+        pid_tmp = tmp_path / "grandchild.pid.tmp"
         t_nested = tmp_path / "test_nested.py"
+        grandchild_code = (
+            "import os, pathlib, signal, time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            f"tmp = pathlib.Path({json.dumps(str(pid_tmp))}); "
+            "tmp.write_text(str(os.getpid()), encoding='utf-8'); "
+            f"tmp.replace({json.dumps(str(pid_file))}); "
+            "time.sleep(60)"
+        )
         t_nested.write_text(
             "import subprocess, sys\n"
-            f"def test_spawn():\n"
-            f"    p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-            f"    open({str(pid_file)!r}, 'w').write(str(p.pid))\n"
+            "def test_spawn():\n"
+            f"    code = {grandchild_code!r}\n"
+            "    p = subprocess.Popen([sys.executable, '-c', code], stdin=subprocess.DEVNULL, "
+            "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
             "    p.wait()\n",
             encoding="utf-8",
         )
@@ -2193,26 +2209,37 @@ def test_migration_release_guard_lanes_cover_exact_suite_and_fail_closed(tmp_pat
             stderr=subprocess.PIPE,
             text=True,
         )
+        grandchild: psutil.Process | None = None
+        born: float | None = None
         try:
             deadline = time.monotonic() + 15.0
             while not pid_file.exists() or not pid_file.read_text(encoding="utf-8").strip():
                 assert proc.poll() is None and time.monotonic() < deadline
                 time.sleep(0.05)
             grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            grandchild = psutil.Process(grandchild_pid)
+            born = grandchild.create_time()
             proc.send_signal(signal.SIGTERM)
             assert proc.wait(timeout=15) != 0
-            # Confirm the grandchild in the lane's process group was terminated too.
+            # Verify termination by identity + live status (not bare PID existence, which matches zombies).
             gone_deadline = time.monotonic() + 5.0
             while time.monotonic() < gone_deadline:
                 try:
-                    os.kill(grandchild_pid, 0)
-                except ProcessLookupError:
+                    live = psutil.Process(grandchild_pid)
+                    if live.create_time() != born or live.status() == psutil.STATUS_ZOMBIE:
+                        break
+                except psutil.NoSuchProcess:
                     break
                 time.sleep(0.05)
             else:
-                os.kill(grandchild_pid, signal.SIGKILL)
-                pytest.fail(f"grandchild PID {grandchild_pid} survived launcher SIGTERM")
+                pytest.fail(f"stubborn grandchild PID {grandchild_pid} survived launcher SIGTERM escalation")
         finally:
+            if grandchild is not None and born is not None:
+                try:
+                    if grandchild.is_running() and grandchild.create_time() == born and grandchild.status() != psutil.STATUS_ZOMBIE:
+                        grandchild.kill()
+                except psutil.Error:
+                    pass
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=5)

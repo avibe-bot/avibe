@@ -1552,9 +1552,9 @@ def test_batched_git_history_reads_fail_closed_on_malformed_or_missing_objects(m
                 stdout=f"{oid} tree\nv0.0.1^{{}}:storage/alembic/versions missing\nv0.0.2^{{}}:storage/alembic/versions ambiguous\n",
                 stderr="",
             )
-        if cmd[:2] == ["git", "rev-parse"]:
+        if cmd[:3] == ["git", "ls-tree", "-z"] and cmd[3] == root_oid:
             # Genuinely absent storage tree for pre-storage tags.
-            return subprocess.CompletedProcess(cmd, 128, stdout="", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
         raise AssertionError(f"unexpected command: {cmd}")
 
     monkeypatch.setattr(guard.subprocess, "run", fake_run)
@@ -1564,7 +1564,7 @@ def test_batched_git_history_reads_fail_closed_on_malformed_or_missing_objects(m
         "v0.0.2": None,
     }
 
-    # Unreadable existing ancestor tree (present in parent tree, missing in object DB) must raise MigrationGuardError.
+    # Unreadable existing ancestor tree (present in parent tree, unreadable on disk) must raise MigrationGuardError.
     def fake_unreadable_ancestor(cmd, **kwargs):
         if cmd[:2] == ["git", "cat-file"] and cmd[2].startswith("--batch-check="):
             inp = kwargs.get("input", "")
@@ -1573,14 +1573,16 @@ def test_batched_git_history_reads_fail_closed_on_malformed_or_missing_objects(m
             return subprocess.CompletedProcess(
                 cmd, 0, stdout="v0.0.1^{}:storage/alembic/versions missing\n", stderr=""
             )
-        if cmd[:2] == ["git", "rev-parse"] and cmd[-1] == "v0.0.1^{}:storage":
-            return subprocess.CompletedProcess(cmd, 0, stdout=f"{unreadable_storage_oid}\n", stderr="")
-        if cmd == ["git", "cat-file", "-e", unreadable_storage_oid]:
-            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="fatal: unable to read object")
+        if cmd == ["git", "ls-tree", "-z", root_oid, "--", "storage"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=f"040000 tree {unreadable_storage_oid}\tstorage\x00".encode("ascii"), stderr=b""
+            )
+        if cmd == ["git", "ls-tree", "-z", unreadable_storage_oid, "--", "alembic"]:
+            return subprocess.CompletedProcess(cmd, 128, stdout=b"", stderr=b"fatal: unable to read tree")
         raise AssertionError(f"unexpected command: {cmd}")
 
     monkeypatch.setattr(guard.subprocess, "run", fake_unreadable_ancestor)
-    with pytest.raises(guard.MigrationGuardError, match="unreadable"):
+    with pytest.raises(guard.MigrationGuardError, match="could not be read"):
         guard._tree_ids_at(["v0.0.1"], guard.VERSIONS_PATH)
 
     # Unexpected line count or corrupted output must fail closed rather than silently dropping tags.

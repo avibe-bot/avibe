@@ -10,8 +10,9 @@ Every lane is fail-closed:
 - non-zero pytest exit code fails the job;
 - any skipped test (``N skipped`` or ``SKIPPED``) fails the job;
 - a lane that reports no passing tests fails the job;
-- SIGTERM/SIGINT cancellation is forwarded to every owned lane process group
-  with bounded escalation and reaping.
+- SIGTERM/SIGINT cancellation is recorded lock-free in the signal handler and
+  escalated across every still-pinned lane process group before any leader PID
+  is reaped, preventing both signal-handler deadlock and PGID-reuse hazards.
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ import time
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 SKIP_PATTERN = re.compile(r"(?:^|\s)[0-9]+ skipped|SKIPPED")
 PASSED_PATTERN = re.compile(r"(?:^|\s)[1-9][0-9]* passed\b")
-STOP_GRACE_SECONDS = 5.0
+STOP_GRACE_SECONDS = 3.0
 
 
 def _parse_args(argv: list[str] | None = None) -> list[list[str]]:
@@ -72,7 +73,10 @@ def _lane_failure_reason(code: int, output: str) -> str | None:
     return None
 
 
-def _signal_lane_group(process: subprocess.Popen[bytes], signum: int) -> None:
+def _signal_pinned_group(process: subprocess.Popen[bytes], signum: int) -> None:
+    """Signal an owned, unreaped lane process group (PID/PGID cannot be reused while unreaped)."""
+    if process.returncode is not None:
+        return
     if os.name == "posix":
         try:
             os.killpg(process.pid, signum)
@@ -81,35 +85,43 @@ def _signal_lane_group(process: subprocess.Popen[bytes], signum: int) -> None:
             return
         except PermissionError:
             pass
-    if process.poll() is None:
-        try:
-            process.send_signal(signum)
-        except ProcessLookupError:
-            pass
+    try:
+        process.send_signal(signum)
+    except ProcessLookupError:
+        pass
 
 
-def _stop_and_reap(processes: list[subprocess.Popen[bytes]], signum: int) -> None:
+def _stop_and_reap(
+    processes: list[subprocess.Popen[bytes]],
+    threads: list[threading.Thread],
+    signum: int,
+) -> None:
+    """Signal every owned unreaped lane group, escalate to SIGKILL before reaping, then reap all leaders."""
     for process in processes:
-        _signal_lane_group(process, signum)
+        _signal_pinned_group(process, signum)
+
     deadline = time.monotonic() + STOP_GRACE_SECONDS
-    for process in processes:
-        remaining = max(0.0, deadline - time.monotonic())
-        try:
-            process.wait(timeout=remaining)
-        except subprocess.TimeoutExpired:
-            pass
+    while any(thread.is_alive() for thread in threads) and time.monotonic() < deadline:
+        for thread in threads:
+            remaining = max(0.0, deadline - time.monotonic())
+            if remaining <= 0.0:
+                break
+            thread.join(timeout=min(0.05, remaining))
+
+    # Escalate while every leader PID is still unreaped, so every PGID remains kernel-pinned to us
+    # and any grandchild that ignored SIGTERM or closed stdout/stderr is terminated too.
     kill_signal = signal.SIGKILL if os.name == "posix" else signum
     for process in processes:
-        if process.poll() is None:
-            _signal_lane_group(process, kill_signal)
-        elif os.name == "posix":
-            # Reap any lingering grandchildren in the owned lane session even if the leader exited.
-            _signal_lane_group(process, kill_signal)
+        _signal_pinned_group(process, kill_signal)
+
+    for thread in threads:
+        thread.join(timeout=5.0)
     for process in processes:
-        try:
-            process.wait(timeout=5.0)
-        except subprocess.TimeoutExpired:
-            pass
+        if process.returncode is None:
+            try:
+                process.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -117,21 +129,17 @@ def main(argv: list[str] | None = None) -> int:
 
     out_stream = sys.stdout.buffer
     output_lock = threading.Lock()
-    state_lock = threading.Lock()
     captured: list[list[str]] = [[] for _ in lanes]
     durations: list[float] = [0.0 for _ in lanes]
-    codes: list[int] = [1 for _ in lanes]
     start_times: list[float] = []
     processes: list[subprocess.Popen[bytes]] = []
+    threads: list[threading.Thread] = []
     cancelled_signal: list[int] = []
 
     def handle_cancel(signum: int, _frame: object) -> None:
-        with state_lock:
-            if not cancelled_signal:
-                cancelled_signal.append(signum)
-            owned = list(processes)
-        for process in owned:
-            _signal_lane_group(process, signum)
+        # Lock-free and reentrant: only record cancellation; signaling and reaping happen on the main thread.
+        if not cancelled_signal:
+            cancelled_signal.append(signum)
 
     # Install cancellation handlers before spawning any child process.
     signal.signal(signal.SIGTERM, handle_cancel)
@@ -146,27 +154,24 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         for lane_targets in lanes:
-            with state_lock:
-                if cancelled_signal:
-                    break
+            if cancelled_signal:
+                break
             start_times.append(time.monotonic())
-            process = subprocess.Popen(
-                [sys.executable, "-m", "pytest", *lane_targets, "-ra", "--color=no"],
-                **popen_kwargs,
+            processes.append(
+                subprocess.Popen(
+                    [sys.executable, "-m", "pytest", *lane_targets, "-ra", "--color=no"],
+                    **popen_kwargs,
+                )
             )
-            with state_lock:
-                processes.append(process)
-                cancel_now = cancelled_signal[0] if cancelled_signal else None
-            if cancel_now is not None:
-                _signal_lane_group(process, cancel_now)
+            if cancelled_signal:
                 break
     except Exception:
-        with state_lock:
-            owned = list(processes)
-        _stop_and_reap(owned, signal.SIGTERM)
+        _stop_and_reap(processes, threads, signal.SIGTERM)
         raise
 
-    def run_lane(lane_index: int, process: subprocess.Popen[bytes]) -> None:
+    def relay_output(lane_index: int, process: subprocess.Popen[bytes]) -> None:
+        # Drain stdout without reaping the leader PID; main() holds every leader unreaped
+        # until all lanes finish or cancel so no owned PGID can be recycled early.
         prefix = f"[lane {lane_index}] ".encode()
         assert process.stdout is not None
         for raw_line in process.stdout:
@@ -174,33 +179,50 @@ def main(argv: list[str] | None = None) -> int:
             with output_lock:
                 out_stream.write(prefix + raw_line)
                 out_stream.flush()
-        codes[lane_index] = process.wait()
         durations[lane_index] = time.monotonic() - start_times[lane_index]
 
-    threads = [
-        threading.Thread(target=run_lane, args=(index, process), daemon=True)
-        for index, process in enumerate(processes)
-    ]
-    for thread in threads:
-        thread.start()
-
-    while any(thread.is_alive() for thread in threads):
-        with state_lock:
-            cancel_now = cancelled_signal[0] if cancelled_signal else None
-            owned = list(processes)
-        if cancel_now is not None:
-            _stop_and_reap(owned, cancel_now)
-            break
+    if not cancelled_signal:
+        threads = [
+            threading.Thread(target=relay_output, args=(index, process), daemon=True)
+            for index, process in enumerate(processes)
+        ]
         for thread in threads:
-            thread.join(timeout=0.1)
+            thread.start()
+
+        while any(thread.is_alive() for thread in threads):
+            if cancelled_signal:
+                break
+            for thread in threads:
+                thread.join(timeout=0.05)
+
+    # Always run cancellation cleanup unconditionally, even if every relay thread already saw EOF.
+    if cancelled_signal:
+        _stop_and_reap(processes, threads, cancelled_signal[0])
+        print(f"Migration release guard cancelled by signal {cancelled_signal[0]}.", file=sys.stderr, flush=True)
+        return 128 + cancelled_signal[0]
 
     for thread in threads:
         thread.join(timeout=5.0)
 
+    # Keep observing cancellation while waiting for leaders that closed stdio before exiting.
+    while any(process.returncode is None for process in processes):
+        if cancelled_signal:
+            break
+        for process in processes:
+            if cancelled_signal:
+                break
+            if process.returncode is None:
+                try:
+                    process.wait(timeout=0.05)
+                except subprocess.TimeoutExpired:
+                    pass
+
     if cancelled_signal:
+        _stop_and_reap(processes, threads, cancelled_signal[0])
         print(f"Migration release guard cancelled by signal {cancelled_signal[0]}.", file=sys.stderr, flush=True)
         return 128 + cancelled_signal[0]
 
+    codes = [process.wait() for process in processes]
     failures: list[str] = []
     print(f"\nMigration release guard lane summary ({len(lanes)} lane(s)):", flush=True)
     for index, targets in enumerate(lanes):

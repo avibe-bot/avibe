@@ -192,11 +192,6 @@ def tree_at(tag: str, path: str) -> str | None:
     return result.stdout.strip() or None
 
 
-def _path_prefixes(path: str) -> list[str]:
-    parts = [part for part in path.split("/") if part]
-    return ["/".join(parts[: index + 1]) for index in range(len(parts))]
-
-
 def _batch_check_specs(specs: Sequence[str]) -> list[tuple[str | None, str | None, str]]:
     """Run one ``git cat-file --batch-check`` and return ``(oid, kind, raw_line)`` per spec."""
     if not specs:
@@ -230,24 +225,55 @@ def _batch_check_specs(specs: Sequence[str]) -> list[tuple[str | None, str | Non
     return parsed
 
 
-def _verify_absent_path(tag: str, path: str) -> str | None:
-    """Confirm ``path`` is genuinely absent in ``tag``, failing closed if any ancestor/leaf object is unreadable."""
-    for prefix in _path_prefixes(path):
-        oid = tree_at(tag, prefix)
-        if oid is None:
-            return None
-        exists = subprocess.run(
-            ["git", "cat-file", "-e", oid],
+def _verify_absent_path(tag: str, root_oid: str, path: str) -> str | None:
+    """Confirm ``path`` is genuinely absent in ``tag`` by reading each tree object along ``path``."""
+    components = [part for part in path.split("/") if part]
+    if not components:
+        return root_oid
+    current_tree = root_oid
+    traversed: list[str] = []
+    for index, component in enumerate(components):
+        traversed.append(component)
+        prefix = "/".join(traversed)
+        listing = subprocess.run(
+            ["git", "ls-tree", "-z", current_tree, "--", component],
             capture_output=True,
             check=False,
             cwd=REPO_ROOT,
         )
-        if exists.returncode != 0:
+        if listing.returncode != 0:
             raise MigrationGuardError(
-                f"{tag}:{prefix} resolved to {oid}, but the git object is unreadable"
+                f"{tag}:{prefix} tree {current_tree} could not be read: "
+                f"{listing.stderr.decode('utf-8', 'replace').strip()}"
             )
-        if prefix == path:
-            return oid
+        records = [record for record in listing.stdout.split(b"\x00") if record]
+        if not records:
+            return None
+        meta, sep, _raw_name = records[0].partition(b"\t")
+        if not sep:
+            raise MigrationGuardError(f"unexpected git ls-tree record for {tag}:{prefix}")
+        meta_parts = meta.decode("ascii").split(" ")
+        if len(meta_parts) != 3:
+            raise MigrationGuardError(f"unexpected git ls-tree metadata for {tag}:{prefix}")
+        _mode, obj_type, entry_oid = meta_parts
+        is_last = index == len(components) - 1
+        if is_last:
+            # Actually read the leaf object's content rather than relying on stat-only `cat-file -e`.
+            read_cmd = (
+                ["git", "ls-tree", "-z", entry_oid]
+                if obj_type == "tree"
+                else ["git", "cat-file", obj_type, entry_oid]
+            )
+            leaf = subprocess.run(read_cmd, capture_output=True, check=False, cwd=REPO_ROOT)
+            if leaf.returncode != 0:
+                raise MigrationGuardError(
+                    f"{tag}:{prefix} resolved to {entry_oid}, but the git object could not be read: "
+                    f"{leaf.stderr.decode('utf-8', 'replace').strip()}"
+                )
+            return entry_oid
+        if obj_type != "tree":
+            return None
+        current_tree = entry_oid
     return None
 
 
@@ -271,7 +297,7 @@ def _tree_ids_at(tags: Sequence[str], path: str) -> dict[str, str | None]:
         for tag, (root_oid, _kind, line) in zip(negative_tags, root_results):
             if root_oid is None:
                 raise MigrationGuardError(f"release tag {tag!r} root tree is unreadable: {line!r}")
-            resolved[tag] = _verify_absent_path(tag, path)
+            resolved[tag] = _verify_absent_path(tag, root_oid, path)
     return resolved
 
 
