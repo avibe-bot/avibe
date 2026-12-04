@@ -172,7 +172,13 @@ def test_gate_swift_test_enforces_secure_password_entry_and_clipboard_isolation(
     # captured; never sign-in, instance-list, alarm backdrop, or bare runtime pages.
     shot_names = re.findall(r'attachScreenshot\(named:\s*"([^"]+)"\)', text)
     assert shot_names
-    allowed_shot_prefixes = ("01-health-seed", "05-health-consent", "06-health-sheet", r"\(labelPrefix)")
+    allowed_shot_prefixes = (
+        "01-health-seed",
+        r"\(GateEvidence.",  # the two named screen-evidence shots, pinned below
+        "05-health-consent",
+        "06-health-sheet",
+        r"\(labelPrefix)",
+    )
     for name in shot_names:
         assert name.startswith(allowed_shot_prefixes), f"Disallowed screenshot name: {name!r}"
     assert "host-app-fallback" not in text
@@ -407,3 +413,132 @@ def test_secret_step_guard_rejects_common_shell_leak_patterns():
         except AssertionError:
             continue
         raise AssertionError(f"Secret step guard failed to reject leaky snippet: {snippet!r}")
+
+
+EVIDENCE_LINE = re.compile(
+    r"^\[real-gate\] screen=(consent|workbench|instance-list|sign-in|error|unknown) "
+    r"composerFound=(true|false) consentShown=(true|false) awaitingBanner=(true|false) "
+    r"alertShown=(true|false) buttons=\d+ statics=\d+$"
+)
+
+
+def _swift_func_body(text: str, signature: str) -> str:
+    start = text.index(signature)
+    brace = text.index("{", start)
+    depth = 0
+    for i in range(brace, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : i + 1]
+    raise AssertionError(f"unbalanced braces after {signature}")
+
+
+def test_screen_evidence_line_is_closed_alphabet_and_integers_only():
+    text = GATE_TEST.read_text(encoding="utf-8")
+    body = _swift_func_body(text, "func reportScreenEvidence(")
+
+    # Reassemble the one print() template and fill every interpolation with a
+    # representative value of its type; the result must match the pinned shape.
+    template = "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', body[body.index("print("):body.index("let shootable")]))
+    assert template.startswith("[real-gate] screen=")
+    values = {
+        "screen.rawValue": "instance-list",
+        "composerFound": "true",
+        "consentIsShown": "false",
+        "awaitingBanner": "false",
+        "alertShown": "true",
+        "buttons": "12",
+        "statics": "34",
+    }
+    interpolated = re.findall(r"\\\(([^)]+)\)", template)
+    assert set(interpolated) == set(values), interpolated
+    line = re.sub(r"\\\(([^)]+)\)", lambda m: values[m.group(1)], template)
+    assert EVIDENCE_LINE.match(line), line
+    assert body.count("print(") == 1
+
+    # Closed alphabet: exactly these six classes, nothing label-derived.
+    enum = _swift_func_body(text, "enum GateScreen")
+    assert re.findall(r"case (\w+)(?: = \"([a-z-]+)\")?", enum) == [
+        ("consent", ""),
+        ("workbench", ""),
+        ("instanceList", "instance-list"),
+        ("signIn", "sign-in"),
+        ("error", ""),
+        ("unknown", ""),
+    ]
+    for forbidden in (".label", ".value", "host", "email", "config."):
+        assert forbidden not in body, f"evidence must not read {forbidden!r}"
+
+
+def test_screen_evidence_shots_are_limited_to_consent_and_message_free_workbench():
+    text = GATE_TEST.read_text(encoding="utf-8")
+    assert 'static let afterOpenShot = "03-after-open"' in text
+    assert 'static let timeoutShot = "04-timeout"' in text
+    assert len(re.findall(r"attachScreenshot\(named: screenshotName\)", text)) == 1
+
+    body = _swift_func_body(text, "func reportScreenEvidence(")
+    assert "screen == .consent || (screen == .workbench && allowWorkbenchShot)" in body
+    assert "shootable && !alertShown" in body
+    for never in ("instanceList", "signIn", ".unknown", ".error"):
+        assert never not in body.split("let shootable")[1]
+
+    # (a) after Stage 3 on every exit; (b) at the Stage 4/5 timeout, and there a
+    # workbench shot only while neither leg ever started.
+    open_stage = _swift_func_body(text, "func runOpenInstanceStage(")
+    assert "reportScreenEvidence(in: app, screenshotName: GateEvidence.afterOpenShot)" in open_stage
+    assert open_stage.count("reportScreenEvidence(") == 1
+    loop = _swift_func_body(text, "func runForegroundGateLoop(")
+    assert loop.count("reportScreenEvidence(") == 1
+    assert "screenshotName: GateEvidence.timeoutShot" in loop
+    assert (
+        "allowWorkbenchShot: alarmEvents.isEmpty && healthEvents.isEmpty && !alarmLegDone && !healthLegDone"
+        in loop
+    )
+    assert loop.index("reportScreenEvidence(") < loop.index("XCTFail(", loop.index("reportScreenEvidence("))
+
+
+def test_stage3_passes_only_on_workbench_and_taps_consent_continue_once():
+    text = GATE_TEST.read_text(encoding="utf-8")
+    assert 'static let consentNotPassed = "Stage 3 (open-instance): consent page not passed"' in text
+    assert 'static let consentMarker = "one of your instances"' in text
+
+    stage = _swift_func_body(text, "func runOpenInstanceStage(")
+    # Passing: a workbench classification, never "not on the list".
+    assert "screen == .workbench && !loadingOverlay" in stage
+    assert "isOnInstancesOrEmptyScreen" not in stage
+    assert "stillOnList" not in stage
+
+    # One Continue tap per run, only when the page names the gate's instance host,
+    # and a second or lingering consent page fails with the constant.
+    assert stage.count('buttons["Continue"]') == 1
+    assert stage.count("continueButton.tap()") == 1
+    assert len(re.findall(r"\w+\.tap\(\)", stage)) == 4  # row, two refresh buttons, the one Continue
+    assert "consentTappedAt = Date()" in stage
+    assert stage.count("consentTappedAt = Date()") == 1
+    assert "guard consentNames(host: host, in: webView) else" in stage
+    assert stage.count("GateEvidence.consentNotPassed") == 2  # lingers or reappears; names another host
+    assert "leftConsentAfterTap" in stage
+
+    # The host is compared in code and never printed or put in a message.
+    helper = _swift_func_body(text, "private func consentNames(")
+    assert "print(" not in helper and "XCTFail" not in helper
+    assert "openFailed.label" not in stage and ".label" not in helper
+
+
+def test_workflow_artifact_allowlist_is_unchanged_apart_from_the_two_evidence_shots():
+    raw, _ = _load_workflow()
+    match = re.search(r"allowed_prefixes = \((.*?)\n\s*\)", raw, re.DOTALL)
+    assert match
+    assert re.findall(r'"([^"]+)"', match.group(1)) == [
+        "01-health-seed",
+        "03-after-open",
+        "04-timeout",
+        "05-health-consent",
+        "06-health-sheet",
+        "real-instance-gate-summary",
+    ]
+    assert 'suffix not in (".png", ".json", ".txt")' in raw
+    assert 'att.get("isAssociatedWithFailure")' in raw

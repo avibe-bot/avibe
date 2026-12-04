@@ -421,10 +421,15 @@ jobs:
                   sys.stdout.write("\n")
 
           # Copy ONLY explicit, non-failure, native-sheet/helper/summary
-          # attachments; omit runtime-page screenshots, sign-in/instance-list
-          # screens, automatic XCTest failure screenshots, and `.xcresult`.
+          # attachments, plus the two screen-evidence shots (03-after-open,
+          # 04-timeout) the test itself takes only on the consent page or a
+          # message-free workbench; omit other runtime-page screenshots,
+          # sign-in/instance-list screens, automatic XCTest failure
+          # screenshots, and `.xcresult`.
           allowed_prefixes = (
               "01-health-seed",
+              "03-after-open",
+              "04-timeout",
               "05-health-consent",
               "06-health-sheet",
               "real-instance-gate-summary",
