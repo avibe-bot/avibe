@@ -9,7 +9,11 @@ from tests.test_device_cutover import released_empty_file, sealed_source, servic
 def test_scope_before_ranking_keeps_local_runner_up_and_excludes_foreign_only_days(sealed_source):
     # Deliberately separate from the genuine tagged adoption fixture: here we
     # control the candidates and their ordering, not the provenance of a grant.
-    select = Selection(sealed_source, 'this-instance', 'live', subject='same-account')
+    from core.handlers import devices
+
+    with devices._preflight_read() as reg:
+        select = Selection(sealed_source, 'this-instance', 'live', subject='same-account').for_history(
+            reg, 'same-account', 'same@example.invalid')
     stamp = datetime.now(timezone.utc).isoformat()
     with sealed_source.mobile_store().transaction() as db:
         for mid, instance, ended in [('live','this-instance',None), ('ended','this-instance',stamp),
