@@ -1432,6 +1432,53 @@ def test_create_vault_agent_bindings_batch_signs_value_free_contexts(monkeypatch
     }
 
 
+@pytest.mark.parametrize("seconds", [300, 1800, 3600])
+def test_agent_bindings_batch_accepts_each_offered_duration(monkeypatch, seconds):
+    monkeypatch.setattr(api, "_require_avault_grant_delivery_surface", lambda _feature: None)
+    monkeypatch.setattr(api, "avault_agent_pubkey", Mock(return_value={"public_key": "agent-pk", "fingerprint": "agent-fp"}))
+    api.create_vault_secret(
+        {
+            "name": "PROTECTED_DURATION",
+            "protection": "protected",
+            "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"},
+        }
+    )
+    with api._vault_engine().begin() as conn:
+        request = vault_service.create_access_request(conn, "PROTECTED_DURATION")
+
+    result = api.create_vault_agent_bindings_batch({"request_id": request["id"], "grant_duration": seconds})
+
+    assert result["grant_duration"] == seconds
+    assert result["ttl_seconds"] == seconds
+    context = _verified_signed_context(result["items"][0]["context"])
+    assert context["display"]["grantTtlSeconds"] == seconds
+    assert context["release"]["ttlSecs"] == seconds
+
+
+@pytest.mark.parametrize("payload_key", ["grant_duration", "ttl_seconds"])
+def test_agent_bindings_batch_refuses_the_retired_fifteen_minutes(monkeypatch, payload_key):
+    monkeypatch.setattr(api, "_require_avault_grant_delivery_surface", lambda _feature: None)
+    monkeypatch.setattr(api, "avault_agent_pubkey", Mock(return_value={"public_key": "agent-pk", "fingerprint": "agent-fp"}))
+    api.create_vault_secret(
+        {
+            "name": "PROTECTED_RETIRED",
+            "protection": "protected",
+            "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"},
+        }
+    )
+    with api._vault_engine().begin() as conn:
+        request = vault_service.create_access_request(conn, "PROTECTED_RETIRED")
+
+    with pytest.raises(api.VaultApiError) as exc:
+        api.create_vault_agent_bindings_batch({"request_id": request["id"], payload_key: 900})
+
+    assert exc.value.code == "invalid_grant"
+    assert "one-time, 300, 1800, or 3600 seconds" in str(exc.value)
+    with pytest.raises(api.VaultApiError):
+        api.save_vault_settings({"last_grant_ttl": 900})
+    assert api.get_vault_settings()["settings"]["last_grant_ttl"] == 300
+
+
 def test_agent_bindings_batch_covers_all_protected_selector_members_one_time(monkeypatch):
     monkeypatch.setattr(api, "_require_avault_grant_delivery_surface", lambda _feature: None)
     monkeypatch.setattr(api, "avault_agent_pubkey", Mock(return_value={"public_key": "agent-pk", "fingerprint": "agent-fp"}))

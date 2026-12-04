@@ -65,7 +65,13 @@ UNLOCK_WINDOW_OPTIONS_SECONDS = (300, 600, 1800)
 GRANT_DURATION_ONE_TIME = "one-time"
 ONE_TIME_GRANT_TTL_SECONDS = 60
 DEFAULT_GRANT_TTL_SECONDS = 300
-GRANT_TTL_OPTIONS_SECONDS = (300, 900)
+GRANT_TTL_OPTIONS_SECONDS = (300, 1800, 3600)
+# Durations that used to be offered. A remembered choice or a pending card that still carries
+# one reads as its shorter neighbour; a new request for it is refused.
+RETIRED_GRANT_TTL_FALLBACKS = {900: 300}
+GRANT_DURATION_ERROR = "grant duration must be one-time, " + ", ".join(
+    str(ttl) for ttl in GRANT_TTL_OPTIONS_SECONDS[:-1]
+) + f", or {GRANT_TTL_OPTIONS_SECONDS[-1]} seconds"
 LAST_GRANT_TTL_OPTIONS = (GRANT_DURATION_ONE_TIME, *GRANT_TTL_OPTIONS_SECONDS)
 DEFAULT_AUTHZ_CHALLENGE_TTL_SECONDS = 120
 # A first-time setup opens a browser Passkey ceremony before the root/factor POST. Keep that
@@ -463,8 +469,15 @@ def _normalize_unlock_window_seconds(value: Any) -> int:
     return seconds
 
 
+def _retired_grant_ttl_fallback(raw: Any) -> Any:
+    try:
+        return RETIRED_GRANT_TTL_FALLBACKS.get(int(raw), raw)
+    except (TypeError, ValueError):
+        return raw
+
+
 def normalize_grant_duration(value: Any | None, *, default: Any | None = None) -> dict[str, Any]:
-    raw = default if value is None else value
+    raw = _retired_grant_ttl_fallback(default) if value is None else value
     if raw is None:
         raw = DEFAULT_GRANT_TTL_SECONDS
     if isinstance(raw, str):
@@ -478,13 +491,13 @@ def normalize_grant_duration(value: Any | None, *, default: Any | None = None) -
         try:
             raw = int(normalized)
         except ValueError as exc:
-            raise InvalidGrantError("grant duration must be one-time, 300, or 900 seconds") from exc
+            raise InvalidGrantError(GRANT_DURATION_ERROR) from exc
     try:
         ttl = int(raw)
     except (TypeError, ValueError) as exc:
-        raise InvalidGrantError("grant duration must be one-time, 300, or 900 seconds") from exc
+        raise InvalidGrantError(GRANT_DURATION_ERROR) from exc
     if ttl not in GRANT_TTL_OPTIONS_SECONDS:
-        raise InvalidGrantError("grant duration must be one-time, 300, or 900 seconds")
+        raise InvalidGrantError(GRANT_DURATION_ERROR)
     return {"last_grant_ttl": ttl, "ttl_seconds": ttl, "one_shot": False}
 
 
@@ -506,7 +519,7 @@ def _normalize_vault_settings(raw: Any) -> dict[str, Any]:
         if "strict_approvals" in raw:
             settings["strict_approvals"] = _normalize_strict_approvals(raw["strict_approvals"])
         if "last_grant_ttl" in raw:
-            settings["last_grant_ttl"] = _normalize_last_grant_ttl(raw["last_grant_ttl"])
+            settings["last_grant_ttl"] = _normalize_last_grant_ttl(_retired_grant_ttl_fallback(raw["last_grant_ttl"]))
     return settings
 
 
@@ -2495,9 +2508,8 @@ def _ttl_cap_from_grant_option(option: dict[str, Any], selector: dict[str, Any])
                 continue
             if value > 0:
                 ttl_options.append(value)
-    if ttl_options:
-        return max(ttl_options)
-    return max(GRANT_TTL_OPTIONS_SECONDS)
+    # A card issued before the options changed lists fewer; it still allows today's longest.
+    return max([*ttl_options, *GRANT_TTL_OPTIONS_SECONDS])
 
 
 def _request_grant_option(row: dict[str, Any]) -> RequestGrantOption:

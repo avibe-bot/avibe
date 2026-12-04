@@ -1138,13 +1138,65 @@ def test_create_grant_one_time_uses_short_one_shot_window(vault):
     assert settings["last_grant_ttl"] == "one-time"
 
 
+@pytest.mark.parametrize("seconds", [300, 1800, 3600])
+def test_create_grant_accepts_each_offered_duration(vault, seconds):
+    _create(vault, name="A_KEY", protection="protected", tags=["deploy"])
+
+    with vault.begin() as conn:
+        req = vs.create_access_request(conn, source_selector={"tags": ["deploy"]}, requester={"session_id": "ses_1"})
+        option = req["card"]["grant_options"][0]
+        grant = vs.create_grant(
+            conn,
+            member_names=option["member_snapshot"],
+            source_selector=option["source_selector"],
+            purpose=option["purpose"],
+            request_id=req["id"],
+            grant_duration=seconds,
+        )
+        settings = vs.get_vault_settings(conn)
+
+    created = datetime.fromisoformat(grant["created_at"])
+    expires = datetime.fromisoformat(grant["expires_at"])
+    assert expires - created == timedelta(seconds=seconds)
+    assert settings["last_grant_ttl"] == seconds
+    assert option["grant_duration_options"] == ["one-time", 300, 1800, 3600]
+    assert option["ttl_options_seconds"] == [300, 1800, 3600]
+
+
+def test_retired_fifteen_minute_duration_is_refused_for_new_choices(vault):
+    for value in (900, "900"):
+        with pytest.raises(vs.InvalidGrantError, match="one-time, 300, 1800, or 3600 seconds"):
+            vs.normalize_grant_duration(value)
+    with vault.begin() as conn:
+        with pytest.raises(vs.InvalidGrantError):
+            vs.save_vault_settings(conn, {"last_grant_ttl": 900})
+        assert vs.get_vault_settings(conn)["last_grant_ttl"] == 300
+
+
+def test_stored_fifteen_minute_choice_reads_as_five_minutes(vault):
+    with vault.begin() as conn:
+        vs.save_vault_settings(conn, {"last_grant_ttl": 1800})
+        conn.execute(
+            state_meta.update()
+            .where(state_meta.c.key == vs.VAULT_SETTINGS_META_KEY)
+            .values(value_json=json.dumps({"last_grant_ttl": 900, "strict_approvals": True}))
+        )
+    with vault.begin() as conn:
+        settings = vs.get_vault_settings(conn)
+        assert settings["last_grant_ttl"] == 300
+        assert settings["strict_approvals"] is True
+        # A card issued before the change may still name 900 as its default and its longest option.
+        assert vs.normalize_grant_duration(None, default=900)["ttl_seconds"] == 300
+        assert vs._ttl_cap_from_grant_option({"ttl_options_seconds": [300, 900]}, {}) == 3600
+
+
 def test_save_vault_settings_first_write_is_atomic_under_concurrency(vault):
     barrier = threading.Barrier(6)
 
     def save_settings(index: int) -> dict:
         with vault.begin() as conn:
             barrier.wait(timeout=5)
-            return vs.save_vault_settings(conn, {"last_grant_ttl": 300 if index % 2 else 900})
+            return vs.save_vault_settings(conn, {"last_grant_ttl": 300 if index % 2 else 1800})
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as executor:
         results = list(executor.map(save_settings, range(6)))
@@ -1153,7 +1205,7 @@ def test_save_vault_settings_first_write_is_atomic_under_concurrency(vault):
         rows = list(conn.execute(select(state_meta).where(state_meta.c.key == vs.VAULT_SETTINGS_META_KEY)).mappings())
 
     assert len(rows) == 1
-    assert {result["last_grant_ttl"] for result in results}.issubset({300, 900})
+    assert {result["last_grant_ttl"] for result in results}.issubset({300, 1800})
 
 
 def test_protected_vault_establishment_is_atomic_under_concurrency(vault):
