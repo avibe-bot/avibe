@@ -29,7 +29,8 @@ TARGET_ARCH = {
 }
 WINDOWS_TARGET = "x86_64-pc-windows-msvc"
 SHA256 = re.compile(r"[0-9a-f]{64}")
-POLICY = ROOT / "cua-driver" / "policy.yaml"
+POLICY = ROOT / "cua-driver" / "policy-macos.yaml"
+WINDOWS_POLICY = ROOT / "cua-driver" / "policy.yaml"
 TOOL_SNAPSHOT = ROOT / "cua-driver" / "tools-v0.31.0.json"
 WINDOWS_TOOL_SNAPSHOT = ROOT / "cua-driver" / "tools-windows-v0.31.0.json"
 
@@ -95,7 +96,7 @@ def load_manifest(path: Path = SOURCES) -> dict:
         or driver["source"].get("root")
         != "cua-5272e492d61b96caf08e3bf434d91126c1f3dccc"
         or not isinstance(driver.get("patch"), dict)
-        or driver["patch"].get("variant") != "avibe-dialog-diagnostics-v3"
+        or driver["patch"].get("variant") != "avibe-macos-invoke-menu-v4"
         or driver["patch"].get("file")
         != "patches/0001-macos-raw-single-click.patch"
         or SHA256.fullmatch(str(driver["patch"].get("sha256"))) is None
@@ -104,12 +105,14 @@ def load_manifest(path: Path = SOURCES) -> dict:
             "running launch_app uses kAEReopenApplication ('rapp') without activation; "
             "cold and new-instance launch use 'oapp'; "
             "bounded AX window resolution and unresolved-dialog diagnostics; "
-            "recovery is observation-only and grants no input authorization")
+            "recovery is observation-only and grants no input authorization; "
+            "exact-window one-call macOS invoke_menu with application-branch ownership proof, "
+            "per-hop readiness, desktop-action coordination and desktop-input authorization")
         or not isinstance(driver["patch"].get("upstream_refs"), list)
         or not driver["patch"]["upstream_refs"]
         or not isinstance(driver["patch"].get("upgrade_plan"), str)
         or not driver["patch"]["upgrade_plan"].strip()
-        or payload.get("managed_policy") != "policy.yaml"
+        or payload.get("managed_policy") != "policy-macos.yaml"
         or payload.get("tool_snapshot") != "tools-v0.31.0.json"
     ):
         raise ValueError("invalid pinned Cua Driver source manifest")
@@ -144,6 +147,7 @@ def load_windows_snapshot(manifest: dict) -> dict:
     if (
         not isinstance(windows, dict)
         or windows.get("target") != WINDOWS_TARGET
+        or windows.get("managed_policy") != WINDOWS_POLICY.name
         or windows.get("tool_snapshot") != WINDOWS_TOOL_SNAPSHOT.name
         or SHA256.fullmatch(str(windows.get("tool_snapshot_sha256"))) is None
     ):
@@ -164,7 +168,7 @@ def load_windows_snapshot(manifest: dict) -> dict:
         or digest(WINDOWS_TOOL_SNAPSHOT) != windows["tool_snapshot_sha256"]
     ):
         raise ValueError("pinned Windows Cua Driver tool snapshot hash or source mismatch")
-    verify_managed_policy_surface(snapshot_path=WINDOWS_TOOL_SNAPSHOT)
+    verify_managed_policy_surface(policy_path=WINDOWS_POLICY, snapshot_path=WINDOWS_TOOL_SNAPSHOT)
     return snapshot
 
 

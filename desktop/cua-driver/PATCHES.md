@@ -6,7 +6,32 @@ for this variant. The package workflow downloads the pinned source archive,
 verifies its SHA-256, applies the patch recorded in `sources.json`, builds the
 requested macOS target, and records the resulting provenance.
 
-## `avibe-dialog-diagnostics-v3`
+## Managed tool policies
+
+macOS uses `policy-macos.yaml`: the delivered 29-tool roster followed by
+`invoke_menu`. Windows keeps the byte-identical `policy.yaml` and its existing
+29-tool snapshot. `sources.json` names the macOS policy at the top level and the
+Windows policy under `driver.windows`; preparation checks each against its own
+snapshot. Both desktop bundles retain the runtime resource name
+`computer-use/policy.yaml`, selected from the platform-specific source.
+
+Adding the macOS command does not change the definitions of the original
+29 tools or expand any previously approved snapshot's tool set. Snapshot
+approval remains digest-specific, including released 28-tool versions.
+
+The release verifier keeps current prepared/packaged provenance pinned to the
+current manifest. When verifying a historical macOS driver-schema-2 or Windows
+inner-signed source-schema-5 sidecar whose profile differs, it requires the
+requested release tag to resolve locally to the caller's exact source commit
+and compares the complete profile with that
+commit's source manifest. These two Git reads disable lazy fetching and object
+replacement for their own subprocesses. Missing local history refuses without fetching.
+This verifier-only compatibility path does not admit old profiles during
+preparation or recording, and does not bypass signature or asset-hash checks.
+Windows schema5 retains its complete patch-order/chain and installed-payload
+checks. Older non-inner-signed Windows records keep their original validation.
+
+## `avibe-macos-invoke-menu-v4`
 
 Patch: `patches/0001-macos-raw-single-click.patch`
 
@@ -54,16 +79,44 @@ input authorization: it does not install action ownership, enable click/type,
 retry an actuator, or escalate to foreground or pixels. The existing input
 admission remains authoritative.
 
-Only `get_window_state.description` changes in the managed macOS tool metadata;
-`right_click` and the remaining tool definitions keep their baseline contracts.
+The delivered C1 variant changed only `get_window_state.description` in the
+managed macOS metadata. This variant preserves all 29 delivered definitions,
+including `right_click`, and adds the full `invoke_menu` definition on macOS.
 The snapshot is captured from the canonical SDK inventory with desktop
 preparation and cursor disabled, and no registered host tools. The built helper's
-`dump-docs` is checked against all 29 allowed descriptions, input schemas, and
+`dump-docs` is checked against all 30 allowed descriptions, input schemas, and
 three emitted annotation hints. It does not expose output schemas, capabilities,
 risk, or open-world hints; those fields come from the full canonical inventory.
 Full native MCP transport capture and live AX/dialog acceptance remain deferred.
 An ad-hoc arm64 metadata artifact is not signed/notarized Desktop acceptance.
 Windows native security acceptance remains the existing Windows CI responsibility.
+
+### One-call application menus on macOS
+
+`invoke_menu` resolves an exact PID/window and a live application-menu path
+inside one call. It retains upstream foreground preparation and restoration
+attempts. The resolver excludes the menu bar's first native child by object
+identity regardless of its title, and refuses extras/status menu ancestry,
+foreign or incomplete ownership, ambiguous matches and unreadable enabled state.
+Every intermediate node needs positive submenu proof before navigation; an
+ordinary command with extra path segments is not invoked. Exact target readiness
+and current menu-bar identity are rechecked after the reads and immediately
+before each semantic action. There is no pixel/key fallback or automatic replay.
+
+On macOS only, the new command joins the existing desktop-action coordinator and
+desktop-input authorization adapter, including the existing self-PID admission.
+Its canonical risk metadata is R1 with active enforcement. Windows authorization,
+coordinator membership, policy and full tool definitions remain unchanged.
+The current macOS policy does not alter old 28/29-tool snapshots or grant the new
+command to previously released helpers.
+
+This is not a whole-driver cancellation fix: cancelling a waiter may release the
+existing coordinator while its blocking native worker continues. Cross-process
+AX reads and actions are not atomic. Restoration is attempted, not verified;
+partial navigation or preparation may already have effects when a later check
+fails. The caller must observe the target again to verify the command's outcome.
+No restrictions are added to existing key/input tools or ordinary value controls,
+and the archived multi-call/context-menu scheme is not part of this patch.
 
 The upstream investigation found no consumable maintainer-accepted contract
 with these semantics. The relevant discussions are:
