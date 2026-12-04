@@ -512,7 +512,7 @@ def test_public_release_metadata_remains_verifiable(tmp_path, monkeypatch, tag, 
     assert calls
     assert calls == [
         entry
-        for target in release.release_targets(tag) if "darwin" in target
+        for target in release.release_targets(tag)
         for entry in [
             ["rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"],
             ["show", f"{source_sha}:desktop/cua-driver/sources.json"],
@@ -924,7 +924,7 @@ def test_windows_release_consumer_requires_exact_source_build_provenance(tmp_pat
         }[mutation]
         driver[field] = value
     rewrite_record(directory, target, source=source)
-    with pytest.raises(ValueError, match="Windows Cua Driver provenance"):
+    with pytest.raises(ValueError, match="Cua Driver provenance"):
         release.verify(directory, TAG, SOURCE)
 
 
