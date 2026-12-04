@@ -1,7 +1,7 @@
 name: Windows pip self-update and installer recovery
 
 on:
-  # Temporary evidence: exactly the synchronize following the first measured head.
+  # One evidence run on the successor of the previous measured head.
   pull_request:
     types: [synchronize]
     paths:
@@ -14,14 +14,20 @@ permissions:
 
 jobs:
   observe:
-    if: github.event_name == 'workflow_dispatch' || (github.event.number == 4894 && github.event.before == 'c2ba90405481dda9583362020dc1884e2bef6725' && github.event.pull_request.head.repo.full_name == github.repository)
+    if: github.event_name == 'workflow_dispatch' || (github.event.number == 4894 && github.event.before == 'd4f2a7ae2c0db487da0e3f0bc727b165b231fd3a' && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: windows-latest
     strategy:
       fail-fast: false
       matrix:
-        initial: [protected, published]
-    timeout-minutes: 30
+        include:
+          - {initial: plain, sequence: restart}
+          - {initial: protected, sequence: restart}
+          - {initial: published, sequence: restart}
+          - {initial: protected, sequence: uninstall}
+          - {initial: published, sequence: uninstall}
+    timeout-minutes: 15
     env:
+      SEQUENCE: ${{ matrix.sequence }}
       INITIAL_INSTALL: ${{ matrix.initial }}
       SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
@@ -49,10 +55,19 @@ jobs:
           if ((git rev-parse HEAD) -ne $env:SOURCE_SHA) { throw 'Unexpected source checkout' }
           & $env:AVIBE_CI_PYTHON -I -c "import sys,sysconfig; assert sys.prefix==sys.base_prefix and sys.version_info[:2]==(3,12) and sysconfig.get_platform()=='win-amd64'"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & $env:AVIBE_CI_PYTHON -m pip install --only-binary=avibe-os avibe-os==3.2.11 pytest
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          # Use the validated runtime manifest from the published wheel as the build input.
-          & $env:AVIBE_CI_PYTHON -I -c "from importlib.metadata import distribution; from shutil import copyfile; p='vibe/show_runtime_manifest.json'; copyfile(distribution('avibe-os').locate_file(p),p)"
+          # Read the published manifest without ever installing Avibe with pip on the plain runner.
+          if ($env:INITIAL_INSTALL -eq 'plain') {
+            if (Get-Command vibe -ErrorAction SilentlyContinue) { throw 'Unexpected launcher before install' }
+            & $env:AVIBE_CI_PYTHON -m pip install psutil pytest
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            & $env:AVIBE_CI_PYTHON -m pip download --no-deps --only-binary=:all: -d published-input avibe-os==3.2.11
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            & $env:AVIBE_CI_PYTHON -I -c "import zipfile,pathlib; p=pathlib.Path('vibe/show_runtime_manifest.json'); p.write_bytes(zipfile.ZipFile(next(pathlib.Path('published-input').glob('*.whl'))).read(p.as_posix()))"
+          } else {
+            & $env:AVIBE_CI_PYTHON -m pip install --only-binary=avibe-os avibe-os==3.2.11 pytest
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            & $env:AVIBE_CI_PYTHON -I -c "from importlib.metadata import distribution; from shutil import copyfile; p='vibe/show_runtime_manifest.json'; copyfile(distribution('avibe-os').locate_file(p),p)"
+          }
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           # Ship the git blob, not Windows checkout line endings. The published
           # 3.2.11 reader parses LF-only continuations in this wheel member.
