@@ -9,7 +9,10 @@ import signal
 from asyncio.subprocess import Process
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .child_owner import LaunchReceipt
 
 from core.process_isolation import (
     KILL_SIGNAL,
@@ -23,6 +26,7 @@ from core.process_isolation import (
     reap_marked_processes,
     reap_orphaned_process_tree,
     signal_process_tree,
+    terminate_process_tree_by_pid,
 )
 
 logger = logging.getLogger(__name__)
@@ -95,6 +99,7 @@ class AcpClient:
         cwd: str | Path | None = None,
         env: Mapping[str, str] | None = None,
         request_timeout: float = 120.0,
+        prepare_launch: Callable[[str], LaunchReceipt] | None = None,
     ) -> None:
         if not command:
             raise ValueError("command must not be empty")
@@ -102,6 +107,8 @@ class AcpClient:
         self._cwd = str(cwd) if cwd is not None else None
         self._env = dict(env) if env is not None else None
         self._request_timeout = request_timeout
+        self._prepare_launch = prepare_launch
+        self._receipt: LaunchReceipt | None = None
 
         self._process: Process | None = None
         self._process_identity: PersistedProcessIdentity | None = None
@@ -145,6 +152,20 @@ class AcpClient:
 
     async def start(self) -> None:
         """Spawn the ACP subprocess and start background stdio tasks."""
+        if self._prepare_launch is None:
+            await self._start()
+            return
+        # Receipt writes run on a thread: cancellation cannot stop one already
+        # started. Keep ownership until its spawn/bind has a known outcome.
+        from core.backend_restart import finish_native_operation
+
+        try:
+            await finish_native_operation(self._start())
+        except BaseException:
+            await self.close(require_reap=True)
+            raise
+
+    async def _start(self) -> None:
         if self._process is not None and self._process.returncode is None:
             raise AcpTransportError("ACP client is already running")
 
@@ -175,7 +196,10 @@ class AcpClient:
         if self._cwd is not None:
             subprocess_kwargs["cwd"] = self._cwd
 
-        self._process_fingerprint = fingerprint_process_marker(marker)
+        fingerprint = fingerprint_process_marker(marker)
+        if self._prepare_launch is not None:
+            self._receipt = await asyncio.to_thread(self._prepare_launch, fingerprint)
+        self._process_fingerprint = fingerprint
         spawn = asyncio.create_task(asyncio.create_subprocess_exec(*self._command, **subprocess_kwargs))
         try:
             self._process = await asyncio.shield(spawn)
@@ -189,6 +213,8 @@ class AcpClient:
             raise AcpTransportError(f"Failed to launch ACP server {self._command[0]!r}: {exc}") from exc
 
         self._process_identity = capture_spawned_process_identity(self._process.pid, marker)
+        if self._receipt is not None:
+            await asyncio.to_thread(self._receipt.bind, self._process_identity)
 
         self._reader_task = asyncio.create_task(self._reader_loop())
         self._notify_task = asyncio.create_task(self._notify_worker())
@@ -206,20 +232,34 @@ class AcpClient:
             try:
                 await asyncio.wait_for(proc.wait(), timeout=graceful_timeout)
             except asyncio.TimeoutError:
-                logger.warning("ACP server did not exit after stdin EOF; sending SIGTERM")
-                signal_process_tree(proc, signal.SIGTERM, logger, "ACP server")
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=terminate_timeout)
-                except asyncio.TimeoutError:
-                    logger.warning("ACP server did not exit after SIGTERM; sending KILL")
-                    signal_process_tree(proc, KILL_SIGNAL, logger, "ACP server")
-                    await proc.wait()
+                if self._receipt is not None:
+                    # A reopened PID or group number is not signal authority. Use
+                    # the same identity-checked escalation as restart recovery.
+                    identity = self._process_identity
+                    if identity is not None:
+                        await asyncio.to_thread(terminate_process_tree_by_pid, identity.pid, logger, "configured ACP",
+                                                expected_identity=identity, terminate_timeout=terminate_timeout)
+                else:
+                    logger.warning("ACP server did not exit after stdin EOF; sending SIGTERM")
+                    signal_process_tree(proc, signal.SIGTERM, logger, "ACP server")
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=terminate_timeout)
+                    except asyncio.TimeoutError:
+                        logger.warning("ACP server did not exit after SIGTERM; sending KILL")
+                        signal_process_tree(proc, KILL_SIGNAL, logger, "ACP server")
+                        await proc.wait()
 
         identity = self._process_identity
         fingerprint = self._process_fingerprint
         confirmed = True
         if identity is not None or fingerprint is not None:
             confirmed = await asyncio.to_thread(_reap_process_tree, identity, fingerprint, terminate_timeout)
+        if self._receipt is not None:
+            require_reap = True
+            confirmed = confirmed and (proc is None or proc.returncode is not None)
+            if confirmed:
+                await asyncio.to_thread(self._receipt.forget)
+                self._receipt = None
         if confirmed or not require_reap:
             self._process_identity = None
             self._process_fingerprint = None
