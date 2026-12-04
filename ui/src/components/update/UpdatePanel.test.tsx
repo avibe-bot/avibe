@@ -279,7 +279,7 @@ it('renders self_update_block from the backend fixture as selectable plain text 
   cleanup();
 
   // Chinese localized message from the backend renders verbatim with no Update button.
-  const zhMessage = '这个 Avibe 是用 pip 安装的，在 Windows 上无法自己更新。在 Windows 上请使用 Avibe 桌面端：https://avibe.bot/#download';
+  const zhMessage = '这个 Avibe 是用 pip 安装的，在 Windows 上无法自己更新。在 Windows 上请使用 Avibe 桌面端：https://avibe.bot/?lang=zh#download';
   await i18n.changeLanguage('zh');
   try {
     render(<I18nextProvider i18n={i18n}>
