@@ -287,6 +287,7 @@ jobs:
             cargo test --locked --workspace --all-features --lib --bins --tests --no-run \
               && cargo build --locked --workspace --all-features \
                 --example direct_webview_probe \
+                --example desktop_main_flow_smoke \
                 --example retired_workbench_probe \
                 --example show_window_probe \
                 --example composer_caret_probe \
@@ -345,6 +346,23 @@ jobs:
           ext=""
           if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
           "target/debug/examples/direct_webview_probe$ext"
+
+      # Real Tauri + OS WebView (WKWebView on macOS, WebView2 on Windows)
+      # main-flow smoke covering DSMOKE-001..004 and negative controls against
+      # isolated loopback peers with disposable state and no installer execution.
+      - name: Verify desktop main-flow smoke (DSMOKE-001..004) in a real WebView
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --workspace --all-features --example desktop_main_flow_smoke
+          ext=""
+          if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
+          python src-tauri/tests/run_desktop_main_flow_smoke.py \
+            "target/debug/examples/desktop_main_flow_smoke$ext" \
+            --fixtures runtime-host/tests/fixtures/updater \
+            --timeout 120 \
+            --log "$RUNNER_TEMP/desktop-main-flow-smoke.log"
 
       # Hosted Windows runs elevated. Prove ordinary-user admission refuses
       # that token; this does not substitute for non-elevated lifecycle tests.
