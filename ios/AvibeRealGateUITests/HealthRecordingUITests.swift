@@ -29,6 +29,8 @@ final class HealthRecordingUITests: RealGateUITestCase {
         static let authorizeCard: TimeInterval = 150
         static let consentSheet: TimeInterval = 30
         static let healthConnected: TimeInterval = 120
+        /// The real gate's proven foreground dwell for the upload after the Health sheet.
+        static let uploadDwell: TimeInterval = 45
         static let agentIdle: TimeInterval = 60
         static let agentReply: TimeInterval = 150
         static let replySettle: TimeInterval = 30
@@ -217,11 +219,7 @@ final class HealthRecordingUITests: RealGateUITestCase {
     private func waitForComposerIdle(in webView: XCUIElement, within seconds: TimeInterval) -> Bool {
         let idleDeadline = Date().addingTimeInterval(seconds)
         while Date() < idleDeadline {
-            let busy = webView.textViews.matching(busyComposer).firstMatch.exists
-                || webView.textFields.matching(busyComposer).firstMatch.exists
-            let idle = webView.textViews.matching(idleComposer).firstMatch.exists
-                || webView.textFields.matching(idleComposer).firstMatch.exists
-            if idle && !busy { return true }
+            if composerState(in: webView) == .idle { return true }
             Thread.sleep(forTimeInterval: 1)
         }
         print("[health-recording] composer still busy after \(Int(seconds))s; continuing")
@@ -294,11 +292,18 @@ final class HealthRecordingUITests: RealGateUITestCase {
         }
     }
 
+    /// After both sheets, waits until the connection has settled. Over the device channel the
+    /// request has no card in the conversation: the Main Bot's turn waits on the phone's result,
+    /// so the signal is that turn ending with something new on the page. A legacy card's status
+    /// also counts, and so does an idle Bot for the gate's upload dwell when no turn was seen.
     private func waitForHealthConnected(in app: XCUIApplication) {
         let webView = app.webViews.firstMatch
         // health.status.succeeded: "Sync complete"; health.status.connected: "Connected".
-        let done: Set<String> = ["Sync complete", "Connected"]
-        let connectedDeadline = Date().addingTimeInterval(Bound.healthConnected)
+        let cardDone: Set<String> = ["Sync complete", "Connected"]
+        let baseline = staticTextLabels(in: webView)
+        let settledStart = Date()
+        var sawBusy = false
+        let connectedDeadline = settledStart.addingTimeInterval(Bound.healthConnected)
         while Date() < connectedDeadline {
             if app.state != .runningForeground && !hasHealthSheetIndicators(in: healthPrivacy) {
                 app.activate()
@@ -309,12 +314,45 @@ final class HealthRecordingUITests: RealGateUITestCase {
                 XCTFail("Phase B (sync): Avibe showed a Health alert: \(alert)")
                 return
             }
-            if !staticTextLabels(in: webView).isDisjoint(with: done) {
+            let labels = staticTextLabels(in: webView)
+            if !labels.isDisjoint(with: cardDone) {
+                print("[health-recording] sync settled: card status")
                 return
+            }
+            switch composerState(in: webView) {
+            case .busy:
+                sawBusy = true
+            case .idle:
+                // The composer's own placeholder (a separate text in the editor) changes too; it is not news.
+                let news = labels.subtracting(baseline).filter { !$0.hasPrefix("Message ") && !$0.contains(" is on it") }
+                if sawBusy && !news.isEmpty {
+                    print("[health-recording] sync settled: Bot turn ended")
+                    return
+                }
+                if !sawBusy && Date().timeIntervalSince(settledStart) >= Bound.uploadDwell {
+                    print("[health-recording] sync settled: idle for the upload dwell")
+                    return
+                }
+            case .absent:
+                break
             }
             Thread.sleep(forTimeInterval: 1)
         }
-        XCTFail("Phase B (sync): the Health card did not show 'Sync complete' or 'Connected' within \(Int(Bound.healthConnected))s")
+        XCTFail("Phase B (sync): neither a card status nor the end of the Bot's turn within \(Int(Bound.healthConnected))s (sawBusy=\(sawBusy))")
+    }
+
+    private enum ComposerState { case idle, busy, absent }
+
+    private func composerState(in webView: XCUIElement) -> ComposerState {
+        if webView.textViews.matching(busyComposer).firstMatch.exists
+            || webView.textFields.matching(busyComposer).firstMatch.exists {
+            return .busy
+        }
+        if webView.textViews.matching(idleComposer).firstMatch.exists
+            || webView.textFields.matching(idleComposer).firstMatch.exists {
+            return .idle
+        }
+        return .absent
     }
 
     /// Text on the page that could be an answer about sleep or steps: a digit and either word.
@@ -408,16 +446,16 @@ final class HealthRecordingUITests: RealGateUITestCase {
             XCTFail("Phase B (clear): the confirmation's 'Clear' button was not hittable")
             return
         }
-        // devices.health.clearedToast: "Cleared Health data".
+        // devices.health.clearedToast: "Cleared Health data" is shown only when the deletion succeeded;
+        // the confirmation closes on a failure too, so its closing proves nothing.
         let clearedDeadline = Date().addingTimeInterval(Bound.clearResult)
         while Date() < clearedDeadline {
-            let labels = staticTextLabels(in: webView)
-            if labels.contains("Cleared Health data") || !labels.contains("Clear Health data?") {
+            if staticTextLabels(in: app).contains("Cleared Health data") {
                 return
             }
             Thread.sleep(forTimeInterval: 0.5)
         }
-        XCTFail("Phase B (clear): the confirmation stayed open for \(Int(Bound.clearResult))s after 'Clear'")
+        XCTFail("Phase B (clear): no 'Cleared Health data' confirmation within \(Int(Bound.clearResult))s after 'Clear'")
     }
 
     // MARK: - Helpers
