@@ -10,7 +10,6 @@ each renders the sentence its own way. It is never a notice at start-up and neve
 
 from __future__ import annotations
 
-import os
 import sqlite3
 
 from config import paths
@@ -18,25 +17,18 @@ from storage.compatibility import CompatibilityEpochError
 from storage import device_cutover_admission as admission
 
 
-def _on_windows() -> bool:
-    return os.name == "nt"
-
-
 def _status_record_exists(handoff) -> bool:
-    """A status record the handoff wrote. The handoff reads it only where it can open it without following a
-    link, which is nowhere on Windows, so there the file's own presence stands for it (this check only)."""
+    """Whether the handoff left a status record. Its mere presence counts, readable or not: a record means
+    something waited, and reading it is not needed to say so (nor possible everywhere: the handoff opens it
+    without following a link, which Windows cannot). An update hold needs a record, so this covers both."""
 
-    if handoff.local_status() is not None:
+    try:
+        handoff._status_path().lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
         return True
-    if _on_windows():
-        try:
-            handoff._status_path().lstat()
-        except FileNotFoundError:
-            return False
-        except OSError:
-            return True
-        return True
-    return False
+    return True
 
 
 def restart_hint() -> dict[str, str] | None:
@@ -54,7 +46,7 @@ def quiet_unmoved_home() -> bool:
 
     1. the registry is still the predecessor's (the home is unmoved);
     2. the service has answered and staged no device generation (its start is over, and it did not move);
-    3. no status record and no update hold (nothing is waiting for a program or a seal);
+    3. no status record (nothing waits for a program or a seal; an update hold needs a record);
     4. no device data in the main registry. The private Health file is NOT opened: a serving process must not
        open it before the move, and a home with device data that waits has a status record (3) and its own
        sentences. A pending Health request in the file alone leaves neither a status record nor a hold, so that
@@ -69,12 +61,11 @@ def quiet_unmoved_home() -> bool:
         return False
     from storage.device_empty_move import main_has_device_data
     from vibe import device_cutover_handoff as handoff, internal_client
-    from vibe.device_update_hold import update_hold
 
     try:
         if handoff.cut_state(budget_seconds=0) != "predecessor":
             return False
-        if _status_record_exists(handoff) or update_hold() is not None:
+        if _status_record_exists(handoff):
             return False
         if main_has_device_data(paths.get_sqlite_state_path()):
             return False

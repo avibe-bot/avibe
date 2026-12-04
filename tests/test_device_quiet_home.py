@@ -54,9 +54,14 @@ def test_only_a_quiet_unmoved_home_with_a_service_that_answered_says_restart(tmp
     serve(monkeypatch, STAGED)  # the service moved it
     assert not quiet_unmoved_home()
     serve(monkeypatch, {})
-    with monkeypatch.context() as waiting:  # a status record: something waits and has its own sentences
-        waiting.setattr(handoff, 'local_status', lambda: {'reason': 'sealing'})
-        assert not quiet_unmoved_home()
+    # A status record, readable or not (it is unreadable to the handoff on Windows): something waited and
+    # has its own sentences. It is not read: the file's presence is enough.
+    path = handoff._status_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('{}')
+    assert handoff.local_status() is None and not quiet_unmoved_home()
+    path.unlink()
+    assert quiet_unmoved_home()
 
 
 @pytest.mark.no_sqlite_template
@@ -91,25 +96,6 @@ def test_the_three_surfaces_say_it_on_the_quiet_home_and_nothing_new_elsewhere(t
     assert version['device_channel'] == 0 and 'hint' not in version
     assert 'device_channel_restart' not in catalog
     assert link.get_json() == {'ok': False, 'code': 'device_channel_not_ready', 'device_channel': 0}
-
-
-@pytest.mark.no_sqlite_template
-def test_on_windows_the_status_file_itself_is_a_status_record(tmp_path, monkeypatch, request):
-    """The handoff cannot read its status file on Windows (no O_NOFOLLOW), so a home with data that waits there
-    would look quiet. Its presence is enough to say something waits."""
-    from vibe import device_quiet_home
-
-    quiet_home(tmp_path, monkeypatch, request)
-    serve(monkeypatch, {})
-    path = handoff._status_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text('{}')  # present, and unreadable to the handoff exactly as on Windows (no valid reason)
-    assert handoff.local_status() is None
-    assert quiet_unmoved_home()  # elsewhere only a readable record counts
-    monkeypatch.setattr(device_quiet_home, '_on_windows', lambda: True)
-    assert not quiet_unmoved_home()
-    path.unlink()
-    assert quiet_unmoved_home()  # on Windows too, with no file there is nothing waiting
 
 
 @pytest.mark.no_sqlite_template
