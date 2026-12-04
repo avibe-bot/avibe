@@ -7088,7 +7088,7 @@
       "grantOneHour": "1 小时",
       "grantDurationHelp": "批准后 Agent 可以使用这个密钥多久。",
       "grantOneTimeHelp": "Agent 完成这一次投递后,访问即结束。",
-      "grantOneShotHelp": "此请求仅限一次——Agent 只获得单次投递,时长固定。",
+      "grantOneShotHelp": "这个请求只能用一次，不能选时长。",
       "thisSessionOnly": "仅限本会话",
       "sessionBound": "绑定到此会话",
       "approve": "批准",
