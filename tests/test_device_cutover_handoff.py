@@ -185,7 +185,8 @@ def test_promoted_stop_rediscovers_when_record_changes_and_rejects_pid_reuse(mon
 
 
 @pytest.mark.parametrize('churn', [False, True], ids=['stable-record', 'changing-publication'])
-def test_supervisor_refusal_only_attributes_a_stable_published_birth(monkeypatch, churn):
+def test_supervisor_refusal_only_attributes_a_stable_published_birth(monkeypatch, churn, released_device_data):
+    released_device_data()
     # One synthetic tokenless command, no real process selection or signals.
     pid = 72
     path = paths.get_runtime_pid_path()
@@ -294,7 +295,7 @@ def test_active_job_waits_for_known_retiree_not_a_respawning_source(monkeypatch,
 
 
 @pytest.mark.parametrize('shipping,paired,ready', [(True, False, True), (True, False, False), (True, True, True), (False, False, True)])
-def test_service_only_restart_promotes_only_when_owed_and_never_races_ui(monkeypatch, shipping, paired, ready):
+def test_service_only_restart_promotes_only_when_owed_and_never_races_ui(monkeypatch, shipping, paired, ready, released_device_data):
     from core import device_channel_release
     from core.services import settings
     from vibe import desktop_backends, install_generations, restart_supervisor as supervisor
@@ -303,9 +304,11 @@ def test_service_only_restart_promotes_only_when_owed_and_never_races_ui(monkeyp
     # readiness observations. No port, live UI, installed runtime or host scan.
     events = []
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', shipping)
-    def phase():
-        assert shipping, 'OFF must not probe'
-        return 'paired' if paired else 'main'
+    if shipping and not paired:
+        released_device_data()
+    def phase(*, budget_seconds):
+        assert shipping and budget_seconds == 0
+        return 'paired' if paired else 'predecessor'
     monkeypatch.setattr(handoff, 'cut_state', phase)
     g = handoff.processes.Generation(71, 'released', 'ui')
     monkeypatch.setattr(handoff, 'stopped_generations', lambda: events.append('select') or {g})
@@ -677,12 +680,13 @@ def test_local_start_reason_distinguishes_conflict_from_a_previous_process(monke
     assert shown['reason'] == reason
 
 
-def test_repeated_owed_restart_requests_join_one_job_but_not_a_different_target(monkeypatch, tmp_path):
+def test_repeated_owed_restart_requests_join_one_job_but_not_a_different_target(monkeypatch, tmp_path, released_device_data):
     from core import device_channel_release
     from vibe import restart_supervisor as supervisor
 
     monkeypatch.setenv('AVIBE_HOME', str(tmp_path/'instance'))
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    released_device_data()
     monkeypatch.setattr(supervisor, 'outside_desktop_session', lambda: False)
     monkeypatch.setattr(supervisor, '_read_recorded_pid', lambda: None)
     monkeypatch.setattr(supervisor, 'get_restart_environment', lambda **_: {})
