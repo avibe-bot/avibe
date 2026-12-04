@@ -80,6 +80,48 @@ def test_empty_move_or_guarded_start(tmp_path, monkeypatch, layout):
 
 
 @pytest.mark.no_sqlite_template
+def test_start_resumes_empty_main_with_stale_pair_directory(tmp_path, monkeypatch):
+    import main
+    from storage import device_cutover as cut
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'home'))
+    config = V2Config.default()
+    config.save()
+    registry = paths.get_sqlite_state_path()
+
+    def start():
+        try:
+            with main._shipping_preparation() as prepare:
+                prepare(config)
+        finally:
+            if runtime.current_process_owns_service_instance():
+                runtime.release_service_instance_lock()
+
+    class Interrupted(BaseException):
+        pass
+
+    def interrupt(binding, sealed):
+        record, *_ = sealed
+        assert record['phase'] == 'main' and record['empty_move']
+        directory = registry.parent / 'mobile' / ('.pair-' + record['cut'] + '-interrupted')
+        directory.mkdir(mode=0o700, parents=True)
+        (directory / 'manifest').write_bytes(b'incomplete')
+        raise Interrupted
+
+    with monkeypatch.context() as stopped:
+        stopped.setattr(device_empty_move, 'finish_empty', interrupt)
+        with pytest.raises(Interrupted):
+            start()
+    with closing(sqlite3.connect(registry)) as db:
+        record = cut._phase(db)
+        assert record['phase'] == 'main' and record['empty_move']
+    start()
+    assert handoff.cut_state() == 'paired'
+    with closing(sqlite3.connect(registry)) as db:
+        assert cut._phase(db)['cut'] == record['cut']
+
+
+@pytest.mark.no_sqlite_template
 @pytest.mark.parametrize('edge', ['interrupted-main', 'interrupted-sealed', 'late-health'])
 @pytest.mark.parametrize('retained', [False, True], ids=['exclusive', 'retained'])
 def test_empty_move_after_writer_commit(tmp_path, monkeypatch, edge, retained, tagged_device_seed):

@@ -384,6 +384,24 @@ def test_unrelated_complete_argv_does_not_inspect_the_filesystem(monkeypatch, ar
     assert inventory._observe(37, {37}, None, 'user') is None
 
 
+@pytest.mark.parametrize('age, recent', [(1, True), (10, False)])
+def test_windows_entry_uses_pinned_change_time_not_path_creation(tmp_path, monkeypatch, age, recent):
+    from core.agent_core.tools import windows_files
+    entry = tmp_path / 'main.py'
+    entry.touch()
+    born = entry.stat().st_ctime + 100
+    proc = SimpleNamespace(create_time=lambda: born)
+    monkeypatch.setattr(inventory, 'os', SimpleNamespace(name='nt', fstat=os.fstat,
+                                                         path=os.path, close=os.close))
+    monkeypatch.setattr(windows_files, 'open_attributes', lambda path: os.open(path, os.O_RDONLY))
+    monkeypatch.setattr(windows_files, 'change_time_ns', lambda fd: int((born - age) * 1e9))
+    if recent:
+        with pytest.raises(inventory._RecentFile):
+            inventory._entry_file(proc, entry)
+    else:
+        assert inventory._entry_file(proc, entry) == entry
+
+
 @pytest.mark.parametrize('age, older', [(-.1, False), (.001, False), (4.0, False), (4.01, True)])
 def test_path_order_at_birth_clock_boundary(tmp_path, age, older):
     # Independent clocks: a later mutation can be stamped just BEFORE the

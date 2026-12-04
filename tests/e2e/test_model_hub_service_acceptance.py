@@ -117,7 +117,8 @@ def _upstream(**config: Any) -> Iterator[_Upstream]:
 class _Service:
     """The installed ``vibe`` against one isolated home, and its Web UI API."""
 
-    def __init__(self, home: Path, port: int) -> None:
+    def __init__(self, home: Path, port: int, *, interpreter: str = sys.executable) -> None:
+        self.interpreter = interpreter
         # Every subprocess runs from here, so it must exist before the first one.
         home.mkdir(parents=True, exist_ok=True)
         self.home = home
@@ -177,7 +178,7 @@ class _Service:
         """Run this interpreter outside the checkout, so it imports the installed package."""
 
         result = subprocess.run(
-            [sys.executable, *args],
+            [self.interpreter, *args],
             cwd=self.home,
             env=self.env,
             capture_output=True,
@@ -456,6 +457,54 @@ def _turn(service: _Service, agent: str) -> dict[str, Any]:
         "--message", "Reply with the upstream's answer.", timeout=_TURN_SECONDS + 60,
     )
     return json.loads(result.stdout)["run"]
+
+
+def test_published_3211_home_starts_restarts_and_answers_after_upgrade(tmp_path) -> None:
+    import sqlite3
+
+    if os.name != 'nt':
+        pytest.skip('installed Windows wheel upgrade')
+    wheel = Path(os.environ['AVIBE_ACCEPTANCE_WHEEL']).resolve(strict=True)
+    env_dir = tmp_path / 'venv'
+    subprocess.run([sys.executable, '-m', 'venv', str(env_dir)], check=True)
+    python = env_dir / 'Scripts' / 'python.exe'
+    service = _Service(tmp_path / 'home', _free_port(), interpreter=str(python))
+    service.env.update(HOME=str(service.home), VIRTUAL_ENV=str(env_dir),
+                       PATH=str(python.parent) + os.pathsep + service.env['PATH'])
+    service.python('-m', 'pip', 'install', '--only-binary=avibe-os', 'avibe-os==3.2.11')
+    service.seed_config()
+    try:
+        service.vibe('start', '--no-open-browser')
+        service.wait_ready()
+        service.vibe('stop')
+        assert not any(_process_is(entry) for entry in service._started)
+        service.python('-m', 'pip', 'install', '--force-reinstall', '--no-deps', str(wheel))
+        service.python('-m', 'pip', 'install', str(wheel))  # reconcile any new dependencies
+        service.seed_packaged_archive()
+        service.vibe('start', '--no-open-browser')
+        service.wait_ready()
+        service.vibe('restart')
+        service.wait_ready()
+        assert service.ok('GET', '/api/version')['device_channel'] == 1
+        registry = service.avibe_home / 'state' / 'vibe.sqlite'
+        with contextlib.closing(sqlite3.connect(registry.as_uri() + '?mode=ro', uri=True)) as db:
+            assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0107',)]
+            receipt, = db.execute("SELECT value_json FROM state_meta WHERE key='device.storage.cut.v1'").fetchone()
+            assert json.loads(receipt)['phase'] == 'paired'
+        with _upstream(protocol='openai_chat', models=[_CHAT_MODEL], required_api_key=_CHAT_KEY) as chat:
+            service.ok('POST', '/api/models/runtime/start', timeout=_ENGINE_START_SECONDS)
+            service.healthy_engine()
+            source = service.ok('POST', '/api/models/sources', {
+                'kind': 'api_key', 'vendor': 'custom', 'display_name': 'Upgrade Chat',
+                'base_url': f'{chat.url}/v1', 'key': _CHAT_KEY, 'protocol': 'openai_chat',
+            }, timeout=120)['source']
+            _route(service, 'vibey', _VIBEY_MODEL, source['id'], _CHAT_MODEL)
+            turn = _turn(service, 'vibey')
+            assert turn['status'] == 'succeeded' and _REPLY in (turn.get('result_text') or ''), turn
+            assert any(request['path'] == '/v1/chat/completions' for request in chat.requests())
+    finally:
+        service.stop()
+        service.close()
 
 
 def test_fresh_install_serves_vibey_and_claude_through_the_hub_and_reaps_an_orphaned_engine(tmp_path) -> None:
