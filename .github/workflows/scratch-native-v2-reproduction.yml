@@ -31,7 +31,20 @@ jobs:
           test "$(go env GOVERSION)" = go1.26.10
           export GOCACHE="$RUNNER_TEMP/repro-go-cache" GOMODCACHE="$RUNNER_TEMP/repro-go-mod"
           test ! -e "$GOCACHE" && test ! -e "$GOMODCACHE" && test ! -e "$RUNNER_TEMP/rebuilt"
-          python3 scripts/build_model_hub_engine.py --candidate --manifest "$MANIFEST" "$RUNNER_TEMP/rebuilt"
+          # Candidate mode takes source inputs, not the measured output fields.
+          # Keep the signed-off manifest intact as the independent comparison oracle.
+          python3 -I - <<'PY'
+          import hashlib, json, os, pathlib
+          m = json.loads(pathlib.Path(os.environ['MANIFEST']).read_bytes())
+          for asset in m['assets']:
+              for key in ('size_bytes', 'sha256', 'binary_sha256'):
+                  del asset[key]
+          data = (json.dumps(m, indent=2) + '\n').encode()
+          if hashlib.sha256(data).hexdigest() != '168d836200d3dafdaf3ad26260d6036f09719e5b4ded2a0816f60f8578b03165':
+              raise SystemExit('source-only generator input digest mismatch')
+          (pathlib.Path(os.environ['RUNNER_TEMP']) / 'repro-input.json').write_bytes(data)
+          PY
+          python3 scripts/build_model_hub_engine.py --candidate --manifest "$RUNNER_TEMP/repro-input.json" "$RUNNER_TEMP/rebuilt"
       - name: Compare six physical archives and their executables
         shell: bash
         run: |
