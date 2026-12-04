@@ -1834,7 +1834,10 @@ def test_web_fetch_runtime_verifies_every_python_in_its_own_interpreter(tmp_path
             "--no-binary claude-agent-sdk --no-binary http-ece -r fetch-requirements.txt"
         ) == 1
         assert log.count(f"uv pip install --system --python {interpreter} --no-deps dist/avibe_os-1-py3-none-any.whl") == 1
-        assert log.count(f"uv pip install --system --python {interpreter} pytest pytest-asyncio jsonschema") == 1
+        assert log.count(
+            f"uv pip install --system --python {interpreter} "
+            "-c fetch-requirements.txt -c dev-constraints.txt pytest pytest-asyncio jsonschema"
+        ) == 1
         named = f"::error::web-fetch-runtime failed on Python {version}" in result.stdout
         assert named == (version in failing)
     if failing:
@@ -2365,3 +2368,89 @@ def test_desktop_shell_runs_main_flow_smoke_on_both_platforms_and_fails_closed(t
     assert (staged / "src-tauri/src/updater.rs").read_bytes() != prod_updater_before
     assert "../tests/dsmoke/mod.rs" in (staged / "src-tauri/src/lib.rs").read_text(encoding="utf-8")
     assert "../tests/dsmoke/updater_loopback.rs" in (staged / "src-tauri/src/updater.rs").read_text(encoding="utf-8")
+
+
+def test_ci_checkout_installs_constrain_runtime_and_dev_dependencies() -> None:
+    """Every CI job installing this checkout for tests must constrain dependencies to the project lock.
+
+    Unlocked `uv pip install -e . --group dev` resolved live PyPI (e.g. FastAPI 0.165.1 +
+    opentelemetry-api 1.46.0) and broke required 3.12/3.15/Windows test legs. Release-proof
+    workflows (`publish.yml`, `release_ai.yml`) remain explicitly outside this CI/tests guard.
+    """
+    release_proof_allowlist = {"publish.yml", "release_ai.yml"}
+    editable_jobs: set[tuple[str, str]] = set()
+    wheel_test_jobs: set[tuple[str, str]] = set()
+
+    for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+        workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+        for job_name, job in (workflow.get("jobs") or {}).items():
+            steps = job.get("steps") or []
+            job_commands = "\n".join(step.get("run", "") for step in steps if isinstance(step, dict))
+            for step in steps:
+                if not isinstance(step, dict):
+                    continue
+                run = step.get("run", "")
+                if not run:
+                    continue
+                # Catch any unlocked `pip install -e .` outside release-proof workflows.
+                if re.search(r"\bpip\s+install\b[^\n]*\s-e\s+\.", run) and "uv pip install" not in run:
+                    assert path.name in release_proof_allowlist, f"Unlocked pip editable install in {path.name}:{job_name}"
+                # Every `uv pip install ... -e .` must reuse vibe/dependency_constraints.txt,
+                # and also lock `--group dev` via frozen uv export when installing dev deps.
+                if re.search(r"\buv\s+pip\s+install\b[^\n]*\s-e\s+\.", run):
+                    editable_jobs.add((path.name, job_name))
+                    assert "-c vibe/dependency_constraints.txt" in run, (
+                        f"{path.name}:{job_name} editable install missing -c vibe/dependency_constraints.txt"
+                    )
+                    if "--group dev" in run:
+                        assert "uv export --frozen --only-group dev" in run, (
+                            f"{path.name}:{job_name} editable dev install missing frozen dev-group export"
+                        )
+                        assert re.search(r"-c\s+(\"[^\"]*dev-constraints\.txt\"|\$devConstraints)", run), (
+                            f"{path.name}:{job_name} editable dev install missing -c dev-constraints"
+                        )
+                    if "$LASTEXITCODE" in run or "$env:" in run:
+                        assert "if ($LASTEXITCODE -ne 0)" in run, (
+                            f"{path.name}:{job_name} PowerShell install must check $LASTEXITCODE"
+                        )
+                # Jobs installing this checkout's built wheel alongside pytest/dev packages
+                # must constrain those test dependencies from the frozen dev-group export.
+                if re.search(r"\b(?:uv\s+pip\s+install|pip\s+install)\b[^\n]*(?:dist/\*\.whl|\$wheel)[^\n]*\bpytest\b", run):
+                    wheel_test_jobs.add((path.name, job_name))
+                    assert "uv export --frozen --only-group dev" in job_commands, (
+                        f"{path.name}:{job_name} wheel+pytest install missing frozen dev-group export"
+                    )
+                    if "uv pip install" not in run:
+                        assert "--no-hashes" in job_commands, (
+                            f"{path.name}:{job_name} pip -c install must export --no-hashes to avoid global require-hashes"
+                        )
+                        assert re.search(r"-m\s+pip\s+install\s+-c\s+\$devConstraints\b", run), (
+                            f"{path.name}:{job_name} pip wheel+pytest install missing -c $devConstraints"
+                        )
+                        assert "if ($LASTEXITCODE -ne 0)" in run, (
+                            f"{path.name}:{job_name} PowerShell pip install must check $LASTEXITCODE"
+                        )
+                    else:
+                        assert re.search(r"-c\s+\"[^\"]*dev-constraints\.txt\"", run), (
+                            f"{path.name}:{job_name} uv wheel+pytest install missing -c dev-constraints"
+                        )
+
+    assert {
+        ("lint.yml", "unit-test-shards"),
+        ("lint.yml", "model-hub-hosted-wire"),
+        ("lint.yml", "scenario-evidence"),
+        ("lint.yml", "migration-release-guard"),
+        ("lint.yml", "windows-agent"),
+        ("model-hub-e2e.yml", "model-hub-e2e-wire-mock"),
+        ("model-hub-e2e.yml", "model-hub-e2e-remaining"),
+        ("model-hub-e2e.yml", "model-hub-e2e"),
+        ("model-hub-engine-channel-contract.yml", "published-verifier"),
+        ("model-hub-engine-channel-contract.yml", "smoke-harness"),
+        ("model-hub-engine-qualification.yml", "platform-smoke"),
+        ("model-hub-engine-qualification.yml", "hosted-wire"),
+    } <= editable_jobs
+    assert {
+        ("lint.yml", "install-upgrade-shards"),
+        ("lint.yml", "windows-model-hub"),
+        ("lint.yml", "windows-control-ipc"),
+    } <= wheel_test_jobs
