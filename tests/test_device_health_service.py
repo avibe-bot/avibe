@@ -18,6 +18,20 @@ def invocation():
     return devices.invocation()
 
 
+def test_never_paired_instance_does_not_advertise_history_or_return_days(fresh_paired_home):
+    from tests.test_instance_device_registry import listing
+    from vibe import ui_server
+
+    config = V2Config.default()
+    assert not config.remote_access.vibe_cloud.is_runtime_paired()
+    config.save()
+    page = listing(ui_server.app.test_client(), 'http://127.0.0.1:5123')
+    assert page['health_history'] is False
+    with pytest.raises(MobileError, match='instance_not_eligible') as refused:
+        devices.health_read(invocation(), ['steps'], period='today')
+    assert refused.value.status == 403
+
+
 def values(store):
     with store.transaction(read_only=True) as db:
         return [tuple(r) for r in db.execute('SELECT device_id,day,item FROM health_days ORDER BY device_id,day')]
