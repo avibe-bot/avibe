@@ -2370,70 +2370,301 @@ def test_desktop_shell_runs_main_flow_smoke_on_both_platforms_and_fails_closed(t
     assert "../tests/dsmoke/updater_loopback.rs" in (staged / "src-tauri/src/updater.rs").read_text(encoding="utf-8")
 
 
-def test_ci_checkout_installs_constrain_runtime_and_dev_dependencies() -> None:
+def _flag_values(argv: list[str], short_flag: str, long_flag: str) -> list[str]:
+    values: list[str] = []
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        if token in (short_flag, long_flag) and index + 1 < len(argv):
+            values.append(argv[index + 1])
+            index += 2
+            continue
+        if token.startswith(f"{long_flag}="):
+            values.append(token.split("=", 1)[1])
+        index += 1
+    return values
+
+
+def _normalize_tool_call(record: dict) -> tuple[str, list[str]] | None:
+    tool = record["tool"]
+    argv = record["argv"]
+    if tool == "uv":
+        return ("uv", argv)
+    if tool == "python" and len(argv) >= 2 and argv[0] == "-m" and argv[1] in ("uv", "pip"):
+        return (argv[1], argv[2:])
+    return None
+
+
+def _is_powershell_step(job: dict, step: dict) -> bool:
+    shell = step.get("shell")
+    if shell:
+        return shell in ("pwsh", "powershell")
+    runs_on = str(job.get("runs-on", "")).lower()
+    if "windows" in runs_on:
+        return True
+    matrix = json.dumps(job.get("strategy", {})).lower()
+    return "windows" in matrix and "runs-on" in job and "${{" in runs_on
+
+
+def _is_uv_bootstrap_pip_install(argv: list[str]) -> bool:
+    return argv[:1] == ["install"] and any(arg.startswith("uv==") for arg in argv[1:])
+
+
+def _verify_recorded_install_calls(
+    calls: list[dict],
+    *,
+    sandbox: Path,
+    expect_editable: bool,
+    expect_dev: bool,
+    expect_pip_wheel: bool,
+    label: str,
+) -> None:
+    normalized = [item for record in calls if (item := _normalize_tool_call(record)) is not None]
+    exports: list[tuple[list[str], Path]] = []
+    install_call: tuple[str, list[str]] | None = None
+
+    for tool, argv in normalized:
+        if tool == "uv" and argv[:1] == ["export"]:
+            outputs = _flag_values(argv, "-o", "--output-file")
+            assert outputs, f"{label}: uv export must write to an output file"
+            output_path = (sandbox / outputs[-1]).resolve()
+            assert output_path.is_file(), f"{label}: uv export output {output_path} was not created"
+            exports.append((argv, output_path))
+        elif (tool == "uv" and argv[:2] == ["pip", "install"]) or (
+            tool == "pip" and argv[:1] == ["install"] and (expect_pip_wheel or "-e" in argv)
+            and not _is_uv_bootstrap_pip_install(argv)
+        ):
+            install_call = (tool, argv)
+            break
+
+    assert install_call is not None, f"{label}: expected install command in {normalized!r}"
+    install_tool, install_argv = install_call
+    constraints = {(sandbox / value).resolve() for value in _flag_values(install_argv, "-c", "--constraint")}
+
+    if expect_editable:
+        runtime_constraints = (sandbox / "vibe/dependency_constraints.txt").resolve()
+        assert runtime_constraints in constraints, (
+            f"{label}: editable install must constrain runtime deps with vibe/dependency_constraints.txt; got {constraints}"
+        )
+
+    if expect_dev:
+        matching_exports = [
+            (argv, path)
+            for argv, path in exports
+            if "--frozen" in argv
+            and (("--only-group" in argv and "dev" in _flag_values(argv, "", "--only-group")) or "--only-group=dev" in argv)
+            and path in constraints
+        ]
+        assert matching_exports, (
+            f"{label}: install must receive a frozen dev-group export via -c/--constraint; "
+            f"exports={exports!r}, constraints={constraints!r}"
+        )
+        if install_tool == "pip":
+            assert any("--no-hashes" in argv for argv, _ in matching_exports), (
+                f"{label}: pip -c install must export --no-hashes to avoid triggering global --require-hashes"
+            )
+
+
+def _verify_powershell_dataflow_fallback(
+    run: str,
+    *,
+    expect_editable: bool,
+    expect_dev: bool,
+    expect_pip_wheel: bool,
+    label: str,
+) -> None:
+    """Identifier- and flag-order-agnostic fallback when pwsh is not installed locally."""
+    lines = [line.strip() for line in run.splitlines() if line.strip() and not line.strip().startswith("#")]
+    export_idx: int | None = None
+    export_tokens: list[str] = []
+    install_idx: int | None = None
+    install_tokens: list[str] = []
+
+    for idx, line in enumerate(lines):
+        tokens = [tok.strip("'\"") for tok in line.split()]
+        if "uv" in tokens and "export" in tokens and export_idx is None:
+            export_idx = idx
+            export_tokens = tokens
+        elif (
+            ("uv" in tokens and "pip" in tokens and "install" in tokens)
+            or ("pip" in tokens and "install" in tokens and not any(tok.startswith("uv==") for tok in tokens))
+        ):
+            install_idx = idx
+            install_tokens = tokens
+
+    assert install_idx is not None, f"{label}: missing install command"
+    install_constraints = _flag_values(install_tokens, "-c", "--constraint")
+    if expect_editable:
+        assert "vibe/dependency_constraints.txt" in install_constraints, (
+            f"{label}: editable install must constrain runtime deps with vibe/dependency_constraints.txt"
+        )
+    if expect_dev:
+        assert export_idx is not None and export_idx < install_idx, (
+            f"{label}: missing frozen dev-group uv export before install"
+        )
+        assert "--frozen" in export_tokens and (
+            "dev" in _flag_values(export_tokens, "", "--only-group") or "--only-group=dev" in export_tokens
+        ), f"{label}: uv export must use --frozen --only-group dev"
+        outputs = _flag_values(export_tokens, "-o", "--output-file")
+        assert outputs, f"{label}: uv export must pass --output-file"
+        if expect_pip_wheel:
+            assert "--no-hashes" in export_tokens, (
+                f"{label}: pip -c install must export --no-hashes to avoid triggering global --require-hashes"
+            )
+        assert outputs[-1] in install_constraints, (
+            f"{label}: install must pass the exported dev constraints ({outputs[-1]}) via -c/--constraint"
+        )
+        between = "\n".join(lines[export_idx + 1 : install_idx])
+        assert "$LASTEXITCODE" in between, f"{label}: PowerShell step must fail closed on export error"
+
+
+def test_ci_checkout_installs_constrain_runtime_and_dev_dependencies(tmp_path: Path) -> None:
     """Every CI job installing this checkout for tests must constrain dependencies to the project lock.
 
-    Unlocked `uv pip install -e . --group dev` resolved live PyPI (e.g. FastAPI 0.165.1 +
-    opentelemetry-api 1.46.0) and broke required 3.12/3.15/Windows test legs. Release-proof
-    workflows (`publish.yml`, `release_ai.yml`) remain explicitly outside this CI/tests guard.
+    Executes the actual workflow install steps against hermetic stub tools (bash everywhere,
+    and pwsh wherever available) so the contract checks resolved constraint behavior without
+    pinning local shell variable names or filenames. Release-proof workflows (`publish.yml`,
+    `release_ai.yml`) remain explicitly outside this CI/tests guard.
     """
     release_proof_allowlist = {"publish.yml", "release_ai.yml"}
     editable_jobs: set[tuple[str, str]] = set()
     wheel_test_jobs: set[tuple[str, str]] = set()
 
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub_code = (
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, sys\n"
+        "tool = pathlib.Path(sys.argv[0]).name\n"
+        "argv = sys.argv[1:]\n"
+        "with open(os.environ['STUB_CALLS'], 'a', encoding='utf-8') as stream:\n"
+        "    stream.write(json.dumps({'tool': tool, 'argv': argv}) + '\\n')\n"
+        "is_export = (tool == 'uv' and argv[:1] == ['export']) or (tool == 'python' and argv[:3] == ['-m', 'uv', 'export'])\n"
+        "if is_export:\n"
+        "    if os.environ.get('STUB_FAIL_EXPORT') == '1':\n"
+        "        sys.exit(17)\n"
+        "    for idx, tok in enumerate(argv):\n"
+        "        out = None\n"
+        "        if tok in ('-o', '--output-file') and idx + 1 < len(argv):\n"
+        "            out = argv[idx + 1]\n"
+        "        elif tok.startswith('--output-file='):\n"
+        "            out = tok.split('=', 1)[1]\n"
+        "        if out:\n"
+        "            target = pathlib.Path(out)\n"
+        "            target.parent.mkdir(parents=True, exist_ok=True)\n"
+        "            target.write_text('# stub constraints\\n', encoding='utf-8')\n"
+    )
+    for name in ("uv", "python", "python3"):
+        stub = bin_dir / name
+        stub.write_text(stub_code, encoding="utf-8")
+        stub.chmod(0o755)
+
+    pwsh_bin = shutil.which("pwsh")
+    case_index = 0
+
     for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
         workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
         for job_name, job in (workflow.get("jobs") or {}).items():
-            steps = job.get("steps") or []
-            job_commands = "\n".join(step.get("run", "") for step in steps if isinstance(step, dict))
-            for step in steps:
+            for step in job.get("steps") or []:
                 if not isinstance(step, dict):
                     continue
                 run = step.get("run", "")
                 if not run:
                     continue
-                # Catch any unlocked `pip install -e .` outside release-proof workflows.
                 if re.search(r"\bpip\s+install\b[^\n]*\s-e\s+\.", run) and "uv pip install" not in run:
                     assert path.name in release_proof_allowlist, f"Unlocked pip editable install in {path.name}:{job_name}"
-                # Every `uv pip install ... -e .` must reuse vibe/dependency_constraints.txt,
-                # and also lock `--group dev` via frozen uv export when installing dev deps.
-                if re.search(r"\buv\s+pip\s+install\b[^\n]*\s-e\s+\.", run):
+
+                is_editable = bool(re.search(r"\buv\s+pip\s+install\b[^\n]*\s-e\s+\.", run))
+                is_wheel_test = bool(
+                    re.search(r"\b(?:uv\s+pip\s+install|pip\s+install)\b[^\n]*(?:dist/\*\.whl|\$wheel)[^\n]*\bpytest\b", run)
+                )
+                if not is_editable and not is_wheel_test:
+                    continue
+
+                if is_editable:
                     editable_jobs.add((path.name, job_name))
-                    assert "-c vibe/dependency_constraints.txt" in run, (
-                        f"{path.name}:{job_name} editable install missing -c vibe/dependency_constraints.txt"
-                    )
-                    if "--group dev" in run:
-                        assert "uv export --frozen --only-group dev" in run, (
-                            f"{path.name}:{job_name} editable dev install missing frozen dev-group export"
-                        )
-                        assert re.search(r"-c\s+(\"[^\"]*dev-constraints\.txt\"|\$devConstraints)", run), (
-                            f"{path.name}:{job_name} editable dev install missing -c dev-constraints"
-                        )
-                    if "$LASTEXITCODE" in run or "$env:" in run:
-                        assert "if ($LASTEXITCODE -ne 0)" in run, (
-                            f"{path.name}:{job_name} PowerShell install must check $LASTEXITCODE"
-                        )
-                # Jobs installing this checkout's built wheel alongside pytest/dev packages
-                # must constrain those test dependencies from the frozen dev-group export.
-                if re.search(r"\b(?:uv\s+pip\s+install|pip\s+install)\b[^\n]*(?:dist/\*\.whl|\$wheel)[^\n]*\bpytest\b", run):
+                if is_wheel_test:
                     wheel_test_jobs.add((path.name, job_name))
-                    assert "uv export --frozen --only-group dev" in job_commands, (
-                        f"{path.name}:{job_name} wheel+pytest install missing frozen dev-group export"
+
+                expect_dev = ("--group dev" in run) or is_wheel_test
+                expect_pip_wheel = is_wheel_test and "uv pip install" not in run
+                is_pwsh = _is_powershell_step(job, step)
+                label = f"{path.name}:{job_name}"
+
+                if is_pwsh and (os.name != "posix" or not pwsh_bin):
+                    _verify_powershell_dataflow_fallback(
+                        run,
+                        expect_editable=is_editable,
+                        expect_dev=expect_dev,
+                        expect_pip_wheel=expect_pip_wheel,
+                        label=label,
                     )
-                    if "uv pip install" not in run:
-                        assert "--no-hashes" in job_commands, (
-                            f"{path.name}:{job_name} pip -c install must export --no-hashes to avoid global require-hashes"
+                    continue
+
+                if os.name != "posix":
+                    continue
+
+                scripts = [run]
+                expr = "${{ runner.os == 'Linux' && '--only-binary lxml' || '' }}"
+                if expr in run:
+                    scripts = [run.replace(expr, "--only-binary lxml"), run.replace(expr, "")]
+
+                for script in scripts:
+                    case_index += 1
+                    sandbox = tmp_path / f"case-{case_index}"
+                    (sandbox / "vibe").mkdir(parents=True)
+                    (sandbox / "vibe/dependency_constraints.txt").write_text("# runtime\n", encoding="utf-8")
+                    (sandbox / "dist").mkdir()
+                    (sandbox / "dist/avibe_os-3.0.99rc1-py3-none-any.whl").write_bytes(b"wheel")
+                    runner_temp = sandbox / "runner-temp"
+                    runner_temp.mkdir()
+                    calls_file = sandbox / "calls.jsonl"
+                    env = {
+                        **os.environ,
+                        "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                        "RUNNER_TEMP": str(runner_temp),
+                        "AVIBE_CI_PYTHON": str(bin_dir / "python"),
+                        "STUB_CALLS": str(calls_file),
+                    }
+                    cmd = (
+                        [pwsh_bin, "-NoProfile", "-NonInteractive", "-Command", script]
+                        if is_pwsh
+                        else ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script]
+                    )
+                    result = subprocess.run(cmd, cwd=sandbox, env=env, capture_output=True, text=True, check=False)
+                    assert result.returncode == 0, f"{label} failed: {result.stdout}\n{result.stderr}"
+                    calls = [json.loads(line) for line in calls_file.read_text(encoding="utf-8").splitlines()]
+                    _verify_recorded_install_calls(
+                        calls,
+                        sandbox=sandbox,
+                        expect_editable=is_editable,
+                        expect_dev=expect_dev,
+                        expect_pip_wheel=expect_pip_wheel,
+                        label=label,
+                    )
+
+                    if expect_dev:
+                        fail_calls_file = sandbox / "fail-calls.jsonl"
+                        fail_result = subprocess.run(
+                            cmd,
+                            cwd=sandbox,
+                            env={**env, "STUB_CALLS": str(fail_calls_file), "STUB_FAIL_EXPORT": "1"},
+                            capture_output=True,
+                            text=True,
+                            check=False,
                         )
-                        assert re.search(r"-m\s+pip\s+install\s+-c\s+\$devConstraints\b", run), (
-                            f"{path.name}:{job_name} pip wheel+pytest install missing -c $devConstraints"
-                        )
-                        assert "if ($LASTEXITCODE -ne 0)" in run, (
-                            f"{path.name}:{job_name} PowerShell pip install must check $LASTEXITCODE"
-                        )
-                    else:
-                        assert re.search(r"-c\s+\"[^\"]*dev-constraints\.txt\"", run), (
-                            f"{path.name}:{job_name} uv wheel+pytest install missing -c dev-constraints"
-                        )
+                        assert fail_result.returncode != 0, f"{label}: failed uv export must abort install"
+                        fail_calls = [
+                            _normalize_tool_call(json.loads(line))
+                            for line in fail_calls_file.read_text(encoding="utf-8").splitlines()
+                        ]
+                        assert not any(
+                            item and (
+                                (item[0] == "uv" and item[1][:2] == ["pip", "install"])
+                                or (item[0] == "pip" and item[1][:1] == ["install"] and not _is_uv_bootstrap_pip_install(item[1]))
+                            )
+                            for item in fail_calls
+                        ), f"{label}: install ran despite failed uv export: {fail_calls!r}"
 
     assert {
         ("lint.yml", "unit-test-shards"),
