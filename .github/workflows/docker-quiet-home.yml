@@ -4,6 +4,16 @@ name: Docker quiet home
 # holds no phone and no Health day), twice, must read device_channel 1 without a restart. Run it on a branch
 # that changes scripts/docker-entrypoint.sh, the Dockerfile or the start order.
 on:
+  pull_request:
+    paths:
+      - scripts/docker-entrypoint.sh
+      - Dockerfile
+      - .dockerignore
+      - scripts/docker_quiet_home_seed.py
+      - scripts/docker_quiet_home_evidence.sh
+      - vibe/docker_start.py
+      - vibe/device_cutover_handoff.py
+      - .github/workflows/docker-quiet-home.yml
   workflow_dispatch:
     inputs:
       ref:
@@ -14,6 +24,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   quiet-home:
