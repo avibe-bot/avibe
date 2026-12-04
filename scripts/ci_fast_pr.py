@@ -104,6 +104,10 @@ def selected(scope: Scope) -> tuple[set[str], set[str]]:
     if 'config/v2_config.py' in paths or 'tests/test_config_snapshots.py' in paths:
         groups = groups | {'windows-config'}
         jobs = jobs | {'windows-model-hub'}
+    if any(p.startswith(('storage/device_', 'vibe/device_cutover'))
+           or p == 'tests/e2e/test_model_hub_service_acceptance.py' for p in paths):
+        groups = groups | {'windows-device-start'}
+        jobs = jobs | {'windows-model-hub'}
     # File semantics and configured ACP process identity both need native Windows proof.
     if any(p in WINDOWS_AGENT_PATHS for p in paths):
         groups = groups | {'windows-file-kinds'}

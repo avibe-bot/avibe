@@ -80,7 +80,7 @@ def test_empty_move_or_guarded_start(tmp_path, monkeypatch, layout):
 
 
 @pytest.mark.no_sqlite_template
-def test_start_resumes_empty_main_with_stale_pair_directory(tmp_path, monkeypatch):
+def test_start_resumes_sealed_empty_move_after_image_refusal(tmp_path, monkeypatch):
     import main
     from storage import device_cutover as cut
 
@@ -97,24 +97,20 @@ def test_start_resumes_empty_main_with_stale_pair_directory(tmp_path, monkeypatc
             if runtime.current_process_owns_service_instance():
                 runtime.release_service_instance_lock()
 
-    class Interrupted(BaseException):
-        pass
+    def refuse(**_):
+        raise cut.CutoverNotReady('Historical device evidence could not be verified.')
 
-    def interrupt(binding, sealed):
-        record, *_ = sealed
-        assert record['phase'] == 'main' and record['empty_move']
-        directory = registry.parent / 'mobile' / ('.pair-' + record['cut'] + '-interrupted')
-        directory.mkdir(mode=0o700, parents=True)
-        (directory / 'manifest').write_bytes(b'incomplete')
-        raise Interrupted
-
-    with monkeypatch.context() as stopped:
-        stopped.setattr(device_empty_move, 'finish_empty', interrupt)
-        with pytest.raises(Interrupted):
+    with monkeypatch.context() as broken:
+        broken.setattr(cut, 'open_verified_image', refuse)
+        with pytest.raises(cut.CutoverNotReady):
             start()
     with closing(sqlite3.connect(registry)) as db:
         record = cut._phase(db)
-        assert record['phase'] == 'main' and record['empty_move']
+    assert record['phase'] == 'sealed' and record['empty_move'] and record['file'] is None
+    assert 'manifest' not in record and record['stage'].startswith('.pair-' + record['cut'] + '-')
+    mobile = registry.parent / 'mobile'
+    assert {p.name for p in (mobile / record['stage']).iterdir()} == {'main.sqlite3', 'manifest'}
+    assert (mobile / 'mobile.sqlite3' / record['cut']).is_file()
     start()
     assert handoff.cut_state() == 'paired'
     with closing(sqlite3.connect(registry)) as db:

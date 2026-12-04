@@ -483,7 +483,22 @@ def test_published_3211_home_starts_restarts_and_answers_after_upgrade(tmp_path)
         service.seed_packaged_archive()
         service.vibe('start', '--no-open-browser')
         service.wait_ready()
+        def running_generation():
+            lock = service.avibe_home / 'runtime' / 'service.lock'
+            record = json.loads(lock.read_text(encoding='utf-8'))
+            pid, token = record.get('pid'), record.get('start_token')
+            if record.get('phase') == 'running' and isinstance(pid, int) and pid > 0 and token:
+                return pid, token
+            return None
+
+        previous = _await(running_generation, what='the upgraded service lock', seconds=120)
         service.vibe('restart')
+
+        def restarted():
+            current = running_generation()
+            return current if current and current[0] != previous[0] and current != previous else None
+
+        _await(restarted, what='a new service PID after restart', seconds=120)
         service.wait_ready()
         assert service.ok('GET', '/api/version')['device_channel'] == 1
         registry = service.avibe_home / 'state' / 'vibe.sqlite'

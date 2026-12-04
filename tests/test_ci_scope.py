@@ -713,6 +713,16 @@ def test_named_files_and_manual_request_select_real_proofs():
     assert selected(scope('tests/test_config_snapshots.py')) == ({'windows-config'}, LINUX | {'windows-model-hub'})
 
 
+@pytest.mark.parametrize('path', ['storage/device_verified_image.py', 'vibe/device_cutover_processes.py',
+                                  'tests/e2e/test_model_hub_service_acceptance.py'])
+def test_device_start_selects_installed_windows_service_proof(path):
+    from scripts.ci_fast_pr import selected
+
+    groups, jobs = selected(scope(path))
+    assert 'windows-device-start' in groups and 'windows-model-hub' in jobs
+    assert 'windows-agent' not in jobs
+
+
 def test_file_tools_and_browser_paths_select_windows_agent_additively():
     from scripts.ci_fast_pr import EXTRA, LINUX, PROOFS, WINDOWS_AGENT_PATHS, selected
 
