@@ -58,6 +58,8 @@ def test_devices_skill_commands_parse_and_stay_thin():
     assert commands
     parser = cli.build_parser()
     for command in commands:
+        if command == "vibe device voicebox":  # named only to say it is not for phones; it is not parsed here
+            continue
         assert parser.parse_args(shlex.split(command)[1:]).command == "device"
     for capability in re.findall(r"`vibe device (\w+) --help`", text):
         assert capability in {"alarm", "reminder", "health"}
@@ -80,14 +82,19 @@ def test_devices_skill_carries_the_literal_sentences_the_prompt_check_asked_for(
         "Ask the user ONE question first",
         "Delete the Health data stored on this Avibe? Your iPhone's own Health records stay.",
         "run it only on a yes",
-        # Only five words are the phone family; the rest of `vibe device` is the optional voice device.
+        # Only five words are the phone family; `voice` is a separate optional hardware entry.
         "For phones use only `list`, `alarm`, `reminder`, `health` and `request`",
-        "(`status`, `pair`, `revoke` and the rest) belong to an optional voice-device plugin and say nothing about "
-        "phones",
+        "`vibe device voicebox` is a separate, optional hardware entry, not for phones",
         # An alarm that `list` does not show.
-        "may have been set outside Avibe: tell them to delete it in Clock or Reminders",
+        "`vibe device alarm list` (or `vibe device reminder list`) does not show, it may have been set outside Avibe: "
+        "tell them to delete it in Clock or Reminders. If it is listed, cancel it with `vibe device alarm cancel ID` "
+        "(or `reminder cancel ID`)",
         # A phone linked on an older version.
-        "connect it again from the Avibe App on the iPhone; the days stored earlier are kept",
+        "open the Avibe App on the iPhone and connect Health again; the days stored earlier are kept. If a "
+        "command's `next` says instead that reconnecting deletes the stored data, follow that `next`: ask the user "
+        "first",
+        # The Mac is offered only where the instance runs on one.
+        "Offer the Mac only if this instance runs on one",
         # The status diagnostic.
         "`health_approved_waiting_for_phone`",
         "open the Avibe App on the iPhone once; do not retry in a loop",

@@ -13,8 +13,7 @@ vibe device list
    can do. Never guess a device or a capability. If a command answers
    `device_required`, ask which device and rerun it with `--device ID`.
 2. For phones use only `list`, `alarm`, `reminder`, `health` and `request`.
-   Other `vibe device` words (`status`, `pair`, `revoke` and the rest)
-   belong to an optional voice-device plugin and say nothing about phones.
+   `vibe device voicebox` is a separate, optional hardware entry, not for phones.
 3. `vibe device alarm --help` (or `reminder`, `health`) lists its commands;
    the `--help` of the command you run says what its output means.
 4. Say it happened only on `state` `done`; otherwise follow `next`. If it
@@ -31,19 +30,23 @@ vibe device list
 8. No iPhone linked: say so, and say how to link one, in the user's language.
    For example: "To set it from here, open the Avibe App on your iPhone, sign
    in and open this instance, then tell me; or I can set it on this MacBook
-   instead."
+   instead." Offer the Mac only if this instance runs on one.
 9. To erase Health data, run `vibe device health disconnect --erase`. It
    deletes the days stored on this Avibe; the iPhone's own Health records
    stay. Ask the user ONE question first, for example "Delete the Health
    data stored on this Avibe? Your iPhone's own Health records stay.", and
    run it only on a yes.
-10. An alarm or reminder the user asks to cancel that `list` does not show
-    may have been set outside Avibe: tell them to delete it in Clock or
-    Reminders.
+10. If the user asks to cancel an alarm or reminder that
+    `vibe device alarm list` (or `vibe device reminder list`) does not show,
+    it may have been set outside Avibe: tell them to delete it in Clock or
+    Reminders. If it is listed, cancel it with `vibe device alarm cancel ID`
+    (or `reminder cancel ID`).
 11. If `vibe device health status` says Health is not connected for a phone
     that used to sync (it was linked on an older version), tell the user to
-    connect it again from the Avibe App on the iPhone; the days stored
-    earlier are kept.
+    open the Avibe App on the iPhone and connect Health again; the days
+    stored earlier are kept. If a command's `next` says instead that
+    reconnecting deletes the stored data, follow that `next`: ask the user
+    first.
 12. `health_approved_waiting_for_phone` in `vibe device health status`:
     Health was approved and the phone has not answered yet. Tell the user to
     open the Avibe App on the iPhone once; do not retry in a loop.

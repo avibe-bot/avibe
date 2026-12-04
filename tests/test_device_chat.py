@@ -318,7 +318,7 @@ async def test_target_configuration_errors_are_explicit_and_never_fallback(contr
         response = await handle_control_request(controller, new_request("device.voice", payload).to_payload())
         assert not response["payload"]["ok"]
         assert response["payload"]["code"] == code
-        assert "vibe device target --bot" in response["payload"]["hint"]
+        assert "vibe device voicebox target --bot" in response["payload"]["hint"]
         assert controller.device_chat.active is None
     assert controller.model_hub_runtime.calls == []
 

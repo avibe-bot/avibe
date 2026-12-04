@@ -436,8 +436,8 @@ def _health_verbs(verbs) -> None:
     disconnect.add_argument(
         "--erase",
         action="store_true",
-        help="Also delete the Health data stored on this instance (the Health app keeps its own). Only when "
-        "the user asks to delete it or confirms that",
+        help="Also delete the Health data stored on this instance (the Health app keeps its own). Ask the user "
+        "one question first, and run it only after they say yes",
     )
 
 
@@ -881,7 +881,10 @@ def next_for_request(capability: Capability | None, request: dict, observer: boo
 
 
 #: For a code this module has no text for; tests/test_cli_device.py fails if a known code lands here.
-GENERIC_ERROR_NEXT = "It did not go through ({code}). Tell the user; do not try another device, capability or a Task."
+GENERIC_ERROR_NEXT = (
+    "It did not go through ({code}). Tell the user in plain words, without the code; do not try another device, "
+    "capability or a Task."
+)
 
 
 def next_for_error(capability: Capability | None, code: str, fields: dict) -> str:
@@ -987,7 +990,7 @@ _LIST_EPILOG = _text(
 def add_device_parser(subparsers) -> None:
     root = subparsers.add_parser(
         "device",
-        help="Linked devices (alarm, reminder, health); other words go to the optional LAN voice device",
+        help="Linked devices: alarm, reminder, health (voicebox: optional voice hardware)",
         description="The devices linked to this instance and what each can do, as in Settings > Devices.",
         epilog=_ROOT_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1269,32 +1272,26 @@ def leaf_paths(parser_class) -> list[tuple[str, ...]]:
     return paths
 
 
-# --- one `vibe device`: the phone-device family above, and the optional LAN voice device (#4221) -------------
+# --- `vibe device`: the phone family, and one second-level entry for the optional voice hardware (#4221) -----
 
-#: The second words that are the phone-device family. Every other word belongs to the optional LAN voice device,
-#: which master dispatches from raw argv (vibe/cli_device.py) with the Owner floor.
-CHANNEL_WORDS = frozenset({"list", "request", *(capability.name for capability in CAPABILITIES)})
+VOICE_WORD = "voicebox"
 
-VOICE_WORDS_LINE = (
-    "pair, target, revoke, enable, disable, stop, status, doctor, history and serve belong to the optional LAN "
-    "voice device and are passed to it; they say nothing about phones."
-)
+VOICE_LINE = "voicebox: optional voice hardware (needs the avibe-device plugin)"
 
 
 def route(argv: list[str]) -> str:
-    """Where ``vibe device ...`` goes: "channel" (the phone family), "help" (bare, -h or --help: the phone
-    family's help and one line about the rest) or "voice" (the optional LAN voice device, as on master).
+    """Where ``vibe device ...`` goes: "voice" (``vibe device voicebox ...``: the optional voice hardware's own
+    entry, with the arguments after ``voicebox``), "help" (bare, -h or --help: the phone family's help and one
+    line for voicebox) or "channel" (the phone family; any other word is the parser's ordinary unknown-command error).
 
     The one place that decides what a bare ``vibe device`` prints."""
 
     if argv[:1] != ["device"]:
         return "channel"
     rest = argv[1:]
-    if rest and rest[0] in CHANNEL_WORDS:
-        return "channel"
-    if rest in ([], ["-h"], ["--help"]):
-        return "help"
-    return "voice"
+    if rest[:1] == [VOICE_WORD]:
+        return "voice"
+    return "help" if rest in ([], ["-h"], ["--help"]) else "channel"
 
 
 def print_device_help() -> None:
@@ -1304,4 +1301,4 @@ def print_device_help() -> None:
     subparsers = root.add_subparsers(dest="command")
     add_device_parser(subparsers)
     subparsers.choices["device"].print_help()
-    print("\n" + VOICE_WORDS_LINE)
+    print("\n" + VOICE_LINE)

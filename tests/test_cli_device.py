@@ -375,33 +375,42 @@ def test_the_old_commands_are_unknown(argv):
     assert exit_info.value.code == 2
 
 
-def test_vibe_device_is_one_command_routed_by_its_second_word(monkeypatch, capsys):
-    """The phone-device words are this family; every other word is the optional LAN voice device (#4221)."""
+def test_vibe_device_voicebox_reaches_the_voice_entry_with_the_arguments_after_voicebox(monkeypatch):
+    """`vibe device voicebox ...` is the optional voice hardware's entry (#4221); nothing else is forwarded to it."""
 
     from vibe import cli_device as voice
 
     forwarded = []
     monkeypatch.setattr(voice, "main", lambda arguments: forwarded.append(arguments) or 0)
-    for argv in (["device", "pair", "--device-id", "x"], ["device", "doctor"], ["device", "status"]):
+    for argv in (["device", "voicebox", "status"], ["device", "voicebox", "pair", "--device-id", "x"], ["device", "voicebox"]):
         monkeypatch.setattr("sys.argv", ["vibe", *argv])
         with pytest.raises(SystemExit) as exit_info:
             cli.main()
         assert exit_info.value.code == 0
-    assert forwarded == [["pair", "--device-id", "x"], ["doctor"], ["status"]]  # `status` is not answered here
+    assert forwarded == [["status"], ["pair", "--device-id", "x"], []]
+    assert cli._CLI_COMMAND_FLOORS[("device",)] == "owner"  # as on master, for the voice entry
     for word in ("list", "alarm", "reminder", "health", "request"):
         assert cli_device.route(["device", word]) == "channel"
-    for words in (["pair"], ["target"], ["revoke"], ["enable"], ["disable"], ["stop"], ["status"], ["doctor"],
-                  ["history"], ["serve"], ["unknown"]):
-        assert cli_device.route(["device", *words]) == "voice", words
+    assert cli_device.route(["device", "voicebox", "status"]) == "voice"
+    assert cli_device.route(["device", "voice"]) == "channel"  # only the one word
     assert [cli_device.route(["device", *words]) for words in ([], ["-h"], ["--help"])] == ["help"] * 3
-    assert cli_device.route(["device", "--help", "x"]) == "voice"
-    service = FakeService(list_devices={"devices": []})
-    _code, body, _ = run(monkeypatch, capsys, "vibe device list", service)
-    assert body["ok"] and len(forwarded) == 3
+
+
+@pytest.mark.parametrize("word", ["status", "pair", "doctor", "serve", "connect", "bogus"])
+def test_any_other_first_level_device_word_is_an_unknown_command(monkeypatch, capsys, word):
+    from vibe import cli_device as voice
+
+    monkeypatch.setattr(voice, "main", lambda arguments: pytest.fail("a first-level word reached the voice entry"))
+    assert cli_device.route(["device", word]) == "channel"
+    monkeypatch.setattr("sys.argv", ["vibe", "device", word])
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main()
+    err = capsys.readouterr().err
+    assert exit_info.value.code == 2 and "invalid choice" in err and "not installed" not in err
 
 
 @pytest.mark.parametrize("words", [[], ["--help"], ["-h"]])
-def test_bare_vibe_device_and_help_show_the_phone_family_first(monkeypatch, capsys, words):
+def test_bare_vibe_device_and_help_show_the_phone_family_then_one_voice_line(monkeypatch, capsys, words):
     forwarded = []
     from vibe import cli_device as voice
 
@@ -411,8 +420,16 @@ def test_bare_vibe_device_and_help_show_the_phone_family_first(monkeypatch, caps
         cli.main()
     out = capsys.readouterr().out
     assert exit_info.value.code == 0 and forwarded == []
-    assert out.index("alarm") < out.index("pair, target, revoke") and "vibe device alarm --help" in out
-    assert out.rstrip().endswith(cli_device.VOICE_WORDS_LINE)
+    assert "vibe device alarm --help" in out and out.index("alarm") < out.index("optional voice hardware")
+    assert out.rstrip().endswith("voicebox: optional voice hardware (needs the avibe-device plugin)")
+
+
+def test_erase_help_agrees_with_the_skill_on_asking_first(capsys):
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["device", "health", "disconnect", "--help"])
+    text = " ".join(capsys.readouterr().out.split())
+    assert "Ask the user one question first, and run it only after they say yes" in text
+    assert "Only when the user asks" not in text
 
 
 def test_health_requests_refused_by_the_service_show_the_refusal_only(monkeypatch, capsys):

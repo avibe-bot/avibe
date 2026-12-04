@@ -14,7 +14,7 @@ is required. Python dependencies are declared in this package's `pyproject.toml`
 
 Build this directory as a normal Python wheel, then install that wheel in the
 same environment as the Avibe wheel. The package has its own
-`avibe-device` entry and the host provides the lazy `vibe device` entry.
+`avibe-device` entry and the host provides the lazy `vibe device voicebox` entry.
 No package has been published by this change. Do not install into
 a running agent environment merely to test it.
 
@@ -132,10 +132,10 @@ Every new conversation repeats the host validation and never selects a fallback.
 To change an existing pairing without rotating its device credential:
 
 ```sh
-vibe device stop
-vibe device target --bot main
-vibe device doctor
-vibe device enable
+vibe device voicebox stop
+vibe device voicebox target --bot main
+vibe device voicebox doctor
+vibe device voicebox enable
 # Run serve explicitly with your LAN address and port.
 ```
 
@@ -177,8 +177,8 @@ The host mints a conversation identity and binds each synchronous answer to
 its request ID. Context contains only this device's current conversation,
 bounded to the last eight exchanges. Shared Web/IM history is not read or
 updated. Full replies remain in owner-private Avibe voice transcripts. Inspect
-those locally with `vibe device history`, then
-`vibe device history --conversation-id <id>`.
+those locally with `vibe device voicebox history`, then
+`vibe device voicebox history --conversation-id <id>`.
 
 This surface can only chat and suggest. It uses the Bot's configured model
 through existing protocol adapters, with no executable Agent loop, tools,

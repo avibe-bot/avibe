@@ -7,7 +7,7 @@ import os
 import aiohttp
 
 
-TARGET_HINT = "Run vibe device target --bot <enabled-bot-handle>, then vibe device doctor. The Bot must use Vibey and have a model."
+TARGET_HINT = "Run vibe device voicebox target --bot <enabled-bot-handle>, then vibe device voicebox doctor. The Bot must use Vibey and have a model."
 TARGET_CODES = {"device_target_missing", "device_target_disabled", "device_target_not_bot",
                 "device_target_backend", "device_target_model", "device_target_invalid"}
 

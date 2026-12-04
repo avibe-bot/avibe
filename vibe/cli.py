@@ -22447,9 +22447,8 @@ def main():
 
         sys.exit(dispatch_health_cli(argv))
     cache_running_vibe_path()
-    # One `vibe device`: the phone-device words (list, alarm, reminder, health, request) parse below; bare and
-    # --help print their help; every other word belongs to the optional LAN voice device, dispatched from raw
-    # argv (#4221).
+    # `vibe device`: the phone-device words (list, alarm, reminder, health, request) parse below; bare and --help
+    # print their help; `vibe device voicebox ...` is the optional voice hardware (#4221), dispatched from raw argv.
     voice_device = False
     if argv[:1] == ["device"]:
         from vibe.cli_device_channel import print_device_help, route
@@ -22486,7 +22485,7 @@ def main():
             except TaskCliError as exc:
                 _print_task_error(exc)
                 sys.exit(1)
-            sys.exit(device_main(argv[1:]))
+            sys.exit(device_main(argv[2:]))
         if argv and argv[0] in _INTERNAL_ACTIVATION_COMMANDS:
             _require_internal_activation_admission(argv[0])
         if argv and argv[0] == "__restart-supervisor":
