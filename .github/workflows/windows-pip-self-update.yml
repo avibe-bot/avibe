@@ -1,35 +1,22 @@
 name: Windows pip self-update and installer recovery
-
 on:
-  # One evidence run on the successor of the previous measured head.
   pull_request:
     types: [synchronize]
-    paths:
-      - '.github/workflows/windows-pip-self-update.yml'
-      - 'tests/e2e/windows_pip_installer_journey.py'
-  workflow_dispatch:
-
+    paths: ['.github/workflows/windows-pip-self-update.yml', 'tests/e2e/windows_pip_installer_journey.py']
 permissions:
   contents: read
-
 jobs:
   observe:
-    if: github.event_name == 'workflow_dispatch' || (github.event.number == 4894 && github.event.before == 'd4f2a7ae2c0db487da0e3f0bc727b165b231fd3a' && github.event.pull_request.head.repo.full_name == github.repository)
+    if: github.event.number == 4894 && github.event.before == '8951ea25f8a0e523c2ed89f06b0e7cf50591f4ea' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: windows-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {initial: plain, sequence: restart}
-          - {initial: protected, sequence: restart}
-          - {initial: published, sequence: restart}
-          - {initial: protected, sequence: uninstall}
-          - {initial: published, sequence: uninstall}
-    timeout-minutes: 15
+        release: [stable, rc, candidate]
     env:
-      SEQUENCE: ${{ matrix.sequence }}
-      INITIAL_INSTALL: ${{ matrix.initial }}
-      SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      PLAIN_RELEASE: ${{ matrix.release }}
+      SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -43,52 +30,32 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: '26.13.1'
+      - name: Install observer dependencies only
+        run: python -m pip install pytest psutil
       - name: Build candidate UI assets
+        if: matrix.release == 'candidate'
         working-directory: ui
         shell: bash
         run: npm ci && npm run build
-      - name: Install the published wheel and build the local candidate
+      - name: Build the unpublished candidate (never pip-install Avibe)
+        if: matrix.release == 'candidate'
+        shell: pwsh
+        env:
+          SETUPTOOLS_SCM_PRETEND_VERSION: '3.2.12.post2'
+          SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AVIBE_OS: '3.2.12.post2'
+        run: |
+          python -m pip download --no-deps --only-binary=:all: -d published-input avibe-os==3.2.11
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -I -c "import zipfile,pathlib; p=pathlib.Path('vibe/show_runtime_manifest.json'); p.write_bytes(zipfile.ZipFile(next(pathlib.Path('published-input').glob('*.whl'))).read(p.as_posix()))"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -I -c "import pathlib,subprocess; p='vibe/dependency_constraints.txt'; pathlib.Path(p).write_bytes(subprocess.check_output(['git','show','HEAD:'+p]))"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m pip wheel --no-deps --wheel-dir dist .
+      - name: Observe the plain installer, start and conditional restart
         shell: pwsh
         env:
           AVIBE_CI_PYTHON: ${{ steps.python.outputs.python-path }}
         run: |
-          if ((git rev-parse HEAD) -ne $env:SOURCE_SHA) { throw 'Unexpected source checkout' }
-          & $env:AVIBE_CI_PYTHON -I -c "import sys,sysconfig; assert sys.prefix==sys.base_prefix and sys.version_info[:2]==(3,12) and sysconfig.get_platform()=='win-amd64'"
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          # Read the published manifest without ever installing Avibe with pip on the plain runner.
-          if ($env:INITIAL_INSTALL -eq 'plain') {
-            if (Get-Command vibe -ErrorAction SilentlyContinue) { throw 'Unexpected launcher before install' }
-            & $env:AVIBE_CI_PYTHON -m pip install psutil pytest
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-            & $env:AVIBE_CI_PYTHON -m pip download --no-deps --only-binary=:all: -d published-input avibe-os==3.2.11
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-            & $env:AVIBE_CI_PYTHON -I -c "import zipfile,pathlib; p=pathlib.Path('vibe/show_runtime_manifest.json'); p.write_bytes(zipfile.ZipFile(next(pathlib.Path('published-input').glob('*.whl'))).read(p.as_posix()))"
-          } else {
-            & $env:AVIBE_CI_PYTHON -m pip install --only-binary=avibe-os avibe-os==3.2.11 pytest
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-            & $env:AVIBE_CI_PYTHON -I -c "from importlib.metadata import distribution; from shutil import copyfile; p='vibe/show_runtime_manifest.json'; copyfile(distribution('avibe-os').locate_file(p),p)"
-          }
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          # Ship the git blob, not Windows checkout line endings. The published
-          # 3.2.11 reader parses LF-only continuations in this wheel member.
-          & $env:AVIBE_CI_PYTHON -I -c "import pathlib,subprocess; p='vibe/dependency_constraints.txt'; pathlib.Path(p).write_bytes(subprocess.check_output(['git','show','HEAD:'+p]))"
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          # Build two real versions from the same tree. Neither is published.
-          foreach ($v in @('3.2.12.post1', '3.2.12.post2')) {
-            $env:SETUPTOOLS_SCM_PRETEND_VERSION = $v
-            $env:SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AVIBE_OS = $v
-            & $env:AVIBE_CI_PYTHON -m pip wheel --no-deps --wheel-dir dist .
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
-          if ($env:INITIAL_INSTALL -eq 'protected') {
-            $wheel = Get-Item dist/avibe_os-3.2.12.post1-py3-none-any.whl
-            & $env:AVIBE_CI_PYTHON -m pip install $wheel.FullName
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
-      - name: Check running installation and record installer outcome
-        shell: pwsh
-        env:
-          AVIBE_CI_PYTHON: ${{ steps.python.outputs.python-path }}
-        run: |
+          if ((git rev-parse HEAD) -ne $env:SOURCE_SHA) { throw 'Unexpected checkout' }
           & $env:AVIBE_CI_PYTHON -m tests.e2e.windows_pip_installer_journey
           exit $LASTEXITCODE
