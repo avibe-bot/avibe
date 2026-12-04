@@ -185,84 +185,95 @@ class DockerEntrypointSupervisorTests(unittest.TestCase):
                     proc.communicate(timeout=5)
 
     def test_full_mode_tracks_restarted_service_pid(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tmp_path = Path(tmpdir)
-            fake_python = tmp_path / "python"
-            fake_python.write_text(
-                textwrap.dedent(
-                    """\
-                    #!/usr/bin/env python3
-                    import os
-                    import subprocess
-                    import sys
-                    import threading
-                    import time
-                    from pathlib import Path
-
-                    args = sys.argv[1:]
-                    runtime_dir = Path(os.environ["AVIBE_HOME"]) / "runtime"
-                    runtime_dir.mkdir(parents=True, exist_ok=True)
-                    real_python = os.environ["REAL_PYTHON"]
-
-                    if args and args[0] == "main.py":
-                        time.sleep(1)
-                        sys.exit(42)
-
-                    if len(args) >= 2 and args[0] == "-c":
-                        code = args[1]
-                        if "get_runtime_dir" in code:
-                            print(runtime_dir)
-                            sys.exit(0)
-                        if "run_ui_server" in code:
-                            def restart_service_later():
-                                time.sleep(2)
-                                proc = subprocess.Popen(
-                                    [real_python, "-c", "import time; time.sleep(30)"],
-                                    stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL,
-                                    start_new_session=True,
-                                )
-                                (runtime_dir / "vibe.pid").write_text(str(proc.pid), encoding="utf-8")
-
-                            threading.Thread(target=restart_service_later, daemon=True).start()
-                            time.sleep(30)
-                            sys.exit(0)
-                        sys.exit(0)
-
-                    sys.exit(0)
-                    """
-                ),
-                encoding="utf-8",
-            )
-            fake_python.chmod(fake_python.stat().st_mode | stat.S_IEXEC)
-
-            env = os.environ.copy()
-            env["PATH"] = f"{tmp_path}{os.pathsep}{env.get('PATH', '')}"
-            env["AVIBE_HOME"] = str(tmp_path / "home")
-            env["REAL_PYTHON"] = sys.executable
-
-            proc = subprocess.Popen(
-                ["bash", str(ENTRYPOINT), "full"],
-                cwd=REPO_ROOT,
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                start_new_session=True,
-            )
-            try:
-                time.sleep(4)
-                self.assertIsNone(proc.poll())
-            finally:
-                os.killpg(proc.pid, signal.SIGTERM)
-                try:
-                    _stdout, stderr = proc.communicate(timeout=5)
-                except subprocess.TimeoutExpired:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                    _stdout, stderr = proc.communicate(timeout=5)
-
-            self.assertNotIn("Service exited unexpectedly", stderr)
-            self.assertIn("Detected replacement service PID", stderr)
+        for publication in ("already-published", "during-replacement-wait"):
+            with self.subTest(publication=publication), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                runtime = root / "runtime"
+                runtime.mkdir()
+                # A UI restart publishes the service PID the supervisor actually retained.
+                # End the first UI before the first supervision pass, not after a guessed delay.
+                python = root / "python"
+                python.write_text(
+                    textwrap.dedent("""\
+                    #!/bin/sh
+                    case "$*" in
+                        main.py) exec /bin/sleep 30 ;;
+                        *get_runtime_dir*) echo "$FIXTURE_RUNTIME" ;;
+                        *run_ui_server*) exec /bin/sleep 30 ;;
+                        *"'started',"*)
+                            ui=$(cat "$FIXTURE_RUNTIME/vibe-ui.pid")
+                            kill "$ui"
+                            while kill -0 "$ui" 2>/dev/null; do /bin/sleep 0.01; done
+                            if [ "$PUBLICATION" = already-published ]; then
+                                echo "$REPLACEMENT" > "$FIXTURE_RUNTIME/vibe.pid"
+                            else
+                                old=$(cat "$FIXTURE_RUNTIME/vibe.pid")
+                                kill "$old"
+                                while kill -0 "$old" 2>/dev/null; do /bin/sleep 0.01; done
+                                touch "$FIXTURE_RUNTIME/publish-on-poll"
+                            fi ;;
+                        *"'ui restarted after crash',"*)
+                            printf '%s\\n' "$2" > "$FIXTURE_RUNTIME/status.tmp"
+                            mv "$FIXTURE_RUNTIME/status.tmp" "$FIXTURE_RUNTIME/status-call" ;;
+                    esac
+                    """),
+                    encoding="utf-8",
+                )
+                python.chmod(0o755)
+                # In the second case the old PID is dead and its pidfile still unchanged
+                # on the first read. Publish on the supervisor's poll, independent of its interval.
+                sleeper = root / "sleep"
+                sleeper.write_text(
+                    textwrap.dedent("""\
+                    #!/bin/sh
+                    if [ -f "$FIXTURE_RUNTIME/publish-on-poll" ]; then
+                        echo "$REPLACEMENT" > "$FIXTURE_RUNTIME/vibe.pid"
+                    fi
+                    exec /bin/sleep "$@"
+                    """),
+                    encoding="utf-8",
+                )
+                sleeper.chmod(0o755)
+                with subprocess.Popen(["/bin/sleep", "30"]) as replacement:
+                    try:
+                        env = dict(
+                            os.environ,
+                            PATH=f"{root}{os.pathsep}{os.environ['PATH']}",
+                            AVIBE_HOME=str(root),
+                            FIXTURE_RUNTIME=str(runtime),
+                            PUBLICATION=publication,
+                            REPLACEMENT=str(replacement.pid),
+                        )
+                        proc = subprocess.Popen(
+                            ["bash", str(ENTRYPOINT), "full"],
+                            cwd=root,
+                            env=env,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                            start_new_session=True,
+                        )
+                        try:
+                            receipt = runtime / "status-call"
+                            deadline = time.monotonic() + 4
+                            while not receipt.exists() and proc.poll() is None and time.monotonic() < deadline:
+                                time.sleep(0.02)
+                            self.assertIsNone(proc.poll())
+                            self.assertTrue(receipt.exists(), "Supervisor never published the restarted UI's status")
+                            self.assertIn(
+                                f"runtime.write_status('running', 'ui restarted after crash', {replacement.pid}, ",
+                                receipt.read_text(encoding="utf-8"),
+                            )
+                        finally:
+                            # Include both stand-in children even if the supervisor has already exited.
+                            try:
+                                os.killpg(proc.pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                            _, stderr = proc.communicate(timeout=5)
+                        self.assertNotIn("Service exited unexpectedly", stderr)
+                    finally:
+                        replacement.kill()
 
     def test_full_mode_keeps_ui_alive_when_service_is_stopped_intentionally(self):
         with tempfile.TemporaryDirectory() as tmpdir:
