@@ -280,6 +280,21 @@ final class HealthRecordedFlowUITests: RealGateUITestCase {
         return false
     }
 
+    private func logSendFailureState(in webView: XCUIElement) {
+        let match = composer(in: webView)
+        let composerFound = match != nil
+        let composerHittable = match?.isHittable ?? false
+        let keyboardExists = recordedApp.keyboards.firstMatch.exists
+        let sendButton = webView.buttons["Send"].firstMatch
+        let sendExists = sendButton.exists
+        let sendHittable = sendExists && sendButton.isHittable
+        print(
+            "[health-recording] send failure state: composerFound=\(composerFound) " +
+            "composerHittable=\(composerHittable) keyboardExists=\(keyboardExists) " +
+            "sendExists=\(sendExists) sendHittable=\(sendHittable)"
+        )
+    }
+
     private func send(_ text: String, in webView: XCUIElement, what: String) {
         let composerDeadline = Date().addingTimeInterval(Bound.composer)
         var field: XCUIElement?
@@ -292,6 +307,7 @@ final class HealthRecordedFlowUITests: RealGateUITestCase {
             Thread.sleep(forTimeInterval: 0.5)
         }
         guard let field else {
+            logSendFailureState(in: webView)
             XCTFail("Phase B (\(what)): the Main Bot composer was not hittable within \(Int(Bound.composer))s")
             return
         }
@@ -302,6 +318,7 @@ final class HealthRecordedFlowUITests: RealGateUITestCase {
         // chat.compose.send: "Send".
         let sendButton = webView.buttons["Send"].firstMatch
         guard sendButton.waitForExistence(timeout: 10), sendButton.isHittable else {
+            logSendFailureState(in: webView)
             XCTFail("Phase B (\(what)): the 'Send' button was not hittable")
             return
         }
