@@ -339,7 +339,7 @@ finally:
         assert not (path.parent / 'mobile').exists()
 
 
-def test_pre_stop_registry_failure_belongs_to_supervisor_not_an_unlaunched_child(tmp_path, monkeypatch):
+def test_corrupt_registry_does_not_replace_an_ordinary_stop_failure_with_a_stale_refusal(tmp_path, monkeypatch):
     from vibe import restart_supervisor as supervisor
 
     monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'instance'))
@@ -350,18 +350,18 @@ def test_pre_stop_registry_failure_belongs_to_supervisor_not_an_unlaunched_child
     receipt = handoff._status_path()
     before = (receipt.read_bytes(), receipt.stat().st_mtime_ns, path.read_bytes())
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)  # supervisor branch, not release proof
-    def forbidden(*args, **kwargs):
-        pytest.fail('supervisor reached runtime stop or launch after failed pre-stop check')
-    monkeypatch.setattr(supervisor, '_stop_runtime_for_restart', forbidden)
-    monkeypatch.setattr(supervisor, '_start_runtime_processes', forbidden)
-    rc = supervisor._run_restart_job(job_id='prestop-registry', delay_seconds=0, vibe_path=None, trigger='test')
+    stops = []
+    def failed_stop(*, stop_ui, **kwargs):
+        stops.append(stop_ui)
+        raise OSError('fixture stop failure')
+    monkeypatch.setattr(supervisor, '_stop_runtime_for_restart', failed_stop)
+    monkeypatch.setattr(supervisor, '_start_runtime_processes', lambda **kw: pytest.fail('launched after stop failure'))
+    rc = supervisor._run_restart_job(job_id='prestop-registry', delay_seconds=0, vibe_path=None, trigger='test', scope='service')
     status = runtime.read_json(runtime.get_restart_status_path())
-    assert rc == 3 and status['ok'] is False and status['state'] == 'failed'
+    assert stops == [False]
+    assert rc == 2 and status['ok'] is False and status['state'] == 'failed'
     assert status['job_id'] == 'prestop-registry' and status['new_pid'] is None
-    # The supervisor owns both records: actionable status, technical cause in
-    # the job log. Neither may be attributed to a service that never launched.
-    assert str(path) in status['error']
-    assert 'device storage startup check failed' in Path(status['log_path']).read_text()
+    assert status['error'] == 'stop runtime failed: fixture stop failure'
     assert (receipt.read_bytes(), receipt.stat().st_mtime_ns, path.read_bytes()) == before
 
 
