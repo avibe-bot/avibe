@@ -315,8 +315,8 @@ def main(tree: Path, home: Path, phase: str):
             before = audits(db)
         if phase == 'legacy-read':
             store = mobile_store.MobileStore(existing_only=True)
-            from tests.fixtures import retired_mobile_cli as cli_mobile
-            result = cli_mobile.execute(cli_mobile.parse(['mobile','health','read','--metric','steps',
+            from vibe import cli, cli_mobile
+            result = cli_mobile.execute(cli.build_parser().parse_args(['mobile','health','read','--metric','steps',
                     '--from','2026-11-17','--to','2026-11-18','--max-age','1h']))
             assert result.pop('kind') == 'mobile_health'
         else:

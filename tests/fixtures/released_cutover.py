@@ -333,11 +333,11 @@ def exercise(home, role, guard=None):
 
     if role == 'waiter':
         from core.handlers import mobile_health
-        from tests.fixtures import retired_mobile_cli as cli_mobile
+        from vibe import cli, cli_mobile
         # Replace the clock's sleep, not request creation, polling or finalization.
         import time
         mobile_health.time = SimpleNamespace(monotonic=time.monotonic, sleep=lambda _: checkpoint('waiting'))
-        args = cli_mobile.parse(['mobile','health','read','--metric','steps','--from','2026-11-17',
+        args = cli.build_parser().parse_args(['mobile','health','read','--metric','steps','--from','2026-11-17',
             '--to','2026-11-19','--refresh','--wait','120','--no-callback'])
         try:
             cli_mobile.execute(args)

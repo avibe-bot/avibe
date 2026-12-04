@@ -767,6 +767,11 @@ ERROR_NEXT = {
     ),
     "not_source": "That phone is not the Health source, so nothing changed. `vibe device health status` names it.",
     "nothing_to_disconnect": "Health was not syncing from a phone, so nothing changed.",
+    # A status diagnostic, not an error: Health was approved, but the phone has not answered yet.
+    "health_approved_waiting_for_phone": (
+        "Health was approved and the phone has not answered yet. Tell the user to open the Avibe App on the "
+        "iPhone once. Do not retry in a loop."
+    ),
     "health_read_changed": (
         "Run the same read again. If the user is waiting, say that Health history is still arriving on "
         "this instance; nothing failed."

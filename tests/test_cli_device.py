@@ -273,6 +273,15 @@ def test_observer_text_says_what_to_do_and_the_cleanup_it_made_is_called_back_he
     assert "call this one back" not in body["cleanup_request"]["next"]
 
 
+def test_health_status_approved_but_waiting_for_the_phone_says_what_to_tell_the_user(monkeypatch, capsys):
+    service = FakeService(health_status={"read_allowed": False, "sync_state": "unknown",
+                                         "diagnostic": {"code": "health_approved_waiting_for_phone"}})
+    code, body, _ = run(monkeypatch, capsys, "vibe device health status", service)
+    assert code == 0 and body["next"] == (
+        "Health was approved and the phone has not answered yet. Tell the user to open the Avibe App on the iPhone "
+        "once. Do not retry in a loop.")
+
+
 def test_a_cancel_that_reused_a_removal_does_not_promise_this_session_the_callback(monkeypatch, capsys):
     removal = request(capability="alarm", operation="alarm.cancel", state="waiting_for_device", notified=False)
     observer = "The Session that made this request (not necessarily this one) is called back"

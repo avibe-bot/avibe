@@ -327,7 +327,9 @@ def test_permissions_026_health_revoke_still_erases_offline(enrolled_health, mon
 
 
 @pytest.mark.parametrize("populated", [False, True])
-def test_permissions_026_health_cli_refuses_an_unproven_caller_before_health_work(populated, invoke, monkeypatch, capsys):
+def test_permissions_026_health_cli_refuses_an_unproven_caller_before_health_work(
+    populated, request, invoke, monkeypatch, capsys,
+):
     """PERMISSIONS-026: through `vibe device health`, a caller not proven to belong to this installation gets one fixed answer."""
     from core.caller_context import background_command_env
     from storage import mobile_read_proof, mobile_store
@@ -338,11 +340,10 @@ def test_permissions_026_health_cli_refuses_an_unproven_caller_before_health_wor
         pytest.fail("A refused command reached private state or the device service")
 
     if populated:
-        from tests.test_mobile_health import device_for, pair_device, upload_payload
-
-        store = mobile_store.MobileStore()
-        paired, _request = pair_device(store)
-        store.upload(device_for(store, paired), upload_payload())
+        private = request.getfixturevalue("enrolled_health")[2].mobile_store().path
+    else:
+        private = mobile_store.mobile_store_path()
+    assert private.exists() is populated
     monkeypatch.setattr(cli_device, "_service", unexpected)
     monkeypatch.setattr(mobile_read_proof, "_slot", unexpected)
     malformed = {**_caller_env("owner"), AVIBE_CALLER_RESOURCE_CONTEXT_ENV: "{not json"}
@@ -373,7 +374,7 @@ def test_permissions_026_health_cli_refuses_an_unproven_caller_before_health_wor
             assert invoke(["device", *command], caller=_caller_env(role)) == 1
             outputs.append(capsys.readouterr().err)
     assert set(outputs) == {outputs[0]} and json.loads(outputs[0]) == _HEALTH_REFUSAL
-    assert mobile_store.mobile_store_path().exists() is populated
+    assert private.exists() is populated
 
 
 def test_permissions_026_health_authority_failure_precedes_argparse(invoke, monkeypatch, capsys):

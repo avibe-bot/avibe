@@ -52,7 +52,7 @@ def test_devices_skill_commands_parse_and_stay_thin():
     """Every command the Skill shows parses; what one capability needs lives in its --help."""
 
     text = SKILL.read_text()
-    assert len(text.encode()) < 2048
+    assert len(text.encode()) < 4096
     commands = re.findall(r"^vibe device .+$", text, re.MULTILINE)
     commands += [item for item in re.findall(r"`(vibe device [^`]+)`", text) if "--help" not in item]
     assert commands
@@ -64,6 +64,43 @@ def test_devices_skill_commands_parse_and_stay_thin():
     # The rules only the Skill carries: a later trim must not drop them.
     for rule in ("`device_required`", "Harness Task", "Read only what the", "`use-avibe-harness`", "computer-use"):
         assert rule in text, rule
+
+
+def test_devices_skill_carries_the_literal_sentences_the_prompt_check_asked_for():
+    """Each is a literal example, so a model copies the wording instead of inventing it (#4510 prompt check)."""
+
+    text = " ".join(SKILL.read_text().split())
+    for line in (
+        # No iPhone linked: how to link one, with the MacBook as the alternative.
+        "open the Avibe App on your iPhone, sign in and open this instance, then tell me; or I can set it on this "
+        "MacBook instead",
+        # Erasing Health data: the command, what it erases, one confirming question.
+        "`vibe device health disconnect --erase`",
+        "deletes the days stored on this Avibe; the iPhone's own Health records stay",
+        "Ask the user ONE question first",
+        "Delete the Health data stored on this Avibe? Your iPhone's own Health records stay.",
+        "run it only on a yes",
+        # An alarm that `list` does not show.
+        "may have been set outside Avibe: tell them to delete it in Clock or Reminders",
+        # A phone linked on an older version.
+        "connect it again from the Avibe App on the iPhone; the days stored earlier are kept",
+        # The status diagnostic.
+        "`health_approved_waiting_for_phone`",
+        "open the Avibe App on the iPhone once; do not retry in a loop",
+    ):
+        assert line in text, line
+
+
+def test_no_packaged_skill_directs_an_agent_to_a_removed_command():
+    """After the switch `vibe mobile` and `vibe schedule` are unknown: no Skill, reference or script names them."""
+
+    hits = [
+        str(path.relative_to(ROOT))
+        for path in sorted((ROOT / "skills").rglob("*"))
+        if path.is_file() and path.suffix in {".md", ".py", ".mjs", ".json", ".yaml", ".yml"}
+        and re.search(r"vibe (mobile|schedule)\b", path.read_text(errors="ignore"))
+    ]
+    assert hits == []
 
 
 def test_device_commands_keep_the_floors_of_the_commands_they_replace():

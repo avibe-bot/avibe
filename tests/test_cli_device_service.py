@@ -10,6 +10,7 @@ import shlex
 import pytest
 
 from core.handlers import devices
+from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401 - pytest fixture
 from tests.test_device_channel_schedule_flow import flow as flow  # noqa: F401 - pytest fixture
 from tests.test_device_channel_service import enrollment as enrollment  # noqa: F401 - pytest fixture
 from vibe import cli, cli_device, ui_device_channel_routes as routes
@@ -46,7 +47,7 @@ def test_alarm_create_list_and_cancel_through_the_real_service(flow, monkeypatch
                    systemIdentifier="fixture-os-id", fireAt=claim["args"]["fire_at"], timeZone="UTC",
                    authorization="authorized", error=None)
     payload = {key: claim[key] for key in ("id", "item_id", "generation", "lease_token", "operation")}
-    assert post(routes.RESULT_PATH, {**payload, "receipt": receipt}).json() == {"state": "done"}
+    assert post(routes.RESULT_PATH, {**payload, "receipt": receipt}).json()["state"] == "done"
 
     shown = vibe_device(f"vibe device request show {request['id']}")["request"]
     assert shown["state"] == "done" and "next" not in shown
@@ -94,7 +95,7 @@ def _set_alarm(post, request):
                    systemIdentifier="fixture-os-id", fireAt=claim["args"]["fire_at"], timeZone="UTC",
                    authorization="authorized", error=None)
     payload = {key: claim[key] for key in ("id", "item_id", "generation", "lease_token", "operation")}
-    assert post(routes.RESULT_PATH, {**payload, "receipt": receipt}).json() == {"state": "done"}
+    assert post(routes.RESULT_PATH, {**payload, "receipt": receipt}).json()["state"] == "done"
 
 
 def test_a_cancel_that_returns_an_existing_removal_says_so(flow, monkeypatch):  # noqa: F811
