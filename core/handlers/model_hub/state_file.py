@@ -16,6 +16,7 @@ grows without bound is not bounded.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 from pathlib import Path
 from typing import Any
@@ -23,7 +24,7 @@ from typing import Any
 from config.atomic_io import write_atomic
 
 
-def write_state_document(path: Path, payload: Any) -> None:
+def write_state_document(path: Path, payload: Any, *, before_replace: Callable[[], None] | None = None) -> None:
     """Replace ``path`` with ``payload`` as one compact owner-only JSON document.
 
     Compact and ``ensure_ascii=False``: these documents are machine-read ledgers
@@ -31,4 +32,4 @@ def write_state_document(path: Path, payload: Any) -> None:
     nothing and costs bytes on every append.
     """
 
-    write_atomic(path, json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+    write_atomic(path, json.dumps(payload, ensure_ascii=False, separators=(",", ":")), before_replace=before_replace)

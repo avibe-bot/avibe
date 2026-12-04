@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast, get_args
@@ -21,8 +22,12 @@ RevocationOperation = Literal[
 _REVOCATION_OPERATIONS = frozenset(get_args(RevocationOperation))
 
 
-def _invalid_journal() -> OSError:
-    return OSError("invalid credential revocation journal")
+class InvalidRevocationJournal(OSError):
+    """Unreadable contents, as distinct from a filesystem failure reading them."""
+
+
+def _invalid_journal() -> InvalidRevocationJournal:
+    return InvalidRevocationJournal("invalid credential revocation journal")
 
 
 @dataclass(frozen=True)
@@ -51,8 +56,10 @@ class CredentialRevocationJournal:
             os.close(descriptor)
 
     def _read(self) -> list[PendingCredentialRevocation]:
-        if not self.path.exists():
-            return []
+        try:
+            self.path.stat()
+        except FileNotFoundError:
+            return []  # Only absence is empty. An I/O failure checking the path is not absence.
         try:
             payload = json.loads(self.path.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
@@ -93,7 +100,7 @@ class CredentialRevocationJournal:
             )
         return entries
 
-    def _write(self, entries: list[PendingCredentialRevocation]) -> None:
+    def _write(self, entries: list[PendingCredentialRevocation], *, before_replace: Callable[[], None] | None = None) -> None:
         write_state_document(
             self.path,
             [
@@ -104,6 +111,7 @@ class CredentialRevocationJournal:
                 }
                 for entry in entries
             ],
+            before_replace=before_replace,
         )
 
     def add(
@@ -159,6 +167,23 @@ class CredentialRevocationJournal:
             ]
             if len(remaining) != len(entries):
                 self._write(remaining)
+
+    def retire_import_reservations(self, committed: set[tuple[str, str]], *, cancelled: threading.Event) -> None:
+        """Disarm only the finished takeover's rollback intents, never revoke an engine credential."""
+        if not committed:
+            return
+
+        def check_cancelled() -> None:
+            # Unpublished replacement: leave the original journal in place on owner cancellation.
+            if cancelled.is_set():
+                raise InterruptedError("import reservation retirement cancelled")
+
+        with self._lock:
+            entries = self._read()
+            remaining = [e for e in entries if e.operation != "revoke_credential"
+                         or (e.source_id, e.credential_ref) not in committed]
+            if len(remaining) != len(entries):
+                self._write(remaining, before_replace=check_cancelled)
 
     def list(self) -> list[PendingCredentialRevocation]:
         with self._lock:

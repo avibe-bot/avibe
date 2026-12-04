@@ -1788,7 +1788,10 @@ final class DirectPathAppTests: XCTestCase {
             systemScheduleNow: { now }
         )
         let runtime = try await select("instance-1", in: app)
-        let page = try await showRuntimePage(app, runtime)
+        let attemptID = try XCTUnwrap(app.runtimeOpenAttempt?.id)
+        let page = try await showRuntimePage(
+            app, runtime, fixtureDocumentOnly: true, reportingNavigationFor: attemptID
+        )
         defer { page.close() }
 
         // How the page's first request ended, if it did: a native answer

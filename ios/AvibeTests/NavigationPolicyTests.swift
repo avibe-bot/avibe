@@ -3696,10 +3696,12 @@ final class NavigationPolicyTests: XCTestCase {
             XCTFail("Selecting an instance did not open the runtime.")
             return
         }
+        var receivedShowAccount = false
         let (controller, webView, window) = try await openRuntimeDocument(
             for: runtime,
             origin: instance,
-            in: appModel
+            in: appModel,
+            onShowAccount: { receivedShowAccount = true }
         )
         defer {
             window.rootViewController = nil
@@ -3716,7 +3718,10 @@ final class NavigationPolicyTests: XCTestCase {
             in: nil,
             contentWorld: .page
         )
-        try await waitUntil {
+        try await waitUntil(diagnostic: {
+            let termination = appModel.lastRuntimeOpenTermination.map { "\($0.attemptID):\($0.reason)" } ?? "none"
+            return "native showAccount=\(receivedShowAccount), route=\(appModel.route), last termination=\(termination)"
+        }) {
             appModel.route == .accountOverBrowser(runtime)
         }
         XCTAssertNotNil(webView.superview)
@@ -3829,12 +3834,16 @@ final class NavigationPolicyTests: XCTestCase {
     private func openRuntimeDocument(
         for runtime: MobileRuntimeContext,
         origin: WebOrigin,
-        in appModel: AppModel
+        in appModel: AppModel,
+        onShowAccount: @escaping () -> Void = {}
     ) async throws -> (WebViewController, WKWebView, UIWindow) {
         let controller = WebViewController(
             instanceOrigin: origin,
             websiteDataStore: appModel.runtimeWebsiteDataStore,
-            showAccount: appModel.showAccount,
+            showAccount: {
+                onShowAccount()
+                appModel.showAccount()
+            },
             didStartLoading: {},
             didFinishLoading: {},
             didFailLoading: {}
@@ -4782,6 +4791,7 @@ private extension Result where Failure == NativeBridgeError {
 private final class WebViewLoadProbe: NSObject, WKNavigationDelegate {
     private var continuation: CheckedContinuation<Void, Error>?
     private var navigation: WKNavigation?
+    private var deadline: WebKitReadiness.WallClockBound?
 
     func loadHTML(
         _ html: String,
@@ -4791,12 +4801,11 @@ private final class WebViewLoadProbe: NSObject, WKNavigationDelegate {
         line: UInt = #line
     ) async throws {
         do {
-            let deadline = WebKitReadiness.pageLoadDeadline(page: webView) { [weak self] in
-                self?.finish(with: .failure($0))
-            }
-            defer { deadline.cancel() }
             try await withCheckedThrowingContinuation { continuation in
                 self.continuation = continuation
+                deadline = WebKitReadiness.pageLoadDeadline(page: webView) { [weak self] in
+                    self?.finish(with: .failure($0))
+                }
                 navigation = webView.loadHTMLString(html, baseURL: baseURL)
                 if navigation == nil {
                     finish(with: .failure(TestWaitError.navigationNotCreated))
@@ -4835,10 +4844,13 @@ private final class WebViewLoadProbe: NSObject, WKNavigationDelegate {
     }
 
     private func finish(with result: Result<Void, Error>) {
-        let pending = continuation
+        guard let pending = continuation else { return }
+        // Settle on the delegate's turn, not when the resumed task next runs.
+        deadline?.cancel()
+        deadline = nil
         continuation = nil
         navigation = nil
-        pending?.resume(with: result)
+        pending.resume(with: result)
     }
 }
 
@@ -4994,6 +5006,7 @@ extension NavigationPolicyTests {
 
     @MainActor
     private func waitUntil(
+        diagnostic: (() -> String)? = nil,
         _ condition: @MainActor () async throws -> Bool,
         timeout: Duration = WebKitReadiness.webContentLaunch
     ) async throws {
@@ -5003,7 +5016,8 @@ extension NavigationPolicyTests {
             if try await condition() { return }
             try await Task.sleep(for: .milliseconds(50))
         }
-        XCTFail("The condition did not become true within \(timeout).")
+        let detail = diagnostic.map { " (\($0()))" } ?? ""
+        XCTFail("The condition did not become true within \(timeout).\(detail)")
         throw CancellationError()
     }
 
