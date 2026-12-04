@@ -241,6 +241,12 @@ jobs:
       - name: Build bootstrap UI
         run: npm run build
 
+      # Build the shipped Workbench bundle (`ui/dist`) served by the real local
+      # Runtime during DSMOKE-001..004.
+      - name: Build Workbench UI
+        working-directory: ui
+        run: node node_modules/vite/bin/vite.js build
+
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
 
@@ -287,11 +293,13 @@ jobs:
             cargo test --locked --workspace --all-features --lib --bins --tests --no-run \
               && cargo build --locked --workspace --all-features \
                 --example direct_webview_probe \
-                --example desktop_main_flow_smoke \
                 --example retired_workbench_probe \
                 --example show_window_probe \
                 --example composer_caret_probe \
                 --example verify_update \
+              && cargo build --locked --workspace --all-features \
+                --features tauri/custom-protocol \
+                --example desktop_main_flow_smoke \
               && cargo build --locked --workspace
           } || compile_status=$?
           wait "$probes"
@@ -347,23 +355,6 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
           "target/debug/examples/direct_webview_probe$ext"
 
-      # Real Tauri + OS WebView (WKWebView on macOS, WebView2 on Windows)
-      # main-flow smoke covering DSMOKE-001..004 and negative controls against
-      # isolated loopback peers with disposable state and no installer execution.
-      - name: Verify desktop main-flow smoke (DSMOKE-001..004) in a real WebView
-        timeout-minutes: 10
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo build --locked --workspace --all-features --example desktop_main_flow_smoke
-          ext=""
-          if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
-          python src-tauri/tests/run_desktop_main_flow_smoke.py \
-            "target/debug/examples/desktop_main_flow_smoke$ext" \
-            --fixtures runtime-host/tests/fixtures/updater \
-            --timeout 120 \
-            --log "$RUNNER_TEMP/desktop-main-flow-smoke.log"
-
       # Hosted Windows runs elevated. Prove ordinary-user admission refuses
       # that token; this does not substitute for non-elevated lifecycle tests.
       - name: Verify elevated shell cannot start the Computer Use driver
@@ -395,6 +386,29 @@ jobs:
           AVIBE_TEST_PYTHON: ${{ github.workspace }}/.venv/${{ runner.os == 'Windows' && 'Scripts/python.exe' || 'bin/python' }}
           AVIBE_DESKTOP_READY_TIMEOUT_SECONDS: "1"
         run: cargo test --locked --workspace --all-features --lib cmd_start_receipt_timeout_override -- --ignored --nocapture
+
+      # Real Tauri + OS WebView (WKWebView on macOS, WebView2 on Windows)
+      # main-flow smoke covering DSMOKE-001..004 and negative controls against
+      # the real shipped Workbench (`ui/dist`) + Python Runtime and isolated
+      # loopback peers with disposable state and no installer execution.
+      - name: Verify desktop main-flow smoke (DSMOKE-001..004) in a real WebView
+        timeout-minutes: 10
+        shell: bash
+        env:
+          AVIBE_DSMOKE_REPO_ROOT: ${{ github.workspace }}
+          AVIBE_DSMOKE_RUNTIME_PYTHON: ${{ github.workspace }}/.venv/${{ runner.os == 'Windows' && 'Scripts/python.exe' || 'bin/python' }}
+        run: |
+          set -euo pipefail
+          cargo build --locked --workspace --all-features --features tauri/custom-protocol --example desktop_main_flow_smoke
+          ext=""
+          if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
+          python src-tauri/tests/run_desktop_main_flow_smoke.py \
+            "target/debug/examples/desktop_main_flow_smoke$ext" \
+            --fixtures runtime-host/tests/fixtures/updater \
+            --repo-root "$AVIBE_DSMOKE_REPO_ROOT" \
+            --runtime-python "$AVIBE_DSMOKE_RUNTIME_PYTHON" \
+            --timeout 180 \
+            --log "$RUNNER_TEMP/desktop-main-flow-smoke.log"
 
       - name: Verify Windows installer transaction with isolated native fixtures
         if: runner.os == 'Windows'

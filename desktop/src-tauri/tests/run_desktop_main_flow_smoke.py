@@ -1,22 +1,33 @@
-"""Run desktop_main_flow_smoke (DSMOKE-001..004) in a disposable isolated root.
+"""Run desktop_main_flow_smoke (DSMOKE-001..004) against the real Avibe Runtime.
 
 Works on both hosted macOS (WKWebView) and hosted Windows (WebView2):
-- Redirects all user/app/WebView2 state directories into a temporary root.
-- Keeps no persistent state, touches no OS keychain/clipboard, installs nothing.
-- Verifies all 8 named cases (DSMOKE-001..004 + -neg controls) appeared and
-  reported ok=True alongside exit code 0.
+- Redirects all user/app/WebView2/Runtime state into a disposable temp root.
+- Starts the real shipped Avibe Python Runtime (`vibe.ui_server` serving built
+  `ui/dist` and `main.py` Controller + ClaudeAgent), substituting ONLY the
+  external model CLI via `desktop_main_flow_smoke` in `AVIBE_DSMOKE_FAKE_CLAUDE=1`
+  mode (a native executable on both macOS and Windows).
+- Enforces zero non-loopback network egress via `loopback_guard_site`.
+- Verifies all 8 named cases (DSMOKE-001..004 + -neg controls), zero egress
+  violations, and exit code 0.
 """
 
 from __future__ import annotations
 
 import argparse
+from contextlib import suppress
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 REQUIRED_CASE_IDS: tuple[str, ...] = (
     "DSMOKE-001-neg",
@@ -57,8 +68,16 @@ _POSIX_SYSTEM_KEYS = (
     "PATH",
     "LANG",
     "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
     "__CF_USER_TEXT_ENCODING",
 )
+
+
+def _free_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
 
 
 def build_isolated_env(root: Path, fixtures: Path, *, is_windows: bool | None = None) -> dict[str, str]:
@@ -91,7 +110,28 @@ def build_isolated_env(root: Path, fixtures: Path, *, is_windows: bool | None = 
     return env
 
 
-def verify_smoke_output(output: str, returncode: int) -> tuple[bool, list[str], dict[str, dict]]:
+def read_egress_violations(egress_log: Path) -> list[dict]:
+    if not egress_log.is_file():
+        return []
+    violations: list[dict] = []
+    for raw in egress_log.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            violations.append({"raw": line})
+        else:
+            violations.append(item if isinstance(item, dict) else {"value": item})
+    return violations
+
+
+def verify_smoke_output(
+    output: str,
+    returncode: int,
+    egress_violations: list[dict] | None = None,
+) -> tuple[bool, list[str], dict[str, dict]]:
     results: dict[str, dict] = {}
     summary_all_ok: bool | None = None
     for raw_line in output.splitlines():
@@ -121,23 +161,376 @@ def verify_smoke_output(output: str, returncode: int) -> tuple[bool, list[str], 
             errors.append(f"case {case_id} failed: {record.get('detail')}")
     if summary_all_ok is not True:
         errors.append(f"missing or non-true summary event (all_ok={summary_all_ok!r})")
+    if egress_violations:
+        errors.append(f"non-loopback egress violations detected: {egress_violations[:5]}")
     return len(errors) == 0, errors, results
+
+
+def _terminate_proc(proc: subprocess.Popen[bytes] | subprocess.Popen[str]) -> None:
+    if proc.poll() is not None:
+        return
+    if os.name == "posix":
+        with suppress(OSError):
+            os.killpg(proc.pid, signal.SIGTERM)
+    else:
+        with suppress(OSError):
+            proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        if os.name == "posix":
+            with suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            with suppress(OSError):
+                proc.kill()
+        with suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=3)
+
+
+class IsolatedDesktopRuntime:
+    """Manages one real isolated Avibe Runtime (vibe.ui_server + main.py)."""
+
+    def __init__(
+        self,
+        *,
+        root: Path,
+        repo_root: Path,
+        runtime_python: Path,
+        fake_claude_exe: Path,
+        base_env: dict[str, str],
+    ) -> None:
+        self.root = root
+        self.repo_root = repo_root.resolve()
+        self.runtime_python = runtime_python.resolve()
+        self.fake_claude_exe = fake_claude_exe.resolve()
+        self.base_env = base_env
+        self.avibe_home = Path(base_env["AVIBE_HOME"])
+        self.work_dir = root / "workspace"
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        self.fake_claude_state_dir = root / "fake-claude-state"
+        self.fake_claude_state_dir.mkdir(parents=True, exist_ok=True)
+        self.egress_log = root / "egress.jsonl"
+        self.ui_port = _free_loopback_port()
+        self.origin = f"http://127.0.0.1:{self.ui_port}"
+        self._sock_dir: tempfile.TemporaryDirectory[str] | None = None
+        self.dispatch_socket: Path | None = None
+        if os.name == "posix":
+            self._sock_dir = tempfile.TemporaryDirectory(prefix="avibe-ds-", dir="/tmp")
+            self.dispatch_socket = Path(self._sock_dir.name) / "d.sock"
+        self._procs: list[subprocess.Popen[bytes]] = []
+        self._logs: list[object] = []
+        self._ctrl_server: ThreadingHTTPServer | None = None
+        self.control_url: str = ""
+        self._controller_started = False
+        self._lock = threading.Lock()
+        self.set_agent_mode("reply")
+
+    def set_agent_mode(self, mode: str) -> None:
+        if mode not in ("reply", "error"):
+            raise ValueError(f"unsupported mode: {mode!r}")
+        (self.fake_claude_state_dir / "mode.json").write_text(
+            json.dumps({"mode": mode}),
+            encoding="utf-8",
+        )
+
+    def _runtime_env(self, role_tag: str) -> dict[str, str]:
+        loopback_guard = self.repo_root / "tests" / "e2e" / "drivers" / "loopback_guard_site"
+        env = dict(self.base_env)
+        env.update(
+            {
+                "PYTHONPATH": f"{loopback_guard}{os.pathsep}{self.repo_root}",
+                "AVIBE_LOOPBACK_GUARD_LOG": str(self.egress_log),
+                "AVIBE_LOOPBACK_GUARD_TAG": f"dsmoke:{role_tag}",
+                "AVIBE_SCOPE_NATIVE_INVENTORY": "1",
+                "AVIBE_DSMOKE_FAKE_CLAUDE": "1",
+                "AVIBE_FAKE_CLAUDE_STATE_DIR": str(self.fake_claude_state_dir),
+                "AVIBE_MODELS_DEV_URL": f"{self.control_url}/fixtures/models-dev.json",
+                "AVIBE_BACKEND_MODEL_CATALOG_URL": f"{self.control_url}/fixtures/backend-models.json",
+                "AVIBE_UPDATE_METADATA_URL": f"{self.control_url}/fixtures/pypi-avibe-os.json",
+                "AVIBE_RELEASE_INDEX_URL": f"{self.control_url}/fixtures/releases.json",
+                "VIBE_MODEL_HUB_ENGINE_OFFLINE": "1",
+                "VIBE_SHOW_RUNTIME_OFFLINE": "1",
+                "VIBE_TMUX_OFFLINE": "1",
+                "VIBE_GIT_OFFLINE": "1",
+                "VIBE_STARTUP_DEPENDENCY_RECONCILE": "0",
+                "VIBE_INSTALL_SKIP_ASKILL": "1",
+                "VIBE_ASKILL_AUTO_UPDATE": "0",
+                "VIBE_DISABLE_STDOUT_LOGGING": "1",
+                "npm_config_offline": "true",
+                "HTTP_PROXY": "",
+                "HTTPS_PROXY": "",
+                "ALL_PROXY": "",
+                "NO_PROXY": "127.0.0.1,::1,localhost",
+                "no_proxy": "127.0.0.1,::1,localhost",
+            }
+        )
+        if self.dispatch_socket is not None:
+            env["VIBE_INTERNAL_DISPATCH_SOCKET"] = str(self.dispatch_socket)
+        return env
+
+    def _start_control_server(self) -> None:
+        runtime = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args) -> None:
+                pass
+
+            def _send_json(self, status: int, payload: dict) -> None:
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:
+                if self.path.startswith("/fixtures/"):
+                    if "releases.json" in self.path:
+                        self._send_json(200, {"schema_version": 1, "repository": "avibe-bot/avibe", "releases": []})
+                    elif "backend-models.json" in self.path:
+                        catalog_path = runtime.repo_root / "vibe" / "data" / "backend_models.json"
+                        data = json.loads(catalog_path.read_text(encoding="utf-8")) if catalog_path.is_file() else {}
+                        self._send_json(200, data)
+                    elif "pypi" in self.path:
+                        self._send_json(200, {"info": {"version": "0.1.0"}, "releases": {}})
+                    else:
+                        self._send_json(200, {})
+                    return
+                self._send_json(404, {"error": "not_found"})
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                payload = json.loads(raw.decode("utf-8") or "{}")
+                if self.path == "/start-controller":
+                    try:
+                        runtime.start_controller_and_wait_ready()
+                        self._send_json(200, {"ok": True})
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": str(exc)})
+                    return
+                if self.path == "/agent-mode":
+                    mode = str(payload.get("mode", "reply"))
+                    try:
+                        runtime.set_agent_mode(mode)
+                        self._send_json(200, {"ok": True, "mode": mode})
+                    except Exception as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(404, {"error": "not_found"})
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._ctrl_server = server
+        self.control_url = f"http://127.0.0.1:{server.server_port}"
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def _seed_config_and_state(self) -> None:
+        ui_dist = self.repo_root / "ui" / "dist"
+        if not (ui_dist / "index.html").is_file():
+            raise RuntimeError(f"built Workbench ui/dist/index.html missing at {ui_dist}")
+        config_dir = self.avibe_home / "config"
+        config_dir.mkdir(parents=True, exist_ok=True)
+        config_payload = {
+            "mode": "self_host",
+            "version": "v2",
+            "setup_completed": True,
+            "runtime": {
+                "default_cwd": str(self.work_dir),
+                "log_level": "INFO",
+            },
+            "ui": {
+                "setup_host": "127.0.0.1",
+                "setup_port": self.ui_port,
+                "auto_open_browser": False,
+                "open_browser": False,
+            },
+            "update": {
+                "auto_update": False,
+                "check_interval_minutes": 0,
+            },
+            "model_hub": {"enabled": False},
+            "agents": {
+                "default_backend": "claude",
+                "claude": {
+                    "enabled": True,
+                    "cli_path": str(self.fake_claude_exe),
+                    "default_model": "claude-smoke",
+                    "permission_mode": "bypassPermissions",
+                },
+                "vibey": {"enabled": False},
+                "codex": {"enabled": False},
+                "opencode": {"enabled": False},
+                "antigravity": {"enabled": False},
+            },
+            "remote_access": {
+                "vibe_cloud": {
+                    "enabled": False,
+                    "auto_recovery": False,
+                }
+            },
+        }
+        config_path = config_dir / "config.json"
+        config_path.write_text(json.dumps(config_payload, indent=2), encoding="utf-8")
+        if os.name == "posix":
+            os.chmod(config_path, 0o600)
+
+        seed_code = "\n".join(
+            [
+                "from core.vibe_agents import VibeAgentStore",
+                "from storage import projects_service",
+                "from storage.db import get_cached_sqlite_engine",
+                "store = VibeAgentStore(track_changes=False)",
+                "store.ensure_builtin_default_agents(['claude'])",
+                "store.set_default_agent_name('claude')",
+                "store.close()",
+                "engine = get_cached_sqlite_engine()",
+                "with engine.begin() as conn:",
+                f"    projects_service.create_project(conn, {str(self.work_dir)!r}, display_name='Smoke Workspace')",
+            ]
+        )
+        res = subprocess.run(
+            [str(self.runtime_python), "-c", seed_code],
+            cwd=str(self.repo_root),
+            env=self._runtime_env("seed"),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=45,
+            check=False,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"failed to seed runtime state: {res.stderr.strip() or res.stdout.strip()}")
+
+    def _spawn(self, argv: list[str], role_tag: str) -> subprocess.Popen[bytes]:
+        log_path = self.root / f"runtime-{role_tag}.log"
+        handle = log_path.open("ab")
+        self._logs.append(handle)
+        kwargs: dict = {}
+        if os.name == "posix":
+            kwargs["start_new_session"] = True
+        proc = subprocess.Popen(
+            argv,
+            cwd=str(self.repo_root),
+            env=self._runtime_env(role_tag),
+            stdin=subprocess.DEVNULL,
+            stdout=handle,
+            stderr=subprocess.STDOUT,
+            **kwargs,
+        )
+        self._procs.append(proc)
+        return proc
+
+    def _probe_ready(self) -> tuple[int | None, bytes]:
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", self.ui_port, timeout=2)
+            try:
+                conn.request("GET", "/ready")
+                resp = conn.getresponse()
+                return resp.status, resp.read()
+            finally:
+                conn.close()
+        except Exception:
+            return None, b""
+
+    def start_ui_only(self) -> None:
+        self._start_control_server()
+        self._seed_config_and_state()
+        self._spawn(
+            [
+                str(self.runtime_python),
+                "-c",
+                f"from vibe.ui_server import run_ui_server; run_ui_server('127.0.0.1', {self.ui_port})",
+            ],
+            "ui_server",
+        )
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            for proc in self._procs:
+                if proc.poll() is not None:
+                    raise RuntimeError(f"ui_server exited prematurely (code={proc.returncode})")
+            status, _ = self._probe_ready()
+            if status == 503:
+                return
+            time.sleep(0.15)
+        raise RuntimeError("real vibe.ui_server did not answer 503 on /ready within 30s")
+
+    def start_controller_and_wait_ready(self) -> None:
+        with self._lock:
+            if not self._controller_started:
+                self._controller_started = True
+                self._spawn([str(self.runtime_python), str(self.repo_root / "main.py")], "controller")
+        deadline = time.monotonic() + 45.0
+        last = ""
+        while time.monotonic() < deadline:
+            for proc in self._procs:
+                if proc.poll() is not None:
+                    raise RuntimeError(f"runtime child exited prematurely (pid={proc.pid}, code={proc.returncode})")
+            status, body = self._probe_ready()
+            if status == 200 and b'"ready":true' in body.replace(b" ", b""):
+                return
+            last = f"status={status} body={body[:160]!r}"
+            time.sleep(0.15)
+        raise RuntimeError(f"real Avibe Runtime did not reach /ready 200 within 45s ({last})")
+
+    def dump_logs(self) -> str:
+        chunks: list[str] = []
+        for name in ("runtime-ui_server.log", "runtime-controller.log"):
+            p = self.root / name
+            if p.is_file():
+                text = p.read_text(encoding="utf-8", errors="replace")
+                tail = "\n".join(text.splitlines()[-40:])
+                if tail.strip():
+                    chunks.append(f"--- {name} (tail) ---\n{tail}")
+        return "\n".join(chunks)
+
+    def stop(self) -> None:
+        if self._ctrl_server is not None:
+            with suppress(Exception):
+                self._ctrl_server.shutdown()
+                self._ctrl_server.server_close()
+            self._ctrl_server = None
+        for proc in reversed(self._procs):
+            _terminate_proc(proc)
+        self._procs.clear()
+        for handle in self._logs:
+            with suppress(Exception):
+                handle.close()  # type: ignore[attr-defined]
+        self._logs.clear()
+        if self._sock_dir is not None:
+            with suppress(Exception):
+                self._sock_dir.cleanup()
+            self._sock_dir = None
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", type=Path)
     parser.add_argument("--fixtures", type=Path, required=True)
+    parser.add_argument("--repo-root", type=Path, required=True)
+    parser.add_argument("--runtime-python", type=Path, required=True)
     parser.add_argument("--log", type=Path, required=True)
-    parser.add_argument("--timeout", type=int, default=120)
+    parser.add_argument("--timeout", type=int, default=150)
     args = parser.parse_args()
 
     root = Path(tempfile.mkdtemp(prefix="avibe-dsmoke-"))
+    runtime: IsolatedDesktopRuntime | None = None
     try:
         env = build_isolated_env(root, args.fixtures)
+        runtime = IsolatedDesktopRuntime(
+            root=root,
+            repo_root=args.repo_root,
+            runtime_python=args.runtime_python,
+            fake_claude_exe=args.executable,
+            base_env=env,
+        )
+        runtime.start_ui_only()
+        env["AVIBE_DSMOKE_RUNTIME_ORIGIN"] = runtime.origin
+        env["AVIBE_DSMOKE_CONTROL_URL"] = runtime.control_url
         args.log.parent.mkdir(parents=True, exist_ok=True)
         with args.log.open("w", encoding="utf-8") as log:
             log.write(f"dsmoke root: {root}\n")
+            log.write(f"runtime origin: {runtime.origin}\n")
             log.flush()
             try:
                 completed = subprocess.run(
@@ -156,13 +549,19 @@ def main() -> int:
 
         output = args.log.read_text(encoding="utf-8", errors="replace")
         print(output, end="")
-        passed, errors, _ = verify_smoke_output(output, returncode)
+        egress_violations = read_egress_violations(runtime.egress_log)
+        passed, errors, _ = verify_smoke_output(output, returncode, egress_violations)
         if not passed:
+            runtime_tail = runtime.dump_logs()
+            if runtime_tail:
+                print(runtime_tail, file=sys.stderr)
             for err in errors:
                 print(f"DSMOKE GATE FAILED: {err}", file=sys.stderr)
             return 1
         return 0
     finally:
+        if runtime is not None:
+            runtime.stop()
         shutil.rmtree(root, ignore_errors=True)
 
 

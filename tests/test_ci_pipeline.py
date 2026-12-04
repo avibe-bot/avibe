@@ -2061,8 +2061,16 @@ def test_desktop_shell_runs_main_flow_smoke_on_both_platforms_and_fails_closed(t
     assert any(
         sub == "build"
         and {"--locked", "--workspace", "--all-features"}.issubset(args)
+        and "tauri/custom-protocol" in _cargo_option_values(args, "--features", "-F")
         and "desktop_main_flow_smoke" in _cargo_option_values(args, "--example")
         for sub, args, _ in unconditional_cargo
+    )
+    step_names = [step.get("name") for step in steps]
+    assert step_names.index("Build Workbench UI") < step_names.index(
+        "Verify desktop main-flow smoke (DSMOKE-001..004) in a real WebView"
+    )
+    assert step_names.index("Install startup fixture dependencies") < step_names.index(
+        "Verify desktop main-flow smoke (DSMOKE-001..004) in a real WebView"
     )
 
     runner_path = ROOT / "desktop/src-tauri/tests/run_desktop_main_flow_smoke.py"
@@ -2080,7 +2088,8 @@ def test_desktop_shell_runs_main_flow_smoke_on_both_platforms_and_fails_closed(t
     passed, errors, results = runner.verify_smoke_output("\n".join(lines), 0)
     assert passed and not errors and set(results) == set(runner.REQUIRED_CASE_IDS)
 
-    # Missing any case or any negative control failure must fail closed.
+    # Missing any case, negative control failure, non-zero exit, or non-loopback
+    # egress violation must fail closed.
     missing_passed, missing_errors, _ = runner.verify_smoke_output("\n".join(lines[1:]), 0)
     assert not missing_passed and any("DSMOKE-001-neg" in err for err in missing_errors)
 
@@ -2093,6 +2102,11 @@ def test_desktop_shell_runs_main_flow_smoke_on_both_platforms_and_fails_closed(t
 
     nonzero_passed, _, _ = runner.verify_smoke_output("\n".join(lines), 1)
     assert not nonzero_passed
+
+    egress_passed, egress_errors, _ = runner.verify_smoke_output(
+        "\n".join(lines), 0, egress_violations=[{"host": "example.com"}]
+    )
+    assert not egress_passed and any("egress" in err for err in egress_errors)
 
     # Isolated environment redirects user/WebView2 state strictly inside root.
     fixtures = ROOT / "desktop/runtime-host/tests/fixtures/updater"

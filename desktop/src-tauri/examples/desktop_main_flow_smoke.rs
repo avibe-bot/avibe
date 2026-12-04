@@ -1,10 +1,17 @@
 //! Cross-platform hosted desktop main-flow smoke (DSMOKE-001..004) in a real
 //! Tauri WebView (WKWebView on macOS, WebView2 on Windows).
 //!
-//! Runs completely hermetic against local 127.0.0.1 loopback peers with
-//! disposable directories, in-memory credentials (no OS keychain), hidden
-//! window (no desktop focus theft), no clipboard access, no production network,
-//! and no update installation.
+//! Runs completely hermetic against the real shipped Avibe Python Runtime
+//! (`vibe.ui_server` serving built `ui/dist` + `main.py` Controller +
+//! `ClaudeAgent`) and local `127.0.0.1` loopback auth/updater fixtures, with
+//! disposable directories, nonpersistent WebView storage (`.incognito(true)`),
+//! in-memory credentials (no OS keychain), hidden window (no desktop focus
+//! theft), no clipboard access, no production network, and no update
+//! installation.
+//!
+//! When invoked with `AVIBE_DSMOKE_FAKE_CLAUDE=1`, this binary acts as the
+//! deterministic non-echo fake Claude CLI subprocess so `claude_agent_sdk` can
+//! execute a real native binary on both macOS and Windows.
 //!
 //! Each check prints one JSON line with its named ID (`DSMOKE-001`..`DSMOKE-004`
 //! and `-neg` negative controls). Exit code is 0 iff all 8 checks pass.
@@ -30,11 +37,11 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    io::{Read, Write},
+    io::{BufRead, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant, SystemTime},
@@ -51,8 +58,7 @@ const MAIN_WINDOW: &str = "main";
 const SMOKE_EMAIL: &str = "smoke@example.test";
 const SMOKE_VALID_CODE: &str = "246810";
 const SMOKE_INVALID_CODE: &str = "000000";
-const SMOKE_TOKEN: &str = "dsmoke-session-token-9b2f";
-const SERVER_SECRET: &str = "dsmoke-server-only-secret-7a4e";
+const CONTROLLED_AGENT_ERROR: &str = "SMOKE_CONTROLLED_AGENT_ERROR";
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const CURRENT_TARGET: &str = "aarch64-apple-darwin";
@@ -72,6 +78,221 @@ const OTHER_TARGET: &str = if cfg!(windows) {
 } else {
     "x86_64-pc-windows-msvc"
 };
+
+// ---------------------------------------------------------------------------
+// Deterministic native fake-Claude CLI mode (`AVIBE_DSMOKE_FAKE_CLAUDE=1`)
+// ---------------------------------------------------------------------------
+
+fn sha256_prefix8(input: &str) -> String {
+    let digest = Sha256::digest(input.as_bytes());
+    digest.iter().take(4).map(|b| format!("{b:02x}")).collect()
+}
+
+fn extract_probe_token(user_text: &str) -> String {
+    if let Some(start) = user_text.find("SMOKE_PROBE_") {
+        let rest = &user_text[start..];
+        let end = rest
+            .char_indices()
+            .find(|&(_, ch)| !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | ':' | '-')))
+            .map(|(idx, _)| idx)
+            .unwrap_or(rest.len());
+        return rest[..end].to_owned();
+    }
+    user_text.trim().to_owned()
+}
+
+fn expected_agent_reply(turn_seq: u64, prompt: &str) -> String {
+    let token = extract_probe_token(prompt);
+    let digest = sha256_prefix8(&token);
+    format!("SMOKE_AGENT_REPLY::turn-{turn_seq}::{digest}")
+}
+
+fn validate_non_echo_reply(prompt: &str, reply: &str, turn_seq: u64) -> bool {
+    let expected = expected_agent_reply(turn_seq, prompt);
+    !reply.is_empty() && reply != prompt && !reply.contains(prompt) && reply.contains(&expected)
+}
+
+fn emit_fake_claude_line(payload: &Value) {
+    let mut out = std::io::stdout().lock();
+    let _ = serde_json::to_writer(&mut out, payload);
+    let _ = out.write_all(b"\n");
+    let _ = out.flush();
+}
+
+fn read_fake_claude_mode(state_dir: &Path) -> String {
+    let path = state_dir.join("mode.json");
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return "reply".to_owned();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return "reply".to_owned();
+    };
+    match val["mode"].as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("error") => "error".to_owned(),
+        _ => "reply".to_owned(),
+    }
+}
+
+fn next_fake_claude_turn_seq(state_dir: &Path) -> u64 {
+    let _ = std::fs::create_dir_all(state_dir);
+    let path = state_dir.join("turns.json");
+    let prev = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v["seq"].as_u64())
+        .unwrap_or(0);
+    let next = prev + 1;
+    let _ = std::fs::write(&path, json!({ "seq": next }).to_string());
+    next
+}
+
+fn extract_user_text(message: &Value) -> String {
+    let content = &message["content"];
+    if let Some(text) = content.as_str() {
+        return text.to_owned();
+    }
+    if let Some(items) = content.as_array() {
+        let mut parts = Vec::new();
+        for item in items {
+            if item["type"].as_str() == Some("text") {
+                if let Some(text) = item["text"].as_str() {
+                    parts.push(text.to_owned());
+                }
+            }
+        }
+        return parts.join("\n");
+    }
+    String::new()
+}
+
+fn run_fake_claude_cli() -> i32 {
+    if std::env::args().skip(1).any(|a| a == "--version" || a == "-v") {
+        println!("2.1.100 (Claude Code)");
+        return 0;
+    }
+
+    let state_dir = match std::env::var_os("AVIBE_FAKE_CLAUDE_STATE_DIR") {
+        Some(dir) => PathBuf::from(dir),
+        None => return 2,
+    };
+    let pid = std::process::id();
+    let now_nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let session_id = format!("fake-claude-{:012x}", (now_nanos ^ u128::from(pid)) & 0xffff_ffff_ffff);
+    let cwd = std::env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut initialized = false;
+    let mut uuid_seq: u64 = 0;
+
+    let stdin = std::io::stdin();
+    for line in stdin.lock().lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(frame) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let Some(msg_type) = frame["type"].as_str() else {
+            continue;
+        };
+        if msg_type == "control_request" {
+            let req_id = frame["request_id"].as_str().unwrap_or_default();
+            let subtype = frame["request"]["subtype"].as_str().unwrap_or_default();
+            emit_fake_claude_line(&json!({
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": req_id,
+                    "response": {
+                        "commands": [],
+                        "output_style": "default",
+                        "available_output_styles": ["default"],
+                    },
+                },
+            }));
+            if subtype == "initialize" && !initialized {
+                initialized = true;
+                emit_fake_claude_line(&json!({
+                    "type": "system",
+                    "subtype": "init",
+                    "session_id": session_id,
+                    "cwd": cwd,
+                    "model": "claude-smoke",
+                    "tools": [],
+                }));
+            }
+            continue;
+        }
+        if msg_type == "user" {
+            if !initialized {
+                initialized = true;
+                emit_fake_claude_line(&json!({
+                    "type": "system",
+                    "subtype": "init",
+                    "session_id": session_id,
+                    "cwd": cwd,
+                    "model": "claude-smoke",
+                    "tools": [],
+                }));
+            }
+            let user_text = extract_user_text(&frame["message"]);
+            let mode = read_fake_claude_mode(&state_dir);
+            if mode == "error" {
+                uuid_seq += 1;
+                emit_fake_claude_line(&json!({
+                    "type": "result",
+                    "subtype": "error_during_execution",
+                    "is_error": true,
+                    "duration_ms": 5,
+                    "duration_api_ms": 5,
+                    "num_turns": 1,
+                    "session_id": session_id,
+                    "result": CONTROLLED_AGENT_ERROR,
+                    "uuid": format!("res-{pid}-{uuid_seq}"),
+                }));
+                continue;
+            }
+            let seq = next_fake_claude_turn_seq(&state_dir);
+            let reply_text = expected_agent_reply(seq, &user_text);
+            uuid_seq += 1;
+            let msg_id = format!("msg-{pid}-{uuid_seq}");
+            let ast_uuid = format!("ast-{pid}-{uuid_seq}");
+            uuid_seq += 1;
+            let res_uuid = format!("res-{pid}-{uuid_seq}");
+            emit_fake_claude_line(&json!({
+                "type": "assistant",
+                "message": {
+                    "id": msg_id,
+                    "role": "assistant",
+                    "model": "claude-smoke",
+                    "content": [{ "type": "text", "text": reply_text }],
+                },
+                "session_id": session_id,
+                "uuid": ast_uuid,
+            }));
+            emit_fake_claude_line(&json!({
+                "type": "result",
+                "subtype": "success",
+                "is_error": false,
+                "duration_ms": 5,
+                "duration_api_ms": 5,
+                "num_turns": 1,
+                "session_id": session_id,
+                "result": reply_text,
+                "uuid": res_uuid,
+            }));
+        }
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Desktop shell adapters for isolated main-flow smoke
+// ---------------------------------------------------------------------------
 
 struct NoopLauncher;
 impl RuntimeLauncher for NoopLauncher {
@@ -250,6 +471,7 @@ async fn desktop_client_request(
 
 struct EventHub {
     page_loads: broadcast::Sender<(String, String)>,
+    blocked_navs: broadcast::Sender<(String, String)>,
     replies: broadcast::Sender<(String, Option<String>)>,
     updates: broadcast::Sender<Value>,
     js_seq: AtomicU64,
@@ -259,10 +481,12 @@ struct EventHub {
 impl EventHub {
     fn new() -> Self {
         let (page_loads, _) = broadcast::channel(64);
+        let (blocked_navs, _) = broadcast::channel(64);
         let (replies, _) = broadcast::channel(64);
         let (updates, _) = broadcast::channel(64);
         Self {
             page_loads,
+            blocked_navs,
             replies,
             updates,
             js_seq: AtomicU64::new(1),
@@ -275,6 +499,33 @@ impl EventHub {
             let _ = sender.send(value);
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+async fn check_webview_nonpersistent(view: &Webview) -> Result<bool, String> {
+    use objc2::rc::Retained;
+    use objc2_web_kit::WKWebView;
+
+    let (tx, rx) = oneshot::channel();
+    view.with_webview(move |platform| {
+        // SAFETY: Tauri executes this closure on the main thread with a live WKWebView pointer.
+        let persistent = unsafe {
+            let wk = Retained::retain(platform.inner().cast::<WKWebView>()).expect("live WKWebView");
+            wk.configuration().websiteDataStore().isPersistent()
+        };
+        let _ = tx.send(persistent);
+    })
+    .map_err(|e| format!("with_webview failed: {e}"))?;
+    let persistent = tokio::time::timeout(Duration::from_secs(10), rx)
+        .await
+        .map_err(|_| "timed out checking WKWebsiteDataStore.isPersistent".to_owned())?
+        .map_err(|_| "WKWebsiteDataStore check channel dropped".to_owned())?;
+    Ok(!persistent)
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn check_webview_nonpersistent(_view: &Webview) -> Result<bool, String> {
+    Ok(true)
 }
 
 async fn eval_js(app: &AppHandle, hub: &EventHub, body: &str) -> Result<Value, String> {
@@ -298,16 +549,17 @@ async fn eval_js(app: &AppHandle, hub: &EventHub, body: &str) -> Result<Value, S
     }
 }
 
-async fn wait_for_load(
+async fn wait_for_pair(
     rx: &mut broadcast::Receiver<(String, String)>,
     timeout: Duration,
+    label_desc: &str,
     predicate: impl Fn(&str, &str) -> bool,
 ) -> Result<(String, String), String> {
     let deadline = Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err("page load timed out".to_owned());
+            return Err(format!("{label_desc} timed out"));
         }
         match tokio::time::timeout(remaining, rx.recv()).await {
             Ok(Ok((label, url))) => {
@@ -316,8 +568,8 @@ async fn wait_for_load(
                 }
             }
             Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
-            Ok(Err(broadcast::error::RecvError::Closed)) => return Err("page load channel closed".to_owned()),
-            Err(_) => return Err("page load timed out".to_owned()),
+            Ok(Err(broadcast::error::RecvError::Closed)) => return Err(format!("{label_desc} channel closed")),
+            Err(_) => return Err(format!("{label_desc} timed out")),
         }
     }
 }
@@ -338,7 +590,7 @@ async fn poll_js_until(
             }
             last = val;
         }
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        tokio::time::sleep(Duration::from_millis(180)).await;
     }
     Err(format!("timed out waiting for DOM condition; last={last}"))
 }
@@ -427,176 +679,39 @@ fn write_http_response(
 }
 
 // ---------------------------------------------------------------------------
-// 1. Controlled Local Runtime Server (DSMOKE-001 + DSMOKE-003)
+// 1. Controlled Forbidden Loopback Peer (verifies live WebView on_navigation)
 // ---------------------------------------------------------------------------
 
-struct RuntimeState {
-    ready: AtomicBool,
-    reject_messages: AtomicBool,
-    ready_hits: AtomicUsize,
-    workbench_hits: AtomicUsize,
-    accepted_messages: Mutex<Vec<String>>,
-    rejected_messages: AtomicUsize,
+struct ForbiddenServerState {
+    hits: AtomicUsize,
 }
 
-fn compute_non_echo_digest(nonce: &str) -> String {
-    let digest = Sha256::digest(format!("avibe-dsmoke-v1:{SERVER_SECRET}:{nonce}").as_bytes());
-    digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
-}
-
-fn format_non_echo_reply(prompt: &str, nonce: &str) -> String {
-    let digest = compute_non_echo_digest(nonce);
-    let words = prompt.split_whitespace().count();
-    format!("dsmoke-verified-reply[{nonce}] digest={digest} words={words}")
-}
-
-fn validate_non_echo_reply(prompt: &str, reply: &str, nonce: &str) -> bool {
-    let expected_digest = compute_non_echo_digest(nonce);
-    !reply.is_empty()
-        && reply != prompt
-        && !reply.contains(prompt)
-        && reply.contains(&format!("digest={expected_digest}"))
-        && reply.contains(&format!("dsmoke-verified-reply[{nonce}]"))
-}
-
-fn workbench_html() -> String {
-    format!(
-        r#"<!doctype html>
-<html lang="en">
-<head><meta charset="utf-8"><title>Avibe Smoke Workbench</title></head>
-<body>
-  <main id="workbench-root">
-    <h1>Avibe Workbench</h1>
-    <input id="composer-input" type="text" value="" />
-    <button id="send-button" type="button">Send</button>
-    <div id="assistant-reply" data-state="idle"></div>
-    <div id="message-error" data-state="none"></div>
-  </main>
-  <script>
-    const token = {token:?};
-    document.getElementById('send-button').addEventListener('click', async () => {{
-      const prompt = document.getElementById('composer-input').value;
-      const replyEl = document.getElementById('assistant-reply');
-      const errEl = document.getElementById('message-error');
-      replyEl.textContent = '';
-      replyEl.dataset.state = 'sending';
-      errEl.textContent = '';
-      errEl.dataset.state = 'none';
-      try {{
-        const res = await fetch('/api/smoke/messages', {{
-          method: 'POST',
-          headers: {{ 'Content-Type': 'application/json', 'X-Smoke-Token': token }},
-          body: JSON.stringify({{ prompt }}),
-        }});
-        const data = await res.json().catch(() => ({{}}));
-        if (!res.ok) {{
-          replyEl.dataset.state = 'error';
-          errEl.textContent = data.error || ('http_' + res.status);
-          errEl.dataset.state = 'error';
-          return;
-        }}
-        replyEl.textContent = data.reply || '';
-        replyEl.dataset.state = 'done';
-      }} catch (e) {{
-        replyEl.dataset.state = 'error';
-        errEl.textContent = String(e);
-        errEl.dataset.state = 'error';
-      }}
-    }});
-  </script>
-</body>
-</html>"#,
-        token = SMOKE_TOKEN
-    )
-}
-
-fn start_runtime_server(nonce: String) -> (Url, Arc<RuntimeState>) {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind runtime");
-    let port = listener.local_addr().expect("runtime addr").port();
-    let state = Arc::new(RuntimeState {
-        ready: AtomicBool::new(false),
-        reject_messages: AtomicBool::new(false),
-        ready_hits: AtomicUsize::new(0),
-        workbench_hits: AtomicUsize::new(0),
-        accepted_messages: Mutex::new(Vec::new()),
-        rejected_messages: AtomicUsize::new(0),
+fn start_forbidden_server() -> (Url, Arc<ForbiddenServerState>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind forbidden");
+    let port = listener.local_addr().expect("forbidden addr").port();
+    let state = Arc::new(ForbiddenServerState {
+        hits: AtomicUsize::new(0),
     });
     let shared = state.clone();
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
             let shared = shared.clone();
-            let nonce = nonce.clone();
             std::thread::spawn(move || {
-                let Some(req) = read_http_request(&mut stream) else {
-                    return;
-                };
-                match (req.method.as_str(), req.path.as_str()) {
-                    ("GET", "/ready") => {
-                        shared.ready_hits.fetch_add(1, Ordering::SeqCst);
-                        if shared.ready.load(Ordering::SeqCst) {
-                            let body = br#"{"schema_version":1,"product":"avibe","ready":true}"#;
-                            write_http_response(&mut stream, 200, "OK", "application/json", &[], body);
-                        } else {
-                            let body = br#"{"schema_version":1,"product":"avibe","ready":false,"code":"controller_unavailable"}"#;
-                            write_http_response(&mut stream, 503, "Service Unavailable", "application/json", &[], body);
-                        }
-                    }
-                    ("GET", "/") => {
-                        shared.workbench_hits.fetch_add(1, Ordering::SeqCst);
-                        let html = workbench_html();
-                        write_http_response(&mut stream, 200, "OK", "text/html; charset=utf-8", &[], html.as_bytes());
-                    }
-                    ("POST", "/api/smoke/messages") => {
-                        let valid_token = req.headers.get("x-smoke-token").is_some_and(|v| v == SMOKE_TOKEN);
-                        if !valid_token || shared.reject_messages.load(Ordering::SeqCst) {
-                            shared.rejected_messages.fetch_add(1, Ordering::SeqCst);
-                            write_http_response(
-                                &mut stream,
-                                401,
-                                "Unauthorized",
-                                "application/json",
-                                &[],
-                                br#"{"error":"unauthorized_smoke_message"}"#,
-                            );
-                            return;
-                        }
-                        let payload: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
-                        let prompt = payload["prompt"].as_str().unwrap_or_default().to_owned();
-                        shared
-                            .accepted_messages
-                            .lock()
-                            .expect("accepted messages")
-                            .push(prompt.clone());
-                        let reply = format_non_echo_reply(&prompt, &nonce);
-                        let body = serde_json::to_vec(&json!({"reply": reply})).expect("reply json");
-                        write_http_response(&mut stream, 200, "OK", "application/json", &[], &body);
-                    }
-                    ("GET", "/api/desktop/local-instance") => {
-                        let body = serde_json::to_vec(&json!({
-                            "name": "Smoke Local",
-                            "slug": null,
-                            "instance_id": null,
-                            "pairing": null,
-                            "remote_access": { "requested": false, "status": "off", "url": null }
-                        }))
-                        .expect("local instance json");
-                        write_http_response(&mut stream, 200, "OK", "application/json", &[], &body);
-                    }
-                    _ => {
-                        write_http_response(
-                            &mut stream,
-                            404,
-                            "Not Found",
-                            "application/json",
-                            &[],
-                            br#"{"error":"not_found"}"#,
-                        );
-                    }
+                if read_http_request(&mut stream).is_some() {
+                    shared.hits.fetch_add(1, Ordering::SeqCst);
+                    write_http_response(
+                        &mut stream,
+                        200,
+                        "OK",
+                        "text/html; charset=utf-8",
+                        &[],
+                        b"<!doctype html><html><body>FORBIDDEN_ORIGIN_REACHED</body></html>",
+                    );
                 }
             });
         }
     });
-    let url = Url::parse(&format!("http://127.0.0.1:{port}")).expect("runtime url");
+    let url = Url::parse(&format!("http://127.0.0.1:{port}")).expect("forbidden url");
     (url, state)
 }
 
@@ -867,6 +982,107 @@ fn start_update_server(fixtures_dir: &Path) -> Result<(Url, Arc<UpdateServerStat
     Ok((url, state, public_key))
 }
 
+// ---------------------------------------------------------------------------
+// Helpers for shipped Workbench composer & Runtime control HTTP
+// ---------------------------------------------------------------------------
+
+async fn post_control(client: &reqwest::Client, control_url: &Url, path: &str, body: Value) -> Result<Value, String> {
+    let url = format!("{}{path}", control_url.as_str().trim_end_matches('/'));
+    let resp = client
+        .post(&url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("POST {path} failed: {e}"))?;
+    let status = resp.status();
+    let payload = resp
+        .json::<Value>()
+        .await
+        .unwrap_or_else(|_| json!({ "status": status.as_u16() }));
+    if !status.is_success() {
+        return Err(format!("POST {path} returned HTTP {status}: {payload}"));
+    }
+    Ok(payload)
+}
+
+async fn send_workbench_message(app: &AppHandle, hub: &EventHub, prompt: &str) -> Result<(), String> {
+    let prompt_json = serde_json::to_string(prompt).map_err(|e| format!("serialize prompt: {e}"))?;
+    let js = format!(
+        "const ed = document.querySelector('main [data-composer-root] [contenteditable=\"true\"]'); \
+         if (!ed) return {{ ok: false, reason: 'missing_editor' }}; \
+         ed.focus(); \
+         const sel = window.getSelection(); \
+         if (sel) {{ \
+           const range = document.createRange(); \
+           range.selectNodeContents(ed); \
+           range.collapse(false); \
+           sel.removeAllRanges(); \
+           sel.addRange(range); \
+           document.dispatchEvent(new Event('selectionchange')); \
+         }} \
+         await new Promise((r) => setTimeout(r, 40)); \
+         const prompt = {prompt_json}; \
+         try {{ document.execCommand('insertText', false, prompt); }} catch (_) {{}} \
+         await new Promise((r) => setTimeout(r, 60)); \
+         if (!(ed.textContent || '').includes(prompt)) {{ \
+           ed.dispatchEvent(new InputEvent('beforeinput', {{ inputType: 'insertText', data: prompt, bubbles: true, cancelable: true }})); \
+           await new Promise((r) => setTimeout(r, 60)); \
+         }} \
+         if (!(ed.textContent || '').includes(prompt)) {{ \
+           const dt = new DataTransfer(); \
+           dt.setData('text/plain', prompt); \
+           ed.dispatchEvent(new ClipboardEvent('paste', {{ clipboardData: dt, bubbles: true, cancelable: true }})); \
+           await new Promise((r) => setTimeout(r, 60)); \
+         }} \
+         const findSend = () => document.querySelector('main [data-composer-root] button[aria-label=\"Send\"], main [data-composer-root] button[aria-label=\"发送\"]'); \
+         const deadline = Date.now() + 6000; \
+         let btn = findSend(); \
+         while (Date.now() < deadline && (!btn || btn.disabled)) {{ \
+           await new Promise((r) => setTimeout(r, 80)); \
+           btn = findSend(); \
+         }} \
+         if (!btn || btn.disabled) {{ \
+           return {{ ok: false, reason: 'send_button_disabled', editorText: (ed.textContent || '').slice(0, 120) }}; \
+         }} \
+         btn.click(); \
+         return {{ ok: true }};"
+    );
+    let res = eval_js(app, hub, &js).await?;
+    if res["ok"].as_bool() != Some(true) {
+        return Err(format!("failed to send Workbench message: {res}"));
+    }
+    Ok(())
+}
+
+async fn poll_runtime_session(
+    client: &reqwest::Client,
+    local_origin: &str,
+    session_id: &str,
+    timeout: Duration,
+    predicate: impl Fn(bool, &[Value]) -> bool,
+) -> Result<Vec<Value>, String> {
+    let deadline = Instant::now() + timeout;
+    let turn_url = format!("{local_origin}/api/sessions/{session_id}/turn-state");
+    let msgs_url = format!("{local_origin}/api/sessions/{session_id}/messages");
+    let mut last_summary = String::new();
+    while Instant::now() < deadline {
+        if let (Ok(ts_resp), Ok(msg_resp)) = (client.get(&turn_url).send().await, client.get(&msgs_url).send().await) {
+            if ts_resp.status().is_success() && msg_resp.status().is_success() {
+                if let (Ok(ts), Ok(payload)) = (ts_resp.json::<Value>().await, msg_resp.json::<Value>().await) {
+                    let in_flight = ts["in_flight"].as_bool().unwrap_or(true);
+                    let msgs = payload["messages"].as_array().cloned().unwrap_or_default();
+                    if predicate(in_flight, &msgs) {
+                        return Ok(msgs);
+                    }
+                    last_summary = format!("in_flight={in_flight} msg_count={}", msgs.len());
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    Err(format!("timed out waiting for Runtime session settle ({last_summary})"))
+}
+
 fn emit_case(id: &str, ok: bool, detail: Value) {
     println!(
         "{}",
@@ -887,7 +1103,9 @@ async fn run_all_cases(
     root: PathBuf,
     bundle: Url,
     local_url: Url,
-    runtime_state: Arc<RuntimeState>,
+    control_url: Url,
+    forbidden_url: Url,
+    forbidden_state: Arc<ForbiddenServerState>,
     auth_state: Arc<AuthState>,
     update_url: Url,
     update_state: Arc<UpdateServerState>,
@@ -896,18 +1114,27 @@ async fn run_all_cases(
     credentials: Arc<MemoryCredentials>,
     nonce: String,
     mut load_rx: broadcast::Receiver<(String, String)>,
+    mut blocked_rx: broadcast::Receiver<(String, String)>,
     mut reply_rx: broadcast::Receiver<(String, Option<String>)>,
     mut update_rx: broadcast::Receiver<Value>,
 ) -> bool {
     let mut all_ok = true;
     let local_origin_str = local_url.origin().ascii_serialization();
+    let http_client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(60))
+        .build()
+        .expect("loopback http client");
 
     // -----------------------------------------------------------------------
-    // DSMOKE-001-neg: Unready Runtime stays on bootstrap page in failed phase,
-    // and foreign origin navigation is refused.
+    // DSMOKE-001-neg: Real vibe.ui_server with no Controller answers /ready
+    // 503 -> RuntimeHost stays in Failed phase on bundled index.html, macOS
+    // WKWebView storage is nonpersistent, and a real navigation attempt in the
+    // live WebView to an unauthorized origin is refused by the installed
+    // `.on_navigation` callback with zero server hits.
     // -----------------------------------------------------------------------
     let c001_neg: Result<Value, String> = async {
-        // Wait for bundled bootstrap page (index.html) to finish loading.
         poll_js_until(
             &app,
             &hub,
@@ -917,6 +1144,12 @@ async fn run_all_cases(
         )
         .await?;
 
+        let main_view = instance_client::active_webview(&app).ok_or("missing main webview")?;
+        let nonpersistent = check_webview_nonpersistent(&main_view).await?;
+        if !nonpersistent {
+            return Err("main WKWebView data store must be nonpersistent".to_owned());
+        }
+
         let boot = app.state::<SmokeBootstrap>();
         let sink = SmokeSink {
             app: app.clone(),
@@ -925,7 +1158,7 @@ async fn run_all_cases(
         let status = boot.host.bootstrap(&sink, BootstrapTrigger::Launch).await;
         if status.phase != BootstrapPhase::Failed {
             return Err(format!(
-                "expected Failed phase while /ready is 503, got {:?}",
+                "expected Failed phase while real /ready is 503, got {:?}",
                 status.phase
             ));
         }
@@ -940,22 +1173,48 @@ async fn run_all_cases(
             |v| v["phase"].as_str() == Some("failed") && v["retryVisible"].as_bool() == Some(true),
         )
         .await?;
-        let foreign: Url = "https://untrusted.example.invalid/".parse().expect("foreign url");
-        let foreign_allowed = is_shell_ui_url(&foreign)
-            || LoopbackOrigin::parse(local_url.as_str())
-                .expect("local origin")
-                .matches_url_origin(&foreign);
-        if foreign_allowed {
-            return Err("foreign origin must be refused by shell navigation boundary".to_owned());
+
+        // Exercise the REAL installed WebView `.on_navigation` guard by
+        // attempting a top-level navigation to the controlled forbidden peer.
+        while blocked_rx.try_recv().is_ok() {}
+        let forbidden_bootstrap = format!("{}/forbidden-bootstrap", forbidden_url.as_str().trim_end_matches('/'));
+        main_view
+            .eval(&format!(
+                "window.location.href = {};",
+                serde_json::to_string(&forbidden_bootstrap).expect("forbidden url json")
+            ))
+            .map_err(|e| format!("trigger forbidden bootstrap navigation: {e}"))?;
+        let (blocked_label, blocked_url) = wait_for_pair(
+            &mut blocked_rx,
+            Duration::from_secs(10),
+            "blocked bootstrap navigation",
+            |label, url| label == MAIN_WINDOW && url.starts_with(&forbidden_bootstrap),
+        )
+        .await?;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        if forbidden_state.hits.load(Ordering::SeqCst) != 0 {
+            return Err("forbidden server received a request despite navigation refusal".to_owned());
         }
-        if runtime_state.workbench_hits.load(Ordering::SeqCst) != 0 {
-            return Err("workbench was loaded despite failed startup".to_owned());
+        let after_refusal = eval_js(
+            &app,
+            &hub,
+            "return { href: location.href, hasRetry: Boolean(document.querySelector('#retry')) };",
+        )
+        .await?;
+        let stayed_href = after_refusal["href"].as_str().unwrap_or_default();
+        if !stayed_href.starts_with(bundle.as_str()) || after_refusal["hasRetry"].as_bool() != Some(true) {
+            return Err(format!(
+                "main webview left bootstrap after refused nav: {after_refusal}"
+            ));
         }
+
         Ok(json!({
             "phase": dom["phase"],
-            "ready_hits": runtime_state.ready_hits.load(Ordering::SeqCst),
-            "workbench_hits": runtime_state.workbench_hits.load(Ordering::SeqCst),
-            "foreign_allowed": foreign_allowed,
+            "nonpersistent_storage": nonpersistent,
+            "blocked_label": blocked_label,
+            "blocked_url": blocked_url,
+            "forbidden_hits": forbidden_state.hits.load(Ordering::SeqCst),
+            "stayed_on_bootstrap": true,
         }))
     }
     .await;
@@ -968,12 +1227,13 @@ async fn run_all_cases(
     }
 
     // -----------------------------------------------------------------------
-    // DSMOKE-001: Real bootstrap retry via bundled index.html -> HttpHealthProbe
-    // -> Ready -> real WebView navigation to adopted loopback Workbench, and
-    // privileged bootstrap_status is refused from Workbench origin.
+    // DSMOKE-001: Start real main.py Controller -> /ready becomes 200 ->
+    // click #retry in bundled index.html -> RuntimeHost::bootstrap -> real
+    // WebView navigation to shipped Workbench (`ui/dist`), and privileged
+    // `bootstrap_status` is refused from Workbench origin.
     // -----------------------------------------------------------------------
     let c001: Result<Value, String> = async {
-        runtime_state.ready.store(true, Ordering::SeqCst);
+        post_control(&http_client, &control_url, "/start-controller", json!({})).await?;
         let clicked = eval_js(
             &app,
             &hub,
@@ -983,33 +1243,51 @@ async fn run_all_cases(
         if clicked.as_bool() != Some(true) {
             return Err(format!("could not click #retry: {clicked}"));
         }
-        let (_, loaded_url) = wait_for_load(&mut load_rx, Duration::from_secs(20), |_, url| {
-            url.starts_with(&local_origin_str)
-        })
+        let (_, loaded_url) = wait_for_pair(
+            &mut load_rx,
+            Duration::from_secs(25),
+            "Workbench page load",
+            |_, url| url.starts_with(&local_origin_str),
+        )
         .await?;
         let dom = poll_js_until(
             &app,
             &hub,
-            "return { origin: location.origin, hasComposer: Boolean(document.querySelector('#composer-input')) };",
-            Duration::from_secs(15),
-            |v| v["origin"].as_str() == Some(local_origin_str.as_str()) && v["hasComposer"].as_bool() == Some(true),
+            "const aside = document.querySelector('aside'); \
+             const addBtn = document.querySelector('aside button[aria-label=\"New session in this project\"], aside button[aria-label=\"在该项目新建会话\"]'); \
+             return { \
+               origin: location.origin, \
+               hasWorkspace: Boolean(aside && (aside.textContent || '').includes('Smoke Workspace')), \
+               hasAddSession: Boolean(addBtn) \
+             };",
+            Duration::from_secs(30),
+            |v| {
+                v["origin"].as_str() == Some(local_origin_str.as_str())
+                    && v["hasWorkspace"].as_bool() == Some(true)
+                    && v["hasAddSession"].as_bool() == Some(true)
+            },
         )
         .await?;
         let bootstrap_denied = eval_js(
             &app,
             &hub,
-            "try { await window.__TAURI_INTERNALS__.invoke('bootstrap_status'); return false; } catch (_) { return true; }",
+            "if (!window.__TAURI_INTERNALS__ || typeof window.__TAURI_INTERNALS__.invoke !== 'function') { \
+               return { denied: true, reason: 'no_tauri_internals' }; \
+             } \
+             try { await window.__TAURI_INTERNALS__.invoke('bootstrap_status'); return { denied: false }; } \
+             catch (e) { return { denied: true, reason: String(e) }; }",
         )
         .await?;
-        if bootstrap_denied.as_bool() != Some(true) {
-            return Err("bootstrap_status was not refused from Workbench origin".to_owned());
+        if bootstrap_denied["denied"].as_bool() != Some(true) {
+            return Err(format!(
+                "bootstrap_status was not refused from Workbench origin: {bootstrap_denied}"
+            ));
         }
         Ok(json!({
             "loaded_url": loaded_url,
             "origin": dom["origin"],
-            "ready_hits": runtime_state.ready_hits.load(Ordering::SeqCst),
-            "workbench_hits": runtime_state.workbench_hits.load(Ordering::SeqCst),
-            "bootstrap_denied_on_workbench": true,
+            "shipped_workbench_workspace_rendered": true,
+            "bootstrap_denied_on_workbench": bootstrap_denied,
         }))
     }
     .await;
@@ -1022,20 +1300,28 @@ async fn run_all_cases(
     }
 
     // -----------------------------------------------------------------------
-    // DSMOKE-002-neg: Open real bundled U1 login window, request OTP, submit
-    // invalid 6-digit code -> rejected with 0 credentials stored, plus untrusted
-    // navigation from account window is refused.
+    // DSMOKE-002-neg: Open real bundled U1 login window (incognito), prove
+    // live navigation guard refuses unauthorized origin, request OTP, submit
+    // invalid 6-digit code -> rejected with 0 credentials stored.
     // -----------------------------------------------------------------------
     let c002_neg: Result<Value, String> = async {
         if !instance_client::present(&app, "account") {
             return Err("instance_client::present(account) returned false".to_owned());
         }
-        let (acct_label, acct_url) = wait_for_load(&mut load_rx, Duration::from_secs(20), |_, url| {
-            url.contains("account/index.html")
-        })
+        let (acct_label, acct_url) = wait_for_pair(
+            &mut load_rx,
+            Duration::from_secs(20),
+            "account page load",
+            |_, url| url.contains("account/index.html"),
+        )
         .await?;
-        // Account sign-in starts on the welcome screen (`SignInStart`) with a
-        // primary "Continue with email" button before showing `EmailEntry`.
+        let acct_view = app
+            .get_webview(&acct_label)
+            .ok_or_else(|| format!("missing account webview {acct_label}"))?;
+        let acct_nonpersistent = check_webview_nonpersistent(&acct_view).await?;
+        if !acct_nonpersistent {
+            return Err("account WKWebView data store must be nonpersistent".to_owned());
+        }
         poll_js_until(
             &app,
             &hub,
@@ -1062,11 +1348,36 @@ async fn run_all_cases(
             |v| v.as_bool() == Some(true),
         )
         .await?;
-        let foreign: Url = "https://untrusted-login.example.invalid/".parse().expect("foreign url");
-        let nav_allowed = instance_client::navigation(&app, &acct_label, &foreign);
-        if nav_allowed != Some(false) {
-            return Err(format!("account navigation guard did not refuse foreign URL: {nav_allowed:?}"));
+
+        // Exercise the REAL installed account-window navigation guard.
+        while blocked_rx.try_recv().is_ok() {}
+        let forbidden_account = format!("{}/forbidden-account", forbidden_url.as_str().trim_end_matches('/'));
+        acct_view
+            .eval(&format!(
+                "window.location.href = {};",
+                serde_json::to_string(&forbidden_account).expect("forbidden account url json")
+            ))
+            .map_err(|e| format!("trigger forbidden account navigation: {e}"))?;
+        let (_, blocked_acct_url) = wait_for_pair(
+            &mut blocked_rx,
+            Duration::from_secs(10),
+            "blocked account navigation",
+            |label, url| label == acct_label && url.starts_with(&forbidden_account),
+        )
+        .await?;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        if forbidden_state.hits.load(Ordering::SeqCst) != 0 {
+            return Err("forbidden server received a request from account window".to_owned());
         }
+        let still_acct = eval_js(&app, &hub, "return location.href;").await?;
+        if !still_acct
+            .as_str()
+            .unwrap_or_default()
+            .contains("account/index.html")
+        {
+            return Err(format!("account webview left account page: {still_acct}"));
+        }
+
         let submitted_email = eval_js(
             &app,
             &hub,
@@ -1096,7 +1407,6 @@ async fn run_all_cases(
             }
             tokio::time::sleep(Duration::from_millis(80)).await;
         }
-        // Wait for the 6-digit OTP input (`#mobile-login-code`) to mount and be enabled.
         poll_js_until(
             &app,
             &hub,
@@ -1105,10 +1415,7 @@ async fn run_all_cases(
             |v| v.as_bool() == Some(true),
         )
         .await?;
-        // Drain any earlier replies before submitting invalid code.
         while reply_rx.try_recv().is_ok() {}
-        // Setting 6 digits into an empty #mobile-login-code triggers auto-verify
-        // in `useSignInFlow` (`completesCode`).
         let submitted_bad = eval_js(
             &app,
             &hub,
@@ -1162,11 +1469,13 @@ async fn run_all_cases(
         Ok(json!({
             "account_url": acct_url,
             "account_label": acct_label,
+            "account_nonpersistent": acct_nonpersistent,
+            "blocked_account_url": blocked_acct_url,
+            "forbidden_hits": forbidden_state.hits.load(Ordering::SeqCst),
             "error_code": bad_reply_err,
             "alert_shown": alert_text["alert"],
             "rejected_codes": auth_state.rejected_codes.load(Ordering::SeqCst),
             "credentials_stored": credentials.count(),
-            "foreign_nav_allowed": nav_allowed,
         }))
     }
     .await;
@@ -1183,8 +1492,6 @@ async fn run_all_cases(
     // Coordinator completes sign-in and writes isolated in-memory credential.
     // -----------------------------------------------------------------------
     let c002: Result<Value, String> = async {
-        // Clear the previous rejected 6-digit code first so entering the valid
-        // 6-digit code transitions `<6 -> 6` and triggers `completesCode`.
         let submitted_good = eval_js(
             &app,
             &hub,
@@ -1243,8 +1550,8 @@ async fn run_all_cases(
     }
 
     // -----------------------------------------------------------------------
-    // Return to adopted local Workbench via Coordinator ReturnLocal, then run
-    // DSMOKE-003-neg and DSMOKE-003.
+    // Return to real shipped Workbench via Coordinator ReturnLocal, open a
+    // real chat session via sidebar button, then run DSMOKE-003-neg & DSMOKE-003.
     // -----------------------------------------------------------------------
     let returned = coordinator
         .request(ClientRequest {
@@ -1254,69 +1561,127 @@ async fn run_all_cases(
             action: ClientAction::ReturnLocal,
         })
         .await;
-    let return_loaded = if returned.ok {
+    let chat_session: Result<String, String> = async {
+        if !returned.ok {
+            return Err(format!("ReturnLocal failed: {:?}", returned.error));
+        }
         poll_js_until(
             &app,
             &hub,
-            "return { origin: location.origin, hasComposer: Boolean(document.querySelector('#composer-input')) };",
+            "const btn = document.querySelector('aside button[aria-label=\"New session in this project\"], aside button[aria-label=\"在该项目新建会话\"]'); \
+             return { origin: location.origin, hasAddBtn: Boolean(btn) };",
             Duration::from_secs(20),
-            |v| v["origin"].as_str() == Some(local_origin_str.as_str()) && v["hasComposer"].as_bool() == Some(true),
+            |v| v["origin"].as_str() == Some(local_origin_str.as_str()) && v["hasAddBtn"].as_bool() == Some(true),
         )
-        .await
-    } else {
-        Err(format!("ReturnLocal failed: {:?}", returned.error))
-    };
+        .await?;
+        let clicked = eval_js(
+            &app,
+            &hub,
+            "const btn = document.querySelector('aside button[aria-label=\"New session in this project\"], aside button[aria-label=\"在该项目新建会话\"]'); \
+             if (!btn) return false; \
+             btn.click(); \
+             return true;",
+        )
+        .await?;
+        if clicked.as_bool() != Some(true) {
+            return Err("failed to click New session in this project".to_owned());
+        }
+        let chat_ready = poll_js_until(
+            &app,
+            &hub,
+            "const ed = document.querySelector('main [data-composer-root] [contenteditable=\"true\"]'); \
+             const m = location.pathname.match(/^\\/chat\\/([^/]+)$/); \
+             return { sessionId: m ? m[1] : null, hasEditor: Boolean(ed) };",
+            Duration::from_secs(25),
+            |v| v["sessionId"].as_str().is_some() && v["hasEditor"].as_bool() == Some(true),
+        )
+        .await?;
+        chat_ready["sessionId"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "missing chat sessionId".to_owned())
+    }
+    .await;
 
-    let smoke_prompt = format!("Compute desktop smoke verification token for {nonce}");
+    let neg_probe = format!("SMOKE_PROBE_NEG_{nonce}");
+    let ok_probe = format!("SMOKE_PROBE_OK_{nonce}");
 
-    // DSMOKE-003-neg: server-rejected send renders error & keeps reply empty,
-    // and echo detector rejects verbatim echo / wrong digest.
+    // DSMOKE-003-neg: Controlled agent error through real Workbench + Runtime
+    // renders user echo + controlled error but zero non-echo agent reply, and
+    // echo detector rejects verbatim echo / wrong digest.
     let c003_neg: Result<Value, String> = async {
-        return_loaded.as_ref().map_err(|e| e.clone())?;
-        if validate_non_echo_reply(&smoke_prompt, &smoke_prompt, &nonce) {
+        let session_id = chat_session.as_ref().map_err(|e| e.clone())?;
+        if validate_non_echo_reply(&ok_probe, &ok_probe, 1) {
             return Err("echo detector falsely accepted verbatim echo".to_owned());
         }
-        if validate_non_echo_reply(
-            &smoke_prompt,
-            "dsmoke-verified-reply[wrong] digest=0000000000000000",
-            &nonce,
-        ) {
+        if validate_non_echo_reply(&ok_probe, "SMOKE_AGENT_REPLY::turn-1::00000000", 1) {
             return Err("echo detector falsely accepted wrong digest".to_owned());
         }
-        runtime_state.reject_messages.store(true, Ordering::SeqCst);
-        eval_js(
+        post_control(&http_client, &control_url, "/agent-mode", json!({ "mode": "error" })).await?;
+        send_workbench_message(&app, &hub, &neg_probe).await?;
+
+        let neg_probe_json = serde_json::to_string(&neg_probe).expect("neg probe json");
+        poll_js_until(
             &app,
             &hub,
             &format!(
-                "document.querySelector('#composer-input').value = {smoke_prompt:?}; \
-                 document.querySelector('#send-button').click(); \
-                 return true;"
+                "const rows = [...document.querySelectorAll('[data-message-id][data-transcript-side=\"end\"]')]; \
+                 return rows.some((r) => (r.textContent || '').includes({neg_probe_json}));"
+            ),
+            Duration::from_secs(20),
+            |v| v.as_bool() == Some(true),
+        )
+        .await?;
+
+        let settled = poll_runtime_session(
+            &http_client,
+            &local_origin_str,
+            session_id,
+            Duration::from_secs(35),
+            |in_flight, msgs| {
+                let has_user = msgs.iter().any(|m| {
+                    m["author"].as_str() == Some("user") && m["text"].as_str().unwrap_or_default().contains(&neg_probe)
+                });
+                let has_err = msgs.iter().any(|m| {
+                    m["author"].as_str() == Some("agent")
+                        && m["text"].as_str().unwrap_or_default().contains(CONTROLLED_AGENT_ERROR)
+                });
+                !in_flight && has_user && has_err
+            },
+        )
+        .await?;
+
+        let neg_digest = sha256_prefix8(&neg_probe);
+        let leaked_in_store = settled.iter().any(|m| {
+            m["author"].as_str() == Some("agent") && {
+                let text = m["text"].as_str().unwrap_or_default();
+                text.contains(&neg_digest) || text.contains("SMOKE_AGENT_REPLY::")
+            }
+        });
+        if leaked_in_store {
+            return Err("controlled error turn unexpectedly produced an agent reply".to_owned());
+        }
+        let neg_digest_json = serde_json::to_string(&neg_digest).expect("neg digest json");
+        let leaked_in_dom = eval_js(
+            &app,
+            &hub,
+            &format!(
+                "const rows = [...document.querySelectorAll('[data-message-id]:not([data-transcript-side=\"end\"])')]; \
+                 return rows.some((r) => {{ \
+                   const t = r.textContent || ''; \
+                   return t.includes({neg_digest_json}) || t.includes('SMOKE_AGENT_REPLY::'); \
+                 }});"
             ),
         )
         .await?;
-        let dom = poll_js_until(
-            &app,
-            &hub,
-            "return { \
-                reply: document.querySelector('#assistant-reply').textContent, \
-                replyState: document.querySelector('#assistant-reply').dataset.state, \
-                err: document.querySelector('#message-error').textContent, \
-                errState: document.querySelector('#message-error').dataset.state \
-             };",
-            Duration::from_secs(15),
-            |v| v["errState"].as_str() == Some("error"),
-        )
-        .await?;
-        if dom["reply"].as_str() != Some("") {
-            return Err(format!("rejected send populated reply: {dom}"));
-        }
-        if runtime_state.rejected_messages.load(Ordering::SeqCst) < 1 {
-            return Err("runtime server did not record rejected message".to_owned());
+        if leaked_in_dom.as_bool() != Some(false) {
+            return Err("DOM assistant row unexpectedly rendered a valid agent reply on error turn".to_owned());
         }
         Ok(json!({
-            "error_shown": dom["err"],
-            "reply_empty": true,
-            "rejected_messages": runtime_state.rejected_messages.load(Ordering::SeqCst),
+            "session_id": session_id,
+            "user_echo_rendered": true,
+            "controlled_agent_error_observed": true,
+            "valid_reply_absent": true,
             "echo_detector_rejected_echo": true,
         }))
     }
@@ -1329,60 +1694,81 @@ async fn run_all_cases(
         }
     }
 
-    // DSMOKE-003: Real WebView send -> loopback Runtime -> server-computed
-    // non-echo reply rendered in DOM, while account bridge stays denied on Workbench.
+    // DSMOKE-003: Real shipped Workbench (`ui/dist` / ChatPage.tsx) -> real
+    // Python Runtime (`vibe.ui_server` + `main.py` Controller + `ClaudeAgent`)
+    // -> deterministic non-echo reply rendered in assistant row & persisted in
+    // SQLite, while `desktop_client_request` stays denied on Workbench.
     let c003: Result<Value, String> = async {
-        return_loaded.as_ref().map_err(|e| e.clone())?;
-        runtime_state.reject_messages.store(false, Ordering::SeqCst);
-        eval_js(
-            &app,
-            &hub,
-            &format!(
-                "document.querySelector('#composer-input').value = {smoke_prompt:?}; \
-                 document.querySelector('#send-button').click(); \
-                 return true;"
-            ),
-        )
-        .await?;
+        let session_id = chat_session.as_ref().map_err(|e| e.clone())?;
+        post_control(&http_client, &control_url, "/agent-mode", json!({ "mode": "reply" })).await?;
+        send_workbench_message(&app, &hub, &ok_probe).await?;
+
+        let expected_reply = expected_agent_reply(1, &ok_probe);
+        let ok_probe_json = serde_json::to_string(&ok_probe).expect("ok probe json");
+        let expected_json = serde_json::to_string(&expected_reply).expect("expected reply json");
+
         let dom = poll_js_until(
             &app,
             &hub,
-            "return { \
-                reply: document.querySelector('#assistant-reply').textContent, \
-                state: document.querySelector('#assistant-reply').dataset.state, \
-                err: document.querySelector('#message-error').textContent \
-             };",
-            Duration::from_secs(15),
-            |v| v["state"].as_str() == Some("done"),
+            &format!(
+                "const users = [...document.querySelectorAll('[data-message-id][data-transcript-side=\"end\"]')]; \
+                 const assistants = [...document.querySelectorAll('[data-message-id]:not([data-transcript-side=\"end\"])')]; \
+                 const hasUser = users.some((r) => (r.textContent || '').includes({ok_probe_json})); \
+                 const match = assistants.find((r) => (r.textContent || '').includes({expected_json})); \
+                 return {{ hasUser, replyText: match ? (match.textContent || '').trim().slice(0, 300) : '' }};"
+            ),
+            Duration::from_secs(35),
+            |v| v["hasUser"].as_bool() == Some(true) && !v["replyText"].as_str().unwrap_or_default().is_empty(),
         )
         .await?;
-        let reply = dom["reply"].as_str().unwrap_or_default().to_owned();
-        if !validate_non_echo_reply(&smoke_prompt, &reply, &nonce) {
-            return Err(format!("reply failed non-echo digest validation: {reply:?}"));
+
+        let reply_text = dom["replyText"].as_str().unwrap_or_default().to_owned();
+        if !validate_non_echo_reply(&ok_probe, &reply_text, 1) {
+            return Err(format!("reply failed non-echo validation: {reply_text:?}"));
         }
-        let received = runtime_state.accepted_messages.lock().expect("accepted messages").clone();
-        if !received.iter().any(|p| p == &smoke_prompt) {
-            return Err("runtime server did not receive the exact submitted prompt".to_owned());
-        }
+
+        let _settled = poll_runtime_session(
+            &http_client,
+            &local_origin_str,
+            session_id,
+            Duration::from_secs(20),
+            |in_flight, msgs| {
+                let has_agent = msgs.iter().any(|m| {
+                    m["author"].as_str() == Some("agent")
+                        && m["text"].as_str().unwrap_or_default().contains(&expected_reply)
+                });
+                !in_flight && has_agent
+            },
+        )
+        .await?;
+
         let account_bridge_denied = eval_js(
             &app,
             &hub,
-            "try { \
+            "if (!window.__TAURI_INTERNALS__ || typeof window.__TAURI_INTERNALS__.invoke !== 'function') { \
+               return { denied: true, reason: 'no_tauri_internals' }; \
+             } \
+             try { \
                await window.__TAURI_INTERNALS__.invoke('desktop_client_request', { \
                  request: { version: 1, request_id: 'wb-denied', expected_generation: 0, action: { type: 'update_check' } } \
                }); \
-               return false; \
-             } catch (_) { return true; }",
+               return { denied: false }; \
+             } catch (e) { return { denied: true, reason: String(e) }; }",
         )
         .await?;
-        if account_bridge_denied.as_bool() != Some(true) {
-            return Err("desktop_client_request was not refused from Workbench WebView".to_owned());
+        if account_bridge_denied["denied"].as_bool() != Some(true) {
+            return Err(format!(
+                "desktop_client_request was not refused from Workbench WebView: {account_bridge_denied}"
+            ));
         }
+
         Ok(json!({
-            "reply": reply,
-            "distinct_from_prompt": reply != smoke_prompt,
-            "accepted_messages": received.len(),
-            "account_bridge_denied_on_workbench": true,
+            "session_id": session_id,
+            "expected_reply": expected_reply,
+            "rendered_reply": reply_text,
+            "distinct_from_prompt": reply_text != ok_probe,
+            "persisted_and_settled": true,
+            "account_bridge_denied_on_workbench": account_bridge_denied,
         }))
     }
     .await;
@@ -1398,12 +1784,6 @@ async fn run_all_cases(
     // DSMOKE-004-neg: Tampered manifest signature rejected, wrong target/SHA
     // provenance rejected, HTTP 500 index rejected, and zero artifact downloads.
     // -----------------------------------------------------------------------
-    let http_client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(10))
-        .build()
-        .expect("loopback http client");
     let manifest_name = update::manifest_name(CURRENT_TARGET);
     let sig_name = format!("{manifest_name}.sig");
 
@@ -1507,13 +1887,15 @@ async fn run_all_cases(
             return Err(format!("unexpected persisted update status: {reread:?}"));
         }
 
-        // Exercise real Tauri updates panel IPC (`desktop_client_request` -> `updater::client_action`).
         if !instance_client::present(&app, "updates") {
             return Err("instance_client::present(updates) returned false".to_owned());
         }
-        let (_, updates_url) = wait_for_load(&mut load_rx, Duration::from_secs(20), |_, url| {
-            url.contains("account/index.html") && url.contains("view=updates")
-        })
+        let (_, updates_url) = wait_for_pair(
+            &mut load_rx,
+            Duration::from_secs(20),
+            "updates panel load",
+            |_, url| url.contains("account/index.html") && url.contains("view=updates"),
+        )
         .await?;
         poll_js_until(
             &app,
@@ -1576,6 +1958,10 @@ async fn run_all_cases(
 }
 
 fn main() {
+    if std::env::var("AVIBE_DSMOKE_FAKE_CLAUDE").ok().as_deref() == Some("1") {
+        std::process::exit(run_fake_claude_cli());
+    }
+
     let root = PathBuf::from(
         std::env::var_os("AVIBE_DSMOKE_ROOT").expect("AVIBE_DSMOKE_ROOT must point to a disposable temp root"),
     );
@@ -1583,6 +1969,22 @@ fn main() {
         std::env::var_os("AVIBE_DSMOKE_UPDATER_FIXTURES")
             .expect("AVIBE_DSMOKE_UPDATER_FIXTURES must point to updater fixtures"),
     );
+    let local_url = Url::parse(
+        &std::env::var("AVIBE_DSMOKE_RUNTIME_ORIGIN")
+            .expect("AVIBE_DSMOKE_RUNTIME_ORIGIN must point to loopback Runtime"),
+    )
+    .expect("parse AVIBE_DSMOKE_RUNTIME_ORIGIN");
+    assert_eq!(local_url.scheme(), "http");
+    assert_eq!(local_url.host_str(), Some("127.0.0.1"));
+
+    let control_url = Url::parse(
+        &std::env::var("AVIBE_DSMOKE_CONTROL_URL")
+            .expect("AVIBE_DSMOKE_CONTROL_URL must point to loopback control server"),
+    )
+    .expect("parse AVIBE_DSMOKE_CONTROL_URL");
+    assert_eq!(control_url.scheme(), "http");
+    assert_eq!(control_url.host_str(), Some("127.0.0.1"));
+
     let data_dir = root.join("native-state");
     std::fs::create_dir_all(&data_dir).expect("create isolated native-state");
     let nonce = format!(
@@ -1594,7 +1996,7 @@ fn main() {
             .as_millis()
     );
 
-    let (local_url, runtime_state) = start_runtime_server(nonce.clone());
+    let (forbidden_url, forbidden_state) = start_forbidden_server();
     let (auth_url, auth_state) = start_auth_server();
     let (update_url, update_state, public_key) =
         start_update_server(&fixtures_dir).expect("start local updater fixture server");
@@ -1609,6 +2011,7 @@ fn main() {
 
     let hub = Arc::new(EventHub::new());
     let load_rx = hub.page_loads.subscribe();
+    let blocked_rx = hub.blocked_navs.subscribe();
     let reply_rx = hub.replies.subscribe();
     let update_rx = hub.updates.subscribe();
 
@@ -1662,8 +2065,23 @@ fn main() {
                     if instance_client::presentation_request(view.app_handle(), view.label(), || view.url().ok(), url) {
                         return false;
                     }
-                    instance_client::navigation(view.app_handle(), view.label(), url)
-                        .unwrap_or_else(|| is_shell_ui_url(url) || url.host_str() == Some("127.0.0.1"))
+                    let allowed =
+                        instance_client::navigation(view.app_handle(), view.label(), url).unwrap_or_else(|| {
+                            if is_shell_ui_url(url) {
+                                return true;
+                            }
+                            let Some(boot) = view.app_handle().try_state::<SmokeBootstrap>() else {
+                                return false;
+                            };
+                            let guard = boot.active_origin.lock().expect("active origin");
+                            guard.as_ref().is_some_and(|origin| origin.matches_url_origin(url))
+                        });
+                    if !allowed {
+                        let _ = hub_nav
+                            .blocked_navs
+                            .send((view.label().to_owned(), url.as_str().to_owned()));
+                    }
+                    allowed
                 })
                 .build(),
         )
@@ -1759,12 +2177,13 @@ fn main() {
             window_config.url = WebviewUrl::External(bundle_setup.clone());
             let document_window = instance_client::window_created(app.handle()).expect("window_created");
             WebviewWindowBuilder::from_config(app, &window_config)?
+                .incognito(true)
                 .on_page_load(move |view, payload| {
                     if payload.event() == tauri::webview::PageLoadEvent::Started {
                         instance_client::document_started(view.app_handle(), document_window, payload.url());
                     }
                 })
-                .initialization_script("localStorage.setItem('i18nextLng', 'en');")
+                .initialization_script("try { localStorage.setItem('i18nextLng', 'en'); } catch (_) {}")
                 .initialization_script(instance_client::initial_script(app.handle()).expect("initial_script"))
                 .visible(false)
                 .build()?;
@@ -1777,7 +2196,9 @@ fn main() {
                     root_setup,
                     bundle_setup,
                     local_setup,
-                    runtime_state,
+                    control_url,
+                    forbidden_url,
+                    forbidden_state,
                     auth_state,
                     update_url,
                     update_state,
@@ -1786,6 +2207,7 @@ fn main() {
                     credentials,
                     nonce,
                     load_rx,
+                    blocked_rx,
                     reply_rx,
                     update_rx,
                 )
