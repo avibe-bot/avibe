@@ -1,14 +1,15 @@
 """Run desktop_main_flow_smoke (DSMOKE-001..004) against the real Avibe Runtime.
 
 Works on both hosted macOS (WKWebView) and hosted Windows (WebView2):
+- Assembles an ephemeral test-only copy of `desktop/` (reusing `CARGO_TARGET_DIR`)
+  that mounts `tests/dsmoke/` as a real main-thread executable (`dsmoke_runner`)
+  so it drives shipped `lib.rs` and `updater.rs` internals directly on the
+  process main thread with zero test-only exports in production `src/`.
 - Redirects all user/app/WebView2/Runtime state into a disposable temp root.
 - Starts the real shipped Avibe Python Runtime (`vibe.ui_server` serving built
   `ui/dist` and `main.py` Controller + ClaudeAgent), substituting ONLY the
   external model CLI via `dsmoke_fake_claude` (a native executable on both
   macOS and Windows).
-- Runs the `#[cfg(test)]` `dsmoke::desktop_main_flow_smoke` real-WebView test
-  binary on the main thread (`--test-threads=1`) with zero production test
-  exports.
 - Enforces zero non-loopback network egress via `loopback_guard_site`.
 - Verifies all 8 named cases (DSMOKE-001..004 + -neg controls), zero egress
   violations, and exit code 0.
@@ -519,54 +520,119 @@ class IsolatedDesktopRuntime:
             self._sock_dir = None
 
 
-def resolve_lib_test_executable(messages_text: str, target_name: str = "avibe_desktop_lib") -> Path:
-    for raw_line in messages_text.splitlines():
-        line = raw_line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            payload = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if (
-            isinstance(payload, dict)
-            and payload.get("reason") == "compiler-artifact"
-            and isinstance(payload.get("profile"), dict)
-            and payload["profile"].get("test") is True
-            and isinstance(payload.get("target"), dict)
-            and payload["target"].get("name") == target_name
-            and isinstance(payload.get("executable"), str)
-            and payload["executable"]
-        ):
-            return Path(payload["executable"])
-    raise RuntimeError(f"{target_name} test executable not found in cargo JSON messages")
+def stage_smoke_workspace(repo_root: Path, build_dir: Path) -> Path:
+    """Copy `desktop/` (minus `target/` and `node_modules/`) plus the two i18n
+    JSON files into an ephemeral directory and mount `tests/dsmoke/` as a
+    main-thread example (`dsmoke_runner`) without modifying the repository.
+    """
+    repo_root = repo_root.resolve()
+    staged_desktop = build_dir / "desktop"
+    if build_dir.exists():
+        shutil.rmtree(build_dir)
+    build_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(
+        repo_root / "desktop",
+        staged_desktop,
+        ignore=shutil.ignore_patterns("target", "node_modules"),
+    )
+    for rel in ("ui/src/i18n/en.json", "ui/src/i18n/zh.json"):
+        dst = build_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(repo_root / rel, dst)
+
+    lib_rs = staged_desktop / "src-tauri" / "src" / "lib.rs"
+    lib_rs.write_text(
+        lib_rs.read_text(encoding="utf-8")
+        + '\n#[path = "../tests/dsmoke/mod.rs"]\nmod dsmoke;\n'
+        + "pub fn run_dsmoke() {\n    dsmoke::run();\n}\n",
+        encoding="utf-8",
+    )
+    updater_rs = staged_desktop / "src-tauri" / "src" / "updater.rs"
+    updater_rs.write_text(
+        updater_rs.read_text(encoding="utf-8")
+        + '\n#[path = "../tests/dsmoke/updater_loopback.rs"]\nmod dsmoke_updater;\n'
+        + "pub(crate) use dsmoke_updater::{check_against_loopback_mirror, read_persisted_status};\n",
+        encoding="utf-8",
+    )
+    runner_rs = staged_desktop / "src-tauri" / "examples" / "dsmoke_runner.rs"
+    runner_rs.write_text("fn main() {\n    avibe_desktop_lib::run_dsmoke();\n}\n", encoding="utf-8")
+    return staged_desktop
 
 
-def build_smoke_command(executable: Path, test_name: str | None = None) -> list[str]:
-    cmd = [str(executable.resolve())]
-    if test_name:
-        cmd.extend([test_name, "--ignored", "--exact", "--test-threads=1", "--nocapture"])
-    return cmd
+def build_smoke_binary(
+    *,
+    repo_root: Path,
+    build_dir: Path,
+    target_dir: Path,
+    is_windows: bool | None = None,
+) -> Path:
+    windows = (sys.platform == "win32") if is_windows is None else is_windows
+    ext = ".exe" if windows else ""
+    staged_desktop = stage_smoke_workspace(repo_root, build_dir)
+    env = dict(os.environ)
+    env["CARGO_TARGET_DIR"] = str(target_dir.resolve())
+    subprocess.run(
+        [
+            "cargo",
+            "build",
+            "--locked",
+            "--workspace",
+            "--all-features",
+            "--features",
+            "tauri/custom-protocol",
+            "--example",
+            "dsmoke_runner",
+        ],
+        cwd=str(staged_desktop),
+        env=env,
+        check=True,
+    )
+    binary = target_dir.resolve() / "debug" / "examples" / f"dsmoke_runner{ext}"
+    if not binary.is_file():
+        raise RuntimeError(f"built dsmoke_runner missing at {binary}")
+    return binary
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", nargs="?", type=Path, default=None)
-    parser.add_argument("--cargo-messages", type=Path, default=None)
-    parser.add_argument("--fake-claude", type=Path, required=True)
-    parser.add_argument("--test-name", default="dsmoke::desktop_main_flow_smoke")
-    parser.add_argument("--fixtures", type=Path, required=True)
+    parser.add_argument("--build-only", action="store_true")
+    parser.add_argument("--build-dir", type=Path, default=None)
+    parser.add_argument("--target-dir", type=Path, default=None)
+    parser.add_argument("--fake-claude", type=Path, default=None)
+    parser.add_argument("--fixtures", type=Path, default=None)
     parser.add_argument("--repo-root", type=Path, required=True)
-    parser.add_argument("--runtime-python", type=Path, required=True)
-    parser.add_argument("--log", type=Path, required=True)
+    parser.add_argument("--runtime-python", type=Path, default=None)
+    parser.add_argument("--log", type=Path, default=None)
     parser.add_argument("--timeout", type=int, default=150)
     args = parser.parse_args()
 
-    executable = args.executable
-    if executable is None:
-        if args.cargo_messages is None:
-            parser.error("either executable or --cargo-messages is required")
-        executable = resolve_lib_test_executable(args.cargo_messages.read_text(encoding="utf-8"))
+    if args.build_only:
+        if args.build_dir is None or args.target_dir is None:
+            parser.error("--build-only requires --build-dir and --target-dir")
+        built = build_smoke_binary(
+            repo_root=args.repo_root,
+            build_dir=args.build_dir,
+            target_dir=args.target_dir,
+        )
+        print(f"built dsmoke_runner: {built}")
+        return 0
+
+    for flag, val in (
+        ("executable", args.executable),
+        ("--fake-claude", args.fake_claude),
+        ("--fixtures", args.fixtures),
+        ("--runtime-python", args.runtime_python),
+        ("--log", args.log),
+    ):
+        if val is None:
+            parser.error(f"{flag} is required unless --build-only is set")
+
+    assert args.executable is not None
+    assert args.fake_claude is not None
+    assert args.fixtures is not None
+    assert args.runtime_python is not None
+    assert args.log is not None
 
     root = Path(tempfile.mkdtemp(prefix="avibe-dsmoke-"))
     runtime: IsolatedDesktopRuntime | None = None
@@ -589,7 +655,7 @@ def main() -> int:
             log.flush()
             try:
                 completed = subprocess.run(
-                    build_smoke_command(executable, args.test_name or None),
+                    [str(args.executable.resolve())],
                     env=env,
                     cwd=root,
                     stdout=log,

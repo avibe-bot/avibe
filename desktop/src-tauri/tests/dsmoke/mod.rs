@@ -1,11 +1,12 @@
 //! Cross-platform hosted desktop main-flow smoke (DSMOKE-001..004) in a real
 //! Tauri WebView (WKWebView on macOS, WebView2 on Windows).
 //!
-//! Compiled only under `#[cfg(test)]` inside `avibe_desktop_lib` so it drives
-//! the shipped `Shell`, `bootstrap_status`, `bootstrap_retry`, `spawn_bootstrap`,
-//! `open_workbench`, `navigation_is_allowed`, `instance_client`, and `updater`
-//! internals directly without adding any test-only exports to the production
-//! library.
+//! Mounted exclusively inside the ephemeral test-only assembly created by
+//! `run_desktop_main_flow_smoke.py` so it runs on the process main thread and
+//! drives the shipped `Shell`, `bootstrap_status`, `bootstrap_retry`,
+//! `spawn_bootstrap`, `open_workbench`, `navigation_is_allowed`,
+//! `instance_client`, and `updater` internals directly without adding any
+//! test-only exports to production `desktop/src-tauri/src/`.
 //!
 //! Runs completely hermetic against the real shipped Avibe Python Runtime
 //! (`vibe.ui_server` serving built `ui/dist` + `main.py` Controller +
@@ -1883,9 +1884,7 @@ async fn run_all_cases(
     all_ok
 }
 
-#[test]
-#[ignore = "real OS WebView main-flow smoke driven by run_desktop_main_flow_smoke.py"]
-fn desktop_main_flow_smoke() {
+pub(crate) fn run() {
     let root = PathBuf::from(
         std::env::var_os("AVIBE_DSMOKE_ROOT").expect("AVIBE_DSMOKE_ROOT must point to a disposable temp root"),
     );

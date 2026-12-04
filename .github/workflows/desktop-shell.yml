@@ -298,9 +298,12 @@ jobs:
                 --example composer_caret_probe \
                 --example verify_update \
                 --example dsmoke_fake_claude \
-              && cargo test --locked --workspace --all-features \
-                --features tauri/custom-protocol --lib --no-run \
-              && cargo build --locked --workspace
+              && cargo build --locked --workspace \
+              && python src-tauri/tests/run_desktop_main_flow_smoke.py \
+                --build-only \
+                --repo-root "$GITHUB_WORKSPACE" \
+                --build-dir "$RUNNER_TEMP/dsmoke-build" \
+                --target-dir "$GITHUB_WORKSPACE/desktop/target"
           } || compile_status=$?
           wait "$probes"
           exit "$compile_status"
@@ -400,12 +403,18 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --locked --workspace --all-features --example dsmoke_fake_claude
-          cargo test --locked --workspace --all-features --features tauri/custom-protocol --lib --no-run --message-format=json > "$RUNNER_TEMP/dsmoke-build.jsonl"
           ext=""
           if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
+          smoke_bin="target/debug/examples/dsmoke_runner$ext"
+          if [[ ! -f "$smoke_bin" ]]; then
+            python src-tauri/tests/run_desktop_main_flow_smoke.py \
+              --build-only \
+              --repo-root "$AVIBE_DSMOKE_REPO_ROOT" \
+              --build-dir "$RUNNER_TEMP/dsmoke-build" \
+              --target-dir "$AVIBE_DSMOKE_REPO_ROOT/desktop/target"
+          fi
           python src-tauri/tests/run_desktop_main_flow_smoke.py \
-            --cargo-messages "$RUNNER_TEMP/dsmoke-build.jsonl" \
-            --test-name dsmoke::desktop_main_flow_smoke \
+            "$smoke_bin" \
             --fake-claude "target/debug/examples/dsmoke_fake_claude$ext" \
             --fixtures runtime-host/tests/fixtures/updater \
             --repo-root "$AVIBE_DSMOKE_REPO_ROOT" \

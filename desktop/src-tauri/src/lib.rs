@@ -4654,7 +4654,3 @@ mod tests {
             .contains("'/settings/computer-use'"));
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/dsmoke/mod.rs"]
-mod dsmoke;
