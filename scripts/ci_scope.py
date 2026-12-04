@@ -68,7 +68,7 @@ INSTALL_INPUTS = (
     "vibe/cli.py", "vibe/commands/", "vibe/paths.py", "vibe/model_hub_runtime/",
     "vibe/show_runtime", "vibe/tmux_runtime", "vibe/git_runtime", "vibe/ripgrep_runtime",
     "vibe/cloudflared_runtime", "tests/test_install", "tests/test_upgrade",
-    "tests/test_distribution", "tests/e2e/test_install", "tests/test_runtime",
+    "tests/test_distribution", "tests/e2e/test_install", "tests/e2e/windows_installer_service.py", "tests/test_runtime",
     "tests/test_restart_supervisor.py", "tests/test_python315_install_regression.py",
     "desktop/", "skills/",
 )
