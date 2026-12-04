@@ -52,12 +52,14 @@ class FakeLedgerApi:
         *,
         fail_runs: bool = False,
         runs_by_id: dict[int, dict] | None = None,
+        jobs: dict[tuple[int, int], list[dict]] | None = None,
     ):
         self.runs = runs
         self.artifacts = artifacts
         self.zips = zips
         self.fail_runs = fail_runs
         self.runs_by_id = dict(runs_by_id or {})
+        self.jobs = dict(jobs or {})
         for r in runs:
             self.runs_by_id.setdefault(r["id"], r)
 
@@ -70,6 +72,11 @@ class FakeLedgerApi:
             run_id = int(path.split("/")[2])
             arts = self.artifacts.get(run_id, [])
             return {"total_count": len(arts), "artifacts": arts}
+        if path.startswith("actions/runs/") and path.endswith("/jobs"):
+            parts = path.split("/")
+            run_id, att = int(parts[2]), int(parts[4])
+            items = self.jobs.get((run_id, att), [])
+            return {"total_count": len(items), "jobs": items}
         if path.startswith("actions/runs/") and path.count("/") == 2:
             run_id = int(path.split("/")[2])
             if run_id not in self.runs_by_id:
@@ -836,3 +843,40 @@ def test_ledger_preserves_unattributed_prior_shard_failure_and_same_sha_red_run_
     assert next_rec["flagged"] is False
     assert next_rec["previous_candidate_sha"] == sha_c
     assert "shard 1 attempt 1 timed out" in (next_rec["unknown_reason"] or "")
+
+    # Multi-shard red run where shard 3 uploaded METHOD_A while shard 1 timed out without uploading evidence:
+    # MUST keep BOTH METHOD_A AND an unattributed record so another method on the next candidate is unknown_*!
+    sha_d, sha_e = "8" * 40, "9" * 40
+    api_mixed_red = FakeLedgerApi(
+        runs=[
+            _run(1101, sha_d, attempt=1, conclusion="failure", at="2026-12-04T11:00:00Z"),
+            _run(1102, sha_d, attempt=1, conclusion="success", at="2026-12-04T11:30:00Z"),
+            _run(1103, sha_e, attempt=1, conclusion="success", at="2026-12-04T12:00:00Z"),
+        ],
+        artifacts={
+            1101: [{"id": 11013, "name": "ios-gate-evidence-1-3", "expired": False}],
+            1102: [{"id": 11020, "name": "ios-gate-rc-proof-1", "expired": False}],
+            1103: [{"id": 11030, "name": "ios-gate-rc-proof-1", "expired": False}],
+        },
+        zips={
+            11013: _v2_red_evidence_zip(METHOD_A, include_build_attempt=True),
+            11020: _v2_proof(sha_d, 1102, 1),
+            11030: _proof_zip(sha_e, 1103, 1, METHOD_B),
+        },
+        jobs={
+            (1101, 1): [
+                {"id": 1, "name": "gate-shard (0)", "conclusion": "success"},
+                {"id": 2, "name": "gate-shard (1)", "conclusion": "timed_out"},
+                {"id": 3, "name": "gate-shard (2)", "conclusion": "success"},
+                {"id": 4, "name": "gate-shard (3)", "conclusion": "failure"},
+            ],
+        },
+    )
+    mixed_cands, mixed_err = ledger.collect_distinct_candidates(api_mixed_red)
+    assert mixed_err is None
+    mixed_doc = ledger.build_ledger(mixed_cands, repository=REPO)
+    mixed_by_sha = {c["source_sha"]: c for c in mixed_doc["candidates"]}
+    assert mixed_by_sha[sha_d]["retried_methods"] == [METHOD_A]
+    assert len(mixed_by_sha[sha_d]["unattributed_prior_failures"]) == 1
+    assert "shard 1 (timed_out)" in mixed_by_sha[sha_d]["unattributed_prior_failures"][0]["reason"]
+    assert mixed_by_sha[sha_e]["recurrence"]["recurrence_status"] == "unknown_prior_unattributed_failure"

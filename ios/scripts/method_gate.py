@@ -1825,6 +1825,20 @@ def verdict(temp):
             f'{assigned_count} assigned XCTest methods passed across {len(shards)} shards{mixed_note} '
             f'(mode={mode}, source_sha={ident["source_sha"]}, retired={len(retired)})'
         )
+        if ledger_entry['flagged']:
+            flagged_names = ', '.join(ledger_entry.get('flagged_methods') or [ledger_entry['flagged_method']])
+            print(
+                f'::warning title=Consecutive RC retry recurrence::FLAGGED [{flagged_names}] '
+                f'needed retry in 2 consecutive RC candidates '
+                f'({ledger_entry["previous_candidate_sha"][:12]} -> {ident["source_sha"][:12]}); '
+                f'escalate to iOS lead {ledger_entry["escalate_to"]} '
+                '(fix or explicitly bound with verification before 3rd candidate)'
+            )
+        elif str(ledger_entry['recurrence_status']).startswith('unknown_'):
+            print(
+                f'Ledger recurrence status: {ledger_entry["recurrence_status"]} '
+                f'({ledger_entry["unknown_reason"]}; never treated as no recurrence)'
+            )
     if retired:
         print(f'Retired methods explicitly excluded (not counted as passed): {", ".join(retired)}')
     if summary := os.environ.get('GITHUB_STEP_SUMMARY'):

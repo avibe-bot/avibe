@@ -1558,6 +1558,79 @@ def test_consumer_verifies_v2_mixed_attempt_proof_end_to_end_across_backstop_and
     assert "unknown_unattributed_shard_rerun" in u_rc_out
     monkeypatch.setattr(backstop, "GitHubApi", lambda repo, token: api)
 
+    # Clean redispatch on the same SHA after an earlier red run: current run has empty retry_records and
+    # empty unattributed_prior_failures, but stall_ledger_entry flags consecutive recurrence -> MUST warn on RC & TestFlight!
+    clean_flagged_payload, cf_artifacts, cf_jobs, cf_zips = _v2_mixed_attempt_fixture(
+        flagged=False, with_shard0_retry=False, with_prior_shard3_evidence=False,
+    )
+    # Make attempt 2 a clean single-attempt run (attempt 1) with stall_ledger_entry flagged from an earlier red run of same SHA.
+    clean_flagged_payload["run_attempt"] = "1"
+    clean_flagged_payload["mixed_attempt"] = False
+    clean_flagged_payload["had_prior_attempt_failures"] = False
+    clean_flagged_payload["passed_on_retry"] = False
+    clean_flagged_payload["retried_methods"] = []
+    clean_flagged_payload["retry_records"] = []
+    clean_flagged_payload["unattributed_prior_failures"] = []
+    for sp in clean_flagged_payload["shard_provenance"]:
+        sp["producing_attempt"] = 1
+        sp["cloned_from_attempt"] = None
+        sp["prior_attempts"] = []
+        if sp["shard_index"] == 3:
+            sp["producing_job_id"] = 1013
+            sp["evidence_artifact_id"] = 913
+            sp["evidence_artifact_name"] = "ios-gate-evidence-1-3"
+    clean_flagged_payload["stall_ledger_entry"] = {
+        "distinct_candidate_sha": SOURCE_SHA,
+        "retried_method": "AvibeTests/AppLockMachineTests/testReturnLocksExactlyAtTheThreshold",
+        "retried_methods": ["AvibeTests/AppLockMachineTests/testReturnLocksExactlyAtTheThreshold"],
+        "recurrence_status": "consecutive_recurrence_flagged",
+        "flagged": True,
+        "flagged_method": "AvibeTests/AppLockMachineTests/testReturnLocksExactlyAtTheThreshold",
+        "flagged_methods": ["AvibeTests/AppLockMachineTests/testReturnLocksExactlyAtTheThreshold"],
+        "escalate_to": "ses3eqbd6mtfe",
+        "previous_candidate_sha": "f" * 40,
+        "previous_retried_method": "AvibeTests/AppLockMachineTests/testReturnLocksExactlyAtTheThreshold",
+        "unknown_reason": None,
+    }
+    cf_jobs_a1 = [dict(j, conclusion="success") for j in cf_jobs[(500, 1)]]
+    # Re-create shard 3 zip with attempt=1 receipt.
+    s3_buf = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(cf_zips[923]), "r") as zin, zipfile.ZipFile(s3_buf, "w") as zout:
+        for name in zin.namelist():
+            raw = zin.read(name)
+            if name == "receipt.json":
+                rec = json.loads(raw.decode("utf-8"))
+                rec["identity"]["attempt"] = "1"
+                raw = (json.dumps(rec, sort_keys=True) + "\n").encode()
+            zout.writestr(name, raw)
+    cf_zips[913] = s3_buf.getvalue()
+    cf_zips[700] = _zip_proof(clean_flagged_payload)
+    cf_artifacts_a1 = [
+        {"id": 777, "name": "ios-gate-input-1", "expired": False},
+        {"id": 700, "name": "ios-gate-rc-proof-1", "expired": False},
+        {"id": 910, "name": "ios-gate-evidence-1-0", "expired": False},
+        {"id": 911, "name": "ios-gate-evidence-1-1", "expired": False},
+        {"id": 912, "name": "ios-gate-evidence-1-2", "expired": False},
+        {"id": 913, "name": "ios-gate-evidence-1-3", "expired": False},
+    ]
+    api_cf = FakeCandidateApi(
+        ios_runs=[_rc_run(500, attempt=1)],
+        ios_artifacts={500: cf_artifacts_a1},
+        ios_jobs={(500, 1): cf_jobs_a1},
+        artifact_bytes=cf_zips,
+    )
+    monkeypatch.setattr(backstop, "GitHubApi", lambda repo, token: api_cf)
+    assert backstop.main(["--repository", REPO, "--token", "tok", "--tag", "gh-v3.2.15rc3"]) == 0
+    cf_rc_out = capsys.readouterr().out
+    assert "::warning title=iOS RC passed on retry::" in cf_rc_out
+    assert "FLAGGED 2 consecutive RC candidates" in cf_rc_out
+    assert "testReturnLocksExactlyAtTheThreshold" in cf_rc_out
+    assert tf_gate.main(["--repository", REPO, "--token", "tok", "--source-sha", SOURCE_SHA]) == 0
+    cf_tf_out = capsys.readouterr().out
+    assert "::warning title=iOS RC passed on retry::" in cf_tf_out
+    assert "FLAGGED 2 consecutive RC candidates" in cf_tf_out
+    monkeypatch.setattr(backstop, "GitHubApi", lambda repo, token: api)
+
     # TestFlight: loud mixed-attempt + retry notice + first-failure reasons.
     assert tf_gate.main(["--repository", REPO, "--token", "tok", "--source-sha", SOURCE_SHA]) == 0
     tf_out = capsys.readouterr().out

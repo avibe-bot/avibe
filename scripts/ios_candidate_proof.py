@@ -226,11 +226,15 @@ class IosCandidateProof:
     recurrence_unknown_reason: str | None = None
 
     def has_retries(self) -> bool:
+        has_ledger_notice = self.recurrence_flagged or (
+            self.recurrence_status is not None and self.recurrence_status.startswith("unknown_")
+        )
         return (
             self.stall_retry is not None
             or bool(self.retry_records)
             or bool(self.retried_methods)
             or bool(self.unattributed_prior_failures)
+            or has_ledger_notice
         )
 
     def mixed_attempt_notice(self) -> str | None:
@@ -252,7 +256,10 @@ class IosCandidateProof:
     def retry_notice(self) -> str | None:
         if self.stall_retry is not None:
             return self.stall_retry.rc_notice()
-        if not self.retry_records and not self.unattributed_prior_failures:
+        has_ledger_notice = self.recurrence_flagged or (
+            self.recurrence_status is not None and self.recurrence_status.startswith("unknown_")
+        )
+        if not self.retry_records and not self.unattributed_prior_failures and not has_ledger_notice:
             return None
         parts: list[str] = []
         if self.retry_records:

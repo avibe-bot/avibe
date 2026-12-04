@@ -100,7 +100,7 @@ def _paged(api: Any, path: str, *, query: dict[str, str], page_size: int = 50) -
         page_items = payload
         if isinstance(payload, dict):
             page_items = next(
-                (payload[k] for k in ("workflow_runs", "artifacts") if k in payload),
+                (payload[k] for k in ("workflow_runs", "artifacts", "jobs") if k in payload),
                 None,
             )
         if not isinstance(page_items, list):
@@ -265,6 +265,7 @@ def _inspect_v2_red_run_evidence(
     saw_pre_v2_receipt = False
     had_unreadable_zip = False
     extracted_by_method: dict[str, dict[str, Any]] = {}
+    extracted_by_shard_attempt: dict[tuple[int, int], list[str]] = {}
     for art in ev_arts:
         if art.get("expired", False) or type(art.get("id")) is not int:
             had_unreadable_zip = True
@@ -272,6 +273,7 @@ def _inspect_v2_red_run_evidence(
         match = RC_EVIDENCE_ARTIFACT_RE.fullmatch(art["name"])
         assert match is not None
         ev_att = int(match.group(1))
+        ev_shard = int(match.group(2))
         try:
             raw_zip = api.get_bytes(f"actions/artifacts/{art['id']}/zip")
             with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf:
@@ -287,6 +289,7 @@ def _inspect_v2_red_run_evidence(
         except Exception:
             had_unreadable_zip = True
             continue
+        extracted_by_shard_attempt.setdefault((ev_att, ev_shard), []).extend(fm["method"] for fm in failed_list)
         for fm in failed_list:
             m = fm["method"]
             if m not in extracted_by_method:
@@ -308,18 +311,59 @@ def _inspect_v2_red_run_evidence(
     if saw_pre_v2_receipt and not saw_v2_receipt:
         return [], [], True
     red_rows = [extracted_by_method[m] for m in sorted(extracted_by_method)]
-    if red_rows and not had_unreadable_zip:
-        return red_rows, [], False
-    unattributed = [{
-        "kind": "red_run_unattributed",
-        "run_id": run_id,
-        "run_attempt": run_attempt,
-        "conclusion": conclusion,
-        "reason": (
-            f"red RC run {run_id} attempt {run_attempt} ({conclusion}) "
-            + ("had expired/unreadable shard evidence" if had_unreadable_zip else "had no attributable Failed test-case evidence")
-        ),
-    }]
+    unattributed: list[dict[str, Any]] = []
+
+    # Cross-check server-side failed shard jobs across attempts 1..run_attempt so a red shard
+    # that timed out or lost its runner before uploading evidence is never masked by another
+    # shard that did upload named failed methods.
+    shard_job_re = re.compile(r"^gate-shard \(([0-3])\)$")
+    for att in range(1, max(run_attempt, 1) + 1):
+        try:
+            att_jobs = _paged(api, f"actions/runs/{run_id}/attempts/{att}/jobs", query={})
+        except Exception as exc:
+            unattributed.append({
+                "kind": "red_run_unattributed",
+                "run_id": run_id,
+                "run_attempt": att,
+                "conclusion": conclusion,
+                "reason": f"red RC run {run_id} attempt {att} jobs unreadable: {exc}",
+            })
+            continue
+        for job in att_jobs:
+            j_name = job.get("name")
+            if not isinstance(j_name, str):
+                continue
+            j_match = shard_job_re.fullmatch(j_name)
+            if not j_match:
+                continue
+            j_concl = job.get("conclusion")
+            if j_concl in {"success", "skipped"}:
+                continue
+            shard_idx = int(j_match.group(1))
+            if not extracted_by_shard_attempt.get((att, shard_idx)):
+                unattributed.append({
+                    "kind": "red_run_unattributed",
+                    "run_id": run_id,
+                    "run_attempt": att,
+                    "shard_index": shard_idx,
+                    "conclusion": str(j_concl or "unknown"),
+                    "reason": (
+                        f"red RC run {run_id} attempt {att} shard {shard_idx} ({j_concl or 'unknown'}) "
+                        "had no attributable Failed test-case evidence"
+                    ),
+                })
+
+    if had_unreadable_zip or (not red_rows and not unattributed):
+        unattributed.append({
+            "kind": "red_run_unattributed",
+            "run_id": run_id,
+            "run_attempt": run_attempt,
+            "conclusion": conclusion,
+            "reason": (
+                f"red RC run {run_id} attempt {run_attempt} ({conclusion}) "
+                + ("had expired/unreadable shard evidence" if had_unreadable_zip else "had no attributable Failed test-case evidence")
+            ),
+        })
     return red_rows, unattributed, False
 
 
