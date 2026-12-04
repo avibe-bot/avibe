@@ -2,12 +2,13 @@ import Foundation
 import XCTest
 
 /// A one-off screen recording of the Apple Health flow for the App Review notes
-/// (`ios-health-recording.yml`), in two phases run by separate `xcodebuild` invocations:
+/// (`ios-health-recording.yml`), in two phases run by separate `xcodebuild` invocations,
+/// each selecting its own test class:
 ///
-/// - `testRecordingSetup` (not recorded, the only phase that receives credentials):
+/// - `HealthRecordingSetupUITests` / `testRecordingSetup` (not recorded, the only phase that receives credentials):
 ///   seeds yesterday's deterministic Health day, signs in with the CI account and opens
 ///   the target instance, then leaves Avibe signed in.
-/// - `testRecordedHealthFlow` (recorded by `simctl io recordVideo`, no credentials):
+/// - `HealthRecordedFlowUITests` / `testRecordedHealthFlow` (recorded by `simctl io recordVideo`, no credentials):
 ///   in the Main Bot's conversation asks to connect Apple Health, taps the card, holds
 ///   on the App's consent sheet, allows the iOS Health sheet, waits for the sync, asks
 ///   about sleep and steps and waits for the answer, then clears the Health data in
@@ -23,12 +24,85 @@ import XCTest
 /// may carry Health numbers); the log says only whether it matched. Every label below is the shipped English string; its
 /// catalog key (`ui/src/i18n/en.json`, or `ios/Avibe/Resources/Localizable.xcstrings`
 /// for the native sheet) is quoted beside it.
-final class HealthRecordingUITests: RealGateUITestCase {
+
+private func epoch(_ date: Date) -> Double {
+    (date.timeIntervalSince1970 * 1000).rounded() / 1000
+}
+
+// MARK: - Phase A (not recorded)
+
+final class HealthRecordingSetupUITests: RealGateUITestCase {
+    override var capturesScreenshots: Bool { false }
+
+    private let foregroundBound: TimeInterval = 30
+    private var timings: [[String: Any]] = []
+
+    override func tearDown() {
+        // `tearDown` still runs after a failure stops the test, so the timings always reach the log.
+        let report: [String: Any] = ["phase": "setup", "steps": timings]
+        if let data = try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]),
+           let text = String(data: data, encoding: .utf8) {
+            print("HEALTH_RECORDING_TIMINGS_BEGIN\n\(text)\nHEALTH_RECORDING_TIMINGS_END")
+        }
+        attachJSON(report, named: "health-recording-timings")
+        super.tearDown()
+    }
+
+    func testRecordingSetup() {
+        let config = loadConfigOrFail()
+        let deadline = Date().addingTimeInterval(TimeInterval(config.timeoutMinutes * 60))
+
+        step("seed-health-day") {
+            let seed = runHealthSeedStage(deadline: deadline)
+            guard (seed["ok"] as? Bool) == true else {
+                XCTFail("Phase A (setup): the Health seed helper did not write the sample day")
+                return
+            }
+        }
+
+        let avibe = XCUIApplication(bundleIdentifier: avibeBundleID)
+        avibe.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        avibe.launch()
+        guard avibe.wait(for: .runningForeground, timeout: foregroundBound) else {
+            XCTFail("Phase A (setup): Avibe did not reach runningForeground within \(Int(foregroundBound))s")
+            return
+        }
+        step("sign-in") {
+            let result = runPasswordSignInStage(in: avibe, config: config, deadline: deadline)
+            guard (result["ok"] as? Bool) == true else {
+                XCTFail("Phase A (setup): password sign-in did not finish")
+                return
+            }
+        }
+        step("open-instance") {
+            let result = runOpenInstanceStage(in: avibe, host: config.instanceHost, deadline: deadline)
+            guard (result["ok"] as? Bool) == true else {
+                XCTFail("Phase A (setup): the target instance did not open")
+                return
+            }
+        }
+        // Avibe stays signed in; phase B opens it again without resetting its state.
+    }
+
+    private func step(_ name: String, _ body: () -> Void) {
+        let start = Date()
+        let index = timings.count
+        timings.append(["step": name, "startEpoch": epoch(start), "ok": false])
+        body()
+        timings[index]["endEpoch"] = epoch(Date())
+        timings[index]["seconds"] = roundElapsed(since: start)
+        timings[index]["ok"] = true
+    }
+}
+
+// MARK: - Phase B (recorded)
+
+final class HealthRecordedFlowUITests: RealGateUITestCase {
     override var capturesScreenshots: Bool { false }
 
     /// Every polling tick of phase B, including the shared stages', samples the screen.
     override func observeScreen() {
-        if phase == "recorded" { screenTexts() }
+        screenTexts()
     }
 
     /// Named bounds of every wait in the recorded flow.
@@ -61,7 +135,6 @@ final class HealthRecordingUITests: RealGateUITestCase {
     private let sleepStepsQuestion = "How did I sleep this week, and how many steps did I take yesterday?"
 
     private var timings: [[String: Any]] = []
-    private var phase = ""
     /// Phase B's screen samples: epoch seconds and the frames (points) of elements showing "@".
     private var screenSamples: [[String: Any]] = []
     private var screenPoints: [Double] = []
@@ -69,7 +142,7 @@ final class HealthRecordingUITests: RealGateUITestCase {
 
     override func tearDown() {
         // `tearDown` still runs after a failure stops the test, so the timings always reach the log.
-        let report: [String: Any] = ["phase": phase, "steps": timings, "screen": screenPoints, "samples": screenSamples]
+        let report: [String: Any] = ["phase": "recorded", "steps": timings, "screen": screenPoints, "samples": screenSamples]
         if let data = try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]),
            let text = String(data: data, encoding: .utf8) {
             print("HEALTH_RECORDING_TIMINGS_BEGIN\n\(text)\nHEALTH_RECORDING_TIMINGS_END")
@@ -78,49 +151,7 @@ final class HealthRecordingUITests: RealGateUITestCase {
         super.tearDown()
     }
 
-    // MARK: - Phase A (not recorded)
-
-    func testRecordingSetup() {
-        phase = "setup"
-        let config = loadConfigOrFail()
-        let deadline = Date().addingTimeInterval(TimeInterval(config.timeoutMinutes * 60))
-
-        step("seed-health-day") {
-            let seed = runHealthSeedStage(deadline: deadline)
-            guard (seed["ok"] as? Bool) == true else {
-                XCTFail("Phase A (setup): the Health seed helper did not write the sample day")
-                return
-            }
-        }
-
-        let avibe = XCUIApplication(bundleIdentifier: avibeBundleID)
-        avibe.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
-        avibe.launch()
-        guard avibe.wait(for: .runningForeground, timeout: Bound.foreground) else {
-            XCTFail("Phase A (setup): Avibe did not reach runningForeground within \(Int(Bound.foreground))s")
-            return
-        }
-        step("sign-in") {
-            let result = runPasswordSignInStage(in: avibe, config: config, deadline: deadline)
-            guard (result["ok"] as? Bool) == true else {
-                XCTFail("Phase A (setup): password sign-in did not finish")
-                return
-            }
-        }
-        step("open-instance") {
-            let result = runOpenInstanceStage(in: avibe, host: config.instanceHost, deadline: deadline)
-            guard (result["ok"] as? Bool) == true else {
-                XCTFail("Phase A (setup): the target instance did not open")
-                return
-            }
-        }
-        // Avibe stays signed in; phase B opens it again without resetting its state.
-    }
-
-    // MARK: - Phase B (recorded)
-
     func testRecordedHealthFlow() {
-        phase = "recorded"
         let config = loadConfigOrFail(requireCredentials: false)
         let deadline = Date().addingTimeInterval(TimeInterval(config.timeoutMinutes * 60))
         let avibe = recordedApp
@@ -559,12 +590,10 @@ final class HealthRecordingUITests: RealGateUITestCase {
         if visit(root) == .deepest {
             record(root.frame)
         }
-        if phase == "recorded" {
-            if screenPoints.isEmpty {
-                screenPoints = [Double(root.frame.width), Double(root.frame.height)]
-            }
-            screenSamples.append(["t": epoch(at), "rects": frames, "signOut": signOut])
+        if screenPoints.isEmpty {
+            screenPoints = [Double(root.frame.width), Double(root.frame.height)]
         }
+        screenSamples.append(["t": epoch(at), "rects": frames, "signOut": signOut])
         return labels
     }
 
@@ -586,16 +615,8 @@ final class HealthRecordingUITests: RealGateUITestCase {
         timings[index]["ok"] = true
     }
 
-    private func epoch(_ date: Date) -> Double {
-        (date.timeIntervalSince1970 * 1000).rounded() / 1000
-    }
-
-    /// A deliberate pause; in phase B it keeps sampling the screen.
+    /// A deliberate pause that keeps sampling the screen.
     private func pause(_ seconds: TimeInterval) {
-        guard phase == "recorded" else {
-            Thread.sleep(forTimeInterval: seconds)
-            return
-        }
         let until = Date().addingTimeInterval(seconds)
         repeat {
             screenTexts()
