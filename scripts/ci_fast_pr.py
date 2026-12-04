@@ -104,8 +104,11 @@ def selected(scope: Scope) -> tuple[set[str], set[str]]:
     if 'config/v2_config.py' in paths or 'tests/test_config_snapshots.py' in paths:
         groups = groups | {'windows-config'}
         jobs = jobs | {'windows-model-hub'}
-    if any(p.startswith(('storage/device_', 'vibe/device_cutover'))
-           or p == 'tests/e2e/test_model_hub_service_acceptance.py' for p in paths):
+    if not set(paths).isdisjoint({
+        'storage/device_verified_image.py', 'storage/device_cutover.py', 'storage/device_cutover_admission.py',
+        'storage/device_empty_move.py', 'vibe/device_cutover_handoff.py', 'vibe/device_cutover_processes.py',
+        'tests/e2e/test_model_hub_service_acceptance.py',
+    }):
         groups = groups | {'windows-device-start'}
         jobs = jobs | {'windows-model-hub'}
     # File semantics and configured ACP process identity both need native Windows proof.
