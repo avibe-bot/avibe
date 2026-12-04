@@ -181,6 +181,9 @@ def test_only_the_masked_video_and_timings_are_uploaded_on_success_for_three_day
     ocr = _step(OCR)["run"]
     assert f'[ -s "{HASHES}" ]' in ocr and "ios/scripts/ocr_check.swift" in ocr
     assert f'"{MASKED_VIDEO}"' in ocr and f'"{HASHES}"' in ocr
+    # What Vision read stays in a mode-600 file the step deletes; the matcher prints counts only.
+    assert """trap 'rm -f "$readings"' EXIT INT TERM""" in ocr
+    assert "O_WRONLY | O_CREAT | O_EXCL, 0o600" in (ROOT / "ios/scripts/ocr_check.swift").read_text(encoding="utf-8")
     assert "secrets." not in yaml.safe_dump(_step(OCR)) and "TEST_RUNNER_GATE" not in ocr
 
     cleanup = _steps()[-1]
@@ -229,15 +232,16 @@ def test_secret_names_appear_in_phase_a_shell_only_in_the_presence_check_and_its
         assert result.returncode == 0, result.stderr
         assert email.lower() not in result.stdout.lower() and password not in result.stdout
         assert result.stdout.count("[REDACTED") >= 4
-        # The OCR layer's salted hashes: the address, its local part and its domain; mode 600, no plaintext.
+        # The OCR layer's salted hashes; mode 600, no plaintext.
         assert hashes.stat().st_mode & 0o777 == 0o600
         stored = hashes.read_text(encoding="utf-8")
         assert "ci.owner" not in stored and "example" not in stored and password not in stored
         data = json.loads(stored)
         assert len(data["salt"]) == 32
-        assert sorted(data["hashes"]) == sorted(
-            hashlib.sha256((data["salt"] + v).encode()).hexdigest() for v in (email, "ci.owner", "example.test")
-        )
+        assert data == {"salt": data["salt"], "domain_is_product_domain": False, **{
+            k: hashlib.sha256((data["salt"] + v).encode()).hexdigest()
+            for k, v in (("address", email), ("local", "ci.owner"), ("domain", "example.test"), ("local_normalized", "ciowner"))
+        }}
     finally:
         log.unlink()
         hashes.unlink(missing_ok=True)
@@ -461,6 +465,63 @@ def test_phase_b_never_prints_or_uploads_its_log_and_writes_a_whitelist_summary(
     assert json.loads(report_path.read_text(encoding="utf-8"))["samples"] == report["samples"]
 
 
+def _hashes(tmp_path: Path, address: str) -> Path:
+    """The hash file exactly as phase A writes it."""
+    log, hashes = tmp_path / "setup.log", tmp_path / f"hashes-{len(list(tmp_path.iterdir()))}.json"
+    log.write_text("", encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, "-", str(log), str(hashes)], input=_python(PHASE_A), capture_output=True, text=True,
+        env={**os.environ, "TEST_RUNNER_GATE_EMAIL": address, "TEST_RUNNER_GATE_PASSWORD": "x"},
+    )
+    assert result.returncode == 0, result.stderr
+    return hashes
+
+
+def _ocr(tmp_path: Path, hashes: Path, *frames: list[str]) -> subprocess.CompletedProcess:
+    readings = tmp_path / "readings.jsonl"
+    readings.write_text("".join(json.dumps(frame) + "\n" for frame in frames), encoding="utf-8")
+    return subprocess.run(
+        [sys.executable, "-", str(hashes), str(readings)], input=_python(OCR), capture_output=True, text=True,
+    )
+
+
+UI_TEXT = ["Settings", "Devices", "Clear Health data", "This device", "iPhone", "Connect Apple Health"]
+
+
+def test_ocr_matcher_finds_the_address_and_its_misread_forms(tmp_path):
+    hashes = _hashes(tmp_path, "qa+ci_bot@example-corp.test")
+    clean = _ocr(tmp_path, hashes, UI_TEXT, UI_TEXT)
+    assert clean.returncode == 0, clean.stderr
+    assert "2 frames, 12 readings, 0 with an @, 0 matching" in clean.stdout
+    for reading in (
+        "signed out of qa+ci_bot@example-corp.test and",   # whole, and an "@"
+        "signed out of qaaci_botaexample-corp.test",       # "@" misread as a letter: the domain suffix
+        "out of qa+ci_bot\u00a9example-corp.test",         # "@" misread as a symbol
+        "out of qa-ci.bot and can",                        # punctuation misread: the normalized local part
+    ):
+        result = _ocr(tmp_path, hashes, UI_TEXT, [reading])
+        assert result.returncode != 0, reading
+        assert "readable in the video" in result.stderr
+        assert "qa" not in result.stdout.replace("frames", "")  # counts only
+    empty = _ocr(tmp_path, hashes)
+    assert empty.returncode != 0 and "cannot be trusted" in empty.stderr
+
+
+def test_ocr_matcher_leaves_the_product_domain_to_the_masks(tmp_path):
+    hashes = _hashes(tmp_path, "qa+ci@avibe.bot")
+    data = json.loads(hashes.read_text(encoding="utf-8"))
+    assert data["domain_is_product_domain"] is True and "domain" not in data
+    hosts = ["demo-app.avibe.bot", "https://xxx-app.avibe.bot", "Open avibe.bot in a browser", "qa.avibe.bot"]
+    result = _ocr(tmp_path, hashes, UI_TEXT + hosts)
+    assert result.returncode == 0, result.stderr
+    assert "domain checked: False" in result.stdout
+    for reading in ("qa+ci@avibe.bot", "qa_ci and more", "signed out of qa-ci"):
+        assert _ocr(tmp_path, hashes, UI_TEXT, [reading]).returncode != 0, reading
+    # A hash file that neither holds a domain hash nor says why is refused.
+    hashes.write_text(json.dumps({k: v for k, v in data.items() if k != "domain_is_product_domain"}), encoding="utf-8")
+    assert "no product-domain flag" in _ocr(tmp_path, hashes, UI_TEXT).stderr
+
+
 def test_recording_test_takes_no_screenshots_and_is_only_in_the_gate_target():
     text = RECORDING_TEST.read_text(encoding="utf-8")
     assert "override var capturesScreenshots: Bool { false }" in text
@@ -469,6 +530,11 @@ def test_recording_test_takes_no_screenshots_and_is_only_in_the_gate_target():
     # Phase B samples the screen and reports where an "@" is, never what it says.
     assert 'screenSamples.append(["t": epoch(at), "rects": frames, "signOut": signOut])' in text
     assert "override func observeScreen()" in text
+    # The sign-out line counts when KeptTail splits it into "…of ci.bot", "@", "x.com …"; the
+    # rule is proven at the start of every phase B run.
+    assert 'labels.joined().contains("signed out of") && labels.contains { $0.contains("@") }' in text
+    assert 'Self.namesAccount(["This device is signed out of ci.bot", "@", "x.com and can no longer open your Avibe."])' in text
+    assert "Self.namesAccount([node.label]) || Self.namesAccount(kids.map(\\.label))" in text
     assert '"screen": screenPoints, "samples": screenSamples' in text
     assert not re.search(r"[A-Za-z0-9._%+-]+@avibe\.bot", text + WORKFLOW.read_text(encoding="utf-8"))
 

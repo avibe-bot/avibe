@@ -125,6 +125,13 @@ final class HealthRecordingUITests: RealGateUITestCase {
         let deadline = Date().addingTimeInterval(TimeInterval(config.timeoutMinutes * 60))
         let avibe = recordedApp
         let webView = avibe.webViews.firstMatch
+        // The positive control depends on this rule; prove it on every run (Linux cannot run it).
+        guard Self.namesAccount(["This device is signed out of ci.bot", "@", "x.com and can no longer open your Avibe."]),
+              Self.namesAccount(["This device is signed out of ci@x.com and can no longer open your Avibe."]),
+              !Self.namesAccount(["Clear Health data"]) else {
+            XCTFail("Phase B (self-test): the sign-out line rule is wrong")
+            return
+        }
 
         step("01-open-runtime") {
             // `activate`, not `launch`: the App keeps the signed-in state phase A left.
@@ -543,9 +550,7 @@ final class HealthRecordingUITests: RealGateUITestCase {
                 labels.insert(node.label)
             }
             let shows = node.label.contains("@") || ((node.value as? String)?.contains("@") ?? false)
-            // devices.detail.signOutOwn / signOutMember: "This device is signed out of {{account}} …"
-            // always names the account: the workflow requires the sampler to have seen it.
-            if shows && node.label.contains("signed out of") {
+            if Self.namesAccount([node.label]) || Self.namesAccount(kids.map(\.label)) {
                 signOut = true
             }
             if inside { return .inside }
@@ -561,6 +566,14 @@ final class HealthRecordingUITests: RealGateUITestCase {
             screenSamples.append(["t": epoch(at), "rects": frames, "signOut": signOut])
         }
         return labels
+    }
+
+    /// devices.detail.signOutOwn / signOutMember: "This device is signed out of {{account}} …"
+    /// always names the account; the workflow requires the sampler to have seen it. KeptTail may
+    /// split the sentence into several texts ("…signed out of ci.bot", "@", "x.com and can…"), so
+    /// the texts of one paragraph are read together.
+    static func namesAccount(_ labels: [String]) -> Bool {
+        labels.joined().contains("signed out of") && labels.contains { $0.contains("@") }
     }
 
     private func step(_ name: String, _ body: () -> Void) {

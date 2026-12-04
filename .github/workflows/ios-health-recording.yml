@@ -316,16 +316,30 @@ jobs:
 
           raw_log_path = Path(sys.argv[1])
 
-          # Salted hashes of the address, its local part and its domain for the OCR check of the
-          # finished video. Mode 600, never printed or uploaded; the salt lives only in this file.
+          # Salted hashes for the OCR check of the finished video: the address, its local part,
+          # the local part with only letters and digits left (Vision misreads punctuation), and
+          # the domain, unless it is the product's own (every instance host ends in avibe.bot;
+          # the masks alone cover it then, and only a flag says so). Mode 600, never printed or
+          # uploaded; the salt lives only in this file.
           address = os.environ.get("TEST_RUNNER_GATE_EMAIL", "").strip().lower()
           if "@" in address:
               salt = os.urandom(16).hex()
-              local, _, domain = address.partition("@")
-              hashes = sorted({hashlib.sha256((salt + v).encode()).hexdigest() for v in (address, local, domain) if v})
+              local, _, domain = address.rpartition("@")
+
+              def salted(value: str) -> str:
+                  return hashlib.sha256((salt + value).encode()).hexdigest()
+
+              product_domain = domain == "avibe.bot" or domain.endswith(".avibe.bot")
+              record = {"salt": salt, "address": salted(address), "local": salted(local),
+                        "domain_is_product_domain": product_domain}
+              if not product_domain:
+                  record["domain"] = salted(domain)
+              normalized = re.sub(r"[^a-z0-9]", "", local)
+              if len(normalized) >= 4:
+                  record["local_normalized"] = salted(normalized)
               fd = os.open(sys.argv[2], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
               with os.fdopen(fd, "w", encoding="utf-8") as hash_file:
-                  json.dump({"salt": salt, "hashes": hashes}, hash_file)
+                  json.dump(record, hash_file)
           email_val = os.environ.get("TEST_RUNNER_GATE_EMAIL", "")
           email_pattern = re.compile(re.escape(email_val), re.IGNORECASE) if email_val else None
 
@@ -705,12 +719,89 @@ jobs:
         run: |
           set -euo pipefail
           # A second layer that does not trust the sampler: text recognition on a frame every
-          # 0.25 s, compared with the salted hashes phase A wrote; prints only counts.
+          # 0.25 s, compared with the salted hashes phase A wrote. The readings stay in a mode-600
+          # file that is deleted here; only counts are printed.
+          readings="$RUNNER_TEMP/ocr-readings.jsonl"
+          trap 'rm -f "$readings"' EXIT INT TERM
+          rm -f "$readings"
           [ -s "$RUNNER_TEMP/account-hashes.json" ]
           xcrun swiftc -O ios/scripts/ocr_check.swift -o "$RUNNER_TEMP/ocr_check"
-          "$RUNNER_TEMP/ocr_check" \
-            "$RUNNER_TEMP/health-flow-video/health-flow.mp4" \
-            "$RUNNER_TEMP/account-hashes.json"
+          "$RUNNER_TEMP/ocr_check" "$RUNNER_TEMP/health-flow-video/health-flow.mp4" "$readings"
+          /usr/bin/python3 - "$RUNNER_TEMP/account-hashes.json" "$readings" <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          import re
+          import sys
+
+          stored = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          salt = stored["salt"]
+          whole = {stored["address"], stored["local"]}
+          domain = stored.get("domain")
+          if domain is None and stored.get("domain_is_product_domain") is not True:
+              raise SystemExit("The hash file has no domain hash and no product-domain flag")
+          if domain is not None:
+              whole.add(domain)
+          normalized = stored.get("local_normalized")
+
+          def salted(value: str) -> str:
+              return hashlib.sha256((salt + value).encode()).hexdigest()
+
+          EDGES = "".join(chr(c) for c in range(33, 127) if not chr(c).isalnum() and chr(c) != "@")
+
+          def tokens(line: str) -> list[str]:
+              out = []
+              for raw in line.lower().split():
+                  for token in (raw, raw.strip(EDGES + "\u00a9\u00ae\u2019\u201d")):
+                      if token and token not in out:
+                          out.append(token)
+              return out
+
+          def matches(line: str) -> bool:
+              """Whether a reading shows the address, its local part, or its domain."""
+              candidates = {line.lower()}
+              for token in tokens(line):
+                  candidates.add(token)
+                  around = token.split("@")
+                  candidates.update(around)
+                  for piece in around:
+                      candidates.update(piece.split("."))
+              if any(salted(c) in whole for c in candidates):
+                  return True
+              for token in tokens(line):
+                  # A domain fused to a misread "@" ("ciaexample.com"): every suffix that still has
+                  # a dot, compared with the domain only, never the local part inside a word.
+                  if domain is not None:
+                      suffixes = {token[i:] for i in range(len(token)) if "." in token[i:]}
+                      if any(salted(c) == domain for c in suffixes):
+                          return True
+                  # A local part whose punctuation was misread or dropped: the letters and digits
+                  # of every run of consecutive alphanumeric pieces, at least 4 long.
+                  if normalized is not None:
+                      runs = re.findall(r"[a-z0-9]+", token)
+                      for i in range(len(runs)):
+                          for j in range(i + 1, len(runs) + 1):
+                              joined = "".join(runs[i:j])
+                              if len(joined) >= 4 and salted(joined) == normalized:
+                                  return True
+              return False
+
+          frames = readings = at_signs = hits = 0
+          for row in Path(sys.argv[2]).read_text(encoding="utf-8").splitlines():
+              frames += 1
+              for text in json.loads(row):
+                  readings += 1
+                  if "@" in text or "\uff20" in text:
+                      at_signs += 1
+                  if matches(text):
+                      hits += 1
+          print(f"OCR: {frames} frames, {readings} readings, {at_signs} with an @, {hits} matching the account"
+                f" (domain checked: {domain is not None})")
+          if frames == 0 or readings == 0:
+              raise SystemExit("No text was read at all; the OCR check cannot be trusted")
+          if at_signs or hits:
+              raise SystemExit("The account address, or part of it, is readable in the video")
+          PY
 
       - name: Upload the Health flow video
         if: ${{ success() && inputs.upload }}
@@ -742,6 +833,7 @@ jobs:
             "$RUNNER_TEMP/health-recording-report.json" \
             "$RUNNER_TEMP/health-flow-mask-plan.json" \
             "$RUNNER_TEMP/account-hashes.json" \
+            "$RUNNER_TEMP/ocr-readings.jsonl" \
             "$RUNNER_TEMP/HealthRecordingSetup.xcresult" \
             "$RUNNER_TEMP/HealthRecording.xcresult" \
             "$RUNNER_TEMP/raw-setup.log" \

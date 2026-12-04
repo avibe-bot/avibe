@@ -1694,9 +1694,14 @@ the Devices page and in the device dialog, and `ios/scripts/mask_recording.swift
 blacks those areas out, cuts the video to the first and last samples, and
 reads every mask back. `ios/scripts/ocr_check.swift` then reads the masked
 video with text recognition every 0.25 s and fails on any "@" or a match with
-salted hashes of the address, its local part and its domain, which phase A
-writes to a mode-600 file that is never uploaded. Dispatch it first with
-`upload` off (the default): that run proves the pipeline and uploads nothing.
+salted hashes of the address, its local part (also with only its letters and
+digits) and its domain, which phase A writes to a mode-600 file that is never
+uploaded. A domain that is the product's own (`avibe.bot` and its subdomains,
+which every instance host shares) is not hashed: the masks alone cover it, and
+the OCR summary says `domain checked: False`. Dispatch it first with `upload`
+off (the default): that run proves the pipeline and uploads nothing. If the
+OCR reports a hit while the positive control passed, first check whether it
+read the page's own `avibe.bot` text.
 With `upload` on, only the masked 30–300 s mp4 and its timings are uploaded,
 for 1 day; phase B's log is never printed or uploaded. The instance must run
 3.2.12rc or later with the device channel on, be owned by the CI account,
