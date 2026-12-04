@@ -441,7 +441,9 @@ where
 /// Registers show/hide while Mini is off, and adds voice only while Mini is
 /// on. A refused replacement leaves the previous registration active.
 pub fn apply_shortcuts(app: &AppHandle) {
-    let pet = app.state::<Pet>();
+    let Some(pet) = app.try_state::<Pet>() else {
+        return;
+    };
     let state = settings_state(&pet);
     let shortcuts = app.global_shortcut();
     *lock(&pet.shortcut_errors) = reconcile_registered_shortcuts(

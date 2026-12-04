@@ -12,6 +12,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from core.agent_core.messages import AssistantMessage
+from core.handlers.model_hub.native_content import classify, pin_headers
 from core.handlers.model_hub.native_error import ReceivedUpstreamError
 
 from ._common import CONNECT_TIMEOUT_S, PROVIDER_SILENCE_TIMEOUT_S, _await_network, _unique_json_object, close_opening, resolve_served_origin, upload_receipt
@@ -29,6 +31,7 @@ class Parent:
 
 # Across short-lived per-run adapters. Claim atomically, compare-and-swap on terminal. No sockets or grants retained.
 _parents: OrderedDict = OrderedDict()
+_HTTP_NEXT = object()  # Denial only: a committed result the gateway could not make a reusable parent.
 
 
 def claim(session):
@@ -44,22 +47,21 @@ def forget(session):
     _parents.pop(session, None)
 
 
-def admitted(req, wire):
+def ineligible(req, wire):
     ep = req.endpoint
     url = urlsplit(ep.base_url)
-    return (
-        ep.via_hub
-        and ep.native_responses_grant
-        and url.scheme in ("http", "https")
-        and url.hostname in ("127.0.0.1", "::1")
-        and not url.username
-        and not url.password
-        and ep.source_id
-        and ep.source_identity
-        and not ep.portable
-        and all(t.get("type") == "function" for t in wire.body.get("tools", []))
-        and not any(k.lower().startswith("x-avibe-pin") for k in wire.headers)
-    )
+    content = classify(wire.body, pin_headers(wire.headers), ep.source_id)
+    prior = req.thread_observation and _parents.get(req.thread_observation.session_id) is _HTTP_NEXT
+    # Inspect canonical history as well as the complete HTTP rendering, before slicing any suffix. The
+    # transformer may already have rendered an opaque item portably; that is not native replay evidence.
+    used = any(isinstance(m, AssistantMessage) and (m.hosted_summary or m.hosted_call_unretained) for m in req.messages)
+    return tuple(bit for bit, failed in (
+        ('not_hub', not ep.via_hub), ('no_grant', not ep.native_responses_grant),
+        ('scheme', url.scheme not in ('http', 'https')), ('non_loopback', url.hostname not in ('127.0.0.1', '::1')),
+        ('url_userinfo', url.username is not None or url.password is not None), ('missing_source', not ep.source_id),
+        ('missing_identity', not ep.source_identity), ('portable', ep.portable),
+        ('hosted_history', used), ('unreusable_parent', prior),
+    ) if failed) + content.refusals
 
 
 class FullHTTPHandback(Exception):
@@ -160,7 +162,9 @@ async def events(response, cancel, attempt, ref, receipt, assembler, req, resolv
             raise ValueError
         attempt["outcome"] = kind
         raise Rejected(DeltaOutcome.NOT_SENT if kind == "not_sent" else DeltaOutcome.PARENT_REJECTED, fresh)
-    if set(disposition) != {"disposition", "parent", "frame_bytes"} or kind != "committed" or terminal is None:
+    no_parent = disposition.get('reusable') is False
+    expected = {'disposition', 'parent', 'frame_bytes'} | ({'reusable'} if no_parent else set())
+    if set(disposition) != expected or kind != "committed" or terminal is None:
         raise ValueError
     parent, n = disposition["parent"], disposition["frame_bytes"]
     if (
@@ -176,6 +180,8 @@ async def events(response, cancel, attempt, ref, receipt, assembler, req, resolv
     ):
         raise ValueError
     receipt.update(parent)
+    if no_parent:
+        receipt['reusable'] = False
     attempt.update(outcome="committed", engine_create_bytes=n)
     yield SSEEvent(json.dumps(terminal, ensure_ascii=False))
 
@@ -260,7 +266,10 @@ async def drive(client, req, wire, cancel, assembler, translate, render_reply, r
                                         custom_resolver=resolver is not None,
                                     )
                                 )
-                            if e.message.stop_reason in ("stop", "tool_use") and not e.message.hosted_call_unretained:
+                            if receipt.get('reusable') is False or e.message.hosted_summary or e.message.hosted_call_unretained:
+                                if _parents.get(session) is owner:
+                                    _parents[session] = _HTTP_NEXT
+                            elif e.message.stop_reason in ("stop", "tool_use"):
                                 witness = await asyncio.to_thread(HistoryWitness.record, full, render_reply(e.message))
                                 if witness and _parents.get(session) is owner and not cancel.cancelled:
                                     _parents[session] = Parent(route, receipt, witness)

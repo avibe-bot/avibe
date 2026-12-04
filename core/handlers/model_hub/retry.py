@@ -262,9 +262,10 @@ class RecoveryPolicy:
         retry_after_ms: int | None = None,
         response_received_at: datetime | None = None,
         upstream_retry_at: datetime | None = None,
+        retry_delays: tuple[int, ...] | None = None,
     ) -> tuple[datetime, float]:
         """The same backoff/advice calculation for shared and request-private waits."""
-        delays = RETRY_DELAYS[reason]
+        delays = retry_delays or RETRY_DELAYS[reason]
         base, cap = delays[min(failures - 1, len(delays) - 1)], delays[-1]
         local = self.jitter(base, min(cap, base * 1.2))
         now, mono = self.now(), self.monotonic()
@@ -285,6 +286,7 @@ class RecoveryPolicy:
         retry_after_ms: int | None = None,
         response_received_at: datetime | None = None,
         upstream_retry_at: datetime | None = None,
+        retry_delays: tuple[int, ...] | None = None,
     ) -> tuple[datetime, bool]:
         state = self._state(source)
         if state is not None and state.failed_generation is not None and generation <= state.failed_generation:
@@ -293,6 +295,7 @@ class RecoveryPolicy:
         deadline, eligible_at = self.failure_deadline(
             reason, failures, retry_after=retry_after, retry_after_ms=retry_after_ms,
             response_received_at=response_received_at, upstream_retry_at=upstream_retry_at,
+            retry_delays=retry_delays,
         )
         now, mono = self.now(), self.monotonic()
         if state is not None:

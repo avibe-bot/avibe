@@ -46,6 +46,8 @@ class Binding:
     engine_generation: str
     model: str
     routed_model: str
+    # Part of the association, not a routing input. A suffix cannot change the prior create's pin contract.
+    tool_policy: str = "functions"
 
 
 @dataclass(frozen=True, repr=False)

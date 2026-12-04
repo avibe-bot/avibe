@@ -376,6 +376,11 @@ def _classify_kind(
     lowered = message.lower()
     if "rate limit" in lowered or "too many requests" in lowered or "rate_limit" in lowered:
         return "rate_limit"
+    if status == 402 and (
+        ("in-flight" in lowered or "in flight" in lowered or "inflight" in lowered)
+        and any(token in lowered for token in ("credit", "balance", "settle", "retry"))
+    ):
+        return "rate_limit"
     if "overloaded" in lowered or "overload" in lowered:
         return "overloaded"
     if any(token in lowered for token in ("service unavailable", "internal server", "bad gateway", "server error")):
