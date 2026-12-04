@@ -361,14 +361,20 @@ def test_result_does_not_infer_absence_from_missing_queue(paired_flow):
     ctx, _, _, post = paired_flow
     create(ctx)
     payload = retained_result(post)
-    with paired_store().transaction() as db:
+    from contextlib import closing
+    import sqlite3
+
+    store = paired_store()
+    with store.transaction() as db:
         db.execute('ALTER TABLE channel_requests RENAME TO unavailable_requests')
     poll = post(routes.CLAIM_PATH, {'wait_seconds': 0, 'allow_create': True, 'exclude': []})
     assert poll.status_code == 503
     response = post(routes.RESULT_PATH, payload)
     assert response.status_code == 503
-    with paired_store().transaction() as db:
-        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='channel_requests'").fetchone()
+    # Admission must now refuse this store. Inspect only the test-owned physical file.
+    with closing(sqlite3.connect(store.path.as_uri() + '?mode=ro', uri=True)) as db:
+        names = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert 'channel_requests' not in names and 'unavailable_requests' in names
 
 
 @pytest.mark.parametrize('fence', ['allow', 'age', 'veto', 'pairing', 'rotate', 'policy', 'archive', 'operation',
