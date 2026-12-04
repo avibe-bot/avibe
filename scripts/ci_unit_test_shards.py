@@ -13,6 +13,7 @@ from typing import Iterable, Mapping
 
 DEFAULT_TEST_ROOT = Path("tests")
 DEFAULT_TIMINGS_PATH = Path("scripts/ci_unit_test_timings.json")
+DEFAULT_PLANNING_WEIGHTS_PATH = Path("scripts/ci_unit_shard_weights.json")
 
 #: How much slower than its own recorded duration a file may run before the
 #: per-file watchdog treats it as stalled rather than merely unlucky. A single
@@ -154,11 +155,14 @@ def main(argv: list[str] | None = None) -> int:
 
     files = discover_unit_test_files()
     timings = load_timings()
-    # Scheduling weights are not timeout evidence. Keep watchdog budgets and the
-    # master matrix on their original baseline even when PR weights are newer.
+    # Scheduling weights are not timeout evidence. Keep watchdog budgets on
+    # scripts/ci_unit_test_timings.json even when planning weights are newer.
     planning = timings
-    if os.environ.get("CI_PR_SHARD_WEIGHTS") == "true":
-        planning = {**timings, **load_timings(Path("scripts/ci_pr_unit_weights.json"))}
+    if os.environ.get("CI_UNIT_SHARD_WEIGHTS") == "true" or os.environ.get("CI_PR_SHARD_WEIGHTS") == "true":
+        weights_path = DEFAULT_PLANNING_WEIGHTS_PATH
+        if not weights_path.is_file() and Path("scripts/ci_pr_unit_weights.json").is_file():
+            weights_path = Path("scripts/ci_pr_unit_weights.json")
+        planning = {**timings, **load_timings(weights_path)}
     shards = plan_shards(files, shard_total, planning)
     selected = sorted(shards[shard_index][1])
     print(
