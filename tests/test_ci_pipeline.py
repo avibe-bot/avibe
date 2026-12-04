@@ -1853,43 +1853,164 @@ def test_iroh_apple_gate_pr_paths_exclude_unrelated_release_backstop() -> None:
     assert "scripts/ci_release_backstop.py" not in paths
 
 
+def _extract_cargo_invocations(script: str) -> list[list[str]]:
+    """Parse executed `cargo` commands from bash/pwsh scripts, ignoring comments."""
+    normalized = script.replace("\\\n", " ").replace("`\n", " ")
+    invocations: list[list[str]] = []
+    for raw_line in normalized.splitlines():
+        lexer = shlex.shlex(raw_line, posix=True, punctuation_chars=";&|()")
+        lexer.whitespace_split = True
+        try:
+            tokens = list(lexer)
+        except ValueError:
+            continue
+        segments: list[list[str]] = [[]]
+        for token in tokens:
+            if token in {"{", "}"} or all(ch in ";&|()" for ch in token):
+                segments.append([])
+            else:
+                segments[-1].append(token)
+        for seg in segments:
+            if "cargo" not in seg:
+                continue
+            idx = seg.index("cargo")
+            prefix = seg[:idx]
+            is_env_prefix = all("=" in tok and not tok.startswith("-") for tok in prefix)
+            is_ps_assign = len(prefix) >= 2 and prefix[-1] == "=" and prefix[0].startswith("$")
+            if prefix and not (is_env_prefix or is_ps_assign or prefix == ["&"]):
+                continue
+            cmd = [tok for tok in seg[idx:] if tok not in {"2>&1", "2>"}]
+            if len(cmd) >= 2:
+                invocations.append(cmd)
+    return invocations
+
+
+def _split_cargo_args(cmd: list[str]) -> tuple[str, list[str], list[str]]:
+    subcommand = cmd[1]
+    rest = cmd[2:]
+    if "--" in rest:
+        sep = rest.index("--")
+        return subcommand, rest[:sep], rest[sep + 1 :]
+    return subcommand, rest, []
+
+
+def _cargo_option_values(args: list[str], long_flag: str, short_flag: str | None = None) -> list[str]:
+    values: list[str] = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == long_flag or (short_flag and arg == short_flag):
+            if i + 1 < len(args):
+                values.append(args[i + 1])
+                i += 2
+                continue
+        elif arg.startswith(f"{long_flag}="):
+            values.append(arg.split("=", 1)[1])
+        elif short_flag and arg.startswith(f"{short_flag}="):
+            values.append(arg.split("=", 1)[1])
+        i += 1
+    return values
+
+
 def test_desktop_shell_moves_full_clippy_to_nightly_and_reuses_workspace_targets() -> None:
     from scripts.ci_manifest_guard import WORKFLOW_NAMES
 
-    shell_text = (ROOT / ".github/workflows/desktop-shell.yml").read_text(encoding="utf-8")
-    shell = yaml.safe_load(shell_text)
+    shell = yaml.safe_load(
+        (ROOT / ".github/workflows/desktop-shell.yml").read_text(encoding="utf-8")
+    )
     assert set(shell["jobs"]) == {"windows-driver", "shell"}
-    assert "cargo clippy" not in shell_text
 
     steps = shell["jobs"]["shell"]["steps"]
-    by_name = {step["name"]: step for step in steps if "name" in step}
+    all_shell_cargo: list[tuple[int, dict, list[str]]] = []
+    for index, step in enumerate(steps):
+        for cmd in _extract_cargo_invocations(step.get("run") or ""):
+            all_shell_cargo.append((index, step, cmd))
 
-    # Test Rust keeps all lib/bin/integration tests, doctests, and the
-    # release-consumed `verify_update` example.
-    test_run = by_name["Test Rust"]["run"]
-    assert "cargo test --locked --workspace --all-features --lib --bins --tests" in test_run
-    assert "cargo test --locked --workspace --all-features --doc" in test_run
-    assert "cargo build --locked --workspace --all-features --example verify_update" in test_run
+    # No Clippy command remains in the PR desktop-shell workflow.
+    assert not any(cmd[1] == "clippy" for _, _, cmd in all_shell_cargo)
 
-    # All subsequent probe/test invocations reuse the workspace-unified feature
-    # graph instead of recompiling `-p avibe-desktop`.
-    for step_name in (
-        "Verify real Windows account credential storage (must run exactly once)",
-        "Test authenticated Desktop CONNECT against the verified sidecar",
-        "Verify the direct path's WebView adapters in a real WebView",
-        "Verify elevated shell cannot start the Computer Use driver",
-        "Verify retired Workbench web views stop in a real WebView",
-        "Verify a Show window opens through the shell launch path",
-        "Verify the composer draws its caret in a real WebView",
-    ):
-        run = by_name[step_name]["run"]
-        assert "--workspace --all-features" in run, step_name
-        assert "-p avibe-desktop" not in run, step_name
+    # Cross-platform steps keep lib/bin/integration tests, doctests, and the
+    # release-consumed `verify_update` example compiled and tested on both OSes.
+    unconditional_cargo = [
+        _split_cargo_args(cmd)
+        for _, step, cmd in all_shell_cargo
+        if not step.get("if")
+    ]
+    assert any(
+        sub == "test"
+        and {"--locked", "--workspace", "--all-features", "--lib", "--bins", "--tests"}.issubset(args)
+        and "--no-run" not in args
+        for sub, args, _ in unconditional_cargo
+    )
+    assert any(
+        sub == "test"
+        and {"--locked", "--workspace", "--all-features", "--doc"}.issubset(args)
+        and "--no-run" not in args
+        for sub, args, _ in unconditional_cargo
+    )
+    assert any(
+        sub == "build"
+        and {"--locked", "--workspace", "--all-features"}.issubset(args)
+        and "verify_update" in _cargo_option_values(args, "--example")
+        for sub, args, _ in unconditional_cargo
+    )
+
+    # Every --all-features test/build invocation stays on the unified workspace
+    # feature graph rather than recompiling a single `-p` package.
+    all_features_cmds = [
+        cmd
+        for _, _, cmd in all_shell_cargo
+        if cmd[1] in {"test", "build"} and "--all-features" in _split_cargo_args(cmd)[1]
+    ]
+    assert all_features_cmds
+    for cmd in all_features_cmds:
+        _, args, _ = _split_cargo_args(cmd)
+        assert "--workspace" in args, cmd
+        assert not _cargo_option_values(args, "--package", "-p"), cmd
+
+    # Before macOS verifies LC_BUILD_VERSION on target/debug/avibe-desktop, the
+    # most recent macOS-applicable shell build restores the default-feature binary.
+    def _has_executed_token(script: str, expected: str) -> bool:
+        for line in script.replace("\\\n", " ").splitlines():
+            lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|()")
+            lexer.whitespace_split = True
+            try:
+                if expected in list(lexer):
+                    return True
+            except ValueError:
+                continue
+        return False
+
+    sdk_check_indices = [
+        index
+        for index, step in enumerate(steps)
+        if _has_executed_token(step.get("run") or "", "verify-macos-build-version")
+    ]
+    assert len(sdk_check_indices) == 1
+    sdk_check_index = sdk_check_indices[0]
+    macos_builds_before_sdk = [
+        (index, _split_cargo_args(cmd))
+        for index, step, cmd in all_shell_cargo
+        if index < sdk_check_index
+        and "Windows" not in str(step.get("if") or "")
+        and cmd[1] in {"build", "test"}
+    ]
+    assert macos_builds_before_sdk
+    _, (last_sub, last_args, _) = macos_builds_before_sdk[-1]
+    assert last_sub == "build"
+    assert {"--locked", "--workspace"}.issubset(last_args)
+    assert "--all-features" not in last_args
 
     # Ordinary-user Windows Computer Use script reuses the same workspace lib artifact.
-    cu_script = (ROOT / "desktop/scripts/test-windows-computer-use-process.ps1").read_text(encoding="utf-8")
-    assert "cargo test --locked --workspace --all-features --lib --no-run --message-format=json" in cu_script
-    assert "-p avibe-desktop" not in cu_script
+    cu_cmds = _extract_cargo_invocations(
+        (ROOT / "desktop/scripts/test-windows-computer-use-process.ps1").read_text(encoding="utf-8")
+    )
+    assert any(
+        sub == "test"
+        and {"--locked", "--workspace", "--all-features", "--lib", "--no-run"}.issubset(args)
+        and not _cargo_option_values(args, "--package", "-p")
+        for sub, args, _ in (_split_cargo_args(cmd) for cmd in cu_cmds)
+    )
 
     # Nightly workflow owns full-target Clippy (including all examples) on both
     # macOS and Windows, is staggered on schedule, and is actionlint-guarded.
@@ -1908,5 +2029,17 @@ def test_desktop_shell_moves_full_clippy_to_nightly_and_reuses_workspace_targets
     oses = {entry["os"]: entry for entry in clippy_job["strategy"]["matrix"]["include"]}
     assert set(oses) == {"macos-26", "windows-latest"}
     assert oses["macos-26"]["developer_dir"] == "/Applications/Xcode_26.6.app/Contents/Developer"
-    clippy_runs = "\n".join(step.get("run", "") for step in clippy_job["steps"])
-    assert "cargo clippy --locked --workspace --all-targets --all-features -- -D warnings" in clippy_runs
+    nightly_cargo = [
+        _split_cargo_args(cmd)
+        for step in clippy_job["steps"]
+        for cmd in _extract_cargo_invocations(step.get("run") or "")
+    ]
+    assert any(
+        sub == "clippy"
+        and {"--locked", "--workspace", "--all-targets", "--all-features"}.issubset(args)
+        and (
+            "-Dwarnings" in passthrough
+            or any(passthrough[i : i + 2] == ["-D", "warnings"] for i in range(len(passthrough) - 1))
+        )
+        for sub, args, passthrough in nightly_cargo
+    )
