@@ -127,7 +127,7 @@ class UpgradePlan:
     release_spec_index: int | None = None
 
 
-WINDOWS_INSTALL_COMMAND = "irm https://avibe.bot/install.ps1 | iex"
+WINDOWS_DESKTOP_DOWNLOAD_URL = "https://avibe.bot/#download"
 WINDOWS_PIP_INSTALL = "windows_pip_install"
 
 
@@ -156,7 +156,7 @@ def self_update_block(*, language: str | None = None) -> dict[str, str] | None:
             language = V2Config.load().language
         except FileNotFoundError:
             language = "en"
-    return {"code": WINDOWS_PIP_INSTALL, "message": t("update.windowsPipInstall", language, installCommand=WINDOWS_INSTALL_COMMAND)}
+    return {"code": WINDOWS_PIP_INSTALL, "message": t("update.windowsPipInstall", language, downloadUrl=WINDOWS_DESKTOP_DOWNLOAD_URL)}
 
 
 def upgrade_download_help(method: str, language: str = "en") -> str:

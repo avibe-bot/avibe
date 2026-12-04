@@ -11,10 +11,13 @@ import pytest
 from vibe import upgrade
 
 
-def test_installer_command_matches_both_public_entry_points():
+def test_desktop_download_url_matches_the_primary_windows_readme_link():
     root = Path(__file__).resolve().parents[1]
-    assert (root / 'README.md').read_text().splitlines().count(upgrade.WINDOWS_INSTALL_COMMAND) == 1
-    assert '# Usage: ' + upgrade.WINDOWS_INSTALL_COMMAND in (root / 'install.ps1').read_text().splitlines()
+    windows = (root / 'README.md').read_text(encoding='utf-8').split('### Windows\n', 1)[1]
+    download_line = windows.lstrip().splitlines()[0]
+    prefix = '1. **Download** Avibe from [avibe.bot]('
+    assert download_line.startswith(prefix)
+    assert upgrade.WINDOWS_DESKTOP_DOWNLOAD_URL == download_line[len(prefix):].split(')', 1)[0]
 
 
 @pytest.mark.parametrize(('os_name', 'desktop', 'tool', 'uv', 'blocked'), [
@@ -59,7 +62,7 @@ def test_cli_returns_two_before_install(monkeypatch, tmp_path, capsys):
     from config.v2_config import V2Config
     monkeypatch.setattr(V2Config, 'load', lambda: SimpleNamespace(language='zh'))
     block = upgrade.self_update_block()
-    assert block['code'] == 'windows_pip_install' and upgrade.WINDOWS_INSTALL_COMMAND in block['message']
+    assert block['code'] == 'windows_pip_install' and upgrade.WINDOWS_DESKTOP_DOWNLOAD_URL in block['message']
     english = upgrade.self_update_block(language='en')['message']
     assert english != block['message']
     assert cli.cmd_upgrade() == 2

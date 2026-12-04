@@ -419,14 +419,12 @@ def test_the_command_fires_refusal_sentences_resolve_in_every_language() -> None
         (
             "en",
             "This Avibe was installed with pip, which cannot update itself on Windows. "
-            "Run the installer once to update; your data and settings stay: "
-            "irm https://example.invalid/install.ps1 | iex",
+            "On Windows, use the Avibe desktop app: https://example.invalid/download",
         ),
         (
             "zh",
             "这个 Avibe 是用 pip 安装的，在 Windows 上无法自己更新。"
-            "运行一次安装命令即可更新，数据和设置都会保留："
-            "irm https://example.invalid/install.ps1 | iex",
+            "在 Windows 上请使用 Avibe 桌面端：https://example.invalid/download",
         ),
     ],
 )
@@ -434,5 +432,5 @@ def test_windows_pip_install_copy_matches_product_language(
     language: str,
     expected: str,
 ) -> None:
-    sample_command = "irm https://example.invalid/install.ps1 | iex"
-    assert t("update.windowsPipInstall", language, installCommand=sample_command) == expected
+    sample_url = "https://example.invalid/download"
+    assert t("update.windowsPipInstall", language, downloadUrl=sample_url) == expected
