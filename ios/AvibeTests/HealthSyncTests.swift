@@ -895,10 +895,8 @@ final class HealthSyncTests: XCTestCase {
     // twice and sent the third slice on device_seq 4 (the same days uploaded twice).
     @MainActor
     func testHistoryWalksBackOneAcknowledgedSliceAtATime() async throws {
-        let fixture = try await linkedHistoryFixture(
-            offer: ["version": 1, "from": "2026-11-11", "complete": false, "accepted_seq": 0], oldest: "2026-09-01",
-            holdUploads: true
-        )
+        let answer = LinkAnswer(offer: ["version": 1, "from": "2026-11-11", "complete": false, "accepted_seq": 0])
+        let fixture = try await linkedHistoryFixture(answer: answer, oldest: "2026-09-01", holdUploads: true)
         var expected: [(to: String, from: String, complete: Bool)] = [
             ("2026-11-10", "2026-10-12", false), ("2026-10-11", "2026-09-12", false), ("2026-09-11", "2026-09-01", true),
         ]
@@ -928,11 +926,11 @@ final class HealthSyncTests: XCTestCase {
             fixture.uploader.releaseUpload()
             try await eventually { fixture.reader.slices.count == 2 }
             // The link's manifest, carrying that progress, arrives while that read is under way.
+            answer.offer = ["version": 1, "from": next.from, "complete": false, "accepted_seq": 1]
             let refresh = Task {
                 await fixture.coordinator.channelManifest(
                     accountID: "account-1", instanceID: "instance-1", origin: fixture.origin.serialized,
-                    link: Self.historyLink, grantID: Self.grantA,
-                    history: ["version": 1, "from": next.from, "complete": false, "accepted_seq": 1]
+                    link: Self.historyLink, grantID: Self.grantA, history: answer.offer
                 )
             }
             for _ in 0..<50 { await Task.yield() }
@@ -1025,7 +1023,8 @@ final class HealthSyncTests: XCTestCase {
     @MainActor
     func testARetiredGrantStopsTheHistoryWalkUntilANewGrant() async throws {
         let offer: [String: Any] = ["version": 1, "from": "2026-11-11", "complete": false, "accepted_seq": 0]
-        let fixture = try await linkedHistoryFixture(offer: offer, oldest: "2026-01-01")
+        let answer = LinkAnswer(offer: offer)
+        let fixture = try await linkedHistoryFixture(answer: answer, oldest: "2026-01-01")
         var asked = 0
         fixture.coordinator.onGrantRetired = { asked += 1 }
         try await eventually { fixture.uploader.uploads.count == 1 }
@@ -1034,6 +1033,7 @@ final class HealthSyncTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(150))
         XCTAssertEqual(fixture.uploader.uploads.count, 1, "no slice again under the refused grant")
         XCTAssertEqual(fixture.reader.slices.count, 1)
+        answer.grant = Self.grantB
         await fixture.coordinator.channelManifest(
             accountID: "account-1", instanceID: "instance-1", origin: fixture.origin.serialized,
             link: Self.historyLink, grantID: Self.grantB, history: offer
@@ -1049,27 +1049,39 @@ final class HealthSyncTests: XCTestCase {
 
     private static let historyLink = "dev_1#3"
 
+    /// What the instance's link manifest answers in `linkedHistoryFixture`.
+    @MainActor
+    private final class LinkAnswer {
+        var grant: String? = HealthSyncTests.grantA
+        var offer: [String: Any]
+        init(offer: [String: Any]) { self.offer = offer }
+    }
+
     /// Health's device already on the link of its instance (grant A named, no
-    /// adoption owed), restored, then offered `offer` by a link manifest: the
-    /// history walk starts from there, as in a shipped build.
+    /// adoption owed), restored; the link's manifest hook answers with `answer`
+    /// as the App's hook does (the convergence pass asks for it before any
+    /// history is read), so the history walk starts as in a shipped build.
     @MainActor
     private func linkedHistoryFixture(
-        offer: [String: Any], oldest: String, holdUploads: Bool = false
+        answer: LinkAnswer, oldest: String, holdUploads: Bool = false
     ) async throws -> HealthCoordinatorFixture {
         let fixture = try coordinatorFixture(savedIdentity: true, history: true)
         fixture.coordinator.accountIDProvider = { "account-1" }
         fixture.coordinator.protectedDataAvailable = { true }
         fixture.reader.oldest = try localDay(oldest)
         fixture.uploader.holdUploads = holdUploads
+        let origin = fixture.origin.serialized
+        fixture.coordinator.onChannelManifestDue = { [weak coordinator = fixture.coordinator] in
+            await coordinator?.channelManifest(
+                accountID: "account-1", instanceID: "instance-1", origin: origin,
+                link: Self.historyLink, grantID: answer.grant, history: answer.offer
+            ) ?? false
+        }
         try HealthDeviceStore(directory: fixture.directory).update {
             $0.channelLink = Self.historyLink
             $0.channelGrant = Self.grantA
         }
         await fixture.coordinator.resume(foreground: false)
-        await fixture.coordinator.channelManifest(
-            accountID: "account-1", instanceID: "instance-1", origin: fixture.origin.serialized,
-            link: Self.historyLink, grantID: Self.grantA, history: offer
-        )
         return fixture
     }
 

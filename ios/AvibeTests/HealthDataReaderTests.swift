@@ -148,9 +148,13 @@ final class HealthDataReaderTests: XCTestCase {
     @MainActor
     func testNativeConsentSheetGuidesToAllRecordedDataOnlyWhenTheInstanceInvitesHistory() async throws {
         let hint = String(localized: "health.data_amount_hint")
+        let allowLabel = String(localized: "health.allow")
+        // The same bound as the destination test above.
+        let settleBound: Duration = .seconds(10)
         let released = String(localized: "health.explanation")
         let earlier = String(localized: "health.explanation.history")
         XCTAssertNotEqual(hint, "health.data_amount_hint")
+        XCTAssertNotEqual(allowLabel, "health.allow")
         XCTAssertNotEqual(released, earlier)
         let restoreAutomation = try enableConsentAccessibilityAutomation()
         defer { restoreAutomation() }
@@ -179,16 +183,18 @@ final class HealthDataReaderTests: XCTestCase {
             }
             let expectsHint = invites && HealthConsentView.asksHowMuchData
             var elements: [ConsentAccessibilityElement] = []
-            let settled = try await eventually(timeout: .seconds(10)) {
+            // By label, as the destination test does: this host's accessibility tree
+            // carries the texts but no identifiers.
+            let settled = try await eventually(timeout: settleBound) {
                 window.layoutIfNeeded()
                 elements = consentAccessibilityElements(in: window)
-                let hasAllow = elements.contains { !$0.frame.isEmpty && $0.identifier == "health.allow" }
-                let hasHint = elements.contains { !$0.frame.isEmpty && ($0.identifier == "health.data_amount_hint" || $0.label.contains(hint)) }
+                let hasAllow = elements.contains { !$0.frame.isEmpty && ($0.label.contains(allowLabel) || $0.value.contains(allowLabel)) }
+                let hasHint = elements.contains { !$0.frame.isEmpty && ($0.label.contains(hint) || $0.value.contains(hint)) }
                 return hasAllow && (!expectsHint || hasHint)
             }
             let dump = elements.map { "id=\($0.identifier) label=\($0.label)" }.joined(separator: "\n")
             XCTAssertTrue(settled, "invites=\(invites): sheet did not settle:\n\(dump)")
-            let showsHint = elements.contains { $0.identifier == "health.data_amount_hint" || $0.label.contains(hint) || $0.value.contains(hint) }
+            let showsHint = elements.contains { $0.label.contains(hint) || $0.value.contains(hint) }
             XCTAssertEqual(showsHint, expectsHint, "invites=\(invites):\n\(dump)")
             if !invites {
                 XCTAssertFalse(elements.contains { $0.label.contains(earlier) || $0.value.contains(earlier) }, dump)
