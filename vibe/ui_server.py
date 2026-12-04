@@ -10633,6 +10633,59 @@ async def device_list():
     return jsonify({**groups, **fields, **storage_fields, **health_fields, 'unlinked_health':unlinked, 'recent_sign_outs':history, 'bulk_action': ('other_sessions' if caller else 'all_remote') if binding else None})
 
 
+@app.post('/api/devices/storage/clear', include_in_schema=False)
+async def device_storage_clear(starlette_request: FastAPIRequest):
+    async def handler():
+        from contextlib import ExitStack, nullcontext
+        import sqlite3
+        from sqlalchemy.exc import SQLAlchemyError
+        from core.mobile_health_authority import admitted_health_command
+        from core.mobile_health_contract import MobileError
+        from storage import device_pool_erase as pool
+        from storage.device_channel_registry import settings_writer
+        from storage.device_functions import DeviceError
+        from storage.lock import MigrationLockTimeout
+        from vibe import binding_admission as binding
+        from vibe.device_storage_state import current_state
+
+        viewer = _device_viewer()
+        original = _request_authorization_context()
+
+        def clear():
+            if not device_channel_release.SHIPS_V1 or not original or not original.has_role('editor'):
+                raise DeviceError('device_access_forbidden', 403)
+            with binding.admitted('pairing'), ExitStack() as operation:
+                with _device_health_access(viewer, clearing=True) as (live, reg, _), admitted_health_command(live):
+                    if not live.has_role('editor'):
+                        raise DeviceError('device_access_forbidden', 403)
+                    if current_state().state != 'unusable':
+                        raise DeviceError('device_storage_not_unusable', 409)
+                    # Nonblocking, shared with the ordinary service's optional move. Keep it
+                    # through completion; a concurrent start may not stage a retiring root.
+                    operation.enter_context(pool.exclude_move())
+                    with (settings_writer() if reg is None else nullcontext(reg)) as writer:
+                        item = pool.begin(writer)
+                # Consent to erase this exact entry is durable, not a lookup of a path later.
+                pool.fence(item)
+                operation.close()  # The retired entry no longer needs the migration lock.
+                pool.cleanup(clear=True)
+            return {'ok': True, 'purged': True}
+
+        try:
+            result = await asyncio.to_thread(clear)
+        except (DeviceError, MobileError) as exc:
+            return jsonify({'error': exc.code}), exc.status
+        except (binding.OperationBusy, SQLAlchemyError):
+            return jsonify({'error': 'device_access_forbidden'}), 403
+        except (OSError, sqlite3.Error, MigrationLockTimeout):
+            return jsonify({'error': 'private_storage_unavailable'}), 503
+        response = jsonify(result)
+        response.headers['Cache-Control'] = 'no-store'
+        return response
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
 @app.post('/api/devices/health/clear', include_in_schema=False)
 async def device_health_clear(starlette_request: FastAPIRequest):
     async def handler():

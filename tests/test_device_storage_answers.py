@@ -93,6 +93,37 @@ def test_device_storage_answers(tmp_path, monkeypatch, released_device_data, cas
             assert all('next' not in page['device_storage'] for page in pages.values())
         assert answer == json.loads(ANSWERS.read_text(encoding='utf-8'))[case]
 
+        # The page's offer is not authority. A direct POST must independently
+        # establish the same state and may never destroy a healthy pairing.
+        with httpx.Client(base_url=origin, trust_env=False) as browser:
+            token = browser.get('/api/csrf-token').json()['csrf_token']
+            headers = {'Origin': origin, 'X-Vibe-CSRF-Token': token}
+            before = private.read_bytes()
+            reply = browser.post('/api/devices/storage/clear', json={}, headers=headers)
+            if case == 'unusable':
+                assert reply.status_code == 200 and reply.json() == {'ok': True, 'purged': True}
+                assert not private.exists()
+                after = browser.get('/api/devices').json()
+                assert after['device_clear_action'] is None and after['device_storage']['state'] == 'waiting'
+                assert browser.post('/api/devices/storage/clear', json={}, headers=headers).status_code == 409
+                with closing(sqlite3.connect(reg.as_uri() + '?mode=ro', uri=True)) as db:
+                    assert not db.execute('SELECT 1 FROM device_health_links LIMIT 1').fetchone()
+                    for table in ('device_sealed_system_schedule_attempts', 'device_sealed_system_schedule_operations'):
+                        assert not db.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone()
+                    assert not db.execute("SELECT 1 FROM state_meta WHERE key GLOB 'device.storage.retired.v1:*'").fetchone()
+            else:
+                assert reply.status_code == (403 if case == 'reset_pending' else 409), reply.text
+                assert private.read_bytes() == before
+            assert browser.get('/api/devices').status_code == 200
+    if case == 'unusable':
+        # Staging the *new* generation takes an ordinary start; until then the
+        # same controller that reported UNUSABLE must not offer another erase.
+        from tests.fixtures.device_fresh_paired import started_pair
+        with started_pair(monkeypatch, cfg, test_root=tmp_path) as fresh:
+            assert fresh.existing_store() is None
+            with closing(sqlite3.connect(reg.as_uri() + '?mode=ro', uri=True)) as db:
+                assert not db.execute("SELECT 1 FROM state_meta WHERE key='device.storage.restage.v1'").fetchone()
+
 
 @pytest.mark.no_sqlite_template
 def test_health_clear_does_not_open_physically_paired_but_unstaged_store(tmp_path, monkeypatch, released_device_data):

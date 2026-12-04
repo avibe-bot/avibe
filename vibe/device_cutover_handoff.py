@@ -22,7 +22,9 @@ from config import paths
 from storage import device_cutover_admission as admission
 from storage.lock import MigrationFileLock, MigrationLockTimeout, migration_lock_path_for
 from vibe import device_cutover_processes as processes, runtime
-from vibe.device_storage_state import BASELINE_KEY, DeviceStorageState, QUIET, READY, UNUSABLE, UNUSABLE_KEY, WAITING
+from vibe.device_storage_state import (
+    BASELINE_KEY, DeviceStorageState, QUIET, READY, RESTAGE_KEY, UNUSABLE, UNUSABLE_KEY, WAITING,
+)
 
 _BUDGET = 10.0
 
@@ -182,17 +184,27 @@ def _parent(deadline):
 
 def _attempt(main, deadline, missing_main):
     from storage import device_cutover as cut, device_empty_move as empty
+    from storage.device_detach import DetachUnavailable, owned_parent
+    from storage.device_pool_erase import CLEANUP_ONLY, INTENT
+    from vibe.binding_admission import reset_in_progress
     from storage.device_legacy_attach import stage_paired_start
     from storage.device_move_space import move_has_space
 
     parent = _parent(deadline)
+    try:
+        owned_parent(paths.get_state_dir(), main)
+    except DetachUnavailable:
+        # Do not write a diagnostic into another home's physical registry.
+        return UNUSABLE
     with MigrationFileLock(migration_lock_path_for(main), timeout_seconds=0):
-        if main.is_symlink() or main.parent.resolve() != paths.get_state_dir().resolve():
-            return WAITING  # selection is not authority to adopt another registry's sibling store
         with closing(sqlite3.connect(main.as_uri() + '?mode=ro', uri=True, timeout=0)) as db:
             db.execute('BEGIN')
-            if db.execute('SELECT 1 FROM state_meta WHERE key=?', (UNUSABLE_KEY,)).fetchone():
+            if db.execute('SELECT 1 FROM state_meta WHERE key IN (?,?,?) LIMIT 1',
+                          (UNUSABLE_KEY, INTENT, CLEANUP_ONLY)).fetchone():
                 return UNUSABLE
+            if reset_in_progress():
+                return WAITING
+            restage = db.execute('SELECT 1 FROM state_meta WHERE key=?', (RESTAGE_KEY,)).fetchone()
             if missing_main and not empty.both_siblings_absent(main):
                 raise admission.CutoverNotReady('No registry for existing private storage')
             record = cut._phase(db)
@@ -218,6 +230,9 @@ def _attempt(main, deadline, missing_main):
                 if not (record.get('empty_move') and empty.resume_empty(main)):
                     cut.verify_sealed_source(guard=guard)
         stage_paired_start()
+        if restage:
+            with closing(sqlite3.connect(main.as_uri() + '?mode=rw', uri=True, timeout=0)) as reg, reg:
+                reg.execute('DELETE FROM state_meta WHERE key=?', (RESTAGE_KEY,))
     return READY
 
 

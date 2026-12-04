@@ -7,6 +7,7 @@ from typing import Literal
 State = Literal['ready', 'waiting', 'unusable']
 UNUSABLE_KEY = 'device.storage.unusable.v1'
 BASELINE_KEY = 'device.storage.verified.v1'
+RESTAGE_KEY = 'device.storage.restage.v1'
 
 
 @dataclass(frozen=True)
@@ -37,15 +38,34 @@ class DeviceStorageState:
         return WAITING
 
 
+def _observed(health):
+    """The controller's start-time answer cannot outlive an explicit pool erase."""
+    from contextlib import closing
+    import sqlite3
+    from config import paths
+
+    state = DeviceStorageState.from_health(health)
+    if state.state != 'waiting':
+        try:
+            with closing(sqlite3.connect(paths.get_sqlite_state_path().absolute().as_uri() + '?mode=ro',
+                                         uri=True, timeout=0)) as db:
+                if db.execute('SELECT 1 FROM state_meta WHERE key=?', (RESTAGE_KEY,)).fetchone():
+                    return WAITING
+        except (OSError, sqlite3.Error):
+            return WAITING
+    return state
+
+
 def current_state() -> DeviceStorageState:
     """Ask the live controller; never inspect Health or trust an old status file."""
     from vibe.internal_client import health_identity_sync
-    return DeviceStorageState.from_health(health_identity_sync())
+    return _observed(health_identity_sync())
 
 
 async def current_state_async() -> DeviceStorageState:
+    import asyncio
     from vibe.internal_client import health_identity
-    return DeviceStorageState.from_health(await health_identity())
+    return await asyncio.to_thread(_observed, await health_identity())
 
 
 READY = DeviceStorageState('ready')

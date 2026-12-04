@@ -295,12 +295,15 @@ def _advance(record, *, open_source=None):
             conn.execute(instance_address_clearing_receipts.delete())
             conn.execute(instance_address_clearings.delete())
     elif phase == 'health':
-        if open_source is not None:
-            from storage.device_health_retirement import erase
-            # The sealed reset intent, checked above, authorizes the full root,
-            # including ended enrollments. Never interpret a missing old path as success.
-            if not erase(caller='binding-reset',open_source=open_source).get('purged'):
-                raise ClaimError('reset_repair_required')
+        if device_channel_release.SHIPS_V1:
+            from storage.device_pool_erase import reset_pool
+            from storage.lock import MigrationLockTimeout
+            try:
+                reset_pool(record)
+            except (OSError, MigrationLockTimeout):
+                # The sealed phase still excludes pairing. Resume may recognize
+                # a completed rename, but never infer it from unreadable Health.
+                raise ClaimError('reset_repair_required') from None
         else:
             _released_reset_health(device_channel_release, MobileStore, mobile_store_path)
     elif phase == 'done':
