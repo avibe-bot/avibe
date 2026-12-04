@@ -432,6 +432,16 @@ def test_erase_help_agrees_with_the_skill_on_asking_first(capsys):
     assert "Only when the user asks" not in text
 
 
+def test_device_list_on_a_quiet_unmoved_home_says_restart_once_instead_of_the_no_phone_sentence(monkeypatch, capsys):
+    host = {"id": "dev_host", "name": "MacBook", "kind": "mac", "host": True, "reach": "live", "capabilities": {}}
+    _code, body, _ = run(monkeypatch, capsys, "vibe device list",
+                         FakeService(list_devices={"devices": [host], "restart_to_link": True}))
+    assert body["next"] == "Restart Avibe once, then you can link a phone." == cli_device.RESTART_TO_LINK_NEXT
+    assert "restart_to_link" not in body and body["devices"][0]["id"] == "dev_host"
+    _code, body, _ = run(monkeypatch, capsys, "vibe device list", FakeService(list_devices={"devices": [host]}))
+    assert body["next"] == cli_device.NO_PHONE_NEXT
+
+
 def test_health_requests_refused_by_the_service_show_the_refusal_only(monkeypatch, capsys):
     service = FakeService(cancel_request=Refusal(cli_device.HEALTH_REFUSED))
     _code, body, _ = run(monkeypatch, capsys, "vibe device request cancel dreq_1", service)

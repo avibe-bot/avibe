@@ -831,6 +831,9 @@ CAPABILITY_STATE_NEXT = {
 #: A device that `vibe device list` marks update_required: the same plain words as every "App too old" text.
 UPDATE_REQUIRED_NEXT = "{device} needs the newer Avibe App; tell the user to update it."
 
+#: A quiet home left unmoved at its start (vibe/device_quiet_home.py): the one way forward.
+RESTART_TO_LINK_NEXT = "Restart Avibe once, then you can link a phone."
+
 NO_PHONE_NEXT = (
     "No iPhone is linked. To add one, the user installs the Avibe App, signs in, and opens this instance in it."
 )
@@ -1247,8 +1250,11 @@ def present_devices(body: dict) -> dict:
             if text:
                 texts.append(text)
         devices.append({**device, "next": " ".join(texts)} if texts else device)
-    shown = {**body, "devices": devices}
-    if not any(device.get("kind") == "iphone" for device in devices):
+    shown = {key: value for key, value in body.items() if key != "restart_to_link"}
+    shown["devices"] = devices
+    if body.get("restart_to_link"):
+        shown["next"] = RESTART_TO_LINK_NEXT
+    elif not any(device.get("kind") == "iphone" for device in devices):
         shown["next"] = NO_PHONE_NEXT
     return shown
 

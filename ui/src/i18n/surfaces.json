@@ -778,6 +778,7 @@
     "vaults.approval.grantDuration",
     "vaults.approval.grantOneTime",
     "vaults.approval.grantMinutes",
+    "vaults.approval.grantOneHour",
     "vaults.approval.grantDurationHelp",
     "vaults.approval.grantOneTimeHelp",
     "vaults.approval.grantOneShotHelp",

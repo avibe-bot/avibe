@@ -8653,7 +8653,12 @@ async def version():
     if not device_channel_release.SHIPS_V1:
         return jsonify(payload)
     proved = await device_listener_ready()
-    response = jsonify({**payload, 'device_channel': int(proved)})
+    answer = {**payload, 'device_channel': int(proved)}
+    if not proved:
+        from vibe.device_quiet_home import restart_hint
+        if hint := await asyncio.to_thread(restart_hint):
+            answer['hint'] = hint  # Additive: only a quiet unmoved home carries it (vibe/device_quiet_home.py).
+    response = jsonify(answer)
     response.headers['Cache-Control'] = 'no-store'
     if not proved:
         response.headers['Retry-After'] = '2'
@@ -10635,6 +10640,11 @@ async def device_list():
         hold = await asyncio.to_thread(update_hold, include_since=True)
         if hold and all(key in hold for key in ('pid', 'label', 'since')):
             fields = {**fields, 'device_channel_wait': {key: hold[key] for key in ('pid', 'label', 'since')}}
+    if owner and device_channel_release.SHIPS_V1 and 'device_channel_wait' not in fields:
+        # A quiet home left unmoved at its start: the add-a-device steps say to restart once (device_quiet_home).
+        from vibe.device_quiet_home import quiet_unmoved_home
+        if await asyncio.to_thread(quiet_unmoved_home):
+            fields = {**fields, 'device_channel_restart': True}
     return jsonify({**groups, **fields, **health_fields, 'unlinked_health':unlinked, 'recent_sign_outs':history, 'bulk_action': ('other_sessions' if caller else 'all_remote') if binding else None})
 
 
