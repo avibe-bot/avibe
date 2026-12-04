@@ -1,7 +1,9 @@
 """Index a proved, surviving released enrollment; never manufacture one from a reservation."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime
+from functools import partial
 from typing import TYPE_CHECKING
 import secrets
 import time
@@ -17,7 +19,18 @@ if TYPE_CHECKING:
     from storage.device_cutover import SealedSource
 
 
-def index_health(source: SealedSource, reg, owner: links.Owner) -> bool:
+@contextmanager
+def prepared_health_index(source: SealedSource):
+    """Borrow verified images before entering the caller's live-owner writer."""
+    if source.private is None:
+        yield partial(_index_health, source, None, None)
+        return
+    from storage.device_legacy_cut import witness
+    with witness(source, 'private') as frozen, witness(source, 'main') as witnesses:
+        yield partial(_index_health, source, frozen, witnesses)
+
+
+def _index_health(source: SealedSource, frozen, witnesses, reg, owner: links.Owner) -> bool:
     """Caller owns config/registry writer and live owner proof. An unassociated row is complete.
 
     Both frozen and current evidence matter: a later report cannot retroactively
@@ -25,37 +38,35 @@ def index_health(source: SealedSource, reg, owner: links.Owner) -> bool:
     """
     now = time.time()  # private last_seen carries fractional seconds; do not truncate the admission clock
     sources.admit(reg, owner)
-    if source.private is None or sources.slot(reg, owner) is not None:
+    if frozen is None or sources.slot(reg, owner) is not None:
         return False
     from storage import device_evidence_read as evidence
-    from storage.device_legacy_cut import witness
-    with witness(source, 'private') as frozen, witness(source, 'main') as witnesses:
-        old = evidence.enrollment(frozen, owner.instance)
-        if not old:
-            return False
-        mid = old['id']
-        historical, installed, disconnected = evidence.association(witnesses, mid)
-        if (not historical or (historical['binding'], historical['subject']) != (owner.binding, owner.subject)
-                or not historical['linked_at'] or historical['cleanup_pending'] == 1):
-            return False
-        device = historical['device_id']
-        scope = (owner.binding, owner.subject, device)
-        if not installed:
-            return False
-        key = 'device.health.disconnect.' + mid
-        if (disconnected or
-                reg.scalar(select(state_meta.c.key).where(state_meta.c.key == key)) or
-                reg.scalar(select(sources.owner_checks.c.mobile_id).where(sources.owner_checks.c.mobile_id == mid))):
-            return False
-        assoc = reg.execute(select(associations).where(associations.c.mobile_id == mid)).mappings().first()
-        if (not assoc or (assoc['binding'], assoc['subject'], assoc['device_id']) != scope or not assoc['linked_at'] or
-                assoc['cleanup_pending'] == 1 or links.device_registry.binding_retired(reg, owner.binding)):
-            return False
-        # A browser can expire while the enrolled installation is away. A live
-        # signed issuer/SID is required on redeem, not to index the frozen pair.
-        require(sources.valid_digest(old['credential_hash']))
-        if assoc['code_hash'] and (historical['code_hash'] != assoc['code_hash'] or evidence.pairing(frozen, assoc['code_hash'])):
-            return False
+    old = evidence.enrollment(frozen, owner.instance)
+    if not old:
+        return False
+    mid = old['id']
+    historical, installed, disconnected = evidence.association(witnesses, mid)
+    if (not historical or (historical['binding'], historical['subject']) != (owner.binding, owner.subject)
+            or not historical['linked_at'] or historical['cleanup_pending'] == 1):
+        return False
+    device = historical['device_id']
+    scope = (owner.binding, owner.subject, device)
+    if not installed:
+        return False
+    key = 'device.health.disconnect.' + mid
+    if (disconnected or
+            reg.scalar(select(state_meta.c.key).where(state_meta.c.key == key)) or
+            reg.scalar(select(sources.owner_checks.c.mobile_id).where(sources.owner_checks.c.mobile_id == mid))):
+        return False
+    assoc = reg.execute(select(associations).where(associations.c.mobile_id == mid)).mappings().first()
+    if (not assoc or (assoc['binding'], assoc['subject'], assoc['device_id']) != scope or not assoc['linked_at'] or
+            assoc['cleanup_pending'] == 1 or links.device_registry.binding_retired(reg, owner.binding)):
+        return False
+    # A browser can expire while the enrolled installation is away. A live
+    # signed issuer/SID is required on redeem, not to index the frozen pair.
+    require(sources.valid_digest(old['credential_hash']))
+    if assoc['code_hash'] and (historical['code_hash'] != assoc['code_hash'] or evidence.pairing(frozen, assoc['code_hash'])):
+        return False
     store = source.mobile_store()
     marker_key = 'device_channel_queue_incarnation_v1'
     marker = reg.scalar(select(state_meta.c.value_json).where(state_meta.c.key == marker_key))

@@ -115,8 +115,8 @@ def touch_source(db, grant, now, *, source=None):
         raise unavailable()
 
 
-def activate(db, grant, link, now, *, on_applied=None, source=None):
-    """Called only AFTER the registry accepted and rechecked this exact incarnation."""
+def checked_proposal(db, grant):
+    """Validate the private receipt for this exact published grant, without applying it."""
     p = db.execute('SELECT * FROM channel_health_proposals WHERE id=? AND identity=?',
                    (grant.id, grant.identity)).fetchone()
     if not p or p['applied'] not in (0, 1):
@@ -124,6 +124,12 @@ def activate(db, grant, link, now, *, on_applied=None, source=None):
     names = stored_metrics(p['metrics'])
     if grant.proposal_digest != _seal(grant.id,names,p['previous_mobile'],p['mode'],p['request_id']):
         raise unavailable()
+    return p, names
+
+
+def activate(db, grant, link, now, *, on_applied=None, source=None):
+    """Called only AFTER the registry accepted and rechecked this exact incarnation."""
+    p, names = checked_proposal(db, grant)
     device = _device(db, grant, source)
     if not p['applied']:
         stamp = datetime.fromtimestamp(now, timezone.utc).isoformat()

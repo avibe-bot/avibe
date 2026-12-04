@@ -38,15 +38,24 @@ COMPUTER_USE_SCHEMA_VERSION = 1
 # disables admission, JS and Settings without changing macOS or saved opt-in.
 COMPUTER_USE_WINDOWS_SCHEMA_VERSION = 1
 COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256 = (
-    "20bfe2c6c205c22e35465706736704f5f8effbab88a1e79357646f556d9a5cad"
+    "73bfd2054d93bbc57e8ee3a6bb99d5ddda0e25cc08a1d0713c5902eb599e9d15"
+)
+COMPUTER_USE_WINDOWS_APPROVED_TOOL_SNAPSHOT_SHA256 = frozenset(
+    {
+        COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256,
+        # Released Windows 29-tool snapshot with identical driver/tool surface.
+        "20bfe2c6c205c22e35465706736704f5f8effbab88a1e79357646f556d9a5cad",
+    }
 )
 COMPUTER_USE_STATE_DIR_ENV = "AVIBE_COMPUTER_USE_STATE_DIR"
 COMPUTER_USE_STATE_FILE = "computer-use.json"
 COMPUTER_USE_LOCK_FILE = "computer-use.lock"
 COMPUTER_USE_TOOL_SNAPSHOT_SHA256 = (
-    "45e30d82b6744d334029fae30b350a9e611fe5fe6f90b403126f6a4d819dc456"
+    "3fe24ebf57c56f778e91cdba2ec77d4c3882e68477acb4919c6d3a25374eba97"
 )
 
+# Released 29-tool surface, also used by Windows. Never widen this tuple when
+# adding a macOS-only tool: historical snapshot digests keep their exact sets.
 COMPUTER_USE_TOOL_NAMES = (
     "list_apps",
     "list_windows",
@@ -78,16 +87,23 @@ COMPUTER_USE_TOOL_NAMES = (
     "list_sessions",
     "health_report",
 )
+COMPUTER_USE_MACOS_TOOL_NAMES = (*COMPUTER_USE_TOOL_NAMES, "invoke_menu")
 
-# Each approved snapshot digest and the exact tool set it advertises. Desktop
-# shells released before window activation still bundle the previous snapshot;
-# a newer Runtime they adopt keeps Computer Use available without activation.
+# Each approved snapshot digest and its exact tool set. A newer Runtime adopted
+# by an older desktop keeps its original surface, without menu invocation or
+# (for the oldest snapshot) window activation.
 COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS: Mapping[str, frozenset[str]] = {
-    COMPUTER_USE_TOOL_SNAPSHOT_SHA256: frozenset(COMPUTER_USE_TOOL_NAMES),
+    COMPUTER_USE_TOOL_SNAPSHOT_SHA256: frozenset(COMPUTER_USE_MACOS_TOOL_NAMES),
+    "45e30d82b6744d334029fae30b350a9e611fe5fe6f90b403126f6a4d819dc456": frozenset(
+        COMPUTER_USE_TOOL_NAMES
+    ),
     "d46448a2f8a03c7be23d52c8089f5a86b3abb61add102b950170d89cc238a944": frozenset(
         COMPUTER_USE_TOOL_NAMES
     ),
     COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256: frozenset(COMPUTER_USE_TOOL_NAMES),
+    "20bfe2c6c205c22e35465706736704f5f8effbab88a1e79357646f556d9a5cad": frozenset(
+        COMPUTER_USE_TOOL_NAMES
+    ),
     "f446154884a6ac3e3126c1d6ca4a886c8d1caea7f41449124a9ad5ca47e9c7fe": frozenset(
         COMPUTER_USE_TOOL_NAMES
     ),
@@ -628,7 +644,7 @@ def effective_computer_use_status(
             return ComputerUseStatus("unavailable", reason, state)
         if not _windows_private_artifact_is_safe(target):
             return ComputerUseStatus("unavailable", "state_unverified", state)
-        if state.tool_snapshot.sha256 != COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256:
+        if state.tool_snapshot.sha256 not in COMPUTER_USE_WINDOWS_APPROVED_TOOL_SNAPSHOT_SHA256:
             return ComputerUseStatus("unavailable", "snapshot_invalid", state)
     if not _snapshot_valid(state, checker):
         return ComputerUseStatus("unavailable", "snapshot_invalid", state)

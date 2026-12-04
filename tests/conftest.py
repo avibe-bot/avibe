@@ -76,6 +76,8 @@ import pytest
 from tests import network_guard, process_reaper
 from tests.fake_pid_helpers import PID_LIMIT
 
+pytest_plugins = ('tests.fixtures.guarded_device_home', 'tests.fixtures.device_moved_home')
+
 REAL_USER_HOME = Path.home()
 _SQLITE_DEFAULT_STATE_MODULES: dict[Path, bool] = {}
 _SQLITE_TEMPLATE_LOCK = threading.Lock()
@@ -578,6 +580,19 @@ def _sqlite_schema_template_factory(tmp_path_factory):
         return template_path
 
     return get_template
+
+
+@pytest.fixture
+def configured_service_lock(_isolate_vibe_remote_home):
+    """The exclusive service lifetime for a configured-peer launch in this test's home."""
+    from vibe import runtime
+
+    assert not runtime.service_instance_lock_attached_to_process()
+    runtime.acquire_service_instance_lock()
+    try:
+        yield
+    finally:
+        runtime.release_service_instance_lock(verify_owner=True)
 
 
 @pytest.fixture

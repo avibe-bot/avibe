@@ -440,13 +440,11 @@ final class AppModel: ObservableObject {
     /// on its unread set, not a zero badge, retires notifications.
     private var reconciledRuntimeIdentity: Int?
     private weak var runtimeController: WebViewController?
-    /// Whether this App announces the device channel (`DeviceChannelRelease
-    /// .shipsV1`; tests turn it on).
     /// Whether this App announces the device channel (#4510). It mirrors
-    /// `DeviceChannelRelease.shipsV1` so CI can run the App-level flow in its
-    /// post-flip configuration now; the bridge takes it from here (RootView).
-    /// Deleted in the switch PR, with `HealthSyncCoordinator(historyEnabled:)`
-    /// and `NativeBridge(deviceLinkEnabled:)`.
+    /// `DeviceChannelRelease.shipsV1`; the bridge takes it from here
+    /// (RootView). A test seam, as are `HealthSyncCoordinator(historyEnabled:)`
+    /// and `NativeBridge(deviceLinkEnabled:)`: tests inject `false` to run an
+    /// App built with the switch off.
     let deviceChannelEnabled: Bool
     private let deviceLinkStore: DeviceLinkStoring
     private let deviceChannelClient: DeviceChannelRequesting
@@ -475,7 +473,7 @@ final class AppModel: ObservableObject {
             if self.deviceChannelEnabled, let healthSync = self.healthSync {
                 return healthSync.linkAdoption(accountID: accountID, instanceID: instanceID, origin: origin)
             }
-            // Before that an instance Health is paired with is not linked,
+            // With the switch off an instance Health is paired with is not linked,
             // and neither is any while its pairing cannot be read.
             let identity: HealthDeviceIdentity?
             do { identity = try self.healthCredentials.load() } catch { return .blocked }
@@ -875,7 +873,7 @@ final class AppModel: ObservableObject {
         deviceLinkStore: DeviceLinkStoring? = nil,
         deviceChannelClient: DeviceChannelRequesting? = nil,
         deviceResultStore: DeviceResultStoring? = nil,
-        // Mirrors `DeviceChannelRelease.shipsV1`; deleted in the switch PR.
+        // Mirrors `DeviceChannelRelease.shipsV1`; tests inject `false`.
         deviceChannelEnabled: Bool = DeviceChannelRelease.shipsV1,
         startsAtLaunch: Bool = true
     ) {

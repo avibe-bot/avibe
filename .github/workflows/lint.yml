@@ -570,9 +570,9 @@ jobs:
       fail-fast: false
       matrix:
         # Each Python version runs the full suite over two timing-balanced lanes
-        # per runner: 12 shards per Python on master (3.12 + 3.15 = 24 runners,
-        # 24 lanes/Python) and 15 shards on PRs (release-default 3.12 = 15
-        # runners, 30 lanes), under the same 20-minute job deadline.
+        # per runner: 16 shards per Python on master (3.12 + 3.15 = 32 runners,
+        # 32 lanes/Python) and 16 shards on PRs (release-default 3.12 = 16
+        # runners, 32 lanes), under the same 20-minute job deadline.
         # Forward compatibility runs on master, not PRs.
         python: ${{ fromJSON(needs.changes.outputs.unit_python) }}
         shard: ${{ fromJSON(needs.changes.outputs.unit_shards) }}
@@ -582,6 +582,17 @@ jobs:
       AVIBE_CI_JUNIT_DIR: ${{ github.workspace }}/ci-junit
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - uses: ./.github/actions/device-test-seed
+
+      - name: Fetch a release from before SQLite migrations
+        shell: bash
+        run: |
+          # Keep the release-window test's denominator independent on shallow shards.
+          # The required release guard still enumerates every tag with full history.
+          tag=refs/tags/v1.0.0
+          git fetch --no-tags --depth=1 origin "$tag:$tag"
+          test "$(git rev-parse --verify "$tag^{commit}")" = fd7678278c4f703c84f3f026365d57e17e3cd0a6
 
       # Editable installs require the force-included directory, but unit tests
       # build their own UI fixtures and do not need the production bundle.
@@ -618,7 +629,7 @@ jobs:
       # idle; two planned lanes keep two file processes in flight per runner.
       - name: Run unit tests shard ${{ matrix.shard }}/${{ matrix.shard-total }}
         env:
-          CI_PR_SHARD_WEIGHTS: ${{ needs.changes.outputs.mode == 'PR' }}
+          CI_UNIT_SHARD_WEIGHTS: "true"
         run: bash scripts/ci_loopback_only.sh python scripts/ci_unit_test_lanes.py "${{ matrix.shard }}" "${{ matrix.shard-total }}" 2
 
       # Read by scenario-evidence, which proves each covered scenario row's
@@ -900,6 +911,10 @@ jobs:
           output="$RUNNER_TEMP/migration-release-guard.log"
           python -m pytest tests/test_migration_release_guard.py tests/test_github_read_retry.py \
             tests/test_device_health_release_compat.py tests/test_device_cutover_released.py \
+            tests/test_device_legacy_cut.py tests/test_device_legacy_notice.py tests/test_device_legacy_attachment.py \
+            tests/test_device_sealed_health_adopt.py tests/test_device_sealed_health_upgrade.py \
+            'tests/test_epoch3_low_space.py::test_low_space_released_home_defers_at_declared_parent[v3.2.9]' \
+            'tests/test_device_guarded_restart.py::test_upgrade_job_stops_and_starts_without_a_device_census[v3.2.7]' \
             tests/test_mobile_health_history.py::test_actual_4509_store_roundtrip_when_release_source_is_available -ra | tee "$output"
           # The release-history properties skip themselves when no tags are reachable so
           # the sharded unit job stays green on its shallow checkout. This job is the one
@@ -1377,11 +1392,16 @@ jobs:
         env:
           AVIBE_EXPECT_ENGINE_PLATFORM: ${{ matrix.engine_platform }}
         run: |
-          & $env:AVIBE_CI_PYTHON -m pytest -m e2e_service tests/e2e/test_model_hub_service_acceptance.py -v -ra *>&1 |
+          $env:AVIBE_ACCEPTANCE_WHEEL = (Get-Item dist\*.whl -ErrorAction Stop).FullName
+          $suite = 'tests/e2e/test_model_hub_service_acceptance.py'
+          # The upgrade case restores the candidate wheel before the fresh install runs.
+          & $env:AVIBE_CI_PYTHON -m pytest -m e2e_service -x -v -ra `
+            "${suite}::test_published_3211_home_starts_restarts_and_answers_after_upgrade" `
+            "${suite}::test_fresh_install_serves_vibey_and_claude_through_the_hub_and_reaps_an_orphaned_engine" *>&1 |
             Tee-Object -FilePath acceptance.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # A skip would pass silently; this job exists to run the case.
-          if (-not (Select-String -Path acceptance.log -Pattern '1 passed' -SimpleMatch -Quiet) -or
+          if (-not (Select-String -Path acceptance.log -Pattern '2 passed' -SimpleMatch -Quiet) -or
               (Select-String -Path acceptance.log -Pattern 'SKIPPED' -SimpleMatch -Quiet)) {
             throw "The service acceptance did not run"
           }
@@ -1462,6 +1482,7 @@ jobs:
       - name: Verify owner-private Model Hub state
         run: python -m pytest tests/test_private_fs.py tests/test_model_hub_state_private.py -q -ra
 
+      - uses: ./.github/actions/device-test-seed
       - name: Verify shared publication leases on native Windows
         shell: pwsh
         run: |
@@ -1634,6 +1655,9 @@ jobs:
           tests/agent_core/tools/test_file_kinds.py tests/agent_core/tools/test_normalize.py
           tests/agent_core/tools/test_args.py tests/agent_core/tools/test_database_file_reads.py
           tests/test_file_browser_backend.py::test_entry_ops_handle_cyclic_symlink
+
+      - name: Verify configured ACP ownership across service lifetimes
+        run: python -m pytest -q -ra tests/test_configured_child_owner.py
 
       - name: Verify Vibey's tool lines
         run: python -m pytest -q -ra tests/test_vibey_agent.py -k relative_tool_path

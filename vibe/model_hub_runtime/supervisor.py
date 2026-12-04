@@ -445,6 +445,10 @@ class EngineSupervisor:
         )
 
     @property
+    def native_responses_opted_in(self) -> bool:
+        return self._native_opt_in
+
+    @property
     def native_responses_enabled(self) -> bool:
         # Require the actual managed engine generation. No version or manifest grants support.
         generation = self._generation
@@ -460,6 +464,7 @@ class EngineSupervisor:
             return False
         try:
             return (self._connection is route.connection and self._is_running_locked()
+                    and self._generation is not None and self._generation.runtime_version == route.engine_version
                     and route.launch == f"{self._native_launch}:{self._config_generation}")
         finally:
             self._lock.release()
@@ -475,8 +480,11 @@ class EngineSupervisor:
             if (model not in (*source.model_ids, *source.route_model_ids)
                     or self.state_store.credential_metadata(source.credential_ref).get("kind") != "api_key"):
                 return None
+            version = self._generation.runtime_version if self._generation is not None else None
+            if not isinstance(version, str) or not version.strip() or version != version.strip():
+                return None  # No disk/version guess for a managed launch we cannot name.
             return NativeRoute(source.source_id, source.credential_ref, source.prefix, model,
-                               f"{self._native_launch}:{self._config_generation}", self._connection)
+                               f"{self._native_launch}:{self._config_generation}", version, self._connection)
 
     def _prepare_instance_locked(self):
         if self.lifecycle is not None:

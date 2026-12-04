@@ -9,6 +9,7 @@ import {
   type ActionShortcuts,
 } from './actionShortcuts';
 import type { DesktopPetSettings } from './desktopShell';
+import { isApplePlatform } from './platform';
 
 export const desktopPetShortcutFromKeyboardEvent = (
   event: Pick<KeyboardEvent, 'altKey' | 'code' | 'ctrlKey' | 'key' | 'metaKey' | 'shiftKey'>,
@@ -82,3 +83,17 @@ export const desktopPetShortcutConflictsWithActions = (
   || desktopPetShortcutsEqual(shortcut, settings.toggle_shortcut)
   || ACTION_SHORTCUT_IDS.some((id) => desktopPetShortcutMatchesAction(shortcut, actions[id]))
 );
+
+/** Existing Mini bindings retain ownership; mirror the shell's active shortcut set. */
+export function desktopPetOwnsBotShortcut(
+  index: number,
+  settings: DesktopPetSettings | null,
+  apple = isApplePlatform(),
+): boolean {
+  if (!settings || index < 0 || index > 8) return false;
+  const action: ActionShortcut = {
+    code: `Digit${index + 1}`, metaKey: apple, ctrlKey: !apple, altKey: false, shiftKey: false,
+  };
+  return desktopPetShortcutMatchesAction(settings.toggle_shortcut, action)
+    || (settings.enabled && desktopPetShortcutMatchesAction(settings.voice_shortcut, action));
+}

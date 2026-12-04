@@ -1,0 +1,551 @@
+"""Security and behaviour contract tests for the dispatch-only Health flow recording."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+
+import yaml
+
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW = ROOT / ".github/workflows/ios-health-recording.yml"
+PBXPROJ = ROOT / "ios/Avibe.xcodeproj/project.pbxproj"
+RECORDING_TEST = ROOT / "ios/AvibeRealGateUITests/HealthRecordingUITests.swift"
+
+SECRET_NAMES = ("AVIBE_CI_PAIRING_EMAIL", "AVIBE_CI_PAIRING_PASSWORD")
+PHASE_A = "Phase A: seed, sign in, and open the instance (not recorded)"
+PHASE_B = "Phase B: record the Health flow"
+VERIFY_RECORDING = "Verify the recording and plan its masks"
+MASK = "Mask the account address and cut the recording"
+OCR = "Read the masked video for the account address (OCR)"
+HASHES = "$RUNNER_TEMP/account-hashes.json"
+UPLOAD_VIDEO = "Upload the Health flow video"
+UPLOAD_FAILURE = "Upload phase B failure summary"
+RAW_VIDEO = "$RUNNER_TEMP/raw-health-flow.mp4"
+MASKED_VIDEO = "$RUNNER_TEMP/health-flow-video/health-flow.mp4"
+
+
+def _workflow() -> dict:
+    data = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    assert isinstance(data, dict)
+    return data
+
+
+def _steps() -> list[dict]:
+    return _workflow()["jobs"]["record"]["steps"]
+
+
+def _step(name: str) -> dict:
+    return next(s for s in _steps() if s.get("name") == name)
+
+
+def _index(name_part: str) -> int:
+    return next(i for i, s in enumerate(_steps()) if name_part in s.get("name", ""))
+
+
+def _python(step_name: str) -> str:
+    match = re.search(r"<<'PY'\n(.*?)\nPY\n", _step(step_name)["run"] + "\n", re.S)
+    assert match, step_name
+    return match.group(1)
+
+
+def test_workflow_is_dispatch_only_master_environment_and_sha_pinned():
+    wf = _workflow()
+    triggers = wf.get("on", wf.get(True))
+    assert set(triggers) == {"workflow_dispatch"}
+    inputs = triggers["workflow_dispatch"]["inputs"]
+    assert set(inputs) == {"source_sha", "instance_url", "run_label", "upload"}
+    # The first dispatch proves the pipeline and uploads nothing.
+    assert inputs["upload"]["type"] == "boolean" and inputs["upload"]["default"] is False
+    assert inputs["source_sha"]["required"] is True
+    assert inputs["instance_url"]["required"] is True
+    assert wf["permissions"] == {"contents": "read"}
+
+    job = wf["jobs"]["record"]
+    assert list(wf["jobs"]) == ["record"]
+    assert job["runs-on"] == "xcode-27"
+    assert job["environment"] == "ios-real-pairing"
+
+    for step in job["steps"]:
+        if "uses" in step:
+            assert re.match(r"^[^@\s]+@[0-9a-f]{40}$", step["uses"]), step["uses"]
+        run = step.get("run", "")
+        assert "inputs." not in run, f"inputs.* interpolated into the shell of {step.get('name')!r}"
+        assert "set -x" not in run and "set -o xtrace" not in run
+
+    checkout = next(s for s in job["steps"] if s.get("uses", "").startswith("actions/checkout@"))
+    assert checkout["with"] == {"ref": "${{ inputs.source_sha }}", "fetch-depth": 0, "persist-credentials": False}
+
+    verify = _step("Verify master dispatch, exact source_sha ancestor, inputs, and toolchain")["run"]
+    for check in (
+        '[ "$GITHUB_REF" = "refs/heads/master" ]',
+        '[[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]',
+        '[ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]',
+        'git merge-base --is-ancestor "$SOURCE_SHA" origin/master',
+        '[ "$(xcodebuild -version | sed -n \'1p\')" = "Xcode 27.2" ]',
+    ):
+        assert check in verify
+
+
+def test_steps_run_in_order_and_everything_is_built_before_secrets():
+    order = [
+        _index("Verify master dispatch"),
+        _index("Flip DeviceChannelRelease.shipsV1"),
+        _index("Verify DeviceChannelRelease.shipsV1"),
+        _index("Build real Avibe"),
+        _index("Boot simulator and install"),
+        _index(PHASE_A),
+        _index(PHASE_B),
+        _index(VERIFY_RECORDING),
+        _index(MASK),
+        _index(OCR),
+        _index(UPLOAD_VIDEO),
+    ]
+    assert order == sorted(order)
+
+
+def test_secrets_reach_only_phase_a_which_uploads_nothing():
+    wf = _workflow()
+    job = wf["jobs"]["record"]
+    assert "secrets." not in yaml.safe_dump(wf.get("env", {}))
+    assert "secrets." not in yaml.safe_dump(job.get("env", {}))
+
+    secret_steps = [
+        s["name"] for s in job["steps"]
+        if "secrets." in yaml.safe_dump(s) or any(n in yaml.safe_dump(s) for n in SECRET_NAMES)
+    ]
+    assert secret_steps == [PHASE_A]
+
+    phase_a = _step(PHASE_A)
+    assert phase_a["env"]["TEST_RUNNER_GATE_EMAIL"] == "${{ secrets.AVIBE_CI_PAIRING_EMAIL }}"
+    assert phase_a["env"]["TEST_RUNNER_GATE_PASSWORD"] == "${{ secrets.AVIBE_CI_PAIRING_PASSWORD }}"
+    run = phase_a["run"]
+    assert "-only-testing:AvibeRealGateUITests/HealthRecordingUITests/testRecordingSetup" in run
+    assert "test-without-building" in run and "build-for-testing" not in run
+    assert not re.search(r"(?m)^\s*xcrun\b", run)
+    assert "ios/scripts/" not in run and "npm " not in run
+    assert "trap cleanup EXIT INT TERM" in run and 'rm -rf "$xcresult" "$raw_log"' in run
+    assert "xcresulttool" not in run
+
+    phase_b = _step(PHASE_B)
+    assert set(phase_b["env"]) == {"TEST_RUNNER_GATE_INSTANCE_URL"}
+    assert "-only-testing:AvibeRealGateUITests/HealthRecordingUITests/testRecordedHealthFlow" in phase_b["run"]
+
+    for step in job["steps"]:
+        if step.get("uses", "").startswith("actions/upload-artifact@"):
+            path = step["with"]["path"]
+            for forbidden in (".xcresult", "raw-", "HealthRecordingSetup", "RealGateDerivedData"):
+                assert forbidden not in path, (step["name"], forbidden)
+
+
+def test_only_the_masked_video_and_timings_are_uploaded_on_success_for_three_days():
+    upload = _step(UPLOAD_VIDEO)
+    # Only when asked, and only when every earlier step (masks, read-back, OCR) succeeded.
+    assert upload["if"] == "${{ success() && inputs.upload }}"
+    assert upload["with"]["name"] == "health-flow-video-${{ github.run_id }}"
+    assert upload["with"]["path"].splitlines() == [
+        "${{ runner.temp }}/health-flow-video/health-flow.mp4",
+        "${{ runner.temp }}/health-flow-video/health-flow-timings.json",
+    ]
+    assert upload["with"]["retention-days"] == 1
+    assert upload["with"]["if-no-files-found"] == "error"
+
+    # The uploaded mp4 is the mask step's output; the recorder writes only the raw file.
+    mask = _step(MASK)["run"]
+    assert mask.index(f'"{RAW_VIDEO}"') < mask.index(f'"{MASKED_VIDEO}"')
+    assert f'rm -f "{RAW_VIDEO}"' in mask
+    assert "ios/scripts/mask_recording.swift" in mask
+    phase_b = _step(PHASE_B)["run"]
+    assert f'raw_video="{RAW_VIDEO}"' in phase_b and "health-flow-video" not in phase_b
+    assert '"$raw_video" > "$recorder_log"' in phase_b
+
+    failure = _step(UPLOAD_FAILURE)
+    assert failure["if"] == "${{ failure() && steps.recorded-flow.outcome == 'failure' }}"
+    assert _step(PHASE_B)["id"] == "recorded-flow"
+    assert failure["with"]["path"] == "${{ runner.temp }}/health-recording-failure/summary.json"
+    assert failure["with"]["retention-days"] == 1
+
+    uploads = [s for s in _steps() if s.get("uses", "").startswith("actions/upload-artifact@")]
+    assert [s["name"] for s in uploads] == [UPLOAD_VIDEO, UPLOAD_FAILURE]
+    for step in uploads:
+        assert "account-hashes" not in step["with"]["path"]
+
+    # The OCR layer reads the uploaded file itself, with the hash file phase A wrote.
+    ocr = _step(OCR)["run"]
+    assert f'[ -s "{HASHES}" ]' in ocr and "ios/scripts/ocr_check.swift" in ocr
+    assert f'"{MASKED_VIDEO}"' in ocr and f'"{HASHES}"' in ocr
+    # What Vision read stays in a mode-600 file the step deletes; the matcher prints counts only.
+    assert """trap 'rm -f "$readings"' EXIT INT TERM""" in ocr
+    assert "O_WRONLY | O_CREAT | O_EXCL, 0o600" in (ROOT / "ios/scripts/ocr_check.swift").read_text(encoding="utf-8")
+    assert "secrets." not in yaml.safe_dump(_step(OCR)) and "TEST_RUNNER_GATE" not in ocr
+
+    cleanup = _steps()[-1]
+    assert cleanup["if"] == "${{ always() }}"
+    assert f'"{RAW_VIDEO}"' in cleanup["run"] and f'"{HASHES}"' in cleanup["run"]
+    assert 'xcrun simctl delete "$PRIVATE_SIMULATOR_ID"' in cleanup["run"]
+
+
+def test_phase_b_runs_on_a_private_simulator_and_the_recorder_can_end_on_sigint():
+    create = _step("Create a private iOS 27.2 simulator for this run")["run"]
+    assert 'xcrun simctl create "health-recording-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"' in create
+    assert 'echo "SIMULATOR_ID=$simulator_id" >> "$GITHUB_ENV"' in create
+    assert 'echo "PRIVATE_SIMULATOR_ID=$simulator_id" >> "$GITHUB_ENV"' in create
+    assert _index("Create a private iOS 27.2 simulator") < _index("Request early simulator boot")
+    assert not any(s.get("name") == "Select the pinned iOS 27.2 simulator" for s in _steps())
+
+    # A non-interactive shell starts background jobs with SIGINT ignored; the wrapper resets it.
+    phase_b = _step(PHASE_B)["run"]
+    assert "signal.signal(signal.SIGINT, signal.SIG_DFL); os.execvp" in phase_b
+    assert 'echo "RECORDER_KILLED=1" >> "$GITHUB_ENV"' in phase_b
+
+
+def test_secret_names_appear_in_phase_a_shell_only_in_the_presence_check_and_its_log_is_redacted():
+    run = _step(PHASE_A)["run"]
+    shell = re.sub(r"<<'PY'\n.*?\nPY\n", "<<'PY'\nPY\n", run, flags=re.S)
+    lines = [line.strip() for line in shell.splitlines() if "TEST_RUNNER_GATE_EMAIL" in line or "TEST_RUNNER_GATE_PASSWORD" in line]
+    assert lines == ['if [ -z "${TEST_RUNNER_GATE_EMAIL:-}" ] || [ -z "${TEST_RUNNER_GATE_PASSWORD:-}" ]; then']
+    assert '> "$raw_log" 2>&1 || status=$?' in shell
+    for step in (PHASE_A, PHASE_B):
+        body = re.sub(r"<<'PY'\n.*?\nPY\n", "", _step(step)["run"], flags=re.S)
+        assert not re.search(r"\b(cat|echo|printf|tee|head|tail|less|more)\b[^\n]*raw_log", body), step
+
+    email, password = "ci.owner@example.test", "p@ss w'rd\"x"
+    log = Path(os.environ.get("TMPDIR", "/tmp")) / f"phase-a-{os.getpid()}.log"
+    log.write_text(
+        f"t = 1s Type '{email}' into TextField\nTyping \"{password}\" into SecureTextField\n"
+        f"No matches found for {email.upper()} and {password}\n",
+        encoding="utf-8",
+    )
+    hashes = log.with_suffix(".hashes.json")
+    try:
+        result = subprocess.run(
+            [sys.executable, "-", str(log), str(hashes)], input=_python(PHASE_A), capture_output=True, text=True,
+            env={**os.environ, "TEST_RUNNER_GATE_EMAIL": f" {email.upper()} ", "TEST_RUNNER_GATE_PASSWORD": password},
+        )
+        assert result.returncode == 0, result.stderr
+        assert email.lower() not in result.stdout.lower() and password not in result.stdout
+        assert result.stdout.count("[REDACTED") >= 4
+        # The OCR layer's salted hashes; mode 600, no plaintext.
+        assert hashes.stat().st_mode & 0o777 == 0o600
+        stored = hashes.read_text(encoding="utf-8")
+        assert "ci.owner" not in stored and "example" not in stored and password not in stored
+        data = json.loads(stored)
+        assert len(data["salt"]) == 32
+        assert data == {"salt": data["salt"], "domain_is_product_domain": False, **{
+            k: hashlib.sha256((data["salt"] + v).encode()).hexdigest()
+            for k, v in (("address", email), ("local", "ci.owner"), ("domain", "example.test"), ("local_normalized", "ciowner"))
+        }}
+    finally:
+        log.unlink()
+        hashes.unlink(missing_ok=True)
+    assert 'account_hashes="$RUNNER_TEMP/account-hashes.json"' in _step(PHASE_A)["run"]
+
+
+def _mvhd(timescale: int, duration: int, version: int = 0) -> bytes:
+    if version == 1:
+        body = struct.pack(">B3xQQIQ", 1, 0, 0, timescale, duration) + bytes(80)
+    else:
+        body = struct.pack(">B3xIIII", 0, 0, 0, timescale, duration) + bytes(80)
+    return struct.pack(">I4s", 8 + len(body), b"mvhd") + body
+
+
+def _mp4(path: Path, *, seconds: float, payload: int = 300 * 1024, version: int = 0, moov: bool = True) -> Path:
+    ftyp = struct.pack(">I4s", 16, b"ftyp") + b"isom" + bytes(4)
+    mdat = struct.pack(">I4s", 8 + payload, b"mdat") + bytes(payload)
+    box = _mvhd(600, int(seconds * 600), version)
+    data = ftyp + mdat + (struct.pack(">I4s", 8 + len(box), b"moov") + box if moov else b"")
+    path.write_bytes(data)
+    return path
+
+
+STARTED = 1000.0
+RECT = [20.0, 100.0, 200.0, 20.0]
+
+
+def _samples(times=range(0, 91), *, address_from=62, sign_out_from=70, rect=RECT, extra=None):
+    """A sample a second; from `address_from` the Devices page shows the address, from
+    `sign_out_from` the device dialog's sign-out line does too."""
+    out = []
+    for t in times:
+        rects = [list(rect)] if address_from is not None and t >= address_from else []
+        rects += (extra or {}).get(t, [])
+        out.append({"t": STARTED + t, "rects": rects, "signOut": sign_out_from is not None and t >= sign_out_from})
+    return out
+
+
+def _report(samples=None, *, devices_at=60.0, screen=(400.0, 800.0), steps=None) -> dict:
+    """A phase B report: steps, and by default a working sampler from 0 to 90 s of video."""
+    if steps is None:
+        steps = [
+            {"step": "01-open-runtime", "startEpoch": STARTED - 3, "seconds": 8.0, "ok": True},
+            {"step": "02-ask-to-connect", "startEpoch": STARTED + 12.5, "seconds": 3.0, "ok": True},
+            {"step": "05-sync-finished", "startEpoch": STARTED + 40, "seconds": 9.0, "ok": True},
+        ]
+    if devices_at is not None:
+        steps = steps + [{"step": "07-open-this-iphone", "startEpoch": STARTED + devices_at, "seconds": 9.0, "ok": True}]
+    return {"phase": "recorded", "steps": steps, "screen": list(screen),
+            "samples": _samples() if samples is None else samples}
+
+
+def _verify(tmp_path: Path, video: Path, report: dict | None, **env: str) -> tuple[subprocess.CompletedProcess, dict, dict]:
+    report_path = tmp_path / "report.json"
+    if report is not None:
+        report_path.write_text(json.dumps(report), encoding="utf-8")
+    plan_path, timings_path = tmp_path / "plan.json", tmp_path / "timings.json"
+    environment = {k: v for k, v in os.environ.items() if not k.startswith("RECORDER_")}
+    environment.update({"RECORDER_STARTED_EPOCH": str(STARTED), "RECORDER_SIGINT_EPOCH": str(STARTED + 95.2), **env})
+    result = subprocess.run(
+        [sys.executable, "-", str(video), str(report_path), str(plan_path), str(timings_path)],
+        input=_python(VERIFY_RECORDING), capture_output=True, text=True, env=environment,
+    )
+
+    def load(path: Path) -> dict:
+        return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+
+    return result, load(plan_path), load(timings_path)
+
+
+def _covers(masks: list[dict], t: float, x: float, y: float) -> bool:
+    return any(m["start"] <= t <= m["end"] and m["x"] <= x <= m["x"] + m["width"] and m["y"] <= y <= m["y"] + m["height"]
+               for m in masks)
+
+
+CENTRE = (RECT[0] + RECT[2] / 2, RECT[1] + RECT[3] / 2)
+
+
+def test_recording_check_accepts_a_finished_video_and_maps_steps_to_video_time(tmp_path):
+    for version in (0, 1):
+        case = tmp_path / f"v{version}"
+        case.mkdir()
+        video = _mp4(case / "raw.mp4", seconds=95.5, version=version)
+        result, plan, timings = _verify(case, video, _report(_samples(range(5, 91))))
+        assert result.returncode == 0, result.stderr
+        assert (plan["screenWidth"], plan["screenHeight"], plan["trimStart"], plan["trimEnd"]) == (400.0, 800.0, 5.0, 90.0)
+        assert timings["rawVideoSeconds"] == 95.5 and timings["videoSeconds"] == 85.0
+        # Offsets are into the cut video, which starts at the first sample.
+        assert timings["steps"][1] == {"step": "02-ask-to-connect", "seconds": 3.0, "ok": True, "videoOffsetSeconds": 7.5}
+
+
+def test_mask_plan_keeps_an_address_masked_until_the_flow_moves_on(tmp_path):
+    moved = {t: [[20.0, 300.0, 200.0, 20.0]] for t in (23,)}
+    early = _samples(extra={t: [list(RECT)] for t in (20, 21, 22, 24, 25)} | moved)
+    result, plan, timings = _verify(tmp_path, _mp4(tmp_path / "raw.mp4", seconds=95), _report(early))
+    assert result.returncode == 0, result.stderr
+    masks = plan["masks"]
+    assert timings["masks"] == masks
+    # Seen from 20 s (sample before: 19 s), kept through the step it was in, until 05 starts at 40 s.
+    for t in (18.5, 20.0, 30.0, 40.5):
+        assert _covers(masks, t, *CENTRE), t
+    assert not _covers(masks, 45.0, *CENTRE)
+    # Between 22 and 24 s it moved to y=300 and back: everything in between is covered.
+    for y in (100, 200, 310):
+        assert _covers(masks, 22.5, 100, y), y
+    # It appeared between 19 and 20 s and left between 25 and 26 s: a band to the bottom covers both.
+    assert _covers(masks, 19.5, 5, 790) and _covers(masks, 25.5, 395, 790)
+    assert not _covers(masks, 30.0, 5, 790)
+
+
+def test_mask_plan_covers_a_domain_split_from_its_at_sign(tmp_path):
+    # KeptTail wraps "example.com" in its own nowrap span: the "@" element ends at "ci@", and the
+    # domain follows on the same line or wraps to the next, with no "@" of its own.
+    at_part = [16.0, 600.0, 230.0, 16.0]
+    samples = _samples(rect=at_part)
+    result, plan, _ = _verify(tmp_path, _mp4(tmp_path / "raw.mp4", seconds=95), _report(samples))
+    assert result.returncode == 0, result.stderr
+    for x, y in ((260, 608), (380, 608), (30, 626)):  # the rest of the line, its end, the next line
+        assert _covers(plan["masks"], 80.0, x, y), (x, y)
+
+
+def test_mask_plan_keeps_an_address_seen_on_the_devices_page_until_the_cut(tmp_path):
+    # The reach panel's address leaves the accessibility tree when the dialog opens at 66 s,
+    # but stays visible behind its translucent backdrop.
+    samples = _samples(address_from=62, sign_out_from=66)
+    for sample in samples:
+        if sample["t"] >= STARTED + 66:
+            sample["rects"] = [[20.0, 600.0, 300.0, 20.0]]
+    result, plan, _ = _verify(tmp_path, _mp4(tmp_path / "raw.mp4", seconds=95), _report(samples))
+    assert result.returncode == 0, result.stderr
+    assert plan["trimEnd"] == 90.0
+    for t in (61.0, 70.0, 85.0, 90.0):
+        assert _covers(plan["masks"], t, *CENTRE), t
+    assert _covers(plan["masks"], 90.0, 100, 610)
+
+
+def test_recording_check_fails_closed(tmp_path):
+    gap = [s for s in _samples() if not 65 <= s["t"] - STARTED < 72]
+    opening_gap = [s for s in _samples() if not 2 <= s["t"] - STARTED < 10]
+    header_only = _samples(rect=[20.0, 20.0, 200.0, 20.0])
+    cases = {
+        "short": (dict(seconds=20), _report(), {}),
+        "long": (dict(seconds=301), _report(), {}),
+        "small": (dict(seconds=60, payload=100 * 1024), _report(), {}),
+        "unfinished": (dict(seconds=60, moov=False), _report(), {}),
+        "killed": (dict(seconds=95), _report(), {"RECORDER_KILLED": "1"}),
+        "longer than the recorder ran": (dict(seconds=95), _report(), {"RECORDER_SIGINT_EPOCH": str(STARTED + 80)}),
+        "start lag above the time pad": (dict(seconds=95), _report(), {"RECORDER_SIGINT_EPOCH": str(STARTED + 93.9)}),
+        "first frame later than the start line": (dict(seconds=95), _report(), {"RECORDER_SIGINT_EPOCH": str(STARTED + 96.1)}),
+        "no report": (dict(seconds=95), None, {}),
+        "no samples": (dict(seconds=95), _report([]), {}),
+        "a blind sampler: no address anywhere": (dict(seconds=95), _report(_samples(address_from=None, sign_out_from=None)), {}),
+        "address only in the header": (dict(seconds=95), _report(header_only), {}),
+        "address in too few samples": (dict(seconds=95), _report(_samples(address_from=89, sign_out_from=89)), {}),
+        "dialog sign-out line never seen": (dict(seconds=95), _report(_samples(sign_out_from=None)), {}),
+        "sample gap on the Devices page": (dict(seconds=95), _report(gap), {}),
+        "sample gap while opening": (dict(seconds=95), _report(opening_gap), {}),
+        "Devices step never started": (dict(seconds=95), _report(devices_at=None), {}),
+        "no screen size": (dict(seconds=95), _report(screen=()), {}),
+        "cut too short": (dict(seconds=95), _report(_samples(range(0, 25), address_from=11, sign_out_from=15), devices_at=10,
+                                                    steps=[]), {}),
+    }
+    for name, (video_args, report, env) in cases.items():
+        case = tmp_path / re.sub(r"\W+", "-", name)
+        case.mkdir()
+        result, plan, timings = _verify(case, _mp4(case / "raw.mp4", **video_args), report, **env)
+        assert result.returncode != 0, name
+        assert not plan and not timings, name
+    missing = tmp_path / "missing"
+    missing.mkdir()
+    assert _verify(missing, missing / "raw.mp4", _report())[0].returncode != 0
+    unfinished = tmp_path / "unfinished"
+    assert "did not end normally" in _verify(unfinished, unfinished / "raw.mp4", _report())[0].stderr
+    blind = tmp_path / "a-blind-sampler-no-address-anywhere"
+    assert "cannot be trusted" in _verify(blind, blind / "raw.mp4", _report(_samples(address_from=None, sign_out_from=None)))[0].stderr
+
+
+def test_phase_b_never_prints_or_uploads_its_log_and_writes_a_whitelist_summary(tmp_path):
+    email = "ci.owner@example.test"
+    report = {"phase": "recorded", "steps": [
+        {"step": "01-open-runtime", "startEpoch": 1.0, "seconds": 4.2, "ok": True},
+        {"step": "07-open-this-iphone", "startEpoch": 9.0, "ok": False, "note": email},
+    ], "screen": [400, 800], "samples": [{"t": 1.0, "rects": [RECT]}]}
+    raw_log = tmp_path / "raw.log"
+    raw_log.write_text(
+        "t = 1s Type 'Connect my Apple Health.' into TextView\n"
+        f"No matches found for Button from input {{( StaticText, label: '{email}', StaticText, label: 'You slept 7 hours' )}}\n"
+        "[health-recording] agent reply matched=true\n"
+        f"[health-recording] leaked {email}\n"
+        "Phase B (devices): the row marked 'This device' was not hittable within 60s\n"
+        f"HEALTH_RECORDING_TIMINGS_BEGIN\n{json.dumps(report)}\nHEALTH_RECORDING_TIMINGS_END\n",
+        encoding="utf-8",
+    )
+
+    def run(status: str, case: str):
+        failure_dir = tmp_path / case
+        failure_dir.mkdir()
+        report_path = tmp_path / f"{case}-report.json"
+        result = subprocess.run(
+            [sys.executable, "-", str(raw_log), str(report_path), str(failure_dir), status],
+            input=_python(PHASE_B), capture_output=True, text=True,
+        )
+        assert result.returncode == 0, result.stderr
+        return result.stdout, failure_dir, report_path
+
+    stdout, failure_dir, report_path = run("65", "failed")
+    for leaked in (email, "slept", "Type '"):
+        assert leaked not in stdout
+    assert "[health-recording] agent reply matched=true" in stdout
+    assert not report_path.exists()
+    assert [p.name for p in failure_dir.iterdir()] == ["summary.json"]
+    summary = json.loads((failure_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary == {"exitCode": 65, "failedStages": ["devices"], "steps": [
+        {"step": "01-open-runtime", "seconds": 4.2, "ok": True},
+        {"step": "07-open-this-iphone", "seconds": None, "ok": False},
+    ]}
+
+    stdout, failure_dir, report_path = run("0", "passed")
+    assert email not in stdout
+    assert list(failure_dir.iterdir()) == []
+    assert json.loads(report_path.read_text(encoding="utf-8"))["samples"] == report["samples"]
+
+
+def _hashes(tmp_path: Path, address: str) -> Path:
+    """The hash file exactly as phase A writes it."""
+    log, hashes = tmp_path / "setup.log", tmp_path / f"hashes-{len(list(tmp_path.iterdir()))}.json"
+    log.write_text("", encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, "-", str(log), str(hashes)], input=_python(PHASE_A), capture_output=True, text=True,
+        env={**os.environ, "TEST_RUNNER_GATE_EMAIL": address, "TEST_RUNNER_GATE_PASSWORD": "x"},
+    )
+    assert result.returncode == 0, result.stderr
+    return hashes
+
+
+def _ocr(tmp_path: Path, hashes: Path, *frames: list[str]) -> subprocess.CompletedProcess:
+    readings = tmp_path / "readings.jsonl"
+    readings.write_text("".join(json.dumps(frame) + "\n" for frame in frames), encoding="utf-8")
+    return subprocess.run(
+        [sys.executable, "-", str(hashes), str(readings)], input=_python(OCR), capture_output=True, text=True,
+    )
+
+
+UI_TEXT = ["Settings", "Devices", "Clear Health data", "This device", "iPhone", "Connect Apple Health"]
+
+
+def test_ocr_matcher_finds_the_address_and_its_misread_forms(tmp_path):
+    hashes = _hashes(tmp_path, "qa+ci_bot@example-corp.test")
+    clean = _ocr(tmp_path, hashes, UI_TEXT, UI_TEXT)
+    assert clean.returncode == 0, clean.stderr
+    assert "2 frames, 12 readings, 0 with an @, 0 matching" in clean.stdout
+    assert "domain checked: True, local normalized checked: True" in clean.stdout
+    short = _ocr(tmp_path, _hashes(tmp_path, "q_a@example.test"), UI_TEXT)
+    assert short.returncode == 0 and "local normalized checked: False" in short.stdout
+    for reading in (
+        "signed out of qa+ci_bot@example-corp.test and",   # whole, and an "@"
+        "signed out of qaaci_botaexample-corp.test",       # "@" misread as a letter: the domain suffix
+        "out of qa+ci_bot\u00a9example-corp.test",         # "@" misread as a symbol
+        "out of qa-ci.bot and can",                        # punctuation misread: the normalized local part
+        "signed out of qa+ci bot",                         # "_" read as a space: runs across words
+    ):
+        result = _ocr(tmp_path, hashes, UI_TEXT, [reading])
+        assert result.returncode != 0, reading
+        assert "readable in the video" in result.stderr
+        assert "qa" not in result.stdout.replace("frames", "")  # counts only
+    empty = _ocr(tmp_path, hashes)
+    assert empty.returncode != 0 and "cannot be trusted" in empty.stderr
+
+
+def test_ocr_matcher_leaves_the_product_domain_to_the_masks(tmp_path):
+    hashes = _hashes(tmp_path, "qa+ci@avibe.bot")
+    data = json.loads(hashes.read_text(encoding="utf-8"))
+    assert data["domain_is_product_domain"] is True and "domain" not in data
+    hosts = ["demo-app.avibe.bot", "https://xxx-app.avibe.bot", "Open avibe.bot in a browser", "qa.avibe.bot"]
+    result = _ocr(tmp_path, hashes, UI_TEXT + hosts)
+    assert result.returncode == 0, result.stderr
+    assert "domain checked: False" in result.stdout
+    for reading in ("qa+ci@avibe.bot", "qa_ci and more", "signed out of qa-ci"):
+        assert _ocr(tmp_path, hashes, UI_TEXT, [reading]).returncode != 0, reading
+    # A hash file that neither holds a domain hash nor says why is refused.
+    hashes.write_text(json.dumps({k: v for k, v in data.items() if k != "domain_is_product_domain"}), encoding="utf-8")
+    assert "no product-domain flag" in _ocr(tmp_path, hashes, UI_TEXT).stderr
+
+
+def test_recording_test_takes_no_screenshots_and_is_only_in_the_gate_target():
+    text = RECORDING_TEST.read_text(encoding="utf-8")
+    assert "override var capturesScreenshots: Bool { false }" in text
+    for forbidden in ("attachScreenshot(", "XCUIScreen", "debugDescription", "attachText(", "UIPasteboard"):
+        assert forbidden not in text, forbidden
+    # Phase B samples the screen and reports where an "@" is, never what it says.
+    assert 'screenSamples.append(["t": epoch(at), "rects": frames, "signOut": signOut])' in text
+    assert "override func observeScreen()" in text
+    # The sign-out line counts when KeptTail splits it into "…of ci.bot", "@", "x.com …"; the
+    # rule is proven at the start of every phase B run.
+    assert 'labels.joined().contains("signed out of") && labels.contains { $0.contains("@") }' in text
+    assert 'Self.namesAccount(["This device is signed out of ci.bot", "@", "x.com and can no longer open your Avibe."])' in text
+    assert "Self.namesAccount([node.label]) || Self.namesAccount(kids.map(\\.label))" in text
+    assert '"screen": screenPoints, "samples": screenSamples' in text
+    assert not re.search(r"[A-Za-z0-9._%+-]+@avibe\.bot", text + WORKFLOW.read_text(encoding="utf-8"))
+
+    project = PBXPROJ.read_text(encoding="utf-8")
+    sources = project.split("/* Begin PBXSourcesBuildPhase section */", 1)[1].split(
+        "/* End PBXSourcesBuildPhase section */", 1
+    )[0]
+    gate_sources = sources.split("/* Real Gate UI Tests Sources */ = {", 1)[1].split("};", 1)[0]
+    assert "HealthRecordingUITests.swift in Sources" in gate_sources
+    assert sources.count("HealthRecordingUITests.swift in Sources") == 1

@@ -37,6 +37,7 @@ class NativeRoute:
     prefix: str
     model: str
     launch: str
+    engine_version: str
     connection: EngineConnection = field(repr=False, compare=False)
 
     @property

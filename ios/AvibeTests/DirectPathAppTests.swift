@@ -1788,7 +1788,10 @@ final class DirectPathAppTests: XCTestCase {
             systemScheduleNow: { now }
         )
         let runtime = try await select("instance-1", in: app)
-        let page = try await showRuntimePage(app, runtime)
+        let attemptID = try XCTUnwrap(app.runtimeOpenAttempt?.id)
+        let page = try await showRuntimePage(
+            app, runtime, fixtureDocumentOnly: true, reportingNavigationFor: attemptID
+        )
         defer { page.close() }
 
         // How the page's first request ended, if it did: a native answer
@@ -4535,6 +4538,7 @@ final class DirectPathAppTests: XCTestCase {
             websiteDataStore: app.runtimeWebsiteDataStore,
             directStatus: app.directStatusProvider,
             directLoadGate: app.directLoadGateProvider(for: runtime),
+            deviceLinkEnabled: app.deviceChannelEnabled,
             didStartLoading: { starts += 1 },
             didFinishLoading: {},
             didFailLoading: {}
@@ -5927,6 +5931,7 @@ final class DirectPathAppTests: XCTestCase {
             instanceOrigin: WebOrigin(url: runtime.instance.url)!,
             websiteDataStore: app.runtimeWebsiteDataStore,
             directStatus: app.directStatusProvider,
+            deviceLinkEnabled: app.deviceChannelEnabled,
             didStartLoading: {},
             didFinishLoading: {},
             didFailLoading: {}
@@ -9737,6 +9742,7 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
     }
 
     private var continuation: CheckedContinuation<Void, Error>?
+    private var deadline: WebKitReadiness.WallClockBound?
     private var navigation: WKNavigation?
     private weak var loadingWebView: WKWebView?
     weak var forwardingDelegate: WKNavigationDelegate?
@@ -9760,12 +9766,11 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
         guard continuation == nil else {
             throw LoadError.alreadyLoading
         }
-        let deadline = WebKitReadiness.pageLoadDeadline(page: webView) { [weak self] in
-            self?.finish(with: .failure($0))
-        }
-        defer { deadline.cancel() }
         try await withCheckedThrowingContinuation { continuation in
             self.continuation = continuation
+            deadline = WebKitReadiness.pageLoadDeadline(page: webView) { [weak self] in
+                self?.finish(with: .failure($0))
+            }
             loadingWebView = webView
             navigation = webView.loadHTMLString(html, baseURL: baseURL)
             if navigation == nil {
@@ -9823,11 +9828,13 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
     }
 
     private func finish(with result: Result<Void, Error>) {
-        let pending = continuation
+        guard let pending = continuation else { return }
+        deadline?.cancel()
+        deadline = nil
         continuation = nil
         navigation = nil
         loadingWebView = nil
-        pending?.resume(with: result)
+        pending.resume(with: result)
     }
 }
 
@@ -10144,6 +10151,7 @@ private final class RootViewStandIn {
             instanceOrigin: origin,
             websiteDataStore: app.runtimeWebsiteDataStore,
             directStatus: app.directStatusProvider,
+            deviceLinkEnabled: app.deviceChannelEnabled,
             didStartLoading: {},
             didFinishLoading: {},
             didFailLoading: {}

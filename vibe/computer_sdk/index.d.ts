@@ -125,6 +125,8 @@ export interface WindowHandle {
   observe(options?: ActionOptions): Promise<Record<string, unknown>>;
   /** Bring this exact window to the front and leave it there. */
   activate(): Promise<Effect>;
+  /** macOS only; requires a driver that exposes invoke_menu. */
+  invokeMenu(path: string[]): Promise<Effect>;
   click(options: ActionOptions): Promise<Effect>;
   type(text: string, options?: ActionOptions): Promise<Effect>;
   press(key: string, options?: ActionOptions): Promise<Effect>;

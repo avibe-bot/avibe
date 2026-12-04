@@ -529,6 +529,7 @@ export function DevicesPage() {
           : undefined}
       proxyAccess={snapshot.proxyAccess}
       deviceChannelWait={snapshot.deviceChannelWait}
+      deviceChannelRestart={snapshot.deviceChannelRestart}
       rebindOffered={rebindOffered}
       problem={problem}
       detail={detail}

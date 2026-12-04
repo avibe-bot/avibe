@@ -1,4 +1,20 @@
 {
+  "device": {
+    "chatOnly": "我在这里可以陪你聊、提供建议。要实际办事，请到已登录的 Avibe 网页发送具体任务。",
+    "pluginMissing": "此 Avibe 环境尚未安装可选的 avibe-device 插件。",
+    "restartToLink": "重启一次 Avibe，就能连接手机了。",
+    "expired": "设备语音请求已过期。",
+    "localOnly": "设备语音需要通过本机宿主使用。",
+    "invalidRequest": "设备语音请求无效。",
+    "unavailable": "设备语音请求暂时无法完成。",
+    "device_target_invalid": "请为设备语音设置有效的伙伴标识。",
+    "device_target_missing": "设备指定的伙伴不存在。",
+    "device_target_disabled": "设备指定的伙伴已停用。",
+    "device_target_not_bot": "设备指定的目标不是伙伴。",
+    "device_target_backend": "设备指定的伙伴必须使用 Vibey 后端。",
+    "device_target_model": "请为设备指定的伙伴选择模型。",
+    "targetHint": "请在 Avibe 启用使用 Vibey 后端的伙伴并选择模型，然后运行 vibe device voicebox stop、vibe device voicebox target --bot <handle> 和 vibe device voicebox doctor。"
+  },
   "systemSchedule": {
     "waitingForDevice": "正在等待设备返回结果。",
     "enableOnDevice": "能接收这条的手机都关着「闹钟与提醒」。先请用户在「设备」中打开，再发新的闹钟或提醒。"
@@ -33,7 +49,8 @@
     "opencodeModelProviderRequired": "请在 Avibe 中选择带供应商的 OpenCode 模型，或配置它的 Model Hub 路由。",
     "sessionBackendBusy": "这个会话在当前后端上还有后台任务在运行，等它结束后再切换。",
     "sessionControllerUnavailable": "暂时连不上 Avibe 服务，请稍后再试。",
-    "sessionContinueAgentUnavailable": "{backend} 现在用不了，这个会话暂时没法切换过去。"
+    "sessionContinueAgentUnavailable": "{backend} 现在用不了，这个会话暂时没法切换过去。",
+    "assistantRecoveryPending": "这个助手暂时无法开始本轮。"
   },
   "status": {
     "backendUnresponsive": "后端无响应",
@@ -455,6 +472,10 @@
       "agent_no_default_replacement": {
         "message": "没有其他已启用 Agent 时，无法归档默认 Agent `{agent}`。",
         "hint": "归档当前默认 Agent 前，请保留另一个已启用 Agent。"
+      },
+      "assistant_settings_required": {
+        "message": "Agent `{agent}` 由「设置 → 后端」管理，请前往那里重命名、启用、停用或移除。",
+        "hint": "前往「设置 → 后端」管理此助手；仍可在这里调整它的模型、Effort、描述与系统提示词。"
       }
     },
     "agentLifecycle": {
@@ -473,6 +494,10 @@
       "agent_reference_metadata_invalid": {
         "message": "任务或监控包含无效元数据，Avibe 无法更新 Agent 引用。",
         "hint": "请修复或删除元数据异常的任务或监控，然后重试。"
+      },
+      "assistant_settings_required": {
+        "message": "Agent `{agent}` 由「设置 → 后端」管理，请前往那里重命名、启用、停用或移除。",
+        "hint": "前往「设置 → 后端」管理此助手；仍可在这里调整它的模型、Effort、描述与系统提示词。"
       }
     },
     "bots": {
@@ -1012,6 +1037,9 @@
         "targetBusy": "请求的 Computer Use 目标正忙，请在当前操作完成后重试。",
         "appDialogUnresolved": "能看到这个弹窗，但无法确认操作只会作用于它。请手动处理后再继续。",
         "dockUnsupported": "电脑操作无法控制程序坞。若要移除图标，请手动将它拖出程序坞。",
+        "systemMenuUnsupported": "电脑操作无法通过 App 窗口使用这个系统菜单。请手动选择。",
+        "menuSourceUnproven": "无法确认这个菜单的来源和操作范围。请手动选择。",
+        "menuContextChanged": "菜单或当前窗口已改变。请重新查看目标窗口，再打开菜单。",
         "genericDriverError": "Computer Use driver 返回了错误。",
         "invalidDriverArguments": "Computer Use 参数无效。",
         "observeFirst": "发送输入前，请重新观察精确窗口。",

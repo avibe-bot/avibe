@@ -1,4 +1,20 @@
 {
+  "device": {
+    "chatOnly": "I can chat and offer suggestions here. To have work performed, send the specific task in signed-in Avibe Web.",
+    "pluginMissing": "The optional avibe-device package is not installed in this Avibe environment.",
+    "restartToLink": "Restart Avibe once, then you can link a phone.",
+    "expired": "Device voice request expired.",
+    "localOnly": "Device voice requires the local host.",
+    "invalidRequest": "Invalid device voice request.",
+    "unavailable": "Device voice request could not be completed.",
+    "device_target_invalid": "Use a valid Bot handle for device voice.",
+    "device_target_missing": "The configured device Bot does not exist.",
+    "device_target_disabled": "The configured device Bot is disabled.",
+    "device_target_not_bot": "The configured target is not a Bot.",
+    "device_target_backend": "The device Bot must use the Vibey backend.",
+    "device_target_model": "Choose a model for the device Bot.",
+    "targetHint": "Enable a Vibey Bot and choose its model in Avibe. Run vibe device voicebox stop, vibe device voicebox target --bot <handle>, then vibe device voicebox doctor."
+  },
   "systemSchedule": {
     "waitingForDevice": "Waiting for your device to return the result.",
     "enableOnDevice": "No phone that can receive this has Alarms and reminders turned on. Ask the user to turn it on in Devices before proposing another."
@@ -33,7 +49,8 @@
     "opencodeModelProviderRequired": "Select an OpenCode model with a provider in Avibe, or configure its Model Hub route.",
     "sessionBackendBusy": "This session still has background work running on its current backend. Switch after it finishes.",
     "sessionControllerUnavailable": "Avibe's service isn't reachable right now. Try again in a moment.",
-    "sessionContinueAgentUnavailable": "{backend} isn't available right now, so this session can't switch to it."
+    "sessionContinueAgentUnavailable": "{backend} isn't available right now, so this session can't switch to it.",
+    "assistantRecoveryPending": "This assistant can't start this turn right now."
   },
   "status": {
     "backendUnresponsive": "backend not responding",
@@ -455,6 +472,10 @@
       "agent_no_default_replacement": {
         "message": "The default Agent `{agent}` cannot be archived without another enabled Agent.",
         "hint": "Keep another enabled Agent available when archiving the current default."
+      },
+      "assistant_settings_required": {
+        "message": "Agent `{agent}` is managed in Settings → Backends; rename, enable, disable, or remove it there.",
+        "hint": "Open Settings → Backends to manage this assistant; you can still edit its model, effort, description, and system prompt here."
       }
     },
     "agentLifecycle": {
@@ -473,6 +494,10 @@
       "agent_reference_metadata_invalid": {
         "message": "Avibe cannot update Agent references because a task or watch contains invalid metadata.",
         "hint": "Repair or remove the malformed task or watch metadata, then try again."
+      },
+      "assistant_settings_required": {
+        "message": "Agent `{agent}` is managed in Settings → Backends; rename, enable, disable, or remove it there.",
+        "hint": "Open Settings → Backends to manage this assistant; you can still edit its model, effort, description, and system prompt here."
       }
     },
     "bots": {
@@ -1012,6 +1037,9 @@
         "targetBusy": "The requested Computer Use target is busy. Try again after the operation finishes.",
         "appDialogUnresolved": "This dialog is visible, but Computer Use can't confirm that input would reach only this window. Handle it manually, then continue.",
         "dockUnsupported": "Computer Use cannot control the Dock. To remove an icon, drag it out of the Dock manually.",
+        "systemMenuUnsupported": "Computer Use can't use this system menu through an app window. Select it manually.",
+        "menuSourceUnproven": "Could not confirm this menu's source and target. Select the menu item manually.",
+        "menuContextChanged": "The menu or focused window has changed. Observe the target window again, then reopen the menu.",
         "genericDriverError": "The Computer Use driver returned an error.",
         "invalidDriverArguments": "The Computer Use arguments are invalid.",
         "observeFirst": "Observe the exact window again before sending input.",

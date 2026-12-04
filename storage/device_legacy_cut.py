@@ -34,11 +34,7 @@ def readonly(path: Path, *, immutable: bool = False) -> Iterator[sqlite3.Connect
 
 
 def witness(source, role):
-    # Master adapter; the switch integration replaces only this opener with
-    # the verified role + trusted manifest digest + path context manager.
-    if role not in ('main','private') or (role=='private' and source.private is None):
-        raise ValueError('no such evidence role')
-    return readonly(source.baseline / (role + '.sqlite3'), immutable=True)
+    return source.evidence(role)
 
 
 def require(condition):
@@ -130,7 +126,7 @@ def stage_items(source: SealedSource) -> bool:
     Recovery may enumerate again; a committed disposition is never overwritten.
     Empty schedule roots do not materialize a private store.
     """
-    with readonly(source.main) as db, witness(source, 'main') as witnesses:
+    with witness(source, 'main') as witnesses, readonly(source.main) as db:
         ops = evidence.raw_rows(db, f'SELECT rowid AS source_rowid,* FROM {OPS} ORDER BY operation_id')
         store = None
         for op in ops:

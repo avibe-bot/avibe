@@ -34,6 +34,19 @@ def valid_digest(value):
 # One registry accompanies one private Health file, even when the binding changes.
 ERASE_ROOT = 'device.health.erase-root.v1'
 WITHDRAW_ROOT = 'device.health.withdraw-root.v1'
+TRANSFER_ROOT = 'device.health.owner-transfer.v1'
+
+
+def transfer_pending(reg):
+    execute = getattr(reg, 'exec_driver_sql', None) or reg.execute
+    return execute('SELECT value_json FROM state_meta WHERE key=?', (TRANSFER_ROOT,)).fetchone() is not None
+
+
+def require_transfer_settled(reg):
+    if transfer_pending(reg):
+        raise MobileError('private_storage_unavailable', 503)
+
+
 SLOT_PREFIX = 'device.health.source.v1:'
 
 
@@ -47,6 +60,7 @@ def admit(reg, owner):
         raise MobileError('not_found', 404)
     if reg.scalar(select(state_meta.c.key).where(state_meta.c.key.in_((ERASE_ROOT, WITHDRAW_ROOT, erase_key(owner.instance))))):
         raise MobileError('instance_eligibility_unavailable', 503)
+    require_transfer_settled(reg)
     obs = registry.observations.c
     if not reg.scalar(select(obs.applied).where(obs.binding == owner.binding, obs.instance_id == owner.instance,
                        obs.subject == owner.subject, obs.pairing_epoch == owner.pairing_epoch)):

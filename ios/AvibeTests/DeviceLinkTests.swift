@@ -1079,10 +1079,15 @@ final class DeviceLinkTests: XCTestCase {
 
     // MARK: Bridge
 
+    // The guard of the shipped build's switch: an App built with it off
+    // announces nothing and answers `unsupported`.
     func testTheBridgeOffersTheMethodsOnlyWhenTheBuildShipsThem() async throws {
-        XCTAssertFalse(DeviceChannelRelease.shipsV1, "switched on only with the last #4510 App PR")
         XCTAssertNil(NativeShellMetadata.capabilities["deviceLink"])
         XCTAssertNil(NativeShellMetadata.capabilities["deviceHealthApproval"])
+        var off = NativeShellMetadata(shellVersion: "1", userAgentVersion: "1")
+        off.deviceLink = false
+        XCTAssertNil(off.capabilities["deviceLink"])
+        XCTAssertNil(off.capabilities["deviceHealthApproval"])
         var admitted = 0
         let webView = try await bridgeWebView(enabled: false) { _, _ in
             admitted += 1
@@ -1104,6 +1109,27 @@ final class DeviceLinkTests: XCTestCase {
         XCTAssertTrue(payload["approval"] is NSNull, "the page is not told to expose the approval function")
         XCTAssertEqual(payload["code"] as? String, "unsupported")
         XCTAssertEqual(admitted, 0)
+    }
+
+    // The shipped build, built without being told: the page is offered the
+    // device channel and the Health approval function.
+    func testTheShippedBuildAnnouncesTheDeviceChannel() async throws {
+        XCTAssertTrue(DeviceChannelRelease.shipsV1)
+        let metadata = NativeShellMetadata(shellVersion: "1", userAgentVersion: "1")
+        XCTAssertEqual(metadata.capabilities["deviceLink"], 1)
+        XCTAssertEqual(metadata.capabilities["deviceHealthApproval"], 1)
+        let webView = try await bridgeWebView(enabled: nil) { _, _ in nil }
+        let payload = try await run(
+            """
+            const info = await window.avibeNative.call("app.info");
+            return JSON.stringify({
+              capability: info.capabilities.deviceLink ?? null, approval: info.capabilities.deviceHealthApproval ?? null
+            });
+            """,
+            in: webView
+        )
+        XCTAssertEqual(payload["capability"] as? Int, 1)
+        XCTAssertEqual(payload["approval"] as? Int, 1)
     }
 
     func testTheBridgeChecksParamsThenAdmissionAndPassesOutcomesThrough() async throws {
@@ -1198,23 +1224,29 @@ final class DeviceLinkTests: XCTestCase {
         )
     }
 
+    /// `enabled: nil` builds the bridge as the shipped App does, with no
+    /// `deviceLinkEnabled` argument.
     private func bridgeWebView(
-        enabled: Bool,
+        enabled: Bool?,
         admission: @escaping @MainActor (WKWebView, WebOrigin) -> DeviceLinkAdmission?
     ) async throws -> WKWebView {
         let instance = try XCTUnwrap(WebOrigin.parseConfigured(origin))
-        let webView = WKWebView(
-            frame: .zero,
-            configuration: NativeBridgeConfiguration.make(
+        let configuration = enabled.map {
+            NativeBridgeConfiguration.make(
                 instanceOrigin: instance,
                 setOuterScrollLocked: { _, _ in false },
                 deviceLinkAdmission: admission,
-                deviceLinkEnabled: enabled
+                deviceLinkEnabled: $0
             )
+        } ?? NativeBridgeConfiguration.make(
+            instanceOrigin: instance,
+            setOuterScrollLocked: { _, _ in false },
+            deviceLinkAdmission: admission
         )
-        let probe = DeviceLinkLoadProbe()
+        let webView = WKWebView(frame: .zero, configuration: configuration)
+        let probe = FixtureDocumentLoadProbe()
         webView.navigationDelegate = probe
-        try await probe.load("<!doctype html><p>instance</p>", baseURL: try XCTUnwrap(URL(string: origin)), in: webView)
+        try await probe.loadHTML("<!doctype html><p>instance</p>", baseURL: try XCTUnwrap(URL(string: origin)), in: webView)
         return webView
     }
 
@@ -1485,37 +1517,5 @@ private final class DeviceLinkMemoryKeychain: PushKeychainItemAccessing {
     func delete(_ query: [String: Any]) -> OSStatus {
         if let status { return status }
         return items.removeValue(forKey: key(query)) == nil ? errSecItemNotFound : errSecSuccess
-    }
-}
-
-private final class DeviceLinkLoadProbe: NSObject, WKNavigationDelegate {
-    private var continuation: CheckedContinuation<Void, Error>?
-
-    @MainActor
-    func load(_ html: String, baseURL: URL, in webView: WKWebView) async throws {
-        let deadline = WebKitReadiness.pageLoadDeadline(page: webView) { [weak self] in
-            self?.continuation?.resume(throwing: $0)
-            self?.continuation = nil
-        }
-        defer { deadline.cancel() }
-        try await withCheckedThrowingContinuation { continuation in
-            self.continuation = continuation
-            webView.loadHTMLString(html, baseURL: baseURL)
-        }
-    }
-
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        continuation?.resume()
-        continuation = nil
-    }
-
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        continuation?.resume(throwing: error)
-        continuation = nil
-    }
-
-    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        continuation?.resume(throwing: error)
-        continuation = nil
     }
 }

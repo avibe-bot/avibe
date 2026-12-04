@@ -760,21 +760,16 @@ AvibeTests	HealthDataReaderTests	testTheConsentPageSaysWhereTheDataMayGoBeforeAl
 AvibeTests	HealthDataReaderTests	testUnspecifiedSleepFromAnotherSourceDoesNotSuppressTheOnlyStageSource	GATING	0.0	class default
 AvibeTests	HealthDataReaderTests	testWorkoutActivityNamesIncludeModernTypesAndUnknownFallback	GATING	0.0	class default
 AvibeTests	HealthDataReaderTests	testWorkoutsBelongToTheirStartDayAndKeepMissingOptionalQuantitiesAbsent	GATING	0.0	class default
-AvibeTests	HealthSyncTests	testABackgroundRestoreSeedsTheFrontierAfterNegotiation	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testABindingTicketComesOnlyFromTheConnectedPairingInFront	GATING	0.1	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	HealthSyncTests	testAConnectForAnotherInstanceAccountOrOriginShowsNoSheet	GATING	0.0	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testAConsentThatWasNotSentLeavesNoIntent	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testADefiniteConsentAnswerIsNeverSentAgain	NIGHTLY	0.3	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testADefiniteFailureAfterAllowIsToldAndAnOvertakenDecisionIsNot	NIGHTLY	0.4	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testADifferentDeviceIsReplacedOnlyOnceTheGrantIsInHand	GATING	0.1	restored to gate (4-shard review P1): credential/upload boundary by name
-AvibeTests	HealthSyncTests	testAFailingDiscoveryCountsTowardTheWakeLimit	NIGHTLY	0.2	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testAFailingHistoryMetricWaitsForThreeWakesAndLockedNeverReads	NIGHTLY	0.3	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testAFirstConnectOnTheLinkMakesALinkOnlyDeviceAndReceiptsItsRecentWindow	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testAFloorBeyondTheProofEndsTheRetryAtOnce	GATING	0.0	restored to gate (4-shard review P1): credential/upload boundary by name
-AvibeTests	HealthSyncTests	testAGrantChangeRetiresTheForegroundUpload	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testAHealthKitWakeAfterTheOriginLeftTheListSendsNothing	GATING	0.3	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testAHeldManifestHoldsTheOutboxOfItsPass	NIGHTLY	0.3	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testAHistoryReadCountsAsWorkInFlight	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testALapsingProofStopsTheRetryAndFallsBackToTodaysHandling	NIGHTLY	0.2	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testALateConsentReplyChangesNothingOnAReplacedLink	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testALaterNotSentDoesNotEraseTheEvidenceOfAnEarlierLostReply	NIGHTLY	0.5	Health flow the owner walks in an RC
@@ -795,14 +790,13 @@ AvibeTests	HealthSyncTests	testAPageThatSaysTheDecisionWasOvertakenClaimsAgainAn
 AvibeTests	HealthSyncTests	testAPartialFirstDeviceIsRolledBack	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testAPausedPollLoopCannotClearTheNextEpochsHandle	NIGHTLY	0.9	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testAProofThatLapsesDuringAWaitIsNotSent	NIGHTLY	0.2	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testARateLimitedForegroundUploadWaitsForRetryAfter	NIGHTLY	0.3	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testAReadInFlightWhenItsGrantIsRefusedSendsNothing	NIGHTLY	0.2	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testARefreshIsReceiptedAfterItsRecentWindowAndOnlyWithinTheGrant	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testARefusedLegacyUploadReadsAgainUnderTheCurrentGrant	GATING	0.0	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testARenameAnsweredWhileIdleEndsTheDeviceBeforeASignOutCouldRevokeIt	GATING	0.3	restored to gate (4-shard review P1): credential/upload boundary by name
 AvibeTests	HealthSyncTests	testAReplacementThatCannotSaveItsIdentityKeepsItsRecoveryRecord	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testAResumeArrivingDuringRestorationStillConverges	NIGHTLY	0.0	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testARetiredGrantStopsTheHistoryWalkUntilANewGrant	NIGHTLY	0.3	Health flow the owner walks in an RC
+AvibeTests	HealthSyncTests	testARetiredGrantStopsTheHistoryWalkUntilANewGrant	GATING	0.3	restored to gate (#4795): history on the link: upload must not continue after access is withdrawn / the same days must not be uploaded twice (converted to a linked device, #4795)
 AvibeTests	HealthSyncTests	testARetiredPollLoopCannotClearTheNextLoopsHandle	NIGHTLY	0.8	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testARevokedDeviceReconnectedInTheSameForegroundPollsAgain	GATING	0.1	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testARoundTripThroughTheBackgroundDuringAWaitEndsTheRetry	NIGHTLY	0.5	Health flow the owner walks in an RC
@@ -811,7 +805,6 @@ AvibeTests	HealthSyncTests	testASecondFailedReadNeverTurnsIntoAReplacement	NIGHT
 AvibeTests	HealthSyncTests	testASheetThatAppearsIsNotWithdrawnByTheAppearanceWatchdog	NIGHTLY	0.6	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testASheetThatNeverAppearsIsWithdrawn	NIGHTLY	0.2	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testASuspendedDeviceReconnectedInTheSameForegroundPollsAgain	NIGHTLY	0.1	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testASuspendingAnswerToTheRecentUploadLeavesObserversOff	NIGHTLY	0.2	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testATicketIsDroppedWhenItIsLateOrTheConnectionChangedOnTheWay	NIGHTLY	0.3	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testATransientHealthKitDeliveryFailureRetriesThePendingResult	NIGHTLY	5.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testATransientManifestFailureStillDeliversResultsAndRetriesOnceAtTheEndOfThePass	NIGHTLY	31.0	real-time retry waits (31 s): host-timing sensitive
@@ -830,7 +823,6 @@ AvibeTests	HealthSyncTests	testAnOlderManifestResponseCannotUndoApprovedHeartCon
 AvibeTests	HealthSyncTests	testAnOriginTheConfirmedListNoLongerHasIsDisconnectedWithoutAnyRequest	GATING	0.1	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testAnOvertakenDecisionLeavesNoDeviceAndIsClaimedAgain	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testAnUnansweredHealthKitSheetIsReleasedByTheDeadline	NIGHTLY	0.6	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testAnUndiscoveredTypeNeverCompletesTheWalk	NIGHTLY	0.3	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testAnUnreadableCredentialNeverReplacesAnExistingDevice	GATING	0.0	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testApprovedHeartExpansionHonorsTheSharedRetryDelayWithoutRetryAfter	NIGHTLY	30.1	real-time retry waits (30 s): host-timing sensitive
 AvibeTests	HealthSyncTests	testApprovedHeartExpansionOutlivesTheNativeReplyDeadline	NIGHTLY	0.5	Health flow the owner walks in an RC
@@ -854,7 +846,6 @@ AvibeTests	HealthSyncTests	testColdCompletionRejectsUncommittedNonHeadWrongSeque
 AvibeTests	HealthSyncTests	testColdCompletionWithUnavailableStorageKeepsTheOutbox	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testColdRestorationWithAnEarlyAckAndObserverSendsTheManifestOnce	GATING	0.0	restored to gate (4-shard review P1): credential/upload boundary by name
 AvibeTests	HealthSyncTests	testConcurrentResumeAndInitialWorkerReuseTheCommittedRequestPayload	NIGHTLY	0.0	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testConnectWithHistorySendsTheRecentWindowFirstInTheForeground	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testConnectWithoutHistoryKeepsTheShippedFirstSync	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testConnectedPrecedesUploadAckWithoutPrematureRequestSuccess	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testConnectionNoticesHaveOneDismissActionInBothThemes	NIGHTLY	15.6	Health flow the owner walks in an RC
@@ -885,23 +876,20 @@ AvibeTests	HealthSyncTests	testHealthClaimArgsAreExactlyTheContractsAndTheNameNe
 AvibeTests	HealthSyncTests	testHealthConsentAppearanceInBothThemes	NIGHTLY	3.2	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testHealthKitDeliveryConvergesAnUnfinishedRestoration	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testHeartExpansionKeepsTheDeviceAndBackfillsOnlyNewMetrics	NIGHTLY	0.0	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testHistoryConflictReManifestsAnd426KeepsTheRecentUpload	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testHistoryConsentWordingFollowsTheSystemSheet	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testHistorySlicesWalkBackToTheOldestSample	NIGHTLY	0.0	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testHistoryWalksBackOneAcknowledgedSliceAtATime	NIGHTLY	0.3	Health flow the owner walks in an RC
+AvibeTests	HealthSyncTests	testHistoryWalksBackOneAcknowledgedSliceAtATime	GATING	0.3	restored to gate (#4795): history on the link: upload must not continue after access is withdrawn / the same days must not be uploaded twice (converted to a linked device, #4795)
 AvibeTests	HealthSyncTests	testInstanceAndShowPageBridgeOnlyExposeConnectStateAndRejectSubframes	GATING	13.1	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	HealthSyncTests	testInvalidatedRuntimeWebViewRejectsHealthConnectAfterAccountTransition	GATING	1.2	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testKeychainReadKeepsProtectionDistinctFromMissingAndOtherFailures	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testLateAuthorizationCannotPairAfterTheSetupDeadline	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testLatePairResponseCannotCommitOrClearAReplacementConnection	NIGHTLY	3.1	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testLaterHealthKitDeliveriesAreNewHistoryWakes	NIGHTLY	0.2	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testLinkFailureNoticeAndSharedFailureNoticeInBothLanguages	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testLogoutClearsCredentialsFilesAndCancelsUnacknowledgedUpload	GATING	0.1	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testLogoutDuringPairDoesNotRestoreCredentialsWhenTheResponseArrives	GATING	0.1	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testMismatchedUploadAckKeepsTheDurableDependencyUntilAValidAck	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testNoTicketAnswerChangesTheHealthConnection	NIGHTLY	0.6	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testNoTicketIsAskedForAPausedDelistedOrOtherAccountsPairing	GATING	0.1	credential/upload boundary by name
-AvibeTests	HealthSyncTests	testNothingOlderSendsOnlyTheCompletionEnvelope	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testObserverChangesDuringAnActiveQueryWaitForAFreshDurablePayload	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testObserverWakesDuringAQueryShareOneFollowUpQuery	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testObserversAreRegisteredEvenIfTheFirstManifestFails	NIGHTLY	0.0	Health flow the owner walks in an RC
@@ -969,7 +957,6 @@ AvibeTests	HealthSyncTests	testUnreturnedConsentDismissalFailsWithoutClaimingUse
 AvibeTests	HealthSyncTests	testUploadsCarryTheirGrantAndOnlyAMatchingAckClearsThem	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testWhileTheReleaseSwitchIsOffAnOfferChangesNothing	NIGHTLY	0.2	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testWithoutAUsablePageApprovalNothingIsSentAndNoDeviceStays	NIGHTLY	0.0	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testWithoutTheOfferQueuedFilesLoseStreamAndAScopeChangeStartsOver	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	InstanceSessionCopyTests	testAClientTakesTheSessionOfASignInMadeSinceItWasCopied	NIGHTLY	9.0	Opus read (B): functional or boundary that does not ship; live-document tests return to gating in the device-channel switch PR
 AvibeTests	InstanceSessionCopyTests	testAnAnswerThatDoesNotComeInTimeIsNoAnswer	GATING	0.1	class default
 AvibeTests	InstanceSessionCopyTests	testOnlyTheInstancesOwnSessionCookieForThatHostIsTheSession	GATING	0.0	class default

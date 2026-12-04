@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -9,7 +10,7 @@ import pytest
 from core.controller import Controller
 
 
-def test_runtime_services_start_when_post_update_notification_fails() -> None:
+def test_runtime_services_start_when_post_update_notification_fails(monkeypatch) -> None:
     controller = Controller.__new__(Controller)
     opencode_agent = SimpleNamespace(restore_active_polls=AsyncMock(return_value=0))
     codex_agent = SimpleNamespace(prepare_model_hub_runtime=AsyncMock())
@@ -64,9 +65,25 @@ def test_runtime_services_start_when_post_update_notification_fails() -> None:
     controller._im_run_exception = None
     controller._publish_readiness_unless_im_runtime_failed = lambda: events.append("ready")
 
+    # Hold a nonempty recovery pass on the maintenance worker. The same ready
+    # callback must return while that pass is held, before it can finish.
+    from modules.agents.acp.child_owner import ConfiguredChildOwner
+
+    release, scanning = threading.Event(), threading.Event()
+
+    def slow_sweep(_owner):
+        assert "ready" in events and threading.current_thread() is not threading.main_thread()
+        scanning.set()
+        release.wait(timeout=10)
+
+    monkeypatch.setattr(ConfiguredChildOwner, "sweep", slow_sweep)
+
     async def start_up():
-        await asyncio.wait_for(controller._on_runtime_ready(), timeout=5)
-        await asyncio.sleep(0)
+        try:
+            await asyncio.wait_for(controller._on_runtime_ready(), timeout=5)
+            assert await asyncio.to_thread(scanning.wait, 5)
+        finally:
+            release.set()
 
     asyncio.run(start_up())
     assert seed_started == [True]

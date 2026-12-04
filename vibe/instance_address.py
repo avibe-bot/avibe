@@ -1095,7 +1095,38 @@ def _health_held() -> bool:
     return health_held()
 
 
-def _health_connected() -> bool:
+def _health_connected() -> bool | None:
+    from storage.device_legacy_provider import serving_resolver
+    opener = serving_resolver()
+    if opener is not None:
+        from contextlib import closing
+        import sqlite3
+        from core.mobile_health_contract import MobileError
+        from storage.db import get_cached_sqlite_engine
+        from storage.device_cutover import CutoverNotReady, verified_predecessor
+        from storage.models import device_health_links as links
+        from sqlalchemy import select
+        from vibe.remote_access import device_binding
+
+        binding = device_binding(_load_config())
+        with get_cached_sqlite_engine().connect() as reg:
+            reg.exec_driver_sql('BEGIN')
+            deferred = verified_predecessor(reg)
+            if reg.scalar(select(links.c.mobile_id).where(links.c.binding == binding,
+                          links.c.linked_at.is_not(None), links.c.code_hash.is_(None),
+                          links.c.cleanup_pending.is_(None)).limit(1)) is not None:
+                return True
+            if deferred:
+                from storage.device_legacy_provider import predecessor_health_absent
+                return False if predecessor_health_absent(reg) else None
+            try:
+                store = opener(reg).existing_store()
+                if store is None:
+                    return False
+                with closing(store.open_reader(0)) as db:
+                    return db.execute('SELECT 1 FROM devices WHERE revoked_at IS NULL LIMIT 1').fetchone() is not None
+            except (CutoverNotReady, MobileError, sqlite3.Error, OSError):
+                return None
     try:
         from storage.mobile_store import MobileStore
 
@@ -1198,7 +1229,8 @@ def preview(prefix: Any, actor: tuple[str, ...]) -> dict[str, Any]:
         "hold_days": _hold_days(state),
         "release_at_if_changed_now": state.get("active_release_at_if_renamed_now"),
         "devices": _device_rows(binding),
-        "health_connected": _health_connected(),
+        "health_connected": (connected := _health_connected()),
+        **({"health_preview": "unavailable"} if connected is None else {}),
     }
 
 
@@ -2000,8 +2032,19 @@ def _health_store() -> Any:
     must never be recorded as "nothing to end".
     """
 
+    from storage.device_legacy_provider import serving_resolver
     from storage.mobile_store import MobileStore, mobile_store_path
 
+    opener = serving_resolver()
+    if opener is not None:
+        from storage.db import get_cached_sqlite_engine
+        from storage.device_cutover import verified_predecessor
+        from storage.device_legacy_provider import predecessor_health_absent
+        with get_cached_sqlite_engine().connect() as reg:
+            reg.exec_driver_sql('BEGIN')
+            if verified_predecessor(reg) and predecessor_health_absent(reg):
+                return None  # No enrollment to revoke; otherwise preserve the journal on refusal.
+            return opener(reg).existing_store()
     if not mobile_store_path().exists():
         return None
     return MobileStore(existing_only=True)

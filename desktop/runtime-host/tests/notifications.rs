@@ -5,10 +5,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use avibe_runtime_host::notifications::{
-    run_notifications, AnswerRequest, EventStream, NotificationFilter, NotificationGate, NotificationIntent,
-    NotificationPreferences, NotificationReceipt, NotificationRegistry, NotificationSink, NotificationSnapshot,
-    NotificationTransport, ReconnectBackoff, RunDetail, RunTimestamps, SessionDetail, SseDecoder, StreamError,
-    UnreadState, RETAINED_KEYS, RETENTION, UNREAD_REFRESH_INTERVAL,
+    run_notifications, AnswerRequest, EventStream, NotificationDecision, NotificationFilter, NotificationGate,
+    NotificationIntent, NotificationObservation, NotificationPreferences, NotificationReceipt, NotificationRegistry,
+    NotificationSink, NotificationSnapshot, NotificationTitleCategory, NotificationTransport, ReconnectBackoff,
+    RunDetail, RunTimestamps, SessionDetail, SseDecoder, StreamError, UnreadState, RETAINED_KEYS, RETENTION,
+    UNREAD_REFRESH_INTERVAL,
 };
 use serde_json::{json, Value};
 use tokio::time::Instant;
@@ -108,6 +109,13 @@ impl FakeTransport {
 }
 
 type PendingPost = (Option<String>, u64, Arc<NotificationReceipt>);
+type DecisionRecord = (
+    String,
+    String,
+    NotificationDecision,
+    &'static str,
+    NotificationTitleCategory,
+);
 
 struct FakeSink {
     enabled: AtomicBool,
@@ -127,6 +135,7 @@ struct FakeSink {
     answer_requests: Mutex<Vec<AnswerRequest>>,
     defer_completions: AtomicBool,
     pending_completions: Mutex<Vec<PendingPost>>,
+    decisions: Mutex<Vec<DecisionRecord>>,
 }
 
 impl Default for FakeSink {
@@ -149,6 +158,7 @@ impl Default for FakeSink {
             answer_requests: Mutex::new(Vec::new()),
             defer_completions: AtomicBool::new(false),
             pending_completions: Mutex::new(Vec::new()),
+            decisions: Mutex::new(Vec::new()),
         }
     }
 }
@@ -175,6 +185,23 @@ impl NotificationSink for FakeSink {
 
     fn registry(&self) -> &Mutex<NotificationRegistry> {
         &self.registry
+    }
+
+    fn record_decision(
+        &self,
+        observation: &Arc<NotificationObservation>,
+        decision: NotificationDecision,
+        reason: &'static str,
+    ) {
+        if observation.claim_decision() {
+            self.decisions.lock().unwrap().push((
+                observation.source.kind.clone(),
+                observation.source.id.clone(),
+                decision,
+                reason,
+                observation.title_category,
+            ));
+        }
     }
 
     fn presentation_generation(&self) -> u64 {
@@ -204,10 +231,24 @@ impl NotificationSink for FakeSink {
             return;
         }
         if receipt.retired() || receipt.superseded() || generation != self.presentation_generation() {
+            if let Some(observation) = receipt.observation() {
+                self.record_decision(
+                    observation,
+                    if receipt.superseded() {
+                        NotificationDecision::Coalesced
+                    } else {
+                        NotificationDecision::Suppressed
+                    },
+                    "delivery_stopped",
+                );
+            }
             self.registry.lock().unwrap().forget(receipt.id());
             return;
         }
         receipt.posted();
+        if let Some(observation) = receipt.observation() {
+            self.record_decision(observation, NotificationDecision::Delivered, "system_accepted");
+        }
         self.receipts.lock().unwrap().push(receipt);
         self.delivered.lock().unwrap().push(intent);
         self.sources.lock().unwrap().push(source);
@@ -240,6 +281,13 @@ impl FakeSink {
         if submitted {
             self.deliver(NotificationIntent::AnswerRequested, source, generation, receipt);
         } else {
+            if let Some(observation) = receipt.observation() {
+                self.record_decision(
+                    observation,
+                    NotificationDecision::Suppressed,
+                    "system_submission_failed",
+                );
+            }
             self.registry.lock().unwrap().forget(receipt.id());
         }
     }
@@ -1101,6 +1149,58 @@ async fn both_key_classes_expire_after_24_hours_despite_missing_transitions() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn every_notification_candidate_records_one_terminal_decision() {
+    let transport = Arc::new(FakeTransport::default());
+    let sink = Arc::new(FakeSink::default());
+    transport.stream(
+        [
+            approval("approval-1", "pending"),
+            approval("approval-1", "pending"),
+            frame(
+                "runs.updated",
+                json!({
+                    "run_id": "run-1",
+                    "definition_id": "task-1",
+                    "status": "succeeded",
+                    "run_type": "scheduled",
+                    "command_cron": "0 * * * *",
+                    "started_at": "2026-12-04T00:00:00Z",
+                    "completed_at": "2026-12-04T00:01:00Z",
+                }),
+            ),
+        ],
+        false,
+    );
+    let task = spawn(transport, sink.clone());
+    settle().await;
+
+    let decisions = sink.decisions.lock().unwrap().clone();
+    assert!(decisions.contains(&(
+        "approval".into(),
+        "approval-1".into(),
+        NotificationDecision::Delivered,
+        "system_accepted",
+        NotificationTitleCategory::ApprovalRequested,
+    )));
+    assert!(decisions.contains(&(
+        "approval".into(),
+        "approval-1".into(),
+        NotificationDecision::Coalesced,
+        "duplicate_event",
+        NotificationTitleCategory::ApprovalRequested,
+    )));
+    assert!(decisions.contains(&(
+        "task".into(),
+        "task-1".into(),
+        NotificationDecision::Suppressed,
+        "recurring_command_success",
+        NotificationTitleCategory::RunSucceeded,
+    )));
+    assert_eq!(decisions.len(), 3);
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
 async fn gate_suppression_is_not_a_queue_or_a_disconnect() {
     for enabled in [false, true] {
         for focused in [false, true] {
@@ -1153,6 +1253,16 @@ async fn focus_is_rechecked_after_refetch_without_deferring_the_notification() {
     tokio::time::advance(Duration::from_secs(2)).await;
     settle().await;
     assert!(sink.delivered.lock().unwrap().is_empty());
+    assert_eq!(
+        sink.decisions.lock().unwrap().as_slice(),
+        &[(
+            "run".into(),
+            "run".into(),
+            NotificationDecision::Suppressed,
+            "desktop_gate_closed",
+            NotificationTitleCategory::RunSucceeded,
+        )]
+    );
     sink.focused.store(false, Ordering::SeqCst);
     settle().await;
     assert!(sink.delivered.lock().unwrap().is_empty());

@@ -103,16 +103,19 @@ class Ready:
         return values
 
 
-async def negotiate(work, sock, routed_model):
+async def negotiate(work, sock, route):
     work.attach(sock)
     try:
         raw = await asyncio.wait_for(sock.recv(), 4)
         if not isinstance(raw, str) or len(raw) > 4096:
             raise ValueError
         frame = await decode(raw)
-        if frame["type"] != "native.ready":
+        if (frame.keys() != {"type", "capability", "engine_version", "generation", "auth_index",
+                            "registration_epoch", "credential_version", "model"}
+                or frame["type"] != "native.ready" or frame["capability"] != NATIVE_PROTOCOL
+                or frame["engine_version"] != route.engine_version):
             raise ValueError
-        return Ready.read(frame, routed_model)
+        return Ready.read(frame, route.routed_model)
     except (KeyError, TypeError, ValueError, RecursionError, WebSocketException, OSError, asyncio.TimeoutError):
         raise NotSent from None
 

@@ -2541,6 +2541,14 @@ class Controller:
         from storage.db import get_cached_sqlite_engine
         from storage.message_search_index import run_pass
 
+        # Recovery uses the existing joined maintenance executor, never the
+        # readiness callback or the settings registry (the row may be gone).
+        child_owner = getattr(self, "_configured_child_owner", None)
+        if child_owner is not None and not (cancel_event and cancel_event.is_set()):
+            try:
+                child_owner.sweep()
+            except Exception:
+                logger.warning("Configured ACP recovery deferred", exc_info=False)
         now = time.monotonic()
         if now >= getattr(self, "_next_sqlite_backup_check", 0):
             at_start = not getattr(self, "_sqlite_backup_start_checked", False)
@@ -2584,7 +2592,9 @@ class Controller:
         on a single-worker executor so shutdown can join it.
         """
         from core.device_channel_release import SHIPS_V1
+        from modules.agents.acp.child_owner import for_controller
 
+        for_controller(self)  # In-memory owner only; the worker discovers receipts.
         if not SHIPS_V1:
             await self._storage_maintenance_worker(None)
             return

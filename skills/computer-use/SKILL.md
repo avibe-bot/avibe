@@ -272,3 +272,29 @@ vibe computer clipboard write --arg text="copied text"
 vibe computer launch --arg bundle_id=com.example.App
 vibe computer force-quit --arg pid=123
 ```
+
+## macOS menu commands
+
+On a Mac driver that exposes `invoke_menu`, use
+`await win.invokeMenu(["File", "Save…"])` to select one application menu
+command. Supply the visible, localized titles in order (case-sensitive, 1–16
+nonempty segments). The fixed window handle and normal observation prerequisite
+apply. This is one command, not a menu opened for a later call.
+
+The driver makes the exact target window key, checks readiness and menu
+ownership at each step, and attempts to restore the previous foreground/window.
+Restoration is best-effort. System menus (including Apple and status-bar menus),
+unproven sources, and unproven intermediate submenus are refused.
+
+Observe the window after the command to confirm its effect; dispatch alone is
+not confirmation. On `menu_path_unavailable`, report the failing depth and
+available titles, including whether the list is complete. Other menu errors
+carry actionable guidance and execution/restoration diagnostics. Do not retry
+automatically or substitute a key, pixel click, or foreground escalation.
+An error can follow earlier navigation or a command attempt. If cancelled or
+timed out, stop: native work may continue, and cancellation does not prove
+that input or restoration has finished.
+
+Windows and older Mac drivers do not expose this command. On `unknown_tool`,
+ask for manual selection; do not probe another input route. This command adds
+no restriction to existing keyboard or ordinary control operations.

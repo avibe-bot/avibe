@@ -645,4 +645,5 @@ def test_answer_migration_preserves_existing_rows_and_epoch(answer_route):
     assert snapshot() == before
     command.downgrade(config, "20261118_0091")
     assert snapshot() == before
-    command.upgrade(config, "head")
+    from tests.migration_helpers import latest_migration_revision
+    command.upgrade(config, latest_migration_revision())

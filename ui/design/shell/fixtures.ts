@@ -59,8 +59,13 @@ export interface WorkbenchFixtures {
   botLimit?: BotLimit;
   /** Agent status of Bot Sessions, by Session id (the running dot). */
   botStatus?: Record<string, BotRuntimeStatus>;
+  /** The phone link has failed through every back-off on a quiet home left unmoved at its start: the shell's
+   *  notice bar says to restart Avibe once (`useDeviceChannelRestartHint`). */
+  deviceChannelRestartHint?: boolean;
   /** The page is the Avibe desktop app's own window (`isDesktopShell()`), not a browser tab. */
   desktopShell?: boolean;
+  /** Keyboard convention for Desktop frames, independent of the capture machine. */
+  desktopPlatform?: 'macos' | 'windows';
   /** Design-only native notification preference; never reads or writes the host's settings. */
   desktopNotifications?: {
     enabled: boolean;
@@ -320,4 +325,3 @@ export function botConversationApi(subject: Bot, bots: Bot[], messages: Workbenc
     '/api/models/agents/vibey/models': { ok: false },
   };
 }
-

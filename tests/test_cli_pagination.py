@@ -85,8 +85,12 @@ def test_all_collection_commands_share_bounded_pagination_contract() -> None:
         ("task", "list"),
         ("watch", "list"),
         ("model-requests", "list"),
+        ("device", "alarm", "list"),
+        ("device", "reminder", "list"),
     }
     fixed_page_commands = {("skill", "list")}
+    # The devices linked to one instance: a handful, listed whole like `vibe status`.
+    whole_commands = {("device", "list")}
     parser = cli.build_parser()
     discovered_list_commands = {
         path
@@ -94,7 +98,7 @@ def test_all_collection_commands_share_bounded_pagination_contract() -> None:
         if path[-1] == "list" and path[-1] != "ls"
     }
 
-    assert discovered_list_commands <= collection_commands | fixed_page_commands
+    assert discovered_list_commands <= collection_commands | fixed_page_commands | whole_commands
     for path in collection_commands:
         flags = _parser_flags(_command_parser(path))
         assert "--page" in flags, path

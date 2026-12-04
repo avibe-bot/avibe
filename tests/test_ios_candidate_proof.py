@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -56,7 +57,7 @@ def _zip_proof(payload: dict[str, Any], *, filename: str = ios_proof.RC_PROOF_FI
 
 
 def _swapped_rc_tsv() -> tuple[str, int, str]:
-    """Swap 40 BOUNDARY_CONFIRMED and 40 RETAIN_NOT_AUTOMATIC rows: identical count 284, different digest."""
+    """Swap 40 BOUNDARY_CONFIRMED and 40 RETAIN_NOT_AUTOMATIC rows: identical count 304, different digest."""
     lines = RC_TSV_TEXT.splitlines()
     out = [lines[0]]
     demoted = promoted = 0
@@ -406,9 +407,9 @@ def test_nightly_is_never_rc_proof() -> None:
 
 
 def test_rc_set_digest_rejects_equal_count_swap_and_missing_digest() -> None:
-    """P2: equal-count RC set substitution (284 == 284, different digest) fails closed."""
+    """P2: equal-count RC set substitution (304 == 304, different digest) fails closed."""
     swapped_tsv, swapped_count, swapped_digest = _swapped_rc_tsv()
-    assert swapped_count == RC_COUNT == 284 and swapped_digest != RC_DIGEST
+    assert swapped_count == RC_COUNT == 304 and swapped_digest != RC_DIGEST
 
     # Artifact certifies the original digest, but candidate source_sha manifest has the swapped 284 methods.
     api_swapped_manifest = _valid_api()
@@ -1135,6 +1136,581 @@ def test_consumer_rejects_forged_boolean_and_tampered_stall_retry_evidence(case:
         ios_runs=[_rc_run()],
         ios_artifacts={500: artifacts},
         ios_jobs={(500, 1): jobs},
+        artifact_bytes=zips,
+    )
+    with pytest.raises(ios_proof.IosCandidateProofError, match=expected):
+        ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA)
+
+
+def _v2_mixed_attempt_fixture(
+    *,
+    run_id: int = 500,
+    flagged: bool = True,
+    mode: str = "rc",
+    publishable: bool = True,
+    with_shard0_retry: bool = True,
+    with_prior_shard3_evidence: bool = True,
+) -> tuple[dict, list[dict], dict[tuple[int, int], list[dict]], dict[int, bytes]]:
+    """Build a complete schema-v2 mixed-attempt fixture: build_attempt=1, shards 0..2 at a1 (cloned), shard 3 at a2."""
+    rc_entries, rc_digest = ios_proof.parse_rc_candidate_set(RC_TSV_TEXT)
+    rc_sorted = sorted(rc_entries)
+    shard_methods = [rc_sorted[i::4] for i in range(4)]
+    retry_method = shard_methods[0][0]
+    r_target, r_cls, r_meth = retry_method.split("/")
+    prior_failed_method = shard_methods[3][0]
+    p_target, p_cls, p_meth = prior_failed_method.split("/")
+
+    def _job(
+        jid: int,
+        name: str,
+        att: int,
+        *,
+        status: str = "completed",
+        conclusion: str = "success",
+        start: str = "2026-12-04T08:52:48Z",
+        end: str = "2026-12-04T09:05:13Z",
+        runner_id: int = 57,
+        runner_name: str = "Mac-mini-4",
+    ) -> dict:
+        return {
+            "id": jid,
+            "name": name,
+            "run_id": run_id,
+            "run_attempt": att,
+            "head_sha": WORKFLOW_SHA,
+            "status": status,
+            "conclusion": conclusion,
+            "started_at": start,
+            "completed_at": end,
+            "runner_id": runner_id,
+            "runner_name": runner_name,
+        }
+
+    jobs_a1 = [
+        _job(1001, "gate-build", 1, start="2026-12-04T08:40:00Z", end="2026-12-04T08:52:00Z", runner_id=55, runner_name="Mac-mini-2"),
+        _job(1010, "gate-shard (0)", 1, runner_id=57, runner_name="Mac-mini-4"),
+        _job(1011, "gate-shard (1)", 1, runner_id=58, runner_name="Mac-mini-5"),
+        _job(1012, "gate-shard (2)", 1, runner_id=59, runner_name="Mac-mini-6"),
+        _job(1013, "gate-shard (3)", 1, conclusion="failure", end="2026-12-04T09:13:57Z", runner_id=56, runner_name="Mac-mini-3"),
+        _job(1099, "ios-gate-verdict", 1, conclusion="failure", runner_id=10, runner_name="ubuntu-1"),
+    ]
+    jobs_a2 = [
+        _job(2001, "gate-build", 2, start="2026-12-04T08:40:00Z", end="2026-12-04T08:52:00Z", runner_id=55, runner_name="Mac-mini-2"),
+        _job(2010, "gate-shard (0)", 2, runner_id=57, runner_name="Mac-mini-4"),
+        _job(2011, "gate-shard (1)", 2, runner_id=58, runner_name="Mac-mini-5"),
+        _job(2012, "gate-shard (2)", 2, runner_id=59, runner_name="Mac-mini-6"),
+        _job(2013, "gate-shard (3)", 2, start="2026-12-04T09:19:35Z", end="2026-12-04T09:24:00Z", runner_id=55, runner_name="Mac-mini-2"),
+        _job(2099, "ios-gate-verdict", 2, start="2026-12-04T09:24:05Z", end="2026-12-04T09:25:00Z", runner_id=11, runner_name="ubuntu-2"),
+    ]
+
+    def _make_shard_zip(shard_idx: int, att: int, *, retry_first: bool = False) -> tuple[bytes, list[dict]]:
+        methods = shard_methods[shard_idx]
+        by_target: dict[str, list[str]] = {}
+        for m in methods:
+            by_target.setdefault(m.split("/", 1)[0], []).append(m)
+        members: dict[str, bytes] = {}
+        executions: dict[str, dict] = {}
+        records: list[dict] = []
+        for target, t_methods in by_target.items():
+            btype = "UI test bundle" if target == "AvibeSheetFixtureTests" else "Unit test bundle"
+            if retry_first and target == r_target:
+                children = []
+                log_lines = []
+                for m in t_methods:
+                    _, c, meth = m.split("/")
+                    if m == retry_method:
+                        children.append({"nodeType": "Test Case", "nodeIdentifier": f"{c}/{meth}()", "result": "Failed"})
+                        log_lines.extend([
+                            f"Test Case '-[{target}.{c} {meth}]' started.",
+                            f"/tmp/{c}.swift:12: error: -[{target}.{c} {meth}] : XCTAssertTrue failed - transient timing",
+                            f"Test Case '-[{target}.{c} {meth}]' failed (1.200 seconds).",
+                        ])
+                    else:
+                        children.append({"nodeType": "Test Case", "nodeIdentifier": f"{c}/{meth}()", "result": "Passed"})
+                        log_lines.extend([
+                            f"Test Case '-[{target}.{c} {meth}]' started.",
+                            f"Test Case '-[{target}.{c} {meth}]' passed (0.100 seconds).",
+                        ])
+                log_lines.extend([
+                    "Test Suite 'Selected tests' failed at 2026-12-04 08:59:00.000.",
+                    "** TEST EXECUTE FAILED **",
+                ])
+                fp_report_bytes = (json.dumps({"testNodes": [{"nodeType": btype, "name": target, "children": children}]}) + "\n").encode()
+                fp_log_bytes = ("\n".join(log_lines) + "\n").encode()
+                fp_timing_bytes = (json.dumps({
+                    "schema_version": 1,
+                    "clock": "utc_wall_clock",
+                    "target": target,
+                    "failed_cases": {
+                        retry_method: {
+                            "clock": "utc_wall_clock",
+                            "test_start": "2026-12-04T08:55:00.000+0000",
+                            "test_start_source": "xcresult:ActivityLogUnitTestSection.startTime",
+                            "first_failure_time": "2026-12-04T08:55:01.200+0000",
+                            "first_failure_source": "xcresult:ActionTestSummary.failureSummaries[0].timestamp",
+                            "first_failure_message": "XCTAssertTrue failed - transient timing",
+                        }
+                    },
+                }) + "\n").encode()
+                r_report_bytes = (json.dumps({"testNodes": [{"nodeType": btype, "name": target, "children": [
+                    {"nodeType": "Test Case", "nodeIdentifier": f"{r_cls}/{r_meth}()", "result": "Passed"},
+                ]}]}) + "\n").encode()
+                r_log_bytes = f"Test Case '-[{target}.{r_cls} {r_meth}]' passed (0.400 seconds).\n".encode()
+                members[f"{target}.json"] = fp_report_bytes
+                members[f"{target}.log"] = fp_log_bytes
+                members[f"{target}-timing.json"] = fp_timing_bytes
+                members[f"{target}-retry-0.json"] = r_report_bytes
+                members[f"{target}-retry-0.log"] = r_log_bytes
+                fp_sha = hashlib.sha256(fp_report_bytes).hexdigest()
+                fp_log_sha = hashlib.sha256(fp_log_bytes).hexdigest()
+                fp_timing_sha = hashlib.sha256(fp_timing_bytes).hexdigest()
+                r_sha = hashlib.sha256(r_report_bytes).hexdigest()
+                r_log_sha = hashlib.sha256(r_log_bytes).hexdigest()
+                executions[target] = {
+                    "exit": 65,
+                    "report": fp_sha,
+                    "log": fp_log_sha,
+                    "timing": fp_timing_sha,
+                    "retries": [{
+                        "method": retry_method,
+                        "exit": 0,
+                        "report": r_sha,
+                        "log": r_log_sha,
+                        "report_file": f"{target}-retry-0.json",
+                        "log_file": f"{target}-retry-0.log",
+                    }],
+                }
+                records.append({
+                    "kind": "in_shard_retry",
+                    "shard_index": shard_idx,
+                    "shard_attempt": str(att),
+                    "target": target,
+                    "method": retry_method,
+                    "first_pass": {
+                        "exit": 65,
+                        "outcome": "Failed",
+                        "skipped_count": 0,
+                        "report_sha256": fp_sha,
+                        "log_sha256": fp_log_sha,
+                        "timing_sha256": fp_timing_sha,
+                        "first_failure_reason": "XCTAssertTrue failed - transient timing",
+                    },
+                    "retry": {
+                        "exit": 0,
+                        "outcome": "Passed",
+                        "skipped_count": 0,
+                        "report_sha256": r_sha,
+                        "log_sha256": r_log_sha,
+                    },
+                })
+            else:
+                children = [
+                    {"nodeType": "Test Case", "nodeIdentifier": m.split("/", 1)[1] + "()", "result": "Passed"}
+                    for m in t_methods
+                ]
+                rep_bytes = (json.dumps({"testNodes": [{"nodeType": btype, "name": target, "children": children}]}) + "\n").encode()
+                members[f"{target}.json"] = rep_bytes
+                executions[target] = {"exit": 0, "report": hashlib.sha256(rep_bytes).hexdigest()}
+        receipt = {
+            "index": shard_idx,
+            "identity": {
+                "repository": REPO,
+                "workflow_path": ios_proof.IOS_GATE_WORKFLOW_PATH,
+                "workflow_ref": ios_proof.MASTER_REF,
+                "workflow_sha": WORKFLOW_SHA,
+                "source_sha": SOURCE_SHA,
+                "run": str(run_id),
+                "attempt": str(att),
+                "event": "workflow_dispatch",
+                "mode": mode,
+            },
+            "toolchain": {"arch": "arm64", "developer": "/xcode", "xcode": "Xcode 27.2", "sdk": "27.2", "sdk_build": "27B"},
+            "plan": PLAN_SHA,
+            "products": PRODUCTS_SHA,
+            "products_id": "777",
+            "build_attempt": "1",
+            "executions": executions,
+        }
+        members["receipt.json"] = (json.dumps(receipt, sort_keys=True) + "\n").encode()
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            for name, raw in members.items():
+                zf.writestr(name, raw)
+        return buf.getvalue(), records
+
+    zips: dict[int, bytes] = {}
+    retry_records: list[dict] = []
+    for idx, (att, art_id) in ((0, (1, 910)), (1, (1, 911)), (2, (1, 912)), (3, (2, 923))):
+        z_bytes, recs = _make_shard_zip(idx, att, retry_first=(idx == 0 and with_shard0_retry))
+        zips[art_id] = z_bytes
+        retry_records.extend(recs)
+
+    prior_failed_list: list[dict] = []
+    if with_prior_shard3_evidence:
+        prior_buf = io.BytesIO()
+        with zipfile.ZipFile(prior_buf, "w") as zf:
+            zf.writestr(f"{p_target}.json", json.dumps({
+                "testNodes": [{"nodeType": "UI test bundle" if p_target == "AvibeSheetFixtureTests" else "Unit test bundle",
+                               "name": p_target,
+                               "children": [{"nodeType": "Test Case", "nodeIdentifier": f"{p_cls}/{p_meth}()", "result": "Failed"}]}]
+            }))
+            zf.writestr(f"{p_target}-timing.json", json.dumps({
+                "schema_version": 1,
+                "clock": "utc_wall_clock",
+                "target": p_target,
+                "failed_cases": {
+                    prior_failed_method: {
+                        "clock": "utc_wall_clock",
+                        "test_start": "2026-12-04T08:55:00.000+0000",
+                        "test_start_source": "xcresult:ActivityLogUnitTestSection.startTime",
+                        "first_failure_time": "2026-12-04T08:57:00.000+0000",
+                        "first_failure_source": "xcresult:ActionTestSummary.failureSummaries[0].timestamp",
+                        "first_failure_message": "attempt-1 shard-3 failure",
+                    }
+                },
+            }))
+        zips[913] = prior_buf.getvalue()
+        prior_failed_list = [{"method": prior_failed_method, "first_failure_reason": "attempt-1 shard-3 failure"}]
+        retry_records.append({
+            "kind": "shard_rerun",
+            "shard_index": 3,
+            "shard_attempt": "2",
+            "first_failed_attempt": 1,
+            "recovered_attempt": 2,
+            "target": p_target,
+            "method": prior_failed_method,
+            "first_failure_reason": "attempt-1 shard-3 failure",
+        })
+
+    retried_methods = sorted({r["method"] for r in retry_records})
+    shard_provenance = [
+        {
+            "shard_index": idx,
+            "producing_attempt": 1 if idx < 3 else 2,
+            "producing_job_id": [1010, 1011, 1012, 2013][idx],
+            "cloned_from_attempt": 1 if idx < 3 else None,
+            "evidence_artifact_id": [910, 911, 912, 923][idx],
+            "evidence_artifact_name": f"ios-gate-evidence-{1 if idx < 3 else 2}-{idx}",
+            "methods": sorted(shard_methods[idx]),
+            "outcomes": {m: "Passed" for m in sorted(shard_methods[idx])},
+            "prior_attempts": (
+                [{
+                    "attempt": 1,
+                    "job_id": 1013,
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "evidence_artifact_id": 913 if with_prior_shard3_evidence else None,
+                    "evidence_available": with_prior_shard3_evidence,
+                    "failed_methods": prior_failed_list,
+                }]
+                if idx == 3
+                else []
+            ),
+        }
+        for idx in range(4)
+    ]
+
+    payload = {
+        "schema_version": 2,
+        "publishable_rc_proof": publishable,
+        "repository": REPO,
+        "workflow_path": ios_proof.IOS_GATE_WORKFLOW_PATH,
+        "workflow_ref": ios_proof.MASTER_REF,
+        "workflow_sha": WORKFLOW_SHA,
+        "event": "workflow_dispatch",
+        "run_id": str(run_id),
+        "run_attempt": "2",
+        "build_attempt": "1",
+        "build_job_id": 1001,
+        "mode": mode,
+        "source_sha": SOURCE_SHA,
+        "verdict_job": ios_proof.RC_VERDICT_JOB,
+        "plan_sha": PLAN_SHA,
+        "products_sha": PRODUCTS_SHA,
+        "products_id": "777",
+        "shard_count": 4,
+        "shards": [0, 1, 2, 3],
+        "shard_provenance": shard_provenance,
+        "mixed_attempt": True,
+        "had_prior_attempt_failures": True,
+        "rc_candidate_count": len(rc_sorted),
+        "rc_set_sha256": rc_digest,
+        "dormant_set_sha256": "e" * 64,
+        "assigned_count": len(rc_sorted),
+        "passed_count": len(rc_sorted),
+        "skipped_count": 0,
+        "retired": [],
+        "passed_on_retry": bool(retry_records),
+        "retried_methods": retried_methods,
+        "retry_records": retry_records,
+        "stall_ledger_entry": {
+            "distinct_candidate_sha": SOURCE_SHA,
+            "retried_method": retried_methods[0] if retried_methods else None,
+            "retried_methods": retried_methods,
+            "recurrence_status": "consecutive_recurrence_flagged" if flagged else "no_consecutive_recurrence",
+            "flagged": flagged,
+            "flagged_method": retried_methods[0] if (flagged and retried_methods) else None,
+            "flagged_methods": retried_methods[:1] if flagged else [],
+            "escalate_to": "ses3eqbd6mtfe" if flagged else None,
+            "previous_candidate_sha": "f" * 40,
+            "previous_retried_method": retried_methods[0] if (flagged and retried_methods) else None,
+            "unknown_reason": None,
+        },
+    }
+    artifacts = [
+        {"id": 777, "name": "ios-gate-input-1", "expired": True},  # 3d binary cache expired; ID record still verifies!
+        {"id": 700, "name": "ios-gate-rc-proof-2", "expired": False},
+        {"id": 910, "name": "ios-gate-evidence-1-0", "expired": False},
+        {"id": 911, "name": "ios-gate-evidence-1-1", "expired": False},
+        {"id": 912, "name": "ios-gate-evidence-1-2", "expired": False},
+        {"id": 923, "name": "ios-gate-evidence-2-3", "expired": False},
+    ]
+    if with_prior_shard3_evidence:
+        artifacts.append({"id": 913, "name": "ios-gate-evidence-1-3", "expired": False})
+    zips[700] = _zip_proof(payload)
+    return payload, artifacts, {(run_id, 1): jobs_a1, (run_id, 2): jobs_a2}, zips
+
+
+def test_consumer_verifies_v2_mixed_attempt_proof_end_to_end_across_backstop_and_testflight(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Both ci_release_backstop and testflight_source_gate independently verify v2 multi-attempt jobs & all 4 shard zips."""
+    payload, artifacts, jobs_map, zips = _v2_mixed_attempt_fixture(flagged=True)
+    api = FakeCandidateApi(
+        ios_runs=[_rc_run(500, attempt=2)],
+        ios_artifacts={500: artifacts},
+        ios_jobs=jobs_map,
+        artifact_bytes=zips,
+    )
+    proof = ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA)
+    assert proof.schema_version == 2
+    assert proof.build_attempt == 1
+    assert [sp.producing_attempt for sp in proof.shard_provenance] == [1, 1, 1, 2]
+    assert len(proof.retry_records) == 2
+    assert proof.recurrence_flagged is True
+
+    monkeypatch.setattr(backstop, "GitHubApi", lambda repo, token: api)
+
+    # RC tag: loud mixed-attempt + both retried methods + first-failure reasons + 2-consecutive-RC red flag.
+    rc_summary = tmp_path / "rc-v2-summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(rc_summary))
+    assert backstop.main(["--repository", REPO, "--token", "tok", "--tag", "gh-v3.2.15rc1"]) == 0
+    rc_out = capsys.readouterr().out
+    assert "mixed-attempt shards (build=a1; s0=a1, s1=a1, s2=a1, s3=a2" in rc_out
+    assert "2 methods passed on retry" in rc_out
+    assert "XCTAssertTrue failed - transient timing" in rc_out
+    assert "attempt-1 shard-3 failure" in rc_out
+    assert "fix or explicitly bound with verification before 3rd candidate" in rc_out
+
+    # Stable tag: quiet on retry AND mixed-attempt notices, still verifies v2 proof cleanly.
+    stable_summary = tmp_path / "stable-v2-summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(stable_summary))
+    assert backstop.main(["--repository", REPO, "--token", "tok", "--tag", "v3.2.15"]) == 0
+    stable_out = capsys.readouterr().out
+    assert "methods passed on retry" not in stable_out
+    assert "mixed-attempt shards" not in stable_out
+    assert "XCTAssertTrue failed - transient timing" not in stable_out
+    assert not stable_summary.exists()
+
+    # P2-1: After 3 days, GitHub drops expired ios-gate-input-1 from the artifact list; v2 proof still verifies for 90 days!
+    artifacts_after_72h = [a for a in artifacts if a["name"] != "ios-gate-input-1"]
+    api_after_72h = FakeCandidateApi(
+        ios_runs=[_rc_run(500, attempt=2)],
+        ios_artifacts={500: artifacts_after_72h},
+        ios_jobs=jobs_map,
+        artifact_bytes=zips,
+    )
+    proof_72h = ios_proof.prove_ios_candidate(api_after_72h, repository=REPO, source_sha=SOURCE_SHA)
+    assert proof_72h.schema_version == 2 and proof_72h.products_id == "777"
+
+    # P1-1: Prior shard failure without attributable Failed method (e.g. timeout/runner loss) is NEVER reset to clean green
+    # and ALWAYS fires the loud RC warning in ci_release_backstop and testflight_source_gate!
+    u_payload, u_artifacts, u_jobs, u_zips = _v2_mixed_attempt_fixture(
+        flagged=False, with_shard0_retry=False, with_prior_shard3_evidence=False,
+    )
+    u_payload["passed_on_retry"] = True
+    u_payload["unattributed_prior_failures"] = [{
+        "kind": "shard_rerun_unattributed",
+        "shard_index": 3,
+        "first_failed_attempt": 1,
+        "recovered_attempt": 2,
+        "job_id": 1013,
+        "conclusion": "failure",
+        "evidence_available": False,
+        "reason": "shard 3 attempt 1 concluded failure without attributable Failed test-case evidence",
+    }]
+    u_payload["stall_ledger_entry"]["recurrence_status"] = "unknown_unattributed_shard_rerun"
+    u_payload["stall_ledger_entry"]["unknown_reason"] = (
+        "shard 3 attempt 1 concluded failure without attributable Failed test-case evidence"
+    )
+    u_zips[700] = _zip_proof(u_payload)
+    api_u = FakeCandidateApi(
+        ios_runs=[_rc_run(500, attempt=2)],
+        ios_artifacts={500: u_artifacts},
+        ios_jobs=u_jobs,
+        artifact_bytes=u_zips,
+    )
+    monkeypatch.setattr(backstop, "GitHubApi", lambda repo, token: api_u)
+    assert backstop.main(["--repository", REPO, "--token", "tok", "--tag", "gh-v3.2.15rc2"]) == 0
+    u_rc_out = capsys.readouterr().out
+    assert "::warning title=iOS RC passed on retry::" in u_rc_out
+    assert "unattributed prior shard failure rerun" in u_rc_out
+    assert "unknown_unattributed_shard_rerun" in u_rc_out
+    monkeypatch.setattr(backstop, "GitHubApi", lambda repo, token: api)
+
+    # Clean redispatch on the same SHA after an earlier red run: current run has empty retry_records and
+    # empty unattributed_prior_failures, but stall_ledger_entry flags consecutive recurrence -> MUST warn on RC & TestFlight!
+    clean_flagged_payload, cf_artifacts, cf_jobs, cf_zips = _v2_mixed_attempt_fixture(
+        flagged=False, with_shard0_retry=False, with_prior_shard3_evidence=False,
+    )
+    # Make attempt 2 a clean single-attempt run (attempt 1) with stall_ledger_entry flagged from an earlier red run of same SHA.
+    clean_flagged_payload["run_attempt"] = "1"
+    clean_flagged_payload["mixed_attempt"] = False
+    clean_flagged_payload["had_prior_attempt_failures"] = False
+    clean_flagged_payload["passed_on_retry"] = False
+    clean_flagged_payload["retried_methods"] = []
+    clean_flagged_payload["retry_records"] = []
+    clean_flagged_payload["unattributed_prior_failures"] = []
+    for sp in clean_flagged_payload["shard_provenance"]:
+        sp["producing_attempt"] = 1
+        sp["cloned_from_attempt"] = None
+        sp["prior_attempts"] = []
+        if sp["shard_index"] == 3:
+            sp["producing_job_id"] = 1013
+            sp["evidence_artifact_id"] = 913
+            sp["evidence_artifact_name"] = "ios-gate-evidence-1-3"
+    clean_flagged_payload["stall_ledger_entry"] = {
+        "distinct_candidate_sha": SOURCE_SHA,
+        "retried_method": "AvibeTests/AppLockMachineTests/testReturnLocksExactlyAtTheThreshold",
+        "retried_methods": ["AvibeTests/AppLockMachineTests/testReturnLocksExactlyAtTheThreshold"],
+        "recurrence_status": "consecutive_recurrence_flagged",
+        "flagged": True,
+        "flagged_method": "AvibeTests/AppLockMachineTests/testReturnLocksExactlyAtTheThreshold",
+        "flagged_methods": ["AvibeTests/AppLockMachineTests/testReturnLocksExactlyAtTheThreshold"],
+        "escalate_to": "ses3eqbd6mtfe",
+        "previous_candidate_sha": "f" * 40,
+        "previous_retried_method": "AvibeTests/AppLockMachineTests/testReturnLocksExactlyAtTheThreshold",
+        "unknown_reason": None,
+    }
+    cf_jobs_a1 = [dict(j, conclusion="success") for j in cf_jobs[(500, 1)]]
+    # Re-create shard 3 zip with attempt=1 receipt.
+    s3_buf = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(cf_zips[923]), "r") as zin, zipfile.ZipFile(s3_buf, "w") as zout:
+        for name in zin.namelist():
+            raw = zin.read(name)
+            if name == "receipt.json":
+                rec = json.loads(raw.decode("utf-8"))
+                rec["identity"]["attempt"] = "1"
+                raw = (json.dumps(rec, sort_keys=True) + "\n").encode()
+            zout.writestr(name, raw)
+    cf_zips[913] = s3_buf.getvalue()
+    cf_zips[700] = _zip_proof(clean_flagged_payload)
+    cf_artifacts_a1 = [
+        {"id": 777, "name": "ios-gate-input-1", "expired": False},
+        {"id": 700, "name": "ios-gate-rc-proof-1", "expired": False},
+        {"id": 910, "name": "ios-gate-evidence-1-0", "expired": False},
+        {"id": 911, "name": "ios-gate-evidence-1-1", "expired": False},
+        {"id": 912, "name": "ios-gate-evidence-1-2", "expired": False},
+        {"id": 913, "name": "ios-gate-evidence-1-3", "expired": False},
+    ]
+    api_cf = FakeCandidateApi(
+        ios_runs=[_rc_run(500, attempt=1)],
+        ios_artifacts={500: cf_artifacts_a1},
+        ios_jobs={(500, 1): cf_jobs_a1},
+        artifact_bytes=cf_zips,
+    )
+    monkeypatch.setattr(backstop, "GitHubApi", lambda repo, token: api_cf)
+    assert backstop.main(["--repository", REPO, "--token", "tok", "--tag", "gh-v3.2.15rc3"]) == 0
+    cf_rc_out = capsys.readouterr().out
+    assert "::warning title=iOS RC passed on retry::" in cf_rc_out
+    assert "FLAGGED 2 consecutive RC candidates" in cf_rc_out
+    assert "testReturnLocksExactlyAtTheThreshold" in cf_rc_out
+    assert tf_gate.main(["--repository", REPO, "--token", "tok", "--source-sha", SOURCE_SHA]) == 0
+    cf_tf_out = capsys.readouterr().out
+    assert "::warning title=iOS RC passed on retry::" in cf_tf_out
+    assert "FLAGGED 2 consecutive RC candidates" in cf_tf_out
+    monkeypatch.setattr(backstop, "GitHubApi", lambda repo, token: api)
+
+    # TestFlight: loud mixed-attempt + retry notice + first-failure reasons.
+    assert tf_gate.main(["--repository", REPO, "--token", "tok", "--source-sha", SOURCE_SHA]) == 0
+    tf_out = capsys.readouterr().out
+    assert "mixed-attempt shards" in tf_out
+    assert "XCTAssertTrue failed - transient timing" in tf_out
+    assert "attempt-1 shard-3 failure" in tf_out
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("newer-shard-red", "concluded 'failure'"),
+        ("newer-shard-cancelled", "concluded 'cancelled'"),
+        ("newer-shard-queued", "is queued/None"),
+        ("newer-shard-missing-evidence", "evidence artifact ios-gate-evidence-2-3 missing"),
+        ("build-reran-after-shard", "resolved build_attempt=2 != expected 1"),
+        ("wrong-products-id", "ios-gate-input-1 artifact identity does not match"),
+        ("erased-in-shard-retry", "retry_records do not match raw shard evidence zips"),
+        ("erased-prior-attempt-failure", "erased prior-attempt failed method"),
+        ("corrupt-prior-evidence-zip", "Prior shard evidence artifact is not a valid zip archive"),
+        ("omitted-unattributed-prior-failure", "unattributed_prior_failures"),
+        ("drill-run-title", "No passing trusted iOS RC candidate proof"),
+        ("drill-renamed-artifact", "Diagnostic/non-publishable iOS gate proof"),
+        ("drill-artifact-alongside-rc", "carries non-publishable drill proof artifact"),
+        ("v1-downgrade-on-cloned-attempt", "Schema v1 proof cannot span cloned cross-attempt job"),
+    ],
+)
+def test_consumer_rejects_v2_invalid_attempts_tampered_zips_drills_and_v1_downgrade(
+    case: str, expected: str,
+) -> None:
+    payload, artifacts, jobs_map, zips = _v2_mixed_attempt_fixture(flagged=False)
+    runs = [_rc_run(500, attempt=2)]
+
+    if case == "newer-shard-red":
+        jobs_map[(500, 2)][4]["conclusion"] = "failure"
+    elif case == "newer-shard-cancelled":
+        jobs_map[(500, 2)][4]["conclusion"] = "cancelled"
+    elif case == "newer-shard-queued":
+        jobs_map[(500, 2)][4]["status"] = "queued"
+        jobs_map[(500, 2)][4]["conclusion"] = None
+    elif case == "newer-shard-missing-evidence":
+        artifacts = [a for a in artifacts if a["name"] != "ios-gate-evidence-2-3"]
+    elif case == "build-reran-after-shard":
+        # gate-build actually re-executed on attempt 2 (different started_at), invalidating build_attempt=1!
+        jobs_map[(500, 2)][0]["started_at"] = "2026-12-04T09:15:00Z"
+        jobs_map[(500, 2)][0]["completed_at"] = "2026-12-04T09:19:00Z"
+    elif case == "wrong-products-id":
+        artifacts[0]["id"] = 888
+    elif case == "erased-in-shard-retry":
+        payload["retry_records"] = [r for r in payload["retry_records"] if r["kind"] != "in_shard_retry"]
+        payload["retried_methods"] = sorted({r["method"] for r in payload["retry_records"]})
+        zips[700] = _zip_proof(payload)
+    elif case == "erased-prior-attempt-failure":
+        payload["retry_records"] = [r for r in payload["retry_records"] if r["kind"] != "shard_rerun"]
+        payload["retried_methods"] = sorted({r["method"] for r in payload["retry_records"]})
+        zips[700] = _zip_proof(payload)
+    elif case == "corrupt-prior-evidence-zip":
+        zips[913] = b"not-a-valid-zip"
+    elif case == "omitted-unattributed-prior-failure":
+        payload, artifacts, jobs_map, zips = _v2_mixed_attempt_fixture(
+            flagged=False, with_shard0_retry=False, with_prior_shard3_evidence=False,
+        )
+        payload["unattributed_prior_failures"] = []
+        zips[700] = _zip_proof(payload)
+    elif case == "drill-run-title":
+        runs = [_rc_run(500, attempt=2, display_title=ios_proof.expected_drill_run_name(SOURCE_SHA))]
+    elif case == "drill-renamed-artifact":
+        payload["publishable_rc_proof"] = False
+        payload["mode"] = "rc-drill"
+        zips[700] = _zip_proof(payload)
+    elif case == "drill-artifact-alongside-rc":
+        artifacts.append({"id": 799, "name": "ios-gate-drill-proof-2", "expired": False})
+    elif case == "v1-downgrade-on-cloned-attempt":
+        v1 = _proof_payload(run_id="500", run_attempt="2")
+        zips[700] = _zip_proof(v1)
+
+    api = FakeCandidateApi(
+        ios_runs=runs,
+        ios_artifacts={500: artifacts},
+        ios_jobs=jobs_map,
         artifact_bytes=zips,
     )
     with pytest.raises(ios_proof.IosCandidateProofError, match=expected):

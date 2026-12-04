@@ -61,7 +61,9 @@ import ast
 import hashlib
 import itertools
 import json
+import os
 import re
+import shutil
 import sqlite3
 import string
 import subprocess
@@ -69,6 +71,7 @@ import sys
 import tempfile
 from collections import defaultdict, deque
 from collections.abc import Iterable
+from contextlib import closing
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -85,6 +88,7 @@ from alembic.util import to_tuple
 from packaging.version import InvalidVersion, Version
 
 from scripts.release_package_version import package_version_from_release_tag
+from scripts.sqlite_predecessor_contract import _probe_env, run_probe
 from storage.compatibility import BRIDGE_REVISION
 from storage.migration_policy import classify_migration_source, declared_migration_epoch
 from storage.migrations import (
@@ -93,7 +97,6 @@ from storage.migrations import (
     HEAD_TABLES,
     alembic_dir,
     background_tables_ready,
-    run_migrations,
     set_literal_main_option,
 )
 
@@ -801,11 +804,18 @@ def migration_compatibility_problems() -> list[str]:
     return problems
 
 
+def prepare_fixture_head(db_path: Path) -> None:
+    home = db_path.parent.parent
+    if db_path != home / "state" / "vibe.sqlite":
+        raise ValueError("Expected the fixture service registry")
+    run_probe(Path(sys.executable), "prepare-head", home, current=True)
+
+
 def fresh_install_tables() -> set[str]:
     """The tables a fresh install actually has, built the way production builds one."""
     with tempfile.TemporaryDirectory() as workspace:
-        db_path = Path(workspace) / "vibe.sqlite"
-        run_migrations(db_path)
+        db_path = Path(workspace) / "state" / "vibe.sqlite"
+        prepare_fixture_head(db_path)
         return table_names(db_path) - {ALEMBIC_BOOKKEEPING_TABLE}
 
 
@@ -1586,7 +1596,16 @@ def insert_seed_row(
     return f"{SEED_ATTEMPTS} attempts did not produce a row the schema accepts; last was {objection}", False
 
 
-def seed_representative_rows(db_path: Path) -> tuple[dict[str, str], dict[str, str]]:
+DEVICE_CUT_REVISION = '20261201_0107'
+# A freshly paired, absent-private-file release: these are product evidence,
+# not generic writable fixture tables. Never synthesize a private enrollment.
+PAIRED_FIXTURE_TABLES = frozenset({
+    'state_meta', 'device_health_links', 'device_sealed_system_schedule_operations',
+    'device_sealed_system_schedule_attempts',
+})
+
+
+def seed_representative_rows(db_path: Path, *, preserve: frozenset[str] = frozenset()) -> tuple[dict[str, str], dict[str, str]]:
     """Fill every table of the schema ``db_path`` holds.
 
     A migration is only as safe as the data it runs over. On an empty database, adding a
@@ -1666,7 +1685,7 @@ def seed_representative_rows(db_path: Path) -> tuple[dict[str, str], dict[str, s
             for name, ddl in connection.execute(
                 "select name, sql from sqlite_master where type = 'table' and name not like 'sqlite_%'"
             )
-            if name != ALEMBIC_BOOKKEEPING_TABLE
+            if name != ALEMBIC_BOOKKEEPING_TABLE and name not in preserve
         ]
         for table, ddl in schema:
             info = [
@@ -1778,6 +1797,64 @@ def seed_representative_rows(db_path: Path) -> tuple[dict[str, str], dict[str, s
     return short, refused
 
 
+def _released_tree(tag: str, tree: Path, *, versions: Path | None = None) -> None:
+    tree.mkdir()
+    files = ['config', 'core', 'modules', 'storage', 'vibe']
+    if versions is not None:
+        files.append(f':(exclude){VERSIONS_PATH}')
+    archive = subprocess.run(['git', 'archive', tag, *files], cwd=REPO_ROOT, capture_output=True, check=True).stdout
+    subprocess.run(['tar', '-x', '-C', str(tree)], input=archive, check=True)
+    if versions is not None:
+        shutil.copytree(versions, tree / VERSIONS_PATH)
+
+
+def _released_writer(tree, home, action, ids=()):
+    env = _probe_env(home, tmpdir=os.environ.get('TMPDIR'))
+    env['VIBE_REMOTE_HOME'] = str(home)  # Released spelling before AVIBE_HOME.
+    subprocess.run([sys.executable, '-IB', str(Path(__file__).with_name('migration_release_health_fixture.py')),
+                    str(tree), str(home), action], cwd=home, env=env,
+                   input=json.dumps(ids), text=True, check=True, timeout=90)
+
+
+def _paired_record(db_path):
+    from storage.device_cutover import PHASE_KEY, require_completed_main
+
+    with closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True)) as db:
+        db.execute('BEGIN')
+        require_completed_main(db, path=db_path)
+        return json.loads(db.execute('SELECT value_json FROM state_meta WHERE key=?', (PHASE_KEY,)).fetchone()[0])
+
+
+def _seed_released_home(tag: str, db_path: Path) -> tuple[dict[str, str], dict[str, str]]:
+    """Keep generic SQL coverage, but create the private enrollment before its main link."""
+    home = db_path.parent.parent
+    tree = home / 'writer'
+    _released_tree(tag, tree)
+    stamp = stamped_revision(db_path)
+    _released_writer(tree, home, 'initialize')  # Finish released import before any representative rows exist.
+    if stamped_revision(db_path) != stamp:
+        raise MigrationGuardError(f'{tag}: released initialization changed its independently verified stamp')
+    if 'device_health_links' not in table_names(db_path):
+        return seed_representative_rows(db_path)
+    # Ask the unchanged seeder which ids this exact released schema admits.
+    # This scratch registry contains no pair; it never enters service preparation.
+    plan = home / 'seed-plan.sqlite'
+    with closing(sqlite3.connect(db_path)) as released, closing(sqlite3.connect(plan)) as preview:
+        released.backup(preview)
+    seed_representative_rows(plan)
+    def mobile_ids(path):
+        with closing(sqlite3.connect(path)) as db:
+            return [row[0] for row in db.execute('SELECT mobile_id FROM device_health_links ORDER BY mobile_id')]
+    ids = mobile_ids(plan)
+    plan.unlink()
+    if ids:
+        _released_writer(tree, home, 'enroll', ids)
+    result = seed_representative_rows(db_path)
+    if mobile_ids(db_path) != ids:
+        raise MigrationGuardError('Main Health link seed differs from its released enrollment plan')
+    return result
+
+
 def schema_gap_after_upgrade(tag: str) -> tuple[str | None, dict[str, str], dict[str, str]]:
     """``(gap, short, refused)`` -- how a database built by ``tag``'s graph came through the upgrade.
 
@@ -1800,7 +1877,7 @@ def schema_gap_after_upgrade(tag: str) -> tuple[str | None, dict[str, str], dict
     make the guard carry a list of known-good deletions -- the hand-maintained list of cases
     it exists not to have.
 
-    The second stage runs ``storage.migrations.run_migrations`` rather than Alembic
+    The second stage runs the installed service's storage preparation rather than Alembic
     directly, and the verdict comes from ``background_tables_ready``. Both are deliberate:
     the property is about the databases users actually carry through the upgrade users
     actually run, so a regression in the pre-Alembic repair or stamping path has to fail
@@ -1820,7 +1897,8 @@ def schema_gap_after_upgrade(tag: str) -> tuple[str | None, dict[str, str], dict
     """
     with tempfile.TemporaryDirectory() as workspace:
         root = Path(workspace)
-        db_path = root / "vibe.sqlite"
+        db_path = root / "state" / "vibe.sqlite"
+        db_path.parent.mkdir()
         released = extract_released_versions(tag, root / "released")
         # Read from the tag's own files, before Alembic is involved at all. Asking the
         # resolved graph for its head instead would make this self-confirming: an
@@ -1828,8 +1906,17 @@ def schema_gap_after_upgrade(tag: str) -> tuple[str | None, dict[str, str], dict
         # smaller graph whose head the run then trivially reaches, and it is exactly that
         # database -- one the release never put in the field, and one today's graph can
         # legitimately repair -- whose clean upgrade would be read as evidence.
-        shipped_heads = shipped_head_revisions(released_sources(tag))
-        command.upgrade(_alembic_config(db_path, released), "head")
+        sources = released_sources(tag)
+        shipped_heads = shipped_head_revisions(sources)
+        post_cut = DEVICE_CUT_REVISION in revision_graph(sources)
+        if post_cut:
+            tree = root / 'writer'
+            _released_tree(tag, tree, versions=released)
+            if {p.name: p.read_text(encoding='utf-8') for p in (tree / VERSIONS_PATH).glob('*.py')} != sources:
+                raise MigrationGuardError(f'{tag}: the extracted shipped graph differs from the release')
+            _released_writer(tree, root, 'build-paired')
+        else:
+            command.upgrade(_alembic_config(db_path, released), "head")
 
         stamp = stamped_revision(db_path)
         if stamp is None or stamp not in shipped_heads:
@@ -1838,8 +1925,27 @@ def schema_gap_after_upgrade(tag: str) -> tuple[str | None, dict[str, str], dict
                 f"its head {sorted(shipped_heads)!r}; the released graph was not applied in full"
             )
 
-        short, refused = seed_representative_rows(db_path)
-        run_migrations(db_path)
+        original = _paired_record(db_path) if post_cut else None
+        if post_cut:
+            if original.get('empty_move') is not True or original['file'] is not None:
+                raise MigrationGuardError(f'{tag}: expected a released paired empty move')
+            # As for pre-cut releases, complete the tagged product's own initial
+            # import before offering arbitrary rows, never on top of those rows.
+            _released_writer(tree, root, 'initialize')
+            if stamped_revision(db_path) != stamp or _paired_record(db_path) != original:
+                raise MigrationGuardError(f'{tag}: released initialization changed its stamp or paired receipt')
+            short, refused = seed_representative_rows(db_path, preserve=PAIRED_FIXTURE_TABLES)
+        else:
+            short, refused = _seed_released_home(tag, db_path)
+        private = db_path.parent / 'mobile' / 'mobile.sqlite3'
+        expected_file = True if private.exists() else None
+        tables = table_names(db_path)
+        with closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True)) as db:
+            needs_guard = expected_file is not None or any(
+                table in tables and db.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone()
+                for table in ('system_schedule_operations', 'system_schedule_attempts', 'device_health_links')
+            )
+        prepare_fixture_head(db_path)
 
         current_heads = shipped_head_revisions(working_tree_sources())
         landed = stamped_revision(db_path)
@@ -1849,7 +1955,23 @@ def schema_gap_after_upgrade(tag: str) -> tuple[str | None, dict[str, str], dict
                 f"than at the current head {sorted(current_heads)!r}; the upgrade stopped early"
             )
 
+        record = _paired_record(db_path)
+        if post_cut:
+            if record != original:
+                raise MigrationGuardError(f'{tag}: the paired cut record changed after seeding or upgrade')
+        elif needs_guard:
+            if record['file'] != expected_file or record.get('empty_move'):
+                raise MigrationGuardError(f'{tag}: seeded device data did not take the verified guarded move')
+        elif record.get('empty_move') is not True or os.path.lexists(root / 'runtime/device-handoff.json'):
+            raise MigrationGuardError(f'{tag}: device-empty release did not complete the silent empty move')
         gap = None if background_tables_ready(db_path) else describe_schema_gap(db_path)
+        if post_cut:
+            print(f'{tag}: tagged locked run_migrations(move_empty=True), stamp {stamp} -> {landed}; '
+                  f'same paired receipt; no generic writes to {sorted(PAIRED_FIXTURE_TABLES)}; '
+                  'no post-cut fixture originally moved with private data')
+        else:
+            print(f'{tag}: released Alembic build, stamp {stamp} -> {landed}; '
+                  f'{"guarded" if needs_guard else "empty"} move')
         return gap, short, refused
 
 

@@ -1067,8 +1067,8 @@ def test_a_repeat_the_rows_do_not_carry_is_a_violation_however_it_got_there():
 
 def test_current_schema_gets_valid_rows_in_every_table(tmp_path):
     """New constrained tables must be seedable even before their first release tag exists."""
-    db_path = tmp_path / "vibe.sqlite"
-    guard.run_migrations(db_path)
+    db_path = tmp_path / "state" / "vibe.sqlite"
+    guard.prepare_fixture_head(db_path)
 
     short, _ = guard.seed_representative_rows(db_path)
 
@@ -1424,12 +1424,12 @@ def test_json_numeric_candidates_are_parsed_by_sqlite_without_integer_binding(tm
 def test_the_upgrade_property_runs_over_a_database_that_carries_rows(monkeypatch):
     """The seeding is only worth anything if the upgrade under test is the thing it precedes.
 
-    Read at the moment ``run_migrations`` is called, because that is the upgrade whose
+    Read just before service preparation, because that is the upgrade whose
     behaviour the property is about; counting afterwards would also accept a seeder that
     ran after it, or one whose rows the upgrade had already removed.
     """
     observed: dict[str, int] = {}
-    upgrade = guard.run_migrations
+    upgrade = guard.prepare_fixture_head
 
     def counting(db_path):
         connection = sqlite3.connect(db_path)
@@ -1445,11 +1445,20 @@ def test_the_upgrade_property_runs_over_a_database_that_carries_rows(monkeypatch
             connection.close()
         return upgrade(db_path)
 
-    monkeypatch.setattr(guard, "run_migrations", counting)
-    _, short, _ = guard.schema_gap_after_upgrade(RELEASE_HISTORY[-1])
+    monkeypatch.setattr(guard, "prepare_fixture_head", counting)
+    tag = RELEASE_HISTORY[-1]
+    gap, short, _ = guard.schema_gap_after_upgrade(tag)
 
+    assert gap is None and not short, (gap, short)
     assert observed
-    assert all(count >= guard.SEED_ROWS for table, count in observed.items() if table not in short)
+    if guard.DEVICE_CUT_REVISION in guard.revision_graph(guard.released_sources(tag)):
+        # Do not accept a blanket exemption: the release actually supplied
+        # its cut metadata, and no one populated its sealed/absent device state.
+        assert observed.pop('state_meta') >= 2
+        for name in ('device_health_links', 'device_sealed_system_schedule_operations',
+                     'device_sealed_system_schedule_attempts'):
+            assert observed.pop(name) == 0
+    assert all(count >= guard.SEED_ROWS for count in observed.values())
 
 
 @requires_release_history
@@ -1477,7 +1486,7 @@ def test_no_released_revision_has_been_rechained():
 
 
 @requires_release_history
-def test_every_released_database_still_reaches_head():
+def test_every_released_database_still_reaches_head(capsys):
     """A database built by any released graph must reach the full schema under today's.
 
     This is the property the v3.0.11 outage violated, and the one no other test in this
@@ -1485,7 +1494,26 @@ def test_every_released_database_still_reaches_head():
     replaying the current chain from empty, which produces the schema the current graph
     intends rather than the schema a release actually left behind.
     """
-    assert guard.unrepairable_releases()[0] == {}
+    with capsys.disabled():  # Keep per-graph evidence in the successful CI job log.
+        failures, _ = guard.unrepairable_releases()
+    assert failures == {}
+
+
+@requires_release_history
+def test_post_cut_released_graph_refuses_plain_alembic(tmp_path):
+    from storage.device_cutover_admission import CutoverNotReady
+
+    tag = RELEASE_HISTORY[-1]
+    versions = guard.extract_released_versions(tag, tmp_path / 'released')
+    # A shallow unit job can have only a pinned pre-cut tag. Still exercise
+    # admission there; the full-history job uses the post-cut released files.
+    if guard.DEVICE_CUT_REVISION not in guard.revision_graph(guard.released_sources(tag)):
+        versions = guard.REPO_ROOT / guard.VERSIONS_PATH
+    db = tmp_path / 'state/vibe.sqlite'
+    db.parent.mkdir()
+    with pytest.raises(CutoverNotReady, match='migration lock or service handoff'):
+        guard.command.upgrade(guard._alembic_config(db, versions), 'head')
+    assert guard.stamped_revision(db) == '20261201_0106'
 
 
 @requires_release_history

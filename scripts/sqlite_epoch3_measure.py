@@ -99,8 +99,13 @@ def probe(python: Path, action: str, home: Path, output: Path, *, current: bool 
     before_free = shutil.disk_usage(home).free
     minimum_free = before_free
     started = time.monotonic()
+    # Measurement workers, including S2 repair/notice, use the nested fixture home.
+    env = _probe_env(home)
+    avibe_home = home / "avibe"
+    avibe_home.mkdir(exist_ok=True)
+    env["AVIBE_HOME"] = str(avibe_home)
     with output.with_suffix(".stdout.log").open("w") as stdout, output.with_suffix(".stderr.log").open("w") as stderr:
-        child = subprocess.Popen(command, cwd=home, env=_probe_env(home), stdout=stdout, stderr=stderr)
+        child = subprocess.Popen(command, cwd=home, env=env, stdout=stdout, stderr=stderr)
         try:
             while child.poll() is None:
                 minimum_free = min(minimum_free, shutil.disk_usage(home).free)
@@ -111,7 +116,11 @@ def probe(python: Path, action: str, home: Path, output: Path, *, current: bool 
             child.wait(timeout=10)
             raise
     if child.returncode:
-        raise RuntimeError(f"{action} failed ({child.returncode}); inspect {output.with_suffix('.stderr.log')}")
+        log = output.with_suffix(".stderr.log")
+        with log.open("rb") as stream:
+            stream.seek(max(0, os.fstat(stream.fileno()).st_size - 6000))
+            detail = stream.read(6000).decode("utf-8", errors="replace").rstrip()
+        raise RuntimeError(f"{action} failed ({child.returncode}); inspect {log}\n{detail}")
     result = json.loads(output.with_suffix(".stdout.log").read_text().strip().splitlines()[-1])
     result["observation"] = {"wall_seconds": time.monotonic() - started, "free_before_bytes": before_free,
                              "minimum_sampled_free_bytes": minimum_free,

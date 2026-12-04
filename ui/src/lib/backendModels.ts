@@ -1,7 +1,12 @@
 import { useEffect, useState } from 'react';
 
 import { routeableCatalogModelIds } from '../components/settings/models/backendCatalogIds';
-import type { EffortMenu, PickerAgentCatalog } from '../components/settings/models/types';
+import type {
+  DirectTrialCatalogModel,
+  EffortMenu,
+  PickerAgentCatalog,
+  PickerCatalogModel,
+} from '../components/settings/models/types';
 import { ApiError, useApi, type ApiContextType } from '../context/ApiContext';
 import { useInstanceAuthorization } from '../context/InstanceAuthorizationContext';
 import { useRouteSurfaceActive } from './routeSurfaceActivity';
@@ -31,6 +36,8 @@ export interface BackendModels {
   /** Model Hub gave no answer (the read failed, or the server predates the read),
    *  so these are the native list. A Direct-mode answer is an answer: absent. */
   hubUnread?: true;
+  /** Source tag when a Direct-mode reply comes from a persisted custom-assistant trial catalog. */
+  catalogSource?: 'assistant_trial';
 }
 
 /** How a menu reader follows a pending remote catalog refresh: this many re-reads, this far apart. */
@@ -47,6 +54,13 @@ export function modelOptionLabel(model: string, labels?: Record<string, string>)
 // the native fallback; an explicitly empty catalog remains an empty menu.
 const isHubAgent = (agent: PickerAgentCatalog | null, backend: string): agent is PickerAgentCatalog =>
   agent !== null && agent.backend === backend && agent.mode === 'hub';
+
+const isDirectTrialAgent = (agent: PickerAgentCatalog | null, backend: string): agent is PickerAgentCatalog =>
+  agent !== null
+  && agent.backend === backend
+  && agent.mode === 'direct'
+  && agent.source === 'assistant_trial'
+  && Array.isArray(agent.catalog_models);
 
 export const hubCatalogModels = (agent: PickerAgentCatalog | null, backend: string): BackendModels | null => {
   if (!isHubAgent(agent, backend)) return null;
@@ -68,17 +82,53 @@ export const hubCatalogModels = (agent: PickerAgentCatalog | null, backend: stri
     if (row.display_name) modelLabels[id] = row.display_name;
     // Model Hub states what routing would do with each effort now (`effort_menu`):
     // one every hop refuses would only fail, so it is not offered.
-    const omitted = new Set(row.effort_menu?.omitted ?? []);
+    const effortMenu = 'effort_menu' in row ? row.effort_menu : undefined;
+    const omitted = new Set(effortMenu?.omitted ?? []);
     // Every routeable model gets a key, including an empty one: the catalog is
     // authoritative here, so "this model does not reason" must be sayable and
     // must not read as "nobody answered" and fall back to the generic ladder.
     reasoningOptions[id] = row.supports_reasoning === false
       ? []
-      : row.reasoning_efforts.filter((effort) => !omitted.has(effort)).map((effort) => ({ value: effort, label: effort }));
-    if (row.effort_menu) effortMenus[id] = row.effort_menu;
-    if (row.fast_mode === true) (row.fast_mode_confirmed === false ? fastUnconfirmed : fastModels).push(id);
+      : (row.reasoning_efforts ?? [])
+        .filter((effort) => !omitted.has(effort))
+        .map((effort) => ({ value: effort, label: effort }));
+    if (effortMenu) effortMenus[id] = effortMenu;
+    if ('fast_mode' in row && row.fast_mode === true) {
+      (row.fast_mode_confirmed === false ? fastUnconfirmed : fastModels).push(id);
+    }
   }
   return { models, modelLabels, reasoningOptions, effortMenus, fastModels, fastUnconfirmed };
+};
+
+/**
+ * Direct-mode persisted trial catalog for a custom assistant (`source: "assistant_trial"`).
+ * Authoritative even when empty; carries no Model Hub supply, effort menus, live probe,
+ * or fast tier.
+ */
+export const directTrialCatalogModels = (agent: PickerAgentCatalog | null, backend: string): BackendModels | null => {
+  if (!isDirectTrialAgent(agent, backend)) return null;
+  const catalog = agent.catalog_models ?? [];
+  const models = routeableCatalogModelIds(catalog);
+  const rows = new Map<string, PickerCatalogModel | DirectTrialCatalogModel>();
+  for (const row of catalog) {
+    if (row.routeable && row.id && !rows.has(row.id)) rows.set(row.id, row);
+  }
+  const modelLabels = Object.create(null) as Record<string, string>;
+  const reasoningOptions = Object.create(null) as Record<string, { value: string; label: string }[]>;
+  // An unset model (or an authoritative empty catalog) has no generic effort ladder.
+  reasoningOptions[''] = [];
+  for (const id of models) {
+    const row = rows.get(id);
+    if (!row) continue;
+    if (row.display_name) modelLabels[id] = row.display_name;
+    const efforts = Array.isArray(row.reasoning_efforts)
+      ? row.reasoning_efforts.filter((effort): effort is string => typeof effort === 'string' && effort.length > 0)
+      : [];
+    reasoningOptions[id] = row.supports_reasoning === false
+      ? []
+      : efforts.map((effort) => ({ value: effort, label: effort }));
+  }
+  return { models, modelLabels, reasoningOptions, catalogSource: 'assistant_trial' };
 };
 
 /**
@@ -134,8 +184,8 @@ export async function fetchBackendModels(
   backend: string,
 ): Promise<BackendModels> {
   const agent = await api.readModelHubAgentCatalogForModelPicker(backend);
-  const hub = hubCatalogModels(agent, backend);
-  if (hub) return hub;
+  const catalog = hubCatalogModels(agent, backend) ?? directTrialCatalogModels(agent, backend);
+  if (catalog) return catalog;
   const native = await nativeBackendModels(api, backend);
   return agent === null ? { ...native, hubUnread: true } : native;
 }
@@ -164,8 +214,9 @@ export async function fetchBackendModelLabels(
   api: ApiContextType,
   backend: string,
 ): Promise<Record<string, string>> {
-  const hub = hubCatalogModels(await api.readModelHubAgentCatalogForModelPicker(backend), backend);
-  if (hub) return hub.modelLabels ?? {};
+  const agent = await api.readModelHubAgentCatalogForModelPicker(backend);
+  const catalog = hubCatalogModels(agent, backend) ?? directTrialCatalogModels(agent, backend);
+  if (catalog) return catalog.modelLabels ?? {};
   if (backend !== 'claude' && backend !== 'codex' && backend !== 'antigravity') return {};
   return (await nativeBackendModels(api, backend)).modelLabels ?? {};
 }

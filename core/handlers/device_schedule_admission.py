@@ -71,6 +71,7 @@ class Admission:
     def __init__(self):
         self.idle_from = self.idle_until = None
         self.bearer_until = None
+        self.empty_poll_replied = False
         self.first_deadline = None
         self.push_deadline = None
         self.ttl = None
@@ -142,7 +143,8 @@ class AcceptedReceipt:
         return facts
 
     def stage(self, response):
-        self.pending = {k:self.facts(v) for k,v in response.items()}
+        # Only ``reused is True`` (a cancel that returned an existing removal) rides beside the request facts.
+        self.pending = {k:v if k == 'reused' and v is True else self.facts(v) for k,v in response.items()}
 
     def committed(self):
         self.accepted = self.pending

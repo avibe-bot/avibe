@@ -51,6 +51,7 @@ from .hosted_admission import PIN_MODEL_HEADER, PIN_SOURCE_HEADER, PIN_UNAVAILAB
 from .hosted_images import IMAGE_CALL_MAX_BYTES
 from .hosted_turn import IMAGE_TOOL, TurnHostedTools
 from .request import ModelHubRequest, forwarded_caller_headers
+from .native_refusal import NativeRefusal, PendingFirstBind
 from .native_gateway import GRANT_HEADER, HANDBACK_HEADER, NativeGateway
 from .retry import RECOVERY_EXHAUSTED_CODE, RECOVERY_EXHAUSTED_MESSAGE
 from .resolver import parse_model_hub_timestamp
@@ -509,7 +510,7 @@ class ModelHubTurnGateway:
         self._turn_completions: dict[str, asyncio.Task[None]] = {}
         self._native = NativeGateway(self)
 
-    async def admit_native_launch(self, launch, context, scope: str, turn: str) -> str | None:
+    async def admit_native_launch(self, launch, context, scope: str, turn: str) -> str | PendingFirstBind | NativeRefusal | None:
         """Offer the adapter a launch-only grant; an ordinary resolve or preview has no caller witness."""
         return await self._native.admit(launch, context, scope, turn)
 
@@ -1269,7 +1270,7 @@ class ModelHubTurnGateway:
         if HANDBACK_HEADER in request.headers:
             # Ordinary calls can be routed without a live attribution. A full resend is
             # different: require the exact still-owned Turn after the body read and parse.
-            if (not stream or pin_source_id or payload.get("store") is not False
+            if (not stream or payload.get("store") is not False
                     or not isinstance(payload.get("input"), list)
                     or payload.keys() & {"previous_response_id", "conversation"}
                     or not await self._native.take_handback(

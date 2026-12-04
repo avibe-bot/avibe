@@ -2,9 +2,9 @@
   "request": {
     "body": {
       "generation": 1,
-      "id": "dreq_bd41365282eea0107ac17081e41869ff",
+      "id": "dreq_002a68c1ff3453859daa1efa37704cd7",
       "item_id": null,
-      "lease_token": "IhZNLyV8jDopWG8K-zhDoW57pJGfXCh8hHCYMhpkmu8",
+      "lease_token": "Nbbo5vEFgk3QD6PPl-GRkc0MrcI9rnnyn-A9INAW7po",
       "operation": "health.connect",
       "receipt": {
         "outcome": "succeeded",
@@ -19,6 +19,7 @@
     "path": "/api/device/v1/requests/result"
   },
   "response": {
+    "device_channel": 1,
     "state": "done"
   },
   "status": 200

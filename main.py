@@ -86,13 +86,19 @@ def prepare_sqlite_state(config: Any):
     from storage.importer import repair_sqlite_state
     from vibe.runtime import service_database_preparation
 
-    with service_database_preparation():
-        return repair_sqlite_state(primary_platform=config.platform, include_counts=False)
+    platform = config.platform  # Configuration failure is not a storage refusal.
+    if device_channel_release.SHIPS_V1:
+        from vibe.device_cutover_handoff import guarded_storage_result
+        result = guarded_storage_result()
+    else:
+        result = nullcontext()
+    with result, service_database_preparation():
+        return repair_sqlite_state(primary_platform=platform, include_counts=False)
 
 
 @contextmanager
 def _shipping_preparation():
-    from vibe.device_cutover_handoff import PartialCutDeferred, RegistryUnknown, storage_start
+    from vibe.device_cutover_handoff import GuardHeld, Paired, PartialCutDeferred, RegistryUnknown, storage_start
 
     with storage_start() as outcome:
         # Even config/bootstrap must not start DB-backed work on a refused home.
@@ -103,6 +109,15 @@ def _shipping_preparation():
             outcome.before_preparation()
             return prepare_sqlite_state(config)
         yield prepare
+    # Exiting the handover completes the real pair commit. A restart with a
+    # verified main alone can serve ordinary work but cannot stage private debt.
+    if isinstance(outcome, GuardHeld) or (isinstance(outcome, Paired) and outcome.private_available):
+        from storage.device_legacy_attach import stage_paired_start
+        stage_paired_start()
+        # Belongs to this invocation, not the registry or a prior service process.
+        # Staging must return before the controller can advertise a generation.
+        from uuid import uuid4
+        prepare.device_staged_generation = uuid4().hex
 
 
 def _record_database_disk_full(exc: BaseException, logger: logging.Logger) -> None:
@@ -273,6 +288,7 @@ def main():
 
         controller_started_at = time.monotonic()
         controller = Controller(to_app_config(config))
+        controller.device_staged_generation = getattr(prepare, 'device_staged_generation', None)
         controller._startup_started_at = process_started_at
         logger.info(
             "Startup phase=controller_init duration_ms=%d elapsed_ms=%d",

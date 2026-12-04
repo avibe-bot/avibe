@@ -1138,13 +1138,157 @@ def test_create_grant_one_time_uses_short_one_shot_window(vault):
     assert settings["last_grant_ttl"] == "one-time"
 
 
+@pytest.mark.parametrize("seconds", [300, 1800, 3600])
+def test_create_grant_accepts_each_offered_duration(vault, seconds):
+    _create(vault, name="A_KEY", protection="protected", tags=["deploy"])
+
+    with vault.begin() as conn:
+        req = vs.create_access_request(conn, source_selector={"tags": ["deploy"]}, requester={"session_id": "ses_1"})
+        option = req["card"]["grant_options"][0]
+        grant = vs.create_grant(
+            conn,
+            member_names=option["member_snapshot"],
+            source_selector=option["source_selector"],
+            purpose=option["purpose"],
+            request_id=req["id"],
+            grant_duration=seconds,
+        )
+        settings = vs.get_vault_settings(conn)
+
+    created = datetime.fromisoformat(grant["created_at"])
+    expires = datetime.fromisoformat(grant["expires_at"])
+    assert expires - created == timedelta(seconds=seconds)
+    assert settings["last_grant_ttl"] == seconds
+    assert option["grant_duration_options"] == ["one-time", 300, 1800, 3600]
+    assert option["ttl_options_seconds"] == [300, 1800, 3600]
+
+
+def test_retired_fifteen_minute_duration_is_refused_for_new_choices(vault):
+    for value in (900, "900"):
+        with pytest.raises(vs.InvalidGrantError, match="one-time, 300, 1800, or 3600 seconds"):
+            vs.normalize_grant_duration(value)
+    with vault.begin() as conn:
+        with pytest.raises(vs.InvalidGrantError):
+            vs.save_vault_settings(conn, {"last_grant_ttl": 900})
+        assert vs.get_vault_settings(conn)["last_grant_ttl"] == 300
+
+
+def test_stored_fifteen_minute_choice_reads_as_five_minutes(vault):
+    with vault.begin() as conn:
+        vs.save_vault_settings(conn, {"last_grant_ttl": 1800})
+        conn.execute(
+            state_meta.update()
+            .where(state_meta.c.key == vs.VAULT_SETTINGS_META_KEY)
+            .values(value_json=json.dumps({"last_grant_ttl": 900, "strict_approvals": True}))
+        )
+    with vault.begin() as conn:
+        settings = vs.get_vault_settings(conn)
+        assert settings["last_grant_ttl"] == 300
+        assert settings["strict_approvals"] is True
+        # A card issued before the change may still name 900 as its default and its longest option.
+        assert vs.normalize_grant_duration(None, default=900)["ttl_seconds"] == 300
+        assert vs._ttl_cap_from_grant_option({"ttl_options_seconds": [300, 900]}, {}) == 3600
+
+
+def _stored_settings(conn) -> dict:
+    raw = conn.execute(select(state_meta.c.value_json).where(state_meta.c.key == vs.VAULT_SETTINGS_META_KEY)).scalar_one()
+    return json.loads(raw)
+
+
+def _build_before_this_change_reads(stored: dict):
+    """What every build before 1800 and 3600 existed does with stored settings: it raises on any
+    remembered value other than one-time, 300 or 900, which broke every Vault request."""
+    assert stored["last_grant_ttl"] in ("one-time", 300, 900)
+
+
+@pytest.mark.parametrize("choice", ["one-time", 300, 1800, 3600])
+def test_remembered_choice_stays_readable_by_the_builds_before_it(vault, choice):
+    with vault.begin() as conn:
+        vs.save_vault_settings(conn, {"last_grant_ttl": choice})
+    with vault.connect() as conn:
+        stored = _stored_settings(conn)
+        _build_before_this_change_reads(stored)
+        assert stored["last_grant_duration"] == choice
+        # The copy for older builds is never longer than the choice: 30 min and 1 hour keep 15 min.
+        assert stored["last_grant_ttl"] == {"one-time": "one-time", 300: 300, 1800: 900, 3600: 900}[choice]
+        assert vs.get_vault_settings(conn)["last_grant_ttl"] == choice
+    # An older build that saved after a rollback drops the new key; the legacy value is read, and a
+    # copy kept for it (900) is the retired 15 minutes, so it reads as 5 minutes.
+    legacy_only = {k: v for k, v in stored.items() if k != "last_grant_duration"}
+    assert vs._normalize_vault_settings(legacy_only)["last_grant_ttl"] == (300 if stored["last_grant_ttl"] == 900 else choice)
+
+
+def test_a_copy_an_older_build_changed_beats_the_choice_it_left_behind():
+    read = lambda stored: vs._normalize_vault_settings(stored)["last_grant_ttl"]  # noqa: E731
+    # The copy still matches the choice: the choice is current.
+    assert read({"last_grant_ttl": 900, vs.LAST_GRANT_DURATION_KEY: 3600}) == 3600
+    assert read({"last_grant_ttl": 300, vs.LAST_GRANT_DURATION_KEY: 300}) == 300
+    # Both keys valid and different (the choice 1800, the copy 300): an older build wrote the copy, so
+    # the stale-copy rule applies and 5 minutes wins, not the longer choice left behind.
+    assert read({"last_grant_ttl": 300, vs.LAST_GRANT_DURATION_KEY: 1800}) == 300
+    # An older build saved 5 minutes or one-time and left a longer choice: the copy is the newer one.
+    assert read({"last_grant_ttl": 300, vs.LAST_GRANT_DURATION_KEY: 3600}) == 300
+    assert read({"last_grant_ttl": "one-time", vs.LAST_GRANT_DURATION_KEY: 1800}) == "one-time"
+    # An older build saved 15 minutes over a longer choice: retired, so 5 minutes, never the stale 1 hour.
+    assert read({"last_grant_ttl": 900, vs.LAST_GRANT_DURATION_KEY: 300}) == 300
+    assert read({"last_grant_ttl": 300, vs.LAST_GRANT_DURATION_KEY: "one-time"}) == 300
+
+
+def test_an_older_build_that_saves_drops_the_new_key(vault):
+    """What a build before this change writes: known keys only, so no stale choice survives."""
+    with vault.begin() as conn:
+        vs.save_vault_settings(conn, {"last_grant_ttl": 3600})
+        stored = _stored_settings(conn)
+        older_save = {k: stored[k] for k in ("unlock_window_seconds", "strict_approvals")} | {"last_grant_ttl": 300}
+        conn.execute(
+            state_meta.update()
+            .where(state_meta.c.key == vs.VAULT_SETTINGS_META_KEY)
+            .values(value_json=json.dumps(older_save))
+        )
+        assert vs.get_vault_settings(conn)["last_grant_ttl"] == 300
+
+
+@pytest.mark.parametrize("stored", [900, 7200, 0, -1, "forever", None, [], True])
+def test_unknown_stored_choice_reads_as_five_minutes_and_never_a_longer_grant(stored):
+    for key in ("last_grant_ttl", vs.LAST_GRANT_DURATION_KEY):
+        assert vs._normalize_vault_settings({key: stored})["last_grant_ttl"] == 300
+    # The same for a default that nobody chose now: it never becomes a longer or a refused grant.
+    assert vs.normalize_grant_duration(None, default=stored)["ttl_seconds"] == 300
+    # An unreadable copy that does not match the choice is the newer write: 5 minutes, not the old choice.
+    assert vs._normalize_vault_settings({vs.LAST_GRANT_DURATION_KEY: 1800, "last_grant_ttl": stored})["last_grant_ttl"] == (
+        1800 if stored in (None, 900) else 300  # 900 is the copy kept for 1800 and 3600
+    )
+    assert vs._normalize_vault_settings({vs.LAST_GRANT_DURATION_KEY: stored, "last_grant_ttl": "one-time"})["last_grant_ttl"] == "one-time"
+
+
+def test_one_shot_approval_is_always_one_time_on_the_server(vault):
+    _create(vault, name="ASK_KEY", protection="protected", tags=["deploy"], policy={"always_ask": True})
+    for kwargs in ({"grant_duration": 3600}, {"ttl_seconds": 1800}):
+        with vault.begin() as conn:
+            req = vs.create_access_request(conn, source_selector={"tags": ["deploy"]}, requester={"session_id": "ses_1"})
+            option = req["card"]["grant_options"][0]
+            assert option["one_shot"] is True
+            grant = vs.create_grant(
+                conn,
+                member_names=option["member_snapshot"],
+                source_selector=option["source_selector"],
+                purpose=option["purpose"],
+                request_id=req["id"],
+                **kwargs,
+            )
+        created = datetime.fromisoformat(grant["created_at"])
+        expires = datetime.fromisoformat(grant["expires_at"])
+        assert expires - created == timedelta(seconds=60)
+        assert grant["one_shot"] is True
+
+
 def test_save_vault_settings_first_write_is_atomic_under_concurrency(vault):
     barrier = threading.Barrier(6)
 
     def save_settings(index: int) -> dict:
         with vault.begin() as conn:
             barrier.wait(timeout=5)
-            return vs.save_vault_settings(conn, {"last_grant_ttl": 300 if index % 2 else 900})
+            return vs.save_vault_settings(conn, {"last_grant_ttl": 300 if index % 2 else 1800})
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as executor:
         results = list(executor.map(save_settings, range(6)))
@@ -1153,7 +1297,7 @@ def test_save_vault_settings_first_write_is_atomic_under_concurrency(vault):
         rows = list(conn.execute(select(state_meta).where(state_meta.c.key == vs.VAULT_SETTINGS_META_KEY)).mappings())
 
     assert len(rows) == 1
-    assert {result["last_grant_ttl"] for result in results}.issubset({300, 900})
+    assert {result["last_grant_ttl"] for result in results}.issubset({300, 1800})
 
 
 def test_protected_vault_establishment_is_atomic_under_concurrency(vault):

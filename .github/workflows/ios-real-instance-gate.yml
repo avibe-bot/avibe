@@ -7,8 +7,9 @@ name: ios-real-instance-gate
 # - Runs under the master-only GitHub environment `ios-real-pairing`.
 # - Checks out an explicit 40-hex `source_sha` verified to be an ancestor of
 #   `origin/master` before any code from the checkout executes.
-# - Flips `DeviceChannelRelease.shipsV1` to `true` only inside this ephemeral
-#   job (never committed) and builds all products before any secret is loaded.
+# - Makes sure `DeviceChannelRelease.shipsV1` is `true` (a committed `false` is
+#   flipped only inside this ephemeral job and never committed; a committed
+#   `true` is left as is) and builds all products before any secret is loaded.
 # - Exposes `AVIBE_CI_PAIRING_EMAIL` and `AVIBE_CI_PAIRING_PASSWORD` ONLY to
 #   the single `test-without-building` step that drives the prebuilt test
 #   against the verified master-ancestor build.
@@ -134,18 +135,21 @@ jobs:
 
           path = Path("ios/Avibe/DeviceLink.swift")
           text = path.read_text(encoding="utf-8")
-          target = "    static let shipsV1 = false"
-          replacement = "    static let shipsV1 = true"
-          count = text.count(target)
-          if count != 1:
-              raise SystemExit(f"Expected 1 occurrence of shipsV1=false, found {count}")
-          path.write_text(text.replace(target, replacement, 1), encoding="utf-8")
+          off = "    static let shipsV1 = false"
+          on = "    static let shipsV1 = true"
+          counts = (text.count(off), text.count(on))
+          if counts == (1, 0):
+              path.write_text(text.replace(off, on, 1), encoding="utf-8")
+          elif counts == (0, 1):
+              print("DeviceChannelRelease.shipsV1 already on")
+          else:
+              raise SystemExit(f"Expected exactly one shipsV1 declaration, found false={counts[0]} true={counts[1]}")
           PY
 
       - name: Verify DeviceChannelRelease.shipsV1 is true
         run: |
           set -euo pipefail
-          grep -qE '^[[:space:]]*static let shipsV1 = true$' ios/Avibe/DeviceLink.swift
+          [ "$(grep -cE '^[[:space:]]*static let shipsV1 = true$' ios/Avibe/DeviceLink.swift)" = 1 ]
           ! grep -qE '^[[:space:]]*static let shipsV1 = false$' ios/Avibe/DeviceLink.swift
 
       - name: Select the pinned iOS 27.2 simulator
@@ -265,6 +269,65 @@ jobs:
             echo "::error::Required ios-real-pairing credentials are not configured."
             exit 1
           fi
+
+          # Shape-only credential check before xcodebuild: prints ONLY booleans and length classes, never values.
+          /usr/bin/python3 - <<'SHAPE_PY'
+          import os
+
+          def length_class(value: str) -> str:
+              n = len(value)
+              if n == 0:
+                  return "empty"
+              if n <= 5:
+                  return "1-5"
+              if n <= 253:
+                  return "6-253"
+              return "254+"
+
+          raw_email = os.environ.get("TEST_RUNNER_GATE_EMAIL", "")
+          email = raw_email.strip()
+          had_edge_whitespace = raw_email != email
+          password = os.environ.get("TEST_RUNNER_GATE_PASSWORD", "")
+
+          one_at = email.count("@") == 1
+          dot_after_at = one_at and "." in email.split("@", 1)[1]
+          has_whitespace_or_control = any(
+              ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in email
+          )
+          has_quote_or_angle = any(ch in "\"'<>`" for ch in email)
+          ascii_only = email.isascii()
+
+          pw_edge_ws = bool(password) and (password[0].isspace() or password[-1].isspace())
+
+          print(
+              f"email_shape: length_class={length_class(email)}, "
+              f"one_at={str(one_at).lower()}, "
+              f"dot_after_at={str(dot_after_at).lower()}, "
+              f"has_whitespace_or_control={str(has_whitespace_or_control).lower()}, "
+              f"had_edge_whitespace={str(had_edge_whitespace).lower()}, "
+              f"has_quote_or_angle={str(has_quote_or_angle).lower()}, "
+              f"ascii_only={str(ascii_only).lower()}"
+          )
+          print(
+              f"password_shape: length_class={length_class(password)}, "
+              f"has_leading_or_trailing_whitespace={str(pw_edge_ws).lower()}"
+          )
+
+          failures = []
+          if not one_at:
+              failures.append("one_at=false")
+          if not dot_after_at:
+              failures.append("dot_after_at=false")
+          if has_whitespace_or_control:
+              failures.append("has_whitespace_or_control=true")
+
+          if failures:
+              print(
+                  "::error::AVIBE_CI_PAIRING_EMAIL failed shape check: "
+                  + ", ".join(failures)
+              )
+              raise SystemExit(1)
+          SHAPE_PY
 
           raw_log="$RUNNER_TEMP/raw-gate.log"
           xcresult="$RUNNER_TEMP/RealInstanceGate.xcresult"

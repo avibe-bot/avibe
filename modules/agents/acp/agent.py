@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 import weakref
+from functools import partial
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -129,7 +130,10 @@ class ConfiguredAcpAgent(AcpRuntimeBase):
             self._resolve_stored_native_session_id, request, previous_native_session_id=previous
         )
         env = await asyncio.to_thread(self._launch_env, request, caller)
-        client = AcpClient(self._argv, cwd=request.working_path, env=env)
+        from .child_owner import for_controller
+
+        client = AcpClient(self._argv, cwd=request.working_path, env=env,
+                           prepare_launch=partial(for_controller(self.controller).prepare, self.name))
         s = _Session(
             client, key, request.base_session_id, request.session_key, public, request.working_path, self._epoch, caller
         )

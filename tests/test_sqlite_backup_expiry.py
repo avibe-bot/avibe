@@ -19,18 +19,24 @@ READY = START + timedelta(seconds=20)
 EXPIRES = READY + timedelta(hours=72)
 
 
+# Use known pre-bridge revisions for the restore admission checks. The
+# lifecycle tests exercise their own notes table, not the device migration.
+OLD_REVISION = "20260806_0047"
+NEW_REVISION = "20260811_0051"
+
+
 def _database(tmp_path: Path, *, directory: str = "donn\u00e9es") -> Path:
     target = tmp_path / directory / "vibe.sqlite"
     target.parent.mkdir(exist_ok=True)
     with sqlite3.connect(target) as connection:
         connection.execute("create table alembic_version (version_num text primary key)")
-        connection.execute("insert into alembic_version values ('old')")
+        connection.execute("insert into alembic_version values (?)", (OLD_REVISION,))
         connection.execute("create table notes (body text)")
         connection.execute("insert into notes values (?)", ("caf\u00e9",))
     return target
 
 
-def _attempt(db_path: Path, *, phase: str = "ready", now: datetime = START, revision: str = "new") -> Path:
+def _attempt(db_path: Path, *, phase: str = "ready", now: datetime = START, revision: str = NEW_REVISION) -> Path:
     backup = backups.create_sqlite_migration_backup(db_path, to_revisions={revision}, now=now)
     attempt = backups.begin_sqlite_backup_migration(db_path, backup)
     if phase == "migrating":
@@ -91,7 +97,7 @@ def test_restart_does_not_reset_ready_time(tmp_path):
 
     assert not backups.confirm_sqlite_backup_readiness(
         db_path, attempt_id=before["expiry_lifecycle"]["attempt_id"],
-        expected_revisions={"new"}, now=READY + timedelta(days=2)
+        expected_revisions={NEW_REVISION}, now=READY + timedelta(days=2)
     )
     assert _manifest(backup) == before
     assert backups.expire_sqlite_migration_backups(db_path, now=EXPIRES)["removed"] == [backup.name]
@@ -140,7 +146,7 @@ def test_readiness_cannot_adopt_a_later_attempt_with_the_same_revisions(tmp_path
     later = _attempt(db_path, phase="validated", now=START + timedelta(days=1))
 
     assert not backups.confirm_sqlite_backup_readiness(
-        db_path, attempt_id=previous_attempt, expected_revisions={"new"}
+        db_path, attempt_id=previous_attempt, expected_revisions={NEW_REVISION}
     )
     assert _manifest(later)["expiry_lifecycle"]["phase"] == "validated"
 
@@ -162,7 +168,7 @@ def test_new_unconfirmed_attempt_fences_older_expired_backups(tmp_path):
     assert old.exists() and newer.exists()
     assert not backups.confirm_sqlite_backup_readiness(
         db_path, attempt_id=_manifest(old)["expiry_lifecycle"]["attempt_id"],
-        expected_revisions={"new"}, now=EXPIRES
+        expected_revisions={NEW_REVISION}, now=EXPIRES
     )
 
 
@@ -198,7 +204,7 @@ def test_partial_readiness_receipt_is_not_repaired_by_guessing(monkeypatch, tmp_
     with pytest.raises(OSError, match="disk full"):
         backups.confirm_sqlite_backup_readiness(
             db_path, attempt_id=_manifest(backup)["expiry_lifecycle"]["attempt_id"],
-            expected_revisions={"new"}, now=READY
+            expected_revisions={NEW_REVISION}, now=READY
         )
     assert backups.expire_sqlite_migration_backups(db_path, now=EXPIRES)["status"] == "unconfirmed"
     assert backup.exists()
@@ -243,7 +249,7 @@ def test_unreadable_or_malformed_sidecar_does_not_block_database_use(tmp_path, p
 
     assert backups.begin_sqlite_backup_validation(db_path) is None
     assert not backups.confirm_sqlite_backup_readiness(
-        db_path, attempt_id=_manifest(backup)["expiry_lifecycle"]["attempt_id"], expected_revisions={"new"}
+        db_path, attempt_id=_manifest(backup)["expiry_lifecycle"]["attempt_id"], expected_revisions={NEW_REVISION}
     )
     assert backups.expire_sqlite_migration_backups(db_path, now=EXPIRES)["status"] == "unconfirmed"
     assert backup.exists()
@@ -304,8 +310,34 @@ def test_restore_revokes_all_prior_expiry_and_preserves_displaced_writes(restore
     assert _manifest(latest)["expiry_lifecycle"]["phase"] == "restored"
     assert backups.expire_sqlite_migration_backups(db_path, now=EXPIRES + timedelta(days=10))["removed"] == []
     assert not backups.confirm_sqlite_backup_readiness(
-        db_path, attempt_id=_manifest(old)["expiry_lifecycle"]["attempt_id"], expected_revisions={"old"}
+        db_path, attempt_id=_manifest(old)["expiry_lifecycle"]["attempt_id"], expected_revisions={OLD_REVISION}
     )
+
+
+@pytest.mark.parametrize(('side', 'reason'), [
+    ('incoming', 'unknown-revision'), ('incoming', 'partial-cut-evidence'), ('live', 'partial-cut-evidence'),
+])
+def test_restore_phase_refusal_holds_expiry_without_promoting(restore_state_dir, side, reason):
+    from contextlib import closing
+    from storage.migrations import IncompatibleDatabaseRevisionError
+
+    db = _database(restore_state_dir, directory=".")
+    backup = _attempt(db)
+    source = backup / "vibe.sqlite"
+    with closing(sqlite3.connect(db if side == "live" else source)) as conn:
+        if reason == "unknown-revision":
+            conn.execute("UPDATE alembic_version SET version_num='unknown'")
+        else:
+            conn.execute("CREATE TABLE device_sealed_system_schedule_attempts (id INTEGER)")
+        conn.commit()
+    before = db.read_bytes(), source.read_bytes()
+    with pytest.raises(IncompatibleDatabaseRevisionError):
+        backups.restore_sqlite_backup(backup, db)
+    assert (db.read_bytes(), source.read_bytes()) == before
+    assert not (backup / backups.REPLACED_DATABASE_NAME).exists()
+    assert _manifest(backup)["expiry_lifecycle"]["phase"] == "restoring"
+    assert backups.expire_sqlite_migration_backups(db, now=EXPIRES)["removed"] == []
+    assert source.is_file()
 
 
 def test_failed_restore_does_not_keep_an_old_expiry_clock(monkeypatch, restore_state_dir):
@@ -331,7 +363,7 @@ def test_lifecycle_completion_checks_target_without_full_scan(tmp_path, monkeypa
     backup = _attempt(db_path, phase=phase)
     attempt = _manifest(backup)["expiry_lifecycle"]["attempt_id"]
     with sqlite3.connect(db_path) as conn:
-        conn.execute("update alembic_version set version_num = ?", ("wrong" if wrong_revision else "new",))
+        conn.execute("update alembic_version set version_num = ?", ("wrong" if wrong_revision else NEW_REVISION,))
     connect = sqlite3.connect
     checks = []
 

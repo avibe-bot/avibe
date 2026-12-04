@@ -24,6 +24,7 @@ class TurnWitness:
     input_provenance: str  # Consistency of this Turn's Delivery across materialization; never part of the socket key.
     cut: str
     predecessor: str | None
+    first_bind_cut: str | None = None  # Expected transition only; never a cut authorized for a send.
 
     @property
     def input_owner(self) -> tuple[str, str, str, str]:
@@ -59,7 +60,7 @@ def _input_provenance(conn, session, origin):
     return hashlib.sha256(json.dumps(facts, sort_keys=True).encode()).hexdigest()
 
 
-def read_witness(session: str, turn: str, delivery: str) -> TurnWitness | None:
+def read_witness(session: str, turn: str, delivery: str, require_materialized: bool = False) -> TurnWitness | None:
     """Admission belongs to the instance's dispatched Turn, not the producer of its input."""
     if not all(isinstance(v, str) and 0 < len(v) <= 512 for v in (session, turn, delivery)):
         return None
@@ -98,7 +99,7 @@ def read_witness(session: str, turn: str, delivery: str) -> TurnWitness | None:
                 .mappings()
                 .first()
             )
-            if row is None:
+            if row is None or (require_materialized and not row["message_id"]):
                 return None
             if row["message_id"]:
                 origin = (
@@ -117,9 +118,9 @@ def read_witness(session: str, turn: str, delivery: str) -> TurnWitness | None:
             input_provenance = _input_provenance(conn, session, origin)
             if input_provenance is None:
                 return None
-            cut = [session, row["scope_id"], row["session_anchor"], row["native_session_id"]]
+            boundaries = []
             for kind in ("context_edit", "context_compaction"):
-                cut.append(
+                boundaries.append(
                     conn.scalar(
                         select(e.id)
                         .where(e.session_id == session, e.event_type == kind, e.context_seq.is_not(None))
@@ -133,13 +134,19 @@ def read_witness(session: str, turn: str, delivery: str) -> TurnWitness | None:
                 .order_by(t.created_at.desc(), t.id.desc())
                 .limit(1)
             ).first()
+
+            def cut(native_id):
+                parts = [session, row["scope_id"], row["session_anchor"], native_id, *boundaries]
+                return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+
             return TurnWitness(
                 session,
                 turn,
                 delivery,
                 input_provenance,
-                hashlib.sha256(json.dumps(cut).encode()).hexdigest(),
+                cut(row["native_session_id"]),
                 prior.id if prior and prior.terminal_outcome == "completed" else None,
+                cut(session) if not row["native_session_id"] else None,
             )
     except (LookupError, PermissionError, ValueError, TypeError, RuntimeError, SQLAlchemyError, OSError):
         return None

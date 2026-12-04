@@ -5,7 +5,9 @@
 //! plugin path.
 use std::sync::{Arc, Mutex};
 
-use avibe_runtime_host::notifications::{NotificationReceipt, NotificationRegistry, NotificationSnapshot};
+use avibe_runtime_host::notifications::{
+    NotificationDecisionLog, NotificationObservation, NotificationReceipt, NotificationRegistry, NotificationSnapshot,
+};
 use tauri::AppHandle;
 use tauri_plugin_notification::NotificationExt;
 
@@ -23,12 +25,18 @@ fn plugin_notice(app: &AppHandle, copy: NotificationCopy) -> Result<(), String> 
 /// A one-off notice nothing withdraws (Ask Vibey's, for example). A click
 /// opens `opens`, an `avibe://` link, when there is one.
 #[cfg(target_os = "macos")]
-pub(crate) fn notice(app: &AppHandle, copy: NotificationCopy, opens: Option<String>) -> Result<(), String> {
+pub(crate) fn notice(
+    app: &AppHandle,
+    copy: NotificationCopy,
+    opens: Option<String>,
+    decision_log: NotificationDecisionLog,
+    observation: Arc<NotificationObservation>,
+) -> Result<Posted, String> {
     if super::macos::available() {
-        super::macos::notice(copy, opens);
-        return Ok(());
+        super::macos::notice(copy, opens, decision_log, observation);
+        return Ok(Posted::Later);
     }
-    plugin_notice(app, copy)
+    plugin_notice(app, copy).map(|()| Posted::Now)
 }
 
 /// Whether the post was made now, or is left to the OS's answer (macOS,
@@ -45,13 +53,15 @@ pub(super) fn show(
     receipt: &Arc<NotificationReceipt>,
     copy: NotificationCopy,
     registry: Arc<Mutex<NotificationRegistry>>,
+    decision_log: NotificationDecisionLog,
     still_wanted: Box<dyn Fn() -> bool + Send + Sync>,
 ) -> Result<Posted, String> {
     #[cfg(target_os = "macos")]
     if super::macos::available() {
-        super::macos::show(receipt, copy, registry, still_wanted);
+        super::macos::show(receipt, copy, (registry, decision_log), still_wanted);
         return Ok(Posted::Later);
     }
+    let _ = decision_log;
     let _ = still_wanted;
     if receipt.session_id().is_none() {
         return plugin_notice(app, copy).map(|()| Posted::Now);

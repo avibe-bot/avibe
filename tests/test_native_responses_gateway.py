@@ -12,6 +12,7 @@ from uuid import uuid4
 import aiohttp
 import pytest
 from websockets.asyncio.server import serve
+from websockets.exceptions import ConnectionClosed
 
 from config.paths import get_state_dir
 from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway, SETTLED_BY_TERMINAL_RESULT
@@ -28,6 +29,7 @@ from vibe.model_hub_runtime.supervisor import EngineSupervisor
 
 MODEL = "shared-model"
 MANIFEST = "a" * 64
+ENGINE_VERSION = "fixture-engine.1"
 
 
 def claim(db, session, turn, actor="u1", *, platform="telegram", source="user", metadata=None):
@@ -88,7 +90,7 @@ async def settle(db, router, turn):
 
 
 @asynccontextmanager
-async def fixture_hub(tmp, monkeypatch, *, mode="ok", with_alternate=False):
+async def fixture_hub(tmp, monkeypatch, *, mode="ok", with_alternate=False, protocol="responses.native.v2", ready_frame=None):
     frames = []
     connections = []
     store = EngineStateStore(tmp / "engine-state")
@@ -121,7 +123,6 @@ async def fixture_hub(tmp, monkeypatch, *, mode="ok", with_alternate=False):
         assert sock.request.headers["Authorization"] == "Bearer synthetic-loopback"
         assert sock.request.headers["X-Responses-Prefix"] == record.prefix
         assert sock.request.headers["X-Responses-Model"] == routed
-        assert sock.subprotocol == "responses.native.v1"
         binding = dict(
             generation=str(uuid4()),
             auth_index="fixture-principal",
@@ -133,7 +134,18 @@ async def fixture_hub(tmp, monkeypatch, *, mode="ok", with_alternate=False):
             await sock.send('{"type":"native.ready"}')
             await sock.wait_closed()
             return
-        await sock.send(json.dumps({"type": "native.ready", **binding}))
+        ready = {"type": "native.ready", **binding}
+        if sock.subprotocol != "responses.native.v1":
+            ready.update(capability="responses.native.v2", engine_version=ENGINE_VERSION)
+        if sock.subprotocol is None:
+            # Even a valid v2 READY cannot substitute for WS selection. Don't let a READY timeout pass this test.
+            try:
+                await sock.send(json.dumps(ready))
+                frames.append(json.loads(await sock.recv()))
+            except ConnectionClosed:
+                pass  # Correct client: closed before any create.
+            return
+        await sock.send(json.dumps(ready) if ready_frame is None else ready_frame(ready))
         remembered = None
         async for raw in sock:
             frame = json.loads(raw)
@@ -183,24 +195,35 @@ async def fixture_hub(tmp, monkeypatch, *, mode="ok", with_alternate=False):
                     }
                 )
             )
+            # Synthetic provider boundary for byte-accounting only; not evidence about the CPA implementation.
+            provider_frame = frame.copy()
+            if sock.subprotocol == "responses.native.v2":
+                del provider_frame['event_id']
+            provider_bytes = json.dumps(provider_frame, ensure_ascii=False, separators=(',', ':')).encode()
             await sock.send(
                 json.dumps(
                     {
                         "type": "native.committed",
                         "event_id": event,
                         "response_id": response,
-                        "frame_bytes": len(raw.encode()),
+                        "frame_bytes": len(provider_bytes),
                         **binding,
                         **({"registration_epoch": 2} if mode == "changed_epoch" else {}),
                     }
                 )
             )
 
-    async with serve(strict_peer, "127.0.0.1", 0, subprotocols=["responses.native.v1"]) as server:
+    offers = []
+
+    def select_protocol(_sock, offered):
+        offers.append(tuple(offered))
+        return protocol if protocol in offered else None
+
+    async with serve(strict_peer, "127.0.0.1", 0, subprotocols=[protocol], select_subprotocol=select_protocol) as server:
         port = server.sockets[0].getsockname()[1]
         # Attach the simulated live engine at the supervisor process boundary, never inject a Hub route or grant.
         supervisor._connection = EngineConnection(f"http://127.0.0.1:{port}", "synthetic-mgmt", "synthetic-loopback")
-        supervisor._generation = SimpleNamespace(manifest_sha256=MANIFEST)
+        supervisor._generation = SimpleNamespace(manifest_sha256=MANIFEST, runtime_version=ENGINE_VERSION)
         supervisor._process = SimpleNamespace(poll=lambda: None)
         supervisor._native_launch = "synthetic-process"
         gateway = ModelHubTurnGateway(service)
@@ -209,6 +232,7 @@ async def fixture_hub(tmp, monkeypatch, *, mode="ok", with_alternate=False):
             yield SimpleNamespace(
                 controller=SimpleNamespace(model_hub_runtime=router),
                 gateway=gateway,
+                offers=offers,
                 frames=frames,
                 sockets=connections,
                 service=service,
@@ -218,12 +242,16 @@ async def fixture_hub(tmp, monkeypatch, *, mode="ok", with_alternate=False):
             await gateway.close()
 
 
-async def launch(hub, ctx):
+async def resolved_launch(hub, ctx):
     turn = ctx.platform_specific["turn_token"]
     session = ctx.platform_specific["agent_session_id"]
-    result = await resolve_model_hub_launch(
+    return await resolve_model_hub_launch(
         hub.controller, "vibey", "menu-alias", process_scope=f"vibey:{session}", context=ctx, turn_id=turn
     )
+
+
+async def launch(hub, ctx):
+    result = await resolved_launch(hub, ctx)
     hop = result.to_hop_resolution()
     assert "native_responses_grant" not in hop["request_headers"]
     return hop
@@ -547,9 +575,44 @@ async def test_engine_evidence_is_independent_and_no_ambiguous_replay(
 @pytest.mark.asyncio
 async def test_default_off_instance_never_offers_native(engine, tmp_path, monkeypatch):
     async with fixture_hub(tmp_path, monkeypatch, mode="off") as hub:
-        hop = await launch(hub, claim(engine, "session_old", "turn_old"))
-        assert "native_responses_grant" not in hop
+        result = await resolved_launch(hub, claim(engine, "session_old", "turn_old"))
+        assert result.native_responses_refusal is result.pending_first_bind is result.native_responses_grant is None
         assert not hub.sockets and not hub.frames
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault,reason", [
+    ("config_io", "config_read_failed"), ("config_value", "config_invalid"),
+    ("journal_io", "revocation_journal_read_failed"), ("bad_bytes", "revocation_journal_invalid"),
+    ("bad_schema", "revocation_journal_invalid"), ("pending", "revocation_pending"),
+])
+async def test_authority_refusal_of_resolved_launch(engine, tmp_path, monkeypatch, fault, reason):
+    async with fixture_hub(tmp_path, monkeypatch) as hub:
+        journal = hub.service.revocations
+        admit = hub.gateway.admit_native_launch
+
+        async def fault_at_admission(*args):
+            # Resolve the real route first. The ordinary resolve and native authority read are independent.
+            with monkeypatch.context() as patch:
+                if fault.startswith("config_"):
+                    def failed_load():
+                        raise (OSError if fault == "config_io" else ValueError)("private fixture text")
+                    patch.setattr(hub.service.store, "load", failed_load)
+                    patch.setattr(journal, "list", lambda: pytest.fail("journal read after config refusal"))
+                elif fault == "journal_io":
+                    journal.path.mkdir(parents=True)  # read_text fails on a directory
+                elif fault == "pending":
+                    journal.add("unrelated", "fixture-ref")
+                else:
+                    journal.path.parent.mkdir(parents=True, exist_ok=True)
+                    journal.path.write_bytes(b"\xff" if fault == "bad_bytes" else b"{}")
+                return await admit(*args)
+
+        monkeypatch.setattr(hub.gateway, "admit_native_launch", fault_at_admission)
+        selected = await resolved_launch(hub, claim(engine, "ses_authority_fault", "turn_authority_fault"))
+        assert selected.native_responses_refusal.value == reason
+        assert selected.native_responses_grant is selected.pending_first_bind is None
+        assert not hub.gateway._native.launches and not hub.sockets
 
 
 @pytest.mark.asyncio

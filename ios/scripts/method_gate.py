@@ -29,26 +29,44 @@ from ios.scripts.method_gate_plan import MODE_EVENTS, Policy, SHARDS, TARGETS
 from ios.scripts.xctest_stall_retry import (
     XCRESULT_CLOCK_NAME,
     XCRESULT_TIMING_SCHEMA_VERSION,
+    _ACTIONS_STAMP,
+    _CASE,
+    _DRIVER_ERROR,
+    _ERROR_OF,
+    _EXECUTE_FAILED,
+    _FILE_ERROR,
+    _RESTARTED,
+    _SELECTED_END,
+    _is_split_process_assertion_continuation,
     extract_xcresult_case_timings,
     parse_timing_payload,
-    rc_stalled_failures,
 )
 from scripts import ci_native_pr_tests as native
+from scripts import ios_candidate_proof as candidate_proof
 from scripts import ios_rc_stall_ledger as rc_ledger
 
 WORKFLOW_PATH = '.github/workflows/ios-gate.yml'
+RC_DRILL_MODE = 'rc-drill'
+RC_LIKE_MODES = frozenset({'rc', RC_DRILL_MODE})
 MODE_WORKFLOW_PATHS = {
     'rc': '.github/workflows/ios-gate.yml',
+    RC_DRILL_MODE: '.github/workflows/ios-gate.yml',
     'optional-pr': '.github/workflows/ios-optional-pr.yml',
 }
 MODE_VERDICT_JOBS = {
     'rc': 'ios-gate-verdict',
+    RC_DRILL_MODE: 'ios-gate-verdict',
     'optional-pr': 'ios-optional-pr-verdict',
 }
 TRUSTED_REF = 'refs/heads/master'
 VERDICT_JOB = 'ios-gate-verdict'
 PACKAGE_LOCK = Path('ui/package-lock.json')
-PROOF_SCHEMA_VERSION = 1
+PROOF_SCHEMA_VERSION = 2
+OPTIONAL_PR_PROOF_SCHEMA_VERSION = 1
+DRILL_RETRY_METHOD = 'AvibeTests/AppLockMachineTests/testReturnLocksExactlyAtTheThreshold'
+DRILL_ENV_KEY = 'AVIBE_RC_DRILL_FAIL_ONCE'
+DRILL_RUNNER_ENV_KEY = 'TEST_RUNNER_AVIBE_RC_DRILL_FAIL_ONCE'
+DRILL_ENV_VALUE = 'AppLockMachineTests.testReturnLocksExactlyAtTheThreshold'
 SHA40 = re.compile(r'^[0-9a-f]{40}$')
 SHA64 = re.compile(r'^[0-9a-f]{64}$')
 POS_INT = re.compile(r'^[1-9][0-9]*$')
@@ -61,7 +79,7 @@ def _sha40(value: str, label: str) -> str:
     return lowered
 
 
-def run_identity(*, checkout_role: str = 'candidate'):
+def run_identity(*, checkout_role: str = 'candidate', expected_attempt: str | None = None):
     env = os.environ
     mode = env['IOS_GATE_MODE']
     if mode not in SHARDS:
@@ -75,12 +93,19 @@ def run_identity(*, checkout_role: str = 'candidate'):
         raise ValueError(f'Untrusted workflow source: {workflow_path}@{workflow_ref} for mode {mode!r}')
     source_sha = _sha40(env['SOURCE_SHA'], 'SOURCE_SHA')
     workflow_sha = _sha40(env['WORKFLOW_SHA'], 'WORKFLOW_SHA')
+    if mode == RC_DRILL_MODE and source_sha != workflow_sha:
+        raise ValueError('Diagnostic drill requires source_sha == workflow_sha (master tip)')
     head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip().lower()
     expected_head = source_sha if checkout_role == 'candidate' else workflow_sha
     if head != expected_head:
         raise ValueError(f'Checkout HEAD {head} does not match expected {checkout_role} SHA {expected_head}')
     if not all(POS_INT.fullmatch(env[k]) for k in ('GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT')):
         raise ValueError('Invalid Actions run or attempt identity')
+    attempt_value = env['GITHUB_RUN_ATTEMPT'] if expected_attempt is None else str(expected_attempt)
+    if not POS_INT.fullmatch(attempt_value):
+        raise ValueError(f'Invalid expected attempt identity: {attempt_value!r}')
+    if int(attempt_value) > int(env['GITHUB_RUN_ATTEMPT']):
+        raise ValueError(f'Attempt {attempt_value} exceeds current GITHUB_RUN_ATTEMPT {env["GITHUB_RUN_ATTEMPT"]}')
     return dict(
         repository=env['GITHUB_REPOSITORY'],
         workflow_path=workflow_path,
@@ -88,7 +113,7 @@ def run_identity(*, checkout_role: str = 'candidate'):
         workflow_sha=workflow_sha,
         source_sha=source_sha,
         run=env['GITHUB_RUN_ID'],
-        attempt=env['GITHUB_RUN_ATTEMPT'],
+        attempt=attempt_value,
         event=event,
         mode=mode,
     )
@@ -289,11 +314,20 @@ def load_candidate_policy(
     return policy, stage
 
 
-def load_plan(file, *, mac: bool, checkout_role: str = 'candidate'):
+def load_plan(file, *, mac: bool, checkout_role: str = 'candidate', expected_build_attempt: str | None = None):
     if transport.digest(file) != os.environ['PLAN_SHA']:
         raise ValueError('Plan digest mismatch')
     plan = read_json(file)
-    if plan.get('version') != 2 or plan.get('identity') != run_identity(checkout_role=checkout_role):
+    mode = os.environ.get('IOS_GATE_MODE', '')
+    if expected_build_attempt is not None:
+        build_attempt = str(expected_build_attempt)
+    elif mode in RC_LIKE_MODES and os.environ.get('BUILD_ATTEMPT'):
+        build_attempt = os.environ['BUILD_ATTEMPT']
+    else:
+        build_attempt = os.environ['GITHUB_RUN_ATTEMPT']
+    if plan.get('version') != 2 or plan.get('identity') != run_identity(
+        checkout_role=checkout_role, expected_attempt=build_attempt,
+    ):
         raise ValueError('Different checkout/run/attempt/event/mode/workflow')
     if mac and plan.get('toolchain') != toolchain():
         raise ValueError('Different Apple toolchain')
@@ -343,18 +377,29 @@ def shard_node_mode(temp: Path, index: int) -> str:
     return mode
 
 
-def binding(plan, index):
+def binding(plan, index, *, shard_attempt: str | None = None):
     artifact_id = os.environ['PRODUCTS_ID']  # Immutable artifact ID from the successful producer upload.
     if not POS_INT.fullmatch(artifact_id):
         raise ValueError('Missing product artifact identity')
+    effective_attempt = os.environ['GITHUB_RUN_ATTEMPT'] if shard_attempt is None else str(shard_attempt)
+    if not POS_INT.fullmatch(effective_attempt):
+        raise ValueError(f'Shard {index}: invalid shard attempt {effective_attempt!r}')
+    build_attempt = str(plan['identity']['attempt'])
+    if int(effective_attempt) < int(build_attempt):
+        raise ValueError(
+            f'Shard {index}: shard attempt {effective_attempt} precedes build attempt {build_attempt}'
+        )
+    shard_identity = {**plan['identity'], 'attempt': effective_attempt}
     result = dict(
         index=index,
-        identity=plan['identity'],
+        identity=shard_identity,
         toolchain=plan['toolchain'],
         plan=os.environ['PLAN_SHA'],
         products=plan['products'],
         products_id=artifact_id,
     )
+    if plan['identity']['mode'] in RC_LIKE_MODES:
+        result['build_attempt'] = build_attempt
     nf = plan.get('node_fixture')
     if nf is not None and index in nf['shards'] and nf['archive'] is not None:
         fixture_id = os.environ.get('NODE_FIXTURE_ID', '')
@@ -426,39 +471,147 @@ def prepared_node_fixture(temp: Path, plan: dict, index: int):
             os.environ['AVIBE_REQUIRE_PREPACKAGED_NODE_FIXTURE'] = old_req
 
 
-def _check_non_passing_nodes(report: dict, target: str, *, allowed_failed_method: str | None = None) -> None:
+def _check_non_passing_nodes(
+    report: dict,
+    target: str,
+    *,
+    allowed_failed_methods: set[str] | frozenset[str] | None = None,
+) -> None:
     """Walk the entire xcresult tree; reject skips/flaky/expected failures and unexpected failures."""
-    allowed_bundle_and_id: tuple[str, str] | None = None
-    if allowed_failed_method is not None:
-        t_name, cls_name, meth_name = allowed_failed_method.split('/')
-        allowed_bundle_and_id = (t_name, f'{cls_name}/{meth_name}')
-    seen_allowed_failed = False
+    allowed_pairs: set[tuple[str, str]] = set()
+    if allowed_failed_methods:
+        for method in allowed_failed_methods:
+            t_name, cls_name, meth_name = method.split('/')
+            allowed_pairs.add((t_name, f'{cls_name}/{meth_name}'))
+    seen_failed: set[tuple[str, str]] = set()
 
     def visit(node: dict, bundle: str | None = None) -> None:
-        nonlocal seen_allowed_failed
         kind = node.get('nodeType')
         if kind in ('Unit test bundle', 'UI test bundle'):
             bundle = node.get('name')
         result = node.get('result')
         if result in {'Skipped', 'Expected Failure', 'Flaky'}:
             raise ValueError(f'{target}: non-passing XCTest node: {node.get("name")} ({result})')
+        if kind == 'Repetition':
+            raise ValueError(f'{target}: XCTest Repetition node not allowed ({node.get("name")})')
         if result == 'Failed':
-            if allowed_bundle_and_id is None:
+            if not allowed_pairs:
                 raise ValueError(f'{target}: non-passing XCTest node: {node.get("name")} ({result})')
             if kind == 'Test Case':
                 ident = str(node.get('nodeIdentifier', '')).removesuffix('()')
-                if (bundle, ident) != allowed_bundle_and_id:
+                pair = (bundle or '', ident)
+                if pair not in allowed_pairs:
                     raise ValueError(f'{target}: unexpected failed XCTest case: {bundle}/{ident}')
-                seen_allowed_failed = True
-            elif kind in ('Repetition',):
-                raise ValueError(f'{target}: non-passing XCTest node: {node.get("name")} ({result})')
+                seen_failed.add(pair)
         for child in node.get('children', []):
             visit(child, bundle)
 
     for top in report['testNodes']:
         visit(top)
-    if allowed_bundle_and_id is not None and not seen_allowed_failed:
-        raise ValueError(f'{target}: stalled failure {allowed_failed_method} missing Failed node in xcresult')
+    missing = allowed_pairs - seen_failed
+    if missing:
+        names = ', '.join(sorted(f'{b}/{i}' for b, i in missing))
+        raise ValueError(f'{target}: failed method(s) missing Failed node in xcresult: {names}')
+
+
+def _extract_first_pass_failed_methods(report: dict, target: str, assigned_methods: list[str]) -> list[str]:
+    """Return sorted failed method IDs from a clean first-pass xcresult tree; fail closed on skips/dupes/extras."""
+    assigned = set(assigned_methods)
+    cases: dict[str, list[str | None]] = {}
+
+    def visit(node: dict, bundle: str | None = None) -> None:
+        kind = node.get('nodeType')
+        if kind in ('Unit test bundle', 'UI test bundle'):
+            bundle = node.get('name')
+        result = node.get('result')
+        if result in {'Skipped', 'Expected Failure', 'Flaky'}:
+            raise ValueError(f'{target}: non-passing XCTest node: {node.get("name")} ({result})')
+        if kind == 'Repetition':
+            raise ValueError(f'{target}: XCTest Repetition node not allowed ({node.get("name")})')
+        if kind == 'Test Case':
+            if bundle != target:
+                raise ValueError(f'{target}: unexpected XCTest bundle in first-pass report: {bundle!r}')
+            ident = str(node.get('nodeIdentifier', '')).removesuffix('()')
+            cases.setdefault(f'{bundle}/{ident}', []).append(result)
+        for child in node.get('children', []):
+            visit(child, bundle)
+
+    for top in report['testNodes']:
+        visit(top)
+    if any(len(results) != 1 for results in cases.values()):
+        raise ValueError(f'{target}: duplicate XCTest case in first-pass report')
+    if set(cases) != assigned:
+        raise ValueError(f'{target}: first-pass xcresult methods do not match exact shard assignment')
+    failed = sorted(m for m, results in cases.items() if results == ['Failed'])
+    other = [m for m, results in cases.items() if results not in (['Passed'], ['Failed'])]
+    if other or not failed:
+        raise ValueError(f'{target}: first-pass exit 65 lacks clean Failed method outcomes')
+    return failed
+
+
+def validate_first_pass_log_clean_failure(
+    log_lines: list[str],
+    target: str,
+    expected_failed_methods: list[str],
+) -> None:
+    """Reject crashes, restarts, independent driver/xcodebuild errors, and unattributed failures."""
+    current: tuple[str, str, str] | None = None
+    failed_ids: set[str] = set()
+    erred_ids: set[str] = set()
+    ended = False
+    driver_ended = False
+    prev_raw: str | None = None
+    for line in log_lines:
+        raw = _ACTIONS_STAMP.sub('', line)
+        prev, prev_raw = prev_raw, raw
+        record = raw.strip()
+        if _RESTARTED in line:
+            raise ValueError(f'{target}: test process crashed or timed out and was restarted; retry refused')
+        error_of = _ERROR_OF.search(line)
+        if error_of:
+            err_tuple = (error_of['target'], error_of['cls'], error_of['method'])
+            if current is None or err_tuple != current:
+                raise ValueError(f'{target}: XCTest error outside its own method execution; retry refused')
+            erred_ids.add(f'{err_tuple[0]}/{err_tuple[1]}/{err_tuple[2]}')
+        if (
+            _DRIVER_ERROR.match(record)
+            and not _is_split_process_assertion_continuation(prev, raw)
+        ) or (not error_of and _FILE_ERROR.search(record)):
+            raise ValueError(f'{target}: independent xcodebuild/driver error: {record}')
+        if _SELECTED_END.fullmatch(record):
+            if ended or not failed_ids or current is not None:
+                raise ValueError(f'{target}: unexpected selected suite completion')
+            ended = True
+            continue
+        if record == _EXECUTE_FAILED:
+            if not ended or driver_ended:
+                raise ValueError(f'{target}: unexpected xcodebuild completion')
+            driver_ended = True
+            continue
+        case = _CASE.search(line)
+        if case:
+            if ended:
+                raise ValueError(f'{target}: test activity after selected suite ended')
+            full_id = f"{case['target']}/{case['cls']}/{case['method']}"
+            if case['event'] == 'started':
+                current = (case['target'], case['cls'], case['method'])
+            elif case['event'] == 'failed':
+                if current != (case['target'], case['cls'], case['method']) or case['target'] != target:
+                    raise ValueError(f'{target}: {full_id} failed outside its own lines')
+                failed_ids.add(full_id)
+                current = None
+            else:
+                current = None
+    if not ended or not driver_ended:
+        raise ValueError(f'{target}: first-pass xcodebuild run did not complete cleanly; retry refused')
+    unattributed = sorted(erred_ids - failed_ids)
+    if unattributed:
+        raise ValueError(f'{target}: XCTest error without matching failed line: {", ".join(unattributed)}')
+    if failed_ids != set(expected_failed_methods):
+        raise ValueError(
+            f'{target}: first-pass log failed methods {sorted(failed_ids)} '
+            f'do not match xcresult failed methods {sorted(expected_failed_methods)}'
+        )
 
 
 GATE_NOTICE = '[gate-notice] '
@@ -506,22 +659,82 @@ SLOW_WAIT_LOG_PREDICATE = (
     'process == "ScreenTimeSettingsAgent"'
     ' OR subsystem BEGINSWITH "com.apple.ScreenTimeSettings"'
     ' OR subsystem CONTAINS "SafeBrowsing"'
-    ' OR process == "dasd"'
+    ' OR (process == "dasd" AND ('
+    'eventMessage CONTAINS "ScreenTime"'
+    ' OR eventMessage CONTAINS "SafeBrowsing"'
+    ' OR eventMessage CONTAINS "migration"'
+    ' OR eventMessage CONTAINS "Migration"'
+    ' OR eventMessage CONTAINS "firstUnlock"'
+    ' OR eventMessage CONTAINS "PostInstall"'
+    '))'
     ' OR (process == "Avibe" AND (category == "ScreenTime" OR subsystem BEGINSWITH "com.apple.WebKit"))'
 )
 SLOW_WAIT_LOG_BOOT_TIMEOUT_S = 60
 SLOW_WAIT_LOG_TIMEOUT_S = 60
 SLOW_WAIT_LOG_TOTAL_TIMEOUT_S = 120
 SLOW_WAIT_LOG_MAX_BYTES = 256 * 1024
-SLOW_WAIT_LOG_MAX_LINES = 400
+SLOW_WAIT_LOG_FILTERED_MAX_BYTES = 2 * 1024 * 1024
+SLOW_WAIT_LOG_HEAD_LINES = 150
+SLOW_WAIT_LOG_TAIL_LINES = 250
+SLOW_WAIT_LOG_MAX_LINES = SLOW_WAIT_LOG_HEAD_LINES + SLOW_WAIT_LOG_TAIL_LINES
 SLOW_WAIT_LOG_MAX_LINE_CHARS = 600
 SLOW_WAIT_LOG_DEFAULT_MINUTES = 30
-SLOW_WAIT_LOG_MAX_MINUTES = 45
+SLOW_WAIT_LOG_MAX_MINUTES = 60
 SLOW_WAIT_LOG_MARGIN_S = 120
+SLOW_WAIT_LOG_END_MARGIN_S = 60
 _SLOW_WAIT_CLOCK_RE = re.compile(
     r'clocks at (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z),\s*(\d+(?:\.\d+)?)\s+s into the wait'
 )
+_SIMLOG_TIMESTAMP_RE = re.compile(
+    r'^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?(?=\s|$)'
+)
 _CONTROL_CHARS_RE = re.compile(r'[\x00-\x1f\x7f-\x9f]')
+
+
+def _parse_simlog_timestamp(line: str) -> datetime | None:
+    match = _SIMLOG_TIMESTAMP_RE.match(line)
+    if not match:
+        return None
+    date_part, time_part, frac_part, tz_part = match.groups()
+    iso = f'{date_part}T{time_part}'
+    if frac_part:
+        iso += '.' + frac_part[:6].ljust(6, '0')
+    if tz_part:
+        if tz_part == 'Z':
+            iso += '+00:00'
+        elif ':' in tz_part:
+            iso += tz_part
+        else:
+            iso += f'{tz_part[:3]}:{tz_part[3:]}'
+    else:
+        iso += '+00:00'
+    try:
+        return datetime.fromisoformat(iso).astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _slow_wait_log_window(slow_notes: list[str]) -> tuple[datetime | None, datetime | None]:
+    starts: list[datetime] = []
+    clocks: list[datetime] = []
+    for note in slow_notes:
+        for match in _SLOW_WAIT_CLOCK_RE.finditer(note):
+            try:
+                ts = datetime.fromisoformat(match.group(1).replace('Z', '+00:00'))
+                elapsed_s = float(match.group(2))
+                starts.append(ts - timedelta(seconds=elapsed_s))
+                clocks.append(ts)
+            except (ValueError, OverflowError):
+                continue
+    if not starts:
+        return None, None
+    try:
+        return (
+            min(starts) - timedelta(seconds=SLOW_WAIT_LOG_MARGIN_S),
+            max(clocks) + timedelta(seconds=SLOW_WAIT_LOG_END_MARGIN_S),
+        )
+    except (ValueError, OverflowError):
+        return None, None
 
 
 def dump_slow_wait_simulator_log(notes: list[str]) -> None:
@@ -568,20 +781,14 @@ def dump_slow_wait_simulator_log(notes: list[str]) -> None:
             print(f'simulator log read skipped: timed out after {SLOW_WAIT_LOG_TOTAL_TIMEOUT_S} s', flush=True)
             return
 
-        starts: list[datetime] = []
-        for note in slow_notes:
-            for match in _SLOW_WAIT_CLOCK_RE.finditer(note):
-                try:
-                    ts = datetime.fromisoformat(match.group(1).replace('Z', '+00:00'))
-                    elapsed_s = float(match.group(2))
-                    starts.append(ts - timedelta(seconds=elapsed_s))
-                except (ValueError, OverflowError):
-                    continue
-        if starts:
-            span_s = (datetime.now(timezone.utc) - min(starts)).total_seconds() + SLOW_WAIT_LOG_MARGIN_S
+        window_start, window_end = _slow_wait_log_window(slow_notes)
+        if window_start is not None:
+            span_s = (datetime.now(timezone.utc) - window_start).total_seconds()
             window_minutes = max(1, min(SLOW_WAIT_LOG_MAX_MINUTES, math.ceil(span_s / 60)))
+            max_bytes = SLOW_WAIT_LOG_FILTERED_MAX_BYTES
         else:
             window_minutes = SLOW_WAIT_LOG_DEFAULT_MINUTES
+            max_bytes = SLOW_WAIT_LOG_MAX_BYTES
 
         cmd = [
             'xcrun', 'simctl', 'spawn', simulator_id,
@@ -615,8 +822,8 @@ def dump_slow_wait_simulator_log(notes: list[str]) -> None:
                             continue
                         if key.fileobj is proc.stdout:
                             out_buf.extend(chunk)
-                            if len(out_buf) > SLOW_WAIT_LOG_MAX_BYTES:
-                                excess = len(out_buf) - SLOW_WAIT_LOG_MAX_BYTES
+                            if len(out_buf) > max_bytes:
+                                excess = len(out_buf) - max_bytes
                                 del out_buf[:excess]
                                 dropped_bytes += excess
                         elif len(err_buf) < 4096:
@@ -656,16 +863,75 @@ def dump_slow_wait_simulator_log(notes: list[str]) -> None:
             return
 
         raw_lines = text.splitlines()
-        dropped_lines = max(0, len(raw_lines) - SLOW_WAIT_LOG_MAX_LINES)
-        kept_lines = raw_lines[-SLOW_WAIT_LOG_MAX_LINES:]
+        in_window_lines: list[str] = []
+        before_window = 0
+        after_window = 0
+        has_timestamp_before_window = False
+        if window_start is not None and window_end is not None:
+            parsed = [(line, _parse_simlog_timestamp(line)) for line in raw_lines]
+            if any(ts is not None for _, ts in parsed):
+                state = 'before'
+                for line, ts in parsed:
+                    if ts is not None:
+                        if ts < window_start:
+                            state = 'before'
+                            has_timestamp_before_window = True
+                        elif ts > window_end:
+                            state = 'after'
+                        else:
+                            state = 'in'
+                    if state == 'in':
+                        in_window_lines.append(line)
+                    elif state == 'before':
+                        before_window += 1
+                    else:
+                        after_window += 1
+            else:
+                in_window_lines = raw_lines
+        else:
+            in_window_lines = raw_lines
+        outside_window = before_window + after_window
+        possible_timezone_mismatch = (
+            window_start is not None and not in_window_lines and outside_window > 0
+        )
+        window_start_may_be_lost = (
+            window_start is not None and dropped_bytes > 0 and not has_timestamp_before_window
+        )
+        candidate_lines = raw_lines if possible_timezone_mismatch else in_window_lines
+
+        if len(candidate_lines) > SLOW_WAIT_LOG_MAX_LINES:
+            over_cap = len(candidate_lines) - SLOW_WAIT_LOG_MAX_LINES
+            kept_lines = (
+                candidate_lines[:SLOW_WAIT_LOG_HEAD_LINES]
+                + candidate_lines[-SLOW_WAIT_LOG_TAIL_LINES:]
+            )
+        else:
+            over_cap = 0
+            kept_lines = candidate_lines
+
+        if window_start is not None and window_end is not None:
+            window_range = (
+                f'{window_start.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3]}Z'
+                f'..{window_end.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3]}Z'
+            )
+        else:
+            window_range = 'unfiltered'
+
+        extra_flags = ''
+        if possible_timezone_mismatch:
+            extra_flags += ' in_window=0 possible_timezone_mismatch'
+        if window_start_may_be_lost:
+            extra_flags += ' window_start_may_be_lost=true'
 
         stop_token = f'slow-wait-simlog-{secrets.token_hex(16)}'
         print('::group::iOS simulator log during a slow-wait (best effort)', flush=True)
         print(f'::stop-commands::{stop_token}', flush=True)
         try:
             print(
-                f'  window=--last {window_minutes}m '
-                f'dropped_bytes={dropped_bytes} dropped_lines={dropped_lines} '
+                f'  window=--last {window_minutes}m range={window_range} '
+                f'dropped_bytes={dropped_bytes} before_window={before_window} '
+                f'after_window={after_window} outside_window={outside_window} '
+                f'over_cap={over_cap}{extra_flags} '
                 f'predicate={SLOW_WAIT_LOG_PREDICATE}',
                 flush=True,
             )
@@ -682,9 +948,74 @@ def dump_slow_wait_simulator_log(notes: list[str]) -> None:
         print(f'simulator log read skipped: {reason}', flush=True)
 
 
+def validate_retry_log_clean(log_lines: list[str], target: str) -> None:
+    """Reject crashes, restarts, and independent driver errors in an isolated in-shard retry log."""
+    prev_raw: str | None = None
+    for line in log_lines:
+        raw = _ACTIONS_STAMP.sub('', line)
+        prev, prev_raw = prev_raw, raw
+        record = raw.strip()
+        if _RESTARTED in line:
+            raise ValueError(f'{target}: in-shard retry process crashed or timed out and was restarted')
+        if _DRIVER_ERROR.match(record) and not _is_split_process_assertion_continuation(prev, raw):
+            raise ValueError(f'{target}: independent xcodebuild/driver error during in-shard retry: {record}')
+
+
+def _find_drill_shards(plan: dict) -> tuple[int, int]:
+    """Return ``(drill_retry_shard, drill_fail_shard)`` for the fixed non-publishable ``rc-drill``."""
+    shards = plan['assignment']['shards']
+    matches = [idx for idx, methods in enumerate(shards) if DRILL_RETRY_METHOD in methods]
+    if len(matches) != 1:
+        raise ValueError(
+            f'rc-drill requires fixed method {DRILL_RETRY_METHOD} in exactly 1 shard, found {matches!r}'
+        )
+    retry_shard = matches[0]
+    fail_shard = (retry_shard + 1) % len(shards)
+    return retry_shard, fail_shard
+
+
+def _extract_first_pass_retry_plan(
+    report: dict,
+    log_path: Path,
+    timing_doc: dict,
+    target: str,
+    assigned_methods: list[str],
+) -> tuple[list[str], dict]:
+    """Validate pass-1 failure cleanliness and return ``(failed_methods, case_timings)``."""
+    failed_methods = _extract_first_pass_failed_methods(report, target, assigned_methods)
+    log_lines = log_path.read_text(encoding='utf-8', errors='replace').splitlines()
+    validate_first_pass_log_clean_failure(log_lines, target, failed_methods)
+    case_timings = parse_timing_payload(timing_doc, expected_target=target)
+    for method in failed_methods:
+        timing = case_timings.get(method)
+        if timing is None or not timing.first_failure_message.strip():
+            raise ValueError(f'{target}: missing structured xcresult first-failure reason for {method}')
+    return failed_methods, case_timings
+
+
 def collect(temp, index):
+    # Never allow stray drill environment variables to activate outside rc-drill attempt 1.
+    os.environ.pop(DRILL_ENV_KEY, None)
+    os.environ.pop(DRILL_RUNNER_ENV_KEY, None)
+
     source = temp / 'gate-input'
     plan = load_plan(source / 'plan.json', mac=True, checkout_role='candidate')
+    mode = plan['identity']['mode']
+    is_rc_like = mode in RC_LIKE_MODES
+    is_drill = mode == RC_DRILL_MODE
+    current_attempt = os.environ['GITHUB_RUN_ATTEMPT']
+
+    drill_retry_shard: int | None = None
+    if is_drill:
+        drill_retry_shard, drill_fail_shard = _find_drill_shards(plan)
+        if current_attempt == '1' and index == drill_fail_shard:
+            print(
+                f'rc-drill attempt 1: intentionally failing shard {index} before test execution/evidence '
+                'so `gh run rerun <run_id> --failed` exercises single-shard rerun on attempt 2 using attempt-1 build.',
+                flush=True,
+            )
+            raise SystemExit(1)
+
     archive = source / 'products.tgz'
     if transport.digest(archive) != plan['products']:
         raise ValueError('Wrong test products')
@@ -696,7 +1027,6 @@ def collect(temp, index):
     exported.mkdir(parents=True)
     raw = temp / 'gate-xcresults'
     raw.mkdir()
-    is_rc = plan['identity']['mode'] == 'rc'
     executions = {}
     dumped_slow_wait_log = False
     with prepared_node_fixture(temp, plan, index):
@@ -706,16 +1036,31 @@ def collect(temp, index):
             subprocess.run(['xcrun', 'simctl', 'bootstatus', os.environ['SIMULATOR_ID'], '-b'], check=True)
             result = raw / f'{target}.xcresult'
             log_path = raw / f'{target}.log'
-            proc = transport.run_methods(products, target, {'runfile': plan['specs'][target]}, methods,
-                                         result, log_path, temp)
+            inject_drill_failure = (
+                is_drill
+                and current_attempt == '1'
+                and index == drill_retry_shard
+                and target == 'AvibeTests'
+            )
+            if inject_drill_failure:
+                os.environ[DRILL_RUNNER_ENV_KEY] = DRILL_ENV_VALUE
+            try:
+                proc = transport.run_methods(
+                    products, target, {'runfile': plan['specs'][target]}, methods, result, log_path, temp,
+                )
+            finally:
+                os.environ.pop(DRILL_ENV_KEY, None)
+                os.environ.pop(DRILL_RUNNER_ENV_KEY, None)
+
             notes = surface_gate_notices(log_path, target)
             if not dumped_slow_wait_log and any(SLOW_WAIT_MARKER in note for note in notes):
                 dump_slow_wait_simulator_log(notes)
                 dumped_slow_wait_log = True
-            report = exported / f'{target}.json'
-            transport.save(report, transport.read_result(result))  # Raw xcresulttool tree, not a worker's boolean.
-            entry: dict = {'exit': proc.returncode, 'report': transport.digest(report)}
-            if is_rc and proc.returncode == 65:
+            report_path = exported / f'{target}.json'
+            first_report = transport.read_result(result)
+            transport.save(report_path, first_report)  # Raw xcresulttool tree, not a worker's boolean.
+            entry: dict = {'exit': proc.returncode, 'report': transport.digest(report_path)}
+            if is_rc_like and proc.returncode == 65:
                 log_copy = exported / f'{target}.log'
                 shutil.copyfile(log_path, log_copy)
                 entry['log'] = transport.digest(log_copy)
@@ -732,43 +1077,86 @@ def collect(temp, index):
                     }
                 transport.save(timing_path, timing_doc)
                 entry['timing'] = transport.digest(timing_path)
+
+                # Immediately re-run each cleanly failed method at most once inside this shard.
+                # Passing methods are never re-run; crashes/driver errors/skips refuse retry and fail closed.
+                try:
+                    failed_methods, _timings = _extract_first_pass_retry_plan(
+                        first_report, log_copy, timing_doc, target, methods,
+                    )
+                except ValueError:
+                    failed_methods = []
+                if failed_methods:
+                    retries: list[dict] = []
+                    for r_idx, method in enumerate(failed_methods):
+                        subprocess.run(
+                            ['xcrun', 'simctl', 'bootstatus', os.environ['SIMULATOR_ID'], '-b'],
+                            check=True,
+                        )
+                        r_result = raw / f'{target}-retry-{r_idx}.xcresult'
+                        r_log_raw = raw / f'{target}-retry-{r_idx}.log'
+                        os.environ.pop(DRILL_ENV_KEY, None)
+                        os.environ.pop(DRILL_RUNNER_ENV_KEY, None)
+                        r_proc = transport.run_methods(
+                            products, target, {'runfile': plan['specs'][target]}, [method], r_result, r_log_raw, temp,
+                        )
+                        r_report_name = f'{target}-retry-{r_idx}.json'
+                        r_log_name = f'{target}-retry-{r_idx}.log'
+                        r_report_path = exported / r_report_name
+                        r_log_copy = exported / r_log_name
+                        transport.save(r_report_path, transport.read_result(r_result))
+                        shutil.copyfile(r_log_raw, r_log_copy)
+                        retries.append({
+                            'method': method,
+                            'exit': r_proc.returncode,
+                            'report': transport.digest(r_report_path),
+                            'log': transport.digest(r_log_copy),
+                            'report_file': r_report_name,
+                            'log_file': r_log_name,
+                        })
+                    entry['retries'] = retries
             executions[target] = entry
+
     transport.save(exported / 'receipt.json', {**binding(plan, index), 'executions': executions})
-    # Zero retries inside gate-shard. In RC mode a single individually stall-qualified
-    # failure may hand its raw exit-65 receipt, xcresult, and log to the trusted Linux
-    # adjudicator, which enforces the run-wide 1-method cap across all 4 shards.
-    stalled, _outcomes = verify_worker(plan, index, exported, allow_rc_stall=is_rc)
+    retry_records, _outcomes = verify_worker(plan, index, exported)
     if output := os.environ.get('GITHUB_OUTPUT'):
         with open(output, 'a', encoding='utf-8') as stream:
-            print(f'had_failure={"true" if stalled else "false"}', file=stream)
-    if stalled:
-        cand = stalled[0]
+            had_retry = 'true' if retry_records else 'false'
+            print(f'had_retry={had_retry}', file=stream)
+            print(f'had_failure={had_retry}', file=stream)
+    for rec in retry_records:
+        reason = ' '.join(rec['first_pass']['first_failure_reason'].split())[:220]
         print(
-            f'::warning title=iOS RC first-round stall failure::Shard {index}: '
-            f'{cand["method"]} failed on first round ({"; ".join(cand["first_round"]["stalls"])}); '
-            'awaiting trusted 4-shard adjudication before any isolated retry.',
+            f'::warning title=iOS RC in-shard retry passed::Shard {index} attempt {current_attempt}: '
+            f'{rec["method"]} failed first pass ({reason}) and passed on its single in-shard retry.',
             flush=True,
         )
 
 
-def verify_worker(plan, index, folder, *, allow_rc_stall: bool = False):
+def verify_worker(plan, index, folder, *, shard_attempt: str | None = None):
     receipt = read_json(folder / 'receipt.json')
     executions = receipt.pop('executions')
-    if receipt != binding(plan, index):
+    effective_shard_attempt = os.environ['GITHUB_RUN_ATTEMPT'] if shard_attempt is None else str(shard_attempt)
+    if receipt != binding(plan, index, shard_attempt=effective_shard_attempt):
         raise ValueError(f'Shard {index}: wrong run, attempt, shard, toolchain, products or plan')
     wanted = target_methods(plan, index)
     if set(executions) != set(wanted):
         raise ValueError(f'Shard {index}: missing or extra target evidence')
-    is_rc = plan['identity']['mode'] == 'rc'
+    is_rc_like = plan['identity']['mode'] in RC_LIKE_MODES
     expected_files = {'receipt.json', *(f'{t}.json' for t in wanted)}
     for target, execution in executions.items():
-        if is_rc and allow_rc_stall and execution.get('exit') == 65:
+        if is_rc_like and execution.get('exit') == 65:
             expected_files.add(f'{target}.log')
             expected_files.add(f'{target}-timing.json')
+            retries = execution.get('retries')
+            if isinstance(retries, list):
+                for r_idx in range(len(retries)):
+                    expected_files.add(f'{target}-retry-{r_idx}.json')
+                    expected_files.add(f'{target}-retry-{r_idx}.log')
     if {p.name for p in folder.iterdir()} != expected_files:
         raise ValueError(f'Shard {index}: missing or extra target evidence')
 
-    stalled_candidates: list[dict] = []
+    retry_records: list[dict] = []
     outcomes: dict[str, str] = {}
     for target, methods in wanted.items():
         execution = executions[target]
@@ -780,332 +1168,254 @@ def verify_worker(plan, index, folder, *, allow_rc_stall: bool = False):
             raise ValueError(f'{target}: wrong result digest')
         report = read_json(path)
         if code == 0:
-            if 'log' in execution or 'timing' in execution:
-                raise ValueError(f'{target}: unexpected log/timing digest on exit 0')
+            if any(k in execution for k in ('log', 'timing', 'retries')):
+                raise ValueError(f'{target}: unexpected log/timing/retries on exit 0')
             outcomes.update(native.verify(report, target, set(methods), assigned=set(methods)))
             _check_non_passing_nodes(report, target)
             continue
-        if not (is_rc and allow_rc_stall and code == 65):
+        if not (is_rc_like and code == 65):
             raise ValueError(f'{target}: first xcodebuild exit {code}')
         log_digest = execution.get('log')
         log_path = folder / f'{target}.log'
         if not isinstance(log_digest, str) or not SHA64.fullmatch(log_digest) or not log_path.is_file():
-            raise ValueError(f'{target}: missing or invalid first-round log evidence for stall check')
+            raise ValueError(f'{target}: missing or invalid first-pass log evidence')
         if log_digest != transport.digest(log_path):
             raise ValueError(f'{target}: wrong log digest')
         timing_digest = execution.get('timing')
         timing_path = folder / f'{target}-timing.json'
         if not isinstance(timing_digest, str) or not SHA64.fullmatch(timing_digest) or not timing_path.is_file():
-            raise ValueError(f'{target}: missing or invalid structured xcresult timing evidence for stall check')
+            raise ValueError(f'{target}: missing or invalid structured xcresult timing evidence')
         if timing_digest != transport.digest(timing_path):
             raise ValueError(f'{target}: wrong timing digest')
         timing_doc = read_json(timing_path)
-        case_timings = parse_timing_payload(timing_doc, expected_target=target)
-        log_lines = log_path.read_text(encoding='utf-8', errors='replace').splitlines()
-        failed_cases, reason = rc_stalled_failures(log_lines, case_timings=case_timings)
-        if reason or len(failed_cases) != 1:
-            raise ValueError(f'{target}: not eligible for RC stall-retry: {reason or "multiple failures"}')
-        case = failed_cases[0]
-        if case.event_timing is None:
-            raise ValueError(
-                f'{target}: missing structured xcresult start/failure event timestamps for {case.full_id}'
-            )
-        if not case.launch_evidence or any(
-            le.process not in {'GPU', 'WebContent'}
-            or not le.launch_start
-            or not le.launch_end
-            or not le.host
-            for le in case.launch_evidence
-        ):
-            raise ValueError(
-                f'{target}: RC stall-retry requires non-empty qualified GPU/WebContent structured launch evidence'
-            )
-        method = case.full_id
-        if method not in set(methods):
-            raise ValueError(f'{target}: stalled failure {method} not assigned to shard {index}')
+        failed_methods, case_timings = _extract_first_pass_retry_plan(
+            report, log_path, timing_doc, target, methods,
+        )
         target_outcomes = native.verify(
-            report, target, set(methods), assigned=set(methods), stalled={method},
+            report, target, set(methods), assigned=set(methods), stalled=set(failed_methods),
         )
-        _check_non_passing_nodes(report, target, allowed_failed_method=method)
+        _check_non_passing_nodes(report, target, allowed_failed_methods=set(failed_methods))
+
+        retries = execution.get('retries')
+        if not isinstance(retries, list) or len(retries) != len(failed_methods):
+            raise ValueError(
+                f'{target}: in-shard retry list count {len(retries) if isinstance(retries, list) else None} '
+                f'does not match failed method count {len(failed_methods)}'
+            )
+        seen_digests: set[str] = {execution['report']}
+        for r_idx, (method, r_entry) in enumerate(zip(failed_methods, retries)):
+            if not isinstance(r_entry, dict):
+                raise ValueError(f'{target}: malformed in-shard retry entry {r_idx}')
+            expected_report_file = f'{target}-retry-{r_idx}.json'
+            expected_log_file = f'{target}-retry-{r_idx}.log'
+            if (
+                r_entry.get('method') != method
+                or r_entry.get('report_file') != expected_report_file
+                or r_entry.get('log_file') != expected_log_file
+            ):
+                raise ValueError(f'{target}: in-shard retry entry {r_idx} does not match failed method {method}')
+            r_code = r_entry.get('exit')
+            if type(r_code) is not int or r_code != 0:
+                raise ValueError(f'{target}: in-shard retry for {method} failed with xcodebuild exit {r_code}')
+            r_report_path = folder / expected_report_file
+            r_log_path = folder / expected_log_file
+            r_report_digest = r_entry.get('report')
+            r_log_digest = r_entry.get('log')
+            if not isinstance(r_report_digest, str) or r_report_digest != transport.digest(r_report_path):
+                raise ValueError(f'{target}: wrong in-shard retry report digest for {method}')
+            if not isinstance(r_log_digest, str) or r_log_digest != transport.digest(r_log_path):
+                raise ValueError(f'{target}: wrong in-shard retry log digest for {method}')
+            if r_report_digest in seen_digests:
+                raise ValueError(f'{target}: duplicate in-shard retry report digest for {method}')
+            seen_digests.add(r_report_digest)
+            r_report = read_json(r_report_path)
+            r_outcomes = native.verify(r_report, target, {method}, isolated=True)
+            _check_non_passing_nodes(r_report, target)
+            if r_outcomes != {method: 'Passed'}:
+                raise ValueError(f'{target}: in-shard retry for {method} did not pass cleanly: {r_outcomes!r}')
+            r_log_lines = r_log_path.read_text(encoding='utf-8', errors='replace').splitlines()
+            validate_retry_log_clean(r_log_lines, target)
+            timing = case_timings[method]
+            target_outcomes[method] = 'Passed'
+            retry_records.append({
+                'kind': 'in_shard_retry',
+                'shard_index': index,
+                'shard_attempt': effective_shard_attempt,
+                'target': target,
+                'method': method,
+                'first_pass': {
+                    'exit': 65,
+                    'outcome': 'Failed',
+                    'skipped_count': 0,
+                    'report_sha256': execution['report'],
+                    'log_sha256': log_digest,
+                    'timing_sha256': timing_digest,
+                    'first_failure_reason': timing.first_failure_message,
+                    'timing_evidence': timing.to_dict(),
+                },
+                'retry': {
+                    'exit': 0,
+                    'outcome': 'Passed',
+                    'skipped_count': 0,
+                    'report_sha256': r_report_digest,
+                    'log_sha256': r_log_digest,
+                },
+            })
         outcomes.update(target_outcomes)
-        stalled_candidates.append({
-            'shard_index': index,
-            'target': target,
-            'method': method,
-            'display_name': case.name,
-            'needs_node_fixture': transport.needs_node_fixture([method]),
-            'first_round': {
-                'exit': 65,
-                'outcome': 'Failed',
-                'skipped_count': 0,
-                'report_sha256': execution['report'],
-                'log_sha256': log_digest,
-                'timing_sha256': timing_digest,
-                'timing_evidence': case.event_timing.to_dict(),
-                'first_error': case.first_error or '',
-                'stalls': list(case.stalls),
-                'evidence_lines': list(case.evidence),
-                'launch_durations_s': [le.to_dict() for le in case.launch_evidence],
-            },
-        })
-    if len(stalled_candidates) > 1:
-        names = ', '.join(c['method'] for c in stalled_candidates)
-        raise ValueError(f'Shard {index}: more than one stalled target failure ({names}); RC allows at most 1')
-    return stalled_candidates, outcomes
+
+    expected_shard_methods = set(plan['assignment']['shards'][index])
+    if set(outcomes) != expected_shard_methods or any(state != 'Passed' for state in outcomes.values()):
+        raise ValueError(f'Shard {index}: final outcomes do not cover exact assigned methods Passed')
+    return retry_records, outcomes
 
 
-def adjudicate_first_round(plan: dict, evidence_root: Path) -> tuple[dict | None, dict[str, str]]:
-    """Independently verify all 4 shards and enforce the run-wide 1-method RC stall-retry cap."""
-    shards = plan['assignment']['shards']
-    if {p.name for p in evidence_root.iterdir()} != {str(i) for i in range(len(shards))}:
-        raise ValueError('Missing, duplicate or extraneous shard evidence')
-    is_rc = plan['identity']['mode'] == 'rc'
-    all_stalled: list[dict] = []
-    all_outcomes: dict[str, str] = {}
-    for index in range(len(shards)):
-        stalled, shard_outcomes = verify_worker(plan, index, evidence_root / str(index), allow_rc_stall=is_rc)
-        if all_outcomes.keys() & shard_outcomes.keys():
-            raise ValueError(f'Shard {index}: duplicate method across shards')
-        all_outcomes.update(shard_outcomes)
-        all_stalled.extend(stalled)
-    expected_methods = set(sum(shards, []))
-    if set(all_outcomes) != expected_methods:
-        raise ValueError('First-round shard outcomes do not cover exact assigned RC method set')
-    if len(all_stalled) > 1:
-        names = ', '.join(f"shard {c['shard_index']}:{c['method']}" for c in all_stalled)
-        raise ValueError(
-            f'RC stall-retry allows at most 1 failed method across all {len(shards)} shards, '
-            f'found {len(all_stalled)} ({names}); zero retries authorized'
-        )
-    return (all_stalled[0] if all_stalled else None), all_outcomes
-
-
-def _retry_node_mode(plan: dict, needs_node: bool) -> str:
-    if not needs_node:
-        return 'none'
-    nf = plan.get('node_fixture')
-    if nf is not None and nf.get('archive') is not None:
-        return 'artifact'
-    return 'setup'
-
-
-def adjudicate(temp: Path) -> dict | None:
-    """Trusted Linux adjudicator: inspect all 4 shards before authorizing at most one isolated retry."""
+def resolve_evidence(temp: Path) -> dict:
+    """Trusted Linux resolver: map each shard to its latest server-verified actually-executed attempt."""
     if any(os.environ[k] != 'success' for k in ('BUILD_RESULT', 'SHARDS_RESULT')):
-        raise ValueError('Producer and every first-round shard must complete before adjudication')
+        raise ValueError('Producer and every shard must have succeeded before resolving evidence')
     plan = load_plan(temp / 'gate-input/plan.json', mac=False, checkout_role='trusted')
-    if plan['identity']['mode'] != 'rc':
-        raise ValueError('Isolated stall-retry adjudication is RC-only')
-    candidate, _outcomes = adjudicate_first_round(plan, temp / 'gate-evidence')
-    if candidate is None:
-        if output := os.environ.get('GITHUB_OUTPUT'):
-            with open(output, 'a', encoding='utf-8') as stream:
-                print('retry_needed=false', file=stream)
-        print('All 4 RC shards passed cleanly on first round; zero isolated retries needed.', flush=True)
-        return None
+    ident = plan['identity']
+    if ident['mode'] not in RC_LIKE_MODES:
+        raise ValueError(f'resolve-evidence is only valid for RC/drill modes, got {ident["mode"]!r}')
+    token = os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN') or ''
+    if not token:
+        raise ValueError('GH_TOKEN is required for server-side cross-attempt evidence resolution')
 
-    retry_plan = {
-        'version': 1,
-        'identity': plan['identity'],
-        'plan_sha': os.environ['PLAN_SHA'],
-        'products': plan['products'],
-        'products_id': os.environ['PRODUCTS_ID'],
-        'shard_index': candidate['shard_index'],
-        'target': candidate['target'],
-        'method': candidate['method'],
-        'display_name': candidate['display_name'],
-        'needs_node_fixture': candidate['needs_node_fixture'],
-        'first_round': candidate['first_round'],
+    from scripts.ci_release_backstop import GitHubApi
+    api = GitHubApi(ident['repository'], token)
+    run_id = int(ident['run'])
+    current_attempt = int(os.environ['GITHUB_RUN_ATTEMPT'])
+    build_attempt = int(ident['attempt'])
+    resolved = candidate_proof.resolve_effective_job_attempts(
+        api,
+        run_id=run_id,
+        current_attempt=current_attempt,
+        workflow_sha=ident['workflow_sha'],
+        expected_build_attempt=build_attempt,
+        require_verdict_completed=False,
+        allow_verdict_in_progress=True,
+    )
+    artifacts = candidate_proof._paged(api, f'actions/runs/{run_id}/artifacts', query={})
+
+    input_art_name = f'{candidate_proof.RC_INPUT_ARTIFACT_PREFIX}{build_attempt}'
+    input_arts = [
+        a for a in artifacts
+        if a.get('name') == input_art_name and not a.get('expired', False)
+    ]
+    if len(input_arts) != 1 or str(input_arts[0].get('id')) != os.environ['PRODUCTS_ID']:
+        raise ValueError(
+            f'Server-side {input_art_name} artifact does not uniquely match PRODUCTS_ID={os.environ["PRODUCTS_ID"]}'
+        )
+
+    shards_prov: dict[str, dict] = {}
+    outputs: list[str] = [f'build_attempt={build_attempt}']
+    for index in range(len(plan['assignment']['shards'])):
+        srv = resolved['shards'][index]
+        p_att = srv['producing_attempt']
+        ev_name = f'{candidate_proof.RC_EVIDENCE_ARTIFACT_PREFIX}{p_att}-{index}'
+        ev_arts = [
+            a for a in artifacts
+            if a.get('name') == ev_name and not a.get('expired', False) and type(a.get('id')) is int
+        ]
+        if len(ev_arts) != 1:
+            raise ValueError(
+                f'Shard {index}: latest executed attempt {p_att} lacks unique non-expired {ev_name} '
+                '(refusing to fall back to any earlier attempt)'
+            )
+        ev_id = ev_arts[0]['id']
+        prior_enriched: list[dict] = []
+        for prior in srv['prior_attempts']:
+            prior_att = prior['attempt']
+            prior_ev_name = f'{candidate_proof.RC_EVIDENCE_ARTIFACT_PREFIX}{prior_att}-{index}'
+            prior_arts = [
+                a for a in artifacts
+                if a.get('name') == prior_ev_name and not a.get('expired', False) and type(a.get('id')) is int
+            ]
+            if len(prior_arts) > 1:
+                raise ValueError(f'Shard {index}: ambiguous prior evidence artifact {prior_ev_name}')
+            prior_ev_id = prior_arts[0]['id'] if len(prior_arts) == 1 else None
+            failed_methods: list[dict[str, str]] = []
+            evidence_available = False
+            if prior_ev_id is not None:
+                raw_zip = api.get_bytes(f'actions/artifacts/{prior_ev_id}/zip')
+                failed_methods = candidate_proof.extract_prior_failed_methods_from_zip(raw_zip, strict=True)
+                evidence_available = True
+            prior_enriched.append({
+                'attempt': prior_att,
+                'job_id': prior['job_id'],
+                'status': prior['status'],
+                'conclusion': prior['conclusion'],
+                'evidence_artifact_id': prior_ev_id,
+                'evidence_available': evidence_available,
+                'failed_methods': failed_methods,
+            })
+
+        shards_prov[str(index)] = {
+            'shard_index': index,
+            'producing_attempt': p_att,
+            'producing_job_id': srv['producing_job_id'],
+            'cloned_from_attempt': srv['cloned_from_attempt'],
+            'evidence_artifact_id': ev_id,
+            'evidence_artifact_name': ev_name,
+            'prior_attempts': prior_enriched,
+        }
+        outputs.append(f'shard_{index}_id={ev_id}')
+
+    provenance = {
+        'schema_version': PROOF_SCHEMA_VERSION,
+        'repository': ident['repository'],
+        'workflow_sha': ident['workflow_sha'],
+        'source_sha': ident['source_sha'],
+        'mode': ident['mode'],
+        'run_id': ident['run'],
+        'current_attempt': str(current_attempt),
+        'build_attempt': str(build_attempt),
+        'build_job_id': resolved['build_job_id'],
+        'build_cloned_from_attempt': resolved['build_cloned_from_attempt'],
+        'products_artifact_id': os.environ['PRODUCTS_ID'],
+        'verdict_job_id': resolved['verdict_job_id'],
+        'shards': shards_prov,
     }
-    plan_dir = temp / 'gate-retry-plan'
-    plan_dir.mkdir(exist_ok=True)
-    plan_file = plan_dir / 'stall-retry-plan.json'
-    transport.save(plan_file, retry_plan)
-    retry_plan_sha = transport.digest(plan_file)
-    node_mode = _retry_node_mode(plan, candidate['needs_node_fixture'])
+    transport.save(temp / 'gate-provenance.json', provenance)
     if output := os.environ.get('GITHUB_OUTPUT'):
         with open(output, 'a', encoding='utf-8') as stream:
-            print('retry_needed=true', file=stream)
-            print(f'retry_plan={retry_plan_sha}', file=stream)
-            print(f'retry_shard={candidate["shard_index"]}', file=stream)
-            print(f'retry_method={candidate["method"]}', file=stream)
-            print(f'retry_node_mode={node_mode}', file=stream)
-    stalls_text = '; '.join(candidate['first_round']['stalls'])
+            for line in outputs:
+                print(line, file=stream)
+    summary_bits = ', '.join(
+        f's{i}=a{shards_prov[str(i)]["producing_attempt"]}(art={shards_prov[str(i)]["evidence_artifact_id"]})'
+        for i in range(len(plan['assignment']['shards']))
+    )
     print(
-        f'::warning title=iOS RC stall-retry authorized::{candidate["method"]} '
-        f'(shard {candidate["shard_index"]}) failed first round with proven host stall '
-        f'({stalls_text}); authorizing exactly 1 isolated retry in this attempt.',
+        f'Resolved server-verified shard evidence for run {run_id} attempt {current_attempt} '
+        f'(build_attempt={build_attempt}): {summary_bits}',
         flush=True,
     )
-    print(f'Matched stall evidence lines for {candidate["method"]}:', flush=True)
-    for line in candidate['first_round']['evidence_lines']:
-        print(f'  {line}', flush=True)
-    if summary := os.environ.get('GITHUB_STEP_SUMMARY'):
-        with open(summary, 'a', encoding='utf-8') as handle:
-            handle.write('### iOS RC Isolated Stall-Retry Authorized (1 method)\n\n')
-            handle.write(f'- Method: `{candidate["method"]}` (shard `{candidate["shard_index"]}`)\n')
-            handle.write(f'- Stall evidence: {stalls_text}\n')
-            for line in candidate['first_round']['evidence_lines']:
-                handle.write(f'  - `{line}`\n')
-    return retry_plan
-
-
-def _retry_binding(plan: dict, retry_plan: dict, retry_plan_sha: str) -> dict:
-    artifact_id = os.environ['PRODUCTS_ID']
-    if not POS_INT.fullmatch(artifact_id):
-        raise ValueError('Missing product artifact identity')
-    result = {
-        'shard_index': retry_plan['shard_index'],
-        'identity': plan['identity'],
-        'toolchain': plan['toolchain'],
-        'plan': os.environ['PLAN_SHA'],
-        'retry_plan_sha': retry_plan_sha,
-        'products': plan['products'],
-        'products_id': artifact_id,
-        'target': retry_plan['target'],
-        'method': retry_plan['method'],
-    }
-    nf = plan.get('node_fixture')
-    if retry_plan.get('needs_node_fixture') and nf is not None and nf.get('archive') is not None:
-        fixture_id = os.environ.get('NODE_FIXTURE_ID', '')
-        if not POS_INT.fullmatch(fixture_id):
-            raise ValueError('Isolated stall-retry: missing Node fixture artifact identity')
-        result['node_fixture'] = nf['archive']
-        result['node_fixture_id'] = fixture_id
-    return result
-
-
-def load_retry_plan(plan: dict, file: Path, expected_sha: str) -> dict:
-    if not SHA64.fullmatch(expected_sha):
-        raise ValueError('Invalid RETRY_PLAN_SHA')
-    if not file.is_file() or transport.digest(file) != expected_sha:
-        raise ValueError('Stall-retry plan digest mismatch')
-    retry_plan = read_json(file)
-    if (
-        retry_plan.get('version') != 1
-        or retry_plan.get('identity') != plan['identity']
-        or retry_plan.get('plan_sha') != os.environ['PLAN_SHA']
-        or retry_plan.get('products') != plan['products']
-        or retry_plan.get('products_id') != os.environ['PRODUCTS_ID']
-    ):
-        raise ValueError('Stall-retry plan does not match this exact run/attempt/plan/products')
-    shard_index = retry_plan.get('shard_index')
-    target = retry_plan.get('target')
-    method = retry_plan.get('method')
-    if (
-        type(shard_index) is not int
-        or not isinstance(target, str)
-        or not isinstance(method, str)
-        or method not in target_methods(plan, shard_index).get(target, [])
-    ):
-        raise ValueError('Stall-retry plan names a method outside the assigned shard')
-    return retry_plan
-
-
-def verify_retry_evidence(plan: dict, retry_plan: dict, folder: Path, *, retry_plan_sha: str) -> dict:
-    if not folder.is_dir():
-        raise ValueError('Missing isolated stall-retry evidence directory')
-    if {p.name for p in folder.iterdir()} != {'retry-receipt.json', 'retry.json', 'retry.log'}:
-        raise ValueError('Missing or extra isolated stall-retry evidence files')
-    receipt = read_json(folder / 'retry-receipt.json')
-    code = receipt.pop('exit', None)
-    report_digest = receipt.pop('report', None)
-    log_digest = receipt.pop('log', None)
-    if receipt != _retry_binding(plan, retry_plan, retry_plan_sha):
-        raise ValueError('Isolated stall-retry receipt binding mismatch')
-    if type(code) is not int or code != 0:
-        raise ValueError(f'Isolated stall-retry failed with xcodebuild exit {code}')
-    report_path = folder / 'retry.json'
-    log_path = folder / 'retry.log'
-    if report_digest != transport.digest(report_path):
-        raise ValueError('Isolated stall-retry xcresult digest mismatch')
-    if log_digest != transport.digest(log_path):
-        raise ValueError('Isolated stall-retry log digest mismatch')
-    target = retry_plan['target']
-    method = retry_plan['method']
-    report = read_json(report_path)
-    outcomes = native.verify(report, target, {method}, isolated=True)
-    _check_non_passing_nodes(report, target)
-    if outcomes != {method: 'Passed'}:
-        raise ValueError(f'Isolated stall-retry did not produce Passed for {method}: {outcomes!r}')
-    return {
-        'method': method,
-        'exit': 0,
-        'outcome': 'Passed',
-        'skipped_count': 0,
-        'report_sha256': report_digest,
-        'log_sha256': log_digest,
-        'retry_plan_sha256': retry_plan_sha,
-    }
-
-
-def retry(temp: Path) -> dict:
-    """Execute the single authorized isolated stall-retry on Mac within the exact same attempt."""
-    source = temp / 'gate-input'
-    plan = load_plan(source / 'plan.json', mac=True, checkout_role='candidate')
-    if plan['identity']['mode'] != 'rc':
-        raise ValueError('Isolated stall-retry is RC-only')
-    retry_plan_sha = os.environ['RETRY_PLAN_SHA']
-    retry_plan = load_retry_plan(plan, temp / 'gate-retry-plan/stall-retry-plan.json', retry_plan_sha)
-    archive = source / 'products.tgz'
-    if transport.digest(archive) != plan['products']:
-        raise ValueError('Wrong test products')
-    products = temp / 'products'
-    products.mkdir()
-    with tarfile.open(archive, 'r:gz') as packed:
-        packed.extractall(products, filter='data')
-
-    exported = temp / 'gate-retry-evidence'
-    exported.mkdir(parents=True, exist_ok=True)
-    raw = temp / 'gate-retry-xcresults'
-    raw.mkdir(parents=True, exist_ok=True)
-    target = retry_plan['target']
-    method = retry_plan['method']
-    shard_index = retry_plan['shard_index']
-
-    node_ctx = (
-        prepared_node_fixture(temp, plan, shard_index)
-        if retry_plan.get('needs_node_fixture')
-        else _noop_context()
-    )
-    with node_ctx:
-        subprocess.run(['xcrun', 'simctl', 'bootstatus', os.environ['SIMULATOR_ID'], '-b'], check=True)
-        result = raw / 'retry.xcresult'
-        log_path = raw / 'retry.log'
-        proc = transport.run_methods(
-            products, target, {'runfile': plan['specs'][target]}, [method], result, log_path, temp,
-        )
-        report_path = exported / 'retry.json'
-        transport.save(report_path, transport.read_result(result))
-        log_copy = exported / 'retry.log'
-        shutil.copyfile(log_path, log_copy)
-    transport.save(
-        exported / 'retry-receipt.json',
-        {
-            **_retry_binding(plan, retry_plan, retry_plan_sha),
-            'exit': proc.returncode,
-            'report': transport.digest(report_path),
-            'log': transport.digest(log_copy),
-        },
-    )
-    return verify_retry_evidence(plan, retry_plan, exported, retry_plan_sha=retry_plan_sha)
-
-
-@contextmanager
-def _noop_context():
-    yield
+    return provenance
 
 
 def _build_rc_ledger_snapshot(
     *,
     ident: dict,
-    stall_retry_payload: dict | None,
     temp: Path,
+    current_attempt: int | None = None,
+    retry_records: list[dict] | None = None,
+    retried_methods: list[str] | None = None,
+    unattributed_prior_failures: list[dict] | None = None,
+    stall_retry_payload: dict | None = None,
 ) -> tuple[dict, dict]:
     """Build per-RC ledger entry + rolling ledger snapshot using read-only GitHub API when available."""
-    retried_method = stall_retry_payload['method'] if stall_retry_payload else None
     run_id = int(ident['run'])
-    run_attempt = int(ident['attempt'])
+    effective_attempt = int(ident['attempt']) if current_attempt is None else int(current_attempt)
+    records = list(retry_records or [])
+    methods = list(retried_methods or [])
+    unattributed = list(unattributed_prior_failures or [])
+    if stall_retry_payload is not None and isinstance(stall_retry_payload.get('method'), str):
+        m = stall_retry_payload['method']
+        if m not in methods:
+            methods.append(m)
+        if not records:
+            records.append(stall_retry_payload)
+    methods = sorted(set(methods))
     token = os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN') or ''
     prior_candidates: list[dict] = []
     history_error: str | None = None
@@ -1116,7 +1426,7 @@ def _build_rc_ledger_snapshot(
             prior_candidates, history_error = rc_ledger.collect_distinct_candidates(
                 api,
                 exclude_run_id=run_id,
-                exclude_run_attempt=run_attempt,
+                exclude_run_attempt=effective_attempt,
                 current_source_sha=ident['source_sha'],
             )
         except Exception as exc:
@@ -1125,27 +1435,46 @@ def _build_rc_ledger_snapshot(
         history_error = 'GH_TOKEN unavailable during verdict; prior RC history unreadable'
 
     now_utc = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    first_retried = methods[0] if methods else None
+    stall_retries_rows = [
+        {
+            'run_id': run_id,
+            'run_attempt': effective_attempt,
+            'method': rec['method'],
+            'kind': rec.get('kind', 'stall_retry'),
+            'first_failure_reason': (
+                rec['first_pass']['first_failure_reason']
+                if rec.get('kind') == 'in_shard_retry' and isinstance(rec.get('first_pass'), dict)
+                else rec.get('first_failure_reason', '')
+            ),
+            'stall_retry': rec,
+        }
+        for rec in records
+        if isinstance(rec, dict) and isinstance(rec.get('method'), str)
+    ]
+    if methods:
+        verdict_outcome = 'passed_on_stall_retry'
+    elif unattributed:
+        verdict_outcome = 'passed_on_shard_rerun_unattributed'
+    else:
+        verdict_outcome = 'clean_first_round'
     current_entry = {
         'source_sha': ident['source_sha'],
         'latest_run_id': run_id,
-        'latest_run_attempt': run_attempt,
+        'latest_run_attempt': effective_attempt,
         'workflow_sha': ident['workflow_sha'],
         'completed_at': now_utc,
         'proof_readable': True,
         'proof_error': None,
-        'verdict_outcome': 'passed_on_stall_retry' if retried_method else 'clean_first_round',
-        'retried_method': retried_method,
-        'retried_methods': [retried_method] if retried_method else [],
-        'stall_retry': stall_retry_payload,
-        'stall_retries': [{
-            'run_id': run_id,
-            'run_attempt': run_attempt,
-            'method': retried_method,
-            'stall_retry': stall_retry_payload,
-        }] if retried_method and stall_retry_payload else [],
+        'verdict_outcome': verdict_outcome,
+        'retried_method': first_retried,
+        'retried_methods': list(methods),
+        'unattributed_prior_failures': unattributed,
+        'stall_retry': stall_retry_payload if stall_retry_payload is not None else (records[0] if records else None),
+        'stall_retries': stall_retries_rows,
         'observed_runs': [{
             'run_id': run_id,
-            'run_attempt': run_attempt,
+            'run_attempt': effective_attempt,
             'conclusion': 'success',
             'created_at': now_utc,
         }],
@@ -1156,123 +1485,235 @@ def _build_rc_ledger_snapshot(
         history_error=history_error,
         current_candidate=current_entry,
     )
-    # Use the merged candidate's recurrence evaluation so an earlier passing run
-    # or attempt of this same SHA that retried a method is preserved cleanly.
     recurrence = ledger['candidates'][-1]['recurrence']
     ledger_dir = temp / 'gate-ledger'
     ledger_dir.mkdir(exist_ok=True)
     transport.save(ledger_dir / rc_ledger.LEDGER_FILENAME, ledger)
     ledger_entry = {
         'distinct_candidate_sha': ident['source_sha'],
-        'retried_method': retried_method,
+        'retried_method': first_retried,
         'retried_methods': ledger['candidates'][-1]['retried_methods'],
         'recurrence_status': recurrence['recurrence_status'],
         'flagged': recurrence['flagged'],
         'flagged_method': recurrence['flagged_method'],
+        'flagged_methods': recurrence.get('flagged_methods', []),
         'escalate_to': recurrence['escalate_to'],
         'previous_candidate_sha': recurrence['previous_candidate_sha'],
         'previous_retried_method': recurrence['previous_retried_method'],
+        'previous_retried_methods': recurrence.get('previous_retried_methods', []),
         'unknown_reason': recurrence['unknown_reason'],
-        'ledger_artifact': f'{rc_ledger.LEDGER_ARTIFACT_PREFIX}{ident["attempt"]}',
+        'ledger_artifact': f'{rc_ledger.LEDGER_ARTIFACT_PREFIX}{effective_attempt}',
         'retention_days': rc_ledger.LEDGER_RETENTION_DAYS,
         'read_command': rc_ledger.READ_COMMAND,
     }
     return ledger_entry, ledger
 
 
+def _load_and_validate_provenance(temp: Path, plan: dict) -> dict:
+    prov_path = temp / 'gate-provenance.json'
+    if not prov_path.is_file():
+        raise ValueError('Missing server-verified gate-provenance.json (run resolve-evidence first)')
+    prov = read_json(prov_path)
+    ident = plan['identity']
+    current_attempt = os.environ['GITHUB_RUN_ATTEMPT']
+    if (
+        prov.get('schema_version') != PROOF_SCHEMA_VERSION
+        or prov.get('repository') != ident['repository']
+        or prov.get('workflow_sha') != ident['workflow_sha']
+        or prov.get('source_sha') != ident['source_sha']
+        or prov.get('mode') != ident['mode']
+        or prov.get('run_id') != ident['run']
+        or prov.get('current_attempt') != current_attempt
+        or prov.get('build_attempt') != ident['attempt']
+        or prov.get('products_artifact_id') != os.environ['PRODUCTS_ID']
+        or type(prov.get('build_job_id')) is not int
+        or prov['build_job_id'] < 1
+    ):
+        raise ValueError('gate-provenance.json identity or build binding mismatch')
+    shards_map = prov.get('shards')
+    shard_count = len(plan['assignment']['shards'])
+    if not isinstance(shards_map, dict) or set(shards_map) != {str(i) for i in range(shard_count)}:
+        raise ValueError('gate-provenance.json missing exact shard provenance entries')
+    return prov
+
+
 def verdict(temp):
     # These inputs must be the scheduler's needs.<job>.result, never worker artifacts.
     if any(os.environ[k] != 'success' for k in ('BUILD_RESULT', 'SHARDS_RESULT')):
         raise ValueError('Producer and every worker must have succeeded in this run')
+    if (prepare_res := os.environ.get('PREPARE_RESULT')) is not None and prepare_res != 'success':
+        raise ValueError(f'Prepare job did not succeed ({prepare_res})')
+
     plan = load_plan(temp / 'gate-input/plan.json', mac=False, checkout_role='trusted')
     ident = plan['identity']
-    is_rc = ident['mode'] == 'rc'
-    adjudicate_result = os.environ.get('ADJUDICATE_RESULT')
-    retry_needed_env = os.environ.get('RETRY_NEEDED')
-    retry_result = os.environ.get('RETRY_RESULT')
-    if adjudicate_result is not None and adjudicate_result != 'success':
-        raise ValueError(f'Adjudicator job did not succeed ({adjudicate_result})')
-    if retry_needed_env not in (None, 'false', 'true'):
-        raise ValueError(f'Invalid RETRY_NEEDED value: {retry_needed_env!r}')
-    if retry_needed_env == 'true' and not is_rc:
-        raise ValueError('Isolated stall-retry is authorized only for RC mode')
+    mode = ident['mode']
+    is_rc = mode == 'rc'
+    is_drill = mode == RC_DRILL_MODE
+    is_rc_like = mode in RC_LIKE_MODES
+    current_attempt = os.environ['GITHUB_RUN_ATTEMPT']
 
     root = temp / 'gate-evidence'
     shards = plan['assignment']['shards']
-    if is_rc and retry_needed_env == 'true':
-        if retry_result != 'success':
-            raise ValueError(f'Authorized isolated stall-retry did not succeed ({retry_result})')
-        candidate, outcomes = adjudicate_first_round(plan, root)
-        if candidate is None:
-            raise ValueError('RETRY_NEEDED=true but no first-round stall failure exists in shard evidence')
-        retry_plan_sha = os.environ['RETRY_PLAN_SHA']
-        retry_plan = load_retry_plan(plan, temp / 'gate-retry-plan/stall-retry-plan.json', retry_plan_sha)
-        if (
-            retry_plan['shard_index'] != candidate['shard_index']
-            or retry_plan['target'] != candidate['target']
-            or retry_plan['method'] != candidate['method']
-            or retry_plan['first_round'] != candidate['first_round']
-        ):
-            raise ValueError('Stall-retry plan does not match independently adjudicated first-round evidence')
-        launches = candidate['first_round'].get('launch_durations_s')
-        if not isinstance(launches, list) or not launches or any(
-            not isinstance(item, dict) or item.get('process') not in {'GPU', 'WebContent'}
-            for item in launches
-        ):
-            raise ValueError('Stall-retry verdict requires non-empty qualified GPU/WebContent structured launch evidence')
-        retry_info = verify_retry_evidence(
-            plan, retry_plan, temp / 'gate-retry-evidence', retry_plan_sha=retry_plan_sha,
-        )
-        if retry_info['report_sha256'] == candidate['first_round']['report_sha256']:
-            raise ValueError('Isolated stall-retry report digest duplicates first-round report digest')
-        outcomes[candidate['method']] = 'Passed'
-        stall_retry_payload = {
-            'status': 'passed_on_stall_retry',
-            'method': candidate['method'],
-            'display_name': candidate['display_name'],
-            'shard_index': candidate['shard_index'],
-            'target': candidate['target'],
-            'first_round': candidate['first_round'],
-            'retry': retry_info,
-        }
-    else:
-        if retry_result is not None and retry_result != 'skipped':
-            raise ValueError(f'Unexpected gate-stall-retry result when no retry authorized: {retry_result}')
-        if (temp / 'gate-retry-evidence').exists():
-            raise ValueError('Unexpected isolated stall-retry evidence when no retry was authorized')
-        if {p.name for p in root.iterdir()} != {str(i) for i in range(len(shards))}:
-            raise ValueError('Missing, duplicate or extraneous shard evidence')
-        outcomes = {}
+    if {p.name for p in root.iterdir()} != {str(i) for i in range(len(shards))}:
+        raise ValueError('Missing, duplicate or extraneous shard evidence')
+
+    if not is_rc_like:
+        # optional-pr mode: single-attempt, zero retries, schema v1.
+        outcomes: dict[str, str] = {}
         for index in range(len(shards)):
-            _stalled, shard_outcomes = verify_worker(plan, index, root / str(index), allow_rc_stall=False)
+            shard_retries, shard_outcomes = verify_worker(
+                plan, index, root / str(index), shard_attempt=current_attempt,
+            )
+            if shard_retries:
+                raise ValueError(f'Shard {index}: retries are forbidden in mode {mode!r}')
             if outcomes.keys() & shard_outcomes.keys():
                 raise ValueError(f'Shard {index}: duplicate method across shards')
             outcomes.update(shard_outcomes)
-        stall_retry_payload = None
+        expected_methods = set(sum(shards, []))
+        if set(outcomes) != expected_methods or any(state != 'Passed' for state in outcomes.values()):
+            raise ValueError('Final merged method outcomes do not show every assigned method Passed with zero skips')
+        assigned_count = sum(map(len, shards))
+        retired = list(plan['assignment']['retired'])
+        proof = {
+            'schema_version': OPTIONAL_PR_PROOF_SCHEMA_VERSION,
+            'repository': ident['repository'],
+            'workflow_path': ident['workflow_path'],
+            'workflow_ref': ident['workflow_ref'],
+            'workflow_sha': ident['workflow_sha'],
+            'event': ident['event'],
+            'run_id': ident['run'],
+            'run_attempt': current_attempt,
+            'mode': mode,
+            'source_sha': ident['source_sha'],
+            'verdict_job': MODE_VERDICT_JOBS[mode],
+            'plan_sha': os.environ['PLAN_SHA'],
+            'products_sha': plan['products'],
+            'products_id': os.environ['PRODUCTS_ID'],
+            'shard_count': len(shards),
+            'shards': list(range(len(shards))),
+            'rc_candidate_count': plan['assignment']['rc_candidate_count'],
+            'rc_set_sha256': plan['assignment']['rc_set_sha256'],
+            'dormant_set_sha256': plan['assignment']['dormant_set_sha256'],
+            'assigned_count': assigned_count,
+            'passed_count': assigned_count,
+            'skipped_count': 0,
+            'retired': retired,
+        }
+        proof_dir = temp / 'gate-proof'
+        proof_dir.mkdir(exist_ok=True)
+        transport.save(proof_dir / 'candidate-proof.json', proof)
+        print(
+            f'{assigned_count} assigned XCTest methods passed across {len(shards)} shards '
+            f'(mode={mode}, source_sha={ident["source_sha"]}, retired={len(retired)})'
+        )
+        return proof
+
+    # RC and non-publishable rc-drill: schema v2 with cross-attempt provenance and in-shard 1x retry.
+    prov = _load_and_validate_provenance(temp, plan)
+    outcomes = {}
+    retry_records: list[dict] = []
+    unattributed_prior_failures: list[dict] = []
+    shard_provenance: list[dict] = []
+    for index in range(len(shards)):
+        sp = prov['shards'][str(index)]
+        p_att = sp['producing_attempt']
+        shard_retries, shard_outcomes = verify_worker(
+            plan, index, root / str(index), shard_attempt=str(p_att),
+        )
+        if outcomes.keys() & shard_outcomes.keys():
+            raise ValueError(f'Shard {index}: duplicate method across shards')
+        outcomes.update(shard_outcomes)
+        retry_records.extend(shard_retries)
+
+        prior_attempts = list(sp.get('prior_attempts', []))
+        for prior in prior_attempts:
+            prior_att = prior.get('attempt')
+            prior_conclusion = prior.get('conclusion')
+            added_prior_methods = 0
+            for fm in prior.get('failed_methods', []):
+                m = fm.get('method')
+                reason = fm.get('first_failure_reason') or f'failed in shard {index} attempt {prior_att}'
+                if isinstance(m, str) and m in shard_outcomes:
+                    retry_records.append({
+                        'kind': 'shard_rerun',
+                        'shard_index': index,
+                        'shard_attempt': str(p_att),
+                        'first_failed_attempt': prior_att,
+                        'recovered_attempt': p_att,
+                        'target': m.split('/', 1)[0],
+                        'method': m,
+                        'first_failure_reason': reason,
+                    })
+                    added_prior_methods += 1
+            if prior_conclusion not in {'success', 'skipped'} and added_prior_methods == 0:
+                unattributed_prior_failures.append({
+                    'kind': 'shard_rerun_unattributed',
+                    'shard_index': index,
+                    'first_failed_attempt': prior_att,
+                    'recovered_attempt': p_att,
+                    'job_id': prior.get('job_id'),
+                    'conclusion': prior_conclusion or 'unknown',
+                    'evidence_available': bool(prior.get('evidence_available', False)),
+                    'reason': (
+                        f'shard {index} attempt {prior_att} concluded {prior_conclusion or "unknown"} '
+                        'without attributable Failed test-case evidence'
+                    ),
+                })
+
+        shard_provenance.append({
+            'shard_index': index,
+            'producing_attempt': p_att,
+            'producing_job_id': sp['producing_job_id'],
+            'cloned_from_attempt': sp.get('cloned_from_attempt'),
+            'evidence_artifact_id': sp['evidence_artifact_id'],
+            'evidence_artifact_name': sp['evidence_artifact_name'],
+            'methods': sorted(shard_outcomes),
+            'outcomes': {m: shard_outcomes[m] for m in sorted(shard_outcomes)},
+            'prior_attempts': prior_attempts,
+        })
 
     expected_methods = set(sum(shards, []))
     if set(outcomes) != expected_methods or any(state != 'Passed' for state in outcomes.values()):
         raise ValueError('Final merged method outcomes do not show every assigned method Passed with zero skips')
 
+    retried_methods = sorted({rec['method'] for rec in retry_records})
+    distinct_shard_attempts = {sp['producing_attempt'] for sp in shard_provenance}
+    had_prior_attempt_failures = any(
+        p.get('conclusion') not in {'success', 'skipped'}
+        for sp in shard_provenance
+        for p in sp['prior_attempts']
+    )
+    mixed_attempt = (
+        len(distinct_shard_attempts) > 1
+        or had_prior_attempt_failures
+        or str(prov['build_attempt']) != current_attempt
+    )
+
     assigned_count = sum(map(len, shards))
     retired = list(plan['assignment']['retired'])
-    proof = {
+    proof: dict = {
         'schema_version': PROOF_SCHEMA_VERSION,
+        'publishable_rc_proof': is_rc,
         'repository': ident['repository'],
         'workflow_path': ident['workflow_path'],
         'workflow_ref': ident['workflow_ref'],
         'workflow_sha': ident['workflow_sha'],
         'event': ident['event'],
         'run_id': ident['run'],
-        'run_attempt': ident['attempt'],
-        'mode': ident['mode'],
+        'run_attempt': current_attempt,
+        'build_attempt': str(prov['build_attempt']),
+        'build_job_id': prov['build_job_id'],
+        'mode': mode,
         'source_sha': ident['source_sha'],
-        'verdict_job': MODE_VERDICT_JOBS[ident['mode']],
+        'verdict_job': MODE_VERDICT_JOBS[mode],
         'plan_sha': os.environ['PLAN_SHA'],
         'products_sha': plan['products'],
         'products_id': os.environ['PRODUCTS_ID'],
         'shard_count': len(shards),
         'shards': list(range(len(shards))),
+        'shard_provenance': shard_provenance,
+        'mixed_attempt': mixed_attempt,
+        'had_prior_attempt_failures': had_prior_attempt_failures,
         'rc_candidate_count': plan['assignment']['rc_candidate_count'],
         'rc_set_sha256': plan['assignment']['rc_set_sha256'],
         'dormant_set_sha256': plan['assignment']['dormant_set_sha256'],
@@ -1280,46 +1721,98 @@ def verdict(temp):
         'passed_count': assigned_count,
         'skipped_count': 0,
         'retired': retired,
+        'passed_on_retry': bool(retry_records) or bool(unattributed_prior_failures),
+        'retried_methods': retried_methods,
+        'retry_records': retry_records,
+        'unattributed_prior_failures': unattributed_prior_failures,
     }
-    ledger_doc: dict | None = None
-    if is_rc:
-        ledger_entry, ledger_doc = _build_rc_ledger_snapshot(
-            ident=ident, stall_retry_payload=stall_retry_payload, temp=temp,
-        )
-        proof['passed_on_stall_retry'] = stall_retry_payload is not None
-        proof['stall_retry'] = stall_retry_payload
-        proof['stall_ledger_entry'] = ledger_entry
 
+    if is_drill:
+        # Explicit self-check: confirm the real RC consumer rejects this diagnostic drill proof.
+        rejected_reason = ''
+        try:
+            candidate_proof._validate_proof_payload(
+                proof,
+                repository=ident['repository'],
+                run_id=int(ident['run']),
+                run_attempt=int(current_attempt),
+                workflow_sha=ident['workflow_sha'],
+                event=ident['event'],
+                source_sha=ident['source_sha'],
+                expected_rc_count=plan['assignment']['rc_candidate_count'],
+                expected_rc_set_sha256=plan['assignment']['rc_set_sha256'],
+            )
+        except candidate_proof.IosCandidateProofError as exc:
+            rejected_reason = str(exc)
+        if not rejected_reason:
+            raise ValueError('CRITICAL: RC consumer failed to reject non-publishable rc-drill proof!')
+        proof['consumer_rejection_verified'] = True
+        proof['consumer_rejection_reason'] = rejected_reason
+        drill_dir = temp / 'gate-drill-proof'
+        drill_dir.mkdir(exist_ok=True)
+        transport.save(drill_dir / 'drill-proof.json', proof)
+        per_shard = ', '.join(f's{sp["shard_index"]}=a{sp["producing_attempt"]}' for sp in shard_provenance)
+        print(
+            f'NON-PUBLISHABLE rc-drill completed ({assigned_count} methods passed; build=a{prov["build_attempt"]}; '
+            f'{per_shard}; retried={len(retried_methods)}; consumer_rejected={rejected_reason})'
+        )
+        if summary := os.environ.get('GITHUB_STEP_SUMMARY'):
+            with open(summary, 'a', encoding='utf-8') as handle:
+                handle.write('### NON-PUBLISHABLE iOS Gate Drill Verdict (`mode=rc-drill`)\n\n')
+                handle.write(f'- **Publishable RC proof**: `false` (consumer rejected: `{rejected_reason}`)\n')
+                handle.write(f'- **Build attempt**: `{prov["build_attempt"]}` (`products_id={os.environ["PRODUCTS_ID"]}`)\n')
+                handle.write(f'- **Shard producing attempts**: `{per_shard}`\n')
+                for rec in retry_records:
+                    reason = (
+                        rec['first_pass']['first_failure_reason']
+                        if rec['kind'] == 'in_shard_retry'
+                        else rec['first_failure_reason']
+                    )
+                    handle.write(
+                        f'- **Retried method** (`{rec["kind"]}`): `{rec["method"]}` '
+                        f'(shard `{rec["shard_index"]}`, attempt `{rec["shard_attempt"]}`) — `{reason}`\n'
+                    )
+        return proof
+
+    # Real RC mode: update rolling ledger and write publishable candidate-proof.json.
+    ledger_entry, ledger_doc = _build_rc_ledger_snapshot(
+        ident=ident,
+        current_attempt=int(current_attempt),
+        retry_records=retry_records,
+        retried_methods=retried_methods,
+        unattributed_prior_failures=unattributed_prior_failures,
+        temp=temp,
+    )
+    proof['stall_ledger_entry'] = ledger_entry
     proof_dir = temp / 'gate-proof'
     proof_dir.mkdir(exist_ok=True)
     transport.save(proof_dir / 'candidate-proof.json', proof)
-    if stall_retry_payload is not None:
-        first_round = stall_retry_payload['first_round']
-        durations = ', '.join(
-            f"{d['process']} {d['seconds']:.1f}s ({d['timing']})"
-            for d in first_round['launch_durations_s']
-        )
-        detail = '; '.join(first_round['stalls'])
+
+    per_shard = ', '.join(f's{sp["shard_index"]}=a{sp["producing_attempt"]}' for sp in shard_provenance)
+    if retry_records or unattributed_prior_failures:
+        detail_parts = [
+            f'{rec["method"]} ({rec["kind"]}, shard {rec["shard_index"]} a{rec["shard_attempt"]}: '
+            f'{rec["first_pass"]["first_failure_reason"] if rec["kind"] == "in_shard_retry" else rec["first_failure_reason"]})'
+            for rec in retry_records
+        ]
+        for u in unattributed_prior_failures:
+            detail_parts.append(u['reason'])
+        details = '; '.join(detail_parts)
         print(
             f'{assigned_count} assigned XCTest methods passed across {len(shards)} shards '
-            f'(1 test passed on a stall-retry: {stall_retry_payload["method"]}; {detail}; '
-            f'launches: {durations or "none"}; mode={ident["mode"]}, source_sha={ident["source_sha"]}, '
-            f'retired={len(retired)})'
+            f'({len(retried_methods)} named retried, {len(unattributed_prior_failures)} unattributed rerun: {details}; '
+            f'build=a{prov["build_attempt"]}; {per_shard}; '
+            f'mode={mode}, source_sha={ident["source_sha"]}, retired={len(retired)})'
         )
-        print(
-            f'::warning title=iOS RC passed on a stall-retry::1 test passed on a stall-retry: '
-            f'{stall_retry_payload["method"]} ({detail})'
-        )
-        print(f'Raw stall evidence lines for {stall_retry_payload["method"]}:')
-        for line in first_round['evidence_lines']:
-            print(f'  {line}')
-        ledger_entry = proof['stall_ledger_entry']
+        print(f'::warning title=iOS RC passed with retry::{details}')
         if ledger_entry['flagged']:
+            flagged_names = ', '.join(ledger_entry.get('flagged_methods') or [ledger_entry['flagged_method']])
             print(
-                f'::warning title=Consecutive RC stall-retry recurrence::FLAGGED '
-                f'{ledger_entry["flagged_method"]} needed stall-retry in 2 consecutive RC candidates '
+                f'::warning title=Consecutive RC retry recurrence::FLAGGED [{flagged_names}] '
+                f'needed retry in 2 consecutive RC candidates '
                 f'({ledger_entry["previous_candidate_sha"][:12]} -> {ident["source_sha"][:12]}); '
-                f'escalate to iOS lead {ledger_entry["escalate_to"]}'
+                f'escalate to iOS lead {ledger_entry["escalate_to"]} '
+                '(fix or explicitly bound with verification before 3rd candidate)'
             )
         elif str(ledger_entry['recurrence_status']).startswith('unknown_'):
             print(
@@ -1327,21 +1820,48 @@ def verdict(temp):
                 f'({ledger_entry["unknown_reason"]}; never treated as no recurrence)'
             )
     else:
+        mixed_note = f' (mixed-attempt: build=a{prov["build_attempt"]}, {per_shard})' if mixed_attempt else ''
         print(
-            f'{assigned_count} assigned XCTest methods passed across {len(shards)} shards '
-            f'(mode={ident["mode"]}, source_sha={ident["source_sha"]}, retired={len(retired)})'
+            f'{assigned_count} assigned XCTest methods passed across {len(shards)} shards{mixed_note} '
+            f'(mode={mode}, source_sha={ident["source_sha"]}, retired={len(retired)})'
         )
+        if ledger_entry['flagged']:
+            flagged_names = ', '.join(ledger_entry.get('flagged_methods') or [ledger_entry['flagged_method']])
+            print(
+                f'::warning title=Consecutive RC retry recurrence::FLAGGED [{flagged_names}] '
+                f'needed retry in 2 consecutive RC candidates '
+                f'({ledger_entry["previous_candidate_sha"][:12]} -> {ident["source_sha"][:12]}); '
+                f'escalate to iOS lead {ledger_entry["escalate_to"]} '
+                '(fix or explicitly bound with verification before 3rd candidate)'
+            )
+        elif str(ledger_entry['recurrence_status']).startswith('unknown_'):
+            print(
+                f'Ledger recurrence status: {ledger_entry["recurrence_status"]} '
+                f'({ledger_entry["unknown_reason"]}; never treated as no recurrence)'
+            )
     if retired:
         print(f'Retired methods explicitly excluded (not counted as passed): {", ".join(retired)}')
     if summary := os.environ.get('GITHUB_STEP_SUMMARY'):
         with open(summary, 'a', encoding='utf-8') as handle:
-            if stall_retry_payload is not None:
-                first_round = stall_retry_payload['first_round']
-                handle.write('### iOS RC Gate Verdict: Passed on a stall-retry\n\n')
-                handle.write(f'- **1 test passed on a stall-retry**: `{stall_retry_payload["method"]}` (shard `{stall_retry_payload["shard_index"]}`)\n')
-                handle.write(f'- **Stalls**: {"; ".join(first_round["stalls"])}\n')
-                for line in first_round['evidence_lines']:
-                    handle.write(f'  - `{line}`\n')
+            if retry_records or mixed_attempt:
+                heading = (
+                    '### iOS RC Gate Verdict: Passed with In-Shard/Cross-Attempt Retry'
+                    if retry_records
+                    else '### iOS RC Gate Verdict: Passed (Mixed-Attempt Shard Rerun)'
+                )
+                handle.write(f'{heading}\n\n')
+                handle.write(f'- **Build attempt**: `{prov["build_attempt"]}` (`products_id={os.environ["PRODUCTS_ID"]}`)\n')
+                handle.write(f'- **Shard producing attempts**: `{per_shard}`\n')
+                for rec in retry_records:
+                    reason = (
+                        rec['first_pass']['first_failure_reason']
+                        if rec['kind'] == 'in_shard_retry'
+                        else rec['first_failure_reason']
+                    )
+                    handle.write(
+                        f'- **Retried method** (`{rec["kind"]}`): `{rec["method"]}` '
+                        f'(shard `{rec["shard_index"]}`, attempt `{rec["shard_attempt"]}`) — `{reason}`\n'
+                    )
                 handle.write('\n')
             if ledger_doc is not None:
                 handle.write(rc_ledger.format_markdown(ledger_doc))
@@ -1354,8 +1874,7 @@ def main():
     commands.add_parser('prepare')
     commands.add_parser('shard-node').add_argument('shard', type=int)
     commands.add_parser('collect').add_argument('shard', type=int)
-    commands.add_parser('adjudicate')
-    commands.add_parser('retry')
+    commands.add_parser('resolve-evidence')
     commands.add_parser('verdict')
     args = parser.parse_args()
     temp = Path(os.environ['RUNNER_TEMP'])
@@ -1365,10 +1884,8 @@ def main():
         shard_node_mode(temp, args.shard)
     elif args.command == 'prepare':
         prepare(temp)
-    elif args.command == 'adjudicate':
-        adjudicate(temp)
-    elif args.command == 'retry':
-        retry(temp)
+    elif args.command == 'resolve-evidence':
+        resolve_evidence(temp)
     else:
         verdict(temp)
 

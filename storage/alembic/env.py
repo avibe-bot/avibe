@@ -36,17 +36,40 @@ def run_migrations_offline() -> None:
 def run_migrations_online() -> None:
     from core import device_channel_release
 
-    guard = None
+    guard = binding = None
     if device_channel_release.SHIPS_V1:
+        from pathlib import Path
+        from sqlalchemy.engine import make_url
+        from storage.db import RegistryBinding, bind_registry_engine
+        from storage.migrations import IncompatibleDatabaseRevisionError
         from vibe.device_cutover_handoff import alembic_guard
 
-        guard = alembic_guard(config.get_main_option('sqlalchemy.url'))
+        raw = config.get_main_option('sqlalchemy.url')
+        # Preserve the issuer's typed refusal of a redirected guarded run.
+        # This checks authority; it does not open the SQLite target.
+        guard = alembic_guard(raw)
+        selected = config.attributes.get('device_registry_open')
+        if selected is not None:
+            expected_url, binding = selected
+            if raw != expected_url:
+                raise IncompatibleDatabaseRevisionError('Registry URL changed after migration configuration')
+            binding.check()
+        else:
+            url = make_url(raw)
+            if (url.drivername not in ('sqlite', 'sqlite+pysqlite') or url.query
+                    or url.host or url.username or url.password or url.port is not None
+                    or (url.database or '').startswith('file:')):
+                raise IncompatibleDatabaseRevisionError('Unsupported Alembic registry URL')
+            if url.database not in (None, '', ':memory:'):
+                binding = RegistryBinding(Path(url.database))
     connectable = engine_from_config(
         config.get_section(config.config_ini_section, {}),
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
         **({'creator': guard.connect_registry} if guard is not None else {}),
     )
+    if binding is not None and guard is None:
+        bind_registry_engine(connectable, binding, allow_create=True)
     if guard is not None:
         # The revision returns before Alembic stamps and commits. Revalidate
         # the same driver at the outer commit, not on a later pooled checkout.
@@ -148,9 +171,15 @@ def run_migrations_online() -> None:
             # The release-graph guard drives historical version_locations with
             # today's env.py. A historical head must not require today's new
             # columns; only the actual installed head owns this schema check.
-            if heads == set(script.get_heads()) == set(ScriptDirectory.from_config(alembic_config()).get_heads()):
+            from storage.device_migration_target import device_boundary
+
+            installed_graph = set(ScriptDirectory.from_config(alembic_config()).get_heads()) == set(script.get_heads())
+            boundary = device_boundary(script) if installed_graph else None
+            at_parent_target = (boundary is not None and heads == {boundary.down_revision}
+                                and context.get_revision_argument() == boundary.down_revision)
+            if installed_graph and (heads == set(script.get_heads()) or at_parent_target):
                 require_supported_compatibility_epoch(epoch)
-                problem = _compatible_schema_problem(raw)
+                problem = _compatible_schema_problem(raw, script=script)
                 if problem:
                     raise RuntimeError(problem)
 

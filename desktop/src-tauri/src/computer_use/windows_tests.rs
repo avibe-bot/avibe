@@ -32,7 +32,7 @@ fn windows_requires_explicit_runtime_capability_not_legacy_schema_one() {
     let snapshot = include_bytes!("../../../cua-driver/tools-windows-v0.31.0.json");
     assert_eq!(
         lower_hex(&Sha256::digest(snapshot)),
-        "20bfe2c6c205c22e35465706736704f5f8effbab88a1e79357646f556d9a5cad"
+        "73bfd2054d93bbc57e8ee3a6bb99d5ddda0e25cc08a1d0713c5902eb599e9d15"
     );
 }
 

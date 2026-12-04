@@ -37,6 +37,53 @@ NODE = shutil.which("node")
 SDK_DIRECTORY = Path("vibe/computer_sdk").resolve()
 
 
+def test_invoke_menu_published_declaration_accepts_only_title_paths(tmp_path: Path) -> None:
+    """The published types must admit the documented call, beyond Node runtime tests."""
+    # Prefer the repository's existing compiler when installed; never download
+    # a compiler or add a dependency from this hermetic declaration consumer.
+    local_tsc = Path("ui/node_modules/typescript/bin/tsc").resolve()
+    if local_tsc.is_file() and NODE:
+        compiler = [NODE, str(local_tsc)]
+    elif installed_tsc := shutil.which("tsc"):
+        compiler = [installed_tsc]
+    else:
+        pytest.skip("TypeScript compiler is not installed")
+
+    package = json.loads((SDK_DIRECTORY / "package.json").read_text(encoding="utf-8"))
+    types_entry = package["types"]
+    declared = tmp_path / "sdk" / types_entry
+    declared.parent.mkdir(parents=True)
+    shutil.copyfile(SDK_DIRECTORY / types_entry, declared)
+    consumer = tmp_path / "consumer.ts"
+    consumer.write_text(
+        f'import type {{ WindowHandle, Effect }} from "./sdk/{types_entry}";\n'
+        "declare const window: WindowHandle;\n"
+        'const result: Promise<Effect> = window.invokeMenu(["File", "Save…"]);\n'
+        "void result;\n"
+        '// @ts-expect-error The path is an array, not one joined string.\n'
+        'window.invokeMenu("File > Save…");\n'
+        "// @ts-expect-error Every path segment must be a title string.\n"
+        'window.invokeMenu(["File", 42]);\n',
+        encoding="utf-8",
+    )
+    config = tmp_path / "tsconfig.json"
+    config.write_text(
+        json.dumps({
+            "compilerOptions": {
+                "strict": True, "noEmit": True, "types": [],
+                "target": "ES2022", "module": "ESNext", "moduleResolution": "Bundler",
+            },
+            "files": [consumer.name],
+        }),
+        encoding="utf-8",
+    )
+    checked = subprocess.run(
+        [*compiler, "--project", str(config)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert checked.returncode == 0, checked.stdout + checked.stderr
+
+
 def _result(payload: dict, *, is_error: bool = False, image: bool = False) -> dict:
     content: list[dict] = [
         {"type": "text", "text": "Structured content:\n" + json.dumps(payload)}
@@ -387,6 +434,17 @@ def _fake_controller(
                                 "route": "accessibility",
                             }
                         )
+                elif tool == "invoke_menu":
+                    if driver_refusal is not None:
+                        from core.computer_server import _fold_tool_result
+
+                        body = {"ok": False, "result": _fold_tool_result({"result": {
+                            "isError": True,
+                            "structuredContent": driver_refusal,
+                            "content": [],
+                        }}, tool_name=tool)}
+                    else:
+                        body = _result({"effect": "unverifiable", "route": "accessibility"})
                 elif tool in {"double_click", "press_key", "drag"}:
                     body = _result(
                         {
@@ -3199,6 +3257,92 @@ def _tool_requests(requests: list[dict]) -> list[tuple[str, dict]]:
         (request["payload"]["tool"], request["payload"]["arguments"])
         for request in requests
         if request["path"].endswith("/request")
+    ]
+
+
+@pytest.mark.parametrize("already_observed", [False, True])
+def test_sdk_invoke_menu_uses_one_fixed_window_command(tmp_path, already_observed):
+    """Menu dispatch uses the real handle transport, never element retries."""
+    payload, _server, requests = _run_node_script(tmp_path, """
+import { computer } from "@avibe/computer";
+export default async () => {
+  const app = await computer.app({ bundleId: "com.apple.mail" });
+  const window = await app.window({ title: "New Message" });
+""" + ("  await window.observe();\n" if already_observed else "") + """
+  const result = await window.invokeMenu(["File", "Save…"]);
+  return result.status;
+};
+""")
+    assert payload == {"ok": True, "result": "unverifiable"}
+    assert _tool_requests(requests) == [
+        ("list_apps", {}),
+        ("list_windows", {"pid": 41}),
+        ("get_window_state", {"pid": 41, "window_id": 9}),
+        ("invoke_menu", {"pid": 41, "window_id": 9, "path": ["File", "Save…"]}),
+    ]
+    invocation = next(r["payload"] for r in requests if r["payload"].get("tool") == "invoke_menu")
+    assert invocation["descriptor"] == {
+        "kind": "window", "pid": 41, "window_id": 9,
+        "app": {"kind": "app", "pid": 41, "bundle_id": "com.apple.mail", "name": None},
+    }
+
+
+@pytest.mark.parametrize("code", [
+    "menu_path_unavailable", "system_menu_unsupported", "menu_source_unproven",
+    "menu_context_changed", "observe_first", "stale_element_token", "unknown_tool",
+])
+@pytest.mark.parametrize("dispatched", [None, False])
+def test_sdk_invoke_menu_error_preserves_evidence_without_replay(tmp_path, code, dispatched):
+    """Folded driver errors retain uncertainty even after navigation began."""
+    attempts = 0 if dispatched is False else 1
+    diagnostics = {
+        "reason": "native_action_failed",
+        "failing_depth": 1,
+        "available_titles": ["Open…", "Save…"],
+        "list_complete": False,
+        "native_error": "AX error -25200",
+    }
+    envelope = {
+        "refusal": {"code": code, "message": "native menu path failed"},
+        "diagnostics": diagnostics,
+        "execution": {
+            "preparation_attempts": attempts, "navigation_attempts": attempts, "navigation_accepted": attempts,
+            "final_command_attempts": attempts, "final_command_accepted": 0,
+        },
+        "restoration": {
+            "prior_pid": 50, "prior_window_id": 12,
+            "exact_window_attempted": dispatched is None, "exact_window_ready": False,
+            "exact_window_error": "AX restore failed" if attempts else None,
+            "app_activation_attempted": dispatched is None, "app_activation_accepted": False,
+            "app_activation_error": None,
+        },
+        "status": "refused" if dispatched is False else "unconfirmed",
+    }
+    if dispatched is False:
+        envelope["dispatched"] = False
+    payload, _server, requests = _run_node_script(tmp_path, """
+import { computer } from "@avibe/computer";
+export default async () => {
+  const app = await computer.app({ bundleId: "com.apple.mail" });
+  const window = await app.window({ title: "New Message" });
+  try {
+    await window.invokeMenu(["File", "Missing"]);
+  } catch (error) {
+    return { code: error.code, params: error.params, ambiguous: error.ambiguous };
+  }
+  throw new Error("Expected refusal");
+};
+""", driver_refusal=envelope)
+    result = payload["result"]
+    assert result["code"] == code
+    assert result["params"]["diagnostics"] == diagnostics
+    assert result["params"]["execution"] == envelope["execution"]
+    assert result["params"]["restoration"] == envelope["restoration"]
+    assert result["params"]["status"] == envelope["status"]
+    assert "effect" not in result["params"]
+    assert result["ambiguous"] is (dispatched is None)
+    assert [tool for tool, _ in _tool_requests(requests)] == [
+        "list_apps", "list_windows", "get_window_state", "invoke_menu",
     ]
 
 

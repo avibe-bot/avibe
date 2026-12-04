@@ -18,12 +18,15 @@ from __future__ import annotations
 
 import contextlib
 import json
+import ntpath
 import os
 import shutil
 import socket
 import subprocess
 import sys
+import sysconfig
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -34,7 +37,7 @@ from typing import Any, Iterator, Mapping
 import psutil
 import pytest
 
-pytestmark = pytest.mark.e2e_service
+from tests.e2e import windows_install_observation as win_observation
 
 _MOCK_UPSTREAM = Path(__file__).resolve().parent / "drivers" / "mock_llm_upstream.py"
 _BACKEND_CATALOG = Path(__file__).resolve().parents[2] / "vibe" / "data" / "backend_models.json"
@@ -458,6 +461,256 @@ def _turn(service: _Service, agent: str) -> dict[str, Any]:
     return json.loads(result.stdout)["run"]
 
 
+# Process arguments can contain arbitrary credentials (including in URLs, script
+# bodies and positionals). Emit known literal words only; never trim and echo a secret.
+_INSTALL_WORDS = frozenset({
+    'python.exe', 'pythonw.exe', 'pytest', 'pip', '-m', '-c', 'install', 'vibe',
+    'vibe.log_sink', 'vibe.ui_server', 'service_main.py', '--max-bytes', '--retain-bytes',
+    'pwsh.exe', 'powershell.exe', 'cmd.exe', 'vibe.exe', 'node.exe', 'runner.worker.exe',
+    'ui_stdout.log', 'ui_stderr.log', 'service_stdout.log', 'service_stderr.log',
+})
+
+
+def _install_argv(argv):
+    if argv is None:
+        return '<unreadable>'
+    words = [ntpath.basename(arg).lower() for arg in argv[:24]]
+    return [word if word in _INSTALL_WORDS else '<redacted>' for word in words] + (
+        ['<more>'] if len(argv) > 24 else []
+    )
+
+
+def test_install_diagnostic_redacts_untrusted_arguments():
+    secrets = ['--token', 'short', '--api-key=private', 'https://u:pw@host', 'vibe.secret',
+               'print("private")', 'a' * 2048, 'vibe\n::warning::private']
+    assert win_observation.name_label('private window title: secret') == '<redacted>'
+    assert win_observation.name_label('MsMpEng.exe') == 'msmpeng.exe'
+    assert _install_argv(['python.exe', '-m', 'vibe.log_sink', *secrets]) == [
+        'python.exe', '-m', 'vibe.log_sink', *(['<redacted>'] * len(secrets)),
+    ]
+
+
+def test_install_census_failure_keeps_only_labels_and_no_extra_install(monkeypatch, tmp_path, capsys):
+    package = tmp_path / 'site-packages' / 'vibe'
+    roots = win_observation.path_roots(package, tmp_path / 'home')
+    seen = threading.Event()
+
+    class Process:
+        pid = 123
+
+        def as_dict(self, *, attrs):
+            assert 'cmdline' not in attrs and 'environ' not in attrs
+            return dict(name='private-title-or-key', cwd=str(package / 'private-directory'), ppid=10, create_time=7)
+
+    def processes():
+        yield Process()
+        seen.set()
+
+    monkeypatch.setattr(psutil, 'process_iter', processes)
+    with pytest.raises(RuntimeError, match='original failure'):
+        with win_observation.sample_pip(roots):
+            assert seen.wait(2)
+            raise RuntimeError('original failure')
+    output = capsys.readouterr().out
+    assert '[123, 10, 7, "<redacted>", "package"]' in output
+    assert 'during-pip' in output and 'private-' not in output
+
+
+def _install_snapshot(package, home, rows, census, deadline):
+    roots = [(package, 'site-packages/vibe'), (package.with_name('~ibe'), 'site-packages/~ibe'),
+             (home, 'test-home'), (Path.cwd(), 'checkout'), (package.parent, 'site-packages')]
+    selected = []
+    # Collect identity and cwd first: one slow open-file lookup must not hide a
+    # short-lived sink whose working directory we could already have observed.
+    wide_roots = win_observation.path_roots(package, home)
+    for proc in psutil.process_iter(['exe', 'cmdline', 'cwd', 'name', 'ppid', 'create_time']):
+        if time.monotonic() >= deadline:
+            return False
+        info = proc.info
+        census.append(win_observation.process_row(proc.pid, info, wide_roots))
+        argv, exe = info['cmdline'], info['exe']
+        if Path(exe or '') != Path(sys.executable) and not any('vibe' in s.lower() for s in argv or []):
+            continue
+        try:
+            cwd = Path(info['cwd']) if info['cwd'] else None
+            # Only log known path roots, not arbitrary path components or filenames.
+            label = next((name if cwd == root else name + '/<redacted>' for root, name in roots
+                          if cwd and cwd.is_relative_to(root)), '<other>' if cwd else '<unreadable>')
+            hits = ['cwd'] if cwd and any(cwd.is_relative_to(root) for root, _ in roots[:2]) else []
+            unknown = [] if cwd else ['cwd']
+            rows.append(dict(pid=proc.pid, ppid=info['ppid'], created=info['create_time'],
+                             exe=_install_argv([info['name'] or ''])[0], argv=_install_argv(argv),
+                             cwd=label, package_hits=hits, unreadable=[*unknown, 'not scanned']))
+            selected.append((len(rows) - 1, proc, hits, unknown))
+        except psutil.NoSuchProcess:
+            continue
+    for index, proc, hits, unknown in selected:
+        for field, read in [('mapped', proc.memory_maps), ('open', proc.open_files)]:
+            if time.monotonic() >= deadline:
+                return False
+            try:
+                if not proc.is_running():
+                    unknown.append('exited during scan')
+                    break
+                if any(Path(item.path).is_relative_to(root) for item in read() for root, _ in roots[:2]):
+                    hits = [*hits, field]
+            except psutil.NoSuchProcess:
+                unknown.append('exited during scan')
+                break
+            except (psutil.AccessDenied, OSError):
+                unknown.append(field)
+        rows[index] = dict(rows[index], package_hits=hits, unreadable=unknown)
+    return True
+
+
+def _observe_install(stopped, home, *, failure=False):
+    """Observe matching processes only; Windows file enumeration is best effort."""
+    package = Path(sysconfig.get_path('purelib')) / 'vibe'
+    deadline = (time.monotonic() if failure else stopped) + 2
+    while True:
+        rows, census, complete = [], [], []
+
+        # Windows handle enumeration itself can stall. The caller must still
+        # install at the deadline, not wait for process inspection or a clean result.
+        def scan(rows=rows, census=census, complete=complete):
+            try:
+                complete.append(_install_snapshot(package, home, rows, census, deadline))
+            except (psutil.Error, OSError, ValueError, RuntimeError):
+                complete.append(False)
+
+        worker = threading.Thread(target=scan, daemon=True)
+        worker.start()
+        worker.join(max(0, deadline - time.monotonic()))
+        finished = not worker.is_alive() and complete == [True]
+        snapshot = rows.copy()
+        elapsed = time.monotonic() - stopped
+        hits = any(row['package_hits'] for row in snapshot)
+        unknown = not finished or any(row['unreadable'] for row in snapshot)
+        print(f"install-observation {'failure' if failure else 'before'} +{elapsed:.3f}s "
+              f"complete={finished} rows={json.dumps(snapshot)}", flush=True)
+        all_rows = census.copy()
+        win_observation.print_rows(f"{'failure' if failure else 'before'} +{elapsed:.3f}s complete={finished}", all_rows)
+        hits |= any(row[-1] in ('package', 'package-stash') for row in all_rows)
+        left = deadline - time.monotonic()
+        if failure or (not hits and not unknown) or left <= 0:
+            measured = f'{elapsed:.3f}' if not hits and not unknown else 'not established'
+            print(f'install-observation seconds_to_no_observed_package_paths={measured}', flush=True)
+            return
+        time.sleep(min(0.1, left))
+
+
+@pytest.mark.e2e_service
+def test_published_3211_home_starts_restarts_and_answers_after_upgrade(tmp_path, capsys) -> None:
+    import sqlite3
+
+    if os.name != 'nt':
+        pytest.skip('installed Windows wheel upgrade')
+    wheel = Path(os.environ['AVIBE_ACCEPTANCE_WHEEL']).resolve(strict=True)
+    # This test replaces the installed package. Never run it against a developer's Python.
+    assert os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted'
+    assert Path(sys.executable).samefile(os.environ['AVIBE_CI_PYTHON'])
+    from packaging.utils import parse_wheel_filename
+    from packaging.version import Version
+
+    expected = parse_wheel_filename(wheel.name)[1]
+    service = _Service(tmp_path / 'home', _free_port())
+    service.env['HOME'] = str(service.home)
+
+    def installed_version():
+        return Version(service.python('-c', "from importlib.metadata import version; print(version('avibe-os'))").stdout.strip())
+
+    package = Path(sysconfig.get_path('purelib')) / 'vibe'
+    roots = win_observation.path_roots(package, service.home)
+
+    def install_candidate(*, observe=False):
+        for flags in (('--force-reinstall', '--no-deps'), ()):
+            with win_observation.sample_pip(roots) if observe else contextlib.nullcontext():
+                service.python('-m', 'pip', 'install', *flags, str(wheel))
+        assert installed_version() == expected
+
+    try:
+        service.python('-m', 'pip', 'install', '--only-binary=avibe-os', '--force-reinstall', '--no-deps', 'avibe-os==3.2.11')
+        service.python('-m', 'pip', 'install', 'avibe-os==3.2.11')
+        assert installed_version() == Version('3.2.11')
+        protection = win_observation.defender_status()
+        service.seed_config()
+        service.vibe('start', '--no-open-browser')
+        service.wait_ready()
+        service.vibe('stop')
+        stopped = time.monotonic()
+        assert not any(_process_is(entry) for entry in service._started)
+        # This workflow captures pytest output even on green; bypass capture only
+        # for our redacted table. Never retry pip or gate it on a clean snapshot.
+        with capsys.disabled():
+            win_observation.host_flags(package, protection)
+            _observe_install(stopped, service.home)
+        try:
+            with capsys.disabled():
+                install_candidate(observe=True)
+        except Exception as error:
+            with capsys.disabled():
+                query = threading.Thread(target=win_observation.restart_manager, args=(package,), daemon=True)
+                query.start()
+                _observe_install(stopped, service.home, failure=True)
+                query.join(5.5)
+                # Preserve the original pip error/traceback below. Do not echo
+                # unrestricted pip output or the version probe's stdout/stderr.
+                reason = ('WinError 32: sharing violation' if 'WinError 32' in str(error) else type(error).__name__)
+                try:
+                    version = service.vibe('--version', check=False, timeout=10).returncode
+                except (OSError, subprocess.TimeoutExpired) as probe_error:
+                    version = type(probe_error).__name__
+                print(f'install-observation install error={reason}; python -m vibe --version result={version}', flush=True)
+            raise
+        service.seed_packaged_archive()
+        service.vibe('start', '--no-open-browser')
+        service.wait_ready()
+        def running_generation():
+            lock = service.avibe_home / 'runtime' / 'service.lock'
+            record = json.loads(lock.read_text(encoding='utf-8'))
+            pid, token = record.get('pid'), record.get('start_token')
+            if record.get('phase') == 'running' and isinstance(pid, int) and pid > 0 and token:
+                return pid, token
+            return None
+
+        previous = _await(running_generation, what='the upgraded service lock', seconds=120)
+        service.vibe('restart')
+
+        def restarted():
+            current = running_generation()
+            return current if current and current[0] != previous[0] and current != previous else None
+
+        _await(restarted, what='a new service PID after restart', seconds=120)
+        service.wait_ready()
+        assert service.ok('GET', '/api/version')['device_channel'] == 1
+        registry = service.avibe_home / 'state' / 'vibe.sqlite'
+        with contextlib.closing(sqlite3.connect(registry.as_uri() + '?mode=ro', uri=True)) as db:
+            assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0107',)]
+            receipt, = db.execute("SELECT value_json FROM state_meta WHERE key='device.storage.cut.v1'").fetchone()
+            assert json.loads(receipt)['phase'] == 'paired'
+        with _upstream(protocol='openai_chat', models=[_CHAT_MODEL], required_api_key=_CHAT_KEY) as chat:
+            service.ok('POST', '/api/models/runtime/start', timeout=_ENGINE_START_SECONDS)
+            service.healthy_engine()
+            source = service.ok('POST', '/api/models/sources', {
+                'kind': 'api_key', 'vendor': 'custom', 'display_name': 'Upgrade Chat',
+                'base_url': f'{chat.url}/v1', 'key': _CHAT_KEY, 'protocol': 'openai_chat',
+            }, timeout=120)['source']
+            _route(service, 'vibey', _VIBEY_MODEL, source['id'], _CHAT_MODEL)
+            turn = _turn(service, 'vibey')
+            assert turn['status'] == 'succeeded' and _REPLY in (turn.get('result_text') or ''), turn
+            assert any(request['path'] == '/v1/chat/completions' for request in chat.requests())
+    except BaseException:
+        print(service.diagnostics())
+        raise
+    finally:
+        try:
+            service.stop()
+        finally:
+            service.close()
+            install_candidate()
+
+
+@pytest.mark.e2e_service
 def test_fresh_install_serves_vibey_and_claude_through_the_hub_and_reaps_an_orphaned_engine(tmp_path) -> None:
     """Scenario: MH-SERVICE-001 — the installed service, end to end from a fresh home."""
     home = Path(os.environ["HOME"])

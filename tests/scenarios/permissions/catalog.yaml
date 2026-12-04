@@ -291,9 +291,7 @@ scenarios:
     # Every case named for this row.
     test:
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_every_cli_command_declares_a_role_floor
-      - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_health_commands_answer_every_role_as_the_owner
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_health_commands_refuse_an_unproven_caller_before_health_work
-      - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_health_revoke_still_erases_offline
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_health_authority_failure_precedes_argparse
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_health_explicit_context_matches_current_binding_kind
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_health_admits_only_a_context_with_a_recognized_role

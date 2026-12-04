@@ -103,6 +103,7 @@ def test_current_startup_is_read_only_even_behind_migration_and_sqlite_writers(
     with closing(connect(ready_db)) as conn:
         plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + reads[0])]
     assert sum("SEARCH state_meta USING INDEX" in step for step in plan) == 6
+    assert sum("SEARCH state_meta USING COVERING INDEX" in step for step in plan) == 1  # cut key only
 
 
 def test_upgrade_retires_stale_provisions_once_without_callbacks(ready_db):
