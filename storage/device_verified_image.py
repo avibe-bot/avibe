@@ -27,7 +27,8 @@ def _refuse():
 def _fingerprint(info):
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_size:
         _refuse()
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    # A Windows path stat and a descriptor stat need not use the same clock for ctime.
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, (0 if os.name == 'nt' else info.st_ctime_ns)
 
 
 def _sha256(stream):
@@ -57,11 +58,18 @@ def open_verified_image(*, role: Literal['main', 'private'], expected_sha256: st
             flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0)
             image = resources.enter_context(os.fdopen(os.open(path, flags), 'rb'))
 
+            if os.name == 'nt':
+                from core.agent_core.tools.windows_files import change_time_ns
+                changed = change_time_ns(image.fileno())
+            else:
+                changed = None
+
             def check():
-                if _fingerprint(os.fstat(image.fileno())) != identity or _fingerprint(path.lstat()) != identity:
+                if (changed is not None and change_time_ns(image.fileno()) != changed
+                        or _fingerprint(os.fstat(image.fileno())) != identity or _fingerprint(path.lstat()) != identity):
                     _refuse()
 
-            key = role, expected_sha256, identity
+            key = role, expected_sha256, identity if changed is None else (*identity, changed)
             with _lock:
                 check()
                 if key not in _verified:

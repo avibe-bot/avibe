@@ -458,6 +458,88 @@ def _turn(service: _Service, agent: str) -> dict[str, Any]:
     return json.loads(result.stdout)["run"]
 
 
+def test_published_3211_home_starts_restarts_and_answers_after_upgrade(tmp_path) -> None:
+    import sqlite3
+
+    if os.name != 'nt':
+        pytest.skip('installed Windows wheel upgrade')
+    wheel = Path(os.environ['AVIBE_ACCEPTANCE_WHEEL']).resolve(strict=True)
+    # This test replaces the installed package. Never run it against a developer's Python.
+    assert os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted'
+    assert Path(sys.executable).samefile(os.environ['AVIBE_CI_PYTHON'])
+    from packaging.utils import parse_wheel_filename
+    from packaging.version import Version
+
+    expected = parse_wheel_filename(wheel.name)[1]
+    service = _Service(tmp_path / 'home', _free_port())
+    service.env['HOME'] = str(service.home)
+
+    def installed_version():
+        return Version(service.python('-c', "from importlib.metadata import version; print(version('avibe-os'))").stdout.strip())
+
+    def install_candidate():
+        service.python('-m', 'pip', 'install', '--force-reinstall', '--no-deps', str(wheel))
+        service.python('-m', 'pip', 'install', str(wheel))
+        assert installed_version() == expected
+
+    try:
+        service.python('-m', 'pip', 'install', '--only-binary=avibe-os', '--force-reinstall', '--no-deps', 'avibe-os==3.2.11')
+        service.python('-m', 'pip', 'install', 'avibe-os==3.2.11')
+        assert installed_version() == Version('3.2.11')
+        service.seed_config()
+        service.vibe('start', '--no-open-browser')
+        service.wait_ready()
+        service.vibe('stop')
+        assert not any(_process_is(entry) for entry in service._started)
+        install_candidate()
+        service.seed_packaged_archive()
+        service.vibe('start', '--no-open-browser')
+        service.wait_ready()
+        def running_generation():
+            lock = service.avibe_home / 'runtime' / 'service.lock'
+            record = json.loads(lock.read_text(encoding='utf-8'))
+            pid, token = record.get('pid'), record.get('start_token')
+            if record.get('phase') == 'running' and isinstance(pid, int) and pid > 0 and token:
+                return pid, token
+            return None
+
+        previous = _await(running_generation, what='the upgraded service lock', seconds=120)
+        service.vibe('restart')
+
+        def restarted():
+            current = running_generation()
+            return current if current and current[0] != previous[0] and current != previous else None
+
+        _await(restarted, what='a new service PID after restart', seconds=120)
+        service.wait_ready()
+        assert service.ok('GET', '/api/version')['device_channel'] == 1
+        registry = service.avibe_home / 'state' / 'vibe.sqlite'
+        with contextlib.closing(sqlite3.connect(registry.as_uri() + '?mode=ro', uri=True)) as db:
+            assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0107',)]
+            receipt, = db.execute("SELECT value_json FROM state_meta WHERE key='device.storage.cut.v1'").fetchone()
+            assert json.loads(receipt)['phase'] == 'paired'
+        with _upstream(protocol='openai_chat', models=[_CHAT_MODEL], required_api_key=_CHAT_KEY) as chat:
+            service.ok('POST', '/api/models/runtime/start', timeout=_ENGINE_START_SECONDS)
+            service.healthy_engine()
+            source = service.ok('POST', '/api/models/sources', {
+                'kind': 'api_key', 'vendor': 'custom', 'display_name': 'Upgrade Chat',
+                'base_url': f'{chat.url}/v1', 'key': _CHAT_KEY, 'protocol': 'openai_chat',
+            }, timeout=120)['source']
+            _route(service, 'vibey', _VIBEY_MODEL, source['id'], _CHAT_MODEL)
+            turn = _turn(service, 'vibey')
+            assert turn['status'] == 'succeeded' and _REPLY in (turn.get('result_text') or ''), turn
+            assert any(request['path'] == '/v1/chat/completions' for request in chat.requests())
+    except BaseException:
+        print(service.diagnostics())
+        raise
+    finally:
+        try:
+            service.stop()
+        finally:
+            service.close()
+            install_candidate()
+
+
 def test_fresh_install_serves_vibey_and_claude_through_the_hub_and_reaps_an_orphaned_engine(tmp_path) -> None:
     """Scenario: MH-SERVICE-001 — the installed service, end to end from a fresh home."""
     home = Path(os.environ["HOME"])

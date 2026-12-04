@@ -15,6 +15,20 @@ def image(path, value):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+@pytest.mark.parametrize('platform', ['nt', 'posix'])
+def test_path_and_handle_fingerprint_clocks(monkeypatch, platform):
+    from stat import S_IFREG
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(images, 'os', SimpleNamespace(name=platform))
+    fields = dict(st_mode=S_IFREG | 0o600, st_nlink=1, st_size=20, st_dev=2, st_ino=5,
+                  st_mtime_ns=100, st_ctime_ns=110)
+    path = images._fingerprint(SimpleNamespace(**fields))
+    for name in ('st_ctime_ns', 'st_size', 'st_dev', 'st_ino', 'st_mtime_ns'):
+        handle = images._fingerprint(SimpleNamespace(**{**fields, name: fields[name] + 1}))
+        assert (path == handle) == (platform == 'nt' and name == 'st_ctime_ns'), name
+
+
 def test_reader_reuses_only_the_verified_role_digest_and_identity(tmp_path, monkeypatch):
     path = tmp_path / 'quoted #1%.sqlite3'
     expected = image(path, 'original')

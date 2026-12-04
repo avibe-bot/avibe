@@ -80,6 +80,44 @@ def test_empty_move_or_guarded_start(tmp_path, monkeypatch, layout):
 
 
 @pytest.mark.no_sqlite_template
+def test_start_resumes_sealed_empty_move_after_image_refusal(tmp_path, monkeypatch):
+    import main
+    from storage import device_cutover as cut
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'home'))
+    config = V2Config.default()
+    config.save()
+    registry = paths.get_sqlite_state_path()
+
+    def start():
+        try:
+            with main._shipping_preparation() as prepare:
+                prepare(config)
+        finally:
+            if runtime.current_process_owns_service_instance():
+                runtime.release_service_instance_lock()
+
+    def refuse(**_):
+        raise cut.CutoverNotReady('Historical device evidence could not be verified.')
+
+    with monkeypatch.context() as broken:
+        broken.setattr(cut, 'open_verified_image', refuse)
+        with pytest.raises(cut.CutoverNotReady):
+            start()
+    with closing(sqlite3.connect(registry)) as db:
+        record = cut._phase(db)
+    assert record['phase'] == 'sealed' and record['empty_move'] and record['file'] is None
+    assert 'manifest' not in record and record['stage'].startswith('.pair-' + record['cut'] + '-')
+    mobile = registry.parent / 'mobile'
+    assert {p.name for p in (mobile / record['stage']).iterdir()} == {'main.sqlite3', 'manifest'}
+    assert (mobile / 'mobile.sqlite3' / record['cut']).is_file()
+    start()
+    assert handoff.cut_state() == 'paired'
+    with closing(sqlite3.connect(registry)) as db:
+        assert cut._phase(db)['cut'] == record['cut']
+
+
+@pytest.mark.no_sqlite_template
 @pytest.mark.parametrize('edge', ['interrupted-main', 'interrupted-sealed', 'late-health'])
 @pytest.mark.parametrize('retained', [False, True], ids=['exclusive', 'retained'])
 def test_empty_move_after_writer_commit(tmp_path, monkeypatch, edge, retained, tagged_device_seed):
