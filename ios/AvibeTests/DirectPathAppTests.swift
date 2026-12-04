@@ -9742,6 +9742,7 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
     }
 
     private var continuation: CheckedContinuation<Void, Error>?
+    private var deadline: WebKitReadiness.WallClockBound?
     private var navigation: WKNavigation?
     private weak var loadingWebView: WKWebView?
     weak var forwardingDelegate: WKNavigationDelegate?
@@ -9765,12 +9766,11 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
         guard continuation == nil else {
             throw LoadError.alreadyLoading
         }
-        let deadline = WebKitReadiness.pageLoadDeadline(page: webView) { [weak self] in
-            self?.finish(with: .failure($0))
-        }
-        defer { deadline.cancel() }
         try await withCheckedThrowingContinuation { continuation in
             self.continuation = continuation
+            deadline = WebKitReadiness.pageLoadDeadline(page: webView) { [weak self] in
+                self?.finish(with: .failure($0))
+            }
             loadingWebView = webView
             navigation = webView.loadHTMLString(html, baseURL: baseURL)
             if navigation == nil {
@@ -9828,11 +9828,13 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
     }
 
     private func finish(with result: Result<Void, Error>) {
-        let pending = continuation
+        guard let pending = continuation else { return }
+        deadline?.cancel()
+        deadline = nil
         continuation = nil
         navigation = nil
         loadingWebView = nil
-        pending?.resume(with: result)
+        pending.resume(with: result)
     }
 }
 
