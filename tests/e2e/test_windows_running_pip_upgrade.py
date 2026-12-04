@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import ntpath
 import os
 from pathlib import Path
 import re
@@ -12,6 +13,7 @@ import sys
 import sysconfig
 import tempfile
 import time
+from urllib.parse import urlsplit
 
 import psutil
 
@@ -19,39 +21,67 @@ from tests.e2e import windows_install_observation as observation
 from tests.e2e.test_model_hub_service_acceptance import _Service, _free_port
 
 
-def _error_summary(output):
-    # Installer messages can contain credentials, URLs and arbitrary paths. Only
-    # report known error text and resource basenames. Never echo unknown lines.
-    errors = []
-    for line in output.splitlines():
-        if 'ERROR:' not in line and 'Update failed:' not in line:
-            continue
-        if 'Could not restore' in line:
-            message = 'Could not restore'
-        elif '[WinError 32]' in line:
-            message = '[WinError 32] The process cannot access the file because it is being used by another process'
-        elif 'No matching distribution' in line:
-            message = 'No matching distribution found'
-        elif 'Permission denied' in line or '[WinError 5]' in line:
-            message = 'Access denied'
-        elif 'ERROR:' in line or line.split('Update failed:', 1)[-1].strip('\x1b[0m '):
-            message = 'unclassified error (text withheld)'
-        else:
-            continue
-        names = re.findall(r'(?:[/\\]+)(~ibe|vibe|vibe\.exe|__main__\.py)(?=[/\\]*[\'"\s]|$)', line, re.I)
-        errors.append(' '.join([message, *dict.fromkeys(n.lower() for n in names)]))
-    return list(dict.fromkeys(errors))[:8]
+_NPM = frozenset('config get set prefix root view ls list install -g --global --json --version'.split())
+_MARKERS = ('Attempting uninstall', 'Successfully installed', 'Could not install', 'Could not restore')
 
 
-def test_upgrade_errors_retain_the_sharing_violation_without_paths():
-    text = (r"ERROR: Could not restore 'C:\private\vibe\' from 'C:\private\~ibe'." + '\n'
-            + r"ERROR: OSError: [WinError 32] file in use: 'C:\private\vibe\'" + '\n'
-            + 'ERROR: https://user:secret@host/path')
-    result = _error_summary(text)
-    assert result[0] == 'Could not restore vibe ~ibe'
-    assert result[1].startswith('[WinError 32]') and result[1].endswith(' vibe')
-    assert result[-1] == 'unclassified error (text withheld)'
-    assert not any('private' in s or 'secret' in s for s in result)
+def _argv(exe, args):
+    labels = [observation._launch_arg(a) for a in args]
+    # Require an actual npm launcher in command position, not a word elsewhere.
+    start = (2 if exe == 'node.exe' and labels[1:2] == ['npm-cli.js'] else
+             3 if exe == 'cmd.exe' and labels[1:3] == ['/c', 'npm.cmd'] else None)
+    if start is not None:
+        labels[start:] = [a if a in _NPM else '<redacted>' for a in args[start:]]
+    return labels
+
+
+def _safe_line(line, secrets):
+    line = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', line)
+    for value in secrets:
+        line = line.replace(value, '<redacted>')
+    line = re.sub(r'(?i)\b(?:[a-z][\w+.-]*://)[^\s\'"<>]+',
+                  lambda m: ntpath.basename(urlsplit(m[0]).path) or '<url>', line)
+    # Handle quoted paths with spaces before unquoted components; ntpath also
+    # understands POSIX separators. Never print a UNC server or drive prefix.
+    line = re.sub(r'''(["'])([^"'\r\n]*[/\\][^"'\r\n]*)\1''',
+                  lambda m: m[1] + ntpath.basename(m[2].rstrip('/\\')) + m[1], line)
+    line = re.sub(r'''(?:[A-Za-z]:)?[^\s'"<>]*[/\\][^\s'"<>]*''',
+                  lambda m: ntpath.basename(m[0].rstrip('/\\')) or '<path>', line)
+    line = re.sub(r'(?i)\b(authorization|bearer|password|token|api[_-]?key)([ :=]+)\S+(?:\s+\S+)?',
+                  r'\1\2<redacted>', line)
+    return ''.join(c for c in line if c.isprintable())[:300]
+
+
+def _print_output(output, env):
+    secrets = sorted({v for k, v in env.items() if v and re.search('token|password|secret|credential|key', k, re.I)},
+                     key=len, reverse=True)
+    lines = output.splitlines()
+    for i, line in enumerate(lines):
+        text = _safe_line(line, secrets)
+        if re.search(r'\bERROR\b|Update failed:|^[\w.]+(?:Error|Exception|Interrupt|Exit):', text, re.I):
+            print(f'upgrade-probe error[{i}]={json.dumps(text)}')
+        if i >= len(lines) - 20:
+            print(f'upgrade-probe tail[{i}]={json.dumps(text)}')
+    # The released CLI does not always forward pip stdout or its exit code.
+    code = re.search(r'\bpip(?:\s+install)?\s+(?:exited with (?:return |exit )?code|return code[:=]?)\s*(-?\d+)\b',
+                     output, re.I)
+    print(f'upgrade-probe reported_pip_exit={code[1] if code else "not reported"} '
+          f'cli_output_contains={json.dumps({s: s in output for s in _MARKERS})}', flush=True)
+
+
+def test_observation_output(capsys):
+    lines = [r"ERROR: Could not restore 'C:\private dir\vibe\' from '\\server\share\~ibe'.",
+             'ValueError: release constraints rejected', *['filler'] * 20,
+             'pip exited with code 7', 'ERROR: https://user:password@example.org/private/a.whl?token=unknown',
+             'token=unknown', 'sentinel-secret', 'x' * 500]
+    _print_output('\n'.join(lines), {'TEST_TOKEN': 'sentinel-secret'})
+    out = capsys.readouterr().out
+    assert out.count('upgrade-probe tail[') == 20 and out.count('upgrade-probe error[') == 3
+    assert all(s not in out for s in ('private', 'server', 'unknown', 'example.org', 'sentinel-secret', 'x' * 301))
+    assert all(s in out for s in ('~ibe', 'vibe', 'a.whl', 'reported_pip_exit=7', 'ValueError:', '"Could not restore": true'))
+    assert _argv('cmd.exe', ['cmd.exe', '/c', 'npm.cmd', 'config', 'get', 'prefix'])[-3:] == ['config', 'get', 'prefix']
+    assert _argv('node.exe', ['node.exe', 'npm-cli.js', '--global', 'secret.js'])[-2:] == ['--global', '<redacted>']
+    assert _argv('python.exe', ['python.exe', 'npm-cli.js', 'prefix'])[-1] == '<redacted>'
 
 
 def _snapshot(label, roots):
@@ -63,7 +93,7 @@ def _snapshot(label, roots):
             if time.monotonic() >= deadline:
                 complete = False
                 break
-            rows.append(observation.process_row(proc, proc.info, roots))
+            rows.append(observation.process_row(proc, proc.info, roots, label_args=_argv))
     except (psutil.Error, OSError):
         complete = False
     hits = sum(row[4] in observation.PACKAGE_CWDS for row in rows)
@@ -79,8 +109,8 @@ def _pip_child(pid, wheel):
     for child in children:
         try:
             args = child.cmdline()
-            if (args[1:5] == ['-m', 'pip', 'install', '--upgrade'] and
-                    any(Path(arg) == wheel for arg in args[5:]) and Path(child.exe()) == Path(sys.executable)):
+            if (args[1:4] == ['-m', 'pip', 'install'] and
+                    any(Path(arg) == wheel for arg in args[4:]) and Path(child.exe()) == Path(sys.executable)):
                 return child
         except (psutil.Error, OSError):
             continue
@@ -109,9 +139,23 @@ def _measure(service, wheel):
     _snapshot('before-upgrade', roots)
     # Output goes to a disposable file (not a pipe that can fill during sampling).
     # Poll only to position one observation; never repeat the user's command.
+    # Keep pip's private log in the disposable home. The released CLI can
+    # suppress installer stdout; emit only four booleans from this separate source.
+    pip_log = service.home / 'observed-pip.log'
+    # Do not hand runner authentication, index credentials or unrelated job
+    # variables to a command whose diagnostics will enter the CI log.
+    windows = set('PATH SYSTEMROOT WINDIR SYSTEMDRIVE COMSPEC PATHEXT TEMP TMP USERPROFILE HOME '
+                  'APPDATA LOCALAPPDATA PROGRAMDATA PROGRAMFILES PROGRAMFILES(X86) PROGRAMW6432 '
+                  'NO_PROXY PYTHONIOENCODING'.split())
+    env = {k: v for k, v in service.env.items() if k.upper() in windows or k in {
+        'AVIBE_HOME', 'AVIBE_UPDATE_METADATA_URL', 'AVIBE_RELEASE_INDEX_URL', 'AVIBE_UPGRADE_PACKAGE_SPEC',
+        'AVIBE_BACKEND_MODEL_CATALOG_URL', 'AVIBE_MODELS_DEV_URL', 'VIBE_INSTALL_SKIP_ASKILL', 'VIBE_ASKILL_AUTO_UPDATE',
+        'VIBE_SHOW_RUNTIME_OFFLINE', 'VIBE_TMUX_OFFLINE', 'VIBE_GIT_OFFLINE', 'VIBE_MODEL_HUB_ENGINE_OFFLINE',
+    }}
+    env.update(PIP_LOG=str(pip_log), PIP_CONFIG_FILE=os.devnull)
     with tempfile.TemporaryFile(mode='w+', encoding='utf-8', errors='replace') as log:
         print('upgrade-probe invoking=python-m-vibe-upgrade', flush=True)
-        command = subprocess.Popen([sys.executable, '-m', 'vibe', 'upgrade'], cwd=service.home, env=service.env,
+        command = subprocess.Popen([sys.executable, '-m', 'vibe', 'upgrade'], cwd=service.home, env=env,
                                    stdout=log, stderr=subprocess.STDOUT)
         try:
             deadline = time.monotonic() + 35
@@ -136,8 +180,11 @@ def _measure(service, wheel):
         output = log.read()
     _snapshot('after-upgrade', roots)
     local_plan = any('Using pip:' in line and str(wheel) in line for line in output.splitlines())
-    print(f'upgrade-probe exit={code} printed_local_pip_plan={local_plan} errors={json.dumps(_error_summary(output))}',
-          flush=True)
+    print(f'upgrade-probe exit={code} printed_local_pip_plan={local_plan}', flush=True)
+    _print_output(output, env)
+    pip_text = pip_log.read_text(encoding='utf-8', errors='replace') if pip_log.is_file() else ''
+    print(f'upgrade-probe pip_log_created={pip_log.is_file()} '
+          f'pip_log_contains={json.dumps({s: s in pip_text for s in _MARKERS})}', flush=True)
     version_flag = _cli_probe(service, '--version')
     version_command = _cli_probe(service, 'version')
     status, ready = _ready(service)

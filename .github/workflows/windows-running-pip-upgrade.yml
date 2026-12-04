@@ -4,7 +4,7 @@ on:
   # The first observation can run on its own PR head, before the workflow
   # exists on the default branch. No ordinary PR or subsequent push runs it.
   pull_request:
-    types: [opened]
+    types: [opened, synchronize]
     paths:
       - '.github/workflows/windows-running-pip-upgrade.yml'
       - 'tests/e2e/test_windows_running_pip_upgrade.py'
@@ -15,7 +15,13 @@ permissions:
 
 jobs:
   observe:
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    # Only the transition from the first probe to its diagnostic follow-up
+    # may run on synchronize. Later pushes cannot spend another observation.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       (github.event.action == 'opened' ||
+        (github.event.number == 4891 && github.event.before == '5b25e1f4da5b6fee882103dc92a284cd289c7253')))
     runs-on: windows-latest
     timeout-minutes: 15
     env:
@@ -50,10 +56,17 @@ jobs:
           # Use the validated runtime manifest from the published wheel as the build input.
           & $env:AVIBE_CI_PYTHON -I -c "from importlib.metadata import distribution; from shutil import copyfile; p='vibe/show_runtime_manifest.json'; copyfile(distribution('avibe-os').locate_file(p),p)"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # Ship the git blob, not Windows checkout line endings. The published
+          # 3.2.11 reader parses LF-only continuations in this wheel member.
+          & $env:AVIBE_CI_PYTHON -I -c "import pathlib,subprocess; p='vibe/dependency_constraints.txt'; pathlib.Path(p).write_bytes(subprocess.check_output(['git','show','HEAD:'+p]))"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           # Stable, forward-only test metadata for this local wheel only.
           $env:SETUPTOOLS_SCM_PRETEND_VERSION = '3.2.12.post1'
           $env:SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AVIBE_OS = $env:SETUPTOOLS_SCM_PRETEND_VERSION
           & $env:AVIBE_CI_PYTHON -m pip wheel --no-deps --wheel-dir dist .
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # Ask the published reader to validate the exact wheel. No install here.
+          & $env:AVIBE_CI_PYTHON -I -c "import pathlib,tempfile; from vibe.release_dependencies import prepare_release; w,=pathlib.Path('dist').resolve().glob('avibe_os-3.2.12.post1-*.whl'); t=tempfile.TemporaryDirectory(); s,c=prepare_release(str(w),pathlib.Path(t.name)); assert pathlib.Path(s)==w and c.is_file(); t.cleanup()"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Observe one running-service upgrade
         shell: pwsh

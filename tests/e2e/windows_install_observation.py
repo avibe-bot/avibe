@@ -58,7 +58,7 @@ def _launch_arg(arg):
     return base if base in _LAUNCH_FILES else '<redacted>'
 
 
-def process_row(proc, info, roots):
+def process_row(proc, info, roots, *, label_args=None):
     row = [proc.pid, info['ppid'], info['create_time'], name_label(info['name']), cwd_label(info['cwd'], roots)]
     if row[4] in PACKAGE_CWDS:
         argv = None
@@ -68,7 +68,7 @@ def process_row(proc, info, roots):
             if proc.is_running():
                 args = info['cmdline'] if 'cmdline' in info else proc.cmdline()
                 if args is not None and proc.is_running():
-                    argv = [_launch_arg(arg) for arg in args[:6]]
+                    argv = (label_args(row[3], args[:6]) if label_args else [_launch_arg(arg) for arg in args[:6]])
         except (psutil.Error, OSError):
             pass
         row.append(argv if argv is not None else '<unreadable>')
