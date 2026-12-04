@@ -11,6 +11,7 @@ import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Event
 from modules.agents.catalog import NativeCliBackend, display_name_for_backend
 from typing import Any, Awaitable, Callable, Collection, Literal, Mapping, Optional, Protocol, cast
 
@@ -25,6 +26,7 @@ from core.handlers.model_hub.adapter import (
     DiscoveredModel,
     OAuthCredentialRejectedError,
 )
+from core.handlers.model_hub.async_owner import run_owned_in_thread
 from core.handlers.model_hub.events import contains_credential_material
 from core.handlers.model_hub.identifiers import canonical_model_id
 from core.handlers.model_hub.reasoning_tiers import resolve_reasoning_tiers
@@ -2012,6 +2014,15 @@ async def _record_retained_store_revisions(host: MigrationHost, record: dict[str
             copy["store_revision"] = snapshot.revision
 
 
+def _retire_committed_imports(host: MigrationHost, imports: set[tuple[str, str]], cancelled: Event) -> None:
+    """Worker under the migration's mutation lock; only the durable receipt's live pairs qualify."""
+    try:
+        live = {(s.id, s.credential_ref) for s in host.store.load().sources if s.kind == "api_key"}
+        host.revocations.retire_import_reservations(imports & live, cancelled=cancelled)
+    except (OSError, ValueError):
+        pass  # Leave cleanup to normal demand recovery; never turn unknown state into permission.
+
+
 async def _resume_takeover(
     host: MigrationHost,
     record: dict[str, Any],
@@ -2170,13 +2181,13 @@ async def _resume_takeover(
         # Only after the durable success receipt. The rollback intent predates provisioning;
         # leaving it behind blocks the first strict request until a later ordinary demand replays it.
         imports = {(c["source_id"], c["credential_ref"]) for c in record["credentials"] if c["kind"] == "api_key"}
-        if imports:
-            try:
-                live = {(s.id, s.credential_ref) for s in host.store.load().sources if s.kind == "api_key"}
-                host.revocations.retire_import_reservations(imports & live)
-            except (OSError, ValueError):
-                pass  # Leave cleanup to normal demand recovery; never turn unknown state into permission.
-        host.migration_blocked_backends.difference_update(record["backends"])
+        try:
+            if imports:
+                cancelled = Event()
+                await run_owned_in_thread(_retire_committed_imports, host, imports, cancelled, owner_cancelled=cancelled)
+        finally:
+            # Receipt is durable, even on cancellation; the worker has drained before the gate opens.
+            host.migration_blocked_backends.difference_update(record["backends"])
         return len(record["items"]), [
             position for source_id in record["source_ids"] for position in host._added_to(source_id)
         ]
