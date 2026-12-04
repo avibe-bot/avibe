@@ -253,10 +253,11 @@ def gh_api_json(endpoint: str) -> tuple[dict, datetime | None]:
         raw = subprocess.check_output(
             ['gh', 'api', '--include', '-H', 'Cache-Control: no-cache', endpoint],
             text=True,
+            encoding='utf-8',
             stderr=subprocess.PIPE,
             timeout=API_TIMEOUT_SECONDS,
         )
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, UnicodeDecodeError) as exc:
         raise ApiError(f'gh api failed for {endpoint}: {exc}') from exc
 
     sep = '\r\n\r\n' if '\r\n\r\n' in raw else '\n\n'
@@ -477,27 +478,41 @@ def _sha256_file(path: Path) -> str:
     return 'sha256:' + h.hexdigest()
 
 
+def _normalize_debug_member_path(name: str) -> str:
+    raw_name = name.replace('\\', '/')
+    if not raw_name or raw_name.startswith('/') or ':' in raw_name.split('/', 1)[0]:
+        raise ValueError(f'Unsafe tar member path {name!r}')
+    if any(seg == '..' for seg in raw_name.split('/')):
+        raise ValueError(f'Tar member escapes debug/: {name!r}')
+    pure = PurePosixPath(raw_name)
+    parts = pure.parts
+    if not parts or parts[0] != 'debug' or any(p in ('..', '') for p in parts):
+        raise ValueError(f'Tar member escapes debug/: {name!r}')
+    return pure.as_posix()
+
+
 def _validate_tar_gz(archive: Path) -> int:
-    """Validate that archive is a safe gzip tar containing only regular files/dirs under debug/."""
+    """Validate that archive is a safe gzip tar under debug/ (regular files, dirs, and in-tree hard links)."""
     total_uncompressed = 0
     regular_files = 0
+    seen_regular_paths: set[str] = set()
     with tarfile.open(archive, 'r:gz') as tar:
         for member in tar.getmembers():
-            if not (member.isreg() or member.isdir()):
+            if not (member.isreg() or member.isdir() or member.islnk()):
                 raise ValueError(f'Unsafe tar member type for {member.name!r}')
-            raw_name = member.name.replace('\\', '/')
-            if not raw_name or raw_name.startswith('/') or ':' in raw_name.split('/', 1)[0]:
-                raise ValueError(f'Unsafe tar member path {member.name!r}')
-            pure = PurePosixPath(raw_name)
-            parts = pure.parts
-            if not parts or parts[0] != 'debug' or any(p in ('..', '') for p in parts):
-                raise ValueError(f'Tar member escapes debug/: {member.name!r}')
+            member_path = _normalize_debug_member_path(member.name)
             if member.isreg():
                 if member.size < 0:
                     raise ValueError(f'Negative tar member size: {member.name!r}')
                 total_uncompressed += member.size
                 if total_uncompressed > ARCHIVE_MAX_UNCOMPRESSED_BYTES:
                     raise ValueError('Uncompressed tar payload exceeds safety limit')
+                seen_regular_paths.add(member_path)
+                regular_files += 1
+            elif member.islnk():
+                target_path = _normalize_debug_member_path(member.linkname)
+                if target_path == member_path or target_path not in seen_regular_paths:
+                    raise ValueError(f'Unsafe tar hard link {member.name!r} -> {member.linkname!r}')
                 regular_files += 1
     if regular_files == 0:
         raise ValueError('Archive contains no regular files under debug/')

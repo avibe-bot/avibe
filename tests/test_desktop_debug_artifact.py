@@ -469,7 +469,8 @@ def _build_real_zip(tmp_path: Path, tar_bytes: bytes, *, zip_members: dict[str, 
     return dl_dir, 'sha256:' + hashlib.sha256(raw).hexdigest(), len(raw)
 
 
-def test_real_producer_archive_through_artifact_zip_verify_and_stage(tmp_path, monkeypatch):
+@pytest.mark.parametrize('layout', ['unit', 'legacy_hardlink'])
+def test_real_producer_archive_through_artifact_zip_verify_and_stage(tmp_path, monkeypatch, layout):
     workflow = yaml.safe_load((ROOT / '.github/workflows/desktop-shell.yml').read_text(encoding='utf-8'))
     job = workflow['jobs']['shell']
     steps = {s['id']: s for s in job['steps'] if 'id' in s}
@@ -484,21 +485,41 @@ def test_real_producer_archive_through_artifact_zip_verify_and_stage(tmp_path, m
     shutil.copyfile(ROOT / 'scripts/desktop_debug_cache.py', producer / 'scripts/desktop_debug_cache.py')
 
     unit = '0123456789abcdef'
+    build_unit = 'fedcba9876543210'
     profile = producer / 'desktop/target/debug'
-    expected = {
-        f'build/syn/{unit}/fingerprint/lib-syn': b'c78d9beeaa991ab0',
-        f'build/syn/{unit}/out/libsyn-{unit}.rlib': b'!<arch>\nfixture',
-        f'build/syn/{unit}/out/generated.h': b'header',
-    }
-    for rel, content in expected.items():
-        target = profile / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(content)
+    if layout == 'unit':
+        expected = {
+            f'build/syn/{unit}/fingerprint/lib-syn': b'c78d9beeaa991ab0',
+            f'build/syn/{unit}/out/libsyn-{unit}.rlib': b'!<arch>\nfixture',
+            f'build/syn/{unit}/out/generated.h': b'header',
+        }
+        for rel, content in expected.items():
+            target = profile / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+    else:
+        for directory in ('build', '.fingerprint', 'deps'):
+            (profile / directory).mkdir(parents=True)
+        expected = {
+            f'.fingerprint/syn-{unit}/lib-syn': b'c78d9beeaa991ab0',
+            f'deps/libsyn-{unit}.rlib': b'!<arch>\nfixture',
+            f'.fingerprint/proc-macro2-{build_unit}/build-script-build': b'abcdef0123456789',
+            f'build/proc-macro2-{build_unit}/build_script_build-{build_unit}': b'compiled-build-script',
+        }
+        for rel, content in expected.items():
+            target = profile / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+        # Model Cargo's hard-linked build-script executable pair in the legacy layout.
+        hardlink_src = profile / f'build/proc-macro2-{build_unit}/build_script_build-{build_unit}'
+        hardlink_dst = profile / f'build/proc-macro2-{build_unit}/build-script-build'
+        os.link(hardlink_src, hardlink_dst)
+        expected[f'build/proc-macro2-{build_unit}/build-script-build'] = b'compiled-build-script'
 
     # Simulate repository-headroom exhaustion on Actions cache: cache save is blocked,
     # artifact admission still succeeds and packs the real 9-crate bundle.
     inventory = tmp_path / 'inventory.tsv'
-    inventory.write_text(f'refs/pull/1/merge\tother\t9500000000\n', encoding='utf-8')
+    inventory.write_text('refs/pull/1/merge\tother\t9500000000\n', encoding='utf-8')
     out_file = tmp_path / 'producer-output'
     summary = tmp_path / 'summary'
     env = {
@@ -534,7 +555,12 @@ def test_real_producer_archive_through_artifact_zip_verify_and_stage(tmp_path, m
     assert res_reuse.returncode == 0, res_reuse.stderr
     assert not out_reuse.exists()
 
-    produced_tar = (tmp_path / 'desktop-debug-deps.tar.gz').read_bytes()
+    produced_path = tmp_path / 'desktop-debug-deps.tar.gz'
+    if layout == 'legacy_hardlink':
+        with tarfile.open(produced_path, 'r:gz') as tar:
+            assert any(member.islnk() for member in tar.getmembers()), 'Expected tar to encode Cargo hardlink as LNKTYPE'
+
+    produced_tar = produced_path.read_bytes()
     dl_dir, expected_digest, expected_size = _build_real_zip(tmp_path, produced_tar)
 
     staged_archive = tmp_path / 'verified/desktop-debug-deps.tar.gz'
@@ -567,6 +593,11 @@ def test_real_producer_archive_through_artifact_zip_verify_and_stage(tmp_path, m
     'tar_escape_parent',
     'tar_outside_debug',
     'tar_symlink',
+    'tar_hardlink_outside_debug',
+    'tar_hardlink_escape_parent',
+    'tar_hardlink_unseen_target',
+    'tar_hardlink_to_dir',
+    'tar_hardlink_self',
     'tar_empty',
     'tar_corrupt',
 ])
@@ -589,6 +620,33 @@ def test_unpack_rejects_tampered_or_unsafe_downloads_and_clears_stale_archive(tm
                 info.type = tarfile.SYMTYPE
                 info.linkname = '/etc/passwd'
                 tar.addfile(info)
+            elif mode in {
+                'tar_hardlink_outside_debug',
+                'tar_hardlink_escape_parent',
+                'tar_hardlink_unseen_target',
+                'tar_hardlink_to_dir',
+                'tar_hardlink_self',
+            }:
+                dir_info = tarfile.TarInfo('debug/build')
+                dir_info.type = tarfile.DIRTYPE
+                tar.addfile(dir_info)
+                reg = tarfile.TarInfo('debug/build/seen')
+                reg.size = 4
+                tar.addfile(reg, io.BytesIO(b'data'))
+                lnk = tarfile.TarInfo('debug/build/alias')
+                lnk.type = tarfile.LNKTYPE
+                lnk.linkname = {
+                    'tar_hardlink_outside_debug': 'other/file',
+                    'tar_hardlink_escape_parent': 'debug/../../evil',
+                    'tar_hardlink_unseen_target': 'debug/build/later',
+                    'tar_hardlink_to_dir': 'debug/build',
+                    'tar_hardlink_self': 'debug/build/alias',
+                }[mode]
+                tar.addfile(lnk)
+                if mode == 'tar_hardlink_unseen_target':
+                    later = tarfile.TarInfo('debug/build/later')
+                    later.size = 4
+                    tar.addfile(later, io.BytesIO(b'data'))
             elif mode == 'tar_empty':
                 info = tarfile.TarInfo('debug')
                 info.type = tarfile.DIRTYPE
@@ -625,3 +683,25 @@ def test_unpack_rejects_tampered_or_unsafe_downloads_and_clears_stale_archive(tm
             expected_size=size,
         )
     assert not output_archive.exists()
+
+
+def test_gh_api_json_forces_utf8_and_wraps_decode_errors(monkeypatch):
+    seen_kwargs = {}
+
+    def ok_call(cmd, **kwargs):
+        seen_kwargs.update(kwargs)
+        return 'HTTP/2.0 200 OK\r\nDate: Fri, 04 Dec 2026 12:00:00 GMT\r\n\r\n{"title": "\u524d\u7aef\u4fee\u590d"}'
+
+    monkeypatch.setattr(mod.subprocess, 'check_output', ok_call)
+    payload, server_now = mod.gh_api_json('repos/avibe-bot/avibe/actions/runs/1')
+    assert seen_kwargs['encoding'] == 'utf-8'
+    assert seen_kwargs['text'] is True
+    assert payload == {'title': '前端修复'}
+    assert server_now == NOW
+
+    def bad_utf8(cmd, **kwargs):
+        raise UnicodeDecodeError('utf-8', b'\xff', 0, 1, 'invalid start byte')
+
+    monkeypatch.setattr(mod.subprocess, 'check_output', bad_utf8)
+    with pytest.raises(mod.ApiError):
+        mod.gh_api_json('repos/avibe-bot/avibe/actions/runs/1')
