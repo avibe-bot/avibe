@@ -49,7 +49,7 @@
     "sessionBackendBusy": "This session still has background work running on its current backend. Switch after it finishes.",
     "sessionControllerUnavailable": "Avibe's service isn't reachable right now. Try again in a moment.",
     "sessionContinueAgentUnavailable": "{backend} isn't available right now, so this session can't switch to it.",
-    "assistantRecoveryPending": "This assistant can't start this turn right now because a previous run hasn't cleared yet."
+    "assistantRecoveryPending": "This assistant can't start this turn right now."
   },
   "status": {
     "backendUnresponsive": "backend not responding",

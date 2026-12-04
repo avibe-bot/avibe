@@ -299,7 +299,7 @@ describe('failed-turn upstream details', () => {
     );
     const recoveryNotice = {
       ...notice,
-      text: '这个助手上一次运行尚未清理完成，暂时无法开始本轮。',
+      text: '这个助手暂时无法开始本轮。',
       metadata: { event: 'backend_failure', backend: 'acp_kimi', failure_id: 'failed', turn_id: 'turn-1' },
     } as WorkbenchMessage;
     mount(recoveryNotice);

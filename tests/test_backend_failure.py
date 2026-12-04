@@ -566,6 +566,10 @@ class BackendFailureTests(unittest.IsolatedAsyncioTestCase):
             "已停止",
             "recovered",
             "已恢复",
+            "immediately",
+            "立即",
+            "clean",
+            "清理",
         )
         for lang in ("en", "zh"):
             display = i18n_t("errors.assistantRecoveryPending", lang)
