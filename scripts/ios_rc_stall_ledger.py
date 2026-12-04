@@ -48,6 +48,7 @@ MASTER_BRANCH = "master"
 RC_RUN_NAME_RE = re.compile(r"^ios-gate rc ([0-9a-f]{40})$")
 RC_PROOF_ARTIFACT_PREFIX = "ios-gate-rc-proof-"
 RC_PROOF_ARTIFACT_RE = re.compile(r"^ios-gate-rc-proof-([1-9][0-9]*)$")
+RC_EVIDENCE_ARTIFACT_RE = re.compile(r"^ios-gate-evidence-([1-9][0-9]*)-([0-3])$")
 RC_PROOF_FILENAME = "candidate-proof.json"
 LEDGER_ARTIFACT_PREFIX = "ios-gate-rc-stall-ledger-"
 LEDGER_FILENAME = "rc-stall-ledger.json"
@@ -224,6 +225,104 @@ def _merge_stall_retries(
     return merged
 
 
+def _inspect_v2_red_run_evidence(
+    api: Any,
+    run_id: int,
+    run_attempt: int,
+    conclusion: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+    """Inspect shard evidence zips on a non-success run of the same candidate SHA.
+
+    Returns ``(red_run_retry_rows, unattributed_rows, is_pre_v2)``.
+    - Pre-v2 (``#4817``) runs whose shard ``receipt.json`` omits ``build_attempt``
+      (such as historical run ``47296832746``) return ``([], [], True)`` so they
+      remain under documented ``#4817`` rules and never manufacture v2 retries.
+    - v2-era red runs extract every failed method across all uploaded
+      ``ios-gate-evidence-<attempt>-<shard>`` zips as ``kind="red_run"`` rows.
+    - If a non-pre-v2 red run has no attributable failed methods (failed before
+      upload, timed out, runner lost, expired, or unreadable zip), emits a
+      ``kind="red_run_unattributed"`` record so a later clean redispatch of the
+      same SHA is never reported as ``clean_first_round``.
+    """
+    from scripts import ios_candidate_proof as candidate_proof
+
+    try:
+        artifacts = _paged(api, f"actions/runs/{run_id}/artifacts", query={})
+    except Exception as exc:
+        return [], [{
+            "kind": "red_run_unattributed",
+            "run_id": run_id,
+            "run_attempt": run_attempt,
+            "conclusion": conclusion,
+            "reason": f"red RC run {run_id} attempt {run_attempt} ({conclusion}) artifacts unreadable: {exc}",
+        }], False
+
+    ev_arts = [
+        a for a in artifacts
+        if isinstance(a.get("name"), str) and RC_EVIDENCE_ARTIFACT_RE.fullmatch(a["name"])
+    ]
+    saw_v2_receipt = False
+    saw_pre_v2_receipt = False
+    had_unreadable_zip = False
+    extracted_by_method: dict[str, dict[str, Any]] = {}
+    for art in ev_arts:
+        if art.get("expired", False) or type(art.get("id")) is not int:
+            had_unreadable_zip = True
+            continue
+        match = RC_EVIDENCE_ARTIFACT_RE.fullmatch(art["name"])
+        assert match is not None
+        ev_att = int(match.group(1))
+        try:
+            raw_zip = api.get_bytes(f"actions/artifacts/{art['id']}/zip")
+            with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf:
+                if "receipt.json" in zf.namelist():
+                    rec_doc = json.loads(zf.read("receipt.json").decode("utf-8"))
+                    if isinstance(rec_doc, dict):
+                        if "build_attempt" in rec_doc:
+                            saw_v2_receipt = True
+                        else:
+                            saw_pre_v2_receipt = True
+                            continue
+            failed_list = candidate_proof.extract_prior_failed_methods_from_zip(raw_zip, strict=True)
+        except Exception:
+            had_unreadable_zip = True
+            continue
+        for fm in failed_list:
+            m = fm["method"]
+            if m not in extracted_by_method:
+                extracted_by_method[m] = {
+                    "run_id": run_id,
+                    "run_attempt": ev_att,
+                    "method": m,
+                    "kind": "red_run",
+                    "first_failure_reason": fm["first_failure_reason"],
+                    "stall_retry": {
+                        "kind": "red_run",
+                        "run_id": run_id,
+                        "run_attempt": ev_att,
+                        "method": m,
+                        "first_failure_reason": fm["first_failure_reason"],
+                    },
+                }
+
+    if saw_pre_v2_receipt and not saw_v2_receipt:
+        return [], [], True
+    red_rows = [extracted_by_method[m] for m in sorted(extracted_by_method)]
+    if red_rows and not had_unreadable_zip:
+        return red_rows, [], False
+    unattributed = [{
+        "kind": "red_run_unattributed",
+        "run_id": run_id,
+        "run_attempt": run_attempt,
+        "conclusion": conclusion,
+        "reason": (
+            f"red RC run {run_id} attempt {run_attempt} ({conclusion}) "
+            + ("had expired/unreadable shard evidence" if had_unreadable_zip else "had no attributable Failed test-case evidence")
+        ),
+    }]
+    return red_rows, unattributed, False
+
+
 def _candidate_entry_from_proofs(
     *,
     source_sha: str,
@@ -234,12 +333,15 @@ def _candidate_entry_from_proofs(
     proofs: list[tuple[int, int, dict[str, Any]]],
     proof_errors: list[str],
     observed_runs: list[dict[str, Any]],
+    extra_red_run_retries: list[dict[str, Any]] | None = None,
+    extra_unattributed: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Build ONE distinct-SHA candidate entry by unioning all passing runs & attempts."""
+    """Build ONE distinct-SHA candidate entry by unioning all passing runs, attempts, and same-SHA v2 red runs."""
     retried_methods_set: set[str] = set()
     latest_retried_method: str | None = None
     latest_stall_retry: dict[str, Any] | None = None
     stall_retries: list[dict[str, Any]] = []
+    unattributed: list[dict[str, Any]] = list(extra_unattributed or [])
 
     for p_run_id, p_attempt, proof in proofs:
         method, detail = _summarize_stall_retry(proof.get("stall_retry"))
@@ -286,12 +388,36 @@ def _candidate_entry_from_proofs(
                     retried_methods_set.add(rm)
                     if latest_retried_method is None:
                         latest_retried_method = rm
+        raw_unattr = proof.get("unattributed_prior_failures")
+        if isinstance(raw_unattr, list):
+            for item in raw_unattr:
+                if isinstance(item, dict):
+                    unattributed.append(item)
+        elif proof.get("had_prior_attempt_failures") is True and not raw_records and not raw_methods:
+            unattributed.append({
+                "kind": "shard_rerun_unattributed",
+                "run_id": p_run_id,
+                "run_attempt": p_attempt,
+                "reason": f"run {p_run_id} attempt {p_attempt} had prior failed shard attempt(s) without named methods",
+            })
+
+    for row in extra_red_run_retries or []:
+        m = row.get("method")
+        if isinstance(m, str) and m:
+            retried_methods_set.add(m)
+            if latest_retried_method is None:
+                latest_retried_method = m
+            if latest_stall_retry is None:
+                latest_stall_retry = row.get("stall_retry")
+            stall_retries.append(row)
 
     retried_methods = sorted(retried_methods_set)
     proof_readable = bool(proofs) and not proof_errors
     proof_error = "; ".join(proof_errors) if proof_errors else (None if proofs else "missing proof artifact")
     if retried_methods:
         verdict_outcome = "passed_on_stall_retry"
+    elif unattributed:
+        verdict_outcome = "passed_on_shard_rerun_unattributed"
     elif not proof_readable:
         verdict_outcome = "unknown_missing_proof"
     else:
@@ -308,6 +434,7 @@ def _candidate_entry_from_proofs(
         "verdict_outcome": verdict_outcome,
         "retried_method": latest_retried_method,
         "retried_methods": retried_methods,
+        "unattributed_prior_failures": unattributed,
         "stall_retry": latest_stall_retry,
         "stall_retries": stall_retries,
         "observed_runs": observed_runs,
@@ -439,7 +566,16 @@ def collect_distinct_candidates(
             )
         ]
         fetch_errors = list(active_run_fetch_errors.get(source_sha, ()))
-        if not passing and not earlier_attempt_runs and not fetch_errors:
+        completed_red_runs = [
+            r for r in sha_runs
+            if r.get("conclusion") != "success"
+            and not r.get("_live_in_progress_rerun")
+            and not (exclude_run_id is not None and r.get("id") == exclude_run_id)
+        ]
+        is_current_sha = (
+            isinstance(current_source_sha, str) and current_source_sha.lower() == source_sha
+        )
+        if not passing and not earlier_attempt_runs and not fetch_errors and not (is_current_sha and completed_red_runs):
             continue
 
         passing.sort(key=lambda r: (str(r.get("created_at") or ""), r["id"], r["run_attempt"]))
@@ -473,16 +609,41 @@ def collect_distinct_candidates(
                 all_proofs.append((r["id"], att, proof))
             all_errors.extend(r_errors)
 
-        if not passing and not all_proofs and not all_errors:
+        # For v2 candidates (or live v2 verdict on current_source_sha), union failed methods from
+        # completed red runs of this exact same SHA so re-dispatching never hides a red run.
+        extra_red_retries: list[dict[str, Any]] = []
+        extra_unattributed: list[dict[str, Any]] = []
+        has_v2_proof = any(p.get("schema_version", 1) >= 2 for _, _, p in all_proofs)
+        if completed_red_runs and (has_v2_proof or is_current_sha):
+            for red in completed_red_runs:
+                r_rows, r_unattr, is_pre_v2 = _inspect_v2_red_run_evidence(
+                    api,
+                    int(red["id"]),
+                    int(red.get("run_attempt") or 1),
+                    str(red.get("conclusion") or "unknown"),
+                )
+                if not is_pre_v2:
+                    extra_red_retries.extend(r_rows)
+                    extra_unattributed.extend(r_unattr)
+
+        if not passing and not all_proofs and not all_errors and not extra_red_retries and not extra_unattributed:
             continue
 
-        latest = passing[-1] if passing else (earlier_attempt_runs[-1] if earlier_attempt_runs else {
-            "id": exclude_run_id or 0,
-            "run_attempt": exclude_run_attempt or 1,
-            "head_sha": "",
-            "created_at": "",
-            "updated_at": "",
-        })
+        latest = passing[-1] if passing else (
+            earlier_attempt_runs[-1]
+            if earlier_attempt_runs
+            else (
+                completed_red_runs[-1]
+                if completed_red_runs
+                else {
+                    "id": exclude_run_id or 0,
+                    "run_attempt": exclude_run_attempt or 1,
+                    "head_sha": "",
+                    "created_at": "",
+                    "updated_at": "",
+                }
+            )
+        )
         observed = [
             {
                 "run_id": r["id"],
@@ -503,6 +664,8 @@ def collect_distinct_candidates(
                 proofs=all_proofs,
                 proof_errors=all_errors,
                 observed_runs=observed,
+                extra_red_run_retries=extra_red_retries,
+                extra_unattributed=extra_unattributed,
             )
         )
 
@@ -516,17 +679,19 @@ def evaluate_recurrence(
     current_sha: str,
     current_retried_method: str | None = None,
     current_retried_methods: list[str] | None = None,
+    current_unattributed_failures: list[dict[str, Any]] | None = None,
     current_proof_readable: bool = True,
     current_proof_error: str | None = None,
     history_error: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate consecutive-candidate recurrence for ``current_sha``.
 
-    Never treats missing history, no prior candidate, or an unreadable/expired
-    proof artifact on any passing run/attempt of either the previous OR the
-    current candidate as ``no_consecutive_recurrence``. Proven overlap still
-    takes priority and flags ``consecutive_recurrence_flagged``. Same-SHA
-    runs/attempts never manufacture a recurrence against themselves.
+    Never treats missing history, no prior candidate, an unattributed prior
+    shard/run failure, or an unreadable/expired proof artifact on any passing
+    run/attempt of either the previous OR the current candidate as
+    ``no_consecutive_recurrence``. Proven overlap still takes priority and flags
+    ``consecutive_recurrence_flagged``. Same-SHA runs/attempts never manufacture
+    a recurrence against themselves.
     """
     current_sha = current_sha.lower()
     cur_methods = sorted({
@@ -534,7 +699,8 @@ def evaluate_recurrence(
         for m in [*(current_retried_methods or []), current_retried_method]
         if isinstance(m, str) and m
     })
-    if not cur_methods:
+    cur_unattributed = [u for u in (current_unattributed_failures or []) if isinstance(u, dict)]
+    if not cur_methods and not cur_unattributed:
         return {
             "recurrence_status": "not_applicable",
             "flagged": False,
@@ -545,6 +711,28 @@ def evaluate_recurrence(
             "previous_retried_method": None,
             "previous_retried_methods": [],
             "unknown_reason": None,
+        }
+    if not cur_methods and cur_unattributed:
+        kinds = {str(u.get("kind") or "") for u in cur_unattributed}
+        status = (
+            "unknown_red_run_unattributed"
+            if kinds == {"red_run_unattributed"}
+            else "unknown_unattributed_shard_rerun"
+        )
+        reasons = "; ".join(
+            str(u.get("reason") or "prior shard/run failure without attributable Failed method")
+            for u in cur_unattributed
+        )
+        return {
+            "recurrence_status": status,
+            "flagged": False,
+            "flagged_method": None,
+            "flagged_methods": [],
+            "escalate_to": None,
+            "previous_candidate_sha": None,
+            "previous_retried_method": None,
+            "previous_retried_methods": [],
+            "unknown_reason": reasons,
         }
     if history_error is not None:
         return {
@@ -618,6 +806,28 @@ def evaluate_recurrence(
                 or f"current RC candidate {current_sha[:12]} has unreadable earlier passing proof"
             ),
         }
+    if cur_unattributed:
+        kinds = {str(u.get("kind") or "") for u in cur_unattributed}
+        status = (
+            "unknown_red_run_unattributed"
+            if kinds == {"red_run_unattributed"}
+            else "unknown_unattributed_shard_rerun"
+        )
+        reasons = "; ".join(
+            str(u.get("reason") or "prior shard/run failure without attributable Failed method")
+            for u in cur_unattributed
+        )
+        return {
+            "recurrence_status": status,
+            "flagged": False,
+            "flagged_method": None,
+            "flagged_methods": [],
+            "escalate_to": None,
+            "previous_candidate_sha": prev_sha,
+            "previous_retried_method": prev.get("retried_method"),
+            "previous_retried_methods": prev_methods,
+            "unknown_reason": reasons,
+        }
     return {
         "recurrence_status": "no_consecutive_recurrence",
         "flagged": False,
@@ -665,9 +875,27 @@ def _merge_candidate_records(existing: dict[str, Any], incoming: dict[str, Any],
               "method": newer.get("retried_method"), "stall_retry": newer.get("stall_retry")}]
             if newer.get("retried_method") else []),
     )
-    merged_readable = bool(existing.get("proof_readable", False)) and bool(incoming.get("proof_readable", False))
+    merged_unattributed = [
+        *list(older.get("unattributed_prior_failures", [])),
+        *list(newer.get("unattributed_prior_failures", [])),
+    ]
+    # A prior red-run-only record for the same SHA has no passing proof of its own;
+    # don't let its missing proof mark a subsequent passing proof unreadable.
+    existing_has_proof_only_gap = (
+        not existing.get("proof_readable", False)
+        and existing.get("proof_error") == "missing proof artifact"
+        and (bool(existing.get("retried_methods")) or bool(existing.get("unattributed_prior_failures")))
+    )
+    merged_readable = (
+        bool(incoming.get("proof_readable", False))
+        if (prefer_incoming and existing_has_proof_only_gap)
+        else (bool(existing.get("proof_readable", False)) and bool(incoming.get("proof_readable", False)))
+    )
     errors = [
-        err for err in (existing.get("proof_error"), incoming.get("proof_error"))
+        err for err in (
+            None if (prefer_incoming and existing_has_proof_only_gap) else existing.get("proof_error"),
+            incoming.get("proof_error"),
+        )
         if isinstance(err, str) and err
     ]
     merged_error = "; ".join(dict.fromkeys(errors)) if errors else None
@@ -675,6 +903,8 @@ def _merge_candidate_records(existing: dict[str, Any], incoming: dict[str, Any],
     latest_stall = newer.get("stall_retry") or older.get("stall_retry")
     if merged_methods:
         outcome = "passed_on_stall_retry"
+    elif merged_unattributed:
+        outcome = "passed_on_shard_rerun_unattributed"
     elif not merged_readable:
         outcome = "unknown_missing_proof"
     else:
@@ -688,6 +918,7 @@ def _merge_candidate_records(existing: dict[str, Any], incoming: dict[str, Any],
         "verdict_outcome": outcome,
         "retried_method": latest_retried,
         "retried_methods": merged_methods,
+        "unattributed_prior_failures": merged_unattributed,
         "stall_retry": latest_stall,
         "stall_retries": merged_stall_retries,
         "observed_runs": dedup_runs,
@@ -756,6 +987,7 @@ def build_ledger(
             current_sha=entry["source_sha"],
             current_retried_method=entry.get("retried_method"),
             current_retried_methods=entry_methods,
+            current_unattributed_failures=entry.get("unattributed_prior_failures"),
             current_proof_readable=bool(entry.get("proof_readable", True)),
             current_proof_error=entry.get("proof_error"),
             history_error=history_error if idx == len(ordered) - 1 else None,

@@ -1331,16 +1331,15 @@ def resolve_evidence(temp: Path) -> dict:
                 a for a in artifacts
                 if a.get('name') == prior_ev_name and not a.get('expired', False) and type(a.get('id')) is int
             ]
+            if len(prior_arts) > 1:
+                raise ValueError(f'Shard {index}: ambiguous prior evidence artifact {prior_ev_name}')
             prior_ev_id = prior_arts[0]['id'] if len(prior_arts) == 1 else None
             failed_methods: list[dict[str, str]] = []
             evidence_available = False
             if prior_ev_id is not None:
-                try:
-                    raw_zip = api.get_bytes(f'actions/artifacts/{prior_ev_id}/zip')
-                    evidence_available = True
-                    failed_methods = candidate_proof.extract_prior_failed_methods_from_zip(raw_zip)
-                except Exception:
-                    evidence_available = False
+                raw_zip = api.get_bytes(f'actions/artifacts/{prior_ev_id}/zip')
+                failed_methods = candidate_proof.extract_prior_failed_methods_from_zip(raw_zip, strict=True)
+                evidence_available = True
             prior_enriched.append({
                 'attempt': prior_att,
                 'job_id': prior['job_id'],
@@ -1401,6 +1400,7 @@ def _build_rc_ledger_snapshot(
     current_attempt: int | None = None,
     retry_records: list[dict] | None = None,
     retried_methods: list[str] | None = None,
+    unattributed_prior_failures: list[dict] | None = None,
     stall_retry_payload: dict | None = None,
 ) -> tuple[dict, dict]:
     """Build per-RC ledger entry + rolling ledger snapshot using read-only GitHub API when available."""
@@ -1408,6 +1408,7 @@ def _build_rc_ledger_snapshot(
     effective_attempt = int(ident['attempt']) if current_attempt is None else int(current_attempt)
     records = list(retry_records or [])
     methods = list(retried_methods or [])
+    unattributed = list(unattributed_prior_failures or [])
     if stall_retry_payload is not None and isinstance(stall_retry_payload.get('method'), str):
         m = stall_retry_payload['method']
         if m not in methods:
@@ -1451,6 +1452,12 @@ def _build_rc_ledger_snapshot(
         for rec in records
         if isinstance(rec, dict) and isinstance(rec.get('method'), str)
     ]
+    if methods:
+        verdict_outcome = 'passed_on_stall_retry'
+    elif unattributed:
+        verdict_outcome = 'passed_on_shard_rerun_unattributed'
+    else:
+        verdict_outcome = 'clean_first_round'
     current_entry = {
         'source_sha': ident['source_sha'],
         'latest_run_id': run_id,
@@ -1459,9 +1466,10 @@ def _build_rc_ledger_snapshot(
         'completed_at': now_utc,
         'proof_readable': True,
         'proof_error': None,
-        'verdict_outcome': 'passed_on_stall_retry' if methods else 'clean_first_round',
+        'verdict_outcome': verdict_outcome,
         'retried_method': first_retried,
         'retried_methods': list(methods),
+        'unattributed_prior_failures': unattributed,
         'stall_retry': stall_retry_payload if stall_retry_payload is not None else (records[0] if records else None),
         'stall_retries': stall_retries_rows,
         'observed_runs': [{
@@ -1604,6 +1612,7 @@ def verdict(temp):
     prov = _load_and_validate_provenance(temp, plan)
     outcomes = {}
     retry_records: list[dict] = []
+    unattributed_prior_failures: list[dict] = []
     shard_provenance: list[dict] = []
     for index in range(len(shards)):
         sp = prov['shards'][str(index)]
@@ -1619,6 +1628,8 @@ def verdict(temp):
         prior_attempts = list(sp.get('prior_attempts', []))
         for prior in prior_attempts:
             prior_att = prior.get('attempt')
+            prior_conclusion = prior.get('conclusion')
+            added_prior_methods = 0
             for fm in prior.get('failed_methods', []):
                 m = fm.get('method')
                 reason = fm.get('first_failure_reason') or f'failed in shard {index} attempt {prior_att}'
@@ -1633,6 +1644,21 @@ def verdict(temp):
                         'method': m,
                         'first_failure_reason': reason,
                     })
+                    added_prior_methods += 1
+            if prior_conclusion not in {'success', 'skipped'} and added_prior_methods == 0:
+                unattributed_prior_failures.append({
+                    'kind': 'shard_rerun_unattributed',
+                    'shard_index': index,
+                    'first_failed_attempt': prior_att,
+                    'recovered_attempt': p_att,
+                    'job_id': prior.get('job_id'),
+                    'conclusion': prior_conclusion or 'unknown',
+                    'evidence_available': bool(prior.get('evidence_available', False)),
+                    'reason': (
+                        f'shard {index} attempt {prior_att} concluded {prior_conclusion or "unknown"} '
+                        'without attributable Failed test-case evidence'
+                    ),
+                })
 
         shard_provenance.append({
             'shard_index': index,
@@ -1652,7 +1678,11 @@ def verdict(temp):
 
     retried_methods = sorted({rec['method'] for rec in retry_records})
     distinct_shard_attempts = {sp['producing_attempt'] for sp in shard_provenance}
-    had_prior_attempt_failures = any(bool(sp['prior_attempts']) for sp in shard_provenance)
+    had_prior_attempt_failures = any(
+        p.get('conclusion') not in {'success', 'skipped'}
+        for sp in shard_provenance
+        for p in sp['prior_attempts']
+    )
     mixed_attempt = (
         len(distinct_shard_attempts) > 1
         or had_prior_attempt_failures
@@ -1691,9 +1721,10 @@ def verdict(temp):
         'passed_count': assigned_count,
         'skipped_count': 0,
         'retired': retired,
-        'passed_on_retry': bool(retry_records),
+        'passed_on_retry': bool(retry_records) or bool(unattributed_prior_failures),
         'retried_methods': retried_methods,
         'retry_records': retry_records,
+        'unattributed_prior_failures': unattributed_prior_failures,
     }
 
     if is_drill:
@@ -1749,6 +1780,7 @@ def verdict(temp):
         current_attempt=int(current_attempt),
         retry_records=retry_records,
         retried_methods=retried_methods,
+        unattributed_prior_failures=unattributed_prior_failures,
         temp=temp,
     )
     proof['stall_ledger_entry'] = ledger_entry
@@ -1757,18 +1789,22 @@ def verdict(temp):
     transport.save(proof_dir / 'candidate-proof.json', proof)
 
     per_shard = ', '.join(f's{sp["shard_index"]}=a{sp["producing_attempt"]}' for sp in shard_provenance)
-    if retry_records:
-        details = '; '.join(
+    if retry_records or unattributed_prior_failures:
+        detail_parts = [
             f'{rec["method"]} ({rec["kind"]}, shard {rec["shard_index"]} a{rec["shard_attempt"]}: '
             f'{rec["first_pass"]["first_failure_reason"] if rec["kind"] == "in_shard_retry" else rec["first_failure_reason"]})'
             for rec in retry_records
-        )
+        ]
+        for u in unattributed_prior_failures:
+            detail_parts.append(u['reason'])
+        details = '; '.join(detail_parts)
         print(
             f'{assigned_count} assigned XCTest methods passed across {len(shards)} shards '
-            f'({len(retried_methods)} retried: {details}; build=a{prov["build_attempt"]}; {per_shard}; '
+            f'({len(retried_methods)} named retried, {len(unattributed_prior_failures)} unattributed rerun: {details}; '
+            f'build=a{prov["build_attempt"]}; {per_shard}; '
             f'mode={mode}, source_sha={ident["source_sha"]}, retired={len(retired)})'
         )
-        print(f'::warning title=iOS RC passed with retry::{len(retried_methods)} method(s) passed on retry: {details}')
+        print(f'::warning title=iOS RC passed with retry::{details}')
         if ledger_entry['flagged']:
             flagged_names = ', '.join(ledger_entry.get('flagged_methods') or [ledger_entry['flagged_method']])
             print(

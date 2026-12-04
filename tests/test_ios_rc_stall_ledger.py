@@ -731,3 +731,96 @@ def test_ledger_reads_v2_multi_method_retries_flags_2_consecutive_candidates_and
     md = ledger.format_markdown(doc)
     assert "before the 3rd candidate ships" in md
     assert sha_drill[:12] not in md
+
+
+def test_ledger_preserves_unattributed_prior_shard_failure_and_same_sha_red_run_redispatch() -> None:
+    """P1-1 & P2-2: unattributed shard reruns and same-SHA v2 red-run redispatches are never reset to clean_first_round."""
+    sha_a, sha_b, sha_c = "4" * 40, "5" * 40, "6" * 40
+
+    def _v2_proof(sha: str, run_id: int, attempt: int, *, unattributed: list[dict] | None = None) -> bytes:
+        payload = {
+            "schema_version": 2,
+            "publishable_rc_proof": True,
+            "mode": "rc",
+            "source_sha": sha,
+            "run_id": str(run_id),
+            "run_attempt": str(attempt),
+            "retried_methods": [],
+            "retry_records": [],
+            "unattributed_prior_failures": unattributed or [],
+        }
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("candidate-proof.json", json.dumps(payload))
+        return buf.getvalue()
+
+    def _v2_red_evidence_zip(method: str | None, *, include_build_attempt: bool = True) -> bytes:
+        receipt: dict = {"index": 3, "identity": {"mode": "rc"}}
+        if include_build_attempt:
+            receipt["build_attempt"] = "1"
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("receipt.json", json.dumps(receipt))
+            if method is not None:
+                target, cls, meth = method.split("/")
+                zf.writestr(f"{target}.json", json.dumps({
+                    "testNodes": [{
+                        "nodeType": "Unit test bundle",
+                        "name": target,
+                        "children": [{"nodeType": "Test Case", "nodeIdentifier": f"{cls}/{meth}()", "result": "Failed"}],
+                    }]
+                }))
+        return buf.getvalue()
+
+    # sha_a: red v2 run 1001 failed METHOD_A, then clean redispatch run 1002 passed -> METHOD_A stays in sha_a!
+    # sha_b: red v2 run 1003 failed METHOD_A, then clean redispatch run 1004 passed -> 2 consecutive candidates FLAG METHOD_A!
+    # sha_c: attempt-1 shard hung without evidence, attempt-2 passed -> passed_on_shard_rerun_unattributed + unknown_unattributed_shard_rerun!
+    # Also include a pre-v2 #4817 red run 1005 on sha_c (no build_attempt in receipt) to confirm #4817 runs stay excluded.
+    api = FakeLedgerApi(
+        runs=[
+            _run(1001, sha_a, attempt=1, conclusion="failure", at="2026-12-04T08:00:00Z"),
+            _run(1002, sha_a, attempt=1, conclusion="success", at="2026-12-04T08:30:00Z"),
+            _run(1003, sha_b, attempt=1, conclusion="failure", at="2026-12-04T09:00:00Z"),
+            _run(1004, sha_b, attempt=1, conclusion="success", at="2026-12-04T09:30:00Z"),
+            _run(1005, sha_c, attempt=1, conclusion="failure", at="2026-12-04T10:00:00Z"),
+            _run(1006, sha_c, attempt=2, conclusion="success", at="2026-12-04T10:30:00Z"),
+        ],
+        artifacts={
+            1001: [{"id": 10013, "name": "ios-gate-evidence-1-3", "expired": False}],
+            1002: [{"id": 10020, "name": "ios-gate-rc-proof-1", "expired": False}],
+            1003: [{"id": 10033, "name": "ios-gate-evidence-1-3", "expired": False}],
+            1004: [{"id": 10040, "name": "ios-gate-rc-proof-1", "expired": False}],
+            1005: [{"id": 10053, "name": "ios-gate-evidence-1-3", "expired": False}],
+            1006: [{"id": 10060, "name": "ios-gate-rc-proof-2", "expired": False}],
+        },
+        zips={
+            10013: _v2_red_evidence_zip(METHOD_A, include_build_attempt=True),
+            10020: _v2_proof(sha_a, 1002, 1),
+            10033: _v2_red_evidence_zip(METHOD_A, include_build_attempt=True),
+            10040: _v2_proof(sha_b, 1004, 1),
+            10053: _v2_red_evidence_zip(METHOD_B, include_build_attempt=False),  # pre-v2 #4817 -> NOT counted!
+            10060: _v2_proof(
+                sha_c, 1006, 2,
+                unattributed=[{
+                    "kind": "shard_rerun_unattributed",
+                    "shard_index": 1,
+                    "first_failed_attempt": 1,
+                    "recovered_attempt": 2,
+                    "reason": "shard 1 attempt 1 timed out without evidence",
+                }],
+            ),
+        },
+    )
+    candidates, err = ledger.collect_distinct_candidates(api)
+    assert err is None
+    doc = ledger.build_ledger(candidates, repository=REPO)
+    by_sha = {c["source_sha"]: c for c in doc["candidates"]}
+    assert by_sha[sha_a]["retried_methods"] == [METHOD_A]
+    assert by_sha[sha_b]["retried_methods"] == [METHOD_A]
+    assert by_sha[sha_b]["recurrence"]["flagged"] is True
+    assert by_sha[sha_b]["recurrence"]["flagged_methods"] == [METHOD_A]
+    # sha_c ignored pre-v2 METHOD_B, and kept unattributed shard rerun non-clean & unknown_*!
+    assert by_sha[sha_c]["retried_methods"] == []
+    assert by_sha[sha_c]["verdict_outcome"] == "passed_on_shard_rerun_unattributed"
+    assert by_sha[sha_c]["recurrence"]["recurrence_status"] == "unknown_unattributed_shard_rerun"
+    assert any(g["source_sha"] == sha_c for g in doc["unknown_gaps"])

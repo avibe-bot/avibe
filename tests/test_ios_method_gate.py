@@ -1728,6 +1728,9 @@ def test_rc_drill_two_attempt_end_to_end_and_marker_isolation(tmp_path, monkeypa
     assert drill_proof['mixed_attempt'] is True
     assert [sp['producing_attempt'] for sp in drill_proof['shard_provenance']] == [1, 2, 1, 1]
     assert drill_proof['retried_methods'] == [drill_m]
+    assert len(drill_proof['unattributed_prior_failures']) == 1
+    assert drill_proof['unattributed_prior_failures'][0]['shard_index'] == fail_shard
+    assert drill_proof['unattributed_prior_failures'][0]['kind'] == 'shard_rerun_unattributed'
     assert 'rc-drill controlled first-pass failure' in drill_proof['retry_records'][0]['first_pass']['first_failure_reason']
     assert (tmp_path / 'gate-drill-proof/drill-proof.json').is_file()
     assert not (tmp_path / 'gate-proof/candidate-proof.json').exists()

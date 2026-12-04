@@ -1502,14 +1502,61 @@ def test_consumer_verifies_v2_mixed_attempt_proof_end_to_end_across_backstop_and
     assert "attempt-1 shard-3 failure" in rc_out
     assert "fix or explicitly bound with verification before 3rd candidate" in rc_out
 
-    # Stable tag: quiet on retry notice, still verifies v2 proof cleanly.
+    # Stable tag: quiet on retry AND mixed-attempt notices, still verifies v2 proof cleanly.
     stable_summary = tmp_path / "stable-v2-summary.md"
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(stable_summary))
     assert backstop.main(["--repository", REPO, "--token", "tok", "--tag", "v3.2.15"]) == 0
     stable_out = capsys.readouterr().out
     assert "methods passed on retry" not in stable_out
+    assert "mixed-attempt shards" not in stable_out
     assert "XCTAssertTrue failed - transient timing" not in stable_out
     assert not stable_summary.exists()
+
+    # P2-1: After 3 days, GitHub drops expired ios-gate-input-1 from the artifact list; v2 proof still verifies for 90 days!
+    artifacts_after_72h = [a for a in artifacts if a["name"] != "ios-gate-input-1"]
+    api_after_72h = FakeCandidateApi(
+        ios_runs=[_rc_run(500, attempt=2)],
+        ios_artifacts={500: artifacts_after_72h},
+        ios_jobs=jobs_map,
+        artifact_bytes=zips,
+    )
+    proof_72h = ios_proof.prove_ios_candidate(api_after_72h, repository=REPO, source_sha=SOURCE_SHA)
+    assert proof_72h.schema_version == 2 and proof_72h.products_id == "777"
+
+    # P1-1: Prior shard failure without attributable Failed method (e.g. timeout/runner loss) is NEVER reset to clean green
+    # and ALWAYS fires the loud RC warning in ci_release_backstop and testflight_source_gate!
+    u_payload, u_artifacts, u_jobs, u_zips = _v2_mixed_attempt_fixture(
+        flagged=False, with_shard0_retry=False, with_prior_shard3_evidence=False,
+    )
+    u_payload["passed_on_retry"] = True
+    u_payload["unattributed_prior_failures"] = [{
+        "kind": "shard_rerun_unattributed",
+        "shard_index": 3,
+        "first_failed_attempt": 1,
+        "recovered_attempt": 2,
+        "job_id": 1013,
+        "conclusion": "failure",
+        "evidence_available": False,
+        "reason": "shard 3 attempt 1 concluded failure without attributable Failed test-case evidence",
+    }]
+    u_payload["stall_ledger_entry"]["recurrence_status"] = "unknown_unattributed_shard_rerun"
+    u_payload["stall_ledger_entry"]["unknown_reason"] = (
+        "shard 3 attempt 1 concluded failure without attributable Failed test-case evidence"
+    )
+    u_zips[700] = _zip_proof(u_payload)
+    api_u = FakeCandidateApi(
+        ios_runs=[_rc_run(500, attempt=2)],
+        ios_artifacts={500: u_artifacts},
+        ios_jobs=u_jobs,
+        artifact_bytes=u_zips,
+    )
+    monkeypatch.setattr(backstop, "GitHubApi", lambda repo, token: api_u)
+    assert backstop.main(["--repository", REPO, "--token", "tok", "--tag", "gh-v3.2.15rc2"]) == 0
+    u_rc_out = capsys.readouterr().out
+    assert "::warning title=iOS RC passed on retry::" in u_rc_out
+    assert "unattributed prior shard failure rerun" in u_rc_out
+    assert "unknown_unattributed_shard_rerun" in u_rc_out
+    monkeypatch.setattr(backstop, "GitHubApi", lambda repo, token: api)
 
     # TestFlight: loud mixed-attempt + retry notice + first-failure reasons.
     assert tf_gate.main(["--repository", REPO, "--token", "tok", "--source-sha", SOURCE_SHA]) == 0
@@ -1530,6 +1577,8 @@ def test_consumer_verifies_v2_mixed_attempt_proof_end_to_end_across_backstop_and
         ("wrong-products-id", "ios-gate-input-1 artifact identity does not match"),
         ("erased-in-shard-retry", "retry_records do not match raw shard evidence zips"),
         ("erased-prior-attempt-failure", "erased prior-attempt failed method"),
+        ("corrupt-prior-evidence-zip", "Prior shard evidence artifact is not a valid zip archive"),
+        ("omitted-unattributed-prior-failure", "unattributed_prior_failures"),
         ("drill-run-title", "No passing trusted iOS RC candidate proof"),
         ("drill-renamed-artifact", "Diagnostic/non-publishable iOS gate proof"),
         ("drill-artifact-alongside-rc", "carries non-publishable drill proof artifact"),
@@ -1564,6 +1613,14 @@ def test_consumer_rejects_v2_invalid_attempts_tampered_zips_drills_and_v1_downgr
     elif case == "erased-prior-attempt-failure":
         payload["retry_records"] = [r for r in payload["retry_records"] if r["kind"] != "shard_rerun"]
         payload["retried_methods"] = sorted({r["method"] for r in payload["retry_records"]})
+        zips[700] = _zip_proof(payload)
+    elif case == "corrupt-prior-evidence-zip":
+        zips[913] = b"not-a-valid-zip"
+    elif case == "omitted-unattributed-prior-failure":
+        payload, artifacts, jobs_map, zips = _v2_mixed_attempt_fixture(
+            flagged=False, with_shard0_retry=False, with_prior_shard3_evidence=False,
+        )
+        payload["unattributed_prior_failures"] = []
         zips[700] = _zip_proof(payload)
     elif case == "drill-run-title":
         runs = [_rc_run(500, attempt=2, display_title=ios_proof.expected_drill_run_name(SOURCE_SHA))]
