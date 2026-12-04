@@ -9,6 +9,7 @@ from core.delivery_evidence import DeliveryEvidence
 from core.message_output import MessageOutput
 from modules.agents.base import AgentRequest
 from modules.im import MessageContext
+from vibe.i18n import t as i18n_t
 
 
 def _request() -> AgentRequest:
@@ -545,3 +546,78 @@ class BackendFailureTests(unittest.IsolatedAsyncioTestCase):
                 "delivered": False,
             },
         )
+
+    async def test_assistant_recovery_pending_projection_uses_shared_i18n_without_sensitive_details(
+        self,
+    ) -> None:
+        forbidden_tokens = (
+            "assistant_recovery_pending",
+            "errors.assistantRecoveryPending",
+            "pid",
+            "receipt",
+            "回执",
+            "credential",
+            "凭据",
+            "retry",
+            "重试",
+            "queue",
+            "排队",
+            "stopped",
+            "已停止",
+            "recovered",
+            "已恢复",
+        )
+        for lang in ("en", "zh"):
+            display = i18n_t("errors.assistantRecoveryPending", lang)
+            self.assertNotEqual(display, "errors.assistantRecoveryPending")
+            self.assertNotIn("{", display)
+            self.assertNotIn("}", display)
+            lowered = display.lower()
+            for token in forbidden_tokens:
+                self.assertNotIn(token, lowered)
+
+            for platform in ("avibe", "slack"):
+                request = _request()
+                request.context.platform = platform
+                emissions = []
+
+                async def emit(context, message_type, text, **kwargs):
+                    emissions.append((message_type, text, kwargs))
+                    evidence = kwargs.get("delivery")
+                    if message_type == "notify" and evidence is not None:
+                        evidence.persisted_row = {"id": "msg-recovery"}
+                        return "msg-recovery"
+                    return None
+
+                controller = SimpleNamespace(
+                    config=SimpleNamespace(language=lang),
+                    agent_auth_service=SimpleNamespace(
+                        maybe_emit_auth_recovery_message=AsyncMock(return_value=False)
+                    ),
+                    emit_agent_message=emit,
+                )
+
+                await emit_backend_failure(
+                    controller,
+                    request.context,
+                    "acp_kimi",
+                    "assistant_recovery_pending",
+                    display_text=display,
+                    request=request,
+                )
+
+                self.assertEqual(len(emissions), 2)
+                notify_type, notify_text, notify_kwargs = emissions[0]
+                self.assertEqual(notify_type, "notify")
+                self.assertEqual(notify_text, display)
+                self.assertNotIn("assistant_recovery_pending", notify_text)
+                notify_meta = notify_kwargs["output"].metadata
+                self.assertEqual(notify_meta["event"], "backend_failure")
+                self.assertEqual(notify_meta["backend"], "acp_kimi")
+                self.assertNotIn("failure_next_step", notify_meta)
+                self.assertNotIn("local_error_detail", notify_meta)
+
+                end_type, _end_text, end_kwargs = emissions[1]
+                self.assertEqual(end_type, "result")
+                self.assertTrue(end_kwargs["is_error"])
+                self.assertEqual(end_kwargs["terminal_error"], "assistant_recovery_pending")
