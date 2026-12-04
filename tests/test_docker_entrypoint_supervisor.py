@@ -1,3 +1,4 @@
+import inspect
 import json
 import os
 import shutil
@@ -12,6 +13,8 @@ import unittest
 from pathlib import Path
 
 
+from tests.fixtures.control_files import complete, publish
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 ENTRYPOINT = REPO_ROOT / "scripts" / "docker-entrypoint.sh"
 
@@ -24,6 +27,7 @@ import time
 import json
 from pathlib import Path
 
+# PUBLISH_FUNCTION
 args = sys.argv[1:]
 ctl = Path(os.environ["CTL"])
 runtime = Path(os.environ["AVIBE_HOME"]) / "runtime"
@@ -37,7 +41,7 @@ def held_until(name):
 
 
 if args and args[0] == "main.py":
-    (ctl / "service.pid").write_text(str(os.getpid()))
+    publish(ctl / "service.pid", str(os.getpid()))
     if os.environ.get("SERVICE_GATE"):
         held_until("service-may-exit")
     sys.exit(int(os.environ.get("SERVICE_EXIT", "42")))
@@ -64,7 +68,7 @@ if len(args) >= 2 and args[0] == "-c":
             calls.write(" ".join(code.split()) + "\\n")
         state = re.search(r"write_status\\('([a-z]+)'", code)
         if state:
-            (runtime / "status.json").write_text(json.dumps({"state": state.group(1)}), encoding="utf-8")
+            publish(runtime / "status.json", json.dumps({"state": state.group(1)}))
         if "'running', 'started'" in code and os.environ.get("HOLD_START_UNTIL"):
             held_until(os.environ["HOLD_START_UNTIL"])
         if os.environ.get("FAIL_STATUS") and os.environ["FAIL_STATUS"] in code:
@@ -102,7 +106,9 @@ class Stage:
         self.runtime = tmp / "home" / "runtime"
         bin_dir = tmp / "bin"
         bin_dir.mkdir()
-        for name, body in (("python", STAND_IN_PYTHON), ("sleep", SLEEP_SHIM), ("tr", TR_SHIM)):
+        publisher = "import os\nfrom pathlib import Path\n\n\n" + inspect.getsource(publish)
+        stand_in = STAND_IN_PYTHON.replace("# PUBLISH_FUNCTION\n", publisher)
+        for name, body in (("python", stand_in), ("sleep", SLEEP_SHIM), ("tr", TR_SHIM)):
             (bin_dir / name).write_text(body, encoding="utf-8")
             (bin_dir / name).chmod(0o755)
         self.stderr = self.ctl / "stderr.log"
@@ -151,8 +157,9 @@ class Stage:
         return (self.ctl / name).exists()
 
     def service_pid(self):
-        self.until("the service started", lambda: self.has("service.pid"))
-        return int((self.ctl / "service.pid").read_text())
+        path = self.ctl / "service.pid"
+        self.until("the service started", lambda: complete(path) is not None)
+        return int(complete(path))
 
     def status_calls(self):
         path = self.ctl / "status-calls.log"
@@ -180,7 +187,7 @@ class Stage:
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.extra.append(process.pid)
         self.runtime.mkdir(parents=True, exist_ok=True)
-        (self.runtime / "vibe.pid").write_text(str(process.pid), encoding="utf-8")
+        publish(self.runtime / "vibe.pid", str(process.pid))
         return process.pid
 
     def log(self):
@@ -188,6 +195,23 @@ class Stage:
 
 
 class DockerEntrypointSupervisorTests(unittest.TestCase):
+    def test_a_control_file_is_read_only_once_it_is_whole(self):
+        """The reader never takes "exists" for "ready": a created-but-empty or unterminated file is not there yet."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "service.pid"
+            self.assertIsNone(complete(path))  # missing
+            path.write_text("", encoding="utf-8")  # created, not yet written: what `write_text` and `>` leave first
+            self.assertTrue(path.exists())
+            self.assertIsNone(complete(path))
+            path.write_text("123", encoding="utf-8")  # partly written
+            self.assertIsNone(complete(path))
+            path.write_text("123\n", encoding="utf-8")
+            self.assertEqual(complete(path), "123\n")
+            other = Path(tmpdir) / "other.pid"
+            publish(other, "456")
+            self.assertEqual(complete(other), "456\n")
+            self.assertEqual([p.name for p in Path(tmpdir).glob("*.partial")], [])  # nothing is left half-written
+
     def test_ui_process_uses_bounded_log_sinks(self):
         entrypoint = ENTRYPOINT.read_text(encoding="utf-8")
 
@@ -444,7 +468,7 @@ class DockerEntrypointSupervisorTests(unittest.TestCase):
         pid = stage.service_pid()
         stage.until("the supervisor started", lambda: "'running', 'started'" in stage.status_calls())
         # As the stop command leaves it: the status says stopped, then the service goes.
-        (stage.runtime / "status.json").write_text(json.dumps({"state": "stopped"}), encoding="utf-8")
+        publish(stage.runtime / "status.json", json.dumps({"state": "stopped"}))
         stage.release("service-may-exit")
         stage.until_dead(pid)
         # Passes that began after the death have completed (a pass that is unsure waits for a replacement first,
