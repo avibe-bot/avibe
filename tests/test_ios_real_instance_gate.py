@@ -489,26 +489,29 @@ def test_screen_evidence_names_and_failure_constant_are_pinned():
         assert f'"{literal}"' in text, literal
 
 
-def test_screenshots_are_never_taken_of_the_consent_page_or_other_email_screens():
-    # The consent page shows "Continue as <account email>" (avibe-bot-backend consent card), so
-    # only the message-free workbench may be shot; every other class prints the line only.
+def _swift_string_lists(text: str) -> list[list[str]]:
+    """Every `["a", "b", ...]` string-array literal in the Swift file, by value (no declaration names)."""
+    lists = re.findall(r'\[\s*"[^"\n]*"(?:\s*,\s*"[^"\n]*")*\s*\]', text)
+    return [re.findall(r'"([^"\n]*)"', item) for item in lists]
+
+
+def test_evidence_rules_survive_renames_screenshots_host_match_and_precedence():
     text = GATE_TEST.read_text(encoding="utf-8")
-    shot_screens = re.search(r"screenshotScreens\s*=\s*(\[[^\]]*\])", text)
-    assert shot_screens and re.findall(r'"([^"]*)"', shot_screens.group(1)) == ["workbench"]
+    lists = _swift_string_lists(text)
 
+    # Only the message-free workbench may be screenshotted: the consent page shows
+    # "Continue as <account email>", and sign-in / instance-list / unknown / error can too.
+    assert ["workbench"] in lists
 
-def test_consent_host_match_is_exact_and_the_composer_wins_over_consent_text():
-    text = GATE_TEST.read_text(encoding="utf-8")
-    # Exact, case-insensitive element match: no substring (`qa.avibe.bot.evil.com`, Agent text).
-    fmt = re.search(r'hostMatchFormat\s*=\s*"([^"]+)"', text)
-    assert fmt and fmt.group(1) == "label ==[c] %@"
+    # The consent host is matched exactly (case-insensitive), never as a substring, so
+    # `qa.avibe.bot.evil.com` or an Agent message mentioning the host cannot pass.
+    assert '"label ==[c] %@"' in text
 
-    # First match wins, and a composer screen is the workbench before consent text is considered.
-    order = re.search(r"classificationOrder\s*=\s*(\[[^\]]*\])", text)
-    assert order
-    names = re.findall(r'"([^"]*)"', order.group(1))
-    assert names.index("workbench") < names.index("consent")
-    assert set(names) <= {"workbench", "error", "consent", "instance-list", "sign-in"}
+    # First match wins and the composer screen is the workbench before consent text counts.
+    orders = [item for item in lists if "workbench" in item and "consent" in item]
+    assert len(orders) == 1
+    assert orders[0].index("workbench") < orders[0].index("consent")
+    assert set(orders[0]) <= {"workbench", "error", "consent", "instance-list", "sign-in"}
 
 
 def test_workflow_artifact_allowlist_is_unchanged_apart_from_the_two_evidence_shots():
