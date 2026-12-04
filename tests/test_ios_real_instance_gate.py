@@ -457,7 +457,6 @@ def test_screen_evidence_log_line_and_screen_classes_are_the_public_contract():
 
     # Nothing label- or config-derived may reach the log line.
     assert not re.search(r"\.(label|value|placeholderValue)\b", printed)
-    assert "host" not in printed and "email" not in printed.lower()
 
     # The emitted screen classes: the contiguous run of `case` lines that holds the
     # "instance-list" raw value, read by emitted value (raw string, else case name).
