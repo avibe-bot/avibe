@@ -1514,11 +1514,31 @@ async fn run_all_cases(
             }
             tokio::time::sleep(Duration::from_millis(60)).await;
         }
+        // On Windows, a replacement `main-runtime-*` child created while the
+        // physical window was hidden can inherit collapsed bounds so Workbench
+        // stays below the `md` desktop sidebar breakpoint (`useIsDesktop()`).
+        if let Some(win) = app.get_window(MAIN_WINDOW) {
+            let _ = win.set_size(tauri::LogicalSize::new(1200.0, 800.0));
+        }
+        if let Some(view) = instance_client::active_webview(&app) {
+            if view.label() != MAIN_WINDOW {
+                let _ = view.set_position(tauri::LogicalPosition::new(0.0, 0.0));
+                let _ = view.set_size(tauri::LogicalSize::new(1200.0, 800.0));
+            }
+        }
         poll_js_until(
             &app,
             &hub,
             "const btn = document.querySelector('aside button[aria-label=\"New session in this project\"], aside button[aria-label=\"在该项目新建会话\"]'); \
-             return { origin: location.origin, hasAddBtn: Boolean(btn) };",
+             return { \
+               origin: location.origin, \
+               pathname: location.pathname, \
+               innerWidth: window.innerWidth, \
+               innerHeight: window.innerHeight, \
+               hasAside: Boolean(document.querySelector('aside')), \
+               hasAddBtn: Boolean(btn), \
+               text: (document.body?.innerText || '').slice(0, 140) \
+             };",
             Duration::from_secs(20),
             |v| v["origin"].as_str() == Some(local_origin_str.as_str()) && v["hasAddBtn"].as_bool() == Some(true),
         )
