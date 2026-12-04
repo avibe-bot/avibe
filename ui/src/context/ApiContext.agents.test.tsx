@@ -177,4 +177,55 @@ describe('ApiProvider agent detail transport', () => {
     expect(agentReads).toHaveLength(4);
     expect(showToast).not.toHaveBeenCalled();
   });
+
+  it('clears the shared read cache when create/update/remove fail reconciliation after persisting', async () => {
+    render(<ApiProvider><CaptureApi /></ApiProvider>);
+    await waitFor(() => expect(capturedApi).not.toBeNull());
+
+    const persisted503 = () =>
+      new Response(
+        JSON.stringify({ ok: false, persisted: true, id: 'acp_kimi', error: 'backend_ipc_unavailable' }),
+        { status: 503, headers: { 'Content-Type': 'application/json' } },
+      );
+
+    // Seed TTL cache for /api/agents.
+    apiFetch.mockResolvedValueOnce(response({ ok: true, agents: [{ id: 'v1', name: 'vibey' }] }));
+    await capturedApi!.listVibeAgents();
+
+    // Persisted create error must invalidate cache and preserve persisted+assistantId.
+    apiFetch
+      .mockResolvedValueOnce(persisted503())
+      .mockResolvedValueOnce(response({ ok: true, agents: [{ id: 'v1', name: 'vibey' }, { id: 'acp_kimi', name: 'acp_kimi' }] }));
+    await expect(
+      capturedApi!.createCustomAssistant({ name: 'Kimi', command: 'kimi acp', trial_id: 'trl_1' }),
+    ).rejects.toMatchObject({ status: 503, persisted: true, assistantId: 'acp_kimi' });
+    await expect(capturedApi!.listVibeAgents()).resolves.toMatchObject({
+      agents: [{ id: 'v1', name: 'vibey' }, { id: 'acp_kimi', name: 'acp_kimi' }],
+    });
+
+    // Persisted update error must invalidate cache.
+    apiFetch
+      .mockResolvedValueOnce(persisted503())
+      .mockResolvedValueOnce(response({ ok: true, agents: [{ id: 'v1', name: 'vibey' }] }));
+    await expect(
+      capturedApi!.updateCustomAssistant('acp_kimi', { enabled: false }),
+    ).rejects.toMatchObject({ status: 503, persisted: true, assistantId: 'acp_kimi' });
+    await expect(capturedApi!.listVibeAgents()).resolves.toMatchObject({
+      agents: [{ id: 'v1', name: 'vibey' }],
+    });
+
+    // Persisted remove error must invalidate cache.
+    apiFetch
+      .mockResolvedValueOnce(persisted503())
+      .mockResolvedValueOnce(response({ ok: true, agents: [] }));
+    await expect(capturedApi!.removeCustomAssistant('acp_kimi')).rejects.toMatchObject({
+      status: 503,
+      persisted: true,
+      assistantId: 'acp_kimi',
+    });
+    await expect(capturedApi!.listVibeAgents()).resolves.toMatchObject({ agents: [] });
+
+    const agentReads = apiFetch.mock.calls.filter(([path]) => path === '/api/agents');
+    expect(agentReads).toHaveLength(4);
+  });
 });

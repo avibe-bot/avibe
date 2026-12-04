@@ -255,8 +255,20 @@ export type PickerCatalogModel = BackendModel & {
   fast_mode_confirmed?: boolean | null;
 };
 
+/** One model row from a Direct-mode custom assistant's persisted trial catalog. */
+export type DirectTrialCatalogModel = {
+  id: string;
+  display_name?: string | null;
+  reasoning_efforts?: string[];
+  supports_reasoning?: boolean | null;
+  routeable: boolean;
+};
+
 /** The model picker's read of one backend's catalog (`GET /api/models/agents/<backend>/models`). */
-export type PickerAgentCatalog = Pick<AgentSupply, 'backend' | 'mode'> & { catalog_models?: PickerCatalogModel[] | null };
+export type PickerAgentCatalog = Pick<AgentSupply, 'backend' | 'mode'> & {
+  source?: string | null;
+  catalog_models?: readonly (PickerCatalogModel | DirectTrialCatalogModel)[] | null;
+};
 
 /** `baseline` is the last full list this caller observed; `models` is its
  *  desired replacement. The server applies the difference to the latest saved

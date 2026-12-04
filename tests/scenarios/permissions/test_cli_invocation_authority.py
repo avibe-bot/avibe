@@ -334,7 +334,7 @@ def test_permissions_026_health_cli_refuses_an_unproven_caller_before_health_wor
     from core.caller_context import background_command_env
     from storage import mobile_read_proof, mobile_store
     from storage import remote_access_authorization_service as binding
-    from vibe import cli_device
+    from vibe import cli_device_channel as cli_device
 
     def unexpected(*args, **kwargs):
         pytest.fail("A refused command reached private state or the device service")

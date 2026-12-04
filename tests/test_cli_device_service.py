@@ -13,7 +13,7 @@ from core.handlers import devices
 from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401 - pytest fixture
 from tests.test_device_channel_schedule_flow import flow as flow  # noqa: F401 - pytest fixture
 from tests.test_device_channel_service import enrollment as enrollment  # noqa: F401 - pytest fixture
-from vibe import cli, cli_device, ui_device_channel_routes as routes
+from vibe import cli, cli_device_channel as cli_device, ui_device_channel_routes as routes
 
 
 def vibe_device(line: str) -> dict:

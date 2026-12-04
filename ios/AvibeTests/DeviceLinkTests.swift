@@ -1493,7 +1493,7 @@ private final class DeviceLinkLoadProbe: NSObject, WKNavigationDelegate {
 
     @MainActor
     func load(_ html: String, baseURL: URL, in webView: WKWebView) async throws {
-        let deadline = WebKitReadiness.pageLoadDeadline { [weak self] in
+        let deadline = WebKitReadiness.pageLoadDeadline(page: webView) { [weak self] in
             self?.continuation?.resume(throwing: $0)
             self?.continuation = nil
         }

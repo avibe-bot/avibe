@@ -19604,7 +19604,7 @@ def _cmd_restart_with_delay(delay_seconds: float) -> int:
 def build_parser():
     parser = VibeArgumentParser(prog="vibe")
     subparsers = parser.add_subparsers(dest="command")
-    from vibe.cli_device import add_device_parser
+    from vibe.cli_device_channel import add_device_parser
 
     add_device_parser(subparsers)
     # ``vibe mcp`` is dispatched from raw argv in ``main`` (server and tool names
@@ -22093,7 +22093,7 @@ def _dispatch_installer_activation(argv: list[str]) -> int:
 
 
 def _device_leaf_paths():
-    from vibe.cli_device import leaf_paths
+    from vibe.cli_device_channel import leaf_paths
 
     return leaf_paths(VibeArgumentParser)
 
@@ -22284,9 +22284,10 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("mcp",): "owner",
     ("mcp-add",): "owner",
     ("mcp-discover",): "owner",
+    ("device",): "owner",
 }
 # `vibe device` keeps the floors of the commands it replaces (#4510): Editor, as `vibe schedule` had; none
-# for Health, as `vibe mobile` had (the Health gate in vibe/cli_device.py decides there); and none for
+# for Health, as `vibe mobile` had (the Health gate in vibe/cli_device_channel.py decides there); and none for
 # `request`, which follows either kind: the service admits a request by its own kind (Editor for alarms and
 # reminders, the Health gate for Health), as `vibe mobile requests` had no floor.
 _CLI_COMMAND_FLOORS.update(
@@ -22442,11 +22443,23 @@ def main():
             status = 1  # even missing handles or an authority-resolution error has no diagnostic body
         sys.exit(status)
     if argv[:2] == ["device", "health"]:
-        from vibe.cli_device import dispatch_health_cli
+        from vibe.cli_device_channel import dispatch_health_cli
 
         sys.exit(dispatch_health_cli(argv))
     cache_running_vibe_path()
-    if not (argv and argv[0] in (*_INTERNAL_ACTIVATION_COMMANDS, "mcp", "mcp-add", "mcp-discover")):
+    # One `vibe device`: the phone-device words (list, alarm, reminder, health, request) parse below; bare and
+    # --help print their help; every other word belongs to the optional LAN voice device, dispatched from raw
+    # argv (#4221).
+    voice_device = False
+    if argv[:1] == ["device"]:
+        from vibe.cli_device_channel import print_device_help, route
+
+        where = route(argv)
+        if where == "help":
+            print_device_help()
+            sys.exit(0)
+        voice_device = where == "voice"
+    if not (argv and (argv[0] in (*_INTERNAL_ACTIVATION_COMMANDS, "mcp", "mcp-add", "mcp-discover") or voice_device)):
         parser = build_parser()
         args = parser.parse_args()
         if args.command == "version":
@@ -22465,6 +22478,15 @@ def main():
     from vibe.authorization import invocation_authority
 
     with invocation_authority(_cli_invocation_authority()):
+        if voice_device:
+            from vibe.cli_device import main as device_main
+
+            try:
+                _require_command_path_admission(("device",))
+            except TaskCliError as exc:
+                _print_task_error(exc)
+                sys.exit(1)
+            sys.exit(device_main(argv[1:]))
         if argv and argv[0] in _INTERNAL_ACTIVATION_COMMANDS:
             _require_internal_activation_admission(argv[0])
         if argv and argv[0] == "__restart-supervisor":
@@ -22522,7 +22544,7 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
     if args.command == "skill":
         sys.exit(cmd_skill(args))
     if args.command == "device":
-        from vibe.cli_device import cmd_device
+        from vibe.cli_device_channel import cmd_device
 
         sys.exit(cmd_device(args))
     if args.command == "computer":

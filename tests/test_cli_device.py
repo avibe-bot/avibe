@@ -9,7 +9,7 @@ import shlex
 
 import pytest
 
-from vibe import cli, cli_device
+from vibe import cli, cli_device_channel as cli_device
 
 
 class Refusal(Exception):
@@ -373,6 +373,46 @@ def test_the_old_commands_are_unknown(argv):
     with pytest.raises(SystemExit) as exit_info:
         cli.build_parser().parse_args(argv)
     assert exit_info.value.code == 2
+
+
+def test_vibe_device_is_one_command_routed_by_its_second_word(monkeypatch, capsys):
+    """The phone-device words are this family; every other word is the optional LAN voice device (#4221)."""
+
+    from vibe import cli_device as voice
+
+    forwarded = []
+    monkeypatch.setattr(voice, "main", lambda arguments: forwarded.append(arguments) or 0)
+    for argv in (["device", "pair", "--device-id", "x"], ["device", "doctor"], ["device", "status"]):
+        monkeypatch.setattr("sys.argv", ["vibe", *argv])
+        with pytest.raises(SystemExit) as exit_info:
+            cli.main()
+        assert exit_info.value.code == 0
+    assert forwarded == [["pair", "--device-id", "x"], ["doctor"], ["status"]]  # `status` is not answered here
+    for word in ("list", "alarm", "reminder", "health", "request"):
+        assert cli_device.route(["device", word]) == "channel"
+    for words in (["pair"], ["target"], ["revoke"], ["enable"], ["disable"], ["stop"], ["status"], ["doctor"],
+                  ["history"], ["serve"], ["unknown"]):
+        assert cli_device.route(["device", *words]) == "voice", words
+    assert [cli_device.route(["device", *words]) for words in ([], ["-h"], ["--help"])] == ["help"] * 3
+    assert cli_device.route(["device", "--help", "x"]) == "voice"
+    service = FakeService(list_devices={"devices": []})
+    _code, body, _ = run(monkeypatch, capsys, "vibe device list", service)
+    assert body["ok"] and len(forwarded) == 3
+
+
+@pytest.mark.parametrize("words", [[], ["--help"], ["-h"]])
+def test_bare_vibe_device_and_help_show_the_phone_family_first(monkeypatch, capsys, words):
+    forwarded = []
+    from vibe import cli_device as voice
+
+    monkeypatch.setattr(voice, "main", lambda arguments: forwarded.append(arguments) or 0)
+    monkeypatch.setattr("sys.argv", ["vibe", "device", *words])
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main()
+    out = capsys.readouterr().out
+    assert exit_info.value.code == 0 and forwarded == []
+    assert out.index("alarm") < out.index("pair, target, revoke") and "vibe device alarm --help" in out
+    assert out.rstrip().endswith(cli_device.VOICE_WORDS_LINE)
 
 
 def test_health_requests_refused_by_the_service_show_the_refusal_only(monkeypatch, capsys):

@@ -78,6 +78,8 @@ export interface WorkbenchFixtures {
   /** The page is a native Show window the desktop app opened (`__AVIBE_NATIVE_APP_WINDOW__`), which
    *  shares its Show and exports it (`__AVIBE_DESKTOP_SHOW_EXPORT__`). */
   nativeShowWindow?: boolean;
+  /** The page runs in mobile Safari on iPhone (`isRealMobileSafari()`), for surfaces like InstallHint. */
+  mobileSafari?: boolean;
   /** The page runs in the Avibe phone app (`window.avibeNative`, `hasNativeCapability()`), with these
    *  capabilities and versions; its calls answer nothing and it sends no events. */
   nativeShell?: Record<string, number>;

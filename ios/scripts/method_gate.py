@@ -10,15 +10,19 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
+import math
 import os
 from pathlib import Path
 import platform
 import re
+import secrets
+import selectors
 import shutil
 import subprocess
 import tarfile
+import time
 
 from ios.scripts import pr_xctest_shards as transport
 from ios.scripts.method_gate_plan import MODE_EVENTS, Policy, SHARDS, TARGETS
@@ -457,6 +461,227 @@ def _check_non_passing_nodes(report: dict, target: str, *, allowed_failed_method
         raise ValueError(f'{target}: stalled failure {allowed_failed_method} missing Failed node in xcresult')
 
 
+GATE_NOTICE = '[gate-notice] '
+GATE_NOTICE_LIMIT = 5
+GATE_NOTICE_CHARS = 4000
+
+
+def surface_gate_notices(log_path: Path, target: str) -> list[str]:
+    """Print a test's `[gate-notice] ` lines from the saved xcodebuild log as notices.
+
+    A passing shard uploads neither its log nor its result bundle, and the
+    log's replay to the console stops after 2 s (`run_logged`), so a note a
+    test prints on a pass is otherwise lost. The text after the marker is
+    taken even when other output ran into the start of the line; at most
+    `GATE_NOTICE_LIMIT` per target, each cut to `GATE_NOTICE_CHARS`. Purely
+    informational: nothing here reaches the receipt or the verdict, and a log
+    that cannot be read (missing, a directory, unreadable) yields no notes
+    instead of failing the shard. The log is read a line at a time.
+    """
+    notes = []
+    try:
+        with log_path.open(encoding='utf-8', errors='replace') as stream:
+            for line in stream:
+                at = line.find(GATE_NOTICE)
+                if at < 0:
+                    continue
+                notes.append(line[at + len(GATE_NOTICE):].rstrip('\r\n')[:GATE_NOTICE_CHARS])
+                if len(notes) == GATE_NOTICE_LIMIT:
+                    break
+    except OSError:
+        return []
+    if notes:
+        # The replay before this can stop in the middle of a line (or the log
+        # can end without one), and the runner reads a command only at the
+        # start of a line.
+        print(flush=True)
+    for note in notes:
+        escaped = note.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+        print(f'::notice title=iOS test note ({target})::{escaped}', flush=True)
+    return notes
+
+
+SLOW_WAIT_MARKER = '[popup-test] slow-wait'
+SLOW_WAIT_LOG_PREDICATE = (
+    'process == "ScreenTimeSettingsAgent"'
+    ' OR subsystem BEGINSWITH "com.apple.ScreenTimeSettings"'
+    ' OR subsystem CONTAINS "SafeBrowsing"'
+    ' OR process == "dasd"'
+    ' OR (process == "Avibe" AND (category == "ScreenTime" OR subsystem BEGINSWITH "com.apple.WebKit"))'
+)
+SLOW_WAIT_LOG_BOOT_TIMEOUT_S = 60
+SLOW_WAIT_LOG_TIMEOUT_S = 60
+SLOW_WAIT_LOG_TOTAL_TIMEOUT_S = 120
+SLOW_WAIT_LOG_MAX_BYTES = 256 * 1024
+SLOW_WAIT_LOG_MAX_LINES = 400
+SLOW_WAIT_LOG_MAX_LINE_CHARS = 600
+SLOW_WAIT_LOG_DEFAULT_MINUTES = 30
+SLOW_WAIT_LOG_MAX_MINUTES = 45
+SLOW_WAIT_LOG_MARGIN_S = 120
+_SLOW_WAIT_CLOCK_RE = re.compile(
+    r'clocks at (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z),\s*(\d+(?:\.\d+)?)\s+s into the wait'
+)
+_CONTROL_CHARS_RE = re.compile(r'[\x00-\x1f\x7f-\x9f]')
+
+
+def dump_slow_wait_simulator_log(notes: list[str]) -> None:
+    """Best-effort bounded read of the simulator log when a slow-wait note appeared.
+
+    Runs at most once per `collect` and only prints into the job log. Never
+    raises and never touches the receipt, summary, verdict, outputs, or exit code.
+    """
+    slow_notes = [note for note in notes if SLOW_WAIT_MARKER in note]
+    if not slow_notes:
+        return
+    try:
+        simulator_id = os.environ.get('SIMULATOR_ID', '')
+        if not simulator_id:
+            print('simulator log read skipped: missing SIMULATOR_ID', flush=True)
+            return
+
+        total_deadline = time.monotonic() + SLOW_WAIT_LOG_TOTAL_TIMEOUT_S
+        boot_cmd = ['xcrun', 'simctl', 'bootstatus', simulator_id, '-b']
+        try:
+            boot_proc = subprocess.run(
+                boot_cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=SLOW_WAIT_LOG_BOOT_TIMEOUT_S,
+            )
+            if boot_proc.returncode != 0:
+                err_text = _CONTROL_CHARS_RE.sub(
+                    ' ', boot_proc.stderr.decode('utf-8', errors='replace'),
+                ).strip()[:200]
+                detail = f' ({err_text})' if err_text else ''
+                print(f'simulator log read skipped: bootstatus exit {boot_proc.returncode}{detail}', flush=True)
+        except subprocess.TimeoutExpired:
+            print(
+                f'simulator log read skipped: bootstatus timed out after {SLOW_WAIT_LOG_BOOT_TIMEOUT_S} s',
+                flush=True,
+            )
+        except Exception as exc:
+            reason = _CONTROL_CHARS_RE.sub(' ', f'{type(exc).__name__}: {exc}').strip()[:200]
+            print(f'simulator log read skipped: bootstatus {reason}', flush=True)
+
+        log_timeout = min(SLOW_WAIT_LOG_TIMEOUT_S, max(0.0, total_deadline - time.monotonic()))
+        if log_timeout <= 0:
+            print(f'simulator log read skipped: timed out after {SLOW_WAIT_LOG_TOTAL_TIMEOUT_S} s', flush=True)
+            return
+
+        starts: list[datetime] = []
+        for note in slow_notes:
+            for match in _SLOW_WAIT_CLOCK_RE.finditer(note):
+                try:
+                    ts = datetime.fromisoformat(match.group(1).replace('Z', '+00:00'))
+                    elapsed_s = float(match.group(2))
+                    starts.append(ts - timedelta(seconds=elapsed_s))
+                except (ValueError, OverflowError):
+                    continue
+        if starts:
+            span_s = (datetime.now(timezone.utc) - min(starts)).total_seconds() + SLOW_WAIT_LOG_MARGIN_S
+            window_minutes = max(1, min(SLOW_WAIT_LOG_MAX_MINUTES, math.ceil(span_s / 60)))
+        else:
+            window_minutes = SLOW_WAIT_LOG_DEFAULT_MINUTES
+
+        cmd = [
+            'xcrun', 'simctl', 'spawn', simulator_id,
+            'log', 'show', '--last', f'{window_minutes}m',
+            '--style', 'compact', '--predicate', SLOW_WAIT_LOG_PREDICATE,
+        ]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        deadline = time.monotonic() + log_timeout
+        out_buf = bytearray()
+        err_buf = bytearray()
+        dropped_bytes = 0
+        timed_out = False
+        try:
+            streams = [stream for stream in (proc.stdout, proc.stderr) if stream is not None]
+            with selectors.DefaultSelector() as sel:
+                for stream in streams:
+                    sel.register(stream, selectors.EVENT_READ)
+                while sel.get_map():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        break
+                    events = sel.select(timeout=min(remaining, 0.2))
+                    if not events:
+                        continue
+                    for key, _ in events:
+                        chunk = os.read(key.fd, 16384)
+                        if not chunk:
+                            sel.unregister(key.fileobj)
+                            key.fileobj.close()
+                            continue
+                        if key.fileobj is proc.stdout:
+                            out_buf.extend(chunk)
+                            if len(out_buf) > SLOW_WAIT_LOG_MAX_BYTES:
+                                excess = len(out_buf) - SLOW_WAIT_LOG_MAX_BYTES
+                                del out_buf[:excess]
+                                dropped_bytes += excess
+                        elif len(err_buf) < 4096:
+                            err_buf.extend(chunk[:4096 - len(err_buf)])
+            if timed_out:
+                proc.kill()
+                proc.wait()
+                print(f'simulator log read skipped: timed out after {SLOW_WAIT_LOG_TIMEOUT_S} s', flush=True)
+                return
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                returncode = proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                print(f'simulator log read skipped: timed out after {SLOW_WAIT_LOG_TIMEOUT_S} s', flush=True)
+                return
+        finally:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None and not stream.closed:
+                    stream.close()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+        if returncode != 0:
+            err_text = _CONTROL_CHARS_RE.sub(
+                ' ', err_buf.decode('utf-8', errors='replace'),
+            ).strip()[:200]
+            detail = f' ({err_text})' if err_text else ''
+            print(f'simulator log read skipped: exit {returncode}{detail}', flush=True)
+            return
+
+        text = out_buf.decode('utf-8', errors='replace')
+        if not text.strip():
+            print('simulator log read skipped: empty output', flush=True)
+            return
+
+        raw_lines = text.splitlines()
+        dropped_lines = max(0, len(raw_lines) - SLOW_WAIT_LOG_MAX_LINES)
+        kept_lines = raw_lines[-SLOW_WAIT_LOG_MAX_LINES:]
+
+        stop_token = f'slow-wait-simlog-{secrets.token_hex(16)}'
+        print('::group::iOS simulator log during a slow-wait (best effort)', flush=True)
+        print(f'::stop-commands::{stop_token}', flush=True)
+        try:
+            print(
+                f'  window=--last {window_minutes}m '
+                f'dropped_bytes={dropped_bytes} dropped_lines={dropped_lines} '
+                f'predicate={SLOW_WAIT_LOG_PREDICATE}',
+                flush=True,
+            )
+            for line in kept_lines:
+                clean = _CONTROL_CHARS_RE.sub('', line.replace('\t', ' ')).replace(
+                    stop_token, '',
+                )[:SLOW_WAIT_LOG_MAX_LINE_CHARS]
+                print(f'  {clean}', flush=True)
+        finally:
+            print(f'::{stop_token}::', flush=True)
+            print('::endgroup::', flush=True)
+    except Exception as exc:
+        reason = _CONTROL_CHARS_RE.sub(' ', f'{type(exc).__name__}: {exc}').strip()[:200]
+        print(f'simulator log read skipped: {reason}', flush=True)
+
+
 def collect(temp, index):
     source = temp / 'gate-input'
     plan = load_plan(source / 'plan.json', mac=True, checkout_role='candidate')
@@ -473,6 +698,7 @@ def collect(temp, index):
     raw.mkdir()
     is_rc = plan['identity']['mode'] == 'rc'
     executions = {}
+    dumped_slow_wait_log = False
     with prepared_node_fixture(temp, plan, index):
         for target, methods in target_methods(plan, index).items():
             # A preceding XCTest run can shut the simulator down. Preparation and
@@ -482,6 +708,10 @@ def collect(temp, index):
             log_path = raw / f'{target}.log'
             proc = transport.run_methods(products, target, {'runfile': plan['specs'][target]}, methods,
                                          result, log_path, temp)
+            notes = surface_gate_notices(log_path, target)
+            if not dumped_slow_wait_log and any(SLOW_WAIT_MARKER in note for note in notes):
+                dump_slow_wait_simulator_log(notes)
+                dumped_slow_wait_log = True
             report = exported / f'{target}.json'
             transport.save(report, transport.read_result(result))  # Raw xcresulttool tree, not a worker's boolean.
             entry: dict = {'exit': proc.returncode, 'report': transport.digest(report)}

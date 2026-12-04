@@ -1399,7 +1399,8 @@
           "needs_sign_in": "Run it in your terminal to sign in first",
           "invalid_command": "This command has an unmatched quote. Check it and try again.",
           "trial_busy": "Too many assistants are being tested right now. Try again in a moment.",
-          "trial_expired": "The last test was a while ago. Test the connection again, then save."
+          "trial_expired": "The last test was a while ago. Test the connection again, then save.",
+          "persisted_reconcile_failed": "Saved, but Avibe couldn't apply the change to the running service yet."
         }
       },
       "activeAuthOauth": "Active: OAuth",

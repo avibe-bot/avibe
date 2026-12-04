@@ -5230,8 +5230,15 @@ export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, d
         )}
         {/* Chat hides the brand header, so mount the install nudge here too —
             IM-launched users often land straight in a chat. Renders only on iOS
-            Safari + not-installed; null otherwise. */}
-        <InstallHint />
+            Safari + not-installed; null otherwise. Hidden below `sm` (640px) so
+            phone-width headers keep the avatar, name, chevron/count, and page
+            controls (the Share panel carries the Safari Add-to-Home-Screen
+            instruction); `sm:contents` restores the flex item at wider widths
+            with zero gap when InstallHint returns null (ui/design:
+            chat/header/phone-safari-show-page). */}
+        <div className="hidden sm:contents">
+          <InstallHint />
+        </div>
         {/* Right-aligned actions. The Show Page toggle swaps the chat surface for
             this session's Show Page (the header bar stays); first open initializes
             the page + prompts the agent. It shows its label on desktop and stays

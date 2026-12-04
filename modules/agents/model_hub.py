@@ -22,6 +22,7 @@ from config.atomic_io import write_atomic
 from config.v2_config import MODEL_HUB_BACKENDS, ModelHubConfig, ModelHubSourceConfig
 from core.agent_session_context import session_speed_for_context
 from core.handlers.model_hub.capability_evidence import identity_digest
+from core.handlers.model_hub.native_refusal import NativeRefusal, PendingFirstBind
 from core.handlers.model_hub.fast_mode import normalized_speed
 from core.ordered_worker import OrderedWorker
 from core.handlers.model_hub.classification import ResolutionDecision
@@ -146,6 +147,8 @@ class ModelHubLaunch:
     source_identity: Optional[str] = None
     # Vibey only: where the target model's list price steps up with its context, ascending (C-6, C-9 section 1).
     context_price_steps: tuple[int, ...] = ()
+    pending_first_bind: PendingFirstBind | None = field(default=None, repr=False, compare=False)
+    native_responses_refusal: NativeRefusal | None = field(default=None, compare=False)
     native_responses_grant: str | None = field(default=None, repr=False, compare=False)
 
     def to_hop_resolution(self) -> dict[str, Any]:
@@ -381,9 +384,13 @@ async def resolve_model_hub_launch(
             if (backend == "vibey" and context is not None and turn_id and process_scope
                     and isinstance(router, ModelHubRuntimeRouter) and router.turn_gateway is not None
                     and launch.protocol == "openai_responses"):
-                grant = await router.turn_gateway.admit_native_launch(launch, context, process_scope, turn_id)
-                if grant is not None:
-                    launch = replace(launch, native_responses_grant=grant)
+                decision = await router.turn_gateway.admit_native_launch(launch, context, process_scope, turn_id)
+                if isinstance(decision, PendingFirstBind):
+                    return replace(launch, pending_first_bind=decision)
+                if isinstance(decision, NativeRefusal):
+                    return replace(launch, native_responses_refusal=decision)
+                if isinstance(decision, str):
+                    return replace(launch, native_responses_grant=decision)
             return launch
         except ModelHubError as exc:
             failure = _localized_launch_error(

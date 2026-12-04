@@ -9760,7 +9760,7 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
         guard continuation == nil else {
             throw LoadError.alreadyLoading
         }
-        let deadline = WebKitReadiness.pageLoadDeadline { [weak self] in
+        let deadline = WebKitReadiness.pageLoadDeadline(page: webView) { [weak self] in
             self?.finish(with: .failure($0))
         }
         defer { deadline.cancel() }

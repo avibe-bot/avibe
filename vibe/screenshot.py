@@ -78,7 +78,7 @@ def _resolve_output_path(output: str | Path | None) -> Path:
 
 def _temporary_output_path(output: Path) -> Path:
     fd, raw_path = tempfile.mkstemp(
-        prefix=f".{output.name}.",
+        prefix=f"{output.name}.",
         suffix=".tmp.png",
         dir=output.parent,
     )

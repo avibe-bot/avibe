@@ -234,7 +234,9 @@ class HubModelRouter:
         providers: ProviderFactory,
         *,
         first: Optional[ModelSelection] = None,
+        activate_first: SelectionResolver | None = None,
     ) -> None:
+        self._activate_first = activate_first
         self._resolve = resolve
         self._providers = providers
         self._first = first
@@ -249,6 +251,9 @@ class HubModelRouter:
     async def resolve(self) -> ModelSelection:
         if self._first is not None:
             selection, self._first = self._first, None
+            activate, self._activate_first = self._activate_first, None
+            if activate is not None:
+                selection = await activate()
         else:
             selection = await self._resolve()
         selection = self.prompt_route(selection)

@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Awaitable, Callable, Literal, Mapping, Optional, Protocol, Union
 
+from core.handlers.model_hub.native_refusal import NativeRefusal
 from core.agent_core.cancel import CancelToken
 from core.agent_core.messages import AssistantMessage, HostedImage, Message, ProtocolName
 from core.agent_core.tools.base import ToolSpec
@@ -141,6 +142,7 @@ class ModelEndpoint:
     via_hub: bool = False
     # Live controller admission only. Never project into ordinary headers, previews or artifacts.
     native_responses_grant: str | None = field(default=None, repr=False, compare=False)
+    native_responses_refusal: NativeRefusal | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)

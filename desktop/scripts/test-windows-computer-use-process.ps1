@@ -19,8 +19,9 @@ $tests = @(
     'computer_use::tests::rollback_off_quit_and_failed_publication_retire_owned_driver'
 )
 # Cargo reports the current executable even on a fresh cache hit. Never select
-# an old artifact with a filename glob.
-$build = & cargo test --locked -p avibe-desktop --all-features --no-run --message-format=json
+# an old artifact with a filename glob. Use the workspace-unified feature set so
+# this reuses the exact `avibe_desktop_lib` test executable built by Test Rust.
+$build = & cargo test --locked --workspace --all-features --lib --no-run --message-format=json
 if ($LASTEXITCODE -ne 0) { throw 'Could not build the current desktop test executable.' }
 $artifacts = @($build | ForEach-Object {
     $row = $_ | ConvertFrom-Json

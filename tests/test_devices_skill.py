@@ -80,6 +80,10 @@ def test_devices_skill_carries_the_literal_sentences_the_prompt_check_asked_for(
         "Ask the user ONE question first",
         "Delete the Health data stored on this Avibe? Your iPhone's own Health records stay.",
         "run it only on a yes",
+        # Only five words are the phone family; the rest of `vibe device` is the optional voice device.
+        "For phones use only `list`, `alarm`, `reminder`, `health` and `request`",
+        "(`status`, `pair`, `revoke` and the rest) belong to an optional voice-device plugin and say nothing about "
+        "phones",
         # An alarm that `list` does not show.
         "may have been set outside Avibe: tell them to delete it in Clock or Reminders",
         # A phone linked on an older version.

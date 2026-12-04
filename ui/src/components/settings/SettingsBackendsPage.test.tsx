@@ -239,5 +239,33 @@ describe('backend attention', () => {
       expect(mocks.showToast).toHaveBeenCalledWith('Save failed', 'error');
       expect(toggle.getAttribute('aria-checked')).toBe('true');
     });
+
+    // Persisted toggle failure (503 persisted:true) keeps persisted state via GET refresh and warns without claiming Saved.
+    mocks.showToast.mockClear();
+    mocks.api.updateCustomAssistant.mockRejectedValueOnce(
+      new AssistantApiError(503, null, { persisted: true, assistantId: 'acp_gemini_cli' }),
+    );
+    mocks.api.listCustomAssistants.mockResolvedValueOnce({
+      ok: true,
+      assistants: [
+        {
+          id: 'acp_gemini_cli',
+          name: 'Gemini CLI',
+          command: 'gemini --acp',
+          enabled: false,
+          capabilities: { can_resume: true, offers_models: true },
+        },
+      ],
+    });
+    fireEvent.click(toggle);
+    await waitFor(() => {
+      expect(mocks.showToast).toHaveBeenCalledWith(
+        "Saved, but Avibe couldn't apply the change to the running service yet.",
+        'error',
+      );
+      expect(toggle.getAttribute('aria-checked')).toBe('false');
+    });
+    expect(mocks.showToast).not.toHaveBeenCalledWith('Saved', 'success');
+    expect(mocks.api.listCustomAssistants).toHaveBeenCalledTimes(3);
   });
 });
