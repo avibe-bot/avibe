@@ -6366,11 +6366,30 @@ final class MobileOnboardingTests: XCTestCase {
             """,
             baseURL: URL(string: "https://alice-app.avibe.bot")!
         )
-        // Its own bound (`webContentLaunch`); waited for apart from the
-        // button so the step line tells a silent process from a page.
+        // Waited for apart from the button so the step line tells a silent
+        // process from a page.
+        //
+        // TEMPORARY 600 s budget for this one wait; every other bound in
+        // this test and the bundle stays at `webContentLaunch` (120 s). A
+        // known, unsolved, intermittent stall of the test host and WebKit
+        // holds this first document for about 8 minutes, and the test then
+        // goes on: slow in 4 of 6 observations on CI (47098377387 passed in
+        // 601 s, 47145567707 in 497 s; 47116950334 failed at 516 s on a
+        // bound that fired late), 2.7 s in 47181493079. At 120 s it would
+        // turn the RC gate red at random, and the gate's stall retry covers
+        // only proven launch stalls. A real hang still fails, at 600 s, with
+        // the clock summary. Return to the default budget once the stall's
+        // cause is known. Past 120 s, `PopupSlowWait` records what each
+        // clock is doing, so a slow run that passes still says why.
+        let slowWait = PopupSlowWait(test: self, page: runtimeWebView)
+        defer { slowWait.cancel() }
         try await steps.bounded("runtime-document") {
-            try await WebKitReadiness.waitForDocument(in: try XCTUnwrap(runtimeWebView))
+            try await WebKitReadiness.waitForDocument(
+                in: try XCTUnwrap(runtimeWebView),
+                budget: .seconds(600)
+            )
         }
+        slowWait.finish()
         let popupButtonReady = try await steps.bounded("popup-button") {
             try await waitForJavaScriptValue(
                 in: try XCTUnwrap(runtimeWebView)
@@ -7348,6 +7367,58 @@ private final class PopupTestSteps {
             ended(step)
         }
         try result.get()
+    }
+}
+
+/// TEMPORARY, with the 600 s budget of the popup test's first document wait.
+/// Past `webContentLaunch` (120 s) of that wait, and again when a slow wait
+/// ends, records what each clock last did (`ClockBeats`) and WebKit's view
+/// of the page in two places:
+/// - a printed `[popup-test] slow-wait ...` line behind the `[gate-notice] `
+///   marker, which `method_gate collect` turns into a notice on the shard
+///   job. A passing shard uploads neither its log nor its result bundle,
+///   and the console replay of the log is cut off after 2 s.
+/// - an attachment kept even when the test passes, which a failed shard's
+///   uploaded result bundle carries.
+@MainActor
+private final class PopupSlowWait {
+    private weak var test: XCTestCase?
+    private weak var page: WKWebView?
+    private let started = ContinuousClock.now
+    private var bound: WebKitReadiness.WallClockBound?
+    private var fired = false
+
+    init(test: XCTestCase, page: WKWebView?) {
+        self.test = test
+        self.page = page
+        ClockBeats.start()
+        bound = WebKitReadiness.WallClockBound(after: WebKitReadiness.webContentLaunch) { [weak self] in
+            self?.fired = true
+            self?.record("still waiting")
+        }
+    }
+
+    /// The wait returned; a slow one records the clocks once more.
+    func finish() {
+        cancel()
+        if fired {
+            record("ended")
+        }
+    }
+
+    func cancel() {
+        bound?.cancel()
+        bound = nil
+    }
+
+    private func record(_ stage: String) {
+        let line = "[popup-test] slow-wait \(stage): "
+            + ClockBeats.summary(since: started, page: page)
+        print("\n[gate-notice] \(line)")
+        let attachment = XCTAttachment(string: line)
+        attachment.name = "popup-test slow-wait \(stage)"
+        attachment.lifetime = .keepAlways
+        test?.add(attachment)
     }
 }
 
