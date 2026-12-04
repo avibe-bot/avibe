@@ -492,11 +492,16 @@ class RealGateUITestCase: XCTestCase {
         let stageStart = Date()
         let webView = app.webViews.firstMatch
 
-        // Every exit goes through here so the screen evidence (`03-after-open`) is recorded
-        // whether Stage 3 passes or fails; only the real gate asks for it.
+        // Every exit goes through here so the screen evidence line is printed whether Stage 3
+        // passes or fails; only the real gate asks for it. A screenshot (`03-after-open`) is
+        // taken on failure only: a successful open prints the line and attaches nothing.
         func finish(_ failure: String?, _ extra: [String: Any] = [:]) -> [String: Any] {
             if captureEvidence {
-                reportScreenEvidence(in: app, screenshotName: GateEvidence.afterOpenShot)
+                reportScreenEvidence(
+                    in: app,
+                    screenshotName: GateEvidence.afterOpenShot,
+                    allowWorkbenchShot: failure != nil
+                )
             }
             var result: [String: Any] = ["elapsedSeconds": roundElapsed(since: stageStart)]
             if let failure {
@@ -655,6 +660,15 @@ class RealGateUITestCase: XCTestCase {
         /// avibe.bot's consent page: "<instance> isn't one of your instances. If you continue, ..."
         /// (the apostrophe differs between renderings, so only the tail is matched).
         static let consentMarker = "one of your instances"
+        /// The consent page prints the bare instance host in its own element; matched exactly
+        /// (`qa.avibe.bot.evil.com` or an Agent message that mentions the host must not count).
+        static let hostMatchFormat = "label ==[c] %@"
+        /// Screens that may be screenshotted. Never `consent` (it shows the signed-in account's
+        /// email), `sign-in`, `instance-list`, `unknown` or `error`.
+        static let screenshotScreens = ["workbench"]
+        /// First match wins: a screen with the Main Bot composer is the workbench even when an
+        /// Agent message quotes the consent text.
+        static let classificationOrder = ["workbench", "error", "consent", "instance-list", "sign-in"]
         static let consentSettleSeconds: TimeInterval = 8
         static let awaitingUserSeconds: TimeInterval = 15
     }
@@ -679,34 +693,44 @@ class RealGateUITestCase: XCTestCase {
         ).firstMatch.exists
     }
 
-    /// Whether anything on the consent page names the gate's instance host.
+    /// Whether an element on the consent page is exactly the gate's instance host.
     private func consentNames(host: String, in webView: XCUIElement) -> Bool {
         webView.descendants(matching: .any).matching(
-            NSPredicate(format: "label CONTAINS[c] %@", host)
+            NSPredicate(format: GateEvidence.hostMatchFormat, host)
         ).firstMatch.exists
     }
 
     func classifyGateScreen(in app: XCUIApplication) -> GateScreen {
         let webView = app.webViews.firstMatch
         guard webView.exists else { return .unknown }
-        if webView.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Couldn’t open")).firstMatch.exists {
-            return .error
-        }
-        if consentShown(in: webView) { return .consent }
-        if composerExists(in: webView) { return .workbench }
-        if isOnInstancesOrEmptyScreen(in: webView) { return .instanceList }
-        if webView.buttons["Continue with email"].firstMatch.exists
-            || webView.buttons["Sign in with password"].firstMatch.exists
-            || webView.secureTextFields.firstMatch.exists {
-            return .signIn
+        for name in GateEvidence.classificationOrder {
+            guard let candidate = GateScreen(rawValue: name) else { continue }
+            switch candidate {
+            case .workbench where composerExists(in: webView):
+                return .workbench
+            case .error where webView.staticTexts.matching(
+                NSPredicate(format: "label CONTAINS %@", "Couldn’t open")
+            ).firstMatch.exists:
+                return .error
+            case .consent where consentShown(in: webView):
+                return .consent
+            case .instanceList where isOnInstancesOrEmptyScreen(in: webView):
+                return .instanceList
+            case .signIn where webView.buttons["Continue with email"].firstMatch.exists
+                || webView.buttons["Sign in with password"].firstMatch.exists
+                || webView.secureTextFields.firstMatch.exists:
+                return .signIn
+            default:
+                continue
+            }
         }
         return .unknown
     }
 
     /// Prints ONE line of booleans, a closed class and counts (no label text, host or email), and
-    /// attaches ONE screenshot only for `consent` or an allowed `workbench`. `sign-in`, `unknown`,
-    /// `error` and `instance-list` can show the account email, so they never get a screenshot, nor
-    /// does a screen with a system alert over it.
+    /// attaches ONE screenshot only for an allowed `workbench`. `consent` shows the signed-in
+    /// account's email, and `sign-in`, `unknown`, `error` and `instance-list` can too, so they
+    /// never get one, nor does a screen with a system alert over it.
     func reportScreenEvidence(
         in app: XCUIApplication,
         screenshotName: String,
@@ -725,7 +749,7 @@ class RealGateUITestCase: XCTestCase {
                 + "consentShown=\(consentIsShown) awaitingBanner=\(awaitingBanner) "
                 + "alertShown=\(alertShown) buttons=\(buttons) statics=\(statics)"
         )
-        let shootable = screen == .consent || (screen == .workbench && allowWorkbenchShot)
+        let shootable = GateEvidence.screenshotScreens.contains(screen.rawValue) && allowWorkbenchShot
         if shootable && !alertShown {
             attachScreenshot(named: screenshotName)
         }

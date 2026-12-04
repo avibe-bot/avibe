@@ -489,6 +489,28 @@ def test_screen_evidence_names_and_failure_constant_are_pinned():
         assert f'"{literal}"' in text, literal
 
 
+def test_screenshots_are_never_taken_of_the_consent_page_or_other_email_screens():
+    # The consent page shows "Continue as <account email>" (avibe-bot-backend consent card), so
+    # only the message-free workbench may be shot; every other class prints the line only.
+    text = GATE_TEST.read_text(encoding="utf-8")
+    shot_screens = re.search(r"screenshotScreens\s*=\s*(\[[^\]]*\])", text)
+    assert shot_screens and re.findall(r'"([^"]*)"', shot_screens.group(1)) == ["workbench"]
+
+
+def test_consent_host_match_is_exact_and_the_composer_wins_over_consent_text():
+    text = GATE_TEST.read_text(encoding="utf-8")
+    # Exact, case-insensitive element match: no substring (`qa.avibe.bot.evil.com`, Agent text).
+    fmt = re.search(r'hostMatchFormat\s*=\s*"([^"]+)"', text)
+    assert fmt and fmt.group(1) == "label ==[c] %@"
+
+    # First match wins, and a composer screen is the workbench before consent text is considered.
+    order = re.search(r"classificationOrder\s*=\s*(\[[^\]]*\])", text)
+    assert order
+    names = re.findall(r'"([^"]*)"', order.group(1))
+    assert names.index("workbench") < names.index("consent")
+    assert set(names) <= {"workbench", "error", "consent", "instance-list", "sign-in"}
+
+
 def test_workflow_artifact_allowlist_is_unchanged_apart_from_the_two_evidence_shots():
     raw, _ = _load_workflow()
     match = re.search(r"allowed_prefixes = \((.*?)\n\s*\)", raw, re.DOTALL)
