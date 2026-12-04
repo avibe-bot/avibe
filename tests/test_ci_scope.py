@@ -590,7 +590,10 @@ IDENTITY_PRODUCERS = {'ui-browser-checks', 'windows-control-ipc'}
 def test_interactive_admission_path_alone_requires_both_identity_producers(path):
     from scripts.ci_fast_pr import LINUX, selected
 
-    assert selected(scope(path)) == ({'identity'}, LINUX | IDENTITY_PRODUCERS)
+    service_start_overlap = {'vibe/ui_server.py', 'storage/db.py'}
+    expected_groups = {'identity', 'windows-service-start'} if path in service_start_overlap else {'identity'}
+    expected_jobs = LINUX | IDENTITY_PRODUCERS | ({'windows-model-hub'} if path in service_start_overlap else set())
+    assert selected(scope(path)) == (expected_groups, expected_jobs)
 
 
 @pytest.mark.parametrize('path', [
@@ -629,7 +632,8 @@ def test_admission_unions_with_other_named_proofs():
         {'identity'}, LINUX | IDENTITY_PRODUCERS,
     )
     assert selected(scope('storage/db.py', 'storage/alembic/env.py', 'desktop/src-tauri/src/lib.rs')) == (
-        {'identity', 'migration', 'desktop'}, LINUX | IDENTITY_PRODUCERS | {'install-upgrade-shards', 'desktop-shell'},
+        {'identity', 'migration', 'desktop', 'windows-service-start'},
+        LINUX | IDENTITY_PRODUCERS | {'install-upgrade-shards', 'desktop-shell', 'windows-model-hub'},
     )
 
 
@@ -703,7 +707,7 @@ def test_named_files_and_manual_request_select_real_proofs():
     )
     assert selected(scope('ui/src/components/update/versions.ts'))[1] == LINUX | {'desktop-shell'}
     assert selected(scope('patches/model-hub-engine-channel.json')) == ({'shared'}, LINUX | {'manifest-consistency'})
-    assert selected(scope('storage/alembic/versions/new_revision.py'))[1] == LINUX | {'install-upgrade-shards'}
+    assert selected(scope('storage/alembic/versions/new_revision.py'))[1] == LINUX | {'install-upgrade-shards', 'windows-model-hub'}
     assert selected(scope('ios/AvibeTests/MobileOnboardingTests.swift', 'ui/thread_bootstrap.ts'))[1] == LINUX
     marker = '.github/request-sensitive-checks.md'
     assert selected(scope(marker))[1] == LINUX | EXTRA
@@ -785,15 +789,22 @@ def test_upgrade_and_restart_paths_select_install_and_windows_smoke_additively()
         plan = make_plan('PR', scope(path))['jobs']
         assert all(plan[job] == 'run' for job in install_producers), path
     assert selected(scope('vibe/runtime.py')) == (
-        {'identity', 'install'}, LINUX | IDENTITY_PRODUCERS | install_producers,
+        {'identity', 'install', 'windows-service-start'},
+        LINUX | IDENTITY_PRODUCERS | install_producers | {'windows-model-hub'},
     )
-    for path in ('vibe/restart_supervisor.py', 'vibe/restart_state.py', 'core/install_integrity.py',
+    for path in ('vibe/restart_supervisor.py', 'vibe/upgrade.py'):
+        assert selected(scope(path)) == (
+            {'install', 'windows-service-start'}, LINUX | install_producers | {'windows-model-hub'},
+        ), path
+    for path in ('vibe/restart_state.py', 'core/install_integrity.py',
                  'scripts/python315_install_regression.py', 'scripts/windows_launcher_upgrade_regression.py',
                  'tests/test_restart_supervisor.py', 'tests/test_python315_install_regression.py'):
         assert selected(scope(path)) == ({'install'}, LINUX | install_producers), path
-    # Broad entrypoints stay off the heavy PR matrix; master's full run covers them.
-    for path in ('vibe/cli.py', 'vibe/api.py'):
-        assert selected(scope(path)) == (set(), LINUX), path
+    # vibe/cli.py stays off install-upgrade/windows-install-smoke-runners while
+    # still requiring the Windows installed-service acceptance check.
+    assert selected(scope('vibe/cli.py')) == ({'windows-service-start'}, LINUX | {'windows-model-hub'})
+    # Broad API entrypoint stays off the heavy PR matrix; master's full run covers it.
+    assert selected(scope('vibe/api.py')) == (set(), LINUX)
 
 
 def test_sensitive_request_markers_match_legacy_and_single_level_directory_additively():
@@ -1599,3 +1610,626 @@ def test_linux_pr_runs_ios_inventory_drift_check_for_tests_manifests_and_checker
     mc_run = "\n".join(s.get("run", "") for s in workflow()["jobs"]["manifest-consistency"]["steps"])
     assert "tests/test_ios_method_gate.py" in mc_run
     assert "tests/test_ci_native_pr_tests.py" in mc_run
+
+
+def test_windows_service_start_paths_dispatch_real_installed_service_acceptance_and_block_gates(tmp_path):
+    """Service startup, lock, handoff, and shared migration/storage inputs run and gate windows-model-hub on x64 and ARM64."""
+    from scripts.ci_fast_pr import EXTRA, LINUX, WINDOWS_SERVICE_START_PATHS, selected
+    from tests.test_ci_docs_only import commit, make_repo, synthetic_pr, write, writes
+
+    # 1. Verify lint.yml executes BOTH the 3.2.11 upgrade and fresh-home installed-service acceptance cases
+    #    unconditionally on both Windows x64 and ARM64 runners, and blocks all applicable gates on failure.
+    wf = workflow()
+    jobs = wf["jobs"]
+    wmh = jobs["windows-model-hub"]
+    assert wmh["needs"] == ["changes", "build-linux-artifacts"]
+    assert wmh["if"] == "fromJSON(needs.changes.outputs.dispatch_jobs)['windows-model-hub'] == 'run'"
+    assert not wmh.get("continue-on-error")
+    assert wmh["strategy"]["fail-fast"] is False
+    assert wmh["strategy"]["matrix"]["include"] == [
+        {"runner": "windows-latest", "engine_platform": "windows-amd64"},
+        {"runner": "windows-11-arm", "engine_platform": "windows-arm64"},
+    ]
+    acceptance = next(
+        step for step in wmh["steps"]
+        if step.get("name") == "Verify Model Hub through the installed service"
+    )
+    assert "if" not in acceptance and not acceptance.get("continue-on-error")
+    assert acceptance["env"] == {"AVIBE_EXPECT_ENGINE_PLATFORM": "${{ matrix.engine_platform }}"}
+    run_script = acceptance["run"]
+    upgrade_case = "test_published_3211_home_starts_restarts_and_answers_after_upgrade"
+    fresh_case = "test_fresh_install_serves_vibey_and_claude_through_the_hub_and_reaps_an_orphaned_engine"
+    assert "$env:AVIBE_ACCEPTANCE_WHEEL" in run_script
+    assert "tests/e2e/test_model_hub_service_acceptance.py" in run_script
+    assert f"::{upgrade_case}" in run_script and f"::{fresh_case}" in run_script
+    assert "-m e2e_service" in run_script
+    assert "$LASTEXITCODE -ne 0" in run_script
+    assert "2 passed" in run_script and "SKIPPED" in run_script
+    acceptance_source = (ROOT / "tests/e2e/test_model_hub_service_acceptance.py").read_text(encoding="utf-8")
+    assert f"def {upgrade_case}(" in acceptance_source
+    assert f"def {fresh_case}(" in acceptance_source
+    for gate_name in ("sensitive-proof", "windows-install-smoke", "master-full-backstop"):
+        assert "windows-model-hub" in jobs[gate_name]["needs"], gate_name
+
+    # 2. Pin #4861's 7 exact windows-device-start paths (kept disjoint from WINDOWS_SERVICE_START_PATHS).
+    device_start_paths = (
+        "storage/device_verified_image.py",
+        "storage/device_cutover.py",
+        "storage/device_cutover_admission.py",
+        "storage/device_empty_move.py",
+        "vibe/device_cutover_handoff.py",
+        "vibe/device_cutover_processes.py",
+        "tests/e2e/test_model_hub_service_acceptance.py",
+    )
+    assert set(device_start_paths).isdisjoint(WINDOWS_SERVICE_START_PATHS)
+    for path in device_start_paths:
+        assert (ROOT / path).is_file(), path
+        assert selected(scope(path)) == ({"windows-device-start"}, LINUX | {"windows-model-hub"}), path
+        assert make_plan("PR", scope(path))["jobs"]["windows-model-hub"] == "run", path
+
+    # 3. Every complementary named startup/restart/lock/handoff/shared path exists and selects
+    #    windows-model-hub without misrouting unrelated Windows jobs.
+    install_producers = {"install-upgrade-shards", "windows-install-smoke-runners"}
+    pure_service_start = (
+        "main.py",
+        "vibe/cli.py",
+        "vibe/device_update_hold.py",
+        "vibe/ui_device_channel_routes.py",
+        "vibe/device_listener_readiness.py",
+        "vibe/device_start_messages.py",
+        "vibe/device_start_result.py",
+        "storage/migrations.py",
+        "storage/registry_binding.py",
+        "storage/mobile_store.py",
+        "storage/mobile_store_file.py",
+        "storage/mobile_read_proof.py",
+        "storage/device_migration_target.py",
+        "storage/device_move_space.py",
+        "storage/device_private_namespace.py",
+        "storage/device_cutover_predecessor.py",
+        "storage/device_evidence_domains.py",
+        "storage/device_evidence_slice.py",
+        "storage/device_legacy_attach.py",
+        "storage/device_legacy_notice.py",
+        "core/private_fs.py",
+        "core/device_channel_release.py",
+        "config/paths.py",
+        "scripts/migration_release_guard.py",
+        "scripts/sqlite_predecessor_contract.py",
+    )
+    overlapping_service_start = {
+        "vibe/runtime.py": (
+            {"identity", "install", "windows-service-start"},
+            LINUX | IDENTITY_PRODUCERS | install_producers | {"windows-model-hub"},
+        ),
+        "vibe/restart_supervisor.py": (
+            {"install", "windows-service-start"},
+            LINUX | install_producers | {"windows-model-hub"},
+        ),
+        "vibe/upgrade.py": (
+            {"install", "windows-service-start"},
+            LINUX | install_producers | {"windows-model-hub"},
+        ),
+        "vibe/ui_server.py": (
+            {"identity", "windows-service-start"},
+            LINUX | IDENTITY_PRODUCERS | {"windows-model-hub"},
+        ),
+        "storage/compatibility.py": (
+            {"migration", "windows-service-start"},
+            LINUX | {"install-upgrade-shards", "windows-model-hub"},
+        ),
+        "storage/db.py": (
+            {"identity", "windows-service-start"},
+            LINUX | IDENTITY_PRODUCERS | {"windows-model-hub"},
+        ),
+    }
+    assert set(pure_service_start) | set(overlapping_service_start) == set(WINDOWS_SERVICE_START_PATHS)
+    for path in pure_service_start:
+        assert (ROOT / path).is_file(), path
+        assert selected(scope(path)) == ({"windows-service-start"}, LINUX | {"windows-model-hub"}), path
+        assert make_plan("PR", scope(path))["jobs"]["windows-model-hub"] == "run", path
+    for path, expected in overlapping_service_start.items():
+        assert (ROOT / path).is_file(), path
+        assert selected(scope(path)) == expected, path
+        assert make_plan("PR", scope(path))["jobs"]["windows-model-hub"] == "run", path
+
+    # Bounded Alembic revisions pattern: storage/alembic/versions/**.
+    assert selected(scope("storage/alembic/versions/20261201_0107_device_storage_cut.py")) == (
+        {"migration", "windows-service-start"}, LINUX | {"install-upgrade-shards", "windows-model-hub"},
+    )
+    assert selected(scope("storage/alembic/versions/nested/helper.py")) == (
+        {"windows-service-start"}, LINUX | {"windows-model-hub"},
+    )
+
+    # 4. End-to-end PR routing and final gate blocking for both #4861's touchpoint
+    #    (storage/device_verified_image.py) and a complementary entrypoint (main.py) alone.
+    sens_gate = jobs["sensitive-proof"]
+    step = next(s for s in sens_gate["steps"] if s.get("env", {}).get("NEEDS_JSON"))
+    interpreter, *gate_args = step["run"].split()
+    assert interpreter == "python3"
+    win_gate = jobs["windows-install-smoke"]
+
+    for slug, target_path in (("verified-image", "storage/device_verified_image.py"), ("main-entry", "main.py")):
+        repo = make_repo(tmp_path / slug)
+        write(repo, target_path, "# base\n")
+        commit(repo)
+        event, sha = synthetic_pr(repo, writes(target_path))
+        payload = tmp_path / f"{slug}-event.json"
+        output = tmp_path / f"{slug}-scope.out"
+        payload.write_text(json.dumps(event))
+        base_env = {
+            **os.environ,
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_REF": "refs/pull/4862/merge",
+            "GITHUB_EVENT_PATH": str(payload),
+            "GITHUB_SHA": sha,
+            "GITHUB_OUTPUT": str(output),
+        }
+
+        # Portfolio PR mode (FAST_PR_ENABLED=true): dispatches ONLY LINUX + windows-model-hub,
+        # and sensitive-proof blocks on failure/cancelled/skipped/missing.
+        subprocess.run(
+            [sys.executable, str(ROOT / "scripts/ci_scope.py")],
+            cwd=repo, env={**base_env, "FAST_PR_ENABLED": "true"}, check=True,
+        )
+        outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        dispatch = json.loads(outputs["dispatch_jobs"])
+        assert outputs["portfolio"] == "true" and outputs["sensitive"] == "true" and outputs["docs_only"] == "false"
+        assert {job for job, route in dispatch.items() if route == "run"} == LINUX | {"windows-model-hub"}
+
+        sens_needs = {job: {"result": "success" if dispatch.get(job) == "run" else "skipped"} for job in sens_gate["needs"]}
+        sens_needs["changes"] = {"result": "success", "outputs": outputs}
+
+        def run_gate(needs_payload: dict) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [sys.executable, *gate_args], cwd=ROOT, capture_output=True, text=True,
+                env={**base_env, "NEEDS_JSON": json.dumps(needs_payload)},
+            )
+
+        assert run_gate(sens_needs).returncode == 0
+        for bad_status in ("failure", "cancelled", "skipped"):
+            bad = run_gate({**sens_needs, "windows-model-hub": {"result": bad_status}})
+            assert bad.returncode == 1 and f"windows-model-hub: {bad_status} (expected success)" in bad.stdout
+        missing = run_gate({k: v for k, v in sens_needs.items() if k != "windows-model-hub"})
+        assert missing.returncode == 1 and "Missing or unexpected gate dependencies" in missing.stdout
+
+        # Legacy PR mode (FAST_PR_ENABLED=false): windows-model-hub runs and windows-install-smoke blocks on it.
+        output.unlink()
+        subprocess.run(
+            [sys.executable, str(ROOT / "scripts/ci_scope.py")],
+            cwd=repo, env={**base_env, "FAST_PR_ENABLED": "false"}, check=True,
+        )
+        legacy_out = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        legacy_dispatch = json.loads(legacy_out["dispatch_jobs"])
+        assert legacy_out["portfolio"] == "false" and legacy_dispatch["windows-model-hub"] == "run"
+        win_needs = {job: {"result": "success" if legacy_dispatch.get(job) == "run" else "skipped"} for job in win_gate["needs"]}
+        win_needs["changes"] = {"result": "success", "outputs": legacy_out}
+        assert check_gate("windows-install-smoke", win_needs, event_name="pull_request", ref="refs/pull/4862/merge") == []
+        for bad_status in ("failure", "cancelled", "skipped"):
+            problems = check_gate(
+                "windows-install-smoke",
+                {**win_needs, "windows-model-hub": {"result": bad_status}},
+                event_name="pull_request",
+                ref="refs/pull/4862/merge",
+            )
+            assert any("windows-model-hub" in problem for problem in problems), (slug, bad_status, problems)
+
+    # MASTER_FULL stays full and unchanged, and EXTRA is not expanded.
+    master_plan = make_plan("MASTER_FULL")
+    assert set(master_plan["jobs"]) == FAST | PR_TESTS | HEAVY
+    assert set(master_plan["jobs"].values()) == {"run"}
+    assert "windows-model-hub" not in EXTRA
+
+
+def test_windows_service_start_negative_controls_mixed_unions_and_rename_delete(tmp_path):
+    """No indiscriminate storage/device_* or product-tree wildcards; mixed diffs union; renames and deletions stay routed."""
+    from scripts.ci_fast_pr import EXTRA, LINUX, PROOFS, selected, verify
+    from tests.test_ci_docs_only import commit, make_repo, moves, synthetic_pr, write
+
+    # Unrelated files (including non-startup storage/device_*.py and vibe/device_*.py) stay on LINUX only.
+    for unrelated in (
+        "storage/unrelated.py",
+        "storage/sessions_service.py",
+        "storage/backups.py",
+        "storage/importer.py",
+        "storage/mobile_health_reads.py",
+        "storage/device_activity_feed.py",
+        "storage/device_catalog.py",
+        "storage/device_health_consent.py",
+        "storage/device_schedule_status.py",
+        "storage/device_unrelated.py",
+        "storage/device_sub/helper.py",
+        "storage/sub/device_helper.py",
+        "storage/device_notes.md",
+        "storage/device_verified_image.py.bak",
+        "storage/alembic/versions_other/rev.py",
+        "vibe/device_other.py",
+        "vibe/api.py",
+        "vibe/desktop_runtime.py",
+        "core/controller.py",
+        "core/handlers/devices.py",
+        "config/v2_compat.py",
+        "ui/src/App.tsx",
+        "ios/Avibe/NavigationPolicy.swift",
+        "docs/storage/device_verified_image.py",
+        "docs/main.py",
+    ):
+        assert selected(scope(unrelated)) == (set(), LINUX), unrelated
+
+    # Non-startup sensitive boundaries (notably storage/device_registry.py) keep their exact existing
+    # portfolios without windows-device-start, windows-service-start, or windows-model-hub.
+    for path, expected in (
+        ("storage/device_registry.py", ({"identity"}, LINUX | IDENTITY_PRODUCERS)),
+        ("storage/device_account_signout.py", ({"identity"}, LINUX | IDENTITY_PRODUCERS)),
+        ("storage/device_activity.py", ({"identity"}, LINUX | IDENTITY_PRODUCERS)),
+        ("storage/device_health_owner_checks.py", ({"identity"}, LINUX | IDENTITY_PRODUCERS)),
+        ("vibe/device_metadata.py", ({"identity"}, LINUX | IDENTITY_PRODUCERS)),
+        ("storage/models.py", ({"identity"}, LINUX | IDENTITY_PRODUCERS)),
+        ("storage/lock.py", ({"identity"}, LINUX | IDENTITY_PRODUCERS)),
+        ("storage/alembic/env.py", ({"migration"}, LINUX | {"install-upgrade-shards"})),
+        ("vibe/restart_state.py", ({"install"}, LINUX | {"install-upgrade-shards", "windows-install-smoke-runners"})),
+        ("scripts/ci_fast_pr.py", ({"shared"}, LINUX | {"manifest-consistency"})),
+        ("tests/test_ci_scope.py", ({"shared"}, LINUX | {"manifest-consistency"})),
+    ):
+        assert selected(scope(path)) == expected, path
+    assert make_plan("PR", scope("docs/guide.md"))["docs_only"] is True
+
+    # Mixed diffs union cleanly without dropping or over-expanding existing proofs.
+    assert selected(scope("storage/device_verified_image.py", "core/controller.py", "docs/guide.md")) == (
+        {"windows-device-start"}, LINUX | {"windows-model-hub"},
+    )
+    assert selected(scope("storage/device_verified_image.py", "main.py")) == (
+        {"windows-device-start", "windows-service-start"}, LINUX | {"windows-model-hub"},
+    )
+    assert selected(scope("main.py", "desktop/src-tauri/src/lib.rs")) == (
+        {"desktop", "windows-service-start"}, LINUX | {"desktop-shell", "windows-model-hub"},
+    )
+    assert selected(scope("vibe/cli.py", "vibe/binding_admission.py")) == (
+        {"identity", "windows-service-start"}, LINUX | IDENTITY_PRODUCERS | {"windows-model-hub"},
+    )
+    assert selected(scope("config/paths.py", "core/live_database_files.py")) == (
+        {"windows-service-start", "windows-file-kinds"}, LINUX | {"windows-model-hub", "windows-agent"},
+    )
+    assert selected(scope("main.py", "config/v2_config.py")) == (
+        {"identity", "windows-config", "windows-service-start"},
+        LINUX | IDENTITY_PRODUCERS | {"windows-model-hub"},
+    )
+    assert selected(scope(".github/sensitive-requests/pr-123.md", "main.py")) == (
+        set(PROOFS) | {"windows-service-start"}, set(LINUX | EXTRA | {"windows-model-hub"}),
+    )
+
+    # Real Git delete and rename diffs preserve existing --no-renames semantics and gate windows-model-hub.
+    def run_pr(repo: Path, event: dict, sha: str) -> tuple[dict[str, str], dict[str, str]]:
+        payload = tmp_path / f"{repo.name}-event.json"
+        output = tmp_path / f"{repo.name}-scope.out"
+        payload.write_text(json.dumps(event))
+        env = {
+            **os.environ,
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_REF": "refs/pull/4862/merge",
+            "GITHUB_EVENT_PATH": str(payload),
+            "GITHUB_SHA": sha,
+            "GITHUB_OUTPUT": str(output),
+            "FAST_PR_ENABLED": "true",
+        }
+        subprocess.run([sys.executable, str(ROOT / "scripts/ci_scope.py")], cwd=repo, env=env, check=True)
+        outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        return outputs, json.loads(outputs["dispatch_jobs"])
+
+    def delete_file(rel: str):
+        def change(repo: Path) -> None:
+            subprocess.run(["git", "-C", str(repo), "rm", "-q", rel], check=True)
+        return change
+
+    cases = (
+        ("delete-verified-image", "storage/device_verified_image.py", delete_file("storage/device_verified_image.py"), LINUX | {"windows-model-hub"}),
+        ("rename-main-to-doc", "main.py", moves("main.py", "docs/old_main.md"), LINUX | {"windows-model-hub"}),
+        ("rename-doc-to-target", "docs/guide.md", moves("docs/guide.md", "storage/device_migration_target.py"), LINUX | {"windows-model-hub"}),
+        (
+            "rename-alembic-to-doc",
+            "storage/alembic/versions/20261201_0107_device_storage_cut.py",
+            moves("storage/alembic/versions/20261201_0107_device_storage_cut.py", "docs/old_cut.md"),
+            LINUX | {"install-upgrade-shards", "windows-model-hub"},
+        ),
+    )
+    sens_jobs = EXTRA | {"windows-model-hub", "windows-agent"}
+    for name, seed_path, mutation, expected_run in cases:
+        repo = make_repo(tmp_path / name)
+        write(repo, seed_path, "# seed\n")
+        commit(repo)
+        ev, sha = synthetic_pr(repo, mutation)
+        outputs, dispatch = run_pr(repo, ev, sha)
+        assert outputs["docs_only"] == "false" and outputs["sensitive"] == "true", name
+        assert {job for job, route in dispatch.items() if route == "run"} == expected_run, name
+        sens_needs = {job: {"result": "success" if dispatch[job] == "run" else "skipped"} for job in sens_jobs}
+        sens_needs.update({gate: {"result": "skipped"} for gate in GATES})
+        sens_needs["changes"] = {"result": "success", "outputs": outputs}
+        verify("sensitive-proof", sens_needs)
+        with pytest.raises(ValueError, match="windows-model-hub"):
+            verify("sensitive-proof", {**sens_needs, "windows-model-hub": {"result": "failure"}})
+
+
+def test_4700_merge_diff_replay_now_dispatches_and_gates_both_windows_service_checks(tmp_path):
+    """Replay #4700's exact 219-file merge diff (f950c406): previously skipped windows-model-hub, now dispatches and gates both Windows runners."""
+    from scripts.ci_fast_pr import EXTRA, LINUX, _standard_portfolio, verify
+    from tests.test_ci_docs_only import commit, make_repo, synthetic_pr, write
+
+    added = (
+        ".github/actions/device-test-seed/action.yml",
+        "docs/plans/device-channel-start-reasons.md",
+        "scripts/migration_release_health_fixture.py",
+        "storage/alembic/versions/20261201_0107_device_storage_cut.py",
+        "storage/device_empty_move.py",
+        "storage/device_health_history_owner.py",
+        "storage/device_health_instance_repair.py",
+        "storage/device_migration_target.py",
+        "storage/device_move_space.py",
+        "storage/device_verified_image.py",
+        "storage/registry_binding.py",
+        "tests/fixtures/device_cleanup_home.py",
+        "tests/fixtures/device_command/health_status_approved_waiting.json",
+        "tests/fixtures/device_fresh_paired.py",
+        "tests/fixtures/device_issuer_call_baseline.json",
+        "tests/fixtures/device_moved_home.py",
+        "tests/fixtures/device_owner_history.py",
+        "tests/fixtures/device_serving_origin.py",
+        "tests/fixtures/guarded_device_home.py",
+        "tests/fixtures/released_health_history_actor.py",
+        "tests/test_device_deferred_routes.py",
+        "tests/test_device_empty_move.py",
+        "tests/test_device_fresh_paired.py",
+        "tests/test_device_guarded_listener_status.py",
+        "tests/test_device_guarded_restart.py",
+        "tests/test_device_listener_readiness.py",
+        "tests/test_device_migration_target.py",
+        "tests/test_device_move_storage.py",
+        "tests/test_device_private_opener.py",
+        "tests/test_device_registry_open_inventory.py",
+        "tests/test_device_unbind_walk.py",
+        "tests/test_device_verified_image.py",
+        "vibe/device_listener_readiness.py",
+        "vibe/device_start_result.py",
+    )
+    deleted = ("tests/test_device_health_ticket_scope.py",)
+    modified = (
+        ".github/workflows/config-revision-native.yml",
+        ".github/workflows/lint.yml",
+        "core/device_channel_release.py",
+        "core/handlers/device_health_commands.py",
+        "core/handlers/device_health_service.py",
+        "core/handlers/device_health_transaction.py",
+        "core/handlers/device_native_delivery.py",
+        "core/handlers/device_schedule.py",
+        "core/handlers/device_schedule_admission.py",
+        "core/handlers/device_schedule_recovery.py",
+        "core/handlers/devices.py",
+        "core/internal_server.py",
+        "core/managed_skills.py",
+        "core/scheduled_tasks.py",
+        "main.py",
+        "scripts/ci_native_pr_tests.py",
+        "scripts/migration_release_guard.py",
+        "scripts/sqlite_epoch3_measure.py",
+        "scripts/sqlite_predecessor_contract.py",
+        "storage/alembic/env.py",
+        "storage/backups.py",
+        "storage/compatibility.py",
+        "storage/db.py",
+        "storage/device_activity_feed.py",
+        "storage/device_catalog.py",
+        "storage/device_channel_registry.py",
+        "storage/device_cutover.py",
+        "storage/device_cutover_admission.py",
+        "storage/device_evidence_slice.py",
+        "storage/device_health_consent.py",
+        "storage/device_health_data.py",
+        "storage/device_health_owner_checks.py",
+        "storage/device_health_registry.py",
+        "storage/device_health_retirement.py",
+        "storage/device_health_selection.py",
+        "storage/device_health_source.py",
+        "storage/device_legacy_attach.py",
+        "storage/device_legacy_cut.py",
+        "storage/device_legacy_health.py",
+        "storage/device_legacy_notice.py",
+        "storage/device_legacy_provider.py",
+        "storage/device_link_read_proof.py",
+        "storage/importer.py",
+        "storage/migrations.py",
+        "storage/mobile_health_reads.py",
+        "storage/mobile_read_proof.py",
+        "storage/mobile_store.py",
+        "storage/sessions_service.py",
+        "tests/conftest.py",
+        "tests/device_schedule_output_worker.py",
+        "tests/fixtures/cutover_admission.py",
+        "tests/fixtures/device_channel_wire/claim_alarm_cancel.json",
+        "tests/fixtures/device_channel_wire/claim_alarm_create.json",
+        "tests/fixtures/device_channel_wire/claim_empty.json",
+        "tests/fixtures/device_channel_wire/claim_health_connect.json",
+        "tests/fixtures/device_channel_wire/claim_health_connect_replaces.json",
+        "tests/fixtures/device_channel_wire/claim_health_refresh.json",
+        "tests/fixtures/device_channel_wire/claim_reminder_cancel.json",
+        "tests/fixtures/device_channel_wire/claim_reminder_create.json",
+        "tests/fixtures/device_channel_wire/consent.json",
+        "tests/fixtures/device_channel_wire/error_401_unknown_credential.json",
+        "tests/fixtures/device_channel_wire/error_403_link_revoked.json",
+        "tests/fixtures/device_channel_wire/error_404_request_not_found.json",
+        "tests/fixtures/device_channel_wire/error_409_claim_mismatch.json",
+        "tests/fixtures/device_channel_wire/error_409_grant_retired.json",
+        "tests/fixtures/device_channel_wire/error_409_link_changed.json",
+        "tests/fixtures/device_channel_wire/error_409_link_exists.json",
+        "tests/fixtures/device_channel_wire/error_409_receipt_conflict.json",
+        "tests/fixtures/device_channel_wire/error_409_source_changed.json",
+        "tests/fixtures/device_channel_wire/error_410_request_terminal_result.json",
+        "tests/fixtures/device_channel_wire/error_410_request_terminal_stale_lease.json",
+        "tests/fixtures/device_channel_wire/error_503_instance_eligibility_unavailable.json",
+        "tests/fixtures/device_channel_wire/health_days_ack.json",
+        "tests/fixtures/device_channel_wire/health_days_history_ack.json",
+        "tests/fixtures/device_channel_wire/manifest_granted.json",
+        "tests/fixtures/device_channel_wire/manifest_ungranted.json",
+        "tests/fixtures/device_channel_wire/progress.json",
+        "tests/fixtures/device_channel_wire/push_alarm_cancel.json",
+        "tests/fixtures/device_channel_wire/push_alarm_create.json",
+        "tests/fixtures/device_channel_wire/push_health_connect.json",
+        "tests/fixtures/device_channel_wire/redeem.json",
+        "tests/fixtures/device_channel_wire/result_health.json",
+        "tests/fixtures/device_channel_wire/result_schedule.json",
+        "tests/fixtures/device_channel_wire/result_schedule_canceled_late.json",
+        "tests/fixtures/device_handoff_graph.py",
+        "tests/fixtures/released_cutover.py",
+        "tests/fixtures/released_health_phone.py",
+        "tests/fixtures/released_schedule_items.py",
+        "tests/migration_helpers.py",
+        "tests/scenarios/auth_setup/catalog.yaml",
+        "tests/scenarios/auth_setup/test_auth_setup_scenarios.py",
+        "tests/scenarios/permissions/test_cli_invocation_authority.py",
+        "tests/test_binding_reset.py",
+        "tests/test_bound_network_position.py",
+        "tests/test_ci_native_pr_tests.py",
+        "tests/test_ci_scope.py",
+        "tests/test_device_activity_projection.py",
+        "tests/test_device_channel_registry.py",
+        "tests/test_device_channel_routes.py",
+        "tests/test_device_channel_schedule_flow.py",
+        "tests/test_device_channel_service.py",
+        "tests/test_device_channel_wire_fixtures.py",
+        "tests/test_device_cutover.py",
+        "tests/test_device_cutover_admission.py",
+        "tests/test_device_cutover_handoff.py",
+        "tests/test_device_cutover_released.py",
+        "tests/test_device_decision_boundaries.py",
+        "tests/test_device_function_transitions.py",
+        "tests/test_device_handoff_issuer.py",
+        "tests/test_device_handoff_startup.py",
+        "tests/test_device_health_catalog_parity.py",
+        "tests/test_device_health_cleanup.py",
+        "tests/test_device_health_clear.py",
+        "tests/test_device_health_consent.py",
+        "tests/test_device_health_publication.py",
+        "tests/test_device_health_release_compat.py",
+        "tests/test_device_health_service.py",
+        "tests/test_device_instance_pool.py",
+        "tests/test_device_item_not_managed.py",
+        "tests/test_device_legacy_attachment.py",
+        "tests/test_device_legacy_catalog.py",
+        "tests/test_device_legacy_cut.py",
+        "tests/test_device_legacy_health.py",
+        "tests/test_device_legacy_notice.py",
+        "tests/test_device_link_read_proof.py",
+        "tests/test_device_native_health_delivery.py",
+        "tests/test_device_poll_wake.py",
+        "tests/test_device_relogin.py",
+        "tests/test_device_request_store.py",
+        "tests/test_device_retirement_ingress.py",
+        "tests/test_device_schedule_admission.py",
+        "tests/test_device_schedule_commit.py",
+        "tests/test_device_schedule_recovery.py",
+        "tests/test_device_sealed_health_adopt.py",
+        "tests/test_device_sealed_health_lifecycle.py",
+        "tests/test_device_sealed_health_selection.py",
+        "tests/test_device_sealed_health_upgrade.py",
+        "tests/test_device_start_messages.py",
+        "tests/test_device_stored_evidence.py",
+        "tests/test_device_update_hold.py",
+        "tests/test_epoch3_low_space.py",
+        "tests/test_instance_address.py",
+        "tests/test_macos_session_diagnostics.py",
+        "tests/test_managed_skills.py",
+        "tests/test_member_management_parity.py",
+        "tests/test_message_answers.py",
+        "tests/test_message_mirror.py",
+        "tests/test_migration_release_guard.py",
+        "tests/test_mobile_health.py",
+        "tests/test_mobile_health_history.py",
+        "tests/test_mobile_health_owner_subject.py",
+        "tests/test_mobile_health_read_proof.py",
+        "tests/test_mobile_health_request_selection.py",
+        "tests/test_mobile_store_locks.py",
+        "tests/test_offline_compaction.py",
+        "tests/test_scheduled_tasks.py",
+        "tests/test_service_logging.py",
+        "tests/test_service_logging_handlers.py",
+        "tests/test_session_archive.py",
+        "tests/test_show_api_integration.py",
+        "tests/test_sqlite_backup_expiry.py",
+        "tests/test_sqlite_compatibility_epoch.py",
+        "tests/test_sqlite_predecessor_contract.py",
+        "tests/test_sqlite_readiness.py",
+        "tests/test_sqlite_snapshot.py",
+        "tests/test_sqlite_state_migration.py",
+        "tests/test_sqlite_unpaired_no_copy.py",
+        "tests/test_sqlite_write_retry.py",
+        "tests/test_state_backups.py",
+        "tests/test_tool_trace_suppression.py",
+        "tests/test_turn_last_reply_store.py",
+        "tests/test_version_identity.py",
+        "vibe/account_session_revoke.py",
+        "vibe/binding_reset.py",
+        "vibe/cli.py",
+        "vibe/cli_mobile.py",
+        "vibe/device_cutover_handoff.py",
+        "vibe/device_start_messages.py",
+        "vibe/device_update_hold.py",
+        "vibe/instance_address.py",
+        "vibe/restart_supervisor.py",
+        "vibe/runtime.py",
+        "vibe/ui_device_channel_routes.py",
+        "vibe/ui_server.py",
+    )
+    all_paths = (*added, *deleted, *modified)
+    assert len(all_paths) == 219
+
+    # Proof of the original miss: the standard portfolio (without windows-device-start /
+    # windows-service-start) ran identity/install/migration/shared but skipped windows-model-hub.
+    old_groups, old_jobs = _standard_portfolio(all_paths)
+    assert old_groups == {"identity", "install", "migration", "shared"}
+    assert "windows-model-hub" not in old_jobs
+
+    # Replay the exact 219-file PR diff through scripts/ci_scope.py with FAST_PR_ENABLED=true.
+    repo = make_repo(tmp_path / "pr4700")
+    for path in (*modified, *deleted):
+        write(repo, path, "# base\n")
+    commit(repo)
+
+    def apply_4700(root: Path) -> None:
+        for path in (*modified, *added):
+            write(root, path, "# pr 4700\n")
+        for path in deleted:
+            subprocess.run(["git", "-C", str(root), "rm", "-q", path], check=True)
+
+    event, sha = synthetic_pr(repo, apply_4700)
+    payload = tmp_path / "pr4700-event.json"
+    output = tmp_path / "pr4700-scope.out"
+    payload.write_text(json.dumps(event))
+    env = {
+        **os.environ,
+        "GITHUB_EVENT_NAME": "pull_request",
+        "GITHUB_REF": "refs/pull/4700/merge",
+        "GITHUB_EVENT_PATH": str(payload),
+        "GITHUB_SHA": sha,
+        "GITHUB_OUTPUT": str(output),
+        "FAST_PR_ENABLED": "true",
+    }
+    res = subprocess.run([sys.executable, str(ROOT / "scripts/ci_scope.py")], cwd=repo, env=env, capture_output=True, text=True)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "windows-device-start" in res.stdout and "windows-service-start" in res.stdout
+
+    outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    dispatch = json.loads(outputs["dispatch_jobs"])
+    assert outputs["portfolio"] == "true" and outputs["sensitive"] == "true" and outputs["docs_only"] == "false"
+    assert dispatch["windows-model-hub"] == "run"
+    assert {job for job, route in dispatch.items() if route == "run"} == old_jobs | {"windows-model-hub"}
+
+    # Confirm both x64 and ARM64 matrix legs execute the upgrade + fresh-home installed-service
+    # checks and sensitive-proof blocks on failure/cancelled/skipped.
+    wmh_matrix = workflow()["jobs"]["windows-model-hub"]["strategy"]["matrix"]["include"]
+    assert {entry["runner"] for entry in wmh_matrix} == {"windows-latest", "windows-11-arm"}
+    sens_jobs = EXTRA | {"windows-model-hub", "windows-agent"}
+    sens_needs = {job: {"result": "success" if dispatch[job] == "run" else "skipped"} for job in sens_jobs}
+    sens_needs.update({gate: {"result": "skipped"} for gate in GATES})
+    sens_needs["changes"] = {"result": "success", "outputs": outputs}
+    verify("sensitive-proof", sens_needs)
+    for bad_status in ("failure", "cancelled", "skipped"):
+        with pytest.raises(ValueError, match="windows-model-hub"):
+            verify("sensitive-proof", {**sens_needs, "windows-model-hub": {"result": bad_status}})
