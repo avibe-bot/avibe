@@ -506,22 +506,79 @@ SLOW_WAIT_LOG_PREDICATE = (
     'process == "ScreenTimeSettingsAgent"'
     ' OR subsystem BEGINSWITH "com.apple.ScreenTimeSettings"'
     ' OR subsystem CONTAINS "SafeBrowsing"'
-    ' OR process == "dasd"'
+    ' OR (process == "dasd" AND ('
+    'eventMessage CONTAINS "ScreenTime"'
+    ' OR eventMessage CONTAINS "SafeBrowsing"'
+    ' OR eventMessage CONTAINS "migration"'
+    ' OR eventMessage CONTAINS "Migration"'
+    ' OR eventMessage CONTAINS "firstUnlock"'
+    ' OR eventMessage CONTAINS "PostInstall"'
+    '))'
     ' OR (process == "Avibe" AND (category == "ScreenTime" OR subsystem BEGINSWITH "com.apple.WebKit"))'
 )
 SLOW_WAIT_LOG_BOOT_TIMEOUT_S = 60
 SLOW_WAIT_LOG_TIMEOUT_S = 60
 SLOW_WAIT_LOG_TOTAL_TIMEOUT_S = 120
 SLOW_WAIT_LOG_MAX_BYTES = 256 * 1024
-SLOW_WAIT_LOG_MAX_LINES = 400
+SLOW_WAIT_LOG_FILTERED_MAX_BYTES = 2 * 1024 * 1024
+SLOW_WAIT_LOG_HEAD_LINES = 150
+SLOW_WAIT_LOG_TAIL_LINES = 250
+SLOW_WAIT_LOG_MAX_LINES = SLOW_WAIT_LOG_HEAD_LINES + SLOW_WAIT_LOG_TAIL_LINES
 SLOW_WAIT_LOG_MAX_LINE_CHARS = 600
 SLOW_WAIT_LOG_DEFAULT_MINUTES = 30
-SLOW_WAIT_LOG_MAX_MINUTES = 45
+SLOW_WAIT_LOG_MAX_MINUTES = 60
 SLOW_WAIT_LOG_MARGIN_S = 120
+SLOW_WAIT_LOG_END_MARGIN_S = 60
 _SLOW_WAIT_CLOCK_RE = re.compile(
     r'clocks at (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z),\s*(\d+(?:\.\d+)?)\s+s into the wait'
 )
+_SIMLOG_TIMESTAMP_RE = re.compile(
+    r'^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?(?=\s|$)'
+)
 _CONTROL_CHARS_RE = re.compile(r'[\x00-\x1f\x7f-\x9f]')
+
+
+def _parse_simlog_timestamp(line: str) -> datetime | None:
+    match = _SIMLOG_TIMESTAMP_RE.match(line)
+    if not match:
+        return None
+    date_part, time_part, frac_part, tz_part = match.groups()
+    iso = f'{date_part}T{time_part}'
+    if frac_part:
+        iso += '.' + frac_part[:6].ljust(6, '0')
+    if tz_part:
+        if tz_part == 'Z':
+            iso += '+00:00'
+        elif ':' in tz_part:
+            iso += tz_part
+        else:
+            iso += f'{tz_part[:3]}:{tz_part[3:]}'
+    else:
+        iso += '+00:00'
+    try:
+        return datetime.fromisoformat(iso).astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _slow_wait_log_window(slow_notes: list[str]) -> tuple[datetime | None, datetime | None]:
+    starts: list[datetime] = []
+    clocks: list[datetime] = []
+    for note in slow_notes:
+        for match in _SLOW_WAIT_CLOCK_RE.finditer(note):
+            try:
+                ts = datetime.fromisoformat(match.group(1).replace('Z', '+00:00'))
+                elapsed_s = float(match.group(2))
+                starts.append(ts - timedelta(seconds=elapsed_s))
+                clocks.append(ts)
+            except (ValueError, OverflowError):
+                continue
+    if not starts:
+        return None, None
+    return (
+        min(starts) - timedelta(seconds=SLOW_WAIT_LOG_MARGIN_S),
+        max(clocks) + timedelta(seconds=SLOW_WAIT_LOG_END_MARGIN_S),
+    )
 
 
 def dump_slow_wait_simulator_log(notes: list[str]) -> None:
@@ -568,20 +625,14 @@ def dump_slow_wait_simulator_log(notes: list[str]) -> None:
             print(f'simulator log read skipped: timed out after {SLOW_WAIT_LOG_TOTAL_TIMEOUT_S} s', flush=True)
             return
 
-        starts: list[datetime] = []
-        for note in slow_notes:
-            for match in _SLOW_WAIT_CLOCK_RE.finditer(note):
-                try:
-                    ts = datetime.fromisoformat(match.group(1).replace('Z', '+00:00'))
-                    elapsed_s = float(match.group(2))
-                    starts.append(ts - timedelta(seconds=elapsed_s))
-                except (ValueError, OverflowError):
-                    continue
-        if starts:
-            span_s = (datetime.now(timezone.utc) - min(starts)).total_seconds() + SLOW_WAIT_LOG_MARGIN_S
+        window_start, window_end = _slow_wait_log_window(slow_notes)
+        if window_start is not None:
+            span_s = (datetime.now(timezone.utc) - window_start).total_seconds()
             window_minutes = max(1, min(SLOW_WAIT_LOG_MAX_MINUTES, math.ceil(span_s / 60)))
+            max_bytes = SLOW_WAIT_LOG_FILTERED_MAX_BYTES
         else:
             window_minutes = SLOW_WAIT_LOG_DEFAULT_MINUTES
+            max_bytes = SLOW_WAIT_LOG_MAX_BYTES
 
         cmd = [
             'xcrun', 'simctl', 'spawn', simulator_id,
@@ -615,8 +666,8 @@ def dump_slow_wait_simulator_log(notes: list[str]) -> None:
                             continue
                         if key.fileobj is proc.stdout:
                             out_buf.extend(chunk)
-                            if len(out_buf) > SLOW_WAIT_LOG_MAX_BYTES:
-                                excess = len(out_buf) - SLOW_WAIT_LOG_MAX_BYTES
+                            if len(out_buf) > max_bytes:
+                                excess = len(out_buf) - max_bytes
                                 del out_buf[:excess]
                                 dropped_bytes += excess
                         elif len(err_buf) < 4096:
@@ -656,16 +707,60 @@ def dump_slow_wait_simulator_log(notes: list[str]) -> None:
             return
 
         raw_lines = text.splitlines()
-        dropped_lines = max(0, len(raw_lines) - SLOW_WAIT_LOG_MAX_LINES)
-        kept_lines = raw_lines[-SLOW_WAIT_LOG_MAX_LINES:]
+        in_window_lines: list[str] = []
+        dropped_head = 0
+        dropped_tail = 0
+        if window_start is not None and window_end is not None:
+            parsed = [(line, _parse_simlog_timestamp(line)) for line in raw_lines]
+            if any(ts is not None for _, ts in parsed):
+                state = 'before'
+                for line, ts in parsed:
+                    if ts is not None:
+                        if ts < window_start:
+                            state = 'before'
+                        elif ts > window_end:
+                            state = 'after'
+                        else:
+                            state = 'in'
+                    if state == 'in':
+                        in_window_lines.append(line)
+                    elif state == 'before':
+                        dropped_head += 1
+                    else:
+                        dropped_tail += 1
+            else:
+                in_window_lines = raw_lines
+        else:
+            in_window_lines = raw_lines
+        outside_window = dropped_head + dropped_tail
+
+        if len(in_window_lines) > SLOW_WAIT_LOG_MAX_LINES:
+            dropped_middle = len(in_window_lines) - SLOW_WAIT_LOG_MAX_LINES
+            kept_lines = (
+                in_window_lines[:SLOW_WAIT_LOG_HEAD_LINES]
+                + in_window_lines[-SLOW_WAIT_LOG_TAIL_LINES:]
+            )
+        else:
+            dropped_middle = 0
+            kept_lines = in_window_lines
+
+        if window_start is not None and window_end is not None:
+            window_range = (
+                f'{window_start.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3]}Z'
+                f'..{window_end.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3]}Z'
+            )
+        else:
+            window_range = 'unfiltered'
 
         stop_token = f'slow-wait-simlog-{secrets.token_hex(16)}'
         print('::group::iOS simulator log during a slow-wait (best effort)', flush=True)
         print(f'::stop-commands::{stop_token}', flush=True)
         try:
             print(
-                f'  window=--last {window_minutes}m '
-                f'dropped_bytes={dropped_bytes} dropped_lines={dropped_lines} '
+                f'  window=--last {window_minutes}m range={window_range} '
+                f'dropped_bytes={dropped_bytes} dropped_head={dropped_head} '
+                f'dropped_middle={dropped_middle} dropped_tail={dropped_tail} '
+                f'outside_window={outside_window} '
                 f'predicate={SLOW_WAIT_LOG_PREDICATE}',
                 flush=True,
             )
