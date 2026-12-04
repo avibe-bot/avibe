@@ -105,12 +105,31 @@ export function installRunning(info: UpdateSnapshot | null | undefined): boolean
 
 const SELF_UPDATE_BLOCK_CODES = new Set(['windows_pip_install']);
 
-/** Extract a self-update block from a `POST /api/upgrade` refusal payload. */
+/** Single predicate for whether an update snapshot carries an active self-update block.
+ *  A block counts only when it has a non-blank message (kept verbatim, without trimming). */
+export function activeSelfUpdateBlock(
+  info: Pick<UpdateSnapshot, 'self_update_block'> | null | undefined,
+): SelfUpdateBlock | null {
+  const block = info?.self_update_block;
+  if (!block || typeof block.message !== 'string' || !block.message.trim()) return null;
+  const code = typeof block.code === 'string' && block.code.trim() ? block.code.trim() : 'self_update_blocked';
+  return { code, message: block.message };
+}
+
+/** Extract a self-update block from a `POST /api/upgrade` refusal payload.
+ *  Accepts the known refusal code or a code the page's own snapshot already carried; any other
+ *  refusal code falls through to the existing "Update failed" handling as a safety allowlist. */
 export function selfUpdateBlockFromUpgradeResult(
   result: { ok: boolean; code?: string; message?: string } | null | undefined,
+  snapshotBlockCode?: string | null,
 ): SelfUpdateBlock | null {
   if (!result || result.ok) return null;
-  if (typeof result.code !== 'string' || !SELF_UPDATE_BLOCK_CODES.has(result.code)) return null;
+  if (typeof result.code !== 'string') return null;
+  const known = SELF_UPDATE_BLOCK_CODES.has(result.code);
+  const matchesSnapshot = typeof snapshotBlockCode === 'string'
+    && snapshotBlockCode.trim() !== ''
+    && result.code === snapshotBlockCode.trim();
+  if (!known && !matchesSnapshot) return null;
   if (typeof result.message !== 'string' || !result.message.trim()) return null;
-  return { code: result.code, message: result.message.trim() };
+  return { code: result.code, message: result.message };
 }

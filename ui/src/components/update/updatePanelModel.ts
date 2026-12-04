@@ -3,8 +3,8 @@
 // desktop-managed host), and a standalone Runtime's package check all map onto
 // this one model, so the same computer reads the same on every surface.
 import type { DesktopUpdateState } from '../../lib/desktopShell';
-import type { SelfUpdateBlock, UpdateHold, UpdateSnapshot as VersionInfo, UpgradeOutcome } from './types';
-import { isPrereleaseVersion, normalizeVersion, releasePrecedes, remoteRequestSettled } from './versions';
+import type { UpdateHold, UpdateSnapshot as VersionInfo, UpgradeOutcome } from './types';
+import { activeSelfUpdateBlock, isPrereleaseVersion, normalizeVersion, releasePrecedes, remoteRequestSettled } from './versions';
 
 export { remoteRequestSettled };
 
@@ -44,6 +44,8 @@ export type UpdatePanelModel = {
   /** The newer version this computer can install, or the latest stable while running a newer pre-release. */
   latest: string | null;
   latestIsStable?: boolean;
+  /** The newer version cannot be installed in place (`status.kind === 'self-update-blocked'`). */
+  latestIsBlocked?: boolean;
   prereleases: { enabled: boolean } | null;
   autoUpdate?: { enabled: boolean } | null;
   /** A desktop-managed host whose desktop app is too old to take a check or a setting from here. */
@@ -55,12 +57,6 @@ export type UpdatePanelModel = {
 
 
 const RECORD_CONFLICT_REASONS = new Set(['record_conflict', 'partial_cut_record_conflict']);
-
-function selfUpdateBlockStatus(block?: SelfUpdateBlock | null): UpdatePanelStatus | null {
-  if (!block || typeof block.message !== 'string' || !block.message.trim()) return null;
-  const code = typeof block.code === 'string' && block.code.trim() ? block.code.trim() : 'self_update_blocked';
-  return { kind: 'self-update-blocked', code, message: block.message.trim() };
-}
 
 function cutoverHoldStatus(hold?: UpdateHold | null): UpdatePanelStatus | null {
   if (!hold || typeof hold.reason !== 'string' || !hold.reason.trim()) return null;
@@ -279,7 +275,7 @@ export function modelFromRuntime(info: VersionInfo, {
   checking: boolean;
   installing: boolean;
   restarting: boolean;
-  result: { ok: boolean; target: string | null; outcome?: UpgradeOutcome | null; selfUpdateBlock?: SelfUpdateBlock | null } | null;
+  result: { ok: boolean; target: string | null; outcome?: UpgradeOutcome | null } | null;
   prereleases: boolean | null;
   autoUpdate?: boolean | null;
   checkedAt: string | null;
@@ -300,7 +296,12 @@ export function modelFromRuntime(info: VersionInfo, {
   const outcome = serverOutcome?.state === 'installed_and_running'
     ? serverOutcome
     : (localBlockedSuperseded ? null : localOutcome) ?? serverOutcome;
-  const blockStatus = selfUpdateBlockStatus(info.self_update_block ?? activeResult?.selfUpdateBlock ?? null);
+  const activeBlock = activeSelfUpdateBlock(info);
+  // The self-update block replaces the Update button when an offer is on screen; up-to-date and
+  // failed-check states keep their ordinary status instead of showing the block note.
+  const blockStatus: UpdatePanelStatus | null = activeBlock && info.has_update && latest
+    ? { kind: 'self-update-blocked', code: activeBlock.code, message: activeBlock.message }
+    : null;
   const holdStatus = cutoverHoldStatus(
     info.update_hold
       ?? (outcome?.state === 'update_held_by_cutover'
@@ -328,8 +329,9 @@ export function modelFromRuntime(info: VersionInfo, {
     current: info.current,
     latest: status.kind !== 'updated' && (info.has_update || stable) ? latest : null,
     latestIsStable: stable,
+    latestIsBlocked: status.kind === 'self-update-blocked',
     prereleases: prereleases === null ? null : { enabled: prereleases },
-    autoUpdate: autoUpdate === null ? null : { enabled: autoUpdate },
+    autoUpdate: activeBlock || autoUpdate === null ? null : { enabled: autoUpdate },
     checkedAt,
     status,
   };

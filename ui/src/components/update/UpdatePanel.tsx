@@ -9,7 +9,7 @@
 // separately, so the panel has a section for each (`UpdateSubjectsPanel`): the
 // instance under its own name, then this computer's desktop app. No version is
 // shown without saying whose it is. ui/design: update/instance-and-app
-import { useState, type ReactNode } from 'react';
+import { Fragment, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AlertCircle, ArrowUpCircle, Check, ChevronDown, Download, ExternalLink, Info, RefreshCw, TriangleAlert, WifiOff, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
@@ -194,8 +194,13 @@ function Offered({ model }: { model: UpdatePanelModel }) {
   const { t } = useTranslation();
   const offered = model.latest;
   if (!offered) return null;
+  const labelKey = model.latestIsStable
+    ? 'update.row.latestStable'
+    : model.latestIsBlocked
+      ? 'update.row.latest'
+      : 'update.row.offered';
   return (
-    <Row label={t(model.latestIsStable ? 'update.row.latestStable' : 'update.row.offered')}>
+    <Row label={t(labelKey)}>
       {isPrereleaseVersion(offered) && (
         <span className={badgeVariants({ variant: 'info' })}>{t('dashboard.prereleaseBadge')}</span>
       )}
@@ -224,7 +229,37 @@ function CheckedAt({ model }: { model: UpdatePanelModel }) {
   );
 }
 
+const ASCII_URL_SPLIT = /(https?:\/\/[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]+)/g;
+const TRAILING_URL_PUNCTUATION = /[.,;)]+$/;
+
 function StatusNote({ status, copy }: { status: UpdatePanelStatus | null; copy: Copy | null }) {
+  const renderPlainText = (text: string): ReactNode => text.split(ASCII_URL_SPLIT).map((part, index) => {
+    if (index % 2 === 0) return part;
+    const trailingMatch = TRAILING_URL_PUNCTUATION.exec(part);
+    const candidate = trailingMatch ? part.slice(0, -trailingMatch[0].length) : part;
+    const trailing = trailingMatch ? trailingMatch[0] : '';
+    let trusted = false;
+    try {
+      trusted = new URL(candidate).origin === 'https://avibe.bot';
+    } catch {
+      // Invalid URL stays plain text.
+    }
+    if (!trusted) return part;
+    return (
+      <Fragment key={`${index}-${candidate}`}>
+        <a
+          href={candidate}
+          target="_blank"
+          rel="noreferrer"
+          className="inline-block max-w-full break-all font-medium text-foreground underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          {candidate}
+        </a>
+        {trailing}
+      </Fragment>
+    );
+  });
+
   return (
     <>
       {copy && <div role={status?.kind === 'check-failed' || status?.kind === 'update-failed' || status?.kind === 'restart-blocked' || status?.kind === 'cutover-hold' ? 'alert' : 'status'} className={cn('flex items-start gap-2 rounded-md border px-3 py-2 text-sm', TONE_CLASS[copy.tone])}>
@@ -235,7 +270,9 @@ function StatusNote({ status, copy }: { status: UpdatePanelStatus | null; copy: 
               : copy.tone === 'neutral' ? <Info size={16} className="mt-0.5 shrink-0" />
                 : <AlertCircle size={16} className="mt-0.5 shrink-0" />}
         <div className="min-w-0 space-y-0.5">
-          <p className={copy.plain ? 'select-text break-words font-normal leading-5 text-foreground' : 'font-medium'}>{copy.title}</p>
+          <p className={copy.plain ? 'select-text break-words font-normal leading-5 text-foreground' : 'font-medium'}>
+            {copy.plain ? renderPlainText(copy.title) : copy.title}
+          </p>
           {copy.detail && <p className="text-xs opacity-90">{copy.detail}</p>}
           {copy.mono && <p className="break-all font-mono text-xs opacity-90">{copy.mono}</p>}
         </div>

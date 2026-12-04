@@ -4,13 +4,14 @@ import { useTranslation } from 'react-i18next';
 
 import type { VersionInfo } from '@/context/ApiContext';
 import type { DesktopUpdateState } from '@/lib/desktopShell';
-import { UpdatePanel, type UpdatePanelActions } from '@/components/update/UpdatePanel';
+import { UpdatePanel, UpdateSubjectsPanel, type UpdatePanelActions } from '@/components/update/UpdatePanel';
 import {
   modelFromDesktopRelay,
   modelFromDesktopState,
   modelFromRuntime,
   type UpdatePanelModel,
 } from '@/components/update/updatePanelModel';
+import { instanceSection } from '@/desktop/instanceUpdateModel';
 
 import { useDraft } from '../../kit/draft';
 
@@ -161,22 +162,23 @@ export function RestartBlockedFrame({
   );
 }
 
-/** Standalone Runtime blocked from self-updating (for example, Windows pip install): plain selectable message, no Update button. */
+/** Locale key populated via frame `fixtures.copy` for the backend-supplied Windows pip block message. */
+export const SELF_UPDATE_BLOCK_COPY_KEY = 'design.update.windowsPipSelfUpdateMessage';
+
+/** Standalone Runtime blocked from self-updating (for example, Windows pip install): tappable download link, no Update button, auto-update hidden. */
 export function SelfUpdateBlockedFrame({
   info,
-  zhMessage,
   checkedAt,
   phone = false,
 }: {
   info: VersionInfo;
-  zhMessage: string;
   checkedAt: string;
   phone?: boolean;
 }) {
-  const { i18n } = useTranslation();
+  const { t } = useTranslation();
   const block = info.self_update_block;
-  const localizedInfo: VersionInfo = block && !i18n.language.startsWith('en')
-    ? { ...info, self_update_block: { ...block, message: zhMessage } }
+  const localizedInfo: VersionInfo = block
+    ? { ...info, self_update_block: { ...block, message: t(SELF_UPDATE_BLOCK_COPY_KEY, block.message) } }
     : info;
   const model = modelFromRuntime(localizedInfo, {
     checking: false,
@@ -190,7 +192,6 @@ export function SelfUpdateBlockedFrame({
   const actions: UpdatePanelActions = {
     check: { run: () => {} },
     setPrereleases: () => {},
-    setAutoUpdate: () => {},
     close: () => {},
   };
   if (phone) {
@@ -208,6 +209,64 @@ export function SelfUpdateBlockedFrame({
       <Popover>
         <UpdatePanel model={model} actions={actions} />
       </Popover>
+    </div>
+  );
+}
+
+/** Desktop two-subject panel showing a remote standalone Windows pip instance beside this computer's desktop app. */
+export function RemoteSelfUpdateBlockedSubjectsFrame({
+  lang,
+  instanceName,
+  info,
+  appModel,
+  checkedAt,
+}: {
+  lang: 'zh' | 'en';
+  instanceName: string;
+  info: VersionInfo;
+  appModel: UpdatePanelModel;
+  checkedAt: string;
+}) {
+  const { t } = useTranslation();
+  const block = info.self_update_block;
+  const snapshot: VersionInfo = block
+    ? { ...info, self_update_block: { ...block, message: t(SELF_UPDATE_BLOCK_COPY_KEY, block.message) } }
+    : info;
+  const remote = instanceSection({
+    instance_id: instanceName,
+    status: 'ready',
+    can_manage: true,
+    request: null,
+    fetched_at: checkedAt,
+    snapshot,
+  }, Date.parse('2026-11-01T08:00:00Z'));
+  return (
+    <div lang={lang} className="flex h-full items-start justify-center bg-background p-8 text-foreground">
+      <div className="w-80 overflow-hidden rounded-xl border border-edge bg-popover shadow-elevation-2">
+        <UpdateSubjectsPanel
+          instanceName={instanceName}
+          instance={{
+            model: remote.model,
+            actions: {
+              check: remote.canCheck ? { run: () => {} } : undefined,
+              update: remote.canUpdate ? { run: () => {} } : undefined,
+              setPrereleases: remote.canSet.prereleases ? () => {} : undefined,
+              setAutoUpdate: remote.canSet.autoUpdate ? () => {} : undefined,
+            },
+          }}
+          app={{
+            model: appModel,
+            actions: {
+              check: { run: () => {} },
+              update: { run: () => {} },
+              setPrereleases: () => {},
+              setAutoUpdate: () => {},
+            },
+          }}
+          check={{ run: () => {} }}
+          close={() => {}}
+        />
+      </div>
     </div>
   );
 }

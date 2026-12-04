@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { VersionInfo } from '../../context/ApiContext';
 import type { DesktopUpdateState } from '../../lib/desktopShell';
 import { modelFromDesktopRelay, modelFromDesktopState, modelFromRuntime } from './updatePanelModel';
-import { selfUpdateBlockFromUpgradeResult } from './versions';
+import { activeSelfUpdateBlock, selfUpdateBlockFromUpgradeResult } from './versions';
 // Copied from tests/fixtures/windows_pip_self_update.json on backend PR #4894.
 import windowsPipFixture from './__fixtures__/windows_pip_self_update.json';
 
@@ -164,38 +164,58 @@ describe("a standalone Runtime's own report of an install", () => {
     ).status).toEqual({ kind: 'cutover-hold', reason: 'coverage_unknown' });
   });
 
-  it('maps the Windows pip self_update_block snapshot and refusal fixture to self-update-blocked', () => {
+  it('maps self_update_block only when an offer is on screen, hides autoUpdate, keeps prereleases, and validates empty/unknown blocks', () => {
     const snapshot = windowsPipFixture.snapshot as VersionInfo;
-    const fromSnapshot = modelFromRuntime(snapshot, idle);
+    const fromSnapshot = modelFromRuntime(snapshot, { ...idle, prereleases: false, autoUpdate: true });
     expect(fromSnapshot.status).toEqual({
       kind: 'self-update-blocked',
       code: 'windows_pip_install',
       message: windowsPipFixture.snapshot.self_update_block.message,
     });
     expect(fromSnapshot.latest).toBe('3.2.13');
+    expect(fromSnapshot.latestIsBlocked).toBe(true);
+    expect(fromSnapshot.autoUpdate).toBeNull();
+    expect(fromSnapshot.prereleases).toEqual({ enabled: false });
 
-    // Stays blocked even when already up to date, and yields to checking while a refresh is in flight.
-    expect(modelFromRuntime({ ...snapshot, has_update: false, latest: '3.2.12' }, idle).status).toEqual({
-      kind: 'self-update-blocked',
-      code: 'windows_pip_install',
-      message: windowsPipFixture.snapshot.self_update_block.message,
-    });
+    // Up to date and failed-check states keep their ordinary status instead of showing the block note; autoUpdate stays hidden.
+    const upToDate = modelFromRuntime({ ...snapshot, has_update: false, latest: '3.2.12' }, { ...idle, autoUpdate: true });
+    expect(upToDate.status).toEqual({ kind: 'current', awaitingStable: false });
+    expect(upToDate.latestIsBlocked).toBe(false);
+    expect(upToDate.autoUpdate).toBeNull();
+
+    const failedCheck = modelFromRuntime({ ...snapshot, has_update: false, latest: null, error: 'network' }, idle);
+    expect(failedCheck.status).toEqual({ kind: 'check-failed' });
+    expect(failedCheck.latestIsBlocked).toBe(false);
+
+    // Yields to checking while a refresh is in flight.
     expect(modelFromRuntime(snapshot, { ...idle, checking: true }).status).toEqual({ kind: 'checking' });
 
-    // POST /api/upgrade refusal maps to self-update-blocked, never update-failed; other codes keep failure behavior.
-    const refusalBlock = selfUpdateBlockFromUpgradeResult(windowsPipFixture.refusal);
-    expect(refusalBlock).toEqual({
+    // Empty or blank blocks do not hide the offer or autoUpdate; unknown code with a non-blank message shows verbatim.
+    for (const bad of [{}, { code: 'x' }, { code: 'x', message: '   ' }] as unknown as VersionInfo['self_update_block'][]) {
+      expect(activeSelfUpdateBlock({ self_update_block: bad })).toBeNull();
+      const ordinary = modelFromRuntime({ ...snapshot, self_update_block: bad }, { ...idle, autoUpdate: true });
+      expect(ordinary.status).toEqual({ kind: 'available', version: '3.2.13' });
+      expect(ordinary.latestIsBlocked).toBe(false);
+      expect(ordinary.autoUpdate).toEqual({ enabled: true });
+    }
+    const futureMessage = '  Cannot update in place; use the installer.  ';
+    const future = modelFromRuntime({
+      ...snapshot,
+      self_update_block: { code: 'future_code', message: futureMessage },
+    }, { ...idle, autoUpdate: true });
+    expect(future.status).toEqual({ kind: 'self-update-blocked', code: 'future_code', message: futureMessage });
+    expect(future.autoUpdate).toBeNull();
+
+    // POST /api/upgrade refusal parser: accepts known code or snapshot's own code; rejects other codes.
+    expect(selfUpdateBlockFromUpgradeResult(windowsPipFixture.refusal)).toEqual({
       code: 'windows_pip_install',
       message: windowsPipFixture.refusal.message,
     });
-    expect(modelFromRuntime(runtime(null), {
-      ...idle,
-      result: { ok: false, target: '3.2.13', selfUpdateBlock: refusalBlock },
-    }).status).toEqual({
-      kind: 'self-update-blocked',
-      code: 'windows_pip_install',
-      message: windowsPipFixture.refusal.message,
+    expect(selfUpdateBlockFromUpgradeResult({ ok: false, code: 'future_code', message: 'm' }, 'future_code')).toEqual({
+      code: 'future_code',
+      message: 'm',
     });
+    expect(selfUpdateBlockFromUpgradeResult({ ok: false, code: 'future_code', message: 'm' })).toBeNull();
     expect(selfUpdateBlockFromUpgradeResult({ ok: false, code: 'no_update', message: 'Already up to date.' })).toBeNull();
   });
 });

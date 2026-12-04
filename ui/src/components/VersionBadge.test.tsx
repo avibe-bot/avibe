@@ -1644,54 +1644,138 @@ describe('Windows pip self-update block contract', () => {
     host_actions: ['check', 'prereleases', 'auto_update', 'install'],
   };
 
-  it('shows the backend message as selectable plain text with no Update button on initial read', async () => {
-    api.getVersion.mockResolvedValueOnce(blockedSnapshot);
+  it('keeps the copied fixture byte-identical to tests/fixtures/windows_pip_self_update.json', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const uiCopy = readFileSync(resolve(here, 'update/__fixtures__/windows_pip_self_update.json'), 'utf8');
+    const backendFixture = readFileSync(resolve(here, '../../../tests/fixtures/windows_pip_self_update.json'), 'utf8');
+    expect(uiCopy).toBe(backendFixture);
+  });
+
+  it('shows the backend message with tappable avibe.bot link, Latest version label, no dot, no auto-update row, and no Update button on initial read', async () => {
+    // Pins self_update_block itself even when host_actions explicitly includes 'install'.
+    api.getVersion.mockResolvedValueOnce({
+      ...blockedSnapshot,
+      host_actions: ['check', 'prereleases', 'auto_update', 'install'],
+    });
     render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
 
-    fireEvent.click(await screen.findByTitle('v3.2.12'));
-    const messageEl = await screen.findByText(blockedSnapshot.self_update_block!.message);
-    expect(messageEl.className).toContain('select-text');
+    const chip = await screen.findByTitle('v3.2.12');
+    expect(chip.className).not.toContain('gold');
+    expect(chip.querySelector('.bg-gold')).toBeNull();
+
+    fireEvent.click(chip);
+    const link = await screen.findByRole('link', { name: 'https://avibe.bot/#download' });
+    expect(link.getAttribute('href')).toBe('https://avibe.bot/#download');
+    expect(screen.getByRole('status').querySelector('p')?.textContent).toBe(blockedSnapshot.self_update_block!.message);
+    expect(screen.getByText(i18n.t('update.row.latest'))).toBeTruthy();
+    expect(screen.queryByText(i18n.t('update.row.offered'))).toBeNull();
+    expect(screen.getByText(i18n.t('update.setting.prereleases'))).toBeTruthy();
+    expect(screen.queryByText(i18n.t('update.setting.autoUpdate'))).toBeNull();
     expect(screen.getByText('3.2.13')).toBeTruthy();
     expect(screen.queryByRole('button', { name: i18n.t('update.action.update') })).toBeNull();
     expect(screen.queryByRole('button', { name: i18n.t('update.action.retry') })).toBeNull();
     expect(api.doUpgrade).not.toHaveBeenCalled();
   });
 
-  it('removes Update and shows the message when a refresh returns self_update_block over a stale offer', async () => {
+  it('shows ordinary up-to-date status and hides auto-update when blocked snapshot has no update, and ignores empty/blank blocks', async () => {
+    api.getVersion.mockResolvedValueOnce({ ...blockedSnapshot, has_update: false, latest: '3.2.12' });
+    const upToDateView = render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+    fireEvent.click(await screen.findByTitle('v3.2.12'));
+    expect(await screen.findByText(i18n.t('update.status.current'))).toBeTruthy();
+    expect(screen.queryByRole('link', { name: 'https://avibe.bot/#download' })).toBeNull();
+    expect(screen.queryByText(i18n.t('update.setting.autoUpdate'))).toBeNull();
+    upToDateView.unmount();
+
+    // Empty/blank self_update_block leaves the ordinary offer, Update button, and chip dot intact.
+    api.getVersion.mockResolvedValueOnce({
+      ...blockedSnapshot,
+      self_update_block: { code: 'x', message: '   ' },
+    });
+    render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+    const chip = await screen.findByTitle('v3.2.12');
+    expect(chip.className).toContain('gold');
+    expect(chip.querySelector('.bg-gold')).toBeTruthy();
+    fireEvent.click(chip);
+    expect(await screen.findByRole('button', { name: i18n.t('update.action.update') })).toBeTruthy();
+    expect(screen.getByText(i18n.t('update.row.offered'))).toBeTruthy();
+  });
+
+  it('removes Update and clears a stale install_failed Retry result when a refresh returns self_update_block', async () => {
     api.getVersion.mockResolvedValueOnce(staleOffer);
-    api.requestUpdateControl.mockResolvedValueOnce({ ok: true, snapshot: staleOffer });
+    api.doUpgrade.mockResolvedValueOnce({
+      ok: false,
+      message: 'Upgrade failed',
+      output: null,
+      restarting: false,
+      upgrade_result: { state: 'install_failed', installed_version: null, running_version: '3.2.12' },
+    });
     render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
 
-    fireEvent.click(await screen.findByTitle('v3.2.12'));
-    expect(await screen.findByRole('button', { name: i18n.t('update.action.update') })).toBeTruthy();
+    const chip = await screen.findByTitle('v3.2.12');
+    expect(chip.className).toContain('gold');
+    expect(chip.querySelector('.bg-gold')).toBeTruthy();
 
-    // First explicit check populates checkedOffer with a stale offer; a later refresh brings self_update_block.
-    fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.check') }));
-    expect(await screen.findByRole('button', { name: i18n.t('update.action.update') })).toBeTruthy();
+    fireEvent.click(chip);
+    fireEvent.click(await screen.findByRole('button', { name: i18n.t('update.action.update') }));
+    // Stale install_failed result puts Retry on screen.
+    expect(await screen.findByRole('button', { name: i18n.t('update.action.retry') })).toBeTruthy();
 
+    // Refresh returns self_update_block: clears stale upgradeResult, removes Retry/Update and the chip dot.
     api.requestUpdateControl.mockResolvedValueOnce({ ok: true, snapshot: blockedSnapshot });
     fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.check') }));
 
-    const messageEl = await screen.findByText(blockedSnapshot.self_update_block!.message);
-    expect(messageEl.className).toContain('select-text');
+    expect(await screen.findByRole('link', { name: 'https://avibe.bot/#download' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: i18n.t('update.action.update') })).toBeNull();
     expect(screen.queryByRole('button', { name: i18n.t('update.action.retry') })).toBeNull();
-    expect(api.doUpgrade).not.toHaveBeenCalled();
+    expect(chip.className).not.toContain('gold');
+    expect(chip.querySelector('.bg-gold')).toBeNull();
   });
 
-  it('replaces Update with the refusal message and no Retry button when an old page clicks Update', async () => {
+  it('replaces Update with refusal message, persists across close/reopen and check, and keeps unknown refusal codes as Update failed', async () => {
     api.getVersion.mockResolvedValueOnce(staleOffer);
     api.doUpgrade.mockResolvedValueOnce(refusalResponse);
+    render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+
+    const chip = await screen.findByTitle('v3.2.12');
+    fireEvent.click(chip);
+    fireEvent.click(await screen.findByRole('button', { name: i18n.t('update.action.update') }));
+
+    expect(api.doUpgrade).toHaveBeenCalledOnce();
+    expect(await screen.findByRole('link', { name: 'https://avibe.bot/#download' })).toBeTruthy();
+    expect(screen.queryByText(i18n.t('update.failure.install.title'))).toBeNull();
+    expect(screen.queryByRole('button', { name: i18n.t('update.action.update') })).toBeNull();
+    expect(screen.queryByRole('button', { name: i18n.t('update.action.retry') })).toBeNull();
+    expect(chip.className).not.toContain('gold');
+
+    // Closing and reopening the panel still shows the note and no Update button.
+    fireEvent.click(screen.getByRole('button', { name: i18n.t('common.close') }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    fireEvent.click(chip);
+    expect(await screen.findByRole('link', { name: 'https://avibe.bot/#download' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: i18n.t('update.action.update') })).toBeNull();
+
+    // A following explicit check returning the block keeps the note and no Update button.
+    api.requestUpdateControl.mockResolvedValueOnce({ ok: true, snapshot: blockedSnapshot });
+    fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.check') }));
+    expect(await screen.findByRole('link', { name: 'https://avibe.bot/#download' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: i18n.t('update.action.update') })).toBeNull();
+  });
+
+  it('keeps Update failed with Retry when POST /api/upgrade returns an unknown refusal code', async () => {
+    api.getVersion.mockResolvedValueOnce(staleOffer);
+    api.doUpgrade.mockResolvedValueOnce({
+      ok: false,
+      code: 'some_unknown_refusal',
+      message: 'Unexpected failure.',
+      output: null,
+      restarting: false,
+    } as UpgradeResult);
     render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
 
     fireEvent.click(await screen.findByTitle('v3.2.12'));
     fireEvent.click(await screen.findByRole('button', { name: i18n.t('update.action.update') }));
 
-    expect(api.doUpgrade).toHaveBeenCalledOnce();
-    const messageEl = await screen.findByText(windowsPipFixture.refusal.message);
-    expect(messageEl.className).toContain('select-text');
-    expect(screen.queryByText(i18n.t('update.failure.install.title'))).toBeNull();
-    expect(screen.queryByRole('button', { name: i18n.t('update.action.update') })).toBeNull();
-    expect(screen.queryByRole('button', { name: i18n.t('update.action.retry') })).toBeNull();
+    expect(await screen.findByText(i18n.t('update.failure.install.title'))).toBeTruthy();
+    expect(screen.getByRole('button', { name: i18n.t('update.action.retry') })).toBeTruthy();
   });
 });
