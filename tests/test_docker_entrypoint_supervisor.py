@@ -202,13 +202,14 @@ class DockerEntrypointSupervisorTests(unittest.TestCase):
                         *run_ui_server*) exec /bin/sleep 30 ;;
                         *"'started',"*)
                             ui=$(cat "$FIXTURE_RUNTIME/vibe-ui.pid")
-                            kill "$ui"
+                            # The launcher can still have its inherited TERM trap before exec.
+                            kill -KILL "$ui"
                             while kill -0 "$ui" 2>/dev/null; do /bin/sleep 0.01; done
                             if [ "$PUBLICATION" = already-published ]; then
                                 echo "$REPLACEMENT" > "$FIXTURE_RUNTIME/vibe.pid"
                             else
                                 old=$(cat "$FIXTURE_RUNTIME/vibe.pid")
-                                kill "$old"
+                                kill -KILL "$old"
                                 while kill -0 "$old" 2>/dev/null; do /bin/sleep 0.01; done
                                 touch "$FIXTURE_RUNTIME/publish-on-poll"
                             fi ;;
