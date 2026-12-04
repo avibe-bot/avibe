@@ -18,9 +18,17 @@ def pin_headers(headers):
     return tuple((name.lower(), value) for name, value in headers.items() if name.lower().startswith('x-avibe-pin'))
 
 
+def _wire_kind(item):
+    """Responses discriminant. This grammar never interprets an error envelope."""
+    match item:
+        case {"type": kind}:
+            return kind
+    return None
+
+
 def classify(body, pins, source):
     tools = body.get('tools', [])
-    declarations = [t for t in tools if not isinstance(t, dict) or t.get('type') != 'function'] if isinstance(tools, list) else [None]
+    declarations = [t for t in tools if not isinstance(t, dict) or _wire_kind(t) != 'function'] if isinstance(tools, list) else [None]
     search = any(t == {'type': 'web_search'} for t in declarations)
     reasons = []
     if declarations != ([{'type': 'web_search'}] if search else []):
@@ -35,8 +43,8 @@ def classify(body, pins, source):
     # beside a safe declaration or when the declaration was removed. Raw text inputs have no hosted item.
     items = body.get('input')
     if not isinstance(items, list) or any(not (isinstance(i, str) or isinstance(i, dict) and (
-        i.get('type') in ('reasoning', 'function_call', 'function_call_output') or
-        i.get('type') in (None, 'message') and i.get('role') in ('user', 'assistant', 'developer', 'system')
+        _wire_kind(i) in ('reasoning', 'function_call', 'function_call_output') or
+        _wire_kind(i) in (None, 'message') and i.get('role') in ('user', 'assistant', 'developer', 'system')
     )) for i in items):
         reasons.append('unproven_input')
     if 'service_tier' in body:
@@ -46,18 +54,18 @@ def classify(body, pins, source):
 
 def replayable_search_event(event):
     """A matched commit records delivery, not whether its result can be a parent. Fail closed on new item types."""
-    kind = event.get('type')
+    kind = _wire_kind(event)
     def local_part(part):
         # Citations or unfamiliar parts may carry a hosted result not represented by a separate call row.
-        return isinstance(part, dict) and part.get('type') in ('output_text', 'refusal') and not part.get('annotations')
+        return isinstance(part, dict) and _wire_kind(part) in ('output_text', 'refusal') and not part.get('annotations')
 
     def local(item):
         if not isinstance(item, dict):
             return False
-        if item.get('type') == 'message':
+        if _wire_kind(item) == 'message':
             parts = item.get('content', [])
             return isinstance(parts, list) and all(map(local_part, parts))
-        return item.get('type') in ('reasoning', 'function_call')
+        return _wire_kind(item) in ('reasoning', 'function_call')
     if kind in ('response.output_item.added', 'response.output_item.done'):
         return local(event.get('item'))
     if kind in ('response.completed', 'response.created', 'response.in_progress'):

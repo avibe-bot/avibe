@@ -1290,12 +1290,12 @@ class OpenAIResponsesAdapter(ProviderAdapter):
             observation = request.thread_observation
             http_handback = None
             reasons = ()
-            if observation and observation.session_id:
+            if self._gateway and observation and observation.session_id:
                 from core.agent_core.ai import responses_native
-                reasons = responses_native.ineligible(request, wire)
-                if not self._gateway:
-                    reasons = ('not_gateway', *reasons)
-                if self._gateway and not reasons:
+                grant = request.endpoint.native_responses_grant
+                if grant:
+                    reasons = responses_native.ineligible(request, wire)
+                if grant and not reasons:
                     driver = responses_native.drive(self._client, request, wire, cancel, assembler, translate,
                         lambda m: _message_to_response(m, request.supports_images, loaded_images), self._served_hop_resolver)
                     try:
@@ -1314,8 +1314,8 @@ class OpenAIResponsesAdapter(ProviderAdapter):
                 reason = "not_sent" if http_handback else "ineligible_request" if ep.native_responses_grant else "no_admission"
                 frame = {"mode": "direct_full", "reason": reason, "input_items": len(wire.body["input"]),
                          "client_body_bytes": n, "engine_create_bytes": None}
-                if reasons:
-                    frame['eligibility_refusals'] = list(reasons)
+                if reason == "ineligible_request" and reasons:
+                    frame["eligibility_refusals"] = list(reasons)
                 if reason == "no_admission" and isinstance(ep.native_responses_refusal, NativeRefusal):
                     frame["admission_refusal"] = ep.native_responses_refusal.value
                 observation.attempts.append(frame)

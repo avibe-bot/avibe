@@ -39,6 +39,8 @@ async def test_exact_pin_reaches_only_its_engine_route(engine, tmp_path, monkeyp
             for pins, request in [([], body), ([('x-avibe-pin-source', other.id)], body), (exact + exact, body),
                                   (exact + [('x-avibe-pin-model', gw.MODEL)], body),
                                   (exact, {**body, 'tools': [{'type': 'unknown_tool'}]}),
+                                  (exact, {**body, 'tools': [{'type': 'web_search', 'search_context_size': 'high'}]}),
+                                  (exact, {**body, 'tools': [{'type': 'web_search'}, {'type': 'web_search'}]}),
                                   (exact, {**body, 'input': [{'type': 'web_search_call'}]})]:
                 assert (await exchange(pins, request))['disposition'] == 'not_sent'
                 assert not hub.frames
@@ -55,8 +57,9 @@ async def test_exact_pin_reaches_only_its_engine_route(engine, tmp_path, monkeyp
         assert 'x-avibe-pin-source' not in hub.sockets[0].request.headers
 
 
+@pytest.mark.parametrize('evidence', ['call_item', 'gateway_usage_only'])
 @pytest.mark.asyncio
-async def test_search_output_is_delivered_once_then_one_full_http_then_fresh_seed(engine, tmp_path, monkeypatch, overlay):
+async def test_search_output_is_delivered_once_then_one_full_http_then_fresh_seed(engine, tmp_path, monkeypatch, overlay, evidence):
     from dataclasses import replace
 
     from core.agent_core.ai.openai_responses import OpenAIResponsesAdapter
@@ -89,7 +92,12 @@ async def test_search_output_is_delivered_once_then_one_full_http_then_fresh_see
                     event = packet.get('event', {})
                     if first and event.get('type') == 'response.completed':
                         first = False
-                        event['response']['output'].append(item)
+                        if evidence == 'call_item':
+                            event['response']['output'].append(item)
+                        else:
+                            # The gateway sees evidence of use, but there is no item or retained-call flag
+                            # for the adapter to infer it from. Only the gateway receipt can require HTTP.
+                            event['response']['usage']['server_tool_use'] = {'web_search_requests': 1}
                         raw = json.dumps(packet)
                     await sock.send(raw)
             await handler(WithSearch())
@@ -112,7 +120,7 @@ async def test_search_output_is_delivered_once_then_one_full_http_then_fresh_see
             tid = f'turn_search_replay{i}'
             hop = await gw.launch(hub, gw.claim(engine, sid, tid))
             gw.accept(engine, tid)
-            if i == 2:
+            if i == 2 and evidence == 'call_item':
                 # An independently staged qualifying context (e.g. after compaction). Do not remove items in
                 # the transport to manufacture eligibility; the previous full HTTP request really saw them.
                 history = ()
@@ -130,12 +138,19 @@ async def test_search_output_is_delivered_once_then_one_full_http_then_fresh_see
             assert [a['mode'] for a in obs.attempts] == [['create'], ['direct_full'], ['create'], ['continue']][i]
             if i == 0:
                 blocks = [b for b in result.message.content if isinstance(b, HostedToolBlock)]
-                assert len(blocks) == 1 and list(blocks[0].native.payload) == [item]
+                if evidence == 'call_item':
+                    assert len(blocks) == 1 and list(blocks[0].native.payload) == [item]
+                else:
+                    assert not blocks and result.message.hosted_summary is None and not result.message.hosted_call_unretained
                 assert sid not in hub.gateway._native.pool._entries
             elif i == 1:
-                assert obs.attempts[0]['eligibility_refusals'] == ['hosted_history', 'unreusable_parent', 'unproven_input']
+                assert obs.attempts[0]['eligibility_refusals'] == (
+                    ['hosted_history', 'unreusable_parent', 'unproven_input'] if evidence == 'call_item' else ['unreusable_parent']
+                )
                 assert len(calls) == 1 and calls[0][0] == ep.source_id
-                assert [x for x in calls[0][1]['input'] if x.get('type') == 'web_search_call'] == [item]
+                assert [x for x in calls[0][1]['input'] if x.get('type') == 'web_search_call'] == (
+                    [item] if evidence == 'call_item' else []
+                )
                 assert 'previous_response_id' not in calls[0][1]
             history += (result.message,)
             await gw.settle(engine, hub.controller.model_hub_runtime, tid)
@@ -143,9 +158,9 @@ async def test_search_output_is_delivered_once_then_one_full_http_then_fresh_see
         assert [f.get('previous_response_id') for f in hub.frames] == [None, None, 'resp_2']
 
 
-@pytest.mark.parametrize('stage', ['before_write', 'before_commit'])
+@pytest.mark.parametrize('stage', ['before_write', 'before_commit', 'prior_identity'])
 @pytest.mark.asyncio
-async def test_search_rechecks_call_evidence_and_preserves_handback_pin(engine, tmp_path, monkeypatch, overlay, stage):
+async def test_search_rechecks_authority_and_preserves_handback_pin(engine, tmp_path, monkeypatch, overlay, stage):
     from core.handlers.model_hub.adapter import RawOutcomeKind
     from tests.test_model_hub_hosted_pinning import _refuse
     from tests.test_model_hub_l3 import LiveInvokeHandle, _outcome
@@ -159,7 +174,10 @@ async def test_search_rechecks_call_evidence_and_preserves_handback_pin(engine, 
         negotiate, observe = wire.negotiate, wire.observe
         def withdraw():
             _refuse(hub.service, source, gw.MODEL, 'web_search', 'call', engine=hub.service.adapter.engine_release())
-        if stage == 'before_write':
+        if stage == 'prior_identity':
+            # Same Source and exact declaration, but an earlier call in this Turn already bound another identity.
+            assert hub.gateway.correlation.claim_pinned_identity(tid, source.id, 'prior-fixture-identity', False)
+        elif stage == 'before_write':
             async def changed(*args):
                 ready = await negotiate(*args)
                 withdraw()
