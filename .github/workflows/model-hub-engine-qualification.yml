@@ -345,6 +345,7 @@ jobs:
           python3 scripts/model_hub_engine_qualification.py compare-released \
             --baseline "$baseline/junit/junit.xml" --baseline-exit "$BASE_EXIT" \
             --candidate "$run/junit/junit.xml" --candidate-exit "$HEAD_EXIT" \
+            --components "$RUNNER_TEMP/failure-components.json" \
             --diagnostics "$work_record/case-comparison.json" \
             --output "$run/comparison.json"
           python3 scripts/model_hub_engine_qualification.py evidence-released-e2e \
@@ -354,6 +355,15 @@ jobs:
             --junit "$run/junit/junit.xml" --scenario-evidence pass \
             --provenance "$run/provenance.json" --comparison "$run/comparison.json" \
             --output "$RUNNER_TEMP/evidence/released-avibe-e2e-$ROLE.json"
+
+      - name: Upload failure diagnostics separately from evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: qualification-failure-components-${{ matrix.role }}
+          path: ${{ runner.temp }}/failure-components.json
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Upload the released Avibe record
         if: always()

@@ -120,6 +120,32 @@ def test_wire(case):
         q.compare_released_cases(base, run('status', candidate))
 
 
+def test_component_diagnostics_localize_without_disclosing_failure_values(tmp_path):
+    def make(side, footer):
+        path = report(tmp_path/f'{side}.xml', [('private-param', 'private-message')])
+        tree = ET.parse(path)
+        tree.find('testcase').set('classname', 'tests.e2e.test_wire')
+        failure = tree.find('.//failure')
+        failure.set('type', 'private-type')
+        failure.text = f'private-body-{side}\n{footer}'
+        tree.write(path)
+        return path
+
+    base = make('base', 'tests/e2e/test_wire.py:123: AssertionError')
+    head = make('head', '/private-path/test_wire.py:321: AssertionError')
+    out = tmp_path/'details.json'
+    with pytest.raises(q.QualificationError, match='new or changed test outcome'):
+        q.compare_released_cases(base, head, components=out)
+    text = out.read_text()
+    assert 'private-' not in text
+    (pair,) = json.loads(text).values()
+    before, after = pair['baseline'], pair['candidate']
+    assert before['position'] == {'file': 'tests/e2e/test_wire.py', 'line': 123}
+    assert after['position'] is None
+    assert before['type'] == after['type'] and before['message'] == after['message']
+    assert before['body'] != after['body']
+
+
 @pytest.mark.parametrize('change', ['line', 'exception', 'error', 'whitespace', 'truncated'])
 def test_incomplete_or_changed_failure_not_normalized(tmp_path, change):
     base = report(tmp_path/'a.xml', [('wire', 'mismatch')])
