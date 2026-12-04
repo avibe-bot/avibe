@@ -515,7 +515,7 @@ def test_start_parser_routes_desktop_receipt_version(monkeypatch):
         parser.parse_args(["start", "--desktop-receipt", "--desktop-receipt-version", "0"])
 
 
-def test_restart_supervisor_maps_cut_state_exceptions_and_logs_technical_cause(monkeypatch, tmp_path):
+def test_cut_state_exception_messages(monkeypatch, tmp_path):
     monkeypatch.setattr(device_channel_release, "SHIPS_V1", True)
     db_path = tmp_path / "state.db"
     monkeypatch.setattr(device_start_messages.paths, "get_sqlite_state_path", lambda: db_path)
@@ -545,44 +545,41 @@ def test_restart_supervisor_maps_cut_state_exceptions_and_logs_technical_cause(m
     )
     assert msg_unknown is not None and device_start_messages.SUPPORT_EMAIL in msg_unknown
 
-    # Exercise _run_restart_job end-to-end when cut_state() raises _MissingRegistryTarget:
-    # records the sentence in restart_status.json and keeps the technical cause in the log.
-    monkeypatch.setattr(restart_supervisor, "get_safe_cwd", lambda: tmp_path)
-    monkeypatch.setattr(restart_supervisor, "_prune_restart_logs", lambda: None)
-    monkeypatch.setattr(restart_supervisor, "_restart_log_path", lambda job_id: tmp_path / f"{job_id}.log")
-    recorded_statuses: list[dict] = []
-    monkeypatch.setattr(restart_supervisor, "_write_status", lambda p: recorded_statuses.append(dict(p)))
-    monkeypatch.setattr(restart_supervisor, "_read_recorded_pid", lambda: None)
-    monkeypatch.setattr("storage.migrations.guard_source_checkout_default_state_bootstrap", lambda: None)
-    monkeypatch.setattr(
-        device_cutover_handoff,
-        "cut_state",
-        lambda: (_ for _ in ()).throw(device_cutover_handoff._MissingRegistryTarget("dangling symlink")),
-    )
 
-    rc = restart_supervisor._run_restart_job(
-        job_id="job-cut-err",
-        delay_seconds=0.0,
-        vibe_path=None,
-        trigger="cli",
-    )
-    assert rc == 3
-    assert recorded_statuses[-1]["error"] == msg_link
-    log_text = (tmp_path / "job-cut-err.log").read_text(encoding="utf-8")
-    assert "device storage startup check failed: dangling symlink" in log_text
-    assert not (tmp_path / "device-handoff.json").exists()
+@pytest.mark.no_sqlite_template
+@pytest.mark.parametrize('protected', [False, True], ids=['unused-home', 'protected-health'])
+def test_cut_state_error_keeps_ordinary_restart_plan(tmp_path, monkeypatch, request, protected):
+    import os
+    import shutil
+    from contextlib import closing
 
-    # If message formatting raises, the supervisor still records the technical failure.
-    monkeypatch.setattr(
-        device_start_messages,
-        "format_cut_state_exception",
-        lambda _exc: (_ for _ in ()).throw(RuntimeError("formatter boom")),
-    )
-    rc_fallback = restart_supervisor._run_restart_job(
-        job_id="job-cut-fmt-err",
-        delay_seconds=0.0,
-        vibe_path=None,
-        trigger="cli",
-    )
-    assert rc_fallback == 3
-    assert recorded_statuses[-1]["error"] == "device storage startup check failed: dangling symlink"
+    home = tmp_path / 'instance'
+    monkeypatch.setenv('AVIBE_HOME', str(home))
+    if protected:
+        shutil.copytree(request.getfixturevalue('tagged_device_seed')('pair'), home)
+        store = device_cutover_handoff.paths.get_sqlite_state_path().parent / 'mobile/mobile.sqlite3'
+        with closing(sqlite3.connect(store.as_uri() + '?mode=ro', uri=True)) as db:
+            assert db.execute('SELECT count(*) FROM health_days').fetchone()[0] > 0
+    else:
+        home.mkdir(mode=0o700)
+    assert device_cutover_handoff._has_device_data() is protected
+    budgets, operations, statuses = [], [], []
+    def missing(*, budget_seconds):
+        budgets.append(budget_seconds)
+        raise device_cutover_handoff._MissingRegistryTarget('dangling symlink')
+    monkeypatch.setattr(device_cutover_handoff, 'cut_state', missing)
+    monkeypatch.setattr(restart_supervisor, '_write_status', lambda p: statuses.append(dict(p)))
+    monkeypatch.setattr(restart_supervisor, '_stop_runtime_for_restart', lambda *, stop_ui, **kw:
+                        operations.append(('stop', stop_ui)) or (True, {}, 0, None, True, 0))
+    monkeypatch.setattr(restart_supervisor, '_start_runtime_processes', lambda *, start_ui, **kw:
+                        operations.append(('start', start_ui)) or restart_supervisor.StartedRuntime(os.getpid(), None))
+    monkeypatch.setattr(runtime, 'wait_for_service_ready', lambda pid, **kw: pid)
+    monkeypatch.setattr(runtime, 'claim_ready_service', lambda *a, **kw: None)
+    monkeypatch.setattr(restart_supervisor, '_carry_desktop_identity', lambda: 'fixture')
+    monkeypatch.setattr(runtime, 'desktop_provenance_refusal', lambda **_: None)
+    result = restart_supervisor._run_restart_job(job_id='job-cut-err', delay_seconds=0, vibe_path=None,
+                                                  trigger='cli', scope='service')
+    assert result == 0 and budgets == [0]
+    assert operations == [('stop', False), ('start', False)]
+    assert statuses and all(status.get('error') is None for status in statuses)
+    assert not device_cutover_handoff._status_path().exists()
