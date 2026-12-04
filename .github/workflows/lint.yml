@@ -1393,7 +1393,11 @@ jobs:
           AVIBE_EXPECT_ENGINE_PLATFORM: ${{ matrix.engine_platform }}
         run: |
           $env:AVIBE_ACCEPTANCE_WHEEL = (Get-Item dist\*.whl -ErrorAction Stop).FullName
-          & $env:AVIBE_CI_PYTHON -m pytest -m e2e_service tests/e2e/test_model_hub_service_acceptance.py -v -ra *>&1 |
+          $suite = 'tests/e2e/test_model_hub_service_acceptance.py'
+          # The upgrade case restores the candidate wheel before the fresh install runs.
+          & $env:AVIBE_CI_PYTHON -m pytest -m e2e_service -x -v -ra `
+            "${suite}::test_published_3211_home_starts_restarts_and_answers_after_upgrade" `
+            "${suite}::test_fresh_install_serves_vibey_and_claude_through_the_hub_and_reaps_an_orphaned_engine" *>&1 |
             Tee-Object -FilePath acceptance.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # A skip would pass silently; this job exists to run the case.

@@ -117,8 +117,7 @@ def _upstream(**config: Any) -> Iterator[_Upstream]:
 class _Service:
     """The installed ``vibe`` against one isolated home, and its Web UI API."""
 
-    def __init__(self, home: Path, port: int, *, interpreter: str = sys.executable) -> None:
-        self.interpreter = interpreter
+    def __init__(self, home: Path, port: int) -> None:
         # Every subprocess runs from here, so it must exist before the first one.
         home.mkdir(parents=True, exist_ok=True)
         self.home = home
@@ -178,7 +177,7 @@ class _Service:
         """Run this interpreter outside the checkout, so it imports the installed package."""
 
         result = subprocess.run(
-            [self.interpreter, *args],
+            [sys.executable, *args],
             cwd=self.home,
             env=self.env,
             capture_output=True,
@@ -465,21 +464,34 @@ def test_published_3211_home_starts_restarts_and_answers_after_upgrade(tmp_path)
     if os.name != 'nt':
         pytest.skip('installed Windows wheel upgrade')
     wheel = Path(os.environ['AVIBE_ACCEPTANCE_WHEEL']).resolve(strict=True)
-    env_dir = tmp_path / 'venv'
-    subprocess.run([sys.executable, '-m', 'venv', str(env_dir)], check=True)
-    python = env_dir / 'Scripts' / 'python.exe'
-    service = _Service(tmp_path / 'home', _free_port(), interpreter=str(python))
-    service.env.update(HOME=str(service.home), VIRTUAL_ENV=str(env_dir),
-                       PATH=str(python.parent) + os.pathsep + service.env['PATH'])
-    service.python('-m', 'pip', 'install', '--only-binary=avibe-os', 'avibe-os==3.2.11')
-    service.seed_config()
+    # This test replaces the installed package. Never run it against a developer's Python.
+    assert os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted'
+    assert Path(sys.executable).samefile(os.environ['AVIBE_CI_PYTHON'])
+    from packaging.utils import parse_wheel_filename
+    from packaging.version import Version
+
+    expected = parse_wheel_filename(wheel.name)[1]
+    service = _Service(tmp_path / 'home', _free_port())
+    service.env['HOME'] = str(service.home)
+
+    def installed_version():
+        return Version(service.python('-c', "from importlib.metadata import version; print(version('avibe-os'))").stdout.strip())
+
+    def install_candidate():
+        service.python('-m', 'pip', 'install', '--force-reinstall', '--no-deps', str(wheel))
+        service.python('-m', 'pip', 'install', str(wheel))
+        assert installed_version() == expected
+
     try:
+        service.python('-m', 'pip', 'install', '--only-binary=avibe-os', '--force-reinstall', '--no-deps', 'avibe-os==3.2.11')
+        service.python('-m', 'pip', 'install', 'avibe-os==3.2.11')
+        assert installed_version() == Version('3.2.11')
+        service.seed_config()
         service.vibe('start', '--no-open-browser')
         service.wait_ready()
         service.vibe('stop')
         assert not any(_process_is(entry) for entry in service._started)
-        service.python('-m', 'pip', 'install', '--force-reinstall', '--no-deps', str(wheel))
-        service.python('-m', 'pip', 'install', str(wheel))  # reconcile any new dependencies
+        install_candidate()
         service.seed_packaged_archive()
         service.vibe('start', '--no-open-browser')
         service.wait_ready()
@@ -517,9 +529,15 @@ def test_published_3211_home_starts_restarts_and_answers_after_upgrade(tmp_path)
             turn = _turn(service, 'vibey')
             assert turn['status'] == 'succeeded' and _REPLY in (turn.get('result_text') or ''), turn
             assert any(request['path'] == '/v1/chat/completions' for request in chat.requests())
+    except BaseException:
+        print(service.diagnostics())
+        raise
     finally:
-        service.stop()
-        service.close()
+        try:
+            service.stop()
+        finally:
+            service.close()
+            install_candidate()
 
 
 def test_fresh_install_serves_vibey_and_claude_through_the_hub_and_reaps_an_orphaned_engine(tmp_path) -> None:
