@@ -3,8 +3,10 @@ import { useEffect, useSyncExternalStore } from 'react';
 import { apiFetch } from './apiFetch';
 import {
   ensureDeviceChannelVersion,
+  getDeviceChannelRestartHint,
   getDeviceChannelVersionStatus,
   requestDeviceChannelVersion,
+  subscribeDeviceChannelRestartHint,
   subscribeDeviceChannelVersion,
   type DeviceChannelVersionStatus,
 } from './deviceLink';
@@ -45,4 +47,16 @@ export function useDeviceChannelVersion(enabled = true): DeviceChannelVersionSta
   }, [enabled]);
 
   return status;
+}
+
+/**
+ * True while the phone link has failed through every back-off on an answer that carried the instance's
+ * restart sentence (a quiet unmoved home). It never starts a probe or arms a timer; it ends when the link succeeds.
+ */
+export function useDeviceChannelRestartHint(): boolean {
+  return useSyncExternalStore(
+    subscribeDeviceChannelRestartHint,
+    getDeviceChannelRestartHint,
+    getDeviceChannelRestartHint,
+  );
 }

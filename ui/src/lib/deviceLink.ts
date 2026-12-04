@@ -57,6 +57,12 @@ type VersionProbeStore = {
   inFlight: Promise<VersionProbeResult> | null;
   /** Abort controller for the active in-flight probe (aborted on auth/pagehide reset). */
   inFlightController: AbortController | null;
+  /** Whether the last answered probe was `device_channel: 0` carrying the instance's restart sentence. */
+  hintSeen: boolean;
+  /** Shown to the person: the link failed through all three back-offs on an answer that carried the sentence. */
+  restartHint: boolean;
+  /** Subscribers of `restartHint` alone (they never arm the probe's retry timer). */
+  hintListeners: Set<() => void>;
   /** Subscribers notified when `status` changes. */
   listeners: Set<() => void>;
   /** Active link-session owners notified when `v1Pinned` transitions from false to true. */
@@ -105,6 +111,9 @@ function probeStoreFor(key: object): VersionProbeStore {
       retryTimer: null,
       inFlight: null,
       inFlightController: null,
+      hintSeen: false,
+      restartHint: false,
+      hintListeners: new Set(),
       listeners: new Set(),
       v1Listeners: new Set(),
     };
@@ -146,6 +155,29 @@ function currentProbeStore(): VersionProbeStore {
   return probeStoreFor(key);
 }
 
+function setRestartHint(store: VersionProbeStore, on: boolean): void {
+  if (store.restartHint === on) return;
+  store.restartHint = on;
+  for (const listener of [...store.hintListeners]) listener();
+}
+
+/** The one writer outside the link session: a design frame primes the notice with it. */
+export function setDeviceChannelRestartHint(on: boolean): void {
+  setRestartHint(currentProbeStore(), on);
+}
+
+export function getDeviceChannelRestartHint(): boolean {
+  return currentProbeStore().restartHint;
+}
+
+export function subscribeDeviceChannelRestartHint(listener: () => void): () => void {
+  const store = currentProbeStore();
+  store.hintListeners.add(listener);
+  return () => {
+    store.hintListeners.delete(listener);
+  };
+}
+
 function notifyProbeStore(store: VersionProbeStore): void {
   for (const listener of store.listeners) {
     listener();
@@ -159,6 +191,8 @@ function resetProbeStore(store: VersionProbeStore): void {
   store.inFlight = null;
   store.retryNotBefore = 0;
   store.autoRetryCount = 0;
+  store.hintSeen = false;
+  setRestartHint(store, false);
   if (!store.v1Pinned && store.status !== 'pending') {
     store.status = 'pending';
     notifyProbeStore(store);
@@ -323,10 +357,21 @@ export function isEligiblePrimaryWorkbenchPath(): boolean {
   return true;
 }
 
+/**
+ * Only the instance's own restart sentence (a quiet unmoved home) is a reason to say anything: a bare
+ * `device_channel: 0`, which a starting home or one with device data that waits also answers, is not.
+ */
+function carriesRestartSentence(body: Record<string, unknown>): boolean {
+  const hint = body.hint;
+  return isPlainObject(hint)
+    && typeof hint.en === 'string' && hint.en.length > 0
+    && typeof hint.zh === 'string' && hint.zh.length > 0;
+}
+
 export type VersionProbeResult =
   | { kind: 'v1' }
   | { kind: 'legacy' }
-  | { kind: 'indeterminate'; retryAfterMs: number | null; switched?: boolean };
+  | { kind: 'indeterminate'; retryAfterMs: number | null; switched?: boolean; restartHint?: boolean };
 
 /**
  * Reads `/api/version` directly (same-origin, no cache, no redirect) without
@@ -365,7 +410,12 @@ export async function probeDeviceChannelVersion(
       if (Object.prototype.hasOwnProperty.call(body, 'device_channel')) {
         return body.device_channel === 1
           ? { kind: 'v1' }
-          : { kind: 'indeterminate', retryAfterMs: null, switched: true };
+          : {
+            kind: 'indeterminate',
+            retryAfterMs: null,
+            switched: true,
+            ...(carriesRestartSentence(body) ? { restartHint: true } : {}),
+          };
       }
       if (typeof body.current === 'string' && body.current.length > 0) {
         return { kind: 'legacy' };
@@ -449,9 +499,11 @@ function runSharedVersionProbe(
     }
     store.inFlight = null;
     store.inFlightController = null;
+    store.hintSeen = result.kind === 'indeterminate' && result.restartHint === true;
     if (result.kind === 'v1') {
       const becameV1 = !store.v1Pinned;
       store.v1Pinned = true;
+      setRestartHint(store, false);
       store.retryNotBefore = 0;
       store.autoRetryCount = 0;
       clearStoreRetryTimer(store);
@@ -1095,7 +1147,10 @@ export function startDeviceLinkSession(options: DeviceLinkSessionOptions): () =>
             return;
           }
           if (probe.kind === 'indeterminate') {
+            // Through all three back-offs, on an answer that carried the sentence: say it once, in the notice bar.
+            const exhausted = state.autoRetryCount >= BACKOFF_DELAYS_MS.length;
             scheduleFailureBackoff(probe.retryAfterMs, false, allowAutoTimer);
+            if (exhausted && probeStore.hintSeen) setRestartHint(probeStore, true);
             return;
           }
           state.autoRetryCount = 0;

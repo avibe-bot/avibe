@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ensureDeviceChannelVersion,
   forgetDeviceLinkAttempts,
+  getDeviceChannelRestartHint,
   getDeviceChannelVersionStatus,
   isEligiblePrimaryWorkbenchPath,
   probeDeviceChannelVersion,
@@ -433,6 +434,72 @@ describe('deviceLink (signed page half of device channel v1)', () => {
       triggerPageReactivation();
       await flushMicrotasks();
       expect(request).toHaveBeenCalledTimes(5);
+    });
+
+    it('says to restart only when the answer carries the sentence, after all three back-offs, and stops when v1 arrives', async () => {
+      vi.useFakeTimers();
+      let ready = false;
+      installIosBridge(async (method) => {
+        if (method === 'device.describe') return described;
+        if (method === 'device.linkChallenge') return { state: 'linked', device_id: 'dev_1' };
+        throw new Error(`unexpected ${method}`);
+      });
+      const request = vi.fn<DeviceLinkRequestFn>(async (url) => {
+        if (url === '/api/version') {
+          if (ready) return jsonResponse({ current: '3.2.11', device_channel: 1 });
+          return jsonResponse({
+            current: '3.2.11',
+            device_channel: 0,
+            hint: { en: 'Restart Avibe once, then you can link a phone.', zh: '重启一次 Avibe，就能连接手机了。' },
+          }, 200, { 'Retry-After': '2' });
+        }
+        if (url === '/api/devices/self') return jsonResponse({ ok: true });
+        throw new Error(`unexpected ${url}`);
+      });
+
+      const stop = startDeviceLinkSession({ request, principal: 'remote:sub_1' });
+      cleanups.push(stop);
+      await flushMicrotasks();
+      // Three failures so far (attempts 1 to 3) are not "through the three back-offs": nothing is said.
+      await vi.advanceTimersByTimeAsync(2_000);
+      await flushMicrotasks();
+      await vi.advanceTimersByTimeAsync(5_000);
+      await flushMicrotasks();
+      expect(request).toHaveBeenCalledTimes(3);
+      expect(getDeviceChannelRestartHint()).toBe(false);
+      // The attempt after the 15 s back-off fails too: now it is said.
+      await vi.advanceTimersByTimeAsync(15_000);
+      await flushMicrotasks();
+      expect(request).toHaveBeenCalledTimes(4);
+      expect(getDeviceChannelRestartHint()).toBe(true);
+
+      // The instance becomes ready (one restart later): the link goes through and the notice goes away.
+      ready = true;
+      await vi.advanceTimersByTimeAsync(15_000);
+      triggerPageReactivation();
+      await flushMicrotasks();
+      expect(getDeviceChannelRestartHint()).toBe(false);
+    });
+
+    it('never says to restart on a bare device_channel: 0 (a home that is starting, or has device data waiting)', async () => {
+      vi.useFakeTimers();
+      installIosBridge(async (method) => {
+        if (method === 'device.describe') return described;
+        throw new Error(`unexpected ${method}`);
+      });
+      const request = vi.fn<DeviceLinkRequestFn>(async (url) => {
+        if (url === '/api/version') return jsonResponse({ current: '3.2.11', device_channel: 0 }, 200, { 'Retry-After': '2' });
+        throw new Error(`unexpected ${url}`);
+      });
+      const stop = startDeviceLinkSession({ request, principal: 'remote:sub_1' });
+      cleanups.push(stop);
+      await flushMicrotasks();
+      for (const delay of [2_000, 5_000, 15_000]) {
+        await vi.advanceTimersByTimeAsync(delay);
+        await flushMicrotasks();
+      }
+      expect(request).toHaveBeenCalledTimes(4);
+      expect(getDeviceChannelRestartHint()).toBe(false);
     });
 
     it('delegates to released legacy reportNativeDevice (with reactivation retry) on positive legacy evidence', async () => {

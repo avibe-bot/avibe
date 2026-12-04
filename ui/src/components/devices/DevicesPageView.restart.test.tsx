@@ -1,0 +1,40 @@
+/** @vitest-environment jsdom */
+
+import { cleanup, render, screen } from '@testing-library/react';
+import { afterEach, describe, expect, it } from 'vitest';
+
+import i18n from '../../i18n';
+import { DevicesPageView } from './DevicesPageView';
+import type { Device, Reach } from './types';
+import { devicesFromWire } from './wire';
+
+// A quiet home left unmoved at its start: one line above the add-a-device steps says to restart once.
+// Nothing else on a home changes (a bare not-ready, or device data that waits, never sets the flag).
+
+const on: Reach = { state: 'on', host: 'max-app.avibe.bot', tunnel: 'up', ms: 120 };
+const macbook: Device = { id: 'host', group: 'mine', kind: 'host', name: 'MacBook', client: { kind: 'runtime' }, self: true, functions: [] };
+
+afterEach(cleanup);
+
+describe('DevicesPageView · restart once to link a phone', () => {
+  it('shows the sentence above the steps in zh and en, only when the instance says so', async () => {
+    for (const [lang, sentence] of [['zh', '重启一次 Avibe，就能连接手机了。'], ['en', 'Restart Avibe once, then you can link a phone.']] as const) {
+      await i18n.changeLanguage(lang);
+      const { unmount } = render(<DevicesPageView reach={on} devices={[macbook]} deviceChannelRestart />);
+      const line = screen.getByText(sentence);
+      const steps = document.querySelector('ol');
+      expect(steps && (line.compareDocumentPosition(steps) & Node.DOCUMENT_POSITION_FOLLOWING)).toBeTruthy();
+      unmount();
+      render(<DevicesPageView reach={on} devices={[macbook]} />);
+      expect(screen.queryByText(sentence)).toBeNull();
+      cleanup();
+    }
+  });
+
+  it('reads the flag from the wire only when it is exactly true', () => {
+    expect(devicesFromWire({ mine: [], device_channel_restart: true }).deviceChannelRestart).toBe(true);
+    for (const value of [false, 1, 'true', null, undefined]) {
+      expect(devicesFromWire({ mine: [], device_channel_restart: value })).not.toHaveProperty('deviceChannelRestart');
+    }
+  });
+});

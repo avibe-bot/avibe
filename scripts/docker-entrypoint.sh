@@ -187,6 +187,9 @@ run_ui_server('0.0.0.0', ${VIBE_UI_PORT:-5123})
         ;;
     full)
         # Start service + UI server under a lightweight supervisor loop
+        # Decide before the service starts, as `vibe start` does: a home whose device storage has a move pending
+        # is moved only when the service is ready before the UI server starts (vibe/docker_start.py).
+        UI_AFTER_SERVICE="$(python -m vibe.docker_start decide 2>/dev/null || echo 0)"
         echo "Starting service..."
         python main.py &
         SERVICE_PID=$!
@@ -195,6 +198,15 @@ run_ui_server('0.0.0.0', ${VIBE_UI_PORT:-5123})
         RUNTIME_DIR="$(resolve_runtime_dir)"
         mkdir -p "$RUNTIME_DIR"
         echo "$SERVICE_PID" > "$RUNTIME_DIR/vibe.pid"
+
+        if [ "$UI_AFTER_SERVICE" = "1" ]; then
+            echo "Waiting for the service to finish its device storage handoff before starting the UI server..." >&2
+            if ! python -m vibe.docker_start wait "$SERVICE_PID"; then
+                echo "Service did not complete its device storage handoff, stopping container..." >&2
+                write_runtime_status "stopped" "service did not complete its device storage handoff" "$SERVICE_PID" "None"
+                exit 1
+            fi
+        fi
 
         start_ui_process "$RUNTIME_DIR"
 

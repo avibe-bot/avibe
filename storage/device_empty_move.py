@@ -55,18 +55,27 @@ def released_health_protected(registry, *, uncertain=True):
     return False
 
 
-def has_device_data(registry):
-    """Positive evidence for device-only waits and messages. Never seal admission."""
+def main_has_device_data(registry):
+    """Positive evidence in the main registry alone. It never opens the private Health file, which a serving
+    process must not do before the move."""
     from contextlib import closing
     try:
-        if released_health_protected(registry, uncertain=False):
-            return True
         with closing(sqlite3.connect(registry.absolute().as_uri() + '?mode=ro', uri=True, timeout=0)) as db:
             db.execute('BEGIN')
             return _main_data_present(db)
     except (sqlite3.DatabaseError, OSError, RuntimeError, ValueError):
         # Missing/busy/unreadable main alone is not positive device evidence.
         return False
+
+
+def has_device_data(registry):
+    """Positive evidence for device-only waits and messages. Never seal admission."""
+    try:
+        if released_health_protected(registry, uncertain=False):
+            return True
+    except (sqlite3.DatabaseError, OSError, RuntimeError, ValueError):
+        return False
+    return main_has_device_data(registry)
 
 
 def _main_data_present(db):

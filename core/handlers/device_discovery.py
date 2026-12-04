@@ -109,4 +109,10 @@ def list_devices(ctx):
                 reach = 'live' if live else 'push' if exact_native_target(db, owner.binding, row['subject'], row['device_id']) else 'none'
                 phones[row['device_id']] = {'id': row['device_id'], 'kind': 'iphone', 'name': row['display_name'] or 'iPhone',
                                             'linked': True, 'reach': reach, 'capabilities': caps, 'health_source':source}
-    return {'devices': [_host(), *(phones[key] for key in sorted(phones))]}
+    listing = {'devices': [_host(), *(phones[key] for key in sorted(phones))]}
+    if not active:
+        # A home left unmoved at its start with nothing waiting: the CLI tells the person to restart once.
+        from vibe.device_quiet_home import quiet_unmoved_home
+        if quiet_unmoved_home():
+            listing['restart_to_link'] = True
+    return listing

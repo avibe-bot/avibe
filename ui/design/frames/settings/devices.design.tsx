@@ -499,6 +499,11 @@ const designFrames = frames([
   // 8. Adding a device.
   frame('empty', '刚开启，只有主机：「添加设备」直接摆在列表里（iPhone）', at(760), { reach: on, devices: onlyHost }),
   frame('empty-phone', '只有主机 · 375 宽', { width: 375, height: 1000 }, { reach: on, devices: onlyHost }),
+  // A quiet home left unmoved at its start: the one line above the steps says to restart once.
+  frame('empty-restart', '刚开启，只有主机，且这个家没有在启动时迁移：「添加设备」第一步之前一行「重启一次 Avibe，就能连接手机了。」', at(760),
+    { reach: on, devices: onlyHost, deviceChannelRestart: true }),
+  frame('empty-restart-phone', '同上 · 375 宽', { width: 375, height: 1040 },
+    { reach: on, devices: onlyHost, deviceChannelRestart: true }),
   frame('empty-android', '添加设备 · 安卓手机：没有 App，如实给网页加主屏幕', at(760), { reach: on, devices: onlyHost, add: 'android' }),
   frame('empty-computer', '添加设备 · 另一台电脑：Desktop App 下载页，或直接用浏览器', at(760), { reach: on, devices: onlyHost, add: 'computer' }),
   frame('add', '已有其他设备后：标题旁一个安静的「添加设备」，点开是同一块内容', TALL,
