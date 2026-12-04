@@ -560,6 +560,7 @@ export function DevicesPage() {
       deviceChannelWait={snapshot.deviceChannelWait}
       deviceChannelRestart={snapshot.deviceChannelRestart}
       deviceStorage={snapshot.deviceStorage}
+      deviceClearAction={snapshot.deviceClearAction}
       rebindOffered={rebindOffered}
       problem={problem}
       detail={detail}

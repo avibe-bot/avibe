@@ -163,6 +163,11 @@ export type DeviceStorageState =
   | { state: 'waiting'; next?: string }
   | { state: 'unusable'; next?: string };
 
+/** Which Clear control the instance authorizes (`device_clear_action` of `GET /api/devices`).
+ *  `'health'`: POST /api/devices/health/clear (existing Health-only action).
+ *  `'storage'`: POST /api/devices/storage/clear (whole-device clear in the unusable notice). */
+export type DeviceClearAction = 'health' | 'storage';
+
 /** The instance's direct state (`GET /api/devices/connection`). */
 export type DirectState = 'ready' | 'off' | 'awaiting-permission' | 'denied' | 'awaiting-certificate' | 'not-running' | 'unknown';
 

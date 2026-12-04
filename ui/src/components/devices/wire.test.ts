@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-// Copied from tests/fixtures/device_storage/answers.json at c469c8415284db2141e7ff06995c4f6a39940995 on fix/device-storage-service-first.
+// Copied from tests/fixtures/device_storage/answers.json at d741703ddfe00218677f908881e59a9ff77f91dc on fix/device-storage-service-first.
 import deviceStorageAnswers from './__fixtures__/device_storage_answers.json';
 
 import type { RemoteAccessStatus } from '@/context/ApiContext';
@@ -87,33 +87,53 @@ describe('devicesFromWire · what the instance says about its own network', () =
     }
   });
 
-  it('parses device_storage for all four backend fixture cases and omits malformed values', () => {
-    expect(devicesFromWire(deviceStorageAnswers.ready.devices_page.en).deviceStorage).toEqual({ state: 'ready' });
-    expect(devicesFromWire(deviceStorageAnswers.waiting.devices_page.en).deviceStorage).toEqual({
+  it('parses device_storage and device_clear_action for all four backend fixture cases and handles malformed values', () => {
+    const readyEn = devicesFromWire(deviceStorageAnswers.ready.devices_page.en);
+    expect(readyEn.deviceStorage).toEqual({ state: 'ready' });
+    expect(readyEn.deviceClearAction).toBe('health');
+    expect(devicesFromWire(deviceStorageAnswers.ready.devices_page.zh).deviceClearAction).toBe('health');
+
+    const waitingEn = devicesFromWire(deviceStorageAnswers.waiting.devices_page.en);
+    expect(waitingEn.deviceStorage).toEqual({
       state: 'waiting',
       next: 'Restart Avibe once and the phone features come back.',
     });
-    expect(devicesFromWire(deviceStorageAnswers.waiting.devices_page.zh).deviceStorage).toEqual({
+    expect(waitingEn.deviceClearAction).toBeNull();
+    const waitingZh = devicesFromWire(deviceStorageAnswers.waiting.devices_page.zh);
+    expect(waitingZh.deviceStorage).toEqual({
       state: 'waiting',
       next: '重启一次 Avibe，手机相关的功能就会恢复。',
     });
-    expect(devicesFromWire(deviceStorageAnswers.unusable.devices_page.en).deviceStorage).toEqual({
+    expect(waitingZh.deviceClearAction).toBeNull();
+
+    const unusableEn = devicesFromWire(deviceStorageAnswers.unusable.devices_page.en);
+    expect(unusableEn.deviceStorage).toEqual({
       state: 'unusable',
       next: "The device data on this Avibe can't be used. Clear it, then link your phone again.",
     });
-    expect(devicesFromWire(deviceStorageAnswers.unusable.devices_page.zh).deviceStorage).toEqual({
+    expect(unusableEn.deviceClearAction).toBe('storage');
+    const unusableZh = devicesFromWire(deviceStorageAnswers.unusable.devices_page.zh);
+    expect(unusableZh.deviceStorage).toEqual({
       state: 'unusable',
       next: '这个 Avibe 上的设备数据用不了了。清空后重新连接手机即可。',
     });
-    expect(devicesFromWire(deviceStorageAnswers.reset_pending.devices_page.en).deviceStorage).toEqual({
-      state: 'unusable',
-    });
-    expect(devicesFromWire(deviceStorageAnswers.reset_pending.devices_page.zh).deviceStorage).toEqual({
-      state: 'unusable',
-    });
-    expect(devicesFromWire({ mine: [] })).not.toHaveProperty('deviceStorage');
+    expect(unusableZh.deviceClearAction).toBe('storage');
+
+    const resetEn = devicesFromWire(deviceStorageAnswers.reset_pending.devices_page.en);
+    expect(resetEn.deviceStorage).toEqual({ state: 'unusable' });
+    expect(resetEn.deviceClearAction).toBeNull();
+    const resetZh = devicesFromWire(deviceStorageAnswers.reset_pending.devices_page.zh);
+    expect(resetZh.deviceStorage).toEqual({ state: 'unusable' });
+    expect(resetZh.deviceClearAction).toBeNull();
+
+    const omitted = devicesFromWire({ mine: [] });
+    expect(omitted).not.toHaveProperty('deviceStorage');
+    expect(omitted).not.toHaveProperty('deviceClearAction');
     for (const bad of [null, undefined, 'waiting', [], {}, { state: 'unknown' }]) {
       expect(devicesFromWire({ mine: [], device_storage: bad }).deviceStorage).toBeUndefined();
+    }
+    for (const badAction of [null, 'health', {}, { method: 'GET', path: '/api/devices/storage/clear' }, { method: 'POST', path: '/api/devices/other' }]) {
+      expect(devicesFromWire({ mine: [], device_clear_action: badAction }).deviceClearAction).toBeNull();
     }
   });
 });

@@ -32,7 +32,7 @@ import {
   newestFirst, othersSignedIn, remoteDevices,
 } from './rules';
 import type {
-  AddKind, Device, DeviceActivity, DeviceChannelWait, DeviceFunction, DevicesConfirm, DeviceStorageState, FunctionKind, OptimizeState, ProxyAccess, Reach,
+  AddKind, Device, DeviceActivity, DeviceChannelWait, DeviceClearAction, DeviceFunction, DevicesConfirm, DeviceStorageState, FunctionKind, OptimizeState, ProxyAccess, Reach,
   UnlinkedHealth,
 } from './types';
 
@@ -132,6 +132,8 @@ export type DevicesPageViewProps = DevicesPageActions & {
   deviceChannelRestart?: boolean;
   /** Optional device-storage state (`device_storage` of `GET /api/devices`). */
   deviceStorage?: DeviceStorageState;
+  /** Clear control authorized by the instance (`device_clear_action` of `GET /api/devices`). */
+  deviceClearAction?: DeviceClearAction | null;
   /** The device whose detail is open. */
   detail?: string;
   /** A way out was pressed and something would be lost: the confirmation. */
@@ -639,7 +641,7 @@ function UnlinkedHealthPanel({ items, canClear = false, onDisconnect, onClearHea
 
 export function DevicesPageView({
   reach, devices, list, activity = [], moreActivity, viewer = 'owner', operate = false, optimize, viewerAccount, bulk = null, unlinkedHealth = [],
-  healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, deviceChannelRestart = false, deviceStorage, detail, confirm, busy, view = 'page', add, ...actions
+  healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, deviceChannelRestart = false, deviceStorage, deviceClearAction, detail, confirm, busy, view = 'page', add, ...actions
 }: DevicesPageViewProps) {
   const { t, i18n } = useTranslation();
   // The notice about an address changed elsewhere sends the owner to binding again (and then
@@ -708,10 +710,11 @@ export function DevicesPageView({
     : t('devices.confirm.turnOffBodyPlain', { locked: lockedText, kept });
   const unlinkedOpen = typeof confirm === 'object' ? unlinkedHealth.find((each) => each.id === confirm.unlinkedHealth) : undefined;
   const unbinding = unbind?.state === 'unbinding';
-  // Hide the Health-only clear action while unlinking or while device storage is waiting/unusable
-  // (where POST /api/devices/health/clear answers 503 private_storage_unavailable).
-  const hideHealthClear = unbinding || deviceStorage?.state === 'waiting' || deviceStorage?.state === 'unusable';
-  const visibleHealthHistory = hideHealthClear ? undefined : healthHistory;
+  // Choose the Clear control from `device_clear_action` only (null means no Clear of either kind);
+  // when omitted by an older build without the field, Health-only clear keeps its existing behavior.
+  const allowHealthClear = deviceClearAction === undefined ? !unbinding : deviceClearAction === 'health';
+  const allowStorageClear = deviceClearAction === 'storage';
+  const visibleHealthHistory = allowHealthClear ? healthHistory : undefined;
   const confirmProps = { busy, onConfirm: actions.onConfirm, onCancel: actions.onCancelConfirm };
   let bulkRow: ReactNode = null;
   if (bulk === 'other_sessions' && signedIn.length > 1) {
@@ -787,15 +790,15 @@ export function DevicesPageView({
           <KeptTail text={deviceStorage.next} />
         </Notice>
       )}
-      {!unbinding && deviceStorage?.state === 'unusable' && deviceStorage.next && (
+      {deviceStorage?.state === 'unusable' && deviceStorage.next && (
         /* ui/design: settings/devices/storage-unusable-phone */
         <Notice
           tone="warning"
-          action={(
+          action={allowStorageClear ? (
             <Button variant="destructive-soft" size="sm" disabled={busy} onClick={actions.onClearStorage}>
               {t('devices.storage.clearAction')}
             </Button>
-          )}
+          ) : undefined}
         >
           <KeptTail text={deviceStorage.next} />
         </Notice>

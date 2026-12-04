@@ -9,7 +9,7 @@ import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationCon
 import { DENIED_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 import i18n from '../../i18n';
 import { DevicesApiError, LostAnswer, devicesApi, type ClaimForm } from './api';
-// Copied from tests/fixtures/device_storage/answers.json at c469c8415284db2141e7ff06995c4f6a39940995 on fix/device-storage-service-first.
+// Copied from tests/fixtures/device_storage/answers.json at d741703ddfe00218677f908881e59a9ff77f91dc on fix/device-storage-service-first.
 import deviceStorageAnswers from './__fixtures__/device_storage_answers.json';
 import { awayOnClaim, readClaimMarker, writeClaimMarker } from './claimFlow';
 import { DevicesPage } from './DevicesPage';
@@ -1440,7 +1440,7 @@ describe('DevicesPage · device_storage states from backend fixture', () => {
     await waitFor(() => expect(screen.queryByRole('button', { name: storageClearLabel })).toBeNull());
     view.unmount();
 
-    // 4. reset_pending (unusable without next, unlink in progress): neither Clear action is shown; keeps unbinding notice intact.
+    // 4. reset_pending (unusable without next, device_clear_action: null): neither Clear action is shown; keeps unbinding notice intact.
     const resetSnap = devicesFromWire({
       ...deviceStorageAnswers.reset_pending.devices_page[lang],
       health_history: true,
@@ -1450,6 +1450,19 @@ describe('DevicesPage · device_storage states from backend fixture', () => {
     view = mount();
     expect(await screen.findByText(i18n.t('devices.unbind.unbinding'))).toBeTruthy();
     expect(screen.queryByText(said(deviceStorageAnswers.unusable.devices_page[lang].device_storage.next))).toBeNull();
+    expect(screen.queryByRole('button', { name: storageClearLabel })).toBeNull();
+    expect(screen.queryByRole('button', { name: healthClearLabel })).toBeNull();
+    view.unmount();
+
+    // 5. unusable with next when device_clear_action is null (e.g. non-editor viewer): shows the notice with no Clear control of either kind.
+    const readOnlyUnusableSnap = devicesFromWire({
+      ...deviceStorageAnswers.unusable.devices_page[lang],
+      health_history: true,
+      device_clear_action: null,
+    });
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue(readOnlyUnusableSnap);
+    view = mount();
+    expect(await screen.findByText(said(deviceStorageAnswers.unusable.devices_page[lang].device_storage.next))).toBeTruthy();
     expect(screen.queryByRole('button', { name: storageClearLabel })).toBeNull();
     expect(screen.queryByRole('button', { name: healthClearLabel })).toBeNull();
     view.unmount();

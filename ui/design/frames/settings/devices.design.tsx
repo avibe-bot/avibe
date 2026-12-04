@@ -11,7 +11,7 @@ import { frames, type FrameSpec } from '../../frame';
 import { DevicesPageView, type DevicesPageViewProps } from '@/components/devices/DevicesPageView';
 import type { Device, DeviceActivity, DeviceFunction, Reach } from '@/components/devices/types';
 import { devicesFromWire, tunnelFromStatus } from '@/components/devices/wire';
-// Copied from tests/fixtures/device_storage/answers.json at c469c8415284db2141e7ff06995c4f6a39940995 on fix/device-storage-service-first.
+// Copied from tests/fixtures/device_storage/answers.json at d741703ddfe00218677f908881e59a9ff77f91dc on fix/device-storage-service-first.
 import deviceStorageAnswers from '@/components/devices/__fixtures__/device_storage_answers.json';
 import type { RemoteAccessStatus } from '@/context/ApiContext';
 import en from '@/i18n/en.json';
@@ -506,49 +506,49 @@ const designFrames = frames([
       fixtures: fixtures(lang === 'en' ? { copy: copyFor(en) } : {}),
     };
     const hostOnly = [macbook({ self: true, name: lang === 'en' ? "Max's MacBook Pro" : 'Max 的 MacBook Pro' })];
-    const waiting = devicesFromWire(deviceStorageAnswers.waiting.devices_page[lang]).deviceStorage;
-    const unusable = devicesFromWire(deviceStorageAnswers.unusable.devices_page[lang]).deviceStorage;
+    const waitingSnap = devicesFromWire(deviceStorageAnswers.waiting.devices_page[lang]);
+    const unusableSnap = devicesFromWire(deviceStorageAnswers.unusable.devices_page[lang]);
     return [
       frame(
         `storage-waiting-phone${suffix}`,
         `设备数据等待重启恢复 · 手机宽度 · ${lang}`,
         { width: 390, height: 1080 },
-        { reach: on, devices: hostOnly, deviceStorage: waiting },
+        { reach: on, devices: hostOnly, deviceStorage: waitingSnap.deviceStorage, deviceClearAction: waitingSnap.deviceClearAction },
         extra,
       ),
       frame(
         `storage-unusable-phone${suffix}`,
         `设备数据不可用（带清空操作） · 手机宽度 · ${lang}`,
         { width: 390, height: 1140 },
-        { reach: on, devices: hostOnly, deviceStorage: unusable },
+        { reach: on, devices: hostOnly, deviceStorage: unusableSnap.deviceStorage, deviceClearAction: unusableSnap.deviceClearAction },
         extra,
       ),
       frame(
         `storage-clear-confirm-phone${suffix}`,
         `清空设备数据 · 确认弹窗 · 手机宽度 · ${lang}`,
         { width: 390, height: 820 },
-        { reach: on, devices: hostOnly, deviceStorage: unusable, confirm: 'storage-clear' },
+        { reach: on, devices: hostOnly, deviceStorage: unusableSnap.deviceStorage, deviceClearAction: unusableSnap.deviceClearAction, confirm: 'storage-clear' },
         extra,
       ),
       frame(
         `storage-waiting${suffix}`,
         `设备数据等待重启恢复 · 桌面 · ${lang}`,
         at(860),
-        { reach: on, devices: hostOnly, deviceStorage: waiting },
+        { reach: on, devices: hostOnly, deviceStorage: waitingSnap.deviceStorage, deviceClearAction: waitingSnap.deviceClearAction },
         extra,
       ),
       frame(
         `storage-unusable${suffix}`,
         `设备数据不可用（带清空操作） · 桌面 · ${lang}`,
         at(860),
-        { reach: on, devices: hostOnly, deviceStorage: unusable },
+        { reach: on, devices: hostOnly, deviceStorage: unusableSnap.deviceStorage, deviceClearAction: unusableSnap.deviceClearAction },
         extra,
       ),
       frame(
         `storage-clear-confirm${suffix}`,
         `清空设备数据 · 确认弹窗 · 桌面 · ${lang}`,
         at(860),
-        { reach: on, devices: hostOnly, deviceStorage: unusable, confirm: 'storage-clear' },
+        { reach: on, devices: hostOnly, deviceStorage: unusableSnap.deviceStorage, deviceClearAction: unusableSnap.deviceClearAction, confirm: 'storage-clear' },
         extra,
       ),
     ];
