@@ -58,6 +58,19 @@ def _sample_difference(text, assertion):
     return 'sample-times', phase, samples, assertion
 
 
+def failure_components(node, group):
+    """Diagnostic only: never publish arbitrary text from an exception or its footer."""
+    body = node.text or ''
+    footer = body.rstrip().rsplit('\n', 1)[-1]
+    site = re.fullmatch(r'(tests/(?:[A-Za-z_]\w*/)*test_\w+\.py):([1-9][0-9]{0,6}): \w+', footer)
+    # Only reconstruct the testcase's own module; no absolute paths or exception prose.
+    position = None
+    if site and site[1][:-3].replace('/', '.') == group:
+        position = {'line': int(site[2]), 'file': site[1]}
+    return {'type': digest(node.get('type')), 'message': digest(node.get('message')),
+            'body': digest(body), 'position': position}
+
+
 def failure_signature(node):
     """Use a complete long traceback or fall back to the exact legacy failure."""
     body = node.text or ''

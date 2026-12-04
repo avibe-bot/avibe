@@ -41,6 +41,10 @@ WINDOWS_AGENT_PATHS = frozenset({
     'core/agent_core/tools/write.py',
     'core/file_browser_service.py',
     'core/live_database_files.py',
+    'core/process_isolation.py',
+    'modules/agents/acp/child_owner.py',
+    'modules/agents/acp/client.py',
+    'tests/test_configured_child_owner.py',
     'tests/agent_core/tools/test_args.py',
     'tests/agent_core/tools/test_database_file_reads.py',
     'tests/agent_core/tools/test_file_kinds.py',
@@ -100,8 +104,7 @@ def selected(scope: Scope) -> tuple[set[str], set[str]]:
     if 'config/v2_config.py' in paths or 'tests/test_config_snapshots.py' in paths:
         groups = groups | {'windows-config'}
         jobs = jobs | {'windows-model-hub'}
-    # Agent file tools, the file browser, and their shared live-DB path guard
-    # need real Windows filesystem semantics on both supported Windows runners.
+    # File semantics and configured ACP process identity both need native Windows proof.
     if any(p in WINDOWS_AGENT_PATHS for p in paths):
         groups = groups | {'windows-file-kinds'}
         jobs = jobs | {'windows-agent'}

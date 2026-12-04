@@ -1,87 +1,87 @@
-"""Make space for a measured debug cache on the next natural master build."""
+"""Retire only stale generations of each master desktop debug dependency cache."""
 import json
 import os
 import re
 import subprocess
-from datetime import datetime
+from collections import Counter
+from datetime import datetime, timedelta
+from email.utils import parsedate_to_datetime
+from urllib.parse import urlencode
 
 MASTER = 'refs/heads/master'
-PREFIX = 'desktop-pr-debug-v1-'
-PROFILE = rf'{PREFIX}(macOS-ARM64|Windows-X64)-[0-9a-f]{{64}}'
-LIMIT = 550_000_000
+HOSTS = ('macOS-ARM64', 'Windows-X64')
 
 
-def victim(rows, profile, size, started):
-    """Return the oldest necessary, older, eligible generation, or no victim."""
-    match = re.fullmatch(PROFILE, profile)
-    if not match or not 0 < size <= LIMIT:
-        return None
-    # Pagination is not a snapshot: one repeated ID makes the budget ambiguous,
-    # even if the duplicate rows agree or belong to an unrelated namespace.
-    if len({r['id'] for r in rows}) != len(rows):
-        return None
-    platform = PREFIX + match[1] + '-'
-    debug = [r for r in rows if r['ref'] == MASTER and r['key'].startswith(PREFIX)]
-    own = sum(r['size_in_bytes'] for r in debug if r['key'].startswith(platform))
-    other = sum(r['size_in_bytes'] for r in debug if not r['key'].startswith(platform))
-    total = sum(r['size_in_bytes'] for r in rows)
-    needed = max(own + size - LIMIT, total + size + max(0, LIMIT - other) + 800_000_000 - 10_000_000_000)
-    if needed <= 0:
-        return None
-    candidates = []
-    for r in debug:
-        key = r['key']
-        if not key.startswith(platform) or not re.fullmatch(PROFILE + r'-[0-9]+-[0-9]+', key):
-            continue
-        created = datetime.fromisoformat(r['created_at'])
-        # Repeat the producer's freshness check on the live inventory. A lookup
-        # miss is not proof of staleness. Protect later writers as well.
-        if key.startswith(profile + '-') and (started - created).total_seconds() < 86_400:
-            return None
-        if created >= started:
-            continue
-        if type(r['id']) is int and r['id'] > 0 and r['version'] and r['size_in_bytes'] > 0:
-            candidates.append(r)
-    if sum(r['size_in_bytes'] for r in candidates) < needed:
-        return None  # Cannot fit even after retirement. Delete nothing.
-    return min(candidates, key=lambda r: (datetime.fromisoformat(r['created_at']), r['id']))
+def candidates(rows, host, now):
+    if host not in HOSTS or len({r['id'] for r in rows}) != len(rows):
+        raise ValueError('Invalid host or ambiguous cache inventory')
+    pattern = rf'desktop-pr-debug-v1-{host}-[0-9a-f]{{64}}-[0-9]+-[0-9]+'
+    own = [r for r in rows if r['ref'] == MASTER and re.fullmatch(pattern, r['key'])]
+    if not own:
+        return {}
+    reads = {r['id']: datetime.fromisoformat(r['last_accessed_at'].replace('Z', '+00:00')) for r in own}
+    counts = Counter(reads.values())
+    latest = max(reads.values())
+    keepers = {i for i, t in reads.items() if t == latest}
+    return {r['id']: (r, keepers) for r in own if type(r['id']) is int and r['id'] > 0 and r['version']
+            and reads[r['id']] < min(latest, now - timedelta(days=1)) and counts[reads[r['id']]] == 1}
 
 
-def reconcile(profile, size, started, inventory, remove):
-    while row := victim(inventory(), profile, size, started):
-        again = victim(inventory(), profile, size, started)
-        if not again or any(row[k] != again[k] for k in ('id', 'ref', 'key', 'version')):
-            return
-        if not remove(row['id']):
-            return
-        # If the service has not applied the deletion yet, stop rather than spinning.
-        if any(r['id'] == row['id'] for r in inventory()):
-            return
+def retire(host, snapshot, still_master, remove):
+    def current():
+        now, rows = snapshot(host)
+        return candidates(rows, host, now)
+
+    for i, expected in current().items():
+        # Recheck master and the ID, ref, key, version, access time and keeper
+        # immediately before each deletion. GitHub has no conditional DELETE.
+        if current().get(i) == expected:
+            if not still_master():
+                raise ValueError('Master advanced; leave cache cold')
+            remove(i)
 
 
 def main():
+    if os.environ['GITHUB_EVENT_NAME'] != 'push' or os.environ['GITHUB_REF'] != MASTER:
+        raise SystemExit('Not a master push')
     repo = 'repos/' + os.environ['GITHUB_REPOSITORY']
-    run, attempt = os.environ['SOURCE_RUN'], os.environ['SOURCE_ATTEMPT']
-    def list_rows(path, field):
-        pages = json.loads(subprocess.check_output(['gh', 'api', '--paginate', '--slurp', repo + path]))
-        return [row for page in pages for row in page[field]]
+    endpoint = repo + '/actions/caches'
 
-    def remove(cache_id):
-        # A delayed completion must not evict entries for a newer master.
-        tip = subprocess.check_output(['gh', 'api', repo + '/git/ref/heads/master', '--jq', '.object.sha'], text=True).strip()
-        if tip != os.environ['SOURCE_SHA']:
-            return False
-        result = subprocess.run(['gh', 'api', '--include', '--method', 'DELETE', f'{repo}/actions/caches/{cache_id}'], capture_output=True)
-        if result.returncode and re.match(rb'HTTP/\S+ 404(?:\s|$)', result.stdout):
-            return False
-        result.check_returncode()
-        return True
+    def snapshot(host):
+        rows = []
+        page = 1
+        while True:
+            query = urlencode({'ref': MASTER, 'key': f'desktop-pr-debug-v1-{host}-',
+                               'per_page': 100, 'page': page, 'sort': 'created_at', 'direction': 'asc'})
+            response = subprocess.check_output(['gh', 'api', '--include', '-H', 'Cache-Control: no-cache',
+                                                endpoint + '?' + query], text=True)
+            headers, body = response.split('\n\n', 1)
+            date = next(line.split(':', 1)[1].strip() for line in headers.splitlines() if line.lower().startswith('date:'))
+            data = json.loads(body)
+            if page == 1:
+                now = parsedate_to_datetime(date)
+                count = data['total_count']
+            if count != data['total_count']:
+                raise ValueError('Cache inventory changed during pagination')
+            rows.extend(data['actions_caches'])
+            if len(rows) == count:
+                return now, rows
+            if len(rows) > count or not data['actions_caches']:
+                raise ValueError('Incomplete cache inventory')
+            page += 1
 
-    started = datetime.fromisoformat(os.environ['SOURCE_STARTED'])
-    for item in list_rows(f'/actions/runs/{run}/artifacts?per_page=100', 'artifacts'):
-        match = re.fullmatch(rf'debug-room-{int(attempt)}-({PROFILE})-([1-9][0-9]{{0,8}})', item['name'])
-        if match and not item['expired']:
-            reconcile(match[1], int(match[3]), started, lambda: list_rows('/actions/caches?per_page=100', 'actions_caches'), remove)
+    def still_master():
+        tip = subprocess.check_output(['gh', 'api', repo + '/git/ref/heads/master', '--jq', '.object.sha'], text=True)
+        return tip.strip() == os.environ['GITHUB_SHA']
+
+    def remove(i):
+        subprocess.run(['gh', 'api', '--method', 'DELETE', f'{endpoint}/{i}'], check=True)
+        print(f'Retired stale desktop debug cache {i}.')
+
+    if not still_master():
+        raise SystemExit('Not the current master tip')
+    for host in HOSTS:
+        retire(host, snapshot, still_master, remove)
 
 
 if __name__ == '__main__':

@@ -1,4 +1,19 @@
 {
+  "device": {
+    "chatOnly": "I can chat and offer suggestions here. To have work performed, send the specific task in signed-in Avibe Web.",
+    "pluginMissing": "The optional avibe-device package is not installed in this Avibe environment.",
+    "expired": "Device voice request expired.",
+    "localOnly": "Device voice requires the local host.",
+    "invalidRequest": "Invalid device voice request.",
+    "unavailable": "Device voice request could not be completed.",
+    "device_target_invalid": "Use a valid Bot handle for device voice.",
+    "device_target_missing": "The configured device Bot does not exist.",
+    "device_target_disabled": "The configured device Bot is disabled.",
+    "device_target_not_bot": "The configured target is not a Bot.",
+    "device_target_backend": "The device Bot must use the Vibey backend.",
+    "device_target_model": "Choose a model for the device Bot.",
+    "targetHint": "Enable a Vibey Bot and choose its model in Avibe. Run vibe device stop, vibe device target --bot <handle>, then vibe device doctor."
+  },
   "systemSchedule": {
     "waitingForDevice": "Waiting for your device to return the result.",
     "enableOnDevice": "No phone that can receive this has Alarms and reminders turned on. Ask the user to turn it on in Devices before proposing another."
@@ -455,6 +470,10 @@
       "agent_no_default_replacement": {
         "message": "The default Agent `{agent}` cannot be archived without another enabled Agent.",
         "hint": "Keep another enabled Agent available when archiving the current default."
+      },
+      "assistant_settings_required": {
+        "message": "Agent `{agent}` is managed in Settings → Backends; rename, enable, disable, or remove it there.",
+        "hint": "Open Settings → Backends to manage this assistant; you can still edit its model, effort, description, and system prompt here."
       }
     },
     "agentLifecycle": {
@@ -473,6 +492,10 @@
       "agent_reference_metadata_invalid": {
         "message": "Avibe cannot update Agent references because a task or watch contains invalid metadata.",
         "hint": "Repair or remove the malformed task or watch metadata, then try again."
+      },
+      "assistant_settings_required": {
+        "message": "Agent `{agent}` is managed in Settings → Backends; rename, enable, disable, or remove it there.",
+        "hint": "Open Settings → Backends to manage this assistant; you can still edit its model, effort, description, and system prompt here."
       }
     },
     "bots": {

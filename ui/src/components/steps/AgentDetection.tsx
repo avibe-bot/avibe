@@ -30,6 +30,7 @@ import { Badge } from '../ui/badge';
 import { AddAssistantDialog } from '../settings/assistants/AddAssistantDialog';
 import { AddAssistantEntryRow } from '../settings/assistants/AddAssistantEntryRow';
 import { setConfigField } from '@/lib/configMutations';
+import { isPersistedAssistantError } from '@/lib/customAssistants';
 import { OpencodePermissionSetup } from '../settings/shared/OpencodePermissionSetup';
 import { hubSupplyBlocks, modelHubEnabledFromConfig } from '../settings/models/featureFlags';
 import type { SetupAction, SetupFlowState, SetupScreenHandle, SetupScreenId } from '../onboarding/setupFlow';
@@ -148,6 +149,27 @@ export const AgentDetection: React.FC<AgentDetectionProps> = ({ data, onNext, on
     open: boolean;
     assistant: CustomAssistant | null;
   }>({ open: false, assistant: null });
+  const customMountedRef = useRef(true);
+
+  useEffect(() => {
+    customMountedRef.current = true;
+    return () => {
+      customMountedRef.current = false;
+    };
+  }, []);
+
+  const refreshCustomAssistants = useCallback(async () => {
+    try {
+      const res = await api.listCustomAssistants?.();
+      if (!customMountedRef.current || !res) return;
+      if (res.ok === true && Array.isArray(res.assistants)) {
+        setCustomAssistantsSupported(true);
+        setCustomAssistants(res.assistants);
+      }
+    } catch {
+      // Keep the latest displayed state if the follow-up GET fails.
+    }
+  }, [api]);
 
   useEffect(() => {
     if (!active) return;
@@ -179,7 +201,15 @@ export const AgentDetection: React.FC<AgentDetectionProps> = ({ data, onNext, on
           prev.map((item) => (item.id === assistant.id ? res.assistant : item)),
         );
       }
-    } catch {
+    } catch (err) {
+      if (isPersistedAssistantError(err)) {
+        await refreshCustomAssistants();
+        if (customMountedRef.current) {
+          showToast(t('settings.backends.addAssistant.errors.persisted_reconcile_failed') as string, 'error');
+        }
+        return;
+      }
+      if (!customMountedRef.current) return;
       setCustomAssistants((prev) =>
         prev.map((item) => (item.id === assistant.id ? assistant : item)),
       );
@@ -1270,6 +1300,7 @@ export const AgentDetection: React.FC<AgentDetectionProps> = ({ data, onNext, on
           onRemoved={(id) => {
             setCustomAssistants((prev) => prev.filter((item) => item.id !== id));
           }}
+          onRefresh={refreshCustomAssistants}
         />
       )}
       {asideNode}
