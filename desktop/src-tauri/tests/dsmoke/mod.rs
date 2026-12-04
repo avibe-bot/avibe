@@ -289,7 +289,7 @@ async fn check_webview_nonpersistent(_view: &Webview) -> Result<bool, String> {
     Ok(true)
 }
 
-async fn eval_js(app: &AppHandle, hub: &EventHub, body: &str) -> Result<Value, String> {
+async fn eval_js_with_timeout(app: &AppHandle, hub: &EventHub, body: &str, timeout: Duration) -> Result<Value, String> {
     let seq = hub.js_seq.fetch_add(1, Ordering::SeqCst);
     let (tx, rx) = oneshot::channel();
     hub.js_waiters.lock().expect("js waiters").insert(seq, tx);
@@ -300,7 +300,7 @@ async fn eval_js(app: &AppHandle, hub: &EventHub, body: &str) -> Result<Value, S
          .catch((e) => {{ window.location = 'avibe-dsmoke-result://probe?seq={seq}&value=' + encodeURIComponent(JSON.stringify({{ __js_error: String(e) }})); }});"
     );
     view.eval(&script).map_err(|e| format!("eval failed: {e}"))?;
-    match tokio::time::timeout(Duration::from_secs(15), rx).await {
+    match tokio::time::timeout(timeout, rx).await {
         Ok(Ok(val)) => Ok(val),
         Ok(Err(_)) => Err("js result channel dropped".to_owned()),
         Err(_) => {
@@ -308,6 +308,10 @@ async fn eval_js(app: &AppHandle, hub: &EventHub, body: &str) -> Result<Value, S
             Err("js evaluation timed out".to_owned())
         }
     }
+}
+
+async fn eval_js(app: &AppHandle, hub: &EventHub, body: &str) -> Result<Value, String> {
+    eval_js_with_timeout(app, hub, body, Duration::from_secs(15)).await
 }
 
 async fn wait_for_pair(
@@ -345,7 +349,10 @@ async fn poll_js_until(
     let deadline = Instant::now() + timeout;
     let mut last = Value::Null;
     while Instant::now() < deadline {
-        if let Ok(val) = eval_js(app, hub, body).await {
+        let attempt_timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_secs(4));
+        if let Ok(val) = eval_js_with_timeout(app, hub, body, attempt_timeout).await {
             if predicate(&val) {
                 return Ok(val);
             }
@@ -1103,7 +1110,7 @@ async fn run_all_cases(
         let clicked = eval_js(
             &app,
             &hub,
-            "const r = document.querySelector('#retry'); if (!r) return false; r.click(); return true;",
+            "const r = document.querySelector('#retry'); if (!r) return false; setTimeout(() => r.click(), 30); return true;",
         )
         .await?;
         if clicked.as_bool() != Some(true) {
@@ -1156,6 +1163,13 @@ async fn run_all_cases(
             },
         )
         .await?;
+        let runtime_deadline = Instant::now() + Duration::from_secs(10);
+        while !instance_client::active_webview(&app).is_some_and(|v| instance_client::is_current_runtime(&v)) {
+            if Instant::now() >= runtime_deadline {
+                return Err("timed out waiting for current runtime webview before bootstrap_status check".to_owned());
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
         let bootstrap_denied = eval_js(
             &app,
             &hub,
@@ -1464,14 +1478,28 @@ async fn run_all_cases(
     // Return to real shipped Workbench via Coordinator ReturnLocal, open a
     // real chat session via sidebar button, then run DSMOKE-003-neg & DSMOKE-003.
     // -----------------------------------------------------------------------
-    let returned = coordinator
-        .request(ClientRequest {
-            version: 1,
-            request_id: "dsmoke-return-local".to_owned(),
-            expected_generation: coordinator.state().generation,
-            action: ClientAction::ReturnLocal,
-        })
-        .await;
+    let returned = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            let reply = coordinator
+                .request(ClientRequest {
+                    version: 1,
+                    request_id: format!("dsmoke-return-local-{attempt}"),
+                    expected_generation: coordinator.state().generation,
+                    action: ClientAction::ReturnLocal,
+                })
+                .await;
+            if reply.ok
+                || reply.error.as_ref().map(|e| e.code.as_str()) != Some("stale_generation")
+                || Instant::now() >= deadline
+            {
+                break reply;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
     let chat_session: Result<String, String> = async {
         if !returned.ok {
             return Err(format!("ReturnLocal failed: {:?}", returned.error));
@@ -1780,17 +1808,31 @@ async fn run_all_cases(
         )
         .await?;
         while update_rx.try_recv().is_ok() {}
-        let gen = coordinator.state().generation;
-        let ipc_reply = eval_js(
-            &app,
-            &hub,
-            &format!(
-                "return await window.__TAURI_INTERNALS__.invoke('desktop_client_request', {{ \
-                   request: {{ version: 1, request_id: 'dsmoke-upd-neg', expected_generation: {gen}, action: {{ type: 'update_check' }} }} \
-                 }});"
-            ),
-        )
-        .await?;
+        let ipc_reply = {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut attempt = 0u32;
+            loop {
+                attempt += 1;
+                let gen = coordinator.state().generation;
+                let reply = eval_js(
+                    &app,
+                    &hub,
+                    &format!(
+                        "return await window.__TAURI_INTERNALS__.invoke('desktop_client_request', {{ \
+                           request: {{ version: 1, request_id: 'dsmoke-upd-neg-{attempt}', expected_generation: {gen}, action: {{ type: 'update_check' }} }} \
+                         }});"
+                    ),
+                )
+                .await?;
+                if reply["ok"].as_bool() == Some(true)
+                    || reply["error"]["code"].as_str() != Some("stale_generation")
+                    || Instant::now() >= deadline
+                {
+                    break reply;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
         if ipc_reply["ok"].as_bool() != Some(true) {
             return Err(format!("updates panel update_check IPC failed: {ipc_reply}"));
         }
