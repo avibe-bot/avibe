@@ -16651,10 +16651,23 @@ def cmd_stop(*, expect_runtime_id: str | None = None):
     return 0
 
 
+def _present_status_device_storage(payload: dict) -> dict:
+    """Show non-ready device storage as a local status message; omit it when ready."""
+    storage = payload.get("device_storage")
+    if not isinstance(storage, dict):
+        return payload
+    shown = {key: value for key, value in payload.items() if key != "device_storage"}
+    state = storage.get("state")
+    message = storage.get("next")
+    if state in {"waiting", "unusable"} and isinstance(message, str) and message.strip():
+        shown["device_storage"] = {"state": state, "message": message.strip()}
+    return shown
+
+
 def cmd_status():
     from vibe.upgrade import blocked_upgrade_for_cli
 
-    payload = json.loads(_render_status())
+    payload = _present_status_device_storage(json.loads(_render_status()))
     if blocked := blocked_upgrade_for_cli(__version__):
         payload["upgrade_result"] = blocked
     _print_cli_payload("service_status", **payload)
