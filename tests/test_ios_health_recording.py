@@ -544,6 +544,27 @@ def test_failure_summary_keeps_only_safe_constant_messages(tmp_path):
     assert summary["failedStages"] == ["connect request", "devices", "step 2", "sync"]
     assert email not in json.dumps(summary) and "slept" not in json.dumps(summary)
 
+    # Bounded: more than 20 distinct constant failure lines are capped at 20.
+    many_log = tmp_path / "phase-b-many.log"
+    many_log.write_text(
+        "".join(
+            f"/repo/HealthRecordingUITests.swift:{i}: error: -[AvibeRealGateUITests.HealthRecordedFlowUITests testRecordedHealthFlow] : failed - Phase B (step {i}): failure number {i}\n"
+            for i in range(25)
+        )
+        + _xcodebuild_log("HealthRecordedFlowUITests", "testRecordedHealthFlow", executed=1, failures=1, passed=False),
+        encoding="utf-8",
+    )
+    many_dir = tmp_path / "phase-b-many-failure"
+    many_dir.mkdir()
+    result_many = subprocess.run(
+        [sys.executable, "-", str(many_log), str(tmp_path / "many-report.json"), str(many_dir), "65"],
+        input=_python(PHASE_B), capture_output=True, text=True,
+    )
+    assert result_many.returncode == 65
+    many_summary = json.loads((many_dir / "summary.json").read_text(encoding="utf-8"))
+    assert len(many_summary["failures"]) == 20
+    assert result_many.stdout.count("[health-recording] failure: ") == 20
+
     const_a = "Phase A (setup 1): password sign-in did not finish"
     phase_a_log = tmp_path / "phase-a-fail.log"
     phase_a_log.write_text(
@@ -683,6 +704,8 @@ def test_recording_test_takes_no_screenshots_and_is_only_in_the_gate_target():
     assert 'screenSamples.append(["t": epoch(at), "rects": frames, "signOut": signOut])' in text
     assert "override func observeScreen()" in text
     assert "[health-recording] send failure state: composerFound=\\(composerFound)" in text
+    assert 'XCTFail("Phase B (sync): Avibe showed a Health alert")' in text
+    assert "Avibe showed a Health alert:" not in text
     # The sign-out line counts when KeptTail splits it into "…of ci.bot", "@", "x.com …"; the
     # rule is proven at the start of every phase B run.
     assert 'labels.joined().contains("signed out of") && labels.contains { $0.contains("@") }' in text

@@ -381,8 +381,8 @@ final class HealthRecordedFlowUITests: RealGateUITestCase {
                 Thread.sleep(forTimeInterval: 0.5)
             }
             _ = dismissSystemAlertsIfPresent()
-            if let alert = inspectHealthAlert(in: app) {
-                XCTFail("Phase B (sync): Avibe showed a Health alert: \(alert)")
+            if inspectHealthAlert(in: app) != nil {
+                XCTFail("Phase B (sync): Avibe showed a Health alert")
                 return
             }
             let labels = screenTexts()

@@ -396,7 +396,7 @@ jobs:
               msg = m.group(1).strip()
               if "@" not in msg and failure_allow.fullmatch(msg) and msg not in failures:
                   failures.append(msg)
-          for msg in failures:
+          for msg in failures[:20]:
               print(f"[health-recording] failure: {msg}")
 
           ran_ok = (
@@ -571,6 +571,7 @@ jobs:
               msg = m.group(1).strip()
               if "@" not in msg and failure_allow.fullmatch(msg) and msg not in failures:
                   failures.append(msg)
+          failures = failures[:20]
           for msg in failures:
               print(f"[health-recording] failure: {msg}")
 
