@@ -71,6 +71,41 @@ def _seed_scope_settings(
     )
 
 
+@pytest.mark.parametrize("state", ["enabled", "disabled", "deleted"])
+def test_new_im_thread_preserves_configured_default_or_refuses_before_insert(tmp_path, state):
+    from core.vibe_agents import AgentUnavailableError
+    from storage import configured_assistants as registry
+
+    controller = _controller(tmp_path)
+    with controller.sqlite_engine.begin() as conn:
+        scope = upsert_scope(conn, platform="slack", scope_type="channel", native_id="C123",
+                             now="2026-06-04T05:00:00Z")
+        _seed_scope_settings(conn, scope, workdir=str(tmp_path))  # no channel Agent override
+        backend = registry.create(conn, name="Assistant", verified=registry.CheckedCommand("example", False, []))
+        if state == "disabled":
+            registry.change(conn, backend, enabled=False)
+        elif state == "deleted":
+            registry.remove(conn, backend)
+    # A previously resolved default may have become stale before binding the Session.
+    agent = SimpleNamespace(id=backend, name=backend, backend=backend)
+    controller.resolve_vibe_agent_for_context = lambda _ctx, required=False: agent
+    ctx = MessageContext(platform="slack", channel_id="C123", thread_id="100.1", user_id="U1")
+    query = select(agent_sessions.c.agent_id, agent_sessions.c.agent_name, agent_sessions.c.agent_backend).where(
+        agent_sessions.c.scope_id == scope
+    )
+    if state == "enabled":
+        target = resolve_agent_run_target(ctx, controller=controller)
+        assert (target.agent_id, target.agent_name, target.agent_backend) == (backend, backend, backend)
+        with controller.sqlite_engine.connect() as conn:
+            assert conn.execute(query).one() == (backend, backend, backend)
+    else:
+        with pytest.raises(AgentUnavailableError) as refused:
+            resolve_agent_run_target(ctx, controller=controller)
+        assert refused.value.reason == ("missing" if state == "deleted" else "disabled")
+        with controller.sqlite_engine.connect() as conn:
+            assert conn.execute(query).first() is None
+
+
 def test_workbench_reserved_session_workdir_wins_over_process_cwd(tmp_path, monkeypatch):
     project_workdir = tmp_path / "vibe-remote-project"
     monkeypatch.chdir(tmp_path)
