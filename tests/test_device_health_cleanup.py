@@ -7,7 +7,7 @@ from sqlalchemy import select
 
 from storage import device_health_registry as registry
 from storage.db import get_cached_sqlite_engine
-from storage.mobile_store import MobileStore
+from tests.fixtures.device_cleanup_home import moved_issuer, tagged_device_seed  # noqa: F401
 from storage.models import device_health_links as links, remote_device_sessions as sessions
 from tests.test_instance_device_registry import ORIGIN, client, install, listing, login, mock_device_access, sign_out  # noqa: F401
 from tests.ui_server_test_helpers import csrf_headers
@@ -33,8 +33,16 @@ def pair_health_install(config, monkeypatch):
     assert reconcile_instance_binding(instance_id=cloud.instance_id, instance_kind=cloud.instance_kind)['ready']
 
 
-def phone(config, name):
-    cookie = login(config, "owner", "owner", installation=name)
+def swept(store):
+    """What the service's Health maintenance does within a minute of starting: it asks the issuer
+    who owns the instance and moves a link made under an email to the owner's subject. A list
+    read no longer does that itself."""
+    from core.handlers import mobile_health
+    mobile_health.current_identity(store, retire=False)
+
+
+def phone(config, name, *, subject='owner'):
+    cookie = login(config, subject, 'owner', installation=name)
     sid = remote_access.parse_session_identity(config, cookie)["browser_session_id"]
     with get_cached_sqlite_engine().connect() as conn:
         row = conn.execute(select(sessions).where(sessions.c.session_id == sid)).mappings().one()
@@ -59,17 +67,31 @@ def code_for(store, viewer, *, legacy_initial=False):
     }
 
 
-@pytest.mark.parametrize("bulk", [False, True])
-def test_expired_cookie_pair_survives_signout_and_stays_individually_removable(install, bulk, monkeypatch):
+@pytest.fixture
+def moved_enrollment(install, monkeypatch, tagged_device_seed, prepare_moved_device):
+    import json
+
+    phase = 'clear-enrollment'
+    data = json.loads((tagged_device_seed(phase).parent / 'phone.json').read_text())
+    store = prepare_moved_device(phase, configure=lambda: install).mobile_store()
     pair_health_install(install, monkeypatch)
-    store = MobileStore()
-    _, viewer, target = phone(install, "old")
-    identity, payload = code_for(store, viewer)
-    mid = registry.pair(store, payload, identity)["device_id"]
+    cookie, target = data['cookie'], data['target']
+    sid = remote_access.parse_session_identity(install, cookie)['browser_session_id']
+    with get_cached_sqlite_engine().connect() as reg:
+        mid = reg.scalar(select(links.c.mobile_id).where(links.c.device_id == target, links.c.issuer_sid == sid))
+    assert mid
+    swept(store)
+    return store, cookie, target, sid, mid
+
+
+@pytest.mark.parametrize("bulk", [False, True])
+def test_expired_cookie_pair_survives_signout_and_stays_individually_removable(install, bulk, moved_enrollment):
+    store, _, target, sid, mid = moved_enrollment
     with get_cached_sqlite_engine().begin() as conn:
         conn.execute(
-            sessions.update().where(sessions.c.session_id == viewer[3]).values(cookie_exp=int(time.time()) - 1)
+            sessions.update().where(sessions.c.session_id == sid).values(cookie_exp=int(time.time()) - 1)
         )
+    swept(store)
     owner = client(login(install, "owner", "owner"))
     assert [p["pairing_id"] for p in listing(owner)["unlinked_health"]] == [mid]
     response = sign_out(owner, "sign-out-others" if bulk else target + "/sign-out")
@@ -81,22 +103,25 @@ def test_expired_cookie_pair_survives_signout_and_stays_individually_removable(i
 
 @pytest.mark.parametrize("bulk", [False, True])
 @pytest.mark.parametrize("proof", ["unavailable", "other-owner", "verified"])
-def test_loopback_signout_fences_without_purging_unverified_health(install, monkeypatch, bulk, proof):
+def test_loopback_signout_fences_without_purging_unverified_health(install, monkeypatch, bulk, proof, moved_issuer):
     from types import SimpleNamespace
+    from tests.test_device_health_clear import remember_owner
+    from tests.test_permissions import _projection
     from vibe import permissions, ui_server
 
-    store = MobileStore()
-    cookie, viewer, target = phone(install, "local-owner-phone")
-    install.remote_access.vibe_cloud.instance_secret = "fixture-runtime-credential"
-    install.save()
-    identity, payload = code_for(store, viewer)
-    mid = registry.pair(store, payload, identity)["device_id"]
-    # A second request starts only after the first connection has finished.
-    with store.transaction() as mobile:
-        setup_id = mobile.execute("SELECT id FROM requests WHERE device_id=?", (mid,)).fetchone()[0]
-    store.cancel_request(setup_id)
-    # Preserve coverage of an unused initial code issued by a released version.
-    _, unused = code_for(store, viewer, legacy_initial=True)
+    store, released = moved_issuer('enrolled-pending')
+    cookie, target, mid = released['cookie'], released['target'], released['mid']
+    swept(store)
+    code_hash = registry.digest(released['unused'])
+    with store.transaction(read_only=True) as mobile:
+        assert mobile.execute('SELECT 1 FROM pairings WHERE code_hash=?', (code_hash,)).fetchone()
+    if proof == 'verified':
+        remember_owner(install)  # The local list reads the issuer's last answer, never a live lookup.
+    elif proof == 'other-owner':
+        instance = install.remote_access.vibe_cloud.instance_id
+        other = _projection(instance)
+        other['access']['owner'] = {'email': 'other@test.invalid', 'role': 'owner', 'user_id': 'other'}
+        permissions._cache_projection(instance, other)
     local, origin = ui_server.app.test_client(), "http://127.0.0.1:5123"
 
     with monkeypatch.context() as m:
@@ -105,13 +130,7 @@ def test_loopback_signout_fences_without_purging_unverified_health(install, monk
             def permissions_answer(*_):
                 if proof == "unavailable":
                     raise permissions.PermissionsError("offline")
-                return SimpleNamespace(
-                    source="live",
-                    projection={
-                        "instance": {"id": identity["id"]},
-                        "access": {"owner": {"email": "other@test.invalid"}},
-                    },
-                )
+                return SimpleNamespace(source='live', projection=other)
 
             m.setattr(permissions, "get_current_permissions", permissions_answer)
         row = next(r for r in listing(local, origin)["mine"] if r["id"] == target)
@@ -133,24 +152,26 @@ def test_loopback_signout_fences_without_purging_unverified_health(install, monk
             proof == "verified"
         )
         assert not mobile.execute(
-            "SELECT 1 FROM pairings WHERE code_hash=?", (registry.digest(unused["pairing_code"]),)
+            "SELECT 1 FROM pairings WHERE code_hash=?", (code_hash,)
         ).fetchone()
     if proof != "verified":
+        remember_owner(install)
         assert [p["pairing_id"] for p in listing(local, origin)["unlinked_health"]] == [mid]
         assert sign_out(local, "unlinked-health/" + mid + "/revoke", origin).status_code == 200
 
 
 @pytest.mark.parametrize('change', ['binding', 'expired', 'new_login', 'different_link', 'no_pairing'])
-def test_deferred_loopback_cleanup_does_not_retarget(install, monkeypatch, change):
+def test_deferred_loopback_cleanup_does_not_retarget(install, monkeypatch, change, request, prepare_moved_device):
     from storage import device_health_owner_checks as worker
     from storage.models import device_health_owner_checks as queue
     from vibe import permissions, ui_server
-    store = MobileStore()
-    _, viewer, target = phone(install, 'phone')
-    mid = None
-    if change != 'no_pairing':
-        identity, payload = code_for(store, viewer)
-        mid = registry.pair(store, payload, identity)['device_id']
+    if change == 'no_pairing':
+        prepare_moved_device('empty-file', configure=lambda: install)
+        pair_health_install(install, monkeypatch)
+        _, _, target = phone(install, 'owner-iphone')
+        mid = None
+    else:
+        store, _, target, _, mid = request.getfixturevalue('moved_enrollment')
     install.remote_access.vibe_cloud.instance_secret = 'test-device-secret'
     install.save()
     def no_cloud(*_):
@@ -164,7 +185,7 @@ def test_deferred_loopback_cleanup_does_not_retarget(install, monkeypatch, chang
         install.remote_access.vibe_cloud.instance_secret = 'replacement-device-secret'
         install.save()
     elif change == 'new_login':
-        phone(install, 'phone')
+        phone(install, 'owner-iphone')
     elif change in ('expired', 'different_link'):
         with get_cached_sqlite_engine().begin() as conn:
             if change == 'expired':
@@ -179,22 +200,19 @@ def test_deferred_loopback_cleanup_does_not_retarget(install, monkeypatch, chang
             assert mobile.execute('SELECT revoked_at FROM devices WHERE id=?', (mid,)).fetchone()[0] is None
 
 
-def test_deferred_private_store_failure_expires_without_erasure(install, monkeypatch):
+def test_deferred_private_store_failure_expires_without_erasure(install, monkeypatch, moved_enrollment):
     from storage import device_health_owner_checks as worker
     from storage.models import device_health_owner_checks as checks
     from vibe import ui_server
-    store = MobileStore()
-    _, viewer, target = phone(install, 'phone')
-    identity, payload = code_for(store, viewer)
-    mid = registry.pair(store, payload, identity)['device_id']
-    install.remote_access.vibe_cloud.instance_secret = 'test-device-secret'
-    install.save()
+    from tests.test_device_health_clear import remember_owner
+    store, _, target, _, mid = moved_enrollment
+    remember_owner(install)
     local, origin = ui_server.app.test_client(), 'http://127.0.0.1:5123'
     assert sign_out(local, target + '/sign-out', origin).get_json()['health_cleanup_pending']
     def unavailable(*args, **kwargs):
         raise OSError('private_store_unavailable')
     with monkeypatch.context() as m:
-        m.setattr(MobileStore, 'revoke_confirmed_pairing', unavailable)
+        m.setattr(type(store), 'revoke_locked', unavailable)
         with pytest.raises(OSError):
             worker.run_once(lambda: install)
     with get_cached_sqlite_engine().begin() as conn:
@@ -206,11 +224,8 @@ def test_deferred_private_store_failure_expires_without_erasure(install, monkeyp
         assert conn.scalar(select(checks.c.mobile_id)) is None
 
 
-def test_missing_private_store_is_not_replaced_by_empty_cleanup(install):
-    store = MobileStore()
-    _, viewer, target = phone(install, "lost")
-    identity, payload = code_for(store, viewer)
-    mid = registry.pair(store, payload, identity)["device_id"]
+def test_missing_private_store_is_not_replaced_by_empty_cleanup(install, moved_enrollment):
+    store, _, target, _, mid = moved_enrollment
     other = client(login(install, "owner", "owner"))
     saved = store.path.with_suffix(".temporarily-offline")
     store.path.rename(saved)
@@ -224,23 +239,20 @@ def test_missing_private_store_is_not_replaced_by_empty_cleanup(install):
 
 
 @pytest.mark.parametrize("logout", [False, True])
-def test_fence_commits_before_unavailable_health_cleanup_and_maintenance_retries(install, monkeypatch, logout):
-    store = MobileStore()
-    cookie, viewer, target = phone(install, "lost")
-    identity, payload = code_for(store, viewer)
-    mid = registry.pair(store, payload, identity)["device_id"]
+def test_fence_commits_before_unavailable_health_cleanup_and_maintenance_retries(install, monkeypatch, logout, moved_enrollment):
+    store, cookie, target, sid, mid = moved_enrollment
     other = client(login(install, "owner", "owner"))
     engine = get_cached_sqlite_engine()
     observed = []
 
-    def unavailable(**_):
+    def unavailable(*_):
         # A separate reader sees the tombstone even before the private DB is opened.
         with engine.connect() as conn:
-            observed.append(conn.scalar(select(sessions.c.session_id).where(sessions.c.session_id == viewer[3])))
+            observed.append(conn.scalar(select(sessions.c.session_id).where(sessions.c.session_id == sid)))
         raise OSError("unavailable")
 
     with monkeypatch.context() as m:
-        m.setattr(registry, "MobileStore", unavailable)
+        m.setattr(registry, "_store_for", unavailable)
         if logout:
             c = client(cookie)
             response = c.post("/auth/logout", json={}, base_url=ORIGIN, headers=csrf_headers(c, ORIGIN))

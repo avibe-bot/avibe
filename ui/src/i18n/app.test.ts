@@ -194,4 +194,37 @@ describe('the surfaces\' copy', () => {
     expect(i18n.language).toBe('en');
     expect(i18n.t(settingsKey as never)).toBe(lookup(en, settingsKey));
   });
+
+  it('loads shared settingsSetup copy alongside either settings or setup, and switches language cleanly', async () => {
+    const sharedKey = keyOf('settingsSetup');
+    for (const surface of ['settings', 'setup'] as const) {
+      const i18n = await open('zh');
+      expect(i18n.exists(sharedKey)).toBe(false);
+
+      const { loadSurfaceCopy } = await import('./surfaceCopy');
+      await loadSurfaceCopy(surface);
+      expect(i18n.t(sharedKey as never)).toBe(lookup(zh, sharedKey));
+
+      await i18n.changeLanguage('en');
+      expect(i18n.t(sharedKey as never)).toBe(lookup(en, sharedKey));
+      vi.resetModules();
+      window.localStorage.clear();
+    }
+  });
+
+  it('recovers when a surface copy fetch fails once and is retried', async () => {
+    const key = keyOf('vaults');
+    const i18n = await open('zh');
+    const loadSpy = vi.spyOn(i18n, 'loadNamespaces').mockImplementationOnce((_ns, callback) => {
+      callback?.([new Error('transient network blip')], i18n.t);
+      return Promise.resolve(i18n.t);
+    });
+
+    const { loadSurfaceCopy } = await import('./surfaceCopy');
+    await expect(loadSurfaceCopy('vaults')).rejects.toThrow('transient network blip');
+    loadSpy.mockRestore();
+
+    await loadSurfaceCopy('vaults');
+    expect(i18n.t(key as never)).toBe(lookup(zh, key));
+  });
 });

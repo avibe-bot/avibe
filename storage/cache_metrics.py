@@ -203,6 +203,12 @@ _FIELDS = (
     "cache_read_tokens", "cache_write_tokens", "input_tokens", "output_tokens",
 )
 
+# Both report clocks compare the same baseline, ordered by request start (not row creation).
+_STARTED = "coalesce(json_extract(cache, '$.started_at'), (julianday(at) - 2440587.5) * 86400)"
+_TOTAL_INPUT = " + ".join(f"coalesce(json_extract(usage, '$.{key}'), 0)"
+                          for key in ('input_tokens', 'cache_read_tokens', 'cache_write_tokens'))
+_HISTORY = "PARTITION BY session_id, provider, model ORDER BY started_at, request_id"
+
 CACHE_VIEWS = {
     "_cache_rows": f"""
         SELECT m.id AS request_id, m.session_id,
@@ -245,21 +251,16 @@ CACHE_VIEWS = {
         SELECT request_id, session_id, turn_id, at, purpose, upload_receipts(cache) AS successful_wires
         FROM _cache_rows
     """,
-    "cache_requests": """
+    "cache_requests": f"""
         WITH timed AS (
-            SELECT *,
-                   coalesce(json_extract(cache, '$.started_at'),
-                            (julianday(at) - 2440587.5) * 86400) AS started_at,
-                   coalesce(json_extract(usage, '$.input_tokens'), 0)
-                   + coalesce(json_extract(usage, '$.cache_read_tokens'), 0)
-                   + coalesce(json_extract(usage, '$.cache_write_tokens'), 0) AS total_input
+            SELECT *, {_STARTED} AS started_at, {_TOTAL_INPUT} AS total_input
             FROM _cache_rows WHERE purpose NOT IN ('bot_handle', 'receipt_only')
         ), compared AS (
             SELECT *,
                    lag(started_at) OVER history AS previous_started,
                    lag(total_input) OVER history AS previous_input
             FROM timed
-            WINDOW history AS (PARTITION BY session_id, provider, model ORDER BY started_at, request_id)
+            WINDOW history AS ({_HISTORY})
         ), normalized AS (
             SELECT *, cache_observation(
                 cache, usage, provider, protocol, model, started_at, previous_started, previous_input
@@ -269,6 +270,7 @@ CACHE_VIEWS = {
         SELECT request_id, session_id, turn_id, at, started_at, provider, protocol, model, purpose,
                json_extract(cache, '$.source_id') AS source_id,
                json_extract(cache, '$.thread_attempts') AS thread_attempts,
+               json_extract(cache, '$.responses_frames') AS responses_frames,
     """ + ", ".join(f"json_extract(facts, '$.{field}') AS {field}" for field in _FIELDS) + """,
                cache_valuation(model, usage, json_extract(facts, '$.writes_by_ttl'), json_extract(facts, '$.cache_write_basis')) AS valuation
         FROM normalized

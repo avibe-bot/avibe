@@ -46,6 +46,7 @@
       "probing": "正在准备 Avibe…",
       "adopted": "已连接到这台电脑上正在运行的 Avibe。",
       "starting": "正在启动 Avibe…",
+      "database_migrating": "正在更新数据库，可能需要几分钟。请先不要关闭 Avibe。",
       "ready": "Avibe 已就绪。",
       "invalid_origin": "Avibe 已拒绝不安全的 Runtime 地址。",
       "runtime_not_found": "本机尚未安装 Avibe Runtime。",
@@ -57,9 +58,55 @@
       "runtime_stop_failed": "Avibe 无法确认运行时已停止，其部分或全部组件可能仍在运行。点击“重试”重新连接，如有需要可再次停止它。",
       "launcher_exited": "Avibe Runtime 未能启动。请更新 Avibe 后重试。",
       "ready_timeout": "Avibe Runtime 未能在 {{seconds}} 秒内就绪。",
+      "database_migration_timeout": "数据库更新超过 30 分钟还没有完成。点「重试」可以继续等。",
       "workbench_navigation_failed": "Avibe 无法在当前窗口中打开工作台。",
       "database_disk_full": "磁盘已满，Avibe 无法更新数据库。数据没有任何改动。请在存放 Avibe 数据的磁盘上腾出一些空间，然后点击“重试”。",
-      "database_disk_full_unconfirmed": "磁盘已满，Avibe 无法更新数据库。请在存放 Avibe 数据的磁盘上腾出一些空间，然后点击“重试”。"
+      "database_disk_full_unconfirmed": "磁盘已满，Avibe 无法更新数据库。请在存放 Avibe 数据的磁盘上腾出一些空间，然后点击“重试”。",
+      "partial_cut_waiting_for_recovery": {
+        "do": "请重启电脑，然后重新打开 Avibe。",
+        "why": "上一次更新没有完成，旧的 Avibe 可能还在运行。"
+      },
+      "partial_cut_waiting_for_process": {
+        "do": "请退出下面这个程序，然后点「重试」；或者重启电脑，然后重新打开 Avibe。",
+        "why": "上一次更新没有完成，Avibe 在等它退出。"
+      },
+      "registry_link_target_missing": {
+        "do": "请把数据库文件放回原处（比如重新连接存放它的磁盘），然后点「重试」。",
+        "why": "Avibe 的数据库是一个链接，它指向的文件找不到了。没有改动任何东西。想从头开始的话，可以删除这个链接。"
+      },
+      "registry_unreadable": {
+        "do": "请确认存放数据库的磁盘已连接、文件可以读取，然后点「重试」。",
+        "why": "Avibe 读不了它的数据库。没有改动任何东西。"
+      },
+      "registry_recovery_files_present": {
+        "do": "请把数据库文件放回去（比如从备份恢复），旁边的文件不要动，然后点「重试」。",
+        "why": "Avibe 的数据库不见了，或者是空的。没有改动任何东西。没有备份的话，请把 vibe status 的输出和最新的日志文件发给 <mail>{{support}}</mail>。"
+      },
+      "registry_busy": {
+        "do": "请稍等一下再点「重试」；还是不行，就重启电脑。",
+        "why": "Avibe 的数据库正被另一个程序占用。"
+      },
+      "registry_phase_unknown": {
+        "do": "请重启电脑，然后重新打开 Avibe。",
+        "why": "Avibe 无法确定数据库的状态，所以没有启动，也没有改动任何东西；这不代表数据丢了。重启后还是这样的话，请不要删除、移动或替换 Avibe 的任何文件，把 vibe status 的输出和最新的日志文件发给 <mail>{{support}}</mail>。"
+      },
+      "partial_cut_record_conflict": {
+        "do": "请重启电脑，然后重新打开 Avibe。",
+        "why": "上一次更新没有完成，而且 Avibe 记录的旧进程和现在运行的对不上。重启后还是这样的话，请不要删除、移动或替换 Avibe 的任何文件，把 vibe status 的输出和最新的日志文件发给 <mail>{{support}}</mail>。"
+      },
+      "device_recovery_failed": {
+        "do": "请重启电脑，然后重新打开 Avibe。",
+        "why": "Avibe 没能完成这次更新，所以没有启动。重启后还是这样的话，请不要删除、移动或替换 Avibe 的任何文件，把 vibe status 的输出和最新的日志文件发给 <mail>{{support}}</mail>。"
+      },
+      "device_recovery_busy": {
+        "do": "请稍等一下再点「重试」；还是不行，就重启电脑。",
+        "why": "Avibe 的数据正被占用，所以这次更新没能完成。"
+      },
+      "insufficient_disk_space": {
+        "do": "请在下面这个位置所在的磁盘上腾出至少 {{need}}，然后点「重试」。",
+        "why": "这次更新需要先给数据库留出空间，现在不够。Avibe 没有启动，也没有改动任何东西。",
+        "whyUnconfirmed": "这次更新需要先给数据库留出空间，现在不够。Avibe 没有启动。"
+      }
     },
     "tray": {
       "open": "打开应用",
@@ -135,7 +182,7 @@
         "body": "后台工作已取消。"
       },
       "answerRequested": {
-        "title": "等你回复",
+        "title": "新回复",
         "body": "Agent 在等你回复。"
       },
       "answer": {
@@ -321,7 +368,10 @@
       "sentTo": "验证码已发送至",
       "changeEmail": "修改邮箱",
       "label": "输入邮件里的 6 位验证码",
-      "hint": "输入邮件里的 6 位验证码",
+      "paste": "粘贴验证码",
+      "pasteEmpty": "剪贴板里没有 6 位验证码。",
+      "pasteDesktopHint": "读不到剪贴板。点一下输入框，按 ⌘V 或 Ctrl+V 粘贴。",
+      "pastePhoneHint": "读不到剪贴板。长按输入框，选择「粘贴」。",
       "verify": "验证并登录",
       "verifying": "验证中…",
       "resendPrompt": "没收到验证码？",
@@ -524,6 +574,10 @@
     "default": "默认",
     "running": "运行中",
     "stopped": "已停止",
+    "startupRefusal": {
+      "insufficientDiskSpace": "磁盘空间不够，Avibe 没有启动，数据没有改动。请在 {{path}} 所在的磁盘上腾出至少 {{need}}，然后点「启动」。",
+      "insufficientDiskSpaceUnconfirmed": "磁盘空间不够，Avibe 没有启动。请在 {{path}} 所在的磁盘上腾出至少 {{need}}，然后点「启动」。"
+    },
     "unknown": "未知",
     "online": "在线",
     "offline": "离线",
@@ -552,6 +606,7 @@
     "copy": "复制",
     "copied": "已复制",
     "copyFailed": "复制失败，请手动复制",
+    "wrapLines": "自动换行",
     "localLinkUnavailable": "这个本机链接只能在运行 Avibe 的电脑上打开。",
     "remove": "移除",
     "removing": "移除中…",
@@ -1289,6 +1344,64 @@
       "testFailureNotLoggedIn": "后端 CLI 没有读取到已登录账号。请重新登录后再运行测试。",
       "testFailureCliFailed": "CLI 退出失败。展开下方原始输出查看详情。",
       "testConnectionRawOutputLabel": "原始输出",
+      "addAssistant": {
+        "entryTitle": "添加其他助手",
+        "entryNote": "支持 ACP 协议的 Agent 都可以添加",
+        "entryAction": "添加",
+        "dialogTitle": "添加其他助手",
+        "configureTitle": "配置 {{name}}",
+        "dialogDescription": "连接本机已安装的助手。Avibe 会运行启动命令试连，确认它能做什么。支持 ACP 协议的 Agent 都可以。",
+        "modeAriaLabel": "添加方式",
+        "tabList": "从常见名单选",
+        "tabCustom": "自己填写命令",
+        "searchPlaceholder": "搜索常见助手（共 {{count}} 个）",
+        "noMatch": "没有找到匹配的助手，可以切到「自己填写命令」直接添加。",
+        "nameLabel": "助手名称",
+        "namePlaceholder": "例如：Kimi",
+        "commandLabel": "启动命令",
+        "commandPlaceholder": "例如：kimi acp",
+        "commandHelper": "请先在本机终端装好并登录，再填写启动命令或可执行文件的完整路径。",
+        "permissionNote": "它会像其他助手一样，直接在你的电脑上执行命令，不逐条询问。",
+        "testAction": "试连",
+        "testingAction": "试连中…",
+        "retryAction": "重新试连",
+        "editAction": "修改",
+        "saveAction": "保存",
+        "tryingTitle": "正在试连 {{name}}…",
+        "tryingSubtitle": "正在启动进程并确认它支持的能力，通常只需几秒。",
+        "probePrompt": "你好",
+        "capCanChat": "能对话",
+        "capCanResume": "能接着上次聊",
+        "capResumeFallback": "空闲或重启后，从摘要继续",
+        "capCanChooseModel": "能选模型",
+        "capModelFallback": "模型由它自己决定",
+        "capSignedIn": "已登录",
+        "capNeedsSignIn": "请先在终端里运行它并登录",
+        "trialPromptLabel": "发一条消息试试",
+        "trialDefaultPrompt": "你好，简单介绍一下你自己",
+        "trialSend": "发送",
+        "trialCardTitle": "试用对话",
+        "localCommand": "本地命令",
+        "statusDisabled": "已停用",
+        "rowTestAction": "测试",
+        "removeButton": "移除助手",
+        "removeConfirm": "移除后，不能再用它新建或继续会话；已有的记录会保留。",
+        "notFoundTitle": "这台电脑上没有找到命令 {{command}}",
+        "notFoundBody": "请先在终端里安装 {{name}}，或者把上面的启动命令改成完整路径（例如 /usr/local/bin/{{command}}），然后再试连。",
+        "errors": {
+          "unsupported_protocol": "这个命令没有按 ACP 协议回应。很多助手要加参数才行，例如 gemini --acp。",
+          "session_failed": "没能连上这个助手。先确认它在终端里能正常运行，再试一次。",
+          "connection_failed": "没能连上这个助手。先确认它在终端里能正常运行，再试一次。",
+          "timed_out": "助手一直没有回应。可以再试一次。",
+          "incomplete_response": "连上了，但这条试用消息没有收到完整的回复。可以再发一次。",
+          "empty_response": "连上了，但这条试用消息没有收到完整的回复。可以再发一次。",
+          "reply_too_large": "回复太长，这里显示不下。换一条简短的消息再试。",
+          "needs_sign_in": "请先在终端里运行它并登录",
+          "invalid_command": "这条命令的引号没有配对。请检查后再试。",
+          "trial_busy": "正在测试的助手太多了，请稍等一会儿再试。",
+          "trial_expired": "上次测试已经过去一段时间了。请再测试一次连接，然后保存。"
+        }
+      },
       "activeAuthOauth": "当前：OAuth",
       "activeAuthApiKey": "当前：API Key",
       "claudeActiveAuthCredential": "当前：API 凭据",
@@ -2797,6 +2910,9 @@
         "expand": "展开",
         "collapse": "收起",
         "truncated": "已截断",
+        "continuation": {
+          "verified": "长对话只发送新增内容"
+        },
         "unreached": {
           "network": "未能连接到供应商",
           "timeout": "请求超时，未收到供应商返回",
@@ -3353,6 +3469,12 @@
     "experimental": {
       "subtitle": "这些功能还在试用，可能随版本调整。",
       "loadFailed": "读取信息茧房失败，请重试。",
+      "botReplies": {
+        "title": "伙伴中途回复",
+        "description": "伙伴干活时可以先回你一条，再接着做。对所有伙伴生效。",
+        "loadFailed": "读取伙伴中途回复设置失败，请重试。",
+        "saveFailed": "没能保存伙伴中途回复设置，请重试。"
+      },
       "sourceFilter": {
         "title": "信息茧房",
         "summary": "用你自己的脚本处理 Vibey 的网页搜索、网页读取、文件读取和命令结果。",
@@ -5505,6 +5627,17 @@
       "hideDetails": "隐藏细节",
       "hideDetailsFailed": "「隐藏细节」没能保存，请再试一次。",
       "editProfile": "编辑资料",
+      "reset": "重置对话",
+      "resetConfirmBody": "重置只清空{{name}}这次对话的上下文。长期记忆不会丢，聊天记录也都在，需要时它会自己找回来。",
+      "resetConfirmAction": "重置",
+      "resetDivider": "已重置对话",
+      "resetError": {
+        "unauthorized": "请先登录后再重置对话。",
+        "forbidden": "你没有权限重置这个对话。",
+        "notFound": "找不到这个对话。",
+        "unsupported": "这个对话不支持重置。",
+        "failed": "对话没能重置，请再试一次。"
+      },
       "emptyTitle": "嗨，我是{{name}}",
       "emptyBody": "想做的事、想记住的事，直接告诉我就好。我一直在这儿，也会记得我们聊过的。"
     },
@@ -5974,10 +6107,10 @@
       "pinToDock": "固定到应用栏",
       "pinToDockCaption": "作为应用从应用栏打开",
       "pinnedConfirm": "已固定 —「{{title}}」已在你的应用栏中",
-      "addToHomeBodyInApp": "在打开的页面中点分享，选择“添加到主屏幕”。",
+      "addToHomeBodyInApp": "在 Safari 打开的页面里点「分享」→「添加到主屏幕」。",
       "homeScreenOpenFailed": "未能打开页面。请尝试在浏览器中打开或复制链接。",
       "addToHomeTitle": "添加到主屏幕",
-      "addToHomeBodySafari": "打开此 Show Page，然后通过「分享」→「添加到主屏幕」。",
+      "addToHomeBodySafari": "在 Safari 打开这个页面，点「分享」→「添加到主屏幕」即可添加。",
       "addToDockTitle": "添加到程序坞",
       "addToDockBodySafari": "在 Safari 中打开此 Show Page，点分享按钮或菜单「文件」，选择「添加到程序坞」。",
       "openShowPage": "打开 Show Page",
@@ -6032,6 +6165,7 @@
     "scrollToBottom": "回到最新",
     "streaming": "实时输出中",
     "thinking": "思考中…",
+    "midTurnReplyTag": "中途回复",
     "modelRecovery": {
       "waitingSeconds": "等待重试，预计 {{seconds}} 秒",
       "waiting": "等待重试…",
@@ -6193,7 +6327,9 @@
     },
     "media": {
       "preview": "预览",
-      "download": "下载"
+      "download": "下载",
+      "savedToDownloads": "已将“{{name}}”存到“下载”文件夹。",
+      "saveFailed": "未能保存附件，请重新下载。"
     },
     "viewer": {
       "close": "关闭",
@@ -8060,6 +8196,13 @@
       "installing": "正在安装更新…",
       "restarting": "正在重新启动 Avibe…",
       "restartingHost": "运行 Avibe 的电脑正在重新启动 Avibe，稍后会自动重新连接…",
+      "restartBlocked": "新版本已安装，但没能自动重启。请重启 Avibe 完成更新。",
+      "cutoverHoldNamedTitle": "请退出下面这个程序，或者重启运行 Avibe 的电脑，然后再更新。",
+      "cutoverHoldNamedDetail": "更新没有安装：上一次更新还没有完成，Avibe 在等这个程序退出。自动更新会自己重试。",
+      "cutoverHoldMono": "{{label}} (PID {{pid}})",
+      "cutoverHoldTitle": "请重启 Avibe；还是这样的话，重启运行它的电脑，然后再更新。",
+      "cutoverHoldDetail": "更新没有安装：上一次更新还没有完成。自动更新会自己重试。",
+      "cutoverHoldRestartComputerTitle": "请重启运行 Avibe 的电脑，然后再更新。",
       "verifying": "正在确认新版本…",
       "updated": "更新已安装",
       "updatedTo": "已更新到 {{version}}",

@@ -57,8 +57,18 @@ def _slot():
 def _registry(*, timeout=5, writer=True):
     # Both registry checks are primary-key reads. Do not initialize/migrate the
     # main database or load its ORM in a fresh CLI process just to check them.
-    uri = paths.get_sqlite_state_path().as_uri() + ('?mode=rw' if writer else '?mode=ro')
-    with closing(sqlite3.connect(uri, uri=True, isolation_level=None, timeout=timeout)) as conn:
+    path = paths.get_sqlite_state_path()
+    if writer and device_channel_release.SHIPS_V1:
+        from storage.registry_binding import IncompatibleDatabaseRevisionError, RegistryBinding
+
+        try:
+            connection = RegistryBinding(path).open_writer(sqlite3.connect, isolation_level=None, timeout=timeout)
+        except IncompatibleDatabaseRevisionError as exc:
+            raise ChannelRegistryUnavailable() from exc
+    else:
+        uri = path.as_uri() + ('?mode=rw' if writer else '?mode=ro')
+        connection = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=timeout)
+    with closing(connection) as conn:
         conn.execute('BEGIN IMMEDIATE' if writer else 'BEGIN')
         yield conn  # no registry writes; close releases the reservation
 
@@ -230,7 +240,11 @@ def reserve(store, config, observed):
             return record, suspend_elapsed()
 
 
-def _private_admits(record, db):
+def _private_admits(record, db, *, selection=None):
+    if selection is not None:
+        from storage.device_health_selection import enrollment
+        dev = enrollment(selection.device(db))
+        return dev == dict(id=record['device'], instance_id=record['scope'][0], grant=record['grant'])
     dev = MobileStore.read_enrollment(db)
     return (dev and dev['id'] == record.get('device') and dev['instance_id'] == record['scope'][0]
             and dev['owner_subject'] and dev['owner_subject'] == record.get('subject')
@@ -264,7 +278,8 @@ class _Miss(Exception):
 
 
 class ReadAdmission:
-    def __init__(self, record):
+    def __init__(self, record, *, open_source=None):
+        self.open_source, self.selection = open_source, None
         self.record = record
         self.health = {**record, **(record['health'] or {})} if device_channel_release.SHIPS_V1 else record
 
@@ -280,6 +295,21 @@ class ReadAdmission:
                 evidence = _registry_admits(record, reg)
                 if not evidence or _slot() != record or _age(record) is None:
                     raise _Miss
+                if self.open_source is not None:
+                    if not enabled or not record['health']:
+                        raise _Miss
+                    from storage.device_health_selection import Selection
+                    selected = Selection.published(self.open_source(reg), reg, evidence)
+                    from core.handlers.mobile_health import remembered_owner
+                    try:
+                        identity, _ = remembered_owner(V2Config.load())
+                    except MobileError:
+                        identity = {}
+                    email = identity.get('owner') if (identity.get('id'), identity.get('owner_subject')) == (selected.instance, record['subject']) else None
+                    selected = selected.for_history(reg, record['subject'], email)
+                    if self.selection is not None and self.selection != selected:
+                        raise _Miss
+                    self.selection = selected
                 if enabled:
                     from storage.device_health_data import stored_manifest
                     zone = stored_manifest(evidence).get('timezone')
@@ -295,7 +325,7 @@ class ReadAdmission:
         self.check_private(db)
 
     def check_private(self, db):
-        if not _private_admits(self.health, db):
+        if not _private_admits(self.health, db, selection=self.selection):
             raise _Miss
 
     def check_release(self, db):
@@ -305,17 +335,18 @@ class ReadAdmission:
 
 
 @_optional
-def local_result(operation):
+def local_result(operation, *, open_source=None):
     from core.mobile_health_authority import require_health_command_authority
 
     require_health_command_authority()  # A refusal is not a cache miss.
     record = _slot()
     if _age(record) is None:
         return None
-    proof = ReadAdmission(record)
+    proof = ReadAdmission(record, open_source=open_source)
     try:
         proof.check_external()
-        store = MobileStore(existing_only=True)  # No config/registry lock across any private work.
+        # A paired miss must go to live paired admission, never a released constructor.
+        store = proof.selection if open_source is not None else MobileStore(existing_only=True)
         return operation(store, proof)
     except Exception:
         # The entire optional producer (private open, parsing, reduction and
@@ -439,7 +470,12 @@ def refresh_service_proof(store=None, *, periodic=False) -> bool:
 
     if device_channel_release.SHIPS_V1:
         from storage.device_link_read_proof import coordinated_refresh
-        return coordinated_refresh(store, periodic=periodic)
+        # A Health sweep re-resolves in each registry snapshot. A link-only
+        # refresh (including the proof IPC) must never open private storage.
+        if store is not None:
+            from storage.device_cutover import open_paired_source
+            return coordinated_refresh(None, periodic=periodic, open_source=open_paired_source)
+        return coordinated_refresh(None, periodic=periodic)
     global _flight
     scheduled = store is not None
     if not scheduled and not current_process_owns_service_instance():

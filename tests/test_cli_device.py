@@ -357,22 +357,13 @@ def test_device_list_says_what_each_device_needs(monkeypatch, capsys):
     assert "installs the Avibe App" in body["next"]
 
 
-@pytest.mark.parametrize(("argv", "replacement"), [
-    (["schedule", "create"], "vibe device alarm create"),
-    (["schedule", "cancel", "wake-up-0700"], "vibe device alarm cancel ID"),
-    (["schedule", "status", "wake-up-0700"], "vibe device alarm list"),
-    (["schedule"], "create is now `vibe device alarm|reminder create`"),
-    (["schedule", "--help"], "create is now `vibe device alarm|reminder create`"),
-    (["mobile", "health", "read"], "vibe device health"),
-])
-def test_removed_commands_fail_with_one_line_naming_vibe_device(monkeypatch, capsys, argv, replacement):
-    monkeypatch.setattr("sys.argv", ["vibe", *argv])
+@pytest.mark.parametrize("argv", [["schedule", "create"], ["schedule"], ["mobile", "health", "read"], ["mobile"]])
+def test_the_old_commands_are_unknown(argv):
+    """Nothing is designed for the old entries: the parser does not know them."""
+
     with pytest.raises(SystemExit) as exit_info:
-        cli.main()
-    err = capsys.readouterr().err
-    assert exit_info.value.code == 2 and err.count("\n") == 1
-    body = json.loads(err)
-    assert body["code"] == "command_removed" and replacement in body["next"]
+        cli.build_parser().parse_args(argv)
+    assert exit_info.value.code == 2
 
 
 def test_health_requests_refused_by_the_service_show_the_refusal_only(monkeypatch, capsys):
@@ -616,22 +607,24 @@ ITEM_AFTER = {
 }
 
 
-def _item_states_after(tmp_path, verb, state, reason):
+def _item_states_after(store, verb, state, reason):
     """Every item state the real store records when a request of this verb ends in this state, reached through
     the store's own settle, withdraw and expire paths."""
 
     from itertools import count
     from storage import device_request_store as q
-    from storage.mobile_store import MobileStore
-    from tests.test_device_request_store import ARGS, NOW, PHONE, claim, receipt
+    from tests.test_device_request_store import ARGS as BASE_ARGS, NOW, PHONE, claim, receipt
 
     serial = count()
     found = set()
+    q.install(store)
 
     def fresh():
-        store = MobileStore(tmp_path / f"store{next(serial)}" / "mobile.sqlite3")
-        q.install(store)
-        return store
+        return store  # one sealed store; every scenario makes its own item, so they do not meet
+
+    class ARGS(dict):  # a new title for each item
+        def __init__(self):
+            super().__init__({**BASE_ARGS, "title": f"Item {next(serial)}"})
 
     def item_state(db, item_id):
         return db.execute("SELECT state FROM channel_items WHERE id=?", (item_id,)).fetchone()[0]
@@ -662,7 +655,7 @@ def _item_states_after(tmp_path, verb, state, reason):
                 continue  # a create has no earlier item state
             store = fresh()
             with store.transaction() as db:
-                create, _ = q.create(db, PHONE, "alarm.create", ARGS, "origin", NOW)
+                create, _ = q.create(db, PHONE, "alarm.create", ARGS(), "origin", NOW)
                 claim(db, rid=create["id"])
                 if verb == "create":
                     finish(db, create, receipt_state, identifier, error)
@@ -687,7 +680,7 @@ def _item_states_after(tmp_path, verb, state, reason):
             for prior in ("set", "unknown"):
                 store = fresh()
                 with store.transaction() as db:
-                    create, _ = q.create(db, PHONE, "alarm.create", ARGS, "origin", NOW)
+                    create, _ = q.create(db, PHONE, "alarm.create", ARGS(), "origin", NOW)
                     if verb == "create":
                         if leased:
                             claim(db, rid=create["id"])
@@ -713,9 +706,9 @@ def _item_states_after(tmp_path, verb, state, reason):
 
 
 @pytest.mark.parametrize(("verb", "state"), sorted(ITEM_AFTER))
-def test_item_after_matches_the_storage_lifecycle(tmp_path, verb, state):
+def test_item_after_matches_the_storage_lifecycle(moved_device_source, verb, state):
     reasons = (None, "item_not_managed") if (verb, state) == ("cancel", "failed") else (None,)
-    found = set().union(*(_item_states_after(tmp_path, verb, state, reason) for reason in reasons))
+    found = set().union(*(_item_states_after(moved_device_source.mobile_store(), verb, state, reason) for reason in reasons))
     assert found == ITEM_AFTER[(verb, state)], (verb, state, found)
 
 

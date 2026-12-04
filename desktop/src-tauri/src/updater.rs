@@ -158,6 +158,8 @@ struct State {
     /// The accepted request owns its deadline even if the mailbox is replaced.
     active_request: Option<DesktopUpdateRequest>,
     control_request: Option<ControlStatus>,
+    /// Display-only mirror of the local Runtime's cutover hold; never blocks a later install.
+    update_hold: Option<activity::UpdateHold>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -176,6 +178,8 @@ pub struct DesktopUpdateState {
     skipped_version: Option<String>,
     interactive: bool,
     remote_request: Option<DesktopRemoteRequestState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    update_hold: Option<activity::UpdateHold>,
 }
 pub struct Updater {
     state: Mutex<State>,
@@ -638,6 +642,7 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
             remote_request,
             active_request: None,
             control_request,
+            update_hold: None,
         }),
         busy: AtomicBool::new(remote_busy),
         source: AtomicUsize::new(0),
@@ -765,6 +770,16 @@ fn set_state(app: &AppHandle, phase: Phase, latest: Option<String>) {
     emit_state(app);
 }
 
+fn set_update_hold(app: &AppHandle, hold: Option<activity::UpdateHold>) -> bool {
+    let updater = app.state::<Updater>();
+    let mut state = updater.state.lock().expect("updater state");
+    if state.update_hold == hold {
+        return false;
+    }
+    state.update_hold = hold;
+    true
+}
+
 fn state_snapshot(app: &AppHandle) -> DesktopUpdateState {
     let updater = app.state::<Updater>();
     let state = updater.state.lock().expect("updater state");
@@ -786,6 +801,7 @@ fn state_snapshot(app: &AppHandle) -> DesktopUpdateState {
         skipped_version: skipped_version(&updater),
         interactive: state.availability_interactive,
         remote_request: state.remote_request.as_ref().map(DesktopRemoteRequestState::from),
+        update_hold: state.update_hold.clone(),
     }
 }
 
@@ -884,6 +900,7 @@ pub(crate) fn e2e_menu(app: &AppHandle, path: &Path) -> bool {
                 active_request: None,
                 install: None,
                 control_request: None,
+                update_hold: None,
             }),
             busy: AtomicBool::new(false),
             source: AtomicUsize::new(0),
@@ -1231,6 +1248,15 @@ fn decision_current(app: &AppHandle, presentation: CheckPresentation) -> bool {
         _ => true,
     }
 }
+fn run_check_with_background_hold<H, F>(hold_refresh: H, check: F)
+where
+    H: std::future::Future<Output = ()> + Send + 'static,
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    tauri::async_runtime::spawn(hold_refresh);
+    tauri::async_runtime::spawn(check);
+}
+
 fn check_with_presentation(app: AppHandle, interactive: bool, presentation: CheckPresentation) -> Result<(), String> {
     let updater = app.state::<Updater>();
     if updater.busy.swap(true, Ordering::SeqCst) {
@@ -1252,47 +1278,66 @@ fn check_with_presentation(app: AppHandle, interactive: bool, presentation: Chec
     let channel = updater.state.lock().expect("updater state").channel;
     updater.state.lock().expect("updater state").availability_interactive = interactive;
     set_state(&app, Phase::Checking, None);
-    tauri::async_runtime::spawn(async move {
-        match find_update(&app, channel, Discovery::of(interactive)).await {
-            Ok(Some(manifest)) => settle_discovered_update(&app, manifest),
-            Ok(None) => {
-                set_state(&app, Phase::Current, None);
-                publish_check(&app);
-                settle_update(&app, None, Settlement::Completed);
-                if decision_current(&app, presentation)
-                    && should_show_current_dialog(interactive, presentation, workbench_ready(&app))
-                {
-                    let latest = app
-                        .state::<Updater>()
-                        .state
-                        .lock()
-                        .expect("updater state")
-                        .latest
-                        .clone();
-                    show(&app, &catalog().up_to_date, latest.as_deref());
+    let hold_app = app.clone();
+    run_check_with_background_hold(
+        async move {
+            let hold = activity::update_hold(&hold_app).await;
+            if set_update_hold(&hold_app, hold) {
+                emit_state(&hold_app);
+            }
+        },
+        async move {
+            match find_update(&app, channel, Discovery::of(interactive)).await {
+                Ok(Some(manifest)) => settle_discovered_update(&app, manifest),
+                Ok(None) => {
+                    set_state(&app, Phase::Current, None);
+                    publish_check(&app);
+                    settle_update(&app, None, Settlement::Completed);
+                    if decision_current(&app, presentation)
+                        && should_show_current_dialog(interactive, presentation, workbench_ready(&app))
+                    {
+                        let latest = app
+                            .state::<Updater>()
+                            .state
+                            .lock()
+                            .expect("updater state")
+                            .latest
+                            .clone();
+                        show(&app, &catalog().up_to_date, latest.as_deref());
+                    }
+                }
+                Err(error) => {
+                    eprintln!("desktop update check: {error}");
+                    set_state(&app, Phase::Error, None);
+                    publish_check(&app);
+                    settle_update(&app, None, Settlement::Failed("check_failed"));
+                    if interactive
+                        && decision_current(&app, presentation)
+                        && !matches!(presentation, CheckPresentation::TrustedPanel(_))
+                    {
+                        show(&app, &catalog().check_failed, None);
+                    }
                 }
             }
-            Err(error) => {
-                eprintln!("desktop update check: {error}");
-                set_state(&app, Phase::Error, None);
-                publish_check(&app);
-                settle_update(&app, None, Settlement::Failed("check_failed"));
-                if interactive
-                    && decision_current(&app, presentation)
-                    && !matches!(presentation, CheckPresentation::TrustedPanel(_))
-                {
-                    show(&app, &catalog().check_failed, None);
-                }
-            }
-        }
-    });
+        },
+    );
     Ok(())
 }
 
 #[tauri::command]
 pub fn desktop_update_state(window: Webview, app: AppHandle) -> Result<DesktopUpdateState, String> {
     ensure_workbench(&window)?;
-    Ok(state_snapshot(&app))
+    let snapshot = state_snapshot(&app);
+    if snapshot.update_hold.is_some() {
+        let refresh_app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let hold = activity::update_hold(&refresh_app).await;
+            if set_update_hold(&refresh_app, hold) {
+                emit_state(&refresh_app);
+            }
+        });
+    }
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -1651,6 +1696,12 @@ fn install_edge_current(
     if automatic {
         tauri::async_runtime::block_on(activity::ready(app))?;
         automatic_target_current(app, version)?;
+    } else {
+        let hold = tauri::async_runtime::block_on(activity::update_hold(app));
+        set_update_hold(app, hold.clone());
+        if hold.is_some() {
+            return Err("update_held_by_cutover".into());
+        }
     }
     install_generation_current(app, generation)?;
     if let Some(remote) = remote {
@@ -1716,6 +1767,12 @@ fn install_in_generation(
             if automatic {
                 activity::ready(&app).await?;
                 automatic_target_current(&app, &manifest.version)?;
+            } else {
+                let hold = activity::update_hold(&app).await;
+                set_update_hold(&app, hold.clone());
+                if hold.is_some() {
+                    return Err("update_held_by_cutover".into());
+                }
             }
             let artifact = manifest
                 .validate(manifest.channel, &manifest.tag, &manifest.source_sha, TARGET)?
@@ -1843,6 +1900,15 @@ fn install_in_generation(
             }
             Err(error) => {
                 eprintln!("desktop update install: {error}");
+                if error == "update_held_by_cutover" {
+                    set_state(&app, Phase::Available, None);
+                    if let Some(remote) = &remote {
+                        settle_update(&app, Some(remote), Settlement::Failed("update_held_by_cutover"));
+                    } else {
+                        settle_update(&app, None, Settlement::Completed);
+                    }
+                    return;
+                }
                 if matches!(
                     error.as_str(),
                     "auto_update_disabled" | "auto_update_skipped" | "runtime_not_idle"
@@ -1895,6 +1961,7 @@ mod tests {
             install: None,
             control_request: None,
             active_request: None,
+            update_hold: None,
             phase: Phase::Available,
             latest: Some("3.1.2".to_owned()),
             channel: Channel::Stable,
@@ -1968,6 +2035,7 @@ mod tests {
             install: None,
             control_request: None,
             active_request: None,
+            update_hold: None,
             phase: Phase::Available,
             latest: Some(target.to_owned()),
             channel: Channel::Stable,
@@ -2007,6 +2075,7 @@ mod tests {
                     install: None,
                     control_request: None,
                     active_request: None,
+                    update_hold: None,
                     phase: Phase::Checking,
                     latest: None,
                     channel: Channel::Stable,
@@ -2046,6 +2115,7 @@ mod tests {
             install: None,
             control_request: None,
             active_request: None,
+            update_hold: None,
             phase: Phase::Current,
             latest: None,
             channel: Channel::Stable,
@@ -2212,6 +2282,7 @@ mod tests {
             skipped_version: Some("3.2.3".to_owned()),
             interactive: true,
             remote_request: None,
+            update_hold: None,
         };
         assert_eq!(
             serde_json::to_value(state).unwrap(),
@@ -2287,6 +2358,7 @@ mod tests {
                 install: None,
                 control_request: None,
                 active_request: None,
+                update_hold: None,
                 phase,
                 latest: Some("3.2.3".to_owned()),
                 channel: Channel::Test,
@@ -2316,6 +2388,7 @@ mod tests {
             install: None,
             control_request: None,
             active_request: None,
+            update_hold: None,
             phase: Phase::Idle,
             latest: None,
             channel: Channel::Stable,
@@ -2348,6 +2421,7 @@ mod tests {
             install: None,
             control_request: None,
             active_request: None,
+            update_hold: None,
             phase: Phase::Error,
             latest: Some("3.2.4".to_owned()),
             channel: Channel::Stable,
@@ -2436,6 +2510,7 @@ mod tests {
             install: None,
             control_request: None,
             active_request: None,
+            update_hold: None,
             phase: Phase::Idle,
             latest: None,
             channel: Channel::Stable,
@@ -3003,5 +3078,17 @@ mod tests {
                 assert!(!label(phase, &c).is_empty());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn check_discovery_completes_while_hold_probe_stays_pending() {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        run_check_with_background_hold(std::future::pending::<()>(), async move {
+            let _ = done_tx.send(());
+        });
+        tokio::time::timeout(Duration::from_millis(500), done_rx)
+            .await
+            .expect("discovery must not wait on a pending hold probe")
+            .expect("discovery task dropped");
     }
 }

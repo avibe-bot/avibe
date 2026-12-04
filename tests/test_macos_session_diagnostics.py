@@ -478,8 +478,17 @@ def test_service_main_owns_monitor_shutdown(monkeypatch, tmp_path) -> None:
     )
     report = SimpleNamespace(imported=False, db_path="test.db", backup_path=None)
 
-    monkeypatch.setattr(service_main, "acquire_service_instance_lock", lambda: calls.append("lock.acquire"))
-    monkeypatch.setattr(service_main, "release_service_instance_lock", lambda: calls.append("lock.release"))
+    def load_config():
+        assert runtime.current_process_owns_service_instance()
+        calls.append("lock.acquire")
+        return loaded_config
+
+    def release(*, verify_owner):
+        assert verify_owner is True
+        runtime.release_service_instance_lock(verify_owner=verify_owner)
+        calls.append("lock.release")
+
+    monkeypatch.setattr(service_main, "release_service_instance_lock", release)
     monkeypatch.setattr(
         desktop_runtime,
         "desktop_caller_provenance",
@@ -490,7 +499,7 @@ def test_service_main_owns_monitor_shutdown(monkeypatch, tmp_path) -> None:
         "stop_ui",
         lambda **kwargs: calls.append(f"desktop-ui.stop:{kwargs}") or True,
     )
-    monkeypatch.setattr(service_main, "load_config", lambda: loaded_config)
+    monkeypatch.setattr(service_main, "load_config", load_config)
     monkeypatch.setattr(service_main, "get_logs_dir", lambda: tmp_path)
     monkeypatch.setenv("VIBE_DISABLE_STDOUT_LOGGING", "1")
     monkeypatch.setattr(

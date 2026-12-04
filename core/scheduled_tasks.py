@@ -697,7 +697,7 @@ ONE_SHOT_MISFIRE_GRACE_SECONDS = 300
 COMMAND_TASK_OUTPUT_CAP_BYTES = 64 * 1024
 
 def command_snapshot(task: Any) -> Optional[dict[str, Any]]:
-    """The ``{"shell", "argv"}`` record of what a command definition would run.
+    """The command and cron cadence a definition would run.
 
     A run row carried an exit code and output but never the command, so every reader
     -- the failure notice, ``vibe runs show``, the Workbench run detail -- had to go
@@ -720,6 +720,7 @@ def command_snapshot(task: Any) -> Optional[dict[str, Any]]:
     return {
         "shell": shell_command or None,
         "argv": [str(part) for part in (argv or [])],
+        "cron": getattr(task, "cron", None) if getattr(task, "schedule_type", None) == "cron" else None,
     }
 
 
@@ -5210,17 +5211,20 @@ class ScheduledTaskService:
             self._mobile_probe = asyncio.create_task(self._reconcile_mobile_jobs())
 
     async def _reconcile_mobile_jobs(self) -> None:
+        from core import device_channel_release
         from storage.mobile_store import mobile_job_mode
 
         try:
             while self._mobile_dirty:
                 self._mobile_dirty = False
-                mode = await self._run_runtime_sync(mobile_job_mode)
+                # Switched service never schedules a released callback producer,
+                # even on a deferred home. None removes any stale interval jobs.
+                mode = None if device_channel_release.SHIPS_V1 else await self._run_runtime_sync(mobile_job_mode)
                 if self._mobile_dirty:
                     continue  # A newer commit arrived during the read.
-                from core import device_channel_release
                 if device_channel_release.SHIPS_V1:
                     await self._reconcile_device_channel()
+                    await self._retry_device_notices()
                 for wanted, job_id, seconds in (
                     # Delivery follows commits; these sweeps only recover what no commit announces
                     # (time-based expiry, a crashed waiter, a lost hint) and run cleanup/eligibility.
@@ -5239,12 +5243,9 @@ class ScheduledTaskService:
                         )
                     elif mode != wanted and job is not None:
                         self.scheduler.remove_job(job_id)
-                from core import device_channel_release
                 if device_channel_release.SHIPS_V1:
                     from storage.device_link_read_proof import has_witness
-                    # A paired Health sweep already performs the live GET. Without
-                    # one, schedule only while an eligible owner link exists.
-                    wanted_link = mode != 'paired' and await self._run_runtime_sync(has_witness)
+                    wanted_link = await self._run_runtime_sync(has_witness)
                     if self._mobile_dirty:
                         continue
                     job = self.scheduler.get_job(_LINK_OWNER_JOB)
@@ -5260,11 +5261,23 @@ class ScheduledTaskService:
         except Exception:
             logger.warning("mobile maintenance code=schedule_reconcile_failed", exc_info=True)
 
+    async def _device_dispatch_ready(self) -> bool:
+        from vibe.device_listener_readiness import ready
+
+        generation = getattr(self.controller, 'device_staged_generation', None)
+        if not isinstance(generation, str) or not await ready(service_generation=generation):
+            return False
+        from vibe.device_cutover_handoff import retire_listener_wait
+        await retire_listener_wait()
+        return True
+
     async def _reconcile_device_channel(self) -> None:
-        from core.handlers.device_schedule_recovery import recover
+        from core.handlers.device_schedule_recovery import recover_paired
 
         try:
-            due, delivered = await self._run_runtime_sync(recover, self.request_store)
+            if not await self._device_dispatch_ready():
+                return
+            due, delivered = await self._run_runtime_sync(recover_paired, self.request_store)
         except Exception:
             # Do not break legacy Health reconciliation on a channel store/proof outage.
             logger.warning('device channel recovery unavailable')
@@ -5278,14 +5291,33 @@ class ScheduledTaskService:
             self.scheduler.add_job(self._device_channel_wake, 'date', run_date=datetime.fromtimestamp(due, timezone.utc),
                                    id=_DEVICE_CHANNEL_WAKE, replace_existing=True, misfire_grace_time=None)
 
+    async def _retry_device_notices(self) -> None:
+        from storage.device_legacy_notice import retry_pending
+
+        now = time.monotonic()
+        if now < getattr(self, '_device_notice_retry_after', 0):
+            return
+        self._device_notice_retry_after = now + 60
+        try:
+            await self._run_runtime_sync(retry_pending)
+        except Exception:
+            # Durable debt stays pending. An unreadable preference or store
+            # must not disable callback recovery or block the next service tick.
+            logger.warning('device update notice reconciliation unavailable')
+
     async def _device_channel_wake(self) -> None:
-        self._request_mobile_probe(deliver=True)
+        if await self._device_dispatch_ready():
+            self._request_mobile_probe(deliver=True)
 
     async def _link_owner_sweep(self) -> None:
         from storage.mobile_read_proof import refresh_service_proof
         await self._run_runtime_sync(refresh_service_proof, periodic=True)
 
     async def _mobile_maintenance(self, callbacks_only: bool = False) -> None:
+        from core import device_channel_release
+        if device_channel_release.SHIPS_V1:
+            # A queued released timer may still enter after it was unscheduled.
+            return
         from core.handlers.mobile_health import maintenance_pass
 
         now = time.monotonic()

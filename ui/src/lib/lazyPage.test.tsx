@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 import { Component, Suspense, useState } from 'react';
 import type { ReactNode } from 'react';
-import { act, cleanup, render, screen } from '@testing-library/react';
-import { afterEach, describe, expect, it } from 'vitest';
+import { createRoot } from 'react-dom/client';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { lazyPage } from './lazyPage';
 
@@ -48,6 +49,64 @@ const mount = async (ui: ReactNode) => {
 afterEach(cleanup);
 
 describe('lazyPage', () => {
+  // Runs first in this module because React 19's dev conditional-use warning is one-shot per module load.
+  it('suspends when not loaded, resolves without a conditional-use warning, and mounts synchronously once loaded', async () => {
+    // Render through createRoot without act() so React 19's dev conditional-use check
+    // runs on the real concurrent retry path (act() flushes synchronously and masks it).
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const prevActEnv = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT;
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false;
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      const load = deferred<typeof Counter>();
+      const Page = lazyPage(() => load.promise);
+      root.render(
+        <Suspense fallback={<p>loading</p>}>
+          <Page label="page" />
+        </Suspense>,
+      );
+
+      await waitFor(() => {
+        expect(container.textContent).toBe('loading');
+      });
+
+      load.resolve(Counter);
+
+      await waitFor(() => {
+        expect(container.querySelector('button')?.textContent).toBe('page 0');
+      });
+      expect(errorSpy).not.toHaveBeenCalled();
+
+      // Once loaded, a fresh mount renders synchronously without showing the fallback again.
+      const secondContainer = document.createElement('div');
+      document.body.appendChild(secondContainer);
+      const secondRoot = createRoot(secondContainer);
+      try {
+        (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+        act(() => {
+          secondRoot.render(
+            <Suspense fallback={<p>loading</p>}>
+              <Page label="second" />
+            </Suspense>,
+          );
+        });
+        expect(secondContainer.querySelector('button')?.textContent).toBe('second 0');
+        expect(secondContainer.textContent).not.toContain('loading');
+      } finally {
+        act(() => secondRoot.unmount());
+        secondContainer.remove();
+      }
+    } finally {
+      (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false;
+      root.unmount();
+      container.remove();
+      (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = prevActEnv;
+      errorSpy.mockRestore();
+    }
+  });
+
   it('draws a preloaded page at once, without its fallback', async () => {
     const Page = lazyPage(async () => Counter);
     await Page.preload();

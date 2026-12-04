@@ -1,9 +1,9 @@
 {
   "request": {
     "body": {
-      "approval": "B-hTBG8sOG1zh7Iu1-Ivkcd_qFGVqWTw8RAmY0UKtdI",
-      "id": "dreq_ef5b2e9a44c22e08340c9ed3365f443e",
-      "lease_token": "yZ4OiVOB-0_LP_mOXDNm1vtl9O5yR7x_9XQTo1sGMes",
+      "approval": "tAfWNFYfy5ikwuGqZQDQXoVKRgM57iR6j1cR3F9hdF4",
+      "id": "dreq_8d2c7b8d7e0a51fc34f424a01e77f60a",
+      "lease_token": "P7Ll8xDbHs4vpX6DD7T_P8BUd7Nml2dDoYfPPpjfH0w",
       "metrics": [
         "sleep"
       ]
@@ -13,6 +13,7 @@
   },
   "response": {
     "code": "source_changed",
+    "device_channel": 1,
     "ok": false
   },
   "status": 409

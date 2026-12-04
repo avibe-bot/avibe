@@ -1,6 +1,5 @@
 """Released claims can follow an installation, not a display name or a later description."""
 from dataclasses import replace
-from functools import partial
 import json
 import time
 from types import SimpleNamespace
@@ -8,9 +7,9 @@ from types import SimpleNamespace
 import pytest
 
 from core import device_channel_release, inbox_events
-from core.handlers import device_health_commands, device_schedule as schedule, devices
+from core.handlers import device_schedule as schedule, devices
 from core.mobile_health_contract import MobileError
-from storage import device_channel_registry as links, device_cutover, device_legacy_attach as attach, device_registry
+from storage import device_channel_registry as links, device_legacy_attach as attach, device_registry
 from storage.db import get_cached_sqlite_engine
 from tests.fixtures.device_legacy_upgrade import seal_home  # noqa: F401
 from tests.test_device_channel_registry import OWNER, write
@@ -156,16 +155,13 @@ def test_first_foreground_operation_serializes_publication(tmp_path, monkeypatch
     with write(engine) as reg:
         reg.execute(links.links.update().where(links.links.c.device_id==did).values(manifest=json.dumps(dict(
             contract=1,app_version='1',os_version='1',timezone='UTC',capabilities={'alarm':'authorized'}))))
-    # Supply the isolated account observation and S3's opener choice; keep the
-    # real registry/Session checks, paired handle, private transaction and command.
+    # Supply the isolated account observation; let each serving caller select its source.
     scope=OWNER.instance,OWNER.binding,OWNER.pairing_epoch
     monkeypatch.setattr(devices,'_scope',lambda _:scope)
     proof=SimpleNamespace(instance_id=scope[0],binding=scope[1],pairing_epoch=scope[2],owner_subject=OWNER.subject,
                           age_seconds=0,decision_wall=lambda *,wall,elapsed:wall())
     monkeypatch.setattr(schedule,'mobile_read_proof',SimpleNamespace(prepare_schedule_proof=lambda:True,
                         validate_schedule_proof_locked=lambda cfg,reg:proof if reg.connection.driver_connection.in_transaction else None))
-    monkeypatch.setattr(schedule,'_release',partial(schedule._release,open_source=device_cutover.open_paired_source))
-    monkeypatch.setattr(device_health_commands,'request_hint',partial(device_health_commands.request_hint,open_source=device_cutover.open_paired_source))
     ctx=schedule.Invocation('source',AuthorizationContext(instance_role='owner'))
     if first in ('empty','quarantine'):
         def uninitialized():

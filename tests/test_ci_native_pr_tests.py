@@ -525,17 +525,56 @@ def test_native_fixture_build_vs_execution(monkeypatch, tmp_path, fixture_projec
     assert enumerated == executed == ['AvibeTests'] + [target] * fixture_runs
 
 
-@pytest.mark.skipif(sys.platform != 'darwin', reason='Requires the native OpenStep project reader')
-def test_fixture_members_have_an_outer_native_pr_route(monkeypatch):
-    from scripts.ci_targeted_paths import matched_proofs
+def test_fixture_members_resolve_under_ios_and_route_without_pr_simulator(monkeypatch):
+    """Static Linux+Darwin check: AvibeSheetFixture sources stay under ios/ and route to Linux floor, not ios-shell.
 
-    monkeypatch.chdir(Path(__file__).resolve().parents[1])
-    members = native.read_fixture_members()
-    if members is None:
-        pytest.skip('Cannot establish outer route coverage; native selector requires a conservative fixture build')
-    # A new shared source outside ios/ must also reach this selector from Linux.
-    for path in members:
-        assert 'ios-app' in matched_proofs(path), path
+    The legacy ``ios-app`` PR simulator proof was intentionally retired in #4788
+    (covered by ``tests/test_ci_scope.py::test_ios_paths_use_linux_floor_and_manifest_guard_without_pr_simulator``
+    and ``tests/test_ci_pipeline.py::test_ios_gate_builds_the_mobile_bundle_before_building_app_schemes``).
+    Non-iOS proof boundaries in ``scripts/ci_targeted_paths.py`` remain intact.
+    """
+    from scripts.ci_docs_only import Scope, narrative_path
+    from scripts.ci_fast_pr import LINUX, selected
+    from scripts.ci_targeted_paths import BOUNDARIES, matched_proofs
+
+    repo_root = Path(__file__).resolve().parents[1]
+    monkeypatch.chdir(repo_root)
+    project = native.parse_openstep_plist((repo_root / native.PROJECT).read_text(encoding='utf-8'))
+    members = native.fixture_members(project)
+    assert members, 'AvibeSheetFixture must declare explicit Compile Sources'
+    if sys.platform == 'darwin':
+        assert native.read_fixture_members() == members
+
+    assert 'ios-app' not in BOUNDARIES
+    expected_non_ios_boundaries = {
+        'engine-wire', 'engine-publication', 'admission', 'manifest-guard',
+        'vault-policy', 'vault-window-macos', 'sign-context', 'sign-macos', 'sign-windows',
+        'updater-ui', 'updater-native', 'upgrade-runtime', 'install-posix', 'install-windows',
+        'migration',
+    }
+    assert expected_non_ios_boundaries <= set(BOUNDARIES)
+    for boundary in expected_non_ios_boundaries:
+        assert BOUNDARIES[boundary], boundary
+
+    for path in sorted(members):
+        assert path.startswith('ios/'), f'Unexpected fixture source outside ios/: {path}'
+        assert not narrative_path(path), path
+        assert 'ios-app' not in matched_proofs(path), path
+        sc = Scope(
+            docs_only=False,
+            routable=True,
+            browser='skip',
+            platform='skip',
+            windows_control_ipc='skip',
+            reason='fixture member check',
+            browser_reason='',
+            platform_reason='',
+            paths=(path,),
+            verified_paths=(path,),
+        )
+        _, jobs = selected(sc)
+        assert LINUX <= jobs, (path, jobs)
+        assert 'ios-shell' not in jobs, (path, jobs)
 
 
 def test_unreadable_fixture_project_builds_instead_of_skipping(monkeypatch):
@@ -567,3 +606,85 @@ def test_disabled_touched_method_is_not_passing_evidence(tmp_path):
         selection(TARGET, [(Owners({"PhoneTests"}), True, tmp_path / "Phone.swift")], enabled, disabled)
     with pytest.raises(ValueError):
         enumeration({"errors": ["failed"], "values": [config]}, TARGET)
+
+
+def test_wire_fixture_change_selects_and_requires_only_its_three_classes(tmp_path):
+    wire_classes = {
+        "AvibeTests/DeviceChannelWireContractTests",
+        "AvibeTests/DeviceLinkTests",
+        "AvibeTests/DeviceRequestPushTests",
+    }
+    wire_members = {
+        "AvibeTests/DeviceChannelWireContractTests/testEveryFixtureHasAnExpectation",
+        "AvibeTests/DeviceChannelWireContractTests/testTheRedeemReplyIsAnOpaqueStringEpochOnTheRedeemRoute",
+        "AvibeTests/DeviceLinkTests/testTheRecordedRedeemReplyInstallsTheLinkWithItsOpaqueEpoch",
+        "AvibeTests/DeviceLinkTests/testDefiniteRefusalsMapToReasonsAndDropTheCandidate",
+        "AvibeTests/DeviceRequestPushTests/testTheProducersOwnPayloadsRender",
+    }
+    catalog = ALL | wire_members
+    fixture_path = "tests/fixtures/device_channel_wire/redeem.json"
+
+    assert not changed_sources([fixture_path], tmp_path, "HEAD")
+    selectors, required = selection(TARGET, [], catalog, set(), [fixture_path])
+    assert selectors == sorted(CONTRACTS | wire_classes)
+    assert TARGET not in selectors
+    assert required == CONTRACTS | wire_members
+    for absent in wire_members:
+        with pytest.raises(ValueError):
+            verify(tree(dict.fromkeys(required - {absent}, "Passed")), TARGET, required)
+
+    # Other target is unchanged by AvibeTests resource fixtures.
+    fix = "AvibeSheetFixtureTests/HoldTouchUITests/testTouch"
+    assert selection("AvibeSheetFixtureTests", [], {fix}, set(), [fixture_path]) == ([], set())
+
+    # PRs not touching the fixture folder stay unchanged.
+    for unrelated in (
+        (),
+        ("ios/Avibe/App.swift",),
+        ("tests/fixtures/device_channel_wire_extra/redeem.json",),
+        ("tests/fixtures/device_channel_wire.json",),
+    ):
+        assert selection(TARGET, [], catalog, set(), unrelated) == (sorted(CONTRACTS), CONTRACTS)
+
+    # Every required wire-contract class must enumerate at least one enabled member.
+    for cls in sorted(wire_classes):
+        without_class = {m for m in catalog if not m.startswith(cls + "/")}
+        with pytest.raises(ValueError, match="unavailable"):
+            selection(TARGET, [], without_class, set(), [fixture_path])
+    disabled_member = "AvibeTests/DeviceLinkTests/testDefiniteRefusalsMapToReasonsAndDropTheCandidate"
+    with pytest.raises(ValueError, match="unavailable"):
+        selection(TARGET, [], catalog - {disabled_member}, {disabled_member}, [fixture_path])
+
+
+def test_main_forwards_verified_paths_for_wire_fixture_only_pr(monkeypatch, tmp_path, fixture_project):
+    for key in ("SIMULATOR_ID", "NATIVE_PATH_RECEIPT", "RUNNER_TEMP", "GITHUB_STEP_SUMMARY"):
+        monkeypatch.setenv(key, str(tmp_path / key))
+    wire_classes = {
+        "AvibeTests/DeviceChannelWireContractTests",
+        "AvibeTests/DeviceLinkTests",
+        "AvibeTests/DeviceRequestPushTests",
+    }
+    wire_members = {
+        "AvibeTests/DeviceChannelWireContractTests/testEveryFixtureHasAnExpectation",
+        "AvibeTests/DeviceLinkTests/testTheRecordedRedeemReplyInstallsTheLinkWithItsOpaqueEpoch",
+        "AvibeTests/DeviceRequestPushTests/testTheProducersOwnPayloadsRender",
+    }
+    catalog = ALL | wire_members
+    builds, runs = [], []
+
+    def run(cmd, **kwargs):
+        builds.append(cmd)
+        assert kwargs["check"]
+
+    monkeypatch.setattr(native, "verified_merge_paths", lambda *_: ("base", ("tests/fixtures/device_channel_wire/redeem.json",)))
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(native, "enumerate_tests", lambda *_: (catalog, set()))
+    monkeypatch.setattr(
+        native,
+        "execute_tests",
+        lambda _common, target, selectors, required, *_args: runs.append((target, selectors, required)) or 0,
+    )
+    native.main()
+
+    assert [cmd[cmd.index("-scheme") + 1] for cmd in builds if cmd[-1] == "build-for-testing"] == ["Avibe"]
+    assert runs == [(TARGET, sorted(CONTRACTS | wire_classes), CONTRACTS | wire_members)]

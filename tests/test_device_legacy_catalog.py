@@ -1,48 +1,40 @@
 """Exercise the authorized ASGI Devices handler, not a guessed App/version predicate."""
 from contextlib import contextmanager, nullcontext
+import json
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 
 from core.handlers import devices
 from core.mobile_health_contract import MobileError
-from storage import device_health_registry, device_legacy_health, device_legacy_provider
-from storage.mobile_store import MobileStore
-from tests.test_device_health_cleanup import install, phone, pair_health_install  # noqa: F401
-from tests.fixtures.device_legacy_upgrade import seal_home  # noqa: F401
-from tests.test_instance_device_registry import client, listing
+from config.v2_config import V2Config
+from storage import device_legacy_health, device_legacy_provider
+from storage.device_cutover import open_paired_source
+from tests.test_device_health_cleanup import phone
+from tests.test_instance_device_registry import client, listing, mock_device_access
 
 
-def test_signed_devices_only_marks_the_exact_waiting_source(install, seal_home, monkeypatch):
-    from core import device_channel_release
-    from core.handlers.mobile_health import current_identity
-    pair_health_install(install,monkeypatch)
-    store = MobileStore()
-    signed, viewer, device = phone(install,'paired-installation')
-    identity = dict(id=install.remote_access.vibe_cloud.instance_id, name='Fixture', owner='owner@test.invalid', owner_subject='owner')
-    request,_ = store.create_request('health.connect', identity, names=['steps'])
-    code = device_health_registry.issue_pairing(store, request['id'], identity, viewer)['pairing_code']
-    paired = device_health_registry.pair(store, dict(pairing_code=code, device_name='iPhone',platform='ios',
-                                         app_version='1',metrics=['steps'],installation_id='paired-installation'),identity)
-    from tests.test_mobile_health import upload_payload
-    store.upload(store.authenticate(paired['credential'],identity), dict(upload_payload(seq=20,names=['steps']),stream='recent'))
-    _, _, other = phone(install,'another-installation')
-    # This test drives the existing v1 grant writer after the catalog hint:
-    # exercise an actual released owner check before the cut, never afterwards.
-    current_identity(store)
-    from storage.db import get_cached_sqlite_engine
-    from storage.models import remote_device_sessions as sessions
-    with get_cached_sqlite_engine().begin() as reg:
-        reg.execute(sessions.update().where(sessions.c.session_id==viewer[3]).values(expires_at=1,cookie_exp=1))
-    src = seal_home()
-    monkeypatch.setattr(device_channel_release,'SHIPS_V1',True)
-    with devices._live_transaction() as (reg,owner,_,_):
-        assert device_legacy_health.index_health(src,reg,owner)
+def test_signed_devices_only_marks_the_exact_waiting_source(tagged_device_seed, prepare_moved_device, monkeypatch):
+    from vibe import permissions
+    phase = 'pair-expired-catalog'
+    paired = json.loads((tagged_device_seed(phase).parent / 'phone.json').read_text())
+    src = prepare_moved_device(phase)
+    install = V2Config.load()
+    viewer, device, other = tuple(paired['viewer']), paired['installation'], paired['neighbor']
+    mock_device_access(monkeypatch, {'owner': ('owner', 'owner')})
+    monkeypatch.setattr(permissions, 'get_current_permissions', lambda cfg: SimpleNamespace(source='live', projection={
+        'instance': {'id': cfg.remote_access.vibe_cloud.instance_id},
+        'access': {'owner': {'user_id': 'owner', 'email': 'owner@test.invalid'}},
+    }))
+    with device_legacy_health.prepared_health_index(src) as index, devices._live_transaction() as (reg,owner,_,_):
+        assert index(reg,owner)
     from tests.test_device_channel_service import candidate
     raw,challenge = candidate()
-    with pytest.raises(MobileError):
-        devices.issue_link(viewer,owner.instance,{'challenge':challenge})
-    signed, viewer, returned = phone(install,'paired-installation')
+    with pytest.raises(MobileError) as expired:
+        devices.issue_paired_link(viewer,owner.instance,{'challenge':challenge})
+    assert (expired.value.status, expired.value.code) == (403, 'instance_not_eligible')
+    signed, viewer, returned = phone(install,'test-iphone')
     assert returned == device
     browser = client(signed)
     def waiting():
@@ -62,13 +54,11 @@ def test_signed_devices_only_marks_the_exact_waiting_source(install, seal_home, 
         def fail_final(reg):
             with real(reg) as paired_store:
                 class LastReadFails:
-                    @contextmanager
-                    def transaction(self, **options):
+                    def open_reader(self, timeout):
                         reads.append(1)
                         if len(reads)==3:
                             raise failure('third private transaction only')
-                        with paired_store.transaction(**options) as private:
-                            yield private
+                        return paired_store.open_reader(timeout)
                 yield LastReadFails()
         with monkeypatch.context() as patch:
             patch.setattr(device_legacy_provider,'catalog_store',fail_final)
@@ -83,18 +73,22 @@ def test_signed_devices_only_marks_the_exact_waiting_source(install, seal_home, 
     with monkeypatch.context() as patch:
         patch.setattr(device_legacy_provider,'catalog_store', lambda reg: nullcontext(None))
         assert waiting()==[] and listing(browser)['health_history'] is False
-    code = devices.issue_link(viewer,owner.instance,{'challenge':challenge})['code']
-    from storage.device_cutover import open_paired_source
-    from storage.device_health_consent import _HealthWriter
-    import time
-    with devices._live_transaction() as (reg,owner,_,_):
-        adopted_store = open_paired_source(reg).mobile_store()
-        with adopted_store.transaction() as private:
-            _HealthWriter(reg,private,adopted_store,owner,time.time()).adopt(code,raw,paired['credential'])
+    code = devices.issue_paired_link(viewer,owner.instance,{'challenge':challenge})['code']
+    adopted = devices.redeem_link({'code': code, 'credential': raw}, paired['credential'], open_source=open_paired_source)
+    assert adopted['device_id'] == device
     assert waiting()==[]
     # A lost optional private projection must not remove the independently
     # published grant from the authorized phone's existing functions.
     with monkeypatch.context() as patch:
+        patch.setattr(device_legacy_provider,'catalog_store',unreadable)
+        row = next(r for r in listing(browser)['mine'] if r['id']==device)
+        assert [f['on'] for f in row['functions'] if f['kind']=='health']==[True]
+    # An install whose only private store is the channel's own has no released store file. The
+    # list read still names the Health link: under the channel that file does not decide it.
+    from storage import mobile_store
+    with monkeypatch.context() as patch:
+        absent = mobile_store.mobile_store_path().with_name('never-created.sqlite3')
+        patch.setattr(mobile_store,'mobile_store_path',lambda: absent)
         patch.setattr(device_legacy_provider,'catalog_store',unreadable)
         row = next(r for r in listing(browser)['mine'] if r['id']==device)
         assert [f['on'] for f in row['functions'] if f['kind']=='health']==[True]

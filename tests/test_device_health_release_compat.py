@@ -1,9 +1,8 @@
 """A phone already syncing must remain usable with the device channel disabled.
 
 Use real old writers, including their signed pairing association in the main
-registry. Reopen *copies* of the same two databases using pre-slice master and
-this checkout. A current-version fixture or a schema-only test cannot detect
-loss of an old bearer, claim, history frontier or first post-upgrade write.
+registry. Compare OFF behavior on the two historical OFF builds. The guarded
+channel-read and listener-replacement checks below still run this checkout.
 """
 from __future__ import annotations
 
@@ -24,16 +23,27 @@ CONTROL = 'e235353b85c7c543a088732d1300c5475a6b8ffe'
 RELEASES = ('v3.2.9', 'gh-v3.2.10rc1', 'gh-v3.2.10rc2', 'gh-v3.2.10rc3', 'gh-v3.2.10rc4')
 
 
-def source(revision, dest, *extra_paths):
-    if not shutil.which('git') or subprocess.run(
+def source(revision, dest, *extra_paths, required_sha=None, product_only=False):
+    if required_sha is not None:
+        git = shutil.which('git')
+        tag = f'refs/tags/{revision}'
+        resolved = (subprocess.run([git, 'rev-parse', '--verify', f'{tag}^{{commit}}'], cwd=ROOT,
+                                   capture_output=True, text=True) if git else None)
+        if not resolved or resolved.returncode or resolved.stdout.strip() != required_sha:
+            pytest.fail(f'Require {tag} at {required_sha}; run: git fetch --no-tags --depth=1 origin {tag}:{tag}',
+                        pytrace=False)
+        revision = required_sha  # Archive the verified object, not the mutable name.
+    elif not shutil.which('git') or subprocess.run(
         ['git', 'cat-file', '-e', f'{revision}^{{commit}}'], cwd=ROOT, capture_output=True,
     ).returncode:
         pytest.skip('requires local release history; required in the full-history release guard')
     archive = dest / 'source.zip'
+    # Releases before the mobile entry points shipped do not have their test modules.
+    test_paths = () if product_only else ('tests/__init__.py', 'tests/ui_server_test_helpers.py',
+                                         'tests/test_mobile_health.py', 'tests/test_instance_device_registry.py',
+                                         'tests/test_remote_access_vibe_cloud.py')
     subprocess.run(['git', 'archive', '--format=zip', '-o', str(archive), revision,
-                    'config', 'core', 'vibe', 'storage', 'modules', 'main.py', 'pyproject.toml',
-                    'tests/__init__.py', 'tests/ui_server_test_helpers.py', 'tests/test_mobile_health.py',
-                    'tests/test_instance_device_registry.py', 'tests/test_remote_access_vibe_cloud.py', *extra_paths],
+                    'config', 'core', 'vibe', 'storage', 'modules', 'main.py', 'pyproject.toml', *test_paths, *extra_paths],
                    cwd=ROOT, check=True)
     with ZipFile(archive) as bundle:
         bundle.extractall(dest)
@@ -46,11 +56,29 @@ def control(tmp_path_factory):
     return source(CONTROL, tmp_path_factory.mktemp('pre-slice-master'))
 
 
+@pytest.fixture(scope='module')
+def off_release(tmp_path_factory):
+    return source('gh-v3.2.11rc6', tmp_path_factory.mktemp('released-off'))
+
+
 def phone_env(home):
     return {**{k: os.environ[k] for k in ('PATH', 'SYSTEMROOT') if k in os.environ},
-           'HOME': str(home), 'USERPROFILE': str(home), 'AVIBE_HOME': str(home / 'instance'),
+           'HOME': str(home), 'TMPDIR': os.environ.get('TMPDIR', str(home)), 'USERPROFILE': str(home), 'AVIBE_HOME': str(home / 'instance'),
            **{f'XDG_{k}_HOME': str(home / k.lower()) for k in ('CACHE', 'CONFIG', 'STATE', 'DATA')},
            'CLAUDE_CONFIG_DIR': str(home / '.claude'), 'CODEX_HOME': str(home / '.codex')}
+
+
+def test_historical_master_health_refresh_controls(tmp_path):
+    """Pre-cut, additive channel enabled: run the two original assertions, not a switch-off proof."""
+    tree, home = tmp_path / 'master', tmp_path / 'home'
+    tree.mkdir()
+    home.mkdir(mode=0o700)
+    source('1a889e4a82de6ab83cc1ea39f780e1076877b6bf', tree, 'tests', 'scripts')
+    module = 'tests/test_device_link_read_proof.py::'
+    subprocess.run([sys.executable, '-B', '-m', 'pytest', '-q', '--basetemp', str(tmp_path / 'historical-pytest'),
+                    module + 'test_unstaged_slot_still_commits_health_get_transfer',
+                    module + 'test_refused_observation_factory_does_not_abort_live_health'],
+                   cwd=tree, env=phone_env(home), check=True, timeout=120)
 
 
 def run_phone(tree, home, phase):
@@ -61,18 +89,37 @@ def run_phone(tree, home, phase):
 
 
 @pytest.mark.parametrize('release', RELEASES)
-def test_released_phone_continues_on_the_same_pairing(tmp_path, control, release):
+def test_released_phone_continues_on_the_same_pairing(tmp_path, control, release, off_release):
     producer = tmp_path / 'src'
     producer.mkdir()
     original = tmp_path / 'original'
     original.mkdir(mode=0o700)
     run_phone(source(release, producer), original, 'pair')
     outputs = []
-    for tree, name in ((control, 'control'), (ROOT, 'candidate')):
+    for tree, name in ((control, 'control'), (off_release, 'released-off')):
         home = tmp_path / name
         shutil.copytree(original, home)
-        run_phone(tree, home, 'resume')
+        run_phone(tree, home, 'resume-tagged-off' if tree == off_release else 'resume-control')
         outputs.append(json.loads((home / 'observed.json').read_text()))
+    assert outputs[0] == outputs[1]
+
+
+def test_original_v328_phone_off_matches_master_on_two_copies(tmp_path, off_release):
+    """Private schema v1 predates binding tickets; exercise the calls it supported."""
+    from tests.test_device_cutover_released import args
+    old, master, original = (tmp_path/name for name in ('v328','master','original'))
+    for path in (old,master,original):
+        path.mkdir(mode=0o700)
+    source('v3.2.8',old)
+    source('d0192ae0236bb5599174ebccb1a24f11c057de15',master)
+    subprocess.run(args(old,original,'v1-producer'),cwd=original,env=phone_env(original),check=True,timeout=90)
+    outputs = []
+    for tree,name in ((master,'control'),(off_release,'released-off')):
+        home = tmp_path/name
+        shutil.copytree(original,home)
+        role = 'v1-off-read' if tree == off_release else 'v1-control-read'
+        subprocess.run(args(tree,home,role),cwd=home,env=phone_env(home),check=True,timeout=90)
+        outputs.append(json.loads((home/'observed.json').read_text()))
     assert outputs[0] == outputs[1]
 
 

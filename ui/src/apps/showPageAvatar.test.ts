@@ -9,6 +9,7 @@ import {
   showPageEmbeddedPath,
   showPageIconUrl,
   showPagePrivatePath,
+  showPageLinkPath,
 } from './showPageAvatar';
 
 describe('firstGrapheme', () => {
@@ -124,5 +125,15 @@ describe('sessionChatPath', () => {
     // Omitted / falsy keeps the plain canonical route (no stray query).
     expect(sessionChatPath('ses_1', {})).toBe('/chat/ses_1');
     expect(sessionChatPath('ses_1', { showChat: false })).toBe('/chat/ses_1');
+  });
+});
+
+describe('showPageLinkPath', () => {
+  it('keeps only canonical paths belonging to this Show', () => {
+    for (const path of ['/show/one/sub?q=2#faces', '/show/one/']) expect(showPageLinkPath('one', path)).toBe(path);
+    for (const path of ['/show/legacy%3Aone/sub', '/show/legacy%3aone/sub', '/show/%6cegacy%3aone/sub']) {
+      expect(showPageLinkPath('legacy:one', path)).toBe(path);
+    }
+    for (const path of ['https://evil.test/show/one/', '//evil.test/show/one/', '/show/two/', '/show/one/../../settings', '/show/one/%2e%2e/two/', '/show/one\\evil/']) expect(showPageLinkPath('one', path)).toBeNull();
   });
 });

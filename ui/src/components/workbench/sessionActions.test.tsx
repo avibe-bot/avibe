@@ -1,15 +1,16 @@
 /* @vitest-environment jsdom */
 
 import { renderToStaticMarkup } from 'react-dom/server';
-import { render, screen } from '@testing-library/react';
+import { cleanup, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Archive, EyeOff, GitFork, Pencil, Pin } from 'lucide-react';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { Popover, PopoverTrigger } from '../ui/popover';
 import {
   ChatSessionActionMenu,
   SessionActionMenu,
+  SessionActionMenuContent,
   SessionActionsTrigger,
   type SessionActionDescriptor,
 } from './sessionActions';
@@ -31,6 +32,10 @@ const renderMenu = (actions: SessionActionDescriptor[]) =>
   renderToStaticMarkup(<SessionActionMenu actions={actions} label="Session actions" />);
 
 const countButtons = (markup: string) => (markup.match(/<button/g) ?? []).length;
+
+afterEach(() => {
+  cleanup();
+});
 
 describe('SessionActionMenu', () => {
   // ── Codex review (sessionActions.tsx:101) ───────────────────────────────────
@@ -220,6 +225,19 @@ describe('ChatSessionActionMenu', () => {
         renderToStaticMarkup(<ChatSessionActionMenu actions={[]} label="Session actions" viewport={viewport} />),
       ).toBe('');
     }
+  });
+});
+
+describe('SessionActionMenuContent width', () => {
+  it('keeps Session action menus fixed at 176px', () => {
+    render(
+      <Popover open>
+        <SessionActionMenuContent actions={fullMenu()} label="Session actions" onClose={() => undefined} />
+      </Popover>,
+    );
+    const classes = (screen.getByRole('group', { name: 'Session actions' }).parentElement?.className ?? '').split(/\s+/);
+    expect(classes).toContain('w-[176px]');
+    expect(classes).not.toContain('w-max');
   });
 });
 

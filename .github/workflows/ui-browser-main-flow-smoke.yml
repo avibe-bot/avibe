@@ -1,0 +1,168 @@
+name: UI Browser Main-Flow Smoke
+
+# Standalone prerequisite check proving real hosted-mode browser main flow
+# (page load -> OIDC login -> open chat -> Turn 1 reply -> background disconnect
+# & foreground recovery -> Turn 2 distinct reply -> echo-only negative control ->
+# logout & revocation replay rejection) on both Chromium and WebKit, plus
+# distinct-hostname cross-instance isolation on Chromium, with zero external
+# network egress. Leaves lint.yml and release consumers untouched.
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ui-browser-main-flow-smoke-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+    outputs:
+      mode: ${{ steps.scope.outputs.mode }}
+      docs_only: ${{ steps.scope.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          # Synthetic PR merge + both parents, without downloading all history.
+          fetch-depth: 2
+      - name: Classify the complete change
+        id: scope
+        run: python3 scripts/ci_scope.py
+
+  main-flow-smoke:
+    name: ui-browser-main-flow-smoke (${{ matrix.browser }})
+    needs: changes
+    if: needs.changes.outputs.mode != 'PR' || needs.changes.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    container:
+      image: mcr.microsoft.com/playwright:v1.64.1-noble
+      options: --init --ipc=host
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, webkit]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+        with:
+          version: "0.13.7"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+          prune-cache: true
+
+      - name: Sync isolated Python runtime dependencies
+        run: |
+          uv sync --python 3.12 --locked --no-install-project --group dev
+          .venv/bin/python -c "import ssl, jwt, cryptography, fastapi, uvicorn, pytest; print('python-runtime-ok', ssl.OPENSSL_VERSION)"
+
+      - name: Run offline harness contract tests (no browser)
+        if: matrix.browser == 'chromium'
+        run: |
+          started=$SECONDS
+          .venv/bin/python -m pytest -q tests/e2e/test_browser_main_flow_harness.py
+          echo "CI_HARNESS_OFFLINE_CONTRACT seconds=$((SECONDS - started))"
+
+      - name: Install UI dependencies and build real ui/dist
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+
+      - name: Verify preinstalled browser engine
+        timeout-minutes: 5
+        working-directory: ui
+        env:
+          TARGET_BROWSER: ${{ matrix.browser }}
+        run: |
+          node --input-type=module <<'JS'
+          import { chromium, webkit } from 'playwright';
+          const engine = process.env.TARGET_BROWSER === 'webkit' ? webkit : chromium;
+          const browser = await engine.launch();
+          console.log(`${engine.name()}: ${browser.version()}`);
+          await browser.close();
+          JS
+
+      - name: Run real hosted main-flow smoke (${{ matrix.browser }})
+        working-directory: ui
+        env:
+          AVIBE_SMOKE_PYTHON: ${{ github.workspace }}/.venv/bin/python
+        run: |
+          started=$SECONDS
+          npm run test:main-flow-smoke -- --project=${{ matrix.browser }}
+          echo "CI_MAIN_FLOW_SMOKE engine=${{ matrix.browser }} seconds=$((SECONDS - started))"
+
+      - name: Upload sanitized main-flow smoke evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ui-browser-main-flow-smoke-${{ matrix.browser }}-evidence
+          # Upload only sanitized JSON case summaries (never cookies, tokens,
+          # private keys, or raw browser auth traces).
+          path: ui/e2e/.artifacts/main-flow-smoke/evidence-*.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+  update-check-contract-u1:
+    name: ui-update-check-contract-u1 (chromium)
+    needs: changes
+    if: needs.changes.outputs.mode != 'PR' || needs.changes.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container:
+      image: mcr.microsoft.com/playwright:v1.64.1-noble
+      options: --init --ipc=host
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install UI dependencies
+        working-directory: ui
+        run: npm ci
+
+      - name: Verify preinstalled Chromium engine
+        timeout-minutes: 5
+        working-directory: ui
+        run: |
+          node --input-type=module <<'JS'
+          import { chromium } from 'playwright';
+          const browser = await chromium.launch();
+          console.log(`${chromium.name()}: ${browser.version()}`);
+          await browser.close();
+          JS
+
+      - name: Run named U1 update-check contract (version-update-check.spec.ts)
+        working-directory: ui
+        run: |
+          started=$SECONDS
+          npm run test:workbench-general -- --project=chromium version-update-check.spec.ts
+          echo "CI_U1_UPDATE_CHECK_CONTRACT seconds=$((SECONDS - started))"

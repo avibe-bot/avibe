@@ -6,6 +6,7 @@ The caller may retry independently of link/command readiness. No callback produc
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -77,8 +78,10 @@ def _health(source, now):
     if source.private is None:
         return
     store = source.mobile_store()
-    with readonly(source.baseline/'private.sqlite3',immutable=True) as frozen:
-        for row in frozen.execute('SELECT id,state,callback_run,callback_session,callback_state FROM device_private_requests'):
+    from storage import device_evidence_read as history
+    from storage.device_legacy_cut import witness
+    with witness(source, 'private') as frozen:
+        for row in history.requests(frozen):
             rid = row['id']
             require(re.fullmatch(r'mreq_[0-9a-f]{32}',rid))
             ended = row['state'] in ('queued','claimed')
@@ -116,20 +119,22 @@ def _run_fact(rows, n):
     return 'delivered' if len(rows)==1 and tuple(rows[0]) == expected else 'uncertain'
 
 
-def _settle(reg, frozen, n, source, now):
+class _LanguageRequired(Exception):
+    """Only a new append requires the current language, not suppression or replay."""
+
+
+def _settle(reg, frozen, private_history, n, source, now, language):
+    from storage import device_evidence_read as history
     digest = hashlib.sha256((source.cut+':'+n.request).encode()).hexdigest()
     key, mid = 'device.legacy.notice.v1:'+digest, 'msg_'+digest
     if n.kind == 'health':
         if source.private is None or n.reason not in REASONS or not n.reason.startswith('health_'):
             return False
-        with readonly(source.baseline/'private.sqlite3', immutable=True) as witness:
-            old = witness.execute('SELECT callback_session,callback_run FROM device_private_requests WHERE id=?',
-                                  (n.request,)).fetchone()
+        old = history.prior_notice(private_history, n.kind, n.request)
         if not old or tuple(old) != (n.session,n.run):
             return False
     else:
-        old = frozen.execute(f'SELECT o.session_id,o.kind FROM {ATTEMPTS} a JOIN {OPS} o USING(operation_id) WHERE a.request_id=?',
-                             (n.request,)).fetchone()
+        old = history.prior_notice(frozen, n.kind, n.request)
         if not old or tuple(old) != (n.session,n.kind) or n.reason not in REASONS or not n.reason.startswith('schedule_'):
             return False
     old = reg.execute(select(messages).where(messages.c.id == mid)).mappings().first()
@@ -162,22 +167,22 @@ def _settle(reg, frozen, n, source, now):
             actor = 'mobile:'+n.request
             fields = 'id,run_type,source_kind,source_actor,session_id'
             query = f"SELECT {fields} FROM agent_runs WHERE id=? OR (source_kind='callback' AND source_actor=?) LIMIT 2"
-            before = _run_fact(frozen.execute(query,(n.run,actor)).fetchall(), n)
+            before = _run_fact(history.runs(frozen, n.request, n.run), n)
             current = _run_fact(reg.exec_driver_sql(query,(n.run,actor)).fetchall(), n)
             if 'delivered' in (before,current):
                 suppress = True
             elif 'uncertain' in (before,current):
                 return False
     destination = reg.execute(select(agent_sessions.c.status,agent_sessions.c.scope_id).where(agent_sessions.c.id==n.session)).first()
-    prior = frozen.execute('SELECT status FROM agent_sessions WHERE id=?',(n.session,)).fetchone()
+    prior = history.destination(frozen, n.kind, n.request, n.session)
     if not prior or not destination or 'archived' in (prior[0],destination.status):
         suppress = True
     elif prior[0] != 'active' or destination.status != 'active':
         return False
     receipt = 'suppressed'
     if not suppress:
-        from config.v2_config import V2Config
-        language = V2Config.load().language
+        if language is None:
+            raise _LanguageRequired
         text = render(n.reason, n.kind, n.request, language)
         reg.execute(messages.insert().values(id=mid,scope_id=destination.scope_id,session_id=n.session,platform='web',
                     author='system',type=NOTIFY_TYPE,source='device_update',content_text=text,content_json=json.dumps({'text':text}),
@@ -187,26 +192,72 @@ def _settle(reg, frozen, n, source, now):
     return True
 
 
+def _settle_row(engine, frozen, private_history, notice, source):
+    def attempt(language):
+        with engine.begin() as reg:
+            reg.exec_driver_sql('BEGIN IMMEDIATE')
+            return _settle(reg, frozen, private_history, notice, source, datetime.now(timezone.utc).isoformat(), language)
+
+    try:
+        return attempt(None)
+    except _LanguageRequired:
+        pass
+    # Release the registry writer before loading config. Then recheck the
+    # destination, prior delivery and receipt before committing the append.
+    from config.v2_config import V2Config
+    language = V2Config.load().language
+    return attempt(language) if language in LANGUAGES else False
+
+
+# A startup hint, not authority: the worker must resolve the current pair again.
+_retry_source = None
+
+
+def request_retry(source):
+    global _retry_source
+    _retry_source = source
+
+
+def retry_pending():
+    global _retry_source
+    expected = _retry_source
+    if expected is None:
+        return
+    from storage.db import get_cached_sqlite_engine
+    from storage.device_cutover import open_paired_source
+    from vibe.runtime import current_process_owns_service_instance
+    if not current_process_owns_service_instance():
+        return
+    engine = get_cached_sqlite_engine()
+    with engine.connect() as reg:
+        reg.exec_driver_sql('BEGIN')
+        source = open_paired_source(reg)
+    if source == expected and reconcile(source, engine) and _retry_source is expected:
+        _retry_source = None
+
+
 def reconcile(source: SealedSource, engine):
     """The caller only invokes this for staged debt; failure or uncertainty is retryable, not a readiness gate."""
     store = source.mobile_store()
     cursor = ''
-    with readonly(source.baseline/'main.sqlite3',immutable=True) as frozen:
+    complete = True
+    from storage.device_legacy_cut import witness
+    with witness(source, 'main') as frozen, (witness(source, 'private') if source.private else nullcontext()) as private_history:
         while True:
             with store.transaction(read_only=True) as private:
                 rows = private.execute('SELECT request,kind,session,reason,run FROM channel_legacy_notices WHERE cut=? AND settled=0 '
                                        'AND request>? ORDER BY request LIMIT 64',(source.cut,cursor)).fetchall()
             if not rows:
-                return
+                return complete
             for row in rows:
                 n = Notice(*row)
                 try:
-                    with engine.begin() as reg:
-                        reg.exec_driver_sql('BEGIN IMMEDIATE')
-                        decided = _settle(reg,frozen,n,source,datetime.now(timezone.utc).isoformat())
+                    decided = _settle_row(engine, frozen, private_history, n, source)
                 except (ValueError, TypeError, RecursionError, sqlite3.Error, SQLAlchemyError, OSError, MobileError):
                     decided = False  # leave private debt, try the next recorded destination
                 if decided:
                     with store.transaction() as private:
                         private.execute('UPDATE channel_legacy_notices SET settled=1 WHERE cut=? AND request=?',(source.cut,n.request))
+                else:
+                    complete = False
                 cursor = n.request

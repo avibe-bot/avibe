@@ -553,6 +553,19 @@ def borrowed_last_anchor(rows: Sequence[ContextEntry], view: ContextView) -> Opt
     return _anchor(rows, view, _borrowed_context_view)
 
 
+def example_query(session_id: str, through_seq: int) -> Optional[str]:
+    """One runnable ``vibe data query`` line over the user's own earlier messages, in order; None for an id it could
+    not quote as it is."""
+    if re.fullmatch(r"[A-Za-z0-9_-]+", session_id) is None:
+        return None
+    sql = (
+        "SELECT context_seq, created_at, substr(content_text,1,300) FROM messages"
+        f" WHERE session_id='{session_id}' AND type='user' AND context_seq <= {int(through_seq)}"
+        " ORDER BY context_seq LIMIT 50"
+    )
+    return f'vibe data query --sql "{sql}" --format text'
+
+
 def conversation_history(
     rows: Sequence[ContextEntry], anchored: bool,
 ) -> tuple[ContextView, tuple[Message, ...], Optional[Anchor]]:
@@ -1835,8 +1848,11 @@ def compaction_payload(
     mind_shown: Optional[str] = None,
     memo: Sequence[MemoItem] = (),
     skills: Sequence[CarriedSkill] = (),
+    reset_seq: Optional[int] = None,
 ) -> dict[str, Any]:
     """The ``Compaction`` row for a cut before ``view.units[cut]``; ``tokens_after_estimate`` is the caller's.
+
+    ``reset_seq`` makes the dropped checkpoint itself the cut: no old input or derived state is carried.
 
     ``window`` is that of the route the conversation's next request goes to, which reads the summary.
     ``checkpoint_omitted``: a drop left out the previous checkpoint's text, too large for that route (section 8 c).
@@ -1849,15 +1865,18 @@ def compaction_payload(
     previous = previous_row.payload if previous_row is not None else {}
     if cut < view.pinned:
         raise ValueError(f"a cut at {cut} falls inside the {view.pinned} inputs the latest checkpoint kept")
+    reset = reset_seq is not None
+    if reset and (mode != "dropped" or cut != len(view.units) or state or checkpoint or turn_inputs):
+        raise ValueError("a conversation reset must drop the whole context without carry")
     head = view.units[:cut]
-    files = _files(previous, head)
+    files = _files({}, ()) if reset else _files(previous, head)
     kept = [unit.seq for unit in head if unit.lead.kind == "input" and unit.seq in turn_inputs]
     shown_mind = mind if mind_shown is None else mind_shown
     payload: dict[str, Any] = {
         "version": 1,
         "mode": mode,
         "reason": reason,
-        "summary": render_summary(
+        "summary": "" if reset else render_summary(
             checkpoint=checkpoint,
             mind=shown_mind,
             memo=memo,
@@ -1873,8 +1892,8 @@ def compaction_payload(
         ),
         "checkpoint": checkpoint,
         "state": list(state),
-        "first_kept_seq": view.units[cut].seq,
-        "summarized_to_seq": summarized_to_seq(view, cut),
+        "first_kept_seq": reset_seq if reset else view.units[cut].seq,
+        "summarized_to_seq": reset_seq - 1 if reset_seq is not None else summarized_to_seq(view, cut),
         "previous_compaction_id": previous_row.row_id if previous_row is not None else None,
         "kept_inputs": kept,
         "files_read": files.read,

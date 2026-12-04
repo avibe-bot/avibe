@@ -39,7 +39,6 @@ from core import device_channel_release, inbox_events, web_push
 from core.handlers import device_health_service, device_health_transaction, device_schedule, devices
 from storage import (
     device_push_registry as pushes,
-    device_request_store as queue,
     mobile_read_proof,
     mobile_store,
     project_access_service,
@@ -48,12 +47,13 @@ from storage import (
 )
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
-from storage.mobile_store import MobileStore
-from storage.models import agent_sessions, remote_device_sessions, state_meta
+from storage.models import agent_sessions, remote_device_sessions
+from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
+from tests.fixtures.device_serving_origin import serving_device_origin  # noqa: F401
 from storage.remote_access_authorization_service import reconcile_instance_binding
 from tests.device_channel_fixture import accept_instance_account, enable_channel
 from tests.ui_server_test_helpers import csrf_headers
-from vibe import permissions, remote_access, runtime, ui_device_channel_routes as routes, ui_server
+from vibe import permissions, remote_access, ui_device_channel_routes as routes, ui_server
 from vibe.authorization import AuthorizationContext
 
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures" / "device_channel_wire"
@@ -75,6 +75,8 @@ def _canonical_json(data: dict) -> str:
 
 def _http_fixture(method: str, path: str, body: dict, response) -> dict:
     assert response.headers.get("cache-control") == "no-store"
+    payload = response.json()
+    assert type(payload.get('device_channel')) is int and payload['device_channel'] == 1
     return {
         "request": {
             "method": method,
@@ -82,7 +84,7 @@ def _http_fixture(method: str, path: str, body: dict, response) -> dict:
             "body": body,
         },
         "status": response.status_code,
-        "response": response.json(),
+        "response": payload,
     }
 
 
@@ -223,9 +225,9 @@ def _health_upload_body(*, stream: str, seq: int, day: str, metrics: list[str], 
     return body
 
 
-def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
+def generate_wire_fixtures(monkeypatch, tmp_path: Path, origin: str) -> dict[str, dict]:
     """Drive the real handlers and native routes, returning filename -> JSON object."""
-    assert not device_channel_release.SHIPS_V1
+    assert device_channel_release.SHIPS_V1
     fixtures: dict[str, dict] = {}
 
     with monkeypatch.context() as patch:
@@ -273,23 +275,14 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
 
         patch.setattr(permissions, "_get_current_permissions", live_permissions)
 
-        runtime.acquire_service_instance_lock()
-        try:
+        import httpx
+        with httpx.Client(base_url=origin, trust_env=False) as native:
             ensure_sqlite_state()
             assert reconcile_instance_binding(instance_id=INSTANCE_ID, instance_kind="personal")["ready"]
             accept_instance_account(INSTANCE_ID, "owner", "owner")
             accept_instance_account(INSTANCE_ID, "member", "viewer")
 
-            store = MobileStore()
-            incarnation = queue.install(store)
             with get_cached_sqlite_engine().begin() as db:
-                db.execute(
-                    state_meta.insert().values(
-                        key=device_schedule._QUEUE_KEY,
-                        value_json=json.dumps(incarnation),
-                        updated_at=FIXED_ISO,
-                    )
-                )
                 project_dir = tmp_path / "project"
                 project_dir.mkdir()
                 project = projects_service.create_project(db, str(project_dir))["id"]
@@ -307,14 +300,6 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
                         updated_at=FIXED_ISO,
                     )
                 )
-            store.retire_other_identities(
-                instance=INSTANCE_ID,
-                owner="owner@example.invalid",
-                owner_subject="owner",
-                expected_device=None,
-            )
-
-            native = ui_server.app.test_client()
 
             def issue_link_code(phone, bearer: str, *, rotate: bool = False) -> str:
                 body: dict = {"challenge": _challenge(bearer)}
@@ -361,7 +346,7 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
             link_exists_resp = native.post(routes.REDEEM_PATH, json=link_exists_body)
             assert (link_exists_resp.status_code, link_exists_resp.json()) == (
                 409,
-                {"ok": False, "code": "link_exists"},
+                {"device_channel": 1, "ok": False, "code": "link_exists"},
             )
             fixtures["error_409_link_exists.json"] = _http_fixture(
                 "POST", routes.REDEEM_PATH, link_exists_body, link_exists_resp
@@ -381,7 +366,7 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
             link_changed_resp = native.post(routes.REDEEM_PATH, json=link_changed_body)
             assert (link_changed_resp.status_code, link_changed_resp.json()) == (
                 409,
-                {"ok": False, "code": "link_changed"},
+                {"device_channel": 1, "ok": False, "code": "link_changed"},
             )
             fixtures["error_409_link_changed.json"] = _http_fixture(
                 "POST", routes.REDEEM_PATH, link_changed_body, link_changed_resp
@@ -411,7 +396,7 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
                 headers={"Authorization": "Bearer " + unknown_bearer},
                 json=manifest_body,
             )
-            assert (unknown_resp.status_code, unknown_resp.json()) == (401, {"ok": False, "code": "unknown_credential"})
+            assert (unknown_resp.status_code, unknown_resp.json()) == (401, {"device_channel": 1, "ok": False, "code": "unknown_credential"})
             fixtures["error_401_unknown_credential.json"] = _http_fixture(
                 "PUT", routes.MANIFEST_PATH, manifest_body, unknown_resp
             )
@@ -422,7 +407,7 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
                 headers={"Authorization": "Bearer " + bearer_race2},
                 json=manifest_body,
             )
-            assert (revoked_resp.status_code, revoked_resp.json()) == (403, {"ok": False, "code": "link_revoked"})
+            assert (revoked_resp.status_code, revoked_resp.json()) == (403, {"device_channel": 1, "ok": False, "code": "link_revoked"})
             fixtures["error_403_link_revoked.json"] = _http_fixture(
                 "PUT", routes.MANIFEST_PATH, manifest_body, revoked_resp
             )
@@ -439,7 +424,7 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
 
             poll_body = {"wait_seconds": 0, "allow_create": True, "exclude": []}
             empty_resp = native.post(routes.CLAIM_PATH, headers=auth_a, json=poll_body)
-            assert (empty_resp.status_code, empty_resp.json()) == (200, {"requests": []})
+            assert (empty_resp.status_code, empty_resp.json()) == (200, {"device_channel": 1, "requests": []})
             fixtures["claim_empty.json"] = _http_fixture("POST", routes.CLAIM_PATH, poll_body, empty_resp)
 
             # ------------------------------------------------------------------
@@ -499,7 +484,7 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
                 "phase": "waiting_for_user",
             }
             progress_resp = native.post(routes.PROGRESS_PATH, headers=auth_a, json=progress_body)
-            assert (progress_resp.status_code, progress_resp.json()) == (200, {"state": "waiting_for_user"})
+            assert (progress_resp.status_code, progress_resp.json()) == (200, {"device_channel": 1, "state": "waiting_for_user"})
             fixtures["progress.json"] = _http_fixture("POST", routes.PROGRESS_PATH, progress_body, progress_resp)
 
             alarm_receipt = {
@@ -528,7 +513,7 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
             claim_mismatch_resp = native.post(routes.RESULT_PATH, headers=auth_a, json=wrong_lease_body)
             assert (claim_mismatch_resp.status_code, claim_mismatch_resp.json()) == (
                 409,
-                {"ok": False, "code": "claim_mismatch"},
+                {"device_channel": 1, "ok": False, "code": "claim_mismatch"},
             )
             fixtures["error_409_claim_mismatch.json"] = _http_fixture(
                 "POST", routes.RESULT_PATH, wrong_lease_body, claim_mismatch_resp
@@ -546,7 +531,7 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
             not_found_resp = native.post(routes.RESULT_PATH, headers=auth_a, json=not_found_body)
             assert (not_found_resp.status_code, not_found_resp.json()) == (
                 404,
-                {"ok": False, "code": "request_not_found"},
+                {"device_channel": 1, "ok": False, "code": "request_not_found"},
             )
             fixtures["error_404_request_not_found.json"] = _http_fixture(
                 "POST", routes.RESULT_PATH, not_found_body, not_found_resp
@@ -554,7 +539,7 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
 
             # 200 schedule result.
             result_schedule_resp = native.post(routes.RESULT_PATH, headers=auth_a, json=result_schedule_body)
-            assert (result_schedule_resp.status_code, result_schedule_resp.json()) == (200, {"state": "done"})
+            assert (result_schedule_resp.status_code, result_schedule_resp.json()) == (200, {"device_channel": 1, "state": "done"})
             fixtures["result_schedule.json"] = _http_fixture(
                 "POST", routes.RESULT_PATH, result_schedule_body, result_schedule_resp
             )
@@ -567,7 +552,7 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
             conflict_resp = native.post(routes.RESULT_PATH, headers=auth_a, json=conflict_body)
             assert (conflict_resp.status_code, conflict_resp.json()) == (
                 409,
-                {"ok": False, "code": "receipt_conflict"},
+                {"device_channel": 1, "ok": False, "code": "receipt_conflict"},
             )
             fixtures["error_409_receipt_conflict.json"] = _http_fixture(
                 "POST", routes.RESULT_PATH, conflict_body, conflict_resp
@@ -609,7 +594,7 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
                     },
                 },
             )
-            assert settle_alarm_cancel.status_code == 200 and settle_alarm_cancel.json() == {"state": "done"}
+            assert settle_alarm_cancel.status_code == 200 and settle_alarm_cancel.json() == {"device_channel": 1, "state": "done"}
 
             # reminder.create claim + settle, then reminder.cancel claim + settle.
             devices.create_request(
@@ -648,7 +633,7 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
                     },
                 },
             )
-            assert settle_reminder.status_code == 200 and settle_reminder.json() == {"state": "done"}
+            assert settle_reminder.status_code == 200 and settle_reminder.json() == {"device_channel": 1, "state": "done"}
 
             devices.cancel_item(ctx, "reminder", reminder_claim["item_id"], device=phone_a.device_id)
             pushed_payloads.clear()
@@ -681,7 +666,7 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
                     },
                 },
             )
-            assert settle_reminder_cancel.status_code == 200 and settle_reminder_cancel.json() == {"state": "done"}
+            assert settle_reminder_cancel.status_code == 200 and settle_reminder_cancel.json() == {"device_channel": 1, "state": "done"}
 
             # ------------------------------------------------------------------
             # 4. Health: push, consent, days ACKs, result, granted manifest, connect/refresh
@@ -706,6 +691,11 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
             assert consent_resp.status_code == 200, consent_resp.text
             fixtures["consent.json"] = _http_fixture("POST", routes.CONSENT_PATH, consent_body, consent_resp)
             grant_a1 = consent_resp.json()["grant_id"]
+            pending_status = devices.health_status(ctx)
+            assert pending_status == {"read_allowed": False, "sync_state": "unknown",
+                                      "diagnostic": {"code": "health_approved_waiting_for_phone"}}
+            command_fixture = FIXTURES_DIR.parent / 'device_command' / 'health_status_approved_waiting.json'
+            assert command_fixture.read_bytes() == _canonical_json(pending_status).encode('utf-8')
 
             recent_upload_body = _health_upload_body(
                 stream="recent", seq=1, day=FIXED_DAY, metrics=["steps"], grant_id=grant_a1
@@ -734,7 +724,7 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
                 "receipt": {"outcome": "succeeded", "result": {"metrics": {"steps": "ok"}}},
             }
             result_health_resp = native.post(routes.RESULT_PATH, headers=auth_a, json=result_health_body)
-            assert (result_health_resp.status_code, result_health_resp.json()) == (200, {"state": "done"})
+            assert (result_health_resp.status_code, result_health_resp.json()) == (200, {"device_channel": 1, "state": "done"})
             fixtures["result_health.json"] = _http_fixture(
                 "POST", routes.RESULT_PATH, result_health_body, result_health_resp
             )
@@ -818,7 +808,7 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
             source_changed_resp = native.post(routes.CONSENT_PATH, headers=auth_a, json=stale_consent_body)
             assert (source_changed_resp.status_code, source_changed_resp.json()) == (
                 409,
-                {"ok": False, "code": "source_changed"},
+                {"device_channel": 1, "ok": False, "code": "source_changed"},
             )
             fixtures["error_409_source_changed.json"] = _http_fixture(
                 "POST", routes.CONSENT_PATH, stale_consent_body, source_changed_resp
@@ -831,7 +821,7 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
             grant_retired_resp = native.put(routes.DAYS_PATH, headers=auth_a, json=retired_upload_body)
             assert (grant_retired_resp.status_code, grant_retired_resp.json()) == (
                 409,
-                {"ok": False, "code": "grant_retired"},
+                {"device_channel": 1, "ok": False, "code": "grant_retired"},
             )
             fixtures["error_409_grant_retired.json"] = _http_fixture(
                 "PUT", routes.DAYS_PATH, retired_upload_body, grant_retired_resp
@@ -853,7 +843,7 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
             terminal_result_resp = native.post(routes.RESULT_PATH, headers=auth_a, json=terminal_result_body)
             assert (terminal_result_resp.status_code, terminal_result_resp.json()) == (
                 410,
-                {"ok": False, "code": "request_terminal"},
+                {"device_channel": 1, "ok": False, "code": "request_terminal"},
             )
             fixtures["error_410_request_terminal_result.json"] = _http_fixture(
                 "POST", routes.RESULT_PATH, terminal_result_body, terminal_result_resp
@@ -900,14 +890,14 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
             stale_body = {**late_result_body, "lease_token": wrong_lease_body["lease_token"],
                           "receipt": {**late_result_body["receipt"], "systemIdentifier": "stale-os-id"}}
             foreign_resp = native.post(routes.RESULT_PATH, headers=auth_b, json=stale_body)
-            assert (foreign_resp.status_code, foreign_resp.json()) == (404, {"ok": False, "code": "request_not_found"})
+            assert (foreign_resp.status_code, foreign_resp.json()) == (404, {"device_channel": 1, "ok": False, "code": "request_not_found"})
             stale_resp = native.post(routes.RESULT_PATH, headers=auth_a, json=stale_body)
-            assert (stale_resp.status_code, stale_resp.json()) == (410, {"ok": False, "code": "request_terminal"})
+            assert (stale_resp.status_code, stale_resp.json()) == (410, {"device_channel": 1, "ok": False, "code": "request_terminal"})
             fixtures["error_410_request_terminal_stale_lease.json"] = _http_fixture(
                 "POST", routes.RESULT_PATH, stale_body, stale_resp
             )
             late_result_resp = native.post(routes.RESULT_PATH, headers=auth_a, json=late_result_body)
-            assert (late_result_resp.status_code, late_result_resp.json()) == (200, {"state": "canceled"})
+            assert (late_result_resp.status_code, late_result_resp.json()) == (200, {"device_channel": 1, "state": "canceled"})
             fixtures["result_schedule_canceled_late.json"] = _http_fixture(
                 "POST", routes.RESULT_PATH, late_result_body, late_result_resp
             )
@@ -920,20 +910,19 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
             unavailable_resp = native.post(routes.CLAIM_PATH, headers=auth_a, json=poll_body)
             assert (unavailable_resp.status_code, unavailable_resp.json()) == (
                 503,
-                {"ok": False, "code": "instance_eligibility_unavailable"},
+                {"device_channel": 1, "ok": False, "code": "instance_eligibility_unavailable"},
             )
             fixtures["error_503_instance_eligibility_unavailable.json"] = _http_fixture(
                 "POST", routes.CLAIM_PATH, poll_body, unavailable_resp
             )
-        finally:
-            runtime.release_service_instance_lock()
 
     return fixtures
 
 
-def test_device_channel_wire_fixtures_match_real_handlers(monkeypatch, tmp_path):
+@pytest.mark.no_sqlite_template
+def test_device_channel_wire_fixtures_match_real_handlers(monkeypatch, tmp_path, serving_device_origin):
     """Checked-in wire fixtures must match what the real handlers produce byte-for-byte."""
-    generated = generate_wire_fixtures(monkeypatch, tmp_path)
+    generated = generate_wire_fixtures(monkeypatch, tmp_path, serving_device_origin)
 
     if os.environ.get(UPDATE_ENV) == "1":
         FIXTURES_DIR.mkdir(parents=True, exist_ok=True)

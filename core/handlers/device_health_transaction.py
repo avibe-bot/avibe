@@ -10,16 +10,18 @@ from core.handlers.device_schedule import _incarnation
 from core.handlers.devices import _existing_store, _live_transaction
 from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as registry, device_health_source as sources, device_request_store as queue
+from storage.device_cutover_admission import CutoverNotReady
+from storage.device_legacy_provider import serving_resolver
 from storage.device_health_consent import _HealthWriter
 from vibe.connection_settings import suspend_elapsed
 
 
 @contextmanager
-def private_writer(reg, owner, *, started, attachment=None, token=None, receipt=None):
+def private_writer(reg, owner, *, started, attachment=None, token=None, receipt=None, source=None):
     """Borrow an already live registry writer; never prepare proof under it."""
     sources.admit(reg, owner)
     expected = queue.marker_identity(_incarnation(reg))
-    store = _existing_store()
+    store = source.mobile_store() if source is not None else _existing_store()
     with ExitStack() as guard, store.transaction(exclusive=attachment is not None or receipt is not None,
             before_commit=receipt.attempting_commit if receipt else None, after_commit=receipt.committed if receipt else None) as private:
         queue.require_incarnation(private, expected)
@@ -27,9 +29,12 @@ def private_writer(reg, owner, *, started, attachment=None, token=None, receipt=
         row = registry.known_device(reg, token, now) if token is not None else None
         if row is not None:
             registry.require_pairing(row, owner)
-        w = _HealthWriter(reg, private, store, owner, now)
+        w = _HealthWriter(reg, private, store, owner, now, source=source)
         try:
             yield w
+            if source is not None and w.consumed_consent:
+                from storage.device_health_instance_repair import retire_observed
+                retire_observed(reg, owner, started, source, private=private)
         finally:
             # Even a refusal that lets native discard a kept receipt must be
             # current. The exception still rolls back both writers; never stamp it.
@@ -54,8 +59,9 @@ def private_writer(reg, owner, *, started, attachment=None, token=None, receipt=
 
 
 @contextmanager
-def live_writer(*, attachment=None, token=None, callback=False, upload=None, receipt=None, observation=None):
+def live_writer(*, attachment=None, token=None, callback=False, upload=None, receipt=None, observation=None, open_source=None):
     """Caller preflights credentials locally. Only a committed change may wake consumers."""
+    open_source = serving_resolver(open_source)
     try:
         if observation is None:
             transaction = _live_transaction(callback=True) if callback else _live_transaction()
@@ -70,9 +76,11 @@ def live_writer(*, attachment=None, token=None, callback=False, upload=None, rec
                     # A never-granted link has no reason to have a private store.
                     # Establish retirement from the registry, not a missing file.
                     sources.exact(reg, owner, row, upload.get('grant_id'), now)
-            with private_writer(reg, owner, attachment=attachment, started=started, token=token, receipt=receipt) as w:
+            from storage.device_health_retirement import paired
+            selected = {'source': paired(reg, open_source)} if open_source is not None else {}
+            with private_writer(reg, owner, attachment=attachment, started=started, token=token, receipt=receipt, **selected) as w:
                 yield w
-    except (sqlite3.Error, OSError):
+    except (sqlite3.Error, OSError, CutoverNotReady):
         raise MobileError('private_storage_unavailable', 503) from None
     except SQLAlchemyError:
         raise MobileError('registry_unavailable', 503) from None

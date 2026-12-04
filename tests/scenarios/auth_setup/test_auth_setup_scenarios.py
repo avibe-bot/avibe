@@ -54,6 +54,7 @@ from core.handlers.model_hub.service import (
 from core.show_pages import ShowPageStore
 from modules.agents.codex.agent import CodexAgent
 from tests.scenario_harness.auth_setup import AuthSetupScenarioHarness, CliCommandObservations, FakeProcess, save_direct_auth_config
+from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
 from tests.scenario_harness.core import ScenarioExpect, ScenarioRunner, ScenarioStep
 from tests.ui_server_test_helpers import _save_config, csrf_headers, remote_session_cookie
 from tests.test_desktop_local_instance import desktop_host as desktop_host
@@ -93,8 +94,28 @@ from vibe.model_hub_runtime.adapter import (
 )
 
 
+@pytest.fixture
+def _auth_channel_listener(fresh_paired_home, monkeypatch):
+    from tests.fixtures.device_serving_origin import paired_http_client
+
+    with paired_http_client(monkeypatch, V2Config.default()) as native:
+        yield native
+
+
+@pytest.fixture
+def _arrange_auth_storage(request, _isolate_vibe_remote_home):
+    # Only scenarios requesting paired storage pay for startup. Finish the real
+    # migration (including Linux's backup child) before installing auth fakes.
+    if 'fresh_paired_home' in request.fixturenames:
+        request.getfixturevalue('fresh_paired_home')
+    if '_auth_channel_listener' in request.fixturenames:
+        request.getfixturevalue('_auth_channel_listener')
+    if '_auth_released_enrollment' in request.fixturenames:
+        request.getfixturevalue('_auth_released_enrollment')
+
+
 @pytest.fixture(autouse=True)
-def _guard_native_auth_boundaries(monkeypatch, _isolate_vibe_remote_home):
+def _guard_native_auth_boundaries(monkeypatch, _arrange_auth_storage):
     """Scenario transports must be fakes, even when the suite runs on its own."""
     import subprocess
 
@@ -325,7 +346,7 @@ def test_terminal_rebind_resets_on_a_typed_yes_then_binds_the_accepted_account(b
 
 
 def test_device_health_connect_read_and_erase_closed_loop(phones, monkeypatch, capsys):
-    """AUTH-SETUP-186: signed-in owner -> caller environment -> `vibe device health`, against a linked phone.
+    """AUTH-SETUP-936: signed-in owner -> caller environment -> `vibe device health`, against a linked phone.
 
     The real authority chain (session cookie, resource-user snapshot, Agent caller environment, CLI entry
     point) drives connect, a nonempty read and erase; a caller of another instance is refused on
@@ -408,6 +429,119 @@ def test_device_health_connect_read_and_erase_closed_loop(phones, monkeypatch, c
         assert db.execute("SELECT count(*) FROM health_days").fetchone()[0] == 0
     code, after = vibe("vibe device health status", owner)
     assert after["connected"] is False and "vibe device health connect" in after["next"]
+
+
+@pytest.fixture
+def _auth_released_enrollment(instance_kind, stable_owner, tagged_device_seed, prepare_moved_device):
+    # Run the isolated tagged writer and finish guarded startup in fixture setup.
+    # Native-process and Keychain guards remain installed throughout the scenario.
+    phase = f"auth-{instance_kind}-{'subject' if stable_owner else 'email'}"
+    old = json.loads((tagged_device_seed(phase).parent / 'phone.json').read_text())
+    return old, prepare_moved_device(phase)
+
+
+@pytest.mark.parametrize("instance_kind", ["personal", "organization"])
+@pytest.mark.parametrize("stable_owner", [False, True], ids=["email-cloud", "subject-cloud"])
+def test_mobile_health_fake_device_connect_read_and_revoke_closed_loop(
+    monkeypatch, instance_kind, stable_owner, _auth_released_enrollment,
+):
+    """AUTH-SETUP-186: the represented owner adopts, reads and erases the released enrollment."""
+    from core.caller_context import caller_env_for_platform_payload
+    from core.handlers import devices
+    from core.mobile_health_contract import MobileError
+    from modules.im import MessageContext
+    from storage import resource_access_service
+    from storage.db import get_cached_sqlite_engine
+    from storage.models import agent_sessions
+    from storage.settings_service import upsert_scope
+    from tests.test_device_channel_service import candidate
+    from tests.test_device_health_cleanup import phone
+    from vibe import permissions
+    from vibe.authorization import invocation_authority
+
+    old, moved = _auth_released_enrollment
+    config = V2Config.load()
+    cloud = config.remote_access.vibe_cloud
+    assert cloud.instance_kind == instance_kind
+    state = remote_access_authorization_service.reconcile_instance_binding(instance_id=cloud.instance_id,
+                                                                           instance_kind=instance_kind)
+    assert state['ready']
+    subject, email = 'owner', 'owner@test.invalid'
+    projection = {
+        'instance': {'id': cloud.instance_id, 'name': 'Fixture', 'access_mode': 'allowlist',
+                     'organization': {'id': 'org_synthetic'} if instance_kind == 'organization' else None},
+        'access': {'owner': {'user_id': subject, 'email': None} if stable_owner else {'email': email},
+                   'entries': [{'kind': 'email', 'value': 'colleague@example.test', 'role': 'member'}]
+                              if instance_kind == 'organization' else []},
+    }
+    monkeypatch.setattr(permissions, 'get_current_permissions', lambda *_: SimpleNamespace(source='live', projection=projection))
+    cookie, viewer, did = phone(config, 'test-iphone')
+    signed = remote_access.parse_session_cookie(config, cookie)
+    assert signed is not None and signed['sub'] == viewer[1] == subject
+    actor = resource_access_service.current_resource_context(signed, is_remote=True)
+    session_id = 'ses_mobile_synthetic'
+    stamp = datetime.now(timezone.utc).isoformat()
+    with get_cached_sqlite_engine().begin() as reg:
+        scope = upsert_scope(reg, platform='avibe', scope_type='project', native_id='proj_mobile_synthetic', now=stamp)
+        reg.execute(agent_sessions.insert().values(id=session_id, scope_id=scope, agent_backend='codex',
+                    agent_variant='default', session_anchor='anchor_mobile', native_session_id='', status='active',
+                    metadata_json='{}', created_at=stamp, updated_at=stamp, last_active_at=stamp))
+    env = caller_env_for_platform_payload(
+        {'agent_session_id': session_id, 'message_metadata': resource_access_service.metadata_with_resource_user_context({}, actor)},
+        message=MessageContext(platform='avibe', channel_id=session_id, user_id=f'remote:{actor.subject}'))
+    assert env['AVIBE_SESSION_ID'] == session_id
+    assert env['AVIBE_CALLER_REMOTE'] == '1' and 'AVIBE_CALLER_RESOURCE_CONTEXT' in env
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv('AVIBE_AGENT_NAME', '伙伴')
+    store = moved.mobile_store()
+    def days():
+        with store.transaction(read_only=True) as db:
+            return [tuple(row) for row in db.execute('SELECT device_id,metric,day,item FROM health_days ORDER BY 1,2,3')]
+    before = days()
+    assert before and {r[0] for r in before} == {old['device_id']}
+    with store.transaction(read_only=True) as db:
+        row = db.execute('SELECT owner_subject FROM devices WHERE id=?', (old['device_id'],)).fetchone()
+        assert row is not None and row[0] == (subject if stable_owner else None)
+    token, challenge = candidate()
+    if not stable_owner:
+        with pytest.raises(MobileError) as denied:
+            devices.issue_paired_link(viewer, cloud.instance_id, {'challenge': challenge})
+        assert (denied.value.status, denied.value.code) == (403, 'instance_not_eligible')
+        assert days() == before
+        projection['access']['owner']['user_id'] = subject
+    code = devices.issue_paired_link(viewer, cloud.instance_id, {'challenge': challenge})['code']
+    from storage.device_cutover import open_paired_source
+    adopted = devices.redeem_link({'code': code, 'credential': token}, old['credential'], open_source=open_paired_source)
+    assert adopted['device_id'] == did
+    manifest = devices.report_manifest(token, dict(contract=1, app_version='1', os_version='1', timezone='UTC',
+                                      capabilities={'health':'available'}), open_source=open_paired_source)
+    assert manifest['grant_id'] and days() == before
+    projection['access']['owner']['email'] = 'changed@example.test'
+    with invocation_authority(cli._cli_invocation_authority()):
+        ctx = devices.invocation()
+        assert ctx.authority.is_remote and ctx.authority.subject == subject and ctx.session_id == session_id
+        assert devices.health_status(ctx)['read_allowed']
+        metrics = devices.health_read(ctx, ['steps', 'sleep', 'heart_rate', 'resting_heart_rate', 'hrv'],
+                                      start='2026-11-18', end='2026-11-18')['metrics']
+        assert metrics['steps']['items'][0]['value'] == {'count': 987654321}
+        assert metrics['sleep']['items'][0]['value']['in_bed_minutes'] is None
+        assert metrics['heart_rate']['items'][0]['value'] == {'min_bpm': 50, 'average_bpm': 72.5, 'max_bpm': 140}
+        assert metrics['resting_heart_rate']['items'][0]['value'] == {'bpm': 55}
+        assert metrics['hrv']['items'][0]['value'] == {'sdnn_ms': 42.5} and not metrics['hrv']['confirmation_required']
+        assert devices.erase_health(ctx) == {'purged': True}
+    from tests.test_mobile_health import upload_payload
+    stale_upload = dict(upload_payload(seq=22, day='2026-11-18', names=['steps']),
+                        grant_id=manifest['grant_id'], stream='recent')
+    with pytest.raises(MobileError) as retired:
+        devices.upload_health_days(token, stale_upload, open_source=open_paired_source)
+    assert (retired.value.status, retired.value.code) == (409, 'grant_retired')
+    assert days() == [] and b'987654321' not in store.path.read_bytes()
+    with store.transaction(read_only=True) as db:
+        assert not db.execute('SELECT 1 FROM devices WHERE revoked_at IS NULL').fetchone()
+        audits = [dict(row) for row in db.execute('SELECT * FROM accesses')]
+    assert any(r['operation'] == 'health.read' and r['caller'] == '伙伴' and r['session_id'] == session_id for r in audits)
+    assert '987654321' not in json.dumps(audits)
 
 
 def test_selected_cli_health_refusal_recovers_through_setup_http(monkeypatch, tmp_path):
@@ -2057,8 +2191,9 @@ def test_device_account_signout_from_verified_exchange(monkeypatch, tmp_path, ca
 
 
 
+@pytest.mark.no_sqlite_template
 @pytest.mark.parametrize('role', ['viewer', 'editor', 'member', 'owner'])
-def test_signed_account_reports_iphone_and_enrolls_then_withdraws_channel(monkeypatch, tmp_path, device_owner_permissions, role):
+def test_signed_account_reports_iphone_and_enrolls_then_withdraws_channel(monkeypatch, fresh_paired_home, device_owner_permissions, role, _auth_channel_listener):
     """Scenario: AUTH-SETUP-935. The cookie, installation report and channel registry are real."""
     import base64
     import hashlib
@@ -2068,7 +2203,10 @@ def test_signed_account_reports_iphone_and_enrolls_then_withdraws_channel(monkey
     from tests.device_channel_fixture import enable_channel
     from vibe import ui_device_channel_routes as routes
 
-    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    import subprocess
+    with pytest.raises(AssertionError, match='Real native processes and process inventory are forbidden'):
+        subprocess.run([])  # No executable even if the guard regresses.
+    assert Path(os.environ['AVIBE_HOME']) == fresh_paired_home
     enable_channel(monkeypatch)
     cfg = _save_remote_session_authorization_config('personal')
     cloud = cfg.remote_access.vibe_cloud
@@ -2079,7 +2217,7 @@ def test_signed_account_reports_iphone_and_enrolls_then_withdraws_channel(monkey
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     monkeypatch.setattr(remote_access, 'PyJWKClient', lambda _: SimpleNamespace(
         get_signing_key_from_jwt=lambda _: SimpleNamespace(key=key.public_key())))
-    page, native = app.test_client(), app.test_client()
+    page, native = app.test_client(), _auth_channel_listener
     origin = cloud.public_url
     authorize = httpx.URL(page.get('/auth/login?next=/inbox', base_url=origin).headers['Location'])
     subject = 'owner-1' if role == 'owner' else 'phone-account'
@@ -2109,24 +2247,25 @@ def test_signed_account_reports_iphone_and_enrolls_then_withdraws_channel(monkey
     challenge = base64.urlsafe_b64encode(hashlib.sha256(credential.encode()).digest()).decode().rstrip('=')
     issued = signed_post(routes.SIGNED_LINK_PATH, {'challenge': challenge})
     assert issued.status_code == 200, issued.text
-    redeemed = native.post(routes.REDEEM_PATH, base_url=origin,
+    redeemed = native.post(routes.REDEEM_PATH,
                            json={'code': issued.get_json()['code'], 'credential': credential})
     assert redeemed.status_code == 200, redeemed.text
-    assert redeemed.get_json()['device_id'] == current['id']
+    assert redeemed.json()['device_channel'] == 1 and redeemed.json()['device_id'] == current['id']
     auth = {'Authorization': 'Bearer ' + credential}
     manifest = {'contract': 1, 'app_version': '1', 'os_version': '1', 'timezone': 'UTC',
                 'capabilities': {'alarm': 'authorized'}}
     from core.handlers import devices
     monkeypatch.setattr(devices, '_existing_store', lambda: pytest.fail('manifest opened private Health storage'))
-    live = native.put(routes.MANIFEST_PATH, base_url=origin, headers=auth, json=manifest)
+    live = native.put(routes.MANIFEST_PATH, headers=auth, json=manifest)
     assert live.status_code == 200, live.text
-    recovered = live.get_json()
-    assert (recovered['device_id'], recovered['link_epoch']) == (current['id'], redeemed.get_json()['link_epoch'])
+    recovered = live.json()
+    assert recovered['device_channel'] == 1
+    assert (recovered['device_id'], recovered['link_epoch']) == (current['id'], redeemed.json()['link_epoch'])
     assert 'grant_id' not in recovered and 'history' not in recovered
-    closed = native.delete(routes.LINK_PATH, base_url=origin, headers=auth)
-    assert closed.status_code == 204 and not closed.content
-    ended = native.put(routes.MANIFEST_PATH, base_url=origin, headers=auth, json=manifest)
-    assert ended.status_code == 403 and ended.get_json()['code'] == 'link_revoked'
+    closed = native.delete(routes.LINK_PATH, headers=auth)
+    assert closed.status_code == 204 and not closed.content and closed.headers['cache-control'] == 'no-store'
+    ended = native.put(routes.MANIFEST_PATH, headers=auth, json=manifest)
+    assert ended.status_code == 403 and ended.json() == {'ok': False, 'code': 'link_revoked', 'device_channel': 1}
 
 
 def test_the_same_browser_signing_in_again_keeps_one_device_row(monkeypatch, tmp_path, device_owner_permissions):

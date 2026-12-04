@@ -1115,6 +1115,20 @@ def get_current_permissions(config: V2Config | None = None) -> PermissionsProjec
     return result
 
 
+def remembered_permissions(config: V2Config | None = None) -> PermissionsProjectionResult | None:
+    """The projection the issuer last gave this pairing, without asking it again.
+
+    For reads that show what the instance already knows. ``None`` when nothing is remembered
+    for the current pairing; never a reason to refuse, and never proof for a change.
+    """
+    try:
+        config, load_current_config = _request_config(config)
+        credentials = _runtime_credentials(config)
+        return _read_pairing_bound_cache(credentials[1], lambda: _guard_current_pairing(credentials, load_current_config))
+    except (PermissionsError, OSError, ValueError):
+        return None
+
+
 def _observe_health_owner(subject):
     # Never pre-fence a GET or let optional proof I/O change permissions availability.
     try:

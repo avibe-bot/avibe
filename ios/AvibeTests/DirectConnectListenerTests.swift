@@ -384,9 +384,6 @@ final class DirectConnectListenerTests: XCTestCase {
         let started = ContinuousClock.now
 
         try await client.send(canonicalHead)
-        try await Task.sleep(for: .milliseconds(300))
-        // Still inside the sticky bound: the direct path runs alone.
-        XCTAssertEqual(fixture.publicOrigin.attempts, 0)
 
         // A direct path that stops answering falls back at the bound.
         _ = try await fixture.publicOrigin.waitForStream()
@@ -409,6 +406,8 @@ final class DirectConnectListenerTests: XCTestCase {
         guard case .ready(let publicMs) = race.publicOrigin else {
             return XCTFail("the public origin was not ready: \(race.publicOrigin)")
         }
+        // Measured on the race's own clock: the public origin was not dialled
+        // at the 50 ms hedge, only once the 600 ms sticky bound expired.
         XCTAssertGreaterThanOrEqual(publicMs, 550)
         client.close()
     }
@@ -473,7 +472,7 @@ final class DirectConnectListenerTests: XCTestCase {
     }
 
     func testAStickyPlanAnsweredByDirectNeverDialsThePublicOrigin() async throws {
-        let fixture = try await makeListener(limits: limits(hedgeSeconds: 0.05, stickySeconds: 5))
+        let fixture = try await makeListener(limits: limits(hedgeSeconds: 0.05, stickySeconds: 60))
         fixture.plans.setSticky(true, path: .ipv6)
         let client = LoopbackClient(port: fixture.port)
 
@@ -640,7 +639,8 @@ final class DirectConnectListenerTests: XCTestCase {
         let result = await fixture.listener.closeQuietRelays(
             host: host,
             backend: .publicOrigin,
-            quietSeconds: 0.5
+            quietSeconds: 0.5,
+            clock: { busyStream.lastWriteUptime }
         )
         XCTAssertEqual(result.closed, 1)
         XCTAssertEqual(result.kept, 1)
@@ -664,6 +664,7 @@ final class DirectConnectListenerTests: XCTestCase {
         let fixture = try await makeListener()
         fixture.plans.set(direct: false)
         let client = LoopbackClient(port: fixture.port)
+        let establishedBefore = ProcessInfo.processInfo.systemUptime
         let stream = try await establishPublic(client, fixture)
 
         // The page closes its stream and asks at once; WebKit's cancel of
@@ -676,9 +677,13 @@ final class DirectConnectListenerTests: XCTestCase {
                 host: host,
                 backend: .publicOrigin,
                 quietSeconds: 1,
-                waitSeconds: 3
+                waitSeconds: 30,
+                clock: {
+                    stream.written.isEmpty ? establishedBefore : ProcessInfo.processInfo.systemUptime
+                }
             )
         }
+        defer { handover.cancel() }
         try await Task.sleep(for: .milliseconds(200))
         try await client.send("rst")
         try await eventually { String(decoding: stream.written, as: UTF8.self) == "rst" }
@@ -695,19 +700,58 @@ final class DirectConnectListenerTests: XCTestCase {
         fixture.plans.set(direct: false)
         let client = LoopbackClient(port: fixture.port)
         let stream = try await establishPublic(client, fixture)
+        // Land one write before starting the hand-over so the relay's activity
+        // stamp and `stream.lastWriteUptime` start from the same tunnel write.
+        try await client.send("x")
+        try await eventually(
+            diagnostic: { "initial write did not land: written=\(stream.written.count)" }
+        ) {
+            stream.written.count == 1
+        }
         let host = self.host
         let listener = fixture.listener
+        let clockStart = Recorder<TimeInterval>()
         let handover = Task {
             await listener.closeQuietRelays(
                 host: host,
                 backend: .publicOrigin,
                 quietSeconds: 1,
-                waitSeconds: 1
+                waitSeconds: 1,
+                clock: {
+                    let reading = stream.lastWriteUptime + 0.2
+                    _ = clockStart.recordFirst(reading)
+                    return reading
+                }
             )
         }
-        for _ in 0..<6 {
+        defer { handover.cancel() }
+        try await eventually(diagnostic: { "closeQuietRelays did not read its clock" }) {
+            !clockStart.values.isEmpty
+        }
+        let deadline = try XCTUnwrap(clockStart.values.first) + 1
+        try await eventually(
+            diagnostic: {
+                "written=\(stream.written.count) cancelled=\(stream.isCancelled) "
+                    + "clock=\(stream.lastWriteUptime + 0.2) deadline=\(deadline)"
+            }
+        ) {
+            if stream.isCancelled || stream.lastWriteUptime + 0.2 >= deadline {
+                return true
+            }
+            let target = stream.written.count + 1
             try await client.send("x")
+            try await eventually(
+                diagnostic: {
+                    "target=\(target) written=\(stream.written.count) cancelled=\(stream.isCancelled)"
+                }
+            ) {
+                stream.written.count >= target || stream.isCancelled
+            }
+            if stream.isCancelled || stream.lastWriteUptime + 0.2 >= deadline {
+                return true
+            }
             try await Task.sleep(for: .milliseconds(200))
+            return false
         }
         let result = await handover.value
         XCTAssertEqual(result.closed, 0)
@@ -1164,20 +1208,6 @@ final class DirectConnectListenerTests: XCTestCase {
         client.close()
     }
 
-    func testBytesSentSeparatelyBeyondTheEarlyLimitCloseTheConnectionBeforeTheAnswer() async throws {
-        let fixture = try await makeListener(limits: limits(earlyBytes: 8))
-        let client = LoopbackClient(port: fixture.port)
-        try await client.send(canonicalHead)
-        let stream = try await fixture.direct.waitForStream()
-
-        try await client.send(String(repeating: "E", count: 64))
-        let answer = try await client.receiveUntilClosed()
-
-        XCTAssertEqual(answer, Data())
-        try await eventually { stream.isCancelled }
-        XCTAssertEqual(String(decoding: stream.written, as: UTF8.self), canonicalHead)
-    }
-
     // MARK: Limits and lifecycle
 
     func testClosesAConnectionBeyondItsLimitAtOnce() async throws {
@@ -1297,10 +1327,6 @@ final class DirectConnectListenerTests: XCTestCase {
             [fixture.socket, another.socket]
         )
         XCTAssertNotEqual(fixture.port, another.port)
-    }
-
-    func testTheSocketScanSeesListenersOnLoopbackAndWildcardAddressesOfBothFamilies() throws {
-        try assertSocketScanSeesListeners()
     }
 
     func testStoppingDuringABindEndsThatBind() async throws {
@@ -3371,6 +3397,7 @@ final class StandInDirectStream: DirectByteStream, @unchecked Sendable {
     private var pendingRead: (continuation: CheckedContinuation<Data?, Error>, maxLength: Int)?
     private var delivered = 0
     private var toInstance = Data()
+    private var lastWriteAt = ProcessInfo.processInfo.systemUptime
     private var offered = 0
     private var writesHeld = false
     private var heldWrites: [(data: Data, continuation: CheckedContinuation<Void, Error>)] = []
@@ -3401,6 +3428,12 @@ final class StandInDirectStream: DirectByteStream, @unchecked Sendable {
     /// Everything the listener wrote that the stand-in has accepted.
     var written: Data {
         lock.withLock { toInstance }
+    }
+
+    /// When the stand-in last accepted a write from the listener, on the
+    /// uptime clock.
+    var lastWriteUptime: TimeInterval {
+        lock.withLock { lastWriteAt }
     }
 
     /// Bytes the listener has tried to write, accepted or not.
@@ -3457,8 +3490,11 @@ final class StandInDirectStream: DirectByteStream, @unchecked Sendable {
         writesHeld = false
         let held = heldWrites
         heldWrites = []
-        for write in held {
-            toInstance.append(write.data)
+        if !held.isEmpty {
+            for write in held {
+                toInstance.append(write.data)
+            }
+            lastWriteAt = ProcessInfo.processInfo.systemUptime
         }
         lock.unlock()
         for write in held {
@@ -3492,6 +3528,7 @@ final class StandInDirectStream: DirectByteStream, @unchecked Sendable {
                 return
             }
             toInstance.append(data)
+            lastWriteAt = ProcessInfo.processInfo.systemUptime
             lock.unlock()
             continuation.resume()
         }

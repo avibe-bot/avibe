@@ -1,7 +1,7 @@
 """Health command admission. Never use a scheduling witness to establish consent."""
 from __future__ import annotations
 
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from datetime import timedelta
 import os
 import sqlite3
@@ -16,6 +16,7 @@ from core.mobile_health_authority import HEALTH_AUTHORITY_REQUIRED, admitted_hea
 from core.mobile_health_contract import MobileError, day, metrics
 from storage import device_health_source as sources, device_health_data as data, device_health_retirement as retire
 from storage import device_request_store as queue, mobile_read_proof as proof
+from storage.device_cutover_admission import CutoverNotReady
 from storage.mobile_store import MobileStore, existing_mobile_store_path
 from vibe.authorization import current_invocation_authority
 from vibe.connection_settings import suspend_elapsed
@@ -35,7 +36,7 @@ def admitted(ctx):
                 raise MobileError(HEALTH_AUTHORITY_REQUIRED, 403)
         try:
             yield expected
-        except (sqlite3.Error, OSError):
+        except (sqlite3.Error, OSError, CutoverNotReady):
             raise MobileError('private_storage_unavailable', 503) from None
         except SQLAlchemyError:
             raise MobileError('registry_unavailable', 503) from None
@@ -54,7 +55,7 @@ def _session(reg, ctx):
     schedule._session(reg, ctx.session_id, ctx.authority)
 
 
-def _preflight(ctx, *, connect=False, device=None, expected=None):
+def _preflight(ctx, *, connect=False, device=None, expected=None, open_source=None):
     with config_file_lock(), devices._preflight_read() as reg:
         if expected is not None:
             _check_scope(expected, devices._scope(V2Config.load()))
@@ -75,13 +76,28 @@ def _preflight(ctx, *, connect=False, device=None, expected=None):
             if not any(r['link_state'] == 'usable' and
                        data.stored_manifest(r).get('capabilities',{}).get('health') == 'available' for r in selected):
                 raise MobileError('device_unavailable',409)
-    retire.finish_erase(intent)
-    retire.finish_withdrawal(withdrawal)
+    selection = {'open_source':open_source} if open_source is not None else {}
+    retire.finish_erase(intent, **selection)
+    retire.finish_withdrawal(withdrawal, **selection)
 
 
-def _prepare(reg, owner, *, create):
+def _prepare(reg, owner, *, create, source=None):
     sources.admit(reg, owner)  # before opening, let alone migrating, the file
     marker = schedule._incarnation(reg)
+    if source is not None:
+        store = source.existing_store()
+        if store is None:
+            if marker is not None or sources.slot(reg,owner) is not None:
+                raise MobileError('private_storage_unavailable', 503)
+            if not create:
+                return None
+            store = source.mobile_store(create=True)
+        if marker is not None:
+            with store.transaction(read_only=True) as db:
+                queue.require_incarnation(db, queue.marker_identity(marker))
+        elif create:
+            sources._set_meta(reg,schedule._QUEUE_KEY,queue.install(store),time.time())
+        return store
     path = existing_mobile_store_path()
     if path is None and (marker is not None or sources.slot(reg, owner) is not None):
         raise MobileError('private_storage_unavailable', 503)
@@ -102,21 +118,24 @@ def _prepare(reg, owner, *, create):
     return store
 
 
-def _source(reg, owner, store, now):
+def _source(reg, owner, store, now, *, source=None):
     src = sources.current(reg, owner, now)
     if store is None:
         return src
     with store.transaction() as private:
-        if not store.read_owner_settled(private, owner.subject):
+        if source is None and not store.read_owner_settled(private, owner.subject):
             raise MobileError('instance_eligibility_unavailable', 503)
         if src.grant:
             queue.require_incarnation(private, queue.marker_identity(schedule._incarnation(reg)))
             # Queue creation uses fractional seconds. The registry's integer
             # activity stamp can predate a request created in this same second.
-            data.activate(private, src.grant, src.link, time.time())
+            data.activate(private, src.grant, src.link, time.time(), source=source)
         elif src.legacy:
-            if not sources.legacy_device(reg, private, owner, src.legacy, now, allow_ended=True):
+            if not sources.legacy_device(reg, private, owner, src.legacy, now, allow_ended=True, source=source):
                 return sources.end_legacy(reg,owner,src.legacy,now)
+        elif source is not None:
+            from storage.device_health_selection import local_source
+            return local_source(reg,private,owner,src,now)
         elif src.stamp == 'initial' and store.active_device(private) is not None:
             raise MobileError('instance_eligibility_unavailable', 503, details={'reason':'legacy_owner_unproven'})
     return src
@@ -124,8 +143,9 @@ def _source(reg, owner, store, now):
 
 class LiveRead:
     """Released optimistic reducer and final private audit, without an optional schedule witness."""
-    def __init__(self, owner, src, dev, started):
-        self.owner, self.src, self.dev, self.started = owner, src, dev, started
+    def __init__(self, owner, src, dev, started, *, selection=None, open_source=None):
+        self.open_source = open_source
+        self.owner, self.src, self.dev, self.started, self.selection = owner, src, dev, started, selection
         self.source_zone = data.stored_manifest(src.link).get('timezone') if src.grant else None
         self.source_device = ((src.grant.device, src.link['display_name'] or 'iPhone') if src.grant else None)
 
@@ -135,6 +155,15 @@ class LiveRead:
             if devices._scope(V2Config.load()) != (o.instance,o.binding,o.pairing_epoch):
                 raise MobileError('instance_eligibility_unavailable', 503)
             current = sources.current(reg,o,time.time())
+            if self.selection is not None and retire.paired(reg,self.open_source) != self.selection.source:
+                raise MobileError('private_storage_unavailable',503)
+            if self.selection is not None and self.selection.history_owner is not None:
+                if self.selection.for_history(reg, o.subject, o.email) != self.selection:
+                    raise MobileError('health_read_changed', 503)
+            if self.selection is not None and current.stamp == 'initial':
+                from storage.device_health_selection import local_source
+                with self.selection.source.mobile_store().transaction(read_only=True) as db:
+                    current = local_source(reg,db,o,current,time.time())
             if current.stamp != self.src.stamp or proof._pending(reg,self.dev['id']) or proof._retired(reg,o.binding):
                 raise MobileError('instance_eligibility_unavailable', 503)
             if current.grant:
@@ -158,40 +187,120 @@ class LiveRead:
         self.check_release(db)
 
     def check_release(self, db):
-        if MobileStore.read_enrollment(db) != self.dev or not MobileStore.read_owner_settled(db,self.owner.subject):
+        if self.selection is not None:
+            from storage.device_health_selection import enrollment
+            valid = enrollment(self.selection.device(db)) == self.dev
+        else:
+            valid = MobileStore.read_enrollment(db) == self.dev and MobileStore.read_owner_settled(db,self.owner.subject)
+        if not valid:
             raise MobileError('instance_eligibility_unavailable', 503)
         self._age()
 
 
-def _read(ctx, operation, expected, *, status=False):
-    _preflight(ctx, expected=expected)
+def _read(ctx, operation, expected, *, status=False, open_source=None):
+    _preflight(ctx, expected=expected, open_source=open_source)
     def cached_read(store, admission):
         instance, pairing, binding = admission.record['scope']
         _check_scope(expected, (instance,binding,pairing))
         return operation(store,admission)
-    cached = proof.local_result(cached_read)
+    cached = proof.local_result(cached_read, open_source=open_source) if open_source is not None else proof.local_result(cached_read)
     if cached is not None:
         return cached
+    result = _live_read(ctx, operation, expected, status=status, open_source=open_source)
+    if result is None:
+        # Commit the former enrollment's exact retirement before reporting the
+        # new instance's disconnected state. A refusal inside rolls main back.
+        raise MobileError('not_connected', 409)
+    return result
+
+
+def _live_read(ctx, operation, expected, *, status, open_source):
     with devices._live_transaction() as (reg,owner,now,started):
         _check_scope(expected, (owner.instance,owner.binding,owner.pairing_epoch))
         _session(reg,ctx)
-        store = _prepare(reg,owner,create=False)
-        src = _source(reg,owner,store,now)
-        if src.grant is None and src.legacy is None:
+        source = retire.paired(reg, open_source)
+        store = _prepare(reg,owner,create=False,source=source)
+        if source is not None and not status:
+            from storage.device_health_instance_repair import retire_observed
+            retire_observed(reg, owner, started, source)
+        src = _source(reg,owner,store,time.time(),source=source)
+        if src.grant is None and src.legacy is None and not src.stamp.startswith('local:'):
             if status:
                 return {'read_allowed': True, 'connected': False, 'metrics': {}}
-            raise MobileError('not_connected', 409)
+            return None
+        selection = None
         with store.transaction(read_only=True) as db:
-            enrollment = store.read_enrollment(db)
-            if (not enrollment or (enrollment['id'],enrollment['instance_id'],enrollment['owner_subject']) !=
-                    (src.prior_mobile,owner.instance,owner.subject)):
-                raise MobileError('instance_eligibility_unavailable', 503)
-        admission = LiveRead(owner,src,enrollment,started)
+            if source is not None:
+                from storage.device_health_selection import Selection, enrollment as sealed_enrollment
+                marker = schedule._incarnation(reg)
+                selection = Selection(source, owner.instance, src.prior_mobile, grant=src.grant, subject=owner.subject,
+                                      digest=src.legacy['digest'] if src.legacy else src.local_digest,
+                                      queue_id=queue.marker_identity(marker) if marker is not None else None)
+                enrollment = sealed_enrollment(selection.device(db))
+                if not status:
+                    selection = selection.for_history(reg, owner.subject, owner.email)
+            else:
+                enrollment = store.read_enrollment(db)
+                if (not enrollment or (enrollment['id'],enrollment['instance_id'],enrollment['owner_subject']) !=
+                        (src.prior_mobile,owner.instance,owner.subject)):
+                    raise MobileError('instance_eligibility_unavailable', 503)
+        admission = LiveRead(owner,src,enrollment,started,selection=selection,open_source=open_source)
     admission.check_external()
-    return operation(store,admission)
+    return operation(selection if selection is not None else store,admission)
 
 
-def status(ctx):
+def _paired_status(ctx, expected, opener):
+    """Read only the remembered owner and the producer selected in this main snapshot."""
+    from storage.device_health_selection import APPROVED_WAITING_FOR_PHONE, Selection, local_source, unavailable
+    with config_file_lock(), devices._preflight_read() as reg:
+        _session(reg, ctx)
+        scope = devices._scope(V2Config.load())
+        _check_scope(expected, scope)
+        owner = retire.observed_owner(reg, scope)
+        if owner is None or proof._retired(reg, owner.binding):
+            raise unavailable()
+        now = time.time()
+        src = sources.current(reg, owner, now)  # includes retirement and observation fences
+        if src.prior_mobile and proof._pending(reg, src.prior_mobile):
+            raise unavailable()
+        source = retire.paired(reg, opener)
+        store = source.existing_store()
+        empty = {'read_allowed': True, 'connected': False, 'metrics': {}}
+        marker = schedule._incarnation(reg)
+        if store is None:
+            if marker is not None or src.stamp != 'initial':
+                raise MobileError('private_storage_unavailable', 503)
+            return empty
+        with closing(store.open_reader(5)) as db:
+            db.row_factory = sqlite3.Row
+            if marker is not None:
+                queue.require_incarnation(db, queue.marker_identity(marker))
+            if src.grant:
+                selected = Selection.published(source, reg, {'published_identity': src.grant.identity})
+                if selected.awaiting_application(db):
+                    return {'read_allowed': False, 'sync_state': 'unknown',
+                            'diagnostic': {'code': APPROVED_WAITING_FOR_PHONE}}
+            else:
+                if src.legacy:
+                    if sources.legacy_device(reg, db, owner, src.legacy, now, allow_ended=True, source=source) is None:
+                        return empty
+                    sources._association(reg, owner, src.legacy['account'], src.legacy['device'], src.prior_mobile)
+                else:
+                    src = local_source(reg, db, owner, src, now)
+                    if not src.local_digest:
+                        return empty
+                selected = Selection(source, owner.instance, src.prior_mobile, subject=owner.subject,
+                                     digest=src.legacy['digest'] if src.legacy else src.local_digest)
+            row = selected.device(db)
+            result = store._status_snapshot(db, row)
+            if src.grant:
+                result['device'].update(id=src.grant.device, name=src.link['display_name'] or 'iPhone')
+            elif src.legacy:
+                result['device']['id'] = src.legacy['device']
+            return {'read_allowed': True, **result}
+
+
+def status(ctx, *, open_source=None):
     def snapshot(store, admission):
         result = store.status(proof=admission)
         if admission.source_device:
@@ -200,6 +309,8 @@ def status(ctx):
         return {'read_allowed': True, **result}
     try:
         with admitted(ctx) as expected:
+            if open_source is not None:
+                return _paired_status(ctx, expected, open_source)
             return _read(ctx,snapshot,expected,status=True)
     except MobileError as error:
         if error.code not in {'instance_eligibility_unavailable','instance_not_eligible','registry_unavailable','private_storage_unavailable',
@@ -211,7 +322,7 @@ def status(ctx):
         return {'read_allowed':False,'sync_state':'unknown','diagnostic':diagnostic}
 
 
-def read(ctx,names,*,period=None,start=None,end=None,by=None,max_age=None):
+def read(ctx,names,*,period=None,start=None,end=None,by=None,max_age=None,open_source=None):
     def window(today):
         if start is not None or end is not None:
             if period or not start or not end or day(start) > day(end):
@@ -225,25 +336,26 @@ def read(ctx,names,*,period=None,start=None,end=None,by=None,max_age=None):
     with admitted(ctx) as expected:
         names = metrics(names)
         return _read(ctx, lambda store, admission: store.read(names,None,None,caller=_caller(),session_id=ctx.session_id,
-                     by=by,max_age=max_age,proof=admission,window=window), expected)
+                     by=by,max_age=max_age,proof=admission,window=window), expected, open_source=open_source)
 
 
-def disconnect(ctx, *, device=None):
+def disconnect(ctx, *, device=None, open_source=None):
     with admitted(ctx) as expected:
         with retire.writer() as reg:
             _session(reg,ctx)
             scope = devices._scope(V2Config.load())
             _check_scope(expected, scope)
             owner = retire.observed_owner(reg,scope)
-            result = retire.withdraw(reg,owner,scope=scope,device=device,session=ctx.session_id,caller=_caller())
+            result = retire.withdraw(reg,owner,scope=scope,device=device,session=ctx.session_id,caller=_caller(),
+                                     open_source=open_source)
             obligation = retire.pending_withdrawal(reg) if 'reason' not in result else None
-        retire.finish_withdrawal(obligation)
+        retire.finish_withdrawal(obligation, **({'open_source':open_source} if open_source is not None else {}))
     if result.get('reason') != 'not_source':
         tx.changed()
     return result
 
 
-def erase(ctx, *, device=None):
+def erase(ctx, *, device=None, open_source=None):
     with admitted(ctx) as expected:
         if device is not None:
             raise MobileError('invalid_payload')
@@ -251,7 +363,7 @@ def erase(ctx, *, device=None):
             _session(reg,ctx)
             if expected is not None:
                 _check_scope(expected, devices._scope(V2Config.load()))
-            intent = retire.begin_erase(reg,caller=_caller(),session=ctx.session_id)
-        retire.finish_erase(intent)
+            intent = retire.begin_erase(reg,caller=_caller(),session=ctx.session_id,source=retire.paired(reg,open_source))
+        retire.finish_erase(intent, **({'open_source':open_source} if open_source is not None else {}))
     tx.changed()
     return {'purged':True}

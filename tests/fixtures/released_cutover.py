@@ -115,16 +115,36 @@ def exercise(home, role, guard=None):
         source = cut.verify_sealed_source(guard=guard)
         ack = json.loads((home/'last-ack.json').read_text())
         assert ack == {'accepted_seq':21, 'received_at':'2026-11-18T10:00:00+00:00'}
-        for path in (source.private, source.baseline/'private.sqlite3'):
-            with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True)) as db:
-                assert db.execute('SELECT device_seq FROM device_private_devices').fetchall() == [(ack['accepted_seq'],)]
-                assert db.execute('SELECT metric,synced_at FROM device_private_metric_sync').fetchall() == [('steps',ack['received_at'])]
-                days = db.execute('SELECT day,item,received_at FROM device_private_health_days ORDER BY day').fetchall()
-                assert [(d,json.loads(i)['value']) for d,i,_ in days] == [('2026-11-17',{'count':987654321}),
-                                                                           ('2026-11-18',{'count':21})]
-                assert days[-1][2] == ack['received_at']
-                assert not db.execute("SELECT 1 FROM device_private_accesses WHERE caller='spill'").fetchone()
+        with closing(sqlite3.connect(source.private.as_uri()+'?mode=ro', uri=True)) as db:
+            assert db.execute('SELECT device_seq FROM device_private_devices').fetchall() == [(ack['accepted_seq'],)]
+            assert db.execute('SELECT metric,synced_at FROM device_private_metric_sync').fetchall() == [('steps',ack['received_at'])]
+            days = db.execute('SELECT day,item,received_at FROM device_private_health_days ORDER BY day').fetchall()
+            assert [(d,json.loads(i)['value']) for d,i,_ in days] == [('2026-11-17',{'count':987654321}),
+                                                                       ('2026-11-18',{'count':21})]
+            assert days[-1][2] == ack['received_at']
+            assert not db.execute("SELECT 1 FROM device_private_accesses WHERE caller='spill'").fetchone()
         return
+    if role in ('v1-control-read', 'v1-off-read'):
+        if role == 'v1-off-read':
+            from core import device_channel_release
+            assert not device_channel_release.SHIPS_V1
+        # Both copies receive the same released receipt instant; no calendar,
+        # audit or freshness difference can be explained by elapsed test time.
+        store = mobile_store.MobileStore(existing_only=True)
+        with store.transaction(read_only=True) as db:
+            mobile_store._now = lambda stamp=db.execute('SELECT last_seen FROM devices').fetchone()[0]: stamp
+            before = db.execute("SELECT count(*) FROM accesses WHERE operation='health.read'").fetchone()[0]
+        status = store.status()
+        calendar = store.calendar_today().isoformat()
+        result = store.read(['steps'],'2026-11-18','2026-11-18',caller='compatibility-test')
+        assert status['connected'] and result['metrics']['steps']['items'][0]['value'] == {'count':987654321}
+        with store.transaction(read_only=True) as db:
+            audit = list(map(tuple,db.execute("SELECT at,caller,metrics,from_day,to_day,device_id,grouping FROM accesses "
+                                               "WHERE operation='health.read' ORDER BY id")))
+        assert len(audit) == before+1
+        (home/'observed.json').write_text(json.dumps([status,calendar,result,audit]))
+        return
+
     if role in ('v1-producer', 'v1-upgrade'):
         from tests.test_mobile_health import device_for, pair_device, upload_payload
         if role == 'v1-producer':
@@ -147,23 +167,27 @@ def exercise(home, role, guard=None):
         from storage import device_cutover as cut
         from tests.fixtures.cutover_admission import seal_main
         if role == 'pair-copy-prepare':
-            mobile_store.MobileStore()
+            assert mobile_store.mobile_store_path().is_file()
             seal_main(guard, stamp=False)
             return
         if role == 'pair-copy-interrupt':
-            connect = cut._connect
-            class MidCopy(sqlite3.Connection):
-                def backup(self, dest):
-                    super().backup(dest, pages=1, progress=lambda *_: os._exit(73))
-            def interrupted(path, mode):
-                if path == mobile_store.mobile_store_path() and mode == 'ro':
-                    return sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, factory=MidCopy)
-                return connect(path, mode)
-            cut._connect = interrupted
+            from storage import device_evidence_slice as fmt
+            original = fmt.extract
+            def interrupted(role, *args):
+                result = original(role, *args)
+                if role == 'private':
+                    os._exit(73)
+                return result
+            fmt.extract = interrupted
         elif role == 'pair-copy-published':
-            cut._verify_pair = lambda *_: os._exit(74)
+            from storage import mobile_store_file
+            rename = mobile_store_file.rename_exclusive
+            def crash_after_rename(stage, path):
+                rename(stage, path)
+                os._exit(74)
+            mobile_store_file.rename_exclusive = crash_after_rename
         elif role == 'pair-copy-resume':
-            cut._backup = lambda *_: sys.exit('re-copied a published pair')
+            cut._capture = lambda *_: sys.exit('rebuilt a published slice')
         else:
             raise AssertionError(role)
         cut.verify_sealed_source(guard=guard)
@@ -174,7 +198,12 @@ def exercise(home, role, guard=None):
         assert not runtime.current_process_owns_service_instance()
         with closing(sqlite3.connect(paths.get_sqlite_state_path().as_uri()+'?mode=ro', uri=True)) as db:
             db.execute('BEGIN')
-            sqlite3.connect = lambda *a, **k: sys.exit('resolver opened SQLite')
+            connect = sqlite3.connect
+            private = mobile_store.mobile_store_path().as_uri() + '?mode=ro'
+            def private_reader(filename, *args, **kw):
+                assert filename == private and kw['uri'], 'resolver opened outside the witnessed private reader'
+                return connect(filename, *args, **kw)
+            sqlite3.connect = private_reader
             source = cut.open_paired_source(db)
             assert (source.existing_store() is None) == (source.private is None)
         return
@@ -223,10 +252,10 @@ def exercise(home, role, guard=None):
         if role == 'empty':
             assert source.private is None and not (source.baseline / 'private.sqlite3').exists()
             return
-        with closing(sqlite3.connect(source.baseline / 'main.sqlite3')) as reg:
+        with closing(sqlite3.connect(source.main)) as reg:
             assert reg.execute("SELECT claim_state FROM device_sealed_system_schedule_attempts "
                                "WHERE operation_id='sample'").fetchone() == ('claimed',)
-        with closing(sqlite3.connect(source.baseline / 'private.sqlite3')) as db:
+        with closing(sqlite3.connect(source.private)) as db:
             assert db.execute('SELECT device_seq FROM device_private_devices WHERE revoked_at IS NULL').fetchone() == (21,)
         from tests.test_mobile_health import upload_payload
         store = source.mobile_store()
@@ -304,11 +333,11 @@ def exercise(home, role, guard=None):
 
     if role == 'waiter':
         from core.handlers import mobile_health
-        from vibe import cli, cli_mobile
+        from tests.fixtures import retired_mobile_cli as cli_mobile
         # Replace the clock's sleep, not request creation, polling or finalization.
         import time
         mobile_health.time = SimpleNamespace(monotonic=time.monotonic, sleep=lambda _: checkpoint('waiting'))
-        args = cli.build_parser().parse_args(['mobile','health','read','--metric','steps','--from','2026-11-17',
+        args = cli_mobile.parse(['mobile','health','read','--metric','steps','--from','2026-11-17',
             '--to','2026-11-19','--refresh','--wait','120','--no-callback'])
         try:
             cli_mobile.execute(args)

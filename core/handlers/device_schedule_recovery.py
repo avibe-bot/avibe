@@ -16,6 +16,7 @@ from core.handlers.device_schedule_admission import TargetVeto
 from core.handlers.mobile_health import LiveOwnerUnavailable
 from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as links, device_request_store as queue
+from storage.device_legacy_provider import serving_resolver
 from storage.db import get_cached_sqlite_engine
 from storage.lock import probe_lock_holder
 from storage.mobile_store import MobileStore, existing_mobile_store_path, mobile_store_path, open_mobile_reader
@@ -51,14 +52,17 @@ def _epoch_status(registry, target, now):
 
 
 @contextmanager
-def _writers():
+def _writers(*, open_source=None):
+    open_source = serving_resolver(open_source)
     with get_cached_sqlite_engine().begin() as registry:
         registry.exec_driver_sql('BEGIN IMMEDIATE')
         marker = service._incarnation(registry)
         if marker is None:
             yield registry, None
         else:
-            with MobileStore(existing_only=True).transaction() as private:
+            from storage.device_health_retirement import paired
+            store = paired(registry,open_source).mobile_store() if open_source is not None else MobileStore(existing_only=True)
+            with store.transaction() as private:
                 queue.require_incarnation(private, json.loads(marker))
                 yield registry, private
 
@@ -77,10 +81,10 @@ def _family_due(private, epoch, horizon, now, health, grant_id):
     return min(horizon, deadline) if deadline is not None else horizon
 
 
-def _maintain(_wake_hint):
+def _maintain(_wake_hint, *, open_source=None):
     """Collect disposed history. Schedule each retirement separately from the inventory scan."""
     ready, retirement = [], []
-    with _writers() as (registry, private):
+    with _writers(**({'open_source':open_source} if open_source is not None else {})) as (registry, private):
         if private is None:
             return ready
         now = time.time()
@@ -97,7 +101,7 @@ def _maintain(_wake_hint):
         from storage import device_health_retirement as retire
         retire.end_idle(hint)
         epoch = hint['epoch']
-        with _writers() as (registry, private):
+        with _writers(**({'open_source':open_source} if open_source is not None else {})) as (registry, private):
             if private is not None:
                 target = private.execute('SELECT * FROM channel_epochs WHERE epoch=?', (epoch,)).fetchone()
                 now = time.time()  # after both writers, not when the hint was computed
@@ -106,16 +110,23 @@ def _maintain(_wake_hint):
     return ready
 
 
-def next_wake(now, *, defer_cleanup=False, source=None):
+def next_wake(now, *, defer_cleanup=False, source=None, open_source=None):
     """Read only scheduling metadata. An absent store or pre-channel schema needs no job."""
+    open_source = serving_resolver(open_source)
     from storage import device_health_retirement as retire
     with get_cached_sqlite_engine().connect() as registry:
+        if open_source is not None:
+            registry.exec_driver_sql('BEGIN')
         if (retire.pending(registry) is not None or retire.pending_withdrawal(registry) is not None
                 or (not defer_cleanup and retire.cleanup_due(registry))):
             return now
         marker = service._incarnation(registry)
         if marker is None:
             return None
+        if open_source is not None:
+            source = retire.paired(registry,open_source)
+            with source.mobile_store().transaction(read_only=True) as db:
+                return _queue_wake(registry,db,marker,now)
     path = existing_mobile_store_path(source=source) if source is not None else mobile_store_path()
     if path is None:
         raise MobileError('private_storage_unavailable', 503)
@@ -130,15 +141,19 @@ def next_wake(now, *, defer_cleanup=False, source=None):
         if marker is None:
             return None
         db.row_factory = sqlite3.Row
-        queue.require_incarnation(db, json.loads(marker))
-        gc = queue.collection_due(db)
-        deadlines = [] if gc is None else [gc]
-        for target in db.execute('SELECT * FROM channel_epochs'):
-            retired, horizon, grant = _epoch_status(registry, target, now)
-            if retired:
-                return now
-            if retired is False:
-                deadlines.append(_link_due(db, target['epoch'], horizon, now, grant))
+        return _queue_wake(registry,db,marker,now)
+
+
+def _queue_wake(registry, db, marker, now):
+    queue.require_incarnation(db,queue.marker_identity(marker))
+    gc = queue.collection_due(db)
+    deadlines = [] if gc is None else [gc]
+    for target in db.execute('SELECT * FROM channel_epochs'):
+        retired, horizon, grant = _epoch_status(registry, target, now)
+        if retired:
+            return now
+        if retired is False:
+            deadlines.append(_link_due(db, target['epoch'], horizon, now, grant))
     return min(deadlines, default=None)
 
 
@@ -164,10 +179,10 @@ def _target(db, owner, now, hint):
 
 
 @contextmanager
-def _release_family(caller, hint, *, callback=False):
+def _release_family(caller, hint, *, callback=False, open_source=None, release_schedule=None):
     if hint['health']:
         from core.handlers.device_health_transaction import live_writer
-        with live_writer(callback=callback) as w:
+        with live_writer(callback=callback, **({'open_source':open_source} if open_source is not None else {})) as w:
             row = _target(w.reg, w.owner, w.now, hint)
             if row is not None:
                 w.service_link = row
@@ -179,12 +194,14 @@ def _release_family(caller, hint, *, callback=False):
                     raise
             yield w.reg, w.private, w.owner, w.now, row
     else:
-        with service._release(ctx=caller, existing_queue=True, callback=callback) as (db, private, owner, now, _):
+        if open_source is not None and release_schedule is None:
+            raise MobileError('private_storage_unavailable',503)  # never switch to a released queue
+        with (release_schedule or service._release)(ctx=caller, existing_queue=True, callback=callback) as (db, private, owner, now, _):
             yield db, private, owner, now, _target(db, owner, now, hint)
 
 
-def _scan_link(caller, hint):
-    with _release_family(caller, hint) as (db, private, owner, now, row):
+def _scan_link(caller, hint, **selection):
+    with _release_family(caller, hint, **selection) as (db, private, owner, now, row):
         if row is None:
             return []
         expired = queue.expire(private, service._target(row), now, schedule_only=not hint['health'], health_only=hint['health'])
@@ -239,10 +256,10 @@ class _DispatchDeferred(Exception):
     """Roll back a staged private claim when the destination cannot yet accept a Run."""
 
 
-def _dispatch(store, caller, hint, rid):
+def _dispatch(store, caller, hint, rid, **selection):
     from core.scheduled_tasks import UnresolvableSessionTarget, enqueue_session_callback
 
-    with _release_family(caller, hint, callback=True) as (db, private, owner, now, row):
+    with _release_family(caller, hint, callback=True, **selection) as (db, private, owner, now, row):
         if row is None:
             return False
         req = _request(private, owner, hint, rid)
@@ -280,7 +297,7 @@ def _dispatch(store, caller, hint, rid):
             raise _DispatchDeferred()
     # This private commit must observe the earlier *committed* registry Run, not a
     # staged enqueue. Leave a claimed obligation if the intervening release fails.
-    with _release_family(caller, hint) as (db, private, owner, now, row):
+    with _release_family(caller, hint, **selection) as (db, private, owner, now, row):
         if row is None:
             return False
         req = _request(private, owner, hint, rid)
@@ -289,31 +306,47 @@ def _dispatch(store, caller, hint, rid):
     return True
 
 
-def recover(request_store):
+def recover_paired(request_store):
+    """Service entry: resolve the paired store again in each operation's registry transaction."""
+    from functools import partial
+    from storage.device_cutover import open_paired_source
+
+    return recover(request_store, open_source=open_paired_source,
+                   release_schedule=partial(service._release, open_source=open_paired_source))
+
+
+def recover(request_store, *, open_source=None, release_schedule=None):
+    if open_source is None:
+        open_source = serving_resolver()
+        if open_source is not None and release_schedule is None:
+            from functools import partial
+            release_schedule = partial(service._release, open_source=open_source)
+    storage = {'open_source':open_source} if open_source is not None else {}
+    selection = {**storage,'release_schedule':release_schedule} if storage else {}
     from storage import device_health_retirement as retire
     with get_cached_sqlite_engine().connect() as reg:
         pending = retire.pending(reg)
         withdrawal = retire.pending_withdrawal(reg)
     health_unavailable = False
     try:
-        retire.finish_erase(pending)
-        retire.finish_withdrawal(withdrawal)
+        retire.finish_erase(pending, **storage)
+        retire.finish_withdrawal(withdrawal, **storage)
     except MobileError:
         # The Health decision stays fenced. Scheduling proves its own queue
         # incarnation below; a Health-only file mismatch is not its refusal.
         health_unavailable = True
-    deferred = False if health_unavailable else retire.finish_cleanup()
+    deferred = False if health_unavailable else retire.finish_cleanup(**storage)
     now = time.time()
-    due = next_wake(now)
+    due = next_wake(now, **storage)
     if due is None or due > now:
         return due, False
     caller = service.Invocation(None, instance_owner_context())
     delivered = False
-    for hint in _maintain(now):
+    for hint in _maintain(now, **storage):
         if hint['health'] and health_unavailable:
             continue
         try:
-            ready = _scan_link(caller, hint)
+            ready = _scan_link(caller, hint, **selection)
         except LiveOwnerUnavailable:
             health_unavailable = True
             continue
@@ -322,7 +355,7 @@ def recover(request_store):
         count = 0
         for rid in ready:
             try:
-                if _dispatch(request_store, caller, hint, rid):
+                if _dispatch(request_store, caller, hint, rid, **selection):
                     delivered = True
                     count += 1
             except LiveOwnerUnavailable:
@@ -337,5 +370,5 @@ def recover(request_store):
     now = time.time()
     # An unprovable retired identity stays fenced for periodic reconciliation;
     # it does not create a tight wake loop or suppress another link's deadline.
-    due = next_wake(now, defer_cleanup=True) if deferred else next_wake(now)
+    due = next_wake(now, defer_cleanup=True, **storage) if deferred else next_wake(now, **storage)
     return (now + 5 if due is not None and due <= now else due), delivered

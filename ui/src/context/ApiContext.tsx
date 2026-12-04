@@ -14,7 +14,13 @@ import { reprobeDeviceChannelOnStreamReconnect } from '../lib/deviceLink';
 import { invalidateInFlightGets } from '../lib/inFlightGets';
 import { accessDigestChanged, isAccessDigestChange, recordAccessDigest } from '../lib/accessDigest';
 import { isAuthorizationSensitiveReadPath } from '../lib/authorizationCache';
-import { clearLocalSnapshots, forgetLocalSnapshots } from '../lib/localSnapshots';
+import {
+  clearLocalSnapshots,
+  forgetLocalSnapshots,
+  subscribeLocalSnapshotForget,
+  subscribeLocalSnapshotPrincipal,
+} from '../lib/localSnapshots';
+import { SIGN_OUT_GENERATION_KEY } from '../lib/signOutGeneration';
 import {
   type LocalStorePageRequest,
   type LocalStoreTicket,
@@ -109,6 +115,13 @@ import {
   configMutationsToPayload,
   type ConfigMutation,
 } from '../lib/configMutations';
+import type {
+  CustomAssistant,
+  TrialProgressEvent,
+  TrialResult,
+} from '../lib/customAssistants';
+
+export type { CustomAssistant, TrialProgressEvent, TrialResult };
 
 export type { InstanceCapabilities, SessionInfo };
 export type { ShowPageAccess };
@@ -1201,6 +1214,22 @@ export type ApiContextType = {
   updateVibeAgent: (name: string, payload: VibeAgentUpdatePayload) => Promise<{ ok: boolean; agent: VibeAgentFull }>;
   setDefaultVibeAgent: (name: string) => Promise<{ ok: boolean; default_agent_name: string; agent: VibeAgentBrief }>;
   removeVibeAgent: (name: string) => Promise<{ ok: boolean; code?: string; message?: string; references?: Record<string, number>; removed_agent?: string; archived_agent?: VibeAgentBrief; default_agent_name?: string | null }>;
+  listCustomAssistants: () => Promise<{ ok: boolean; assistants: CustomAssistant[] }>;
+  trialCustomAssistant: (
+    payload: { command: string; message: string },
+    options?: { onProgress?: (event: TrialProgressEvent) => void; signal?: AbortSignal },
+  ) => Promise<TrialResult>;
+  createCustomAssistant: (payload: {
+    name: string;
+    command: string;
+    trial_id: string;
+    enabled?: boolean;
+  }) => Promise<{ ok: boolean; assistant: CustomAssistant }>;
+  updateCustomAssistant: (
+    id: string,
+    payload: { name?: string; command?: string; trial_id?: string; enabled?: boolean },
+  ) => Promise<{ ok: boolean; assistant: CustomAssistant }>;
+  removeCustomAssistant: (id: string) => Promise<{ ok: boolean }>;
   listVaultSecrets: (opts?: { cache?: boolean }) => Promise<{ ok: boolean; secrets: VaultSecret[] }>;
   getVaultVmk: () => Promise<VaultVmkResult>;
   getVaultPubkey: () => Promise<{ ok: boolean; public_key: string; fingerprint: string }>;
@@ -1471,6 +1500,10 @@ export type VibeAgentBrief = {
   updated_at: string;
   /** The Bot this Agent is, if any (docs/plans/bots.md D1). Absent on older servers. */
   bot?: AgentBotSummary | null;
+  /** Saved display name for user-added ACP backends (preserves original casing). */
+  backend_display_name?: string | null;
+  /** Optional capability flags for user-added ACP backends. */
+  backend_capabilities?: { can_resume?: boolean; offers_models?: boolean } | null;
 };
 
 export type VibeAgentFull = VibeAgentBrief & {
@@ -1905,6 +1938,7 @@ function sessionDraftServerState(payload: unknown): SessionDraftServerState {
 
 const SESSION_DRAFT_WRITE_TIMEOUT_MS = 12_000;
 const SESSION_DRAFT_RECONCILE_TIMEOUT_MS = 5_000;
+const RESEAL_RECHECK_MIN_MS = 1000;
 
 // One row of the per-session ("Slack-like") inbox feed from ``GET /api/inbox``.
 // Aggregated per session at query time: ``preview_text`` is the session's latest
@@ -2347,6 +2381,7 @@ export type DesktopRemoteUpdateErrorCode =
   | 'not_desktop_managed'
   | 'no_update_available'
   | 'update_in_progress'
+  | 'update_held_by_cutover'
   | 'desktop_shell_unavailable'
   | 'confirmation_required';
 
@@ -2357,6 +2392,8 @@ export type DesktopRemoteUpdateResult =
       ok: false;
       error: Exclude<DesktopRemoteUpdateErrorCode, 'confirmation_required'>;
       message?: string;
+      update_hold?: UpdateSnapshot['update_hold'];
+      upgrade_result?: UpdateSnapshot['upgrade_result'];
     };
 
 export type UpdateInterruptionCounts = {
@@ -2379,6 +2416,7 @@ export type UpgradeResult = UpdateConfirmationRequired | {
   output: string | null;
   activation_notice?: string | null;
   restarting: boolean;
+  upgrade_result?: UpdateSnapshot['upgrade_result'];
   code?: string;
   error?: never;
 };
@@ -3099,6 +3137,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const askForDirectHandoverRef = useRef<() => void>(() => {});
   const openWorkbenchEventsRef = useRef<() => void>(() => {});
   const syncSessionDraftsRef = useRef<() => void>(() => {});
+  const recheckSealedReaderRef = useRef<() => void>(() => {});
   const stopWorkbenchEventsRef = useRef<() => void>(() => {});
   const wakeBurstStateRef = useRef<{ announcedAt: number; timer: number | null }>({
     announcedAt: -Infinity,
@@ -3428,6 +3467,79 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
   }, []);
+
+  // The reader was forgotten (sign-out, here or in another tab): what they typed
+  // and had not sent goes with them, from storage and from memory, and a request
+  // started for them answers into nothing. Another reader's drafts are accepted
+  // again once one is known. An ordinary network failure never comes here.
+  useEffect(() => {
+    let discards = 0;
+    // Sealed by another tab's sign-out and not yet confirmed gone: this tab asks
+    // again (see ``recheckReader``) until the instance names a reader or the
+    // tab is closed.
+    let sealedByOtherTab = false;
+    let checking = false;
+    let lastCheckAt = 0;
+    const discardDrafts = () => {
+      discards += 1;
+      sealedByOtherTab = false;
+      sessionDraftPersistence.discardAll();
+      sessionDraftAttachmentsCache.discardAll();
+      clearReadCache();
+    };
+    // A plain read of who the instance says the reader is. It must not go through
+    // ``readAuthSession``: that forgets a revoked reader, which tells every other
+    // tab to read again, and so on without end.
+    const recheckReader = () => {
+      if (!sealedByOtherTab || checking || Date.now() - lastCheckAt < RESEAL_RECHECK_MIN_MS) return;
+      checking = true;
+      lastCheckAt = Date.now();
+      const seen = discards;
+      void apiFetch('/api/session')
+        .then((res) => (res.ok ? res.json() : null))
+        .then((payload) => {
+          if (seen !== discards || !sealedByOtherTab || !payload) return;
+          const session = normalizeSessionInfo(payload);
+          if (session.remote && session.authenticated && session.authorization_state === 'current') {
+            sealedByOtherTab = false;
+            sessionDraftPersistence.reopen();
+            sessionDraftAttachmentsCache.reopen();
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => { checking = false; });
+    };
+    recheckSealedReaderRef.current = recheckReader;
+    const stopForget = subscribeLocalSnapshotForget(discardDrafts);
+    const stopPrincipal = subscribeLocalSnapshotPrincipal((next) => {
+      if (!next) return;
+      sessionDraftPersistence.reopen();
+      sessionDraftAttachmentsCache.reopen();
+    });
+    // Another tab signed out: it bumped the shared generation (or emptied the
+    // whole origin, which reads as a null key).
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== null && event.key !== SIGN_OUT_GENERATION_KEY) return;
+      discardDrafts();
+      sealedByOtherTab = true;
+      // An answer still out belongs to the previous event and is ignored.
+      checking = false;
+      lastCheckAt = 0;
+      recheckReader();
+    };
+    // The person coming back to this tab may have signed in again elsewhere
+    // meanwhile, which no event announces.
+    const stopReactivation = onPageReactivated(() => recheckReader());
+    window.addEventListener('storage', onStorage);
+    return () => {
+      stopForget();
+      stopPrincipal();
+      stopReactivation();
+      recheckSealedReaderRef.current = () => {};
+      window.removeEventListener('storage', onStorage);
+    };
+    // eslint-disable-next-line react-hooks-js/exhaustive-deps
+  }, [sessionDraftPersistence]);
 
   // Feed a locally-synthesized session.activity event through the SAME handler
   // set + read-cache invalidation the SSE 'session.activity' listener uses, so a
@@ -5277,7 +5389,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         { handleError: false },
       );
       if (!res.ok && !['not_desktop_managed', 'no_update_available', 'update_in_progress',
-        'desktop_shell_unavailable', 'confirmation_required'].includes(payloadJson?.error)) {
+        'update_held_by_cutover', 'desktop_shell_unavailable', 'confirmation_required'].includes(payloadJson?.error)) {
         throw new ApiError('Desktop update request failed', res.status, payloadJson?.error ?? null);
       }
       return payloadJson as DesktopRemoteUpdateResult;
@@ -5605,7 +5717,12 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return res.json();
     },
     getCachedSessionDraft: (sessionId) => sessionDraftPersistence.peek(sessionId),
-    cacheSessionDraft: (sessionId, text) => sessionDraftPersistence.cache(sessionId, text),
+    cacheSessionDraft: (sessionId, text) => {
+      // An edit made while sealed by another tab's sign-out asks whether the
+      // reader is back (at most once a second, one at a time).
+      recheckSealedReaderRef.current();
+      sessionDraftPersistence.cache(sessionId, text);
+    },
     getSessionDraft: async (sessionId) => {
       const read = sessionDraftPersistence.beginRead(sessionId);
       try {
@@ -5733,6 +5850,73 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     },
     setDefaultVibeAgent: (name) => postJson('/api/agents/default', { name }),
     removeVibeAgent: (name) => deleteJson(`/api/agents/${encodeURIComponent(name)}`),
+    listCustomAssistants: async () => {
+      const res = await apiFetch('/api/settings/assistants');
+      if (
+        res.status === 404 ||
+        res.status === 405 ||
+        res.status === 501 ||
+        res.status === 401 ||
+        res.status === 403
+      ) {
+        return { ok: false, assistants: [] };
+      }
+      if (!res.ok) {
+        throw new ApiError(
+          `Request failed: /api/settings/assistants (${res.status})`,
+          res.status,
+          null,
+        );
+      }
+      const data = (await res.json()) as {
+        ok?: boolean;
+        assistants?: CustomAssistant[];
+      } | null;
+      const valid = data?.ok === true && Array.isArray(data.assistants);
+      return {
+        ok: valid,
+        assistants: valid ? data.assistants! : [],
+      };
+    },
+    trialCustomAssistant: async (payload, options) => {
+      const { streamAssistantTrial } = await import('../lib/customAssistants');
+      return streamAssistantTrial(payload, options);
+    },
+    createCustomAssistant: async (payload) => {
+      const { mutateCustomAssistantJson } = await import('../lib/customAssistants');
+      const res = await mutateCustomAssistantJson<{ ok: boolean; assistant: CustomAssistant }>(
+        '/api/settings/assistants',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+      );
+      clearReadCache();
+      return res;
+    },
+    updateCustomAssistant: async (id, payload) => {
+      const { mutateCustomAssistantJson } = await import('../lib/customAssistants');
+      const res = await mutateCustomAssistantJson<{ ok: boolean; assistant: CustomAssistant }>(
+        `/api/settings/assistants/${encodeURIComponent(id)}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+      );
+      clearReadCache();
+      return res;
+    },
+    removeCustomAssistant: async (id) => {
+      const { mutateCustomAssistantJson } = await import('../lib/customAssistants');
+      const res = await mutateCustomAssistantJson<{ ok: boolean }>(
+        `/api/settings/assistants/${encodeURIComponent(id)}`,
+        { method: 'DELETE' },
+      );
+      clearReadCache();
+      return res;
+    },
     getVaultVmk: () => getCachedJson('/api/vault/vmk', 1500, { handleError: false }),
     listVaultSecrets: (opts) => getCachedJson('/api/vault/secrets', 1500, opts),
     getVaultPubkey: () => getCachedJson('/api/vault/pubkey', 1500),

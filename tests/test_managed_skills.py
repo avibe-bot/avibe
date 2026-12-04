@@ -7,6 +7,8 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from tests.test_mobile_health import channel_owner  # noqa: F401 (moved-home fixture)
+
 import pytest
 
 from core import managed_skills

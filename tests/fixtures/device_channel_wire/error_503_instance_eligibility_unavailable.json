@@ -10,6 +10,7 @@
   },
   "response": {
     "code": "instance_eligibility_unavailable",
+    "device_channel": 1,
     "ok": false
   },
   "status": 503

@@ -113,6 +113,9 @@ _BOTS_ROSTER_INTRO = (
     "Writing to a Bot is talking with it: your words join its conversation.\n"
     "- An **Agent** is a role (backend, model, and instructions) you can bring in whenever you need it. Each time, "
     "it is a fresh Session that knows only what you tell it, so several can work at once.\n\n"
+    "`vibe who` shows what each is doing and waiting for; look before you start or hand out work someone may be "
+    "on. Others read your line to decide whether to wait for you, so when that changes (you wait, are blocked, "
+    "change course), say so with `vibe who set '...'`.\n\n"
     "What the user entrusted to you stays yours to see through, whoever does the parts. You hold this "
     "conversation's context and the others do not, so every exchange costs some explaining and some waiting. "
     "Working together is worth it when someone else knows what you need, when parts can move at the same time, "
@@ -126,6 +129,15 @@ _PREVIOUS_AGENTS_INTRO = '### Agents\nThe table below is generated from currentl
 _BOT_RULES = '\nBot rules:\n- Message a Bot with `vibe agent run --bot <bot> --message ...`. The message joins its running Turn, or starts one if idle; add `--queue` to wait.\n- Reach a Bot only through `--bot`, never through `--agent` or `--session-id`. `--model` and `--reasoning-effort` do not apply.\n\nAgent rules:\n'
 _PREVIOUS_RULES = '\nRules:\n'
 _CONTINUE_SESSION_RULE = "only when the work should continue that same existing Session.\n"
+# Two Agent rules `vibe who`'s sentence replaced (each repeated another rule); restored to compare the other bytes.
+_FORK_SESSION_RULE = (
+    "- `--fork-session <id>` creates a new Agent Session from that explicit source Session's native backend context.\n"
+)
+_REMOVED_AGENT_RULES = (
+    "- For another Agent doing an independent trial, comparison, delegation, or specialist subtask, use "
+    "`vibe agent run --agent <agent-name> --message ...`.\n"
+    "- Use `vibe agent run --agent <agent-name> --session-id ... --message ...` " + _CONTINUE_SESSION_RULE
+)
 _PREVIOUS_CONTINUE_SESSION_RULE = (
     "only when the work should continue that same existing Session. Async callbacks return to this conversation by default.\n"
 )
@@ -687,6 +699,8 @@ def test_approved_guidance_changes_preserve_all_other_injection_bytes(monkeypatc
         assert text.count(_BOTS_ROSTER_INTRO) == text.count(_BOT_RULES) == text.count(_TYPED_MENTIONS) == 1
         text = text.replace(_BOTS_ROSTER_INTRO, _PREVIOUS_AGENTS_INTRO)
         text = text.replace(_BOT_RULES, _PREVIOUS_RULES)
+        assert text.count(_FORK_SESSION_RULE) == 1 and _CONTINUE_SESSION_RULE not in text
+        text = text.replace(_FORK_SESSION_RULE, _FORK_SESSION_RULE + _REMOVED_AGENT_RULES)
         assert text.count(_CONTINUE_SESSION_RULE) == text.count(_CALLBACK_RULES) == 1
         text = text.replace(_CONTINUE_SESSION_RULE, _PREVIOUS_CONTINUE_SESSION_RULE)
         text = text.replace(_CALLBACK_RULES, _PREVIOUS_CALLBACK_RULES)

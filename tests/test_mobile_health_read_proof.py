@@ -1,17 +1,19 @@
 """Only the service sweep can open the bounded offline read window."""
+import json
 from time import time
 from types import SimpleNamespace
 
 import pytest
 
 from config.v2_config import V2Config
-from core.handlers import mobile_health
+from core.handlers import devices, mobile_health
 from core.mobile_health_contract import MobileError
 from storage import device_health_owner_checks, device_health_registry, mobile_read_proof
 from storage.db import get_cached_sqlite_engine
-from tests.test_mobile_health import clock, mobile_http, store, upload_payload  # noqa: F401
-from tests.test_mobile_health_owner_subject import SUBJECT, counts, link_device, new_pair, subject_identity
-from tests.fixtures import retired_mobile_cli as cli_mobile
+from tests.test_device_health_cleanup import install, pair_health_install, phone  # noqa: F401
+from tests.test_device_health_consent import phones  # noqa: F401
+from tests.test_mobile_health import clock, mobile_http, upload_payload  # noqa: F401
+from storage.models import device_health_links
 from vibe import cli, permissions, runtime
 from vibe.account_session_revoke import pairing_epoch
 from vibe.binding_admission import reset_intent_path
@@ -19,27 +21,60 @@ from vibe.remote_access import device_binding
 
 
 def sweep():
-    mobile_health.maintenance_pass(None, check_eligibility=True)
+    mobile_health.maintenance_pass(None, check_eligibility=True, open_source=devices.invocation().open_source)
 
 
-def run(*args):
-    return cli_mobile.execute(cli_mobile.parse(['mobile', 'health', *args]))
+def read():
+    return devices.health_read(devices.invocation(), ['steps'], start='2026-11-18', end='2026-11-18')
+
+
+def readable():
+    try:
+        result = read()
+    except MobileError as error:
+        assert error.code in ('instance_eligibility_unavailable', 'instance_not_eligible')
+        return False
+    assert result['metrics']['steps']['items'][0]['value'] == {'count': 987654321}
+    return True
 
 
 @pytest.fixture
-def paired_service(store, mobile_http, monkeypatch):
-    _, projection = mobile_http
-    projection['access']['owner']['user_id'] = SUBJECT
-    paired, _ = new_pair(store, subject_identity())
-    store.upload(store.authenticate(paired['credential'], subject_identity()), upload_payload())
-    link_device(paired['device_id'])
+def store(prepare_moved_device):
+    return prepare_moved_device('pair').mobile_store()
+
+
+@pytest.fixture
+def paired_service(store, tagged_device_seed, monkeypatch):
+    from tests.test_device_channel_service import candidate
+
+    released = json.loads((tagged_device_seed('pair').parent / 'phone.json').read_text())
+    cfg = V2Config.load()
+    pair_health_install(cfg, monkeypatch)
+    _, viewer, target = phone(cfg, 'test-iphone')
+    token, challenge = candidate()
+    source = devices.invocation().open_source
+    admission = devices.issue_paired_link(viewer, cfg.remote_access.vibe_cloud.instance_id, {'challenge': challenge})
+    adopted = devices.redeem_link({'code': admission['code'], 'credential': token}, released['credential'], open_source=source)
+    assert adopted['device_id'] == target
+    manifest = dict(contract=1, app_version='1', os_version='1', timezone='UTC', capabilities={'health': 'available'})
+    grant = devices.report_manifest(token, manifest, open_source=source)['grant_id']
+    body = dict(upload_payload(seq=21, names=['steps']), grant_id=grant, stream='recent')
+    assert devices.upload_health_days(token, body, open_source=source)['accepted_seq'] == 21
+    projection = {'instance': {'id': 'inst_123'}, 'access': {'owner': {'email': 'owner@test.invalid', 'user_id': 'owner'}}}
+    monkeypatch.setattr(permissions, '_get_current_permissions', lambda *_: SimpleNamespace(source='live', projection=projection))
     ticks = [1000.0]
     monkeypatch.setattr(mobile_read_proof, 'suspend_elapsed', lambda: ticks[0])
-    runtime.acquire_service_instance_lock()  # autouse fixture supplies an isolated instance home
+    runtime.acquire_service_instance_lock()
     try:
-        yield ticks, projection, paired['device_id']
+        yield SimpleNamespace(ticks=ticks, projection=projection, mid=released['device_id'], target=target,
+                              viewer=viewer, token=token, manifest=manifest, epoch=adopted['link_epoch'])
     finally:
         runtime.release_service_instance_lock()
+
+
+def day_count(store):
+    with store.transaction(read_only=True) as db:
+        return db.execute('SELECT count(*) FROM health_days').fetchone()[0]
 
 
 def offline(monkeypatch):
@@ -59,21 +94,19 @@ def test_health_storage_entry_points_refuse_even_with_a_live_service_proof(store
 
     sweep()
     calls = offline(monkeypatch)
-    assert run('status')['connected'] and not calls
+    assert devices.health_status(devices.invocation())['connected'] and not calls
     from storage import remote_access_authorization_service as binding
     cloud = V2Config.load().remote_access.vibe_cloud
-    transition = binding.begin_instance_binding_transition(instance_id=cloud.instance_id, instance_kind=cloud.instance_kind)
-    assert binding.complete_instance_binding_transition(instance_id=cloud.instance_id, instance_kind=cloud.instance_kind,
-                                                       generation=transition['generation'])
+    assert binding.binding_is_ready_for_pairing(instance_id=cloud.instance_id, instance_kind=cloud.instance_kind)
     answers = []
     for role in ('owner', 'member', 'viewer'):
         account = AuthorizationContext(is_remote=True, instance_role=role, subject=role, instance_id=cloud.instance_id)
         with invocation_authority(account):
-            answers.append(run('status'))
+            answers.append(devices.health_status(devices.invocation()))
     assert answers[0]['connected'] and answers[1:] == answers[:1] * 2 and not calls
     with store.transaction(read_only=True) as db:
         previous = list(db.execute('SELECT id FROM accesses'))
-    other = AuthorizationContext(is_remote=True, instance_role='owner', subject=SUBJECT, instance_id='previous')
+    other = AuthorizationContext(is_remote=True, instance_role='owner', subject='owner', instance_id='previous')
     with invocation_authority(other):
         for operation in (
             lambda: mobile_read_proof.local_result(lambda *_: pytest.fail('entered admitted cache')),
@@ -86,16 +119,15 @@ def test_health_storage_entry_points_refuse_even_with_a_live_service_proof(store
         ):
             with pytest.raises(MobileError) as refused:
                 operation()
-            assert (refused.value.code, refused.value.status, refused.value.details) == ('health_sign_in_required', 403, None)
+            assert (refused.value.code, refused.value.status, refused.value.details) == ('health_owner_session_required', 403, None)
     with store.transaction(read_only=True) as db:
         assert list(db.execute('SELECT id FROM accesses')) == previous
         assert db.execute('SELECT count(*) FROM health_days').fetchone()[0] > 0
     assert store.status()['connected'] and not calls
 
 
-def test_cold_cli_reads_service_proof_without_network(store, paired_service, monkeypatch, record_property):
-    """The CLI has neither the service's process state nor pytest's in-process mocks."""
-    import json
+def test_cold_process_reads_service_proof_without_network(paired_service, monkeypatch, record_property):
+    """A separate client has neither the service's process state nor pytest's in-process mocks."""
     import subprocess
     import sys
     from time import perf_counter
@@ -103,58 +135,57 @@ def test_cold_cli_reads_service_proof_without_network(store, paired_service, mon
 
     monkeypatch.setattr(mobile_read_proof, 'suspend_elapsed', suspend_elapsed)
     sweep()
-    # A cold process driving the shared provider through the retired adapter (tests/fixtures/retired_mobile_cli.py).
-    program = """import sys
-from storage import mobile_store
+    program = """import json, sys
 from unittest.mock import patch
-from tests.fixtures.retired_mobile_cli import cmd_mobile, parse
-with (patch.object(mobile_store, '_now', return_value='2026-11-18T01:00:00+00:00'),
-      patch('socket.socket.connect', side_effect=AssertionError('unexpected network connection'))):
-    sys.exit(cmd_mobile(parse(sys.argv[1:])))
+from core.handlers import devices
+with patch('socket.socket.connect', side_effect=AssertionError('unexpected network connection')):
+    ctx = devices.invocation()
+    value = (devices.health_status(ctx) if sys.argv[1] == 'status' else
+             devices.health_read(ctx, ['steps'], start='2026-11-18', end='2026-11-18'))
+    print(json.dumps(value))
 """
     for op in ('status', 'read'):
         start = perf_counter()
-        result = subprocess.run([sys.executable, '-c', program, 'mobile', 'health', op],
-                                capture_output=True, check=True, text=True, timeout=10)
+        result = subprocess.run([sys.executable, '-c', program, op], capture_output=True, check=True, text=True, timeout=10)
         record_property(f'cold_{op}_seconds', round(perf_counter() - start, 3))
         payload = json.loads(result.stdout)
-        assert payload['ok'] and (payload['read_allowed'] if op == 'status' else payload['metrics'])
+        assert payload['read_allowed'] if op == 'status' else payload['metrics']['steps']['items'][0]['value'] == {'count': 987654321}
 
 
 def test_only_service_sweep_admits_local_status_and_audited_read(store, paired_service, monkeypatch):
-    ticks, _, mid = paired_service
-    run('status')  # ordinary live checks never mint
+    ticks, mid = paired_service.ticks, paired_service.mid
+    devices.health_status(devices.invocation())  # Ordinary checks never mint.
     with monkeypatch.context() as m:
         calls = offline(m)
-        assert not run('status')['read_allowed'] and len(calls) == 1
+        assert not readable() and len(calls) == 1
     sweep()
     calls = offline(monkeypatch)
     sweep()  # an outage neither revokes nor extends existing proof
     assert len(calls) == 1
     ticks[0] += 179.999
-    assert run('status')['device']['id'] == mid
-    result = run('read', '--metric', 'steps', '--from', '2026-11-18', '--to', '2026-11-18')
+    assert devices.health_status(devices.invocation())['device']['id'] == paired_service.target
+    result = read()
     assert result['metrics']['steps']['items'][0]['value'] is not None
     with store.transaction() as db:
         assert db.execute("SELECT device_id FROM accesses WHERE operation='health.read'").fetchall()[0][0] == mid
     assert len(calls) == 1
     with pytest.raises(MobileError, match='instance_eligibility_unavailable'):
-        run('read', '--refresh', '--no-callback')
+        devices.create_request(devices.invocation(), 'health.refresh', {'metrics': ['steps']})
     assert len(calls) == 2
     ticks[0] = 1180
-    assert not run('status')['read_allowed'] and len(calls) == 3
+    assert not readable() and len(calls) == 3
 
 
 @pytest.mark.parametrize('change', ['epoch', 'binding', 'reset', 'stopped', 'revoke', 'replace', 'full-intent',
                                     'owner-check', 'codes-only', 'unrelated', 'legacy-request', 'legacy-code'])
 def test_fenced_snapshot_or_live_fallback(store, paired_service, monkeypatch, change):
-    _, _, mid = paired_service
+    mid = paired_service.mid
     cfg = V2Config.load()
     sweep()
     with monkeypatch.context() as m:
-        assert run('status')['read_allowed']
+        assert readable()
         calls = offline(m)
-        assert run('status')['read_allowed'] and not calls
+        assert readable() and not calls
     if change in ('epoch', 'binding'):
         setattr(cfg.remote_access.vibe_cloud, 'instance_secret' if change == 'epoch' else 'session_secret', 'changed')
         cfg.save()
@@ -163,13 +194,17 @@ def test_fenced_snapshot_or_live_fallback(store, paired_service, monkeypatch, ch
     elif change == 'stopped':
         runtime.release_service_instance_lock()
     elif change in ('revoke', 'replace'):
-        store.revoke(device_id=mid)
+        devices.disconnect_health(devices.invocation(), device=paired_service.target)
         if change == 'replace':
-            new_pair(store, subject_identity())
-    elif change.startswith('legacy'):
+            from tests.test_device_health_service import signed_phones, connect
+            replacement, _ = signed_phones(cfg).add('replacement-phone')
+            connect(replacement, devices.invocation(), ['steps'])
+    elif change.startswith('legacy-'):
+        # Old setup debt is not a producing grant. It can neither veto the
+        # separately endorsed source nor authorize reading if its proof is gone.
         with store.transaction() as db:
             if change == 'legacy-request':
-                db.execute("UPDATE requests SET owner_subject=NULL,device_id=NULL,consent_device_id=NULL,state='queued'")
+                assert db.execute("UPDATE requests SET owner_subject=NULL,device_id=NULL,consent_device_id=NULL,state='queued'").rowcount
             else:
                 db.execute("INSERT INTO pairings(code_hash,request_id,instance_id,owner,expires_at) "
                            "VALUES('unproven','none','inst_123','legacy','2099')")
@@ -177,19 +212,29 @@ def test_fenced_snapshot_or_live_fallback(store, paired_service, monkeypatch, ch
         with get_cached_sqlite_engine().begin() as reg:
             binding = device_binding(cfg)
             if change == 'owner-check':
-                device_health_owner_checks.queue(reg, binding=binding, epoch=pairing_epoch(cfg), subject=SUBJECT,
-                                                 device='synthetic-phone', email='', now=int(time()))
+                device_health_owner_checks.queue(reg, binding=binding, epoch=pairing_epoch(cfg), subject='owner',
+                                                 device=paired_service.target, email='', now=int(time()))
             else:
                 targets = device_health_registry.queue_disconnect(
-                    reg, binding, SUBJECT, 'other' if change == 'unrelated' else 'synthetic-phone',
+                    reg, binding, 'owner', 'other' if change == 'unrelated' else paired_service.target,
                     sids=[], remove_pairing=True, codes_only=change == 'codes-only')
                 assert targets == ([] if change == 'unrelated' else [mid])
         sweep()  # cannot mint over a pending intent
-    calls = offline(monkeypatch)
-    allowed = change in ('unrelated', 'codes-only')
-    assert run('status')['read_allowed'] is allowed
-    # The reset marker refuses before network; every other ineligible case tries live.
-    assert len(calls) == (0 if allowed or change == 'reset' else 1)
+    with monkeypatch.context() as outage:
+        calls = offline(outage)
+        allowed = change in ('unrelated', 'legacy-request', 'legacy-code')
+        assert readable() is allowed
+        assert len(calls) == (0 if allowed or change == 'reset' else 1)
+        if change.startswith('legacy-'):
+            mobile_read_proof.observe(None)  # Real issuer-side veto; the retired debt is still present.
+            assert not readable() and len(calls) == 1
+    if change == 'codes-only':
+        # Codes-only work pauses endorsement, but does not revoke the phone.
+        assert not device_health_registry.finish_pending(get_cached_sqlite_engine(), [mid])
+        assert store.active_device()['id'] == mid and day_count(store) == 2
+        sweep()
+        calls = offline(monkeypatch)
+        assert readable() and not calls
 
 
 @pytest.mark.parametrize('success', [True, False])
@@ -197,20 +242,25 @@ def test_service_shares_one_schedule_refresh_and_rechecks_age_under_transaction(
     from concurrent.futures import Future, ThreadPoolExecutor
     from threading import Event
     from config.v2_config import config_file_lock
+    from storage import device_link_read_proof as links
 
-    ticks, projection, _ = paired_service
     started, joined = Event(), Event()
     calls = []
-    class ObservedFlight(Future):
-        def result(self, timeout=None):
+    result = Future.result
+
+    def waiting(future, *args, **kwargs):
+        active = links._active_flight
+        if active is not None and future is active.outcome:
             joined.set()
-            return super().result(timeout)
-    monkeypatch.setattr(mobile_read_proof, 'Future', ObservedFlight)
+        return result(future, *args, **kwargs)
+
     def lookup(_):
         calls.append(True)
         started.set()
         assert joined.wait(5)
-        return SimpleNamespace(source='live' if success else 'cache', projection=projection)
+        return SimpleNamespace(source='live' if success else 'cache', projection=paired_service.projection)
+
+    monkeypatch.setattr(Future, 'result', waiting)
     monkeypatch.setattr(permissions, 'get_current_permissions', lookup)
     with ThreadPoolExecutor(2) as pool:
         first = pool.submit(mobile_read_proof.prepare_schedule_proof)
@@ -221,15 +271,15 @@ def test_service_shares_one_schedule_refresh_and_rechecks_age_under_transaction(
     if success:
         with config_file_lock(), get_cached_sqlite_engine().begin() as reg:
             reg.exec_driver_sql('BEGIN IMMEDIATE')
-            with store.transaction() as db:
-                cfg = V2Config.load()
-                validate = mobile_read_proof.validate_schedule_proof_locked
-                assert validate(cfg, reg) is None  # A Health witness also needs the private fence.
-                ticks[0] += 179
-                proof = validate(cfg, reg, health_conn=db)
-                assert (proof.instance_id, proof.owner_subject, proof.age_seconds) == ('inst_123', SUBJECT, 179)
-                assert (proof.pairing_epoch, proof.binding) == (pairing_epoch(cfg), device_binding(cfg))
-                ticks[0] += 1
+            cfg = V2Config.load()
+            validate = mobile_read_proof.validate_schedule_proof_locked
+            paired_service.ticks[0] += 179
+            proof = validate(cfg, reg)  # The signed link, not Health, witnesses Schedule.
+            assert (proof.instance_id, proof.owner_subject, proof.age_seconds) == ('inst_123', 'owner', 179)
+            assert (proof.pairing_epoch, proof.binding) == (pairing_epoch(cfg), device_binding(cfg))
+            with store.transaction(read_only=True) as db:
+                assert validate(cfg, reg, health_conn=db) == proof
+                paired_service.ticks[0] += 1
                 assert validate(cfg, reg, health_conn=db) is None
     assert len(calls) == 1
 
@@ -241,7 +291,7 @@ def test_failed_veto_cannot_change_live_answer_or_extend_original_window(store, 
     import sys
     from contextlib import nullcontext
 
-    ticks, projection, _ = paired_service
+    ticks, projection = paired_service.ticks, paired_service.projection
     sweep()
     projection['access']['owner']['user_id'] = 'transferred'
     if failure == 'process_died':
@@ -269,16 +319,16 @@ permissions.get_current_permissions()
                 assert mobile_health.live_owner()['owner_subject'] == 'transferred'
     calls = offline(monkeypatch)
     ticks[0] += 179
-    assert run('status')['read_allowed'] and not calls  # Explicitly bounded residual risk.
+    assert readable() and not calls  # Explicitly bounded residual risk.
     ticks[0] += 1
-    assert not run('status')['read_allowed'] and len(calls) == 1
+    assert not readable() and len(calls) == 1
 
 
 @pytest.mark.parametrize('action', ['expired_check', 'full_disconnect', 'retire_binding'])
 def test_completed_local_fence_blocks_old_proof_and_delayed_sweep(store, paired_service, monkeypatch, action):
     from storage import device_registry
 
-    _, projection, mid = paired_service
+    projection, mid = paired_service.projection, paired_service.mid
     cfg = V2Config.load()
     sweep()
     def delayed(_):
@@ -288,41 +338,38 @@ def test_completed_local_fence_blocks_old_proof_and_delayed_sweep(store, paired_
             m.setattr(mobile_read_proof, 'write_atomic', no_sidecar)
             if action == 'retire_binding':
                 device_registry.retire_binding(device_binding(cfg), now=int(time()))
-                assert store.active_device()['id'] == mid and counts(store)[0] == 2
+                assert store.active_device()['id'] == mid and day_count(store) == 2
             else:
                 engine = get_cached_sqlite_engine()
                 with engine.begin() as reg:
                     if action == 'full_disconnect':
-                        targets = device_health_registry.queue_disconnect(reg, device_binding(cfg), SUBJECT,
-                                      'synthetic-phone', sids=[], remove_pairing=True)
+                        targets = device_health_registry.queue_disconnect(reg, device_binding(cfg), 'owner',
+                                      paired_service.target, sids=[], remove_pairing=True)
                         assert targets == [mid]
                     else:
                         device_health_owner_checks.queue(reg, binding=device_binding(cfg), epoch=pairing_epoch(cfg),
-                            subject=SUBJECT, device='synthetic-phone', email='', now=int(time()) - 601)
+                            subject='owner', device=paired_service.target, email='', now=int(time()) - 601)
                 if action == 'expired_check':
                     assert device_health_owner_checks.run_once(lambda: cfg)
                     assert store.active_device()['id'] == mid
                 else:
                     assert device_health_registry.finish_pending(engine, targets) is False
-                    assert store.active_device() is None and counts(store)[0] == 2
+                    assert store.active_device() is None and day_count(store) == 2
             with m.context() as missing:
                 calls = offline(missing)
-                assert not run('status')['read_allowed'] and len(calls) == 1
+                assert not readable() and len(calls) == int(action != 'retire_binding')
         return SimpleNamespace(source='live', projection=projection)
     monkeypatch.setattr(permissions, '_get_current_permissions', delayed)
     sweep()
     calls = offline(monkeypatch)
-    assert not run('status')['read_allowed'] and len(calls) == 1
+    assert not readable() and len(calls) == int(action != 'retire_binding')
 
 
 @pytest.mark.parametrize('record_veto', [True, False])
 def test_real_seal_then_refusal_does_not_extend_delayed_sweep(paired_service, monkeypatch, record_veto):
     from vibe import binding_reset as reset, binding_unbind as unbind, remote_access as remote
 
-    ticks, projection, _ = paired_service
-    cfg = V2Config.load()
-    cfg.remote_access.vibe_cloud.backend_url = 'https://avibe.bot'
-    cfg.save()
+    ticks, projection = paired_service.ticks, paired_service.projection
     monkeypatch.setattr(remote, 'stop', lambda cfg: {'ok': True})
     monkeypatch.setattr(remote, '_stop_direct_lifecycle_before_pairing_discard', lambda cfg: None)
     monkeypatch.setattr(remote, '_release_direct_lifecycle_after_refused_change', lambda *args: None)
@@ -336,34 +383,19 @@ def test_real_seal_then_refusal_does_not_extend_delayed_sweep(paired_service, mo
             if not record_veto:
                 m.setattr(mobile_read_proof, 'write_atomic', fail_write)
             op = reset.seal_unbind(reset.unbind_snapshot())
-            assert not run('status')['read_allowed']
+            assert not readable()
             assert reset.resume() == {'state': 'not_unbound', 'reason_code': 'invalid_credential', 'operation': op}
             assert not reset_intent_path().exists()
             offline(m)
-            assert run('status')['read_allowed'] is not record_veto
+            assert readable() is not record_veto
         ticks[0] += 179
         return SimpleNamespace(source='live', projection=projection)
     monkeypatch.setattr(permissions, '_get_current_permissions', delayed)
     sweep()
     calls = offline(monkeypatch)
-    assert run('status')['read_allowed'] is not record_veto
+    assert readable() is not record_veto
     ticks[0] += 1
-    assert not run('status')['read_allowed'] and len(calls) == 1 + int(record_veto)
-
-
-def test_host_devices_first_owner_lookup_vetoes_before_offline_health_projection(store, paired_service, monkeypatch):
-    from vibe import ui_server
-    _, projection, _ = paired_service
-    sweep()
-    projection['access']['owner']['user_id'] = 'transferred'
-    cfg = V2Config.load()
-    monkeypatch.setattr(ui_server, '_load_remote_access_config', lambda: cfg)
-    monkeypatch.setattr(ui_server, '_request_authorization_context', lambda: None)
-    viewer = (device_binding(cfg), SUBJECT, True, None)
-    assert ui_server._device_owner_scope(viewer) == ('inst_123', projection['access']['owner']['email'])
-    calls = offline(monkeypatch)
-    assert not ui_server._device_health_identity(viewer) and len(calls) == 1
-    assert not run('status')['read_allowed'] and len(calls) == 2
+    assert not readable() and len(calls) == 1 + int(record_veto)
 
 
 def test_preloaded_config_cannot_validate_across_pairing_rotation(store, paired_service):
@@ -382,112 +414,192 @@ def test_preloaded_config_cannot_validate_across_pairing_rotation(store, paired_
 @pytest.mark.parametrize('invalid', ['missing_subject', 'missing_attempt', 'unknown_field', 'expired'])
 def test_rejected_proof_stays_non_authorizing_across_offline_sweep(store, paired_service, monkeypatch, invalid):
     import json
-    ticks, _, _ = paired_service
+    ticks = paired_service.ticks
     sweep()
-    # Isolated in-memory slot. Exercise both consumers of old evidence (CLI
-    # and reservation), not just the schema validator in isolation.
-    slot = [mobile_read_proof._slot().copy()]
+    path = mobile_read_proof._path()
+    evidence = json.loads(path.read_text())
     if invalid.startswith('missing_'):
-        del slot[0][invalid.removeprefix('missing_')]
+        del evidence[invalid.removeprefix('missing_')]
     elif invalid == 'unknown_field':
-        slot[0]['unknown'] = True
+        evidence['unknown'] = True
     else:
         ticks[0] += 180
-    monkeypatch.setattr(mobile_read_proof, '_slot', lambda: slot[0].copy())
-    monkeypatch.setattr(mobile_read_proof, 'write_atomic', lambda _, data: slot.__setitem__(0, json.loads(data)))
+    path.write_text(json.dumps(evidence))
     with monkeypatch.context() as unavailable:
         calls = offline(unavailable)
         def denied_without_private_open():
             with monkeypatch.context() as no_private:
-                no_private.setattr(mobile_read_proof, 'MobileStore', lambda *a, **kw: pytest.fail('opened private SQLite'))
-                assert not run('status')['read_allowed']
+                from storage.device_health_selection import Selection
+                no_private.setattr(Selection, 'read', lambda *a, **kw: pytest.fail('read private values'))
+                assert not readable()
         denied_without_private_open()
         sweep()
-        assert 'verified' not in slot[0]
+        assert 'verified' not in mobile_read_proof._slot()
         denied_without_private_open()
         assert len(calls) == 3
     sweep()  # A fresh live observation, not the rejected record, can authorize again.
     calls = offline(monkeypatch)
-    assert run('status')['read_allowed'] and not calls
+    assert readable() and not calls
 
 
-@pytest.mark.parametrize('command', ['status', 'read'])
 @pytest.mark.parametrize('side', ['before', 'after'])
-def test_release_orders_a_real_retirement_at_final_registry_select(store, paired_service, monkeypatch, command, side):
+def test_release_orders_a_real_retirement_at_final_registry_select(store, paired_service, monkeypatch, side):
     from storage import device_registry
 
-    _, _, mid = paired_service
+    mid = paired_service.mid
     sweep()
     calls = offline(monkeypatch)
-    original = mobile_read_proof._retired
+    from storage import device_link_read_proof as links
+    original = links.base_admits
     pins = []
-    def retire_at_pin(reg, binding):
+    def retire_at_pin(reg, record):
+        binding = record['scope'][2]
         pins.append(True)
         if len(pins) == 2 and side == 'before':
             device_registry.retire_binding(binding, now=int(time()))
-        retired = original(reg, binding)  # First SELECT pins the actual SQLite read snapshot.
+        retired = original(reg, record)  # First SELECT pins the actual SQLite read snapshot.
         if len(pins) == 2 and side == 'after':
             device_registry.retire_binding(binding, now=int(time()))
         return retired
-    monkeypatch.setattr(mobile_read_proof, '_retired', retire_at_pin)
-    if side == 'before' and command == 'read':
-        with pytest.raises(MobileError, match='instance_eligibility_unavailable'):
-            run(command)
-    else:
-        result = run(command)
-        assert (result.get('read_allowed') if command == 'status' else bool(result['metrics'])) is (side == 'after')
-    assert len(pins) == 2 and len(calls) == int(side == 'before')
+    monkeypatch.setattr(links, 'base_admits', retire_at_pin)
+    assert readable() is (side == 'after')
+    # A retired binding refuses the live fallback locally, before the issuer.
+    assert len(pins) == 2 and not calls
     with store.transaction() as db:
         assert db.execute("SELECT count(*) FROM accesses WHERE operation='health.read'").fetchone()[0] == int(
-            command == 'read' and side == 'after')
-    assert store.active_device()['id'] == mid and counts(store)[0] == 2
-    assert not run('status')['read_allowed']  # Even an admitted overlapping read cannot renew the proof.
+            side == 'after')
+    assert store.active_device()['id'] == mid and day_count(store) == 2
+    assert not readable()  # Even an admitted overlapping read cannot renew the proof.
 
 
-@pytest.mark.parametrize('command', ['status', 'read'])
-@pytest.mark.parametrize('change', ['promote', 'grant', 'expired'])
-def test_final_fences_discard_staged_device_result(store, paired_service, monkeypatch, command, change):
+@pytest.mark.parametrize('side', ['before', 'after'])
+def test_status_orders_a_real_retirement_at_its_registry_snapshot(store, paired_service, monkeypatch, side):
+    from storage import device_registry, device_health_retirement
+
+    sweep()
+    calls = offline(monkeypatch)
+    original = device_health_retirement.observed_owner
+    pins = []
+
+    def retire_at_pin(reg, scope):
+        pins.append(True)
+        if side == 'before':
+            device_registry.retire_binding(scope[1], now=int(time()))
+        owner = original(reg, scope)
+        if side == 'after':
+            device_registry.retire_binding(scope[1], now=int(time()))
+        return owner
+
+    with monkeypatch.context() as interleave:
+        interleave.setattr(device_health_retirement, 'observed_owner', retire_at_pin)
+        status = devices.health_status(devices.invocation())
+        assert status['read_allowed'] is (side == 'after')
+    assert pins == [True] and not calls
+    assert not devices.health_status(devices.invocation())['read_allowed']
+    with store.transaction(read_only=True) as db:
+        assert not db.execute("SELECT 1 FROM accesses WHERE operation='health.read'").fetchone()
+    assert store.active_device()['id'] == paired_service.mid and day_count(store) == 2
+
+
+def test_status_refuses_promoted_association_without_disclosing_old_device(store, paired_service, monkeypatch):
     from storage import device_functions
 
-    ticks, _, mid = paired_service
+    sweep()
+    calls = offline(monkeypatch)
+    assert devices.health_status(devices.invocation())['device']['id'] == paired_service.target
+    with get_cached_sqlite_engine().begin() as reg:
+        sid = reg.exec_driver_sql('SELECT issuer_sid FROM device_health_links WHERE mobile_id=?', (paired_service.mid,)).scalar_one()
+        device_functions.promote(reg, device_binding(V2Config.load()), 'owner', paired_service.target, 'new-phone', sid)
+    result = devices.health_status(devices.invocation())
+    assert not result['read_allowed'] and 'device' not in result and not calls
+    with store.transaction(read_only=True) as db:
+        assert not db.execute("SELECT 1 FROM accesses WHERE operation='health.read'").fetchone()
+
+
+@pytest.mark.parametrize('change', ['promote', 'grant', 'expired'])
+def test_final_fences_discard_staged_device_result(store, paired_service, monkeypatch, change):
+    from storage import device_functions
+
+    ticks = paired_service.ticks
+    if change == 'grant':
+        from tests.test_device_health_consent import Phone
+        from vibe.authorization import AuthorizationContext
+        ctx = AuthorizationContext(is_remote=True, subject='owner', instance_role='owner', instance_id='inst_123', instance_kind='personal')
+        producer = Phone(paired_service.viewer, paired_service.target, ctx, token=paired_service.token, epoch=paired_service.epoch, paired=True)
+        claim = producer.claim(producer.enqueue())
+        approval = producer.approve(claim, ['sleep'])
+    elif change == 'promote':
+        with get_cached_sqlite_engine().connect() as reg:
+            issuer_sid, = reg.exec_driver_sql('SELECT issuer_sid FROM device_health_links WHERE mobile_id=?', (paired_service.mid,)).one()
+    live_permissions = permissions.get_current_permissions
     sweep()
     calls = offline(monkeypatch)
     original = mobile_read_proof.ReadAdmission.check_external
-    checks = []
+    checks, published = [], []
     def between_snapshots(proof):
         checks.append(True)
         if len(checks) == 2 and change == 'promote':
             with get_cached_sqlite_engine().begin() as reg:
-                device_functions.promote(reg, device_binding(V2Config.load()), SUBJECT, 'synthetic-phone', 'new-phone', 'sid')
+                device_functions.promote(reg, device_binding(V2Config.load()), 'owner', paired_service.target, 'new-phone', issuer_sid)
+                assert reg.exec_driver_sql('SELECT device_id FROM device_health_links WHERE mobile_id=?', (paired_service.mid,)).scalar_one() == 'new-phone'
         original(proof)
         if len(checks) == 2:
             if change == 'expired':
                 ticks[0] += 180
             elif change == 'grant':
-                from core.mobile_health_contract import METRICS
-                from tests.test_mobile_health import heart_manifest
-                identity = subject_identity()
-                with store.transaction() as db:
-                    setup = db.execute("SELECT id FROM requests WHERE operation='health.connect'").fetchone()[0]
-                store.cancel_request(setup)
-                expansion, _ = store.create_request('health.connect', identity, names=['hrv'])
-                code = store.issue_pairing(expansion['id'], identity)
-                store.manifest(store.active_device(), heart_manifest(list(METRICS), pairing_code=code['pairing_code'],
-                                                                      request_id=expansion['id']))
+                with monkeypatch.context() as writer:
+                    # Only the separate consent operation reaches its live issuer.
+                    writer.setattr(permissions, 'get_current_permissions', live_permissions)
+                    published.append(producer.consume(claim, ['sleep'], approval))
     monkeypatch.setattr(mobile_read_proof.ReadAdmission, 'check_external', between_snapshots)
-    if command == 'status':
-        assert not run(command)['read_allowed']
-    else:
-        with pytest.raises(MobileError, match='instance_eligibility_unavailable'):
-            run(command)
-    assert len(checks) == 2 and len(calls) == 1
+    with pytest.raises(MobileError, match='instance_eligibility_unavailable'):
+        read()
+    # Publishing a new grant also commits private work. After the pinned final
+    # check the reducer detects that write; its retry must reject the old grant.
+    assert len(checks) == (3 if change == 'grant' else 2) and len(calls) == 1
+    if change == 'grant':
+        assert len(published) == 1 and published[0]
     with store.transaction() as db:
         assert not db.execute("SELECT 1 FROM accesses WHERE operation='health.read'").fetchone()
 
 
-@pytest.mark.parametrize('command', ['status', 'read'])
 @pytest.mark.parametrize('writes', [1, 2, 3])
-def test_benign_commits_restage_under_same_proof_with_bounded_retries(store, paired_service, monkeypatch, command, writes):
+def test_status_uses_one_private_snapshot_across_benign_commits(store, paired_service, monkeypatch, writes):
+    import sqlite3
+    sweep()
+    calls = offline(monkeypatch)
+    # A competing polling write may commit (WAL) or have to retry once the
+    # snapshot closes. Neither case makes status combine old and new state.
+    original = type(store)._status_snapshot
+    attempts, blocked = [], []
+
+    def heartbeat(n):
+        with store.transaction(timeout=0) as writer:
+            writer.execute('UPDATE devices SET polling_until=? WHERE id=?', (f'2099-01-0{n+1}', paired_service.mid))
+
+    def concurrent(db, row):
+        for n in range(writes):
+            attempts.append(n)
+            try:
+                heartbeat(n)
+            except sqlite3.OperationalError as error:
+                assert 'locked' in str(error)
+                blocked.append(n)
+        return original(db, row)
+    with monkeypatch.context() as change:
+        change.setattr(type(store), '_status_snapshot', staticmethod(concurrent))
+        status = devices.health_status(devices.invocation())
+        assert status['read_allowed'] and not status['live']
+    assert attempts == list(range(writes)) and not calls
+    for n in blocked:
+        heartbeat(n)
+    assert devices.health_status(devices.invocation())['live'] and not calls
+    with store.transaction(read_only=True) as db:
+        assert not db.execute("SELECT 1 FROM accesses WHERE operation='health.read'").fetchone()
+
+
+@pytest.mark.parametrize('writes', [1, 2, 3])
+def test_benign_commits_restage_under_same_proof_with_bounded_retries(store, paired_service, monkeypatch, writes):
     sweep()
     calls = offline(monkeypatch)
     original = mobile_read_proof.ReadAdmission.check_external
@@ -499,26 +611,22 @@ def test_benign_commits_restage_under_same_proof_with_bounded_retries(store, pai
             with store.transaction() as db:
                 db.execute('UPDATE devices SET polling_until=?', (f'2099-01-0{len(attempts)}',))
     monkeypatch.setattr(mobile_read_proof.ReadAdmission, 'check_external', between_snapshots)
-    if writes == 3 and command == 'read':
-        with pytest.raises(MobileError, match='instance_eligibility_unavailable'):
-            run(command)
-    else:
-        result = run(command)
-        if command == 'status':
-            assert result['read_allowed'] is (writes < 3)
-            if writes < 3:
-                assert result['live']  # Restaged after the polling update.
-        else:
-            assert result['metrics']
+    assert readable() is (writes < 3)
     assert len(set(attempts)) == 1 and len(attempts) == 2 * min(writes + 1, 3)
     assert len(calls) == int(writes == 3)
     with store.transaction() as db:
         assert db.execute("SELECT count(*) FROM accesses WHERE operation='health.read'").fetchone()[0] == int(
-            command == 'read' and writes < 3)
+            writes < 3)
 
 
 def test_retry_recomputes_the_relative_calendar_before_audit(store, paired_service, monkeypatch):
+    from storage import mobile_store
+
+    devices.report_manifest(paired_service.token, {**paired_service.manifest, 'timezone': 'Pacific/Honolulu'},
+                            open_source=devices.invocation().open_source)
     sweep()
+    now = ['2026-11-18T09:59:59+00:00']  # 23:59:59 on the phone.
+    monkeypatch.setattr(mobile_store, '_now', lambda: now[0])
     calls = offline(monkeypatch)
     original = mobile_read_proof.ReadAdmission.check_external
     checks = []
@@ -527,32 +635,45 @@ def test_retry_recomputes_the_relative_calendar_before_audit(store, paired_servi
         checks.append(True)
         if len(checks) == 2:
             with store.transaction() as db:
-                db.execute('UPDATE devices SET manifest=?', ('{"timezone":"Pacific/Honolulu"}',))
+                db.execute('UPDATE devices SET polling_until=?', ('2099',))
+            now[0] = '2026-11-18T10:00:00+00:00'  # The retry crosses local midnight.
     monkeypatch.setattr(mobile_read_proof.ReadAdmission, 'check_external', change_calendar)
-    assert run('read')['metrics'] and len(checks) == 4 and not calls
+    assert devices.health_read(devices.invocation(), ['steps'], period='today')['metrics'] and len(checks) == 4 and not calls
     with store.transaction() as db:
         days = [r[0] for r in db.execute("SELECT to_day FROM accesses WHERE operation='health.read'")]
-        assert days == [store._calendar_today(db).isoformat()]
+        assert days == ['2026-11-18']
 
 
 @pytest.mark.parametrize('command', ['status', 'read'])
-def test_wrong_manifest_shape_never_escapes_staging(store, paired_service, monkeypatch, command):
-    sweep()
-    with store.transaction() as db:
-        db.execute('UPDATE devices SET manifest=?', ('[]',))
-    calls = offline(monkeypatch)
-    if command == 'status':
-        result = run(command)
-        assert not result['read_allowed'] and 'device' not in result
-    else:
-        with pytest.raises(MobileError, match='instance_eligibility_unavailable'):
-            run(command)
-    assert len(calls) == 1
-    with store.transaction() as db:
-        assert not db.execute("SELECT 1 FROM accesses WHERE operation='health.read'").fetchone()
+def test_wrong_manifest_shape_never_escapes_staging(phones, monkeypatch, command):
+    from core.handlers import devices
+    from tests.test_device_health_service import connect
+
+    store, add = phones
+    phone = add('owner', 'proof-phone').enroll()
+    ctx = devices.invocation()
+    connect(phone, ctx, ['steps'])
+    runtime.acquire_service_instance_lock()
+    try:
+        assert mobile_read_proof.refresh_service_proof(store) and mobile_read_proof._slot()['health']
+        with store.transaction() as db:
+            assert db.execute('UPDATE devices SET manifest=?', ('[]',)).rowcount == 1
+        calls = offline(monkeypatch)
+        if command == 'status':
+            result = devices.health_status(ctx)
+            assert not result['read_allowed'] and 'device' not in result
+            assert not calls  # Status is a local observation, not an issuer-backed data read.
+        else:
+            with pytest.raises(MobileError, match='instance_eligibility_unavailable'):
+                devices.health_read(ctx, ['steps'], period='today')
+            assert len(calls) == 1
+        with store.transaction() as db:
+            assert not db.execute("SELECT 1 FROM accesses WHERE operation='health.read'").fetchone()
+    finally:
+        runtime.release_service_instance_lock()
 
 
-@pytest.mark.parametrize('stage', ['__init__', 'cleanup', '_calendar_today', 'read_metric'])
+@pytest.mark.parametrize('stage', ['_read_selected', 'snapshot', 'window', 'read_metric'])
 def test_private_work_never_holds_config_or_shared_registry_writer(store, paired_service, monkeypatch, stage):
     from contextlib import closing, contextmanager
     import sqlite3
@@ -560,28 +681,44 @@ def test_private_work_never_holds_config_or_shared_registry_writer(store, paired
     from storage import mobile_health_reads
 
     sweep()
-    target = mobile_health_reads if stage == 'read_metric' else type(store)
-    original = getattr(target, stage)
+    from storage.device_health_selection import Selection
+    target = {'snapshot': Selection, 'read_metric': mobile_health_reads}.get(stage, type(store))
+    method = '_read_selected' if stage == 'window' else stage
+    original = getattr(target, method)
     entered = []
     depth = []
-    def checked(*args, **kwargs):
+
+    def check():
         assert not depth
-        entered.append(True)
         with closing(sqlite3.connect(paths.get_sqlite_state_path(), timeout=0)) as reg:
             reg.execute('BEGIN IMMEDIATE')
+        entered.append(True)
+
+    def checked(*args, **kwargs):
+        if stage == 'window':
+            window = kwargs['window']
+            def release_window(today):
+                check()
+                return window(today)
+            kwargs['window'] = release_window
+        else:
+            check()
         return original(*args, **kwargs)
-    monkeypatch.setattr(target, stage, checked)
+
+    monkeypatch.setattr(target, method, checked)
+    # Both config_file_lock and try_config_file_lock take this same file lock.
+    original_lock = v2_config._config_file_lock
     @contextmanager
-    def fenced():
-        with v2_config.config_file_lock():
+    def fenced(*args, **kwargs):
+        with original_lock(*args, **kwargs):
             depth.append(True)
             try:
                 yield
             finally:
                 depth.pop()
-    monkeypatch.setattr(mobile_read_proof, 'config_file_lock', fenced)
+    monkeypatch.setattr(v2_config, '_config_file_lock', fenced)
     calls = offline(monkeypatch)
-    assert run('read')['metrics'] and entered and not calls
+    assert read()['metrics'] and entered and not calls
 
 
 @pytest.mark.parametrize('damaged', ['pending-pairing.json', 'remote-binding-rejection.json', 'reset'])
@@ -592,33 +729,39 @@ def test_uncertain_marker_pauses_without_purge_then_new_sweep_works(store, paire
     path.write_text('{')
     with monkeypatch.context() as m:
         offline(m)
-        assert not run('status')['read_allowed']
-    sweep()
-    assert counts(store)[0] == 2
+        assert not readable()
+    if damaged == 'reset':
+        with pytest.raises(MobileError, match='instance_not_eligible'):
+            sweep()
+    else:
+        sweep()
+    assert day_count(store) == 2
     path.unlink()
     sweep()
     calls = offline(monkeypatch)
-    assert run('status')['read_allowed'] and not calls
+    assert readable() and not calls
 
 
 @pytest.mark.parametrize('bound', [False, True])
-def test_deferred_null_email_no_subject_preserves_worker_disposition(store, mobile_http, bound):
-    _, projection = mobile_http
-    identity = subject_identity() if bound else {**subject_identity(), 'owner_subject': None}
-    paired, _ = new_pair(store, identity)
-    mid = paired['device_id']
-    link_device(mid)
-    projection['access']['owner'] = {'email': None}
+def test_deferred_null_email_no_subject_preserves_worker_disposition(prepare_moved_device, monkeypatch, bound):
+    from sqlalchemy import select
+    from storage.models import device_health_links as links
+
+    store = prepare_moved_device('pair' if bound else 'clear-enrollment').mobile_store()
+    current = store.active_device()
+    mid = current['id']
+    assert bool(current['owner_subject']) is bound
     cfg = V2Config.load()
+    projection = {'instance': {'id': cfg.remote_access.vibe_cloud.instance_id}, 'access': {'owner': {'email': None}}}
+    monkeypatch.setattr(permissions, '_get_current_permissions', lambda *_: SimpleNamespace(source='live', projection=projection))
     with get_cached_sqlite_engine().begin() as reg:
-        device_health_owner_checks.queue(reg, binding=device_binding(cfg), epoch=pairing_epoch(cfg), subject=SUBJECT,
-                                         device='synthetic-phone', email='', now=int(time()))
-    assert device_health_owner_checks.run_once(lambda: cfg) is not bound
+        subject, device = reg.execute(select(links.c.subject, links.c.device_id).where(links.c.mobile_id == mid)).one()
+        device_health_owner_checks.queue(reg, binding=device_binding(cfg), epoch=pairing_epoch(cfg), subject=subject,
+                                         device=device, email='', now=int(time()))
+    assert not device_health_owner_checks.run_once(lambda: cfg)
     with get_cached_sqlite_engine().begin() as reg:
-        held = reg.exec_driver_sql('SELECT next_at FROM device_health_owner_checks WHERE mobile_id=?', (mid,)).first()
-        assert bool(held) is bound
-        if held:
-            assert held[0] > int(time())
+        held = reg.exec_driver_sql('SELECT next_at FROM device_health_owner_checks WHERE mobile_id=?', (mid,)).one()
+        assert held[0] > int(time())
     assert store.active_device()['id'] == mid
 
 
@@ -628,10 +771,10 @@ def test_fresh_sweep_needed_on_replacement_service(paired_service, monkeypatch):
     monkeypatch.setattr(mobile_read_proof, '_generation', lambda pid: 'new-process:' + old(pid) if old(pid) else None)
     with monkeypatch.context() as m:
         calls = offline(m)
-        assert not run('status')['read_allowed'] and len(calls) == 1
+        assert not readable() and len(calls) == 1
     sweep()
     calls = offline(monkeypatch)
-    assert run('status')['read_allowed'] and not calls
+    assert readable() and not calls
 
 
 def test_slot_veto_across_external_pin_discards_prior_attempt(store, paired_service, monkeypatch):
@@ -647,7 +790,7 @@ def test_slot_veto_across_external_pin_discards_prior_attempt(store, paired_serv
         return retired
     monkeypatch.setattr(mobile_read_proof, '_retired', observe_at_select)
     with pytest.raises(MobileError, match='instance_eligibility_unavailable'):
-        run('read')
+        read()
     assert len(calls) == 1 and not mobile_read_proof._slot()
     with store.transaction() as db:
         assert not db.execute("SELECT 1 FROM accesses WHERE operation='health.read'").fetchone()
@@ -655,49 +798,52 @@ def test_slot_veto_across_external_pin_discards_prior_attempt(store, paired_serv
 
 def test_discarded_device_derived_calendar_error_is_not_a_diagnostic(store, paired_service, monkeypatch):
     sweep()
-    with store.transaction() as db:
-        db.execute('UPDATE devices SET manifest=?', ('{"timezone":"invalid/private-fixture"}',))
+    from storage import device_channel_registry as registry
+    import json
+    with get_cached_sqlite_engine().begin() as reg:
+        reg.execute(registry.links.update().where(registry.links.c.device_id == paired_service.target).values(
+            manifest=json.dumps({**paired_service.manifest, 'timezone': 'invalid/private-fixture'})))
     calls = offline(monkeypatch)
     with pytest.raises(MobileError, match='instance_eligibility_unavailable') as raised:
-        run('read')
+        devices.health_read(devices.invocation(), ['steps'], period='today')
     assert len(calls) == 1 and 'private-fixture' not in str(raised.value.details)
     with store.transaction() as db:
         assert not db.execute("SELECT 1 FROM accesses WHERE operation='health.read'").fetchone()
 
 
-
 def test_request_time_counts_even_for_a_slow_successful_sweep(paired_service, monkeypatch):
-    ticks, projection, _ = paired_service
+    ticks, projection = paired_service.ticks, paired_service.projection
     def slow(_):
         ticks[0] += 180
         return SimpleNamespace(source='live', projection=projection)
     monkeypatch.setattr(permissions, 'get_current_permissions', slow)
     sweep()
     calls = offline(monkeypatch)
-    assert not run('status')['read_allowed'] and len(calls) == 1
+    assert not readable() and len(calls) == 1
 
 
 def test_deferred_verifier_on_another_link_can_invalidate_current_proof(store, paired_service, monkeypatch):
-    _, projection, mid = paired_service
+    projection, mid = paired_service.projection, paired_service.mid
     sweep()
-    link_device('ended', subject='former')
     cfg = V2Config.load()
     with get_cached_sqlite_engine().begin() as reg:
+        reg.execute(device_health_links.insert().values(mobile_id='ended', binding=device_binding(cfg),
+                    subject='former', device_id='synthetic-phone', linked_at='2026-11-18T00:00:00+00:00'))
         device_health_owner_checks.queue(reg, binding=device_binding(cfg), epoch=pairing_epoch(cfg), subject='former',
                                          device='synthetic-phone', email='', now=int(time()))
     with monkeypatch.context() as m:
         calls = offline(m)
-        assert run('status')['read_allowed'] and not calls  # Queue targets the ended link, not this phone.
+        assert readable() and not calls  # Queue targets the ended link, not this phone.
     projection['access']['owner']['user_id'] = 'different'
     assert device_health_owner_checks.run_once(lambda: cfg)
     calls = offline(monkeypatch)
-    assert not run('status')['read_allowed'] and len(calls) == 1
-    assert store.active_device()['id'] == mid and counts(store)[0] == 2
+    assert not readable() and len(calls) == 1
+    assert store.active_device()['id'] == mid and day_count(store) == 2
 
 
 @pytest.mark.parametrize('bad', ['transfer', '401', '403', 'malformed', 'missing-subject'])
 def test_negative_observation_vetoes_even_a_late_success(store, paired_service, monkeypatch, bad):
-    _, projection, mid = paired_service
+    projection, mid = paired_service.projection, paired_service.mid
     sweep()
     live = SimpleNamespace(source='live', projection=projection)
     def delayed(cfg):
@@ -712,7 +858,7 @@ def test_negative_observation_vetoes_even_a_late_success(store, paired_service, 
         with monkeypatch.context() as m:
             m.setattr(permissions, '_get_current_permissions', negative)
             if bad == 'transfer':
-                mobile_health.current_identity(store, retire=False)
+                mobile_health.live_owner(cfg)  # The separate verifier observes a different signed subject.
             elif bad == 'missing-subject':
                 mobile_health.live_owner()  # standalone status preflight
             else:
@@ -722,5 +868,5 @@ def test_negative_observation_vetoes_even_a_late_success(store, paired_service, 
     monkeypatch.setattr(permissions, '_get_current_permissions', delayed)
     sweep()
     calls = offline(monkeypatch)
-    assert not run('status')['read_allowed'] and len(calls) == 1
-    assert store.active_device()['id'] == mid and counts(store)[0] == 2
+    assert not readable() and len(calls) == 1
+    assert store.active_device()['id'] == mid and day_count(store) == 2

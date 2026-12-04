@@ -175,7 +175,11 @@ async def test_media_batches_seek_tokens_not_session_history(engine, session, mo
         ])
     projected = {"session_id": SESSION, "scope_id": source["scope_id"], "platform": "avibe",
                  "content": {"hosted": {"images": images}}, "_media_tokens": tokens}
-    monkeypatch.setattr(tool_activity_service, "project_response", lambda *args, **kwargs: [projected])
+    # Only the named reply is hidden. A media-only step need not identify a
+    # tool to keep its images and their bounded token lookup.
+    monkeypatch.setattr(tool_activity_service, "project_response", lambda *args, **kwargs: [
+        {**projected, "name": "reply"}, projected,
+    ])
     statements = []
     def capture(_conn, _cursor, statement, parameters, _context, _many):
         if "FROM media_objects" in statement:

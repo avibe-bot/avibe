@@ -31,6 +31,8 @@ export interface WorkbenchFixtures {
   localSnapshotReader?: string;
   /** The service status the shell polls (`GET /status`), as the Status provider serves it. */
   status?: RuntimeStatus;
+  /** Active service control action in flight (e.g. 'start'), as StatusProvider exposes while a control call runs. */
+  statusControlPending?: string | null;
   projects?: WorkbenchProject[];
   /** The project list has not arrived yet (the tree's `projects` is null). */
   projectsLoading?: boolean;
@@ -53,7 +55,7 @@ export interface WorkbenchFixtures {
   inboxStates?: Record<string, { inboxSessions: InboxSession[]; unreadBySession: Record<string, number> }>;
   /** The Owner's Bots, served as `GET /api/bots` to the real Bots provider. */
   bots?: Bot[];
-  /** The places for custom Bots served beside them; by default the custom Bots in `bots` of five (`botLimitOf`). */
+  /** The places for custom Bots served beside them; by default the custom Bots in `bots` of eight (`botLimitOf`). */
   botLimit?: BotLimit;
   /** Agent status of Bot Sessions, by Session id (the running dot). */
   botStatus?: Record<string, BotRuntimeStatus>;
@@ -129,8 +131,8 @@ export const IPHONE_17_PRO = { width: 402, height: 874, safeArea: { top: 62, bot
 /** The App Store's 6.9-inch screenshot size in points (1320×2868 at 3×). */
 export const IPHONE_17_PRO_MAX = { width: 440, height: 956, safeArea: { top: 62, bottom: 34 } };
 
-/** What the server reports for these Bots (docs/plans/bots.md D12): every Bot but the main one takes one of five places. */
-export const botLimitOf = (bots: readonly Bot[]): BotLimit => ({ count: bots.filter((each) => !each.builtin).length, max: 5 });
+/** What the server reports for these Bots (docs/plans/bots.md D12): every Bot but the main one takes one of eight places. */
+export const botLimitOf = (bots: readonly Bot[]): BotLimit => ({ count: bots.filter((each) => !each.builtin).length, max: 8 });
 
 const at = (minutesAgo: number) => new Date(DESIGN_NOW - minutesAgo * 60_000).toISOString();
 

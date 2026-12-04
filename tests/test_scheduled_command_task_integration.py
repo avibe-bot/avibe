@@ -220,7 +220,9 @@ def test_cli_created_command_task_records_a_nonzero_exit(
     assert _store(tmp_path).get_task(task.id).last_exit_code == 7
     # SCT-019: the run records WHAT it ran. The definition is editable and deletable,
     # so a reader that goes back to it can be told about a command that never ran.
-    assert run["metadata"]["command"] == {"shell": "echo boom >&2; exit 7", "argv": []}, (
+    assert run["metadata"]["command"] == {
+        "shell": "echo boom >&2; exit 7", "argv": [], "cron": "0 3 * * *",
+    }, (
         f"the run row carries no command snapshot: {run['metadata']!r}"
     )
 

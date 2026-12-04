@@ -95,12 +95,13 @@ def precheck_consent(reg, token, approval, now):
 class _HealthWriter:
     """Borrow the serving transaction. Nothing here opens a store or makes a GET."""
 
-    def __init__(self, reg, private, store, owner, now):
+    def __init__(self, reg, private, store, owner, now, *, source=None):
         sources.admit(reg,owner)
-        if not store.read_owner_settled(private,owner.subject):
+        if source is None and not store.read_owner_settled(private,owner.subject):
             raise MobileError('instance_eligibility_unavailable', 503)
         self.reg, self.private, self.store, self.owner, self.now = reg, private, store, owner, now
-        self.published = self.work_changed = False
+        self.paired_source = source
+        self.published = self.work_changed = self.consumed_consent = False
         self.delivery_deadline = self.service_link = None
 
     def _changed(self):
@@ -114,8 +115,12 @@ class _HealthWriter:
         self._check_unpublished()
         src = sources.current(self.reg,self.owner,self.now)
         if src.legacy:
-            if sources.legacy_device(self.reg,self.private,self.owner,src.legacy,self.now,allow_ended=True) is None:
+            if sources.legacy_device(self.reg,self.private,self.owner,src.legacy,self.now,allow_ended=True,
+                                     source=self.paired_source) is None:
                 return sources.end_legacy(self.reg,self.owner,src.legacy,self.now)
+        elif self.paired_source is not None:
+            from storage.device_health_selection import local_source
+            return local_source(self.reg,self.private,self.owner,src,self.now)
         elif src.stamp == 'initial' and self.store.active_device(self.private) is not None:
             # A surviving pre-channel enrollment is not permission to replace
             # it. Cutover must establish its provenance first.
@@ -133,7 +138,7 @@ class _HealthWriter:
             src.grant.account,src.grant.device,src.grant.epoch)
 
     def _active(self, src):
-        return data.activate(self.private, src.grant, src.link, self.now, on_applied=self._changed) if src.grant else None
+        return data.activate(self.private, src.grant, src.link, self.now, on_applied=self._changed, source=self.paired_source) if src.grant else None
 
     def _reconcile_displacement(self, link):
         self._check_unpublished()
@@ -187,7 +192,7 @@ class _HealthWriter:
         """Recovery can apply a published grant, but cannot claim native contact."""
         if link['grant_id'] is not None:
             grant = sources.exact(self.reg, self.owner, link, link['grant_id'], self.now)
-            data.activate(self.private, grant, link, self.now, on_applied=self._changed)
+            data.activate(self.private, grant, link, self.now, on_applied=self._changed, source=self.paired_source)
         return self._reconcile_displacement(link)
 
     def display_connect(self, token, claim):
@@ -263,13 +268,13 @@ class _HealthWriter:
             raise MobileError('device_unauthorized', 401)
         mine = self._same(src,link)
         if mine:
-            data.touch_source(self.private,src.grant,self.now)
+            data.touch_source(self.private,src.grant,self.now,source=self.paired_source)
         grant = sources.new_grant(self.owner,link,src.grant.mobile if mine else None)
         grant = data.stage(self.private,grant,[n for n in METRICS if n in set(names+existing)],previous=src.prior_mobile,
                    mode='expand' if mine else 'new',request=rid)
         registry._consume(self.reg,code)
         sources.publish(self.reg,self.owner,link,src,grant,self.now,replay=[registry.digest(approval),intent])
-        self.published = True
+        self.published = self.consumed_consent = True
         return {'grant_id':grant.id}
 
     def adopt(self, code, candidate, old_token):
@@ -280,11 +285,11 @@ class _HealthWriter:
                 (src.legacy['account'],src.legacy['device'],src.legacy['digest']) != (
                 record['subject'],record['device_id'],registry.digest(old_token))):
             raise MobileError('device_unauthorized', 401)
-        old = sources.legacy_device(self.reg,self.private,self.owner,src.legacy,self.now)
+        old = sources.legacy_device(self.reg,self.private,self.owner,src.legacy,self.now,source=self.paired_source)
         result = registry._install_link(self.reg,self.owner,record,candidate_digest,int(self.now))
         link = self._native(candidate)
         grant = sources.new_grant(self.owner,link,old['id'])
-        data.touch_source(self.private,grant,self.now)  # actual legacy credential, not a service-side observation
+        data.touch_source(self.private,grant,self.now,source=self.paired_source)  # actual legacy credential, not a service-side observation
         data.install(self.private)
         grant = data.stage(self.private,grant,data.stored_metrics(old['metrics']),previous=old['id'],mode='adopt')
         sources.publish(self.reg,self.owner,link,src,grant,self.now)
@@ -295,8 +300,8 @@ class _HealthWriter:
         """Native traffic only; service reads/enqueue use _active without a heartbeat."""
         self._check_unpublished()
         grant = sources.exact(self.reg,self.owner,link,grant_id,self.now)
-        device = data.activate(self.private,grant,link,self.now,on_applied=self._changed)
-        data.touch_source(self.private,grant,self.now)
+        device = data.activate(self.private,grant,link,self.now,on_applied=self._changed, source=self.paired_source)
+        data.touch_source(self.private,grant,self.now,source=self.paired_source)
         match = sources._link_key(self.owner,link) & (registry.links.c.grant_id == grant.id)
         if self.reg.execute(registry.links.update().where(match).values(last_seen=int(self.now))).rowcount != 1:
             raise MobileError('source_changed', 409)

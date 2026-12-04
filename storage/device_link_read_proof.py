@@ -68,7 +68,7 @@ def producing_link(reg, scope, subject, mid):
     from storage.models import device_channel_observations
     owner = registry.Owner(scope[2], scope[0], subject, scope[1])
     execute = getattr(reg, 'exec_driver_sql', None) or reg.execute
-    if execute('SELECT 1 FROM state_meta WHERE key IN (?,?,?)', (sources.ERASE_ROOT, sources.WITHDRAW_ROOT, sources.erase_key(scope[0]))).fetchone():
+    if execute('SELECT 1 FROM state_meta WHERE key IN (?,?,?,?)', (sources.ERASE_ROOT, sources.WITHDRAW_ROOT, sources.TRANSFER_ROOT, sources.erase_key(scope[0]))).fetchone():
         return None
     table = device_channel_observations.name
     if not execute(f'SELECT 1 FROM {table} WHERE binding=? AND instance_id=? AND subject=? AND pairing_epoch=? AND applied>0',
@@ -149,10 +149,11 @@ class Reservation:
     started: float = 0
     candidate: dict | None = None
     published: dict | None = None
+    selection: object | None = None
 
 
 @_optional
-def reserve(config, store=None, observed=None):
+def reserve(config, store=None, observed=None, *, open_source=None):
     if not proof.current_process_owns_service_instance():
         return None
     with try_config_file_lock():
@@ -167,12 +168,12 @@ def reserve(config, store=None, observed=None):
                 return None
             reservation = Reservation(scope, registry.reserve_observation(reg, scope[2], scope[0]))
         # Commit the ticket before any optional witness, grant or slot work.
-        _stage(reservation, subject, store, observed)
+        _stage(reservation, subject, store, observed, open_source=open_source)
         return reservation
 
 
 @_optional
-def _stage(reservation, subject, store, observed):
+def _stage(reservation, subject, store, observed, *, open_source=None):
     scope = reservation.scope
     pid = os.getpid()
     generation = proof._generation(pid)
@@ -194,7 +195,23 @@ def _stage(reservation, subject, store, observed):
                       pid=pid, generation=generation)
         carry = proof._age(old) is not None and all(old[k] == v for k, v in record.items())
         candidate = None
-        if observed and store is not None and observed['owner_subject'] == subject:
+        if open_source is not None:
+            from storage import device_health_source as sources
+            from storage.device_health_selection import Selection, enrollment
+            owner = registry.Owner(scope[2], scope[0], subject, scope[1])
+            slot = sources.slot(reg, owner)
+            if slot and slot['kind'] == 'grant':
+                mid = slot['grant']['mobile']
+                producer = producing_link(reg, scope, subject, mid)
+                if producer and not proof._pending(reg, mid):
+                    selected = Selection.published(open_source(reg), reg, producer)
+                    with selected.source.mobile_store().transaction(read_only=True, timeout=0) as db:
+                        dev = None if selected.awaiting_application(db) else enrollment(selected.device(db))
+                    if dev is not None:
+                        candidate = dict(device=mid,grant=dev['grant'],channel_grant=_grant_key(producer),
+                                         intent=proof._intent_generation(reg,mid),association=proof._association(reg,mid))
+                        reservation.selection = selected
+        elif observed and store is not None and observed['owner_subject'] == subject:
             mid = observed['id']
             producer = producing_link(reg, scope, subject, mid)
             if producer and not proof._pending(reg, mid):
@@ -209,7 +226,7 @@ def _stage(reservation, subject, store, observed):
         # An outage can retain only the original deadline and exact authority.
         # A link-only reservation need never consult private state. Health
         # readers still revalidate any carried endorsement in both databases.
-        health = old['health'] if carry and (store is None or candidate == old['health']) else None
+        health = old['health'] if carry and ((store is None and open_source is None) or candidate == old['health']) else None
         record.update(attempt=secrets.token_hex(16), health=health)
         if carry:
             record['verified'] = old['verified']
@@ -222,7 +239,7 @@ def _stage(reservation, subject, store, observed):
 
 
 @_optional
-def publish_base(reservation, identity, *, already_observed=False):
+def publish_base(reservation, identity, *, already_observed=False, open_source=None):
     if not reservation:
         return False
     prior = reservation.slot
@@ -240,6 +257,10 @@ def publish_base(reservation, identity, *, already_observed=False):
                 accepted = registry.observe(reg, owner, reservation.ticket, int(time.time()))
             if not accepted:
                 return False
+            if open_source is not None and 0 <= proof.suspend_elapsed() - reservation.started < 180:
+                from storage.device_health_retirement import settle_fresh_transfer
+                with try_admitted_sqlite_writer() as reg:
+                    settle_fresh_transfer(reg, owner, reservation.ticket, open_source, started=reservation.started)
         if not prior or owner.subject != prior['subject']:
             return False
         with try_admitted_sqlite_writer() as reg:
@@ -257,7 +278,7 @@ def publish_base(reservation, identity, *, already_observed=False):
 
 
 @_optional
-def endorse(store, reservation):
+def endorse(store, reservation, *, open_source=None):
     base = reservation.published
     if not base or not reservation.candidate:
         return
@@ -266,10 +287,18 @@ def endorse(store, reservation):
         if proof._scope(V2Config.load()) != record['scope']:
             return
         with proof._registry(timeout=0) as reg:
-            if proof._slot() != base or not endorsed_producer(reg, record):
+            producer = endorsed_producer(reg, record)
+            if proof._slot() != base or not producer:
                 return
+            selected = None
+            if open_source is not None:
+                from storage.device_health_selection import Selection
+                selected = Selection.published(open_source(reg), reg, producer)
+                if selected != reservation.selection:
+                    return
+                store = selected.source.mobile_store()
             with store.transaction(read_only=True, timeout=0) as db:
-                if proof._private_admits({**record, **record['health']}, db) and proof._age(record) is not None:
+                if proof._private_admits({**record, **record['health']}, db, selection=selected) and proof._age(record) is not None:
                     proof.write_atomic(proof._path(), json.dumps(record))
 
 
@@ -306,7 +335,7 @@ _lock = Lock()
 _active_flight: _Flight | None = None
 
 
-def coordinated_refresh(store, *, periodic):
+def coordinated_refresh(store, *, periodic, open_source=None):
     """One GET at a time. Link-only leaders cannot reconcile a private candidate after the fact."""
     from core.handlers.mobile_health import refresh_health_owner
     from core.mobile_health_contract import MobileError
@@ -314,7 +343,7 @@ def coordinated_refresh(store, *, periodic):
     global _active_flight
     if not proof.current_process_owns_service_instance():
         return False
-    health = store is not None
+    health = store is not None or open_source is not None
     with _lock:
         flight = _active_flight
         if flight is None:
@@ -334,7 +363,18 @@ def coordinated_refresh(store, *, periodic):
         return flight.outcome.result()
     flight.turn.wait()
     try:
-        if health:
+        if open_source is not None:
+            from core.handlers.mobile_health import live_owner
+            result = False
+            from storage.device_health_instance_repair import reconcile
+            repaired = periodic and reconcile(open_source)
+            if not repaired and has_witness():
+                cfg = V2Config.load()
+                reservation = reserve(cfg, open_source=open_source)
+                if reservation and publish_base(reservation, live_owner(cfg), open_source=open_source):
+                    endorse(None, reservation, open_source=open_source)
+                    result = True
+        elif health:
             result = bool(store.active_device() and refresh_health_owner(store))
         else:
             result = bool((not periodic and ready()) or refresh())

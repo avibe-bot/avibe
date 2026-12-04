@@ -1,17 +1,19 @@
 """The old callback producer can die on either side of its Run commit. Never enqueue its replacement."""
 import hashlib
 import json
-from datetime import datetime, timezone
+import sqlite3
+from contextlib import closing
+import shutil
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
 from sqlalchemy import select
 
 from config.v2_config import V2Config
 from storage import device_legacy_notice as notices
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
-from storage.mobile_store import MobileStore
 from storage.models import agent_sessions, agent_runs, messages, state_meta
 from tests.fixtures.device_legacy_upgrade import seal_home  # noqa: F401
 
@@ -57,61 +59,56 @@ def test_schedule_notice_facts_do_not_require_attachment(tmp_path, monkeypatch, 
                 proof.receipt({**dict(created),'receipt_json':json.dumps({**json.loads(created['receipt_json']),name:None})},op)
         contradictory = main.execute(f'SELECT request_id FROM {ATTEMPTS} WHERE operation_id=?',('contradiction',)).fetchall()
         assert all(r[0] not in facts for r in contradictory)
-    from storage import device_legacy_attach as attach
-    attach.prepare(src,get_cached_sqlite_engine(),1)
+    # The disposition itself is private staging; no link attachment or
+    # registry writer is required to quarantine contradictory evidence.
+    from storage.device_legacy_cut import stage_items
+    assert stage_items(src)
     with src.mobile_store().transaction(read_only=True) as private:
         assert private.execute('SELECT outcome FROM channel_legacy_items WHERE id=?',('contradiction',)).fetchone()[0]=='quarantine'
 
 
-def test_notice_debt_is_exact_and_crash_safe(seal_home,monkeypatch):
-    from storage import mobile_store
-    monkeypatch.setattr(mobile_store,'publish_mobile_schedule_changed',lambda:None)
+@pytest.mark.parametrize('seal_home', ['full','slice'], indirect=True)
+def test_notice_debt_is_exact_and_crash_safe(seal_home, monkeypatch, tagged_device_seed, tmp_path):
+    released = tagged_device_seed('notice-debt')
+    home = tmp_path / 'notice-instance'
+    shutil.copytree(released, home)
+    monkeypatch.setenv('AVIBE_HOME', str(home))
+    inputs = json.loads((released.parent / 'notice-inputs.json').read_text())
+    by_case, now = inputs['by_case'], inputs['now']
+    assert len(set(by_case.values())) == len(by_case) == 11
     ensure_sqlite_state()
-    store = MobileStore()
     engine = get_cached_sqlite_engine()
-    now = datetime.now(timezone.utc).isoformat()
-    cases = ['owed', 'committed', 'mismatch', 'archived', 'deleted', 'sent', 'consumed','optout','succeeded','collected']
-    by_case = {}
-    for case in cases:
-        dest = 'dest-'+case
-        with engine.begin() as reg:
-            if case != 'deleted':
-                reg.execute(agent_sessions.insert().values(id=dest,agent_backend='fixture',agent_variant='fixture',session_anchor=dest,
-                        native_session_id=dest,status='active',metadata_json='{}',created_at=now,updated_at=now))
-        req,_ = store.create_request('health.connect', dict(id='inst',owner='fixture',name='Fixture'),
-                                     callback_session=dest if case!='optout' else None)
-        rid = req['id']
-        by_case[case] = rid
-        with store.transaction() as db:
-            run, = db.execute('SELECT callback_run FROM requests WHERE id=?',(rid,)).fetchone()
-            # Allow the released writer to create the next request rather than coalesce it.
-            db.execute("UPDATE requests SET state=?,callback_state=?,ended_at=? WHERE id=?",(
-                'succeeded' if case=='succeeded' else 'failed',case if case in ('sent','consumed') else 'pending',
-                '2001-01-01T00:00:00+00:00' if case=='collected' else now,rid))
-        if case in ('committed','mismatch'):
-            with engine.begin() as reg:
-                reg.execute(agent_runs.insert().values(id=run,run_type='agent_run',source_kind='callback',source_actor='mobile:'+rid,
-                            session_id=dest if case=='committed' else 'other',callback_session_id=dest,status='failed',
-                            created_at=now,updated_at=now,metadata_json='{}'))
-    store.cleanup()
-    with store.transaction() as db:
-        db.execute("UPDATE requests SET state='claimed',ended_at=NULL WHERE id=?",(by_case['owed'],))
-        assert not db.execute('SELECT 1 FROM requests WHERE id=?',(by_case['collected'],)).fetchone()
     source = seal_home()
     store = source.mobile_store()
     assert notices.stage(source)
     with engine.begin() as reg:
-        reg.execute(agent_sessions.update().where(agent_sessions.c.id=='dest-archived').values(status='archived'))
+        reg.execute(agent_sessions.insert().values(id='dest-deleted',agent_backend='fixture',agent_variant='fixture',
+                    session_anchor='later',native_session_id='later',status='active',metadata_json='{}',created_at=now,updated_at=now))
+        reg.execute(agent_sessions.update().where(agent_sessions.c.id=='dest-archived').values(status='active'))
         # Even a Run collected since the cut proves the committed callback.
-        reg.execute(agent_runs.delete().where(agent_runs.c.session_id=='dest-committed'))
+        reg.execute(agent_runs.delete().where(agent_runs.c.session_id.in_(['dest-committed','dest-conflict'])))
     # An append before a failed receipt insert must roll back with it. Released
     # predecessors never wrote cut receipts, so a language-less append isn't legacy.
     digest = hashlib.sha256((source.cut+':'+by_case['owed']).encode()).hexdigest()
     key = 'device.legacy.notice.v1:'+digest
     marker = state_meta.c.key == key
     mid = 'msg_'+digest
-    preference = Mock(return_value=SimpleNamespace(language='zh'))
+    preference = Mock(side_effect=FileNotFoundError('no test preference yet'))
     monkeypatch.setattr(V2Config, 'load', preference)
+    notices.reconcile(source,engine)
+    with store.transaction(read_only=True) as db:
+        states = dict(db.execute('SELECT request,settled FROM channel_legacy_notices'))
+        assert states[by_case['owed']] == 0 and states[by_case['archived']] == 1
+    with engine.connect() as reg:
+        assert reg.scalar(select(messages.c.id).where(messages.c.source == 'device_update')) is None
+
+    def read_preference():
+        with closing(sqlite3.connect(source.main, timeout=0)) as other:
+            other.execute('BEGIN IMMEDIATE')
+            other.rollback()
+        return SimpleNamespace(language='zh')
+
+    preference.side_effect = read_preference
     with engine.begin() as reg:
         reg.exec_driver_sql(f"CREATE TRIGGER refuse_receipt BEFORE INSERT ON state_meta WHEN NEW.key='{key}' "
                             "BEGIN SELECT RAISE(ABORT, 'fixture: lost receipt'); END")
@@ -137,9 +134,11 @@ def test_notice_debt_is_exact_and_crash_safe(seal_home,monkeypatch):
     preference.assert_called_once_with()
     with store.transaction() as db:
         assert db.execute('SELECT state FROM requests WHERE id=?',(by_case['owed'],)).fetchone()[0]=='expired'
-        assert [r[0] for r in db.execute('SELECT request FROM channel_legacy_notices WHERE settled=0')] == [by_case['mismatch']]
+        assert {r[0] for r in db.execute('SELECT request FROM channel_legacy_notices WHERE settled=0')} == {by_case['mismatch'],by_case['conflict']}
+        assert db.execute('SELECT state FROM requests WHERE id=?',(by_case['optout'],)).fetchone()[0]=='expired'
         db.execute('UPDATE channel_legacy_notices SET settled=0')  # crash before the private checkpoint
     preference.reset_mock()
+    preference.side_effect = None
     preference.return_value = SimpleNamespace(language='en')
     assert notices.stage(source)
     notices.reconcile(source,engine)
@@ -147,7 +146,7 @@ def test_notice_debt_is_exact_and_crash_safe(seal_home,monkeypatch):
     with engine.connect() as reg:
         assert original == reg.execute(select(messages.c.session_id,messages.c.type,messages.c.content_text,
                                               messages.c.content_json).order_by(messages.c.session_id)).all()
-        assert reg.execute(select(agent_runs.c.session_id)).all()==[('other',)]
+        assert list(reg.scalars(select(agent_runs.c.session_id))) == ['other']
     # Simulate a receipt decoder exceeding its depth limit, without building a
     # large input. Order the two real appended requests by the reconciler's cursor.
     first, sibling = sorted([by_case['owed'], by_case['succeeded']])
@@ -176,7 +175,7 @@ def test_notice_debt_is_exact_and_crash_safe(seal_home,monkeypatch):
     notices.reconcile(source,engine)
     preference.assert_not_called()
     with store.transaction() as db:
-        assert [r[0] for r in db.execute('SELECT request FROM channel_legacy_notices WHERE settled=0')] == [by_case['mismatch']]
+        assert {r[0] for r in db.execute('SELECT request FROM channel_legacy_notices WHERE settled=0')} == {by_case['mismatch'],by_case['conflict']}
         db.execute('UPDATE channel_legacy_notices SET settled=0 WHERE request=?',(by_case['owed'],))
     # Inject impossible/corrupt markers. Even English (valid but wrong for this
     # exact committed row) cannot certify it, and no current preference repairs it.

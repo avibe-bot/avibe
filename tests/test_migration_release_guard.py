@@ -1067,8 +1067,8 @@ def test_a_repeat_the_rows_do_not_carry_is_a_violation_however_it_got_there():
 
 def test_current_schema_gets_valid_rows_in_every_table(tmp_path):
     """New constrained tables must be seedable even before their first release tag exists."""
-    db_path = tmp_path / "vibe.sqlite"
-    guard.run_migrations(db_path)
+    db_path = tmp_path / "state" / "vibe.sqlite"
+    guard.prepare_fixture_head(db_path)
 
     short, _ = guard.seed_representative_rows(db_path)
 
@@ -1424,12 +1424,12 @@ def test_json_numeric_candidates_are_parsed_by_sqlite_without_integer_binding(tm
 def test_the_upgrade_property_runs_over_a_database_that_carries_rows(monkeypatch):
     """The seeding is only worth anything if the upgrade under test is the thing it precedes.
 
-    Read at the moment ``run_migrations`` is called, because that is the upgrade whose
+    Read just before service preparation, because that is the upgrade whose
     behaviour the property is about; counting afterwards would also accept a seeder that
     ran after it, or one whose rows the upgrade had already removed.
     """
     observed: dict[str, int] = {}
-    upgrade = guard.run_migrations
+    upgrade = guard.prepare_fixture_head
 
     def counting(db_path):
         connection = sqlite3.connect(db_path)
@@ -1445,7 +1445,7 @@ def test_the_upgrade_property_runs_over_a_database_that_carries_rows(monkeypatch
             connection.close()
         return upgrade(db_path)
 
-    monkeypatch.setattr(guard, "run_migrations", counting)
+    monkeypatch.setattr(guard, "prepare_fixture_head", counting)
     _, short, _ = guard.schema_gap_after_upgrade(RELEASE_HISTORY[-1])
 
     assert observed

@@ -59,18 +59,19 @@ Updating CPA for an Avibe release requires changing the packaged manifest in the
 same change as its frozen contract test. The release tag and source commit are
 fixed, and every supported archive records its published byte size, archive
 SHA-256, and extracted binary SHA-256. The verified upstream bytes are published
-under an Avibe-owned release tag before the manifest is pinned. For patched
+under an Avibe-owned release tag before the manifest pin lands. For patched
 dependencies, the assets are built from the reviewed source and patches before
 publication. A scheduled guard verifies that release and preserves a
 manifest-keyed backup that can restore missing assets without overwriting a
 mismatched asset.
 
-The packaged target is `model-hub-engine-v8.1.7-1`: CLIProxyAPI `v8.1.7` at
-`47f18e4d82bd72f7d2b5ecf5ede93e4837a4625e`, built with Go 1.26.10 for
+The packaged target is `model-hub-engine-v8.1.12-1`: CLIProxyAPI `v8.1.12` at
+`1c0d1cd5fea1cb2aeda5a06358bf74ae9277a3cd`, built with Go 1.26.10 for
 macOS, Linux and Windows on x64 and arm64. The packaged manifest is an exact
-copy of the [reviewed candidate manifest](../../patches/model-hub-engine-candidates/model-hub-engine-v8.1.7-1/model-hub-engine-manifest.json).
-It retains the seven v8.1.2 patches in order and appends the
-[error comparability adapter](../../patches/model-hub-cpa-v8.1.7/README.md).
+copy of the [candidate manifest](../../patches/model-hub-engine-candidates/model-hub-engine-v8.1.12-1/model-hub-engine-manifest.json).
+The [seven-patch series](../../patches/model-hub-cpa-v8.1.12/README.md)
+reuses five patches, ports the OAuth callback forwarder, and incorporates
+error comparability into the Claude retry-header patch.
 Reverting the pin and its frozen contract restores the previous engine target
 in subsequent Avibe builds; it does not alter already published releases.
 

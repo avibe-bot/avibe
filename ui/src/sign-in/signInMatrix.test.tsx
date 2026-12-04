@@ -10,6 +10,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { createInstance, type i18n as I18n } from 'i18next';
 import { useCallback, useEffect, useState } from 'react';
 import { I18nextProvider } from 'react-i18next';
+import userEvent from '@testing-library/user-event';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { DesktopSignIn } from '@/desktop/DesktopSignIn';
@@ -24,7 +25,7 @@ import { useOperationOwner } from './operationOwner';
 import { type SignInBusyAction, useSignInFlow } from './useSignInFlow';
 
 const EMAIL = 'max@example.test';
-const CODE = '123456';
+const CODE = '012345';
 const PASSWORD = 'correct horse';
 const TOTP = '654321';
 const RECOVERY = 'k7m2p-9xq4r';
@@ -388,14 +389,86 @@ const typeCode = async (value: string) => {
 describe.each(HARNESSES)('shared sign-in on $name', ({ name, back, mount }) => {
   const title = (behavior: string) => `AUTH-SETUP-182 ${name}: ${behavior}`;
   it(title('signs in with an email code on the same steps'), async () => {
+    const user = userEvent.setup();
+    const read = vi.spyOn(navigator.clipboard, 'readText').mockResolvedValue(CODE);
+    const invoke = vi.fn().mockResolvedValue(CODE);
+    vi.stubGlobal('__AVIBE_DESKTOP_CODE_PASTE__', true);
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
     mount(service());
     expect(screen.getByRole('button', { name: en.mobileApp.welcome.continueWithEmail })).toBeTruthy();
     startEmail();
     click(en.mobileApp.email.send);
     expect(await screen.findByText(en.mobileApp.code.title)).toBeTruthy();
     expect(screen.getByText(EMAIL)).toBeTruthy();
-    await typeCode(CODE);
+    expect(read).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: en.mobileApp.code.paste }));
     expect(await screen.findByText('signed in')).toBeTruthy();
+    if (name === 'Desktop') {
+      expect(invoke.mock.calls).toEqual([['desktop_read_paste_code']]);
+      expect(read).not.toHaveBeenCalled();
+    } else {
+      expect(invoke).not.toHaveBeenCalled();
+      expect(read).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it(title('preserves the edit when paste cannot supply a complete code'), async () => {
+    const user = userEvent.setup();
+    const read = vi.spyOn(navigator.clipboard, 'readText');
+    mount(service());
+    startEmail();
+    click(en.mobileApp.email.send);
+    const input = await screen.findByRole<HTMLInputElement>('textbox', { name: en.mobileApp.code.label });
+    await typeCode('07');
+    const paste = screen.getByRole('button', { name: en.mobileApp.code.paste });
+    read.mockRejectedValueOnce(new Error('denied'));
+    await user.click(paste);
+    expect(screen.getByRole('status').textContent).toContain(name === 'Desktop' ? 'Ctrl+V' : 'Press and hold');
+    for (const text of ['', '12', 'Use 012345', '0123456', '０１２３４５']) {
+      read.mockResolvedValueOnce(text);
+      await user.click(paste);
+      expect(input.value).toBe('07');
+    }
+    let finish!: (text: string) => void;
+    read.mockReturnValueOnce(new Promise<string>(resolve => { finish = resolve; }));
+    await user.click(paste);
+    await typeCode('074');
+    await act(async () => finish(CODE));
+    expect(input.value).toBe('074');
+    expect(screen.getByLabelText(en.mobileApp.code.label)).toBe(input);
+  });
+
+  it.skipIf(name !== 'Desktop')(title('preserves input and clears stale native paste feedback on retry'), async () => {
+    const user = userEvent.setup();
+    const webRead = vi.spyOn(navigator.clipboard, 'readText');
+    const invoke = vi.fn<() => Promise<string | null>>();
+    vi.stubGlobal('__AVIBE_DESKTOP_CODE_PASTE__', true);
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+    mount(service());
+    startEmail();
+    click(en.mobileApp.email.send);
+    const input = await screen.findByRole<HTMLInputElement>('textbox', { name: en.mobileApp.code.label });
+    await typeCode('07');
+    const paste = screen.getByRole('button', { name: en.mobileApp.code.paste });
+    invoke.mockResolvedValueOnce(null);
+    await user.click(paste);
+    expect(screen.getByRole('status').textContent).toBe(en.mobileApp.code.pasteEmpty);
+    expect(input.value).toBe('07');
+
+    let finish!: (value: string) => void;
+    invoke.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    await user.click(paste);
+    expect(screen.queryByRole('status')).toBeNull();
+    invoke.mockRejectedValueOnce(new Error('unavailable'));
+    await user.click(paste);
+    expect(screen.getByRole('status').textContent).toBe(en.mobileApp.code.pasteDesktopHint);
+    await act(async () => finish(CODE));
+    expect(input.value).toBe('07');
+    expect(screen.getByRole('status').textContent).toBe(en.mobileApp.code.pasteDesktopHint);
+    await typeCode('074');
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(webRead).not.toHaveBeenCalled();
   });
 
   it(title('says a wrong code is wrong, then takes the right one'), async () => {

@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -16,7 +17,10 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterable
+from typing import TYPE_CHECKING, Iterable
+
+if TYPE_CHECKING:
+    from storage.db import RegistryBinding
 
 from storage.lock import MigrationFileLock, MigrationLockTimeout, migration_lock_path_for
 
@@ -30,12 +34,17 @@ JSON_STATE_BACKUP_RETENTION = 3
 SQLITE_BACKUP_RETENTION = 2
 BACKUP_MANIFEST_VERSION = 1
 SQLITE_BACKUP_MAX_AGE = timedelta(hours=72)
+_SQLITE_PRUNE_BATCH = 16
+_SQLITE_MANIFEST_LIMIT = 64 * 1024
+_PRUNING_MANIFEST = "manifest.json.pruning"
+_PRUNING_SUFFIX = ".pruning"
+_SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
+_COPY_FILES = tuple(
+    name + suffix for name in ("vibe.sqlite.tmp", "vibe.sqlite") for suffix in (*_SQLITE_SIDECARS, "")
+)
 
-#: The name a restore gives the database it takes out of service, inside the
-#: backup directory it restored from. That directory is the record of "we rolled
-#: back to this point", so the database rolled back FROM belongs beside it -- and
-#: living inside the window means the existing bound already covers it, instead
-#: of a second growth path needing rules of its own.
+#: The database taken out of service by a restore. Automatic backup cleanup
+#: never removes it or its staging files, even when evicting the rollback point.
 REPLACED_DATABASE_NAME = "vibe.sqlite.replaced"
 
 _JSON_BACKUP_RE = re.compile(
@@ -62,7 +71,6 @@ _UNSUPPORTED_SYNC_ERRNOS = frozenset(
 @dataclass(frozen=True)
 class _BackupCandidate:
     root: Path
-    companions: tuple[Path, ...]
     kind: str
     timestamp: datetime
     suffix: int
@@ -77,6 +85,7 @@ class _BackupCandidate:
     #: first, and every rule that reads write order out of timestamps then reads
     #: it backwards.
     sequence: int | None = None
+    directory_identity: tuple[int, int] | None = None
 
     @property
     def position_key(self) -> tuple[str, str]:
@@ -137,27 +146,70 @@ def _parse_timestamp(value: str) -> datetime | None:
         return None
 
 
-def _read_manifest(path: Path) -> dict | None:
-    if path.is_symlink():
-        return None
+def _plain_stat(path: Path) -> os.stat_result | None:
+    """Inspect an entry itself, rejecting symlinks and Windows reparse points."""
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(info.st_mode) or (
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        return None
+    return info
+
+
+def _directory_identity(path: Path) -> tuple[int, int] | None:
+    info = _plain_stat(path)
+    return (info.st_dev, info.st_ino) if info is not None and stat.S_ISDIR(info.st_mode) else None
+
+
+def _plain_directory(path: Path) -> bool:
+    return _directory_identity(path) is not None
+
+
+def _plain_file(path: Path) -> os.stat_result | None:
+    info = _plain_stat(path)
+    return info if info is not None and stat.S_ISREG(info.st_mode) else None
+
+
+def _read_manifest(path: Path, *, limit: int | None = None) -> dict | None:
+    try:
+        info = _plain_file(path)
+        if info is None or (limit is not None and info.st_size > limit):
+            return None
+        if limit is None:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        else:
+            # Bound the actual read, not just the size reported by stat.
+            with path.open("rb") as stream:
+                raw = stream.read(limit + 1)
+            if len(raw) > limit:
+                return None
+            payload = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
         return None
     return payload if isinstance(payload, dict) else None
 
 
-def _directory_candidate(path: Path, *, require_database: bool = True) -> _BackupCandidate | None:
-    if path.is_symlink() or not path.is_dir():
-        return None
+def _is_sqlite_manifest(manifest: dict | None) -> bool:
+    return manifest is not None and (
+        manifest.get("managed_by") == "avibe"
+        and manifest.get("kind") == "sqlite-migration"
+        and type(manifest.get("schema_version")) is int
+        and manifest["schema_version"] == BACKUP_MANIFEST_VERSION
+        and manifest.get("database") == "vibe.sqlite"
+    )
 
+
+def _directory_candidate(path: Path, *, require_database: bool = True) -> _BackupCandidate | None:
     json_match = _JSON_BACKUP_RE.fullmatch(path.name)
     sqlite_match = _SQLITE_BACKUP_RE.fullmatch(path.name)
     match = json_match or sqlite_match
-    if match is None:
+    if match is None or (identity := _directory_identity(path)) is None:
         return None
 
-    manifest = _read_manifest(path / "manifest.json")
+    manifest = _read_manifest(path / "manifest.json", limit=_SQLITE_MANIFEST_LIMIT if sqlite_match else None)
     if manifest is None:
         return None
 
@@ -172,14 +224,10 @@ def _directory_candidate(path: Path, *, require_database: bool = True) -> _Backu
             return None
         kind = "json"
     else:
-        if not (
-            manifest.get("managed_by") == "avibe"
-            and manifest.get("kind") == "sqlite-migration"
-            and manifest.get("schema_version") == BACKUP_MANIFEST_VERSION
-            and manifest.get("database") == "vibe.sqlite"
-        ):
+        if not _is_sqlite_manifest(manifest) or os.path.lexists(path / _PRUNING_MANIFEST):
             return None
-        if (require_database and not (path / "vibe.sqlite").is_file()) or (path / "vibe.sqlite").is_symlink():
+        database = path / "vibe.sqlite"
+        if _plain_file(database) is None and (require_database or os.path.lexists(database)):
             return None
         kind = "sqlite"
 
@@ -188,12 +236,12 @@ def _directory_candidate(path: Path, *, require_database: bool = True) -> _Backu
         return None
     return _BackupCandidate(
         root=path,
-        companions=(),
         kind=kind,
         timestamp=timestamp,
         suffix=int(match.group("suffix") or 0),
         position=_manifest_position(manifest),
         sequence=_manifest_sequence(manifest),
+        directory_identity=identity,
     )
 
 
@@ -239,36 +287,36 @@ def _manifest_sequence(manifest: dict) -> int | None:
 
 
 def _legacy_sqlite_candidate(path: Path) -> _BackupCandidate | None:
-    if path.is_symlink() or not path.is_file():
-        return None
     match = _LEGACY_SQLITE_REPAIR_RE.fullmatch(path.name)
-    if match is None:
+    if match is None or _plain_file(path) is None or os.path.lexists(path.with_name(path.name + _PRUNING_SUFFIX)):
         return None
     timestamp = _parse_timestamp(match.group("timestamp"))
     if timestamp is None:
         return None
-    companions = tuple(
-        companion
-        for suffix in ("-wal", "-shm")
-        if (companion := path.with_name(path.name + suffix)).is_file() and not companion.is_symlink()
-    )
     return _BackupCandidate(
         root=path,
-        companions=companions,
         kind="sqlite",
         timestamp=timestamp,
         suffix=0,
     )
 
 
-def _managed_candidates(backups_dir: Path) -> list[_BackupCandidate]:
+def _legacy_companions(path: Path) -> tuple[Path, ...]:
+    return tuple(path.with_name(path.name + suffix) for suffix in ("-wal", "-shm"))
+
+
+def _managed_candidates(backups_dir: Path, *, sqlite_only: bool = False) -> list[_BackupCandidate]:
     try:
+        if not _plain_directory(backups_dir):
+            return []
         entries = list(backups_dir.iterdir())
     except OSError:
         return []
 
     candidates: list[_BackupCandidate] = []
     for entry in entries:
+        if sqlite_only and _JSON_BACKUP_RE.fullmatch(entry.name):
+            continue
         candidate = _directory_candidate(entry) or _legacy_sqlite_candidate(entry)
         if candidate is not None:
             candidates.append(candidate)
@@ -346,20 +394,146 @@ def find_restorable_backup(backups_dir: Path, *, written_at_or_after: int) -> Pa
     return max(candidates, key=lambda candidate: candidate.written_order).root
 
 
-def _remove_candidate(candidate: _BackupCandidate) -> bool:
-    if candidate.root.is_symlink():
-        return False
+def _unlink_regular(path: Path) -> bool:
+    if _plain_file(path) is not None:
+        path.unlink(missing_ok=True)
+        return True
+    return False
+
+
+def _rmdir_if_empty(path: Path) -> None:
     try:
-        for companion in candidate.companions:
-            companion.unlink(missing_ok=True)
-        if candidate.root.is_dir():
-            shutil.rmtree(candidate.root)
+        path.rmdir()
+    except OSError as exc:
+        if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+            raise
+        logger.warning("Preserving files outside Avibe's SQLite backup inventory in %s", path)
+
+
+def _finish_sqlite_directory(
+    path: Path, identity: tuple[int, int], *, retire: bool = False, failed_creation: bool = False
+) -> None:
+    """Remove only reserved regular files from the directory that was admitted."""
+    fd = None
+    if os.name != "nt":
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+    def check_path() -> None:
+        if _directory_identity(path) != identity:
+            raise OSError(f"SQLite backup directory changed during pruning: {path}")
+
+    def regular_info(name: str) -> os.stat_result | None:
+        if fd is None:
+            check_path()
+            return _plain_file(path / name)
+        try:
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        return info if stat.S_ISREG(info.st_mode) else None
+
+    def unlink_regular(name: str) -> None:
+        if regular_info(name) is None:
+            return
+        if fd is None:
+            (path / name).unlink(missing_ok=True)
         else:
-            candidate.root.unlink(missing_ok=True)
+            try:
+                os.unlink(name, dir_fd=fd)
+            except FileNotFoundError:
+                pass
+
+    def sync() -> None:
+        if fd is None:
+            check_path()
+            _fsync_directory(path)
+        else:
+            _fsync_directory_fd(fd, path)
+
+    try:
+        if fd is None:
+            check_path()
+        else:
+            opened = os.fstat(fd)
+            if (opened.st_dev, opened.st_ino) != identity:
+                raise OSError(f"SQLite backup directory changed before pruning: {path}")
+        if retire:
+            if regular_info("manifest.json") is None:
+                raise OSError(f"SQLite backup manifest changed before pruning: {path}")
+            if fd is None:
+                (path / "manifest.json").rename(path / _PRUNING_MANIFEST)
+            else:
+                os.rename("manifest.json", _PRUNING_MANIFEST, src_dir_fd=fd, dst_dir_fd=fd)
+            sync()
+        elif failed_creation:
+            unlink_regular("manifest.json")
+            sync()
+        # Older binaries require the original manifest. Keep the retirement
+        # receipt until the copy is durably gone so a restart can finish it.
+        for name in _COPY_FILES:
+            unlink_regular(name)
+        sync()
+        unlink_regular(_PRUNING_MANIFEST)
+        check_path()
+        _rmdir_if_empty(path)
+        _fsync_directory(path.parent)
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _finish_legacy_sqlite(path: Path) -> None:
+    preserved = False
+    for companion in _legacy_companions(path):
+        if not _unlink_regular(companion) and os.path.lexists(companion):
+            preserved = True
+    _fsync_directory(path.parent)
+    _unlink_regular(path.with_name(path.name + _PRUNING_SUFFIX))
+    _fsync_directory(path.parent)
+    if preserved:
+        logger.warning("Preserving non-regular companion of SQLite backup %s", path)
+
+
+def _remove_candidate(candidate: _BackupCandidate) -> bool:
+    path = candidate.root
+    try:
+        if not _plain_directory(path.parent):
+            return False
+        if candidate.kind == "json":
+            # Existing importer JSON retention is a separate policy.
+            if not _plain_directory(path):
+                return False
+            shutil.rmtree(path)
+        elif candidate.directory_identity is not None:
+            if _directory_candidate(path) != candidate:
+                return False
+            _finish_sqlite_directory(path, candidate.directory_identity, retire=True)
+        elif _legacy_sqlite_candidate(path) == candidate:
+            path.rename(path.with_name(path.name + _PRUNING_SUFFIX))
+            _fsync_directory(path.parent)
+            _finish_legacy_sqlite(path)
+        else:
+            return False
     except OSError:
-        logger.warning("Failed to prune managed state backup %s", candidate.root, exc_info=True)
+        logger.warning("Failed to prune managed state backup %s", path, exc_info=True)
         return False
     return True
+
+
+def _count_evictions(
+    candidates: Iterable[_BackupCandidate], *, limit: int, protect: Path | None = None
+) -> list[_BackupCandidate]:
+    positions: dict[tuple[str, str], list[_BackupCandidate]] = {}
+    for candidate in candidates:
+        positions.setdefault(candidate.position_key, []).append(candidate)
+    ordered = sorted(positions.values(), key=lambda group: max(item.written_order for item in group), reverse=True)
+    if protect is not None:
+        ordered.sort(key=lambda group: all(item.root != protect for item in group))
+    evicted = [candidate for group in ordered[limit:] for candidate in group]
+    for group in ordered[:limit]:
+        keep = _kept_within_position(group, protect)
+        evicted.extend(candidate for candidate in group if candidate.root not in keep)
+    return sorted(evicted, key=lambda candidate: candidate.order_key)
 
 
 def prune_state_backups(
@@ -409,27 +583,146 @@ def prune_state_backups(
         for kind, retention in (("json", json_retention), ("sqlite", sqlite_retention))
         if retention is not None
     }
-    candidates = _managed_candidates(backups_dir)
-    removed: list[Path] = []
-    for kind, limit in limits.items():
-        matching = [candidate for candidate in candidates if candidate.kind == kind]
-        positions: dict[tuple[str, str], list[_BackupCandidate]] = {}
-        for candidate in matching:
-            positions.setdefault(candidate.position_key, []).append(candidate)
-        ordered = sorted(
-            positions.values(),
-            key=lambda group: max(item.written_order for item in group),
-            reverse=True,
+    candidates = _managed_candidates(backups_dir, sqlite_only=json_retention is None)
+    return [
+        candidate.root
+        for kind, limit in limits.items()
+        for candidate in _count_evictions(
+            (candidate for candidate in candidates if candidate.kind == kind), limit=limit, protect=protect
         )
-        if protect is not None:
-            ordered.sort(key=lambda group: all(item.root != protect for item in group))
-        keep: set[Path] = set()
-        for group in ordered[:limit]:
-            keep |= _kept_within_position(group, protect)
-        for candidate in sorted(matching, key=lambda item: item.order_key):
-            if candidate.root not in keep and _remove_candidate(candidate):
-                removed.append(candidate.root)
-    return removed
+        if _remove_candidate(candidate)
+    ]
+
+
+def _sqlite_prune_remnant(path: Path) -> tuple[str, tuple[int, int] | None] | None:
+    if (match := _SQLITE_BACKUP_RE.fullmatch(path.name)) is not None:
+        info = _plain_stat(path)
+        if (
+            info is None or not stat.S_ISDIR(info.st_mode) or _parse_timestamp(match["timestamp"]) is None
+            or (match["suffix"] is not None and re.fullmatch(r"[1-9][0-9]*", match["suffix"]) is None)
+        ):
+            return None
+        if os.path.lexists(path / "manifest.json"):
+            return None
+        marker = path / _PRUNING_MANIFEST
+        if os.path.lexists(marker):
+            if _is_sqlite_manifest(_read_manifest(marker, limit=_SQLITE_MANIFEST_LIMIT)):
+                return ("directory", (info.st_dev, info.st_ino))
+            return None
+        # Windows does not encode POSIX rwx bits, so cannot establish the 0700
+        # fingerprint of unlabelled directories from a previous release.
+        if os.name == "nt" or stat.S_IMODE(info.st_mode) != 0o700:
+            return None
+        with os.scandir(path) as entries:
+            if all(entry.name in _COPY_FILES and _plain_file(path / entry.name) is not None for entry in entries):
+                return ("directory", (info.st_dev, info.st_ino))
+    elif path.name.endswith(_PRUNING_SUFFIX):
+        original = path.name.removesuffix(_PRUNING_SUFFIX)
+        match = _LEGACY_SQLITE_REPAIR_RE.fullmatch(original)
+        if (
+            match is not None and _parse_timestamp(match["timestamp"]) is not None
+            and _plain_file(path) is not None and not os.path.lexists(path.with_name(original))
+        ):
+            return ("legacy", None)
+    return None
+
+
+def _retention_proof_tools():
+    # The release switch owns the graph-aware Amendment 15 verifier and the
+    # guarded existing-only opener. Never substitute epoch/phase alone on master.
+    from core.device_channel_release import SHIPS_V1
+
+    if not SHIPS_V1:
+        return None
+    from storage.db import RegistryBinding
+    from storage.device_cutover import require_completed_main
+
+    return RegistryBinding, require_completed_main
+
+
+def _startup_sqlite_limit(target: Path) -> int:
+    """Called under the target's migration/restore lock, once per count batch."""
+    from config import paths
+
+    try:
+        tools = _retention_proof_tools()
+        if tools is None or target != paths.get_sqlite_state_path():
+            return SQLITE_BACKUP_RETENTION
+        bind, verify = tools
+        binding = bind(target)
+        # Resolve only the selected home. Links below it are not aliases for
+        # the registered state/main and may not authorize zero retention.
+        expected = paths.physical_home(paths.get_vibe_remote_dir()) / 'state' / 'vibe.sqlite'
+        if binding.identity is None or expected != binding.path:
+            return SQLITE_BACKUP_RETENTION
+        with closing(binding.open_writer(sqlite3.connect, allow_create=False, timeout=0)) as db:
+            db.execute('PRAGMA query_only=ON')
+            db.execute('BEGIN')
+            verify(db)  # raises unless the supported, sealed live main proves paired
+            binding.check()
+            return 0
+    except (ImportError, OSError, sqlite3.Error, RuntimeError, ValueError):
+        # Missing integrated verifier or indeterminate main: ordinary window.
+        return SQLITE_BACKUP_RETENTION
+
+
+def prune_sqlite_startup_backups(db_path: Path, *, cancel_event=None) -> str:
+    """Bounded cleanup on the ready service's maintenance worker, not the start path."""
+    target = db_path.expanduser()
+    root = target.parent / "backups"
+    if (
+        target.name != "vibe.sqlite" or not _plain_directory(target.parent)
+        or _plain_file(target) is None or (os.path.lexists(root) and not _plain_directory(root))
+    ):
+        return "not_due"
+    lock = migration_lock_path_for(target)
+    if os.path.lexists(lock) and _plain_file(lock) is None:
+        return "not_due"
+    try:
+        with MigrationFileLock(lock, timeout_seconds=0):
+            if cancel_event is not None and cancel_event.is_set():
+                return "cancelled"
+            # Restore staging is never promoted until the displaced generation
+            # is durable; it is neither the live DB nor the displaced copy.
+            staged = target.with_name("vibe.sqlite.restoring")
+            for suffix in (*_SQLITE_SIDECARS, ""):
+                _unlink_regular(staged.with_name(staged.name + suffix))
+            if not _plain_directory(root):
+                return "not_due"
+            limit = _startup_sqlite_limit(target)
+            candidates = _managed_candidates(root, sqlite_only=True)
+            evictions = _count_evictions(candidates, limit=limit)
+            budget = _SQLITE_PRUNE_BATCH
+            for candidate in evictions:
+                if cancel_event is not None and cancel_event.is_set():
+                    return "cancelled"
+                if budget == 0:
+                    return "more"
+                budget -= 1
+                _remove_candidate(candidate)
+            with os.scandir(root) as entries:
+                for entry in entries:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return "cancelled"
+                    path = root / entry.name
+                    remnant = _sqlite_prune_remnant(path)
+                    if remnant is None:
+                        continue
+                    if budget == 0:
+                        return "more"
+                    budget -= 1
+                    try:
+                        kind, identity = remnant
+                        if kind == "directory":
+                            assert identity is not None
+                            _finish_sqlite_directory(path, identity)
+                        else:
+                            _finish_legacy_sqlite(path.with_name(path.name.removesuffix(_PRUNING_SUFFIX)))
+                    except OSError:
+                        logger.warning("Could not finish pruning SQLite backup %s", path, exc_info=True)
+    except MigrationLockTimeout:
+        return "busy"
+    return "ok"
 
 
 def _kept_within_position(group: list[_BackupCandidate], protect: Path | None) -> set[Path]:
@@ -487,13 +780,18 @@ def _fsync_directory(path: Path) -> None:
         logger.debug("Directory sync is unavailable for %s on this platform", path)
         return
     try:
+        _fsync_directory_fd(fd, path)
+    finally:
+        os.close(fd)
+
+
+def _fsync_directory_fd(fd: int, path: Path) -> None:
+    try:
         os.fsync(fd)
     except OSError as error:
         if error.errno not in _UNSUPPORTED_SYNC_ERRNOS:
             raise
         logger.debug("Directory sync is unavailable for %s on this filesystem", path)
-    finally:
-        os.close(fd)
 
 
 def _stamped_revisions(connection: sqlite3.Connection) -> tuple[str, ...]:
@@ -566,7 +864,22 @@ def _clone_file(source: Path, destination: Path) -> None:
         raise OSError(errno.ENOTSUP, "Filesystem cloning is unavailable")
 
 
-def _try_clone_sqlite_snapshot(source_path: Path, destination_path: Path, *, strict: bool = False) -> bool:
+def _backup_binding(path: Path, binding: RegistryBinding | None) -> RegistryBinding | None:
+    from core import device_channel_release
+
+    if binding is None and not device_channel_release.SHIPS_V1:
+        return None
+    from storage.db import RegistryBinding
+    from storage.migrations import IncompatibleDatabaseRevisionError
+
+    binding = binding or RegistryBinding(path)
+    if path.expanduser().absolute() not in (binding.original, binding.path) or binding.check() is None:
+        raise IncompatibleDatabaseRevisionError('Backup source is not the selected existing registry')
+    return binding
+
+
+def _try_clone_sqlite_snapshot(source_path: Path, destination_path: Path, *, strict: bool = False,
+                               binding: RegistryBinding | None = None) -> bool:
     """Checkpoint and clone while SQLite itself excludes every other writer.
 
     The caller holds MigrationFileLock, but ordinary SQL writers do not. Keep
@@ -577,14 +890,19 @@ def _try_clone_sqlite_snapshot(source_path: Path, destination_path: Path, *, str
     """
     if sys.platform != "darwin" and not sys.platform.startswith("linux"):
         return False
+    binding = _backup_binding(source_path, binding)
     try:
-        with closing(sqlite3.connect(f"{source_path.as_uri()}?mode=rw", uri=True, timeout=0)) as source:
+        source_db = (binding.open_writer(sqlite3.connect, timeout=0) if binding is not None else
+                     sqlite3.connect(f"{source_path.as_uri()}?mode=rw", uri=True, timeout=0))
+        with closing(source_db) as source:
             source.execute("PRAGMA locking_mode = EXCLUSIVE")
             source.execute("BEGIN EXCLUSIVE")
             source.execute("COMMIT")
             checkpoint = source.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
             if checkpoint is None or checkpoint[0] != 0:
                 return False
+            if binding is not None:
+                binding.check()
             _clone_file(source_path, destination_path)
         return True
     except (OSError, sqlite3.Error, AttributeError, subprocess.SubprocessError) as exc:
@@ -623,10 +941,14 @@ def create_sqlite_migration_backup(
     to_revisions: Iterable[str] = (),
     now: datetime | None = None,
     clone_first: bool = False,
+    binding: RegistryBinding | None = None,
 ) -> Path:
-    with MigrationFileLock(migration_lock_path_for(db_path), timeout_seconds=None):
+    binding = _backup_binding(db_path, binding)
+    source = binding.path if binding is not None else db_path
+    with MigrationFileLock(migration_lock_path_for(source), timeout_seconds=None):
         return _create_sqlite_migration_backup_locked(
-            db_path, backups_dir=backups_dir, to_revisions=to_revisions, now=now, clone_first=clone_first
+            source, backups_dir=backups_dir, to_revisions=to_revisions, now=now, clone_first=clone_first,
+            binding=binding,
         )
 
 
@@ -637,6 +959,7 @@ def _create_sqlite_migration_backup_locked(
     to_revisions: Iterable[str] = (),
     now: datetime | None = None,
     clone_first: bool = False,
+    binding: RegistryBinding | None = None,
 ) -> Path:
     """Hold a rollback point for the database as it stands, in a bounded window.
 
@@ -678,7 +1001,8 @@ def _create_sqlite_migration_backup_locked(
     that steps backward between two attempts reports the order reversed.
     """
 
-    source_path = db_path.expanduser().resolve()
+    binding = _backup_binding(db_path, binding)
+    source_path = binding.path if binding is not None else db_path.expanduser().resolve()
     created_at = now or datetime.now(timezone.utc)
     target_root = (backups_dir or source_path.parent / "backups").expanduser().resolve()
     from storage.migration_space import InsufficientMigrationSpaceError, plan_space
@@ -697,15 +1021,18 @@ def _create_sqlite_migration_backup_locked(
 
     backup_dir = _unique_backup_dir(target_root, now=created_at)
     backup_dir.mkdir(mode=0o700)
+    identity = _directory_identity(backup_dir)
     temp_db = backup_dir / "vibe.sqlite.tmp"
     backup_db = backup_dir / "vibe.sqlite"
 
     try:
         copy_started = time.monotonic()
-        cloned = (
-            _try_clone_sqlite_snapshot(source_path, temp_db, strict=True)
-            if clone_first else _try_clone_sqlite_snapshot(source_path, temp_db)
-        )
+        options = {'strict': True} if clone_first else {}
+        if binding is not None:
+            options['binding'] = binding
+        cloned = _try_clone_sqlite_snapshot(source_path, temp_db, **options)
+        if binding is not None:
+            binding.check()
         if clone_first and not cloned:
             try:
                 plan_space(source_path, backups_dir=target_root).require()
@@ -713,6 +1040,8 @@ def _create_sqlite_migration_backup_locked(
                 raise BackupCopySpaceUnavailableError(exc.plan) from exc
         with closing(sqlite3.connect(temp_db)) as destination:
             if not cloned:
+                if binding is not None:
+                    binding.check()
                 with closing(sqlite3.connect(f"{source_path.as_uri()}?mode=ro", uri=True)) as source:
                     source.backup(destination)
             copy_seconds = time.monotonic() - copy_started
@@ -763,7 +1092,11 @@ def _create_sqlite_migration_backup_locked(
         _fsync_directory(backup_dir)
         _fsync_directory(target_root)
     except Exception:
-        shutil.rmtree(backup_dir, ignore_errors=True)
+        try:
+            if identity is not None and _plain_directory(target_root):
+                _finish_sqlite_directory(backup_dir, identity, failed_creation=True)
+        except OSError:
+            logger.warning("Could not remove incomplete SQLite backup %s", backup_dir, exc_info=True)
         raise
 
     # Everything above has to happen before the prune, and each for its own
@@ -827,7 +1160,7 @@ def _valid_lifecycle_shape(record: object, db_path: Path) -> bool:
 
 
 def _lifecycle_record(db_path: Path) -> dict | None:
-    record = _read_manifest(_lifecycle_path(db_path))
+    record = _read_manifest(_lifecycle_path(db_path), limit=_SQLITE_MANIFEST_LIMIT)
     if not (
         _valid_lifecycle_shape(record, db_path)
         and record["database_identity"] == _database_identity(db_path)
@@ -993,16 +1326,22 @@ def expire_sqlite_migration_backups(
     db_path: Path, *, now: datetime | None = None, cancel_event=None
 ) -> dict:
     """Remove only proven successful copies; a pending/failed attempt fences all."""
-    target = db_path.expanduser().resolve()
+    db_path = db_path.expanduser()
+    if not _plain_directory(db_path.parent) or _plain_file(db_path) is None:
+        return {"status": "not_due", "removed": []}
+    target = db_path.resolve()
     root = target.parent / "backups"
     current_time = now or datetime.now(timezone.utc)
     if current_time.tzinfo is None:
         raise ValueError("Backup expiry requires an offset-aware timestamp")
-    if not target.is_file() or not root.is_dir() or root.is_symlink():
+    if not _plain_directory(root):
+        return {"status": "not_due", "removed": []}
+    lock = migration_lock_path_for(target)
+    if os.path.lexists(lock) and _plain_file(lock) is None:
         return {"status": "not_due", "removed": []}
     removed: list[str] = []
     try:
-        with MigrationFileLock(migration_lock_path_for(target), timeout_seconds=0):
+        with MigrationFileLock(lock, timeout_seconds=0):
             record = _lifecycle_record(target)
             if record is None or record.get("phase") != "ready":
                 return {"status": "unconfirmed", "removed": []}
@@ -1021,12 +1360,13 @@ def expire_sqlite_migration_backups(
                         additive = False
                     if not additive:
                         return {"status": "unconfirmed", "removed": []}
-            for candidate in _managed_candidates(root):
+            budget = _SQLITE_PRUNE_BATCH
+            for candidate in _managed_candidates(root, sqlite_only=True):
                 if cancel_event is not None and cancel_event.is_set():
                     return {"status": "cancelled", "removed": removed}
-                if candidate.kind != "sqlite" or not candidate.root.is_dir():
+                if not _plain_directory(candidate.root):
                     continue
-                manifest = _read_manifest(candidate.root / "manifest.json") or {}
+                manifest = _read_manifest(candidate.root / "manifest.json", limit=_SQLITE_MANIFEST_LIMIT) or {}
                 lifecycle = manifest.get("expiry_lifecycle")
                 if not _valid_lifecycle_shape(lifecycle, target) or not (
                     lifecycle.get("phase") == "ready"
@@ -1048,9 +1388,14 @@ def expire_sqlite_migration_backups(
                     continue
                 # Restored/displaced data and user-added files are not temporary
                 # upgrade copies. Never remove them through the new age policy.
-                if {entry.name for entry in candidate.root.iterdir()} != {"manifest.json", "vibe.sqlite"}:
+                with os.scandir(candidate.root) as entries:
+                    names = {entry.name for _, entry in zip(range(3), entries)}
+                if names != {"manifest.json", "vibe.sqlite"}:
                     continue
-                logical_bytes = (candidate.root / "vibe.sqlite").stat().st_size
+                if budget == 0:
+                    return {"status": "more", "removed": removed}
+                budget -= 1
+                logical_bytes = (candidate.root / "vibe.sqlite").lstat().st_size
                 if _remove_candidate(candidate):
                     removed.append(candidate.root.name)
                     logger.info(
@@ -1064,12 +1409,14 @@ def expire_sqlite_migration_backups(
     return {"status": "ok" if removed else "not_due", "removed": removed}
 
 
-def _invalidate_backup_expiry_for_restore(db_path: Path) -> None:
+def _set_restore_expiry_phase(db_path: Path, *, completed: bool) -> None:
+    """Fence age-based deletion before inspecting either registry; record completion only after the swap."""
     lifecycle_path = _lifecycle_path(db_path)
     if not lifecycle_path.exists() and not lifecycle_path.is_symlink():
         return
-    record = _read_manifest(lifecycle_path) or {}
-    _write_backup_metadata(lifecycle_path, {**record, "phase": "restoring"})
+    if not completed:
+        record = _read_manifest(lifecycle_path) or {}
+        _write_backup_metadata(lifecycle_path, {**record, "phase": "restoring"})
     root = db_path.parent / "backups"
     if root.is_symlink():
         return
@@ -1080,7 +1427,9 @@ def _invalidate_backup_expiry_for_restore(db_path: Path) -> None:
         manifest = _read_manifest(manifest_path) or {}
         lifecycle = manifest.get("expiry_lifecycle")
         if isinstance(lifecycle, dict) and lifecycle.get("database") == str(db_path):
-            manifest["expiry_lifecycle"] = {**lifecycle, "phase": "restored"}
+            if lifecycle.get("phase") == "restored":
+                continue  # A prior completed restore remains a historical fact.
+            manifest["expiry_lifecycle"] = {**lifecycle, "phase": "restored" if completed else "restoring"}
             _write_backup_metadata(manifest_path, manifest)
 
 
@@ -1329,6 +1678,70 @@ def _restore_refusal(backup_dir: Path, error: Exception, *, retry_same: bool = F
     return message + "No older backup was restored."
 
 
+def _check_restore_boundaries(staged: Path, registry: Path) -> None:
+    """Admit the staged image first, then check the damaged live file for cut evidence."""
+    from storage.compatibility import CompatibilityEpochError, read_compatibility_epoch
+    from storage.device_cutover import MAIN_TABLES, PHASE_KEY, PREFIX, PRIVATE_SEAL
+    from storage.device_migration_target import cut_epoch, device_boundary, _descendants
+    from storage.migrations import IncompatibleDatabaseRevisionError, _script_directory, alembic_config, preflight_database
+
+    # Configure from the staged image: building a URL for the live registry
+    # would run ordinary open-time admission, including on a missing file.
+    cfg = alembic_config(staged)
+    graph = _script_directory(cfg)
+    boundary = device_boundary(graph)
+    epoch = cut_epoch(boundary) if boundary is not None else None
+    staged_refusal = ("This backup cannot be restored: Avibe cannot confirm that it is a database from before "
+                      "its device update. No database was replaced. Keep the backup and choose one made before "
+                      "that update.")
+    try:
+        decision = preflight_database(staged, cfg=cfg, read_only=True)
+    except IncompatibleDatabaseRevisionError as exc:
+        raise IncompatibleDatabaseRevisionError(staged_refusal) from exc
+    # The first backup of a pre-Alembic home can predate both protocols.
+    # Preflight already rejected sealed names or a cut receipt on that snapshot.
+    unstamped = not decision.stored_revisions and decision.compatibility_epoch is None
+    single_stamp = len(decision.stored_revisions) == 1 and '' not in decision.stored_revisions
+    if (decision.compatible_open or not (unstamped or single_stamp)
+            or (epoch is not None and (decision.compatibility_epoch or 0) >= epoch)):
+        raise IncompatibleDatabaseRevisionError(staged_refusal)
+    if epoch is None:
+        return
+    refusal = ("Avibe's device update has already begun on this computer, and from that point a database backup "
+               "can no longer be restored: putting one back could bring back signed-out devices or repeat actions "
+               "on a phone. No database was replaced. Keep the database, the backups and every other Avibe file "
+               "as they are, and start Avibe: it finishes the update or says what to do next. If the database is "
+               "damaged, send the output of vibe status and the newest log file to support@avibe.bot.")
+    try:
+        with closing(sqlite3.connect(registry.as_uri() + '?mode=ro', uri=True)) as db:
+            db.execute('BEGIN')
+            tables = {row[0] for row in db.execute('SELECT name FROM sqlite_schema')}
+            if (any(PREFIX + t in tables for t in MAIN_TABLES) or ('alembic_version' in tables and any(
+                row[0] in _descendants(graph, boundary) for row in db.execute('SELECT version_num FROM alembic_version')
+            )) or ('state_meta' in tables and db.execute('SELECT 1 FROM state_meta WHERE key=?', (PHASE_KEY,)).fetchone())):
+                raise IncompatibleDatabaseRevisionError(refusal)
+            if (read_compatibility_epoch(db) or 0) >= epoch:
+                raise IncompatibleDatabaseRevisionError(refusal)
+    except (sqlite3.DatabaseError, CompatibilityEpochError):
+        pass  # An unreadable main alone is not affirmative cut evidence.
+    # A readable pre-cut main may have been put beside a surviving sealed store.
+    # The two sides independently veto a single-registry restore.
+    directory = registry.parent / 'mobile'
+    if not directory.exists():
+        return
+    legacy = directory / 'mobile.sqlite3'
+    if (legacy.is_dir() or os.path.lexists(directory / 'device-v1.sqlite3') or
+            any(p.name.startswith('baseline-') and p.is_dir() for p in directory.iterdir())):
+        raise IncompatibleDatabaseRevisionError(refusal)
+    if legacy.is_file() and not legacy.is_symlink():
+        try:
+            with closing(sqlite3.connect(legacy.as_uri() + '?mode=ro', uri=True)) as db:
+                if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (PRIVATE_SEAL,)).fetchone():
+                    raise IncompatibleDatabaseRevisionError(refusal)
+        except sqlite3.DatabaseError:
+            pass  # Not affirmative private seal evidence; never initialize or repair it here.
+
+
 def restore_sqlite_backup(backup_dir: Path, db_path: Path) -> Path | None:
     from config import paths
     from vibe import runtime
@@ -1343,7 +1756,10 @@ def restore_sqlite_backup(backup_dir: Path, db_path: Path) -> Path | None:
     with runtime.offline_maintenance():
         target.parent.mkdir(parents=True, exist_ok=True)
         with MigrationFileLock(migration_lock_path_for(target), timeout_seconds=None):
-            _invalidate_backup_expiry_for_restore(target)
+            # Do not confuse a retention hold with permission to restore.
+            # A failure even to publish the verification receipt must leave the
+            # previous expiry clock unable to remove the requested backup.
+            _set_restore_expiry_phase(target, completed=False)
             return _restore_sqlite_backup_locked(backup_dir, target)
 
 
@@ -1367,9 +1783,9 @@ def _restore_sqlite_backup_locked(backup_dir: Path, db_path: Path) -> Path | Non
     already gone, leaving the machine with no database rather than a failed
     rollback.
 
-    Restoring does not grow the backup window, so it does not prune: it adds one
-    file inside a directory the window already counts, and that directory's
-    eviction takes the file with it.
+    Restoring does not grow the rollback window, so it does not prune. The
+    displaced data stays here even if maintenance later evicts this rollback
+    point's upgrade copy.
     """
 
     source_db = backup_dir.expanduser().resolve() / "vibe.sqlite"
@@ -1419,6 +1835,9 @@ def _restore_sqlite_backup_locked(backup_dir: Path, db_path: Path) -> Path | Non
     # Persist the result before the swap. If publishing it fails, do not use the
     # candidate, and do not let an earlier verification stand in for this attempt.
     try:
+        # Check the image being promoted. If that image is bad, do not open
+        # live SQLite at all: even a read-only open can initialize its shm.
+        _check_restore_boundaries(staged, target)
         _record_restore_verification(source_db.parent, status="passed")
     except Exception:
         for stale in staged_paths:
@@ -1436,4 +1855,10 @@ def _restore_sqlite_backup_locked(backup_dir: Path, db_path: Path) -> Path | Non
     # decided in two places when the whole reason that function exists is that it
     # is decided in one.
     _fsync_directory(target.parent)
+    try:
+        _set_restore_expiry_phase(target, completed=True)
+    except OSError:
+        # The swap finished durably. Its expiry hold remains conservative;
+        # callers must not retry a completed swap to repair bookkeeping.
+        logger.warning("Restore completed but its retention receipt was not finalized", exc_info=True)
     return replaced

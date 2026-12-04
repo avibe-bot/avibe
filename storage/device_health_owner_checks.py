@@ -27,7 +27,9 @@ def queue(conn, *, binding, epoch, subject, device, email, now):
         record_disconnect_intent(conn, mid)
 
 
-def run_once(load_config):
+def run_once(load_config, *, open_source=None):
+    from storage.device_legacy_provider import serving_resolver
+    open_source = serving_resolver(open_source)
     from config.v2_config import config_file_lock
     from storage.mobile_store import MobileStore
     from vibe import permissions
@@ -83,10 +85,18 @@ def run_once(load_config):
                 return True
             if owner is None:
                 return False
-            store = MobileStore(existing_only=True)
-            if owner_subject is None and store.has_subject():
-                return False  # Keep the scheduled retry; missing proof is not a different owner.
-            matches = owner_subject == row['subject'] if owner_subject is not None else bool(owner and owner == row['owner_email'])
+            store = None
+            if open_source is not None:
+                # A delayed sign-out needs the immutable signed account. Email is
+                # neither a fallback credential nor an attribution for retained days.
+                if not owner_subject or current.remote_access.vibe_cloud.instance_id != cloud.instance_id:
+                    return False
+                matches = owner_subject == row['subject']
+            else:
+                store = MobileStore(existing_only=True)
+                if owner_subject is None and store.has_subject():
+                    return False
+                matches = owner_subject == row['subject'] if owner_subject is not None else bool(owner and owner == row['owner_email'])
             if not matches:
                 conn.execute(checks.delete().where(exact))
                 return True
@@ -97,7 +107,15 @@ def run_once(load_config):
                 sessions.c.subject == row['subject'], sessions.c.device_id == row['device_id'],
                 sessions.c.expires_at > now, sessions.c.cookie_exp > now).limit(1))
             if link and not restored:
-                store.revoke_confirmed_pairing(link, instance=cloud.instance_id, owner=owner, owner_subject=owner_subject,
-                                               legacy_subject_proven=owner_subject == row["subject"])
+                if open_source is not None:
+                    from storage.device_health_retirement import paired
+                    store = paired(conn, open_source).mobile_store()
+                    with store.transaction() as db:
+                        if db.execute('SELECT 1 FROM devices WHERE id=? AND instance_id=? AND revoked_at IS NULL',
+                                      (link,cloud.instance_id)).fetchone():
+                            store.revoke_locked(db, device_id=link, caller='device_sign_out')
+                else:
+                    store.revoke_confirmed_pairing(link, instance=cloud.instance_id, owner=owner, owner_subject=owner_subject,
+                                                   legacy_subject_proven=owner_subject == row["subject"])
             conn.execute(checks.delete().where(exact))
     return True

@@ -28,7 +28,7 @@ import os, sqlite3, sys
 conn = sqlite3.connect(sys.argv[1])
 conn.execute('CREATE TABLE records (id INTEGER PRIMARY KEY, value TEXT)')
 conn.execute('CREATE TABLE alembic_version (version_num TEXT)')
-conn.execute("INSERT INTO alembic_version VALUES ('before')")
+conn.execute("INSERT INTO alembic_version VALUES ('20260806_0047')")
 conn.commit()
 if sys.argv[2] == 'True':
     conn.execute('PRAGMA journal_mode=WAL')
@@ -44,6 +44,35 @@ os._exit(0)
 def _value(path: Path) -> str:
     with closing(sqlite3.connect(path)) as conn:
         return conn.execute('SELECT value FROM records').fetchone()[0]
+
+
+@pytest.mark.parametrize('boundary', ['clone-open', 'online-fallback'])
+def test_redirected_registry_never_publishes_rollback_point(tmp_path, monkeypatch, boundary):
+    from core import device_channel_release
+    from storage.migrations import IncompatibleDatabaseRevisionError
+
+    source, other, alias = (tmp_path / name for name in ('source.sqlite', 'other.sqlite', 'selected.sqlite'))
+    for path in (source, other):
+        _database(path)
+    alias.symlink_to(source)
+    before = [path.read_bytes() for path in (source, other)]
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    clone = backups._try_clone_sqlite_snapshot
+    attempted = []
+    def redirect(*args, **kwargs):
+        attempted.append(args[0])
+        alias.unlink()
+        alias.symlink_to(other)
+        if boundary == 'online-fallback':
+            return False
+        return clone(*args, **kwargs)
+    monkeypatch.setattr(backups, '_try_clone_sqlite_snapshot', redirect)
+    monkeypatch.setattr(sqlite3, 'connect', lambda *a, **kw: pytest.fail('opened after alias changed'))
+    with pytest.raises(IncompatibleDatabaseRevisionError, match='changed since selection'):
+        backups.create_sqlite_migration_backup(alias)
+    assert attempted == [source]
+    assert not list((tmp_path / 'backups').glob('*/manifest.json'))
+    assert [path.read_bytes() for path in (source, other)] == before
 
 
 @pytest.mark.parametrize("wal_tail", [False, True])
@@ -81,7 +110,7 @@ sys.exit(1)
     snapshot = backups.create_sqlite_migration_backup(db)
     assert calls == [db]
     assert _value(snapshot / "vibe.sqlite") == "committed"
-    assert json.loads((snapshot / "manifest.json").read_text())["from_revisions"] == ["before"]
+    assert json.loads((snapshot / "manifest.json").read_text())["from_revisions"] == ["20260806_0047"]
     with closing(sqlite3.connect(db, timeout=0)) as conn:
         conn.execute("UPDATE records SET value='after snapshot'")
         conn.commit()

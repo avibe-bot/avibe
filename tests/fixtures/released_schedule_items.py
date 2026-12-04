@@ -48,6 +48,9 @@ def main(tree, home, *, promote=True, scenario=''):
                                       display_name='Shared name',schedule_alias='ledger'),stamp) == 200
         viewer = ('binding', 'subject', True, sid)
 
+    if scenario == 'one-alarm':
+        service.create_operation(**session, **intent, operation_id='only-alarm', now=now)
+        return
     if scenario == 'empty':
         assert registry.describe_self('binding','subject',sid,dict(installation_id='first',kind='iphone_app',
                                       display_name='Shared name',schedule_alias='ledger'),stamp) == 200

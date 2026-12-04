@@ -25,6 +25,13 @@ CONTRACTS = {
     "AvibeTests/NavigationPolicyTests/testConfiguredOriginRequiresHTTPSAndCanonicalizesToOrigin",
     "AvibeTests/SystemScheduleTests/testSharedContractVectorsCoverSwiftParsersAndEveryTerminalReceipt",
 }
+RESOURCE_CLASSES = {
+    "tests/fixtures/device_channel_wire/": (
+        "AvibeTests/DeviceChannelWireContractTests",
+        "AvibeTests/DeviceLinkTests",
+        "AvibeTests/DeviceRequestPushTests",
+    ),
+}
 
 
 MASTER_INTEROP = "AvibeTests/DirectIrohInteropTests"
@@ -244,11 +251,27 @@ def enumerate_tests(common, target, temp):
                 print(note, file=evidence)
 
 
-def selection(target, sources, enabled, disabled):
+def resource_classes(target, paths):
+    changed = tuple(paths)
+    selected = []
+    for folder, prefixes in RESOURCE_CLASSES.items():
+        if any(path.startswith(folder) for path in changed):
+            for prefix in prefixes:
+                if prefix.startswith(target + "/") and prefix not in selected:
+                    selected.append(prefix)
+    return tuple(selected)
+
+
+def selection(target, sources, enabled, disabled, paths=(), *, separately_owned=None):
     required = {s for s in CONTRACTS if s.startswith(target + "/")}
     selectors = set(required)
     available = enabled | disabled
     classes = {s.split("/")[1] for s in available}
+    # The legacy PR selector delegates a suite; the classified gate has reviewed
+    # exact external method IDs. New methods in that suite do not inherit them.
+    if separately_owned is None:
+        separately_owned = {s for s in available if s.startswith(MASTER_INTEROP + "/")}
+    runnable = available - separately_owned
     broad = False
     for owners, exists, _ in sources:
         # A class declaration may be an ordinary helper. An extension receiver
@@ -257,19 +280,28 @@ def selection(target, sources, enabled, disabled):
         extensions = {name.removeprefix(target + ".") for name in owners.extensions} if owners is not None else set()
         if owners is None or extensions - classes:
             broad = True
-            required.update(s for s in available if not s.startswith(MASTER_INTEROP + "/"))
+            required.update(runnable)
             continue
         matches = (classes & owners.classes) | extensions
         for cls in matches:
             prefix = f"{target}/{cls}"
-            if prefix == MASTER_INTEROP:
-                continue  # Named, explicitly reported exclusion: never a passing PR receipt.
-            selectors.add(prefix)
-            required.update(s for s in available if s.startswith(prefix + "/"))
+            members = {s for s in runnable if s.startswith(prefix + "/")}
+            if members:
+                selectors.add(prefix)
+                required.update(members)
         if not matches and exists:
             broad = True  # An unowned shared helper/resource: exercise this target.
-    if not required <= enabled:
-        raise ValueError(f"Required tests unavailable on this configuration: {sorted(required - enabled)}")
+    unavailable = set()
+    for prefix in resource_classes(target, paths):
+        members = {s for s in available if s.startswith(prefix + "/")}
+        if not members:
+            unavailable.add(prefix)
+            continue
+        selectors.add(prefix)
+        required.update(members)
+    unavailable.update(required - enabled)
+    if unavailable:
+        raise ValueError(f"Required tests unavailable on this configuration: {sorted(unavailable)}")
     if broad:
         return [target], required
     return sorted(s for s in selectors if not any(s.startswith(parent + "/") for parent in selectors)), required
@@ -432,6 +464,133 @@ PROJECT = 'ios/Avibe.xcodeproj/project.pbxproj'
 FIXTURE = 'AvibeSheetFixture'
 
 
+def parse_openstep_plist(text: str):
+    """Parse an ASCII OpenStep property list (such as ``project.pbxproj``) without macOS ``plutil``."""
+    n = len(text)
+    pos = 0
+
+    def skip_ws_and_comments() -> None:
+        nonlocal pos
+        while pos < n:
+            ch = text[pos]
+            if ch.isspace():
+                pos += 1
+            elif text.startswith('//', pos):
+                nl = text.find('\n', pos + 2)
+                pos = n if nl == -1 else nl + 1
+            elif text.startswith('/*', pos):
+                end = text.find('*/', pos + 2)
+                if end == -1:
+                    raise ValueError('Unterminated block comment in OpenStep plist')
+                pos = end + 2
+            else:
+                break
+
+    def parse_quoted() -> str:
+        nonlocal pos
+        pos += 1  # consume opening '"'
+        chars: list[str] = []
+        escapes = {'a': '\a', 'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t', 'v': '\v', '\\': '\\', '"': '"'}
+        while pos < n:
+            ch = text[pos]
+            if ch == '"':
+                pos += 1
+                return ''.join(chars)
+            if ch == '\\':
+                pos += 1
+                if pos >= n:
+                    raise ValueError('Unterminated escape in OpenStep plist string')
+                esc = text[pos]
+                if esc in escapes:
+                    chars.append(escapes[esc])
+                    pos += 1
+                elif esc in '01234567':
+                    oct_end = pos + 1
+                    while oct_end < min(n, pos + 3) and text[oct_end] in '01234567':
+                        oct_end += 1
+                    chars.append(chr(int(text[pos:oct_end], 8)))
+                    pos = oct_end
+                elif esc == 'U' and pos + 4 < n:
+                    chars.append(chr(int(text[pos + 1:pos + 5], 16)))
+                    pos += 5
+                else:
+                    chars.append(esc)
+                    pos += 1
+                continue
+            chars.append(ch)
+            pos += 1
+        raise ValueError('Unterminated quoted string in OpenStep plist')
+
+    def parse_string() -> str:
+        nonlocal pos
+        skip_ws_and_comments()
+        if pos >= n:
+            raise ValueError('Unexpected end of OpenStep plist')
+        if text[pos] == '"':
+            return parse_quoted()
+        start = pos
+        while pos < n and text[pos] not in ' \t\r\n=;,(){}"<>':
+            if text.startswith('//', pos) or text.startswith('/*', pos):
+                break
+            pos += 1
+        if pos == start:
+            raise ValueError(f'Unexpected token in OpenStep plist at offset {pos}: {text[pos:pos + 16]!r}')
+        return text[start:pos]
+
+    def parse_value():
+        nonlocal pos
+        skip_ws_and_comments()
+        if pos >= n:
+            raise ValueError('Unexpected end of OpenStep plist')
+        ch = text[pos]
+        if ch == '{':
+            pos += 1
+            mapping = {}
+            while True:
+                skip_ws_and_comments()
+                if pos >= n:
+                    raise ValueError('Unterminated dictionary in OpenStep plist')
+                if text[pos] == '}':
+                    pos += 1
+                    return mapping
+                key = parse_string()
+                skip_ws_and_comments()
+                if pos >= n or text[pos] != '=':
+                    raise ValueError(f'Expected "=" after key {key!r} in OpenStep plist')
+                pos += 1
+                val = parse_value()
+                skip_ws_and_comments()
+                if pos >= n or text[pos] != ';':
+                    raise ValueError(f'Expected ";" after value for {key!r} in OpenStep plist')
+                pos += 1
+                mapping[key] = val
+        if ch == '(':
+            pos += 1
+            items = []
+            while True:
+                skip_ws_and_comments()
+                if pos >= n:
+                    raise ValueError('Unterminated array in OpenStep plist')
+                if text[pos] == ')':
+                    pos += 1
+                    return items
+                items.append(parse_value())
+                skip_ws_and_comments()
+                if pos < n and text[pos] == ',':
+                    pos += 1
+                elif pos < n and text[pos] == ')':
+                    continue
+                else:
+                    raise ValueError(f'Expected "," or ")" in OpenStep plist array at offset {pos}')
+        return parse_string()
+
+    value = parse_value()
+    skip_ws_and_comments()
+    if pos != n:
+        raise ValueError(f'Trailing content in OpenStep plist at offset {pos}')
+    return value
+
+
 def fixture_members(project):
     """Resolve the fixture application's Compile Sources through the project group tree."""
     objects = project['objects']
@@ -500,7 +659,7 @@ def main():
     sharding = env.get('GITHUB_EVENT_NAME') == 'pull_request' and env.get('PR_FULL_SHARDS') == 'true'
     for target, scheme in SCHEMES.items():
         sources = changes.get(target, [])
-        compile_only = target == 'AvibeSheetFixtureTests' and not sources
+        compile_only = target == 'AvibeSheetFixtureTests' and not sources and not resource_classes(target, paths)
         if compile_only and not needs_fixture_build(paths):
             continue
         temp = Path(env["RUNNER_TEMP"])
@@ -526,7 +685,7 @@ def main():
             continue
         verify_membership(target, sources, temp / "AvibeDerivedData")
         enabled, disabled = enumerate_tests(common, target, temp)
-        selectors, required = selection(target, sources, enabled, disabled)
+        selectors, required = selection(target, sources, enabled, disabled, paths)
         if not selectors:  # All touched fixture classes were genuinely deleted.
             continue
         print(f"{scheme}: {selectors}", flush=True)

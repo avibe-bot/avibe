@@ -133,9 +133,9 @@ def test_released_callers_across_the_two_seals(tmp_path, release):
         assert db.execute('SELECT device_seq FROM device_private_devices WHERE revoked_at IS NULL').fetchone() == (22,)
     baseline, = private_path.parent.glob('baseline-*/private.sqlite3')
     with closing(sqlite3.connect(baseline.as_uri()+'?mode=ro',uri=True)) as db:
-        assert db.execute('SELECT day,item,received_at FROM device_private_health_days ORDER BY day').fetchall() == frozen
-        assert db.execute('SELECT synced_at FROM device_private_metric_sync').fetchall() == [(ack21['received_at'],)]
-        assert db.execute('SELECT device_seq FROM device_private_devices').fetchall() == [(ack21['accepted_seq'],)]
+        assert {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")} == {'devices','requests','pairings'}
+        assert db.execute('SELECT callback_run,callback_session FROM requests WHERE id=?',
+                          (actor.removeprefix('mobile:'),)).fetchone() == (run,destination)
     # A constructor already trying to create the old file must own the same
     # exclusion as the candidate. After an absent-root seal it cannot recreate it.
     home = tmp_path / 'empty-home'
@@ -187,9 +187,15 @@ def test_recover_interrupted_private_upload(tmp_path, after_main, mode):
     service('recover-upload')
 
 
-def test_pair_staging_survives_process_death_without_duplicate_backups(tmp_path):
+def test_pair_staging_survives_process_death_without_duplicate_backups(tmp_path, tagged_device_seed):
+    import shutil
+
     home = tmp_path/'home'
     home.mkdir(mode=0o700)
+    seed = tagged_device_seed('empty-file')
+    shutil.copytree(seed, home/'instance')
+    private = home/'instance/state/mobile/mobile.sqlite3'
+    assert private.is_file() and not private.samefile(seed/'state/mobile/mobile.sqlite3')
     def service(phase, status):
         assert subprocess.run(args(ROOT,home,'pair-copy-'+phase), timeout=60, cwd=home,
                               env=phone_env(home)).returncode == status
@@ -204,9 +210,11 @@ def test_pair_staging_survives_process_death_without_duplicate_backups(tmp_path)
             return json.loads(db.execute("SELECT value_json FROM state_meta WHERE key='device.storage.cut.v1'").fetchone()[0])
         record = receipt()
         stage, baseline = root/record['stage'], root/('baseline-'+record['cut'])
-        assert record['phase'] == 'sealed' and (stage/'main.sqlite3').is_file() and not baseline.exists()
+        assert record['phase'] == 'sealed' and (stage/'private.sqlite3').is_file() and not baseline.exists()
         service('published', 74)
-        assert receipt() == record and not stage.exists() and (baseline/'private.sqlite3').is_file()
+        import hashlib
+        anchor = hashlib.sha256((baseline/'manifest').read_bytes()).hexdigest()
+        assert receipt() == {**record,'manifest':anchor} and not stage.exists() and (baseline/'private.sqlite3').is_file()
         service('resume', 0)
         assert receipt()['phase'] == 'paired' and (neighbor/'keep').read_text() == 'unrelated'
         assert list(root.rglob('main.sqlite3')) == [baseline/'main.sqlite3']

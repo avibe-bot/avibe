@@ -17,21 +17,83 @@ from tests.test_device_channel_registry import OWNER, issue, redeem, write
 from tests.test_device_health_release_compat import RELEASES, ROOT, source
 
 
-def released_home(tmp_path, release, monkeypatch, probe='released_schedule_items.py', *args):
+def released_home(tmp_path, release, monkeypatch, probe='released_schedule_items.py', *args, prepare_candidate=True):
     tree = tmp_path/'tree'
     tree.mkdir()
     source(release, tree)
     home = tmp_path/'phone'
     home.mkdir(mode=0o700)
-    env = dict(PATH=os.environ['PATH'], HOME=str(home), USERPROFILE=str(home), AVIBE_HOME=str(home/'instance'),
+    env = dict(PATH=os.environ['PATH'], TMPDIR=os.environ.get('TMPDIR', str(home)), HOME=str(home), USERPROFILE=str(home), AVIBE_HOME=str(home/'instance'),
                **{f'XDG_{k}_HOME':str(home/k.lower()) for k in ('CACHE','CONFIG','STATE','DATA')})
     subprocess.run([sys.executable, '-IB', str(ROOT/'tests/fixtures'/probe), str(tree),str(home),*args],
                    env=env, cwd=home, check=True,timeout=90)
     monkeypatch.setenv('AVIBE_HOME',env['AVIBE_HOME'])
-    ensure_sqlite_state()
+    if prepare_candidate:
+        ensure_sqlite_state()
     return home
 
 
+@pytest.mark.parametrize('changed', [False, True], ids=['unchanged', 'replaced-after-verification'])
+def test_schedule_staging_borrows_the_verified_baseline(tmp_path, monkeypatch, seal_home, changed):
+    from contextlib import closing
+    import shutil
+    import sqlite3
+
+    from core import device_channel_release
+    from storage import device_legacy_cut, device_verified_image
+    from storage.device_cutover_admission import CutoverNotReady
+
+    released_home(tmp_path, 'v3.2.9', monkeypatch)
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    source = seal_home()
+    baseline = source.baseline / 'main.sqlite3'
+    if changed:
+        other = baseline.with_suffix('.changed')
+        shutil.copy2(baseline, other)
+        with closing(sqlite3.connect(other)) as db:
+            db.execute('CREATE TABLE changed_witness(x)')
+        other.replace(baseline)
+        with pytest.raises(CutoverNotReady):
+            device_legacy_cut.stage_items(source)
+        store = source.existing_store()
+        if store is not None:
+            with store.transaction(read_only=True) as db:
+                assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='channel_legacy_items'").fetchone()
+    else:
+        monkeypatch.setattr(device_verified_image, '_sha256', lambda *_: pytest.fail('rehashed unchanged baseline'))
+        assert device_legacy_cut.stage_items(source)
+
+
+@pytest.mark.parametrize('seal_home',['full','slice'],indirect=True)
+@pytest.mark.parametrize('scenario',['mixed','wrong-alias','empty'])
+def test_staged_decisions_survive_replay_on_witnessed_empty_input(tmp_path,monkeypatch,seal_home,scenario):
+    from storage import device_legacy_cut as cut, device_legacy_notice as notice
+    args = ['--'+scenario] if scenario!='wrong-alias' else []
+    released_home(tmp_path,'v3.2.9',monkeypatch,'released_schedule_items.py',*args)
+    engine = get_cached_sqlite_engine()
+    if scenario=='mixed':
+        with engine.begin() as db:
+            db.exec_driver_sql('ALTER TABLE device_schedule_links ADD COLUMN "extra?link" TEXT')
+            db.exec_driver_sql("UPDATE device_schedule_links SET \"extra?link\"=CAST(x'ff' AS TEXT) WHERE operation_id='a'")
+    if scenario=='wrong-alias':
+        with engine.begin() as db:
+            db.exec_driver_sql("UPDATE remote_device_sessions SET schedule_alias='different'")
+    source = seal_home()
+    assert source.private is None
+    for _ in range(2):
+        assert cut.stage_items(source) == (scenario!='empty')
+        if scenario=='empty':
+            assert not notice.stage(source) and source.existing_store() is None
+        else:
+            with source.mobile_store().transaction(read_only=True) as db:
+                rows = dict(db.execute('SELECT id,outcome FROM channel_legacy_items'))
+                assert rows['a']=='quarantine'
+                assert rows['b']==('staged' if scenario=='mixed' else 'quarantine')
+                if scenario=='mixed':
+                    assert all(rows[key]=='quarantine' for key in ('a-bad-title','a-bad-receipt','a-bad-id','bad-seal'))
+
+
+@pytest.mark.parametrize('seal_home', ['full','slice'], indirect=True)
 @pytest.mark.parametrize('release', RELEASES)
 def test_released_items_first_committed_link(tmp_path, monkeypatch, release, seal_home):
     from core import device_channel_release

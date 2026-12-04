@@ -9,10 +9,18 @@ on:
       - 'config/atomic_io.py'
       - 'core/agent_core/tools/windows_files.py'
       - 'tests/test_config_snapshots.py'
+      - 'storage/device_cutover.py'
+      - 'storage/mobile_store_file.py'
+      - 'storage/device_evidence_*.py'
+      - 'tests/test_device_cutover.py'
       - '.github/workflows/config-revision-native.yml'
 
 permissions:
   contents: read
+
+concurrency:
+  group: config-revision-native-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 jobs:
   config-revision:
@@ -34,3 +42,8 @@ jobs:
           uv sync --python 3.11 --frozen --no-install-project --group dev
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .venv\Scripts\python.exe -m pytest -v tests/test_config_snapshots.py -k hot_config_revision
+      - uses: ./.github/actions/device-test-seed
+      - name: Verify exclusive device publication and replay on Windows
+        shell: pwsh
+        run: |
+          & .venv\Scripts\python.exe -m pytest -v tests/test_device_cutover.py -k "exclusive_directory_primitive or registration_and_durability or anchored_replay"

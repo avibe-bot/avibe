@@ -46,6 +46,7 @@ from storage.models import (
     run_definitions,
     runtime_records,
     scopes,
+    session_who_lines,
     state_meta,
 )
 from storage.session_reclaim import (
@@ -327,9 +328,16 @@ class SQLiteSessionsService:
     def __init__(self, db_path: Path):
         self.db_path = db_path
         self.engine = create_sqlite_engine(db_path)
+        # Preserve explicit-path Session bootstrap on admitted pre-cut schemas.
+        # A sealed schedule's old names must never be recreated; bind the cut
+        # check and any metadata work to the same physical SQLite transaction.
+        from storage.device_migration_target import check_connection_cut
+
         with self.engine.begin() as conn:
             with loop_writers.track_autocommit_write(conn):
-                metadata.create_all(conn)
+                conn.exec_driver_sql('BEGIN')
+                if not check_connection_cut(conn.connection.driver_connection, db_path):
+                    metadata.create_all(conn)
         try:
             self._probe = SqliteInvalidationProbe(self.engine)
             self._session_lookup_probe = SqliteInvalidationProbe(self.engine)
@@ -2845,6 +2853,7 @@ def _delete_agent_session_rows(
         )
         if not removed:
             raise RuntimeError(f"claimed Session {session_id} disappeared during teardown")
+        conn.execute(session_who_lines.delete().where(session_who_lines.c.session_id == session_id))
         deleted += 1
     return deleted
 

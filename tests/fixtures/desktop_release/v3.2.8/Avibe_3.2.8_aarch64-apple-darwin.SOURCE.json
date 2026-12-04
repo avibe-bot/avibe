@@ -1,0 +1,27 @@
+{
+  "computer_use_driver": {
+    "arch": "arm64",
+    "build_origin": "repository_patch_built",
+    "packaged_cdhash": "0737931b39bcc3901b14bc87d765249c0d649210",
+    "packaged_sha256": "ced474c0af13f8621ccddb9ab156608d38a2b500663ea2fa610185c3c227b776",
+    "patch_contract": "click.click_mode=raw; embedded parent-liveness cleanup; running launch_app uses kAEReopenApplication ('rapp') without activation; cold and new-instance launch use 'oapp'; bounded AX window resolution and unresolved-dialog diagnostics; recovery is observation-only and grants no input authorization",
+    "patch_file": "patches/0001-macos-raw-single-click.patch",
+    "patch_sha256": "aaff83e0ad5d28cda83798660de4a8efb55a88f981f611f89f6099690b381425",
+    "patch_variant": "avibe-dialog-diagnostics-v3",
+    "prepared_binary_sha256": "9bfc6fb734f591a68dd937b8cafd01179191c3d9db9ea77492d235439479b8a2",
+    "schema_version": 2,
+    "source_archive": "cua-5272e492d61b96caf08e3bf434d91126c1f3dccc.tar.gz",
+    "source_archive_sha256": "8134337f2beb1854918d8bbc5aea22d7ae00de9838ce6426f275d7ba6734d191",
+    "source_commit": "5272e492d61b96caf08e3bf434d91126c1f3dccc",
+    "tag": "cua-driver-rs-v0.31.0",
+    "target": "aarch64-apple-darwin",
+    "tool_snapshot_sha256": "45e30d82b6744d334029fae30b350a9e611fe5fe6f90b403126f6a4d819dc456",
+    "version": "0.31.0"
+  },
+  "package_version": "3.2.8",
+  "schema_version": 3,
+  "source_sha": "643075b3fa441939e4aa476e53cff747703e22a3",
+  "tag": "v3.2.8",
+  "target": "aarch64-apple-darwin",
+  "version": "3.2.8"
+}

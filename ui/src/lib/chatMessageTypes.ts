@@ -74,6 +74,26 @@ export const isBoundaryMessage = (message: TerminalMessageCandidate): boolean =>
 
 type TerminalAgentMessageCandidate = TerminalMessageCandidate & { author: string };
 
+export function isConversationResetNotice(message: {
+  type: string;
+  metadata?: Record<string, unknown> | null;
+}): boolean {
+  return isNotifyMessageType(message.type) && message.metadata?.event === 'conversation_reset';
+}
+
+// Temporary RC indicator: identifies stored mid-Turn reply tool results whose
+// metadata.output_id starts with "reply:" so the UI can show a quiet muted tag
+// above the bubble while evaluating the feature. Independent of the global switch.
+export function isMidTurnReplyMessage(message: {
+  author: string;
+  type: string;
+  metadata?: Record<string, unknown> | null;
+}): boolean {
+  if (message.author !== 'agent' || message.type !== 'result') return false;
+  const outputId = message.metadata?.output_id;
+  return typeof outputId === 'string' && outputId.startsWith('reply:');
+}
+
 export function isBackendFailureNotice(
   message: TerminalAgentMessageCandidate & { source?: string | null },
 ): boolean {

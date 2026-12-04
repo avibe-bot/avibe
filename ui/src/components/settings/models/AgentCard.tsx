@@ -341,7 +341,7 @@ const AgentModelCard: React.FC<{
                   type="button"
                   disabled={pending}
                   aria-label={`${t('settings.models.gateway.modeMenu.title')}: ${modeStatus}`}
-                  className={cn('model-hub-agent-mode-trigger flex max-w-full min-w-0 items-center gap-1.5 rounded-md px-2.5 text-[11px] font-semibold transition-colors hover:text-foreground disabled:opacity-50', statusClass)}
+                  className={cn('model-hub-agent-mode-trigger flex max-w-full min-w-0 items-center gap-1 rounded-md px-2 text-[11px] font-semibold transition-colors hover:text-foreground disabled:opacity-50', statusClass)}
                 >
                   <span className={cn('size-[5px] shrink-0 rounded-full', statusDot)} />
                   <span className="truncate">{modeStatus}</span>

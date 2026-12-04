@@ -118,8 +118,17 @@ def mobile_store_path() -> Path:
     return paths.get_mobile_sqlite_path()
 
 
+def _require_private_source(source):
+    # Applies before even the released directory/lock/file admission. A stale
+    # released handle must not be able to reconnect after a cut, either.
+    from core import device_channel_release
+    if device_channel_release.SHIPS_V1 and source is None:
+        raise MobileError('private_storage_unavailable', 503)
+
+
 def open_mobile_reader(path: Path, *, timeout: float = 5, source=None) -> sqlite3.Connection:
     """Only an explicit sealed source selects that reader and its live transaction guard."""
+    _require_private_source(source)
     if source is not None:
         store = source.mobile_store()
         if store.path != path:
@@ -158,6 +167,28 @@ def publish_mobile_schedule_changed() -> None:
 def health_held() -> bool:
     """What a full revoke would clear: a linked phone or kept history. Only a
     store known to be absent or read as empty is "nothing": never under-warn."""
+    from storage.device_legacy_provider import serving_resolver
+    opener = serving_resolver()
+    if opener is not None:
+        from storage.db import get_cached_sqlite_engine
+        from storage.device_cutover import CutoverNotReady, verified_predecessor
+        from storage.device_legacy_provider import predecessor_health_absent
+        with get_cached_sqlite_engine().connect() as reg:
+            reg.exec_driver_sql('BEGIN')
+            # Refusal of the main home is not an actionable private-data warning.
+            if verified_predecessor(reg):
+                return not predecessor_health_absent(reg)
+            try:
+                store = opener(reg).existing_store()
+                if store is None:
+                    return False
+                with closing(store.open_reader(0)) as db:
+                    return (db.execute('SELECT 1 FROM devices WHERE revoked_at IS NULL LIMIT 1').fetchone() is not None
+                            or db.execute('SELECT 1 FROM health_days LIMIT 1').fetchone() is not None)
+            except (CutoverNotReady, OSError, sqlite3.Error, MobileError):
+                # This boolean warns about what an unbind may clear. A missing
+                # or unreadable generation is not proof there is nothing held.
+                return True
     try:
         os.lstat(mobile_store_path())
     except FileNotFoundError:
@@ -247,6 +278,7 @@ class MobileStore:
     connection_factory = sqlite3.Connection
 
     def __init__(self, path: Path | None = None, *, existing_only: bool = False):
+        _require_private_source(None)
         self.path = path or mobile_store_path()
         with store_file_admission(self.path, existing_only=existing_only):
             with self.transaction() as conn:
@@ -255,6 +287,7 @@ class MobileStore:
     @contextmanager
     def transaction(self, *, read_only: bool = False, exclusive: bool = False, timeout: float = 5,
                     before_commit=None, after_commit=None) -> Iterator[sqlite3.Connection]:
+        _require_private_source(getattr(self, 'source', None))
         conn = sqlite3.connect(self.path.absolute().as_uri() + '?mode=rw', uri=True, timeout=timeout, isolation_level=None,
                                factory=self.connection_factory)
         conn.row_factory = sqlite3.Row
@@ -1051,10 +1084,13 @@ class MobileStore:
     def status(self, *, proof=None) -> dict:
         require_health_command_authority()
         self.cleanup()
+        return self._status_selected(proof, self.active_device)
+
+    def _status_selected(self, proof, select_device):
         for _ in self._attempts(proof is not None, proof):
             with (self.transaction(read_only=True) if proof else self.transaction()) as conn:
                 version = self._snapshot_version(conn) if proof else None
-                device = self.active_device(conn)
+                device = select_device(conn)
                 if proof:
                     proof.check_producer(conn, device)
                 if device is None:
@@ -1069,7 +1105,7 @@ class MobileStore:
 
     @staticmethod
     def _status_snapshot(conn, device):
-        manifest = json.loads(device["manifest"]) if device["manifest"] else {}
+        manifest = health_reads.device_manifest(device)
         cursor, _ = history.progress(conn, device["id"])
         return {
             **({"history": cursor} if cursor else {}),
@@ -1117,10 +1153,12 @@ class MobileStore:
             return self._calendar_today(conn)
 
     def _calendar_today(self, conn) -> date:
+        return self._device_today(conn, self.active_device(conn))
+
+    @staticmethod
+    def _device_today(conn, device) -> date:
         from zoneinfo import ZoneInfo
-        device = self.active_device(conn)
-        manifest = json.loads(device["manifest"]) if device and device["manifest"] else {}
-        zone = manifest.get("timezone")
+        zone = health_reads.device_manifest(device).get('timezone')
         if zone is None and device:
             row = conn.execute(
                 "SELECT item FROM health_days WHERE device_id=? ORDER BY received_at DESC LIMIT 1",
@@ -1132,6 +1170,10 @@ class MobileStore:
 
     def read(self, names: list[str], start: str | None, end: str | None, *, caller: str, session_id=None,
              max_age: float | None = None, by: str | None = None, proof=None, window=None) -> dict:
+        return self._read_selected(names, start, end, caller=caller, session_id=session_id, max_age=max_age,
+                                   by=by, proof=proof, window=window, selection=None)
+
+    def _read_selected(self, names, start, end, *, caller, session_id, max_age, by, proof, window, selection):
         from core.mobile_health_contract import day
         require_health_command_authority()
         metrics(names)
@@ -1142,16 +1184,18 @@ class MobileStore:
             first, last = day(start), day(end)
             selected = health_reads.grouping(by, (last - first).days + 1)
             optimistic = selected != 'day' or (last - first).days >= 30
-        self.cleanup()
-        # The caller's owner check covers this read, as for the short atomic path.
-        # Pin its enrollment and owner across retries; recompute all read inputs
-        # on each attempt, never carry forward a winner or cursor.
+        if selection is None:
+            self.cleanup()
+            select_device, snapshot_metric = self.active_device, health_reads.snapshot_metric
+        else:
+            select_device, snapshot_metric = selection.device, selection.snapshot
+        # Recompute all read inputs across retries; never carry forward a winner or cursor.
         enrollment = None
         for _ in self._attempts(optimistic, proof):
             with self.transaction(read_only=optimistic) as conn:
                 # Both fences on the same connection: data_version is connection-local.
                 version = self._snapshot_version(conn) if optimistic else None
-                device = self.active_device(conn)
+                device = select_device(conn)
                 if proof:
                     proof.check_producer(conn, device)
                     if window is not None:
@@ -1160,28 +1204,29 @@ class MobileStore:
                             from zoneinfo import ZoneInfo
                             today = datetime.fromisoformat(_now()).astimezone(ZoneInfo(zone)).date()
                         else:
-                            today = self._calendar_today(conn)
+                            today = self._calendar_today(conn) if selection is None else self._device_today(conn, device)
                         start, end = window(today)
                     first, last = day(start), day(end)
                     selected = health_reads.grouping(by, (last - first).days + 1)
                 if not device:
                     raise MobileError("not_connected", 409)
-                key = (device["id"], device["instance_id"], device["owner_subject"],
-                       device["owner"] if device["owner_subject"] is None else None)
+                key = (device['id'], device['instance_id'])
+                if selection is None:
+                    key += (device['owner_subject'], device['owner'] if device['owner_subject'] is None else None)
                 if enrollment is not None and key != enrollment:
                     raise MobileError("not_connected", 409)
                 enrollment = key
-                if device["owner_subject"] is None and self.has_subject(conn):
+                if selection is None and device["owner_subject"] is None and self.has_subject(conn):
                     raise owner_unavailable("cloud_owner_subject_unsupported")
                 cursor, _ = history.progress(conn, device["id"])
-                snapshot = {name: health_reads.snapshot_metric(conn, device, name, start, end, cursor) for name in names}
+                snapshot = {name: snapshot_metric(conn, device, name, start, end, cursor) for name in names}
                 if optimistic:
                     conn.commit()  # No private-store lock while reducing a long range.
                 now = datetime.fromisoformat(_now())
                 result = {name: health_reads.read_metric(snapshot.pop(name), device, name, first, last, selected, cursor, max_age, now)
                           for name in names}
                 if optimistic and not self._release_snapshot(conn, version, proof):
-                    active = self.active_device(conn)
+                    active = select_device(conn)
                     if not active or active["id"] != device["id"]:
                         raise MobileError("not_connected", 409)
                     del result

@@ -570,11 +570,66 @@ def test_the_app_manifest_declares_uploaded_health_data_exactly(tmp_path: Path):
         testflight.check_health_privacy_declaration(app)
 
 
+DEFAULT_NOTIFICATION_STRINGS = {
+    "en.lproj": {
+        "AVIBE_PUSH_FALLBACK": "New Avibe notification",
+        "DEVICE_HEALTH_CONNECT_TITLE": "Connect Apple Health?",
+    },
+    "zh-Hans.lproj": {
+        "AVIBE_PUSH_FALLBACK": "新的 Avibe 通知",
+        "DEVICE_HEALTH_CONNECT_TITLE": "要连接 Apple 健康吗？",
+    },
+}
+
+
+def _write_fake_archive(
+    root: Path,
+    *,
+    app_manifest: bytes | None = None,
+    notification_strings: dict[str, dict[str, str]] | None = None,
+    strings_format: plistlib.PlistFormat = plistlib.FMT_XML,
+) -> Path:
+    app = root / "Products/Applications/Avibe.app"
+    app.mkdir(parents=True)
+    info = {"CFBundleIdentifier": testflight.BUNDLE_ID, "CFBundleShortVersionString": "1.0"}
+    (app / "Info.plist").write_bytes(plistlib.dumps(info))
+    (app / "PrivacyInfo.xcprivacy").write_bytes(
+        app_manifest
+        if app_manifest is not None
+        else (ROOT / "ios/Avibe/Resources/PrivacyInfo.xcprivacy").read_bytes()
+    )
+    for bundle_id, extension_source in [
+        (testflight.NOTIFICATION_SERVICE_BUNDLE_ID, "ios/NotificationService"),
+        (testflight.LIVE_ACTIVITY_BUNDLE_ID, "ios/AvibeLiveActivity"),
+    ]:
+        extension = app / "PlugIns" / f"{bundle_id}.appex"
+        extension.mkdir(parents=True)
+        (extension / "Info.plist").write_bytes(
+            plistlib.dumps({**info, "CFBundleIdentifier": bundle_id})
+        )
+        # The real extension manifests declare no Health data.
+        (extension / "PrivacyInfo.xcprivacy").write_bytes(
+            (ROOT / extension_source / "PrivacyInfo.xcprivacy").read_bytes()
+        )
+        if bundle_id == testflight.NOTIFICATION_SERVICE_BUNDLE_ID:
+            tables = (
+                DEFAULT_NOTIFICATION_STRINGS
+                if notification_strings is None
+                else notification_strings
+            )
+            for lproj, table in tables.items():
+                lproj_dir = extension / lproj
+                lproj_dir.mkdir(parents=True)
+                (lproj_dir / "Localizable.strings").write_bytes(
+                    plistlib.dumps(table, fmt=strings_format)
+                )
+    return root
+
+
 def test_archive_verification_requires_health_only_in_the_main_app_manifest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    repo = Path(__file__).resolve().parents[1]
-    current = (repo / "ios/Avibe/Resources/PrivacyInfo.xcprivacy").read_bytes()
+    current = (ROOT / "ios/Avibe/Resources/PrivacyInfo.xcprivacy").read_bytes()
     source = plistlib.loads(current)
     without_health = plistlib.dumps(
         {
@@ -587,28 +642,6 @@ def test_archive_verification_requires_health_only_in_the_main_app_manifest(
         }
     )
 
-    def archive(name: str, app_manifest: bytes) -> Path:
-        root = tmp_path / name
-        app = root / "Products/Applications/Avibe.app"
-        app.mkdir(parents=True)
-        info = {"CFBundleIdentifier": testflight.BUNDLE_ID, "CFBundleShortVersionString": "1.0"}
-        (app / "Info.plist").write_bytes(plistlib.dumps(info))
-        (app / "PrivacyInfo.xcprivacy").write_bytes(app_manifest)
-        for bundle_id, extension_source in [
-            (testflight.NOTIFICATION_SERVICE_BUNDLE_ID, "ios/NotificationService"),
-            (testflight.LIVE_ACTIVITY_BUNDLE_ID, "ios/AvibeLiveActivity"),
-        ]:
-            extension = app / "PlugIns" / f"{bundle_id}.appex"
-            extension.mkdir(parents=True)
-            (extension / "Info.plist").write_bytes(
-                plistlib.dumps({**info, "CFBundleIdentifier": bundle_id})
-            )
-            # The real extension manifests declare no Health data.
-            (extension / "PrivacyInfo.xcprivacy").write_bytes(
-                (repo / extension_source / "PrivacyInfo.xcprivacy").read_bytes()
-            )
-        return root
-
     class ReachedSignatureChecks(Exception):
         pass
 
@@ -618,9 +651,46 @@ def test_archive_verification_requires_health_only_in_the_main_app_manifest(
     # Signature checks follow the manifest checks; stop there instead of running codesign.
     monkeypatch.setattr(testflight, "run", stop_before_codesign)
     with pytest.raises(ReachedSignatureChecks):
-        testflight.verify_archive(archive("current", current), build="2")
+        testflight.verify_archive(_write_fake_archive(tmp_path / "current", app_manifest=current), build="2")
     with pytest.raises(testflight.TestFlightError, match="Avibe.app.*HealthKit data"):
-        testflight.verify_archive(archive("missing", without_health), build="2")
+        testflight.verify_archive(_write_fake_archive(tmp_path / "missing", app_manifest=without_health), build="2")
+
+
+@pytest.mark.parametrize("strings_format", [plistlib.FMT_XML, plistlib.FMT_BINARY], ids=["text", "binary"])
+def test_archive_verification_accepts_text_and_binary_notification_service_strings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, strings_format: plistlib.PlistFormat
+):
+    class ReachedSignatureChecks(Exception):
+        pass
+
+    monkeypatch.setattr(testflight, "run", lambda *_args, **_kwargs: (_ for _ in ()).throw(ReachedSignatureChecks()))
+    archive = _write_fake_archive(tmp_path / "ok", strings_format=strings_format)
+    with pytest.raises(ReachedSignatureChecks):
+        testflight.verify_archive(archive, build="2")
+
+
+@pytest.mark.parametrize("missing_lproj", ["zh-Hans.lproj", "en.lproj"])
+def test_archive_verification_rejects_missing_notification_service_localization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing_lproj: str
+):
+    monkeypatch.setattr(testflight, "run", lambda *_args, **_kwargs: pytest.fail("reached codesign"))
+    tables = {k: v for k, v in DEFAULT_NOTIFICATION_STRINGS.items() if k != missing_lproj}
+    archive = _write_fake_archive(tmp_path / f"missing-{missing_lproj}", notification_strings=tables)
+    with pytest.raises(testflight.TestFlightError, match=f"{missing_lproj}/Localizable\\.strings"):
+        testflight.verify_archive(archive, build="2")
+
+
+@pytest.mark.parametrize("lproj", ["en.lproj", "zh-Hans.lproj"])
+@pytest.mark.parametrize("missing_key", ["AVIBE_PUSH_FALLBACK", "DEVICE_HEALTH_CONNECT_TITLE"])
+def test_archive_verification_rejects_notification_service_strings_missing_required_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lproj: str, missing_key: str
+):
+    monkeypatch.setattr(testflight, "run", lambda *_args, **_kwargs: pytest.fail("reached codesign"))
+    tables = {k: dict(v) for k, v in DEFAULT_NOTIFICATION_STRINGS.items()}
+    del tables[lproj][missing_key]
+    archive = _write_fake_archive(tmp_path / f"{lproj}-{missing_key}", notification_strings=tables)
+    with pytest.raises(testflight.TestFlightError, match=f"{lproj}/Localizable\\.strings.*{missing_key}"):
+        testflight.verify_archive(archive, build="2")
 
 
 @pytest.mark.parametrize(
@@ -949,12 +1019,12 @@ def test_the_testflight_workflow_runs_by_hand_from_master_and_scopes_its_secrets
     assert job["if"] == "github.ref == 'refs/heads/master'"
     assert job["needs"] == "source"
     steps = job["steps"]
-    shell = yaml.safe_load((ROOT / ".github/workflows/ios-shell.yml").read_text(encoding="utf-8"))
-    assert workflow["env"] == shell["env"]  # the same pinned Xcode
-    shell_pins = {step["uses"] for step in shell["jobs"]["simulator"]["steps"] if "uses" in step}
+    gate_workflow = yaml.safe_load((ROOT / ".github/workflows/ios-gate.yml").read_text(encoding="utf-8"))
+    assert workflow["env"]["DEVELOPER_DIR"] == gate_workflow["env"]["DEVELOPER_DIR"]  # the same pinned Xcode
+    gate_pins = {step["uses"] for step in gate_workflow["jobs"]["gate-build"]["steps"] if "uses" in step}
     for step in steps:
         if step.get("uses", "").startswith(("actions/checkout@", "actions/setup-node@")):
-            assert step["uses"] in shell_pins
+            assert step["uses"] in gate_pins
 
     names = [step.get("name") for step in steps]
     order = [

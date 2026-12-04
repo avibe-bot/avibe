@@ -131,7 +131,7 @@ fn the_bootstrap_capability_is_scoped_to_the_shell_window() {
 }
 
 #[test]
-fn the_bootstrap_capability_grants_only_the_three_shell_commands() {
+fn the_bootstrap_capability_grants_only_the_four_shell_commands() {
     let capability = capability();
     let permissions: Vec<&str> = capability["permissions"]
         .as_array()
@@ -147,6 +147,7 @@ fn the_bootstrap_capability_grants_only_the_three_shell_commands() {
             "allow-bootstrap-status",
             "allow-bootstrap-retry",
             "allow-open-install-docs",
+            "allow-open-support-mail",
         ],
         "widening this list widens what a WebView can ask the shell to do"
     );
@@ -169,6 +170,7 @@ fn the_shell_enables_only_its_declared_capabilities() {
             "main-app-lock",
             "main-desktop-notifications",
             "main-instance-client",
+            "account-code-paste",
             "main-window-focus",
             "show-share",
             "show-entry",
@@ -205,6 +207,20 @@ fn the_shell_enables_only_its_declared_capabilities() {
             "allow-desktop-account-recovery"
         ])
     );
+    let paste = read_json(crate_dir().join("capabilities/account-code-paste.json"));
+    assert_eq!(paste["platforms"], serde_json::json!(["macOS", "windows"]));
+    assert_eq!(paste["webviews"], account["webviews"]);
+    assert_eq!(paste["local"], true);
+    assert!(paste.get("windows").is_none() && paste.get("remote").is_none());
+    assert_eq!(
+        paste["permissions"],
+        serde_json::json!(["allow-desktop-read-paste-code"])
+    );
+    // IPC identifies a WebView, not a same-origin iframe. Bundled account
+    // documents must neither embed a child document nor be embedded in one.
+    let security = &config()["app"]["security"];
+    let policy: Vec<_> = security["csp"].as_str().unwrap().split(';').map(str::trim).collect();
+    assert!(policy.contains(&"frame-src 'none'") && policy.contains(&"frame-ancestors 'none'"));
 }
 
 #[test]
@@ -561,7 +577,7 @@ fn macos_receives_original_event_text_before_any_url_parser_can_normalize_it() {
     let (_, macos_dependencies) = cargo
         .split_once("[target.'cfg(target_os = \"macos\")'.dependencies]")
         .unwrap();
-    assert!(macos_dependencies.contains("objc2 = \"0.6.4\""));
+    assert!(macos_dependencies.contains("objc2 = { version = \"0.6.4\""));
     assert!(macos_dependencies.contains("objc2-foundation = { version = \"0.3.2\""));
     assert!(!cargo.contains("objc2-core-services"));
 }
@@ -696,6 +712,7 @@ fn every_shell_command_is_declared_so_its_permission_exists() {
         "bootstrap_status",
         "bootstrap_retry",
         "open_install_docs",
+        "open_support_mail",
         "open_app_window",
         "computer_use_enable",
         "computer_use_disable",
@@ -710,6 +727,7 @@ fn every_shell_command_is_declared_so_its_permission_exists() {
         "desktop_client_request",
         "desktop_claim_review",
         "desktop_account_recovery",
+        "desktop_read_paste_code",
         "pet_settings",
         "pet_set_enabled",
         "pet_set_shortcut",
@@ -776,6 +794,23 @@ fn installation_help_is_a_fixed_bootstrap_only_destination() {
     assert!(
         source.contains("instance_client::is_current_runtime(window) && is_bootstrap_page_url(&url)"),
         "bootstrap commands must check both the invoking role and its bundled page"
+    );
+}
+
+#[test]
+fn support_mail_is_a_fixed_bootstrap_only_destination() {
+    let source = shipping_source("src/lib.rs");
+    assert!(
+        source.contains("\"mailto:support@avibe.bot\""),
+        "the support mail action must use the fixed product support address"
+    );
+    assert!(
+        source.contains("fn open_support_mail(window: Webview)"),
+        "the command must accept no URL or protocol argument from the WebView"
+    );
+    assert!(
+        source.contains("ensure_shell_ui(&window)?;"),
+        "bootstrap commands must enforce the shell UI gate"
     );
 }
 
@@ -1195,9 +1230,9 @@ fn native_lifecycle_controls_never_add_a_webview_permission() {
     ] {
         assert!(source.contains(required), "native lifecycle wiring missing {required}");
     }
-    // The three bootstrap commands, the native app window command, the
+    // The four bootstrap commands, the native app window command, the
     // three narrow Computer Use actions, and the update-panel readiness signal.
-    assert_eq!(source.matches("#[tauri::command]").count(), 8);
+    assert_eq!(source.matches("#[tauri::command]").count(), 9);
     for permission in capability()["permissions"].as_array().expect("capability permissions") {
         let permission = permission.as_str().expect("string permission");
         assert!(!permission.contains("autostart") && !permission.contains("tray") && !permission.contains("dialog"));

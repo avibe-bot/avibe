@@ -35,6 +35,7 @@ def write_engine_config(
     state_store: EngineStateStore,
     generation: str = "0",
     engine_version: str | None = None,
+    native_sources: frozenset[SourceRecord] = frozenset(),
 ) -> None:
     _secure_write_text(
         path,
@@ -48,6 +49,7 @@ def write_engine_config(
             state_store=state_store,
             generation=generation,
             engine_version=engine_version,
+            native_sources=native_sources,
         ),
     )
 
@@ -63,6 +65,7 @@ def render_engine_config(
     state_store: EngineStateStore,
     generation: str = "0",
     engine_version: str | None = None,
+    native_sources: frozenset[SourceRecord] = frozenset(),
 ) -> str:
     """Render the engine YAML that ``path`` holds, for a start or a hot reload.
 
@@ -128,7 +131,7 @@ def render_engine_config(
     if supports_server_id:
         payload["server"] = {"server-id": runtime_secrets.server_id}
     for source in sources:
-        _append_source(payload, source, state_store, generation)
+        _append_source(payload, source, state_store, generation, native=source in native_sources)
     return yaml.safe_dump(payload, sort_keys=False, default_flow_style=False)
 
 
@@ -156,6 +159,8 @@ def _append_source(
     source: SourceRecord,
     store: EngineStateStore,
     generation: str = "0",
+    *,
+    native: bool = False,
 ) -> None:
     if source.protocol == "search":
         # Tool-only Sources are owned by Model Hub's search adapter, never by
@@ -272,6 +277,9 @@ def _append_source(
         if not base_url:
             raise EngineStateError("Responses API source requires a base URL")
         entry = {"api-key": api_key, "prefix": source.prefix, "base-url": base_url}
+        if native and credential["kind"] == "api_key":
+            # The same registration; no second principal/alias. Ordinary HTTP still selects CPA's HTTP executor.
+            entry["websockets"] = True
         if models and source.vendor == "xai":
             # CPA (MIT) v8.0.23, internal/runtime/executor/openai_responses_signature.go: a replayed
             # reasoning item keeps an encrypted_content without OpenAI's Fernet envelope, and its id,

@@ -31,10 +31,11 @@ from storage.backups import (
     prune_state_backups,
 )
 from storage.compatibility import (
-    BRIDGE_REVISION, VERIFIED_PREDECESSOR_EPOCH, CompatibilityEpochError,
+    BRIDGE_REVISION, VERIFIED_PREDECESSOR_EPOCH, CompatibilityEpochError, epoch3_parent_proven,
     read_compatibility_epoch, require_supported_compatibility_epoch,
 )
-from storage.db import create_sqlite_engine, sqlite_url
+from storage.registry_binding import IncompatibleDatabaseRevisionError
+from storage.db import RegistryBinding, create_sqlite_engine, resolve_sqlite_path, sqlite_url
 from storage.migration_policy import classify_migration, declared_migration_epoch
 from storage.lock import MigrationFileLock, migration_lock_path_for
 
@@ -72,10 +73,6 @@ INITIAL_TABLES = {
 
 class UnsafeDefaultStateMigrationError(RuntimeError):
     """Raised when source-checkout code would migrate the user's default state."""
-
-
-class IncompatibleDatabaseRevisionError(RuntimeError):
-    """The stored revisions or reader/writer epoch are incompatible."""
 
 
 class DatabaseDiskFullError(RuntimeError):
@@ -136,6 +133,8 @@ def _epoch3_omission_recorded(value: str | None) -> bool:
 class MigrationPreflight:
     """One decision shared by migration, bootstrap, explicit stores and readiness."""
 
+    effective_revision: str = 'head'
+    stored_revisions: frozenset[str] = frozenset()
     compatible_open: bool = False
     compatibility_epoch: int | None = None
     backup_revisions: tuple[set[str], set[str]] | None = None
@@ -144,9 +143,10 @@ class MigrationPreflight:
     clone_first_backup: bool = False
     backup_omitted: bool = False
     imports_complete: bool = False
+    move_after_parent: bool = False
 
 
-HEAD_TABLES = INITIAL_TABLES | {
+PRE_CUT_HEAD_TABLES = INITIAL_TABLES | {
     "command_failure_incidents",
     "live_activity_trackings",
     "run_definitions",
@@ -162,6 +162,8 @@ HEAD_TABLES = INITIAL_TABLES | {
     "session_turn_replies",
     "session_delegations",
     "agent_events",
+    "session_who_lines",
+    "configured_assistants",
     "session_digests",
     "session_cache_state",
     "skill_usage_daily",
@@ -206,6 +208,9 @@ HEAD_TABLES = INITIAL_TABLES | {
     "vault_operation_challenges",
     "resource_access_policies",
     "resource_access_groups",
+}
+HEAD_TABLES = (PRE_CUT_HEAD_TABLES - {"system_schedule_operations", "system_schedule_attempts"}) | {
+    "device_sealed_system_schedule_operations", "device_sealed_system_schedule_attempts",
 }
 PRE_SHOW_SESSION_EVENTS_HEAD_TABLES = INITIAL_TABLES | {
     "run_definitions",
@@ -374,10 +379,23 @@ def set_literal_main_option(cfg: Config, name: str, value: str) -> None:
     cfg.set_main_option(name, value.replace("%", "%%"))
 
 
-def alembic_config(db_path: Path | None = None) -> Config:
+def alembic_config(db_path: Path | None = None, *, binding: RegistryBinding | None = None) -> Config:
     cfg = Config()
     set_literal_main_option(cfg, "script_location", str(alembic_dir()))
-    set_literal_main_option(cfg, "sqlalchemy.url", sqlite_url(db_path or paths.get_sqlite_state_path()))
+    original = db_path or paths.get_sqlite_state_path()
+    from core import device_channel_release
+
+    if device_channel_release.SHIPS_V1:
+        from sqlalchemy.engine import URL
+        binding = binding or RegistryBinding(original)
+        if original.expanduser().absolute() not in (binding.original, binding.path):
+            raise IncompatibleDatabaseRevisionError('Migration configuration selects another registry')
+        binding.check()
+        url = URL.create('sqlite', database=str(binding.path)).render_as_string(hide_password=False)
+        cfg.attributes['device_registry_open'] = (url, binding)
+    else:
+        url = sqlite_url(original)
+    set_literal_main_option(cfg, 'sqlalchemy.url', url)
     return cfg
 
 
@@ -440,6 +458,7 @@ def run_migrations(
     *,
     revision: str = "head",
     prune_backups_after_upgrade: bool = True,
+    move_empty: bool = False,
 ) -> MigrationPreflight:
     """Bring one SQLite state database to `revision`, or open a compatible future schema.
 
@@ -469,7 +488,16 @@ def run_migrations(
     Waiting is logged with the holder's pid so the wait stays diagnosable.
     """
 
-    target_db = (db_path or paths.get_sqlite_state_path()).expanduser().resolve()
+    from core import device_channel_release
+
+    original = db_path or paths.get_sqlite_state_path()
+    cfg = alembic_config(original) if device_channel_release.SHIPS_V1 else None
+    if cfg is not None and move_empty:
+        # Only the service owner opts into the breaking empty move. A lazy
+        # opener can coexist with a previous-generation service.
+        cfg.attributes['move_empty'] = True
+    binding = _migration_binding(original, cfg)
+    target_db = binding.path if binding is not None else resolve_sqlite_path(original)
     guard_source_checkout_default_state_migration(target_db)
     with MigrationFileLock(migration_lock_path_for(target_db), timeout_seconds=None):
         with _MIGRATION_LOCK:
@@ -477,6 +505,7 @@ def run_migrations(
                 target_db,
                 revision=revision,
                 prune_backups_after_upgrade=prune_backups_after_upgrade,
+                **({'cfg': cfg} if cfg is not None else {}),
             )
 
 
@@ -485,8 +514,9 @@ def _run_migrations_locked(
     *,
     revision: str,
     prune_backups_after_upgrade: bool,
+    cfg: Config | None = None,
 ) -> MigrationPreflight:
-    cfg = alembic_config(target_db)
+    cfg = cfg or alembic_config(target_db)
     from storage.migration_space import InsufficientMigrationSpaceError
 
     decision = preflight_for_write(target_db, cfg=cfg, revision=revision)
@@ -494,11 +524,12 @@ def _run_migrations_locked(
         return decision
     backup_revisions = decision.backup_revisions
     backup_attempt: str | None = None
-    if backup_revisions is not None and not decision.skip_snapshot:
+    if backup_revisions is not None and not (decision.skip_snapshot or decision.backup_omitted):
         _current_revisions, target_revisions = backup_revisions
         try:
             backup_path = create_sqlite_migration_backup(
                 target_db, to_revisions=target_revisions, clone_first=decision.clone_first_backup,
+                binding=_migration_binding(target_db, cfg),
             )
         except BackupCopySpaceUnavailableError:
             if not decision.clone_first_backup:
@@ -516,12 +547,25 @@ def _run_migrations_locked(
             backup_attempt = begin_sqlite_backup_migration(target_db, backup_path)
             logger.info("Pre-migration SQLite rollback point at %s", backup_path)
     if decision.compatibility_epoch is None:
-        _reset_unreleased_initial_schema_drift(target_db)
-        _repair_unreleased_head_schema_drift(target_db)
+        _reset_unreleased_initial_schema_drift(target_db, cfg=cfg)
+        _repair_unreleased_head_schema_drift(target_db, cfg=cfg)
         _stamp_existing_initial_schema(target_db, cfg)
     rollback_witness = _epoch3_transaction_state(target_db) if decision.clone_first_backup else None
+    from storage.device_empty_move import DeviceDataAppeared, finish_empty
+    binding = _migration_binding(target_db, cfg)
+    if binding is not None:
+        cfg.attributes['empty_move_binding'] = binding
     try:
-        command.upgrade(cfg, revision)
+        command.upgrade(cfg, decision.effective_revision)
+        sealed = cfg.attributes.pop('empty_move_record', None)
+        if sealed is not None:
+            finish_empty(binding, sealed)
+    except DeviceDataAppeared:
+        # Earlier revisions have their own commits; the cut transaction was
+        # rolled back before mutation. Bare callers may only use the parent.
+        from storage.device_migration_target import device_boundary
+        parent = device_boundary(_script_directory(cfg)).down_revision
+        return preflight_for_write(target_db, cfg=cfg, revision=parent)
     except Exception as exc:
         if rollback_witness is None or not _is_disk_full_error(exc):
             raise
@@ -548,6 +592,10 @@ def _run_migrations_locked(
             logger.warning("SQLite migration completed without expiry evidence; retaining backups", exc_info=True)
     if prune_backups_after_upgrade and not decision.skip_snapshot and not decision.backup_omitted:
         prune_state_backups(target_db.parent / "backups", json_retention=None)
+    if decision.move_after_parent:
+        # Re-read the committed parent before the separate no-copy edge.
+        return _run_migrations_locked(target_db, revision=revision, cfg=cfg,
+                                      prune_backups_after_upgrade=prune_backups_after_upgrade)
     return decision
 
 
@@ -568,6 +616,10 @@ def _needs_hot_journal_recovery(exc: sqlite3.OperationalError, db_path: Path) ->
 
 def preflight_for_write(db_path: Path, *, cfg: Config | None = None, revision: str = "head") -> MigrationPreflight:
     """RO admission first; recovery is a separately admitted mutation phase."""
+    cfg = cfg or alembic_config(db_path)
+    binding = _migration_binding(db_path, cfg)
+    if binding is not None:
+        db_path = binding.path
     try:
         decision = preflight_database(db_path, cfg=cfg, revision=revision, read_only=True)
     except sqlite3.OperationalError as exc:
@@ -599,7 +651,7 @@ def require_upgrade_space(db_path: Path, decision: MigrationPreflight):
     """
     if (
         decision.compatible_open or decision.backup_revisions is None
-        or decision.skip_snapshot or decision.clone_first_backup
+        or decision.skip_snapshot or decision.clone_first_backup or decision.backup_omitted
     ):
         return None
     from storage.migration_space import plan_space
@@ -612,6 +664,31 @@ def require_upgrade_space(db_path: Path, decision: MigrationPreflight):
     return plan
 
 
+def _migration_binding(path: Path, cfg: Config | None) -> RegistryBinding | None:
+    from core import device_channel_release
+
+    if not device_channel_release.SHIPS_V1:
+        return None
+    selected = cfg.attributes.get('device_registry_open') if cfg is not None else None
+    if selected is None:
+        binding = RegistryBinding(path)
+        if cfg is not None:
+            url = sqlite_url(binding.path)
+            if cfg.get_main_option('sqlalchemy.url') != url:
+                raise IncompatibleDatabaseRevisionError('Unsupported migration registry URL')
+            cfg.attributes['device_registry_open'] = (url, binding)
+    else:
+        _, binding = selected
+    if path.expanduser().absolute() not in (binding.original, binding.path):
+        raise IncompatibleDatabaseRevisionError('Migration operation selects another registry')
+    binding.check()
+    return binding
+
+
+def _open_existing_for_write(path: Path, binding: RegistryBinding | None) -> sqlite3.Connection:
+    return binding.open_writer(sqlite3.connect) if binding is not None else sqlite3.connect(path)
+
+
 def preflight_database(
     db_path: Path, *, cfg: Config | None = None, revision: str = "head", read_only: bool = False
 ) -> MigrationPreflight:
@@ -621,10 +698,19 @@ def preflight_database(
     Compatible-open is deliberately read-only *initialization*, not a read-only
     database: supported application readers/writers may operate afterwards.
     """
-    if not db_path.exists() or db_path.stat().st_size == 0:
-        return MigrationPreflight()
+    from storage.device_migration_target import device_boundary, target
+
     cfg = cfg or alembic_config(db_path)
+    binding = _migration_binding(db_path, cfg)
+    db_path = binding.path if binding is not None else resolve_sqlite_path(db_path)
     script = _script_directory(cfg)
+    move_empty = cfg.attributes.get('move_empty') is True
+    cut = device_boundary(script) if binding is not None else None
+    if not db_path.exists() or db_path.stat().st_size == 0:
+        selected = target(script, revision, db_path, moving=move_empty)
+        if cut is not None and selected == cut.revision:
+            return MigrationPreflight(effective_revision=cut.down_revision, move_after_parent=True)
+        return MigrationPreflight(effective_revision=selected)
     installed_heads = set(script.get_heads())
     target_revisions: set[str] = set()
     current_revisions: set[str] = set()
@@ -633,11 +719,11 @@ def preflight_database(
     backup_omitted = False
     imports_complete = False
     try:
-        target_revisions = {item.revision for item in script.get_revisions(revision)}
         # An ordinary connection preserves SQLite's hot-journal recovery. BEGIN
         # makes marker, stamp and schema observations one committed snapshot.
-        database = f"{db_path.resolve().as_uri()}?mode=ro" if read_only else db_path
-        with closing(sqlite3.connect(database, uri=read_only)) as conn:
+        connection = (sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True)
+                      if read_only else _open_existing_for_write(db_path, binding))
+        with closing(connection) as conn:
             conn.execute("BEGIN")
             tables = _table_names(conn)
             current_revisions = (
@@ -645,6 +731,20 @@ def preflight_database(
                 if "alembic_version" in tables else set()
             )
             epoch = read_compatibility_epoch(conn)
+            effective_revision = target(script, revision, db_path, db=conn, epoch=epoch, tables=tables,
+                                        stamps=current_revisions, moving=move_empty)
+            move_after_parent = False
+            if cut is not None and effective_revision == cut.revision and current_revisions != {cut.revision}:
+                if current_revisions == {cut.down_revision}:
+                    backup_omitted = True  # target() admitted this guarded or explicit empty move.
+                else:
+                    effective_revision, move_after_parent = cut.down_revision, True
+            target_revisions = {item.revision for item in script.get_revisions(effective_revision)}
+            if cut is not None and epoch is not None and current_revisions != target_revisions:
+                from storage.device_migration_target import cut_epoch
+                if epoch >= cut_epoch(cut):
+                    # target() already verified the pair before admitting a successor.
+                    backup_omitted = True
             installed_revisions = {item.revision for item in script.walk_revisions()}
             unknown = current_revisions - installed_revisions
             if unknown and current_revisions != {""}:
@@ -657,10 +757,13 @@ def preflight_database(
                 ):
                     raise RevisionError("Stored revisions are not in the installed migration graph")
                 require_supported_compatibility_epoch(epoch)
-                problem = _compatible_schema_problem(conn)
+                problem = _compatible_schema_problem(conn, script=script)
                 if problem:
                     raise CompatibilityEpochError(problem)
-                return MigrationPreflight(compatible_open=True, compatibility_epoch=epoch)
+                return MigrationPreflight(
+                    compatible_open=True, compatibility_epoch=epoch, effective_revision=effective_revision,
+                    stored_revisions=frozenset(current_revisions),
+                )
             if current_revisions and current_revisions != {""}:
                 tuple(script.iterate_revisions(tuple(target_revisions), tuple(current_revisions)))
             if epoch is not None:
@@ -677,9 +780,12 @@ def preflight_database(
                 # A known forward upgrade may legitimately lack this binary's
                 # new columns until its pending migrations run. Check the
                 # required application schema only when opening current head.
-                if current_revisions == installed_heads:
+                boundary = device_boundary(script)
+                if current_revisions == installed_heads or (
+                    boundary is not None and current_revisions == target_revisions == {boundary.down_revision}
+                ):
                     require_supported_compatibility_epoch(epoch)
-                    problem = _compatible_schema_problem(conn)
+                    problem = _compatible_schema_problem(conn, script=script)
                     if problem:
                         raise CompatibilityEpochError(problem)
             elif BRIDGE_REVISION in installed_revisions:
@@ -687,16 +793,20 @@ def preflight_database(
                 if current_revisions & bridge_descendants:
                     raise CompatibilityEpochError("bridge schema is missing compatibility_epoch")
             if (
-                epoch is not None and epoch == VERIFIED_PREDECESSOR_EPOCH
+                epoch is not None and (epoch == VERIFIED_PREDECESSOR_EPOCH or (
+                    epoch == 3 and boundary is not None and target_revisions == {boundary.down_revision}
+                    and epoch3_parent_proven()
+                ))
                 and is_proven_additive_successor(current_revisions, target_revisions, epoch, script=script)
             ):
-                # Incomplete importer work is unclassified, not an additive DDL
-                # batch. Observe its existing receipts on this same snapshot.
+                # Incomplete importer work normally needs a rollback copy.
+                # For the selected home only, also prove the intentional
+                # missing receipt of an unpaired home with no legacy work.
                 from storage.importer import completed_sqlite_imports
 
-                skip_snapshot = completed_sqlite_imports(conn)
+                skip_snapshot = completed_sqlite_imports(conn, additive_upgrade_db=db_path if read_only else None)
             if (
-                epoch == 2 and VERIFIED_PREDECESSOR_EPOCH == 3
+                epoch == 2 and epoch3_parent_proven()
                 and current_revisions == {"20261112_0088"}
                 and target_revisions == {"20261114_0089"}
             ):
@@ -705,7 +815,7 @@ def preflight_database(
                 # Importer repair is independent of 0089 and already runs
                 # without a new snapshot on the released 0088 startup path.
                 # Completion permits skipping that work, never controls S2.
-                clone_first_backup = _compatible_schema_problem(conn) is None
+                clone_first_backup = _compatible_schema_problem(conn, script=script) is None
                 imports_complete = completed_sqlite_imports(conn)
             if epoch == 3 and current_revisions == target_revisions == {"20261114_0089"}:
                 from storage.importer import completed_sqlite_imports
@@ -738,20 +848,45 @@ def preflight_database(
         if tables - {"alembic_version"} and current_revisions != target_revisions else None
     )
     return MigrationPreflight(
+        effective_revision=effective_revision, stored_revisions=frozenset(current_revisions),
         compatibility_epoch=epoch, backup_revisions=backup, skip_snapshot=skip_snapshot,
-        clone_first_backup=clone_first_backup, backup_omitted=backup_omitted, imports_complete=imports_complete,
+        imports_complete=imports_complete, move_after_parent=move_after_parent,
+        clone_first_backup=clone_first_backup, backup_omitted=backup_omitted,
     )
 
 
-def _compatible_schema_problem(conn: sqlite3.Connection) -> str | None:
+def _uses_sealed_schedule_schema(conn: sqlite3.Connection, script: ScriptDirectory | None = None) -> bool:
+    """Select table names only. Reader admission and migration authority are separate."""
+    from storage.device_migration_target import cut_epoch, device_boundary
+
+    epoch = read_compatibility_epoch(conn)
+    if epoch is None:
+        return False
+    if script is None:
+        # Normal readiness uses the installed graph, not a URL for a second DB.
+        location = alembic_dir()
+        script = _installed_script_directory(str(location), (location / 'versions').stat().st_mtime_ns)
+    boundary = device_boundary(script)
+    return boundary is not None and epoch >= cut_epoch(boundary)
+
+
+def _compatible_schema_problem(conn: sqlite3.Connection, *, script: ScriptDirectory | None = None) -> str | None:
     """Bounded schema inspection, never a repair or a full-database scan."""
     from storage.models import metadata
 
+    from storage.device_cutover import MAIN_TABLES, PREFIX
+
     tables = _table_names(conn)
+    cut = _uses_sealed_schedule_schema(conn, script)
     for table in metadata.tables.values():
-        if table.name not in tables:
-            return f"compatible schema is missing table {table.name}"
-        columns = {row[1]: row for row in conn.execute(f'PRAGMA table_info("{table.name}")')}
+        name = table.name
+        if cut and name in MAIN_TABLES:
+            if name in tables:
+                return f'cut registry contains released table {name}'
+            name = PREFIX + name
+        if name not in tables:
+            return f"compatible schema is missing table {name}"
+        columns = {row[1]: row for row in conn.execute(f'PRAGMA table_info("{name}")')}
         missing = set(table.columns.keys()) - columns.keys()
         if missing:
             return f"compatible schema is missing {table.name} columns: {sorted(missing)}"
@@ -775,7 +910,7 @@ def _compatible_schema_problem(conn: sqlite3.Connection) -> str | None:
 
 
 def background_tables_ready(db_path: Path | None = None) -> bool:
-    target_db = (db_path or paths.get_sqlite_state_path()).expanduser().resolve()
+    target_db = resolve_sqlite_path(db_path)
     if not target_db.exists():
         return False
     try:
@@ -806,10 +941,13 @@ def ensure_background_indexes(db_path: Path | None = None) -> None:
     rebuilt on ordinary opens.
     """
 
-    target_db = (db_path or paths.get_sqlite_state_path()).expanduser().resolve()
+    original = db_path or paths.get_sqlite_state_path()
+    cfg = alembic_config(original)
+    binding = _migration_binding(original, cfg)
+    target_db = binding.path if binding is not None else resolve_sqlite_path(original)
     if not target_db.exists():
         return
-    if preflight_database(target_db, read_only=True).compatibility_epoch is not None:
+    if preflight_database(target_db, cfg=cfg, read_only=True).compatibility_epoch is not None:
         # Epoch schemas are migration-owned, never repaired by old helpers.
         return
     with closing(sqlite3.connect(f"{target_db.as_uri()}?mode=ro", uri=True)) as conn:
@@ -817,9 +955,9 @@ def ensure_background_indexes(db_path: Path | None = None) -> None:
         if not {"run_definitions", "agent_runs"}.issubset(tables) or _agent_runs_managed_indexes_ready(conn):
             return
     with MigrationFileLock(migration_lock_path_for(target_db), timeout_seconds=None):
-        if preflight_database(target_db, read_only=True).compatibility_epoch is not None:
+        if preflight_database(target_db, cfg=cfg, read_only=True).compatibility_epoch is not None:
             return
-        with sqlite3.connect(target_db) as conn:
+        with _open_existing_for_write(target_db, binding) as conn:
             conn.execute("BEGIN IMMEDIATE")
             if not _agent_runs_managed_indexes_ready(conn):
                 _ensure_agent_runs_managed_indexes(conn)
@@ -874,12 +1012,13 @@ def _env_flag_enabled(name: str) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _reset_unreleased_initial_schema_drift(db_path: Path) -> None:
-    path = db_path.expanduser().resolve()
+def _reset_unreleased_initial_schema_drift(db_path: Path, *, cfg: Config | None = None) -> None:
+    binding = _migration_binding(db_path, cfg)
+    path = binding.path if binding is not None else db_path.expanduser().resolve()
     if not path.exists():
         return
 
-    with sqlite3.connect(path) as conn:
+    with _open_existing_for_write(path, binding) as conn:
         tables = _table_names(conn)
         if INITIAL_TABLES.issubset(tables):
             return
@@ -898,12 +1037,13 @@ def _reset_unreleased_initial_schema_drift(db_path: Path) -> None:
         conn.commit()
 
 
-def _repair_unreleased_head_schema_drift(db_path: Path) -> None:
-    path = db_path.expanduser().resolve()
+def _repair_unreleased_head_schema_drift(db_path: Path, *, cfg: Config | None = None) -> None:
+    binding = _migration_binding(db_path, cfg)
+    path = binding.path if binding is not None else db_path.expanduser().resolve()
     if not path.exists():
         return
 
-    with sqlite3.connect(path) as conn:
+    with _open_existing_for_write(path, binding) as conn:
         tables = _table_names(conn)
         _rename_legacy_background_tables(conn, tables)
         tables = _table_names(conn)
@@ -925,11 +1065,12 @@ def _repair_unreleased_head_schema_drift(db_path: Path) -> None:
 
 
 def _stamp_existing_initial_schema(db_path: Path, cfg: Config) -> None:
-    path = db_path.expanduser().resolve()
+    binding = _migration_binding(db_path, cfg)
+    path = binding.path if binding is not None else db_path.expanduser().resolve()
     if not path.exists():
         return
 
-    with sqlite3.connect(path) as conn:
+    with _open_existing_for_write(path, binding) as conn:
         tables = _table_names(conn)
         _rename_legacy_background_tables(conn, tables)
         tables = _table_names(conn)
@@ -954,7 +1095,7 @@ def _stamp_existing_initial_schema(db_path: Path, cfg: Config) -> None:
             raise RuntimeError(f"existing SQLite schema is incomplete; missing initial tables: {missing}")
         if not INITIAL_TABLES.issubset(tables):
             return
-        if HEAD_TABLES.issubset(tables):
+        if _expected_head_tables(conn).issubset(tables):
             if not _head_schema_ready(conn, tables):
                 _repair_head_required_columns(conn, tables)
                 conn.commit()
@@ -1024,8 +1165,15 @@ def _column_names(conn: sqlite3.Connection, table: str) -> set[str]:
     return {row[1] for row in conn.execute(f'pragma table_info("{table}")')}
 
 
+def _expected_head_tables(conn: sqlite3.Connection) -> set[str]:
+    return HEAD_TABLES if _uses_sealed_schedule_schema(conn) else PRE_CUT_HEAD_TABLES
+
+
 def _head_schema_ready(conn: sqlite3.Connection, tables: set[str]) -> bool:
-    if not HEAD_TABLES.issubset(tables):
+    expected = _expected_head_tables(conn)
+    if expected is HEAD_TABLES and (PRE_CUT_HEAD_TABLES - HEAD_TABLES) & tables:
+        return False
+    if not expected.issubset(tables):
         return False
     required = HEAD_REQUIRED_COLUMNS | HEAD_ONLY_REQUIRED_COLUMNS
     return all(required_columns.issubset(_column_names(conn, table)) for table, required_columns in required.items())
@@ -1548,7 +1696,8 @@ def _ensure_head_indexes(conn: sqlite3.Connection, tables: set[str]) -> None:
 
 
 def _missing_head_schema_description(conn: sqlite3.Connection, tables: set[str]) -> str:
-    missing_parts = [f"tables {', '.join(sorted(HEAD_TABLES - tables))}"] if not HEAD_TABLES.issubset(tables) else []
+    missing = _expected_head_tables(conn) - tables
+    missing_parts = [f"tables {', '.join(sorted(missing))}"] if missing else []
     for table, required_columns in (HEAD_REQUIRED_COLUMNS | HEAD_ONLY_REQUIRED_COLUMNS).items():
         if table not in tables:
             continue

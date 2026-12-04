@@ -17,7 +17,8 @@ from storage import device_channel_registry as registry, device_link_read_proof 
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
 from storage.mobile_store import mobile_store_path
-from tests.test_mobile_health_read_proof import clock, mobile_http, store  # noqa: F401
+from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
+from tests.test_mobile_health_read_proof import clock, mobile_http  # noqa: F401
 from tests.test_mobile_health_owner_subject import SUBJECT, new_pair, subject_identity
 from vibe import permissions, runtime
 from vibe.account_session_revoke import pairing_epoch
@@ -25,8 +26,12 @@ from vibe.remote_access import device_binding
 
 
 @pytest.fixture
-def channel(tmp_path, monkeypatch):
+def channel(tmp_path, monkeypatch, request):
     from tests.test_mobile_health import _save_config
+    if getattr(request, 'param', None) in {'started', 'paired', 'serving'} or 'store' in request.fixturenames:
+        request.getfixturevalue('fresh_paired_home')
+    elif getattr(request, 'param', None) == 'released':
+        request.getfixturevalue('released_device_data')(kind='alarm')
     cfg = _save_config(tmp_path)
     cloud = cfg.remote_access.vibe_cloud
     cloud.instance_kind, cloud.instance_secret = 'personal', 'fixture-secret'
@@ -47,11 +52,23 @@ def channel(tmp_path, monkeypatch):
         return SimpleNamespace(source='live', projection={'instance': {'id': cloud.instance_id},
                                'access': {'owner': {'user_id': SUBJECT, 'email': 'owner@example.invalid'}}})
     monkeypatch.setattr(permissions, '_get_current_permissions', owner)
+    if getattr(request, 'param', None) == 'serving':
+        from tests.fixtures.device_serving_origin import paired_http_client
+        with paired_http_client(monkeypatch, cfg) as client:
+            yield cfg, viewer, calls, client
+        return
     runtime.acquire_service_instance_lock()
     try:
         yield cfg, viewer, calls
     finally:
         runtime.release_service_instance_lock()
+
+
+@pytest.fixture
+def store(channel, clock):
+    from storage.device_cutover import open_paired_source
+    with devices._preflight_read() as reg:
+        return open_paired_source(reg).mobile_store(create=True)
 
 
 def enroll(channel, old=None):
@@ -134,6 +151,7 @@ def test_refresh_selects_usable_witness_without_substituting_on_validation(chann
     assert proof.prepare_schedule_proof() and validated(cfg).witness_device == 'second'
 
 
+@pytest.mark.parametrize('channel', ['released'], indirect=True)
 def test_link_only_refresh_and_rotation_never_open_health(channel, monkeypatch):
     cfg, _, calls = channel
     assert not mobile_store_path().exists()
@@ -198,6 +216,7 @@ def test_unpublished_grant_fields_cannot_endorse_legacy_enrollment(channel, stor
     assert proof.local_result(lambda *_: pytest.fail('link columns without published consent')) is None
 
 
+@pytest.mark.parametrize('channel', ['released'], indirect=True)
 def test_issued_proof_is_ignored_by_an_off_build(channel, monkeypatch):
     cfg, _, calls = channel
     enroll(channel)
@@ -227,6 +246,7 @@ def test_failed_refresh_preserves_only_original_deadline(channel, monkeypatch):
     assert validated(cfg) is None and len(calls) == 1
 
 
+@pytest.mark.parametrize('channel', ['started'], indirect=True)
 def test_link_only_sweep_installed_only_while_needed(channel, tmp_path, monkeypatch):
     import asyncio
     from core import inbox_events
@@ -237,12 +257,23 @@ def test_link_only_sweep_installed_only_while_needed(channel, tmp_path, monkeypa
     service = ScheduledTaskService(controller=SimpleNamespace(platform_settings_managers={}),
                                    store=ScheduledTaskStore(tmp_path / 'tasks.json'))
     service.scheduler = _StubScheduler()
+    def assert_witnessed_empty():
+        # On a started empty home the released basename is a directory, not a database.
+        sentinel = mobile_store_path()
+        assert sentinel.is_dir()
+        marker, = sentinel.iterdir()
+        assert marker.read_bytes() == b''
+        assert not list(sentinel.parent.glob('device-v1.sqlite3*'))
+
     async def exercise():
+        assert_witnessed_empty()
         service.start()
         try:
             await service._mobile_probe
+            assert_witnessed_empty()
             assert service.scheduler.get_job('device-link-owner-check') is None and not calls
             raw, _ = await asyncio.to_thread(enroll, channel)
+            assert_witnessed_empty()
             service._request_mobile_probe()
             await service._mobile_probe
             job = service.scheduler.get_job('device-link-owner-check')
@@ -250,20 +281,21 @@ def test_link_only_sweep_installed_only_while_needed(channel, tmp_path, monkeypa
             service.reconcile_jobs()
             assert service.scheduler.get_job('device-link-owner-check') is job
             calls.clear()
-            await service._link_owner_sweep()
+            await job.func(*job.args)
             assert validated(cfg) and len(calls) == 1
             with get_cached_sqlite_engine().begin() as db:
                 registry.close_admission(db, raw, int(time.time()))
-            await service._link_owner_sweep()  # An already scheduled tick after unlink does no GET.
+            await job.func(*job.args)  # An already scheduled tick after unlink does no GET.
             service._request_mobile_probe()
             await service._mobile_probe
             assert service.scheduler.get_job('device-link-owner-check') is None and len(calls) == 1
-            assert not mobile_store_path().exists()
+            assert_witnessed_empty()
         finally:
             await service.stop()
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize('channel', ['released'], indirect=True)
 def test_index_rollback_preserves_live_links(channel):
     from alembic import command
     from config import paths
@@ -314,13 +346,22 @@ def test_schedule_requires_physical_transaction_and_absorbs_lookup_failure(chann
         with db.begin():
             assert db.in_transaction() and proof.validate_schedule_proof_locked(cfg, db) is None
             db.exec_driver_sql('BEGIN')
+            # This fault belongs to one physical connection, never the pool.
+            # Detach so close discards it; 3.10 cannot clear an authorizer with None.
             raw = db.connection.driver_connection
-            raw.set_authorizer(lambda op, tbl, *_: sqlite3.SQLITE_DENY if op == sqlite3.SQLITE_READ and
-                               tbl == 'device_channel_links' else sqlite3.SQLITE_OK)
+            denied = []
+
+            def deny_link_read(op, table, *_):
+                if op == sqlite3.SQLITE_READ and table == 'device_channel_links':
+                    denied.append(table)
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+            raw.set_authorizer(deny_link_read)
             try:
                 assert proof.validate_schedule_proof_locked(cfg, db) is None and raw.in_transaction
+                assert denied
             finally:
-                raw.set_authorizer(None)
+                db.detach()
 
 
 @pytest.fixture
@@ -341,43 +382,9 @@ def flight_registered(monkeypatch):
     return lambda: completed.acquire(timeout=5)
 
 
-def test_unstaged_slot_still_commits_health_get_transfer(channel, store, monkeypatch):
-    from tests.test_device_instance_pool import installation
-    cfg, _, calls = channel
-    phones = [enroll(channel)[0], enroll(installation(channel, 'member', 'member-phone'))[0]]
-    assert proof.prepare_schedule_proof()
-    new_pair(store, subject_identity())
-    get = permissions._get_current_permissions
-    failures = []
-    def no_slot(*args):
-        failures.append(True)
-        raise OSError('unwritable test proof')
-    def transfer(config):
-        result = get(config)
-        result.projection['access']['owner']['user_id'] = 'member'
-        return result
-    monkeypatch.setattr(proof, 'write_atomic', no_slot)
-    monkeypatch.setattr(permissions, '_get_current_permissions', transfer)
-    calls.clear()
-    assert not proof.refresh_service_proof(store) and failures and len(calls) == 1
-    assert validated(cfg) is None and not store.active_device()
-    with get_cached_sqlite_engine().connect() as db:
-        for phone in phones:
-            with pytest.raises(MobileError, match='link_revoked'):
-                registry.known_device(db, phone, int(time.time()))
-
-
-def test_refused_observation_factory_does_not_abort_live_health(channel, store, monkeypatch):
-    from storage.migrations import IncompatibleDatabaseRevisionError
-    cfg, _, calls = channel
-    enroll(channel)
-    new_pair(store, subject_identity())
-    def refused():
-        raise IncompatibleDatabaseRevisionError('not admitted')
-    monkeypatch.setattr(links, 'try_admitted_sqlite_writer', refused)
-    calls.clear()
-    assert not proof.refresh_service_proof(store)
-    assert len(calls) == 1 and store.active_device() and not validated(cfg)
+# The pre-cut additive refresh's transfer and refused-writer assertions run on
+# their original master in test_device_health_release_compat. The paired
+# nondisclosure contract is test_recorded_transfer_hides_retained_health_on_every_read.
 
 
 def test_proof_observation_never_checks_out_from_full_application_pool(channel, monkeypatch):

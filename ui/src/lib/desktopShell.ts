@@ -332,6 +332,11 @@ export type DesktopUpdateState = {
     errorCode: string | null;
     updatedAt: string;
   } | null;
+  updateHold?: {
+    reason: string;
+    pid?: number;
+    label?: string;
+  } | null;
 };
 
 const desktopUpdateInvoke = (): ShellInvoke | null => {

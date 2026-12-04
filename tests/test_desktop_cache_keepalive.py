@@ -329,10 +329,13 @@ def test_pr_shell_cache_is_restore_only_and_cannot_create_pr_entries():
     save = next(item for item in shell['jobs']['shell']['steps'] if 'cache/save@' in item.get('uses', ''))
     assert save['with']['path'] == cache['with']['path']
     assert cache['with']['key'] == '${{ steps.trusted.outputs.key }}'
-    assert cache['if'] == "github.event_name == 'pull_request' && steps.trusted.outputs.key != ''"
+    assert cache['if'] == (
+        "steps.trusted.outputs.key != '' && (github.event_name == 'pull_request' || "
+        "(github.ref == 'refs/heads/master' && steps.trusted.outputs.fresh == 'true'))"
+    )
     steps = shell['jobs']['shell']['steps']
     ids = {s['id']: s for s in steps if 'id' in s}
-    assert ids['reuse']['if'] == "github.event_name == 'pull_request' && steps.cargo-read.outputs.cache-hit == 'true'"
+    assert ids['reuse']['if'] == "steps.cargo-read.outputs.cache-hit == 'true'"
     assert ids['cargo-size']['if'] == "github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.trusted.outputs.fresh != 'true'"
     assert save['with']['key'] == '${{ steps.cargo-key.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}'
     assert save['if'] == "github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.cargo-size.outputs.fits == 'true'"

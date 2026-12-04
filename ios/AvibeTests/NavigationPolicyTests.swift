@@ -3658,11 +3658,14 @@ final class NavigationPolicyTests: XCTestCase {
         storeCleanups: [NamedDataStoreCleanup],
         requests: FixtureRequestLog
     ) async throws {
+        // Its account transport's page may take a web content launch: the
+        // App's clock that allows for it, and waits bounded to match.
         var appModel: AppModel? = makeTestAppModel(
             defaults: defaults,
             controlPlane: MobileControlPlaneConfiguration(
                 testBaseURL: controlPlaneURL
-            )
+            ),
+            runtimeOpenTiming: WebKitReadiness.LaunchTolerantTiming()
         )
         storeCleanups[0].identifier = try XCTUnwrap(
             appModel?.websiteDataStore.identifier
@@ -3685,7 +3688,7 @@ final class NavigationPolicyTests: XCTestCase {
     ) async throws {
         try await waitForSignedInInstances(
             appModel, accountID: "account", instanceIDs: ["instance", "instance-2"],
-            requests: requests
+            requests: requests, budget: WebKitReadiness.launchedTransportOperation
         )
         _ = try appModel.mobileSessionCoordinator.selectInstance(id: "instance")
 
@@ -3872,7 +3875,8 @@ final class NavigationPolicyTests: XCTestCase {
         defaults: UserDefaults,
         controlPlane: MobileControlPlaneConfiguration,
         pushOpenedNow: @escaping () -> Date = Date.init,
-        healthSync: HealthSyncCoordinator? = nil
+        healthSync: HealthSyncCoordinator? = nil,
+        runtimeOpenTiming: (any RuntimeOpenTiming)? = nil
     ) -> AppModel {
         let scheduleDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("I3Fixture.\(UUID().uuidString)", isDirectory: true)
@@ -3890,6 +3894,7 @@ final class NavigationPolicyTests: XCTestCase {
             pushOpenedNow: pushOpenedNow,
             // Never the test host's own badge.
             systemScheduleStore: scheduleStore,
+            runtimeOpenTiming: runtimeOpenTiming,
             badgeCenter: NavigationTestBadgeCenter(),
             healthSync: healthSync
         )
@@ -4028,12 +4033,13 @@ final class NavigationPolicyTests: XCTestCase {
         accountID: String = "account-1",
         instanceIDs: Set<String> = ["instance-1", "instance-2"],
         requests: FixtureRequestLog,
+        budget: Duration = WebKitReadiness.standardTransportOperation,
         file: StaticString = #filePath,
         line: UInt = #line
     ) async throws {
         try await WebKitReadiness.waitForSignedInFixture(
             appModel, accountID: accountID, instanceIDs: instanceIDs, requests: requests,
-            file: file, line: line
+            budget: budget, file: file, line: line
         )
     }
 
@@ -4785,6 +4791,10 @@ private final class WebViewLoadProbe: NSObject, WKNavigationDelegate {
         line: UInt = #line
     ) async throws {
         do {
+            let deadline = WebKitReadiness.pageLoadDeadline { [weak self] in
+                self?.finish(with: .failure($0))
+            }
+            defer { deadline.cancel() }
             try await withCheckedThrowingContinuation { continuation in
                 self.continuation = continuation
                 navigation = webView.loadHTMLString(html, baseURL: baseURL)
@@ -5448,6 +5458,7 @@ extension NavigationPolicyTests {
                 var before = events.count
                 _ = try await webView.evaluateJavaScript("location.href = '/other'; true")
                 try await waitUntil { events.dropFirst(before).contains { $0.stage == .finished } }
+                try await waitUntil { controller.hasLivePrimaryDocument }
                 XCTAssertTrue(controller.hasLivePrimaryDocument, row.name)
                 XCTAssertTrue(webView.canGoBack, row.name)
                 before = events.count
@@ -5456,7 +5467,12 @@ extension NavigationPolicyTests {
                 // Restored as it was (the mark is there): no live document.
                 // Loaded again from the instance: live.
                 let restored = try await webView.evaluateJavaScript("window.shownFromCache === true") as? Bool
-                XCTAssertEqual(controller.hasLivePrimaryDocument, restored != true, row.name)
+                if restored == true {
+                    XCTAssertFalse(controller.hasLivePrimaryDocument, row.name)
+                } else {
+                    try await waitUntil { controller.hasLivePrimaryDocument }
+                    XCTAssertTrue(controller.hasLivePrimaryDocument, row.name)
+                }
             } else if row.live {
                 try await waitUntil { controller.hasLivePrimaryDocument }
             } else {

@@ -33,9 +33,11 @@ pub mod instance_store;
 mod mic_authorization;
 mod native_frame;
 mod notifications;
+mod paste_code;
 mod pet;
 mod pet_native;
 mod show_entry;
+mod show_links;
 mod show_share;
 mod show_window_title;
 mod update_install;
@@ -55,6 +57,8 @@ mod computer_use;
 mod computer_use_process;
 #[cfg(target_os = "macos")]
 mod macos_deep_link;
+#[cfg(target_os = "macos")]
+mod macos_edit_history;
 #[cfg(target_os = "macos")]
 pub mod macos_first_responder;
 #[cfg(target_os = "macos")]
@@ -100,6 +104,9 @@ const STATUS_EVENT: &str = "bootstrap-status";
 
 /// Fixed destination for the bootstrap's missing-Runtime help action.
 const INSTALL_DOCS_URL: &str = "https://docs.avibe.bot/get-started/install";
+
+/// Fixed destination for the bootstrap's support mail link.
+const SUPPORT_MAIL_URL: &str = "mailto:support@avibe.bot";
 
 /// How often the shell checks a Runtime after handing the window to it.
 const MONITOR_INTERVAL: Duration = Duration::from_secs(2);
@@ -1627,6 +1634,17 @@ fn open_install_docs(window: Webview) -> Result<(), String> {
         .map_err(|_| "Installation help could not be opened.".to_owned())
 }
 
+/// Opens the fixed Avibe support address in the system mail client.
+///
+/// The address is deliberately not an argument: even the privileged bootstrap
+/// page cannot turn this into an arbitrary `mailto:` or protocol opener.
+#[tauri::command]
+fn open_support_mail(window: Webview) -> Result<(), String> {
+    ensure_shell_ui(&window)?;
+    tauri_plugin_opener::open_url(SUPPORT_MAIL_URL, None::<&str>)
+        .map_err(|_| "Support mail could not be opened.".to_owned())
+}
+
 /// The Computer Use guide's "Turn on": the tray toggle's on half.
 #[tauri::command]
 fn computer_use_enable(window: Webview) -> Result<(), String> {
@@ -2254,6 +2272,9 @@ fn build_main_child(
             macos_title_bar::grant_remote_drag(app, label, destination);
         }
         macos_new_context::install(&view);
+        // wry keeps Command chords from a child's page; Undo and Redo hand
+        // it theirs.
+        macos_edit_history::adopt(&view);
         // A Workbench in a replacement web view opens the Vault sandbox's
         // window as the first one does.
         macos_vault_window::install(&view);
@@ -2719,6 +2740,8 @@ fn application_menu<R: Runtime>(app: &AppHandle<R>, quit: &MenuItem<R>) -> tauri
         }
         submenu.append(quit)?;
     }
+    #[cfg(target_os = "macos")]
+    macos_edit_history::replace_items(app, &menu)?;
     Ok(menu)
 }
 
@@ -2994,6 +3017,14 @@ fn render_saved_checkmarks(app: &AppHandle) {
 mod checkmark_peer;
 
 fn handle_menu(app: &AppHandle, id: &str) {
+    // An edit command acts on the keyboard holder of the moment and is never
+    // kept for later. While the app is locked that is the lock's cover, which
+    // gets the system's action as before, never a page's key press.
+    #[cfg(target_os = "macos")]
+    if let Some(redo) = macos_edit_history::command(id) {
+        macos_edit_history::perform(app, redo, !app_lock::is_locked(app));
+        return;
+    }
     if id != QUIT_MENU_ID {
         let pending = id.to_owned();
         let kind = if id == OPEN_MENU_ID {
@@ -3221,10 +3252,12 @@ pub fn run() {
             instance_client::desktop_client_request,
             instance_client::desktop_claim_review,
             instance_client::desktop_account_recovery,
+            instance_client::desktop_read_paste_code,
             update_popover::update_popover_fit,
             bootstrap_status,
             bootstrap_retry,
             open_install_docs,
+            open_support_mail,
             open_app_window,
             computer_use_enable,
             computer_use_disable,

@@ -89,9 +89,13 @@ def _insert_msg(
     return mid
 
 
-def test_find_in_session_ordering_counts_filtering_and_light_normalization(isolated_state):
+def test_find_in_session_ordering_counts_filtering_and_light_normalization(isolated_state, monkeypatch):
     """Find returns chronological counts over rendered transcript rows, drops Markdown markup
     and hidden link URLs, strips result_footer, and respects include_harness."""
+    def unexpected_parse(_text):
+        raise AssertionError("transcript find must not parse Markdown per message")
+
+    monkeypatch.setattr("core.reply_enhancer.markdown_display_labels", unexpected_parse)
     engine = create_sqlite_engine()
     with engine.begin() as conn:
         scope_id = _seed_scope(conn, native_id="proj_find")

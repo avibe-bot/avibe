@@ -11,6 +11,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -29,6 +30,7 @@ import psutil
 from config import paths
 from config.atomic_io import replace_snapshot, write_atomic
 from config.v2_config import V2Config
+from core import device_channel_release
 from core.process_isolation import fingerprint_process_marker, isolated_subprocess_kwargs, processes_carrying_marker
 from vibe.log_sink import RUNTIME_LOG_MAX_BYTES, RUNTIME_LOG_RETAIN_BYTES
 from vibe.login_path import runtime_environment
@@ -74,10 +76,18 @@ DATABASE_DISK_FULL_UNCONFIRMED_DETAIL = (
 )
 
 
+@dataclass(frozen=True)
+class ServiceLaunch:
+    pid: int
+    writer_start: str | None
+    since: float
+
+
 @dataclass
 class ProcessStartInfo:
     pid: int | None = None
     reused: bool = False
+    launch: ServiceLaunch | None = None
 
     def capture(self, pid: int, *, reused: bool) -> int:
         self.pid = pid
@@ -256,14 +266,15 @@ def _service_start_failure_path() -> Path:
     return paths.get_runtime_dir() / "service-start-failure.json"
 
 
-def record_service_start_failure(code: str, *, rollback_confirmed: bool) -> None:
+def record_service_start_failure(code: str, *, rollback_confirmed: bool | None = None, startup_refusal: dict | None = None) -> None:
     """Called by the service itself, on its way out of a startup it could not finish."""
 
     try:
         write_json(_service_start_failure_path(), {
             "pid": os.getpid(),
             "code": code,
-            "rollback_confirmed": bool(rollback_confirmed),
+            **({"rollback_confirmed": rollback_confirmed} if rollback_confirmed is not None else {}),
+            **({"startup_refusal": startup_refusal} if startup_refusal is not None else {}),
             "recorded_at": time.time(),
         })
     except Exception:
@@ -275,6 +286,14 @@ def clear_service_start_failure() -> None:
         _service_start_failure_path().unlink(missing_ok=True)
     except OSError:
         logger.debug("Could not clear the service start failure record", exc_info=True)
+
+
+def space_refusal_detail(refusal: dict, language: str = "en") -> str:
+    from vibe.i18n import t
+
+    tenths = (refusal["need_bytes"] + 99_999_999) // 100_000_000
+    key = "storage.startup.insufficientSpaceUnchanged" if refusal["nothing_changed"] else "storage.startup.insufficientSpace"
+    return t(key, language, need=f"{tenths // 10}.{tenths % 10} GB", path=refusal["path"])
 
 
 def service_start_failure(pid: int | None = None, *, since: float | None = None) -> dict | None:
@@ -292,6 +311,16 @@ def service_start_failure(pid: int | None = None, *, since: float | None = None)
     recorded_at = record.get("recorded_at")
     if since is not None and not (isinstance(recorded_at, (int, float)) and recorded_at >= since):
         return None
+    if record.get("code") == "insufficient_disk_space":
+        refusal = record.get("startup_refusal")
+        if not isinstance(refusal, dict) or refusal.get("kind") != record["code"]:
+            return None
+        need = refusal.get("need_bytes")
+        path = refusal.get("path")
+        unchanged = refusal.get("nothing_changed")
+        if type(need) is not int or need <= 0 or not isinstance(path, str) or not path or type(unchanged) is not bool:
+            return None
+        return {**record, "detail": space_refusal_detail(refusal), "receipt_reason": "runtime_not_ready"}
     if record.get("code") != SERVICE_START_FAILURE_DATABASE_DISK_FULL:
         return None
     confirmed = record.get("rollback_confirmed") is True
@@ -597,15 +626,21 @@ def mark_service_instance_started() -> None:
         from alembic.script import ScriptDirectory
 
         from storage.importer import validated_sqlite_backup_attempt
-        from storage.migrations import alembic_config
+        from storage.migrations import alembic_config, preflight_database
 
         target = paths.get_sqlite_state_path()
         attempt = validated_sqlite_backup_attempt(target)
         if attempt is not None and _PENDING_SQLITE_BACKUP_READINESS is None:
+            cfg = alembic_config(target)
+            decision = preflight_database(target, cfg=cfg, read_only=True)
+            graph = ScriptDirectory.from_config(cfg)
+            expected = frozenset(rev.revision for rev in graph.get_revisions(decision.effective_revision))
+            if decision.compatible_open or expected != decision.stored_revisions:
+                return  # Never activate an expiry clock for an uncompleted or unknown graph.
             _PENDING_SQLITE_BACKUP_READINESS = (
                 target,
                 attempt,
-                tuple(ScriptDirectory.from_config(alembic_config(target)).get_heads()),
+                tuple(sorted(expected)),
                 datetime.now(timezone.utc),
             )
         confirm_pending_sqlite_backup_readiness()
@@ -742,7 +777,7 @@ def service_borrow_is_live(token: object) -> bool:
             and handle.owner == (os.getpid(), threading.current_thread()) and current_process_owns_service_instance())
 
 
-def release_service_instance_lock() -> None:
+def release_service_instance_lock(*, verify_owner: bool = False) -> None:
     global _SERVICE_INSTANCE_LOCK_HANDLE, _SERVICE_INSTANCE_LOCK_OWNER_PID, _PENDING_SQLITE_BACKUP_READINESS
     lock_file = _SERVICE_INSTANCE_LOCK_HANDLE
     # Test the very object this call would release. There is no mutable
@@ -752,9 +787,14 @@ def release_service_instance_lock() -> None:
     _PENDING_SQLITE_BACKUP_READINESS = None
     if lock_file is None:
         return
+    remove_records = not verify_owner or current_process_owns_service_instance()
     _SERVICE_INSTANCE_LOCK_HANDLE = None
     _SERVICE_INSTANCE_LOCK_OWNER_PID = None
     try:
+        if not remove_records:
+            # The pathname may already belong to a successor. Close only our
+            # original descriptor; neither of the current records is ours.
+            return
         try:
             paths.get_runtime_pid_path().unlink(missing_ok=True)
         except OSError:
@@ -1810,6 +1850,10 @@ class _RuntimePidRecord:
             raise RuntimeError(f"Cannot verify process identity for {path}") from exc
         if not isinstance(identities, list) or not all(isinstance(item, dict) for item in identities):
             raise RuntimeError(f"Invalid process identity for {path}")
+        return cls._from_identities(pid, path, stamp, identities)
+
+    @classmethod
+    def _from_identities(cls, pid, path, stamp, identities):
         for identity in identities:
             if identity.get("pid") == pid and identity.get("stamp") == stamp:
                 return cls(pid, path, stamp, identity["start_token"])
@@ -2147,6 +2191,8 @@ def render_status(*, detect_extra_processes: bool = True):
         status["state"] = "error"
         status["detail"] = failure["detail"]
         status["code"] = failure["code"]
+        if "startup_refusal" in failure:
+            status["startup_refusal"] = failure["startup_refusal"]
     else:
         status.pop("code", None)
     if extra_pids:
@@ -2484,8 +2530,8 @@ def wait_for_service_ready(
             deadline += now - previous_tick
         if migrating != was_migrating:
             detail = (
-                "Database migration in progress (backup, migration or validation); waiting for service readiness."
-                if migrating else "Database migration finished; waiting for service readiness."
+                "Database preparation in progress (space check, backup, migration or validation); waiting for service readiness."
+                if migrating else "Database preparation phase ended; waiting for service readiness."
             )
             logger.info(detail)
             if on_progress is not None:
@@ -2697,7 +2743,12 @@ def _resolve_service_pid(
         # failure or a signal before the last of them kills the child instead of
         # leaving one that nothing can stop. Only a findable child is recorded as
         # created: whoever reads `start_info` may rely on the reservation too.
+        # Start the window before spawning: a fast child can publish before hand_over.
+        since = time.time() if device_channel_release.SHIPS_V1 and start_info is not None else None
+
         def hand_over(process: subprocess.Popen) -> None:
+            if since is not None and start_info is not None:
+                start_info.launch = ServiceLaunch(process.pid, process_start_token(process.pid), since)
             _SERVICE_START_PROCESSES[process.pid] = process
             _record_service_pid_reservation(process.pid)
             result(process.pid, reused=False)
@@ -3162,11 +3213,40 @@ def ui_server_argv(python: str, host: str, port: int) -> list[str]:
     return [python, "-c", command, host, str(port)]
 
 
+_UI_BIND_RESULT_ENV = "AVIBE_UI_BIND_RESULT_PATH"
+
+
+class UIPortInUseError(RuntimeError):
+    def __init__(self, port: int):
+        super().__init__(f"UI listener port {port} is already in use")
+        self.port = port
+
+
+def _wait_for_ui_bind(pid: int, port: int, result_path: Path) -> None:
+    deadline = time.monotonic() + SERVICE_SLOW_START_TIMEOUT_SECONDS
+    while True:
+        # Observe exit before reading: the child's last action may have been
+        # to publish the port error, which takes precedence over a dead PID.
+        finished = time.monotonic() >= deadline or not pid_alive(pid)
+        try:
+            result = result_path.read_text(encoding="ascii")
+        except FileNotFoundError:
+            result = None
+        if result == "in_use":
+            raise UIPortInUseError(port)
+        if result == "listening":
+            return
+        if finished:
+            raise RuntimeError(f"Avibe Web UI did not confirm startup on port {port}")
+        time.sleep(0.05)
+
+
 def start_ui(
     host,
     port,
     *,
     wait_for_ready: bool = True,
+    require_bind: bool = False,
     start_info: ProcessStartInfo | None = None,
     launcher: ServiceLauncher | None = None,
 ):
@@ -3221,14 +3301,18 @@ def start_ui(
     # which undoes only what `start_info` names as created, never looked at.
     if start_info is not None:
         spawn_kwargs["start_info"] = start_info
-    pid = spawn_background(
-        ui_server_argv((launcher or current_service_launcher()).python, host, port),
-        pid_path,
-        "ui_stdout.log",
-        "ui_stderr.log",
-        env=runtime_environment(),
-        **spawn_kwargs,
-    )
+    argv = ui_server_argv((launcher or current_service_launcher()).python, host, port)
+    env = runtime_environment()
+    with ExitStack() as launch:
+        if require_bind:
+            # One private result per launch. HTTP replies only identify the
+            # product, not the child we just spawned or the home it serves.
+            result_dir = launch.enter_context(tempfile.TemporaryDirectory(prefix="avibe-ui-bind-"))
+            result_path = Path(result_dir) / "result"
+            env[_UI_BIND_RESULT_ENV] = str(result_path)
+        pid = spawn_background(argv, pid_path, "ui_stdout.log", "ui_stderr.log", env=env, **spawn_kwargs)
+        if require_bind:
+            _wait_for_ui_bind(pid, port, result_path)
     if wait_for_ready and not wait_for_ui_server(host, port):
         logger.warning(
             "Started UI pid=%s but required health checks did not pass for %s",

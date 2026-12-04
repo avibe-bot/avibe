@@ -318,6 +318,10 @@ final class HealthSyncCoordinator: ObservableObject {
     let historyEnabled: Bool
     /// One history slice is read at a time, only while unlocked and idle.
     private var historyTask: Task<Void, Never>?
+    /// The step `historyTask` tracks: a step that ends after it began the
+    /// next one never releases that one's handle, which would let a later
+    /// pass read the same slice again.
+    private var historyStep: UUID?
     /// A new wake for counting history read failures: each resume, and a
     /// HealthKit delivery a minute or more after the wake began (the
     /// registration burst and one delivery's callbacks stay one wake).
@@ -1393,9 +1397,8 @@ final class HealthSyncCoordinator: ObservableObject {
                 return
             }
             guard completedStore.state.uploads.first == id else { return }
-            // The entry stays marked in flight until its fate is decided (here on
-            // success, in the continuation on failure), so no drain in between
-            // sends it again.
+            // The entry stays marked in flight until its fate is decided, here
+            // on success or failure, so no drain in between sends it again.
             let response = try result.get()
             guard let accepted = response["accepted_seq"] as? NSNumber,
                   CFGetTypeID(accepted) != CFBooleanGetTypeID(),
@@ -1433,42 +1436,41 @@ final class HealthSyncCoordinator: ObservableObject {
                (data["failures"] as? [[String: Any]])?.isEmpty == true { markManifestDue() }
             finishWaiters(id, result: .success(()))
         } catch {
-            // The refused entry's own stamp, read now: a grant change before the
-            // continuation runs may already have dropped its file.
+            // Decided now, before this completion returns: until then the entry
+            // reads as in flight, so a pass in between (a wake's, already under
+            // way) would skip it, and in the background nothing sends it again
+            // before the next wake. Only an authorized connection acts on
+            // device errors; inaccessible storage retains its outbox and cannot
+            // prove ACK.
+            defer { uploadingIDs.remove(id) }
+            guard (try? requireAccount()) != nil else { return }
+            // The refused entry's own stamp, read before anything drops its file.
             let stamp = entryGrant(directory.appendingPathComponent(id + ".json"))
-            // Only the locally gated continuation may act on device errors.
-            // Inaccessible storage retains its outbox and cannot prove ACK.
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                guard self.epoch == token, (try? self.requireAccount()) != nil else { self.uploadingIDs.remove(id); return }
-                defer { self.uploadingIDs.remove(id) }
-                // A 426 suspends sync until the App is updated; the entry stays queued.
-                let terminal = (Self.isTerminal(error) && Self.httpStatus(error) != 426)
-                    || (error as? HealthSyncError)?.code == "stale_seq"
-                if terminal, let store = self.store, store.state.uploads.first == id {
-                    try? store.removeUpload(id) {
-                        for key in $0.completed.keys where $0.completed[key]?.uploadID == id {
-                            $0.completed[key]?.uploadID = nil
-                            $0.completed[key]?.outcome = "failed"
-                            $0.completed[key]?.error = "internal"
-                            if let states = $0.completed[key]?.states {
-                                $0.completed[key]?.states = states.mapValues { _ in "internal" }
-                            }
+            // A 426 suspends sync until the App is updated; the entry stays queued.
+            let terminal = (Self.isTerminal(error) && Self.httpStatus(error) != 426)
+                || (error as? HealthSyncError)?.code == "stale_seq"
+            if terminal, let store, store.state.uploads.first == id {
+                try? store.removeUpload(id) {
+                    for key in $0.completed.keys where $0.completed[key]?.uploadID == id {
+                        $0.completed[key]?.uploadID = nil
+                        $0.completed[key]?.outcome = "failed"
+                        $0.completed[key]?.error = "internal"
+                        if let states = $0.completed[key]?.states {
+                            $0.completed[key]?.states = states.mapValues { _ in "internal" }
                         }
                     }
                 }
-                self.finishWaiters(id, result: .failure(error))
-                // The entry belonged to a retired grant: block its stamp and drop
-                // everything queued under it in this same turn, before any await
-                // lets a drain send the next entry; read again once a new grant
-                // arrives.
-                if (error as? HealthSyncError)?.code == "grant_retired" {
-                    self.noteGrantRetired(stamp: stamp)
-                }
-                await self.handle(error, expectedEpoch: token)
-                // A retired payload is progress; a transient failure only retries.
-                if terminal { if self.epoch == token { self.requestConvergence() } } else { self.scheduleRetry(token) }
             }
+            finishWaiters(id, result: .failure(error))
+            // The entry belonged to a retired grant: block its stamp and drop
+            // everything queued under it now, before a drain can send the next
+            // entry; read again once a new grant arrives.
+            if (error as? HealthSyncError)?.code == "grant_retired" {
+                noteGrantRetired(stamp: stamp)
+            }
+            applyErrorPolicy(error, expectedEpoch: token)
+            // A retired payload is progress; a transient failure only retries.
+            if terminal { if epoch == token { requestConvergence() } } else { scheduleRetry(token) }
             return
         }
         // URLSession's completion barrier waits only for local accounting.
@@ -1605,21 +1607,30 @@ final class HealthSyncCoordinator: ObservableObject {
     }
 
     private func handle(_ error: Error, expectedEpoch: UUID) async {
-        guard epoch == expectedEpoch else { return }
-        guard let error = error as? HealthSyncError else { return }
+        if applyErrorPolicy(error, expectedEpoch: expectedEpoch) { await cleanupTask?.value }
+    }
+
+    /// The error policy, applied at once; true when it began this device's
+    /// local cleanup, which `handle` waits for. An upload's completion
+    /// applies it directly, so the failure is decided before it returns.
+    @discardableResult
+    private func applyErrorPolicy(_ error: Error, expectedEpoch: UUID) -> Bool {
+        guard epoch == expectedEpoch else { return false }
+        guard let error = error as? HealthSyncError else { return false }
         let status: Int?
         if case .http(let value, _, _) = error { status = value } else { status = nil }
         if isOnLink, status == 401 || status == 403 {
             // The link's own refusal: the link layer decides about the link,
             // and Health keeps its device and data (#4510 D7).
-            return
+            return false
         } else if isOnLink, status == 426 || error.code == "contract_unsupported" {
             // The link's version stop belongs to that credential (the request
             // loop holds it); Health's row is not suspended for it.
             notice = "health.update_required"
             stopForegroundWork()
         } else if status == 401 || ["device_unauthorized", "device_revoked", "instance_not_eligible"].contains(error.code) {
-            await stopLocal(unregister: false, expectedEpoch: expectedEpoch)
+            beginCleanup(unregister: false, expectedEpoch: expectedEpoch)
+            return true
         } else if status == 422 || status == 426 || error.code == "contract_unsupported"
                     || ["invalid_payload", "incomplete_window"].contains(error.code) {
             notice = status == 426 || error.code == "contract_unsupported" ? "health.update_required" : "health.connection_failed"
@@ -1629,6 +1640,7 @@ final class HealthSyncCoordinator: ObservableObject {
         } else if case .http(let status, _, let delay) = error, [429, 503].contains(status) {
             retryAfter = now().addingTimeInterval(max(1, delay ?? 30))
         }
+        return false
     }
 
     /// The single foreground retry slot for every transient failure, never before
@@ -1892,7 +1904,7 @@ final class HealthSyncCoordinator: ObservableObject {
             do { try requireCurrent(token) } catch { uploadingIDs.remove(id); throw error }
             let code = (error as? HealthSyncError)?.code
             if Self.isTerminal(error) || code == "stale_seq" {
-                // Still marked in flight: the completion's continuation decides.
+                // Still marked in flight: the completion decides.
                 uploadCompleted(id: id, result: .failure(error))
                 throw error
             }
@@ -1988,31 +2000,30 @@ final class HealthSyncCoordinator: ObservableObject {
             if self.store == nil { self.store = store }
             if epoch == token { requestConvergence() }
         } catch {
+            // Decided now, before this completion returns, as a recent
+            // upload's failure is (`uploadCompleted`).
+            defer { uploadingIDs.remove(id) }
+            guard (try? requireAccount()) != nil else { return }
             let stamp = entryGrant(store.file(id))
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                guard self.epoch == token, (try? self.requireAccount()) != nil else { self.uploadingIDs.remove(id); return }
-                defer { self.uploadingIDs.remove(id) }
-                let code = (error as? HealthSyncError)?.code
-                if Self.httpStatus(error) == 426 {
-                    await self.handle(error, expectedEpoch: token)
-                    return
+            let code = (error as? HealthSyncError)?.code
+            if Self.httpStatus(error) == 426 {
+                applyErrorPolicy(error, expectedEpoch: token)
+                return
+            }
+            if Self.isTerminal(error) || code == "invalid_ack" {
+                // A conflict, a stale sequence or a changed scope: resume
+                // from the instance's progress, never a guessed window.
+                // Other refusals (a 422 shape error) also suspend through the policy.
+                try? self.store?.removeHistoryUploads()
+                markManifestDue()
+                if code == "grant_retired" { noteGrantRetired(stamp: stamp) }
+                if !["stale_seq", "history_conflict", "unsupported_metric", "invalid_ack", "grant_retired"].contains(code ?? "") {
+                    applyErrorPolicy(error, expectedEpoch: token)
                 }
-                if Self.isTerminal(error) || code == "invalid_ack" {
-                    // A conflict, a stale sequence or a changed scope: resume
-                    // from the instance's progress, never a guessed window.
-                    // Other refusals (a 422 shape error) also suspend through handle().
-                    try? self.store?.removeHistoryUploads()
-                    self.markManifestDue()
-                    if code == "grant_retired" { self.noteGrantRetired(stamp: stamp) }
-                    if !["stale_seq", "history_conflict", "unsupported_metric", "invalid_ack", "grant_retired"].contains(code ?? "") {
-                        await self.handle(error, expectedEpoch: token)
-                    }
-                    if self.epoch == token { self.requestConvergence() }
-                } else {
-                    await self.handle(error, expectedEpoch: token)
-                    self.scheduleRetry(token)
-                }
+                if epoch == token { requestConvergence() }
+            } else {
+                applyErrorPolicy(error, expectedEpoch: token)
+                scheduleRetry(token)
             }
         }
     }
@@ -2035,9 +2046,11 @@ final class HealthSyncCoordinator: ObservableObject {
               authorizedIdentity != nil, protectedDataAvailable() else { return }
         let token = epoch
         let wake = wakeID
+        let step = UUID()
+        historyStep = step
         historyTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { if self.epoch == token { self.historyTask = nil } }
+            defer { if self.historyStep == step { self.historyTask = nil } }
             let calendar = HealthHistory.calendar()
             guard let from = HealthHistory.day(fromName, calendar: calendar) else { return }
             let metrics = history.metrics

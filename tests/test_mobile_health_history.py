@@ -2,7 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
-import importlib.util
+from contextlib import closing
 import json
 from pathlib import Path
 import shutil
@@ -15,13 +15,21 @@ import pytest
 
 from core.mobile_health_contract import METRICS, MobileError
 from storage import mobile_health_reads, mobile_store
-from storage.mobile_store import MobileStore
-from tests.test_mobile_health import device_for, heart_manifest, pair_device, upload_payload
+from tests.test_mobile_health import clock, device_for, heart_manifest, paired_store, pair_device, upload_payload  # noqa: F401
 
 
-@pytest.fixture
-def store(tmp_path):
-    return MobileStore(tmp_path / "private" / "mobile.sqlite3")
+@pytest.fixture(scope='module')
+def history_release(tmp_path_factory):
+    from tests.test_device_health_release_compat import source
+    return source('v3.2.10', tmp_path_factory.mktemp('history-release'), 'tests/test_mobile_health_history.py',
+                  required_sha='d65d94d61e15d8dc06d8971f85c49be150318d04')
+
+
+def run_history_actor(tree, home, phase):
+    from tests.test_device_health_release_compat import phone_env
+    actor = Path(__file__).parent / 'fixtures' / 'released_health_history_actor.py'
+    subprocess.run([sys.executable, '-IB', str(actor), str(tree), str(home), phase],
+                   cwd=home, env=phone_env(home), check=True, timeout=90)
 
 
 def window(start, days=1, *, seq=1, names=("steps", "sleep"), stream=None, complete=False, failed=None):
@@ -40,7 +48,8 @@ def window(start, days=1, *, seq=1, names=("steps", "sleep"), stream=None, compl
     return payload
 
 
-def test_recent_receipt_completes_connect_and_never_waits_for_or_loses_to_history(store, monkeypatch):
+def test_recent_receipt_completes_connect_and_never_waits_for_or_loses_to_history(paired_store, monkeypatch):
+    store = paired_store
     clock = [datetime(2026, 11, 18, tzinfo=timezone.utc)]
     monkeypatch.setattr(mobile_store, "_now", lambda: clock[0].isoformat())
     paired, request = pair_device(store)
@@ -85,7 +94,8 @@ def test_recent_receipt_completes_connect_and_never_waits_for_or_loses_to_histor
     assert [i["value"] for i in read["metrics"]["steps"]["items"]] == [{"count": 987654321}, {"count": 4}]
 
 
-def test_history_only_promotes_empty_rows_and_never_overwrites_existing_data(store):
+def test_history_only_promotes_empty_rows_and_never_overwrites_existing_data(paired_store):
+    store = paired_store
     phone = device_for(store, pair_device(store)[0])
     seed = window("2026-11-18", stream="recent")
     store.upload(phone, seed)
@@ -107,7 +117,8 @@ def test_history_only_promotes_empty_rows_and_never_overwrites_existing_data(sto
     assert [item["value"]["count"] for item in items] == [7, 40, 40]
 
 
-def test_history_rejects_gaps_wrong_scope_and_locked_failures_without_advancing(store):
+def test_history_rejects_gaps_wrong_scope_and_locked_failures_without_advancing(paired_store):
+    store = paired_store
     paired, _ = pair_device(store)
     phone = device_for(store, paired)
     with pytest.raises(MobileError, match="history_conflict"):
@@ -137,51 +148,29 @@ def test_history_rejects_gaps_wrong_scope_and_locked_failures_without_advancing(
         store.upload(phone, window("2026-10-11", seq=2, stream="history"))
 
 
-def test_released_store_upgrade_completion_only_and_rollback_retire_cursor(store):
-    paired, _ = pair_device(store)
-    phone = device_for(store, paired)
-    store.upload(phone, upload_payload())
-    with store.transaction() as conn:
-        conn.execute("DROP TRIGGER retire_health_history")
-        conn.execute("DROP TABLE health_history_gaps")
-        conn.execute("DROP TABLE health_history")
-    upgraded = MobileStore(store.path)
-    assert "history" not in upgraded.status()
-    upgraded.upload(phone, window("2026-11-17", 2, seq=2, stream="recent"))
-    done = {"stream": "history", "metrics": ["sleep", "steps"], "device_seq": 1, "complete": True}
-    assert upgraded.upload(phone, done)["history"] == {"from": "2026-11-17", "complete": True}
-    # Re-open with the released schema version, positional day writes, consent expansion and revoke SQL.
-    with sqlite3.connect(store.path) as legacy:
-        legacy.execute("PRAGMA foreign_keys=ON")
-        assert legacy.execute("PRAGMA user_version").fetchone() == (2,)
-        item = upload_payload(day="2026-11-01")["items"][0]
-        legacy.execute("INSERT INTO health_days VALUES(?,?,?,?,?)", (phone["id"], "steps", item["day"], json.dumps(item), item["queried_at"]))
-        legacy.execute("UPDATE devices SET metrics=? WHERE id=?", (json.dumps(list(METRICS)), phone["id"]))
-    upgraded = MobileStore(store.path)
-    assert "history" not in upgraded.status()
-    assert upgraded.read(["steps"], item["day"], item["day"], caller="test")["metrics"]["steps"]["items"][0]["value"] == item["value"]
-    # New cursor/gaps for the expanded scope. Rollback's ordinary end-link keeps
-    # values but must remove metadata, even though it knows neither new table.
-    phone = device_for(upgraded, paired)
-    seed = window("2026-11-18", seq=3, names=METRICS, stream="recent")
-    for value in seed["items"]:
-        value.update(availability="empty", value=None)
-    upgraded.upload(phone, seed)
-    failed = window("2026-11-17", seq=1, names=METRICS, stream="history", failed="hrv")
-    for value in failed["items"]:
-        value.update(availability="empty", value=None)
-    upgraded.upload(phone, failed)
-    with sqlite3.connect(store.path) as legacy:
-        legacy.execute("PRAGMA foreign_keys=ON")
-        legacy.execute("UPDATE devices SET revoked_at=? WHERE id=?", (item["queried_at"], phone["id"]))
-        assert legacy.execute("SELECT count(*) FROM health_history_gaps").fetchone() == (0,)
-        assert legacy.execute("SELECT count(*) FROM health_history").fetchone() == (0,)
-        assert legacy.execute("SELECT count(*) FROM health_days").fetchone()[0] > 0
-    assert upgraded.revoke()["purged"]
-    assert not upgraded.holds_health()
+def test_released_store_upgrade_completion_only_and_rollback_retire_cursor(tmp_path, history_release, paired_store):
+    # Before the cut a rollback writer could still update the old layout. Keep
+    # all of the original positional-write, scope-change, revoke and gap checks.
+    home = tmp_path / 'historical-home'
+    home.mkdir(mode=0o700)
+    run_history_actor(history_release, home, 'sql-rollback')
+
+    # After the cut only an admitted handle can advance or retire the cursor.
+    paired, _ = pair_device(paired_store)
+    phone = device_for(paired_store, paired)
+    paired_store.upload(phone, window('2026-11-17', 2, stream='recent'))
+    done = {'stream': 'history', 'metrics': ['sleep', 'steps'], 'device_seq': 1, 'complete': True}
+    assert paired_store.upload(phone, done)['history'] == {'from': '2026-11-17', 'complete': True}
+    reopened = paired_store.source.mobile_store()
+    assert reopened.status()['history'] == {'from': '2026-11-17', 'complete': True}
+    reopened.revoke(device_id=phone['id'])
+    with reopened.transaction(read_only=True) as db:
+        assert not db.execute('SELECT 1 FROM health_history').fetchone()
+        assert db.execute('SELECT count(*) FROM health_days').fetchone()[0] == 4
 
 
-def test_summary_uses_one_snapshot_without_locking_reduction_or_auditing_refusal(store, monkeypatch):
+def test_summary_uses_one_snapshot_without_locking_reduction_or_auditing_refusal(paired_store, monkeypatch):
+    store = paired_store
     phone = device_for(store, pair_device(store)[0])
     store.upload(phone, upload_payload())
     original = mobile_health_reads._bucket
@@ -211,11 +200,13 @@ def test_summary_uses_one_snapshot_without_locking_reduction_or_auditing_refusal
         assert [r[0] for r in conn.execute("SELECT caller FROM accesses WHERE operation='health.read' ORDER BY id")] == ["retried"]
 
 
-def test_promotion_of_secondary_contributor_during_summary_cannot_release_or_audit_its_days(store, monkeypatch):
+def test_promotion_of_secondary_contributor_during_summary_cannot_release_or_audit_its_days(paired_store, monkeypatch, clock):
+    store = paired_store
     first, req = pair_device(store, installation="legacy-a")
     old = device_for(store, first)
     store.upload(old, upload_payload())
     store.cancel_request(req["id"])
+    clock[0] += timedelta(seconds=1)  # Active selection orders enrollments by creation time.
     second, _ = pair_device(store, installation="legacy-b", legacy_initial=True)
     assert store.active_device()["id"] == second["device_id"]
     args = (["steps"], "2026-11-18", "2026-11-18")
@@ -236,7 +227,8 @@ def test_promotion_of_secondary_contributor_during_summary_cannot_release_or_aud
         assert conn.execute("SELECT count(*) FROM accesses WHERE operation='health.read' AND caller='after'").fetchone()[0] == 0
 
 
-def test_replacement_phone_progress_does_not_hide_retained_or_later_grouped_values(store):
+def test_replacement_phone_progress_does_not_hide_retained_or_later_grouped_values(paired_store):
+    store = paired_store
     paired, _ = pair_device(store)
     old = device_for(store, paired)
     store.upload(old, window("2025-12-31", stream="recent"))
@@ -262,9 +254,10 @@ def test_replacement_phone_progress_does_not_hide_retained_or_later_grouped_valu
     assert (bucket["days_with_data"], bucket["history_pending_days"], bucket["fields"]["count"]["sum"]) == (2, 1, 1975308642)
 
 
-def test_old_scope_history_arriving_during_consent_commit_cannot_advance_new_scope(store, monkeypatch):
+def test_old_scope_history_arriving_during_consent_commit_cannot_advance_new_scope(paired_store, monkeypatch):
     from tests.test_mobile_health import IDENTITY
 
+    store = paired_store
     paired, req = pair_device(store)
     phone = device_for(store, paired)
     store.upload(phone, window("2026-11-18", stream="recent"))
@@ -294,47 +287,43 @@ def test_old_scope_history_arriving_during_consent_commit_cannot_advance_new_sco
     assert store.read(["steps"], "2026-11-17", "2026-11-17", caller="test")["metrics"]["steps"]["items"][0]["availability"] == "not_synced"
 
 
-def test_actual_4509_store_roundtrip_when_release_source_is_available(tmp_path, monkeypatch):
-    # Full-history acceptance check. Never fetch or use ambient installed code.
-    # Shallow/source-only checkouts still run the SQL compatibility fixture above.
-    repo = Path(__file__).resolve().parents[1]
-    revision = "16539f2c85cee7fe51a89d62f4bac21616470746"
-    if not (repo / ".git").exists() or not shutil.which("git") or subprocess.run(
-        ["git", "cat-file", "-e", revision], cwd=repo, capture_output=True,
-    ).returncode:
-        pytest.skip("requires local #4509 Git object for released-code acceptance")
+def test_actual_4509_store_roundtrip_when_release_source_is_available(tmp_path, monkeypatch, history_release):
+    from config.v2_config import V2Config
+    from tests.fixtures.device_fresh_paired import started_pair
+    from tests.test_device_health_release_compat import source
 
-    def released(path):
-        source = subprocess.check_output(["git", "show", f"{revision}:{path}"], cwd=repo)
-        target = tmp_path / Path(path).name
-        target.write_bytes(source)
-        spec = importlib.util.spec_from_file_location(f"released_{target.stem}", target)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        return module
+    old = tmp_path / '4509'
+    old.mkdir()
+    source('16539f2c85cee7fe51a89d62f4bac21616470746', old)
+    home = tmp_path / 'subject'
+    home.mkdir(mode=0o700)
+    for tree, phase in ((old, 'pair'), (history_release, 'backfill'), (old, 'old-update'),
+                        (history_release, 'verify-update')):
+        run_history_actor(tree, home, phase)
 
-    with monkeypatch.context() as patch:
-        patch.setitem(sys.modules, "core.mobile_health_contract", released("core/mobile_health_contract.py"))
-        old_class = released("storage/mobile_store.py").MobileStore
-    path = tmp_path / "private" / "mobile.sqlite3"
-    old = old_class(path)
-    paired, _ = pair_device(old)
-    phone = device_for(old, paired)
-    old.upload(phone, upload_payload(seq=1, day="2025-W52-3" if sys.version_info >= (3, 11) else "2025-12-24"))
-    upgraded = MobileStore(path)
-    upgraded.upload(phone, window("2026-01-02", seq=2, stream="recent"))
-    upgraded.upload(phone, window("2026-01-01", stream="history", complete=True))
-    old = old_class(path)
-    args = (["steps"], "2025-12-31", "2026-01-01")
-    assert old.read(*args, caller="test")["metrics"] == upgraded.read(*args, caller="test")["metrics"]
-    old.upload(phone, upload_payload(seq=3, day="2026-01-01", empty=True))
-    assert MobileStore(path).read(*args, caller="test")["metrics"]["steps"]["items"][-1]["availability"] == "empty"
-    assert old.revoke()["purged"] and not MobileStore(path).holds_health()
-    with upgraded.transaction() as conn:
-        assert not conn.execute("SELECT 1 FROM health_history").fetchone()
+    # Branch only while all released processes are closed, before any move.
+    rollback = tmp_path / 'rollback'
+    shutil.copytree(home, rollback)
+    run_history_actor(old, rollback, 'old-erase')
+    run_history_actor(history_release, rollback, 'verify-erased')
+
+    monkeypatch.setenv('AVIBE_HOME', str(home / 'instance'))
+    path = mobile_store.mobile_store_path()
+    def rows(db):
+        return ([tuple(r) for r in db.execute('SELECT * FROM health_days ORDER BY device_id,metric,day')],
+                [tuple(r) for r in db.execute('SELECT * FROM health_history ORDER BY device_id')])
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        before = rows(db)
+    assert before[0] and before[1]
+    with started_pair(monkeypatch, V2Config.load(), test_root=tmp_path) as moved:
+        assert moved.private == path
+        run_history_actor(old, home, 'refused')
+        with moved.mobile_store().transaction(read_only=True) as db:
+            assert rows(db) == before
 
 
-def test_year_summarizes_winning_days_not_missing_components_or_workout_samples(store):
+def test_year_summarizes_winning_days_not_missing_components_or_workout_samples(paired_store):
+    store = paired_store
     paired, _ = pair_device(store, names=list(METRICS))
     phone = device_for(store, paired)
     payload = window("2024-02-28", 2, names=METRICS)

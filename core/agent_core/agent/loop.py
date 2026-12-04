@@ -20,6 +20,7 @@ import time
 from collections import deque
 from contextlib import asynccontextmanager, suppress
 from copy import copy, deepcopy
+from datetime import datetime, timezone
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Literal, Mapping, Optional, Sequence, TypeVar
 
@@ -128,6 +129,7 @@ from core.agent_core.harness.context import (
     half_cut,
     borrowed_last_anchor,
     conversation_history,
+    example_query,
     memo_budget,
     memo_item,
     memo_problems,
@@ -175,6 +177,7 @@ from core.agent_core.messages import (
     usage_to_dict,
 )
 from core.agent_core.tools.base import CallInstance, JobHost, Tool, ToolContext, ToolResult
+from core.agent_input import format_harness_time
 from core.loop_watchdog import model_stream_closed, model_stream_opened
 from core.agent_core.tools.paths import read_in_worker, to_thread_joined
 
@@ -439,6 +442,7 @@ class Agent:
         # The images the run's committed tool results generated, which its final delivers: a reply even without text
         # (``has_reply``). Read from the committed rows, so a result another writer settled counts as it committed.
         self._generated_images: list[HostedImage] = []
+        self._reply_sent_turn: Optional[str] = None
         # The C-9 cache clock deliberately keys the served provider/model boundary;
         # canonical rows also retain Source identity, but it is not a separate clock.
         self._last_model_at: dict[tuple[str, str], float] = {}
@@ -448,7 +452,6 @@ class Agent:
         self._cache_tracker = CacheTracker()
         self._cache_fork = False
         self._seq = 0
-
     @property
     def tools(self) -> tuple[Tool, ...]:
         """The configured tools, before a run takes its own fixed set."""
@@ -607,6 +610,7 @@ class Agent:
         *,
         turn_id: str,
         turn_inputs: Iterable[int] | None = None,
+        reply_sent: bool = False,
         pending_inputs: Iterable[AgentInput] = (),
     ) -> AsyncIterator[AgentEvent]:
         """Continue from the committed transcript without consuming another input row.
@@ -617,12 +621,14 @@ class Agent:
         pins only that Turn's inputs. Within the same Turn, newly admitted inputs
         extend the existing pins rather than replacing them. ``pending_inputs`` restores
         accepted but unconsumed steers behind the next response, not into its request.
+        ``reply_sent`` restores a confirmed tool reply of this exact Turn, even if
+        compaction has removed its tool result from the runtime context.
         """
         input = deepcopy(input)
         resume_turn_inputs = None if turn_inputs is None else set(turn_inputs)
         return self._pump(
             turn_id,
-            lambda emit: self._drive(emit, input, consume=False),
+            lambda emit: self._drive(emit, input, consume=False, reply_sent=reply_sent),
             preserve_turn_inputs=True,
             resume_turn_inputs=resume_turn_inputs,
             pending_inputs=deepcopy(tuple(pending_inputs)),
@@ -805,8 +811,11 @@ class Agent:
         input: AgentInput,
         *,
         consume: bool,
+        reply_sent: bool = False,
     ) -> None:
         """One run of ``input`` or one transcript-only continuation."""
+        if reply_sent:
+            self._reply_sent_turn = self._ctx.turn_id
         loaded = False
         try:
             try:
@@ -1112,6 +1121,12 @@ class Agent:
                     self._unsettled_wire_facts[id(cache)] = {
                         key: cache[key] for key in ('version', 'started_at', 'provider', 'model', 'protocol', 'successful_wires')
                     }
+                if request.endpoint.protocol == "openai_responses" and purpose == "conversation":
+                    observation = ThreadObservation(self.session_id, carry_projection=self._carry_projection,
+                                                    ordinary_retry=len(self._attempts) > first)
+                    request = replace(request, thread_observation=observation)
+                    if cache is not None:
+                        cache["responses_frames"] = observation.attempts
                 if request.endpoint.protocol == "anthropic":
                     observation = ThreadObservation(
                         self.session_id if purpose == "conversation" else None,
@@ -1484,7 +1499,9 @@ class Agent:
                         )
                     # A normal stop with only private/blank content is a retryable source failure for Vibey. Do not
                     # commit it as a final (or feed it back as assistant context); the adapter resumes this transcript.
-                    replied = has_reply(message, generated_images=bool(self._generated_images))
+                    replied = has_reply(
+                        message, generated_images=bool(self._generated_images), reply_sent=self._reply_sent_turn == self._ctx.turn_id
+                    )
                     retryable_empty = (
                         discard_silent_final
                         and message.stop_reason == "stop"
@@ -1783,6 +1800,9 @@ class Agent:
         )
         self._rows.append(row)
         # The committed result, which a settlement race may have taken from another writer, not this execution's.
+        if (isinstance(row.message, ToolResultMessage) and row.message.tool_name == "reply"
+                and not row.message.is_error and row.payload.get("details", {}).get("reply_sent") is True):
+            self._reply_sent_turn = self._ctx.turn_id
         committed = row.message.hosted if isinstance(row.message, ToolResultMessage) else None
         if (committed is not None and isinstance(committed.record, HostedRecord)
                 and committed.record.status == "completed" and call.name == "image_generate"):
@@ -1878,6 +1898,26 @@ class Agent:
         view, history, anchor = await self._scope.call(lambda: read_in_worker(
             conversation_history, tuple(self._rows), self.context is not None,
         ))
+        reset = view.reset
+        if (history and isinstance(history[0], UserMessage) and reset is not None
+                and reset.session_id == self.session_id and not view.reset_answered):
+            instant = datetime.fromtimestamp(reset.created_at or 0, timezone.utc).astimezone()
+            example = example_query(self.session_id, reset.context_seq)
+            example_hint = f" For example:\n{example}" if example is not None else ""
+            line = (
+                f"[Harness: conversation reset by the user at {format_harness_time(instant)}. "
+                "Nothing said before this point is in your context. Your memory directory still holds what you wrote "
+                "down. The earlier messages of this conversation are stored in Avibe's messages table, "
+                f"session_id = '{self.session_id}'; read them with `vibe data query`.{example_hint}\n"
+                "Read what you need for the message below, and no more than that.]"
+            )
+            first = history[0]
+            if first.content and isinstance(first.content[0], TextBlock):
+                head, *tail = first.content
+                rendered = replace(first, content=(replace(head, text=f"{line}\n{head.text}"), *tail))
+            else:
+                rendered = replace(first, content=(text(line), *first.content))
+            history = (rendered, *history[1:])
         request, tools = await self._request(
             system, selected, owned_messages=(*deepcopy(self._rehydrated()), *history),
         )

@@ -1,0 +1,715 @@
+"""Real service issuer and Alembic stamp; only enumerate test-owned processes."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, nullcontext
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import time
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.pool import NullPool
+
+from config import paths
+from storage import device_cutover as cut, migrations
+from storage.importer import ensure_sqlite_state
+from storage.mobile_store import mobile_store_path
+from tests.test_device_cutover import released_empty_file  # noqa: F401
+from tests.fixtures.device_moved_home import copy_released_empty_file
+from tests.fixtures.device_handoff_entry import prior_install, settle_launch_files
+from tests.fixtures.device_handoff_graph import cut_graph
+from vibe import device_cutover_handoff as handoff, runtime
+
+pytestmark = pytest.mark.no_sqlite_template
+
+
+@pytest.mark.parametrize('fresh', [True, False], ids=['absent-registry', 'existing-registry'])
+def test_service_issues_on_real_exclusion_through_alembic_commit_and_pair(monkeypatch, tmp_path, fresh, tagged_device_seed):
+    from config.v2_config import V2Config
+    from core import device_channel_release
+    from storage.device_migration_target import device_boundary
+    import main as service
+
+    main = paths.get_sqlite_state_path()
+    if fresh:
+        assert not os.path.lexists(main) and not os.path.lexists(main.parent / 'mobile' / 'mobile.sqlite3')
+        monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+        revision = device_boundary(migrations._script_directory(migrations.alembic_config(main))).revision
+        graph = nullcontext(revision)
+    else:
+        ensure_sqlite_state()
+        copy_released_empty_file(tagged_device_seed, mobile_store_path(), tmp_path)
+        graph = cut_graph(tmp_path)
+    monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
+    with graph as revision:
+        if fresh:
+            try:
+                with service._shipping_preparation() as prepare:
+                    with pytest.raises(handoff.DeviceNotReady):
+                        handoff.current_guard()
+                    prepare(V2Config.default())
+                assert handoff.cut_state() == 'paired'
+            finally:
+                if runtime.current_process_owns_service_instance():
+                    runtime.release_service_instance_lock()
+        else:
+            _check_guarded_issuer(monkeypatch, tmp_path, main, revision)
+        with closing(sqlite3.connect(main.as_uri() + '?mode=ro', uri=True)) as db:
+            db.execute('BEGIN')
+            assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(revision,)]
+            source = cut.open_paired_source(db)
+            assert (source.private is None) is fresh
+            assert (source.baseline / 'main.sqlite3').is_file()
+        _check_paired_restart(monkeypatch, fresh)
+
+
+def _check_guarded_issuer(monkeypatch, tmp_path, main, revision):
+    try:
+        with handoff.storage_start():
+            guard = handoff.current_guard()
+            # Same file via another parent spelling still is not the path
+            # selected by this handoff. Neither guarded writer may open it.
+            alias = tmp_path / 'registry-dir-alias'
+            alias.symlink_to(main.parent, target_is_directory=True)
+            with monkeypatch.context() as changed:
+                changed.setattr(paths, 'get_sqlite_state_path', lambda: alias / main.name)
+                changed.setattr(sqlite3, 'connect', lambda *a, **kw: pytest.fail('unbound registry open'))
+                with pytest.raises(cut.CutoverNotReady):
+                    guard.connect_registry()
+                with pytest.raises(cut.CutoverNotReady):
+                    cut.verify_sealed_source(guard=guard)
+            with pytest.raises(RuntimeError, match='borrowed'):
+                runtime.release_service_instance_lock()
+            ordinary = create_engine(migrations.sqlite_url(main), poolclass=NullPool)
+            try:
+                with ordinary.begin() as conn:
+                    conn.exec_driver_sql('BEGIN')
+                    with pytest.raises(cut.CutoverNotReady):
+                        cut.seal_schedule(conn, guard=guard)
+            finally:
+                ordinary.dispose()
+            migrations.run_migrations(main, revision=revision)
+            assert handoff.cut_state() == 'main'
+            guard.require_live()
+        assert runtime.current_process_owns_service_instance()
+        with pytest.raises(cut.CutoverNotReady):
+            guard.require_live()
+        assert handoff.cut_state() == 'paired'
+    finally:
+        runtime.release_service_instance_lock()
+
+
+def _check_paired_restart(monkeypatch, fresh):
+    def unexpected(*_, **__):
+        pytest.fail('paired startup repeated discovery, a seal, or the private open')
+    monkeypatch.setattr(handoff.processes, 'discover', unexpected)
+    monkeypatch.setattr(cut, 'verify_sealed_source', unexpected)
+    monkeypatch.setattr(cut, '_private_input', unexpected)
+    handoff._status('registry_phase_unknown')
+    assert handoff.local_status()['start_result'] == {'reason': 'registry_phase_unknown'}
+    if fresh:
+        # An unexpected directory is not a receipt and is not ours to remove.
+        entry = handoff._status_path()
+        entry.unlink()
+        entry.mkdir()
+        (entry / 'keep').write_bytes(b'unrelated')
+    try:
+        with handoff.storage_start() as outcome:
+            assert isinstance(outcome, handoff.Paired)
+            assert handoff.local_status() is None
+            if fresh:
+                assert (entry / 'keep').read_bytes() == b'unrelated'
+            with pytest.raises(handoff.DeviceNotReady):
+                handoff.current_guard()
+    finally:
+        runtime.release_service_instance_lock()
+
+
+def test_service_replays_notice_staging_after_pair_commit(tmp_path, monkeypatch, released_empty_file):
+    """Handover-fixture integration, not a release-graph walk."""
+    from types import SimpleNamespace
+    import main as service
+    from storage import device_legacy_notice as notices
+    from storage.models import agent_sessions
+    from storage.db import get_cached_sqlite_engine
+    from config.v2_config import V2Config
+    from core.scheduled_tasks import ScheduledTaskService
+    import asyncio
+
+    monkeypatch.setattr(notices, '_retry_source', None)
+    ensure_sqlite_state()
+    private = released_empty_file(phase='callback-request')
+    with closing(sqlite3.connect(private.as_uri() + '?mode=ro', uri=True)) as db:
+        (request_id, session_id), = db.execute(
+            "SELECT id,callback_session FROM requests WHERE operation='health.connect'"
+        ).fetchall()
+        assert session_id == 'original'
+    with get_cached_sqlite_engine().begin() as reg:
+        reg.execute(agent_sessions.insert().values(id=session_id, agent_backend='fixture', agent_variant='fixture',
+                    session_anchor='fixture', native_session_id=session_id, status='active', metadata_json='{}', created_at='2026-01-01', updated_at='2026-01-01'))
+    monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
+    config = SimpleNamespace(platform='avibe')
+    with cut_graph(tmp_path):
+        preparations = []
+        def start():
+            try:
+                with service._shipping_preparation() as prepare:
+                    preparations.append(prepare)
+                    assert not hasattr(prepare, 'device_staged_generation')
+                    prepare(config)
+            finally:
+                runtime.release_service_instance_lock()
+
+        original = notices.stage
+        def interrupted(source):
+            assert handoff.cut_state() == 'paired'
+            assert original(source)
+            raise InterruptedError('after durable notice staging')
+        with monkeypatch.context() as first:
+            first.setattr(notices, 'stage', interrupted)
+            with pytest.raises(InterruptedError, match='after durable notice staging'):
+                start()
+        assert not hasattr(preparations[-1], 'device_staged_generation')
+        monkeypatch.setattr(cut, 'verify_sealed_source', lambda **_: pytest.fail('replayed a seal'))
+        with monkeypatch.context() as startup:
+            startup.setattr(notices, 'reconcile', lambda *_: pytest.fail('notice delivery blocked startup'))
+            start()
+            first_generation = preparations[-1].device_staged_generation
+            start()
+            assert len(first_generation) == 32 and preparations[-1].device_staged_generation != first_generation
+        with closing(sqlite3.connect(paths.get_sqlite_state_path())) as db:
+            db.execute('BEGIN')
+            source = cut.open_paired_source(db)
+            assert db.execute("SELECT count(*) FROM agent_runs WHERE source_kind='callback'").fetchone() == (0,)
+        with source.mobile_store().transaction(read_only=True) as db:
+            assert [tuple(row) for row in db.execute('SELECT cut,request,reason,settled FROM channel_legacy_notices')] == [
+                (source.cut, request_id, 'health_ended_at_upgrade', 0)]
+        scheduler = ScheduledTaskService.__new__(ScheduledTaskService)
+        scheduler._run_runtime_sync = asyncio.to_thread
+        runtime.acquire_service_instance_lock()
+        try:
+            with monkeypatch.context() as unavailable:
+                def missing():
+                    raise FileNotFoundError('fixture: preference unavailable')
+                unavailable.setattr(V2Config, 'load', missing)
+                asyncio.run(scheduler._retry_device_notices())
+                with source.mobile_store().transaction(read_only=True) as db:
+                    assert db.execute('SELECT settled FROM channel_legacy_notices').fetchone()[0] == 0
+            monkeypatch.setattr(V2Config, 'load', lambda: SimpleNamespace(language='zh'))
+            for _ in range(2):
+                scheduler._device_notice_retry_after = 0
+                asyncio.run(scheduler._retry_device_notices())
+            with closing(sqlite3.connect(source.main)) as db:
+                [(message,)] = db.execute("SELECT content_text FROM messages WHERE source='device_update'").fetchall()
+                assert '健康' in message and request_id in message
+                assert db.execute("SELECT count(*) FROM agent_runs WHERE source_kind='callback'").fetchone() == (0,)
+            with source.mobile_store().transaction(read_only=True) as db:
+                assert db.execute('SELECT settled FROM channel_legacy_notices').fetchone()[0] == 1
+        finally:
+            runtime.release_service_instance_lock()
+
+
+def test_sealed_connection_admits_its_stamp_without_planning_a_successor(tmp_path, monkeypatch, released_device_data):
+    from storage.device_migration_target import check_connection_cut
+
+    released_device_data()
+    main = paths.get_sqlite_state_path()
+    ensure_sqlite_state()
+    monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
+    with cut_graph(tmp_path) as revision:
+        try:
+            with handoff.storage_start():
+                migrations.run_migrations(main, revision=revision)
+        finally:
+            runtime.release_service_instance_lock()
+        successor = '20991231_9999'
+        (tmp_path / 'alembic' / 'versions' / 'successor.py').write_text(
+            f'revision = {successor!r}\ndown_revision = {revision!r}\n'
+            'MIGRATION_COMPATIBILITY = "additive"\ndef upgrade(): pass\n')
+        assert migrations._script_directory(migrations.alembic_config(main)).get_current_head() == successor
+        monkeypatch.setattr(cut, 'open_paired_source', lambda *_: pytest.fail('connection consulted private files'))
+        with closing(sqlite3.connect(main.as_uri() + '?mode=ro', uri=True)) as db:
+            db.execute('BEGIN')
+            assert check_connection_cut(db, main)
+            assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(revision,)]
+
+
+@pytest.mark.parametrize('fault', ['stamp-abort', 'wrong-url', 'configuration'])
+def test_guarded_service_preparation_reports_only_storage_failure_after_exit(tmp_path, monkeypatch, fault, released_device_data):
+    from tests.test_device_health_release_compat import phone_env
+
+    home = tmp_path / 'home'
+    home.mkdir(mode=0o700)
+    env = {**phone_env(home), 'TMPDIR': os.environ.get('TMPDIR', str(tmp_path))}
+    monkeypatch.setenv('AVIBE_HOME', env['AVIBE_HOME'])
+    released_device_data()
+    ensure_sqlite_state()
+    registry = paths.get_sqlite_state_path()
+    with closing(sqlite3.connect(registry)) as db, db:
+        parent = db.execute('SELECT version_num FROM alembic_version').fetchone()
+        if fault == 'stamp-abort':
+            db.execute("CREATE TRIGGER abort_fixture BEFORE UPDATE ON alembic_version "
+                       "BEGIN SELECT RAISE(ABORT, 'fixture stamp rejected'); END")
+    code = '''
+import os, sys
+from pathlib import Path
+from types import SimpleNamespace
+import main
+from sqlalchemy.exc import IntegrityError
+from storage import migrations
+from tests.fixtures.device_handoff_graph import cut_graph
+from vibe import device_cutover_handoff as h, runtime
+h.processes.psutil.pids = lambda: [os.getpid()]
+fault, graph = sys.argv[1], Path(sys.argv[2])
+config = SimpleNamespace(platform='avibe') if fault != 'configuration' else object()
+with cut_graph(graph):
+    if fault == 'wrong-url':
+        upgrade = migrations.command.upgrade
+        def redirected(cfg, revision):
+            cfg.set_main_option('sqlalchemy.url', 'sqlite:///' + str(graph / 'unrelated.sqlite'))
+            return upgrade(cfg, revision)
+        migrations.command.upgrade = redirected
+    try:
+        with main._shipping_preparation() as prepare:
+            prepare(config)
+        raise AssertionError('entered ordinary service after a failed guarded preparation')
+    except (IntegrityError, h.InvalidCutoverState, AttributeError) as exc:
+        if fault == 'stamp-abort':
+            assert isinstance(exc, IntegrityError) and 'fixture stamp rejected' in str(exc)
+        elif fault == 'wrong-url':
+            assert isinstance(exc, h.InvalidCutoverState) and 'not the instance registry' in str(exc)
+        else:
+            assert isinstance(exc, AttributeError) and 'platform' in str(exc)
+    finally:
+        runtime.release_service_instance_lock()
+'''
+    graph = tmp_path / 'graph'
+    started = time.time()
+    with subprocess.Popen([sys.executable, '-c', code, fault, str(graph)], cwd=Path(__file__).resolve().parents[1], env=env) as child:
+        birth = runtime.process_start_token(child.pid)
+        assert birth is not None and child.wait(timeout=40) == 0
+    result = handoff.refused_start_result(pid=child.pid, writer_start=birth, since=started)
+    assert result == (None if fault == 'configuration' else {'reason': 'device_recovery_failed'})
+    # Formatter integration only: the subprocess wrote the real receipt and
+    # has exited. Neither lookup may rediscover its identity after the fact.
+    import inspect
+    import json
+    from core import device_channel_release
+    from vibe import device_start_messages as messages
+
+    for reader in (messages.refused_start_result, handoff.refused_start_result):
+        parameters = inspect.signature(reader).parameters
+        assert tuple(parameters) == ('pid', 'writer_start', 'since')
+        assert all(p.kind == inspect.Parameter.KEYWORD_ONLY for p in parameters.values())
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    launch = dict(pid=child.pid, writer_start=birth, since=started)
+    formatted = messages.refused_start_result(**launch)
+    if result is None:
+        assert formatted is None
+    else:
+        assert formatted is not None and formatted.reason == result['reason']
+        assert formatted.message == messages.format_start_result_message(result)
+        assert formatted.pid is None and formatted.label is None and formatted.path is None
+        assert messages.refused_start_result(**{**launch, 'writer_start': '1' if birth != '1' else '2'}) is None
+        receipt = handoff._status_path()
+        entry = json.loads(receipt.read_bytes())
+        assert entry['recorded_at'] >= started
+        entry['recorded_at'] = started - 1
+        receipt.write_text(json.dumps(entry))
+        assert messages.refused_start_result(**launch) is None
+        del entry['recorded_at']
+        receipt.write_text(json.dumps(entry))
+        assert messages.refused_start_result(**launch) is None
+    with closing(sqlite3.connect(registry)) as db:
+        assert db.execute('SELECT version_num FROM alembic_version').fetchone() == parent
+        assert not db.execute('SELECT 1 FROM state_meta WHERE key=?', (cut.PHASE_KEY,)).fetchone()
+    assert not (graph / 'unrelated.sqlite').exists()
+    assert not list((registry.parent / 'mobile').glob('baseline-*'))
+
+
+@pytest.mark.parametrize('live_main', ['paired', 'missing', 'readable-pre-cut'])
+def test_pre_cut_rollback_point_cannot_overwrite_a_physically_paired_home(tmp_path, monkeypatch, live_main, tagged_device_seed):
+    """Offline restore barrier on physical seals; not proof of the release cut."""
+    import json
+    from storage import backups
+    from storage.db import dispose_cached_sqlite_engines
+
+    main = paths.get_sqlite_state_path()
+    ensure_sqlite_state()
+    # This rollback point predates the cut. The cut itself no longer takes one.
+    point = backups.create_sqlite_migration_backup(main, to_revisions=['20261201_0106'])
+    backups.begin_sqlite_backup_migration(main, point)
+    copy_released_empty_file(tagged_device_seed, mobile_store_path(), tmp_path)
+    monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
+    with cut_graph(tmp_path) as revision:
+        try:
+            with handoff.storage_start():
+                migrations.run_migrations(main, revision=revision)
+            with closing(sqlite3.connect(main)) as db:
+                db.execute('BEGIN')
+                assert cut.read_compatibility_epoch(db) == 4
+                source = cut.open_paired_source(db)
+                assert source.private is not None
+                assert (source.baseline / 'private.sqlite3').is_file()
+        finally:
+            runtime.release_service_instance_lock()
+        dispose_cached_sqlite_engines(main)
+        manifest = point / 'manifest.json'
+        image = point / 'vibe.sqlite'
+        with closing(sqlite3.connect(image)) as db:
+            assert cut.read_compatibility_epoch(db) == 3
+        backup_bytes = image.read_bytes()
+        baseline_manifest = (source.baseline / 'manifest').read_bytes()
+        if live_main != 'paired':
+            main.rename(main.with_suffix('.retained'))
+        if live_main == 'readable-pre-cut':
+            main.write_bytes(backup_bytes)
+            with closing(sqlite3.connect(main.as_uri() + '?mode=ro', uri=True)) as db:
+                assert cut.read_compatibility_epoch(db) == 3
+        with pytest.raises(migrations.IncompatibleDatabaseRevisionError, match='device update has already begun') as refused:
+            backups.restore_sqlite_backup(point, main)
+        assert 'No database was replaced.' in str(refused.value)
+        assert image.read_bytes() == backup_bytes
+        assert (source.baseline / 'manifest').read_bytes() == baseline_manifest
+        assert json.loads(manifest.read_text())['expiry_lifecycle']['phase'] == 'restoring'
+        assert not (point / backups.REPLACED_DATABASE_NAME).exists()
+        if live_main == 'missing':
+            assert not os.path.lexists(main)
+        elif live_main == 'readable-pre-cut':
+            assert main.read_bytes() == backup_bytes
+        else:
+            with closing(sqlite3.connect(main)) as db:
+                db.execute('BEGIN')
+                assert cut.open_paired_source(db) == source
+
+
+@pytest.mark.parametrize('loss', ['absent', 'substituted'])
+def test_completed_cut_restarts_without_using_unavailable_private_store(tmp_path, monkeypatch, loss, tagged_device_seed):
+    """Inherited handoff graph only: exercise ordinary preparation, not release admission."""
+    import main as service
+    from types import SimpleNamespace
+    from storage.db import dispose_cached_sqlite_engines
+    from storage.importer import reset_ensured_sqlite_state
+    from storage.sessions_service import SQLiteSessionsService
+
+    main = paths.get_sqlite_state_path()
+    ensure_sqlite_state()
+    private = mobile_store_path()
+    copy_released_empty_file(tagged_device_seed, private, tmp_path)
+    monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
+    with cut_graph(tmp_path) as revision:
+        try:
+            with handoff.storage_start():
+                migrations.run_migrations(main, revision=revision)
+        finally:
+            runtime.release_service_instance_lock()
+        private.rename(private.with_suffix('.original'))
+        if loss == 'substituted':
+            with closing(sqlite3.connect(private)) as unrelated:
+                unrelated.execute('CREATE TABLE foreign_store(id)')
+            private.chmod(0o600)
+        sidecar = private.with_name(private.name + '-wal')
+        sidecar.write_bytes(b'unrelated bytes')
+        before = private.read_bytes() if private.exists() else None
+        def forbidden(*_, **__):
+            pytest.fail('ordinary restart attempted census, reseal, or private recovery')
+        monkeypatch.setattr(handoff.processes, 'discover', forbidden)
+        monkeypatch.setattr(cut, 'verify_sealed_source', forbidden)
+        monkeypatch.setattr(cut, '_private_input', forbidden)
+        for _ in range(2):
+            dispose_cached_sqlite_engines()
+            reset_ensured_sqlite_state()
+            try:
+                with service._shipping_preparation() as prepare:
+                    assert handoff.local_status()['start_result'] == {'reason': 'private_store_unavailable'}
+                    prepare(SimpleNamespace(platform='avibe'))
+                from sqlalchemy import event
+                from sqlalchemy.engine import Engine
+                from storage.sessions_service import RESERVATION_ABSENT
+
+                attempts, observed = [], []
+                def observe(connection, _record):
+                    def authorize(action, table, *_):
+                        if action == sqlite3.SQLITE_CREATE_TABLE and table in cut.MAIN_TABLES:
+                            attempts.append(table)  # survives rollback and catches attempted DDL
+                        return sqlite3.SQLITE_OK
+                    connection.set_authorizer(authorize)
+                    observed.append(True)
+                event.listen(Engine, 'connect', observe)
+                try:
+                    with closing(SQLiteSessionsService(main)) as sessions:
+                        assert sessions.classify_reserved_agent_session('missing') == RESERVATION_ABSENT
+                finally:
+                    event.remove(Engine, 'connect', observe)
+                assert observed and not attempts
+                with closing(sqlite3.connect(main)) as db:
+                    db.execute('BEGIN')
+                    assert cut.require_completed_main(db) is None
+                    with pytest.raises(cut.CutoverNotReady):
+                        cut.open_paired_source(db)
+                    assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(revision,)]
+                assert (private.read_bytes() if private.exists() else None) == before
+                assert sidecar.read_bytes() == b'unrelated bytes'
+            finally:
+                runtime.release_service_instance_lock()
+        # A lost store is not permission to start on damaged baseline bytes,
+        # even when its unchanged manifest and file names look legitimate.
+        [baseline] = private.parent.glob('baseline-*')
+        (baseline / 'main.sqlite3').write_bytes(b'damaged baseline')
+        try:
+            with pytest.raises(handoff.InvalidCutoverState), service._shipping_preparation():
+                pytest.fail('damaged baseline reached config')
+            assert handoff.local_status()['start_result'] == {'reason': 'registry_phase_unknown'}
+        finally:
+            runtime.release_service_instance_lock()
+        # A damaged baseline is a refusal, but the whole private directory
+        # positively missing is a distinct state. Re-open the actual service
+        # preparation path with cold caches; do not recreate any private file.
+        private.parent.rename(private.parent.with_name('retained-mobile'))
+        # This handover regression uses one synthetic graph. Exercise the real
+        # retention opener and completed-main verifier, not #4727's fixture
+        # verifier. The release cut still needs its independent walk.
+        from storage import backups
+        from tests.test_state_backups import _completed_sqlite_backup
+
+        root = main.parent / 'backups'
+        if root.exists():
+            root.rename(tmp_path / 'earlier-fixture-backups')
+        root.mkdir()
+        point = _completed_sqlite_backup(root, 1)  # ordinary count retention keeps the sole copy
+        with monkeypatch.context() as pruner:
+            pruner.setattr(cut, '_legacy_path', forbidden)
+            pruner.setattr(cut, '_baseline_contents', forbidden)
+            assert backups.prune_sqlite_startup_backups(main) == 'ok'
+        assert not (point / 'vibe.sqlite').exists()
+        assert not os.path.lexists(private.parent)
+        dispose_cached_sqlite_engines()
+        reset_ensured_sqlite_state()
+        try:
+            with service._shipping_preparation() as prepare:
+                assert handoff.local_status()['start_result'] == {'reason': 'private_store_unavailable'}
+                prepare(SimpleNamespace(platform='avibe'))
+            assert not os.path.lexists(private.parent)
+            with closing(sqlite3.connect(main)) as db:
+                db.execute('BEGIN')
+                cut.require_completed_main(db)
+                with pytest.raises(cut.CutoverNotReady):
+                    cut.open_paired_source(db)
+                assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(revision,)]
+            assert not os.path.lexists(private.parent)
+        finally:
+            runtime.release_service_instance_lock()
+
+
+def _check_partial_recovery_refusals(root, tmp_path, env):
+    """Both failures leave the same main-only cut available for a later retry."""
+    from contextlib import ExitStack
+    from storage.lock import MigrationFileLock
+
+    private = paths.get_state_dir() / 'mobile' / 'mobile.sqlite3'
+    contents = private.read_bytes()
+    with closing(sqlite3.connect(paths.get_sqlite_state_path())) as db:
+        receipt = cut._phase(db)
+    assert receipt['phase'] == 'main' and receipt['file'] is not None
+    code = '''
+import os, sys
+from pathlib import Path
+from storage import device_cutover as cut
+from tests.fixtures.device_handoff_graph import cut_graph
+from vibe import device_cutover_handoff as h, runtime
+h.processes.psutil.pids = lambda: [os.getpid()]
+with cut_graph(Path(sys.argv[1])):
+    try:
+        with h.storage_start():
+            raise AssertionError('ordinary preparation reached during failed recovery')
+    except cut.CutoverNotReady as exc:
+        if sys.argv[2] == 'busy':
+            assert isinstance(exc, cut.CutoverBusy)
+        else:
+            assert type(exc) is cut.CutoverNotReady and 'Private Health storage' in str(exc)
+    finally:
+        runtime.release_service_instance_lock()
+'''
+    for case, reason in [('missing', 'device_recovery_failed'), ('busy', 'device_recovery_busy')]:
+        with ExitStack() as stack:
+            if case == 'missing':
+                retained = private.rename(tmp_path / 'retained-private')
+                stack.callback(retained.rename, private)
+            else:
+                stack.enter_context(MigrationFileLock(private.with_suffix('.migration.lock'), timeout_seconds=0))
+            started = time.time()
+            with subprocess.Popen([sys.executable, '-c', code, str(tmp_path / case), case], cwd=root, env=env) as child:
+                birth = runtime.process_start_token(child.pid)
+                assert birth is not None and child.wait(timeout=40) == 0
+            assert handoff.refused_start_result(pid=child.pid, writer_start=birth, since=started) == {'reason': reason}
+            with closing(sqlite3.connect(paths.get_sqlite_state_path())) as db:
+                assert cut._phase(db) == receipt
+            assert not list(private.parent.glob('baseline-*'))
+            if case == 'missing':
+                assert not os.path.lexists(private)
+        assert private.read_bytes() == contents
+
+
+@pytest.mark.parametrize('fault', ['before-proof', 'during-bootstrap', 'after-main', 'after-private'])
+def test_dead_holder_never_leaves_admission_for_the_next_start(monkeypatch, tmp_path, fault, released_device_data):
+    # No listeners, signals, or machine-wide process inventory on a developer
+    # host. A dying test process exercises real SQLite and both kernel locks.
+    from tests.test_device_health_release_compat import phone_env
+
+    home = tmp_path / 'home'
+    home.mkdir(mode=0o700)
+    env = {**phone_env(home), 'TMPDIR': os.environ.get('TMPDIR', str(tmp_path))}
+    monkeypatch.setenv('AVIBE_HOME', env['AVIBE_HOME'])
+    if fault != 'during-bootstrap':
+        ensure_sqlite_state()
+    # The retry has a protected enrollment to drain for, including after either seal.
+    # An empty released file alone does not owe a wait for the previous UI.
+    released_device_data()
+    code = '''
+import os, sys
+from pathlib import Path
+from storage import device_cutover as cut, migrations
+from vibe import device_cutover_handoff as handoff
+from tests.fixtures.device_handoff_graph import cut_graph
+fault = sys.argv[1]
+handoff.processes.psutil.pids = lambda: [os.getpid()]
+if fault == 'before-proof':
+    handoff.processes.discover = lambda **kw: os._exit(71)
+if fault == 'during-bootstrap':
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+    @event.listens_for(Engine, 'after_cursor_execute')
+    def die_during_ddl(conn, cursor, sql, *rest):
+        if sql.lstrip().upper().startswith('CREATE TABLE'):
+            os._exit(71)
+if fault == 'after-private':
+    commit = cut._commit_private
+    def interrupted(*args):
+        commit(*args)
+        os._exit(71)
+    cut._commit_private = interrupted
+with cut_graph(Path(sys.argv[2])) as revision, handoff.storage_start():
+    migrations.run_migrations(revision=revision)
+    if fault == 'after-main':
+        os._exit(71)
+raise AssertionError('did not die at the selected boundary')
+'''
+    attempt = tmp_path/'interrupted'
+    attempt.mkdir()
+    root = Path(__file__).resolve().parents[1]
+    assert subprocess.run([sys.executable,'-c',code,fault,str(attempt)], cwd=root, env=env, timeout=40).returncode == 71
+    expected_phase = {'during-bootstrap': 'initial', 'before-proof': 'predecessor'}.get(fault, 'main')
+    with cut_graph(tmp_path/'inspection'):
+        assert handoff.cut_state() == expected_phase
+    if fault == 'during-bootstrap':
+        assert not paths.get_sqlite_state_path().exists()
+    # With the exact main cut committed, incomplete coverage must refuse even
+    # config/bootstrap, not enter the pre-cut parent or attempt a private open.
+    if fault == 'after-main':
+        _check_partial_recovery_refusals(root, tmp_path, env)
+        import main
+        blocker = handoff.processes.Blocker(72, '987.25', 'python module main', 'origin_unresolved')
+        def incomplete(**_):
+            raise handoff.processes.CoverageUnknown(blocker)
+        with cut_graph(tmp_path/'deferred'), monkeypatch.context() as m:
+            # The child committed the main seal and exited before pairing. An
+            # explicit Session constructor must refuse this real partial state
+            # without attempting to re-create either released schedule table.
+            from sqlalchemy import event
+            from sqlalchemy.engine import Engine
+            from storage.sessions_service import SQLiteSessionsService
+
+            attempted = []
+            def observe_ddl(conn, _record):
+                def authorize(action, name, *_):
+                    if action == sqlite3.SQLITE_CREATE_TABLE and name in cut.MAIN_TABLES:
+                        attempted.append(name)
+                    return sqlite3.SQLITE_OK
+                conn.set_authorizer(authorize)
+            event.listen(Engine, 'connect', observe_ddl, insert=True)
+            try:
+                with pytest.raises(migrations.IncompatibleDatabaseRevisionError):
+                    with closing(SQLiteSessionsService(paths.get_sqlite_state_path())) as sessions:
+                        sessions.classify_reserved_agent_session('missing')
+            finally:
+                event.remove(Engine, 'connect', observe_ddl)
+            assert not attempted
+            with closing(sqlite3.connect(paths.get_sqlite_state_path())) as db:
+                tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+                assert set(cut.MAIN_TABLES).isdisjoint(tables)
+                assert {cut.PREFIX + name for name in cut.MAIN_TABLES} <= tables
+            m.setattr(handoff.processes, 'discover', incomplete)
+            m.setattr(cut, 'verify_sealed_source', lambda **_: pytest.fail('private recovery on deferral'))
+            m.setattr(main, 'prepare_sqlite_state', lambda *_: pytest.fail('ordinary migration on partial cut'))
+            try:
+                with pytest.raises(handoff.DeviceNotReady, match='Partial device storage cut') as refused, main._shipping_preparation():
+                    pytest.fail('partial cut entered service initialization')
+                assert refused.value.last_observed_blocker == blocker
+                status = handoff.local_status()
+                assert status['reason'] == 'partial_cut_waiting_for_recovery'
+                assert status['last_observed_blocker'] == blocker.fields()
+                assert handoff.cut_state() == 'main'
+            finally:
+                runtime.release_service_instance_lock()
+        # The same receipt with a revision this binary does not support proves
+        # neither a usable main schema nor a verified partial cut.
+        with monkeypatch.context() as m:
+            m.setattr(handoff.processes, 'discover', lambda **_: pytest.fail('issued on an unrecognized stamp'))
+            m.setattr(handoff, '_active_supervisor', lambda: None)
+            from core import device_channel_release
+            m.setattr(device_channel_release, 'SHIPS_V1', True)
+            try:
+                with pytest.raises(handoff.InvalidCutoverState), main._shipping_preparation():
+                    pytest.fail('unknown registry entered service initialization')
+                assert handoff.local_status()['reason'] == 'registry_phase_unknown'
+            finally:
+                runtime.release_service_instance_lock()
+    # Recovery always gets a fresh proof; it cannot consume a receipt.
+    pkg = prior_install(tmp_path/'retiree')
+    (pkg/'__init__.py').touch()
+    (pkg/'ui_server.py').write_text('def run_ui_server():\n    pass\n')
+    settle_launch_files()
+    with subprocess.Popen([sys.executable,'-c', 'from vibe.ui_server import run_ui_server; '
+                           'run_ui_server(); import sys; print("draining", flush=True); sys.stdin.readline()'],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd=pkg.parent, env=env) as p:
+        monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [p.pid,os.getpid()])
+        assert p.stdout.readline().strip() == 'draining'
+        def retire():
+            try:
+                deadline = time.monotonic() + 6
+                while True:
+                    status = handoff.local_status() or {}
+                    if status.get('reason') == 'waiting_for_previous_ui' and status.get('pid') == p.pid:
+                        break
+                    assert time.monotonic() < deadline
+                    time.sleep(.01)
+                assert not list(paths.get_state_dir().glob('mobile/baseline-*'))
+                assert handoff.cut_state() == expected_phase
+            finally:
+                p.stdin.close()
+                p.wait(timeout=5)
+        original = cut._connect
+        def observed(path, mode):
+            if path.parent.name == 'mobile':
+                assert p.poll() is not None, 'recovery-capable private open before retiree exited'
+            return original(path, mode)
+        monkeypatch.setattr(cut, '_connect', observed)
+        try:
+            with ThreadPoolExecutor(1) as worker, cut_graph(tmp_path/'retry') as revision:
+                done = worker.submit(retire)
+                with handoff.storage_start():
+                    assert p.poll() is not None
+                    if fault in ('before-proof', 'during-bootstrap'):
+                        migrations.run_migrations(revision=revision)
+                    else:
+                        assert handoff.cut_state() == 'paired'  # recovery before ordinary store construction
+                done.result(timeout=6)
+                assert handoff.cut_state() == 'paired'
+            # The installed graph must not accept this fixture-only revision.
+            assert handoff._startup_phase() == 'unknown'
+        finally:
+            runtime.release_service_instance_lock()
+            if not p.stdin.closed:
+                p.stdin.close()

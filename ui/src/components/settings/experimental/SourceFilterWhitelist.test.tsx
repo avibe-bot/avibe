@@ -107,12 +107,15 @@ describe('Experimental list scope badge (selected vs eligible)', () => {
     { lng: 'en' as const, enabled: true, scope: 'selected' as SourceFilterScope, selected: 3, eligible: 1, expected: 'On · 1 session' },
     { lng: 'en' as const, enabled: true, scope: 'selected' as SourceFilterScope, selected: 3, eligible: 2, expected: 'On · 2 sessions' },
   ])('renders $expected ($lng, enabled=$enabled, scope=$scope, $selected/$eligible)', async ({ lng, enabled, scope, selected, eligible, expected }) => {
-    apiFetch.mockResolvedValueOnce(jsonResponse(makeStatus({
-      enabled,
-      scope,
-      selected_count: selected,
-      eligible_count: eligible,
-    })));
+    apiFetch.mockImplementation(async (path: string) => {
+      if (path === '/api/settings/experimental/bot-replies') return jsonResponse({ enabled: false });
+      return jsonResponse(makeStatus({
+        enabled,
+        scope,
+        selected_count: selected,
+        eligible_count: eligible,
+      }));
+    });
     await renderPage(lng, false);
     await screen.findByText(expected);
   });

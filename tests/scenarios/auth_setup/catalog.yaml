@@ -238,6 +238,76 @@ scenarios:
     layer: contract
     backend: web
     test: ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-189 still goes to setup in a browser, without a replayed shell, and on a definite refusal
+  - id: AUTH-SETUP-190
+    name: A changed-authorization signal is checked behind the mounted shell, which stays when the answer grants the same authority
+    status: covered
+    kind: retry
+    layer: contract
+    backend: web
+    test: ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-190 keeps the shell mounted through a changed signal whose check answers the same authority
+    reason: >-
+      3.2.10 sent `changed` to every stream of an account for each Devices read
+      and the guard unmounted the app for each one, so the Devices page read
+      again and every client remounted without end. The shell stays through the
+      check; only the answer may replace it.
+  - id: AUTH-SETUP-191
+    name: A signal's check that answers another authority mounts the shell again once, and one that answers revoked puts up the gate
+    status: covered
+    kind: authorization
+    layer: contract
+    backend: web
+    test: ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-191 mounts the shell again once under another authority, and gates an access that was removed
+  - id: AUTH-SETUP-192
+    name: Signals that keep coming start three checks a minute; the rest are held behind the unavailable notice and followed once
+    status: covered
+    kind: retry
+    layer: contract
+    backend: web
+    test: ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-192 starts three checks a minute for signals that keep coming, holds the rest, and follows them once
+  - id: AUTH-SETUP-193
+    name: A signal's check that gets no verdict keeps the mounted shell and shows the unavailable notice
+    status: covered
+    kind: negative_path
+    layer: contract
+    backend: web
+    test:
+      - ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-193 keeps the shell, with the unavailable notice, when the check cannot reach the instance
+      - ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-193 keeps the shell, with the unavailable notice, when the check is answered that access cannot be verified now
+  - id: AUTH-SETUP-194
+    name: A signal that ends access is never held, and an answer from a check that left before it does not reopen the shell
+    status: covered
+    kind: negative_path
+    layer: contract
+    backend: web
+    test: ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-194 never holds a signal that ends access, and a late answer does not reopen the shell
+  - id: AUTH-SETUP-195
+    name: A check behind the mounted shell that answers signed out takes the shell down
+    status: covered
+    kind: negative_path
+    layer: contract
+    backend: web
+    test: ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-195 takes the shell down when the check behind it answers signed out
+  - id: AUTH-SETUP-196
+    name: A narrower role sent while signals are held is applied when the hold ends, and the hold does not follow the wall clock
+    status: covered
+    kind: authorization
+    layer: contract
+    backend: web
+    test: ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-196 applies a narrower role sent during a hold when the hold ends, whatever the wall clock did
+  - id: AUTH-SETUP-197
+    name: A signal during a replayed shell's first check does not make the replay a confirmed session
+    status: covered
+    kind: concurrency
+    layer: contract
+    backend: web
+    test: ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-197 does not take a replayed shell for a confirmed one when a signal lands during its first check
+  - id: AUTH-SETUP-198
+    name: The check a signal asks for reads the session anew and never joins a read that left before the signal
+    status: covered
+    kind: concurrency
+    layer: contract
+    backend: web
+    test: ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-198 reads the session anew for a signal, never joining a read that left before it
   - id: AUTH-SETUP-201
     name: Re-entering setup replaces the active flow
     status: covered
@@ -1404,6 +1474,9 @@ scenarios:
     layer: contract
     backend: shared
     test:
+      - "ui/src/sign-in/signInMatrix.test.tsx::AUTH-SETUP-182 Desktop: preserves the edit when paste cannot supply a complete code"
+      - "ui/src/sign-in/signInMatrix.test.tsx::AUTH-SETUP-182 Desktop: preserves input and clears stale native paste feedback on retry"
+      - "ui/src/sign-in/signInMatrix.test.tsx::AUTH-SETUP-182 iPhone: preserves the edit when paste cannot supply a complete code"
       - "ui/src/sign-in/signInMatrix.test.tsx::AUTH-SETUP-182 iPhone: signs in with an email code on the same steps"
       - "ui/src/sign-in/signInMatrix.test.tsx::AUTH-SETUP-182 Desktop: signs in with an email code on the same steps"
       - "ui/src/sign-in/signInMatrix.test.tsx::AUTH-SETUP-182 iPhone: drops a verification an account change ended while it ran"
@@ -1541,19 +1614,17 @@ scenarios:
       covers: the page side, offering exactly the ways an answer names, email alone before any read, and the last ones kept when an answer names none
       test: "ui/src/mobile/MobileOnboarding.test.tsx::AUTH-SETUP-185 not read"
   - id: AUTH-SETUP-186
-    name: The owner connects Health on a linked phone, reads it and erases it through vibe device health
+    name: A personal or shared organization instance owner pairs a fake health device with route-scoped credentials and local-only reads
     status: covered
     kind: authorization
     layer: scenario
     backend: mobile
-    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_device_health_connect_read_and_erase_closed_loop
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_mobile_health_fake_device_connect_read_and_revoke_closed_loop
     reason: >-
-      The real `vibe device health` CLI and device service run against a linked
-      test phone with real consent (link, claim, approval, consent, upload) and
-      private storage: connect returns a request with its next step, status names
-      the source phone, read returns the uploaded days, and disconnect --erase
-      deletes them. The removed `vibe mobile` pairing flow it replaced is gone with
-      #4510; native consent, setup and callbacks stay with the iOS tests.
+      Instance-side checks cover the represented caller, retained Health metrics and
+      erasure for personal and organization installations, including email-only and
+      subject-based predecessor records. Native link and consent presentation are
+      covered by the App tests; instance consent and retry by test_device_health_consent.py.
   - id: AUTH-SETUP-914
     name: The initiating owner browser completes a personal installation claim without disclosing the pairing key
     status: covered
@@ -1684,4 +1755,18 @@ scenarios:
       The signed callback sets the page cookie; the installation report and link issuance use that
       cookie with CSRF. A separate native client redeems the code, recovers that exact device and epoch
       on manifest without opening Health storage, withdraws, and observes retirement. Only test-owned state enables the dormant channel.
+  - id: AUTH-SETUP-936
+    name: The owner connects Health on a linked phone, reads it and erases it through vibe device health
+    status: covered
+    kind: authorization
+    layer: scenario
+    backend: mobile
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_device_health_connect_read_and_erase_closed_loop
+    reason: >-
+      The real `vibe device health` CLI and device service run against a linked
+      test phone with real consent (link, claim, approval, consent, upload) and
+      private storage: connect returns a request with its next step, status names
+      the source phone, read returns the uploaded days, and disconnect --erase
+      deletes them. A caller of another instance learns nothing about the request.
+      Native consent, setup and callbacks stay with the iOS tests.
 next_priority: []
