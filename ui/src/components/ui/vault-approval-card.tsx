@@ -974,10 +974,10 @@ export const VaultApprovalCard: React.FC<{
         </div>
       ) : null}
 
-      {/* Footer */}
-      <div className="flex items-center gap-3">
+      {/* Footer — wrap the action buttons onto a second row before squeezing the toggle label onto multiple lines on narrow phones. */}
+      <div className="flex flex-wrap items-center gap-3">
         {!isSign && !isDelete && !needsProtectedApproval ? (
-          <label className="flex items-center gap-2 text-xs font-medium text-muted">
+          <label className="flex shrink-0 items-center gap-2 whitespace-nowrap text-xs font-medium text-muted">
             <Switch
               checked={thisSessionOnly}
               onCheckedChange={setThisSessionOnly}
@@ -991,7 +991,7 @@ export const VaultApprovalCard: React.FC<{
           // Protected access with a session is session-bound (see `sessionBound`); show it read-only
           // so the scope the approver grants matches the session on the sandbox consent card. Hidden
           // for session-less requests, where the grant is unscoped and claiming binding would lie.
-          <span className="flex items-center gap-1.5 text-xs font-medium text-muted">
+          <span className="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-xs font-medium text-muted">
             <Link2 className="size-3.5 shrink-0" />
             {t('vaults.approval.sessionBound')}
           </span>

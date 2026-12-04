@@ -1163,3 +1163,62 @@ describe('Solana transaction-lifetime hint', () => {
     expect(screen.queryByText(hint.en)).toBeNull();
   });
 });
+
+// Contract: on narrow viewports (e.g. 360px phone in English), the session-scope label must stay on
+// one line and the action buttons must wrap onto a second row underneath it instead of squeezing
+// "This session only" / "Bound to this session" onto multiple lines, while preserving DOM focus
+// order (toggle -> Deny -> Approve) and the switch's accessible name.
+describe('VaultApprovalCard narrow-width footer layout', () => {
+  const standardAccess: VaultRequest = {
+    ...protectedAccess,
+    id: 'vrq_standard_access',
+    secret_name: 'OPENAI_API_KEY',
+    card: {
+      request_type: 'access',
+      protection: 'standard',
+      secret_names: ['OPENAI_API_KEY'],
+      protected_secret_names: [],
+      grant_options: [{ grant_id: 'grant_std', unlock_material: [] }],
+    },
+  };
+
+  it.each(['en', 'zh'] as const)('keeps the session toggle label single-line and allows footer wrapping in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    const copy = language === 'zh' ? zh : en;
+    render(
+      <I18nextProvider i18n={i18n}>
+        <VaultApprovalCard request={standardAccess} onResolved={vi.fn()} onCancel={vi.fn()} />
+      </I18nextProvider>,
+    );
+
+    const toggle = screen.getByRole('switch', { name: copy.vaults.approval.thisSessionOnly });
+    const label = toggle.closest('label');
+    const footer = label?.parentElement;
+    const deny = screen.getByRole('button', { name: copy.vaults.approval.deny });
+    const approve = screen.getByRole('button', { name: copy.vaults.approval.approve });
+
+    expect(label?.className).toContain('whitespace-nowrap');
+    expect(label?.className).toContain('shrink-0');
+    expect(footer?.className).toContain('flex-wrap');
+    // Preserve focus order: toggle -> Deny -> Approve.
+    expect(Boolean(toggle.compareDocumentPosition(deny) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(Boolean(deny.compareDocumentPosition(approve) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+  });
+
+  it('keeps the protected session-bound label single-line inside the wrapping footer', () => {
+    const protectedWithSession: VaultRequest = {
+      ...protectedAccess,
+      session: { id: 'ses_sync', title: 'Sync', label: null, platform: 'slack', scope_kind: 'channel', is_workbench: false },
+    };
+    render(
+      <I18nextProvider i18n={i18n}>
+        <VaultApprovalCard request={protectedWithSession} onResolved={vi.fn()} onCancel={vi.fn()} />
+      </I18nextProvider>,
+    );
+
+    const badge = screen.getByText(en.vaults.approval.sessionBound);
+    expect(badge.className).toContain('whitespace-nowrap');
+    expect(badge.className).toContain('shrink-0');
+    expect(badge.parentElement?.className).toContain('flex-wrap');
+  });
+});
