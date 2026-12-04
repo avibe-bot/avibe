@@ -132,13 +132,14 @@ async def test_parent_invalidation_hands_back_complete_body_in_same_turn(engine,
             await adapter.aclose()
 
 
-@pytest.mark.parametrize(('mode', 'engine_creates'), [('invalid_ready', 0), ('reject', 1)])
+@pytest.mark.parametrize(('mode', 'engine_creates'), [('v1-only', 0), ('invalid_ready', 0), ('reject', 1)])
 async def test_unproven_first_route_replays_only_a_proved_unwritten_full_seed(engine, tmp_path, monkeypatch, mode, engine_creates):
     from core.handlers.model_hub.adapter import RawOutcomeKind
     from tests.test_model_hub_l3 import LiveInvokeHandle, _outcome
 
     calls = []
-    async with fixture_hub(tmp_path, monkeypatch, mode=mode) as hub:
+    protocol = 'responses.native.v1' if mode == 'v1-only' else 'responses.native.v2'
+    async with fixture_hub(tmp_path, monkeypatch, mode=mode, protocol=protocol) as hub:
         async def ordinary(source_id, model_id, request, stream, origin, *, on_admitted=None):
             if on_admitted:
                 on_admitted()
@@ -162,6 +163,7 @@ async def test_unproven_first_route_replays_only_a_proved_unwritten_full_seed(en
         assert isinstance(result, Done), result
         assert [a['mode'] for a in obs.attempts] == ['create', 'direct_full']
         assert len(hub.frames) == engine_creates and not hub.gateway._native.pool._entries
+        assert hub.offers == [('responses.native.v2',)]
         post, = calls
         assert 'previous_response_id' not in post
         assert [c['text'] for item in post['input'] for c in item['content']] == list(texts)
@@ -197,6 +199,7 @@ async def test_ambiguous_native_exchange_does_not_retry_or_fall_back(engine, tmp
             await adapter.aclose()
         assert isinstance(terminal, ProviderError) and not terminal.retryable and not terminal.continuable
         assert len(hub.frames) == len(obs.attempts) == 1
+        assert hub.offers == [('responses.native.v2',)]  # No second handshake or dialect fallback on ambiguity.
         assert obs.attempts[0]["engine_create_bytes"] is None
         assert obs.attempts[0]["outcome"] == "unknown"
         assert 'turn_unknown' not in hub.gateway._native.launches

@@ -816,9 +816,13 @@ def verify(directory: Path, tag: str, source_sha: str, *, updater_enabled: bool 
                 raise ValueError("Desktop Cua Driver provenance mismatch")
         elif inner_signed or schema_version == WINDOWS_DRIVER_SOURCE_SCHEMA_VERSION:
             pinned = pinned_driver_source(target)
-            if (inner_signed and isinstance(driver, dict) and driver.get("schema_version") == 2
-                    and any(driver.get(field) != pinned[field]
-                            for field in (*PATCHED_DRIVER_FIELDS, "patch_order", "patch_chain"))):
+            fields = (
+                (*PATCHED_DRIVER_FIELDS, "patch_order", "patch_chain")
+                if inner_signed
+                else PATCHED_DRIVER_FIELDS
+            )
+            if (isinstance(driver, dict) and driver.get("schema_version") == 2
+                    and any(driver.get(field) != pinned[field] for field in fields)):
                 pinned = _historical_driver_source(tag, source_sha, target)
             _validate_windows_driver_fields(target, driver, pinned, inner_signed=inner_signed)
             if inner_signed:

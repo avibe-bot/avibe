@@ -26,7 +26,7 @@ from .async_owner import run_owned_in_thread
 if TYPE_CHECKING:
     from vibe.model_hub_runtime.native_responses_wire import Ready
 
-NATIVE_PROTOCOL = "responses.native.v1"
+NATIVE_PROTOCOL = "responses.native.v2"  # Required for this Hub; never offer a fallback dialect.
 
 
 class NotSent(Exception):
@@ -44,6 +44,7 @@ class Binding:
     source: str
     credential_generation: str
     engine_generation: str
+    engine_version: str  # From the same managed launch, never a client selector or capability proof.
     model: str
     routed_model: str
     # Part of the association, not a routing input. A suffix cannot change the prior create's pin contract.
