@@ -24,6 +24,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.fixtures.control_files import complete
+
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "docker-entrypoint.sh"
 
 FAKE_PYTHON = """#!/bin/bash
@@ -36,7 +38,7 @@ case "$*" in
         if [ -n "$FAKE_WAIT_FOR_SERVICE_EXIT" ]; then while kill -0 "$4" 2>/dev/null; do sleep 0.02; done; fi
         exit "${FAKE_WAIT_EXIT:-0}" ;;
     *get_runtime_dir*) echo "$FAKE_RUNTIME" ;;
-    "main.py") echo "$$" > "$FAKE_LOG.service-pid"; exec sleep "${FAKE_SERVICE_SLEEP:-30}" ;;
+    "main.py") echo "$$" > "$FAKE_LOG.service-pid.partial" && mv "$FAKE_LOG.service-pid.partial" "$FAKE_LOG.service-pid"; exec sleep "${FAKE_SERVICE_SLEEP:-30}" ;;
     *run_ui_server*) exec sleep 30 ;;
 esac
 exit 0
@@ -77,8 +79,9 @@ class Entry:
     def service_pid(self):
         """The PID the stand-in service recorded for itself, once it has run."""
         path = Path(f"{self.log}.service-pid")
-        self.until_true(path.exists)
-        return path.read_text().strip()
+        self.until_true(lambda: complete(path) is not None)  # never "exists": the file is created before it is filled
+        content = complete(path)
+        return content.strip() if content else ""
 
     def saved_pid(self):
         return (self.runtime / "vibe.pid").read_text().strip()
