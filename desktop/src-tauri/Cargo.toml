@@ -30,6 +30,7 @@ tauri-build = { version = "2", features = [] }
 async-trait.workspace = true
 base64 = "0.23"
 avibe-runtime-host = { path = "../runtime-host" }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 cookie = "0.18"
 flate2 = "1"
 getrandom = "0.4"
@@ -64,6 +65,7 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1"
 url.workspace = true
+uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 async-trait.workspace = true
@@ -77,8 +79,6 @@ keyring = { version = "3.6", features = ["windows-native"] }
 zeroize = "1"
 # Match Tauri's Known Folder lookup without initializing the GUI.
 dirs = "7"
-# The pet's drag: the primary button's state and a one-step window frame.
-uuid = { version = "1", features = ["v4"] }
 windows-sys = { version = "0.101", features = [
   "Win32_Security_Credentials",
   "Win32_Security_Cryptography",

@@ -3325,6 +3325,7 @@ pub fn run() {
             app.manage(notifications::Notifications::new(
                 app.path().app_local_data_dir()?.join("notifications.json"),
             ));
+            notifications::start_inspection(app.handle());
             app.manage(pet::Pet::new(app.path().app_local_data_dir()?.join("pet.json")));
             show_share::setup(app.handle());
             direct::shell::init(app.handle());

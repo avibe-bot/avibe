@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "driver": {
+    "version": "0.31.0",
+    "tag": "cua-driver-rs-v0.31.0",
+    "source_commit": "5272e492d61b96caf08e3bf434d91126c1f3dccc",
+    "tool_snapshot_sha256": "45e30d82b6744d334029fae30b350a9e611fe5fe6f90b403126f6a4d819dc456",
+    "license": "MIT",
+    "release_base_url": "https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.31.0",
+    "release_checksums_asset": "checksums.txt",
+    "release_checksums_sha256": "b9e0f7a45a49f25de4824e53ae498d5d228d7bd1a80a746a06809707e9490275",
+    "macos": {
+      "asset": "cua-driver-rs-0.31.0-darwin-universal-binary.tar.gz",
+      "sha256": "06cd80b153bdf046dc067fb593e0fc648e780afa37a902ca0515ac25f32f9a4f"
+    },
+    "windows": {
+      "target": "x86_64-pc-windows-msvc",
+      "tool_snapshot": "tools-windows-v0.31.0.json",
+      "tool_snapshot_sha256": "20bfe2c6c205c22e35465706736704f5f8effbab88a1e79357646f556d9a5cad",
+      "patch_order": [
+        "patches/0001-macos-raw-single-click.patch",
+        "patches/0002-windows-security-boundary.patch"
+      ],
+      "patch": {
+        "variant": "avibe-windows-security-boundary-v1",
+        "file": "patches/0002-windows-security-boundary.patch",
+        "sha256": "5f277c1bfc5e0e3d07710e903cf15a68ef5ee3d07f87de1fbe0cf64f364a10a0",
+        "contract": "ordinary-user Windows Computer Use admission; conventional MCP wire; no privileged fallback"
+      },
+      "patches": [
+        {
+          "file": "patches/0001-macos-raw-single-click.patch",
+          "sha256": "aaff83e0ad5d28cda83798660de4a8efb55a88f981f611f89f6099690b381425"
+        },
+        {
+          "file": "patches/0002-windows-security-boundary.patch",
+          "sha256": "5f277c1bfc5e0e3d07710e903cf15a68ef5ee3d07f87de1fbe0cf64f364a10a0"
+        }
+      ]
+    },
+    "source": {
+      "archive": "cua-5272e492d61b96caf08e3bf434d91126c1f3dccc.tar.gz",
+      "url": "https://codeload.github.com/trycua/cua/tar.gz/5272e492d61b96caf08e3bf434d91126c1f3dccc",
+      "sha256": "8134337f2beb1854918d8bbc5aea22d7ae00de9838ce6426f275d7ba6734d191",
+      "root": "cua-5272e492d61b96caf08e3bf434d91126c1f3dccc"
+    },
+    "patch": {
+      "variant": "avibe-dialog-diagnostics-v3",
+      "file": "patches/0001-macos-raw-single-click.patch",
+      "sha256": "aaff83e0ad5d28cda83798660de4a8efb55a88f981f611f89f6099690b381425",
+      "contract": "click.click_mode=raw; embedded parent-liveness cleanup; running launch_app uses kAEReopenApplication ('rapp') without activation; cold and new-instance launch use 'oapp'; bounded AX window resolution and unresolved-dialog diagnostics; recovery is observation-only and grants no input authorization",
+      "upstream_refs": [
+        "https://github.com/trycua/cua/pull/3922",
+        "https://github.com/trycua/cua/pull/3539",
+        "https://github.com/trycua/cua/pull/4632",
+        "https://github.com/trycua/cua/pull/4208",
+        "https://github.com/trycua/cua/issues/4350",
+        "https://github.com/trycua/cua/issues/2874",
+        "https://github.com/trycua/cua/pull/6198"
+      ],
+      "upgrade_plan": "Drop the reopen hunk when an upstream cua-driver release includes the running launch_app kAEReopenApplication ('rapp') behavior; keep the raw-click and embedded parent-liveness hunks until their upstream contracts are released, then rebase the remaining single patch and rerun the macOS acceptance checks. Retain the bounded AX diagnostic hunk until an upstream release provides equivalent observation-only window resolution and refusal evidence; revalidate exact-window observation without granting input authorization."
+    }
+  },
+  "managed_policy": "policy.yaml",
+  "tool_snapshot": "tools-v0.31.0.json",
+  "upstream_focus_contract": "libs/cua-driver/rust/Skills/cua-driver/MACOS.md#the-no-foreground-contract"
+}

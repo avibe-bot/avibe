@@ -8,6 +8,7 @@
 // as a single merged follow-up) — and what the user is left looking at when the
 // server refuses the burst.
 
+import { readFileSync } from 'node:fs';
 import { useEffect } from 'react';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -398,6 +399,48 @@ describe('the chat row under an optimistic write', () => {
     expect(document.querySelectorAll('[data-message-id="msg-failure"]')).toHaveLength(1);
     expect(screen.getByRole('button', { name: 'chat.retryRequested' })).toBeTruthy();
   });
+
+  it.each([
+    ['en', '../../../../vibe/i18n/en.json'],
+    ['zh', '../../../../vibe/i18n/zh.json'],
+  ] as const)(
+    'renders the %s assistantRecoveryPending notice in ChatPage without leaking machine reason',
+    async (lang, catalogPath) => {
+      const catalog = JSON.parse(
+        readFileSync(new URL(catalogPath, import.meta.url), 'utf8'),
+      ) as { errors: { assistantRecoveryPending: string } };
+      const localized = catalog.errors.assistantRecoveryPending;
+      expect(localized).toBeTruthy();
+
+      await mountChat();
+      const id = `msg-recovery-${lang}`;
+      const failure = {
+        id,
+        session_id: SESSION_ID,
+        author: 'agent',
+        source: 'agent',
+        type: 'notify',
+        text: localized,
+        content: {},
+        metadata: {
+          event: 'backend_failure',
+          backend: 'acp_kimi',
+          turn_id: `${id}-turn`,
+          failure_id: `${id}-turn`,
+        },
+      } as WorkbenchMessage;
+      act(() => mocks.events?.onMessageNew?.(failure));
+
+      const row = document.querySelector(`[data-message-id="${id}"]`);
+      expect(row).not.toBeNull();
+      expect(row?.textContent).toContain(localized);
+      expect(row?.textContent).not.toContain('assistant_recovery_pending');
+      expect(row?.textContent).not.toContain('errors.assistantRecoveryPending');
+      expect(screen.queryByRole('button', { name: 'chat.failureDetails.show' })).toBeNull();
+      expect(screen.queryByRole('button', { name: 'chat.failureNextStep.openModels' })).toBeNull();
+      expect(screen.queryByRole('button', { name: 'chat.failureNextStep.continueOnVibey' })).toBeNull();
+    },
+  );
 
   it('sends without waiting for the route write to land', async () => {
     const patchGate = deferred<unknown>();

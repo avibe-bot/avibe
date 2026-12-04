@@ -96,6 +96,7 @@ _INPUT_TOOLS = frozenset(
         "press_key",
         "hotkey",
         "set_value",
+        "invoke_menu",
     }
 )
 # Window activation is an exact-window mutation, not input: it takes the same
@@ -545,6 +546,8 @@ def _load_snapshot(
             raise RuntimeError("computer-use tool snapshot contains a non-object tool")
         tool = deepcopy(source)
         name = str(tool["name"])
+        if name == "invoke_menu" and _windows_host():
+            continue
         schema = tool.get("inputSchema")
         if not isinstance(schema, dict) or schema.get("type") != "object":
             raise RuntimeError(f"computer-use tool {name!r} has no object input schema")
@@ -568,7 +571,7 @@ def _load_snapshot(
         schema["required"] = [*dict.fromkeys([*required, "session"])]
         tool.pop("outputSchema", None)
         advertised.append(tool)
-    return advertised, accepted_session, approved_names
+    return advertised, accepted_session, frozenset(tool["name"] for tool in advertised)
 
 
 def _bounded_diagnostic(value: Any) -> str | None:
@@ -638,7 +641,9 @@ def _driver_diagnostic_value(value: Any) -> Any:
     return value
 
 
-def _driver_error_params(value: Mapping[str, Any]) -> dict[str, Any]:
+def _driver_error_params(
+    value: Mapping[str, Any], *, tool_name: str | None = None,
+) -> dict[str, Any]:
     structured_params = value.get("params")
     params = dict(structured_params) if isinstance(structured_params, dict) else {}
     for key in ("message", "reason", "detail", "error"):
@@ -652,6 +657,14 @@ def _driver_error_params(value: Mapping[str, Any]) -> dict[str, Any]:
     for key in ("refusal", "reason", "diagnostics", "pid", "window_id", "effect", "status"):
         if key in value:
             params[key] = _driver_diagnostic_value(value[key])
+    if tool_name == "invoke_menu":
+        # Menu navigation/preparation can have effects before a later hop
+        # refuses. Preserve the native attempts and restoration facts without
+        # inferring non-dispatch or applying a new projection to old tools.
+        params = _driver_diagnostic_value(params)
+        for key in ("execution", "restoration"):
+            if key in value:
+                params[key] = _driver_diagnostic_value(value[key])
     exit_code = value.get("exit_code")
     if isinstance(exit_code, int) and not isinstance(exit_code, bool):
         params.setdefault("exit_code", exit_code)
@@ -744,8 +757,11 @@ def _fold_tool_result(
                 or _diagnostic_from_mapping(structured.get("params"))
                 or _diagnostic_from_content(result.get("content"))
             )
-            params = _driver_error_params(structured)
-            if code == "app_dialog_unresolved":
+            params = _driver_error_params(structured, tool_name=tool_name)
+            if code == "app_dialog_unresolved" or (
+                tool_name == "invoke_menu"
+                and code in {"system_menu_unsupported", "menu_source_unproven", "menu_context_changed"}
+            ):
                 raw_detail = _bounded_diagnostic(detail)
                 if raw_detail:
                     params["driver_detail"] = raw_detail
@@ -961,6 +977,19 @@ def _remove_legacy_lease_files(directory: Path) -> None:
 
 
 def _validate_input(tool_name: str, arguments: Mapping[str, Any]) -> None:
+    if tool_name == "invoke_menu":
+        # The native menu contract addresses one exact window, not an element
+        # token or a nested input target. Neither may bypass its observation.
+        pid, window_id = arguments.get("pid"), arguments.get("window_id")
+        if (
+            isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0
+            or isinstance(window_id, bool) or not isinstance(window_id, int) or window_id <= 0
+            or "element_token" in arguments or "target" in arguments
+        ):
+            raise ComputerServerError(
+                "window_target_required",
+                "invoke_menu must provide pid and window_id without another target.",
+            )
     if tool_name == "launch_app":
         if _windows_host():
             _validate_windows_launch_arguments(arguments)
@@ -1283,7 +1312,7 @@ class ComputerUseServer:
                 dispatched=False,
             )
         session = session.strip()
-        if name not in self._tool_names:
+        if name not in self._tool_names or (name == "invoke_menu" and _windows_host()):
             return _error_result("unknown_tool", dispatched=False, tool=name)
         if not isinstance(arguments, dict):
             return _error_result(

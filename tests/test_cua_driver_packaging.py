@@ -11,6 +11,7 @@ import sys
 import tarfile
 
 import pytest
+import yaml
 
 from scripts import desktop_release
 
@@ -111,11 +112,12 @@ def test_windows_documentation_is_utf8_even_under_a_legacy_locale(
     _SCRIPT["verify_windows_built_contract"](tmp_path / "cua-driver.exe")
 
 
-def test_windows_snapshot_keeps_shared_policy_but_not_macos_input_schemas() -> None:
-    manifest = _SCRIPT["load_manifest"]()
+def test_windows_snapshot_keeps_legacy_policy_but_not_macos_input_schemas() -> None:
+    manifest = json.loads(_SCRIPT["SOURCES"].read_text(encoding="utf-8"))
     snapshot = _SCRIPT["load_windows_snapshot"](manifest)
     tools = {tool["name"]: tool for tool in snapshot["tools"]}
     assert len(tools) == 29
+    assert "invoke_menu" not in tools
     assert "delivery_mode" in tools["click"]["inputSchema"]["properties"]
     assert "click_mode" not in tools["click"]["inputSchema"]["properties"]
     assert "path" in tools["launch_app"]["inputSchema"]["properties"]
@@ -258,6 +260,65 @@ def test_managed_policy_matches_the_pinned_tool_snapshot() -> None:
     _SCRIPT["verify_managed_policy_surface"]()
 
 
+def test_platform_policy_sources_add_only_the_macos_menu_command() -> None:
+    """A shared policy would expose the new command on Windows or omit it on Mac."""
+    manifest = json.loads(_SCRIPT["SOURCES"].read_text(encoding="utf-8"))
+    policy_root = _SCRIPT["SOURCES"].parent
+    assert manifest["managed_policy"] == "policy-macos.yaml"
+    assert manifest["driver"]["windows"]["managed_policy"] == "policy.yaml"
+    legacy = policy_root / manifest["driver"]["windows"]["managed_policy"]
+    macos = policy_root / manifest["managed_policy"]
+    legacy_names = yaml.safe_load(legacy.read_text(encoding="utf-8"))["allow"]["tools"]
+    macos_names = yaml.safe_load(macos.read_text(encoding="utf-8"))["allow"]["tools"]
+    assert len(legacy_names) == 29
+    assert "invoke_menu" not in legacy_names
+    assert macos_names == [*legacy_names, "invoke_menu"]
+    # policy.yaml is not an LF-only Git resource; Windows may check it out as
+    # CRLF. Preserve its exact content while accepting checkout line endings.
+    assert hashlib.sha256(legacy.read_text(encoding="utf-8").encode("utf-8")).hexdigest() == (
+        "8960af7f5151efdbf214ab154e47c5231b9683d2f9b9b5c9c6612df1f24e347b"
+    )
+    assert _SCRIPT["digest"](_SCRIPT["WINDOWS_TOOL_SNAPSHOT"]) == (
+        "20bfe2c6c205c22e35465706736704f5f8effbab88a1e79357646f556d9a5cad"
+    )
+
+
+@pytest.mark.parametrize("mutation", ["missing", "duplicate", "macos-command", "macos-source", "missing-source"])
+def test_windows_manifest_consumer_rejects_policy_drift(monkeypatch, tmp_path, mutation):
+    """Validate actual Windows metadata against its policy, not the Mac default."""
+    manifest = json.loads(_SCRIPT["SOURCES"].read_text(encoding="utf-8"))
+    if mutation in {"macos-source", "missing-source"}:
+        manifest["driver"]["windows"]["managed_policy"] = (
+            "policy-macos.yaml" if mutation == "macos-source" else None
+        )
+    else:
+        policy = yaml.safe_load((_SCRIPT["SOURCES"].parent / "policy.yaml").read_text(encoding="utf-8"))
+        names = policy["allow"]["tools"]
+        if mutation == "missing":
+            names.pop()
+        elif mutation == "duplicate":
+            names.append(names[-1])
+        else:
+            names.append("invoke_menu")
+        path = tmp_path / "policy.yaml"
+        path.write_text(yaml.safe_dump(policy), encoding="utf-8")
+        monkeypatch.setitem(_SCRIPT["load_windows_snapshot"].__globals__, "WINDOWS_POLICY", path)
+    with pytest.raises(ValueError, match="policy|Windows Cua Driver source manifest"):
+        _SCRIPT["load_windows_snapshot"](manifest)
+
+
+def test_macos_snapshot_keeps_all_delivered_tool_metadata() -> None:
+    """The new command must not rewrite schemas, risk, annotations or old routing."""
+    snapshot = json.loads(_SCRIPT["TOOL_SNAPSHOT"].read_text(encoding="utf-8"))
+    previous = [tool for tool in snapshot["tools"] if tool["name"] != "invoke_menu"]
+    assert len(previous) == 29
+    canonical = json.dumps(previous, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
+    # Delivered C1/D's complete 29 definitions, normalized only for JSON key order.
+    assert hashlib.sha256(canonical.encode("utf-8")).hexdigest() == (
+        "a238925b25e397a564223b809c7ddeac0ac744f064b03461f3624fc95df185d3"
+    )
+
+
 def test_patched_source_manifest_hash_locks_the_divergence() -> None:
     manifest = _SCRIPT["load_manifest"]()
     driver = manifest["driver"]
@@ -272,7 +333,9 @@ def test_patched_source_manifest_hash_locks_the_divergence() -> None:
         "running launch_app uses kAEReopenApplication ('rapp') without activation; "
         "cold and new-instance launch use 'oapp'; "
         "bounded AX window resolution and unresolved-dialog diagnostics; "
-        "recovery is observation-only and grants no input authorization")
+        "recovery is observation-only and grants no input authorization; "
+        "exact-window one-call macOS invoke_menu with application-branch ownership proof, "
+        "per-hop readiness, desktop-action coordination and desktop-input authorization")
     )
     assert driver["patch"]["upstream_refs"]
     assert driver["patch"]["upgrade_plan"]

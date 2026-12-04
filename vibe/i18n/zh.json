@@ -48,7 +48,8 @@
     "opencodeModelProviderRequired": "请在 Avibe 中选择带供应商的 OpenCode 模型，或配置它的 Model Hub 路由。",
     "sessionBackendBusy": "这个会话在当前后端上还有后台任务在运行，等它结束后再切换。",
     "sessionControllerUnavailable": "暂时连不上 Avibe 服务，请稍后再试。",
-    "sessionContinueAgentUnavailable": "{backend} 现在用不了，这个会话暂时没法切换过去。"
+    "sessionContinueAgentUnavailable": "{backend} 现在用不了，这个会话暂时没法切换过去。",
+    "assistantRecoveryPending": "这个助手暂时无法开始本轮。"
   },
   "status": {
     "backendUnresponsive": "后端无响应",
@@ -1035,6 +1036,9 @@
         "targetBusy": "请求的 Computer Use 目标正忙，请在当前操作完成后重试。",
         "appDialogUnresolved": "能看到这个弹窗，但无法确认操作只会作用于它。请手动处理后再继续。",
         "dockUnsupported": "电脑操作无法控制程序坞。若要移除图标，请手动将它拖出程序坞。",
+        "systemMenuUnsupported": "电脑操作无法通过 App 窗口使用这个系统菜单。请手动选择。",
+        "menuSourceUnproven": "无法确认这个菜单的来源和操作范围。请手动选择。",
+        "menuContextChanged": "菜单或当前窗口已改变。请重新查看目标窗口，再打开菜单。",
         "genericDriverError": "Computer Use driver 返回了错误。",
         "invalidDriverArguments": "Computer Use 参数无效。",
         "observeFirst": "发送输入前，请重新观察精确窗口。",

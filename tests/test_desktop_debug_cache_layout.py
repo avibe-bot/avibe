@@ -126,9 +126,9 @@ def test_desktop_debug_cache_round_trip(tmp_path, monkeypatch, layout, case):
             f'host_limit=550000000 repo_limit=10000000000 budget={reason}')
     assert line in result.stdout.splitlines() and line in (tmp_path / 'summary').read_text().splitlines()
     if case in {'repo full', 'both limits'}:
-        assert not (tmp_path / 'output').exists()
+        assert (tmp_path / 'output').read_text().splitlines() == ['artifact_fits=true']
         return
-    assert (tmp_path / 'output').read_text().splitlines() == ['fits=true']
+    assert (tmp_path / 'output').read_text().splitlines() == ['artifact_fits=true', 'fits=true']
     monkeypatch.chdir(consumer / steps['reuse'].get('working-directory', cwd))
     exec(steps['reuse']['run'], {})
     restored = consumer / 'desktop/target/debug'

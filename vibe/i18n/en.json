@@ -48,7 +48,8 @@
     "opencodeModelProviderRequired": "Select an OpenCode model with a provider in Avibe, or configure its Model Hub route.",
     "sessionBackendBusy": "This session still has background work running on its current backend. Switch after it finishes.",
     "sessionControllerUnavailable": "Avibe's service isn't reachable right now. Try again in a moment.",
-    "sessionContinueAgentUnavailable": "{backend} isn't available right now, so this session can't switch to it."
+    "sessionContinueAgentUnavailable": "{backend} isn't available right now, so this session can't switch to it.",
+    "assistantRecoveryPending": "This assistant can't start this turn right now."
   },
   "status": {
     "backendUnresponsive": "backend not responding",
@@ -1035,6 +1036,9 @@
         "targetBusy": "The requested Computer Use target is busy. Try again after the operation finishes.",
         "appDialogUnresolved": "This dialog is visible, but Computer Use can't confirm that input would reach only this window. Handle it manually, then continue.",
         "dockUnsupported": "Computer Use cannot control the Dock. To remove an icon, drag it out of the Dock manually.",
+        "systemMenuUnsupported": "Computer Use can't use this system menu through an app window. Select it manually.",
+        "menuSourceUnproven": "Could not confirm this menu's source and target. Select the menu item manually.",
+        "menuContextChanged": "The menu or focused window has changed. Observe the target window again, then reopen the menu.",
         "genericDriverError": "The Computer Use driver returned an error.",
         "invalidDriverArguments": "The Computer Use arguments are invalid.",
         "observeFirst": "Observe the exact window again before sending input.",
