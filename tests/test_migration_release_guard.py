@@ -1533,15 +1533,28 @@ def test_batched_git_history_reads_fail_closed_on_malformed_or_missing_objects(m
 
     oid = "a" * 40
     oid_b = "b" * 40
+    root_oid = "d" * 40
+    unreadable_storage_oid = "e" * 40
 
     def fake_run(cmd, **kwargs):
         if cmd[:2] == ["git", "cat-file"] and cmd[2].startswith("--batch-check="):
+            inp = kwargs.get("input", "")
+            if "^{tree}" in inp:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=f"{root_oid} tree\n{root_oid} tree\n",
+                    stderr="",
+                )
             return subprocess.CompletedProcess(
                 cmd,
                 0,
                 stdout=f"{oid} tree\nv0.0.1^{{}}:storage/alembic/versions missing\nv0.0.2^{{}}:storage/alembic/versions ambiguous\n",
                 stderr="",
             )
+        if cmd[:2] == ["git", "rev-parse"]:
+            # Genuinely absent storage tree for pre-storage tags.
+            return subprocess.CompletedProcess(cmd, 128, stdout="", stderr="")
         raise AssertionError(f"unexpected command: {cmd}")
 
     monkeypatch.setattr(guard.subprocess, "run", fake_run)
@@ -1550,6 +1563,25 @@ def test_batched_git_history_reads_fail_closed_on_malformed_or_missing_objects(m
         "v0.0.1": None,
         "v0.0.2": None,
     }
+
+    # Unreadable existing ancestor tree (present in parent tree, missing in object DB) must raise MigrationGuardError.
+    def fake_unreadable_ancestor(cmd, **kwargs):
+        if cmd[:2] == ["git", "cat-file"] and cmd[2].startswith("--batch-check="):
+            inp = kwargs.get("input", "")
+            if "^{tree}" in inp:
+                return subprocess.CompletedProcess(cmd, 0, stdout=f"{root_oid} tree\n", stderr="")
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="v0.0.1^{}:storage/alembic/versions missing\n", stderr=""
+            )
+        if cmd[:2] == ["git", "rev-parse"] and cmd[-1] == "v0.0.1^{}:storage":
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{unreadable_storage_oid}\n", stderr="")
+        if cmd == ["git", "cat-file", "-e", unreadable_storage_oid]:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="fatal: unable to read object")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    monkeypatch.setattr(guard.subprocess, "run", fake_unreadable_ancestor)
+    with pytest.raises(guard.MigrationGuardError, match="unreadable"):
+        guard._tree_ids_at(["v0.0.1"], guard.VERSIONS_PATH)
 
     # Unexpected line count or corrupted output must fail closed rather than silently dropping tags.
     monkeypatch.setattr(
@@ -1585,6 +1617,18 @@ def test_batched_git_history_reads_fail_closed_on_malformed_or_missing_objects(m
     assert first == second == {oid_b: 'revision = "r1"\ndown_revision = None\n'}
     assert len(calls) == 1
 
+    # released_sources ignores non-UTF-8 non-.py entries before decoding filenames.
+    raw_ls_tree = (
+        f"100644 blob {oid_b}\t".encode("ascii") + b"notes-\xff.txt\x00"
+        + f"100644 blob {oid_b}\t0001_init.py\x00".encode("ascii")
+    )
+    monkeypatch.setattr(
+        guard.subprocess,
+        "run",
+        lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 0, stdout=raw_ls_tree, stderr=b""),
+    )
+    assert guard.released_sources("v0.0.1") == {"0001_init.py": 'revision = "r1"\ndown_revision = None\n'}
+
     oid_c = "c" * 40
     monkeypatch.setattr(
         guard.subprocess,
@@ -1603,3 +1647,11 @@ def test_batched_git_history_reads_fail_closed_on_malformed_or_missing_objects(m
     assert guard.declared_graph_fields(source)["revision"] == "20260101_0001"
     with pytest.raises(SyntaxError):
         guard.declared_graph_fields("def broken(:\n")
+
+    # Worker env/argument validation fails closed on invalid values.
+    for invalid in ("0", "-2", "not-an-int"):
+        monkeypatch.setenv(guard.MIGRATION_GUARD_WORKERS_ENV, invalid)
+        with pytest.raises(guard.MigrationGuardError):
+            guard._resolve_upgrade_workers(None)
+    monkeypatch.setenv(guard.MIGRATION_GUARD_WORKERS_ENV, "2")
+    assert guard._resolve_upgrade_workers(None) == 2

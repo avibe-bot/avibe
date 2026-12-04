@@ -62,6 +62,7 @@ import functools
 import hashlib
 import itertools
 import json
+import multiprocessing
 import os
 import re
 import sqlite3
@@ -71,12 +72,14 @@ import sys
 import tempfile
 from collections import defaultdict, deque
 from collections.abc import Iterable, Sequence
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+_DEFAULT_REPO_ROOT = REPO_ROOT
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -189,16 +192,18 @@ def tree_at(tag: str, path: str) -> str | None:
     return result.stdout.strip() or None
 
 
-def _tree_ids_at(tags: Sequence[str], path: str) -> dict[str, str | None]:
-    """Batch ``tree_at(tag, path)`` across ``tags`` with one ``git cat-file`` process."""
-    if not tags:
-        return {}
-    if any("\n" in tag or "\r" in tag for tag in tags) or "\n" in path or "\r" in path:
-        return {tag: tree_at(tag, path) for tag in tags}
-    queries = "".join(f"{tag}^{{}}:{path}\n" for tag in tags)
+def _path_prefixes(path: str) -> list[str]:
+    parts = [part for part in path.split("/") if part]
+    return ["/".join(parts[: index + 1]) for index in range(len(parts))]
+
+
+def _batch_check_specs(specs: Sequence[str]) -> list[tuple[str | None, str | None, str]]:
+    """Run one ``git cat-file --batch-check`` and return ``(oid, kind, raw_line)`` per spec."""
+    if not specs:
+        return []
     result = subprocess.run(
         ["git", "cat-file", "--batch-check=%(objectname) %(objecttype)"],
-        input=queries,
+        input="".join(f"{spec}\n" for spec in specs),
         capture_output=True,
         text=True,
         check=False,
@@ -207,21 +212,66 @@ def _tree_ids_at(tags: Sequence[str], path: str) -> dict[str, str | None]:
     if result.returncode != 0:
         raise MigrationGuardError(f"git cat-file --batch-check failed: {result.stderr.strip()}")
     lines = result.stdout.splitlines()
-    if len(lines) != len(tags):
+    if len(lines) != len(specs):
         raise MigrationGuardError(
-            f"git cat-file --batch-check returned {len(lines)} line(s) for {len(tags)} tag(s)"
+            f"git cat-file --batch-check returned {len(lines)} line(s) for {len(specs)} spec(s)"
         )
-    resolved: dict[str, str | None] = {}
-    for tag, line in zip(tags, lines):
+    parsed: list[tuple[str | None, str | None, str]] = []
+    for spec, line in zip(specs, lines):
         oid, sep, kind = line.partition(" ")
         if sep and kind in _GIT_OBJECT_TYPES and _GIT_OBJECT_ID.match(oid):
-            resolved[tag] = oid
+            parsed.append((oid, kind, line))
         elif line.endswith((" missing", " ambiguous")):
-            resolved[tag] = None
+            parsed.append((None, None, line))
         else:
             raise MigrationGuardError(
-                f"git cat-file --batch-check returned unexpected output for {tag!r}:{path!r}: {line!r}"
+                f"git cat-file --batch-check returned unexpected output for {spec!r}: {line!r}"
             )
+    return parsed
+
+
+def _verify_absent_path(tag: str, path: str) -> str | None:
+    """Confirm ``path`` is genuinely absent in ``tag``, failing closed if any ancestor/leaf object is unreadable."""
+    for prefix in _path_prefixes(path):
+        oid = tree_at(tag, prefix)
+        if oid is None:
+            return None
+        exists = subprocess.run(
+            ["git", "cat-file", "-e", oid],
+            capture_output=True,
+            check=False,
+            cwd=REPO_ROOT,
+        )
+        if exists.returncode != 0:
+            raise MigrationGuardError(
+                f"{tag}:{prefix} resolved to {oid}, but the git object is unreadable"
+            )
+        if prefix == path:
+            return oid
+    return None
+
+
+def _tree_ids_at(tags: Sequence[str], path: str) -> dict[str, str | None]:
+    """Batch ``tree_at(tag, path)`` across ``tags`` with one ``git cat-file`` process."""
+    if not tags:
+        return {}
+    if any("\n" in tag or "\r" in tag for tag in tags) or "\n" in path or "\r" in path:
+        return {tag: tree_at(tag, path) for tag in tags}
+    specs = [f"{tag}^{{}}:{path}" for tag in tags]
+    results = _batch_check_specs(specs)
+    resolved: dict[str, str | None] = {}
+    negative_tags: list[str] = []
+    for tag, (oid, _kind, _line) in zip(tags, results):
+        if oid is not None:
+            resolved[tag] = oid
+        else:
+            negative_tags.append(tag)
+    if negative_tags:
+        root_results = _batch_check_specs([f"{tag}^{{tree}}" for tag in negative_tags])
+        for tag, (root_oid, _kind, line) in zip(negative_tags, root_results):
+            if root_oid is None:
+                raise MigrationGuardError(f"release tag {tag!r} root tree is unreadable: {line!r}")
+            resolved[tag] = _verify_absent_path(tag, path)
     return resolved
 
 
@@ -386,9 +436,9 @@ def released_sources(tag: str) -> dict[str, str]:
         meta, sep, raw_name = record.partition(b"\t")
         if not sep:
             raise MigrationGuardError(f"unexpected git ls-tree record for {tag}:{VERSIONS_PATH}")
-        name = raw_name.decode("utf-8")
-        if not name.endswith(".py"):
+        if not raw_name.endswith(b".py"):
             continue
+        name = os.fsdecode(raw_name)
         meta_parts = meta.decode("ascii").split(" ")
         if len(meta_parts) != 3:
             raise MigrationGuardError(f"unexpected git ls-tree metadata for {tag}:{VERSIONS_PATH}/{name}")
@@ -2095,7 +2145,38 @@ def schema_gap_after_upgrade(tag: str) -> tuple[str | None, dict[str, str], dict
         return gap, short, refused
 
 
-def unrepairable_releases() -> tuple[dict[str, list[str]], dict[str, str]]:
+_ORIGINAL_SCHEMA_GAP_AFTER_UPGRADE = schema_gap_after_upgrade
+MIGRATION_GUARD_WORKERS_ENV = "AVIBE_MIGRATION_GUARD_WORKERS"
+
+
+def _resolve_upgrade_workers(workers: int | None) -> int:
+    if workers is None:
+        raw = os.environ.get(MIGRATION_GUARD_WORKERS_ENV, "").strip()
+        if not raw:
+            return 1
+        try:
+            workers = int(raw)
+        except ValueError as exc:
+            raise MigrationGuardError(
+                f"{MIGRATION_GUARD_WORKERS_ENV} must be a positive integer, got {raw!r}"
+            ) from exc
+    if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
+        raise MigrationGuardError(f"workers must be a positive integer, got {workers!r}")
+    return workers
+
+
+def _evaluate_release_upgrade(tag: str) -> tuple[str, list[str], dict[str, str]]:
+    try:
+        gap, short, declined = schema_gap_after_upgrade(tag)
+    except Exception as exc:  # noqa: BLE001 - however the upgrade fails, the verdict is the same
+        first_line = str(exc).splitlines()[0] if str(exc) else ""
+        return tag, [f"upgrade aborted with {type(exc).__name__}: {first_line}"], {}
+    reasons = [] if gap is None else [f"upgrade left the database not ready: {gap}"]
+    reasons += [f"could not seed {table}: {objection}" for table, objection in sorted(short.items())]
+    return tag, reasons, declined
+
+
+def unrepairable_releases(workers: int | None = None) -> tuple[dict[str, list[str]], dict[str, str]]:
     """``({tag: reasons}, refused)`` for every release today's graph runs over real rows.
 
     A limit in the seeding is one of the reasons, not a footnote beside them. The property is
@@ -2108,24 +2189,33 @@ def unrepairable_releases() -> tuple[dict[str, list[str]], dict[str, str]]:
     two rows share and SQLite's reason for each -- and calling it a failure would leave the
     guard permanently red over primary keys, which is the same as not having one.
     """
+    worker_count = _resolve_upgrade_workers(workers)
+    tags = released_graphs()
+    if (
+        worker_count > 1
+        and len(tags) > 1
+        and schema_gap_after_upgrade is _ORIGINAL_SCHEMA_GAP_AFTER_UPGRADE
+        and REPO_ROOT == _DEFAULT_REPO_ROOT
+    ):
+        with ProcessPoolExecutor(
+            max_workers=min(worker_count, len(tags)),
+            mp_context=multiprocessing.get_context("spawn"),
+        ) as pool:
+            outcomes = list(pool.map(_evaluate_release_upgrade, tags))
+    else:
+        outcomes = [_evaluate_release_upgrade(tag) for tag in tags]
+
     failures: dict[str, list[str]] = {}
     refused: dict[str, str] = {}
-    for tag in released_graphs():
-        try:
-            gap, short, declined = schema_gap_after_upgrade(tag)
-        except Exception as exc:  # noqa: BLE001 - however the upgrade fails, the verdict is the same
-            failures[tag] = [f"upgrade aborted with {type(exc).__name__}: {str(exc).splitlines()[0]}"]
-        else:
-            refused.update(declined)
-            reasons = [] if gap is None else [f"upgrade left the database not ready: {gap}"]
-            reasons += [f"could not seed {table}: {objection}" for table, objection in sorted(short.items())]
-            if reasons:
-                failures[tag] = reasons
+    for tag, reasons, declined in outcomes:
+        refused.update(declined)
+        if reasons:
+            failures[tag] = reasons
     return failures, refused
 
 
 def collect_problems(
-    baseline: str | None = None, *, include_upgrade: bool = True
+    baseline: str | None = None, *, include_upgrade: bool = True, workers: int | None = None
 ) -> tuple[str, list[str], dict[str, str]]:
     """``(baseline, problems, refused)`` -- every property checked, every violation reported at once.
 
@@ -2169,7 +2259,7 @@ def collect_problems(
     problems.extend(migration_compatibility_problems())
 
     if include_upgrade:
-        failures, refused = unrepairable_releases()
+        failures, refused = unrepairable_releases() if workers is None else unrepairable_releases(workers=workers)
         for tag, reasons in sorted(failures.items(), key=lambda item: version_key(item[0])):
             problems.extend(f"{tag}: {reason}" for reason in reasons)
 
@@ -2187,13 +2277,21 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="skip per-release upgrade evidence while retaining metadata and attestation checks",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="number of isolated worker processes for per-release upgrade checks (default: 1 or AVIBE_MIGRATION_GUARD_WORKERS)",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
-        baseline, problems, refused = collect_problems(args.baseline, include_upgrade=not args.skip_upgrade)
+        baseline, problems, refused = collect_problems(
+            args.baseline, include_upgrade=not args.skip_upgrade, workers=args.workers
+        )
     except MigrationGuardError as exc:
         print(f"migration release guard could not run: {exc}", file=sys.stderr)
         return 2

@@ -2084,7 +2084,17 @@ def test_migration_release_guard_lanes_cover_exact_suite_and_fail_closed(tmp_pat
     assert len(flattened) == len(expected_targets)
     assert set(flattened) == expected_targets
 
-    # Passing concurrent lanes succeed and keep distinct per-lane JUnit XML files.
+    # Passing concurrent lanes succeed and emit distinct per-lane JUnit XML files when AVIBE_CI_JUNIT_DIR is set.
+    junit_dir = tmp_path / "junit"
+    (tmp_path / "conftest.py").write_text(
+        "import os, time\n"
+        "def pytest_configure(config):\n"
+        "    d = os.environ.get('AVIBE_CI_JUNIT_DIR')\n"
+        "    if d:\n"
+        "        os.makedirs(d, exist_ok=True)\n"
+        "        config.option.xmlpath = os.path.join(d, f'{os.getpid()}-{time.monotonic_ns()}.xml')\n",
+        encoding="utf-8",
+    )
     t_pass_a = tmp_path / "test_pass_a.py"
     t_pass_b = tmp_path / "test_pass_b.py"
     t_skip = tmp_path / "test_skip.py"
@@ -2102,13 +2112,18 @@ def test_migration_release_guard_lanes_cover_exact_suite_and_fail_closed(tmp_pat
     ok = subprocess.run(
         [sys.executable, launcher, "--lane", str(t_pass_a), "--lane", str(t_pass_b)],
         cwd=tmp_path,
-        env=base_env,
+        env={**base_env, "AVIBE_CI_JUNIT_DIR": str(junit_dir)},
         capture_output=True,
         text=True,
         timeout=30,
     )
     assert ok.returncode == 0, ok.stdout + ok.stderr
     assert "[lane 0]" in ok.stdout and "[lane 1]" in ok.stdout
+    assert len(list(junit_dir.glob("*.xml"))) == 2
+
+    # ANSI-colored pytest summaries still parse accurately.
+    assert guard_lanes._lane_failure_reason(0, "\x1b[32m1 passed\x1b[0m in 0.10s") is None
+    assert guard_lanes._lane_failure_reason(0, "\x1b[33m1 skipped\x1b[0m in 0.10s") is not None
 
     # Any skipped test fails closed even when another lane passes.
     skipped = subprocess.run(
@@ -2154,3 +2169,50 @@ def test_migration_release_guard_lanes_cover_exact_suite_and_fail_closed(tmp_pat
         timeout=30,
     )
     assert dup.returncode == 2
+
+    # SIGTERM cancellation forwards to owned lane process groups, including grandchildren.
+    if os.name == "posix":
+        import signal
+        import time
+
+        pid_file = tmp_path / "grandchild.pid"
+        t_nested = tmp_path / "test_nested.py"
+        t_nested.write_text(
+            "import subprocess, sys\n"
+            f"def test_spawn():\n"
+            f"    p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            f"    open({str(pid_file)!r}, 'w').write(str(p.pid))\n"
+            "    p.wait()\n",
+            encoding="utf-8",
+        )
+        proc = subprocess.Popen(
+            [sys.executable, launcher, "--lane", str(t_nested)],
+            cwd=tmp_path,
+            env=base_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 15.0
+            while not pid_file.exists() or not pid_file.read_text(encoding="utf-8").strip():
+                assert proc.poll() is None and time.monotonic() < deadline
+                time.sleep(0.05)
+            grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            proc.send_signal(signal.SIGTERM)
+            assert proc.wait(timeout=15) != 0
+            # Confirm the grandchild in the lane's process group was terminated too.
+            gone_deadline = time.monotonic() + 5.0
+            while time.monotonic() < gone_deadline:
+                try:
+                    os.kill(grandchild_pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+            else:
+                os.kill(grandchild_pid, signal.SIGKILL)
+                pytest.fail(f"grandchild PID {grandchild_pid} survived launcher SIGTERM")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)

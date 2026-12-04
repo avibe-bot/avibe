@@ -906,6 +906,10 @@ jobs:
         run: uv pip install --system --only-binary lxml -e . --group dev
 
       - name: Guard the migration graph against every released version
+        env:
+          # Lane 0 owns the 69-graph sweep; two isolated workers balance it against the
+          # three device release-compat lanes on the 4-vCPU hosted runner.
+          AVIBE_MIGRATION_GUARD_WORKERS: "2"
         run: |
           # The release-history properties skip themselves when no tags are reachable so
           # the sharded unit job stays green on its shallow checkout. This job supplies

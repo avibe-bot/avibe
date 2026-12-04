@@ -14,9 +14,9 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
 import time
+from zipfile import ZipFile
 
 import pytest
 
@@ -63,20 +63,18 @@ def source(revision, dest, *extra_paths, required_sha=None, product_only=False):
     cached = _SOURCE_ARCHIVE_CACHE.get(cache_key)
     if cached is None or not cached.is_dir():
         raw = subprocess.run(
-            [git, 'archive', '--format=tar', commit_sha, *archive_paths],
+            [git, 'archive', '--format=zip', commit_sha, *archive_paths],
             cwd=ROOT,
             capture_output=True,
             check=True,
         ).stdout
         staging = Path(tempfile.mkdtemp(dir=_source_cache_dir()))
-        with tarfile.open(fileobj=io.BytesIO(raw), mode='r:') as bundle:
-            if hasattr(tarfile, 'tar_filter'):
-                bundle.extractall(staging, filter='tar')
-            else:
-                bundle.extractall(staging)
+        # Preserve ZipFile extraction semantics so archived symlinks remain regular text files inside dest.
+        with ZipFile(io.BytesIO(raw)) as bundle:
+            bundle.extractall(staging)
         _SOURCE_ARCHIVE_CACHE[cache_key] = staging
         cached = staging
-    shutil.copytree(cached, dest, symlinks=True, dirs_exist_ok=True)
+    shutil.copytree(cached, dest, dirs_exist_ok=True)
     return dest
 
 
