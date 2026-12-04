@@ -177,10 +177,8 @@ def _probe_current_sqlite_state(db_path: Path | None, *, previously_ensured: boo
     snapshot. This does not extend that snapshot to the caller's later operation;
     the existing process-lifetime ensure contract is unchanged.
     """
-    from storage.device_cutover import MAIN_TABLES, PHASE_KEY, PREFIX
     from storage.resource_access_service import LEGACY_DEFERRED_CONTEXT_MIGRATION_KEY
 
-    sealed_names = tuple(PREFIX + name for name in MAIN_TABLES)
     try:
         target_db = resolve_sqlite_path(db_path)
         with closing(sqlite3.connect(f"{target_db.as_uri()}?mode=ro", uri=True, timeout=0)) as conn:
@@ -192,14 +190,11 @@ def _probe_current_sqlite_state(db_path: Path | None, *, previously_ensured: boo
                 "(SELECT value_json FROM state_meta WHERE key = ?), "
                 "(SELECT value_json FROM state_meta WHERE key = ?), "
                 "(SELECT value_json FROM state_meta WHERE key = ?), "
-                "(SELECT value_json FROM state_meta WHERE key = ?), "
-                "EXISTS(SELECT 1 FROM state_meta WHERE key=?), "
-                f"EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN ({','.join('?' for _ in sealed_names)})) "
+                "(SELECT value_json FROM state_meta WHERE key = ?) "
                 "FROM alembic_version LIMIT 2"
             )
             parameters = (JSON_IMPORT_MARKER, BACKGROUND_IMPORT_MARKER, LEGACY_DEFERRED_CONTEXT_MIGRATION_KEY,
-                          PROVISION_EXPIRY_MARKER, COMPATIBILITY_EPOCH_KEY, 'storage.epoch3_backup_skipped',
-                          PHASE_KEY, *sealed_names)
+                          PROVISION_EXPIRY_MARKER, COMPATIBILITY_EPOCH_KEY, 'storage.epoch3_backup_skipped')
             rows = conn.execute(query, parameters).fetchall()
             if len(rows) != 1:
                 return False
@@ -209,9 +204,6 @@ def _probe_current_sqlite_state(db_path: Path | None, *, previously_ensured: boo
             boundary_epoch = cut_epoch(cut) if cut is not None else None
             stamp, epoch = rows[0][0], parse_compatibility_epoch(rows[0][5])
             require_supported_compatibility_epoch(epoch)
-            post_cut = boundary_epoch is not None and epoch >= boundary_epoch
-            if not post_cut and (rows[0][7] or rows[0][8]):
-                return False
             if cut is not None and stamp == cut.down_revision and epoch == boundary_epoch - 1:
                 # A memo for this predecessor must not short-circuit a later
                 # service-owned migration in the same interpreter.
@@ -221,17 +213,6 @@ def _probe_current_sqlite_state(db_path: Path | None, *, previously_ensured: boo
                     return False
             elif stamp != _installed_schema_revision() or epoch != _installed_schema_epoch():
                 return False
-            elif post_cut:
-                # Validate receipt and file evidence in one physical snapshot;
-                # this transaction makes no migrating/creating store open.
-                from storage.device_cutover import require_completed_main
-                conn.execute('BEGIN')
-                # The ordinary predecessor keeps its single, autocommit SELECT.
-                # Only paired-main evidence needs multiple reads; bind every
-                # receipt used by this fast path to that same physical snapshot.
-                if conn.execute(query, parameters).fetchall() != rows:
-                    return False
-                require_completed_main(conn)
             if stamp == '20261114_0089':
                 _epoch3_omission_recorded(rows[0][6])
             # Import repair already completed in this process on this inode.

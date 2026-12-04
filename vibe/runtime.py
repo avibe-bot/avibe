@@ -18,6 +18,7 @@ import urllib.error
 import urllib.request
 import uuid
 from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -571,6 +572,15 @@ def _write_service_instance_lock_record(lock_file, phase: str) -> None:
         logger.debug("Failed to fsync service instance lock", exc_info=True)
 
 
+_PREPARING_SERVICE_REGISTRY = ContextVar('preparing_service_registry', default=None)
+
+
+def service_preparation_owns(path: Path) -> bool:
+    """An offline opener or a running page cannot migrate under an older live service."""
+    prepared = _PREPARING_SERVICE_REGISTRY.get()
+    return prepared is not None and prepared == path.resolve() and current_process_owns_service_instance()
+
+
 @contextmanager
 def service_database_preparation():
     """Expose backup/migration/validation on the existing, process-owned record.
@@ -583,9 +593,11 @@ def service_database_preparation():
     owned = current_process_owns_service_instance()
     if owned:
         _write_service_instance_lock_record(_SERVICE_INSTANCE_LOCK_HANDLE, SERVICE_PHASE_MIGRATING)
+    token = _PREPARING_SERVICE_REGISTRY.set(paths.get_sqlite_state_path().resolve() if owned else None)
     try:
         yield
     finally:
+        _PREPARING_SERVICE_REGISTRY.reset(token)
         if owned and current_process_owns_service_instance():
             _write_service_instance_lock_record(_SERVICE_INSTANCE_LOCK_HANDLE, SERVICE_PHASE_STARTING)
 

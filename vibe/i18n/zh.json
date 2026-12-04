@@ -3,6 +3,8 @@
     "chatOnly": "我在这里可以陪你聊、提供建议。要实际办事，请到已登录的 Avibe 网页发送具体任务。",
     "pluginMissing": "此 Avibe 环境尚未安装可选的 avibe-device 插件。",
     "restartToLink": "重启一次 Avibe，就能连接手机了。",
+    "storageWaiting": "重启一次 Avibe，手机相关的功能就会恢复。",
+    "storageUnusable": "这个 Avibe 上的设备数据用不了了。清空后重新连接手机即可。",
     "expired": "设备语音请求已过期。",
     "localOnly": "设备语音需要通过本机宿主使用。",
     "invalidRequest": "设备语音请求无效。",

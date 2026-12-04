@@ -499,7 +499,9 @@ def run_migrations(
     binding = _migration_binding(original, cfg)
     target_db = binding.path if binding is not None else resolve_sqlite_path(original)
     guard_source_checkout_default_state_migration(target_db)
-    with MigrationFileLock(migration_lock_path_for(target_db), timeout_seconds=None):
+    # The optional empty move must yield to ordinary database work. Ordinary
+    # repair retains the unbounded lock it owns for migration and validation.
+    with MigrationFileLock(migration_lock_path_for(target_db), timeout_seconds=0 if move_empty else None):
         with _MIGRATION_LOCK:
             return _run_migrations_locked(
                 target_db,
@@ -743,7 +745,7 @@ def preflight_database(
             if cut is not None and epoch is not None and current_revisions != target_revisions:
                 from storage.device_migration_target import cut_epoch
                 if epoch >= cut_epoch(cut):
-                    # target() already verified the pair before admitting a successor.
+                    # The committed main stamp owns migration selection; no Health opener here.
                     backup_omitted = True
             installed_revisions = {item.revision for item in script.walk_revisions()}
             unknown = current_revisions - installed_revisions
@@ -881,9 +883,13 @@ def _compatible_schema_problem(conn: sqlite3.Connection, *, script: ScriptDirect
     for table in metadata.tables.values():
         name = table.name
         if cut and name in MAIN_TABLES:
-            if name in tables:
-                return f'cut registry contains released table {name}'
             name = PREFIX + name
+        if table.name in MAIN_TABLES:
+            # The version/epoch fence still applies. A damaged optional
+            # namespace is diagnosed by the move; no general query uses it.
+            from core.device_channel_release import SHIPS_V1
+            if SHIPS_V1:
+                continue
         if name not in tables:
             return f"compatible schema is missing table {name}"
         columns = {row[1]: row for row in conn.execute(f'PRAGMA table_info("{name}")')}

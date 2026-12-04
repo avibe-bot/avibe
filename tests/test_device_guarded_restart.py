@@ -18,6 +18,70 @@ from vibe import cli, device_cutover_handoff as handoff, restart_supervisor as s
 
 
 @pytest.mark.no_sqlite_template
+def test_restart_reaches_ready_when_an_old_worker_becomes_unidentifiable_after_stop(tmp_path, monkeypatch, released_device_data):
+    """Stopping must commit the job to starting a replacement, not to another device census."""
+    import main
+    import time
+    from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
+
+    released_device_data(kind='alarm')
+    config = V2Config.default()
+    config.save()
+    registry = paths.get_sqlite_state_path()
+    assert registry.resolve().is_relative_to(tmp_path.resolve())
+    tree = tmp_path / 'old-worker'
+    prior_install(tree)
+    entry = tree / 'main.py'
+    entry.write_text('import sys\nprint("ready", flush=True)\nsys.stdin.readline()\n')
+    env = {k: os.environ[k] for k in ('HOME', 'PATH', 'SYSTEMROOT', 'TMPDIR', 'AVIBE_HOME') if k in os.environ}
+    with subprocess.Popen([sys.executable, '-B', str(entry)], cwd=tree, env=env,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as worker:
+        try:
+            assert worker.stdout.readline().strip() == 'ready'
+            monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid(), worker.pid])
+            birth = runtime.process_start_token(worker.pid)
+            assert birth
+            gen = handoff.processes.Generation(worker.pid, birth, 'service')
+            # The released service has a known, retiring worker. Its birth can
+            # no longer be read after the stop. No host process is signalled.
+            monkeypatch.setattr(handoff, 'stopped_generations', lambda: {gen}, raising=False)
+            monkeypatch.setattr(supervisor, '_carry_desktop_identity', lambda: 'fixture')
+            monkeypatch.setattr(supervisor, 'desktop_caller_provenance', frozenset)
+            monkeypatch.setattr(runtime, 'desktop_provenance_refusal', lambda **_: None)
+            events = []
+            def stop(**_):
+                events.append('stop')
+                original = runtime.process_start_token
+                monkeypatch.setattr(runtime, 'process_start_token', lambda pid: None if pid == worker.pid else original(pid))
+                entry.unlink()
+                return True, {}, 0, None, True, 0
+            def start(**_):
+                events.append('start')
+                before = time.monotonic()
+                with main._shipping_preparation() as prepare:
+                    prepare(config)
+                assert time.monotonic() - before <= 10
+                assert not getattr(prepare, 'device_staged_generation', None)
+                runtime.mark_service_instance_started()
+                return supervisor.StartedRuntime(os.getpid(), None)
+            monkeypatch.setattr(supervisor, '_stop_runtime_for_restart', stop)
+            monkeypatch.setattr(supervisor, '_start_runtime_processes', start)
+            result = supervisor._run_restart_job(job_id='after-stop', delay_seconds=0, vibe_path=None,
+                                                 trigger='cli', scope='service')
+            assert (events, result) == (['stop', 'start'], 0)
+            assert runtime.service_instance_started(os.getpid())
+            with closing(SQLiteSessionsService(registry)) as sessions:
+                assert sessions.classify_reserved_agent_session('missing') == RESERVATION_ABSENT
+            with closing(sqlite3.connect(registry.as_uri() + '?mode=ro', uri=True)) as db:
+                assert db.execute('SELECT operation_id FROM system_schedule_operations').fetchall() == [('guarded-alarm',)]
+            assert worker.poll() is None
+        finally:
+            worker.stdin.close()
+            if runtime.current_process_owns_service_instance():
+                runtime.release_service_instance_lock()
+
+
+@pytest.mark.no_sqlite_template
 @pytest.mark.parametrize('alarm', [False, True], ids=['empty', 'one-released-alarm'])
 @pytest.mark.parametrize('prepare_candidate,stamp', [(False, '20261130_0104'), (True, '20261201_0106')], ids=['direct-3.2.10', 'parent'])
 def test_restart_with_visible_unknown_only_waits_when_device_move_is_owed(tmp_path, monkeypatch, capsys, alarm, prepare_candidate, stamp):

@@ -75,6 +75,7 @@ def serving_prepared_origin(monkeypatch, prepare):
     """Serve exactly the service preparation that the launcher completed, including deferral."""
     with ExitStack() as stack:
         controller = _build_controller_double()
+        controller.device_storage = getattr(prepare, 'device_storage', None)
         controller.device_staged_generation = getattr(prepare, 'device_staged_generation', None)
         if os.name != 'nt':
             # Isolate IPC and keep the pathname below sockaddr_un's limit.

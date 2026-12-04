@@ -96,9 +96,12 @@ def _phase(db):
     _require(row and isinstance(row[0], str))
     record = json.loads(row[0])
     _require(isinstance(record, dict) and isinstance(record.get('cut'), str)
-             and re.fullmatch('[a-f0-9]{32}', record['cut'])
-             and 'file' in record and (record['file'] is None or record['file'] is True)
-             and record.get('phase') in ('main', 'sealed', 'paired'))
+             and re.fullmatch('[a-f0-9]{32}', record['cut']))
+    if record.get('phase') == 'uninspected':
+        _require(set(record) == {'cut', 'phase'})
+    else:
+        _require('file' in record and (record['file'] is None or record['file'] is True)
+                 and record.get('phase') in ('main', 'sealed', 'paired'))
     return record
 
 
@@ -723,7 +726,7 @@ def _live_pin(reg, record, old):
     return tuple(pin)
 
 
-def completed_start_private_available(registry: sqlite3.Connection) -> bool:
+def completed_start_private_available(registry: sqlite3.Connection, *, cached=None, verified=None) -> bool:
     """Start diagnostic, never a private handle or permission to erase or serve.
 
     The expected digest in main does not verify the bytes. Check a present
@@ -747,9 +750,34 @@ def completed_start_private_available(registry: sqlite3.Connection) -> bool:
                 # an original populated store or intact empty layout cannot.
                 _require(record['file'] is None and _absent(old, record['cut'], install=False) is not None)
             return False
-        _baseline_contents(record, baseline, check_bytes=True)
+        # Cache immutable proof verification, never the live-file check. Include
+        # directory membership/permissions and each file's physical change
+        # identity. Windows without a trustworthy change clock simply rehashes.
+        def fingerprint():
+            if os.name == 'nt':
+                return None
+            with os.scandir(baseline) as entries:
+                names = []
+                for entry in entries:
+                    names.append(entry.name)
+                    _require(len(names) <= 3)
+            expected = ['main.sqlite3', 'manifest'] + (['private.sqlite3'] if record['file'] else [])
+            _require(sorted(names) == sorted(expected))
+            ids = []
+            for path in (baseline, *(baseline / n for n in expected)):
+                st = path.lstat()
+                ids.append([st.st_dev, st.st_ino, st.st_nlink, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns])
+            return [record['manifest'], ids]
+
+        before = fingerprint() if verified is not None else None
+        _baseline_contents(record, baseline, check_bytes=before is None or cached != before)
+        if before is not None and verified is not None:
+            _require(before == fingerprint())
+            verified.append(before)
         try:
             _live_pin(db, record, old)
+        except CutoverBusy:
+            raise
         except (FileNotFoundError, CutoverNotReady):
             return False
         return True
@@ -791,6 +819,20 @@ def verify_sealed_source(*, guard: CutoverAdmissionGuard) -> SealedSource:
         pair = path.parent / ('baseline-' + cut)
         with _constructor(path):
             guard.require_live()
+            if record['phase'] == 'uninspected':
+                # Unlike an rc1 'main' receipt, the ordinary migration did not
+                # witness a file. Inspect only while earlier writers are gone.
+                # Persist the observation before the first private commit. A
+                # crash on either side of that commit resumes the rc1 protocol.
+                with _private_input(path, db, guard=guard) as (identity, private):
+                    guard._private_pins[cut] = _released_file(path)
+                    _require(identity is None or guard._private_pins[cut] == identity)
+                    record = {**record, 'phase': 'main', 'file': True if private is not None else None,
+                              **_publication_fields(path.parent)}
+                    _record(db, record)
+                    guard.require_live()
+                    db.commit()
+                    db.execute('BEGIN IMMEDIATE')
             present = os.path.lexists(path) and not stat.S_ISDIR(path.lstat().st_mode)
             if present:
                 pin = _released_file(path)

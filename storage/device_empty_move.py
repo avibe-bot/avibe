@@ -176,7 +176,7 @@ def resume_empty(registry):
     from storage.registry_binding import RegistryBinding
 
     binding = RegistryBinding(registry)
-    with MigrationFileLock(migration_lock_path_for(binding.path), timeout_seconds=None):
+    with MigrationFileLock(migration_lock_path_for(binding.path), timeout_seconds=0):
         binding.check()
         if binding.identity is None:
             return False  # No main to finish under this lock; only guarded admission can proceed.

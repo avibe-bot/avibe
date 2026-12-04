@@ -1,0 +1,85 @@
+"""Capture Devices HTTP and CLI input from the same live controller on a disposable home."""
+from contextlib import ExitStack, closing
+import json
+import os
+from pathlib import Path
+import sqlite3
+
+import httpx
+import pytest
+
+from config import paths
+from config.v2_config import V2Config
+from storage.lock import MigrationFileLock
+from tests.fixtures.device_serving_origin import serving_prepared_origin
+from vibe import cli, device_cutover_processes, runtime
+
+ANSWERS = Path(__file__).parent / 'fixtures/device_storage/answers.json'
+
+
+@pytest.mark.no_sqlite_template
+@pytest.mark.parametrize('state', ['ready', 'waiting', 'unusable'])
+def test_device_storage_answers(tmp_path, monkeypatch, released_device_data, state):
+    import main
+    from core import device_channel_release
+    from core.handlers import devices
+    from storage.importer import repair_sqlite_state
+    from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
+    from vibe import ui_server
+
+    instance = tmp_path / 'instance'
+    monkeypatch.setenv('AVIBE_HOME', str(instance))
+    monkeypatch.delenv('AVIBE_SESSION_ID', raising=False)
+    monkeypatch.setattr(device_cutover_processes.psutil, 'pids', lambda: [os.getpid()])
+    cfg = V2Config.default()
+    cfg.save()
+    with monkeypatch.context() as prior:
+        prior.setattr(device_channel_release, 'SHIPS_V1', False)
+        repair_sqlite_state(include_counts=False)
+    released_device_data()
+    reg = paths.get_sqlite_state_path()
+    private = paths.get_mobile_sqlite_path()
+    assert reg.resolve().is_relative_to(tmp_path.resolve()) and private.resolve().is_relative_to(tmp_path.resolve())
+    with closing(sqlite3.connect(private)) as db:
+        old_links = db.execute('SELECT id FROM devices').fetchall()
+    if state == 'unusable':
+        private.write_bytes(b'not a Health database')
+    original = private.read_bytes()
+    with ExitStack() as stack:
+        if state == 'waiting':
+            stack.enter_context(MigrationFileLock(private.with_suffix('.migration.lock'), timeout_seconds=0))
+        stack.callback(runtime.release_service_instance_lock)
+        with main._shipping_preparation() as prepare:
+            prepare(cfg)
+        assert prepare.device_storage.state == state
+        runtime.mark_service_instance_started()
+        assert runtime.service_instance_started(os.getpid())
+        with closing(SQLiteSessionsService(reg)) as sessions:
+            assert sessions.classify_reserved_agent_session('missing') == RESERVATION_ABSENT
+        if state != 'ready':
+            assert private.read_bytes() == original
+        else:
+            with closing(sqlite3.connect(private)) as db:
+                assert db.execute('SELECT id FROM device_private_devices').fetchall() == old_links
+        origin, _ = stack.enter_context(serving_prepared_origin(monkeypatch, prepare))
+        with httpx.Client(base_url=origin, trust_env=False) as browser:
+            pages = {}
+            for lang in ('en','zh'):
+                reply = browser.get('/api/devices', headers={'Accept-Language': lang})
+                assert reply.status_code == 200, reply.text
+                page = reply.json()
+                assert page['device_storage'] == prepare.device_storage.localized(lang)
+                # Machine-specific values are not interface fixtures.
+                for row in page['mine']:
+                    if row['id'] == 'host':
+                        row.update(display_name='Fixture host', app_version='fixture')
+                pages[lang] = page
+        listing = devices.list_devices(devices.invocation())
+        status = json.loads(cli._render_status())
+        assert listing['device_storage'] == status['device_storage'] == pages['en']['device_storage']
+        assert all(row['kind']=='host' for row in listing['devices'])
+        listing['devices'][0]['name'] = 'Fixture host'
+        # Exclude OS diagnostics and normalize the dynamically assigned process id.
+        status = {k: status[k] for k in ('state','running','device_storage')}
+        answer = {'devices_page':pages, 'device_list':listing, 'status':status}
+        assert answer == json.loads(ANSWERS.read_text(encoding='utf-8'))[state]

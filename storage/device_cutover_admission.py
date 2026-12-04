@@ -1,9 +1,4 @@
-"""Storage consumer of the candidate service's completed, in-process restart handoff.
-
-The handoff owns discovery under ui_start_exclusion, not storage. Only its
-owning thread can finish or use the resulting scope. An inert binding by
-itself (including one taken before discovery) grants no permission to seal.
-"""
+"""Physical bindings held by the short-lived device move after earlier generations have drained."""
 from __future__ import annotations
 
 from contextvars import ContextVar
@@ -109,9 +104,8 @@ def _handle_inode(file):
 @dataclass(frozen=True, eq=False)
 class CutoverAdmissionGuard:
     """Borrowed only. No public factory, serializable proof or caller-supplied checker."""
-    _gate: CutoverUILease
-    _acquisition: object
-    _service_borrow: object
+    _service: tuple[int, str]
+    _deadline: float
     _holder: tuple
     _location: tuple
     _registry: RegistryBinding
@@ -124,13 +118,14 @@ class CutoverAdmissionGuard:
         # completed discovery can place this exact binding in the active scope.
         try:
             if (type(self) is not CutoverAdmissionGuard or _completed_handoff.get() is not self
-                    or self._holder[:2] != (os.getpid(), threading.current_thread())
-                    or not self._holder[2] or self._holder[2] != runtime.process_start_token(os.getpid())
+                    or self._holder != (os.getpid(), threading.current_thread())
+                    or time.monotonic() >= self._deadline
                     or self._registry.original != paths.get_sqlite_state_path().expanduser().absolute()
                     or self._registry.identity != self._location[-1]
-                    or self._location != _location() or not runtime.service_borrow_is_live(self._service_borrow)
-                    or type(self._gate) is not CutoverUILease or self._acquisition is None
-                    or self._gate.held_acquisition(paths.get_runtime_dir() / 'ui-start.lock') is not self._acquisition):
+                    or self._location != _location()):
+                _reject()
+            from vibe.device_cutover_handoff import _parent
+            if _parent(self._deadline) != self._service:
                 _reject()
         except (OSError, ValueError, AttributeError, TypeError, IndexError):
             _reject()
@@ -170,6 +165,5 @@ class CutoverAdmissionGuard:
         return db
 
 
-# The candidate service binds one guard only after reconciliation under its
-# uninterrupted UI acquisition and service borrow. Serving never sets this.
+# Serving code never binds a guard. A scope belongs only to the move worker.
 _completed_handoff: ContextVar[CutoverAdmissionGuard | None] = ContextVar('completed_cutover_handoff', default=None)

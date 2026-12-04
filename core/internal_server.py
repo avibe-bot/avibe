@@ -849,6 +849,12 @@ def create_app(
         from vibe.macos_session_diagnostics import current_macos_session_state
 
         payload = {"ok": True, "service": "vibe-remote-internal", "version": 1}
+        from vibe.device_storage_state import DeviceStorageState
+        observed = getattr(controller, 'device_storage', None)
+        if isinstance(observed, DeviceStorageState):
+            payload['device_storage'] = observed.state
+            if observed.quiet:
+                payload['device_quiet_home'] = True
         generation = getattr(controller, 'device_staged_generation', None)
         if isinstance(generation, str) and len(generation) == 32:
             payload['device_staged_generation'] = generation

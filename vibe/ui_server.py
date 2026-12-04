@@ -4390,12 +4390,6 @@ async def desktop_capabilities():
 async def desktop_update_idle():
     """A fresh local-controller observation, never a cached install grant."""
     from vibe import internal_client
-    from vibe.device_update_hold import update_hold_async
-
-    if (hold := await update_hold_async()) is not None:
-        result = jsonify({"idle_seconds": 0, "update_hold": hold})
-        result.headers["Cache-Control"] = "no-store"
-        return result
 
     try:
         payload = await internal_client.desktop_update_idle()
@@ -8797,27 +8791,7 @@ async def desktop_update_request():
     if not is_desktop_managed_runtime():
         return jsonify({"ok": False, "error": "not_desktop_managed"}), 409
 
-    from vibe import __version__
-    from vibe.device_update_hold import hold_upgrade_result, skip_version_hold_read, update_hold_async
-
-    if (hold := await update_hold_async()) is not None:
-        return (
-            jsonify(
-                {
-                    "ok": False,
-                    "error": "update_held_by_cutover",
-                    "update_hold": hold,
-                    "upgrade_result": hold_upgrade_result(hold, __version__),
-                }
-            ),
-            409,
-        )
-
-    def _read_version_without_duplicate_hold() -> dict:
-        with skip_version_hold_read():
-            return api.get_version_info()
-
-    version = await asyncio.to_thread(_read_version_without_duplicate_hold)
+    version = await asyncio.to_thread(api.get_version_info)
     if (
         version.get("managed_by") != "desktop"
         or version.get("has_update") is not True
@@ -10362,6 +10336,9 @@ def _paired_device_catalog(viewer, *, write=False, require_health=False):
                 health = identity if allowed and identity and identity.get('owner_subject') else {}
                 from storage.device_health_source import require_transfer_settled
                 require_transfer_settled(conn)
+                from vibe.device_storage_state import current_state
+                if current_state().state != 'ready':
+                    raise DeviceError('device_channel_not_ready', 503)
                 yield conn, scoped_viewer, health, open_paired_source(conn), scope
     except SQLAlchemyError:
         raise DeviceError('device_access_forbidden',403) from None
@@ -10554,13 +10531,19 @@ async def device_list():
             'account': None, 'system_version': None, 'signed_in_at': None, 'last_active_at': None,
             'push_only': False, 'current_path': None, 'current': bool(viewer and not viewer[3]), 'capabilities': {'push_enabled': False}}
     host['functions'] = []
+    storage_state = None
+    storage_fields = {}
+    if device_channel_release.SHIPS_V1:
+        from vibe.device_storage_state import current_state_async
+        storage_state = await current_state_async()
+        storage_fields['device_storage'] = storage_state.localized(_request_ui_language())
     if viewer is None:
         host.update(await asyncio.to_thread(_host_network_fields, ui_network_access.active_listeners(_server)))
         config = _load_remote_access_config()
         if config and binding_state(config) is BindingState.UNBOUND and _is_setup_host_request(config):
             context = _request_authorization_context()
             fields = await asyncio.to_thread(_device_owner_fields) if context and context.is_instance_owner else {}
-            return jsonify({'mine': [host], 'others': [], 'unattributed': [], 'bulk_action': None, 'recent_sign_outs': [], **fields})
+            return jsonify({'mine': [host], 'others': [], 'unattributed': [], 'bulk_action': None, 'recent_sign_outs': [], **fields, **storage_fields})
         return jsonify({'error': 'device_access_forbidden'}), 403
     binding, subject, _, caller = viewer
     from storage.db import get_cached_sqlite_engine
@@ -10609,6 +10592,8 @@ async def device_list():
 
         with get_cached_sqlite_engine().connect() as conn:
             conn.exec_driver_sql('BEGIN')
+            if storage_state is not None and storage_state.state != 'ready':
+                return *snapshot(conn, {}, paired_store=None), fields
             if device_channel_release.SHIPS_V1 and fields:
                 return paired_catalog(conn, identity)
             try:
@@ -10635,17 +10620,7 @@ async def device_list():
             effective = 'unavailable'
         host['functions'] = [{'kind':'computerUse','fixed':True,'can_change':False,'on':status.enabled,'status':effective}]
     fields = await asyncio.to_thread(_device_owner_fields) if owner else {}
-    if caller and device_channel_release.SHIPS_V1:
-        from vibe.device_update_hold import update_hold
-        hold = await asyncio.to_thread(update_hold, include_since=True)
-        if hold and all(key in hold for key in ('pid', 'label', 'since')):
-            fields = {**fields, 'device_channel_wait': {key: hold[key] for key in ('pid', 'label', 'since')}}
-    if owner and device_channel_release.SHIPS_V1 and 'device_channel_wait' not in fields:
-        # A quiet home left unmoved at its start: the add-a-device steps say to restart once (device_quiet_home).
-        from vibe.device_quiet_home import quiet_unmoved_home
-        if await asyncio.to_thread(quiet_unmoved_home):
-            fields = {**fields, 'device_channel_restart': True}
-    return jsonify({**groups, **fields, **health_fields, 'unlinked_health':unlinked, 'recent_sign_outs':history, 'bulk_action': ('other_sessions' if caller else 'all_remote') if binding else None})
+    return jsonify({**groups, **fields, **storage_fields, **health_fields, 'unlinked_health':unlinked, 'recent_sign_outs':history, 'bulk_action': ('other_sessions' if caller else 'all_remote') if binding else None})
 
 
 @app.post('/api/devices/health/clear', include_in_schema=False)
@@ -11891,10 +11866,6 @@ async def upgrade():
         return jsonify({"ok": False, "error": "invalid_request"}), 422
     # Missing preserves the released endpoint: old Workbenches continue without
     # acquiring a new confirmation contract.
-    from vibe.device_update_hold import hold_upgrade_response, update_hold_async
-
-    if (hold := await update_hold_async()) is not None:
-        return jsonify(await asyncio.to_thread(hold_upgrade_response, hold))
     if confirm_interrupt is False:
         interruptions = await count_upgrade_interruptions()
         if interruptions.requires_confirmation:

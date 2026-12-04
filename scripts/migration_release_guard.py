@@ -852,7 +852,11 @@ class DeclaredBodyEdit:
     reason: str
 
 
-DECLARED_BODY_EDITS: tuple[DeclaredBodyEdit, ...] = ()
+DECLARED_BODY_EDITS: tuple[DeclaredBodyEdit, ...] = (
+    DeclaredBodyEdit('20261201_0107', '7dcb95b315a84ccc273028bbd525e97de5a8466cfec1404d65bc1c9a6dd6a158',
+                     'The owning service commits the main-only rename and epoch in ordinary preparation. '
+                     'Private Health data cannot veto startup; identity, parent and epoch are unchanged.'),
+)
 
 
 def _declared_body_edits() -> dict[str, DeclaredBodyEdit]:

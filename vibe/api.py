@@ -8063,10 +8063,6 @@ def get_version_info(*, explicit: bool = False) -> dict:
         result["host_actions"] = ["check", "prereleases", "auto_update"]
         if build.kind == "package":
             result["host_actions"].append("install")
-    from vibe.device_update_hold import should_skip_version_hold_read, update_hold
-
-    if not should_skip_version_hold_read() and (hold := update_hold()) is not None:
-        result["update_hold"] = hold
     return result
 
 
@@ -8102,10 +8098,6 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
             "restarting": False,
             "code": "desktop_managed_runtime",
         }
-    from vibe.device_update_hold import hold_upgrade_response, update_hold
-
-    if (hold := update_hold()) is not None:
-        return hold_upgrade_response(hold, running_version=__version__)
 
     current_vibe_path = get_running_vibe_path()
     source_build = get_build_identity().kind == "source"
@@ -8220,8 +8212,6 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
                     "activation_notice": None,
                     "restarting": False,
                 }
-            if (hold := update_hold()) is not None:
-                return hold_upgrade_response(hold, running_version=__version__)
             record_install_locked(version_info.get("latest"))
             result = execute_upgrade_plan(
                 plan,
