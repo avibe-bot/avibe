@@ -876,48 +876,15 @@ def test_a_health_connect_that_did_not_finish_may_still_have_connected(state):
 
 #: The phone-route functions each native-only code may be raised in. A raise anywhere else may reach a CLI
 #: caller, so the code needs its own `next` instead (contract_unsupported was listed here wrongly once).
-NATIVE_SITES = {
-    "admission_closed": {"precheck_redeem"},
-    "binding_ticket_rate_limited": {"issue"},
-    "claim_mismatch": {"_request", "_scope", "consume", "require_lease", "require_result_lease", "_record_result"},
-    "credential_reused": {"issue"},
-    "device_revoked": {"_install_link", "issue", "legacy_device", "_ensure_active", "authenticate",
-                       "lookup_credential"},
-    "device_unauthorized": {"_install_link", "digest", "known_code", "precheck_redeem", "_known", "adopt",
-                            "check_issued", "consume", "issue_pairing", "pair", "legacy_device", "authenticate",
-                            "lookup_credential", "precheck_pairing"},
-    "grant_retired": {"exact"},
-    "history_conflict": {"accept"},
-    "incomplete_window": {"health_outcome", "validate_upload", "_record_result"},
-    "invalid_receipt": {"parse_schedule_receipt"},
-    "link_changed": {"_install_link", "precheck_redeem"},
-    "link_rate_limited": {"issue"},
-    "poll_detached": {"private_writer", "_claim_scan", "_release", "_scan_reply", "claim_once", "decide"},
-    "push_delivery_unavailable": {"_after_enqueue", "admit", "release", "decide"},
-    "receipt_conflict": {"check_settlement"},
-    "receipt_mismatch": {"schedule_outcome", "_result_evidence", "result", "require_result_lease"},
-    "recovery_required": {"schedule_outcome"},
-    "source_changed": {"_recover_link", "_request", "_scope", "approve", "consume", "publish"},
-    "stale_seq": {"accept", "upload"},
-    "unknown_credential": {"known_device"},
-}
+def test_a_phone_only_code_that_reaches_the_cli_gets_the_safe_generic_sentence():
+    """The codes only the phone's routes raise have no text of their own. If one ever reached a CLI caller it
+    would get the generic sentence: tell the user in plain words, without the code, and try nothing else."""
 
-
-def test_native_only_codes_are_raised_only_in_their_phone_route_functions():
-    import ast
-
-    assert set(NATIVE_SITES) == set(NATIVE_ONLY)
-    for source in SERVICE_SOURCES:
-        text = (ROOT / source).read_text()
-        for function in ast.walk(ast.parse(text)):
-            if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            for call in ast.walk(function):
-                if isinstance(call, ast.Call) and getattr(call.func, "id", None) == "MobileError" and call.args:
-                    argument = ast.get_source_segment(text, call.args[0]) or ""
-                    for code in first_argument_codes(argument, 0):
-                        if code in NATIVE_SITES:
-                            assert function.name in NATIVE_SITES[code], (code, source, function.name)
+    for code in sorted(NATIVE_ONLY):
+        for capability in (None, *cli_device.CAPABILITIES):
+            text = cli_device.next_for_error(capability, code, {})
+            assert text == cli_device.GENERIC_ERROR_NEXT.format(code=code), (code, text)
+    assert "without the code" in cli_device.GENERIC_ERROR_NEXT and "{code}" in cli_device.GENERIC_ERROR_NEXT
 
 
 @pytest.mark.parametrize("state", ["failed", "expired", "canceled"])
