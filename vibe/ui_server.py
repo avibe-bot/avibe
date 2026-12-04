@@ -10537,6 +10537,7 @@ async def device_list():
         from vibe.device_storage_state import current_state_async
         storage_state = await current_state_async()
         storage_fields['device_storage'] = storage_state.localized(_request_ui_language())
+        storage_fields['device_clear_action'] = None  # An advertised route is not a grant.
     if viewer is None:
         host.update(await asyncio.to_thread(_host_network_fields, ui_network_access.active_listeners(_server)))
         config = _load_remote_access_config()
@@ -10620,6 +10621,15 @@ async def device_list():
             effective = 'unavailable'
         host['functions'] = [{'kind':'computerUse','fixed':True,'can_change':False,'on':status.enabled,'status':effective}]
     fields = await asyncio.to_thread(_device_owner_fields) if owner else {}
+    if storage_state is not None and 'health_history' in health_fields:
+        from vibe.binding_admission import reset_in_progress
+        context = _request_authorization_context()
+        if not reset_in_progress() and context:
+            if storage_state.state == 'ready':
+                storage_fields['device_clear_action'] = {'method': 'POST', 'path': '/api/devices/health/clear'}
+            elif (storage_state.state == 'unusable' and 'next' in storage_fields['device_storage']
+                  and context.has_role('editor')):
+                storage_fields['device_clear_action'] = {'method': 'POST', 'path': '/api/devices/storage/clear'}
     return jsonify({**groups, **fields, **storage_fields, **health_fields, 'unlinked_health':unlinked, 'recent_sign_outs':history, 'bulk_action': ('other_sessions' if caller else 'all_remote') if binding else None})
 
 
