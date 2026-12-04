@@ -1,0 +1,64 @@
+name: Independently reproduce native v2 candidate
+on:
+  push:
+    branches: [scratch/native-v8112-v3-independent-repro]
+permissions: {contents: read}
+jobs:
+  reproduce:
+    if: github.repository == 'avibe-bot/avibe' && github.ref == 'refs/heads/scratch/native-v8112-v3-independent-repro'
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    env:
+      CANDIDATE: 094b204a94f1d19cf55e719996387844d5682627
+      MANIFEST: patches/model-hub-engine-candidates/model-hub-engine-v8.1.12-3/model-hub-engine-manifest.json
+      MANIFEST_HASH: 2857ec1b4ea09deeaf91c098f97abb70901e2d0cc3b2ad4e4deb5b732e14cb43
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 094b204a94f1d19cf55e719996387844d5682627
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: '1.26.10'
+          cache: false
+      - name: Rebuild from the reviewed source and manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          printf '%s  %s\n' "$MANIFEST_HASH" "$MANIFEST" | sha256sum --check --strict
+          test "$(go env GOVERSION)" = go1.26.10
+          export GOCACHE="$RUNNER_TEMP/repro-go-cache" GOMODCACHE="$RUNNER_TEMP/repro-go-mod"
+          test ! -e "$GOCACHE" && test ! -e "$GOMODCACHE" && test ! -e "$RUNNER_TEMP/rebuilt"
+          python3 scripts/build_model_hub_engine.py --candidate --manifest "$MANIFEST" "$RUNNER_TEMP/rebuilt"
+      - name: Compare six physical archives and their executables
+        shell: bash
+        run: |
+          python3 -I - <<'PY'
+          import hashlib, json, os, pathlib, tarfile
+          m = pathlib.Path(os.environ['MANIFEST'])
+          out = pathlib.Path(os.environ['RUNNER_TEMP']) / 'rebuilt'
+          def require(value, what):
+              if not value: raise SystemExit(what)
+          def digest(f):
+              h = hashlib.sha256()
+              for chunk in iter(lambda: f.read(1024*1024), b''): h.update(chunk)
+              return h.hexdigest()
+          records = json.loads(m.read_bytes())['assets']
+          targets = {'linux-amd64','linux-arm64','windows-amd64','windows-arm64','darwin-arm64','darwin-x64'}
+          require(len(records) == 6 and {r['platform'] for r in records} == targets, 'unexpected platform set')
+          names = {r['url'].rsplit('/',1)[-1] for r in records}
+          expected = names | {n+'.sha256' for n in names} | {'model-hub-engine-manifest.json'}
+          require(len(names)==6 and {p.name for p in out.iterdir()} == expected, 'unexpected output inventory')
+          for r in records:
+              p = out / r['url'].rsplit('/',1)[-1]
+              require(p.is_file() and not p.is_symlink() and p.stat().st_size == r['size_bytes'], 'archive size mismatch: '+r['platform'])
+              with p.open('rb') as f: require(digest(f)==r['sha256'], 'archive digest mismatch: '+r['platform'])
+              with tarfile.open(p,'r:gz') as tar:
+                  members = [m for m in tar.getmembers() if m.name==r['bin_path']]
+                  require(len(members)==1 and members[0].isfile(), 'missing or duplicate binary: '+r['platform'])
+                  with tar.extractfile(members[0]) as f: require(digest(f)==r['binary_sha256'], 'binary digest mismatch: '+r['platform'])
+              print(r['platform'], 'archive-size/archive-sha256/binary-sha256 MATCH')
+          require((out/'model-hub-engine-manifest.json').read_bytes()==m.read_bytes(), 'manifest bytes differ')
+          PY
