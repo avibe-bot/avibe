@@ -1,0 +1,38 @@
+name: Compute candidate engine digests
+
+on:
+  push:
+    branches: [scratch/native-v8112-v3-linux-digests]
+
+permissions:
+  contents: read
+
+jobs:
+  digests:
+    if: github.repository == 'avibe-bot/avibe' && github.ref == 'refs/heads/scratch/native-v8112-v3-linux-digests'
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: '1.26.10'
+          cache: false
+      - name: Build all targets from the pinned source and ordered patches
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/build_model_hub_engine.py --candidate --manifest candidate-input.json "$RUNNER_TEMP/engine-candidate"
+          mkdir "$RUNNER_TEMP/engine-records"
+          shopt -s nullglob
+          sums=("$RUNNER_TEMP"/engine-candidate/*.sha256)
+          test "${#sums[@]}" -eq 6
+          cp -- "$RUNNER_TEMP/engine-candidate/model-hub-engine-manifest.json" "${sums[@]}" "$RUNNER_TEMP/engine-records/"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: candidate-engine-digest-records
+          path: ${{ runner.temp }}/engine-records/
+          if-no-files-found: error
+          retention-days: 1
