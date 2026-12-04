@@ -1168,8 +1168,10 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
                 );
                 std::thread::sleep(Duration::from_millis(40));
             }
-            let refused =
-                self.opener_sees_closed("refused", &format!("probe.windows['{name}']"), OPENER_SEES_CLOSED_MS);
+            self.eval(&format!(
+                "probe.report({{ case: 'refused', name: '{name}', closed: probe.windows['{name}'].closed }})"
+            ));
+            let refused = self.report("refused");
             assert_eq!(refused["closed"], true, "{what}: {refused}");
         }
 
@@ -1847,26 +1849,31 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
             let redirect = self.opener_sees_closed("redirect-closed", "probe.windows.redirect", OPENER_SEES_CLOSED_MS);
             assert_eq!(redirect["closed"], true, "{redirect}");
             println!(
-                "vault window probe: the opener saw the redirected window closed {} ms after its native window was gone",
-                redirect["after"]
+                "vault window probe: the redirected window's native window was gone by the deadline; its opener first \
+                 read closed={} and read closed={} after {} ms ({} reads)",
+                redirect["first"], redirect["closed"], redirect["after"], redirect["reads"]
             );
         }
 
         /// The page's own view of a window it opened: it holds the handle
         /// `handle` (a page expression, read once) and reads that handle's
         /// `closed` until it is true or `limit_ms` have passed on a monotonic
-        /// clock, then reports `case` with the last value read and when.
+        /// clock, then reports `case` with the first and last values read,
+        /// how many reads it made and when the last one was.
         fn opener_sees_closed(&mut self, case: &str, handle: &str, limit_ms: u64) -> Value {
             self.eval(&format!(
                 r#"(async () => {{
                     const handle = {handle};
                     const start = performance.now();
-                    let closed = handle.closed;
+                    const first = handle.closed;
+                    let closed = first;
+                    let reads = 1;
                     while (!closed && performance.now() - start < {limit_ms}) {{
                         await new Promise((resolve) => setTimeout(resolve, 50));
                         closed = handle.closed;
+                        reads += 1;
                     }}
-                    probe.report({{ case: '{case}', closed, after: Math.round(performance.now() - start) }});
+                    probe.report({{ case: '{case}', first, closed, reads, after: Math.round(performance.now() - start) }});
                 }})()"#
             ));
             self.report(case)
@@ -1886,12 +1893,16 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
             );
             let never = self.opener_sees_closed("poll-never", "probe.windows.never", 300);
             assert!(
-                never["closed"].as_bool() == Some(false) && never["after"].as_f64().is_some_and(|after| after >= 300.0),
+                never["first"].as_bool() == Some(false)
+                    && never["closed"].as_bool() == Some(false)
+                    && never["reads"].as_u64().is_some_and(|reads| reads >= 2)
+                    && never["after"].as_f64().is_some_and(|after| after >= 300.0),
                 "{never}"
             );
             let later = self.opener_sees_closed("poll-later", "probe.windows.later", OPENER_SEES_CLOSED_MS);
             assert!(
-                later["closed"].as_bool() == Some(true)
+                later["first"].as_bool() == Some(false)
+                    && later["closed"].as_bool() == Some(true)
                     && later["after"]
                         .as_f64()
                         .is_some_and(|after| (200.0..OPENER_SEES_CLOSED_MS as f64).contains(&after)),
