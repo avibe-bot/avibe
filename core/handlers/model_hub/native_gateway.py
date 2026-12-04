@@ -10,6 +10,7 @@ import secrets
 
 from aiohttp import web
 
+from config.v2_config import ModelHubSourceConfig
 from vibe.model_hub_runtime import native_responses_wire as wire
 from vibe.model_hub_runtime.supervisor import EngineUnavailableError
 from .adapter import RawCallOutcome, RawOutcomeKind
@@ -18,6 +19,7 @@ from .capability_evidence import identity_digest
 from .classification import ResolutionDecision
 from .hosted_admission import hosted_content
 from .native_error import ReceivedUpstreamError
+from .native_refusal import NativeRefusal, PendingFirstBind
 from .native_turn_authority import TurnWitness, read_witness
 from .resolver import resolve_model_hub_turn
 from .responses_sockets import AmbiguousWrite, AuthorizedTurn, Binding, NotSent, Parent, ResponsesSocketPool
@@ -101,50 +103,80 @@ class NativeGateway:
     def _witness(witness):
         return read_witness(witness.session, witness.turn, witness.delivery)
 
-    async def admit(self, launch, context, scope, turn):
-        if self.closed:
-            return None
+    async def admit(self, launch, context, scope, turn, *, first_bind=None):
         service = self.gateway.service
         adapter = service.adapter
         supervisor = getattr(adapter, "supervisor", None)
-        if not getattr(supervisor, "native_responses_enabled", False) or not scope.startswith("vibey:"):
-            return None
+        if not getattr(supervisor, "native_responses_opted_in", False):
+            return None  # OFF: no extra authority reads, locks, or request diagnostics.
+        if self.closed:
+            return NativeRefusal.GATEWAY_CLOSED
+        if not supervisor.native_responses_enabled:
+            return NativeRefusal.NO_GENERATION
+        if not scope.startswith("vibey:"):
+            return NativeRefusal.SCOPE
         data = getattr(context, "platform_specific", None) or {}
         session = scope.removeprefix("vibey:")
         token = launch.gateway_token
-        if (
-            launch.channel != "hub"
-            or not token
-            or self._live(token, turn) is None
-            or self.gateway.correlation.credential_scope("vibey", token) != scope
-            or data.get("turn_token") != turn
-            or data.get("agent_session_id") != session
-            or self.gateway.correlation.turn_speed(turn) is not None
-        ):
-            return None
+        if launch.channel != "hub":
+            return NativeRefusal.ROUTE
+        if not token:
+            return NativeRefusal.TOKEN
+        if self._live(token, turn) is None:
+            return NativeRefusal.TURN
+        if self.gateway.correlation.credential_scope("vibey", token) != scope:
+            return NativeRefusal.SCOPE
+        if data.get("turn_token") != turn:
+            return NativeRefusal.TURN_CONTEXT
+        if data.get("agent_session_id") != session:
+            return NativeRefusal.SESSION
+        if self.gateway.correlation.turn_speed(turn) is not None:
+            return NativeRefusal.TIER
         witness = await run_owned_in_thread(
             read_witness,
             session,
             turn,
             data.get("delivery_id"),
+            first_bind is not None,
         )
         if witness is None:
-            return None
+            return NativeRefusal.WITNESS
+        if first_bind is not None and witness != first_bind[0]:
+            return NativeRefusal.FIRST_BIND
         route = await run_owned_in_thread(supervisor.native_route, launch.source_id, launch.target_model)
         if route is None:
-            return None
+            return NativeRefusal.PROJECTION
+        if first_bind is not None and (route != first_bind[1] or route.connection is not first_bind[1].connection):
+            return NativeRefusal.STALE_ROUTE
         config = await run_owned_in_thread(self._read_authority_config)
         async with service._mutation_lock, adapter._routing_lock:
             if not supervisor.native_route_current(route):
-                return None
+                return NativeRefusal.STALE_ROUTE
             source = self._source(config, launch.requested_model, route, launch.source_identity)
-            if (
-                source is None
-                or self._live(token, turn) is None
-                or self.closed
-                or (turn not in self.launches and len(self.launches) >= 256)
-            ):
-                return None
+            if isinstance(source, NativeRefusal):
+                return source
+            if self._live(token, turn) is None:
+                return NativeRefusal.TURN
+            if self.closed:
+                return NativeRefusal.GATEWAY_CLOSED
+            if first_bind is not None and turn in self.launches:
+                return NativeRefusal.FIRST_BIND  # Never replace a later resolve's grant with a pending check.
+            if turn not in self.launches and len(self.launches) >= 256:
+                return NativeRefusal.CAPACITY
+            if witness.first_bind_cut is not None:
+                # No secret or registry slot for an unbound Session. Authorize only after reading
+                # the exact expected self-bind, with the original input, cut events, parent and route.
+                expected = replace(witness, cut=witness.first_bind_cut, first_bind_cut=None)
+                consumed = False
+
+                async def finish():
+                    nonlocal consumed
+                    if consumed:
+                        return NativeRefusal.FIRST_BIND
+                    consumed = True  # No retry, including after cancellation/refusal.
+                    return await self.admit(launch, context, scope, turn, first_bind=(expected, route))
+
+                return PendingFirstBind(finish)
             binding = Binding(
                 session,
                 witness.cut,
@@ -174,11 +206,15 @@ class NativeGateway:
         except (OSError, ValueError):
             return None
 
-    def _source(self, config, requested, route, identity, generation=None):
+    def _source(self, config, requested, route, identity, generation=None) -> ModelHubSourceConfig | NativeRefusal:
         # Loop only: combine the fresh file snapshot with current, loop-owned recovery state.
         service = self.gateway.service
-        if config is None or not service._engine_synced or config.agents["vibey"].mode != "hub":
-            return None
+        if config is None:
+            return NativeRefusal.AUTHORITY
+        if not service._engine_synced:
+            return NativeRefusal.SYNC
+        if config.agents["vibey"].mode != "hub":
+            return NativeRefusal.MODE
         recovery = service.recovery.annotations(config)
         if service.recovery.owns_claim(route.source, generation) and route.source in recovery:
             recovery[route.source] = replace(recovery[route.source], in_flight=False)
@@ -186,16 +222,18 @@ class NativeGateway:
             config, "vibey", requested, now=service.now(), supply_channel="hub", live_recovery=recovery
         )
         hop = next(iter(plan.candidate_hops), None)
-        if (
-            hop is None
-            or hop.source is None
-            or (hop.source_id, hop.model_id) != (route.source, route.model)
-            or hop.source.kind != "api_key"
-            or hop.source.protocol != "openai_responses"
-            or hop.source.credential_ref != route.credential_ref
-            or identity_digest(hop.source) != identity
-        ):
-            return None
+        if hop is None or hop.source is None:
+            return NativeRefusal.NO_HOP
+        if (hop.source_id, hop.model_id) != (route.source, route.model):
+            return NativeRefusal.HOP
+        if hop.source.kind != "api_key":
+            return NativeRefusal.KIND
+        if hop.source.protocol != "openai_responses":
+            return NativeRefusal.PROTOCOL
+        if hop.source.credential_ref != route.credential_ref:
+            return NativeRefusal.CREDENTIAL
+        if identity_digest(hop.source) != identity:
+            return NativeRefusal.IDENTITY
         return hop.source
 
     def _revoke(self, grant):
@@ -347,7 +385,7 @@ class NativeGateway:
                 ):
                     raise NotSent
                 source = self._source(config, grant.requested, route, grant.identity, gen)
-                if source is None:
+                if not isinstance(source, ModelHubSourceConfig):
                     raise NotSent
                 return source
 

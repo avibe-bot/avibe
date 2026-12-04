@@ -6,6 +6,10 @@ A trial is the real first **full** request, not a separate probe. A negotiated l
 
 A parent belongs to the Session that committed it. A local Web turn, a Harness turn and an IM turn do not need the same author to continue. Each must still be an instance-dispatched, active Turn for that Session and initial Delivery. A recorded external authority must retain Session and Agent access. Changing the conversation cut, route/model, Source, credentials, engine generation, or connection cannot transfer a parent. The upstream principal and the author of a message are different identities.
 
+A new Session's first Turn binds the native ID after route preflight. Before that binding, the gateway can check the claimed Delivery and selected route but does not issue a grant. The first request rechecks the materialized input and the actual cut: the only permitted change is that Session's own first binding. A changed input authority, edit, predecessor or route does not qualify. An already issued grant never moves to another cut.
+
+On an opted-in instance, a `direct_full` frame with `reason=no_admission` records the selected launch's first native admission refusal in `admission_refusal`. The value is a fixed category such as `turn_witness_unavailable`, `engine_not_synced` or `no_runnable_hop`, not request text or a credential. Another resolve starts its own decision; a pre-write handback keeps its distinct `not_sent` reason. Marker-off requests keep their existing record.
+
 | Observation | What the gateway and adapter do |
 | --- | --- |
 | The live gateway proves the create was not written upstream, including expiration of an idle parent before write | Convert the live native grant to a one-use handback. After a clean, event-free terminal, POST the **complete** original input through ordinary resolution in the same Turn. Check the Turn, input witness and requested model again on consumption; do not pass the native grant, handback, or parent upstream. |

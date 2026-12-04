@@ -445,6 +445,10 @@ class EngineSupervisor:
         )
 
     @property
+    def native_responses_opted_in(self) -> bool:
+        return self._native_opt_in
+
+    @property
     def native_responses_enabled(self) -> bool:
         # Require the actual managed engine generation. No version or manifest grants support.
         generation = self._generation
