@@ -122,6 +122,30 @@ def test_capture_screenshot_preserves_existing_output_when_linux_backend_fails(
     assert output.read_bytes() == b"existing"
 
 
+def test_capture_screenshot_uses_visible_temporary_path_on_macos(tmp_path: Path, monkeypatch) -> None:
+    output = tmp_path / "screen.png"
+    capture_paths: list[Path] = []
+
+    monkeypatch.setattr(screenshot.sys, "platform", "darwin")
+    monkeypatch.setattr(screenshot, "which", lambda name: f"/usr/bin/{name}")
+
+    def successful_capture(command, label):
+        assert label == "screencapture"
+        capture_path = Path(command[-1])
+        capture_paths.append(capture_path)
+        assert not capture_path.name.startswith(".")
+        capture_path.write_bytes(b"new screenshot")
+
+    monkeypatch.setattr(screenshot, "_run_capture_command", successful_capture)
+
+    result = capture_screenshot(output)
+
+    assert result == ScreenshotResult(path=output, backend="screencapture")
+    assert output.read_bytes() == b"new screenshot"
+    assert capture_paths
+    assert all(not path.exists() for path in capture_paths)
+
+
 def test_linux_fallback_clears_partial_capture_before_next_backend(tmp_path: Path, monkeypatch) -> None:
     output = tmp_path / "screen.png"
     output.write_bytes(b"existing")
