@@ -1079,6 +1079,7 @@ class VibeyAgent(BaseAgent):
         Session asks for by then (``_follow_session``); a Model Hub refusal there is kept on
         the Turn, so its failure shows the Hub's copy, as a refusal at preflight does.
         """
+        from core.handlers.model_hub.native_refusal import NativeRefusal
         from modules.agents.model_hub import bind_launch, launch_refusal_copy, resolve_model_hub_launch
 
         request, session_id = turn.request, turn.session_id
@@ -1093,30 +1094,47 @@ class VibeyAgent(BaseAgent):
             session_speed_for_context(context),
         )
 
-        async def resolve() -> ModelSelection:
+        scope = f"{BACKEND}:{session_id}"
+
+        async def resolve():
             route = turn.route
             try:
                 # Every resolution names the Turn: the loop's later model calls run in their own tasks.
                 launch = await resolve_model_hub_launch(
-                    self.controller, BACKEND, route.model, process_scope=f"{BACKEND}:{session_id}", context=context,
+                    self.controller, BACKEND, route.model, process_scope=scope, context=context,
                     turn_id=turn.turn_id, speed=route.speed,
                 )
             except Exception as error:
                 turn.refusal = launch_refusal_copy(self.controller, error)
                 turn.refusal_cause = error
                 raise
-            bind_launch(context, launch)
-            # Every resolved hop, the first and each retry's, carries the output the Agent asks for on it.
+            pending = launch.pending_first_bind
+            bind_launch(context, replace(launch, pending_first_bind=None) if pending else launch)
             selection = budgeted(selection_from_hop(launch.to_hop_resolution()))
-            return await self._native_search_recovery_route(turn, selection)
+            selection = await self._native_search_recovery_route(turn, selection)
+            if launch.native_responses_refusal is not None:
+                selection = replace(selection, endpoint=replace(selection.endpoint, native_responses_refusal=launch.native_responses_refusal))
+            if pending is None:
+                return selection, None
 
-        first = await resolve()
+            async def finish():
+                # Complete only this resolution, after _accept_native_start. Never resolve a replacement hop.
+                decision = await pending.finish()
+                return replace(selection, endpoint=replace(
+                    selection.endpoint, native_responses_grant=decision if isinstance(decision, str) else None,
+                    native_responses_refusal=decision if isinstance(decision, NativeRefusal) else None,
+                ))
+
+            return selection, finish
+
+        first, finish_first = await resolve()
 
         async def resolve_next() -> ModelSelection:
             await self._follow_session(turn)
-            return await resolve()
+            selection, finish = await resolve()
+            return await finish() if finish else selection
 
-        return HubModelRouter(resolve_next, self._providers, first=first)
+        return HubModelRouter(resolve_next, self._providers, first=first, activate_first=finish_first)
 
     async def _follow_session(self, turn: _Run) -> None:
         """Before each model request after the Turn's first: take what the Session asks for now.

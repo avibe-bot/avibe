@@ -48,6 +48,7 @@ from core.agent_core.ai._common import (
     WireDispatchError,
     usage_counter_error,
 )
+from core.handlers.model_hub.native_refusal import NativeRefusal
 from core.agent_core.ai.provider import (
     Done,
     MediaLoader,
@@ -1305,7 +1306,13 @@ class OpenAIResponsesAdapter(ProviderAdapter):
                 else:
                     responses_native.forget(observation.session_id)
             def full_http_sent(n: int) -> None:
-                observation.attempts.append({"mode":"direct_full", "reason":"not_sent" if http_handback else "no_admission" if not request.endpoint.native_responses_grant else "ineligible_request", "input_items":len(wire.body["input"]), "client_body_bytes":n, "engine_create_bytes":None})
+                ep = request.endpoint
+                reason = "not_sent" if http_handback else "ineligible_request" if ep.native_responses_grant else "no_admission"
+                frame = {"mode": "direct_full", "reason": reason, "input_items": len(wire.body["input"]),
+                         "client_body_bytes": n, "engine_create_bytes": None}
+                if reason == "no_admission" and isinstance(ep.native_responses_refusal, NativeRefusal):
+                    frame["admission_refusal"] = ep.native_responses_refusal.value
+                observation.attempts.append(frame)
 
             driver = drive_sse_stream(
                 self._client,
