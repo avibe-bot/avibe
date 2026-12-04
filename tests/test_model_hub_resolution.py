@@ -5,6 +5,7 @@ import copy
 import json
 from collections import deque
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Mapping
@@ -2750,3 +2751,256 @@ def test_new_subscription_ahead_of_its_agents_menu_still_joins_its_vendor_agent(
     service._apply_source_placement(config, chatgpt)
     assert config.agents["codex"].models
     assert [backend for backend in ("claude", "codex", "opencode") if chatgpt.id in config.agents[backend].sources.order] == ["codex", "opencode"]
+
+
+def test_openrouter_in_flight_credit_402_retries_with_short_backoff_without_poisoning_source(tmp_path):
+    """#4866: OpenRouter's transient in-flight credit 402 must retry quickly and never say switching will not help."""
+    from datetime import datetime, timedelta, timezone
+    from core.handlers.model_hub.retry import RECOVERY_EXHAUSTED_CODE, RecoveryPolicy
+    from vibe.model_hub_runtime.client import ProtocolObservation, _reduce_protocol_observation
+    from vibe.model_hub_runtime.state import SourceRecord
+
+    detail = (
+        "This request would exceed your available credits given your current in-flight requests. "
+        "Retry after in-flight requests settle, or add credits."
+    )
+    body = json.dumps({"error": {"message": detail, "code": 402}}).encode("utf-8")
+    source = replace(
+        _source("src_openrouter01", ("openai/gpt-6.2-sol",), vendor="openrouter"),
+        protocol="openai_chat",
+        base_url="https://openrouter.ai/api/v1",
+    )
+    config = ModelHubConfig(sources=[source])
+    config.agents["vibey"].mode = "hub"
+    config.agents["vibey"].models = [ModelHubBackendModelConfig(id="openai/gpt-6.2-sol")]
+    config.agents["vibey"].sources.order = [source.id]
+    config.agents["vibey"].routes["openai/gpt-6.2-sol"] = ModelHubRouteConfig(
+        hops=(ModelHubRouteHopConfig(source.id, "openai/gpt-6.2-sol"),)
+    )
+
+    outcome = _reduce_protocol_observation(
+        ProtocolObservation(
+            outcome="failed_terminal",
+            error_payload=body,
+            error_envelope_paths=(("error",),),
+            message="upstream returned HTTP 402",
+        ),
+        source=SourceRecord(
+            source_id=source.id,
+            vendor=source.vendor,
+            protocol=source.protocol,
+            base_url=source.base_url,
+            credential_ref=source.credential_ref,
+            allowed_origins=(),
+            model_ids=("openai/gpt-6.2-sol",),
+            prefix="openrouter",
+        ),
+        model_id="openai/gpt-6.2-sol",
+        http_status=402,
+        stream_started=False,
+    )
+    assert outcome is not None
+    decision = classify_outcome(outcome)
+    assert decision.action == "fallback"
+    assert decision.reason == "rate_limited"
+    assert decision.retry_delays == (2, 4, 8, 16, 30)
+    assert decision.write_health is False
+
+    # Even if a relay wraps OpenRouter's 402 in invalid_request_error, credit evidence clears the request.
+    wrapped_decision = classify_outcome(replace(outcome, error_type="invalid_request_error"))
+    assert wrapped_decision.action == "fallback"
+    assert wrapped_decision.reason == "rate_limited"
+
+    # End-to-end single-source recovery: sleeps ~2s (not 60s), retries, succeeds, and leaves persisted health clean.
+    clock = [datetime(2026, 12, 4, 8, 0, tzinfo=timezone.utc)]
+    mono = [0.0]
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        mono[0] += seconds
+        clock[0] += timedelta(seconds=seconds)
+
+    service, store, adapter = _service(tmp_path, config)
+    service.now = lambda: clock[0]
+    service.recovery = RecoveryPolicy(
+        now=lambda: clock[0],
+        monotonic=lambda: mono[0],
+        jitter=lambda low, _high: low,
+        sleep=fake_sleep,
+    )
+    adapter.outcomes.extend(
+        (
+            outcome,
+            RawCallOutcome(
+                kind=RawOutcomeKind.SUCCESS,
+                http_status=200,
+                error_code=None,
+                redacted_message=None,
+                stream_started=True,
+                model_id="openai/gpt-6.2-sol",
+                source_id=source.id,
+                recovery_verified=True,
+            ),
+        )
+    )
+    resolved = asyncio.run(
+        service.resolve_with_recovery(backend="vibey", model_id="openai/gpt-6.2-sol", request={})
+    )
+    assert resolved.source_id == source.id
+    assert sleeps == [2.0]
+    assert len(adapter.invocations) == 2
+    assert store.load().sources[0].state.status == "standby"
+
+    # If the 402 persists across the entire recovery window, the final error is recovery exhaustion (never invalid_request).
+    sleeps.clear()
+    adapter.invocations.clear()
+    adapter.outcomes.extend(outcome for _ in range(10))
+    with pytest.raises(ModelHubError) as exc:
+        asyncio.run(
+            service.resolve_with_recovery(backend="vibey", model_id="openai/gpt-6.2-sol", request={})
+        )
+    assert exc.value.code == RECOVERY_EXHAUSTED_CODE
+    assert exc.value.status == 503
+    assert exc.value.data == {"cause": "rate_limited"}
+    assert sleeps == [2.0, 4.0, 8.0, 16.0, 30.0, 30.0]
+    assert exc.value.turn_outcome is not None
+    assert exc.value.turn_outcome.discriminator != "request_nonfallback"
+    assert store.load().sources[0].state.status == "standby"
+
+
+def test_openrouter_402_credit_cap_and_exhaustion_classify_for_fallback(tmp_path):
+    primary = replace(
+        _source("src_openrouter02", ("openai/gpt-6.2-sol",), vendor="openrouter"),
+        protocol="openai_chat",
+        base_url="https://openrouter.ai/api/v1",
+    )
+    backup = replace(
+        _source("src_openai_backup", ("openai/gpt-6.2-sol",), vendor="openai"),
+        protocol="openai_chat",
+    )
+    config = ModelHubConfig(sources=[primary, backup])
+    config.agents["vibey"].mode = "hub"
+    config.agents["vibey"].models = [ModelHubBackendModelConfig(id="openai/gpt-6.2-sol")]
+    config.agents["vibey"].sources.order = [primary.id, backup.id]
+    config.agents["vibey"].routes["openai/gpt-6.2-sol"] = ModelHubRouteConfig(
+        hops=(
+            ModelHubRouteHopConfig(primary.id, "openai/gpt-6.2-sol"),
+            ModelHubRouteHopConfig(backup.id, "openai/gpt-6.2-sol"),
+        )
+    )
+
+    cap_outcome = RawCallOutcome(
+        kind=RawOutcomeKind.HTTP_ERROR,
+        http_status=402,
+        error_code=None,
+        redacted_message="upstream returned HTTP 402",
+        stream_started=False,
+        model_id="openai/gpt-6.2-sol",
+        source_id=primary.id,
+        upstream_detail=(
+            "This request requires more credits, or fewer max_tokens. "
+            "You requested up to 64000 tokens, but can only afford 12345."
+        ),
+    )
+    cap_decision = classify_outcome(cap_outcome)
+    assert cap_decision.action == "fallback"
+    assert cap_decision.reason == "request_refused"
+
+    empty_outcome = replace(
+        cap_outcome,
+        upstream_detail="Insufficient credits. Add more using https://openrouter.ai/settings/credits",
+    )
+    empty_decision = classify_outcome(empty_outcome)
+    assert empty_decision.action == "fallback"
+    assert empty_decision.reason == "balance_exhausted"
+
+    # Credit-cap 402 fails over to the backup hop without poisoning primary into needs_action.
+    service, store, adapter = _service(tmp_path, config)
+    adapter.outcomes.extend(
+        (
+            cap_outcome,
+            RawCallOutcome(
+                kind=RawOutcomeKind.SUCCESS,
+                http_status=200,
+                error_code=None,
+                redacted_message=None,
+                stream_started=True,
+                model_id="openai/gpt-6.2-sol",
+                source_id=backup.id,
+            ),
+        )
+    )
+    resolved = asyncio.run(service.resolve(backend="vibey", model_id="openai/gpt-6.2-sol", request={}))
+    assert resolved.source_id == backup.id
+    assert store.load().sources[0].state.status == "standby"
+
+
+def test_openrouter_vibey_launch_caps_max_output_tokens(tmp_path):
+    from core.handlers.model_hub.resolver import (
+        OPENROUTER_MAX_OUTPUT_TOKENS,
+        is_openrouter_source,
+        resolve_model_hub_turn,
+    )
+    from modules.agents.model_hub import ModelHubRuntimeRouter
+
+    or_vendor = replace(
+        _source("src_or_vendor", ("openai/gpt-6.2-sol", "small-model"), vendor="openrouter"),
+        protocol="openai_chat",
+        base_url="https://openrouter.ai/api/v1",
+    )
+    or_custom_url = replace(
+        _source("src_or_url", ("openai/gpt-6.2-sol",), vendor="openai"),
+        protocol="openai_chat",
+        base_url="https://openrouter.ai/api/v1",
+    )
+    direct_openai = _source(
+        "src_direct_openai",
+        ("gpt-6.2-sol",),
+        vendor="openai",
+    )
+    other_host = replace(
+        _source("src_other_host", ("gpt-6.2-sol",), vendor="openai"),
+        protocol="openai_chat",
+        base_url="https://evil-openrouter.ai/v1",
+    )
+
+    assert is_openrouter_source(or_vendor) is True
+    assert is_openrouter_source(or_custom_url) is True
+    assert is_openrouter_source(direct_openai) is False
+    assert is_openrouter_source(other_host) is False
+
+    config = ModelHubConfig(sources=[or_vendor, direct_openai])
+    config.agents["vibey"].mode = "hub"
+    config.agents["vibey"].models = [
+        ModelHubBackendModelConfig(id="openai/gpt-6.2-sol", context_window=400_000, max_output_tokens=128_000),
+        ModelHubBackendModelConfig(id="small-model", context_window=64_000, max_output_tokens=4_096),
+        ModelHubBackendModelConfig(id="gpt-6.2-sol", context_window=400_000, max_output_tokens=128_000),
+    ]
+    config.agents["vibey"].sources.order = [or_vendor.id, direct_openai.id]
+    config.agents["vibey"].routes["openai/gpt-6.2-sol"] = ModelHubRouteConfig(
+        hops=(ModelHubRouteHopConfig(or_vendor.id, "openai/gpt-6.2-sol"),)
+    )
+    config.agents["vibey"].routes["small-model"] = ModelHubRouteConfig(
+        hops=(ModelHubRouteHopConfig(or_vendor.id, "small-model"),)
+    )
+    config.agents["vibey"].routes["gpt-6.2-sol"] = ModelHubRouteConfig(
+        hops=(ModelHubRouteHopConfig(direct_openai.id, "gpt-6.2-sol"),)
+    )
+    service, _, _ = _service(tmp_path, config)
+    runtime = ModelHubRuntimeRouter(service=service)
+
+    or_launch = runtime._describe_launch(
+        config, "vibey", "openai/gpt-6.2-sol", resolve_model_hub_turn(config, "vibey", "openai/gpt-6.2-sol")
+    )
+    assert or_launch.max_output_tokens == OPENROUTER_MAX_OUTPUT_TOKENS == 16_384
+
+    small_launch = runtime._describe_launch(
+        config, "vibey", "small-model", resolve_model_hub_turn(config, "vibey", "small-model")
+    )
+    assert small_launch.max_output_tokens == 4_096
+
+    direct_launch = runtime._describe_launch(
+        config, "vibey", "gpt-6.2-sol", resolve_model_hub_turn(config, "vibey", "gpt-6.2-sol")
+    )
+    assert direct_launch.max_output_tokens == 128_000
