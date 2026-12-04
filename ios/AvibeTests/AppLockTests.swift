@@ -66,6 +66,14 @@ final class AppLockMachineTests: XCTestCase {
     }
 
     func testReturnLocksExactlyAtTheThreshold() {
+        // Non-publishable rc-drill attempt-1 hook: method_gate strips this variable on every normal
+        // RC/PR run and on the immediate in-shard retry pass so normal runs never activate it.
+        if ProcessInfo.processInfo.environment["AVIBE_RC_DRILL_FAIL_ONCE"]
+            == "AppLockMachineTests.testReturnLocksExactlyAtTheThreshold"
+        {
+            XCTFail("rc-drill controlled first-pass failure")
+            return
+        }
         for policy in AppLockPolicy.allCases where policy != .off {
             let threshold = policy.threshold!
             for (away, expected) in [(threshold == 0 ? 0 : threshold - 1, threshold == 0), (threshold, true), (threshold + second, true)] {

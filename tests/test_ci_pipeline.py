@@ -606,10 +606,11 @@ def test_ios_gate_builds_the_mobile_bundle_before_building_app_schemes() -> None
         (ROOT / ".github/workflows/ios-gate.yml").read_text(encoding="utf-8")
     )
     assert workflow["name"] == "ios-gate"
-    assert workflow["run-name"] == "ios-gate rc ${{ inputs.source_sha }}"
+    assert "format('ios-gate drill {0}', inputs.source_sha)" in workflow["run-name"]
+    assert "format('ios-gate rc {0}', inputs.source_sha)" in workflow["run-name"]
     assert set(workflow[True]) == {"workflow_dispatch"}
     inputs = workflow[True]["workflow_dispatch"]["inputs"]
-    assert set(inputs) == {"source_sha"}
+    assert set(inputs) == {"source_sha", "drill"}
     assert inputs["source_sha"]["required"] is True
     # PR / merge_group / master push lint.yml has zero iOS simulator jobs or placeholders.
     lint_jobs = _jobs()
@@ -627,8 +628,6 @@ def test_ios_gate_builds_the_mobile_bundle_before_building_app_schemes() -> None
         "prepare",
         "gate-build",
         "gate-shard",
-        "gate-stall-adjudicate",
-        "gate-stall-retry",
         "ios-gate-verdict",
     }
     assert "simulator" not in jobs
@@ -687,8 +686,6 @@ def test_ios_gate_builds_the_mobile_bundle_before_building_app_schemes() -> None
         "prepare",
         "gate-build",
         "gate-shard",
-        "gate-stall-adjudicate",
-        "gate-stall-retry",
     ]
     assert gate_verdict["if"] == "always()"
     assert not any(job.get("continue-on-error") for job in jobs.values())
@@ -705,6 +702,7 @@ def test_ios_gate_builds_the_mobile_bundle_before_building_app_schemes() -> None
     assert gate_build["outputs"] == {
         "plan": "${{ steps.prepare.outputs.plan }}",
         "products": "${{ steps.products.outputs.artifact-id }}",
+        "build_attempt": "${{ github.run_attempt }}",
         "node_fixture_shards": "${{ steps.prepare.outputs.node_fixture_shards }}",
         "node_fixture": "${{ steps.node_fixture.outputs.artifact-id }}",
     }
