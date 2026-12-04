@@ -609,7 +609,7 @@ final class NavigationPolicyTests: XCTestCase {
             frame: .zero,
             configuration: configuration
         )
-        let probe = WebViewLoadProbe()
+        let probe = FixtureDocumentLoadProbe()
         webView.navigationDelegate = probe
 
         try await probe.loadHTML(
@@ -660,7 +660,7 @@ final class NavigationPolicyTests: XCTestCase {
             frame: .zero,
             configuration: configuration
         )
-        let probe = WebViewLoadProbe()
+        let probe = FixtureDocumentLoadProbe()
         webView.navigationDelegate = probe
 
         try await probe.loadHTML(
@@ -784,7 +784,7 @@ final class NavigationPolicyTests: XCTestCase {
         // The first attempt has no document yet. The next document has no
         // listener, and navigation replaces its document-start queue.
         appModel.didFinishRuntimeLoading()
-        let probe = WebViewLoadProbe()
+        let probe = FixtureDocumentLoadProbe()
         webView.navigationDelegate = probe
         try await probe.loadHTML(
             "<!doctype html><title>no listener</title>",
@@ -862,7 +862,7 @@ final class NavigationPolicyTests: XCTestCase {
             latestWindow.rootViewController = nil
             latestWindow.isHidden = true
         }
-        let latestProbe = WebViewLoadProbe()
+        let latestProbe = FixtureDocumentLoadProbe()
         latestWebView.navigationDelegate = latestProbe
         try await latestProbe.loadHTML(
             """
@@ -917,7 +917,7 @@ final class NavigationPolicyTests: XCTestCase {
             switchedWindow.rootViewController = nil
             switchedWindow.isHidden = true
         }
-        let switchedProbe = WebViewLoadProbe()
+        let switchedProbe = FixtureDocumentLoadProbe()
         switchedWebView.navigationDelegate = switchedProbe
         try await switchedProbe.loadHTML(
             """
@@ -996,7 +996,7 @@ final class NavigationPolicyTests: XCTestCase {
             window.rootViewController = nil
             window.isHidden = true
         }
-        let probe = WebViewLoadProbe()
+        let probe = FixtureDocumentLoadProbe()
         webView.navigationDelegate = probe
         try await probe.loadHTML(
             """
@@ -1078,7 +1078,7 @@ final class NavigationPolicyTests: XCTestCase {
             window.rootViewController = nil
             window.isHidden = true
         }
-        let probe = WebViewLoadProbe()
+        let probe = FixtureDocumentLoadProbe()
         webView.navigationDelegate = probe
         try await probe.loadHTML(
             """
@@ -2550,7 +2550,7 @@ final class NavigationPolicyTests: XCTestCase {
         try await waitUntil("The App's first navigation of the runtime page settles") {
             !runtimePage.isLoading
         }
-        let rootProbe = WebViewLoadProbe()
+        let rootProbe = FixtureDocumentLoadProbe()
         runtimePage.navigationDelegate = rootProbe
         try await rootProbe.loadHTML(
             "<!doctype html><title>Selected runtime</title>",
@@ -2590,7 +2590,7 @@ final class NavigationPolicyTests: XCTestCase {
         let webView = WKWebView(frame: .zero, configuration: NativeBridgeConfiguration.make(
             instanceOrigin: instance, setOuterScrollLocked: { _, _ in false },
             deviceID: { store.installationID }))
-        let loader = WebViewLoadProbe()
+        let loader = FixtureDocumentLoadProbe()
         webView.navigationDelegate = loader
         try await loader.loadHTML("<!doctype html><title>Identity</title>", baseURL: instance.url, in: webView)
         func readID() async throws -> String? {
@@ -2661,7 +2661,7 @@ final class NavigationPolicyTests: XCTestCase {
             )
         )
         primaryWebView = webView
-        let probe = WebViewLoadProbe()
+        let probe = FixtureDocumentLoadProbe()
         webView.navigationDelegate = probe
 
         try await probe.loadHTML(
@@ -2830,7 +2830,7 @@ final class NavigationPolicyTests: XCTestCase {
             frame: .zero,
             configuration: webView.configuration
         )
-        let childProbe = WebViewLoadProbe()
+        let childProbe = FixtureDocumentLoadProbe()
         childWebView.navigationDelegate = childProbe
         try await childProbe.loadHTML(
             "<!doctype html><title>Child instance</title>",
@@ -3074,7 +3074,7 @@ final class NavigationPolicyTests: XCTestCase {
         let webView = try XCTUnwrap(
             controller.view.subviews.compactMap { $0 as? WKWebView }.first
         )
-        let probe = WebViewLoadProbe()
+        let probe = FixtureDocumentLoadProbe()
         webView.navigationDelegate = probe
         try await probe.loadHTML(
             """
@@ -3256,7 +3256,7 @@ final class NavigationPolicyTests: XCTestCase {
         let webView = try XCTUnwrap(
             controller.view.subviews.compactMap { $0 as? WKWebView }.first
         )
-        let probe = WebViewLoadProbe()
+        let probe = FixtureDocumentLoadProbe()
         webView.navigationDelegate = probe
         try await probe.loadHTML(
             "<!doctype html><title>Workbench</title>",
@@ -3289,7 +3289,7 @@ final class NavigationPolicyTests: XCTestCase {
         )
         _ = controller.invalidateForAccountTransition()
 
-        let probe = WebViewLoadProbe()
+        let probe = FixtureDocumentLoadProbe()
         webView.navigationDelegate = probe
         webView.uiDelegate = controller
         try await probe.loadHTML(
@@ -3573,7 +3573,7 @@ final class NavigationPolicyTests: XCTestCase {
             frame: .zero,
             configuration: webView.configuration
         )
-        let childProbe = WebViewLoadProbe()
+        let childProbe = FixtureDocumentLoadProbe()
         child.navigationDelegate = childProbe
         try await childProbe.loadHTML(
             "<!doctype html><title>Child</title>",
@@ -3603,7 +3603,7 @@ final class NavigationPolicyTests: XCTestCase {
     @MainActor
     func testNavigatorShareIsAvailableInTheSimulatorWebView() async throws {
         let webView = WKWebView(frame: .zero)
-        let probe = WebViewLoadProbe()
+        let probe = FixtureDocumentLoadProbe()
         webView.navigationDelegate = probe
 
         try await probe.loadHTML(
@@ -3853,7 +3853,7 @@ final class NavigationPolicyTests: XCTestCase {
         let webView = try XCTUnwrap(
             controller.view.subviews.compactMap { $0 as? WKWebView }.first
         )
-        let probe = WebViewLoadProbe()
+        let probe = FixtureDocumentLoadProbe()
         webView.navigationDelegate = probe
         try await probe.loadHTML(
             """
@@ -4648,7 +4648,6 @@ private final class KeyboardViewportFixture {
 
 private enum TestWaitError: Error {
     case timedOut
-    case navigationNotCreated
 }
 
 /// Holds the body of every account session read after the bootstrap's
@@ -4780,77 +4779,6 @@ private extension Result where Failure == NativeBridgeError {
             return nil
         }
         return error
-    }
-}
-
-@MainActor
-/// Loads a fixture document and waits for that load. It answers only for the
-/// navigation it started: a WebView the App is still loading reports the
-/// App's own navigation too (cancelled by this load), which is not this
-/// load's result. A cancellation of this load's own navigation still fails.
-private final class WebViewLoadProbe: NSObject, WKNavigationDelegate {
-    private var continuation: CheckedContinuation<Void, Error>?
-    private var navigation: WKNavigation?
-    private var deadline: WebKitReadiness.WallClockBound?
-
-    func loadHTML(
-        _ html: String,
-        baseURL: URL,
-        in webView: WKWebView,
-        file: StaticString = #filePath,
-        line: UInt = #line
-    ) async throws {
-        do {
-            try await withCheckedThrowingContinuation { continuation in
-                self.continuation = continuation
-                deadline = WebKitReadiness.pageLoadDeadline(page: webView) { [weak self] in
-                    self?.finish(with: .failure($0))
-                }
-                navigation = webView.loadHTMLString(html, baseURL: baseURL)
-                if navigation == nil {
-                    finish(with: .failure(TestWaitError.navigationNotCreated))
-                }
-            }
-        } catch {
-            throw recordThrown(
-                "The fixture document did not load", error, file: file, line: line
-            )
-        }
-    }
-
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation?) {
-        finish(navigation, with: .success(()))
-    }
-
-    func webView(
-        _ webView: WKWebView,
-        didFail navigation: WKNavigation?,
-        withError error: Error
-    ) {
-        finish(navigation, with: .failure(error))
-    }
-
-    func webView(
-        _ webView: WKWebView,
-        didFailProvisionalNavigation navigation: WKNavigation?,
-        withError error: Error
-    ) {
-        finish(navigation, with: .failure(error))
-    }
-
-    private func finish(_ navigation: WKNavigation?, with result: Result<Void, Error>) {
-        guard let navigation, navigation === self.navigation else { return }
-        finish(with: result)
-    }
-
-    private func finish(with result: Result<Void, Error>) {
-        guard let pending = continuation else { return }
-        // Settle on the delegate's turn, not when the resumed task next runs.
-        deadline?.cancel()
-        deadline = nil
-        continuation = nil
-        navigation = nil
-        pending.resume(with: result)
     }
 }
 
