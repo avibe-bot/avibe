@@ -1685,14 +1685,16 @@ seeded Health day, using `ios/AvibeRealGateUITests`:
 `.github/workflows/ios-real-instance-gate.yml` (the alarm and Health gate) and
 `.github/workflows/ios-health-recording.yml`, which records the Apple Health
 flow for the App Review notes. Its phase A signs in unrecorded and uploads
-nothing; phase B, recorded with `simctl io recordVideo` and run without
-credentials, asks the Main Bot to connect Health, allows both sheets, asks
-about sleep and steps, and clears the Health data in Settings > Devices. Only
-a finished 30–300 s mp4 and its step timings are uploaded, for 3 days. The
-instance must run 3.2.12rc or later with the device channel on, be owned by
-the CI account, have Health not yet connected, and have a Main Bot with a
-working model; Settings > Devices shows that account's address, so check the
-video before it is attached.
+nothing; phase B, recorded with `simctl io recordVideo` on a private
+simulator and run without credentials, asks the Main Bot to connect Health,
+allows both sheets, asks about sleep and steps, and clears the Health data in
+Settings > Devices. Settings > Devices shows the account's address: the test
+records where an "@" is on screen, and `ios/scripts/mask_recording.swift`
+blacks those areas out, cuts the video at the last sample, and reads every
+mask back. Only that masked 30–300 s mp4 and its timings are uploaded, for
+3 days; phase B's log is never printed or uploaded. The instance must run
+3.2.12rc or later with the device channel on, be owned by the CI account,
+have Health not yet connected, and have a Main Bot with a working model.
 
 Non-RC reviewed iOS methods remain accounted for in `ios/ci/reviewed-tests.tsv`,
 `ios/ci/rc-candidate-set.tsv`, and `ios/ci/test-owners.tsv` — they are not

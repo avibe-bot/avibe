@@ -21,9 +21,12 @@ RECORDING_TEST = ROOT / "ios/AvibeRealGateUITests/HealthRecordingUITests.swift"
 SECRET_NAMES = ("AVIBE_CI_PAIRING_EMAIL", "AVIBE_CI_PAIRING_PASSWORD")
 PHASE_A = "Phase A: seed, sign in, and open the instance (not recorded)"
 PHASE_B = "Phase B: record the Health flow"
-VERIFY_RECORDING = "Verify the recording and write its step timings"
+VERIFY_RECORDING = "Verify the recording and plan its masks"
+MASK = "Mask the account address and cut the recording"
 UPLOAD_VIDEO = "Upload the Health flow video"
-UPLOAD_FAILURE = "Upload phase B failure evidence"
+UPLOAD_FAILURE = "Upload phase B failure summary"
+RAW_VIDEO = "$RUNNER_TEMP/raw-health-flow.mp4"
+MASKED_VIDEO = "$RUNNER_TEMP/health-flow-video/health-flow.mp4"
 
 
 def _workflow() -> dict:
@@ -96,6 +99,7 @@ def test_steps_run_in_order_and_everything_is_built_before_secrets():
         _index(PHASE_A),
         _index(PHASE_B),
         _index(VERIFY_RECORDING),
+        _index(MASK),
         _index(UPLOAD_VIDEO),
     ]
     assert order == sorted(order)
@@ -135,7 +139,7 @@ def test_secrets_reach_only_phase_a_which_uploads_nothing():
                 assert forbidden not in path, (step["name"], forbidden)
 
 
-def test_video_and_timings_are_uploaded_only_on_success_for_three_days():
+def test_only_the_masked_video_and_timings_are_uploaded_on_success_for_three_days():
     upload = _step(UPLOAD_VIDEO)
     assert "if" not in upload, "the video upload must run only when every earlier step succeeded"
     assert upload["with"]["name"] == "health-flow-video-${{ github.run_id }}"
@@ -146,15 +150,71 @@ def test_video_and_timings_are_uploaded_only_on_success_for_three_days():
     assert upload["with"]["retention-days"] == 3
     assert upload["with"]["if-no-files-found"] == "error"
 
+    # The uploaded mp4 is the mask step's output; the recorder writes only the raw file.
+    mask = _step(MASK)["run"]
+    assert mask.index(f'"{RAW_VIDEO}"') < mask.index(f'"{MASKED_VIDEO}"')
+    assert f'rm -f "{RAW_VIDEO}"' in mask
+    assert "ios/scripts/mask_recording.swift" in mask
+    phase_b = _step(PHASE_B)["run"]
+    assert f'raw_video="{RAW_VIDEO}"' in phase_b and "health-flow-video" not in phase_b
+    assert '"$raw_video" > "$recorder_log"' in phase_b
+
     failure = _step(UPLOAD_FAILURE)
     assert failure["if"] == "${{ failure() && steps.recorded-flow.outcome == 'failure' }}"
     assert _step(PHASE_B)["id"] == "recorded-flow"
-    assert failure["with"]["path"] == "${{ runner.temp }}/health-recording-failure"
+    assert failure["with"]["path"] == "${{ runner.temp }}/health-recording-failure/summary.json"
     assert failure["with"]["retention-days"] == 3
+
+    uploads = [s for s in _steps() if s.get("uses", "").startswith("actions/upload-artifact@")]
+    assert [s["name"] for s in uploads] == [UPLOAD_VIDEO, UPLOAD_FAILURE]
 
     cleanup = _steps()[-1]
     assert cleanup["if"] == "${{ always() }}"
-    assert '"$RUNNER_TEMP/health-flow.mp4"' in cleanup["run"]
+    assert f'"{RAW_VIDEO}"' in cleanup["run"]
+    assert 'xcrun simctl delete "$PRIVATE_SIMULATOR_ID"' in cleanup["run"]
+
+
+def test_phase_b_runs_on_a_private_simulator_and_the_recorder_can_end_on_sigint():
+    create = _step("Create a private iOS 27.2 simulator for this run")["run"]
+    assert 'xcrun simctl create "health-recording-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"' in create
+    assert 'echo "SIMULATOR_ID=$simulator_id" >> "$GITHUB_ENV"' in create
+    assert 'echo "PRIVATE_SIMULATOR_ID=$simulator_id" >> "$GITHUB_ENV"' in create
+    assert _index("Create a private iOS 27.2 simulator") < _index("Request early simulator boot")
+    assert not any(s.get("name") == "Select the pinned iOS 27.2 simulator" for s in _steps())
+
+    # A non-interactive shell starts background jobs with SIGINT ignored; the wrapper resets it.
+    phase_b = _step(PHASE_B)["run"]
+    assert "signal.signal(signal.SIGINT, signal.SIG_DFL); os.execvp" in phase_b
+    assert 'echo "RECORDER_KILLED=1" >> "$GITHUB_ENV"' in phase_b
+
+
+def test_secret_names_appear_in_phase_a_shell_only_in_the_presence_check_and_its_log_is_redacted():
+    run = _step(PHASE_A)["run"]
+    shell = re.sub(r"<<'PY'\n.*?\nPY\n", "<<'PY'\nPY\n", run, flags=re.S)
+    lines = [line.strip() for line in shell.splitlines() if "TEST_RUNNER_GATE_EMAIL" in line or "TEST_RUNNER_GATE_PASSWORD" in line]
+    assert lines == ['if [ -z "${TEST_RUNNER_GATE_EMAIL:-}" ] || [ -z "${TEST_RUNNER_GATE_PASSWORD:-}" ]; then']
+    assert '> "$raw_log" 2>&1 || status=$?' in shell
+    for step in (PHASE_A, PHASE_B):
+        body = re.sub(r"<<'PY'\n.*?\nPY\n", "", _step(step)["run"], flags=re.S)
+        assert not re.search(r"\b(cat|echo|printf|tee|head|tail|less|more)\b[^\n]*raw_log", body), step
+
+    email, password = "ci.owner@example.test", "p@ss w'rd\"x"
+    log = Path(os.environ.get("TMPDIR", "/tmp")) / f"phase-a-{os.getpid()}.log"
+    log.write_text(
+        f"t = 1s Type '{email}' into TextField\nTyping \"{password}\" into SecureTextField\n"
+        f"No matches found for {email.upper()} and {password}\n",
+        encoding="utf-8",
+    )
+    try:
+        result = subprocess.run(
+            [sys.executable, "-", str(log)], input=_python(PHASE_A), capture_output=True, text=True,
+            env={**os.environ, "TEST_RUNNER_GATE_EMAIL": email, "TEST_RUNNER_GATE_PASSWORD": password},
+        )
+    finally:
+        log.unlink()
+    assert result.returncode == 0, result.stderr
+    assert email.lower() not in result.stdout.lower() and password not in result.stdout
+    assert result.stdout.count("[REDACTED") >= 4
 
 
 def _mvhd(timescale: int, duration: int, version: int = 0) -> bytes:
@@ -174,80 +234,154 @@ def _mp4(path: Path, *, seconds: float, payload: int = 300 * 1024, version: int 
     return path
 
 
-def _verify(tmp_path: Path, video: Path, steps: list | None = None) -> subprocess.CompletedProcess:
-    steps_path = tmp_path / "steps.json"
-    if steps is not None:
-        steps_path.write_text(json.dumps(steps), encoding="utf-8")
-    out_dir = tmp_path / "out"
-    out_dir.mkdir(exist_ok=True)
-    env = {**os.environ, "RECORDER_STARTED_EPOCH": "1000.0", "RECORDER_STOPPED_EPOCH": "1100.0"}
-    return subprocess.run(
-        [sys.executable, "-", str(video), str(steps_path), str(out_dir)],
-        input=_python(VERIFY_RECORDING), capture_output=True, text=True, env=env,
+STARTED = 1000.0
+RECT = [20.0, 100.0, 200.0, 20.0]
+
+
+def _report(samples=None, *, devices_at=60.0, screen=(400.0, 800.0)) -> dict:
+    """A phase B report: steps, and a sample every second from 0 to 90 s of video."""
+    if samples is None:
+        samples = [{"t": STARTED + t, "rects": []} for t in range(0, 91)]
+    steps = [{"step": "02-ask-to-connect", "startEpoch": STARTED + 12.5, "seconds": 3.0, "ok": True}]
+    if devices_at is not None:
+        steps.append({"step": "07-open-this-iphone", "startEpoch": STARTED + devices_at, "seconds": 9.0, "ok": True})
+    return {"phase": "recorded", "steps": steps, "screen": list(screen), "samples": samples}
+
+
+def _verify(tmp_path: Path, video: Path, report: dict | None, **env: str) -> tuple[subprocess.CompletedProcess, dict, dict]:
+    report_path = tmp_path / "report.json"
+    if report is not None:
+        report_path.write_text(json.dumps(report), encoding="utf-8")
+    plan_path, timings_path = tmp_path / "plan.json", tmp_path / "timings.json"
+    environment = {k: v for k, v in os.environ.items() if not k.startswith("RECORDER_")}
+    environment.update({"RECORDER_STARTED_EPOCH": str(STARTED), "RECORDER_SIGINT_EPOCH": str(STARTED + 100), **env})
+    result = subprocess.run(
+        [sys.executable, "-", str(video), str(report_path), str(plan_path), str(timings_path)],
+        input=_python(VERIFY_RECORDING), capture_output=True, text=True, env=environment,
     )
+    def load(path: Path) -> dict:
+        return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+
+    return result, load(plan_path), load(timings_path)
+
+
+def _covers(masks: list[dict], t: float, x: float, y: float) -> bool:
+    return any(m["start"] <= t <= m["end"] and m["x"] <= x <= m["x"] + m["width"] and m["y"] <= y <= m["y"] + m["height"]
+               for m in masks)
 
 
 def test_recording_check_accepts_a_finished_video_and_maps_steps_to_video_time(tmp_path):
     for version in (0, 1):
         case = tmp_path / f"v{version}"
         case.mkdir()
-        video = _mp4(case / "health-flow.mp4", seconds=95.5, version=version)
-        result = _verify(case, video, [{"step": "02-ask-to-connect", "startEpoch": 1012.5, "ok": True}])
+        video = _mp4(case / "raw.mp4", seconds=95.5, version=version)
+        result, plan, timings = _verify(case, video, _report())
         assert result.returncode == 0, result.stderr
-        assert (case / "out/health-flow.mp4").is_file()
-        timings = json.loads((case / "out/health-flow-timings.json").read_text(encoding="utf-8"))
-        assert timings["videoSeconds"] == 95.5
-        assert timings["steps"][0]["videoOffsetSeconds"] == 12.5
+        assert plan == {"screenWidth": 400.0, "screenHeight": 800.0, "trimEnd": 90.0, "masks": []}
+        assert timings["rawVideoSeconds"] == 95.5 and timings["videoSeconds"] == 90.0
+        assert timings["steps"][0] == {"step": "02-ask-to-connect", "seconds": 3.0, "ok": True, "videoOffsetSeconds": 12.5}
 
 
-def test_recording_check_rejects_short_long_small_missing_or_unfinished_videos(tmp_path):
+def test_mask_plan_covers_an_address_from_the_sample_before_to_the_sample_after(tmp_path):
+    samples = [{"t": STARTED + t, "rects": [RECT] if 70 <= t <= 75 else []} for t in range(0, 91)]
+    samples[73]["rects"] = [[20.0, 300.0, 200.0, 20.0]]  # scrolled down, then back
+    result, plan, timings = _verify(tmp_path, _mp4(tmp_path / "raw.mp4", seconds=95), _report(samples))
+    assert result.returncode == 0, result.stderr
+    masks = plan["masks"]
+    assert timings["samplesWithAddresses"] == 6 and timings["masks"] == masks
+    centre = (RECT[0] + RECT[2] / 2, RECT[1] + RECT[3] / 2)
+    for t in (69.0, 70.0, 72.5, 75.0, 76.0):
+        assert _covers(masks, t, *centre), t
+    # Between 72 and 73 s the address moved from y=100 to y=300: everything in between is covered.
+    for y in (100, 150, 200, 250, 310):
+        assert _covers(masks, 72.5, 100, y), y
+    # It appeared between 69 and 70 s and left between 75 and 76 s: a band to the bottom covers both.
+    assert _covers(masks, 69.5, 5, 790) and _covers(masks, 75.5, 395, 790)
+    # Far from it in time, nothing is masked.
+    assert not _covers(masks, 60.0, *centre) and not _covers(masks, 80.0, *centre)
+
+
+def test_mask_plan_masks_an_address_on_the_last_sample_to_the_cut(tmp_path):
+    samples = [{"t": STARTED + t, "rects": [RECT] if t >= 85 else []} for t in range(0, 91)]
+    result, plan, _ = _verify(tmp_path, _mp4(tmp_path / "raw.mp4", seconds=95), _report(samples))
+    assert result.returncode == 0, result.stderr
+    assert plan["trimEnd"] == 90.0
+    assert _covers(plan["masks"], 90.0, 100, 110)
+
+
+def test_recording_check_fails_closed(tmp_path):
+    gap = [{"t": STARTED + t, "rects": []} for t in list(range(0, 65)) + list(range(72, 91))]
     cases = {
-        "short": dict(seconds=20),
-        "long": dict(seconds=301),
-        "small": dict(seconds=60, payload=100 * 1024),
-        "unfinished": dict(seconds=60, moov=False),
+        "short": (dict(seconds=20), _report(), {}),
+        "long": (dict(seconds=301), _report(), {}),
+        "small": (dict(seconds=60, payload=100 * 1024), _report(), {}),
+        "unfinished": (dict(seconds=60, moov=False), _report(), {}),
+        "killed": (dict(seconds=95), _report(), {"RECORDER_KILLED": "1"}),
+        "longer than the recorder ran": (dict(seconds=95), _report(), {"RECORDER_SIGINT_EPOCH": str(STARTED + 80)}),
+        "no report": (dict(seconds=95), None, {}),
+        "no samples": (dict(seconds=95), _report([]), {}),
+        "sample gap on the Devices page": (dict(seconds=95), _report(gap), {}),
+        "Devices step never started": (dict(seconds=95), _report(devices_at=None), {}),
+        "no screen size": (dict(seconds=95), _report(screen=()), {}),
+        "cut too short": (dict(seconds=95), _report([{"t": STARTED + t, "rects": []} for t in range(0, 25)], devices_at=10), {}),
     }
-    for name, kwargs in cases.items():
-        case = tmp_path / name
+    for name, (video_args, report, env) in cases.items():
+        case = tmp_path / re.sub(r"\W+", "-", name)
         case.mkdir()
-        result = _verify(case, _mp4(case / "health-flow.mp4", **kwargs), [])
+        result, plan, timings = _verify(case, _mp4(case / "raw.mp4", **video_args), report, **env)
         assert result.returncode != 0, name
-        assert not (case / "out/health-flow.mp4").exists(), name
+        assert not plan and not timings, name
     missing = tmp_path / "missing"
     missing.mkdir()
-    assert _verify(missing, missing / "health-flow.mp4", []).returncode != 0
+    assert _verify(missing, missing / "raw.mp4", _report())[0].returncode != 0
+    unfinished = tmp_path / "unfinished"
+    assert "did not end normally" in _verify(unfinished, unfinished / "raw.mp4", _report())[0].stderr
 
 
-def test_phase_b_failure_keeps_only_the_log_and_the_timing_attachment(tmp_path):
+def test_phase_b_never_prints_or_uploads_its_log_and_writes_a_whitelist_summary(tmp_path):
+    email = "ci.owner@example.test"
+    report = {"phase": "recorded", "steps": [
+        {"step": "01-open-runtime", "startEpoch": 1.0, "seconds": 4.2, "ok": True},
+        {"step": "07-open-this-iphone", "startEpoch": 9.0, "ok": False, "note": email},
+    ], "screen": [400, 800], "samples": [{"t": 1.0, "rects": [RECT]}]}
     raw_log = tmp_path / "raw.log"
-    report = {"phase": "recorded", "steps": [{"step": "01-open-runtime", "startEpoch": 1.0, "ok": False}]}
     raw_log.write_text(
         "t = 1s Type 'Connect my Apple Health.' into TextView\n"
+        f"No matches found for Button from input {{( StaticText, label: '{email}', StaticText, label: 'You slept 7 hours' )}}\n"
+        "[health-recording] agent reply matched=true\n"
+        f"[health-recording] leaked {email}\n"
+        "Phase B (devices): the row marked 'This device' was not hittable within 60s\n"
         f"HEALTH_RECORDING_TIMINGS_BEGIN\n{json.dumps(report)}\nHEALTH_RECORDING_TIMINGS_END\n",
         encoding="utf-8",
     )
-    attachments = tmp_path / "attach"
-    attachments.mkdir()
-    (attachments / "a.json").write_text('{"steps": []}', encoding="utf-8")
-    (attachments / "b.png").write_bytes(b"png")
-    (attachments / "c.json").write_text("{}", encoding="utf-8")
-    (attachments / "manifest.json").write_text(json.dumps([{"attachments": [
-        {"suggestedHumanReadableName": "health-recording-timings_1.json", "exportedFileName": "a.json"},
-        {"suggestedHumanReadableName": "Screenshot", "exportedFileName": "b.png", "isAssociatedWithFailure": True},
-        {"suggestedHumanReadableName": "UI hierarchy", "exportedFileName": "c.json"},
-    ]}]), encoding="utf-8")
-    failure_dir = tmp_path / "failure"
-    failure_dir.mkdir()
-    steps_path = tmp_path / "steps.json"
 
-    result = subprocess.run(
-        [sys.executable, "-", str(raw_log), str(attachments), str(failure_dir), str(steps_path), "65"],
-        input=_python(PHASE_B), capture_output=True, text=True,
-    )
-    assert result.returncode == 0, result.stderr
-    assert sorted(p.name for p in failure_dir.iterdir()) == ["health-recording-timings.json", "recording-run.log"]
-    assert "[REDACTED_INPUT]" in (failure_dir / "recording-run.log").read_text(encoding="utf-8")
-    assert json.loads(steps_path.read_text(encoding="utf-8")) == report["steps"]
+    def run(status: str, case: str):
+        failure_dir = tmp_path / case
+        failure_dir.mkdir()
+        report_path = tmp_path / f"{case}-report.json"
+        result = subprocess.run(
+            [sys.executable, "-", str(raw_log), str(report_path), str(failure_dir), status],
+            input=_python(PHASE_B), capture_output=True, text=True,
+        )
+        assert result.returncode == 0, result.stderr
+        return result.stdout, failure_dir, report_path
+
+    stdout, failure_dir, report_path = run("65", "failed")
+    for leaked in (email, "slept", "Type '"):
+        assert leaked not in stdout
+    assert "[health-recording] agent reply matched=true" in stdout
+    assert not report_path.exists()
+    assert [p.name for p in failure_dir.iterdir()] == ["summary.json"]
+    summary = json.loads((failure_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary == {"exitCode": 65, "failedStages": ["devices"], "steps": [
+        {"step": "01-open-runtime", "seconds": 4.2, "ok": True},
+        {"step": "07-open-this-iphone", "seconds": None, "ok": False},
+    ]}
+
+    stdout, failure_dir, report_path = run("0", "passed")
+    assert email not in stdout
+    assert list(failure_dir.iterdir()) == []
+    assert json.loads(report_path.read_text(encoding="utf-8"))["samples"] == report["samples"]
 
 
 def test_recording_test_takes_no_screenshots_and_is_only_in_the_gate_target():
@@ -255,6 +389,9 @@ def test_recording_test_takes_no_screenshots_and_is_only_in_the_gate_target():
     assert "override var capturesScreenshots: Bool { false }" in text
     for forbidden in ("attachScreenshot(", "XCUIScreen", "debugDescription", "attachText(", "UIPasteboard"):
         assert forbidden not in text, forbidden
+    # Phase B samples the screen and reports where an "@" is, never what it says.
+    assert 'screenSamples.append(["t": epoch(at), "rects": frames])' in text
+    assert '"screen": screenPoints, "samples": screenSamples' in text
     assert not re.search(r"[A-Za-z0-9._%+-]+@avibe\.bot", text + WORKFLOW.read_text(encoding="utf-8"))
 
     project = PBXPROJ.read_text(encoding="utf-8")

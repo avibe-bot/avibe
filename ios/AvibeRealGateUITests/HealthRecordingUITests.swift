@@ -13,9 +13,12 @@ import XCTest
 ///   about sleep and steps and waits for the answer, then clears the Health data in
 ///   Settings > Devices.
 ///
-/// No screenshots and no accessibility dumps: the only attachment is the step timing
-/// list. The Agent's reply is never printed (it may carry Health numbers); the log says
-/// only whether it matched. Every label below is the shipped English string; its
+/// No screenshots and no accessibility dumps: the only attachment is the report of step
+/// timings and screen samples. Settings > Devices shows the account's address, so phase B
+/// samples the screen often and records the frame of every element whose label or value
+/// contains "@" (rectangles and times only, never text); the workflow blacks those areas
+/// out of the video and cuts it at the last sample. The Agent's reply is never printed (it
+/// may carry Health numbers); the log says only whether it matched. Every label below is the shipped English string; its
 /// catalog key (`ui/src/i18n/en.json`, or `ios/Avibe/Resources/Localizable.xcstrings`
 /// for the native sheet) is quoted beside it.
 final class HealthRecordingUITests: RealGateUITestCase {
@@ -52,10 +55,14 @@ final class HealthRecordingUITests: RealGateUITestCase {
 
     private var timings: [[String: Any]] = []
     private var phase = ""
+    /// Phase B's screen samples: epoch seconds and the frames (points) of elements showing "@".
+    private var screenSamples: [[String: Any]] = []
+    private var screenPoints: [Double] = []
+    private lazy var recordedApp = XCUIApplication(bundleIdentifier: avibeBundleID)
 
     override func tearDown() {
         // `tearDown` still runs after a failure stops the test, so the timings always reach the log.
-        let report: [String: Any] = ["phase": phase, "steps": timings]
+        let report: [String: Any] = ["phase": phase, "steps": timings, "screen": screenPoints, "samples": screenSamples]
         if let data = try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]),
            let text = String(data: data, encoding: .utf8) {
             print("HEALTH_RECORDING_TIMINGS_BEGIN\n\(text)\nHEALTH_RECORDING_TIMINGS_END")
@@ -109,7 +116,7 @@ final class HealthRecordingUITests: RealGateUITestCase {
         phase = "recorded"
         let config = loadConfigOrFail(requireCredentials: false)
         let deadline = Date().addingTimeInterval(TimeInterval(config.timeoutMinutes * 60))
-        let avibe = XCUIApplication(bundleIdentifier: avibeBundleID)
+        let avibe = recordedApp
         let webView = avibe.webViews.firstMatch
 
         step("01-open-runtime") {
@@ -163,6 +170,8 @@ final class HealthRecordingUITests: RealGateUITestCase {
             clearHealthData(in: avibe)
         }
         pause(Pause.resultHold)
+        // The workflow cuts the video here: nothing after the last sample is kept.
+        screenTexts()
     }
 
     // MARK: - Recorded steps
@@ -300,7 +309,7 @@ final class HealthRecordingUITests: RealGateUITestCase {
         let webView = app.webViews.firstMatch
         // health.status.succeeded: "Sync complete"; health.status.connected: "Connected".
         let cardDone: Set<String> = ["Sync complete", "Connected"]
-        let baseline = staticTextLabels(in: webView)
+        let baseline = screenTexts()
         let settledStart = Date()
         var sawBusy = false
         let connectedDeadline = settledStart.addingTimeInterval(Bound.healthConnected)
@@ -314,7 +323,7 @@ final class HealthRecordingUITests: RealGateUITestCase {
                 XCTFail("Phase B (sync): Avibe showed a Health alert: \(alert)")
                 return
             }
-            let labels = staticTextLabels(in: webView)
+            let labels = screenTexts()
             if !labels.isDisjoint(with: cardDone) {
                 print("[health-recording] sync settled: card status")
                 return
@@ -357,7 +366,7 @@ final class HealthRecordingUITests: RealGateUITestCase {
 
     /// Text on the page that could be an answer about sleep or steps: a digit and either word.
     private func replyCandidates(in webView: XCUIElement) -> Set<String> {
-        staticTextLabels(in: webView).filter { label in
+        screenTexts().filter { label in
             let lower = label.lowercased()
             return label.rangeOfCharacter(from: .decimalDigits) != nil
                 && (lower.contains("sleep") || lower.contains("steps"))
@@ -384,9 +393,7 @@ final class HealthRecordingUITests: RealGateUITestCase {
     private func openThisDeviceInSettings(in app: XCUIApplication) {
         let webView = app.webViews.firstMatch
         // chat.back: "Back" leaves the conversation for the home and its tab bar.
-        let back = webView.buttons["Back"].firstMatch
-        if back.waitForExistence(timeout: 10) && back.isHittable {
-            back.tap()
+        if tapFirst([webView.buttons["Back"].firstMatch], within: 10) {
             pause(Pause.step)
         }
 
@@ -436,7 +443,16 @@ final class HealthRecordingUITests: RealGateUITestCase {
             return
         }
         // devices.confirm.healthClearTitle: "Clear Health data?".
-        guard webView.staticTexts["Clear Health data?"].firstMatch.waitForExistence(timeout: Bound.navigation) else {
+        let confirmDeadline = Date().addingTimeInterval(Bound.navigation)
+        var confirmOpen = false
+        while Date() < confirmDeadline {
+            if screenTexts().contains("Clear Health data?") {
+                confirmOpen = true
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.4)
+        }
+        guard confirmOpen else {
             XCTFail("Phase B (clear): the 'Clear Health data?' confirmation did not open")
             return
         }
@@ -450,7 +466,7 @@ final class HealthRecordingUITests: RealGateUITestCase {
         // the confirmation closes on a failure too, so its closing proves nothing.
         let clearedDeadline = Date().addingTimeInterval(Bound.clearResult)
         while Date() < clearedDeadline {
-            if staticTextLabels(in: app).contains("Cleared Health data") {
+            if screenTexts().contains("Cleared Health data") {
                 return
             }
             Thread.sleep(forTimeInterval: 0.5)
@@ -467,9 +483,11 @@ final class HealthRecordingUITests: RealGateUITestCase {
         var swipes = 0
         while Date() < tapDeadline {
             _ = dismissSystemAlertsIfPresent()
+            screenTexts()
             if let hit = candidates.first(where: { $0.exists && $0.isHittable }) {
                 pause(Pause.beforeTap)
                 hit.tap()
+                screenTexts()
                 return true
             }
             if let container, swipes < 6, candidates.contains(where: { $0.exists }) {
@@ -481,16 +499,37 @@ final class HealthRecordingUITests: RealGateUITestCase {
         return false
     }
 
-    /// One atomic snapshot of the page's static texts; nothing is logged.
-    private func staticTextLabels(in webView: XCUIElement) -> Set<String> {
-        guard let root = try? webView.snapshot() else { return [] }
+    /// One atomic snapshot of the whole App; returns its static texts and logs nothing. In phase B
+    /// it also records the sample: when, and the frames of the deepest elements whose label or
+    /// value contains "@" (a container is recorded only when no element inside it shows one).
+    @discardableResult
+    private func screenTexts() -> Set<String> {
+        let before = Date()
+        guard let root = try? recordedApp.snapshot() else { return [] }
+        let at = before.addingTimeInterval(Date().timeIntervalSince(before) / 2)
         var labels = Set<String>()
-        var stack: [XCUIElementSnapshot] = [root]
-        while let node = stack.popLast() {
-            stack.append(contentsOf: node.children)
+        var frames: [[Double]] = []
+        func visit(_ node: XCUIElementSnapshot) -> Bool {
+            var inside = false
+            for child in node.children {
+                if visit(child) { inside = true }
+            }
             if node.elementType == .staticText, !node.label.isEmpty {
                 labels.insert(node.label)
             }
+            let shows = node.label.contains("@") || ((node.value as? String)?.contains("@") ?? false)
+            if shows && !inside {
+                let f = node.frame
+                frames.append([f.minX, f.minY, f.width, f.height].map { (Double($0) * 10).rounded() / 10 })
+            }
+            return shows || inside
+        }
+        _ = visit(root)
+        if phase == "recorded" {
+            if screenPoints.isEmpty {
+                screenPoints = [Double(root.frame.width), Double(root.frame.height)]
+            }
+            screenSamples.append(["t": epoch(at), "rects": frames])
         }
         return labels
     }
@@ -509,7 +548,17 @@ final class HealthRecordingUITests: RealGateUITestCase {
         (date.timeIntervalSince1970 * 1000).rounded() / 1000
     }
 
+    /// A deliberate pause; in phase B it keeps sampling the screen.
     private func pause(_ seconds: TimeInterval) {
-        Thread.sleep(forTimeInterval: seconds)
+        guard phase == "recorded" else {
+            Thread.sleep(forTimeInterval: seconds)
+            return
+        }
+        let until = Date().addingTimeInterval(seconds)
+        repeat {
+            screenTexts()
+            let left = until.timeIntervalSinceNow
+            if left > 0 { Thread.sleep(forTimeInterval: min(0.4, left)) }
+        } while Date() < until
     }
 }

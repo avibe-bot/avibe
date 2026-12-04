@@ -14,10 +14,15 @@ run-name: ios-health-recording ${{ inputs.source_sha }} ${{ inputs.run_label }}
 #   and `AVIBE_CI_PAIRING_PASSWORD` reach ONLY the phase A step (seed, sign-in,
 #   open the instance), which is not recorded and uploads nothing; its raw log
 #   is redacted before it is printed and its `.xcresult` is deleted.
-# - Phase B (the recorded flow) runs without credentials. Only on success is
-#   anything uploaded: the mp4 and a JSON of step timings. On a phase B
-#   failure, only the redacted log and the timing attachment are uploaded;
-#   the video and every `.xcresult` are deleted.
+# - Phase B (the recorded flow) runs without credentials on a private simulator
+#   created for this run and deleted at the end. Its log is never printed or
+#   uploaded (XCTest quotes on-screen text in it); only a whitelist summary is.
+# - Settings > Devices shows the account's address. The test records where an
+#   "@" is on screen (rectangles and times only), and the video is blacked out
+#   there and cut at the last sample by `ios/scripts/mask_recording.swift`,
+#   which reads every mask back from the written file. Any doubt fails the run.
+# - Only on success is the video uploaded: the masked mp4 and a JSON of step
+#   timings and masks, never the raw recording or any `.xcresult`.
 on:
   workflow_dispatch:
     inputs:
@@ -136,11 +141,13 @@ jobs:
           [ "$(grep -cE '^[[:space:]]*static let shipsV1 = true$' ios/Avibe/DeviceLink.swift)" = 1 ]
           ! grep -qE '^[[:space:]]*static let shipsV1 = false$' ios/Avibe/DeviceLink.swift
 
-      - name: Select the pinned iOS 27.2 simulator
+      - name: Create a private iOS 27.2 simulator for this run
         run: |
           set -euo pipefail
+          # A device of its own, deleted at the end, so no other job on the host can erase it or
+          # appear in the recording; the real-instance gate keeps the shared one.
           xcrun simctl list devices available --json > "$RUNNER_TEMP/ios-simulators.json"
-          simulator_id="$(
+          device_type="$(
             /usr/bin/python3 - "$RUNNER_TEMP/ios-simulators.json" <<'PY'
           import json
           import sys
@@ -150,15 +157,18 @@ jobs:
               devices = json.load(source)["devices"].get(runtime, [])
           avail = [d for d in devices if d.get("isAvailable")]
           for want in ("iPhone 18 Pro Max", "iPhone 18 Pro"):
-              matches = sorted(d["udid"] for d in avail if d.get("name") == want)
-              if matches:
-                  print(f"Picked simulator: {want} ({matches[0]})", file=sys.stderr)
-                  print(matches[0])
+              matches = sorted((d for d in avail if d.get("name") == want), key=lambda d: d["udid"])
+              if matches and matches[0].get("deviceTypeIdentifier"):
+                  print(f"Device type: {want}", file=sys.stderr)
+                  print(matches[0]["deviceTypeIdentifier"])
                   raise SystemExit(0)
           raise SystemExit(f"No available iPhone 18 Pro Max / iPhone 18 Pro for {runtime}")
           PY
           )"
+          simulator_id="$(xcrun simctl create "health-recording-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "$device_type" com.apple.CoreSimulator.SimRuntime.iOS-27-2)"
+          [[ "$simulator_id" =~ ^[0-9A-F-]{36}$ ]]
           echo "SIMULATOR_ID=$simulator_id" >> "$GITHUB_ENV"
+          echo "PRIVATE_SIMULATOR_ID=$simulator_id" >> "$GITHUB_ENV"
 
       - name: Request early simulator boot
         run: xcrun simctl boot "$SIMULATOR_ID" || echo "Early boot did not start; checking readiness later."
@@ -335,24 +345,26 @@ jobs:
           set -euo pipefail
           raw_log="$RUNNER_TEMP/raw-recording.log"
           xcresult="$RUNNER_TEMP/HealthRecording.xcresult"
-          raw_attach="$RUNNER_TEMP/raw-recording-attachments"
-          failure_dir="$RUNNER_TEMP/health-recording-failure"
-          video="$RUNNER_TEMP/health-flow.mp4"
+          raw_video="$RUNNER_TEMP/raw-health-flow.mp4"
           recorder_log="$RUNNER_TEMP/recorder.log"
+          failure_dir="$RUNNER_TEMP/health-recording-failure"
           recorder_pid=""
 
-          # SIGINT lets simctl finish writing the mp4; it gets 60 s before it is killed.
+          # SIGINT lets simctl finish writing the mp4; it gets 60 s before it is killed, and a
+          # killed recorder leaves no movie header, so the verification step refuses the file.
           stop_recorder() {
             if [ -z "$recorder_pid" ]; then
               return 0
             fi
+            echo "RECORDER_SIGINT_EPOCH=$(/usr/bin/python3 -c 'import time; print(f"{time.time():.3f}")')" >> "$GITHUB_ENV"
             kill -INT "$recorder_pid" 2>/dev/null || true
             for _ in $(seq 1 120); do
               kill -0 "$recorder_pid" 2>/dev/null || break
               sleep 0.5
             done
             if kill -0 "$recorder_pid" 2>/dev/null; then
-              echo "::warning::simctl recordVideo did not finish writing within 60s"
+              echo "::warning::simctl recordVideo did not end on SIGINT within 60s; killed"
+              echo "RECORDER_KILLED=1" >> "$GITHUB_ENV"
               kill -KILL "$recorder_pid" 2>/dev/null || true
             fi
             wait "$recorder_pid" 2>/dev/null || true
@@ -360,13 +372,16 @@ jobs:
           }
           cleanup() {
             stop_recorder
-            rm -rf "$xcresult" "$raw_attach" "$raw_log"
+            rm -rf "$xcresult" "$raw_log"
           }
           trap cleanup EXIT INT TERM
 
           mkdir -p "$failure_dir"
-          rm -f "$video"
-          xcrun simctl io "$SIMULATOR_ID" recordVideo --codec=h264 --force "$video" > "$recorder_log" 2>&1 &
+          rm -f "$raw_video"
+          # A background job of a non-interactive shell starts with SIGINT ignored, and an
+          # ignored signal survives exec; reset it so the recorder can end on SIGINT.
+          /usr/bin/python3 -c 'import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execvp(sys.argv[1], sys.argv[1:])' \
+            xcrun simctl io "$SIMULATOR_ID" recordVideo --codec=h264 --force "$raw_video" > "$recorder_log" 2>&1 &
           recorder_pid=$!
           # simctl prints "Recording started"; a recorder still running after 15 s counts as started too.
           started=0
@@ -387,9 +402,11 @@ jobs:
             echo "::error::simctl recordVideo did not start"
             exit 1
           fi
-          recorder_started="$(/usr/bin/python3 -c 'import time; print(f"{time.time():.3f}")')"
+          echo "RECORDER_STARTED_EPOCH=$(/usr/bin/python3 -c 'import time; print(f"{time.time():.3f}")')" >> "$GITHUB_ENV"
 
           status=0
+          # The log is never printed or uploaded: XCTest's element queries quote what is on the
+          # screen, which includes the account address and the Agent's Health numbers.
           /usr/bin/xcodebuild \
             -project ios/Avibe.xcodeproj \
             -scheme AvibeRealGate \
@@ -409,87 +426,76 @@ jobs:
             > "$raw_log" 2>&1 || status=$?
 
           stop_recorder
-          recorder_stopped="$(/usr/bin/python3 -c 'import time; print(f"{time.time():.3f}")')"
-          {
-            echo "RECORDER_STARTED_EPOCH=$recorder_started"
-            echo "RECORDER_STOPPED_EPOCH=$recorder_stopped"
-          } >> "$GITHUB_ENV"
-
           if [ "$status" != 0 ]; then
-            rm -f "$video"
-            if [ -d "$xcresult" ]; then
-              /usr/bin/xcrun xcresulttool export attachments \
-                --path "$xcresult" \
-                --output-path "$raw_attach" >/dev/null 2>&1 || true
-            fi
+            rm -f "$raw_video"
           fi
 
-          /usr/bin/python3 - "$raw_log" "$raw_attach" "$failure_dir" "$RUNNER_TEMP/health-recording-steps.json" "$status" <<'PY'
+          /usr/bin/python3 - "$raw_log" "$RUNNER_TEMP/health-recording-report.json" "$failure_dir" "$status" <<'PY'
           import json
           from pathlib import Path
           import re
           import sys
 
-          raw_log_path, raw_attach_dir, failure_dir, steps_path = map(Path, sys.argv[1:5])
-          failed = sys.argv[5] != "0"
+          raw_log_path, report_path, failure_dir = map(Path, sys.argv[1:4])
+          status = int(sys.argv[4])
+          text = raw_log_path.read_text(encoding="utf-8", errors="replace") if raw_log_path.is_file() else ""
 
-          type_pattern = re.compile(r"(Type\s+)(['\"])(?:\\.|(?!\2).)*\2")
-          typing_pattern = re.compile(r"(Typing\s+)(['\"])(?:\\.|(?!\2).)*\2")
+          # Only lines the test prints itself, and only in a closed alphabet (no "@").
+          for line in re.findall(r"\[health-recording\] [A-Za-z0-9 :;=_.()-]+$", text, re.M):
+              print(line)
 
-          def scrub(text: str) -> str:
-              out = type_pattern.sub(r"\1'[REDACTED_INPUT]'", text)
-              return typing_pattern.sub(r"\1'[REDACTED_INPUT]'", out)
+          # The test prints its report between these markers (in tearDown, so also on failure).
+          blocks = re.findall(r"HEALTH_RECORDING_TIMINGS_BEGIN\n(.*?)\nHEALTH_RECORDING_TIMINGS_END", text, re.S)
+          report = json.loads(blocks[-1]) if blocks else {}
+          if status == 0:
+              report_path.write_text(json.dumps(report), encoding="utf-8")
 
-          sanitized = ""
-          if raw_log_path.is_file():
-              sanitized = scrub(raw_log_path.read_text(encoding="utf-8", errors="replace"))
-              sys.stdout.write(sanitized)
-              if sanitized and not sanitized.endswith("\n"):
-                  sys.stdout.write("\n")
-
-          # The test prints its step timings between these markers (in tearDown, so also on failure).
-          blocks = re.findall(r"HEALTH_RECORDING_TIMINGS_BEGIN\n(.*?)\nHEALTH_RECORDING_TIMINGS_END", sanitized, re.S)
-          if blocks:
-              report = json.loads(blocks[-1])
-              steps_path.write_text(json.dumps(report.get("steps", []), indent=2, sort_keys=True), encoding="utf-8")
-
-          if failed:
-              (failure_dir / "recording-run.log").write_text(sanitized, encoding="utf-8")
-              # Only the timing attachment, never failure screenshots or UI hierarchies.
-              manifest_path = raw_attach_dir / "manifest.json"
-              if manifest_path.is_file():
-                  for entry in json.loads(manifest_path.read_text(encoding="utf-8")):
-                      for att in entry.get("attachments", []):
-                          if att.get("isAssociatedWithFailure"):
-                              continue
-                          if not att.get("suggestedHumanReadableName", "").startswith("health-recording-timings"):
-                              continue
-                          exported = att.get("exportedFileName", "")
-                          src = raw_attach_dir / exported
-                          if exported and "/" not in exported and src.suffix.lower() == ".json" and src.is_file():
-                              (failure_dir / "health-recording-timings.json").write_text(
-                                  src.read_text(encoding="utf-8", errors="replace"), encoding="utf-8"
-                              )
+          # A whitelist summary: step names, seconds, ok flags, and the failing stage codes.
+          steps = []
+          for step in report.get("steps", []):
+              name = step.get("step")
+              if isinstance(name, str) and re.fullmatch(r"[0-9a-z-]{1,40}", name):
+                  seconds = step.get("seconds")
+                  steps.append({
+                      "step": name,
+                      "seconds": seconds if isinstance(seconds, (int, float)) else None,
+                      "ok": step.get("ok") is True,
+                  })
+          summary = {
+              "exitCode": status,
+              "failedStages": sorted(set(re.findall(r"Phase B \(([a-z-]{1,40})\)", text))),
+              "steps": steps,
+          }
+          print(json.dumps(summary, sort_keys=True))
+          if status != 0:
+              (failure_dir / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")
           PY
 
           exit "$status"
 
-      - name: Verify the recording and write its step timings
+      - name: Verify the recording and plan its masks
         run: |
           set -euo pipefail
           out_dir="$RUNNER_TEMP/health-flow-video"
           mkdir -p "$out_dir"
-          /usr/bin/python3 - "$RUNNER_TEMP/health-flow.mp4" "$RUNNER_TEMP/health-recording-steps.json" "$out_dir" <<'PY'
+          /usr/bin/python3 - "$RUNNER_TEMP/raw-health-flow.mp4" "$RUNNER_TEMP/health-recording-report.json" "$RUNNER_TEMP/health-flow-mask-plan.json" "$out_dir/health-flow-timings.json" <<'PY'
           import json
           import os
           from pathlib import Path
-          import shutil
           import struct
           import sys
 
-          video, steps_path, out_dir = map(Path, sys.argv[1:4])
+          video, report_path, plan_path, timings_path = map(Path, sys.argv[1:5])
           MIN_BYTES = 200 * 1024
           MIN_SECONDS, MAX_SECONDS = 30, 300
+          DEVICES_STEP = "07-open-this-iphone"
+          MAX_SAMPLE_GAP = 6.0   # seconds between screen samples from the Devices step on
+          TIME_PAD = 1.0         # seconds added around every masked interval
+          RECT_PAD = 6.0         # points added around every masked rectangle
+          BAND_PAD = 0.05        # of the screen height, above a band that runs to the bottom
+
+          def fail(message: str) -> None:
+              raise SystemExit(message)
 
           def mp4_duration_seconds(path: Path) -> float:
               """Duration from the movie header (moov/mvhd) of an ISO base media file."""
@@ -527,33 +533,115 @@ jobs:
                               inner += child_size
                           break
                       offset += size
-              raise SystemExit(f"{path.name}: no movie header (moov/mvhd); the recorder did not finish writing")
+              fail("The recording did not end normally: no movie header (moov/mvhd), the recorder did not finish writing")
+
+          def mask_plan(samples, screen, steps, started, video_seconds):
+              """Black rectangles over every element that showed an "@", in video seconds.
+
+              A rectangle seen in a sample is masked from the sample before to the sample after.
+              Between two samples that both show addresses, the box around both covers a move.
+              Where an address appears or disappears between two samples, a full-width band from
+              above it to the bottom covers a sheet sliding or a page pushing in. The video is cut
+              at the last sample, so nothing unsampled follows it.
+              """
+              width, height = (float(v) for v in screen) if len(screen) == 2 else (0.0, 0.0)
+              if width <= 0 or height <= 0:
+                  fail("The test did not report the screen size")
+              devices = next((s for s in steps if s.get("step") == DEVICES_STEP), None)
+              if devices is None or not isinstance(devices.get("startEpoch"), (int, float)):
+                  fail(f"The test did not reach {DEVICES_STEP}")
+              points = sorted((float(s["t"]) - started, [list(map(float, r)) for r in s.get("rects", [])]) for s in samples)
+              if not points:
+                  fail("The test recorded no screen samples")
+              # Every moment from the Devices step on must be close to a sample.
+              previous = float(devices["startEpoch"]) - started
+              for t, _ in points:
+                  if t >= previous:
+                      if t - previous > MAX_SAMPLE_GAP:
+                          fail(f"Screen samples are {t - previous:.1f}s apart at {t:.1f}s; at most {MAX_SAMPLE_GAP}s is allowed")
+                      previous = t
+              trim_end = min(points[-1][0], video_seconds)
+
+              def box(rects):
+                  x0 = min(r[0] for r in rects) - RECT_PAD
+                  y0 = min(r[1] for r in rects) - RECT_PAD
+                  x1 = max(r[0] + r[2] for r in rects) + RECT_PAD
+                  y1 = max(r[1] + r[3] for r in rects) + RECT_PAD
+                  return [x0, y0, x1, y1]
+
+              masks = []
+              def add(start, end, x0, y0, x1, y1):
+                  x0, y0, x1, y1 = max(0.0, x0), max(0.0, y0), min(width, x1), min(height, y1)
+                  start, end = max(0.0, start - TIME_PAD), min(trim_end, end + TIME_PAD)
+                  if x1 > x0 and y1 > y0 and end > start:
+                      masks.append({"start": round(start, 3), "end": round(end, 3), "x": round(x0, 2),
+                                    "y": round(y0, 2), "width": round(x1 - x0, 2), "height": round(y1 - y0, 2)})
+
+              for i, (t, rects) in enumerate(points):
+                  if not rects:
+                      continue
+                  before = points[i - 1][0] if i > 0 else 0.0
+                  after = points[i + 1][0] if i + 1 < len(points) else trim_end
+                  for r in rects:
+                      add(before, after, *box([r]))
+                  for j in (i - 1, i + 1):
+                      if not 0 <= j < len(points):
+                          continue
+                      lo, hi = sorted((t, points[j][0]))
+                      if points[j][1]:
+                          add(lo, hi, *box(rects + points[j][1]))
+                      else:
+                          add(lo, hi, 0.0, box(rects)[1] - BAND_PAD * height, width, height)
+              seen = sum(1 for _, rects in points if rects)
+              if seen and not masks:
+                  fail("Addresses were on screen but no mask was planned")
+              return {"screenWidth": width, "screenHeight": height, "trimEnd": round(trim_end, 3), "masks": masks}, seen
 
           if not video.is_file():
-              raise SystemExit("The recording was not written")
+              fail("The recording was not written")
+          if os.environ.get("RECORDER_KILLED") == "1":
+              fail("The recording did not end normally: the recorder ignored SIGINT and was killed")
           size = video.stat().st_size
           if size <= MIN_BYTES:
-              raise SystemExit(f"The recording is {size} bytes; expected more than {MIN_BYTES}")
+              fail(f"The recording is {size} bytes; expected more than {MIN_BYTES}")
           seconds = mp4_duration_seconds(video)
           if not (MIN_SECONDS <= seconds <= MAX_SECONDS):
-              raise SystemExit(f"The recording lasts {seconds:.1f}s; expected {MIN_SECONDS}-{MAX_SECONDS}s")
-
+              fail(f"The recording lasts {seconds:.1f}s; expected {MIN_SECONDS}-{MAX_SECONDS}s")
           started = float(os.environ["RECORDER_STARTED_EPOCH"])
-          steps = json.loads(steps_path.read_text(encoding="utf-8")) if steps_path.is_file() else []
+          wall = float(os.environ["RECORDER_SIGINT_EPOCH"]) - started
+          if seconds > wall + 2:
+              fail(f"The recording lasts {seconds:.1f}s but the recorder ran {wall:.1f}s; its timeline cannot be trusted")
+
+          report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else {}
+          steps = report.get("steps", [])
+          plan, seen = mask_plan(report.get("samples", []), report.get("screen", []), steps, started, seconds)
+          if plan["trimEnd"] < MIN_SECONDS:
+              fail(f"The recording ends at {plan['trimEnd']:.1f}s after cutting; expected at least {MIN_SECONDS}s")
+          plan_path.write_text(json.dumps(plan), encoding="utf-8")
+
           for step in steps:
               if isinstance(step.get("startEpoch"), (int, float)):
                   step["videoOffsetSeconds"] = round(step["startEpoch"] - started, 2)
           timings = {
-              "videoSeconds": round(seconds, 2),
-              "videoBytes": size,
-              "recorderStartedEpoch": started,
-              "recorderStoppedEpoch": float(os.environ["RECORDER_STOPPED_EPOCH"]),
-              "steps": steps,
+              "rawVideoSeconds": round(seconds, 2),
+              "videoSeconds": plan["trimEnd"],
+              "samplesWithAddresses": seen,
+              "masks": plan["masks"],
+              "steps": [{k: s[k] for k in ("step", "seconds", "ok", "videoOffsetSeconds") if k in s} for s in steps],
           }
-          shutil.move(str(video), out_dir / "health-flow.mp4")
-          (out_dir / "health-flow-timings.json").write_text(json.dumps(timings, indent=2, sort_keys=True), encoding="utf-8")
-          print(f"Recording: {seconds:.1f}s, {size} bytes, {len(steps)} steps")
+          timings_path.write_text(json.dumps(timings, indent=2, sort_keys=True), encoding="utf-8")
+          print(f"Recording: {seconds:.1f}s, {size} bytes; {seen} samples showed an address; {len(plan['masks'])} masks; cut at {plan['trimEnd']:.1f}s")
           PY
+
+      - name: Mask the account address and cut the recording
+        run: |
+          set -euo pipefail
+          xcrun swiftc -O ios/scripts/mask_recording.swift -o "$RUNNER_TEMP/mask_recording"
+          "$RUNNER_TEMP/mask_recording" \
+            "$RUNNER_TEMP/raw-health-flow.mp4" \
+            "$RUNNER_TEMP/health-flow-mask-plan.json" \
+            "$RUNNER_TEMP/health-flow-video/health-flow.mp4"
+          rm -f "$RUNNER_TEMP/raw-health-flow.mp4"
 
       - name: Upload the Health flow video
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -565,29 +653,30 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-      - name: Upload phase B failure evidence
+      - name: Upload phase B failure summary
         if: ${{ failure() && steps.recorded-flow.outcome == 'failure' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: health-flow-failure-${{ github.run_id }}
-          path: ${{ runner.temp }}/health-recording-failure
+          path: ${{ runner.temp }}/health-recording-failure/summary.json
           if-no-files-found: ignore
           retention-days: 3
 
-      - name: Remove recordings, result bundles, and the signed-in simulator
+      - name: Remove recordings, result bundles, and the private simulator
         if: ${{ always() }}
         run: |
           rm -rf \
-            "$RUNNER_TEMP/health-flow.mp4" \
+            "$RUNNER_TEMP/raw-health-flow.mp4" \
             "$RUNNER_TEMP/health-flow-video" \
             "$RUNNER_TEMP/health-recording-failure" \
+            "$RUNNER_TEMP/health-recording-report.json" \
+            "$RUNNER_TEMP/health-flow-mask-plan.json" \
             "$RUNNER_TEMP/HealthRecordingSetup.xcresult" \
             "$RUNNER_TEMP/HealthRecording.xcresult" \
             "$RUNNER_TEMP/raw-setup.log" \
             "$RUNNER_TEMP/raw-recording.log" \
-            "$RUNNER_TEMP/raw-recording-attachments" \
             "$RUNNER_TEMP/RealGateDerivedData/Logs"
-          if [ -n "${SIMULATOR_ID:-}" ]; then
-            xcrun simctl shutdown "$SIMULATOR_ID" 2>/dev/null || true
-            xcrun simctl erase "$SIMULATOR_ID" 2>/dev/null || true
+          if [ -n "${PRIVATE_SIMULATOR_ID:-}" ]; then
+            xcrun simctl shutdown "$PRIVATE_SIMULATOR_ID" 2>/dev/null || true
+            xcrun simctl delete "$PRIVATE_SIMULATOR_ID" 2>/dev/null || true
           fi
