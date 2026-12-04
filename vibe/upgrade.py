@@ -132,21 +132,30 @@ WINDOWS_PIP_INSTALL = "windows_pip_install"
 
 
 def windows_pip_self_update_blocked() -> bool:
+    if os.name != "nt" or is_desktop_managed_runtime():
+        return False
+    from vibe.build_identity import get_build_identity
+    from vibe.runtime import get_service_main_path
+
+    # Source deployments may be marked by metadata; a checkout run directly
+    # has a main.py entry instead of the packaged service_main.py.
+    if get_build_identity().kind != "package" or get_service_main_path().name == "main.py":
+        return False
     # A tool environment without its uv binary also falls back to in-place pip.
-    return (os.name == "nt" and not is_desktop_managed_runtime()
-            and not (is_uv_tool_install(sys.executable) and find_uv_binary()))
+    return not (is_uv_tool_install(sys.executable) and find_uv_binary())
 
 
-def self_update_block() -> dict[str, str] | None:
+def self_update_block(*, language: str | None = None) -> dict[str, str] | None:
     if not windows_pip_self_update_blocked():
         return None
     from config.v2_config import V2Config
     from vibe.i18n import t
 
-    try:
-        language = V2Config.load().language
-    except FileNotFoundError:
-        language = "en"
+    if language is None:
+        try:
+            language = V2Config.load().language
+        except FileNotFoundError:
+            language = "en"
     return {"code": WINDOWS_PIP_INSTALL, "message": t("update.windowsPipInstall", language, installCommand=WINDOWS_INSTALL_COMMAND)}
 
 

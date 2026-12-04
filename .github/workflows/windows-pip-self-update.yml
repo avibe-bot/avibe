@@ -1,10 +1,9 @@
 name: Windows pip self-update and installer recovery
 
 on:
-  # The first observation can run on its own PR head, before the workflow
-  # exists on the default branch. No ordinary PR or subsequent push runs it.
+  # Temporary evidence: exactly the synchronize following the first measured head.
   pull_request:
-    types: [opened]
+    types: [synchronize]
     paths:
       - '.github/workflows/windows-pip-self-update.yml'
       - 'tests/e2e/windows_pip_installer_journey.py'
@@ -15,7 +14,7 @@ permissions:
 
 jobs:
   observe:
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name == 'workflow_dispatch' || (github.event.number == 4894 && github.event.before == 'c2ba90405481dda9583362020dc1884e2bef6725' && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: windows-latest
     strategy:
       fail-fast: false

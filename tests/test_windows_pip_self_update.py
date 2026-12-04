@@ -23,6 +23,8 @@ def test_installer_command_matches_both_public_entry_points():
     ('posix', False, False, None, False),
 ])
 def test_self_update_admission(monkeypatch, os_name, desktop, tool, uv, blocked):
+    monkeypatch.setattr('vibe.runtime.get_service_main_path', lambda: Path('service_main.py'))
+    monkeypatch.delenv('VIBE_BUILD_METADATA_PATH', raising=False)
     monkeypatch.setattr(upgrade, 'os', SimpleNamespace(name=os_name))
     monkeypatch.setattr(upgrade, 'is_desktop_managed_runtime', lambda: desktop)
     monkeypatch.setattr(upgrade, 'is_uv_tool_install', lambda exe: tool)
@@ -54,10 +56,14 @@ def test_cli_returns_two_before_install(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(upgrade, 'is_desktop_managed_runtime', lambda: False)
     monkeypatch.setattr(upgrade, 'windows_pip_self_update_blocked', lambda: True)
     monkeypatch.setattr(upgrade, 'build_upgrade_plan', Mock(side_effect=AssertionError('unexpected plan')))
+    from config.v2_config import V2Config
+    monkeypatch.setattr(V2Config, 'load', lambda: SimpleNamespace(language='zh'))
     block = upgrade.self_update_block()
     assert block['code'] == 'windows_pip_install' and upgrade.WINDOWS_INSTALL_COMMAND in block['message']
+    english = upgrade.self_update_block(language='en')['message']
+    assert english != block['message']
     assert cli.cmd_upgrade() == 2
-    assert block['message'] in capsys.readouterr().out.splitlines()
+    assert english in capsys.readouterr().out.splitlines()
 
 
 def test_real_handlers_agree_on_refusal(monkeypatch, tmp_path):
@@ -90,6 +96,13 @@ def test_real_handlers_agree_on_refusal(monkeypatch, tmp_path):
     actual = {'snapshot':snapshot, 'refusal':refusal}
     (tmp_path / 'windows_pip_self_update.json').write_text(json.dumps(actual, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
     assert actual == json.loads(fixture.read_text(encoding='utf-8'))
+    from config.v2_config import V2Config
+    # Supply a complete update preference in a first-run home as well.
+    monkeypatch.setattr(V2Config, 'load', lambda: SimpleNamespace(language='zh', update=SimpleNamespace(auto_update=True, prereleases=False)))
+    localized = client.get('/api/version', base_url=origin).get_json()['self_update_block']
+    assert localized == upgrade.self_update_block(language='zh')
+    assert localized['message'] != refusal['message']
+    assert api.do_upgrade()['message'] == localized['message']
     monkeypatch.setattr(upgrade, 'windows_pip_self_update_blocked', lambda: False)
     assert 'self_update_block' not in client.get('/api/version', base_url=origin).get_json()
 
@@ -107,8 +120,14 @@ def test_idle_refusal_is_silent_only_for_this_reason(monkeypatch, tmp_path, bloc
     monkeypatch.setattr(checker, '_reconcile_backend_auto_updates', AsyncMock())
     monkeypatch.setattr(mod, '_fetch_pypi_version_sync', lambda: dict(current='3.2.12', latest='3.2.13',
                         has_update=True, announced=True))
-    monkeypatch.setattr(mod, 'windows_pip_self_update_blocked', lambda: blocked)
-    monkeypatch.setattr('vibe.runtime.get_service_main_path', lambda: tmp_path / 'main.py')
+    monkeypatch.setattr(upgrade, 'os', SimpleNamespace(**{**vars(os), 'name': 'nt'}))
+    monkeypatch.setattr(upgrade, 'is_desktop_managed_runtime', lambda: False)
+    monkeypatch.setattr(upgrade, 'is_uv_tool_install', lambda _: False)
+    monkeypatch.delenv('VIBE_BUILD_METADATA_PATH', raising=False)
+    entry = tmp_path / ('service_main.py' if blocked else 'main.py')
+    monkeypatch.setattr('vibe.runtime.get_service_main_path', lambda: entry)
+    if not blocked:
+        assert checker._supports_unattended_self_update('3.2.12') == (False, f'service is running from source checkout at {entry}')
     monkeypatch.setattr(checker, '_notification_targets_waiting_for_transport', lambda *_: False)
     monkeypatch.setattr(checker, '_is_idle', lambda: True)
     send, install = AsyncMock(return_value=True), AsyncMock()
@@ -122,6 +141,40 @@ def test_idle_refusal_is_silent_only_for_this_reason(monkeypatch, tmp_path, bloc
     else:
         send.assert_awaited_once_with('3.2.12', '3.2.13')
         assert checker.state.notified_version == '3.2.13'
+
+
+@pytest.fixture
+def windows_source(monkeypatch, tmp_path):
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    monkeypatch.setenv('VIBE_BUILD_METADATA_PATH', str(tmp_path / 'source.json'))
+    monkeypatch.setattr('vibe.runtime.get_service_main_path', lambda: tmp_path / 'main.py')
+    monkeypatch.setattr(upgrade, 'os', SimpleNamespace(**{**vars(os), 'name': 'nt'}))
+    monkeypatch.setattr(upgrade, 'is_desktop_managed_runtime', lambda: False)
+
+
+def test_windows_source_snapshot(windows_source):
+    from vibe import api
+    snapshot = api.get_version_info()
+    assert snapshot['build']['kind'] == 'source'
+    assert 'self_update_block' not in snapshot and 'install' not in snapshot['host_actions']
+
+
+def test_windows_source_cli_keeps_update_lookup(windows_source, monkeypatch):
+    from vibe import cli
+    check = Mock(return_value={'error': None, 'has_update': False})
+    monkeypatch.setattr(cli, 'get_latest_version', check)
+    assert cli.cmd_upgrade() == 0
+    check.assert_called_once_with()
+
+
+@pytest.mark.parametrize('target', [None, '3.2.13'])
+def test_windows_source_api_still_reaches_planner(windows_source, monkeypatch, target):
+    from vibe import api
+    plan = Mock(side_effect=ValueError('source planner boundary'))
+    monkeypatch.setattr(api, 'build_upgrade_plan', plan)
+    result = api.do_upgrade(target_version=target)
+    assert result['output'] == 'source planner boundary'
+    assert plan.call_args.kwargs['target_version'] is None
 
 
 def test_existing_im_button_inherits_the_real_refusal(monkeypatch, tmp_path):

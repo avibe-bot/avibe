@@ -18681,7 +18681,7 @@ def cmd_upgrade():
     if is_desktop_managed_runtime():
         print("This Runtime is managed by the Avibe desktop app. Update the app to update Avibe.")
         return 0
-    if block := self_update_block():
+    if block := self_update_block(language="en"):
         _emit_upgrade_advisory(block["message"])
         return 2
     from vibe.device_update_hold import format_cli_hold_message, update_hold

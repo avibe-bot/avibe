@@ -365,11 +365,11 @@ class UpdateChecker:
     def _supports_unattended_self_update(self, current_version: str) -> tuple[bool, Optional[str]]:
         from vibe import runtime
 
-        if windows_pip_self_update_blocked():
-            return False, WINDOWS_PIP_INSTALL
         service_main_path = runtime.get_service_main_path()
         if service_main_path.name == "main.py":
             return False, f"service is running from source checkout at {service_main_path}"
+        if windows_pip_self_update_blocked():
+            return False, WINDOWS_PIP_INSTALL
 
         normalized_version = str(current_version or "").strip()
         if not _STABLE_PACKAGE_VERSION_RE.fullmatch(normalized_version):

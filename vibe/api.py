@@ -8062,10 +8062,11 @@ def get_version_info(*, explicit: bool = False) -> dict:
             auto_update = True
         result["auto_update"] = auto_update
         result["host_actions"] = ["check", "prereleases", "auto_update"]
-        if block := self_update_block():
-            result["self_update_block"] = block
-        elif build.kind == "package":
-            result["host_actions"].append("install")
+        if build.kind == "package":
+            if block := self_update_block():
+                result["self_update_block"] = block
+            else:
+                result["host_actions"].append("install")
     from vibe.device_update_hold import should_skip_version_hold_read, update_hold
 
     if not should_skip_version_hold_read() and (hold := update_hold()) is not None:

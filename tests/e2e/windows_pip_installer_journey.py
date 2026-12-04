@@ -1,4 +1,4 @@
-"""Hosted-only Windows update/installer acceptance. No repair steps, retries or manual restart."""
+"""Hosted-only Windows update, installer and one explicit restart per installation."""
 from __future__ import annotations
 
 import contextlib
@@ -68,30 +68,75 @@ def cli_version(service):
     return r.returncode, match[1] if match else None
 
 
+def launcher_label(service, path):
+    if path == Path(sys.executable).parent / 'Scripts/vibe.exe':
+        return 'setup-python/Scripts/vibe.exe'
+    if path == service.home / '.local/bin/vibe.exe':
+        return 'profile/.local/bin/vibe.exe'
+    return path.name if path else 'unavailable'
+
+
+def tail(text, *, service_only=False):
+    lines = re.sub(r'\x1b\[[0-9;]*[A-Za-z]', '', text).splitlines()
+    if service_only:
+        lines = [line for line in lines if re.search(r'(?i)service|running|restart|vibe start', line)]
+    # Only the basename of a local path; never emit URLs with query strings.
+    lines = [re.sub(r'(?i)https?://\S+', '<url>', line) for line in lines if line.strip()]
+    return [re.sub(r'''(?i)(?:[a-z]:[\\/]|\\\\)[^\r\n"'<>|]*[\\/]([^\\/\s"'<>|]+)''', r'\1', line)[:240]
+            for line in lines[-8:]]
+
+
+def new_shell(service):
+    # New process. Discard process PATH, including setup-python's job-scoped PATH insertions.
+    script = r'''
+$env:Path = @([Environment]::GetEnvironmentVariable('Path','Machine'), [Environment]::GetEnvironmentVariable('Path','User')) -join ';'
+$apps = @(Get-Command vibe -All -CommandType Application -ErrorAction SilentlyContinue)
+foreach ($app in $apps) { Write-Output ('journey-path=' + $app.Source) }
+if (!$apps.Count) { exit 127 }
+& $apps[0].Source version
+exit $LASTEXITCODE
+'''
+    result = subprocess.run([shutil.which('pwsh'), '-NoProfile', '-NonInteractive', '-Command', script],
+                            cwd=service.home, env=service.env, capture_output=True, text=True, errors='replace', timeout=60)
+    paths = [Path(p.strip()) for p in re.findall(r'^journey-path=(.+)$', result.stdout, re.M)]
+    old = Path(sys.executable).parent / 'Scripts/vibe.exe'
+    versions = re.findall(r'^avibe-os ([\w.]+)\s*$', result.stdout, re.M)
+    emit(registry_shell_candidates=[launcher_label(service, p) for p in paths], first=launcher_label(service, next(iter(paths), None)),
+         version=versions[-1] if versions else None, version_exit=result.returncode,
+         old_pip_on_path=old in paths, old_pip_rank=paths.index(old) + 1 if old in paths else None)
+
+
 def installer(service, wheel):
     # Execute the public command verbatim. Resolve and invoke the winner in
     # that same shell: rebuilding PATH in the parent would manufacture a result.
     suffix = r'''
+Write-Output 'journey-installed'
 $winner = Get-Command vibe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 if (!$winner) { Write-Output 'journey-path=absent'; exit 1 }
 Write-Output ('journey-path=' + $winner.Source)
 & $winner.Source version
 Write-Output ('journey-version-exit=' + $LASTEXITCODE)
+Write-Output 'journey-restart'
+& $winner.Source restart 2>&1
+Write-Output ('journey-restart-exit=' + $LASTEXITCODE)
 '''
     env = dict(service.env, AVIBE_INSTALL_PACKAGE_SPEC=str(wheel))
     emit(command=WINDOWS_INSTALL_COMMAND, AVIBE_INSTALL_PACKAGE_SPEC=wheel.name)
     result = subprocess.run(['pwsh', '-NoProfile', '-NonInteractive', '-Command', WINDOWS_INSTALL_COMMAND + '\n' + suffix],
-                            cwd=service.home, env=env, capture_output=True, text=True, errors='replace', timeout=600)
-    winner = re.search(r'^journey-path=(.+)$', result.stdout, re.M)
-    version = re.findall(r'^avibe-os ([\w.]+)\s*$', result.stdout, re.M)
-    exit_code = re.search(r'^journey-version-exit=(-?\d+)', result.stdout, re.M)
+                            cwd=service.home, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, encoding='utf-8', errors='replace', timeout=600)
+    install_text, _, probes = result.stdout.partition('journey-installed')
+    version_text, _, restart = probes.partition('journey-restart\n')
+    winner = re.search(r'^journey-path=(.+)$', version_text, re.M)
+    version = re.findall(r'^avibe-os ([\w.]+)\s*$', version_text, re.M)
+    exit_code = re.search(r'^journey-version-exit=(-?\d+)', version_text, re.M)
+    restart_text, _, rc = restart.partition('journey-restart-exit=')
+    restart_rc = int(rc.strip()) if re.fullmatch(r'-?\d+', rc.strip()) else None
     path = Path(winner[1].strip()) if winner and winner[1].strip() != 'absent' else None
-    label = ('setup-python/Scripts/vibe.exe' if path == Path(sys.executable).parent / 'Scripts/vibe.exe'
-             else 'profile/.local/bin/vibe.exe' if path == service.home / '.local/bin/vibe.exe'
-             else 'other launcher' if path else 'unavailable')
-    emit(installer_shell_exit=result.returncode, path_first=label, version=version[-1] if version else None,
-         version_exit=int(exit_code[1]) if exit_code else None)
-    return result.returncode == 0 and exit_code is not None and exit_code[1] == '0' and version[-1:] == [TARGET]
+    emit(installer_service_tail=tail(install_text, service_only=True), installer_shell_exit=result.returncode,
+         path_first=launcher_label(service, path), version=version[-1] if version else None,
+         version_exit=int(exit_code[1]) if exit_code else None, restart_exit=restart_rc, restart_tail=tail(restart_text))
+    return result.returncode == 0 and bool(exit_code and exit_code[1] == '0') and version[-1:] == [TARGET], restart_rc
 
 
 def run(service, protected, wheel):
@@ -116,7 +161,7 @@ def run(service, protected, wheel):
     service.vibe('start', '--no-open-browser')
     service.wait_ready()
     before = generations(service)
-    assert before and runtime(service) == (True, initial)
+    assert set(before) == {'vibe.pid', 'vibe-ui.pid'} and runtime(service) == (True, initial)
     emit(head=os.environ['SOURCE_SHA'], initial=initial, ready=True, generation=before, marker=True)
     probe_env = dict(service.env)
     if protected:
@@ -129,7 +174,7 @@ def run(service, protected, wheel):
             "import os, re, sys\nfrom pathlib import Path\np=Path(os.environ['JOURNEY_EVENTS'])\n"
             "def event(k,a):\n if k=='subprocess.Popen':\n"
             "  cmd=str(a[1]).replace(chr(34),' ').replace(chr(39),' ')\n"
-            "  label='pip' if re.search(r'(?i)(?:\\b-m[ ,]+pip\\b|\\bpip(?:3(?:\\.\\d+)?)?\\.exe\\b)',cmd) else 'other'\n"
+            "  label='pip' if re.search(r'(?i)(?:(?<!\\S)-m[ ,]+pip\\b|\\bpip(?:3(?:\\.\\d+)?)?\\.exe\\b)',cmd) else 'other'\n"
             "  with p.open('a') as f: f.write(label+'\\n')\n"
             "sys.addaudithook(event)\nwith p.open('a') as f: f.write('loaded\\n')\n", encoding='utf-8')
         events = service.home / 'events.txt'
@@ -137,6 +182,7 @@ def run(service, protected, wheel):
         subprocess.run([sys.executable, '-c', "import subprocess,sys; subprocess.run([sys.executable,'-m','pip','--version'],check=True)"],
                        cwd=service.home, env=probe_env, capture_output=True, check=True)
         assert 'pip' in events.read_text().splitlines()
+        emit(pip_canary_observed=True)
         events.unlink()
     r = subprocess.run([sys.executable, '-m', 'vibe', 'upgrade'], cwd=service.home, env=probe_env,
                        capture_output=True, text=True, errors='replace', timeout=300)
@@ -158,19 +204,20 @@ def run(service, protected, wheel):
         if not (r.returncode and code and 'Could not restore' in output):
             emit(broken_state='not observed; no recovery claim')
             return
-    cli_ok = installer(service, wheel)
+    cli_ok, restart_rc = installer(service, wheel)
+    new_shell(service)
     deadline = time.monotonic() + 60
     while True:
         ready, current = runtime(service)
         after = generations(service)
         changed = bool(before and before.keys() == after.keys() and all(before[k] != after[k] for k in before))
-        if (ready and current == TARGET and changed) or time.monotonic() >= deadline:
+        if restart_rc != 0 or (ready and current == TARGET and changed) or time.monotonic() >= deadline:
             break
         time.sleep(2)
     retained = marker()
-    emit(after_installer_ready=ready, running=current, generation=after, restarted=changed, marker_preserved=retained)
+    emit(after_restart_ready=ready, running=current, generation=after, restarted=changed, marker_preserved=retained)
     if protected:
-        assert cli_ok and ready and current == TARGET and changed and retained, 'Installer did not complete the user journey'
+        assert cli_ok and restart_rc == 0 and ready and current == TARGET and changed and retained, 'Installer and restart did not complete the user journey'
 
 
 def main():
