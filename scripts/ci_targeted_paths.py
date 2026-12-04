@@ -64,7 +64,6 @@ BOUNDARIES = {
         'vibe/restart_supervisor.py', 'vibe/restart_state.py', 'vibe/runtime.py',
         'core/update_checker.py', 'core/install_integrity.py',
         'scripts/python315_install_regression.py', 'scripts/windows_launcher_upgrade_regression.py',
-        'tests/e2e/windows_installer_service.py',
         'tests/test_upgrade_flow.py', 'tests/test_upgrade_interruptions.py',
         'tests/test_install_generation_retirement.py', 'tests/test_install_script.py',
         'tests/test_install_integrity.py', 'tests/test_installer_uninstall.py',

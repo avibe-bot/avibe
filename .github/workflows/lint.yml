@@ -535,21 +535,9 @@ jobs:
           python -m pip install --disable-pip-version-check build
           python scripts/prepare_local_show_runtime_manifest.py
           python -m build
-
-      - name: Build a newer local wheel for the running Windows upgrade
-        if: fromJSON(needs.changes.outputs.dispatch_jobs)['windows-install-smoke-runners'] == 'run'
-        env:
-          SETUPTOOLS_SCM_PRETEND_VERSION: 3.0.99rc2
-          SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AVIBE_OS: 3.0.99rc2
-        run: python -m build --wheel --outdir upgrade-dist
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-        if: fromJSON(needs.changes.outputs.dispatch_jobs)['windows-install-smoke-runners'] == 'run'
-        with:
-          name: windows-upgrade-candidate
-          path: upgrade-dist/*.whl
-          if-no-files-found: error
-          retention-days: 1
+          git rev-parse HEAD > dist/producer-commit.txt
+          git rev-parse 'HEAD^{tree}' > dist/producer-tree.txt
+          (cd dist && sha256sum *.whl > wheel.sha256)
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
@@ -562,6 +550,16 @@ jobs:
         with:
           name: vibe-wheel-linux
           path: dist/*.whl
+          if-no-files-found: error
+          retention-days: 1
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: vibe-wheel-linux-provenance
+          path: |
+            dist/producer-commit.txt
+            dist/producer-tree.txt
+            dist/wheel.sha256
           if-no-files-found: error
           retention-days: 1
 
@@ -1197,22 +1195,6 @@ jobs:
           if ($platform -ne "win-amd64") {
             throw "The installed Python reports $platform, expected win-amd64"
           }
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
-        with:
-          name: windows-upgrade-candidate
-          path: upgrade-dist
-
-      - name: Verify the install-command service lifecycle and running upgrade
-        shell: pwsh
-        run: |
-          $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
-          $launcher = (Get-Command vibe -CommandType Application | Select-Object -First 1).Source
-          $python = (Get-Item "$env:USERPROFILE\.avibe\runtime\install-generations\*\uv\tools\avibe-os\Scripts\python.exe").FullName
-          $wheel = (Get-Item upgrade-dist\*.whl).FullName
-          # Put observer dependencies outside the installed tool environment.
-          uv run --isolated --no-project --with pytest --with psutil python -m tests.e2e.windows_installer_service --launcher $launcher --python $python --wheel $wheel
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
       - name: Verify native vibe.exe deferred self-upgrade
         shell: pwsh

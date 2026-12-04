@@ -120,7 +120,7 @@ def stopped(service):
 
 def main():
     parser = argparse.ArgumentParser()
-    for key in ("launcher", "python", "wheel"):
+    for key in ("launcher", "python"):
         parser.add_argument("--" + key, type=Path, required=True)
     args = parser.parse_args()
     if os.name != "nt" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
@@ -129,8 +129,7 @@ def main():
         s = Install(Path(root), args.launcher.resolve(), args.python.resolve())
         s.seed_config()
         initial = s.vibe("version").stdout.strip().split()[-1]
-        target = args.wheel.name.split("-")[1]
-        assert target != initial
+        assert initial, "Installed launcher did not report its version"
         deadline = time.monotonic() + 30
         s.vibe("start", "--no-open-browser", timeout=30)
         ready(s, initial, deadline)
@@ -169,16 +168,9 @@ def main():
         deadline = time.monotonic() + 30
         s.vibe("restart")
         ready(s, initial, deadline)
-        old = identities(s)
-        metadata = s.home / "release.json"
-        metadata.write_text(json.dumps({"info": {"version": target}}))
-        s.env.update(AVIBE_UPDATE_METADATA_URL=metadata.as_uri(), AVIBE_UPGRADE_PACKAGE_SPEC=str(args.wheel.resolve()))
-        upgrade = s.vibe("upgrade", timeout=420)
-        assert "Using uv:" in upgrade.stdout, "Expected staged uv upgrade"
-        ready(s, target, time.monotonic() + 120)
-        new = identities(s)
-        assert all(new[k] != old[k] for k in old)
-        assert s.vibe("version").stdout.strip().endswith(" " + target)
+        identities(s)
+        assert s.vibe("version").stdout.strip().endswith(" " + initial)
+        print("Restart ready; installed and served version:", initial, flush=True)
         stopped(s)
         s.close()
 

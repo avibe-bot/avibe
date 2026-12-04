@@ -798,7 +798,7 @@ def test_upgrade_and_restart_paths_select_install_and_windows_smoke_additively()
         ), path
     for path in ('vibe/restart_state.py', 'core/install_integrity.py',
                  'scripts/python315_install_regression.py', 'scripts/windows_launcher_upgrade_regression.py',
-                 'tests/e2e/windows_installer_service.py', 'tests/test_restart_supervisor.py', 'tests/test_python315_install_regression.py'):
+                 'tests/test_restart_supervisor.py', 'tests/test_python315_install_regression.py'):
         assert selected(scope(path)) == ({'install'}, LINUX | install_producers), path
     # vibe/cli.py stays off install-upgrade/windows-install-smoke-runners while
     # still requiring the Windows installed-service acceptance check.

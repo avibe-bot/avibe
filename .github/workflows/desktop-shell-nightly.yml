@@ -1,4 +1,4 @@
-name: Nightly desktop shell clippy
+name: Nightly desktop shell and Windows install-command start
 
 # Daily full-target Clippy (including all examples and fixtures) for the desktop
 # shell on both macOS and Windows. Scheduled at 21:19 UTC (05:19 Beijing time),
@@ -11,6 +11,11 @@ on:
   schedule:
     - cron: "19 21 * * *"
   workflow_dispatch:
+    inputs:
+      install_commit:
+        description: 'Test Windows install-command start at this full commit SHA (leave blank for Clippy only)'
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -26,7 +31,58 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
+  windows-install-command-start:
+    name: Windows install-command start
+    if: github.event_name == 'schedule' || inputs.install_commit != ''
+    runs-on: windows-latest
+    timeout-minutes: 35
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Select completed lint producer for Windows install-command start
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_COMMIT: ${{ inputs.install_commit }}
+        run: python scripts/windows_install_wheel_proof.py select
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.select.outputs.run }}
+          artifact-ids: ${{ steps.select.outputs.artifact }}
+          merge-multiple: true
+          path: dist
+      - name: Verify Windows install-command wheel and source tree
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_COMMIT: ${{ steps.select.outputs.commit }}
+        run: python scripts/windows_install_wheel_proof.py verify
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ steps.select.outputs.commit }}
+          persist-credentials: false
+          path: source
+      - name: Install the verified wheel and exercise Windows install-command start
+        shell: pwsh
+        working-directory: source
+        run: |
+          $wheels = @(Get-ChildItem ..\dist\*.whl)
+          if ($wheels.Count -ne 1) { throw 'Expected exactly one verified lint wheel' }
+          $env:AVIBE_INSTALL_PACKAGE_SPEC = $wheels[0].FullName
+          & .\install.ps1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+          $launcher = (Get-Command vibe -CommandType Application | Select-Object -First 1).Source
+          $pythons = @(Get-Item "$env:USERPROFILE\.avibe\runtime\install-generations\*\uv\tools\avibe-os\Scripts\python.exe")
+          if ($pythons.Count -ne 1) { throw 'Expected exactly one installed environment' }
+          uv run --isolated --no-project --with pytest --with psutil python -m tests.e2e.windows_installer_service --launcher $launcher --python $pythons[0].FullName
+          exit $LASTEXITCODE
   clippy:
+    if: github.event_name == 'schedule' || !inputs.install_commit
     name: clippy (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
