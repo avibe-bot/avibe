@@ -80,6 +80,26 @@ describe('BotStrip', () => {
     vi.restoreAllMocks();
     Reflect.deleteProperty(window, '__AVIBE_DESKTOP_SHELL__');
     Reflect.deleteProperty(window, 'avibeNative');
+    Reflect.deleteProperty(window, '__AVIBE_DESKTOP_PET_SETTINGS__');
+    Reflect.deleteProperty(window, '__TAURI_INTERNALS__');
+  });
+
+  it('leaves a persisted Mini digit binding to Mini while other Bot chords remain usable', async () => {
+    Object.defineProperty(navigator, 'platform', { configurable: true, value: 'MacIntel' });
+    Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { configurable: true, value: true });
+    Object.defineProperty(window, '__AVIBE_DESKTOP_PET_SETTINGS__', { configurable: true, value: true });
+    const saved = { enabled: false, toggle_shortcut: 'Super+Digit2', voice_shortcut: 'Alt+KeyZ', voice_mode: 'hold', errors: [] };
+    const invoke = vi.fn().mockResolvedValue(saved);
+    Object.defineProperty(window, '__TAURI_INTERNALS__', { configurable: true, value: { invoke } });
+    renderStrip(state());
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Security lead' }).hasAttribute('aria-keyshortcuts')).toBe(false));
+    const occupied = new KeyboardEvent('keydown', { code: 'Digit2', metaKey: true, cancelable: true });
+    window.dispatchEvent(occupied);
+    expect(occupied.defaultPrevented).toBe(false);
+    const available = new KeyboardEvent('keydown', { code: 'Digit1', metaKey: true, cancelable: true });
+    window.dispatchEvent(available);
+    expect(available.defaultPrevented).toBe(true);
+    expect(invoke.mock.calls.every(([command]) => command === 'pet_settings')).toBe(true);
   });
 
   it.each(['Web', 'iOS'])('does not register Bot keyboard listeners in %s, regardless of Apple platform', (host) => {

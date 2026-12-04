@@ -61,6 +61,8 @@ export interface WorkbenchFixtures {
   botStatus?: Record<string, BotRuntimeStatus>;
   /** The page is the Avibe desktop app's own window (`isDesktopShell()`), not a browser tab. */
   desktopShell?: boolean;
+  /** Keyboard convention for Desktop frames, independent of the capture machine. */
+  desktopPlatform?: 'macos' | 'windows';
   /** Design-only native notification preference; never reads or writes the host's settings. */
   desktopNotifications?: {
     enabled: boolean;
@@ -320,4 +322,3 @@ export function botConversationApi(subject: Bot, bots: Bot[], messages: Workbenc
     '/api/models/agents/vibey/models': { ok: false },
   };
 }
-

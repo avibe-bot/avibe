@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { bindBotShortcutReveal, botFromShortcut, botIndexFromShortcut, botShortcutLabel } from './botShortcuts';
 import { ACTION_SHORTCUT_IDS, defaultActionShortcuts, isReservedActionShortcut, readActionShortcuts, ACTION_SHORTCUTS_STORAGE_KEY } from './actionShortcuts';
+import { desktopPetOwnsBotShortcut } from './desktopPetShortcuts';
 
 const chord = (extra: Partial<KeyboardEvent> = {}) => ({
   code: 'Digit1', metaKey: true, ctrlKey: false, shiftKey: false, altKey: false, ...extra,
@@ -15,6 +16,19 @@ afterEach(() => {
 });
 
 describe('Desktop Bot shortcuts', () => {
+  it.each([true, false])('preserves the active Mini bindings without renumbering Bots (Apple=%s)', (apple) => {
+    const modifier = apple ? 'Super' : 'Control';
+    const settings = {
+      enabled: true, voice_shortcut: `${modifier}+Digit3`, toggle_shortcut: `${modifier}+Digit2`,
+      voice_mode: 'hold' as const, errors: [],
+    };
+    expect(Array.from({ length: 9 }, (_, i) => i).filter((i) => desktopPetOwnsBotShortcut(i, settings, apple))).toEqual([1, 2]);
+    expect(desktopPetOwnsBotShortcut(1, { ...settings, enabled: false }, apple)).toBe(true);
+    expect(desktopPetOwnsBotShortcut(2, { ...settings, enabled: false }, apple)).toBe(false);
+    expect(desktopPetOwnsBotShortcut(1, { ...settings, toggle_shortcut: `${modifier}+Shift+Digit2` }, apple)).toBe(false);
+    expect(desktopPetOwnsBotShortcut(1, settings, !apple)).toBe(false);
+  });
+
   it('matches only physical digits and the exact platform modifier', () => {
     for (let n = 1; n <= 9; n++) {
       expect(botIndexFromShortcut(chord({ code: `Digit${n}` }), true)).toBe(n - 1);

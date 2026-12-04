@@ -82,6 +82,22 @@ afterEach(() => {
 });
 
 describe('SettingsShortcutsPage', () => {
+  it('reports existing Mini digit ownership without migrating the saved bindings', async () => {
+    Object.defineProperty(navigator, 'platform', { configurable: true, value: 'MacIntel' });
+    const saved = { ...nativePetState(), enabled: false, toggle_shortcut: 'Super+Digit3', voice_shortcut: 'Super+Digit4' };
+    const pet = installDesktopPet(saved);
+    renderPage();
+    expect(await screen.findByText('⌘3 is already used by a Desktop Mini shortcut.')).toBeTruthy();
+    expect(screen.queryByText('⌘4 is already used by a Desktop Mini shortcut.')).toBeNull();
+    expect(pet.state()).toEqual(saved);
+    expect(pet.invoke.mock.calls.every(([command]) => command === 'pet_settings')).toBe(true);
+    act(() => window.dispatchEvent(new CustomEvent('avibe:desktop-pet-settings', {
+      detail: { ...saved, enabled: true },
+    })));
+    expect(screen.getByText('⌘4 is already used by a Desktop Mini shortcut.')).toBeTruthy();
+    expect(pet.state()).toEqual(saved);
+  });
+
   it.each(['Web', 'iOS'])('hides Desktop built-ins in %s even with an Apple platform', (host) => {
     Object.defineProperty(navigator, 'platform', { configurable: true, value: 'MacIntel' });
     if (host === 'iOS') {

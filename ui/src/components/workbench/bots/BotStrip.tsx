@@ -17,8 +17,10 @@ import { PressRing } from '../../voice/ComposerHold';
 import { holdIsLive, holdOwnsTouch, useBotHold, type HeldBot } from './BotHoldContext';
 import { RemoveBotDialog } from './RemoveBotDialog';
 import { isDesktopShell, isNativeAppWindow } from '@/lib/desktopShell';
-import { bindBotShortcutReveal, botFromShortcut, botShortcutLabel } from '@/lib/botShortcuts';
+import { bindBotShortcutReveal, botFromShortcut, botShortcutLabel, botIndexFromShortcut } from '@/lib/botShortcuts';
 import { isConversationShortcutBlocked } from '../chatShortcuts';
+import { useDesktopPetSettings } from '@/lib/useDesktopPetSettings';
+import { desktopPetOwnsBotShortcut } from '@/lib/desktopPetShortcuts';
 
 // A slot is 50px wide (the 40px avatar, its 2px ring, and room for the name) with
 // 4px between slots and 2px of padding at either end: the main Bot, two more,
@@ -91,6 +93,8 @@ export const BotStrip: React.FC<{
   const location = useLocation();
   const authorizeRouteAction = useUnsavedChangesActionGuard();
   const desktopShortcuts = enabled && placement === 'sidebar' && isDesktopShell() && !isNativeAppWindow();
+  const pet = useDesktopPetSettings();
+  // ui/design: sidebar/bots/desktop-command-held
   const [showNumbers, setShowNumbers] = useState(false);
   useEffect(() => {
     if (!desktopShortcuts) return;
@@ -99,6 +103,8 @@ export const BotStrip: React.FC<{
     const unbind = bindBotShortcutReveal(window, setShowNumbers, blocked);
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.repeat || event.isComposing || blocked(event)) return;
+      const index = botIndexFromShortcut(event);
+      if (index === null || desktopPetOwnsBotShortcut(index, pet.state)) return;
       const bot = botFromShortcut(bots, event);
       if (!bot) return;
       event.preventDefault();
@@ -112,7 +118,7 @@ export const BotStrip: React.FC<{
       unbind();
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [desktopShortcuts, bots, location.pathname, navigate, authorizeRouteAction]);
+  }, [desktopShortcuts, bots, location.pathname, navigate, authorizeRouteAction, pet.state]);
   // The Bot whose removal waits on the confirmation; the strip has one dialog for all its slots.
   const [removing, setRemoving] = useState<Bot | null>(null);
   const [rowWidth, setRowWidth] = useState<number | null>(null);
@@ -205,8 +211,8 @@ export const BotStrip: React.FC<{
     scrollEpoch,
     admitsHover,
     onRemove: setRemoving,
-    shortcut: desktopShortcuts ? botShortcutLabel(index) : undefined,
-    showNumber: desktopShortcuts && showNumbers && index < 9,
+    shortcut: desktopShortcuts && !desktopPetOwnsBotShortcut(index, pet.state) ? botShortcutLabel(index) : undefined,
+    showNumber: desktopShortcuts && showNumbers && index < 9 && !desktopPetOwnsBotShortcut(index, pet.state),
   });
 
   const addSlot = atLimit ? null : (

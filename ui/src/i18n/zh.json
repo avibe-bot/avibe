@@ -869,6 +869,7 @@
         "description": "桌面应用的固定快捷键。",
         "switchBot": "切换伙伴",
         "switchBotDescription": "按侧栏顺序切换。在 Mac 上按住 ⌘，或在 Windows 上按住 Ctrl，可查看编号。",
+        "usedByMini": "{{shortcut}} 已被桌面迷你窗的快捷键使用。",
         "switchDock": "切换应用栏中的应用",
         "archiveConversation": "归档会话",
         "botMac": "⌘1–⌘9",

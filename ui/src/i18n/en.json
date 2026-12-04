@@ -869,6 +869,7 @@
         "description": "Fixed shortcuts for the Desktop app.",
         "switchBot": "Switch Bot",
         "switchBotDescription": "Follows the sidebar order. Hold Command on Mac or Ctrl on Windows to show numbers.",
+        "usedByMini": "{{shortcut}} is already used by a Desktop Mini shortcut.",
         "switchDock": "Switch Dock app",
         "archiveConversation": "Archive conversation",
         "botMac": "⌘1–⌘9",

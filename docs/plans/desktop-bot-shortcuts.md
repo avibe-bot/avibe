@@ -18,6 +18,17 @@ Contract: issue #4845, updated December 4, 2026.
   Settings expose the chords without an onboarding surface.
 - Desktop custom action shortcuts cannot reserve these chords, including
   persisted action bindings and Desktop Mini capture controls.
+- PM decision, December 4, 2026: existing user-assigned Desktop Mini global
+  bindings keep priority. They are neither migrated nor overwritten. Settings
+  reads the current Mini settings and names each occupied Bot chord; the
+  sidebar does not advertise or consume it. Toggle remains registered when Mini
+  is disabled; voice only owns its chord while Mini is enabled, matching the
+  shell's existing `desired_shortcuts` policy. No native code changes.
+
+Design sources: `settings/shortcuts/desktop-built-in` and
+`sidebar/bots/desktop-command-held` render the shipped components. The screenshot
+runner holds the declared modifier through capture; no production-only preview
+state is added.
 
 Native menu choice: omitted. The shell builds native application/tray menus in
 `desktop/src-tauri/src/lib.rs`, whereas the live Bot list and display order belong
