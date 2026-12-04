@@ -555,27 +555,32 @@ def test_deferred_signout_owner_proof_preserves_or_revokes_exact_pairing(prepare
         assert item['value'] == {'count': 987654321}
 
 
-def test_native_notification_uses_authorization_subject_not_claim_email(store, mobile_http, monkeypatch):
+def test_native_notification_uses_authorization_subject_not_claim_email(channel_owner, monkeypatch):
+    import json
     from core import web_push
-    from storage import remote_access_authorization_service as authorizations, web_push_service
-    from storage.importer import ensure_sqlite_state
-    ensure_sqlite_state()
-    for index, subject in enumerate((SUBJECT, 'other')):
-        authorizations.upsert_scoped(
-            reference=None, instance_id=IDENTITY['id'], subject=subject, email='same@example.test',
-            scope_kind='instance', scope_ref=IDENTITY['id'], authorization_state='current',
-            last_checked_at=1, updated_at=1,
-            claims={'vibe_instance_id': IDENTITY['id'], 'vibe_instance_role': 'owner',
-                    'vibe_instance_access_source': 'owner'})  # Actual claims exclude sub/email.
-        with get_cached_sqlite_engine().begin() as conn:
-            web_push_service.upsert_subscription(conn, user_key=f'remote:{subject}', device_id=subject,
-                payload={'endpoint': 'https://avibe.bot/api/push/apns/' + str(index) * 43,
-                         'keys': {'p256dh': 'fake-key', 'auth': 'fake-auth'}})
+    from storage import device_push_registry as pushes, web_push_service
+
+    phone, ctx, _, _ = channel_owner()
+    binding, subject, _, sid = phone.viewer
+    with get_cached_sqlite_engine().begin() as conn:
+        for marker, account in [('a', subject), ('b', 'other')]:
+            sub = web_push_service.upsert_subscription(conn, user_key=f'remote:{account}', device_id=marker,
+                payload={'endpoint': 'https://avibe.bot/api/push/apns/' + marker * 43,
+                         'keys': {'p256dh': 'fixture', 'auth': 'fixture'}})
+            pushes.attest(conn, sub, sid if account == subject else 'other-session', binding, account,
+                          phone.device, 'same@example.test', 'owner')
     sent = []
-    monkeypatch.setattr(web_push, 'send_web_push', lambda **kwargs: sent.append(kwargs))
-    request, _ = store.create_request('health.connect', subject_identity(''))
-    mobile_health.notify_phone(store, request, subject_identity(''), caller='Synthetic')
-    assert [x['subscription']['user_key'] for x in sent] == [f'remote:{SUBJECT}']
+    def transport(*, subscription, payload, admit_payload):
+        assert payload is None
+        encoded, ttl = admit_payload()
+        assert ttl > 0
+        sent.append((subscription['user_key'], subscription['endpoint'], json.loads(encoded)))
+    monkeypatch.setattr(web_push, 'send_web_push', transport)
+    req = devices.create_request(ctx, 'health.connect', {}, device=phone.device)['request']
+    assert req['notified']
+    (recipient, endpoint, notice), = sent
+    assert recipient == f'remote:{subject}' and endpoint.endswith('a' * 43)
+    assert (notice['device_id'], notice['request_id'], notice['operation']) == (phone.device, req['id'], 'health.connect')
 
 
 def test_stale_connect_cannot_expand_another_subjects_device(store):
