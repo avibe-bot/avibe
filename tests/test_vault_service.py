@@ -1209,6 +1209,8 @@ def test_remembered_choice_stays_readable_by_the_builds_before_it(vault, choice)
         stored = _stored_settings(conn)
         _build_before_this_change_reads(stored)
         assert stored["last_grant_duration"] == choice
+        # The copy for older builds is never longer than the choice: 30 min and 1 hour keep 15 min.
+        assert stored["last_grant_ttl"] == {"one-time": "one-time", 300: 300, 1800: 900, 3600: 900}[choice]
         assert vs.get_vault_settings(conn)["last_grant_ttl"] == choice
     # An older build that saved after a rollback drops the new key; the legacy value is read, and a
     # copy kept for it (900) is the retired 15 minutes, so it reads as 5 minutes.
@@ -1221,6 +1223,9 @@ def test_a_copy_an_older_build_changed_beats_the_choice_it_left_behind():
     # The copy still matches the choice: the choice is current.
     assert read({"last_grant_ttl": 900, vs.LAST_GRANT_DURATION_KEY: 3600}) == 3600
     assert read({"last_grant_ttl": 300, vs.LAST_GRANT_DURATION_KEY: 300}) == 300
+    # Both keys valid and different (the choice 1800, the copy 300): an older build wrote the copy, so
+    # the stale-copy rule applies and 5 minutes wins, not the longer choice left behind.
+    assert read({"last_grant_ttl": 300, vs.LAST_GRANT_DURATION_KEY: 1800}) == 300
     # An older build saved 5 minutes or one-time and left a longer choice: the copy is the newer one.
     assert read({"last_grant_ttl": 300, vs.LAST_GRANT_DURATION_KEY: 3600}) == 300
     assert read({"last_grant_ttl": "one-time", vs.LAST_GRANT_DURATION_KEY: 1800}) == "one-time"

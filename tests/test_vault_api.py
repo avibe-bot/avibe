@@ -1594,6 +1594,31 @@ def test_one_shot_request_gets_one_time_contexts_whatever_duration_is_asked(monk
     assert context["release"]["ttlSecs"] == 60
 
 
+def test_one_shot_single_binding_is_one_time_whatever_duration_is_asked(monkeypatch):
+    monkeypatch.setattr(api, "_require_avault_grant_delivery_surface", lambda _feature: None)
+    monkeypatch.setattr(api, "avault_agent_pubkey", Mock(return_value={"public_key": "agent-pk", "fingerprint": "agent-fp"}))
+    api.create_vault_secret(
+        {
+            "name": "PROTECTED_ASK_ONE",
+            "protection": "protected",
+            "policy": {"always_ask": True},
+            "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"},
+        }
+    )
+    with api._vault_engine().begin() as conn:
+        request = vault_service.create_access_request(conn, "PROTECTED_ASK_ONE")
+    option = request["card"]["grant_options"][0]
+    assert option["one_shot"] is True
+
+    binding = api.create_vault_agent_binding(
+        {"request_id": request["id"], "grant_id": option["grant_id"], "name": "PROTECTED_ASK_ONE", "grant_duration": 3600}
+    )
+
+    assert binding["grant_duration"] == "one-time"
+    assert binding["ttl_seconds"] == 60
+    assert binding["binding"]["release"]["ttlSecs"] == 60
+
+
 def test_binding_issued_for_a_retired_duration_is_refused_cleanly_not_as_a_server_error(monkeypatch):
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed("api")))
     monkeypatch.setattr(api, "_require_avault_grant_delivery_surface", lambda _feature: None)
