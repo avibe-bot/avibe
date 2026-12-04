@@ -2147,11 +2147,23 @@ def test_desktop_shell_runs_main_flow_smoke_on_both_platforms_and_fails_closed(t
         finally:
             rt.stop()
 
-    # Ephemeral workspace staging mounts the main-thread dsmoke_runner without
-    # adding test-only exports to production desktop/src-tauri/src/.
-    staged = runner.stage_smoke_workspace(ROOT, tmp_path / "staged-dsmoke")
-    assert (staged / "src-tauri" / "examples" / "dsmoke_runner.rs").is_file()
-    assert "pub fn run_dsmoke()" in (staged / "src-tauri" / "src" / "lib.rs").read_text(encoding="utf-8")
-    assert "pub fn run_dsmoke()" not in (ROOT / "desktop/src-tauri/src/lib.rs").read_text(encoding="utf-8")
-    assert "check_against_loopback_mirror" in (staged / "src-tauri" / "src" / "updater.rs").read_text(encoding="utf-8")
-    assert "check_against_loopback_mirror" not in (ROOT / "desktop/src-tauri/src/updater.rs").read_text(encoding="utf-8")
+    # Ephemeral workspace staging materializes the smoke runner outside the
+    # repository, excludes build caches, copies i18n assets, mounts the
+    # `tests/dsmoke/` harness paths only in the staged copy, and leaves the
+    # repository's production files byte-for-byte untouched.
+    prod_lib_before = (ROOT / "desktop/src-tauri/src/lib.rs").read_bytes()
+    prod_updater_before = (ROOT / "desktop/src-tauri/src/updater.rs").read_bytes()
+    staged_root = tmp_path / "staged-dsmoke"
+    staged = runner.stage_smoke_workspace(ROOT, staged_root)
+    assert staged.resolve().is_relative_to(staged_root.resolve())
+    assert not (staged / "target").exists() and not (staged / "node_modules").exists()
+    assert (staged_root / "ui/src/i18n/en.json").is_file()
+    assert (staged_root / "ui/src/i18n/zh.json").is_file()
+    assert (staged / "src-tauri/examples/dsmoke_runner.rs").is_file()
+    assert not (ROOT / "desktop/src-tauri/examples/dsmoke_runner.rs").exists()
+    assert (ROOT / "desktop/src-tauri/src/lib.rs").read_bytes() == prod_lib_before
+    assert (ROOT / "desktop/src-tauri/src/updater.rs").read_bytes() == prod_updater_before
+    assert (staged / "src-tauri/src/lib.rs").read_bytes() != prod_lib_before
+    assert (staged / "src-tauri/src/updater.rs").read_bytes() != prod_updater_before
+    assert "../tests/dsmoke/mod.rs" in (staged / "src-tauri/src/lib.rs").read_text(encoding="utf-8")
+    assert "../tests/dsmoke/updater_loopback.rs" in (staged / "src-tauri/src/updater.rs").read_text(encoding="utf-8")
