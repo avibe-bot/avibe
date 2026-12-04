@@ -1698,7 +1698,9 @@ salted hashes of the address, its local part (also with only its letters and
 digits) and its domain, which phase A writes to a mode-600 file that is never
 uploaded. A domain that is the product's own (`avibe.bot` and its subdomains,
 which every instance host shares) is not hashed: the masks alone cover it, and
-the OCR summary says `domain checked: False`. Dispatch it first with `upload`
+the OCR summary says `domain checked: False`. A local part with fewer than 4
+letters and digits gets no normalized hash, and the summary says
+`local normalized checked: False`. Dispatch it first with `upload`
 off (the default): that run proves the pipeline and uploads nothing. If the
 OCR reports a hit while the positive control passed, first check whether it
 read the page's own `avibe.bot` text.

@@ -493,11 +493,15 @@ def test_ocr_matcher_finds_the_address_and_its_misread_forms(tmp_path):
     clean = _ocr(tmp_path, hashes, UI_TEXT, UI_TEXT)
     assert clean.returncode == 0, clean.stderr
     assert "2 frames, 12 readings, 0 with an @, 0 matching" in clean.stdout
+    assert "domain checked: True, local normalized checked: True" in clean.stdout
+    short = _ocr(tmp_path, _hashes(tmp_path, "q_a@example.test"), UI_TEXT)
+    assert short.returncode == 0 and "local normalized checked: False" in short.stdout
     for reading in (
         "signed out of qa+ci_bot@example-corp.test and",   # whole, and an "@"
         "signed out of qaaci_botaexample-corp.test",       # "@" misread as a letter: the domain suffix
         "out of qa+ci_bot\u00a9example-corp.test",         # "@" misread as a symbol
         "out of qa-ci.bot and can",                        # punctuation misread: the normalized local part
+        "signed out of qa+ci bot",                         # "_" read as a space: runs across words
     ):
         result = _ocr(tmp_path, hashes, UI_TEXT, [reading])
         assert result.returncode != 0, reading

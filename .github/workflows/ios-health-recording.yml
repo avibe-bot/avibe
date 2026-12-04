@@ -775,15 +775,19 @@ jobs:
                       suffixes = {token[i:] for i in range(len(token)) if "." in token[i:]}
                       if any(salted(c) == domain for c in suffixes):
                           return True
-                  # A local part whose punctuation was misread or dropped: the letters and digits
-                  # of every run of consecutive alphanumeric pieces, at least 4 long.
-                  if normalized is not None:
-                      runs = re.findall(r"[a-z0-9]+", token)
-                      for i in range(len(runs)):
-                          for j in range(i + 1, len(runs) + 1):
-                              joined = "".join(runs[i:j])
-                              if len(joined) >= 4 and salted(joined) == normalized:
-                                  return True
+              # A local part whose punctuation was misread, dropped or read as a space: the letters
+              # and digits of every run of consecutive alphanumeric pieces of the whole reading, at
+              # least 4 and at most 64 (the longest local part) long.
+              if normalized is not None:
+                  runs = re.findall(r"[a-z0-9]+", line.lower())
+                  for i in range(len(runs)):
+                      joined = ""
+                      for run in runs[i:]:
+                          joined += run
+                          if len(joined) > 64:
+                              break
+                          if len(joined) >= 4 and salted(joined) == normalized:
+                              return True
               return False
 
           frames = readings = at_signs = hits = 0
@@ -796,7 +800,7 @@ jobs:
                   if matches(text):
                       hits += 1
           print(f"OCR: {frames} frames, {readings} readings, {at_signs} with an @, {hits} matching the account"
-                f" (domain checked: {domain is not None})")
+                f" (domain checked: {domain is not None}, local normalized checked: {normalized is not None})")
           if frames == 0 or readings == 0:
               raise SystemExit("No text was read at all; the OCR check cannot be trusted")
           if at_signs or hits:
