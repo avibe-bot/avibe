@@ -30,7 +30,11 @@ vibe device list
 8. No iPhone linked: say so, and say how to link one, in the user's language.
    For example: "To set it from here, open the Avibe App on your iPhone, sign
    in and open this instance, then tell me; or I can set it on this MacBook
-   instead." Offer the Mac only if this instance runs on one.
+   instead." Offer the Mac only if this instance runs on one. If `next` says
+   to restart Avibe, give only that, in the user's language, and ask the user
+   to do it (a restart stops every running Agent; do not run it yourself
+   unless they ask); then run `vibe device list` again and, if it still shows
+   no iPhone, give the steps above.
 9. To erase Health data, run `vibe device health disconnect --erase`. It
    deletes the days stored on this Avibe; the iPhone's own Health records
    stay. Ask the user ONE question first, for example "Delete the Health

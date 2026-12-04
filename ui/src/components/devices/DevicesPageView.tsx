@@ -577,7 +577,7 @@ function AddDevice({ kind, host, account, inline = false, restart = false, actio
         )}
         <div className="min-w-0 flex-1">
           {/* ui/design: settings/devices/empty-restart. Only a quiet home left unmoved at its start. */}
-          {restart && kind !== 'computer' && <p className="mb-2 text-[13px] font-medium leading-relaxed text-foreground">{t('errors.restart_to_link_phone')}</p>}
+          {restart && kind === 'iphone' && <p className="mb-2 text-[13px] font-medium leading-relaxed text-foreground">{t('errors.restart_to_link_phone')}</p>}
           <ol className="flex list-decimal flex-col gap-1.5 pl-4 text-[13px] leading-relaxed text-foreground">
             {steps[kind].map((step) => <li key={step}>{step}</li>)}
           </ol>

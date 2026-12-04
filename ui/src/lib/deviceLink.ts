@@ -500,6 +500,9 @@ function runSharedVersionProbe(
     store.inFlight = null;
     store.inFlightController = null;
     store.hintSeen = result.kind === 'indeterminate' && result.restartHint === true;
+    // An answered `device_channel: 0` without the sentence (a home that is starting after the restart) ends the
+    // notice; a dropped connection or a non-200 answer says nothing about the home and leaves it as it is.
+    if (result.kind === 'indeterminate' && result.switched && !result.restartHint) setRestartHint(store, false);
     if (result.kind === 'v1') {
       const becameV1 = !store.v1Pinned;
       store.v1Pinned = true;

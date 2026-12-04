@@ -94,6 +94,20 @@ def test_the_three_surfaces_say_it_on_the_quiet_home_and_nothing_new_elsewhere(t
 
 
 @pytest.mark.no_sqlite_template
+def test_a_home_not_bound_to_avibe_cloud_keeps_the_old_hint(tmp_path, monkeypatch):
+    """Where nothing is signed in yet, a restart does not make a phone linkable: the person signs in first."""
+    from core.handlers import devices
+
+    released_home(tmp_path, 'v3.2.10', monkeypatch, 'released_health_phone.py', 'empty-file')
+    V2Config.default().save()  # the home has a config, bound to nothing
+    assert not V2Config.load().remote_access.vibe_cloud.instance_id
+    monkeypatch.setattr('vibe.device_quiet_home.quiet_unmoved_home', lambda: True)
+    monkeypatch.setattr(cli_device_channel, '_service', lambda: devices)
+    listed = vibe_device('vibe device list')
+    assert listed['next'] == cli_device_channel.NO_PHONE_NEXT and 'restart_to_link' not in listed
+
+
+@pytest.mark.no_sqlite_template
 def test_a_home_with_device_data_that_waits_does_not_say_it(tmp_path, monkeypatch, request):
     """A paired phone's home whose service defers its move leaves a status record and an update hold."""
     import main

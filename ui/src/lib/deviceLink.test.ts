@@ -481,6 +481,47 @@ describe('deviceLink (signed page half of device channel v1)', () => {
       expect(getDeviceChannelRestartHint()).toBe(false);
     });
 
+    it('ends the notice on an answered device_channel: 0 without the sentence, not on a dropped connection', async () => {
+      vi.useFakeTimers();
+      let mode: 'sentence' | 'dropped' | 'bare' = 'sentence';
+      installIosBridge(async (method) => {
+        if (method === 'device.describe') return described;
+        throw new Error(`unexpected ${method}`);
+      });
+      const request = vi.fn<DeviceLinkRequestFn>(async (url) => {
+        if (url !== '/api/version') throw new Error(`unexpected ${url}`);
+        if (mode === 'dropped') return jsonResponse({ error: 'down' }, 503);
+        return jsonResponse({
+          current: '3.2.11',
+          device_channel: 0,
+          ...(mode === 'sentence' ? { hint: { en: 'Restart Avibe once, then you can link a phone.', zh: '重启一次 Avibe，就能连接手机了。' } } : {}),
+        });
+      });
+      const stop = startDeviceLinkSession({ request, principal: 'remote:sub_1' });
+      cleanups.push(stop);
+      await flushMicrotasks();
+      for (const delay of [2_000, 5_000, 15_000]) {
+        await vi.advanceTimersByTimeAsync(delay);
+        await flushMicrotasks();
+      }
+      expect(getDeviceChannelRestartHint()).toBe(true);
+
+      // The connection drops: nothing is known about the home, the notice stays.
+      mode = 'dropped';
+      await vi.advanceTimersByTimeAsync(15_000);
+      triggerPageReactivation();
+      await flushMicrotasks();
+      expect(request.mock.calls.length).toBeGreaterThan(4);
+      expect(getDeviceChannelRestartHint()).toBe(true);
+
+      // After the restart the home answers 0 again, now without the sentence (it is starting): the notice ends.
+      mode = 'bare';
+      await vi.advanceTimersByTimeAsync(15_000);
+      triggerPageReactivation();
+      await flushMicrotasks();
+      expect(getDeviceChannelRestartHint()).toBe(false);
+    });
+
     it('never says to restart on a bare device_channel: 0 (a home that is starting, or has device data waiting)', async () => {
       vi.useFakeTimers();
       installIosBridge(async (method) => {

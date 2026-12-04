@@ -31,6 +31,18 @@ describe('DevicesPageView · restart once to link a phone', () => {
     }
   });
 
+  it('says it only on the iPhone steps: an Android phone or another computer links no device', async () => {
+    await i18n.changeLanguage('en');
+    const sentence = 'Restart Avibe once, then you can link a phone.';
+    for (const add of ['android', 'computer'] as const) {
+      render(<DevicesPageView reach={on} devices={[macbook]} deviceChannelRestart add={add} />);
+      expect(screen.queryByText(sentence)).toBeNull();
+      cleanup();
+    }
+    render(<DevicesPageView reach={on} devices={[macbook]} deviceChannelRestart add="iphone" />);
+    expect(screen.getByText(sentence)).toBeTruthy();
+  });
+
   it('reads the flag from the wire only when it is exactly true', () => {
     expect(devicesFromWire({ mine: [], device_channel_restart: true }).deviceChannelRestart).toBe(true);
     for (const value of [false, 1, 'true', null, undefined]) {
