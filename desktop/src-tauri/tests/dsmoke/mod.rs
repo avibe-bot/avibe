@@ -295,7 +295,12 @@ async fn eval_js_with_timeout(app: &AppHandle, hub: &EventHub, body: &str, timeo
     hub.js_waiters.lock().expect("js waiters").insert(seq, tx);
     let view = instance_client::active_webview(app).ok_or_else(|| "no active webview".to_owned())?;
     let script = format!(
-        "Promise.resolve().then(async () => {{ {body} }})\
+        "Promise.resolve().then(async () => {{ \
+           if (document.readyState !== 'complete') {{ \
+             await new Promise((r) => window.addEventListener('load', r, {{ once: true }})); \
+           }} \
+           {body} \
+         }})\
          .then((v) => {{ window.location = 'avibe-dsmoke-result://probe?seq={seq}&value=' + encodeURIComponent(JSON.stringify(v === undefined ? null : v)); }})\
          .catch((e) => {{ window.location = 'avibe-dsmoke-result://probe?seq={seq}&value=' + encodeURIComponent(JSON.stringify({{ __js_error: String(e) }})); }});"
     );
@@ -1425,6 +1430,7 @@ async fn run_all_cases(
     // Coordinator completes sign-in and writes isolated in-memory credential.
     // -----------------------------------------------------------------------
     let c002: Result<Value, String> = async {
+        while load_rx.try_recv().is_ok() {}
         let submitted_good = eval_js(
             &app,
             &hub,
@@ -1483,13 +1489,26 @@ async fn run_all_cases(
     }
 
     // -----------------------------------------------------------------------
-    // Return to real shipped Workbench via Coordinator ReturnLocal, open a
+    // Return to real shipped Workbench (wait for AccountApp's automatic
+    // post-sign-in ReturnHome + Workbench reload first, falling back to
+    // Coordinator ReturnLocal only if still on the account view), open a
     // real chat session via sidebar button, then run DSMOKE-003-neg & DSMOKE-003.
     // -----------------------------------------------------------------------
-    let returned = {
+    let auto_return_deadline = Instant::now() + Duration::from_secs(10);
+    let mut auto_returned = false;
+    while Instant::now() < auto_return_deadline {
+        if instance_client::active_webview(&app).is_some_and(|v| instance_client::is_current_runtime(&v)) {
+            auto_returned = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    let returned = if auto_returned {
+        None
+    } else {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut attempt = 0u32;
-        loop {
+        Some(loop {
             attempt += 1;
             let reply = coordinator
                 .request(ClientRequest {
@@ -1506,11 +1525,13 @@ async fn run_all_cases(
                 break reply;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        })
     };
     let chat_session: Result<String, String> = async {
-        if !returned.ok {
-            return Err(format!("ReturnLocal failed: {:?}", returned.error));
+        if let Some(reply) = returned {
+            if !reply.ok {
+                return Err(format!("ReturnLocal failed: {:?}", reply.error));
+            }
         }
         // Wait for `main-account-*` teardown to finish so `active_webview` is
         // back on the active local Runtime WebView (`main` or `main-runtime-*`)
@@ -1521,6 +1542,18 @@ async fn run_all_cases(
                 return Err("timed out waiting for active_webview to return to current runtime".to_owned());
             }
             tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        if auto_returned {
+            // AccountApp's ReturnHome navigates the runtime WebView back to
+            // the local Workbench root; wait for that load to finish so
+            // eval_js never fires mid-navigation on WebView2.
+            let _ = wait_for_pair(
+                &mut load_rx,
+                Duration::from_secs(6),
+                "Workbench home reload after sign-in",
+                |_, url| url.starts_with(&local_origin_str),
+            )
+            .await;
         }
         // On Windows, a replacement `main-runtime-*` child created while the
         // physical window was hidden can inherit collapsed bounds so Workbench
