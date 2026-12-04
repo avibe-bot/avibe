@@ -434,70 +434,73 @@ def test_workflow_requires_four_gate_workers_and_no_fresh_build_in_workers():
     workflow = yaml.safe_load((ROOT / '.github/workflows/ios-gate.yml').read_text())
     assert set(workflow[True]) == {'workflow_dispatch'}
     jobs = workflow['jobs']
-    assert set(jobs) == {
-        'prepare', 'gate-build', 'gate-shard', 'gate-stall-adjudicate', 'gate-stall-retry', 'ios-gate-verdict',
-    }
-    build, worker, adjudicate, retry_job, verdict = (
-        jobs['gate-build'], jobs['gate-shard'], jobs['gate-stall-adjudicate'], jobs['gate-stall-retry'], jobs['ios-gate-verdict'],
-    )
+    assert set(jobs) == {'prepare', 'gate-build', 'gate-shard', 'ios-gate-verdict'}
+    build, worker, verdict = jobs['gate-build'], jobs['gate-shard'], jobs['ios-gate-verdict']
     assert worker['strategy'] == {'fail-fast': False, 'max-parallel': 4, 'matrix': {'shard': [0, 1, 2, 3]}}
     assert worker['needs'] == ['prepare', 'gate-build'] and worker['runs-on'] == build['runs-on'] == 'xcode-27'
     assert "needs.gate-build.result == 'success'" in worker['if']
     assert "needs.gate-build.outputs.plan != ''" in worker['if']
     assert "needs.gate-build.outputs.products != ''" in worker['if']
-    assert adjudicate['needs'] == ['prepare', 'gate-build', 'gate-shard'] and adjudicate['runs-on'] == 'ubuntu-latest'
-    assert retry_job['needs'] == ['prepare', 'gate-build', 'gate-shard', 'gate-stall-adjudicate'] and retry_job['runs-on'] == 'xcode-27'
-    assert "needs.gate-stall-adjudicate.outputs.retry_needed == 'true'" in retry_job['if']
-    assert verdict['needs'] == ['prepare', 'gate-build', 'gate-shard', 'gate-stall-adjudicate', 'gate-stall-retry']
+    assert "needs.gate-build.outputs.build_attempt != ''" in worker['if']
+    assert verdict['needs'] == ['prepare', 'gate-build', 'gate-shard']
     assert verdict['runs-on'] == 'ubuntu-latest' and verdict['if'] == 'always()'
     assert not any(j.get('continue-on-error') for j in jobs.values())
     producer_check, = [s for s in build['steps'] if s.get('name') == 'Check exported gate-build outputs']
     verdict_check = verdict['steps'][0]
     assert build['outputs']['products'] == producer_check['env']['PRODUCTS_ID'] == '${{ steps.products.outputs.artifact-id }}'
     assert build['outputs']['plan'] == producer_check['env']['PLAN_SHA'] == '${{ steps.prepare.outputs.plan }}'
+    assert build['outputs']['build_attempt'] == producer_check['env']['BUILD_ATTEMPT'] == '${{ github.run_attempt }}'
     downloads = [
         s['with']
-        for j in (worker, adjudicate, retry_job, verdict)
+        for j in (worker, verdict)
         for s in j['steps']
         if s.get('with', {}).get('path') == '${{ runner.temp }}/gate-input'
     ]
-    assert len(downloads) == 4 and all(d['artifact-ids'] == '${{ needs.gate-build.outputs.products }}' for d in downloads)
+    assert len(downloads) == 2 and all(d['artifact-ids'] == '${{ needs.gate-build.outputs.products }}' for d in downloads)
     digest = 'a' * 64
-    for plan, products, valid in [(digest, '123', True), ('', '123', False), (digest, '', False),
-                                  ('broken', '123', False), (digest, '0', False), (digest, '1,2', False)]:
-        env = dict(os.environ, PLAN_SHA=plan, PRODUCTS_ID=products, NODE_FIXTURE_PACKAGED='false', NODE_FIXTURE_ID='')
-        assert (subprocess.run(['bash', '-c', producer_check['run']], env=env).returncode == 0) == valid
-    for prep, b_res, s_res, a_res, r_needed, r_res, ok in [
-        ('success', 'success', 'success', 'success', 'false', 'skipped', True),
-        ('success', 'success', 'success', 'success', 'true', 'success', True),
-        ('success', 'success', 'success', 'success', 'true', 'failure', False),
-        ('success', 'success', 'success', 'success', 'true', 'skipped', False),
-        ('success', 'success', 'success', 'success', 'false', 'success', False),
-        ('success', 'success', 'success', 'failure', 'false', 'skipped', False),
-        ('failure', 'success', 'success', 'skipped', '', 'skipped', False),
-        ('success', 'failure', 'success', 'skipped', '', 'skipped', False),
-        ('success', 'success', 'skipped', 'skipped', '', 'skipped', False),
-        ('success', 'success', 'cancelled', 'skipped', '', 'skipped', False),
-        ('success', 'success', 'failure', 'skipped', '', 'skipped', False),
+    for plan, products, build_att, valid in [
+        (digest, '123', '1', True),
+        ('', '123', '1', False),
+        (digest, '', '1', False),
+        ('broken', '123', '1', False),
+        (digest, '0', '1', False),
+        (digest, '1,2', '1', False),
+        (digest, '123', '', False),
+        (digest, '123', '0', False),
     ]:
         env = dict(
             os.environ,
+            PLAN_SHA=plan,
+            PRODUCTS_ID=products,
+            BUILD_ATTEMPT=build_att,
+            NODE_FIXTURE_PACKAGED='false',
+            NODE_FIXTURE_ID='',
+        )
+        assert (subprocess.run(['bash', '-c', producer_check['run']], env=env).returncode == 0) == valid
+    for prep, b_res, s_res, mode, build_att, ok in [
+        ('success', 'success', 'success', 'rc', '1', True),
+        ('success', 'success', 'success', 'rc-drill', '1', True),
+        ('success', 'success', 'success', 'optional-pr', '1', False),
+        ('success', 'success', 'success', 'rc', '', False),
+        ('failure', 'success', 'success', 'rc', '1', False),
+        ('success', 'failure', 'success', 'rc', '1', False),
+        ('success', 'success', 'skipped', 'rc', '1', False),
+        ('success', 'success', 'cancelled', 'rc', '1', False),
+        ('success', 'success', 'failure', 'rc', '1', False),
+    ]:
+        env = dict(
+            os.environ,
+            IOS_GATE_MODE=mode,
             PLAN_SHA=digest,
             PRODUCTS_ID='42',
+            BUILD_ATTEMPT=build_att,
             PREPARE_RESULT=prep,
             BUILD_RESULT=b_res,
             SHARDS_RESULT=s_res,
-            ADJUDICATE_RESULT=a_res,
-            RETRY_NEEDED=r_needed,
-            RETRY_PLAN_SHA=digest if r_needed == 'true' else '',
-            RETRY_PLAN_ID='77' if r_needed == 'true' else '',
-            RETRY_EVIDENCE_ID='88' if r_needed == 'true' else '',
-            RETRY_RESULT=r_res,
         )
         proc = subprocess.run(['bash', '-c', verdict_check['run']], env=env)
         assert (proc.returncode == 0) is ok
     assert 'build-for-testing' not in str(worker)
-    assert 'build-for-testing' not in str(retry_job)
 
 
 @pytest.mark.parametrize(('build_result', 'plan', 'products', 'expected_worker', 'expected_verdict'), [
@@ -508,15 +511,17 @@ def test_workflow_requires_four_gate_workers_and_no_fresh_build_in_workers():
 ])
 def test_exported_outputs_gate_shard_mac_allocations_and_verdict(build_result, plan, products, expected_worker, expected_verdict):
     jobs = yaml.safe_load((ROOT / '.github/workflows/ios-gate.yml').read_text())['jobs']
-    env = dict(os.environ, PLAN_SHA=plan, PRODUCTS_ID=products, PREPARE_RESULT='success', BUILD_RESULT=build_result)
+    env = dict(
+        os.environ,
+        IOS_GATE_MODE='rc',
+        PLAN_SHA=plan,
+        PRODUCTS_ID=products,
+        BUILD_ATTEMPT='1',
+        PREPARE_RESULT='success',
+        BUILD_RESULT=build_result,
+    )
     worker_ok = build_result == 'success' and bool(plan) and bool(products)
     assert worker_ok is expected_worker
     env['SHARDS_RESULT'] = 'success' if worker_ok else 'skipped'
-    env['ADJUDICATE_RESULT'] = 'success' if worker_ok else 'skipped'
-    env['RETRY_NEEDED'] = 'false' if worker_ok else ''
-    env['RETRY_PLAN_SHA'] = ''
-    env['RETRY_PLAN_ID'] = ''
-    env['RETRY_EVIDENCE_ID'] = ''
-    env['RETRY_RESULT'] = 'skipped'
     verdict_ok = subprocess.run(['bash', '-c', jobs['ios-gate-verdict']['steps'][0]['run']], env=env).returncode == 0
     assert verdict_ok is expected_verdict

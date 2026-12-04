@@ -28,36 +28,43 @@ Require **both**:
    [CI scope and routing](plans/ci-affected-routing.md).
 2. A passing **trusted iOS RC candidate proof** from `.github/workflows/ios-gate.yml`
    (`name: ios-gate`, `run-name: ios-gate rc <source_sha>`, `workflow_dispatch`
-   only, RC-only workflow with no `mode` input) on `refs/heads/master` for that
+   only) on `refs/heads/master` for that
    exact 40-character candidate `source_sha`, verified by the shared checker
    (`scripts/ios_candidate_proof.py`, imported by both
    `scripts/ci_release_backstop.py` and `scripts/testflight_source_gate.py`).
    The proof verifies server-side workflow path `.github/workflows/ios-gate.yml`,
    `workflow_dispatch` event, exact server-side
-   `run.display_title == "ios-gate rc <source_sha>"` (no fallback to `run.name`;
-   `prepare` rejects uppercase or whitespace-padded `source_sha` before Mac
-   runner allocation),
+   `run.display_title == "ios-gate rc <source_sha>"` (no fallback to `run.name`,
+   automatically rejecting non-publishable `ios-gate drill <source_sha>` runs
+   across all attempts; `prepare` rejects uppercase or whitespace-padded
+   `source_sha` before Mac runner allocation),
    independent protected-`master` ancestry for **both** `workflow_sha`
-   (`run.head_sha`) and `source_sha`, exact `run_id` + `run_attempt`, all four
-   `gate-shard (0..3)` jobs, `gate-build`, `gate-stall-adjudicate`, exact
-   `gate-stall-retry` state (`skipped` on clean runs, `success` with verified
-   `ios-gate-stall-retry-evidence-<attempt>` on an authorized single-method
-   host-stall retry), and `ios-gate-verdict`, and
-   independently recomputes `rc_set_sha256` from GitHub's
+   (`run.head_sha`) and `source_sha`, exact `run_id` + `run_attempt`, server-side
+   multi-attempt resolution of `gate-build`, all four `gate-shard (0..3)` jobs
+   (reusing attempt-1 `gate-build` products and GitHub-cloned green shards across
+   failed-jobs reruns while failing closed if any shard re-ran and concluded
+   non-success or lacks fresh evidence), and `ios-gate-verdict`, independently
+   re-verifying all four `ios-gate-evidence-<producing_attempt>-<shard>` zips
+   (including any immediate in-shard 1x isolated retry per failed method and
+   preserving prior-attempt failure history; historical schema-v1 `#4817` proofs
+   remain strictly checked under exact-attempt v1 rules), and
+   independently recomputing `rc_set_sha256` from GitHub's
    `ios/ci/rc-candidate-set.tsv` at exact `source_sha` (284 exact IDs under
    Slice A, plus any dormant methods restored when
    `DeviceChannelRelease.shipsV1` or `TurnActivityCoordinator.shipsLockScreenProgress`
    turns on, all ending `Passed` with zero skips, duplicates, or missing
    methods). On RC tags (`gh-vX.Y.ZrcN`) and TestFlight builds, any candidate
-   that used the single-method isolated host-stall retry loudly prints
-   `1 test passed on a stall-retry: <method>` with stall summaries, launch
-   durations, raw matched log lines, and any consecutive-RC recurrence flag
-   (read the 90-day distinct-SHA ledger via
-   `python3 scripts/ios_rc_stall_ledger.py --repo avibe-bot/avibe`; consecutive
-   recurrence escalates to iOS lead `ses3eqbd6mtfe`, and missing/expired prior
-   proofs are explicitly marked unknown rather than no recurrence). Stable
+   that used an in-shard retry or cross-attempt shard rerun loudly prints each
+   retried method, its real `xcresult` first-failure reason, mixed-attempt shard
+   provenance, and any consecutive-RC recurrence flag (read the 90-day
+   distinct-SHA ledger via
+   `python3 scripts/ios_rc_stall_ledger.py --repo avibe-bot/avibe`; a method
+   retried in 2 consecutive distinct RC candidates escalates to the iOS lead to
+   fix or explicitly bound with verification before the 3rd candidate ships, and
+   missing/expired prior proofs are explicitly marked unknown rather than no
+   recurrence). Stable
    releases (`vX.Y.Z`) are cut from a commit whose RC passed, emit no separate
-   stall-retry notice, and add no separate stable retry. Both release and
+   retry notice, and add no separate stable retry. Both release and
    TestFlight proof lines print `rc_set_sha256=<digest>` and surface any
    earlier non-green RC runs on record for that exact `source_sha` (earlier red
    runs are never erased by a later green).

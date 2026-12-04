@@ -95,6 +95,10 @@ def test_devices_skill_carries_the_literal_sentences_the_prompt_check_asked_for(
         "first",
         # The Mac is offered only where the instance runs on one.
         "Offer the Mac only if this instance runs on one",
+        # A home that must be restarted once: give only that, ask the user to do it, never run it.
+        "If `next` says to restart Avibe, give only that, in the user's language, and ask the user to do it "
+        "(a restart stops every running Agent; do not run it yourself unless they ask); then run `vibe device list` "
+        "again and, if it still shows no iPhone, give the steps above",
         # The status diagnostic.
         "`health_approved_waiting_for_phone`",
         "open the Avibe App on the iPhone once; do not retry in a loop",
