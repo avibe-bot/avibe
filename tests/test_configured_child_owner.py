@@ -3,7 +3,7 @@ import asyncio
 import json
 import os
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from functools import partial
 from types import SimpleNamespace
 
@@ -12,7 +12,7 @@ import pytest
 
 from config import paths
 from core import configured_backend_runtime as configured
-from core.process_isolation import PROCESS_IDENTITY_ENV, fingerprint_process_marker, new_process_identity_marker
+from core.process_isolation import PROCESS_IDENTITY_ENV, capture_spawned_process_identity, fingerprint_process_marker, new_process_identity_marker
 from modules.agents.acp import child_owner
 from modules.agents.acp.client import AcpClient, AcpTransportError
 from storage import configured_assistants as registry
@@ -206,31 +206,89 @@ def test_unconfirmed_receipt_does_not_starve_other_backends_or_exceed_scan_budge
         successor.prepare(BACKEND, fingerprint_process_marker(new_process_identity_marker()))
 
 
-@pytest.mark.parametrize("case", ["prior-boot", "near-boot", "windows-later", "windows-rounded"])
+@pytest.mark.parametrize("case", ["prior-boot", "near-boot", "windows-later", "windows-rounded", "missing-leader", "readable", "marker-unconfirmed"])
 def test_unreadable_occupant_only_releases_on_independent_negative_evidence(tmp_path, monkeypatch, case):
     if case.startswith("windows") and os.name != "nt":
         pytest.skip("native Windows birth-time proof")
     previous = child_owner.ConfiguredChildOwner(tmp_path / "receipts")
     receipt = previous.prepare(BACKEND, fingerprint_process_marker(new_process_identity_marker()))
     receipt.bind(child_owner.PersistedProcessIdentity(48210, 1000.0, receipt.fingerprint))
-    monkeypatch.setattr(psutil, "boot_time", lambda: {"prior-boot": 1100, "near-boot": 1001}.get(case, 100))
-    monkeypatch.setattr(psutil, "Process", lambda _: SimpleNamespace(create_time=lambda: 1010 if case == "windows-later" else 1000.1))
-    groups, marked = [], []
+    boot = 100 if case.startswith("windows") else 1001 if case == "near-boot" else 1100
+    monkeypatch.setattr(child_owner, "psutil", SimpleNamespace(boot_time=lambda: boot, Error=psutil.Error))
+    calls = []
 
     def unreadable(*args, **kwargs):
-        groups.append(1)
+        calls.append("group")
         return "unconfirmed"
 
+    def inspect(pid):
+        assert pid == 48210
+        calls.append("inspect")
+        if case == "missing-leader":
+            return None  # No proof the group left behind is empty.
+        return SimpleNamespace(marker_readable=case == "readable", create_time=1010 if case == "windows-later" else 1000.1)
+
     def scan(*args, worker_fingerprint):
-        marked.append(worker_fingerprint)
-        return "gone"
+        assert worker_fingerprint == receipt.fingerprint
+        calls.append("scan")
+        return "unconfirmed" if case == "marker-unconfirmed" else "gone"
 
     monkeypatch.setattr(child_owner, "reap_orphaned_process_tree", unreadable)
+    monkeypatch.setattr(child_owner, "inspect_process_identity", inspect)
     monkeypatch.setattr(child_owner, "reap_marked_processes", scan)
     child_owner.ConfiguredChildOwner(previous.root).sweep()
-    proven = case in {"prior-boot", "windows-later"}
-    assert (not groups) == proven and receipt.path.exists() != proven
-    assert marked == [receipt.fingerprint]
+    assert calls == ["group", "inspect", "scan"]
+    assert receipt.path.exists() == (case not in {"prior-boot", "windows-later"})
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX isolated group identity")
+@pytest.mark.asyncio
+async def test_verified_group_reap_precedes_shifted_boot_clock(tmp_path, monkeypatch):
+    previous = child_owner.ConfiguredChildOwner(tmp_path / "receipts")
+    marker = new_process_identity_marker()
+    receipt = previous.prepare(BACKEND, fingerprint_process_marker(marker))
+    # Only the group signal reaches the unmarked child. Its parent waits for
+    # it and reaps it, so a zombie cannot masquerade as a successful cleanup.
+    script = """import signal, subprocess, sys
+signal.signal(signal.SIGTERM, lambda *_: None)
+child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], env={})
+print(child.pid, flush=True)
+child.wait()
+"""
+    control = await asyncio.create_subprocess_exec(sys.executable, "-c", "import time; time.sleep(60)")
+    leader = child = None
+    try:
+        leader = await asyncio.create_subprocess_exec(sys.executable, "-c", script, start_new_session=True,
+            env={**os.environ, PROCESS_IDENTITY_ENV: marker}, stdout=asyncio.subprocess.PIPE)
+        child = psutil.Process(int(await asyncio.wait_for(leader.stdout.readline(), 10)))
+        assert os.getpgid(child.pid) == leader.pid and PROCESS_IDENTITY_ENV not in child.environ()
+        identity = capture_spawned_process_identity(leader.pid, marker)
+        assert identity is not None
+        receipt.bind(identity)
+        monkeypatch.setattr(child_owner, "psutil", SimpleNamespace(boot_time=lambda: identity.create_time + 3600, Error=psutil.Error))
+        unlink = type(receipt.path).unlink
+        def checked_unlink(path, *args, **kwargs):
+            if path == receipt.path:
+                assert not psutil.pid_exists(leader.pid) and not child.is_running()
+                assert psutil.pid_exists(control.pid)
+            return unlink(path, *args, **kwargs)
+
+        with monkeypatch.context() as m:
+            m.setattr(type(receipt.path), "unlink", checked_unlink)
+            await asyncio.to_thread(child_owner.ConfiguredChildOwner(previous.root).sweep)
+        assert not receipt.path.exists()
+    finally:
+        if child is not None:
+            with suppress(psutil.NoSuchProcess):
+                child.kill()
+        if leader is not None:
+            if leader.returncode is None:
+                with suppress(ProcessLookupError):
+                    leader.kill()
+            await leader.wait()
+        if control.returncode is None:
+            control.terminate()
+        await control.wait()
 
 
 @pytest.mark.asyncio

@@ -16,7 +16,7 @@ import psutil
 from config import paths
 from config.atomic_io import write_atomic
 from core.process_isolation import (
-    PersistedProcessIdentity, is_valid_worker_fingerprint, process_identity_from_payload,
+    PersistedProcessIdentity, inspect_process_identity, is_valid_worker_fingerprint, process_identity_from_payload,
     reap_marked_processes, reap_orphaned_process_tree, serialize_process_identity,
 )
 from storage.configured_assistants import configured_id
@@ -35,7 +35,7 @@ def _private(path: Path, *, directory: bool) -> None:
         raise PermissionError("invalid_assistant_receipt_permissions")
 
 
-def _prior_tree_gone(identity: PersistedProcessIdentity) -> bool:
+def _prior_tree_gone(identity: PersistedProcessIdentity, occupant_birth: float) -> bool:
     # Negative evidence only. Allow a minute for boot-clock drift/rounding;
     # on POSIX a recycled leader PID alone does not disprove surviving members.
     try:
@@ -45,13 +45,9 @@ def _prior_tree_gone(identity: PersistedProcessIdentity) -> bool:
     except (OSError, psutil.Error, ValueError):
         pass
     if os.name == "nt":
-        try:
-            # Windows has no surviving POSIX group. Two seconds of separation
-            # exceed timestamp rounding; closer values prove nothing.
-            birth = psutil.Process(identity.pid).create_time()
-            return math.isfinite(birth) and birth > identity.create_time + 2
-        except (OSError, psutil.Error, ValueError):
-            pass
+        # Use the birth time from the same inspection that found the marker
+        # unreadable, not a second lookup of a possibly reused PID.
+        return math.isfinite(occupant_birth) and occupant_birth > identity.create_time + 2
     return False
 
 
@@ -177,10 +173,17 @@ class ConfiguredChildOwner:
                 return
             fp, identity = record
             group = "gone"
-            if identity is not None and not _prior_tree_gone(identity):
+            if identity is not None:
                 group = reap_orphaned_process_tree(_log, "configured ACP", expected_identity=identity)
+                # Always give a verified group (including unmarked children) the
+                # first reap. Wall-clock estimates cannot contradict that proof.
+                if group == "unconfirmed":
+                    occupant = inspect_process_identity(identity.pid)
+                    if (occupant is not None and occupant.marker_readable is False
+                            and _prior_tree_gone(identity, occupant.create_time)):
+                        group = "gone"
             marked = reap_marked_processes(_log, "configured ACP", worker_fingerprint=fp)
-            if "unconfirmed" not in (group, marked):
+            if group in {"gone", "reaped"} and marked in {"gone", "reaped"}:
                 path.unlink(missing_ok=True)
         except (OSError, ValueError, RecursionError):
             _log.warning("Configured ACP recovery unconfirmed")
