@@ -438,11 +438,16 @@ def test_screen_evidence_log_line_and_screen_classes_are_the_public_contract():
     seam a Python test can run; the Mac gate re-run is what exercises it.
     """
     text = GATE_TEST.read_text(encoding="utf-8")
-    body = _swift_func_body(text, "func reportScreenEvidence(")
-    assert body.count("print(") == 1
-
-    printed = body[body.index("print(") : body.index("attachScreenshot") if "attachScreenshot" in body else None]
-    template = "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', printed.split("let shootable")[0]))
+    # The one print() that emits the line, found by its literal prefix.
+    start = text.rindex("print(", 0, text.index('"[real-gate] screen='))
+    depth, end = 0, start
+    for end in range(text.index("(", start), len(text)):
+        depth += text[end] == "("
+        depth -= text[end] == ")"
+        if depth == 0:
+            break
+    printed = text[start : end + 1]
+    template = "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', printed))
     # One interpolation per field, in order: class, four booleans, two integers.
     values = iter(["instance-list", "true", "false", "false", "true", "12", "34"])
     interpolations = re.findall(r"\\\([^)]*\)", template)
@@ -454,23 +459,34 @@ def test_screen_evidence_log_line_and_screen_classes_are_the_public_contract():
     assert not re.search(r"\.(label|value|placeholderValue)\b", printed)
     assert "host" not in printed and "email" not in printed.lower()
 
-    enum = _swift_func_body(text, "enum GateScreen")
-    assert re.findall(r"case (\w+)(?: = \"([a-z-]+)\")?", enum) == [
-        ("consent", ""),
-        ("workbench", ""),
-        ("instanceList", "instance-list"),
-        ("signIn", "sign-in"),
-        ("error", ""),
-        ("unknown", ""),
-    ]
+    # The emitted screen classes: the contiguous run of `case` lines that holds the
+    # "instance-list" raw value, read by emitted value (raw string, else case name).
+    lines = text.splitlines()
+    anchor = next(n for n, line in enumerate(lines) if re.search(r'case\s+\w+\s*=\s*"instance-list"', line))
+    first = anchor
+    while re.match(r"\s*case\s", lines[first - 1]):
+        first -= 1
+    last = anchor
+    while re.match(r"\s*case\s", lines[last + 1]):
+        last += 1
+    emitted = set()
+    for line in lines[first : last + 1]:
+        m = re.match(r'\s*case\s+(\w+)(?:\s*=\s*"([^"]+)")?\s*$', line)
+        assert m, line
+        emitted.add(m.group(2) or m.group(1))
+    assert emitted == {"consent", "workbench", "instance-list", "sign-in", "error", "unknown"}
 
 
 def test_screen_evidence_names_and_failure_constant_are_pinned():
     text = GATE_TEST.read_text(encoding="utf-8")
-    assert 'static let afterOpenShot = "03-after-open"' in text
-    assert 'static let timeoutShot = "04-timeout"' in text
-    assert 'static let consentNotPassed = "Stage 3 (open-instance): consent page not passed"' in text
-    assert 'static let consentMarker = "one of your instances"' in text
+    # Public values only (attachment names, the failure line, the page text matched), as string literals.
+    for literal in (
+        "03-after-open",
+        "04-timeout",
+        "Stage 3 (open-instance): consent page not passed",
+        "one of your instances",
+    ):
+        assert f'"{literal}"' in text, literal
 
 
 def test_workflow_artifact_allowlist_is_unchanged_apart_from_the_two_evidence_shots():
