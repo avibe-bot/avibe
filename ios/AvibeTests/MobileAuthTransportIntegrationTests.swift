@@ -921,6 +921,53 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
 
         let cases: [VerifyCase] = [
             VerifyCase(
+                name: "new user after 5 minutes of email-code entry latency",
+                verifyBody: """
+                {
+                  "access_token": "fixture-access",
+                  "refresh_token": "fixture-refresh",
+                  "user": {
+                    "id": "u-0",
+                    "email": "alex@example.com",
+                    "created_at": "2026-12-05T00:00:00Z",
+                    "email_confirmed_at": "2026-12-05T00:05:00Z",
+                    "last_sign_in_at": "2026-12-05T00:05:00Z"
+                  }
+                }
+                """,
+                expectedAccountCreated: true
+            ),
+            VerifyCase(
+                name: "existing user with older email_confirmed_at",
+                verifyBody: """
+                {
+                  "access_token": "fixture-access",
+                  "refresh_token": "fixture-refresh",
+                  "user": {
+                    "created_at": "2026-12-04T00:00:00Z",
+                    "email_confirmed_at": "2026-12-04T00:02:00Z",
+                    "last_sign_in_at": "2026-12-05T00:00:00Z"
+                  }
+                }
+                """,
+                expectedAccountCreated: false
+            ),
+            VerifyCase(
+                name: "garbled email_confirmed_at does not fall back to created_at",
+                verifyBody: """
+                {
+                  "access_token": "fixture-access",
+                  "refresh_token": "fixture-refresh",
+                  "user": {
+                    "created_at": "2026-12-05T00:00:00Z",
+                    "email_confirmed_at": "not-a-date",
+                    "last_sign_in_at": "2026-12-05T00:00:00Z"
+                  }
+                }
+                """,
+                expectedAccountCreated: false
+            ),
+            VerifyCase(
                 name: "same instant",
                 verifyBody: """
                 {
