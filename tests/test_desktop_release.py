@@ -942,7 +942,20 @@ def test_historical_windows_schema_four_requires_bound_source_and_rejects_forged
         source = json.loads((directory / names[2]).read_text())
         source["computer_use_driver"]["patch_sha256"] = "0" * 64
         rewrite_record(directory, target, source=source, version=version)
-    calls = trusted_historical_git(monkeypatch, fault=fault)
+    calls = trusted_historical_git(monkeypatch)
+    base_read = release.subprocess.check_output
+
+    def read_with_windows_fault(command, **kwargs):
+        # Let the macOS target resolve first (2 git reads) so the fault tests
+        # the Windows schema-4 historical lookup rather than stopping on macOS.
+        if fault in {"tag-source-swap", "missing-tag"} and len(calls) >= 2:
+            calls.append(command[3:])
+            if fault == "missing-tag":
+                raise subprocess.CalledProcessError(128, command, stderr="missing local tag")
+            return "b" * 40 + "\n"
+        return base_read(command, **kwargs)
+
+    monkeypatch.setattr(release.subprocess, "check_output", read_with_windows_fault)
     expected = (
         "tag.*source" if fault == "tag-source-swap" else
         "local historical" if fault == "missing-tag" else
@@ -950,7 +963,12 @@ def test_historical_windows_schema_four_requires_bound_source_and_rejects_forged
     )
     with pytest.raises(ValueError, match=expected):
         release.verify(directory, tag, source_sha)
-    assert calls
+    if fault == "altered-old-profile":
+        assert len(calls) == 4
+        assert calls[-1] == ["show", f"{source_sha}:desktop/cua-driver/sources.json"]
+    else:
+        assert len(calls) == 3
+        assert calls[-1] == ["rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"]
 
 
 @pytest.mark.parametrize("mutation", [None, "changed-pe", "bad-pe", "cdhash"])
