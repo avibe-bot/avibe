@@ -8,7 +8,7 @@ from vibe.personal_claim_client import ClaimError
 
 
 @pytest.fixture
-def reset_host(pairing_host, monkeypatch):
+def paired_reset_base(pairing_host, monkeypatch):
     root, calls = pairing_host
     assert remote.pair('key_A', 'https://backend.test')['ok']
     cfg = V2Config.load()
@@ -21,8 +21,14 @@ def reset_host(pairing_host, monkeypatch):
     monkeypatch.setattr(remote, '_stop_direct_lifecycle_before_pairing_discard', lambda _: None)
     from vibe import direct_certificates
     monkeypatch.setattr(direct_certificates, 'discard_direct_certificates', lambda: None)
+    return cfg, workspace, calls
+
+
+@pytest.fixture
+def reset_host(paired_reset_base):
+    cfg, workspace, calls = paired_reset_base
     with gate.admitted('reset'), config_file_lock():
-        record = reset._seal(V2Config.load())
+        record = reset._seal(cfg)
     return record, workspace, calls
 
 
@@ -307,7 +313,7 @@ def test_lifecycle_release_clears_only_a_pairing_suspension():
 
 
 @pytest.mark.parametrize('retry_before_move', [True, False], ids=['pending-before-move', 'already-moved'])
-def test_worker_finishes_authorized_reset_including_private_health_store(reset_host, monkeypatch, tagged_device_seed, retry_before_move):
+def test_worker_finishes_authorized_reset_including_private_health_store(paired_reset_base, monkeypatch, tagged_device_seed, retry_before_move):
     import sqlite3
     from contextlib import closing
     from storage import mobile_store
@@ -315,7 +321,7 @@ def test_worker_finishes_authorized_reset_including_private_health_store(reset_h
     from tests.fixtures.device_moved_home import copy_released_empty_file
     from vibe import ui_server
 
-    record, workspace, calls = reset_host
+    cfg, workspace, calls = paired_reset_base
     path = mobile_store.mobile_store_path()
     copy_released_empty_file(tagged_device_seed, path, workspace.parent)
     devices = ('fixture-phone', 'fixture-tablet')
@@ -361,24 +367,31 @@ def test_worker_finishes_authorized_reset_including_private_health_store(reset_h
         assert reply.status_code == 403 and reply.get_json() == {'error': 'device_access_forbidden'}
         assert denials == ['device_access_forbidden']
 
+    if not retry_before_move:
+        # First finish the real move before sealing the reset, as a live installation would.
+        with started_pair(monkeypatch, cfg, test_root=workspace.parent) as source:
+            with source.mobile_store().transaction(read_only=True) as conn:
+                intact(conn)
+    else:
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as conn:
+            intact(conn)
+    with gate.admitted('reset'), config_file_lock():
+        record = reset._seal(cfg)
     if retry_before_move:
-        assert remote._drive_pending_pairing() == (True, 60)
+        from storage import device_detach
+        def deny_rename(*args):
+            raise PermissionError('fixture: detach denied')
+        with monkeypatch.context() as blocked:
+            blocked.setattr(device_detach, 'rename_exclusive', deny_rename)
+            assert remote._drive_pending_pairing() == (True, 60)
         waiting()
         with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as conn:
             intact(conn)
-    with started_pair(monkeypatch, V2Config.load(), test_root=workspace.parent) as source:
-        store = source.mobile_store()
-        if retry_before_move:
-            waiting()
-        with store.transaction(read_only=True) as conn:
-            intact(conn)
-        assert remote._drive_pending_pairing() == (True, 1)
-        assert not gate.reset_in_progress() and local._installation_id() is None
-        assert not V2Config.load().remote_access.vibe_cloud.instance_id
-        with store.transaction() as conn:
-            assert conn.execute('SELECT count(*) FROM devices WHERE revoked_at IS NOT NULL').fetchone()[0] == 2
-            for table in ('health_days', 'pairings'):
-                assert conn.execute(f'SELECT count(*) FROM {table}').fetchone()[0] == 0
+    else:
+        path.write_bytes(b'unreadable former Health store')
+    assert remote._drive_pending_pairing() == (True, 1)
+    assert not path.parent.exists() and not gate.reset_in_progress()
+    assert local._installation_id() is None and not V2Config.load().remote_access.vibe_cloud.instance_id
     assert workspace.read_text() == 'keep' and len(calls) == 1
     assert remote.pair('key_B', 'https://backend.test')['ok']
     assert V2Config.load().remote_access.vibe_cloud.instance_id == 'inst_B' and len(calls) == 2
