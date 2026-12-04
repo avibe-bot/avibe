@@ -583,14 +583,31 @@ def test_native_notification_uses_authorization_subject_not_claim_email(channel_
     assert (notice['device_id'], notice['request_id'], notice['operation']) == (phone.device, req['id'], 'health.connect')
 
 
-def test_stale_connect_cannot_expand_another_subjects_device(store):
-    paired, req = new_pair(store, subject_identity(subject='current'))
-    store.upload(store.authenticate(paired['credential'], subject_identity(subject='current')), upload_payload())
+def test_stale_connect_cannot_expand_another_subjects_device(channel_owner, monkeypatch):
+    from tests.test_device_health_service import connect, values
+
+    phone, ctx, config, source = channel_owner()
+    grant = connect(phone, ctx, ['steps'])
+    upload_days(phone, ctx, grant)
+    store = source.mobile_store()
+    def requests():
+        with store.transaction(read_only=True) as db:
+            return [tuple(r) for r in db.execute('SELECT id,operation,state FROM channel_requests ORDER BY id')]
+    before = values(store), requests()
+    assert all(before)
+    live = devices.live_owner
+    def delayed(config):
+        # The connect call has reserved its observation. Finish a newer owner
+        # observation before the earlier issuer answer comes back.
+        with monkeypatch.context() as current:
+            current.setattr(devices, 'live_owner', live)
+            devices._live_observation()
+        return {'id': config.remote_access.vibe_cloud.instance_id, 'owner_subject': 'prior'}
+    monkeypatch.setattr(devices, 'live_owner', delayed)
     with pytest.raises(MobileError) as exc:
-        store.create_request('health.connect', subject_identity(subject='prior'))
-    assert exc.value.code == 'instance_eligibility_unavailable'
-    assert store.show_request(req['id'])['state'] == 'queued'
-    assert counts(store)[:2] == (2, 2)
+        devices.create_request(ctx, 'health.connect', {}, device=phone.device)
+    assert (exc.value.status, exc.value.code) == (503, 'instance_eligibility_unavailable')
+    assert (values(store), requests()) == before
 
 
 @pytest.mark.parametrize('new_cloud', [False, True])
