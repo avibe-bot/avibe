@@ -65,7 +65,14 @@ UNLOCK_WINDOW_OPTIONS_SECONDS = (300, 600, 1800)
 GRANT_DURATION_ONE_TIME = "one-time"
 ONE_TIME_GRANT_TTL_SECONDS = 60
 DEFAULT_GRANT_TTL_SECONDS = 300
-GRANT_TTL_OPTIONS_SECONDS = (300, 900)
+GRANT_TTL_OPTIONS_SECONDS = (300, 1800, 3600)
+# What older builds accept in `last_grant_ttl` besides 300 and one-time, and the key that holds the
+# real remembered choice now (see _stored_vault_settings).
+LEGACY_MAX_GRANT_TTL_SECONDS = 900
+LAST_GRANT_DURATION_KEY = "last_grant_duration"
+GRANT_DURATION_ERROR = "grant duration must be one-time, " + ", ".join(
+    str(ttl) for ttl in GRANT_TTL_OPTIONS_SECONDS[:-1]
+) + f", or {GRANT_TTL_OPTIONS_SECONDS[-1]} seconds"
 LAST_GRANT_TTL_OPTIONS = (GRANT_DURATION_ONE_TIME, *GRANT_TTL_OPTIONS_SECONDS)
 DEFAULT_AUTHZ_CHALLENGE_TTL_SECONDS = 120
 # A first-time setup opens a browser Passkey ceremony before the root/factor POST. Keep that
@@ -463,10 +470,31 @@ def _normalize_unlock_window_seconds(value: Any) -> int:
     return seconds
 
 
-def normalize_grant_duration(value: Any | None, *, default: Any | None = None) -> dict[str, Any]:
-    raw = default if value is None else value
-    if raw is None:
-        raw = DEFAULT_GRANT_TTL_SECONDS
+def normalize_grant_duration(
+    value: Any | None,
+    *,
+    default: Any | None = None,
+    one_shot: bool = False,
+) -> dict[str, Any]:
+    """Validate a requested grant duration.
+
+    An explicit ``value`` must be one of today's options. A ``default`` (a remembered choice or a
+    card's default, neither chosen now) is read tolerantly: a retired (15 minutes) or unknown value
+    becomes the 5-minute default, never a longer one or an error. A ``one_shot`` approval is always
+    one-time: the agent gets a single delivery, so a timed request for it is answered with one-time.
+    """
+    if one_shot:
+        return {
+            "last_grant_ttl": GRANT_DURATION_ONE_TIME,
+            "ttl_seconds": ONE_TIME_GRANT_TTL_SECONDS,
+            "one_shot": True,
+        }
+    if value is None:
+        try:
+            return normalize_grant_duration(DEFAULT_GRANT_TTL_SECONDS if default is None else default)
+        except InvalidGrantError:
+            return normalize_grant_duration(DEFAULT_GRANT_TTL_SECONDS)
+    raw = value
     if isinstance(raw, str):
         normalized = raw.strip().lower().replace("_", "-")
         if normalized == GRANT_DURATION_ONE_TIME:
@@ -478,13 +506,13 @@ def normalize_grant_duration(value: Any | None, *, default: Any | None = None) -
         try:
             raw = int(normalized)
         except ValueError as exc:
-            raise InvalidGrantError("grant duration must be one-time, 300, or 900 seconds") from exc
+            raise InvalidGrantError(GRANT_DURATION_ERROR) from exc
     try:
         ttl = int(raw)
     except (TypeError, ValueError) as exc:
-        raise InvalidGrantError("grant duration must be one-time, 300, or 900 seconds") from exc
+        raise InvalidGrantError(GRANT_DURATION_ERROR) from exc
     if ttl not in GRANT_TTL_OPTIONS_SECONDS:
-        raise InvalidGrantError("grant duration must be one-time, 300, or 900 seconds")
+        raise InvalidGrantError(GRANT_DURATION_ERROR)
     return {"last_grant_ttl": ttl, "ttl_seconds": ttl, "one_shot": False}
 
 
@@ -498,6 +526,36 @@ def _normalize_strict_approvals(value: Any) -> bool:
     return value
 
 
+def _legacy_copy_of(choice: str | int) -> str | int:
+    """The value kept under ``last_grant_ttl`` for a choice, which every older build reads."""
+    return choice if choice in (GRANT_DURATION_ONE_TIME, DEFAULT_GRANT_TTL_SECONDS) else LEGACY_MAX_GRANT_TTL_SECONDS
+
+
+def _valid_stored_choice(value: Any) -> str | int | None:
+    if value is None:
+        return None
+    try:
+        return normalize_grant_duration(value)["last_grant_ttl"]
+    except InvalidGrantError:
+        return None
+
+
+def _stored_last_grant_choice(raw: dict[str, Any]) -> str | int:
+    """The remembered choice from a stored settings object, read tolerantly.
+
+    ``last_grant_duration`` is the choice and ``last_grant_ttl`` its copy for older builds. When an older
+    build changed the copy and left the choice behind, the copy is newer, so the choice only counts
+    while the copy still matches it. A value that is retired (15 minutes) or unknown reads as the
+    5-minute default: it only seeds the card, which the approver confirms, and never becomes a
+    longer grant by itself.
+    """
+    choice = _valid_stored_choice(raw.get(LAST_GRANT_DURATION_KEY))
+    legacy = raw.get("last_grant_ttl")
+    if choice is not None and (legacy is None or legacy == _legacy_copy_of(choice)):
+        return choice
+    return _valid_stored_choice(legacy) or DEFAULT_GRANT_TTL_SECONDS
+
+
 def _normalize_vault_settings(raw: Any) -> dict[str, Any]:
     settings = _default_vault_settings()
     if isinstance(raw, dict):
@@ -505,9 +563,16 @@ def _normalize_vault_settings(raw: Any) -> dict[str, Any]:
             settings["unlock_window_seconds"] = _normalize_unlock_window_seconds(raw["unlock_window_seconds"])
         if "strict_approvals" in raw:
             settings["strict_approvals"] = _normalize_strict_approvals(raw["strict_approvals"])
-        if "last_grant_ttl" in raw:
-            settings["last_grant_ttl"] = _normalize_last_grant_ttl(raw["last_grant_ttl"])
+        settings["last_grant_ttl"] = _stored_last_grant_choice(raw)
     return settings
+
+
+def _stored_vault_settings(settings: dict[str, Any]) -> dict[str, Any]:
+    """The settings as stored: the new choice under its own key, and under ``last_grant_ttl`` a value
+    every older build still reads (they refuse any other), so a rollback never leaves the settings
+    unreadable. The 30-minute and 1-hour choices keep the 15-minute value there."""
+    choice = settings["last_grant_ttl"]
+    return {**settings, "last_grant_ttl": _legacy_copy_of(choice), LAST_GRANT_DURATION_KEY: choice}
 
 
 def get_vault_settings(conn: Connection) -> dict[str, Any]:
@@ -534,8 +599,8 @@ def save_vault_settings(conn: Connection, payload: dict[str, Any], *, user_conte
         updates["strict_approvals"] = _normalize_strict_approvals(payload["strict_approvals"])
     if "last_grant_ttl" in payload:
         updates["last_grant_ttl"] = _normalize_last_grant_ttl(payload["last_grant_ttl"])
-    next_settings = _normalize_vault_settings({**current, **updates})
-    value_json = json.dumps(next_settings, sort_keys=True)
+    next_settings = {**current, **updates}
+    value_json = json.dumps(_stored_vault_settings(next_settings), sort_keys=True)
     now = _now()
     stmt = sqlite_insert(state_meta).values(
         key=VAULT_SETTINGS_META_KEY,
@@ -2495,9 +2560,8 @@ def _ttl_cap_from_grant_option(option: dict[str, Any], selector: dict[str, Any])
                 continue
             if value > 0:
                 ttl_options.append(value)
-    if ttl_options:
-        return max(ttl_options)
-    return max(GRANT_TTL_OPTIONS_SECONDS)
+    # A card issued before the options changed lists fewer; it still allows today's longest.
+    return max([*ttl_options, *GRANT_TTL_OPTIONS_SECONDS])
 
 
 def _request_grant_option(row: dict[str, Any]) -> RequestGrantOption:
@@ -7377,11 +7441,11 @@ def create_grant(
     live_rows_by_name = {row["name"]: row for row in live_rows}
     remember_duration = grant_duration is not None or ttl_seconds is not None
     default_duration = GRANT_DURATION_ONE_TIME if approval.one_shot else get_vault_settings(conn)["last_grant_ttl"]
-    duration = normalize_grant_duration(grant_duration, default=default_duration)
+    duration = normalize_grant_duration(grant_duration, default=default_duration, one_shot=approval.one_shot)
     if ttl_seconds is not None:
         if grant_duration is not None:
             raise InvalidGrantError("use grant_duration or ttl_seconds, not both")
-        duration = normalize_grant_duration(ttl_seconds)
+        duration = normalize_grant_duration(ttl_seconds, one_shot=approval.one_shot)
     one_shot_grant = approval.one_shot or bool(duration["one_shot"])
     if one_shot_grant:
         requested_session_id = _request_session_id(_load_request_row(conn, request_id))

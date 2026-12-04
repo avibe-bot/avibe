@@ -40,12 +40,14 @@ import { Switch } from './switch';
 import { vaultRequestSessionDisplay } from './vault-request-session';
 import { VaultRequestSessionLink } from './vault-request-session-link';
 
-/** The three approver-chosen grant-duration options (protocol v2 §7.1), as SegmentedRadio ids. */
-type GrantDurationChoice = 'one-time' | '300' | '900';
+/** The four approver-chosen grant-duration options (protocol v2 §7.1), as SegmentedRadio ids. */
+type GrantDurationChoice = 'one-time' | '300' | '1800' | '3600';
 
+// A remembered value that is no longer offered (such as the retired 15 minutes) reads as 5 minutes.
 function grantChoiceFromLastTtl(value: VaultGrantDuration | undefined): GrantDurationChoice {
   if (value === 'one-time') return 'one-time';
-  if (value === 900) return '900';
+  if (value === 1800) return '1800';
+  if (value === 3600) return '3600';
   return '300';
 }
 
@@ -348,7 +350,7 @@ export const VaultApprovalCard: React.FC<{
   const grantOptions = useMemo(() => card?.grant_options ?? [], [card]);
   const option = useMemo(() => grantOptions[0], [grantOptions]);
   // A one-shot request is consumed after a single delivery — the agent never gets a timed window,
-  // so the duration control is forced to and locked on "one-time" (showing 5/15 min would promise
+  // so the duration control is forced to and locked on "one-time" (showing 5 min to 1 hour would promise
   // a window the agent won't receive).
   const isOneShot = Boolean(option?.one_shot || card?.one_shot);
   const materials = useMemo(() => option?.unlock_material ?? [], [option]);
@@ -406,7 +408,7 @@ export const VaultApprovalCard: React.FC<{
 
   useEffect(() => {
     // Skip the remembered-choice seed for sign requests and one-shot grants (one-shot is forced to
-    // one-time, so seeding a remembered 5/15 min would be misleading and pointless).
+    // one-time, so seeding a remembered 5 min to 1 hour would be misleading and pointless).
     if (isSign || isOneShot || isDelete) return;
     let alive = true;
     api
@@ -941,7 +943,8 @@ export const VaultApprovalCard: React.FC<{
             options={[
               { id: 'one-time', label: t('vaults.approval.grantOneTime') },
               { id: '300', label: t('vaults.approval.grantMinutes', { count: 5 }) },
-              { id: '900', label: t('vaults.approval.grantMinutes', { count: 15 }) },
+              { id: '1800', label: t('vaults.approval.grantMinutes', { count: 30 }) },
+              { id: '3600', label: t('vaults.approval.grantOneHour') },
             ]}
           />
           <span className="text-[11px] text-muted-foreground">
