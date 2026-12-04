@@ -1316,7 +1316,7 @@ async fn run_all_cases(
                if (!submit || !submit.disabled) break; \
                await new Promise((r) => setTimeout(r, 40)); \
              }} \
-             await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); \
+             await new Promise((r) => setTimeout(r, 60)); \
              form.requestSubmit(); \
              return true;"
         );
