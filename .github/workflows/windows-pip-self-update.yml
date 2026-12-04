@@ -1,0 +1,80 @@
+name: Windows pip self-update and installer recovery
+
+on:
+  # The first observation can run on its own PR head, before the workflow
+  # exists on the default branch. No ordinary PR or subsequent push runs it.
+  pull_request:
+    types: [opened]
+    paths:
+      - '.github/workflows/windows-pip-self-update.yml'
+      - 'tests/e2e/windows_pip_installer_journey.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  observe:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        initial: [protected, published]
+    timeout-minutes: 30
+    env:
+      INITIAL_INSTALL: ${{ matrix.initial }}
+      SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        id: python
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '26.13.1'
+      - name: Build candidate UI assets
+        working-directory: ui
+        shell: bash
+        run: npm ci && npm run build
+      - name: Install the published wheel and build the local candidate
+        shell: pwsh
+        env:
+          AVIBE_CI_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          if ((git rev-parse HEAD) -ne $env:SOURCE_SHA) { throw 'Unexpected source checkout' }
+          & $env:AVIBE_CI_PYTHON -I -c "import sys,sysconfig; assert sys.prefix==sys.base_prefix and sys.version_info[:2]==(3,12) and sysconfig.get_platform()=='win-amd64'"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $env:AVIBE_CI_PYTHON -m pip install --only-binary=avibe-os avibe-os==3.2.11 pytest
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # Use the validated runtime manifest from the published wheel as the build input.
+          & $env:AVIBE_CI_PYTHON -I -c "from importlib.metadata import distribution; from shutil import copyfile; p='vibe/show_runtime_manifest.json'; copyfile(distribution('avibe-os').locate_file(p),p)"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # Ship the git blob, not Windows checkout line endings. The published
+          # 3.2.11 reader parses LF-only continuations in this wheel member.
+          & $env:AVIBE_CI_PYTHON -I -c "import pathlib,subprocess; p='vibe/dependency_constraints.txt'; pathlib.Path(p).write_bytes(subprocess.check_output(['git','show','HEAD:'+p]))"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # Build two real versions from the same tree. Neither is published.
+          foreach ($v in @('3.2.12.post1', '3.2.12.post2')) {
+            $env:SETUPTOOLS_SCM_PRETEND_VERSION = $v
+            $env:SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AVIBE_OS = $v
+            & $env:AVIBE_CI_PYTHON -m pip wheel --no-deps --wheel-dir dist .
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          if ($env:INITIAL_INSTALL -eq 'protected') {
+            $wheel = Get-Item dist/avibe_os-3.2.12.post1-py3-none-any.whl
+            & $env:AVIBE_CI_PYTHON -m pip install $wheel.FullName
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - name: Check running installation and record installer outcome
+        shell: pwsh
+        env:
+          AVIBE_CI_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          & $env:AVIBE_CI_PYTHON -m tests.e2e.windows_pip_installer_journey
+          exit $LASTEXITCODE

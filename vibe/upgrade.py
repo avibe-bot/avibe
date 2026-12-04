@@ -127,6 +127,29 @@ class UpgradePlan:
     release_spec_index: int | None = None
 
 
+WINDOWS_INSTALL_COMMAND = "irm https://avibe.bot/install.ps1 | iex"
+WINDOWS_PIP_INSTALL = "windows_pip_install"
+
+
+def windows_pip_self_update_blocked() -> bool:
+    # A tool environment without its uv binary also falls back to in-place pip.
+    return (os.name == "nt" and not is_desktop_managed_runtime()
+            and not (is_uv_tool_install(sys.executable) and find_uv_binary()))
+
+
+def self_update_block() -> dict[str, str] | None:
+    if not windows_pip_self_update_blocked():
+        return None
+    from config.v2_config import V2Config
+    from vibe.i18n import t
+
+    try:
+        language = V2Config.load().language
+    except FileNotFoundError:
+        language = "en"
+    return {"code": WINDOWS_PIP_INSTALL, "message": t("update.windowsPipInstall", language, installCommand=WINDOWS_INSTALL_COMMAND)}
+
+
 def upgrade_download_help(method: str, language: str = "en") -> str:
     """Actionable, value-free recovery advice shared by CLI and Web failures."""
     from vibe.i18n import t

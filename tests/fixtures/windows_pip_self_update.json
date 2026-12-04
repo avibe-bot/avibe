@@ -1,0 +1,32 @@
+{
+  "snapshot": {
+    "current": "3.2.12",
+    "latest": "3.2.13",
+    "has_update": true,
+    "error": null,
+    "build": {
+      "kind": "package"
+    },
+    "install": null,
+    "prereleases": false,
+    "auto_update": true,
+    "host_actions": [
+      "check",
+      "prereleases",
+      "auto_update"
+    ],
+    "self_update_block": {
+      "code": "windows_pip_install",
+      "message": "This Avibe was installed with pip, which cannot update itself on Windows. Run the installer once to update; your data and settings stay: irm https://avibe.bot/install.ps1 | iex"
+    },
+    "device_channel": 1
+  },
+  "refusal": {
+    "code": "windows_pip_install",
+    "message": "This Avibe was installed with pip, which cannot update itself on Windows. Run the installer once to update; your data and settings stay: irm https://avibe.bot/install.ps1 | iex",
+    "ok": false,
+    "output": null,
+    "activation_notice": null,
+    "restarting": false
+  }
+}
