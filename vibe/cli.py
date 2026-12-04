@@ -18627,7 +18627,10 @@ def cmd_check_update(args=None):
 
     if info["has_update"]:
         print(f"\033[32mNew version available: {info['latest']}\033[0m")
-        print(f"\nRun '\033[1mvibe upgrade\033[0m' to update.")
+        if block := self_update_block(language="en"):
+            print(f"\n{block['message']}")
+        else:
+            print(f"\nRun '\033[1mvibe upgrade\033[0m' to update.")
     else:
         print("\033[32mYou are using the latest version.\033[0m")
 

@@ -86,6 +86,55 @@ def test_check_update_json_reports_english_block(monkeypatch, tmp_path, capsys):
     assert payload['self_update_block'] == block
 
 
+@pytest.mark.parametrize(
+    ('blocked', 'has_update', 'expected_tail'),
+    [
+        (
+            True,
+            True,
+            [
+                '\033[32mNew version available: 9.9.9\033[0m',
+                '',
+                'This Avibe was installed with pip, which cannot update itself on Windows. '
+                'On Windows, use the Avibe desktop app: https://avibe.bot/#download',
+            ],
+        ),
+        (
+            False,
+            True,
+            [
+                '\033[32mNew version available: 9.9.9\033[0m',
+                '',
+                "Run '\033[1mvibe upgrade\033[0m' to update.",
+            ],
+        ),
+        (
+            True,
+            False,
+            ['\033[32mYou are using the latest version.\033[0m'],
+        ),
+    ],
+)
+def test_check_update_text_output(monkeypatch, tmp_path, capsys, blocked, has_update, expected_tail):
+    from config.v2_config import V2Config
+    from vibe import cli
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    monkeypatch.setattr(V2Config, 'load', lambda: SimpleNamespace(language='zh'))
+    monkeypatch.setattr(upgrade, 'is_desktop_managed_runtime', lambda: False)
+    monkeypatch.setattr(upgrade, 'windows_pip_self_update_blocked', lambda: blocked)
+    monkeypatch.setattr(
+        cli,
+        'get_latest_version',
+        lambda: dict(error=None, latest='9.9.9' if has_update else cli.__version__, has_update=has_update),
+    )
+    assert cli.cmd_check_update(SimpleNamespace(json=False)) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines == [f'Current version: {cli.__version__}', 'Checking for updates...', *expected_tail]
+    if blocked:
+        assert not any('vibe upgrade' in line for line in lines)
+
+
 def test_real_handlers_agree_on_refusal(monkeypatch, tmp_path):
     import json
     from unittest.mock import AsyncMock
