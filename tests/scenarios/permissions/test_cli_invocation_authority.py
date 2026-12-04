@@ -171,7 +171,7 @@ def _refusal(capsys) -> dict:
 
 
 _HEALTH_REFUSAL = {
-    "schema_version": 1, "ok": False, "kind": "error", "code": "health_owner_session_required",
+    "schema_version": 1, "ok": False, "kind": "error", "code": "health_sign_in_required",
     "error": "Sign in to this Avibe again to use Health.",
     "next": "Health was not used. Tell the user to sign in to this Avibe again to use Health.",
 }
@@ -272,7 +272,7 @@ def test_permissions_026_health_commands_refuse_an_unproven_caller_before_health
     def refused(env, operation, *args, **kw):
         with pytest.raises(MobileError) as error:
             _as_caller(env, operation, *args, **kw)
-        assert (error.value.code, error.value.status, error.value.details) == ('health_owner_session_required', 403, None)
+        assert (error.value.code, error.value.status, error.value.details) == ('health_sign_in_required', 403, None)
 
     refused(missing, devices.health_status)
     refused(missing, devices.erase_health)
@@ -294,14 +294,14 @@ def test_permissions_026_health_commands_refuse_an_unproven_caller_before_health
     for ctx in contexts:
         with invocation_authority(ctx), pytest.raises(MobileError) as denied:
             devices.health_status(devices.invocation())
-        assert (denied.value.code, denied.value.status, denied.value.details) == ('health_owner_session_required', 403, None)
+        assert (denied.value.code, denied.value.status, denied.value.details) == ('health_sign_in_required', 403, None)
     # The shared Health command resolver also contains an unreadable binding before dispatch.
     from core.mobile_health_authority import resolve_health_command_context
     for name, value in _caller_env('member', instance_id=instance).items():
         monkeypatch.setenv(name, value)
     with pytest.raises(MobileError) as denied:
         resolve_health_command_context()
-    assert (denied.value.code, denied.value.status, denied.value.details) == ('health_owner_session_required', 403, None)
+    assert (denied.value.code, denied.value.status, denied.value.details) == ('health_sign_in_required', 403, None)
     assert private.exists() is populated
 
 
@@ -326,6 +326,57 @@ def test_permissions_026_health_revoke_still_erases_offline(enrolled_health, mon
         assert conn.execute('SELECT count(*) FROM health_days').fetchone()[0] == 0
 
 
+@pytest.mark.parametrize("populated", [False, True])
+def test_permissions_026_health_cli_refuses_an_unproven_caller_before_health_work(
+    populated, request, invoke, monkeypatch, capsys,
+):
+    """PERMISSIONS-026: through `vibe device health`, a caller not proven to belong to this installation gets one fixed answer."""
+    from core.caller_context import background_command_env
+    from storage import mobile_read_proof, mobile_store
+    from storage import remote_access_authorization_service as binding
+    from vibe import cli_device_channel as cli_device
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("A refused command reached private state or the device service")
+
+    if populated:
+        private = request.getfixturevalue("enrolled_health")[2].mobile_store().path
+    else:
+        private = mobile_store.mobile_store_path()
+    assert private.exists() is populated
+    monkeypatch.setattr(cli_device, "_service", unexpected)
+    monkeypatch.setattr(mobile_read_proof, "_slot", unexpected)
+    malformed = {**_caller_env("owner"), AVIBE_CALLER_RESOURCE_CONTEXT_ENV: "{not json"}
+    roleless = {key: value for key, value in _snapshot("member").items() if key != "vibe_instance_role"}
+    unknown_role = {**_snapshot("member"), "vibe_instance_role": "admin"}
+    outputs = []
+    for command, caller in [
+        (["health", "status"], {"AVIBE_CALLER_REMOTE": "1"}),
+        (["health", "disconnect", "--erase"], {"AVIBE_CALLER_REMOTE": "1"}),
+        (["health", "read", "--from", "2025-01-01", "--to", "2026-01-01"], malformed),
+        (["health", "read", "--refresh", "--wait", "0"], _caller_env("member", instance_id="previous")),
+        (["health", "connect", "--wait", "not-a-number"], _caller_env("viewer", instance_kind="personal")),
+        (["health", "read", "--period", "not-a-period"], background_command_env(
+            session_id=None, source="watch", metadata={"resource_user_context": roleless},
+        )),
+        (["health", "status"], {"AVIBE_CALLER_REMOTE": "1", AVIBE_CALLER_RESOURCE_CONTEXT_ENV: json.dumps(unknown_role)}),
+    ]:
+        assert invoke(["device", *command], caller=caller) == 1
+        outputs.append(capsys.readouterr().err)
+
+    def unreadable(**kwargs):
+        raise OSError("binding unavailable")
+
+    # A binding that cannot be read is an unverified remote caller, never a local one.
+    with monkeypatch.context() as m:
+        m.setattr(binding, "load_instance_binding_state", unreadable)
+        for command, role in [(["health", "status"], "owner"), (["health", "read"], "member")]:
+            assert invoke(["device", *command], caller=_caller_env(role)) == 1
+            outputs.append(capsys.readouterr().err)
+    assert set(outputs) == {outputs[0]} and json.loads(outputs[0]) == _HEALTH_REFUSAL
+    assert private.exists() is populated
+
+
 def test_permissions_026_health_authority_failure_precedes_argparse(invoke, monkeypatch, capsys):
     """PERMISSIONS-026: unreadable remote authority yields the fixed refusal, not parser diagnostics."""
     from storage import remote_access_authorization_service as binding
@@ -335,10 +386,10 @@ def test_permissions_026_health_authority_failure_precedes_argparse(invoke, monk
         raise OperationalError('authority lookup', (), OSError('unavailable'))
 
     monkeypatch.setattr(binding, 'load_instance_binding_state', unavailable)
-    assert invoke(['mobile', 'requests', 'await'], caller=_caller_env('owner')) == 1
-    assert json.loads(capsys.readouterr().out) == _HEALTH_REFUSAL
-    assert invoke(['mobile', 'requests', 'await'], caller={}) == 2
-    assert 'request_id' in capsys.readouterr().err
+    assert invoke(['device', 'health', 'read', '--period', 'nope'], caller=_caller_env('owner')) == 1
+    assert json.loads(capsys.readouterr().err) == _HEALTH_REFUSAL
+    assert invoke(['device', 'health', 'read', '--period', 'nope'], caller={}) == 2
+    assert '--period' in capsys.readouterr().err
 
 
 def test_permissions_026_health_explicit_context_matches_current_binding_kind():
@@ -357,7 +408,7 @@ def test_permissions_026_health_explicit_context_matches_current_binding_kind():
         require_health_authority(account(None))
         with pytest.raises(MobileError) as denied:
             require_health_authority(account('personal'))
-        assert (denied.value.code, denied.value.status, denied.value.details) == ('health_owner_session_required', 403, None)
+        assert (denied.value.code, denied.value.status, denied.value.details) == ('health_sign_in_required', 403, None)
 
 
 def test_permissions_026_health_admits_only_a_context_with_a_recognized_role(prepare_moved_device):
@@ -381,11 +432,11 @@ def test_permissions_026_health_admits_only_a_context_with_a_recognized_role(pre
     ):
         with pytest.raises(MobileError) as denied:
             require_health_authority(context)
-        assert (denied.value.code, denied.value.status, denied.value.details) == ('health_owner_session_required', 403, None)
+        assert (denied.value.code, denied.value.status, denied.value.details) == ('health_sign_in_required', 403, None)
         # The store guards apply the same rule to an already constructed invocation context.
         with invocation_authority(context), pytest.raises(MobileError) as guarded:
             store.status()
-        assert guarded.value.code == 'health_owner_session_required'
+        assert guarded.value.code == 'health_sign_in_required'
 
 
 def test_permissions_026_kindless_organization_owner_without_binding_cannot_erase(invoke, capsys):
@@ -398,8 +449,8 @@ def test_permissions_026_kindless_organization_owner_without_binding_cannot_eras
         snapshot = json.loads(caller[AVIBE_CALLER_RESOURCE_CONTEXT_ENV])
         del snapshot['vibe_instance_kind']
         caller[AVIBE_CALLER_RESOURCE_CONTEXT_ENV] = json.dumps(snapshot)
-        assert invoke(['mobile', 'health', 'revoke'], caller=caller) == 1
-        assert json.loads(capsys.readouterr().out) == _HEALTH_REFUSAL
+        assert invoke(['device', 'health', 'disconnect', '--erase'], caller=caller) == 1
+        assert json.loads(capsys.readouterr().err) == _HEALTH_REFUSAL
 
 
 def test_permissions_026_every_cli_command_declares_a_role_floor():
@@ -412,8 +463,9 @@ def test_permissions_026_every_cli_command_declares_a_role_floor():
     # And nothing is classified that the parser cannot reach, so a renamed
     # command cannot leave a floor behind that silently guards nothing.
     assert set(cli._CLI_COMMAND_FLOORS) - reachable == set()
-    # These namespaces are themselves runnable without selecting a leaf.
-    assert set(cli._CLI_COMMAND_FLOORS) & (reachable - commands) == {(), ("remote",), ("who",)}
+    # These namespaces are themselves runnable without selecting a leaf. `device` is one: its own words are the
+    # phone-device leaves, and the Owner floor on the bare path is the optional LAN voice device's.
+    assert set(cli._CLI_COMMAND_FLOORS) & (reachable - commands) == {(), ("device",), ("remote",), ("who",)}
 
 
 @pytest.mark.parametrize(

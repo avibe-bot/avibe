@@ -143,7 +143,8 @@ class AcceptedReceipt:
         return facts
 
     def stage(self, response):
-        self.pending = {k:self.facts(v) for k,v in response.items()}
+        # Only ``reused is True`` (a cancel that returned an existing removal) rides beside the request facts.
+        self.pending = {k:v if k == 'reused' and v is True else self.facts(v) for k,v in response.items()}
 
     def committed(self):
         self.accepted = self.pending

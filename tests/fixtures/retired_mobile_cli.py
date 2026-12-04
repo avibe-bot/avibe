@@ -1,4 +1,9 @@
-"""Local-only health commands. Values go solely to the invoking CLI's stdout."""
+"""The retired `vibe mobile` adapter (removed by #4510), kept only as a test vehicle.
+
+Several backend tests drove the shared read-proof provider, the private store and the legacy device routes
+through this adapter. The behaviour they assert is the backend's, which still ships; the adapter does not.
+`parse` stands in for the removed `vibe mobile` parser. Nothing in the product imports this module.
+"""
 
 from __future__ import annotations
 
@@ -270,3 +275,12 @@ def cmd_mobile(args) -> int:
         return _print_error(error)
     print(_json_text({"schema_version": 1, "ok": True, **result}, stream=sys.stdout))
     return 0
+
+
+def parse(argv: list[str]):
+    """Parse a `mobile ...` argv with the retired parser, as `vibe.cli.build_parser()` used to."""
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="vibe")
+    add_mobile_parser(parser.add_subparsers(dest="command"))
+    return parser.parse_args(argv)

@@ -2116,42 +2116,21 @@ def test_flagged_skill_is_advertised_while_unavailable_builtin_remains_hidden(tm
     assert "disable-model-invocation" not in render_skill_content(unavailable)
 
 
-def test_builtin_skill_requiring_a_paired_phone_is_listed_only_while_one_is_paired(tmp_path: Path, channel_owner) -> None:
-    """#3989: an instance that never pairs a phone neither advertises nor pays for the Health Skill."""
-    from core.handlers import devices
-    from storage.mobile_store import mobile_store_path
-    from tests.test_device_health_service import connect
-
+def test_builtin_skill_with_an_unknown_requirement_is_hidden_but_loadable_and_user_skills_are_not_gated(
+    tmp_path: Path,
+) -> None:
     builtin_root = tmp_path / "builtin"
-    _write_requiring_skill(builtin_root, "phone", "phone-only", "mobile-device")
     _write_requiring_skill(builtin_root, "future", "future-only", "not-a-known-capability")
     _write_skill(builtin_root, "always", "always", "Always listed.")
     cwd = tmp_path / "project"
     cwd.mkdir()
-    # A third-party Skill cannot opt into, or be hidden by, a built-in availability condition.
-    _write_requiring_skill(cwd / ".agents" / "skills", "user", "user-skill", "mobile-device")
+    # A third-party Skill cannot be hidden by a built-in availability condition.
+    _write_requiring_skill(cwd / ".agents" / "skills", "user", "user-skill", "not-a-known-capability")
 
-    def listed() -> list[str]:
-        skills = _isolated_resolve(cwd, tmp_path, builtin_catalog_root=builtin_root)
-        return [skill.name for skill in catalog_page(skills, 1)[0]]
-
-    def loadable() -> set[str]:
-        return {skill.name for skill in _isolated_resolve(cwd, tmp_path, builtin_catalog_root=builtin_root)}
-
-    assert listed() == ["always", "user-skill"]
-    assert not mobile_store_path().parent.exists()  # listing never creates the Health store
-    assert {"phone-only", "future-only"} <= loadable()  # still loadable by name
-
-    phone, ctx, _, source = channel_owner()
-    assert not source.mobile_store().active_device()
-    assert listed() == ["always", "user-skill"]  # a store without Health consent is not a paired Health phone
-    connect(phone, ctx, ["steps"])
-    assert listed() == ["always", "phone-only", "user-skill"]
-    prompt = render_skill_catalog_prompt(_isolated_resolve(cwd, tmp_path, builtin_catalog_root=builtin_root))
-    assert "- phone-only: Needs mobile-device." in prompt and "future-only" not in prompt
-
-    assert devices.disconnect_health(ctx) == {"disconnected": True}
-    assert listed() == ["always", "user-skill"]
+    skills = _isolated_resolve(cwd, tmp_path, builtin_catalog_root=builtin_root)
+    assert [skill.name for skill in catalog_page(skills, 1)[0]] == ["always", "user-skill"]
+    assert "future-only" in {skill.name for skill in skills}  # still loadable by name
+    assert "future-only" not in render_skill_catalog_prompt(skills)
 
 
 def test_packaged_builtin_requirements_are_known_capabilities() -> None:
@@ -2163,5 +2142,5 @@ def test_packaged_builtin_requirements_are_known_capabilities() -> None:
         assert skill is not None
         if skill.requires:
             declared[skill.name] = skill.requires
-    assert declared == {"use-mobile-health": "mobile-device"}
+    assert declared == {}  # the thin device Skills declare no requirement and are always listed
     assert set(declared.values()) <= set(BUILTIN_SKILL_REQUIREMENTS)

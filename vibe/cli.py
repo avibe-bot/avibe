@@ -19620,11 +19620,9 @@ def _cmd_restart_with_delay(delay_seconds: float) -> int:
 def build_parser():
     parser = VibeArgumentParser(prog="vibe")
     subparsers = parser.add_subparsers(dest="command")
-    device_parser = subparsers.add_parser("device", help="Optional LAN voice device", add_help=False)
-    device_parser.add_argument("device_args", nargs=argparse.REMAINDER)
-    from vibe.cli_mobile import add_mobile_parser
+    from vibe.cli_device_channel import add_device_parser
 
-    add_mobile_parser(subparsers)
+    add_device_parser(subparsers)
     # ``vibe mcp`` is dispatched from raw argv in ``main`` (server and tool names
     # are dynamic); this entry only lists it in ``vibe --help``.
     subparsers.add_parser("mcp", help="Discover and call generated MCP server tools (vibe mcp --help)", add_help=False)
@@ -19687,76 +19685,6 @@ def build_parser():
     # first. See `_dispatch_restart_supervisor`.
     status_parser = subparsers.add_parser("status", help="Show service status")
     _add_json_noop(status_parser)
-    schedule_parser = subparsers.add_parser(
-        "schedule",
-        help="Create, inspect, or cancel a system alarm or reminder on a connected iPhone",
-    )
-    schedule_subparsers = schedule_parser.add_subparsers(
-        dest="schedule_command",
-        metavar="{create,status,cancel}",
-    )
-    schedule_subparsers.required = True
-    schedule_create_parser = schedule_subparsers.add_parser(
-        "create",
-        help="Request a one-time system alarm or reminder",
-    )
-    schedule_create_parser.add_argument(
-        "--kind",
-        choices=("alarm", "reminder"),
-        required=True,
-        help="System item to create.",
-    )
-    schedule_create_parser.add_argument("--title", required=True, help="Title shown by the system item.")
-    schedule_create_parser.add_argument(
-        "--at",
-        dest="fire_at",
-        required=True,
-        help="Exact ISO-8601 time with a UTC offset.",
-    )
-    schedule_create_parser.add_argument(
-        "--time-zone",
-        required=True,
-        help="IANA time zone for the requested wall-clock time.",
-    )
-    schedule_create_parser.add_argument(
-        "--operation-id",
-        required=True,
-        help=(
-            "Stable idempotency key chosen by the Agent. Reuse it for status "
-            "and cancel; do not create a replacement while awaiting_device."
-        ),
-    )
-    schedule_create_parser.add_argument(
-        "--expires-in",
-        type=int,
-        default=300,
-        help=(
-            "Seconds the iPhone may first claim this request (30-900; default "
-            "300). Once claimed, its result may arrive after this window."
-        ),
-    )
-    _add_json_noop(schedule_create_parser)
-    for schedule_action, schedule_help in (
-        ("status", "Read one system schedule operation, including awaiting_device"),
-        ("cancel", "Cancel a system schedule by its existing operation ID"),
-    ):
-        schedule_leaf = schedule_subparsers.add_parser(
-            schedule_action,
-            help=schedule_help,
-        )
-        schedule_leaf.add_argument("operation_id", help="Operation ID returned by create.")
-        if schedule_action == "cancel":
-            schedule_leaf.add_argument(
-                "--expires-in",
-                type=int,
-                default=300,
-                help=(
-                    "Seconds the iPhone may first claim this cancellation "
-                    "(30-900; default 300). A claimed cancellation keeps "
-                    "waiting for its device result."
-                ),
-            )
-        _add_json_noop(schedule_leaf)
     doctor_parser = subparsers.add_parser(
         "doctor",
         help="Run diagnostics and optional safe repairs",
@@ -22182,6 +22110,12 @@ def _dispatch_installer_activation(argv: list[str]) -> int:
     return 0
 
 
+def _device_leaf_paths():
+    from vibe.cli_device_channel import leaf_paths
+
+    return leaf_paths(VibeArgumentParser)
+
+
 #: The role floor each public command namespace runs under, keyed by the parser
 #: leaf path the user actually typed (aliases are their own keys). It is a
 #: NAMESPACE floor, not a second policy engine: the resource answer — which
@@ -22192,12 +22126,6 @@ def _dispatch_installer_activation(argv: list[str]) -> int:
 #: later fails closed until it is classified; ``test_cli_command_admission``
 #: walks the parser so that classification cannot be forgotten silently.
 _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
-    ("mobile", "health", "status"): None,
-    ("mobile", "health", "read"): None,
-    ("mobile", "health", "connect"): None,
-    ("mobile", "health", "revoke"): None,
-    ("mobile", "requests", "show"): None,
-    ("mobile", "requests", "await"): None,
     # Public facts, unchanged: a version and an update check answer the same
     # thing to anyone, and status is not gated merely because doctor is.
     ("version",): None,
@@ -22291,9 +22219,6 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("runs", "list"): "editor",
     ("runs", "show"): "editor",
     ("runs", "cancel"): "editor",
-    ("schedule", "create"): "editor",
-    ("schedule", "status"): "editor",
-    ("schedule", "cancel"): "editor",
     ("who",): "viewer",
     ("who", "set"): "member",
     ("harness", "status"): "editor",
@@ -22380,6 +22305,13 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("mcp-discover",): "owner",
     ("device",): "owner",
 }
+# `vibe device` keeps the floors of the commands it replaces (#4510): Editor, as `vibe schedule` had; none
+# for Health, as `vibe mobile` had (the Health gate in vibe/cli_device_channel.py decides there); and none for
+# `request`, which follows either kind: the service admits a request by its own kind (Editor for alarms and
+# reminders, the Health gate for Health), as `vibe mobile requests` had no floor.
+_CLI_COMMAND_FLOORS.update(
+    {path: None if path[1:2] in (("health",), ("request",)) else "editor" for path in _device_leaf_paths()}
+)
 
 #: Argv-level entry points the supervisor, the installer and the launch-at-login
 #: LaunchAgent use. They are not parser leaves, and they are Owner work: an
@@ -22529,14 +22461,23 @@ def main():
         except Exception:
             status = 1  # even missing handles or an authority-resolution error has no diagnostic body
         sys.exit(status)
-    if argv[:1] == ["mobile"]:
-        # The whole namespace concerns Health. A refused account gets the same
-        # answer even for malformed leaf arguments; admitted callers keep argparse.
-        from vibe.cli_mobile import dispatch_health_cli
+    if argv[:2] == ["device", "health"]:
+        from vibe.cli_device_channel import dispatch_health_cli
 
         sys.exit(dispatch_health_cli(argv))
     cache_running_vibe_path()
-    if not (argv and argv[0] in (*_INTERNAL_ACTIVATION_COMMANDS, "mcp", "mcp-add", "mcp-discover", "device")):
+    # `vibe device`: the phone-device words (list, alarm, reminder, health, request) parse below; bare and --help
+    # print their help; `vibe device voicebox ...` is the optional voice hardware (#4221), dispatched from raw argv.
+    voice_device = False
+    if argv[:1] == ["device"]:
+        from vibe.cli_device_channel import print_device_help, route
+
+        where = route(argv)
+        if where == "help":
+            print_device_help()
+            sys.exit(0)
+        voice_device = where == "voice"
+    if not (argv and (argv[0] in (*_INTERNAL_ACTIVATION_COMMANDS, "mcp", "mcp-add", "mcp-discover") or voice_device)):
         parser = build_parser()
         args = parser.parse_args()
         if args.command == "version":
@@ -22555,7 +22496,7 @@ def main():
     from vibe.authorization import invocation_authority
 
     with invocation_authority(_cli_invocation_authority()):
-        if argv and argv[0] == "device":
+        if voice_device:
             from vibe.cli_device import main as device_main
 
             try:
@@ -22563,7 +22504,7 @@ def main():
             except TaskCliError as exc:
                 _print_task_error(exc)
                 sys.exit(1)
-            sys.exit(device_main(argv[1:]))
+            sys.exit(device_main(argv[2:]))
         if argv and argv[0] in _INTERNAL_ACTIVATION_COMMANDS:
             _require_internal_activation_admission(argv[0])
         if argv and argv[0] == "__restart-supervisor":
@@ -22618,20 +22559,14 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
         if _generation_downgrade_blocks("restart", allow_downgrade=args.allow_downgrade):
             sys.exit(1)
         sys.exit(_cmd_restart_with_delay(args.delay_seconds))
-    if args.command == "device":
-        from vibe.cli_device import main as device_main
-
-        sys.exit(device_main(args.device_args))
     if args.command == "status":
         sys.exit(cmd_status())
-    if args.command == "schedule":
-        sys.exit(_control_command(f"schedule.{args.schedule_command}", args))
     if args.command == "skill":
         sys.exit(cmd_skill(args))
-    if args.command == "mobile":
-        from vibe.cli_mobile import cmd_mobile
+    if args.command == "device":
+        from vibe.cli_device_channel import cmd_device
 
-        sys.exit(cmd_mobile(args))
+        sys.exit(cmd_device(args))
     if args.command == "computer":
         try:
             sys.exit(cmd_computer(args))

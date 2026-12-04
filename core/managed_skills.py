@@ -1019,24 +1019,11 @@ def resolve_skills(
     return sorted((_with_availability(skill) for skill in winners.values()), key=lambda skill: skill.name)
 
 
-def _mobile_device_paired() -> bool:
-    from storage.device_legacy_provider import serving_resolver, resolved_snapshot
-    from storage.mobile_store import mobile_job_mode
-
-    opener = serving_resolver()
-    if opener is not None:
-        with resolved_snapshot(opener) as source:
-            return mobile_job_mode(source=source) == "paired"
-    return mobile_job_mode() == "paired"
-
-
 #: Capabilities a built-in Skill may declare with ``requires:``. An unmet or unknown
 #: requirement keeps the Skill loadable by name but out of every advertised catalog;
 #: the check runs whenever a catalog is resolved, so a prompt built for the next Turn
 #: reflects pairing changes.
-BUILTIN_SKILL_REQUIREMENTS: dict[str, Callable[[], bool]] = {
-    "mobile-device": _mobile_device_paired,
-}
+BUILTIN_SKILL_REQUIREMENTS: dict[str, Callable[[], bool]] = {}
 
 
 def _with_availability(skill: ManagedSkill) -> ManagedSkill:

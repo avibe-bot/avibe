@@ -14,7 +14,7 @@ from tests.test_device_health_cleanup import install, pair_health_install, phone
 from tests.test_device_health_consent import phones  # noqa: F401
 from tests.test_mobile_health import clock, mobile_http, upload_payload  # noqa: F401
 from storage.models import device_health_links
-from vibe import cli, cli_mobile, permissions, runtime
+from vibe import cli, permissions, runtime
 from vibe.account_session_revoke import pairing_epoch
 from vibe.binding_admission import reset_intent_path
 from vibe.remote_access import device_binding
@@ -22,11 +22,6 @@ from vibe.remote_access import device_binding
 
 def sweep():
     mobile_health.maintenance_pass(None, check_eligibility=True, open_source=devices.invocation().open_source)
-
-
-def run(*args):
-    """The old-entry retirement test in test_device_link_read_proof uses this parser."""
-    return cli_mobile.execute(cli.build_parser().parse_args(['mobile', 'health', *args]))
 
 
 def read():
@@ -124,7 +119,7 @@ def test_health_storage_entry_points_refuse_even_with_a_live_service_proof(store
         ):
             with pytest.raises(MobileError) as refused:
                 operation()
-            assert (refused.value.code, refused.value.status, refused.value.details) == ('health_owner_session_required', 403, None)
+            assert (refused.value.code, refused.value.status, refused.value.details) == ('health_sign_in_required', 403, None)
     with store.transaction(read_only=True) as db:
         assert list(db.execute('SELECT id FROM accesses')) == previous
         assert db.execute('SELECT count(*) FROM health_days').fetchone()[0] > 0

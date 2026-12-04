@@ -216,7 +216,7 @@ def main(argv=None) -> int:
         code = error.code if isinstance(error, TargetUnavailable) else str(error)
         if code in {"stop_device_before_target_change", "device_target_invalid"} or isinstance(error, TargetUnavailable):
             print(json.dumps({"ok": False, "code": code, "hint": (
-                "Run vibe device stop before changing its target." if code == "stop_device_before_target_change" else TARGET_HINT)}))
+                "Run vibe device voicebox stop before changing its target." if code == "stop_device_before_target_change" else TARGET_HINT)}))
         else:
             print(json.dumps({"ok": False, "code": "device_unavailable"}))
         return 1

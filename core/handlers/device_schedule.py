@@ -664,8 +664,9 @@ def cancel_item(ctx, capability, item_id, *, device=None, wait=0):
 
 def _cancel_command(receipt, ctx, capability, item_id, device, until):
     with ExitStack() as stack:
-        req, waiter = _cancel_schedule(stack, ctx, capability, item_id, device, until, receipt)
-        return {'request': AcceptedReceipt.facts(receipt.observed(_follow_up(ctx, req, waiter, until, status_only=True))['request'])}
+        req, waiter, reused = _cancel_schedule(stack, ctx, capability, item_id, device, until, receipt)
+        return {'request': AcceptedReceipt.facts(receipt.observed(_follow_up(ctx, req, waiter, until, status_only=True))['request']),
+                **({'reused': True} if reused else {})}
 
 
 def _cancel_schedule(stack, ctx, capability, item_id, device, until, receipt):
@@ -680,10 +681,12 @@ def _cancel_schedule(stack, ctx, capability, item_id, device, until, receipt):
                 if candidate['device_id'] == target:
                     legacy.publish(db, private, owner, _used(candidate), now)
         row = checked(lambda: _item_target(private, db, owner, now, device, capability, item_id))
-        req, _ = queue.cancel_item(private, _target(row), capability, item_id, ctx.session_id, now, check=_check_for(row), metadata=metadata_with_resource_user_context(None, ctx.authority))
+        req, fresh = queue.cancel_item(private, _target(row), capability, item_id, ctx.session_id, now, check=_check_for(row), metadata=metadata_with_resource_user_context(None, ctx.authority))
         public = AcceptedReceipt.facts(queue.public(req))
-        receipt.stage({'request':public})
-        return public, _reserve_wait(stack, private, row, req, ctx, until)
+        # An existing pending removal may belong to another Session: say so, so its callback is not promised here.
+        reused = not fresh and req['operation'].endswith('.cancel')
+        receipt.stage({'request':public, **({'reused': True} if reused else {})})
+        return public, _reserve_wait(stack, private, row, req, ctx, until), reused
 
 
 def _item_target(private, db, owner, now, device, capability, item_id):

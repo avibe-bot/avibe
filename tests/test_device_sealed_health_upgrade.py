@@ -214,5 +214,5 @@ def _assert_unassociated_denied(monkeypatch, config, paired, old, grant):
         caller = schedule.Invocation(None, context_from_session_payload(identity or {}), open_source=cut.open_paired_source)
         with pytest.raises(MobileError) as denied:
             health.read(caller, ['steps'], start='2026-11-17', end='2026-11-17', open_source=cut.open_paired_source)
-        assert (denied.value.status, denied.value.code) == (403, 'health_owner_session_required')
+        assert (denied.value.status, denied.value.code) == (403, 'health_sign_in_required')
         assert snapshot() == before

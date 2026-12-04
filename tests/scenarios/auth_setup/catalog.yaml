@@ -1755,4 +1755,18 @@ scenarios:
       The signed callback sets the page cookie; the installation report and link issuance use that
       cookie with CSRF. A separate native client redeems the code, recovers that exact device and epoch
       on manifest without opening Health storage, withdraws, and observes retirement. Only test-owned state enables the dormant channel.
+  - id: AUTH-SETUP-936
+    name: The owner connects Health on a linked phone, reads it and erases it through vibe device health
+    status: covered
+    kind: authorization
+    layer: scenario
+    backend: mobile
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_device_health_connect_read_and_erase_closed_loop
+    reason: >-
+      The real `vibe device health` CLI and device service run against a linked
+      test phone with real consent (link, claim, approval, consent, upload) and
+      private storage: connect returns a request with its next step, status names
+      the source phone, read returns the uploaded days, and disconnect --erase
+      deletes them. A caller of another instance learns nothing about the request.
+      Native consent, setup and callbacks stay with the iOS tests.
 next_priority: []

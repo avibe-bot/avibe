@@ -20,7 +20,7 @@ from core.mobile_health_contract import LEGACY_METRICS, MobileError, validate_re
 from storage import mobile_store
 from storage.mobile_store import MobileStore
 from tests.ui_server_test_helpers import _save_config, csrf_headers
-from vibe import cli, cli_mobile, permissions, ui_server
+from vibe import cli, permissions, ui_server
 
 IDENTITY = {"id": "inst_123", "name": "Synthetic instance", "owner": "owner@example.test"}
 
@@ -295,22 +295,6 @@ def test_refresh_timeout_retains_existing_data_and_never_reports_success(channel
     assert pending["state"] == "waiting_for_device"
     assert devices.show_request(ctx, pending["id"])["request"]["state"] == "waiting_for_device"
     assert data["metrics"]["steps"]["items"][0]["value"]["count"] == 987654321
-
-
-def test_skill_examples_parse_with_real_cli_parser_and_invalid_windows_fail():
-    """Agent-visible examples remain actual callers of the shipped parser."""
-    skill = Path(__file__).resolve().parents[1] / "skills/use-mobile-health/SKILL.md"
-    examples = [line for line in skill.read_text().splitlines() if line.startswith("vibe mobile ")]
-    parser = cli.build_parser()
-    for example in examples:
-        args = parser.parse_args(shlex.split(example)[1:])
-        assert args.command == "mobile"
-    for suffix in (
-        ["--period", "today", "--from", "2026-11-01"],
-        ["--callback-session-id", "ses_test", "--no-callback"],
-    ):
-        with pytest.raises(SystemExit):
-            parser.parse_args(["mobile", "health", "read", *suffix])
 
 
 @pytest.fixture
@@ -1390,13 +1374,6 @@ def test_legacy_device_on_new_instance_keeps_four_metric_claims(channel_owner):
     metric = devices.health_read(ctx, ["hrv"], period="today")["metrics"]["hrv"]
     assert metric["confirmation_required"] is True
     assert metric["items"][0]["availability"] == "not_synced"
-
-def test_connect_flag_is_removed_while_read_metric_stays_selective():
-    with pytest.raises(SystemExit):
-        cli.build_parser().parse_args(["mobile", "health", "connect", "--metric", "hrv"])
-    args = cli.build_parser().parse_args(["mobile", "health", "read", "--metric", "hrv"])
-    assert args.metric == "hrv"
-
 
 @pytest.mark.parametrize("average", [72.00000000000001, 71.99999999999999, 72.0005, 71.9995])
 def test_heart_average_accepts_only_tiny_boundary_rounding(average):

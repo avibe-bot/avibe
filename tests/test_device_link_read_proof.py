@@ -435,11 +435,6 @@ def test_health_first_shares_this_observation(channel, store, monkeypatch, fligh
         assert leader.result(5) is False and waiter.result(5) is False
     assert len(calls) == 1 and not store.active_device()
     assert validated(cfg) is None  # The ordered observation fenced the old pool even without the optional veto.
-    from tests.test_mobile_health_read_proof import run
-    # The retired command cannot trigger another live check or disclose the old enrollment.
-    with pytest.raises(MobileError, match='contract_unsupported') as refused:
-        run('status')
-    assert refused.value.status == 426 and len(calls) == 1
     # Independently prove that a fresh owner observation sees no connected phone.
     from core.handlers.mobile_health import current_identity
     assert current_identity(store)['owner_subject'] == 'other-owner'

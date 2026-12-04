@@ -12,7 +12,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from config.v2_config import V2Config, config_file_lock
 from core.handlers import devices, device_schedule as schedule, device_health_transaction as tx
 from core.handlers.mobile_health import reconcile_live_owner
-from core.mobile_health_authority import admitted_health_command
+from core.mobile_health_authority import HEALTH_AUTHORITY_REQUIRED, admitted_health_command
 from core.mobile_health_contract import MobileError, day, metrics
 from storage import device_health_source as sources, device_health_data as data, device_health_retirement as retire
 from storage import device_request_store as queue, mobile_read_proof as proof
@@ -27,13 +27,13 @@ def admitted(ctx):
     devices._enabled()
     active = current_invocation_authority()
     if not isinstance(ctx, schedule.Invocation) or active is not None and active != ctx.authority:
-        raise MobileError('health_owner_session_required', 403)
+        raise MobileError(HEALTH_AUTHORITY_REQUIRED, 403)
     with ExitStack() as admission:
         with config_file_lock() if ctx.authority.is_remote else nullcontext():
             admission.enter_context(admitted_health_command(ctx.authority))
             expected = devices._scope(V2Config.load()) if ctx.authority.is_remote else None
             if expected and expected[0] != ctx.authority.instance_id:
-                raise MobileError('health_owner_session_required',403)
+                raise MobileError(HEALTH_AUTHORITY_REQUIRED, 403)
         try:
             yield expected
         except (sqlite3.Error, OSError, CutoverNotReady):
@@ -48,7 +48,7 @@ def _caller():
 
 def _check_scope(expected, actual):
     if expected is not None and expected != actual:
-        raise MobileError('health_owner_session_required',403)
+        raise MobileError(HEALTH_AUTHORITY_REQUIRED, 403)
 
 
 def _session(reg, ctx):
@@ -65,7 +65,7 @@ def _preflight(ctx, *, connect=False, device=None, expected=None, open_source=No
         if connect:
             scope = devices._scope(V2Config.load())
             if ctx.authority.is_remote and ctx.authority.instance_id != scope[0]:
-                raise MobileError('health_owner_session_required',403)
+                raise MobileError(HEALTH_AUTHORITY_REQUIRED, 403)
             rows = schedule._local_links(reg,*scope,int(time.time()))
             selected = [r for r in rows if device is None or r['device_id'] == device]
             if not selected and device is not None and ctx.authority.is_remote and ctx.authority.is_instance_owner:
