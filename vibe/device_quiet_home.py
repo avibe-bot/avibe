@@ -10,11 +10,33 @@ each renders the sentence its own way. It is never a notice at start-up and neve
 
 from __future__ import annotations
 
+import os
 import sqlite3
 
 from config import paths
 from storage.compatibility import CompatibilityEpochError
 from storage import device_cutover_admission as admission
+
+
+def _on_windows() -> bool:
+    return os.name == "nt"
+
+
+def _status_record_exists(handoff) -> bool:
+    """A status record the handoff wrote. The handoff reads it only where it can open it without following a
+    link, which is nowhere on Windows, so there the file's own presence stands for it (this check only)."""
+
+    if handoff.local_status() is not None:
+        return True
+    if _on_windows():
+        try:
+            handoff._status_path().lstat()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        return True
+    return False
 
 
 def restart_hint() -> dict[str, str] | None:
@@ -52,7 +74,7 @@ def quiet_unmoved_home() -> bool:
     try:
         if handoff.cut_state(budget_seconds=0) != "predecessor":
             return False
-        if handoff.local_status() is not None or update_hold() is not None:
+        if _status_record_exists(handoff) or update_hold() is not None:
             return False
         if main_has_device_data(paths.get_sqlite_state_path()):
             return False

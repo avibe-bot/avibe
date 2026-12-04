@@ -94,6 +94,25 @@ def test_the_three_surfaces_say_it_on_the_quiet_home_and_nothing_new_elsewhere(t
 
 
 @pytest.mark.no_sqlite_template
+def test_on_windows_the_status_file_itself_is_a_status_record(tmp_path, monkeypatch, request):
+    """The handoff cannot read its status file on Windows (no O_NOFOLLOW), so a home with data that waits there
+    would look quiet. Its presence is enough to say something waits."""
+    from vibe import device_quiet_home
+
+    quiet_home(tmp_path, monkeypatch, request)
+    serve(monkeypatch, {})
+    path = handoff._status_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('{}')  # present, and unreadable to the handoff exactly as on Windows (no valid reason)
+    assert handoff.local_status() is None
+    assert quiet_unmoved_home()  # elsewhere only a readable record counts
+    monkeypatch.setattr(device_quiet_home, '_on_windows', lambda: True)
+    assert not quiet_unmoved_home()
+    path.unlink()
+    assert quiet_unmoved_home()  # on Windows too, with no file there is nothing waiting
+
+
+@pytest.mark.no_sqlite_template
 def test_a_home_not_bound_to_avibe_cloud_keeps_the_old_hint(tmp_path, monkeypatch):
     """Where nothing is signed in yet, a restart does not make a phone linkable: the person signs in first."""
     from core.handlers import devices

@@ -1,8 +1,10 @@
 name: Docker quiet home
 
-# Evidence, not a gate: a real container start of a quiet-kind home (the last released home whose Health file
-# holds no phone and no Health day), twice, must read device_channel 1 without a restart. Run it on a branch
-# that changes scripts/docker-entrypoint.sh, the Dockerfile or the start order.
+# Evidence, not a required check: a home of the quiet kind (the last released home whose Health file holds no
+# phone and no Health day) is started in a real container from two fresh copies of one seed, each a first start,
+# and must read device_channel 1 on /api/version. The same seed with the base branch's entry script is the
+# control: a race, so it is reported, not required. It runs on pull requests that touch the container start
+# (the paths below) and on manual dispatch.
 on:
   pull_request:
     paths:
