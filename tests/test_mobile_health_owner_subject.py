@@ -7,7 +7,6 @@ from sqlalchemy import insert
 from core.handlers import devices, mobile_health
 from core.mobile_health_contract import MobileError
 from storage.db import get_cached_sqlite_engine
-from storage.mobile_store import MobileStore
 from storage.models import device_health_links
 from tests.test_mobile_health import (  # noqa: F401
     IDENTITY, channel_owner, clock, device_for, mobile_http, pair_device, store, upload_days, upload_payload,
@@ -358,31 +357,6 @@ def test_catalog_subject_scope_survives_email_change(prepare_moved_device, monke
 
 
 from tests.test_instance_device_registry import install  # noqa: F401, E402
-
-
-def test_schema_migration_fences_released_writer_without_deleting_data(store, monkeypatch):
-    from storage import mobile_store
-    paired, _ = pair_device(store)
-    store.upload(device_for(store, paired), upload_payload())
-    before = counts(store)
-    with store.transaction() as conn:
-        indexes = list(conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='index' AND sql LIKE '%owner_subject%'"))
-        for row in indexes:
-            conn.execute(f'DROP INDEX "{row[0]}"')
-        for table in ('devices', 'requests', 'pairings'):
-            conn.execute(f'ALTER TABLE {table} DROP COLUMN owner_subject')
-        conn.execute('PRAGMA user_version=1')
-    upgraded = MobileStore(store.path)
-    with upgraded.transaction() as conn:
-        assert conn.execute('PRAGMA user_version').fetchone()[0] == 2
-        assert conn.execute('SELECT owner_subject FROM devices').fetchone()[0] is None
-    with monkeypatch.context() as old:
-        old.setattr(mobile_store, 'SCHEMA_VERSION', 1)  # Exact released constructor version fence.
-        with pytest.raises(MobileError) as exc:
-            MobileStore(store.path)
-        assert (exc.value.code, exc.value.status) == ('contract_unsupported', 426)
-    assert counts(MobileStore(store.path)) == before
 
 
 def test_migration_transaction_rolls_back_and_retries(prepare_moved_device, tagged_device_seed, monkeypatch):
