@@ -120,35 +120,48 @@ is_intentional_service_stop_state() {
     esac
 }
 
+# Adopt a service process other than the one being tracked: the process that replaced it. The same line and the
+# same status whichever the supervisor notices first, the old one's death or the replacement's pid file.
+adopt_service_pid() {
+    local pid="$1"
+    local ui_pid="$2"
+
+    echo "Detected replacement service PID ${pid}, continuing supervisor loop." >&2
+    write_runtime_status "running" "service restarted in container" "$pid" "$ui_pid"
+    SERVICE_PID="$pid"
+}
+
+# Keeps SERVICE_PID naming the live service, and leaves the container with the service's own exit code when it
+# has died with nothing to replace it. Called in the supervisor's own shell, not in a command substitution: only
+# the shell that started the service can ask for its exit status, and a subshell knows it only if this shell
+# had already collected it before the subshell was forked, which made the code depend on a moment.
 ensure_service_pid() {
     local runtime_dir="$1"
-    local service_pid="$2"
-    local ui_pid="$3"
+    local ui_pid="$2"
+    local service_pid="${SERVICE_PID:-}"
 
     local current_runtime_pid=""
     current_runtime_pid="$(read_runtime_service_pid "$runtime_dir" 2>/dev/null || true)"
     if [ -n "$current_runtime_pid" ] && [ "$current_runtime_pid" != "$service_pid" ] && kill -0 "$current_runtime_pid" 2>/dev/null; then
-        echo "$current_runtime_pid"
+        adopt_service_pid "$current_runtime_pid" "$ui_pid"
         return 0
     fi
 
     if kill -0 "$service_pid" 2>/dev/null; then
-        echo "$service_pid"
         return 0
     fi
 
     local replacement_pid=""
     replacement_pid="$(wait_for_replacement_service_pid "$runtime_dir" "$service_pid" 2>/dev/null || true)"
     if [ -n "$replacement_pid" ]; then
-        echo "Detected replacement service PID ${replacement_pid}, continuing supervisor loop." >&2
-        write_runtime_status "running" "service restarted in container" "$replacement_pid" "$ui_pid"
-        echo "$replacement_pid"
+        adopt_service_pid "$replacement_pid" "$ui_pid"
         return 0
     fi
 
     local runtime_state=""
     runtime_state="$(read_runtime_state "$runtime_dir" 2>/dev/null || true)"
     if is_intentional_service_stop_state "$runtime_state"; then
+        SERVICE_PID=""
         return 0
     fi
 
@@ -232,7 +245,7 @@ run_ui_server('0.0.0.0', ${VIBE_UI_PORT:-5123})
                 CURRENT_UI_PID="$(cat "$RUNTIME_DIR/vibe-ui.pid")"
             fi
 
-            SERVICE_PID="$(ensure_service_pid "$RUNTIME_DIR" "${SERVICE_PID:-}" "${CURRENT_UI_PID:-$UI_PID}")"
+            ensure_service_pid "$RUNTIME_DIR" "${CURRENT_UI_PID:-$UI_PID}"
 
             if [ -z "$CURRENT_UI_PID" ]; then
                 start_ui_process "$RUNTIME_DIR"
