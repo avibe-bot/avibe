@@ -67,6 +67,8 @@ if len(args) >= 2 and args[0] == "-c":
             (runtime / "status.json").write_text(json.dumps({"state": state.group(1)}), encoding="utf-8")
         if "'running', 'started'" in code and os.environ.get("HOLD_START_UNTIL"):
             held_until(os.environ["HOLD_START_UNTIL"])
+        if os.environ.get("FAIL_STATUS") and os.environ["FAIL_STATUS"] in code:
+            sys.exit(1)  # a status that cannot be written
 sys.exit(0)
 """
 
@@ -410,6 +412,31 @@ class DockerEntrypointSupervisorTests(unittest.TestCase):
         stage.until("two more passes after the death", lambda: stage.passes() >= seen + 2)
         self.assertIsNone(stage.proc.poll())
         self.assertNotIn("Service exited unexpectedly", stage.log())
+
+    def test_a_status_that_cannot_be_written_does_not_stop_the_container_of_a_replaced_service(self):
+        stage = Stage(self, SERVICE_GATE="1", FAIL_STATUS="service restarted in container")
+        stage.start()
+        pid = stage.service_pid()
+        stage.until("the supervisor started", lambda: "'running', 'started'" in stage.status_calls())
+        replacement = stage.replacement()
+        stage.until("the replacement was adopted (its status write failed)",
+                    lambda: f"'service restarted in container', {replacement}," in stage.status_calls())
+        # The old service goes; the loop must carry on tracking the replacement.
+        stage.release("service-may-exit")
+        stage.until_dead(pid)
+        seen = stage.passes()
+        stage.until("two more passes after the death", lambda: stage.passes() >= seen + 2)
+        self.assertIsNone(stage.proc.poll(), stage.log())
+        self.assertNotIn("Service exited unexpectedly", stage.log())
+
+    def test_a_status_that_cannot_be_written_does_not_change_the_exit_code(self):
+        stage = Stage(self, SERVICE_GATE="1", FAIL_STATUS="service exited unexpectedly")
+        stage.start()
+        pid = stage.service_pid()
+        stage.until("the supervisor started", lambda: "'running', 'started'" in stage.status_calls())
+        stage.release("service-may-exit")
+        stage.until_dead(pid)
+        self.assertEqual(stage.proc.wait(timeout=60), 42, stage.log())  # the service's own, not the writer's 1
 
     def test_full_mode_keeps_ui_alive_when_service_is_stopped_intentionally(self):
         stage = Stage(self, SERVICE_GATE="1", SERVICE_EXIT="0")

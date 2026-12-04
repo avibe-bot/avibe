@@ -126,8 +126,10 @@ adopt_service_pid() {
     local pid="$1"
     local ui_pid="$2"
 
-    echo "Detected replacement service PID ${pid}, continuing supervisor loop." >&2
-    write_runtime_status "running" "service restarted in container" "$pid" "$ui_pid"
+    echo "Detected replacement service PID ${pid}, continuing supervisor loop." >&2 || true
+    # Best effort, as it was while this ran in a command substitution (which errexit does not enter): a status
+    # that cannot be written must not stop a container whose replacement service is alive.
+    write_runtime_status "running" "service restarted in container" "$pid" "$ui_pid" || true
     SERVICE_PID="$pid"
 }
 
@@ -175,8 +177,9 @@ ensure_service_pid() {
     if [ "$wait_status" -ne 127 ]; then
         service_exit_code="$wait_status"
     fi
-    echo "Service exited unexpectedly (code: ${service_exit_code}), stopping container..." >&2
-    write_runtime_status "stopped" "service exited unexpectedly" "$service_pid" "$ui_pid"
+    echo "Service exited unexpectedly (code: ${service_exit_code}), stopping container..." >&2 || true
+    # Best effort: the container leaves with the service's own exit code, not with the status writer's.
+    write_runtime_status "stopped" "service exited unexpectedly" "$service_pid" "$ui_pid" || true
     exit "$service_exit_code"
 }
 
