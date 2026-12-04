@@ -139,7 +139,19 @@ final class DeviceRequestNotificationTests: XCTestCase {
 
     func testTheSwitchOfTheAppAndTheDefaultOfTheCoordinatorAreOne() {
         XCTAssertEqual(PushNotificationProcessor.rendersDeviceRequests, DeviceChannelRelease.shipsV1)
-        XCTAssertFalse(DeviceChannelRelease.shipsV1, "the flip PR changes this and the extension's switch together")
+        XCTAssertTrue(DeviceChannelRelease.shipsV1, "the extension's switch moves with it")
+        // The shipped coordinator, built without being told: a tap leads to its request.
+        var noticed: [DeviceRequestNotice] = []
+        let shipped = NativePushCoordinator(
+            keychain: InMemoryPushKeychainStore(), generationStore: InMemoryPushGenerationStore(),
+            managementRequest: { _ in throw NativePushError.unavailable }, accountProvider: { nil },
+            registerForRemoteNotifications: {}, requestNotificationAuthorization: { true },
+            notificationAuthorizationStatus: { .authorized },
+            installationMarker: InMemoryPushInstallationMarkerStore(),
+            onDeviceRequestTap: { noticed.append($0) }
+        )
+        shipped.handleNotificationTap(userInfo: info())
+        XCTAssertEqual(noticed.map(\.requestID), [requestID])
     }
 
     // MARK: In front

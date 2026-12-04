@@ -11,11 +11,21 @@ import Security
 /// has the instance issue a one-use code for it, and hands the code back
 /// (`device.linkRedeem`); native redeems it with the instance itself.
 enum DeviceChannelRelease {
-    /// Whether this build announces `deviceLink` and answers its methods.
-    /// Off until the whole App half (link, claim loop, schedules, Health and
-    /// the request push) is on master: an instance treats an App that
-    /// announces it as v1 and stops using the old schedule bridge for it.
-    static let shipsV1 = false
+    /// Whether this build announces `deviceLink` and answers its methods: the
+    /// whole App half (link, claim loop, schedules, Health and the request
+    /// push) is on. An instance treats an App that announces it as v1 and
+    /// stops using the old schedule bridge for it. The notification
+    /// extension's own constant (`PushNotificationProcessor
+    /// .rendersDeviceRequests`) moves with this one.
+    ///
+    /// On, this brings 18 of the 19 dormant tests back into the iOS RC set
+    /// (the code they guard is live): SystemScheduleTests claimed-cancel/
+    /// deadline x11 and SystemScheduleClaimsTests x7, listed in
+    /// `ios/ci/rc-candidate-set.tsv`; `tests/test_ios_method_gate.py` fails
+    /// while this is on and they are not in it. The 19th (NativePushCoordinator
+    /// Live-Activity registration) follows `shipsLockScreenProgress` and stays
+    /// dormant (`ios/ci/dormant-feature-rc.tsv`).
+    static let shipsV1 = true
 }
 
 enum DeviceLinkEncoding {

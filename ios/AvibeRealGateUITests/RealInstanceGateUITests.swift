@@ -3,8 +3,7 @@ import XCTest
 
 /// Real-App-against-real-instance iOS CI gate (`ios-real-instance-gate.yml`).
 ///
-/// Runs against the real `Avibe` App built with `DeviceChannelRelease.shipsV1 = true`
-/// (ephemeral job-only patch) on a clean hosted iOS 27.2 simulator:
+/// Runs against the real `Avibe` App built with `DeviceChannelRelease.shipsV1 = true` on a clean hosted iOS 27.2 simulator:
 /// 1. Seeds one deterministic closed day (yesterday: 4321 steps, 420 min asleepCore)
 ///    using the test-only `AvibeHealthSeedHelper` app.
 /// 2. Launches `Avibe`, signs in via the bundled onboarding password form using
