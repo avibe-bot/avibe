@@ -612,17 +612,53 @@ def test_stale_connect_cannot_expand_another_subjects_device(channel_owner, monk
 
 @pytest.mark.parametrize('new_cloud', [False, True])
 @pytest.mark.parametrize('new_instance', [False, True])
-def test_cloud_instance_version_matrix(store, mobile_http, new_cloud, new_instance):
-    from tests.fixtures.health_owner_v1 import current_identity as released_gate
-    _, projection = mobile_http
+def test_cloud_instance_version_matrix(tmp_path, prepare_moved_device, monkeypatch, new_cloud, new_instance):
+    from tests.test_device_health_release_compat import run_phone, source
+    from tests.test_device_health_cleanup import phone
+    from tests.test_device_channel_service import candidate
+    from tests.test_instance_device_registry import mock_device_access
+
+    if not new_instance:
+        tree, home = tmp_path / 'tag', tmp_path / 'control'
+        tree.mkdir(); home.mkdir(mode=0o700)
+        source('v3.2.10', tree, 'tests/fixtures/health_owner_v1.py',
+               required_sha='d65d94d61e15d8dc06d8971f85c49be150318d04')
+        run_phone(tree, home, 'v1-owner-subject' if new_cloud else 'v1-owner-email')
+        return
+
+    from tests.test_device_sealed_health_adopt import private_digest
+    from tests.test_device_health_service import values
+    from sqlalchemy import select
+    from storage import device_channel_registry as registry
+    phase = 'pair' if new_cloud else 'pair-signed-null'
+    moved = prepare_moved_device(phase)
+    cfg = V2Config.load()
+    mock_device_access(monkeypatch, {'owner': ('owner', 'owner')})
+    projection = {'instance': {'id': cfg.remote_access.vibe_cloud.instance_id},
+                  'access': {'owner': {'email': 'owner@test.invalid'}}}
     if new_cloud:
-        projection['access']['owner']['user_id'] = SUBJECT
-    identity = (mobile_health.current_identity if new_instance else released_gate)(store)
-    assert identity['owner'] == IDENTITY['owner']
-    assert identity.get('owner_subject') == (SUBJECT if new_cloud and new_instance else None)
-    paired, req = new_pair(store, identity)
-    assert store.authenticate(paired['credential'], identity)['id'] == paired['device_id']
-    assert store.show_request(req['id'])['state'] == 'queued'
+        projection['access']['owner']['user_id'] = 'owner'
+    monkeypatch.setattr(permissions, '_get_current_permissions', lambda *_: SimpleNamespace(source='live', projection=projection))
+    _, viewer, did = phone(cfg, 'test-iphone')
+    raw, challenge = candidate()
+    store = moved.mobile_store()
+    before = values(store)
+    assert before
+    def issue():
+        return devices.issue_paired_link(viewer, cfg.remote_access.vibe_cloud.instance_id, {'challenge': challenge})['code']
+    if new_cloud:
+        from storage import device_cutover as cut
+        reply = devices.redeem_link({'code': issue(), 'credential': raw}, None, open_source=cut.open_paired_source)
+        assert reply['device_id'] == did
+    else:
+        digest = private_digest(store)
+        with pytest.raises(MobileError) as refused:
+            issue()
+        assert (refused.value.status, refused.value.code) == (403, 'instance_not_eligible')
+        with get_cached_sqlite_engine().connect() as db:
+            assert not db.execute(select(registry.codes)).first()
+        assert private_digest(store) == digest
+    assert values(store) == before
 
 
 def test_released_projection_parser_accepts_additive_owner_subject_and_null_email():

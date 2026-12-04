@@ -40,6 +40,24 @@ def main(tree: Path, home: Path, phase: str):
     mobile = '/api/mobile/device/v1/'
     native = ui_server.app.test_client()
     identity_path = home / 'phone.json'
+    if phase in ('v1-owner-email', 'v1-owner-subject'):
+        from tests.fixtures.health_owner_v1 import current_identity as original_gate
+        cfg = _config()
+        cfg.remote_access.vibe_cloud.instance_kind = 'personal'
+        cfg.remote_access.vibe_cloud.instance_secret = 'synthetic-test-only'
+        cfg.save()
+        if phase == 'v1-owner-email':
+            del projection['access']['owner']['user_id']
+        store = mobile_store.MobileStore()
+        identity = original_gate(store)
+        assert identity['owner'] == owner['owner'] and 'owner_subject' not in identity
+        req, _ = store.create_request('health.connect', identity)
+        code = store.issue_pairing(req['id'], identity)
+        paired = store.pair(dict(pairing_code=code['pairing_code'], device_name='Synthetic',
+                                 platform='ios', app_version='1', metrics=['steps']), identity)
+        assert store.authenticate(paired['credential'], identity)['id'] == paired['device_id']
+        assert store.show_request(req['id'])['state'] == 'queued'
+        return
     if phase in ('clear-enrollment', 'catalog-current', 'catalog-expired', 'audited-enrollment'):
         # Use the release's own Clear setup: signed installation and its main
         # association, one uploaded day, cancelled setup and pending refresh.
