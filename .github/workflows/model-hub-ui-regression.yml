@@ -1,14 +1,17 @@
 name: Nightly browser regression
+run-name: ${{ inputs.nightly_slot != '' && format('Nightly browser {0}', inputs.nightly_slot) || format('Nightly browser regression (manual by @{0})', github.actor) }}
 
-# Scheduled nightly Linux browser regression at 19:37 UTC (03:37 Beijing time
-# next day). Path `.github/workflows/model-hub-ui-regression.yml` is preserved
-# for run history and Watches.
+# Nightly Linux browser regression, triggered via `workflow_dispatch` only
+# (dispatched at 03:37 Beijing time by the external Avibe command Task with
+# `nightly_slot=YYYY-MM-DD`, or manually without `nightly_slot`). No GitHub
+# `schedule` cron is configured. Path `.github/workflows/model-hub-ui-regression.yml`
+# is preserved for run history and Watches.
 #
 # Runner budget:
 # - Hosted Linux (`ubuntu-latest`) ONLY — zero iOS/macOS simulator jobs.
 # - Single fixed workflow concurrency group (`nightly-browser-regression`,
-#   `cancel-in-progress: false`) across schedule, manual dispatch, and retries so
-#   overlapping runs never race or cancel an active run.
+#   `cancel-in-progress: false`) across nightly dispatches, manual dispatches,
+#   and retries so overlapping runs never race or cancel an active run.
 # - Hard 3-stage `needs` serialization:
 #     1. `model-hub-ui` (1 runner)
 #     2. `pet-mini` (`max-parallel: 2`, `fail-fast: false`)
@@ -18,9 +21,13 @@ name: Nightly browser regression
 #   later stages, and true cancellation stops later stages from starting.
 
 on:
-  schedule:
-    - cron: "37 19 * * *"
   workflow_dispatch:
+    inputs:
+      nightly_slot:
+        description: "Optional Beijing date slot (YYYY-MM-DD) for scheduled nightly runs"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
