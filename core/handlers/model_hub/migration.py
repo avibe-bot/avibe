@@ -2167,6 +2167,15 @@ async def _resume_takeover(
         host._reconcile_native_auth(tuple(record["backends"]))
         await _record_retained_store_revisions(host, record)
         host.migration_journal.complete(record)
+        # Only after the durable success receipt. The rollback intent predates provisioning;
+        # leaving it behind blocks the first strict request until a later ordinary demand replays it.
+        imports = {(c["source_id"], c["credential_ref"]) for c in record["credentials"] if c["kind"] == "api_key"}
+        if imports:
+            try:
+                live = {(s.id, s.credential_ref) for s in host.store.load().sources if s.kind == "api_key"}
+                host.revocations.retire_import_reservations(imports & live)
+            except (OSError, ValueError):
+                pass  # Leave cleanup to normal demand recovery; never turn unknown state into permission.
         host.migration_blocked_backends.difference_update(record["backends"])
         return len(record["items"]), [
             position for source_id in record["source_ids"] for position in host._added_to(source_id)

@@ -21,8 +21,12 @@ RevocationOperation = Literal[
 _REVOCATION_OPERATIONS = frozenset(get_args(RevocationOperation))
 
 
-def _invalid_journal() -> OSError:
-    return OSError("invalid credential revocation journal")
+class InvalidRevocationJournal(OSError):
+    """Unreadable contents, as distinct from a filesystem failure reading them."""
+
+
+def _invalid_journal() -> InvalidRevocationJournal:
+    return InvalidRevocationJournal("invalid credential revocation journal")
 
 
 @dataclass(frozen=True)
@@ -51,8 +55,10 @@ class CredentialRevocationJournal:
             os.close(descriptor)
 
     def _read(self) -> list[PendingCredentialRevocation]:
-        if not self.path.exists():
-            return []
+        try:
+            self.path.stat()
+        except FileNotFoundError:
+            return []  # Only absence is empty. An I/O failure checking the path is not absence.
         try:
             payload = json.loads(self.path.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
@@ -157,6 +163,17 @@ class CredentialRevocationJournal:
                     and entry.credential_ref == credential_ref
                 )
             ]
+            if len(remaining) != len(entries):
+                self._write(remaining)
+
+    def retire_import_reservations(self, committed: set[tuple[str, str]]) -> None:
+        """Disarm only the finished takeover's rollback intents, never revoke an engine credential."""
+        if not committed:
+            return
+        with self._lock:
+            entries = self._read()
+            remaining = [e for e in entries if e.operation != "revoke_credential"
+                         or (e.source_id, e.credential_ref) not in committed]
             if len(remaining) != len(entries):
                 self._write(remaining)
 

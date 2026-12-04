@@ -218,12 +218,16 @@ async def fixture_hub(tmp, monkeypatch, *, mode="ok", with_alternate=False):
             await gateway.close()
 
 
-async def launch(hub, ctx):
+async def resolved_launch(hub, ctx):
     turn = ctx.platform_specific["turn_token"]
     session = ctx.platform_specific["agent_session_id"]
-    result = await resolve_model_hub_launch(
+    return await resolve_model_hub_launch(
         hub.controller, "vibey", "menu-alias", process_scope=f"vibey:{session}", context=ctx, turn_id=turn
     )
+
+
+async def launch(hub, ctx):
+    result = await resolved_launch(hub, ctx)
     hop = result.to_hop_resolution()
     assert "native_responses_grant" not in hop["request_headers"]
     return hop
@@ -547,9 +551,44 @@ async def test_engine_evidence_is_independent_and_no_ambiguous_replay(
 @pytest.mark.asyncio
 async def test_default_off_instance_never_offers_native(engine, tmp_path, monkeypatch):
     async with fixture_hub(tmp_path, monkeypatch, mode="off") as hub:
-        hop = await launch(hub, claim(engine, "session_old", "turn_old"))
-        assert "native_responses_grant" not in hop
+        result = await resolved_launch(hub, claim(engine, "session_old", "turn_old"))
+        assert result.native_responses_refusal is result.pending_first_bind is result.native_responses_grant is None
         assert not hub.sockets and not hub.frames
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault,reason", [
+    ("config_io", "config_read_failed"), ("config_value", "config_invalid"),
+    ("journal_io", "revocation_journal_read_failed"), ("bad_bytes", "revocation_journal_invalid"),
+    ("bad_schema", "revocation_journal_invalid"), ("pending", "revocation_pending"),
+])
+async def test_authority_refusal_of_resolved_launch(engine, tmp_path, monkeypatch, fault, reason):
+    async with fixture_hub(tmp_path, monkeypatch) as hub:
+        journal = hub.service.revocations
+        admit = hub.gateway.admit_native_launch
+
+        async def fault_at_admission(*args):
+            # Resolve the real route first. The ordinary resolve and native authority read are independent.
+            with monkeypatch.context() as patch:
+                if fault.startswith("config_"):
+                    def failed_load():
+                        raise (OSError if fault == "config_io" else ValueError)("private fixture text")
+                    patch.setattr(hub.service.store, "load", failed_load)
+                    patch.setattr(journal, "list", lambda: pytest.fail("journal read after config refusal"))
+                elif fault == "journal_io":
+                    journal.path.mkdir(parents=True)  # read_text fails on a directory
+                elif fault == "pending":
+                    journal.add("unrelated", "fixture-ref")
+                else:
+                    journal.path.parent.mkdir(parents=True, exist_ok=True)
+                    journal.path.write_bytes(b"\xff" if fault == "bad_bytes" else b"{}")
+                return await admit(*args)
+
+        monkeypatch.setattr(hub.gateway, "admit_native_launch", fault_at_admission)
+        selected = await resolved_launch(hub, claim(engine, "ses_authority_fault", "turn_authority_fault"))
+        assert selected.native_responses_refusal.value == reason
+        assert selected.native_responses_grant is selected.pending_first_bind is None
+        assert not hub.gateway._native.launches and not hub.sockets
 
 
 @pytest.mark.asyncio
