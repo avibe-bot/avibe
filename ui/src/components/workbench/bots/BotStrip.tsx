@@ -16,6 +16,9 @@ import { PageSectionTitle } from '../PageSectionTitle';
 import { PressRing } from '../../voice/ComposerHold';
 import { holdIsLive, holdOwnsTouch, useBotHold, type HeldBot } from './BotHoldContext';
 import { RemoveBotDialog } from './RemoveBotDialog';
+import { isDesktopShell, isNativeAppWindow } from '@/lib/desktopShell';
+import { bindBotShortcutReveal, botFromShortcut, botShortcutLabel } from '@/lib/botShortcuts';
+import { isConversationShortcutBlocked } from '../chatShortcuts';
 
 // A slot is 50px wide (the 40px avatar, its 2px ring, and room for the name) with
 // 4px between slots and 2px of padding at either end: the main Bot, two more,
@@ -86,6 +89,30 @@ export const BotStrip: React.FC<{
   const { enabled, bots, atLimit, statusBySession, displayName, openProfile } = useBots();
   const navigate = useNavigate();
   const location = useLocation();
+  const authorizeRouteAction = useUnsavedChangesActionGuard();
+  const desktopShortcuts = enabled && placement === 'sidebar' && isDesktopShell() && !isNativeAppWindow();
+  const [showNumbers, setShowNumbers] = useState(false);
+  useEffect(() => {
+    if (!desktopShortcuts) return;
+    const blocked = (event: KeyboardEvent) =>
+      event.defaultPrevented || isConversationShortcutBlocked(event.target as Element | null);
+    const unbind = bindBotShortcutReveal(window, setShowNumbers, blocked);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.repeat || event.isComposing || blocked(event)) return;
+      const bot = botFromShortcut(bots, event);
+      if (!bot) return;
+      event.preventDefault();
+      const path = botSessionPath(bot);
+      if (location.pathname === path) return;
+      const authorization = authorizeRouteAction();
+      authorization?.runNavigation(() => navigate(path));
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      unbind();
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [desktopShortcuts, bots, location.pathname, navigate, authorizeRouteAction]);
   // The Bot whose removal waits on the confirmation; the strip has one dialog for all its slots.
   const [removing, setRemoving] = useState<Bot | null>(null);
   const [rowWidth, setRowWidth] = useState<number | null>(null);
@@ -178,6 +205,8 @@ export const BotStrip: React.FC<{
     scrollEpoch,
     admitsHover,
     onRemove: setRemoving,
+    shortcut: desktopShortcuts ? botShortcutLabel(index) : undefined,
+    showNumber: desktopShortcuts && showNumbers && index < 9,
   });
 
   const addSlot = atLimit ? null : (
@@ -317,6 +346,8 @@ const RUNNING_DOT = (
 );
 
 type BotSlotProps = {
+  shortcut?: string;
+  showNumber: boolean;
   bot: Bot;
   /** Its place in the strip: the open Bot stays in view when its place changes. */
   index: number;
@@ -331,7 +362,7 @@ type BotSlotProps = {
   onRemove: (bot: Bot) => void;
 };
 
-const BotSlot: React.FC<BotSlotProps> = ({ bot, index, name, unread, status, scrollEpoch, admitsHover, onRemove }) => {
+const BotSlot: React.FC<BotSlotProps> = ({ bot, index, name, unread, status, scrollEpoch, admitsHover, onRemove, shortcut, showNumber }) => {
   const { t } = useTranslation();
   const { held, bind } = useBotHold();
   const heldHere = held?.handle === bot.handle ? held : null;
@@ -473,6 +504,8 @@ const BotSlot: React.FC<BotSlotProps> = ({ bot, index, name, unread, status, scr
               setMenuOpen(true);
             }}
             aria-label={label}
+            title={shortcut ? t('bots.shortcutTooltip', { name, shortcut }) : name}
+            aria-keyshortcuts={shortcut ? `${shortcut.startsWith('⌘') ? 'Meta' : 'Control'}+${index + 1}` : undefined}
             aria-current={selected ? 'page' : undefined}
             className="bot-avatar-hover relative rounded-full p-[2px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
@@ -493,6 +526,11 @@ const BotSlot: React.FC<BotSlotProps> = ({ bot, index, name, unread, status, scr
             )}
             {running && !voice && RUNNING_DOT}
             {heldHere && <HoldMark held={heldHere} />}
+            {showNumber && (
+              <kbd aria-hidden="true" data-bot-shortcut-number={index + 1} className="pointer-events-none absolute -bottom-0.5 -left-0.5 grid size-4 place-items-center rounded border border-edge bg-surface text-[10px] font-semibold tabular-nums text-foreground shadow-sm">
+                {index + 1}
+              </kbd>
+            )}
           </button>
           <span
             className={clsx(
@@ -565,7 +603,10 @@ const BotSlot: React.FC<BotSlotProps> = ({ bot, index, name, unread, status, scr
             <span className="flex items-center gap-3">
               <BotAvatar avatar={bot.avatar} name={name} size={44} inList />
               <span className="min-w-0 flex-1 leading-tight">
-                <span className="block truncate text-[14px] font-bold text-foreground">{name}</span>
+                <span className="flex items-center gap-2">
+                  <span className="min-w-0 flex-1 truncate text-[14px] font-bold text-foreground">{name}</span>
+                  {shortcut && <kbd className="shrink-0 text-[11px] text-muted">{shortcut}</kbd>}
+                </span>
                 <span className="mt-0.5 block font-mono text-[11px] text-muted">{t('bots.handle', { handle: bot.handle })}</span>
               </span>
             </span>

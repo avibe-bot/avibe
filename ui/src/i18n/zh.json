@@ -864,6 +864,18 @@
       }
     },
     "shortcuts": {
+      "builtIn": {
+        "title": "内置快捷键",
+        "description": "桌面应用的固定快捷键。",
+        "switchBot": "切换伙伴",
+        "switchBotDescription": "按侧栏顺序切换。在 Mac 上按住 ⌘，或在 Windows 上按住 Ctrl，可查看编号。",
+        "switchDock": "切换 Dock 应用",
+        "archiveConversation": "归档会话",
+        "botMac": "⌘1–⌘9",
+        "botWindows": "Ctrl+1–9",
+        "dockMac": "⌥1–⌥9",
+        "dockWindows": "Alt+1–9"
+      },
       "title": "快捷键",
       "subtitle": "设置你在聊天和 Show Page 中最常用的键盘操作。",
       "panelTitle": "操作快捷键",
@@ -5521,6 +5533,7 @@
     "add": "添加",
     "addLabel": "添加伙伴",
     "slotLabelUnread": "{{name}}，{{count}} 条未读",
+    "shortcutTooltip": "{{name}} {{shortcut}}",
     "running": "运行中",
     "latest": "最近",
     "statusAt": "{{status}} · {{time}}",

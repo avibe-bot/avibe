@@ -1,8 +1,8 @@
 /* @vitest-environment jsdom */
 
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, useLocation } from 'react-router-dom';
 
 import { BotsContext, type BotsState } from '../../../context/BotsContext';
 import { UnsavedChangesContext } from '../../../context/unsavedChangesContext';
@@ -76,6 +76,80 @@ describe('BotStrip', () => {
   afterEach(() => {
     cleanup();
     vi.clearAllMocks();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    Reflect.deleteProperty(window, '__AVIBE_DESKTOP_SHELL__');
+  });
+
+  it('uses the displayed order on Desktop, guards keyboard owners, and leaves Web alone', () => {
+    Object.defineProperty(navigator, 'platform', { configurable: true, value: 'MacIntel' });
+    const authorize = vi.fn(() => ({ runNavigation: (navigate: () => void) => navigate() }));
+    const Path = () => <output data-testid="path">{useLocation().pathname}</output>;
+    const Strip = ({ ordered = bots }: { ordered?: Bot[] }) => (
+      <UnsavedChangesContext.Provider value={{ setRegistration: () => {}, authorizeRouteAction: authorize }}>
+        <BotsContext.Provider value={state({ bots: ordered })}>
+          <MemoryRouter>
+            <BotStrip unreadBySession={{}} />
+            <Path />
+            <textarea aria-label="composer" />
+          </MemoryRouter>
+        </BotsContext.Provider>
+      </UnsavedChangesContext.Provider>
+    );
+    const view = render(<Strip />);
+    const input = screen.getByRole('textbox');
+    input.focus();
+    fireEvent.keyDown(input, { code: 'Digit2', metaKey: true });
+    expect(screen.getByTestId('path').textContent).toBe('/');
+    expect(screen.getByRole('button', { name: 'Vibey' }).title).toBe('Vibey');
+
+    Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { configurable: true, value: true });
+    view.rerender(<Strip />);
+    fireEvent.keyDown(input, { code: 'Digit2', metaKey: true });
+    expect(screen.getByTestId('path').textContent).toBe('/chat/ses_cso');
+    expect(authorize).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(input, { code: 'Digit2', metaKey: true });
+    fireEvent.keyDown(input, { code: 'Digit9', metaKey: true });
+    expect(authorize).toHaveBeenCalledTimes(1);
+    view.rerender(<Strip ordered={[...bots].reverse()} />);
+    fireEvent.keyDown(input, { code: 'Digit2', metaKey: true });
+    expect(screen.getByTestId('path').textContent).toBe('/chat/ses_main');
+
+    for (const attributes of [
+      { 'data-window-id': 'terminal' },
+      { 'role': 'dialog', 'aria-modal': 'true' },
+      { 'data-shortcut-capture': 'active' },
+    ]) {
+      const owner = document.createElement('div');
+      for (const [name, value] of Object.entries(attributes)) owner.setAttribute(name, value);
+      const field = document.createElement('input');
+      owner.appendChild(field);
+      document.body.appendChild(owner);
+      field.focus();
+      fireEvent.keyDown(field, { code: 'Digit1', metaKey: true });
+      expect(screen.getByTestId('path').textContent).toBe('/chat/ses_main');
+      owner.remove();
+    }
+    input.focus();
+    fireEvent.keyDown(input, { code: 'Digit1', altKey: true });
+    expect(screen.getByTestId('path').textContent).toBe('/chat/ses_main');
+    fireEvent.keyDown(input, { code: 'Digit1', metaKey: true });
+    expect(screen.getByTestId('path').textContent).toBe('/chat/ses_cso');
+  });
+
+  it('shows the first nine numbers only while the Desktop modifier hold is active', () => {
+    vi.useFakeTimers();
+    Object.defineProperty(navigator, 'platform', { configurable: true, value: 'MacIntel' });
+    Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { configurable: true, value: true });
+    renderStrip(state({ bots: Array.from({ length: 10 }, (_, n) => bot(`bot${n}`, `Bot ${n}`)) }));
+    fireEvent.keyDown(window, { code: 'MetaLeft', metaKey: true });
+    act(() => vi.advanceTimersByTime(499));
+    expect(document.querySelectorAll('[data-bot-shortcut-number]')).toHaveLength(0);
+    act(() => vi.advanceTimersByTime(1));
+    expect(document.querySelectorAll('[data-bot-shortcut-number]')).toHaveLength(9);
+    fireEvent.keyDown(window, { code: 'KeyA', metaKey: true });
+    expect(document.querySelectorAll('[data-bot-shortcut-number]')).toHaveLength(0);
+    fireEvent.keyUp(window, { code: 'MetaLeft' });
   });
 
   // ui/design: agents/bots-redesign/remove-bot: the strip removes a Bot through the

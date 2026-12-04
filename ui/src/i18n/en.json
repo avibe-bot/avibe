@@ -864,6 +864,18 @@
       }
     },
     "shortcuts": {
+      "builtIn": {
+        "title": "Built-in shortcuts",
+        "description": "Fixed shortcuts for the Desktop app.",
+        "switchBot": "Switch Bot",
+        "switchBotDescription": "Follows the sidebar order. Hold Command on Mac or Ctrl on Windows to show numbers.",
+        "switchDock": "Switch Dock app",
+        "archiveConversation": "Archive conversation",
+        "botMac": "⌘1–⌘9",
+        "botWindows": "Ctrl+1–9",
+        "dockMac": "⌥1–⌥9",
+        "dockWindows": "Alt+1–9"
+      },
       "title": "Shortcuts",
       "subtitle": "Choose the keyboard commands you use most often in Chat and Show Pages.",
       "panelTitle": "Action shortcuts",
@@ -5521,6 +5533,7 @@
     "add": "Add",
     "addLabel": "Add a Bot",
     "slotLabelUnread": "{{name}}, {{count}} unread",
+    "shortcutTooltip": "{{name}} {{shortcut}}",
     "running": "Running",
     "latest": "Latest",
     "statusAt": "{{status}} · {{time}}",

@@ -81,6 +81,29 @@ afterEach(() => {
 });
 
 describe('SettingsShortcutsPage', () => {
+  it('lists built-ins only on Desktop and rejects Bot chords for both action and native controls', async () => {
+    const web = renderPage();
+    expect(screen.queryByText('Built-in shortcuts')).toBeNull();
+    web.unmount();
+    Object.defineProperty(navigator, 'platform', { configurable: true, value: 'MacIntel' });
+    const pet = installDesktopPet();
+    renderPage();
+    expect(screen.getByText('Built-in shortcuts')).toBeTruthy();
+    expect(screen.getByText('⌘1–⌘9')).toBeTruthy();
+    expect(screen.getByText('⌥1–⌥9')).toBeTruthy();
+    expect(screen.getByText('⇧⌘D')).toBeTruthy();
+    const voice = screen.getByRole('button', { name: 'Change Chat voice input shortcut' });
+    fireEvent.click(voice);
+    fireEvent.keyDown(voice, { code: 'Digit1', key: '1', metaKey: true });
+    expect(screen.getByRole('alert').textContent).toBe('This shortcut is already used by Avibe.');
+    expect(readActionShortcuts().voiceInput.code).toBe('KeyZ');
+    const native = await screen.findByRole('button', { name: 'Change Voice conversation shortcut' });
+    fireEvent.click(native);
+    fireEvent.keyDown(native, { code: 'Digit2', key: '2', metaKey: true });
+    expect(screen.getByRole('alert').textContent).toBe('This shortcut is already used by Avibe.');
+    expect(pet.invoke.mock.calls.some(([command]) => command === 'pet_set_shortcut')).toBe(false);
+  });
+
   it('records a new chord and restores both defaults', () => {
     renderPage();
     const voice = screen.getByRole('button', { name: 'Change Chat voice input shortcut' });
