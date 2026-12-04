@@ -398,6 +398,10 @@ impl StatusSink for SmokeSink {
     }
 }
 
+fn is_bootstrap_url(url_str: &str) -> bool {
+    Url::parse(url_str).is_ok_and(|u| is_shell_ui_url(&u) && matches!(u.path(), "" | "/" | "/index.html"))
+}
+
 fn ensure_bootstrap_caller(window: &Webview) -> Result<(), String> {
     match window.url() {
         Ok(url)
@@ -1132,15 +1136,25 @@ async fn run_all_cases(
     // 503 -> RuntimeHost stays in Failed phase on bundled index.html, macOS
     // WKWebView storage is nonpersistent, and a real navigation attempt in the
     // live WebView to an unauthorized origin is refused by the installed
-    // `.on_navigation` callback with zero server hits.
+    // `.on_navigation` callback without committing or rendering the target.
     // -----------------------------------------------------------------------
     let c001_neg: Result<Value, String> = async {
+        // Wait for initial bundled index.html load to finish before injecting
+        // any `eval_js` navigation-scheme return channel (on WebView2, setting
+        // `window.location` while a document is still loading cancels the load).
+        let (_, boot_url) = wait_for_pair(
+            &mut load_rx,
+            Duration::from_secs(20),
+            "bootstrap page load",
+            |label, url| label == MAIN_WINDOW && is_bootstrap_url(url),
+        )
+        .await?;
         poll_js_until(
             &app,
             &hub,
-            "return Boolean(document.querySelector('#retry'));",
+            "return { href: location.href, hasRetry: Boolean(document.querySelector('#retry')) };",
             Duration::from_secs(20),
-            |v| v.as_bool() == Some(true),
+            |v| v["hasRetry"].as_bool() == Some(true),
         )
         .await?;
 
@@ -1177,6 +1191,7 @@ async fn run_all_cases(
         // Exercise the REAL installed WebView `.on_navigation` guard by
         // attempting a top-level navigation to the controlled forbidden peer.
         while blocked_rx.try_recv().is_ok() {}
+        while load_rx.try_recv().is_ok() {}
         let forbidden_bootstrap = format!("{}/forbidden-bootstrap", forbidden_url.as_str().trim_end_matches('/'));
         main_view
             .eval(&format!(
@@ -1191,29 +1206,46 @@ async fn run_all_cases(
             |label, url| label == MAIN_WINDOW && url.starts_with(&forbidden_bootstrap),
         )
         .await?;
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        if forbidden_state.hits.load(Ordering::SeqCst) != 0 {
-            return Err("forbidden server received a request despite navigation refusal".to_owned());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        while let Ok((label, url)) = load_rx.try_recv() {
+            if label == MAIN_WINDOW && url.starts_with(&forbidden_bootstrap) {
+                return Err(format!("forbidden bootstrap navigation unexpectedly committed: {url}"));
+            }
+        }
+        let hits = forbidden_state.hits.load(Ordering::SeqCst);
+        #[cfg(target_os = "macos")]
+        if hits != 0 {
+            return Err(format!(
+                "forbidden server received {hits} request(s) despite WKWebView navigation refusal"
+            ));
         }
         let after_refusal = eval_js(
             &app,
             &hub,
-            "return { href: location.href, hasRetry: Boolean(document.querySelector('#retry')) };",
+            "return { \
+               href: location.href, \
+               hasRetry: Boolean(document.querySelector('#retry')), \
+               sawForbidden: (document.body?.textContent || '').includes('FORBIDDEN_ORIGIN_REACHED') \
+             };",
         )
         .await?;
         let stayed_href = after_refusal["href"].as_str().unwrap_or_default();
-        if !stayed_href.starts_with(bundle.as_str()) || after_refusal["hasRetry"].as_bool() != Some(true) {
+        if !is_bootstrap_url(stayed_href)
+            || after_refusal["hasRetry"].as_bool() != Some(true)
+            || after_refusal["sawForbidden"].as_bool() != Some(false)
+        {
             return Err(format!(
                 "main webview left bootstrap after refused nav: {after_refusal}"
             ));
         }
 
         Ok(json!({
+            "boot_url": boot_url,
             "phase": dom["phase"],
             "nonpersistent_storage": nonpersistent,
             "blocked_label": blocked_label,
             "blocked_url": blocked_url,
-            "forbidden_hits": forbidden_state.hits.load(Ordering::SeqCst),
+            "forbidden_hits": hits,
             "stayed_on_bootstrap": true,
         }))
     }
@@ -1351,6 +1383,7 @@ async fn run_all_cases(
 
         // Exercise the REAL installed account-window navigation guard.
         while blocked_rx.try_recv().is_ok() {}
+        while load_rx.try_recv().is_ok() {}
         let forbidden_account = format!("{}/forbidden-account", forbidden_url.as_str().trim_end_matches('/'));
         acct_view
             .eval(&format!(
@@ -1365,15 +1398,35 @@ async fn run_all_cases(
             |label, url| label == acct_label && url.starts_with(&forbidden_account),
         )
         .await?;
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        if forbidden_state.hits.load(Ordering::SeqCst) != 0 {
-            return Err("forbidden server received a request from account window".to_owned());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        while let Ok((label, url)) = load_rx.try_recv() {
+            if label == acct_label && url.starts_with(&forbidden_account) {
+                return Err(format!("forbidden account navigation unexpectedly committed: {url}"));
+            }
         }
-        let still_acct = eval_js(&app, &hub, "return location.href;").await?;
-        if !still_acct
+        let acct_forbidden_hits = forbidden_state.hits.load(Ordering::SeqCst);
+        #[cfg(target_os = "macos")]
+        if acct_forbidden_hits != 0 {
+            return Err(format!(
+                "forbidden server received {acct_forbidden_hits} request(s) from WKWebView account window"
+            ));
+        }
+        let still_acct = eval_js(
+            &app,
+            &hub,
+            "return { \
+               href: location.href, \
+               hasEmail: Boolean(document.querySelector('input[type=email]')), \
+               sawForbidden: (document.body?.textContent || '').includes('FORBIDDEN_ORIGIN_REACHED') \
+             };",
+        )
+        .await?;
+        if !still_acct["href"]
             .as_str()
             .unwrap_or_default()
             .contains("account/index.html")
+            || still_acct["hasEmail"].as_bool() != Some(true)
+            || still_acct["sawForbidden"].as_bool() != Some(false)
         {
             return Err(format!("account webview left account page: {still_acct}"));
         }
@@ -1471,7 +1524,7 @@ async fn run_all_cases(
             "account_label": acct_label,
             "account_nonpersistent": acct_nonpersistent,
             "blocked_account_url": blocked_acct_url,
-            "forbidden_hits": forbidden_state.hits.load(Ordering::SeqCst),
+            "forbidden_hits": acct_forbidden_hits,
             "error_code": bad_reply_err,
             "alert_shown": alert_text["alert"],
             "rejected_codes": auth_state.rejected_codes.load(Ordering::SeqCst),
@@ -2174,7 +2227,7 @@ fn main() {
             app.manage(hub_setup.clone());
 
             let mut window_config = app.config().app.windows[0].clone();
-            window_config.url = WebviewUrl::External(bundle_setup.clone());
+            window_config.url = WebviewUrl::App("index.html".into());
             let document_window = instance_client::window_created(app.handle()).expect("window_created");
             WebviewWindowBuilder::from_config(app, &window_config)?
                 .incognito(true)

@@ -202,7 +202,9 @@ class IsolatedDesktopRuntime:
     ) -> None:
         self.root = root
         self.repo_root = repo_root.resolve()
-        self.runtime_python = runtime_python.resolve()
+        # Preserve symlinked venv interpreter paths (macOS `.venv/bin/python`
+        # symlinks to the framework python3; `.resolve()` escapes the venv).
+        self.runtime_python = Path(os.path.abspath(runtime_python))
         self.fake_claude_exe = fake_claude_exe.resolve()
         self.base_env = base_env
         self.avibe_home = Path(base_env["AVIBE_HOME"])

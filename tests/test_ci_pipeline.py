@@ -2122,3 +2122,21 @@ def test_desktop_shell_runs_main_flow_smoke_on_both_platforms_and_fails_closed(t
             "AVIBE_DSMOKE_ROOT",
         ):
             assert Path(env[key]).resolve().is_relative_to(tmp_path.resolve()), key
+
+    # Preserve symlinked venv python path (macOS `.venv/bin/python` -> framework python3).
+    if os.name == "posix":
+        venv_bin = tmp_path / "fake-venv" / "bin"
+        venv_bin.mkdir(parents=True)
+        venv_python = venv_bin / "python"
+        venv_python.symlink_to(Path(sys.executable).resolve())
+        rt = runner.IsolatedDesktopRuntime(
+            root=tmp_path / "rt-root",
+            repo_root=ROOT,
+            runtime_python=venv_python,
+            fake_claude_exe=Path(sys.executable),
+            base_env=runner.build_isolated_env(tmp_path / "rt-root", fixtures, is_windows=False),
+        )
+        try:
+            assert rt.runtime_python == Path(os.path.abspath(venv_python))
+        finally:
+            rt.stop()
