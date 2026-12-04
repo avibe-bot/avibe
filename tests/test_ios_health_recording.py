@@ -512,10 +512,16 @@ def test_failure_summary_keeps_only_safe_constant_messages(tmp_path):
     email = "ci.owner@example.test"
     const_composer = "Phase B (connect request): the Main Bot composer was not hittable within 60s"
     const_send = "Phase B (step 2): the 'Send' button was not hittable"
+    const_sign_in = "Phase B (open-runtime): Avibe is not signed in; testRecordingSetup must run first"
+    const_sync = "Phase B (sync): neither a card status nor the end of the Bot's turn within 120s (sawBusy=false)"
+    const_clear = "Phase B (clear): the 'Clear Health data?' confirmation did not open"
     phase_b_log = tmp_path / "phase-b-fail.log"
     phase_b_log.write_text(
         f"/repo/HealthRecordingUITests.swift:295: error: -[AvibeRealGateUITests.HealthRecordedFlowUITests testRecordedHealthFlow] : failed - {const_composer}\n"
         f"/repo/HealthRecordingUITests.swift:305: error: -[AvibeRealGateUITests.HealthRecordedFlowUITests testRecordedHealthFlow] : failed - {const_send}\n"
+        f"/repo/HealthRecordingUITests.swift:236: error: -[AvibeRealGateUITests.HealthRecordedFlowUITests testRecordedHealthFlow] : failed - {const_sign_in}\n"
+        f"/repo/HealthRecordingUITests.swift:412: error: -[AvibeRealGateUITests.HealthRecordedFlowUITests testRecordedHealthFlow] : failed - {const_sync}\n"
+        f"/repo/HealthRecordingUITests.swift:518: error: -[AvibeRealGateUITests.HealthRecordedFlowUITests testRecordedHealthFlow] : failed - {const_clear}\n"
         # XCTest element description with screen text must be discarded.
         f"/repo/HealthRecordingUITests.swift:300: error: -[AvibeRealGateUITests.HealthRecordedFlowUITests testRecordedHealthFlow] : Failed to synthesize event: Neither element nor any descendant has keyboard focus. Event dispatch snapshot: TextView, label: '{email}', StaticText, label: 'You slept 7 hours'\n"
         # A failure line containing '@' must be discarded even if prefixed with Phase B.
@@ -536,12 +542,12 @@ def test_failure_summary_keeps_only_safe_constant_messages(tmp_path):
     assert result_b.returncode == 65
     for leaked in (email, "slept", "synthesize", "keyboard focus", "Health alert"):
         assert leaked not in result_b.stdout
-    assert f"[health-recording] failure: {const_composer}" in result_b.stdout
-    assert f"[health-recording] failure: {const_send}" in result_b.stdout
+    for expected_msg in (const_composer, const_send, const_sign_in, const_sync, const_clear):
+        assert f"[health-recording] failure: {expected_msg}" in result_b.stdout
     assert "[health-recording] send failure state: composerFound=true composerHittable=false keyboardExists=false sendExists=false sendHittable=false" in result_b.stdout
     summary = json.loads((failure_dir / "summary.json").read_text(encoding="utf-8"))
-    assert summary["failures"] == [const_composer, const_send]
-    assert summary["failedStages"] == ["connect request", "devices", "step 2", "sync"]
+    assert summary["failures"] == [const_composer, const_send, const_sign_in, const_sync, const_clear]
+    assert summary["failedStages"] == ["clear", "connect request", "devices", "open-runtime", "step 2", "sync"]
     assert email not in json.dumps(summary) and "slept" not in json.dumps(summary)
 
     # Bounded: more than 20 distinct constant failure lines are capped at 20.

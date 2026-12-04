@@ -387,7 +387,7 @@ jobs:
           failure_prefix = re.compile(
               r"error: -\[AvibeRealGateUITests\.HealthRecordingSetupUITests testRecordingSetup\] : failed - (.*)$"
           )
-          failure_allow = re.compile(r"^Phase A \([a-z0-9 -]{1,40}\): [A-Za-z0-9 ',.()/-]{1,160}$")
+          failure_allow = re.compile(r"^Phase A \([a-z0-9 -]{1,40}\): [A-Za-z0-9 ',.()/;=?-]{1,160}$")
           failures = []
           for line in raw_text.splitlines():
               m = failure_prefix.search(line)
@@ -562,7 +562,7 @@ jobs:
           failure_prefix = re.compile(
               r"error: -\[AvibeRealGateUITests\.HealthRecordedFlowUITests testRecordedHealthFlow\] : failed - (.*)$"
           )
-          failure_allow = re.compile(r"^Phase B \([a-z0-9 -]{1,40}\): [A-Za-z0-9 ',.()/-]{1,160}$")
+          failure_allow = re.compile(r"^Phase B \([a-z0-9 -]{1,40}\): [A-Za-z0-9 ',.()/;=?-]{1,160}$")
           failures = []
           for line in text.splitlines():
               m = failure_prefix.search(line)
