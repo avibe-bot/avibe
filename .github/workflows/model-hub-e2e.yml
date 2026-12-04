@@ -48,7 +48,9 @@ jobs:
           python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
 
       - name: Install package and test dependencies
-        run: uv pip install --system -e . --group dev
+        run: |
+          uv export --frozen --only-group dev --no-emit-project --no-header --no-annotate --offline --no-python-downloads --quiet --output-file "$RUNNER_TEMP/dev-constraints.txt"
+          uv pip install --system -c vibe/dependency_constraints.txt -c "$RUNNER_TEMP/dev-constraints.txt" -e . --group dev
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
         with:
@@ -174,7 +176,9 @@ jobs:
           python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
 
       - name: Install package and test dependencies
-        run: uv pip install --system -e . --group dev
+        run: |
+          uv export --frozen --only-group dev --no-emit-project --no-header --no-annotate --offline --no-python-downloads --quiet --output-file "$RUNNER_TEMP/dev-constraints.txt"
+          uv pip install --system -c vibe/dependency_constraints.txt -c "$RUNNER_TEMP/dev-constraints.txt" -e . --group dev
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
         with:
@@ -307,7 +311,9 @@ jobs:
           python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
 
       - name: Install package and test dependencies
-        run: uv pip install --system -e . --group dev
+        run: |
+          uv export --frozen --only-group dev --no-emit-project --no-header --no-annotate --offline --no-python-downloads --quiet --output-file "$RUNNER_TEMP/dev-constraints.txt"
+          uv pip install --system -c vibe/dependency_constraints.txt -c "$RUNNER_TEMP/dev-constraints.txt" -e . --group dev
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
