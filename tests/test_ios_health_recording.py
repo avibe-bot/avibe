@@ -238,14 +238,29 @@ STARTED = 1000.0
 RECT = [20.0, 100.0, 200.0, 20.0]
 
 
-def _report(samples=None, *, devices_at=60.0, screen=(400.0, 800.0)) -> dict:
-    """A phase B report: steps, and a sample every second from 0 to 90 s of video."""
-    if samples is None:
-        samples = [{"t": STARTED + t, "rects": []} for t in range(0, 91)]
-    steps = [{"step": "02-ask-to-connect", "startEpoch": STARTED + 12.5, "seconds": 3.0, "ok": True}]
+def _samples(times=range(0, 91), *, address_from=62, sign_out_from=70, rect=RECT, extra=None):
+    """A sample a second; from `address_from` the Devices page shows the address, from
+    `sign_out_from` the device dialog's sign-out line does too."""
+    out = []
+    for t in times:
+        rects = [list(rect)] if address_from is not None and t >= address_from else []
+        rects += (extra or {}).get(t, [])
+        out.append({"t": STARTED + t, "rects": rects, "signOut": sign_out_from is not None and t >= sign_out_from})
+    return out
+
+
+def _report(samples=None, *, devices_at=60.0, screen=(400.0, 800.0), steps=None) -> dict:
+    """A phase B report: steps, and by default a working sampler from 0 to 90 s of video."""
+    if steps is None:
+        steps = [
+            {"step": "01-open-runtime", "startEpoch": STARTED - 3, "seconds": 8.0, "ok": True},
+            {"step": "02-ask-to-connect", "startEpoch": STARTED + 12.5, "seconds": 3.0, "ok": True},
+            {"step": "05-sync-finished", "startEpoch": STARTED + 40, "seconds": 9.0, "ok": True},
+        ]
     if devices_at is not None:
-        steps.append({"step": "07-open-this-iphone", "startEpoch": STARTED + devices_at, "seconds": 9.0, "ok": True})
-    return {"phase": "recorded", "steps": steps, "screen": list(screen), "samples": samples}
+        steps = steps + [{"step": "07-open-this-iphone", "startEpoch": STARTED + devices_at, "seconds": 9.0, "ok": True}]
+    return {"phase": "recorded", "steps": steps, "screen": list(screen),
+            "samples": _samples() if samples is None else samples}
 
 
 def _verify(tmp_path: Path, video: Path, report: dict | None, **env: str) -> tuple[subprocess.CompletedProcess, dict, dict]:
@@ -259,6 +274,7 @@ def _verify(tmp_path: Path, video: Path, report: dict | None, **env: str) -> tup
         [sys.executable, "-", str(video), str(report_path), str(plan_path), str(timings_path)],
         input=_python(VERIFY_RECORDING), capture_output=True, text=True, env=environment,
     )
+
     def load(path: Path) -> dict:
         return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
 
@@ -270,47 +286,60 @@ def _covers(masks: list[dict], t: float, x: float, y: float) -> bool:
                for m in masks)
 
 
+CENTRE = (RECT[0] + RECT[2] / 2, RECT[1] + RECT[3] / 2)
+
+
 def test_recording_check_accepts_a_finished_video_and_maps_steps_to_video_time(tmp_path):
     for version in (0, 1):
         case = tmp_path / f"v{version}"
         case.mkdir()
         video = _mp4(case / "raw.mp4", seconds=95.5, version=version)
-        result, plan, timings = _verify(case, video, _report())
+        result, plan, timings = _verify(case, video, _report(_samples(range(5, 91))))
         assert result.returncode == 0, result.stderr
-        assert plan == {"screenWidth": 400.0, "screenHeight": 800.0, "trimEnd": 90.0, "masks": []}
-        assert timings["rawVideoSeconds"] == 95.5 and timings["videoSeconds"] == 90.0
-        assert timings["steps"][0] == {"step": "02-ask-to-connect", "seconds": 3.0, "ok": True, "videoOffsetSeconds": 12.5}
+        assert (plan["screenWidth"], plan["screenHeight"], plan["trimStart"], plan["trimEnd"]) == (400.0, 800.0, 5.0, 90.0)
+        assert timings["rawVideoSeconds"] == 95.5 and timings["videoSeconds"] == 85.0
+        # Offsets are into the cut video, which starts at the first sample.
+        assert timings["steps"][1] == {"step": "02-ask-to-connect", "seconds": 3.0, "ok": True, "videoOffsetSeconds": 7.5}
 
 
-def test_mask_plan_covers_an_address_from_the_sample_before_to_the_sample_after(tmp_path):
-    samples = [{"t": STARTED + t, "rects": [RECT] if 70 <= t <= 75 else []} for t in range(0, 91)]
-    samples[73]["rects"] = [[20.0, 300.0, 200.0, 20.0]]  # scrolled down, then back
-    result, plan, timings = _verify(tmp_path, _mp4(tmp_path / "raw.mp4", seconds=95), _report(samples))
+def test_mask_plan_keeps_an_address_masked_until_the_flow_moves_on(tmp_path):
+    moved = {t: [[20.0, 300.0, 200.0, 20.0]] for t in (23,)}
+    early = _samples(extra={t: [list(RECT)] for t in (20, 21, 22, 24, 25)} | moved)
+    result, plan, timings = _verify(tmp_path, _mp4(tmp_path / "raw.mp4", seconds=95), _report(early))
     assert result.returncode == 0, result.stderr
     masks = plan["masks"]
-    assert timings["samplesWithAddresses"] == 6 and timings["masks"] == masks
-    centre = (RECT[0] + RECT[2] / 2, RECT[1] + RECT[3] / 2)
-    for t in (69.0, 70.0, 72.5, 75.0, 76.0):
-        assert _covers(masks, t, *centre), t
-    # Between 72 and 73 s the address moved from y=100 to y=300: everything in between is covered.
-    for y in (100, 150, 200, 250, 310):
-        assert _covers(masks, 72.5, 100, y), y
-    # It appeared between 69 and 70 s and left between 75 and 76 s: a band to the bottom covers both.
-    assert _covers(masks, 69.5, 5, 790) and _covers(masks, 75.5, 395, 790)
-    # Far from it in time, nothing is masked.
-    assert not _covers(masks, 60.0, *centre) and not _covers(masks, 80.0, *centre)
+    assert timings["masks"] == masks
+    # Seen from 20 s (sample before: 19 s), kept through the step it was in, until 05 starts at 40 s.
+    for t in (18.5, 20.0, 30.0, 40.5):
+        assert _covers(masks, t, *CENTRE), t
+    assert not _covers(masks, 45.0, *CENTRE)
+    # Between 22 and 24 s it moved to y=300 and back: everything in between is covered.
+    for y in (100, 200, 310):
+        assert _covers(masks, 22.5, 100, y), y
+    # It appeared between 19 and 20 s and left between 25 and 26 s: a band to the bottom covers both.
+    assert _covers(masks, 19.5, 5, 790) and _covers(masks, 25.5, 395, 790)
+    assert not _covers(masks, 30.0, 5, 790)
 
 
-def test_mask_plan_masks_an_address_on_the_last_sample_to_the_cut(tmp_path):
-    samples = [{"t": STARTED + t, "rects": [RECT] if t >= 85 else []} for t in range(0, 91)]
+def test_mask_plan_keeps_an_address_seen_on_the_devices_page_until_the_cut(tmp_path):
+    # The reach panel's address leaves the accessibility tree when the dialog opens at 66 s,
+    # but stays visible behind its translucent backdrop.
+    samples = _samples(address_from=62, sign_out_from=66)
+    for sample in samples:
+        if sample["t"] >= STARTED + 66:
+            sample["rects"] = [[20.0, 600.0, 300.0, 20.0]]
     result, plan, _ = _verify(tmp_path, _mp4(tmp_path / "raw.mp4", seconds=95), _report(samples))
     assert result.returncode == 0, result.stderr
     assert plan["trimEnd"] == 90.0
-    assert _covers(plan["masks"], 90.0, 100, 110)
+    for t in (61.0, 70.0, 85.0, 90.0):
+        assert _covers(plan["masks"], t, *CENTRE), t
+    assert _covers(plan["masks"], 90.0, 100, 610)
 
 
 def test_recording_check_fails_closed(tmp_path):
-    gap = [{"t": STARTED + t, "rects": []} for t in list(range(0, 65)) + list(range(72, 91))]
+    gap = [s for s in _samples() if not 65 <= s["t"] - STARTED < 72]
+    opening_gap = [s for s in _samples() if not 2 <= s["t"] - STARTED < 10]
+    header_only = _samples(rect=[20.0, 20.0, 200.0, 20.0])
     cases = {
         "short": (dict(seconds=20), _report(), {}),
         "long": (dict(seconds=301), _report(), {}),
@@ -318,12 +347,19 @@ def test_recording_check_fails_closed(tmp_path):
         "unfinished": (dict(seconds=60, moov=False), _report(), {}),
         "killed": (dict(seconds=95), _report(), {"RECORDER_KILLED": "1"}),
         "longer than the recorder ran": (dict(seconds=95), _report(), {"RECORDER_SIGINT_EPOCH": str(STARTED + 80)}),
+        "start lag above the time pad": (dict(seconds=95), _report(), {"RECORDER_SIGINT_EPOCH": str(STARTED + 93.9)}),
         "no report": (dict(seconds=95), None, {}),
         "no samples": (dict(seconds=95), _report([]), {}),
+        "a blind sampler: no address anywhere": (dict(seconds=95), _report(_samples(address_from=None, sign_out_from=None)), {}),
+        "address only in the header": (dict(seconds=95), _report(header_only), {}),
+        "address in too few samples": (dict(seconds=95), _report(_samples(address_from=89, sign_out_from=89)), {}),
+        "dialog sign-out line never seen": (dict(seconds=95), _report(_samples(sign_out_from=None)), {}),
         "sample gap on the Devices page": (dict(seconds=95), _report(gap), {}),
+        "sample gap while opening": (dict(seconds=95), _report(opening_gap), {}),
         "Devices step never started": (dict(seconds=95), _report(devices_at=None), {}),
         "no screen size": (dict(seconds=95), _report(screen=()), {}),
-        "cut too short": (dict(seconds=95), _report([{"t": STARTED + t, "rects": []} for t in range(0, 25)], devices_at=10), {}),
+        "cut too short": (dict(seconds=95), _report(_samples(range(0, 25), address_from=11, sign_out_from=15), devices_at=10,
+                                                    steps=[]), {}),
     }
     for name, (video_args, report, env) in cases.items():
         case = tmp_path / re.sub(r"\W+", "-", name)
@@ -336,6 +372,8 @@ def test_recording_check_fails_closed(tmp_path):
     assert _verify(missing, missing / "raw.mp4", _report())[0].returncode != 0
     unfinished = tmp_path / "unfinished"
     assert "did not end normally" in _verify(unfinished, unfinished / "raw.mp4", _report())[0].stderr
+    blind = tmp_path / "a-blind-sampler-no-address-anywhere"
+    assert "cannot be trusted" in _verify(blind, blind / "raw.mp4", _report(_samples(address_from=None, sign_out_from=None)))[0].stderr
 
 
 def test_phase_b_never_prints_or_uploads_its_log_and_writes_a_whitelist_summary(tmp_path):
@@ -390,7 +428,8 @@ def test_recording_test_takes_no_screenshots_and_is_only_in_the_gate_target():
     for forbidden in ("attachScreenshot(", "XCUIScreen", "debugDescription", "attachText(", "UIPasteboard"):
         assert forbidden not in text, forbidden
     # Phase B samples the screen and reports where an "@" is, never what it says.
-    assert 'screenSamples.append(["t": epoch(at), "rects": frames])' in text
+    assert 'screenSamples.append(["t": epoch(at), "rects": frames, "signOut": signOut])' in text
+    assert "override func observeScreen()" in text
     assert '"screen": screenPoints, "samples": screenSamples' in text
     assert not re.search(r"[A-Za-z0-9._%+-]+@avibe\.bot", text + WORKFLOW.read_text(encoding="utf-8"))
 

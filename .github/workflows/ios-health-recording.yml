@@ -18,9 +18,11 @@ run-name: ios-health-recording ${{ inputs.source_sha }} ${{ inputs.run_label }}
 #   created for this run and deleted at the end. Its log is never printed or
 #   uploaded (XCTest quotes on-screen text in it); only a whitelist summary is.
 # - Settings > Devices shows the account's address. The test records where an
-#   "@" is on screen (rectangles and times only), and the video is blacked out
-#   there and cut at the last sample by `ios/scripts/mask_recording.swift`,
-#   which reads every mask back from the written file. Any doubt fails the run.
+#   "@" is on screen (rectangles and times only); the run fails unless it saw
+#   the address on the Devices page and in the device dialog. The video is
+#   blacked out there and cut to the first and last samples by
+#   `ios/scripts/mask_recording.swift`, which reads every mask back from the
+#   written file. Any doubt fails the run.
 # - Only on success is the video uploaded: the masked mp4 and a JSON of step
 #   timings and masks, never the raw recording or any `.xcresult`.
 on:
@@ -383,26 +385,23 @@ jobs:
           /usr/bin/python3 -c 'import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execvp(sys.argv[1], sys.argv[1:])' \
             xcrun simctl io "$SIMULATOR_ID" recordVideo --codec=h264 --force "$raw_video" > "$recorder_log" 2>&1 &
           recorder_pid=$!
-          # simctl prints "Recording started"; a recorder still running after 15 s counts as started too.
-          started=0
-          for _ in $(seq 1 30); do
+          # The masks are placed by wall clock from this moment, so it is taken within 0.05 s of
+          # simctl's "Recording started" line; without that line the run stops (no fallback).
+          started_epoch=""
+          for _ in $(seq 1 300); do
             if grep -q "Recording started" "$recorder_log"; then
-              started=1
+              started_epoch="$(/usr/bin/python3 -c 'import time; print(f"{time.time():.3f}")')"
               break
             fi
             kill -0 "$recorder_pid" 2>/dev/null || break
-            sleep 0.5
+            sleep 0.05
           done
-          if [ "$started" != 1 ] && kill -0 "$recorder_pid" 2>/dev/null; then
-            echo "::warning::simctl recordVideo printed no start line within 15s but is running"
-            started=1
-          fi
-          if [ "$started" != 1 ]; then
+          if [ -z "$started_epoch" ]; then
             cat "$recorder_log"
-            echo "::error::simctl recordVideo did not start"
+            echo "::error::simctl recordVideo printed no 'Recording started' line within 15s"
             exit 1
           fi
-          echo "RECORDER_STARTED_EPOCH=$(/usr/bin/python3 -c 'import time; print(f"{time.time():.3f}")')" >> "$GITHUB_ENV"
+          echo "RECORDER_STARTED_EPOCH=$started_epoch" >> "$GITHUB_ENV"
 
           status=0
           # The log is never printed or uploaded: XCTest's element queries quote what is on the
@@ -493,6 +492,11 @@ jobs:
           TIME_PAD = 1.0         # seconds added around every masked interval
           RECT_PAD = 6.0         # points added around every masked rectangle
           BAND_PAD = 0.05        # of the screen height, above a band that runs to the bottom
+          HEADER = 0.10          # of the screen height: an address must show below the header
+          # The Devices page (about 2 s of pauses sampled every 0.4 s) and the device dialog
+          # (about 5 s) each show the address in several samples; 3 is far below what a working
+          # sampler sees and far above what a blind one does (0).
+          MIN_ADDRESS_SAMPLES = 3
 
           def fail(message: str) -> None:
               raise SystemExit(message)
@@ -538,11 +542,14 @@ jobs:
           def mask_plan(samples, screen, steps, started, video_seconds):
               """Black rectangles over every element that showed an "@", in video seconds.
 
-              A rectangle seen in a sample is masked from the sample before to the sample after.
-              Between two samples that both show addresses, the box around both covers a move.
-              Where an address appears or disappears between two samples, a full-width band from
-              above it to the bottom covers a sheet sliding or a page pushing in. The video is cut
-              at the last sample, so nothing unsampled follows it.
+              A rectangle seen in a sample is masked from the sample before it until the flow
+              moves on: the start of the next step, or the cut for anything seen from the Devices
+              step on (a dialog hides the page behind it from the accessibility tree, not from
+              view). Between two samples that both show addresses, the box around both is kept the
+              same way, which covers a scroll. Where an address appears or disappears between two
+              samples, a full-width band from above it to the bottom covers a sheet sliding or a
+              page pushing in. The video is cut to the first and last samples. Fails unless the
+              sampler saw the address on the Devices page and in the device dialog.
               """
               width, height = (float(v) for v in screen) if len(screen) == 2 else (0.0, 0.0)
               if width <= 0 or height <= 0:
@@ -550,52 +557,76 @@ jobs:
               devices = next((s for s in steps if s.get("step") == DEVICES_STEP), None)
               if devices is None or not isinstance(devices.get("startEpoch"), (int, float)):
                   fail(f"The test did not reach {DEVICES_STEP}")
-              points = sorted((float(s["t"]) - started, [list(map(float, r)) for r in s.get("rects", [])]) for s in samples)
+              devices_start = float(devices["startEpoch"]) - started
+              points = sorted(
+                  (float(s["t"]) - started, [list(map(float, r)) for r in s.get("rects", [])], s.get("signOut") is True)
+                  for s in samples
+              )
               if not points:
                   fail("The test recorded no screen samples")
-              # Every moment from the Devices step on must be close to a sample.
-              previous = float(devices["startEpoch"]) - started
-              for t, _ in points:
-                  if t >= previous:
-                      if t - previous > MAX_SAMPLE_GAP:
-                          fail(f"Screen samples are {t - previous:.1f}s apart at {t:.1f}s; at most {MAX_SAMPLE_GAP}s is allowed")
-                      previous = t
+              trim_start = max(0.0, points[0][0])
               trim_end = min(points[-1][0], video_seconds)
+              step_starts = sorted(float(s["startEpoch"]) - started for s in steps if isinstance(s.get("startEpoch"), (int, float)))
+
+              # Every moment of the opening step and from the Devices step on must be close to a sample.
+              first_step_end = next((t for t in step_starts if t > trim_start), trim_end)
+              for lo, hi in ((trim_start, first_step_end), (devices_start, trim_end)):
+                  previous = lo
+                  for t, _, _ in points:
+                      if lo <= t <= hi:
+                          if t - previous > MAX_SAMPLE_GAP:
+                              fail(f"Screen samples are {t - previous:.1f}s apart at {t:.1f}s; at most {MAX_SAMPLE_GAP}s is allowed")
+                          previous = t
+                  if hi - previous > MAX_SAMPLE_GAP:
+                      fail(f"No screen sample in the {hi - previous:.1f}s before {hi:.1f}s")
+
+              # Positive control: a sampler that went blind would plan no masks at all.
+              shown = [
+                  t for t, rects, _ in points
+                  if t >= devices_start and any(HEADER * height <= r[1] < height and r[2] > 0 and r[3] > 0 for r in rects)
+              ]
+              if len(shown) < MIN_ADDRESS_SAMPLES:
+                  fail(f"Only {len(shown)} samples from {DEVICES_STEP} on showed the account address below the header; "
+                       f"at least {MIN_ADDRESS_SAMPLES} are required, so the sampler cannot be trusted")
+              if not any(sign_out for t, _, sign_out in points if t >= devices_start):
+                  fail("The device dialog's sign-out line, which names the account, was never seen; the sampler cannot be trusted")
 
               def box(rects):
-                  x0 = min(r[0] for r in rects) - RECT_PAD
-                  y0 = min(r[1] for r in rects) - RECT_PAD
-                  x1 = max(r[0] + r[2] for r in rects) + RECT_PAD
-                  y1 = max(r[1] + r[3] for r in rects) + RECT_PAD
-                  return [x0, y0, x1, y1]
+                  return [min(r[0] for r in rects) - RECT_PAD, min(r[1] for r in rects) - RECT_PAD,
+                          max(r[0] + r[2] for r in rects) + RECT_PAD, max(r[1] + r[3] for r in rects) + RECT_PAD]
+
+              def kept_until(t):
+                  if t >= devices_start:
+                      return trim_end
+                  return next((s for s in step_starts if s > t), trim_end)
 
               masks = []
               def add(start, end, x0, y0, x1, y1):
                   x0, y0, x1, y1 = max(0.0, x0), max(0.0, y0), min(width, x1), min(height, y1)
-                  start, end = max(0.0, start - TIME_PAD), min(trim_end, end + TIME_PAD)
+                  start, end = max(trim_start, start - TIME_PAD), min(trim_end, end + TIME_PAD)
                   if x1 > x0 and y1 > y0 and end > start:
                       masks.append({"start": round(start, 3), "end": round(end, 3), "x": round(x0, 2),
                                     "y": round(y0, 2), "width": round(x1 - x0, 2), "height": round(y1 - y0, 2)})
 
-              for i, (t, rects) in enumerate(points):
+              for i, (t, rects, _) in enumerate(points):
                   if not rects:
                       continue
-                  before = points[i - 1][0] if i > 0 else 0.0
-                  after = points[i + 1][0] if i + 1 < len(points) else trim_end
+                  before = points[i - 1][0] if i > 0 else trim_start
                   for r in rects:
-                      add(before, after, *box([r]))
+                      add(before, kept_until(t), *box([r]))
                   for j in (i - 1, i + 1):
                       if not 0 <= j < len(points):
                           continue
                       lo, hi = sorted((t, points[j][0]))
                       if points[j][1]:
-                          add(lo, hi, *box(rects + points[j][1]))
+                          add(lo, kept_until(hi), *box(rects + points[j][1]))
                       else:
                           add(lo, hi, 0.0, box(rects)[1] - BAND_PAD * height, width, height)
-              seen = sum(1 for _, rects in points if rects)
-              if seen and not masks:
+              if not masks:
                   fail("Addresses were on screen but no mask was planned")
-              return {"screenWidth": width, "screenHeight": height, "trimEnd": round(trim_end, 3), "masks": masks}, seen
+              seen = sum(1 for _, rects, _ in points if rects)
+              return {"screenWidth": width, "screenHeight": height, "trimStart": round(trim_start, 3),
+                      "trimEnd": round(trim_end, 3), "masks": masks}, seen
 
           if not video.is_file():
               fail("The recording was not written")
@@ -609,28 +640,31 @@ jobs:
               fail(f"The recording lasts {seconds:.1f}s; expected {MIN_SECONDS}-{MAX_SECONDS}s")
           started = float(os.environ["RECORDER_STARTED_EPOCH"])
           wall = float(os.environ["RECORDER_SIGINT_EPOCH"]) - started
-          if seconds > wall + 2:
+          if seconds > wall + TIME_PAD:
               fail(f"The recording lasts {seconds:.1f}s but the recorder ran {wall:.1f}s; its timeline cannot be trusted")
 
           report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else {}
           steps = report.get("steps", [])
           plan, seen = mask_plan(report.get("samples", []), report.get("screen", []), steps, started, seconds)
-          if plan["trimEnd"] < MIN_SECONDS:
-              fail(f"The recording ends at {plan['trimEnd']:.1f}s after cutting; expected at least {MIN_SECONDS}s")
+          kept = plan["trimEnd"] - plan["trimStart"]
+          if kept < MIN_SECONDS:
+              fail(f"The recording lasts {kept:.1f}s after cutting; expected at least {MIN_SECONDS}s")
           plan_path.write_text(json.dumps(plan), encoding="utf-8")
 
           for step in steps:
               if isinstance(step.get("startEpoch"), (int, float)):
-                  step["videoOffsetSeconds"] = round(step["startEpoch"] - started, 2)
+                  step["videoOffsetSeconds"] = round(step["startEpoch"] - started - plan["trimStart"], 2)
           timings = {
               "rawVideoSeconds": round(seconds, 2),
-              "videoSeconds": plan["trimEnd"],
+              "videoSeconds": round(kept, 3),
+              "rawTrimStartSeconds": plan["trimStart"],
               "samplesWithAddresses": seen,
               "masks": plan["masks"],
               "steps": [{k: s[k] for k in ("step", "seconds", "ok", "videoOffsetSeconds") if k in s} for s in steps],
           }
           timings_path.write_text(json.dumps(timings, indent=2, sort_keys=True), encoding="utf-8")
-          print(f"Recording: {seconds:.1f}s, {size} bytes; {seen} samples showed an address; {len(plan['masks'])} masks; cut at {plan['trimEnd']:.1f}s")
+          print(f"Recording: {seconds:.1f}s, {size} bytes; {seen} samples showed an address; {len(plan['masks'])} masks; "
+                f"kept {plan['trimStart']:.1f}-{plan['trimEnd']:.1f}s")
           PY
 
       - name: Mask the account address and cut the recording

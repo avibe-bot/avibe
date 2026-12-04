@@ -16,13 +16,20 @@ import XCTest
 /// No screenshots and no accessibility dumps: the only attachment is the report of step
 /// timings and screen samples. Settings > Devices shows the account's address, so phase B
 /// samples the screen often and records the frame of every element whose label or value
-/// contains "@" (rectangles and times only, never text); the workflow blacks those areas
-/// out of the video and cuts it at the last sample. The Agent's reply is never printed (it
+/// contains "@" (rectangles and times only, never text), and whether one of them is the
+/// device dialog's sign-out line; the workflow blacks those areas out of the video, cuts it
+/// to the first and last samples, and fails unless the sampler saw the address on the
+/// Devices page and in the dialog. The Agent's reply is never printed (it
 /// may carry Health numbers); the log says only whether it matched. Every label below is the shipped English string; its
 /// catalog key (`ui/src/i18n/en.json`, or `ios/Avibe/Resources/Localizable.xcstrings`
 /// for the native sheet) is quoted beside it.
 final class HealthRecordingUITests: RealGateUITestCase {
     override var capturesScreenshots: Bool { false }
+
+    /// Every polling tick of phase B, including the shared stages', samples the screen.
+    override func observeScreen() {
+        if phase == "recorded" { screenTexts() }
+    }
 
     /// Named bounds of every wait in the recorded flow.
     private enum Bound {
@@ -483,7 +490,6 @@ final class HealthRecordingUITests: RealGateUITestCase {
         var swipes = 0
         while Date() < tapDeadline {
             _ = dismissSystemAlertsIfPresent()
-            screenTexts()
             if let hit = candidates.first(where: { $0.exists && $0.isHittable }) {
                 pause(Pause.beforeTap)
                 hit.tap()
@@ -509,6 +515,7 @@ final class HealthRecordingUITests: RealGateUITestCase {
         let at = before.addingTimeInterval(Date().timeIntervalSince(before) / 2)
         var labels = Set<String>()
         var frames: [[Double]] = []
+        var signOut = false
         func visit(_ node: XCUIElementSnapshot) -> Bool {
             var inside = false
             for child in node.children {
@@ -518,6 +525,11 @@ final class HealthRecordingUITests: RealGateUITestCase {
                 labels.insert(node.label)
             }
             let shows = node.label.contains("@") || ((node.value as? String)?.contains("@") ?? false)
+            // devices.detail.signOutOwn / signOutMember: "This device is signed out of {{account}} …"
+            // always names the account: the workflow requires the sampler to have seen it.
+            if shows && node.label.contains("signed out of") {
+                signOut = true
+            }
             if shows && !inside {
                 let f = node.frame
                 frames.append([f.minX, f.minY, f.width, f.height].map { (Double($0) * 10).rounded() / 10 })
@@ -529,7 +541,7 @@ final class HealthRecordingUITests: RealGateUITestCase {
             if screenPoints.isEmpty {
                 screenPoints = [Double(root.frame.width), Double(root.frame.height)]
             }
-            screenSamples.append(["t": epoch(at), "rects": frames])
+            screenSamples.append(["t": epoch(at), "rects": frames, "signOut": signOut])
         }
         return labels
     }

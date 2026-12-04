@@ -815,7 +815,12 @@ class RealGateUITestCase: XCTestCase {
 
     // MARK: - System Alert Handling (Notifications / Save Password)
 
+    /// Called on every polling tick (each alert check); the gate does nothing here, and a
+    /// recording subclass samples the screen.
+    func observeScreen() {}
+
     func dismissSystemAlertsIfPresent() -> String? {
+        observeScreen()
         let alert = springboard.alerts.firstMatch
         guard alert.exists else { return nil }
         let title = alert.label

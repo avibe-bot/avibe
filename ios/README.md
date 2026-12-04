@@ -1689,9 +1689,10 @@ nothing; phase B, recorded with `simctl io recordVideo` on a private
 simulator and run without credentials, asks the Main Bot to connect Health,
 allows both sheets, asks about sleep and steps, and clears the Health data in
 Settings > Devices. Settings > Devices shows the account's address: the test
-records where an "@" is on screen, and `ios/scripts/mask_recording.swift`
-blacks those areas out, cuts the video at the last sample, and reads every
-mask back. Only that masked 30–300 s mp4 and its timings are uploaded, for
+records where an "@" is on screen, the run fails unless it saw the address on
+the Devices page and in the device dialog, and `ios/scripts/mask_recording.swift`
+blacks those areas out, cuts the video to the first and last samples, and
+reads every mask back. Only that masked 30–300 s mp4 and its timings are uploaded, for
 3 days; phase B's log is never printed or uploaded. The instance must run
 3.2.12rc or later with the device channel on, be owned by the CI account,
 have Health not yet connected, and have a Main Bot with a working model.

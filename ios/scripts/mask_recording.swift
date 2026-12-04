@@ -3,8 +3,8 @@
 //
 //   mask_recording <input.mp4> <plan.json> <output.mp4>
 //
-// The plan gives the screen size in points, the time to cut at, and the masks: a rectangle in
-// points (origin top left) with the seconds it covers. After writing the output, the script
+// The plan gives the screen size in points, the span of the input to keep, and the masks: a
+// rectangle in points (origin top left) with the input seconds it covers. After writing the output, the script
 // reads a frame from the middle of every mask back and fails unless that area is black, so a
 // mask that did not land is never mistaken for one that did. Any failure exits non-zero.
 import AVFoundation
@@ -23,6 +23,7 @@ struct Mask: Decodable {
 struct Plan: Decodable {
     let screenWidth: Double
     let screenHeight: Double
+    let trimStart: Double
     let trimEnd: Double
     let masks: [Mask]
 }
@@ -43,7 +44,9 @@ do {
 } catch {
     fail("cannot read the plan: \(error)")
 }
-guard plan.screenWidth > 0, plan.screenHeight > 0, plan.trimEnd > 0 else { fail("the plan has no screen size or length") }
+guard plan.screenWidth > 0, plan.screenHeight > 0, plan.trimStart >= 0, plan.trimEnd > plan.trimStart else {
+    fail("the plan has no screen size or span")
+}
 
 let asset = AVURLAsset(url: inputURL)
 let track: AVAssetTrack
@@ -96,7 +99,10 @@ guard let export = AVAssetExportSession(asset: asset, presetName: AVAssetExportP
     fail("cannot create the export session")
 }
 export.videoComposition = composition
-export.timeRange = CMTimeRange(start: .zero, end: CMTime(seconds: plan.trimEnd, preferredTimescale: 600))
+export.timeRange = CMTimeRange(
+    start: CMTime(seconds: plan.trimStart, preferredTimescale: 600),
+    end: CMTime(seconds: plan.trimEnd, preferredTimescale: 600)
+)
 do {
     try await export.export(to: outputURL, as: .mp4)
 } catch {
@@ -117,8 +123,9 @@ do {
 } catch {
     failAfterWrite("cannot read the output: \(error)")
 }
-guard abs(outputSeconds - plan.trimEnd) <= 1.0 else {
-    failAfterWrite("the output lasts \(outputSeconds)s; expected \(plan.trimEnd)s")
+let keptSeconds = plan.trimEnd - plan.trimStart
+guard abs(outputSeconds - keptSeconds) <= 1.0 else {
+    failAfterWrite("the output lasts \(outputSeconds)s; expected \(keptSeconds)s")
 }
 
 let generator = AVAssetImageGenerator(asset: output)
@@ -161,11 +168,12 @@ var checked = 0
 for mask in masks {
     let rect = pixelRect(mask)
     if rect.isNull || rect.width < 4 || rect.height < 4 { continue }
-    let middle = min((mask.start + mask.end) / 2, outputSeconds - 0.05)
-    if middle < mask.start { continue }
+    // Mask times are input seconds; the output starts at trimStart.
+    let middle = min((mask.start + mask.end) / 2, plan.trimStart + outputSeconds - 0.05)
+    if middle < mask.start || middle < plan.trimStart { continue }
     let image: CGImage
     do {
-        image = try await generator.image(at: CMTime(seconds: middle, preferredTimescale: 600)).image
+        image = try await generator.image(at: CMTime(seconds: middle - plan.trimStart, preferredTimescale: 600)).image
     } catch {
         failAfterWrite("cannot read the frame at \(middle)s back: \(error)")
     }
@@ -174,4 +182,4 @@ for mask in masks {
     }
     checked += 1
 }
-print("mask_recording: \(masks.count) masks, \(checked) read back black, cut at \(plan.trimEnd)s")
+print("mask_recording: \(masks.count) masks, \(checked) read back black, kept \(plan.trimStart)-\(plan.trimEnd)s")
