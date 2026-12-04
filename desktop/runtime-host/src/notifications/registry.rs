@@ -6,6 +6,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::answers::Completion;
+use super::NotificationObservation;
 /// Native submit APIs can return before their delivered/history entry exists.
 /// Absence is authoritative only once this bounded monotonic grace has passed.
 const NATIVE_DELIVERY_GRACE: Duration = Duration::from_secs(30);
@@ -32,6 +33,7 @@ pub struct NotificationReceipt {
     submission: watch::Sender<Option<bool>>,
     completion: OnceLock<Completion>,
     opens: OnceLock<String>,
+    observation: Option<Arc<NotificationObservation>>,
 }
 
 impl NotificationReceipt {
@@ -126,6 +128,10 @@ impl NotificationReceipt {
             .get()
             .is_some_and(|at| at.elapsed() < NATIVE_DELIVERY_GRACE)
     }
+
+    pub fn observation(&self) -> Option<&Arc<NotificationObservation>> {
+        self.observation.as_ref()
+    }
 }
 
 pub type NotificationSnapshot = Vec<Arc<NotificationReceipt>>;
@@ -140,6 +146,22 @@ pub struct NotificationRegistry {
 
 impl NotificationRegistry {
     pub fn reserve(&mut self, session_id: Option<String>) -> Option<Arc<NotificationReceipt>> {
+        self.reserve_observed(session_id, None)
+    }
+
+    pub fn reserve_candidate(
+        &mut self,
+        session_id: Option<String>,
+        observation: Arc<NotificationObservation>,
+    ) -> Option<Arc<NotificationReceipt>> {
+        self.reserve_observed(session_id, Some(observation))
+    }
+
+    fn reserve_observed(
+        &mut self,
+        session_id: Option<String>,
+        observation: Option<Arc<NotificationObservation>>,
+    ) -> Option<Arc<NotificationReceipt>> {
         // Never reuse a Linux plugin id, even if the connection is replaced.
         static NEXT_ID: AtomicI32 = AtomicI32::new(1);
         let id = {
@@ -166,6 +188,7 @@ impl NotificationRegistry {
             submission: watch::channel(None).0,
             completion: OnceLock::new(),
             opens: OnceLock::new(),
+            observation,
         });
         if receipt.session_id.is_some() {
             self.prune_abandoned();

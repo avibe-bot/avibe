@@ -300,6 +300,33 @@ brings the main window forward. Authorization is asked once, by the first
 post. A development build without a bundle identity keeps the plugin path.
 Windows activation is unchanged.
 
+### Read-only delivery diagnostics
+
+Every valid notification candidate reaches one terminal observation:
+`delivered`, `suppressed`, or `coalesced`. The shell writes schema-versioned
+JSONL to `notification-decisions.jsonl` in its app-data directory and keeps one
+rotated predecessor. Each row contains UTC time, a bounded source identifier,
+a stable reason, and a title category. It never contains body text, message
+preview, command or output text, quick replies, task/session display labels, or
+literal notification title/subtitle text. A logging failure never changes the
+notification decision.
+
+`vibe desktop notifications --limit N` reads the newest rows and asks the
+running signed Desktop process for its current native delivered list. The CLI
+cannot call Avibe's `UNUserNotificationCenter` directly because it does not have
+the app bundle identity. Instead it writes a bounded, expiring, UUID-bound
+request beside the log; the Desktop shell polls that mailbox independently of
+the Runtime SSE connection, calls
+`getDeliveredNotificationsWithCompletionHandler`, and atomically publishes the
+matching response. The native list includes identifier, delivery time, title,
+subtitle, category identifier, and thread identifier, but excludes body and
+`userInfo`.
+
+The command never reads the macOS notification database, adds no capability or
+system permission, and does not require Full Disk Access. A shell that is
+missing, too old, or not running yields an unavailable native status rather
+than a private-storage fallback.
+
 ## Frozen architecture split
 
 ```
