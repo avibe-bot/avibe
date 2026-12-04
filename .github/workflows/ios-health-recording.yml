@@ -294,7 +294,7 @@ jobs:
             -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
             -derivedDataPath "$RUNNER_TEMP/RealGateDerivedData" \
             -parallel-testing-enabled NO \
-            -only-testing:AvibeRealGateUITests/HealthRecordingUITests/testRecordingSetup \
+            -only-testing:AvibeRealGateUITests/HealthRecordingSetupUITests \
             -resultBundlePath "$xcresult" \
             CODE_SIGN_IDENTITY="-" \
             CODE_SIGNING_REQUIRED=NO \
@@ -305,7 +305,8 @@ jobs:
             test-without-building \
             > "$raw_log" 2>&1 || status=$?
 
-          /usr/bin/python3 - "$raw_log" "$account_hashes" <<'PY'
+          set +e
+          /usr/bin/python3 - "$raw_log" "$account_hashes" "$status" <<'PY'
           import hashlib
           import json
           import os
@@ -365,12 +366,46 @@ jobs:
                   out = out.replace(needle, "[REDACTED]")
               return out
 
-          if raw_log_path.is_file():
-              sanitized = scrub(raw_log_path.read_text(encoding="utf-8", errors="replace"))
+          raw_text = raw_log_path.read_text(encoding="utf-8", errors="replace") if raw_log_path.is_file() else ""
+          if raw_text:
+              sanitized = scrub(raw_text)
               sys.stdout.write(sanitized)
-              if sanitized and not sanitized.endswith("\n"):
+              if not sanitized.endswith("\n"):
                   sys.stdout.write("\n")
+
+          expected = ("AvibeRealGateUITests.HealthRecordingSetupUITests", "testRecordingSetup")
+          started_tests = re.findall(r"(?m)^\s*Test Case '-\[([A-Za-z0-9_.]+)\s+([A-Za-z0-9_]+)\]' started\.?\s*$", raw_text)
+          passed_tests = re.findall(r"(?m)^\s*Test Case '-\[([A-Za-z0-9_.]+)\s+([A-Za-z0-9_]+)\]' passed\b.*$", raw_text)
+          executed = [
+              (int(n), int(f))
+              for n, f in re.findall(r"(?m)^\s*Executed (\d+) tests?, (?:with \d+ skipped, )?with (\d+) failures?\b", raw_text)
+          ]
+          executed_count = executed[-1][0] if executed else 0
+          ran_names = " ".join(f"{cls}.{meth}" for cls, meth in started_tests) if started_tests else "none"
+          print(f"[health-recording] phase A tests: executed={executed_count} started={ran_names}")
+
+          ran_ok = (
+              started_tests == [expected]
+              and passed_tests == [expected]
+              and bool(executed)
+              and all(n == 1 and f == 0 for n, f in executed)
+          )
+          status = int(sys.argv[3]) if len(sys.argv) > 3 else 0
+          if not ran_ok:
+              if executed_count == 0 or not started_tests:
+                  print("[health-recording] phase A ran no test")
+              elif status == 0:
+                  print("[health-recording] phase A unexpected test execution")
+              if status == 0:
+                  raise SystemExit(1)
+          if status != 0:
+              raise SystemExit(status)
           PY
+          py_status=$?
+          set -e
+          if [ "$status" = 0 ] && [ "$py_status" != 0 ]; then
+            status="$py_status"
+          fi
 
           exit "$status"
 
@@ -449,7 +484,7 @@ jobs:
             -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
             -derivedDataPath "$RUNNER_TEMP/RealGateDerivedData" \
             -parallel-testing-enabled NO \
-            -only-testing:AvibeRealGateUITests/HealthRecordingUITests/testRecordedHealthFlow \
+            -only-testing:AvibeRealGateUITests/HealthRecordedFlowUITests \
             -resultBundlePath "$xcresult" \
             CODE_SIGN_IDENTITY="-" \
             CODE_SIGNING_REQUIRED=NO \
@@ -461,10 +496,8 @@ jobs:
             > "$raw_log" 2>&1 || status=$?
 
           stop_recorder
-          if [ "$status" != 0 ]; then
-            rm -f "$raw_video"
-          fi
 
+          set +e
           /usr/bin/python3 - "$raw_log" "$RUNNER_TEMP/health-recording-report.json" "$failure_dir" "$status" <<'PY'
           import json
           from pathlib import Path
@@ -478,6 +511,31 @@ jobs:
           # Only lines the test prints itself, and only in a closed alphabet (no "@").
           for line in re.findall(r"\[health-recording\] [A-Za-z0-9 :;=_.()-]+$", text, re.M):
               print(line)
+
+          expected = ("AvibeRealGateUITests.HealthRecordedFlowUITests", "testRecordedHealthFlow")
+          started_tests = re.findall(r"(?m)^\s*Test Case '-\[([A-Za-z0-9_.]+)\s+([A-Za-z0-9_]+)\]' started\.?\s*$", text)
+          passed_tests = re.findall(r"(?m)^\s*Test Case '-\[([A-Za-z0-9_.]+)\s+([A-Za-z0-9_]+)\]' passed\b.*$", text)
+          executed = [
+              (int(n), int(f))
+              for n, f in re.findall(r"(?m)^\s*Executed (\d+) tests?, (?:with \d+ skipped, )?with (\d+) failures?\b", text)
+          ]
+          executed_count = executed[-1][0] if executed else 0
+          ran_names = " ".join(f"{cls}.{meth}" for cls, meth in started_tests) if started_tests else "none"
+          print(f"[health-recording] phase B tests: executed={executed_count} started={ran_names}")
+
+          ran_ok = (
+              started_tests == [expected]
+              and passed_tests == [expected]
+              and bool(executed)
+              and all(n == 1 and f == 0 for n, f in executed)
+          )
+          if not ran_ok:
+              if executed_count == 0 or not started_tests:
+                  print("[health-recording] phase B ran no test")
+              elif status == 0:
+                  print("[health-recording] phase B unexpected test execution")
+              if status == 0:
+                  status = 1
 
           # The test prints its report between these markers (in tearDown, so also on failure).
           blocks = re.findall(r"HEALTH_RECORDING_TIMINGS_BEGIN\n(.*?)\nHEALTH_RECORDING_TIMINGS_END", text, re.S)
@@ -504,7 +562,16 @@ jobs:
           print(json.dumps(summary, sort_keys=True))
           if status != 0:
               (failure_dir / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")
+              raise SystemExit(status)
           PY
+          py_status=$?
+          set -e
+          if [ "$status" = 0 ] && [ "$py_status" != 0 ]; then
+            status="$py_status"
+          fi
+          if [ "$status" != 0 ]; then
+            rm -f "$raw_video"
+          fi
 
           exit "$status"
 

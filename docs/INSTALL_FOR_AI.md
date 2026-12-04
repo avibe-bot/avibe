@@ -37,7 +37,9 @@ curl -fsSL https://avibe.bot/install.sh | bash
 
 Open source — view the [script on GitHub](https://github.com/avibe-bot/avibe/blob/master/install.sh). The short URL is a 307 redirect to that file.
 
-Windows PowerShell:
+Windows (recommended): point the user to the Desktop App download at [avibe.bot](https://avibe.bot/#download) (direct Windows x64 installer: [Avibe_x86_64-pc-windows-msvc.exe](https://dl.avibe.bot/latest/Avibe_x86_64-pc-windows-msvc.exe)).
+
+Windows from the command line (PowerShell, if the user prefers a command-line install):
 
 ```powershell
 irm https://avibe.bot/install.ps1 | iex

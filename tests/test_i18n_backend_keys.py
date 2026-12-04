@@ -411,3 +411,26 @@ def test_the_command_fires_refusal_sentences_resolve_in_every_language() -> None
             f"{key} was added to zh.json as the English string; a Chinese install would "
             "read a mixed-language failure"
         )
+
+
+@pytest.mark.parametrize(
+    ("language", "expected"),
+    [
+        (
+            "en",
+            "This Avibe was installed with pip, which cannot update itself on Windows. "
+            "On Windows, use the Avibe desktop app: https://example.invalid/download",
+        ),
+        (
+            "zh",
+            "这个 Avibe 是用 pip 安装的，在 Windows 上无法自己更新。"
+            "在 Windows 上请使用 Avibe 桌面端：https://example.invalid/download",
+        ),
+    ],
+)
+def test_windows_pip_install_copy_matches_product_language(
+    language: str,
+    expected: str,
+) -> None:
+    sample_url = "https://example.invalid/download"
+    assert t("update.windowsPipInstall", language, downloadUrl=sample_url) == expected

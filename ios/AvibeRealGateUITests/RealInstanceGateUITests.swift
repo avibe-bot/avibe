@@ -76,8 +76,9 @@ final class RealInstanceGateUITests: RealGateUITestCase {
     }
 }
 
-/// Shared stages and drivers for the `AvibeRealGateUITests` target (the real-instance gate and
-/// `HealthRecordingUITests`). It declares no test methods, so it runs nothing by itself.
+/// Shared stages and drivers for the `AvibeRealGateUITests` target (the real-instance gate,
+/// `HealthRecordingSetupUITests`, and `HealthRecordedFlowUITests`). It declares no test methods,
+/// so it runs nothing by itself.
 class RealGateUITestCase: XCTestCase {
     let avibeBundleID = "bot.avibe.ios"
     private let seedHelperBundleID = "bot.avibe.ios.health-seed-helper"

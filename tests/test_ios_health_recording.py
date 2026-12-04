@@ -127,7 +127,8 @@ def test_secrets_reach_only_phase_a_which_uploads_nothing():
     assert phase_a["env"]["TEST_RUNNER_GATE_EMAIL"] == "${{ secrets.AVIBE_CI_PAIRING_EMAIL }}"
     assert phase_a["env"]["TEST_RUNNER_GATE_PASSWORD"] == "${{ secrets.AVIBE_CI_PAIRING_PASSWORD }}"
     run = phase_a["run"]
-    assert "-only-testing:AvibeRealGateUITests/HealthRecordingUITests/testRecordingSetup" in run
+    assert "-only-testing:AvibeRealGateUITests/HealthRecordingSetupUITests" in run
+    assert "-only-testing:AvibeRealGateUITests/HealthRecordingSetupUITests/" not in run
     assert "test-without-building" in run and "build-for-testing" not in run
     assert not re.search(r"(?m)^\s*xcrun\b", run)
     assert "ios/scripts/" not in run and "npm " not in run
@@ -136,7 +137,10 @@ def test_secrets_reach_only_phase_a_which_uploads_nothing():
 
     phase_b = _step(PHASE_B)
     assert set(phase_b["env"]) == {"TEST_RUNNER_GATE_INSTANCE_URL"}
-    assert "-only-testing:AvibeRealGateUITests/HealthRecordingUITests/testRecordedHealthFlow" in phase_b["run"]
+    assert "-only-testing:AvibeRealGateUITests/HealthRecordedFlowUITests" in phase_b["run"]
+    assert "-only-testing:AvibeRealGateUITests/HealthRecordedFlowUITests/" not in phase_b["run"]
+    # Phase B must delete the raw video after the zero-test checker can turn exit 0 into failure.
+    assert phase_b["run"].index('py_status=$?') < phase_b["run"].rindex('rm -f "$raw_video"')
 
     for step in job["steps"]:
         if step.get("uses", "").startswith("actions/upload-artifact@"):
@@ -206,6 +210,32 @@ def test_phase_b_runs_on_a_private_simulator_and_the_recorder_can_end_on_sigint(
     assert 'echo "RECORDER_KILLED=1" >> "$GITHUB_ENV"' in phase_b
 
 
+def _xcodebuild_log(cls: str, method: str, *, executed: int = 1, failures: int = 0, passed: bool = True, extra: list[tuple[str, str]] | None = None) -> str:
+    """Realistic xcodebuild test-without-building log lines for the given test case(s)."""
+    lines = [
+        "Test Suite 'Selected tests' started at 2026-12-04 17:14:36.916.",
+        "Test Suite 'AvibeRealGateUITests.xctest' started at 2026-12-04 17:14:36.922.",
+    ]
+    cases = ([] if executed == 0 else [(cls, method)]) + list(extra or [])
+    for c, m in cases:
+        lines.append(f"Test Suite '{c}' started at 2026-12-04 17:14:36.922.")
+        lines.append(f"Test Case '-[AvibeRealGateUITests.{c} {m}]' started.")
+        if passed:
+            lines.append(f"Test Case '-[AvibeRealGateUITests.{c} {m}]' passed (12.345 seconds).")
+        else:
+            lines.append(f"Test Case '-[AvibeRealGateUITests.{c} {m}]' failed (12.345 seconds).")
+    word = "test" if executed == 1 else "tests"
+    fail_word = "failure" if failures == 1 else "failures"
+    summary = f"\t Executed {executed} {word}, with {failures} {fail_word} (0 unexpected) in 12.345 (12.346) seconds"
+    lines.extend([
+        "Test Suite 'AvibeRealGateUITests.xctest' passed at 2026-12-04 17:14:49.267.",
+        summary,
+        "Test Suite 'Selected tests' passed at 2026-12-04 17:14:49.268.",
+        summary,
+    ])
+    return "\n".join(lines) + "\n"
+
+
 def test_secret_names_appear_in_phase_a_shell_only_in_the_presence_check_and_its_log_is_redacted():
     run = _step(PHASE_A)["run"]
     shell = re.sub(r"<<'PY'\n.*?\nPY\n", "<<'PY'\nPY\n", run, flags=re.S)
@@ -220,18 +250,20 @@ def test_secret_names_appear_in_phase_a_shell_only_in_the_presence_check_and_its
     log = Path(os.environ.get("TMPDIR", "/tmp")) / f"phase-a-{os.getpid()}.log"
     log.write_text(
         f"t = 1s Type '{email}' into TextField\nTyping \"{password}\" into SecureTextField\n"
-        f"No matches found for {email.upper()} and {password}\n",
+        f"No matches found for {email.upper()} and {password}\n"
+        + _xcodebuild_log("HealthRecordingSetupUITests", "testRecordingSetup"),
         encoding="utf-8",
     )
     hashes = log.with_suffix(".hashes.json")
     try:
         result = subprocess.run(
-            [sys.executable, "-", str(log), str(hashes)], input=_python(PHASE_A), capture_output=True, text=True,
+            [sys.executable, "-", str(log), str(hashes), "0"], input=_python(PHASE_A), capture_output=True, text=True,
             env={**os.environ, "TEST_RUNNER_GATE_EMAIL": f" {email.upper()} ", "TEST_RUNNER_GATE_PASSWORD": password},
         )
         assert result.returncode == 0, result.stderr
         assert email.lower() not in result.stdout.lower() and password not in result.stdout
         assert result.stdout.count("[REDACTED") >= 4
+        assert "[health-recording] phase A tests: executed=1 started=AvibeRealGateUITests.HealthRecordingSetupUITests.testRecordingSetup" in result.stdout
         # The OCR layer's salted hashes; mode 600, no plaintext.
         assert hashes.stat().st_mode & 0o777 == 0o600
         stored = hashes.read_text(encoding="utf-8")
@@ -425,18 +457,18 @@ def test_phase_b_never_prints_or_uploads_its_log_and_writes_a_whitelist_summary(
         {"step": "01-open-runtime", "startEpoch": 1.0, "seconds": 4.2, "ok": True},
         {"step": "07-open-this-iphone", "startEpoch": 9.0, "ok": False, "note": email},
     ], "screen": [400, 800], "samples": [{"t": 1.0, "rects": [RECT]}]}
-    raw_log = tmp_path / "raw.log"
-    raw_log.write_text(
+    base_log = (
         "t = 1s Type 'Connect my Apple Health.' into TextView\n"
         f"No matches found for Button from input {{( StaticText, label: '{email}', StaticText, label: 'You slept 7 hours' )}}\n"
         "[health-recording] agent reply matched=true\n"
         f"[health-recording] leaked {email}\n"
         "Phase B (devices): the row marked 'This device' was not hittable within 60s\n"
-        f"HEALTH_RECORDING_TIMINGS_BEGIN\n{json.dumps(report)}\nHEALTH_RECORDING_TIMINGS_END\n",
-        encoding="utf-8",
+        f"HEALTH_RECORDING_TIMINGS_BEGIN\n{json.dumps(report)}\nHEALTH_RECORDING_TIMINGS_END\n"
     )
 
-    def run(status: str, case: str):
+    def run(status: str, case: str, *, log_text: str):
+        raw_log = tmp_path / f"{case}-raw.log"
+        raw_log.write_text(log_text, encoding="utf-8")
         failure_dir = tmp_path / case
         failure_dir.mkdir()
         report_path = tmp_path / f"{case}-report.json"
@@ -444,13 +476,19 @@ def test_phase_b_never_prints_or_uploads_its_log_and_writes_a_whitelist_summary(
             [sys.executable, "-", str(raw_log), str(report_path), str(failure_dir), status],
             input=_python(PHASE_B), capture_output=True, text=True,
         )
-        assert result.returncode == 0, result.stderr
-        return result.stdout, failure_dir, report_path
+        return result, failure_dir, report_path
 
-    stdout, failure_dir, report_path = run("65", "failed")
+    result, failure_dir, report_path = run(
+        "65", "failed",
+        log_text=base_log + _xcodebuild_log("HealthRecordedFlowUITests", "testRecordedHealthFlow", executed=1, failures=1, passed=False),
+    )
+    assert result.returncode == 65
+    stdout = result.stdout
     for leaked in (email, "slept", "Type '"):
         assert leaked not in stdout
     assert "[health-recording] agent reply matched=true" in stdout
+    assert "[health-recording] phase B tests: executed=1 started=AvibeRealGateUITests.HealthRecordedFlowUITests.testRecordedHealthFlow" in stdout
+    assert "phase B ran no test" not in stdout
     assert not report_path.exists()
     assert [p.name for p in failure_dir.iterdir()] == ["summary.json"]
     summary = json.loads((failure_dir / "summary.json").read_text(encoding="utf-8"))
@@ -459,18 +497,68 @@ def test_phase_b_never_prints_or_uploads_its_log_and_writes_a_whitelist_summary(
         {"step": "07-open-this-iphone", "seconds": None, "ok": False},
     ]}
 
-    stdout, failure_dir, report_path = run("0", "passed")
-    assert email not in stdout
+    result, failure_dir, report_path = run(
+        "0", "passed",
+        log_text=base_log + _xcodebuild_log("HealthRecordedFlowUITests", "testRecordedHealthFlow"),
+    )
+    assert result.returncode == 0, result.stderr
+    assert email not in result.stdout
+    assert "[health-recording] phase B tests: executed=1 started=AvibeRealGateUITests.HealthRecordedFlowUITests.testRecordedHealthFlow" in result.stdout
     assert list(failure_dir.iterdir()) == []
     assert json.loads(report_path.read_text(encoding="utf-8"))["samples"] == report["samples"]
+
+
+def test_zero_test_guard_fails_closed_for_both_phases(tmp_path):
+    phase_a_cases = {
+        "zero-tests": (_xcodebuild_log("HealthRecordingSetupUITests", "testRecordingSetup", executed=0), "phase A ran no test", "executed=0 started=none"),
+        "two-tests": (_xcodebuild_log("HealthRecordingSetupUITests", "testRecordingSetup", executed=2, extra=[("HealthRecordingSetupUITests", "testExtra")]), "phase A unexpected test execution", "executed=2"),
+        "wrong-class": (_xcodebuild_log("RealInstanceGateUITests", "testRealInstanceAlarmAndHealthGate", executed=1), "phase A unexpected test execution", "RealInstanceGateUITests.testRealInstanceAlarmAndHealthGate"),
+        "not-passed": (_xcodebuild_log("HealthRecordingSetupUITests", "testRecordingSetup", executed=1, failures=0, passed=False), "phase A unexpected test execution", "executed=1"),
+    }
+    for name, (log_text, error_line, count_line) in phase_a_cases.items():
+        log = tmp_path / f"a-{name}.log"
+        hashes = tmp_path / f"a-{name}.json"
+        log.write_text(log_text, encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, "-", str(log), str(hashes), "0"], input=_python(PHASE_A), capture_output=True, text=True,
+            env={**os.environ, "TEST_RUNNER_GATE_EMAIL": "ci@example.test", "TEST_RUNNER_GATE_PASSWORD": "secret"},
+        )
+        assert result.returncode != 0, name
+        assert error_line in result.stdout, (name, result.stdout)
+        assert count_line in result.stdout, (name, result.stdout)
+        assert "@" not in result.stdout, (name, result.stdout)
+
+    phase_b_cases = {
+        "zero-tests": (_xcodebuild_log("HealthRecordedFlowUITests", "testRecordedHealthFlow", executed=0), "phase B ran no test", "executed=0 started=none"),
+        "two-tests": (_xcodebuild_log("HealthRecordedFlowUITests", "testRecordedHealthFlow", executed=2, extra=[("HealthRecordedFlowUITests", "testExtra")]), "phase B unexpected test execution", "executed=2"),
+        "wrong-class": (_xcodebuild_log("RealInstanceGateUITests", "testRealInstanceAlarmAndHealthGate", executed=1), "phase B unexpected test execution", "RealInstanceGateUITests.testRealInstanceAlarmAndHealthGate"),
+        "not-passed": (_xcodebuild_log("HealthRecordedFlowUITests", "testRecordedHealthFlow", executed=1, failures=0, passed=False), "phase B unexpected test execution", "executed=1"),
+    }
+    for name, (log_text, error_line, count_line) in phase_b_cases.items():
+        log = tmp_path / f"b-{name}.log"
+        report_path = tmp_path / f"b-{name}-report.json"
+        failure_dir = tmp_path / f"b-{name}-failure"
+        failure_dir.mkdir()
+        log.write_text(log_text, encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, "-", str(log), str(report_path), str(failure_dir), "0"],
+            input=_python(PHASE_B), capture_output=True, text=True,
+        )
+        assert result.returncode != 0, name
+        assert error_line in result.stdout, (name, result.stdout)
+        assert count_line in result.stdout, (name, result.stdout)
+        assert "@" not in result.stdout, (name, result.stdout)
+        assert not report_path.exists(), name
+        summary = json.loads((failure_dir / "summary.json").read_text(encoding="utf-8"))
+        assert summary["exitCode"] == 1, (name, summary)
 
 
 def _hashes(tmp_path: Path, address: str) -> Path:
     """The hash file exactly as phase A writes it."""
     log, hashes = tmp_path / "setup.log", tmp_path / f"hashes-{len(list(tmp_path.iterdir()))}.json"
-    log.write_text("", encoding="utf-8")
+    log.write_text(_xcodebuild_log("HealthRecordingSetupUITests", "testRecordingSetup"), encoding="utf-8")
     result = subprocess.run(
-        [sys.executable, "-", str(log), str(hashes)], input=_python(PHASE_A), capture_output=True, text=True,
+        [sys.executable, "-", str(log), str(hashes), "0"], input=_python(PHASE_A), capture_output=True, text=True,
         env={**os.environ, "TEST_RUNNER_GATE_EMAIL": address, "TEST_RUNNER_GATE_PASSWORD": "x"},
     )
     assert result.returncode == 0, result.stderr
@@ -528,7 +616,10 @@ def test_ocr_matcher_leaves_the_product_domain_to_the_masks(tmp_path):
 
 def test_recording_test_takes_no_screenshots_and_is_only_in_the_gate_target():
     text = RECORDING_TEST.read_text(encoding="utf-8")
-    assert "override var capturesScreenshots: Bool { false }" in text
+    assert "final class HealthRecordingSetupUITests: RealGateUITestCase" in text
+    assert "final class HealthRecordedFlowUITests: RealGateUITestCase" in text
+    assert "class HealthRecordingUITests" not in text
+    assert text.count("override var capturesScreenshots: Bool { false }") == 2
     for forbidden in ("attachScreenshot(", "XCUIScreen", "debugDescription", "attachText(", "UIPasteboard"):
         assert forbidden not in text, forbidden
     # Phase B samples the screen and reports where an "@" is, never what it says.

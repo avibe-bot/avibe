@@ -37,7 +37,9 @@ curl -fsSL https://avibe.bot/install.sh | bash
 
 开源脚本，源码在 [GitHub](https://github.com/avibe-bot/avibe/blob/master/install.sh) 上；该短链只是到这个文件的 307 重定向。
 
-Windows PowerShell：
+Windows（推荐）：让用户从 [avibe.bot](https://avibe.bot/?lang=zh#download) 下载桌面 App（Windows x64 直链：[Avibe_x86_64-pc-windows-msvc.exe](https://dl.avibe.bot/latest/Avibe_x86_64-pc-windows-msvc.exe)）。
+
+在 Windows 上用命令行（PowerShell，仅当用户想用命令行安装时）：
 
 ```powershell
 irm https://avibe.bot/install.ps1 | iex

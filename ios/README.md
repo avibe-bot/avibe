@@ -1668,7 +1668,7 @@ iOS XCTest runs live in two physically separated manual 4-shard workflows
 (`workflow_dispatch` only from `master` with an explicit 40-hex `source_sha`):
 
 - `.github/workflows/ios-gate.yml` (`name: ios-gate`, `run-name: ios-gate rc <source_sha>`):
-  RC-only trusted candidate proof (currently 304 exact IDs: 8 `MAIN_PATH` + 296
+  RC-only trusted candidate proof (currently 305 exact IDs: 8 `MAIN_PATH` + 297
   `BOUNDARY_CONFIRMED` from `ios/ci/rc-candidate-set.tsv`, pinned by
   `rc_set_sha256`, with 19 dormant methods (18 `shipsV1` ones now in the set) guarded by `ios/ci/dormant-feature-rc.tsv`
   for `DeviceChannelRelease.shipsV1` and `TurnActivityCoordinator.shipsLockScreenProgress`)
@@ -1684,7 +1684,10 @@ Two more dispatch-only workflows (from `master`, exact master-ancestor
 seeded Health day, using `ios/AvibeRealGateUITests`:
 `.github/workflows/ios-real-instance-gate.yml` (the alarm and Health gate) and
 `.github/workflows/ios-health-recording.yml`, which records the Apple Health
-flow for the App Review notes. Its phase A signs in unrecorded and uploads
+flow for the App Review notes. Each phase selects its own test class
+(`HealthRecordingSetupUITests` for phase A, `HealthRecordedFlowUITests` for
+phase B) and fails closed if the expected test does not run and pass (zero-test
+runs never pass). Its phase A signs in unrecorded and uploads
 nothing; phase B, recorded with `simctl io recordVideo` on a private
 simulator and run without credentials, asks the Main Bot to connect Health,
 allows both sheets, asks about sleep and steps, and clears the Health data in
