@@ -597,9 +597,11 @@ describe('VaultApprovalCard protected access approval', () => {
     { label: /^30 min$/, duration: 1800 },
     { label: /^1 hour$/, duration: 3600 },
   ])('issues the contexts for $duration when it is picked', async ({ label, duration }) => {
-    api.getVaultSettings.mockResolvedValue({ ok: true, settings: { last_grant_ttl: duration === 300 ? 1800 : 300 } });
+    const remembered = duration === 300 ? 1800 : 300;
+    api.getVaultSettings.mockResolvedValue({ ok: true, settings: { last_grant_ttl: remembered } });
     render(card());
-    await vi.waitFor(() => expect(api.createVaultAgentBindingsBatch).toHaveBeenCalled());
+    // Let the remembered choice seed the card first, so the pick is a real change from it.
+    await vi.waitFor(() => expect(screen.getByRole('radio', { name: remembered === 300 ? '5 min' : '30 min' }).getAttribute('aria-checked')).toBe('true'));
     fireEvent.click(await screen.findByRole('radio', { name: label }));
     await vi.waitFor(() =>
       expect(api.createVaultAgentBindingsBatch).toHaveBeenLastCalledWith({ request_id: 'vrq_access', grant_duration: duration }),
@@ -612,8 +614,11 @@ describe('VaultApprovalCard protected access approval', () => {
     { remembered: 3600, checked: '1 hour' },
     { remembered: 'one-time', checked: 'One-time' },
   ])('seeds the card with $checked from a remembered $remembered', async ({ remembered, checked }) => {
-    api.getVaultSettings.mockResolvedValue({ ok: true, settings: { last_grant_ttl: remembered } });
+    const read = Promise.resolve({ ok: true, settings: { last_grant_ttl: remembered } });
+    api.getVaultSettings.mockReturnValue(read);
     render(card());
+    // The remembered read has been consumed before the card is judged, so 5 min is not just the default.
+    await read;
     await vi.waitFor(() => expect(screen.getByRole('radio', { name: checked }).getAttribute('aria-checked')).toBe('true'));
     expect(screen.getAllByRole('radio').filter((radio) => radio.getAttribute('aria-checked') === 'true')).toHaveLength(1);
   });
