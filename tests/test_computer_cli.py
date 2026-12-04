@@ -1006,6 +1006,21 @@ def test_turn_end_does_not_cancel_session_keyed_computer_use_request() -> None:
         "Computer Use cannot control the Dock. To remove an icon, drag it out of the Dock manually.",
         "电脑操作无法控制程序坞。若要移除图标，请手动将它拖出程序坞。",
     ),
+    (
+        "system_menu_unsupported",
+        "Computer Use can't use this system menu through an app window. Select it manually.",
+        "电脑操作无法通过 App 窗口使用这个系统菜单。请手动选择。",
+    ),
+    (
+        "menu_source_unproven",
+        "Could not confirm this menu's source and target. Select the menu item manually.",
+        "无法确认这个菜单的来源和操作范围。请手动选择。",
+    ),
+    (
+        "menu_context_changed",
+        "The menu or focused window has changed. Observe the target window again, then reopen the menu.",
+        "菜单或当前窗口已改变。请重新查看目标窗口，再打开菜单。",
+    ),
 ])
 def test_ownership_refusal_has_actionable_localized_guidance(code, english, chinese):
     """CU-TRANSPORT-01: stable codes select approved guidance, never driver prose."""

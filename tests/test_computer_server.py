@@ -25,6 +25,7 @@ from core.computer_server import (
 from core.private_fs import make_private_file, windows_security
 from core.computer_use import (
     COMPUTER_USE_TOOL_NAMES,
+    COMPUTER_USE_MACOS_TOOL_NAMES,
     ComputerUseState,
     ComputerUseStatus,
     ToolSnapshot,
@@ -39,6 +40,12 @@ def _snapshot() -> dict[str, Any]:
 _RELEASED_SNAPSHOT_WITHOUT_ACTIVATION = Path(
     "tests/fixtures/computer_use/released-tools-v0.31.0-28.json"
 )
+
+
+@pytest.fixture
+def macos_menu_host(monkeypatch):
+    """Exercise Mac-only admission portably without touching the real desktop."""
+    monkeypatch.setattr("core.computer_server._windows_host", lambda: False)
 
 
 def _state(
@@ -493,21 +500,56 @@ for line in sys.stdin:
 
 def test_advertised_surface_requires_session_and_drops_output_schema(
     tmp_path: Path,
+    monkeypatch,
 ) -> None:
     """Schema-driven clients must identify every call, including list_sessions."""
 
+    monkeypatch.setattr("core.computer_server._windows_host", lambda: False)
     state_path, state = _state(tmp_path)
     server = ComputerUseServer(
         state_path=state_path,
         status_reader=lambda: ComputerUseStatus("ready", None, state),
         upstream_factory=lambda _state: None,  # type: ignore[arg-type]
     )
-    assert len(server.tools) == 29
-    assert {tool["name"] for tool in server.tools} == set(COMPUTER_USE_TOOL_NAMES)
+    assert len(server.tools) == 30
+    assert {tool["name"] for tool in server.tools} == set(COMPUTER_USE_MACOS_TOOL_NAMES)
     for tool in server.tools:
         assert "session" in tool["inputSchema"]["required"]
         assert tool["inputSchema"]["properties"]["session"]["minLength"] == 1
         assert "outputSchema" not in tool
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("snapshot_source, windows, count", [
+    (Path("tests/fixtures/computer_use/released-tools-v0.31.0-28.json"), False, 28),
+    (Path("tests/fixtures/computer_use/released-tools-v0.31.0-29.json"), False, 29),
+    (Path("tests/fixtures/computer_use/delivered-tools-v0.31.0-29.json"), False, 29),
+    (Path("desktop/cua-driver/tools-windows-v0.31.0.json"), True, 29),
+    (Path("desktop/cua-driver/tools-v0.31.0.json"), True, 29),
+])
+async def test_legacy_and_windows_snapshots_never_forward_menu(
+    tmp_path, monkeypatch, snapshot_source, windows, count,
+):
+    monkeypatch.setattr("core.computer_server._windows_host", lambda: windows)
+    state_path, state = _state(tmp_path, snapshot_source=snapshot_source)
+    upstream = FakeUpstream()
+    server = ComputerUseServer(
+        state_path=state_path,
+        status_reader=lambda: ComputerUseStatus("ready", None, state),
+        upstream_factory=lambda _state: asyncio.sleep(0, result=upstream),
+    )
+    expected = set(COMPUTER_USE_TOOL_NAMES)
+    if count == 28:
+        expected.remove("bring_to_front")
+    assert {tool["name"] for tool in server.tools} == expected
+    for tool in ("invoke_menu", "unreviewed_upstream_tool"):
+        result = await server.call_tool(
+            tool, {"session": "ses-menu", "pid": 41, "window_id": 9, "path": ["File"]},
+        )
+        assert result["structuredContent"] == {
+            "code": "unknown_tool", "dispatched": False, "params": {"tool": tool},
+        }
+    assert upstream.calls == []
 
 
 def test_snapshot_loader_rejects_changed_or_unapproved_bytes(tmp_path: Path) -> None:
@@ -956,9 +998,12 @@ def _window_handle_server(
 async def test_window_handle_calls_never_scan_applications(
     tmp_path: Path,
     tool: str,
+    monkeypatch,
 ) -> None:
     """A current window handle costs at most one pid-scoped window lookup."""
 
+    if tool == "invoke_menu":
+        monkeypatch.setattr("core.computer_server._windows_host", lambda: False)
     server, upstream = _window_handle_server(tmp_path)
     observed = await server.call_tool(
         "get_window_state",
@@ -1705,8 +1750,15 @@ async def test_driver_idle_retired_session_is_started_again_once(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tool, action", [
+    ("click", {"x": 1, "y": 2}),
+    ("invoke_menu", {"path": ["File", "Save…"]}),
+])
 async def test_driver_retired_session_drops_observations_before_input(
     tmp_path: Path,
+    macos_menu_host,
+    tool,
+    action,
 ) -> None:
     """The driver retires the ended episode's tokens, so input must re-observe."""
 
@@ -1719,11 +1771,11 @@ async def test_driver_retired_session_drops_observations_before_input(
     )
     target = {"session": "ses-a", "pid": 7, "window_id": 9}
     await server.call_tool("get_window_state", target)
-    before = await server.call_tool("click", {**target, "x": 1, "y": 2})
+    before = await server.call_tool(tool, {**target, **action})
     upstream.expire_idle("ses-a")
-    refused = await server.call_tool("click", {**target, "x": 1, "y": 2})
+    refused = await server.call_tool(tool, {**target, **action})
     await server.call_tool("get_window_state", target)
-    after = await server.call_tool("click", {**target, "x": 1, "y": 2})
+    after = await server.call_tool(tool, {**target, **action})
 
     assert before.get("isError") is not True
     assert refused["structuredContent"]["code"] == "observe_first"
@@ -1733,11 +1785,11 @@ async def test_driver_retired_session_drops_observations_before_input(
     assert names == [
         "start_session",
         "get_window_state",
-        "click",
-        "click",
+        tool,
+        tool,
         "start_session",
         "get_window_state",
-        "click",
+        tool,
     ]
 
 
@@ -2757,8 +2809,15 @@ async def test_same_window_lock_waits_then_releases_to_the_next_session(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("waiting_tool, action", [
+    ("click", {"x": 3, "y": 4}),
+    ("invoke_menu", {"path": ["File", "Save…"]}),
+])
 async def test_target_lock_timeout_returns_target_busy_without_dispatch(
     tmp_path: Path,
+    macos_menu_host,
+    waiting_tool,
+    action,
 ) -> None:
     """A bounded lock wait returns a retryable, pre-dispatch error."""
 
@@ -2789,8 +2848,8 @@ async def test_target_lock_timeout_returns_target_busy_without_dispatch(
     # Bounded: without the target lock this click would block on the upstream.
     second = await asyncio.wait_for(
         server.call_tool(
-            "click",
-            {"session": "ses-b", "pid": 7, "window_id": 9, "x": 3, "y": 4},
+            waiting_tool,
+            {"session": "ses-b", "pid": 7, "window_id": 9, **action},
         ),
         timeout=5,
     )
@@ -2798,8 +2857,14 @@ async def test_target_lock_timeout_returns_target_busy_without_dispatch(
     assert payload["code"] == "target_busy"
     assert payload["dispatched"] is False
     assert sum(params["name"] == "click" for _method, params in upstream.calls) == 1
+    if waiting_tool == "invoke_menu":
+        assert not any(params["name"] == waiting_tool for _method, params in upstream.calls)
     upstream.block.set()
     assert not (await first).get("isError")
+    next_result = await server.call_tool(
+        waiting_tool, {"session": "ses-b", "pid": 7, "window_id": 9, **action},
+    )
+    assert not next_result.get("isError")
 
 
 @pytest.mark.asyncio
@@ -3216,7 +3281,8 @@ def test_ownership_refusal_preserves_driver_evidence(code, nested):
     assert json.loads(result["content"][0]["text"]) == payload
 
 
-def test_ownership_refusal_diagnostics_remain_redacted():
+@pytest.mark.parametrize("tool", ["click", "invoke_menu"])
+def test_ownership_refusal_diagnostics_remain_redacted(tool):
     result = _fold_tool_result({"result": {
         "isError": True,
         "structuredContent": {
@@ -3225,8 +3291,132 @@ def test_ownership_refusal_diagnostics_remain_redacted():
                 "reason": "api_key=supersecretvalue123456\nAX lookup failed",
                 "diagnostics": {"errors": ["api_key=supersecretvalue123456"]},
             },
+            "execution": {"native_error": "api_key=supersecretvalue123456"},
+            "restoration": {"errors": ["api_key=supersecretvalue123456"]},
+            "params": {"diagnostics": {"error": "api_key=supersecretvalue123456"}} if tool == "invoke_menu" else {},
         },
-    }})
+    }}, tool_name=tool)
     serialized = json.dumps(result)
     assert "supersecretvalue123456" not in serialized
     assert "[redacted]" in serialized
+    payload = result["structuredContent"]
+    if tool == "invoke_menu":
+        assert "[redacted]" in payload["params"]["execution"]["native_error"]
+        assert "[redacted]" in payload["params"]["restoration"]["errors"][0]
+        assert "[redacted]" in payload["params"]["diagnostics"]["error"]
+        assert "dispatched" not in payload
+        assert "effect" not in payload["params"]
+
+
+@pytest.mark.asyncio
+async def test_invoke_menu_requires_exact_observed_window_in_this_session(tmp_path, macos_menu_host):
+    """The new command must enter the existing observation and session owner."""
+    server, upstream = _window_handle_server(tmp_path)
+    arguments = {"session": "ses-menu", "pid": 41, "window_id": 9, "path": ["File", "Save…"]}
+    missing_session = await server.call_tool("invoke_menu", {**arguments, "session": ""})
+    assert missing_session["structuredContent"]["code"] == "session_required"
+    invalid_window = await server.call_tool("invoke_menu", {**arguments, "window_id": 0})
+    assert invalid_window["structuredContent"]["code"] == "window_target_required"
+    assert invalid_window["structuredContent"]["dispatched"] is False
+    assert upstream.calls == []
+    first = await server.call_tool("invoke_menu", arguments, handle_descriptor=_MAIL_WINDOW_DESCRIPTOR)
+    assert first["structuredContent"]["code"] == "observe_first"
+    assert first["structuredContent"]["dispatched"] is False
+    for observation in (
+        {"session": "another-session", "pid": 41, "window_id": 9},
+        {"session": "ses-menu", "pid": 41, "window_id": 10},
+        {"session": "ses-menu", "pid": 42, "window_id": 9},
+    ):
+        await server.call_tool("get_window_state", observation)
+        result = await server.call_tool("invoke_menu", arguments)
+        assert result["structuredContent"]["code"] == "observe_first"
+    assert not any(p["name"] == "invoke_menu" for _, p in upstream.calls)
+    await server.call_tool("get_window_state", {"session": "ses-menu", "pid": 41, "window_id": 9})
+    result = await server.call_tool("invoke_menu", arguments, handle_descriptor=_MAIL_WINDOW_DESCRIPTOR)
+    assert not result.get("isError"), result
+    assert [p["arguments"] for _, p in upstream.calls if p["name"] == "invoke_menu"] == [arguments]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed_target", [{"pid": 42}, {"window_id": 10}])
+async def test_invoke_menu_descriptor_mismatch_is_rejected_before_io(tmp_path, macos_menu_host, changed_target):
+    server, upstream = _window_handle_server(tmp_path)
+    result = await server.call_tool(
+        "invoke_menu",
+        {"session": "ses-menu", "pid": 41, "window_id": 9, "path": ["File"], **changed_target},
+        handle_descriptor=_MAIL_WINDOW_DESCRIPTOR,
+    )
+    assert result["structuredContent"]["code"] == "invalid_computer_script_descriptor"
+    assert result["structuredContent"]["dispatched"] is False
+    assert upstream.calls == []
+
+
+@pytest.mark.asyncio
+async def test_invoke_menu_closed_handle_is_checked_before_command(tmp_path, macos_menu_host):
+    server, upstream = _window_handle_server(tmp_path)
+    arguments = {"session": "ses-menu", "pid": 41, "window_id": 9}
+    await server.call_tool("get_window_state", arguments, handle_descriptor=_MAIL_WINDOW_DESCRIPTOR)
+    upstream.window_open = False
+    upstream.calls.clear()
+    result = await server.call_tool(
+        "invoke_menu", {**arguments, "path": ["File", "Save…"]},
+        handle_descriptor=_MAIL_WINDOW_DESCRIPTOR,
+    )
+    assert result["structuredContent"]["code"] == "stale_window_handle"
+    assert result["structuredContent"]["dispatched"] is False
+    assert [p["name"] for _, p in upstream.calls] == ["list_windows"]
+
+
+@pytest.mark.parametrize("arguments", [
+    {"path": ["File"]},
+    {"pid": 41, "path": ["File"]},
+    {"window_id": 9, "path": ["File"]},
+    {"pid": 41, "window_id": 0, "path": ["File"]},
+    {"element_token": "s1:2", "path": ["File"]},
+    {"target": {"kind": "window", "pid": 41, "window_id": 9}, "path": ["File"]},
+    {"pid": 41, "window_id": 9, "element_token": "another-window-token", "path": ["File"]},
+    {"pid": 41, "window_id": 9, "target": {"kind": "window", "pid": 42, "window_id": 10}, "path": ["File"]},
+])
+def test_invoke_menu_cannot_substitute_token_or_nested_target_for_exact_input(arguments):
+    with pytest.raises(ComputerServerError, match="pid and window_id"):
+        _validate_input("invoke_menu", arguments)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("dispatched", [None, False])
+def test_invoke_menu_folding_preserves_level_choices_execution_and_restoration(nested, dispatched):
+    diagnostics = {
+        "reason": "path_not_found", "failing_depth": 1, "available_titles": ["Open…", "Save…"],
+        "list_complete": False, "native_error": "AX error -25200",
+    }
+    refusal = {"code": "menu_path_unavailable", "message": "native failure"}
+    execution = {
+        "preparation_attempts": 1, "navigation_attempts": 1, "navigation_accepted": 1,
+        "final_command_attempts": 0, "final_command_accepted": 0,
+    }
+    restoration = {
+        "prior_pid": 50, "prior_window_id": 12, "exact_window_attempted": True,
+        "exact_window_ready": False, "exact_window_error": "AX restore failed",
+        "app_activation_attempted": True, "app_activation_accepted": False, "app_activation_error": None,
+    }
+    envelope = {
+        "status": "refused", "execution": execution,
+        "restoration": restoration, "diagnostics": diagnostics,
+    }
+    envelope.update({"refusal": refusal} if nested else refusal)
+    if dispatched is False:
+        envelope["dispatched"] = False
+    result = _fold_tool_result({"result": {
+        "isError": True, "structuredContent": envelope, "content": [],
+    }}, tool_name="invoke_menu")
+    payload = result["structuredContent"]
+    assert payload["code"] == "menu_path_unavailable"
+    assert payload["detail"] == "native failure"
+    params = payload["params"]
+    assert params["execution"] == execution
+    assert params["restoration"] == restoration
+    assert params["status"] == "refused"
+    assert "effect" not in params
+    assert params["diagnostics"] == diagnostics
+    assert ("dispatched" in payload) is (dispatched is False)
+    assert json.loads(result["content"][0]["text"]) == payload

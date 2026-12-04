@@ -1,5 +1,590 @@
+diff --git a/libs/cua-driver/rust/crates/cua-driver-core/src/authorization.rs b/libs/cua-driver/rust/crates/cua-driver-core/src/authorization.rs
+index b0902a060567172480cedf99f00ac2833df09713..67be045c1b28cb2ca73f14858ad5a29f06352762 100644
+--- a/libs/cua-driver/rust/crates/cua-driver-core/src/authorization.rs
++++ b/libs/cua-driver/rust/crates/cua-driver-core/src/authorization.rs
+@@ -285,6 +285,8 @@ const DESKTOP_INPUT_OPERATIONS: &[&str] = &[
+     "set_value",
+     "bring_to_front",
+     "set_window_frame",
++    #[cfg(target_os = "macos")]
++    "invoke_menu",
+ ];
+ const DESKTOP_INPUT_SCOPE_KEYS: &[&str] = &[
+     "daemon_generation",
+@@ -1199,7 +1201,7 @@ fn enforce_hard_invariants(
+             | "verify_state"
+             | "page"
+             | "browser_prepare"
+-    );
++    ) || (cfg!(target_os = "macos") && tool == "invoke_menu");
+     if process_targeting_tool
+         && args.get("pid").and_then(Value::as_i64) == Some(i64::from(std::process::id()))
+     {
+@@ -1559,9 +1561,93 @@ mod tests {
+     #[test]
+     fn native_menu_invocation_matches_local_gui_action_risk() {
+         let risk = advertised_risk_for("invoke_menu");
++        let expected_enforcement = if cfg!(target_os = "macos") {
++            RiskEnforcement::Active
++        } else {
++            RiskEnforcement::MetadataOnly
++        };
+         assert_eq!(risk.class, RiskClass::R1);
+-        assert_eq!(risk.enforcement, RiskEnforcement::MetadataOnly);
++        assert_eq!(risk.enforcement, expected_enforcement);
+         assert!(!risk.operation_sensitive);
++        assert_eq!(
++            classify_tool_call("invoke_menu", &serde_json::json!({})).enforcement,
++            expected_enforcement
++        );
++        let metadata = risk_metadata_json("invoke_menu");
++        assert_eq!(metadata["class"], "r1");
++        assert_eq!(metadata["enforcement"], expected_enforcement.as_str());
++        assert_eq!(metadata["operation_sensitive"], false);
++        if cfg!(target_os = "macos") {
++            assert_eq!(metadata, risk_metadata_json("click"));
++        }
++    }
++
++    #[test]
++    fn native_menu_adds_only_macos_desktop_input_membership() {
++        let legacy_operations = [
++            "click",
++            "double_click",
++            "right_click",
++            "drag",
++            "scroll",
++            "move_cursor",
++            "mouse_button_down",
++            "mouse_button_up",
++            "mouse_drag",
++            "parallel_mouse_drag",
++            "replay_trajectory",
++            "type_text",
++            "type_text_chars",
++            "press_key",
++            "hotkey",
++            "set_value",
++            "bring_to_front",
++            "set_window_frame",
++        ];
++        assert_eq!(
++            DESKTOP_INPUT_OPERATIONS
++                .iter()
++                .copied()
++                .filter(|name| *name != "invoke_menu")
++                .collect::<Vec<_>>(),
++            legacy_operations,
++        );
++        assert_eq!(
++            DESKTOP_INPUT_OPERATIONS.contains(&"invoke_menu"),
++            cfg!(target_os = "macos")
++        );
++        let menu_adapters = enforcement_adapters_for_call("invoke_menu", &serde_json::json!({}))
++            .iter()
++            .map(|adapter| adapter.id)
++            .collect::<Vec<_>>();
++        let expected = if cfg!(target_os = "macos") {
++            vec!["desktop_input"]
++        } else {
++            vec![]
++        };
++        assert_eq!(menu_adapters, expected);
++        for name in legacy_operations {
++            let adapters = enforcement_adapters_for_call(name, &serde_json::json!({}))
++                .iter()
++                .map(|adapter| adapter.id)
++                .collect::<Vec<_>>();
++            let expected = if name == "replay_trajectory" {
++                vec!["desktop_input", "file_transfer_and_output"]
++            } else {
++                vec!["desktop_input"]
++            };
++            assert_eq!(adapters, expected, "{name}");
++        }
++    }
++
++    #[test]
++    fn native_menu_self_process_invariant_is_macos_only() {
++        let args = serde_json::json!({"pid": std::process::id(), "window_id": 7});
++        assert_eq!(
++            enforce_hard_invariants("invoke_menu", &args).is_err(),
++            cfg!(target_os = "macos"),
++        );
++        assert!(enforce_hard_invariants("click", &args).is_err());
+     }
+ 
+     #[test]
+diff --git a/libs/cua-driver/rust/crates/cua-driver-core/src/tool.rs b/libs/cua-driver/rust/crates/cua-driver-core/src/tool.rs
+index 5a6207cbd859c7010fdaa1ba7454ce37a0b160be..c5db9ea33f00e333b60786b243b65be6b3f6ac24 100644
+--- a/libs/cua-driver/rust/crates/cua-driver-core/src/tool.rs
++++ b/libs/cua-driver/rust/crates/cua-driver-core/src/tool.rs
+@@ -2027,7 +2027,9 @@ impl ToolRegistry {
+             // checked against its approved manifest.
+             return Ok(());
+         }
+-        let delivery_mode = if tool_name == "bring_to_front" {
++        let delivery_mode = if tool_name == "bring_to_front"
++            || (cfg!(target_os = "macos") && tool_name == "invoke_menu")
++        {
+             "foreground"
+         } else {
+             args.get("delivery_mode")
+@@ -2757,7 +2759,7 @@ fn is_physical_desktop_action(tool: &str) -> bool {
+             | "set_value"
+             | "bring_to_front"
+             | "set_window_frame"
+-    )
++    ) || (cfg!(target_os = "macos") && tool == "invoke_menu")
+ }
+ 
+ fn requires_desktop_coordination(tool: &str, args: &Value, independent_lane: bool) -> bool {
+@@ -5132,6 +5134,443 @@ resources:
+         assert_eq!(max_active.load(Ordering::SeqCst), 1);
+     }
+ 
++    #[test]
++    fn existing_desktop_action_membership_is_unchanged() {
++        for name in [
++            "click",
++            "double_click",
++            "right_click",
++            "scroll",
++            "drag",
++            "mouse_drag",
++            "parallel_mouse_drag",
++            "move_cursor",
++            "mouse_button_down",
++            "mouse_button_up",
++            "type_text",
++            "press_key",
++            "hotkey",
++            "set_value",
++            "bring_to_front",
++            "set_window_frame",
++        ] {
++            assert!(super::is_physical_desktop_action(name), "{name}");
++        }
++        // The remaining tools in the delivered 29-tool snapshot stay outside
++        // this classification; its membership is not a general mutation list.
++        for name in [
++            "list_apps",
++            "list_windows",
++            "get_window_state",
++            "verify_state",
++            "launch_app",
++            "kill_app",
++            "clipboard_read",
++            "clipboard_write",
++            "get_screen_size",
++            "get_desktop_state",
++            "get_cursor_position",
++            "health_report",
++            "get_accessibility_tree",
++            "zoom",
++            "start_session",
++            "get_session",
++            "list_sessions",
++            "end_session",
++        ] {
++            assert!(!super::is_physical_desktop_action(name), "{name}");
++        }
++    }
++
++    #[cfg(not(target_os = "macos"))]
++    #[test]
++    fn invoke_menu_does_not_change_non_macos_desktop_action_membership() {
++        assert!(!super::is_physical_desktop_action("invoke_menu"));
++        assert!(!super::requires_desktop_coordination(
++            "invoke_menu",
++            &serde_json::json!({"pid": 42, "window_id": 7}),
++            false,
++        ));
++    }
++
++    #[cfg(target_os = "macos")]
++    fn menu_lane_probe_def(name: &str) -> super::ToolDef {
++        super::ToolDef {
++            name: name.to_owned(),
++            description: "in-memory desktop input probe".into(),
++            input_schema: serde_json::json!({"type": "object"}),
++            read_only: false,
++            destructive: false,
++            idempotent: false,
++            open_world: false,
++        }
++    }
++
++    #[cfg(target_os = "macos")]
++    fn menu_lane_probe_result(name: &str) -> ToolResult {
++        use crate::action_record::{
++            ActionEffect, ActionExecutionRecord, ActionTransport, ActualDelivery, RequestedDelivery,
++        };
++        // invoke_menu has no text-only legacy transport inference. Supply the
++        // actual action-result contract instead of letting projection fail
++        // before the test can examine registry admission.
++        let requested = if name == "invoke_menu" {
++            RequestedDelivery::Foreground
++        } else {
++            RequestedDelivery::Background
++        };
++        ToolResult::text("in-memory input completed").with_action_record(
++            ActionExecutionRecord::builder(
++                ActionEffect::Unverifiable,
++                ActionTransport::MacosAxAction,
++                requested,
++            )
++            .actual_delivery(ActualDelivery::Unknown)
++            .build()
++            .expect("in-memory input has a valid action result"),
++        )
++    }
++
++    #[cfg(target_os = "macos")]
++    async fn assert_menu_registry_calls_serialize(first_name: &str, second_name: &str) {
++        struct LaneProbe {
++            def: super::ToolDef,
++            active: Arc<AtomicUsize>,
++            max_active: Arc<AtomicUsize>,
++            calls: Arc<Mutex<Vec<i64>>>,
++            gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
++        }
++
++        #[async_trait::async_trait]
++        impl super::Tool for LaneProbe {
++            fn def(&self) -> &super::ToolDef {
++                &self.def
++            }
++
++            async fn invoke(&self, args: serde_json::Value) -> ToolResult {
++                let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
++                self.max_active.fetch_max(now, Ordering::SeqCst);
++                self.calls
++                    .lock()
++                    .unwrap()
++                    .push(args["pid"].as_i64().unwrap());
++                if let Some((entered, release)) = &self.gate {
++                    entered.notify_one();
++                    release.notified().await;
++                }
++                self.active.fetch_sub(1, Ordering::SeqCst);
++                menu_lane_probe_result(&self.def.name)
++            }
++        }
++
++        let active = Arc::new(AtomicUsize::new(0));
++        let max_active = Arc::new(AtomicUsize::new(0));
++        let calls = Arc::new(Mutex::new(Vec::new()));
++        let entered = Arc::new(tokio::sync::Notify::new());
++        let release = Arc::new(tokio::sync::Notify::new());
++        let make_registry = |name: &str, gated: bool| {
++            let mut registry = super::ToolRegistry::new();
++            assert!(!registry.recording.current_state().enabled);
++            registry.register(Box::new(LaneProbe {
++                def: menu_lane_probe_def(name),
++                active: active.clone(),
++                max_active: max_active.clone(),
++                calls: calls.clone(),
++                gate: gated.then(|| (entered.clone(), release.clone())),
++            }));
++            registry
++        };
++        // Separate registries and PIDs must still share the physical desktop.
++        let first_registry = make_registry(first_name, true);
++        let second_registry = make_registry(second_name, false);
++        let args = |name: &str, pid: i64| {
++            if name == "invoke_menu" {
++                serde_json::json!({"pid": pid, "window_id": 7, "path": ["File", "New"]})
++            } else {
++                serde_json::json!({"pid": pid, "window_id": 8, "x": 10, "y": 20})
++            }
++        };
++        let first = first_registry.invoke_with_context(
++            first_name,
++            args(first_name, 8_675_420),
++            standard_context(),
++        );
++        tokio::pin!(first);
++        tokio::select! {
++            result = &mut first => panic!("first input must wait inside its probe: {result:?}"),
++            _ = entered.notified() => {}
++        }
++        let second = second_registry.invoke_with_context(
++            second_name,
++            args(second_name, 8_675_421),
++            standard_context(),
++        );
++        tokio::pin!(second);
++        // Poll the real second dispatch while the first invocation is held in
++        // its tool. This detects missing membership without a sleep or a
++        // manually acquired coordinator lock.
++        let second_poll = futures_util::poll!(&mut second);
++        let second_waited = second_poll.is_pending();
++        let calls_before_release = calls.lock().unwrap().clone();
++        release.notify_one();
++        let first_result = first.await;
++        let second_result = match second_poll {
++            std::task::Poll::Ready(result) => result,
++            std::task::Poll::Pending => second.await,
++        };
++
++        assert_ne!(first_result.is_error, Some(true), "{first_result:?}");
++        assert_ne!(second_result.is_error, Some(true), "{second_result:?}");
++        assert!(
++            second_waited,
++            "{second_name} entered while {first_name} was still executing"
++        );
++        assert_eq!(calls_before_release, vec![8_675_420]);
++        assert_eq!(*calls.lock().unwrap(), vec![8_675_420, 8_675_421]);
++        assert_eq!(max_active.load(Ordering::SeqCst), 1);
++        assert_eq!(active.load(Ordering::SeqCst), 0);
++        assert!(!first_registry.recording.current_state().enabled);
++        assert!(!second_registry.recording.current_state().enabled);
++    }
++
++    #[cfg(target_os = "macos")]
++    #[tokio::test]
++    async fn invoke_menu_holds_desktop_lane_against_another_pid() {
++        assert_menu_registry_calls_serialize("invoke_menu", "click").await;
++    }
++
++    #[cfg(target_os = "macos")]
++    #[tokio::test]
++    async fn invoke_menu_waits_for_desktop_lane_from_another_pid() {
++        assert_menu_registry_calls_serialize("click", "invoke_menu").await;
++    }
++
++    #[cfg(target_os = "macos")]
++    fn menu_admission_registry(name: &str, hits: Arc<AtomicUsize>) -> super::ToolRegistry {
++        struct MenuAdmissionProbe {
++            hits: Arc<AtomicUsize>,
++            def: super::ToolDef,
++        }
++
++        #[async_trait::async_trait]
++        impl super::Tool for MenuAdmissionProbe {
++            fn def(&self) -> &super::ToolDef {
++                &self.def
++            }
++
++            async fn invoke(&self, _args: serde_json::Value) -> ToolResult {
++                self.hits.fetch_add(1, Ordering::SeqCst);
++                menu_lane_probe_result(&self.def.name)
++            }
++        }
++
++        let mut registry = super::ToolRegistry::new();
++        registry.register(Box::new(MenuAdmissionProbe {
++            hits,
++            def: menu_lane_probe_def(name),
++        }));
++        assert!(!registry.recording.current_state().enabled);
++        registry
++    }
++
++    #[cfg(target_os = "macos")]
++    #[tokio::test]
++    async fn registered_menu_and_click_keep_existing_permission_mode_admission() {
++        let allow = r#"
++version: 3
++expires_after: 1h
++idle_timeout: 30m
++allow:
++  tools: [invoke_menu, click]
++resources:
++  desktop:
++    windows:
++      - pid: 42
++        window_id: 7
++"#;
++        for name in ["invoke_menu", "click"] {
++            let hits = Arc::new(AtomicUsize::new(0));
++            let registry = menu_admission_registry(name, hits.clone());
++            let args = if name == "invoke_menu" {
++                serde_json::json!({"pid": 42, "window_id": 7, "path": ["File", "New"]})
++            } else {
++                serde_json::json!({"pid": 42, "window_id": 7, "x": 10, "y": 20})
++            };
++            for context in [
++                standard_context(),
++                unrestricted_context(),
++                bounded_context(allow),
++            ] {
++                let result = registry
++                    .invoke_with_context(name, args.clone(), context)
++                    .await;
++                assert_ne!(result.is_error, Some(true), "{name}: {result:?}");
++            }
++            assert_eq!(hits.load(Ordering::SeqCst), 3, "{name}");
++            for mode in [
++                PermissionMode::Standard,
++                PermissionMode::Bounded,
++                PermissionMode::Unrestricted,
++            ] {
++                let denied = manifest_context(
++                    mode,
++                    "version: 3\nexpires_after: 1h\nidle_timeout: 30m\nallow:\n  tools: [get_screen_size]\n",
++                );
++                let result = registry
++                    .invoke_with_context(name, args.clone(), denied)
++                    .await;
++                assert_eq!(result.is_error, Some(true), "{name}: {mode:?}: {result:?}");
++                assert_eq!(hits.load(Ordering::SeqCst), 3, "{name}: {mode:?}");
++            }
++            assert!(!registry.recording.current_state().enabled);
++        }
++    }
++
++    #[cfg(target_os = "macos")]
++    #[tokio::test]
++    async fn invoke_menu_rechecks_exact_manifest_resource_before_each_dispatch() {
++        let allow = r#"
++version: 3
++expires_after: 1h
++idle_timeout: 30m
++allow:
++  tools: [invoke_menu, click]
++resources:
++  desktop:
++    windows:
++      - pid: 42
++        window_id: 7
++"#;
++        for mode in [
++            PermissionMode::Standard,
++            PermissionMode::Bounded,
++            PermissionMode::Unrestricted,
++        ] {
++            for name in ["invoke_menu", "click"] {
++                let hits = Arc::new(AtomicUsize::new(0));
++                let registry = menu_admission_registry(name, hits.clone());
++                let context = manifest_context(mode, allow);
++                // An allowed tool alone must not admit another PID/window.
++                // Reuse both context and session after success to catch a
++                // cached approval being mistaken for a wider resource grant.
++                for (pid, window_id, expected_calls) in [
++                    (43, 7, 0),
++                    (42, 8, 0),
++                    (42, 7, 1),
++                    (43, 7, 1),
++                    (42, 8, 1),
++                    (42, 7, 2),
++                ] {
++                    let mut args = serde_json::json!({
++                        "pid": pid,
++                        "window_id": window_id,
++                        "session": "menu-resource-reuse",
++                    });
++                    if name == "invoke_menu" {
++                        args["path"] = serde_json::json!(["File", "New"]);
++                    } else {
++                        args["x"] = 10.into();
++                        args["y"] = 20.into();
++                    }
++                    let result = registry
++                        .invoke_with_context(name, args, context.clone())
++                        .await;
++                    let allowed = pid == 42 && window_id == 7;
++                    assert_eq!(
++                        result.is_error == Some(true),
++                        !allowed,
++                        "{name}: {mode:?}, pid={pid}, window={window_id}: {result:?}"
++                    );
++                    if !allowed {
++                        assert!(
++                            result.content.iter().any(|content| matches!(
++                                content,
++                                Content::Text { text, .. }
++                                    if text.contains("outside the capability manifest")
++                            )),
++                            "wrong rejection boundary for {name}: {result:?}"
++                        );
++                    }
++                    assert_eq!(
++                        hits.load(Ordering::SeqCst),
++                        expected_calls,
++                        "{name}: {mode:?}, pid={pid}, window={window_id}",
++                    );
++                }
++                assert!(!registry.recording.current_state().enabled);
++            }
++        }
++    }
++
++    #[cfg(target_os = "macos")]
++    #[tokio::test]
++    async fn invoke_menu_never_dispatches_against_its_own_authorization_process() {
++        let pid = std::process::id();
++        let allow_self = format!(
++            r#"
++version: 3
++expires_after: 1h
++idle_timeout: 30m
++allow:
++  tools: [invoke_menu, click]
++resources:
++  desktop:
++    windows:
++      - pid: {pid}
++        window_id: 7
++"#,
++        );
++        for name in ["invoke_menu", "click"] {
++            let hits = Arc::new(AtomicUsize::new(0));
++            let registry = menu_admission_registry(name, hits.clone());
++            for context in [
++                standard_context(),
++                unrestricted_context(),
++                manifest_context(PermissionMode::Standard, &allow_self),
++                bounded_context(&allow_self),
++                manifest_context(PermissionMode::Unrestricted, &allow_self),
++            ] {
++                let mut args = serde_json::json!({
++                    "pid": pid,
++                    "window_id": 7,
++                    "session": "menu-self-process",
++                });
++                if name == "invoke_menu" {
++                    args["path"] = serde_json::json!(["File", "New"]);
++                } else {
++                    args["x"] = 10.into();
++                    args["y"] = 20.into();
++                }
++                let result = registry.invoke_with_context(name, args, context).await;
++                assert_eq!(result.is_error, Some(true), "{name}: {result:?}");
++                assert!(
++                    result.content.iter().any(|content| matches!(
++                        content,
++                        Content::Text { text, .. }
++                            if text.contains("own authorization process")
++                    )),
++                    "self-process denial must precede the permissive manifest: {result:?}"
++                );
++                assert_eq!(hits.load(Ordering::SeqCst), 0, "{name}");
++            }
++            assert!(!registry.recording.current_state().enabled);
++        }
++    }
++
++    #[cfg(target_os = "macos")]
++    #[test]
++    fn invoke_menu_registry_metadata_advertises_existing_active_r1_adapter() {
++        let registry = menu_admission_registry("invoke_menu", Arc::new(AtomicUsize::new(0)));
++        let entry = registry.get_def("invoke_menu").unwrap().to_list_entry();
++        assert_eq!(entry["risk"]["class"], "r1");
++        assert_eq!(entry["risk"]["enforcement"], "active");
++        assert_eq!(entry["risk"]["operation_sensitive"], false);
++        assert_eq!(
++            entry["risk"],
++            crate::authorization::risk_metadata_json("click")
++        );
++    }
++
+     #[test]
+     fn independent_input_requires_adapter_attestation_and_an_exact_background_window() {
+         use super::requires_desktop_coordination;
 diff --git a/libs/cua-driver/rust/crates/cua-driver-e2e/tests/harness_appkit_test.rs b/libs/cua-driver/rust/crates/cua-driver-e2e/tests/harness_appkit_test.rs
-index 4fa4e14..ec42f9f 100644
+index 4fa4e14ab631adc41a9cecc1d53fd4fdd6dfafac..ec42f9f9b584eed5da7a3a7ee9a863cea1bfa2f6 100644
 --- a/libs/cua-driver/rust/crates/cua-driver-e2e/tests/harness_appkit_test.rs
 +++ b/libs/cua-driver/rust/crates/cua-driver-e2e/tests/harness_appkit_test.rs
 @@ -81,7 +81,13 @@ impl Harness {
@@ -141,7 +726,7 @@ index 4fa4e14..ec42f9f 100644
  #[ignore]
  fn harness_appkit_right_click_px_foreground() {
 diff --git a/libs/cua-driver/rust/crates/cua-driver-e2e/tests/installed_app_launch_macos_test.rs b/libs/cua-driver/rust/crates/cua-driver-e2e/tests/installed_app_launch_macos_test.rs
-index 525ff4a..8493fd9 100644
+index 525ff4a1d573476e8750211a2a4b4dc71d530d76..8493fd9dae72030f4a0c2f24156586579283f695 100644
 --- a/libs/cua-driver/rust/crates/cua-driver-e2e/tests/installed_app_launch_macos_test.rs
 +++ b/libs/cua-driver/rust/crates/cua-driver-e2e/tests/installed_app_launch_macos_test.rs
 @@ -9,7 +9,7 @@
@@ -313,7 +898,7 @@ index 525ff4a..8493fd9 100644
 +    });
 +}
 diff --git a/libs/cua-driver/rust/crates/cua-driver/src/serve.rs b/libs/cua-driver/rust/crates/cua-driver/src/serve.rs
-index b963748..3525ac8 100644
+index b96374897985abf444182e2707daa71383786e8a..3525ac8fe2354a31dfa01c0096171a9da6f8bfdc 100644
 --- a/libs/cua-driver/rust/crates/cua-driver/src/serve.rs
 +++ b/libs/cua-driver/rust/crates/cua-driver/src/serve.rs
 @@ -929,12 +929,18 @@ mod peer_authentication_tests {
@@ -628,7 +1213,7 @@ index b963748..3525ac8 100644
  #[cfg(all(test, unix))]
  mod gate_tests {
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/apps/mod.rs b/libs/cua-driver/rust/crates/platform-macos/src/apps/mod.rs
-index 0903d2a..bb31709 100644
+index 0903d2aa9aff0e3048162b0eb6e000131a4ef9d0..bb31709eea55bad4538dbb2af27b762f619205d6 100644
 --- a/libs/cua-driver/rust/crates/platform-macos/src/apps/mod.rs
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/apps/mod.rs
 @@ -122,10 +122,10 @@ fn enumerate_running_apps() -> (Vec<AppInfo>, RunningAppStates) {
@@ -684,7 +1269,7 @@ index 0903d2a..bb31709 100644
  /// `NSWorkspace.open(urls:withApplicationAt:configuration:)` flow.
  ///
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/apps/nsworkspace.rs b/libs/cua-driver/rust/crates/platform-macos/src/apps/nsworkspace.rs
-index 7893a01..8e21bed 100644
+index 7893a013221140b5d751d9748e784b6f58a032ae..8e21bed61366be302cd5ec3c4acc883b7eb6ab00 100644
 --- a/libs/cua-driver/rust/crates/platform-macos/src/apps/nsworkspace.rs
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/apps/nsworkspace.rs
 @@ -14,15 +14,15 @@
@@ -891,7 +1476,7 @@ index 7893a01..8e21bed 100644
                  returnID: K_AUTO_GENERATE_RETURN_ID,
                  transactionID: K_ANY_TRANSACTION_ID,
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/ax/bindings.rs b/libs/cua-driver/rust/crates/platform-macos/src/ax/bindings.rs
-index 4ce13be..9409037 100644
+index 4ce13be51e0baf7a3bed99f7e5e003989335b168..9409037e36c4713442d86734051b1256fc7fe867 100644
 --- a/libs/cua-driver/rust/crates/platform-macos/src/ax/bindings.rs
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/ax/bindings.rs
 @@ -82,6 +82,7 @@ extern "C" {
@@ -1058,7 +1643,7 @@ index 4ce13be..9409037 100644
      fn remote_token_layout_is_pid_zero_coco_element_id() {
          let token = remote_token_bytes(0x0102_0304, 42);
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/ax/mod.rs b/libs/cua-driver/rust/crates/platform-macos/src/ax/mod.rs
-index c521a21..d0c6440 100644
+index c521a218702b392572fb02b0ff6d39ce6ab224db..d0c64401542f127ef4a8ab01f2d44e85c0e04876 100644
 --- a/libs/cua-driver/rust/crates/platform-macos/src/ax/mod.rs
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/ax/mod.rs
 @@ -29,3 +29,5 @@ pub use tree::{
@@ -1068,7 +1653,7 @@ index c521a21..d0c6440 100644
 +
 +pub mod window_resolution;
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/ax/tree.rs b/libs/cua-driver/rust/crates/platform-macos/src/ax/tree.rs
-index 540b105..60b5408 100644
+index 540b105ae9c2f032bc050267847421a972639b81..60b5408f116767ebb47a0cda31f8c875c1bf8fe9 100644
 --- a/libs/cua-driver/rust/crates/platform-macos/src/ax/tree.rs
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/ax/tree.rs
 @@ -13,6 +13,7 @@
@@ -1258,7 +1843,7 @@ index 540b105..60b5408 100644
                  None
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/ax/window_resolution.rs b/libs/cua-driver/rust/crates/platform-macos/src/ax/window_resolution.rs
 new file mode 100644
-index 0000000..e661a42
+index 0000000000000000000000000000000000000000..e661a427cb2876041b9ef607bbdf67077f8455e5
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/ax/window_resolution.rs
 @@ -0,0 +1,698 @@
@@ -1961,7 +2546,7 @@ index 0000000..e661a42
 +    }
 +}
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/ax/window_scope.rs b/libs/cua-driver/rust/crates/platform-macos/src/ax/window_scope.rs
-index f23b53b..e7e546b 100644
+index f23b53b530bac0ab3e8d4e39dc613c154ec03d06..e7e546b0831be3e2d9780a5e023b907622d4619c 100644
 --- a/libs/cua-driver/rust/crates/platform-macos/src/ax/window_scope.rs
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/ax/window_scope.rs
 @@ -14,7 +14,7 @@ use crate::windows::WindowOwner;
@@ -2042,7 +2627,7 @@ index f23b53b..e7e546b 100644
          WindowOwner::ForeignPid {
              owner_pid: 900,
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/click.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/click.rs
-index 7996734..69992dc 100644
+index 7996734a9921062953bf2dd86e2420bec6af5707..69992dc6e5139bc26ccb0f1f4a6553b8b34fe5a9 100644
 --- a/libs/cua-driver/rust/crates/platform-macos/src/tools/click.rs
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/click.rs
 @@ -60,6 +60,26 @@ enum PixelActivationPolicy {
@@ -2185,7 +2770,7 @@ index 7996734..69992dc 100644
  
      /// Regression for the Swift→Rust port gap: only a raw background left
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/get_window_state.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/get_window_state.rs
-index ffee395..bfef0f1 100644
+index ffee395396171226f859cdde4fa973224a8a30e2..bfef0f1f78969a05089f76ae85811e36efd529b7 100644
 --- a/libs/cua-driver/rust/crates/platform-macos/src/tools/get_window_state.rs
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/get_window_state.rs
 @@ -71,8 +71,10 @@ fn def() -> &'static ToolDef {
@@ -3164,8 +3749,2187 @@ index ffee395..bfef0f1 100644
      fn panel_mismatch() -> WindowScope {
          WindowScope::OwnerPidMismatch {
              owner_pid: 900,
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/invoke_menu.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/invoke_menu.rs
+index 8b9c7ad5d42658412ee949e9242a83d9ad6a064b..ec1c43dd37e61a1f94d2f933289b8445f5aa74de 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/tools/invoke_menu.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/invoke_menu.rs
+@@ -1,5 +1,11 @@
+ use async_trait::async_trait;
+-use core_foundation::base::{CFRelease, CFTypeRef};
++use core_foundation::{
++    array::{CFArray, CFArrayRef},
++    base::{CFEqual, CFGetTypeID, CFRelease, CFRetain, CFTypeRef, TCFType},
++    boolean::CFBoolean,
++    number::CFNumber,
++    string::CFString,
++};
+ use cua_driver_contract::InvokeMenuInput;
+ use cua_driver_core::{
+     action_record::{
+@@ -9,6 +15,7 @@ use cua_driver_core::{
+     protocol::ToolResult,
+     tool::{Tool, ToolDef},
+ };
++use serde::Serialize;
+ use serde_json::Value;
+ use std::{
+     ffi::c_void,
+@@ -21,9 +28,10 @@ use std::{
+ };
+ 
+ use crate::ax::bindings::{
+-    ax_get_window_id, copy_action_names, copy_ax_windows, copy_bool_attr, copy_children,
+-    copy_element_attr, copy_string_attr, kAXErrorSuccess, perform_action, set_bool_attr_true,
+-    AXUIElementCreateApplication, AXUIElementRef, AXUIElementSetMessagingTimeout,
++    ax_get_window_id, copy_ax_windows, copy_element_list_diagnosed, kAXErrorAttributeUnsupported,
++    kAXErrorNoValue, kAXErrorSuccess, perform_action, set_bool_attr_true,
++    AXUIElementCopyActionNames, AXUIElementCopyAttributeValue, AXUIElementCreateApplication,
++    AXUIElementGetPid, AXUIElementGetTypeID, AXUIElementRef, AXUIElementSetMessagingTimeout,
+ };
+ 
+ pub struct InvokeMenuTool;
+@@ -70,65 +78,355 @@ fn normalized_path(path: Vec<String>) -> Result<Vec<String>, String> {
+         .collect()
+ }
+ 
+-/// Return the semantic menu children of an AX node. AppKit inserts an
+-/// untitled `AXMenu` container between a menu-bar/submenu item and its items;
+-/// callers express paths in visible labels, so that container is transparent.
+-unsafe fn semantic_children(parent: AXUIElementRef) -> Vec<AXUIElementRef> {
+-    let mut out = Vec::new();
+-    for child in copy_children(parent) {
+-        if copy_string_attr(child, "AXRole").as_deref() == Some("AXMenu") {
+-            out.extend(copy_children(child));
+-            CFRelease(child as CFTypeRef);
+-        } else {
+-            out.push(child);
++const MAX_MENU_CHILDREN: usize = 256;
++const MAX_MENU_ACTIONS: usize = 32;
++const MAX_DIAGNOSTIC_TITLES: usize = 64;
++const MAX_DIAGNOSTIC_TEXT: usize = 256;
++
++fn bounded(text: &str) -> String {
++    text.chars().take(MAX_DIAGNOSTIC_TEXT).collect()
++}
++
++#[derive(Clone, Debug, Default, Serialize)]
++struct MenuLevel {
++    failing_depth: usize,
++    available_titles: Vec<String>,
++    list_complete: bool,
++}
++
++impl MenuLevel {
++    fn titles(&mut self, titles: &[String]) {
++        self.available_titles = titles
++            .iter()
++            .take(MAX_DIAGNOSTIC_TITLES)
++            .map(|title| bounded(title))
++            .collect();
++        self.list_complete = titles.len() <= MAX_DIAGNOSTIC_TITLES
++            && titles
++                .iter()
++                .all(|title| title.chars().count() <= MAX_DIAGNOSTIC_TEXT);
++    }
++
++    fn failure(&self, code: &'static str, reason: &'static str) -> MenuFailure {
++        let message = match code {
++            "system_menu_unsupported" =>
++                "Computer Use can't use this system menu through an app window. Select it manually.".to_owned(),
++            "menu_context_changed" =>
++                "The menu or focused window has changed. Observe the target window again, then reopen the menu.".to_owned(),
++            "menu_source_unproven" =>
++                "Could not confirm this menu's source and target. Select the menu item manually.".to_owned(),
++            _ => format!("invoke_menu: path segment {} {reason}", self.failing_depth),
++        };
++        MenuFailure {
++            code,
++            message,
++            reason,
++            level: self.clone(),
++            native_error: None,
+         }
+     }
+-    out
++
++    fn read_error(&self, error: String) -> MenuFailure {
++        let mut failure = self.failure("menu_source_unproven", "native_read_unproven");
++        failure.native_error = Some(bounded(&error));
++        failure
++    }
+ }
+ 
+-unsafe fn resolve_exact_prefix(
+-    menu_bar: AXUIElementRef,
+-    prefix: &[String],
+-) -> Result<AXUIElementRef, String> {
+-    let mut current = menu_bar;
+-    let mut owns_current = false;
++#[derive(Debug)]
++struct MenuFailure {
++    code: &'static str,
++    message: String,
++    reason: &'static str,
++    level: MenuLevel,
++    native_error: Option<String>,
++}
+ 
+-    for (depth, segment) in prefix.iter().enumerate() {
+-        let children = semantic_children(current);
+-        if owns_current {
+-            CFRelease(current as CFTypeRef);
+-        }
++/// Reads return owned elements and distinguish an absent optional attribute
++/// from an unsuccessful read. All authorization and orchestration is below,
++/// shared by the native adapter and the graph/effect tests.
++trait MenuAccess {
++    type Element: Clone;
++    fn application(&mut self, pid: i32) -> Result<Self::Element, String>;
++    fn element(
++        &mut self,
++        node: &Self::Element,
++        attribute: &str,
++    ) -> Result<Option<Self::Element>, String>;
++    fn same(&self, left: &Self::Element, right: &Self::Element) -> bool;
++    fn pid(&mut self, node: &Self::Element) -> Result<i32, String>;
++    fn text(&mut self, node: &Self::Element, attribute: &str) -> Result<Option<String>, String>;
++    fn children(&mut self, node: &Self::Element) -> Result<Vec<Self::Element>, String>;
++    fn enabled(&mut self, node: &Self::Element) -> Result<Option<bool>, String>;
++    fn actions(&mut self, node: &Self::Element) -> Result<Vec<String>, String>;
++    fn perform(&mut self, node: &Self::Element, action: &str) -> Result<(), String>;
++    fn prior_focus(&mut self) -> (Option<i32>, Option<u32>);
++    fn focus(&mut self, pid: i32, window_id: u32) -> Result<(), String>;
++    fn ready(&mut self, pid: i32, window_id: u32) -> bool;
++    fn activate(&mut self, pid: i32) -> Result<(), String>;
++    fn settle_navigation(&mut self);
++}
++
++fn system_role(role: &str) -> bool {
++    matches!(role, "AXExtrasMenuBar" | "AXMenuBarExtra" | "AXStatusItem")
++}
++
++fn checked_role<A: MenuAccess>(
++    access: &mut A,
++    node: &A::Element,
++    pid: i32,
++    level: &MenuLevel,
++) -> Result<String, MenuFailure> {
++    if access.pid(node).map_err(|error| level.read_error(error))? != pid {
++        return Err(level.failure("menu_source_unproven", "foreign_pid"));
++    }
++    let role = access
++        .text(node, "AXRole")
++        .map_err(|error| level.read_error(error))?
++        .ok_or_else(|| level.failure("menu_source_unproven", "role_unreadable"))?;
++    let subrole = access
++        .text(node, "AXSubrole")
++        .map_err(|error| level.read_error(error))?;
++    if system_role(&role) || subrole.as_deref().is_some_and(system_role) {
++        return Err(level.failure("system_menu_unsupported", "system_menu_role"));
++    }
++    Ok(role)
++}
++
++fn complete_children<A: MenuAccess>(
++    access: &mut A,
++    node: &A::Element,
++    level: &MenuLevel,
++) -> Result<Vec<A::Element>, MenuFailure> {
++    let result = access.children(node).map_err(|error| {
++        let mut failure = level.read_error(error);
++        failure.level.list_complete = false;
++        failure
++    })?;
++    if result.len() > MAX_MENU_CHILDREN {
++        let mut failure = level.failure("menu_source_unproven", "children_over_bound");
++        failure.level.list_complete = false;
++        return Err(failure);
++    }
++    Ok(result)
++}
++
++fn check_parent<A: MenuAccess>(
++    access: &mut A,
++    child: &A::Element,
++    expected: &A::Element,
++    extras: Option<&A::Element>,
++    pid: i32,
++    level: &MenuLevel,
++) -> Result<(), MenuFailure> {
++    let parent = access
++        .element(child, "AXParent")
++        .map_err(|error| level.read_error(error))?
++        .ok_or_else(|| level.failure("menu_source_unproven", "parent_unreadable"))?;
++    if extras.is_some_and(|extras| access.same(&parent, extras)) {
++        return Err(level.failure("system_menu_unsupported", "extras_menu_ancestor"));
++    }
++    checked_role(access, &parent, pid, level)?;
++    if !access.same(&parent, expected) {
++        return Err(level.failure("menu_source_unproven", "parent_membership_mismatch"));
++    }
++    Ok(())
++}
++
++struct MenuProof<E> {
++    bar: E,
++    first: E,
++    extras: Option<E>,
++    // Retain every selected edge, including transparent AXMenu containers.
++    chain: Vec<E>,
++    target: E,
++    level: MenuLevel,
++}
++
++struct MenuCandidate<E> {
++    node: E,
++    container: Option<E>,
++    title: String,
++    excluded: bool,
++}
+ 
+-        let mut matches = Vec::new();
+-        for child in children {
+-            let title = copy_string_attr(child, "AXTitle").unwrap_or_default();
+-            if title.trim() == segment {
+-                matches.push(child);
++fn resolve_exact_prefix<A: MenuAccess>(
++    access: &mut A,
++    app: &A::Element,
++    pid: i32,
++    prefix: &[String],
++) -> Result<MenuProof<A::Element>, MenuFailure> {
++    let mut level = MenuLevel::default();
++    if checked_role(access, app, pid, &level)? != "AXApplication" {
++        return Err(level.failure("menu_source_unproven", "application_role_unproven"));
++    }
++    let bar = access
++        .element(app, "AXMenuBar")
++        .map_err(|error| level.read_error(error))?
++        .ok_or_else(|| level.failure("menu_source_unproven", "menu_bar_unavailable"))?;
++    let extras = access
++        .element(app, "AXExtrasMenuBar")
++        .map_err(|error| level.read_error(error))?;
++    if extras
++        .as_ref()
++        .is_some_and(|extras| access.same(&bar, extras))
++    {
++        return Err(level.failure("system_menu_unsupported", "extras_menu_identity"));
++    }
++    if checked_role(access, &bar, pid, &level)? != "AXMenuBar" {
++        return Err(level.failure("menu_source_unproven", "menu_bar_role_unproven"));
++    }
++    check_parent(access, &bar, app, extras.as_ref(), pid, &level)?;
++    let raw_top = complete_children(access, &bar, &level)?;
++    let first = raw_top
++        .first()
++        .cloned()
++        .ok_or_else(|| level.failure("menu_source_unproven", "empty_menu_bar"))?;
++    if !matches!(
++        checked_role(access, &first, pid, &level)?.as_str(),
++        "AXMenuBarItem" | "AXMenu"
++    ) {
++        return Err(level.failure("menu_source_unproven", "first_branch_role_unproven"));
++    }
++    check_parent(access, &first, &bar, extras.as_ref(), pid, &level)?;
++    let mut current = bar.clone();
++    let mut chain = Vec::new();
++    for (depth, segment) in prefix.iter().enumerate() {
++        // Reset diagnostics before reading the new level; never reuse root
++        // choices for a deeper unreadable or absent submenu.
++        level = MenuLevel {
++            failing_depth: depth,
++            ..MenuLevel::default()
++        };
++        let raw = if depth == 0 {
++            raw_top.clone()
++        } else {
++            complete_children(access, &current, &level)?
++        };
++        let mut candidates = Vec::new();
++        for child in raw {
++            // The first RAW child is excluded before AXMenu flattening.
++            // CFEqual also excludes other proxies for that same object.
++            let excluded = access.same(&child, &first)
++                || extras
++                    .as_ref()
++                    .is_some_and(|extras| access.same(&child, extras));
++            if excluded {
++                let title = access
++                    .text(&child, "AXTitle")
++                    .map_err(|error| level.read_error(error))?
++                    .unwrap_or_default();
++                candidates.push(MenuCandidate {
++                    node: child,
++                    container: None,
++                    title,
++                    excluded,
++                });
++                continue;
++            }
++            let role = checked_role(access, &child, pid, &level)?;
++            check_parent(access, &child, &current, extras.as_ref(), pid, &level)?;
++            if role == "AXMenu" {
++                for item in complete_children(access, &child, &level)? {
++                    let title = access
++                        .text(&item, "AXTitle")
++                        .map_err(|error| level.read_error(error))?
++                        .unwrap_or_default();
++                    candidates.push(MenuCandidate {
++                        node: item,
++                        container: Some(child.clone()),
++                        title,
++                        excluded: false,
++                    });
++                }
+             } else {
+-                CFRelease(child as CFTypeRef);
++                let title = access
++                    .text(&child, "AXTitle")
++                    .map_err(|error| level.read_error(error))?
++                    .unwrap_or_default();
++                candidates.push(MenuCandidate {
++                    node: child,
++                    container: None,
++                    title,
++                    excluded: false,
++                });
++            }
++            if candidates.len() > MAX_MENU_CHILDREN {
++                return Err(level.failure("menu_source_unproven", "semantic_children_over_bound"));
+             }
+         }
+-
+-        if matches.len() != 1 {
+-            let match_count = matches.len();
+-            for candidate in matches {
+-                CFRelease(candidate as CFTypeRef);
++        if candidates.len() > MAX_MENU_CHILDREN {
++            return Err(level.failure("menu_source_unproven", "semantic_children_over_bound"));
++        }
++        level.titles(
++            &candidates
++                .iter()
++                .map(|item| item.title.clone())
++                .collect::<Vec<_>>(),
++        );
++        // Read every candidate's required type/ownership even when it does
++        // not match; a malformed list cannot establish unique membership.
++        // An explicitly absent AXTitle (for example a separator) is empty
++        // and cannot match a normalized nonempty segment. It still passes
++        // every role/PID/parent check below; failed title reads never get here.
++        for candidate in &candidates {
++            if candidate.excluded {
++                continue;
+             }
+-            return Err(if match_count == 0 {
+-                format!("invoke_menu: path segment {depth} was not found")
+-            } else {
+-                format!("invoke_menu: path segment {depth} is ambiguous")
+-            });
++            if access.same(&candidate.node, &first)
++                || extras
++                    .as_ref()
++                    .is_some_and(|extras| access.same(&candidate.node, extras))
++            {
++                if candidate.title.trim() == segment {
++                    return Err(level.failure("system_menu_unsupported", "excluded_menu_identity"));
++                }
++                continue;
++            }
++            let role = checked_role(access, &candidate.node, pid, &level)?;
++            if !matches!(role.as_str(), "AXMenuBarItem" | "AXMenuItem") {
++                return Err(level.failure("menu_source_unproven", "menu_item_role_unproven"));
++            }
++            check_parent(
++                access,
++                &candidate.node,
++                candidate.container.as_ref().unwrap_or(&current),
++                extras.as_ref(),
++                pid,
++                &level,
++            )?;
+         }
+-        current = matches.pop().expect("one exact match");
+-        owns_current = true;
+-    }
+-
+-    if owns_current {
+-        Ok(current)
+-    } else {
+-        Err("invoke_menu: path is empty".into())
++        let mut matches = candidates
++            .into_iter()
++            .filter(|item| item.title.trim() == segment);
++        let selected = matches
++            .next()
++            .ok_or_else(|| level.failure("menu_path_unavailable", "was not found"))?;
++        if matches.next().is_some() {
++            return Err(level.failure("menu_path_unavailable", "is ambiguous"));
++        }
++        if selected.excluded
++            || access.same(&selected.node, &first)
++            || extras
++                .as_ref()
++                .is_some_and(|extras| access.same(&selected.node, extras))
++        {
++            return Err(level.failure("system_menu_unsupported", "excluded_menu_identity"));
++        }
++        if let Some(container) = selected.container {
++            chain.push(container);
++        }
++        current = selected.node;
++        chain.push(current.clone());
+     }
++    Ok(MenuProof {
++        bar,
++        first,
++        extras,
++        chain,
++        target: current,
++        level,
++    })
+ }
+ 
+ fn choose_action(actions: &[String], final_segment: bool) -> Option<&'static str> {
+@@ -141,56 +439,478 @@ fn choose_action(actions: &[String], final_segment: bool) -> Option<&'static str
+     order.iter().copied().find(|action| supports(action))
+ }
+ 
+-unsafe fn invoke_path(pid: i32, path: &[String]) -> Result<(), String> {
+-    let app = AXUIElementCreateApplication(pid);
+-    if app.is_null() {
+-        return Err("invoke_menu: target application is unavailable".into());
+-    }
+-    set_messaging_timeout(app);
+-
+-    let result = (|| {
+-        for depth in 0..path.len() {
+-            // Resolve from the live app root for every hop. Opening a menu can
+-            // replace its AX objects and reorder unrelated snapshot indices.
+-            let menu_bar = copy_element_attr(app, "AXMenuBar")
+-                .ok_or_else(|| "invoke_menu: target exposes no AXMenuBar".to_owned())?;
+-            set_messaging_timeout(menu_bar);
+-            let target = resolve_exact_prefix(menu_bar, &path[..=depth]);
+-            CFRelease(menu_bar as CFTypeRef);
+-            let target = target?;
+-            set_messaging_timeout(target);
+-
+-            if copy_bool_attr(target, "AXEnabled") == Some(false) {
+-                CFRelease(target as CFTypeRef);
+-                return Err(format!("invoke_menu: path segment {depth} is disabled"));
++#[derive(Debug, Default, Serialize)]
++struct MenuExecution {
++    preparation_attempts: usize,
++    navigation_attempts: usize,
++    navigation_accepted: usize,
++    final_command_attempts: usize,
++    final_command_accepted: usize,
++}
++
++fn prove_submenu<A: MenuAccess>(
++    access: &mut A,
++    proof: &MenuProof<A::Element>,
++    pid: i32,
++) -> Result<Vec<A::Element>, MenuFailure> {
++    let level = &proof.level;
++    let children = complete_children(access, &proof.target, level)?;
++    if children.is_empty() {
++        return Err(level.failure("menu_source_unproven", "submenu_structure_unproven"));
++    }
++    for child in &children {
++        if access.same(child, &proof.first)
++            || proof
++                .extras
++                .as_ref()
++                .is_some_and(|extras| access.same(child, extras))
++        {
++            return Err(level.failure("system_menu_unsupported", "excluded_menu_identity"));
++        }
++        let role = checked_role(access, child, pid, level)?;
++        check_parent(
++            access,
++            child,
++            &proof.target,
++            proof.extras.as_ref(),
++            pid,
++            level,
++        )?;
++        if role != "AXMenu" {
++            return Err(level.failure("menu_source_unproven", "submenu_structure_unproven"));
++        }
++        // Read failure/overbound is not an empty submenu. The next path
++        // resolution, after navigation, will prove its selectable items.
++        complete_children(access, child, level)?;
++    }
++    Ok(children)
++}
++
++fn invoke_path<A: MenuAccess>(
++    access: &mut A,
++    pid: i32,
++    window_id: u32,
++    path: &[String],
++    execution: &mut MenuExecution,
++) -> Result<(), MenuFailure> {
++    let app = access
++        .application(pid)
++        .map_err(|error| MenuLevel::default().read_error(error))?;
++    for depth in 0..path.len() {
++        let proof = resolve_exact_prefix(access, &app, pid, &path[..=depth])?;
++        let level = &proof.level;
++        match access
++            .enabled(&proof.target)
++            .map_err(|error| level.read_error(error))?
++        {
++            Some(true) => {}
++            Some(false) => return Err(level.failure("menu_path_unavailable", "is disabled")),
++            None => return Err(level.failure("menu_source_unproven", "enabled_state_unreadable")),
++        }
++        let final_segment = depth + 1 == path.len();
++        let submenus = if !final_segment {
++            // AXPress is not evidence of expandability. Lazy/unknown branches
++            // refuse, as do command leaves with a remaining path segment.
++            prove_submenu(access, &proof, pid)?
++        } else {
++            Vec::new()
++        };
++        let actions = access
++            .actions(&proof.target)
++            .map_err(|error| level.read_error(error))?;
++        if actions.len() > MAX_MENU_ACTIONS {
++            return Err(level.failure("menu_source_unproven", "actions_over_bound"));
++        }
++        let action = choose_action(&actions, final_segment).ok_or_else(|| {
++            level.failure("menu_path_unavailable", "has no usable native menu action")
++        })?;
++
++        // Re-prove live membership AFTER the enabled/structure/action reads.
++        // Both proofs own their elements until the action returns. This is a
++        // checkpoint, not a cross-process atomicity promise.
++        let current = resolve_exact_prefix(access, &app, pid, &path[..=depth])?;
++        let same_extras = match (&proof.extras, &current.extras) {
++            (None, None) => true,
++            (Some(left), Some(right)) => access.same(left, right),
++            _ => false,
++        };
++        if !access.same(&proof.bar, &current.bar)
++            || !access.same(&proof.first, &current.first)
++            || !same_extras
++            || proof.chain.len() != current.chain.len()
++            || !proof
++                .chain
++                .iter()
++                .zip(&current.chain)
++                .all(|(left, right)| access.same(left, right))
++        {
++            return Err(current
++                .level
++                .failure("menu_context_changed", "menu_identity_changed"));
++        }
++        if !final_segment {
++            let current_submenus = prove_submenu(access, &current, pid)?;
++            if submenus.len() != current_submenus.len()
++                || !submenus
++                    .iter()
++                    .zip(&current_submenus)
++                    .all(|(left, right)| access.same(left, right))
++            {
++                return Err(current
++                    .level
++                    .failure("menu_context_changed", "submenu_identity_changed"));
+             }
+-            let actions = copy_action_names(target);
+-            let action = choose_action(&actions, depth + 1 == path.len()).ok_or_else(|| {
+-                format!("invoke_menu: path segment {depth} has no usable native menu action")
+-            });
+-            let action = match action {
+-                Ok(action) => action,
+-                Err(error) => {
+-                    CFRelease(target as CFTypeRef);
+-                    return Err(error);
++        }
++        let latest_bar = access
++            .element(&app, "AXMenuBar")
++            .map_err(|error| current.level.read_error(error))?;
++        if !latest_bar
++            .as_ref()
++            .is_some_and(|bar| access.same(bar, &proof.bar))
++            || !access.ready(pid, window_id)
++        {
++            return Err(current
++                .level
++                .failure("menu_context_changed", "menu_or_window_changed"));
++        }
++        if final_segment {
++            execution.final_command_attempts += 1;
++        } else {
++            execution.navigation_attempts += 1;
++        }
++        access.perform(&proof.target, action).map_err(|error| {
++            let mut failure = current
++                .level
++                .failure("menu_path_unavailable", "native_action_failed");
++            failure.message = format!(
++                "invoke_menu: native action for path segment {depth} failed with {}",
++                bounded(&error),
++            );
++            failure.native_error = Some(bounded(&error));
++            failure
++        })?;
++        if final_segment {
++            execution.final_command_accepted += 1;
++        } else {
++            execution.navigation_accepted += 1;
++            access.settle_navigation();
++        }
++    }
++    Ok(())
++}
++
++#[derive(Debug, Default, Serialize)]
++struct MenuRestoration {
++    prior_pid: Option<i32>,
++    prior_window_id: Option<u32>,
++    exact_window_attempted: bool,
++    exact_window_ready: bool,
++    exact_window_error: Option<String>,
++    app_activation_attempted: bool,
++    app_activation_accepted: bool,
++    app_activation_error: Option<String>,
++}
++
++struct MenuOutcome {
++    result: Result<(), MenuFailure>,
++    execution: MenuExecution,
++    restoration: MenuRestoration,
++}
++
++fn invoke_with_restoration<A: MenuAccess>(
++    access: &mut A,
++    pid: i32,
++    window_id: u32,
++    path: &[String],
++) -> MenuOutcome {
++    let (prior_pid, prior_window_id) = access.prior_focus();
++    let mut execution = MenuExecution {
++        preparation_attempts: 1,
++        ..MenuExecution::default()
++    };
++    let result = access
++        .focus(pid, window_id)
++        .map_err(|error| {
++            let mut failure =
++                MenuLevel::default().failure("menu_context_changed", "preparation_failed");
++            failure.native_error = Some(bounded(&error));
++            failure
++        })
++        .and_then(|()| invoke_path(access, pid, window_id, path, &mut execution));
++    let mut restoration = MenuRestoration {
++        prior_pid,
++        prior_window_id,
++        ..MenuRestoration::default()
++    };
++    // Keep upstream best-effort restoration and fallback conditions. Record
++    // what was attempted; app activation alone does not prove window restore.
++    if let Some(prior_pid) = prior_pid {
++        if prior_pid != pid || prior_window_id != Some(window_id) {
++            if let Some(prior_window_id) = prior_window_id {
++                restoration.exact_window_attempted = true;
++                match access.focus(prior_pid, prior_window_id) {
++                    Ok(()) => restoration.exact_window_ready = true,
++                    Err(error) => restoration.exact_window_error = Some(bounded(&error)),
+                 }
+-            };
+-            let error = perform_action(target, action);
+-            CFRelease(target as CFTypeRef);
+-            if error != kAXErrorSuccess {
+-                return Err(format!(
+-                    "invoke_menu: native action for path segment {depth} failed with AX error {error}"
+-                ));
+             }
+-            if depth + 1 != path.len() {
+-                std::thread::sleep(Duration::from_millis(80));
++            if prior_pid != pid && !restoration.exact_window_ready {
++                restoration.app_activation_attempted = true;
++                match access.activate(prior_pid) {
++                    Ok(()) => restoration.app_activation_accepted = true,
++                    Err(error) => restoration.app_activation_error = Some(bounded(&error)),
++                }
++            }
++        }
++    }
++    MenuOutcome {
++        result,
++        execution,
++        restoration,
++    }
++}
++
++/// One owned CF reference. No raw pointer escapes into the proof layer.
++struct OwnedMenuElement(AXUIElementRef);
++
++impl Clone for OwnedMenuElement {
++    fn clone(&self) -> Self {
++        unsafe {
++            CFRetain(self.0 as CFTypeRef);
++        }
++        Self(self.0)
++    }
++}
++
++impl Drop for OwnedMenuElement {
++    fn drop(&mut self) {
++        unsafe {
++            CFRelease(self.0 as CFTypeRef);
++        }
++    }
++}
++
++struct OwnedMenuValue(CFTypeRef);
++
++impl Drop for OwnedMenuValue {
++    fn drop(&mut self) {
++        unsafe {
++            CFRelease(self.0);
++        }
++    }
++}
++
++fn native_attribute(node: &OwnedMenuElement, name: &str) -> Result<Option<OwnedMenuValue>, String> {
++    unsafe {
++        let name_cf = CFString::new(name);
++        let mut value = std::ptr::null();
++        let error =
++            AXUIElementCopyAttributeValue(node.0, name_cf.as_concrete_TypeRef(), &mut value);
++        decode_menu_attribute(name, value, error)
++    }
++}
++
++/// Consume the copied attribute value. Only explicit absent/unsupported
++/// attributes are None; native read errors and success-with-null are Err.
++unsafe fn decode_menu_attribute(
++    name: &str,
++    value: CFTypeRef,
++    error: i32,
++) -> Result<Option<OwnedMenuValue>, String> {
++    let owned = (!value.is_null()).then(|| OwnedMenuValue(value));
++    if matches!(error, kAXErrorAttributeUnsupported | kAXErrorNoValue) {
++        return Ok(None);
++    }
++    if error != kAXErrorSuccess {
++        return Err(format!("{name}: AX error {error}"));
++    }
++    owned.map(Some).ok_or_else(|| format!("{name}: null value"))
++}
++
++/// Consume exactly the reference returned by AXUIElementCopyActionNames,
++/// including malformed/error results. Kept separate so typed native decoding
++/// can be exercised with CF values without any AX or GUI operation.
++unsafe fn decode_menu_actions(value: CFArrayRef, error: i32) -> Result<Vec<String>, String> {
++    let owned = (!value.is_null()).then(|| OwnedMenuValue(value as CFTypeRef));
++    if error != kAXErrorSuccess {
++        return Err(format!("AXActionNames: AX error {error}"));
++    }
++    let owned = owned.ok_or_else(|| "AXActionNames: null value".to_owned())?;
++    if CFGetTypeID(owned.0) != CFArray::<CFTypeRef>::type_id() {
++        return Err("AXActionNames: expected CFArray".into());
++    }
++    let array = CFArray::<CFTypeRef>::wrap_under_get_rule(value);
++    if array.len() as usize > MAX_MENU_ACTIONS {
++        return Err("AXActionNames: over bound".into());
++    }
++    let mut actions = Vec::new();
++    for index in 0..array.len() {
++        let item = *array
++            .get(index)
++            .ok_or_else(|| "AXActionNames: missing entry".to_owned())?;
++        if item.is_null() || CFGetTypeID(item) != CFString::type_id() {
++            return Err("AXActionNames: expected CFString entry".into());
++        }
++        actions.push(CFString::wrap_under_get_rule(item as _).to_string());
++    }
++    Ok(actions)
++}
++
++struct NativeMenuAccess;
++
++impl MenuAccess for NativeMenuAccess {
++    type Element = OwnedMenuElement;
++
++    fn application(&mut self, pid: i32) -> Result<Self::Element, String> {
++        let element = unsafe { AXUIElementCreateApplication(pid) };
++        if element.is_null() {
++            return Err("invoke_menu: target application is unavailable".into());
++        }
++        unsafe {
++            set_messaging_timeout(element);
++        }
++        Ok(OwnedMenuElement(element))
++    }
++
++    fn element(
++        &mut self,
++        node: &Self::Element,
++        name: &str,
++    ) -> Result<Option<Self::Element>, String> {
++        let Some(value) = native_attribute(node, name)? else {
++            return Ok(None);
++        };
++        unsafe {
++            if CFGetTypeID(value.0) != AXUIElementGetTypeID() {
++                return Err(format!("{name}: expected AXUIElement"));
++            }
++            CFRetain(value.0);
++            let element = OwnedMenuElement(value.0 as AXUIElementRef);
++            set_messaging_timeout(element.0);
++            Ok(Some(element))
++        }
++    }
++
++    fn same(&self, left: &Self::Element, right: &Self::Element) -> bool {
++        unsafe { CFEqual(left.0 as CFTypeRef, right.0 as CFTypeRef) != 0 }
++    }
++
++    fn pid(&mut self, node: &Self::Element) -> Result<i32, String> {
++        let mut pid = 0;
++        let error = unsafe { AXUIElementGetPid(node.0, &mut pid) };
++        if error == kAXErrorSuccess {
++            Ok(pid)
++        } else {
++            Err(format!("AXUIElementGetPid: AX error {error}"))
++        }
++    }
++
++    fn text(&mut self, node: &Self::Element, name: &str) -> Result<Option<String>, String> {
++        let Some(value) = native_attribute(node, name)? else {
++            return Ok(None);
++        };
++        unsafe {
++            if CFGetTypeID(value.0) != CFString::type_id() {
++                return Err(format!("{name}: expected CFString"));
++            }
++            Ok(Some(
++                CFString::wrap_under_get_rule(value.0 as _).to_string(),
++            ))
++        }
++    }
++
++    fn children(&mut self, node: &Self::Element) -> Result<Vec<Self::Element>, String> {
++        let (children, diagnostic) =
++            unsafe { copy_element_list_diagnosed(node.0, "AXChildren", MAX_MENU_CHILDREN) };
++        let children: Vec<_> = children.into_iter().map(OwnedMenuElement).collect();
++        if !matches!(diagnostic.status.as_str(), "ok" | "empty")
++            || diagnostic.accepted_count != diagnostic.raw_count
++        {
++            return Err(format!(
++                "AXChildren: {} (AX error {:?}, raw {}, accepted {})",
++                diagnostic.status,
++                diagnostic.error,
++                diagnostic.raw_count,
++                diagnostic.accepted_count
++            ));
++        }
++        for child in &children {
++            unsafe {
++                set_messaging_timeout(child.0);
++            }
++        }
++        Ok(children)
++    }
++
++    fn enabled(&mut self, node: &Self::Element) -> Result<Option<bool>, String> {
++        let Some(value) = native_attribute(node, "AXEnabled")? else {
++            return Ok(None);
++        };
++        unsafe {
++            match CFGetTypeID(value.0) {
++                kind if kind == CFBoolean::type_id() => {
++                    Ok(Some(CFBoolean::wrap_under_get_rule(value.0 as _).into()))
++                }
++                kind if kind == CFNumber::type_id() => {
++                    match CFNumber::wrap_under_get_rule(value.0 as _).to_f64() {
++                        Some(0.0) => Ok(Some(false)),
++                        Some(1.0) => Ok(Some(true)),
++                        _ => Err("AXEnabled: expected binary CFNumber".into()),
++                    }
++                }
++                _ => Err("AXEnabled: expected CFBoolean or binary CFNumber".into()),
+             }
+         }
+-        Ok(())
+-    })();
++    }
++
++    fn actions(&mut self, node: &Self::Element) -> Result<Vec<String>, String> {
++        unsafe {
++            let mut value: CFArrayRef = std::ptr::null();
++            let error = AXUIElementCopyActionNames(node.0, &mut value);
++            decode_menu_actions(value, error)
++        }
++    }
++
++    fn perform(&mut self, node: &Self::Element, action: &str) -> Result<(), String> {
++        let error = unsafe { perform_action(node.0, action) };
++        if error == kAXErrorSuccess {
++            Ok(())
++        } else {
++            Err(format!("AX error {error}"))
++        }
++    }
+ 
+-    CFRelease(app as CFTypeRef);
+-    result
++    fn prior_focus(&mut self) -> (Option<i32>, Option<u32>) {
++        let pid = live_frontmost_app().or_else(crate::apps::frontmost_pid);
++        (
++            pid,
++            pid.and_then(crate::ax::bindings::focused_window_id_of_pid),
++        )
++    }
++
++    fn focus(&mut self, pid: i32, window_id: u32) -> Result<(), String> {
++        focus_exact_window(pid, window_id)
++    }
++
++    fn ready(&mut self, pid: i32, window_id: u32) -> bool {
++        exact_window_is_ready(
++            live_frontmost_pid(pid, window_id),
++            pid,
++            crate::ax::bindings::focused_window_id_of_pid(pid),
++            window_id,
++        )
++    }
++
++    fn activate(&mut self, pid: i32) -> Result<(), String> {
++        if crate::apps::activate_pid(pid) {
++            Ok(())
++        } else {
++            Err("prior application activation was not accepted".into())
++        }
++    }
++
++    fn settle_navigation(&mut self) {
++        std::thread::sleep(Duration::from_millis(80));
++    }
+ }
+ 
+ fn select_frontmost_pid(
+@@ -388,10 +1108,125 @@ fn exact_window_is_ready(
+ }
+ 
+ fn refusal(message: String) -> ToolResult {
+-    ToolResult::error(message.clone()).with_structured(serde_json::json!({
+-        "status": "refused",
+-        "refusal": { "code": "menu_path_unavailable", "message": message }
+-    }))
++    menu_outcome_result(MenuOutcome {
++        result: Err(MenuFailure {
++            code: "menu_path_unavailable",
++            message,
++            reason: "invalid_target_or_path",
++            level: MenuLevel::default(),
++            native_error: None,
++        }),
++        execution: MenuExecution::default(),
++        restoration: MenuRestoration::default(),
++    })
++}
++
++fn menu_outcome_result(outcome: MenuOutcome) -> ToolResult {
++    let preparation_attempted = outcome.execution.preparation_attempts != 0;
++    let mut details = serde_json::json!({
++        "execution": outcome.execution,
++        "restoration": outcome.restoration,
++    });
++    match outcome.result {
++        Ok(()) => {
++            // The registry publishes the closed ActionResult on success.
++            // Its existing summary is the wire-visible place for these
++            // bounded facts; adding producer-only JSON keys is insufficient.
++            let facts = details.to_string();
++            details["status"] = "dispatched".into();
++            ToolResult::text(format!(
++                "Resolved the live native menu path and dispatched its final accessibility action; verify the command's semantic effect from fresh state. Execution/restoration facts: {facts}"
++            ))
++            .with_structured(details)
++            .with_action_record(
++                ActionExecutionRecord::builder(
++                    ActionEffect::Unverifiable,
++                    ActionTransport::MacosAxAction,
++                    RequestedDelivery::Foreground,
++                )
++                .actual_delivery(ActualDelivery::Foreground)
++                .evidence(ActionEvidence {
++                    kind: EvidenceKind::NativeApiResult,
++                    detail: "Every menu hop resolved uniquely and AX accepted the final action".into(),
++                })
++                .detail(facts)
++                .build()
++                .expect("invoke_menu record is valid"),
++            )
++        }
++        Err(failure) => {
++            details["status"] = if failure.reason == "native_action_failed" {
++                "unconfirmed".into()
++            } else {
++                "refused".into()
++            };
++            details["refusal"] = serde_json::json!({
++                "code": failure.code,
++                "message": failure.message,
++            });
++            details["diagnostics"] = serde_json::json!({
++                "reason": failure.reason,
++                "failing_depth": failure.level.failing_depth,
++                "available_titles": failure.level.available_titles,
++                "list_complete": failure.level.list_complete,
++                "native_error": failure.native_error,
++            });
++            // Do not let legacy status=refused normalization imply that the
++            // entire call had no effects after focus or earlier navigation.
++            let record = if preparation_attempted {
++                ActionExecutionRecord::builder(
++                    ActionEffect::Unverifiable,
++                    ActionTransport::MacosAxAction,
++                    RequestedDelivery::Foreground,
++                )
++                .actual_delivery(ActualDelivery::Unknown)
++                .detail(details.to_string())
++            } else {
++                ActionExecutionRecord::builder(
++                    ActionEffect::Refused,
++                    ActionTransport::MacosAxAction,
++                    RequestedDelivery::Foreground,
++                )
++                .refusal(failure.code, Some(failure.message.clone()))
++            }
++            .build()
++            .expect("invoke_menu failure record is valid");
++            ToolResult::error(failure.message)
++                .with_structured(details)
++                .with_action_record(record)
++        }
++    }
++}
++
++fn worker_failure(error: &str) -> ToolResult {
++    ToolResult::error(format!("invoke_menu: blocking task failed: {}", bounded(error)))
++        .with_structured(serde_json::json!({
++            "status": "unconfirmed",
++            "refusal": {
++                "code": "menu_context_changed",
++                "message": "The menu or focused window has changed. Observe the target window again, then reopen the menu.",
++            },
++            "diagnostics": {
++                "reason": "worker_outcome_unknown",
++                "failing_depth": null,
++                "available_titles": [],
++                "list_complete": false,
++                "native_error": bounded(error),
++            },
++            "execution": { "state": "unknown" },
++            "restoration": { "state": "unknown" },
++        }))
++        .with_action_record(
++            ActionExecutionRecord::builder(
++                ActionEffect::Unverifiable,
++                ActionTransport::MacosAxAction,
++                RequestedDelivery::Foreground,
++            )
++            .actual_delivery(ActualDelivery::Unknown)
++            .detail("Worker outcome is unknown, including preparation, menu actions and restoration.")
++            .build()
++            .expect("invoke_menu worker failure record is valid"),
++        )
+ }
+ 
+ #[async_trait]
+@@ -426,53 +1261,15 @@ impl Tool for InvokeMenuTool {
+         }
+ 
+         let outcome = tokio::task::spawn_blocking(move || {
+-            let prior_frontmost = live_frontmost_app().or_else(crate::apps::frontmost_pid);
+-            let prior_frontmost_window =
+-                prior_frontmost.and_then(crate::ax::bindings::focused_window_id_of_pid);
+-            let needs_activation = prior_frontmost != Some(pid);
+-
+-            let result = focus_exact_window(pid, window_id)
+-                .and_then(|()| unsafe { invoke_path(pid, &path) });
+-
+-            // Restore the exact prior key window when one was observable,
+-            // including across applications. Falling back to app activation
+-            // preserves the previous behavior for apps without an AX window.
+-            if let Some(prior_pid) = prior_frontmost {
+-                let already_restored =
+-                    prior_pid == pid && prior_frontmost_window == Some(window_id);
+-                if !already_restored {
+-                    let restored_exact = prior_frontmost_window.is_some_and(|prior_window_id| {
+-                        focus_exact_window(prior_pid, prior_window_id).is_ok()
+-                    });
+-                    if needs_activation && !restored_exact {
+-                        let _ = crate::apps::activate_pid(prior_pid);
+-                    }
+-                }
+-            }
+-            result
++            invoke_with_restoration(&mut NativeMenuAccess, pid, window_id, &path)
+         })
+         .await;
+ 
+         match outcome {
+-            Ok(Ok(())) => ToolResult::text(
+-                "Resolved the live native menu path and dispatched its final accessibility action; verify the command's semantic effect from fresh state.",
+-            )
+-            .with_action_record(
+-                ActionExecutionRecord::builder(
+-                    ActionEffect::Unverifiable,
+-                    ActionTransport::MacosAxAction,
+-                    RequestedDelivery::Foreground,
+-                )
+-                .actual_delivery(ActualDelivery::Foreground)
+-                .evidence(ActionEvidence {
+-                    kind: EvidenceKind::NativeApiResult,
+-                    detail: "Every menu hop resolved uniquely and AX accepted the final action".into(),
+-                })
+-                .build()
+-                .expect("invoke_menu record is valid"),
+-            ),
+-            Ok(Err(error)) => refusal(error),
+-            Err(error) => refusal(format!("invoke_menu: blocking task failed: {error}")),
++            Ok(outcome) => menu_outcome_result(outcome),
++            // A failed worker cannot establish which effects or restoration
++            // attempts occurred. Do not synthesize zero dispatch counters.
++            Err(error) => worker_failure(&error.to_string()),
+         }
+     }
+ }
+@@ -480,6 +1277,1014 @@ impl Tool for InvokeMenuTool {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use std::collections::BTreeMap;
++
++    // This graph supplies reads and counts effects, not admission decisions.
++    // Every expectation below consumes invoke_with_restoration/invoke_path.
++    #[derive(Clone)]
++    struct FakeNode {
++        identity: usize,
++        pid: i32,
++        role: Result<Option<String>, String>,
++        subrole: Option<String>,
++        title: Result<Option<String>, String>,
++        parent: Option<usize>,
++        children: Result<Vec<usize>, String>,
++        enabled: Result<Option<bool>, String>,
++        actions: Result<Vec<String>, String>,
++    }
++
++    impl FakeNode {
++        fn new(
++            identity: usize,
++            role: &str,
++            title: &str,
++            parent: Option<usize>,
++            children: &[usize],
++        ) -> Self {
++            Self {
++                identity,
++                pid: 7,
++                role: Ok(Some(role.into())),
++                subrole: None,
++                title: Ok(Some(title.into())),
++                parent,
++                children: Ok(children.to_vec()),
++                enabled: Ok(Some(true)),
++                actions: Ok(vec!["AXPress".into()]),
++            }
++        }
++    }
++
++    enum GraphChange {
++        Bar(usize),
++        Ready(bool),
++        Children(usize, Result<Vec<usize>, String>),
++        Parent(usize, usize),
++    }
++
++    struct FakeMenuAccess {
++        nodes: BTreeMap<usize, FakeNode>,
++        bar: Option<usize>,
++        extras: Option<usize>,
++        prior: (Option<i32>, Option<u32>),
++        is_ready: bool,
++        focus_errors: BTreeMap<(i32, u32), String>,
++        activation_error: Option<String>,
++        action_errors: BTreeMap<usize, String>,
++        changes: Vec<(String, Vec<GraphChange>)>,
++        events: Vec<String>,
++    }
++
++    impl FakeMenuAccess {
++        fn new() -> Self {
++            let nodes = [
++                FakeNode::new(0, "AXApplication", "Target", None, &[1]),
++                FakeNode::new(1, "AXMenuBar", "", Some(0), &[2, 3]),
++                FakeNode::new(2, "AXMenuBarItem", "Apple", Some(1), &[]),
++                FakeNode::new(3, "AXMenuBarItem", "File", Some(1), &[4]),
++                FakeNode::new(4, "AXMenu", "", Some(3), &[5, 6]),
++                FakeNode::new(5, "AXMenuItem", "Export", Some(4), &[7]),
++                FakeNode::new(6, "AXMenuItem", "Close", Some(4), &[]),
++                FakeNode::new(7, "AXMenu", "", Some(5), &[8]),
++                FakeNode::new(8, "AXMenuItem", "PDF", Some(7), &[]),
++                FakeNode::new(9, "AXExtrasMenuBar", "", Some(0), &[10]),
++                FakeNode::new(10, "AXMenuBarItem", "Clock", Some(9), &[]),
++            ]
++            .into_iter()
++            .map(|node| (node.identity, node))
++            .collect();
++            Self {
++                nodes,
++                bar: Some(1),
++                extras: Some(9),
++                prior: (Some(8), Some(80)),
++                is_ready: true,
++                focus_errors: BTreeMap::new(),
++                activation_error: None,
++                action_errors: BTreeMap::new(),
++                changes: vec![],
++                events: vec![],
++            }
++        }
++
++        fn node(&mut self, node: usize) -> &mut FakeNode {
++            self.nodes.get_mut(&node).unwrap()
++        }
++
++        fn event(&mut self, event: String) {
++            self.events.push(event.clone());
++            if let Some(index) = self
++                .changes
++                .iter()
++                .position(|(trigger, _)| trigger == &event)
++            {
++                let (_, changes) = self.changes.remove(index);
++                for change in changes {
++                    match change {
++                        GraphChange::Bar(bar) => self.bar = Some(bar),
++                        GraphChange::Ready(ready) => self.is_ready = ready,
++                        GraphChange::Children(node, children) => {
++                            self.node(node).children = children
++                        }
++                        GraphChange::Parent(node, parent) => self.node(node).parent = Some(parent),
++                    }
++                }
++            }
++        }
++
++        fn run(&mut self, path: &[&str]) -> MenuOutcome {
++            let path =
++                normalized_path(path.iter().map(|part| (*part).to_owned()).collect()).unwrap();
++            invoke_with_restoration(self, 7, 42, &path)
++        }
++
++        fn performed(&self) -> Vec<&str> {
++            self.events
++                .iter()
++                .filter(|event| event.starts_with("perform:"))
++                .map(String::as_str)
++                .collect()
++        }
++
++        fn assert_restoration_last(&self) {
++            assert_eq!(self.events.first().map(String::as_str), Some("prior_focus"));
++            assert_eq!(self.events.get(1).map(String::as_str), Some("focus:7:42"));
++            assert_eq!(self.events.last().map(String::as_str), Some("focus:8:80"));
++        }
++    }
++
++    impl MenuAccess for FakeMenuAccess {
++        type Element = usize;
++
++        fn application(&mut self, pid: i32) -> Result<usize, String> {
++            self.event(format!("application:{pid}"));
++            Ok(0)
++        }
++
++        fn element(&mut self, node: &usize, name: &str) -> Result<Option<usize>, String> {
++            let value = match name {
++                "AXMenuBar" => self.bar,
++                "AXExtrasMenuBar" => self.extras,
++                "AXParent" => self.nodes[node].parent,
++                _ => panic!("unexpected element attribute {name}"),
++            };
++            self.event(format!("element:{node}:{name}"));
++            Ok(value)
++        }
++
++        fn same(&self, left: &usize, right: &usize) -> bool {
++            self.nodes[left].identity == self.nodes[right].identity
++        }
++
++        fn pid(&mut self, node: &usize) -> Result<i32, String> {
++            let value = self.nodes[node].pid;
++            self.event(format!("pid:{node}"));
++            Ok(value)
++        }
++
++        fn text(&mut self, node: &usize, name: &str) -> Result<Option<String>, String> {
++            let value = match name {
++                "AXRole" => self.nodes[node].role.clone(),
++                "AXSubrole" => Ok(self.nodes[node].subrole.clone()),
++                "AXTitle" => self.nodes[node].title.clone(),
++                _ => panic!("unexpected text attribute {name}"),
++            };
++            self.event(format!("text:{node}:{name}"));
++            value
++        }
++
++        fn children(&mut self, node: &usize) -> Result<Vec<usize>, String> {
++            let value = self.nodes[node].children.clone();
++            self.event(format!("children:{node}"));
++            value
++        }
++
++        fn enabled(&mut self, node: &usize) -> Result<Option<bool>, String> {
++            let value = self.nodes[node].enabled.clone();
++            self.event(format!("enabled:{node}"));
++            value
++        }
++
++        fn actions(&mut self, node: &usize) -> Result<Vec<String>, String> {
++            let value = self.nodes[node].actions.clone();
++            self.event(format!("actions:{node}"));
++            value
++        }
++
++        fn perform(&mut self, node: &usize, action: &str) -> Result<(), String> {
++            self.event(format!("perform:{node}:{action}"));
++            self.action_errors.get(node).cloned().map_or(Ok(()), Err)
++        }
++
++        fn prior_focus(&mut self) -> (Option<i32>, Option<u32>) {
++            self.event("prior_focus".into());
++            self.prior
++        }
++
++        fn focus(&mut self, pid: i32, window_id: u32) -> Result<(), String> {
++            self.event(format!("focus:{pid}:{window_id}"));
++            self.focus_errors
++                .get(&(pid, window_id))
++                .cloned()
++                .map_or(Ok(()), Err)
++        }
++
++        fn ready(&mut self, pid: i32, window_id: u32) -> bool {
++            self.event(format!("ready:{pid}:{window_id}"));
++            self.is_ready
++        }
++
++        fn activate(&mut self, pid: i32) -> Result<(), String> {
++            self.event(format!("activate:{pid}"));
++            self.activation_error.clone().map_or(Ok(()), Err)
++        }
++
++        fn settle_navigation(&mut self) {
++            self.event("settle".into());
++        }
++    }
++
++    #[test]
++    fn invoke_menu_nested_submenu_uses_real_resolver_and_restores_after_final_action() {
++        let mut access = FakeMenuAccess::new();
++        let outcome = access.run(&[" File ", "Export", "PDF"]);
++        assert!(outcome.result.is_ok(), "{:?}", outcome.result);
++        assert_eq!(
++            access.performed(),
++            [
++                "perform:3:AXPress",
++                "perform:5:AXPress",
++                "perform:8:AXPress"
++            ]
++        );
++        assert_eq!(outcome.execution.preparation_attempts, 1);
++        assert_eq!(outcome.execution.navigation_attempts, 2);
++        assert_eq!(outcome.execution.navigation_accepted, 2);
++        assert_eq!(outcome.execution.final_command_attempts, 1);
++        assert_eq!(outcome.execution.final_command_accepted, 1);
++        assert!(outcome.restoration.exact_window_attempted);
++        access.assert_restoration_last();
++        for (index, event) in access.events.iter().enumerate() {
++            if event.starts_with("perform:") {
++                assert_eq!(access.events[index - 1], "ready:7:42");
++                assert_eq!(access.events[index - 2], "element:0:AXMenuBar");
++            }
++        }
++        let result = menu_outcome_result(outcome);
++        let record = result.action_record.unwrap();
++        assert_eq!(record.effect, ActionEffect::Unverifiable);
++        let facts: Value = serde_json::from_str(record.detail.as_ref().unwrap()).unwrap();
++        assert_eq!(facts["restoration"]["exact_window_attempted"], true);
++        assert!(
++            matches!(&result.content[0], cua_driver_core::protocol::Content::Text { text, .. }
++            if text.contains(record.detail.as_ref().unwrap()))
++        );
++        assert_eq!(
++            record.public_result().unwrap().effect,
++            cua_driver_contract::ActionEffect::Unverifiable
++        );
++        assert_eq!(result.structured_content.unwrap()["status"], "dispatched");
++    }
++
++    #[test]
++    fn invoke_menu_leaf_with_remaining_segment_never_executes_leaf_and_restores() {
++        let mut access = FakeMenuAccess::new();
++        let outcome = access.run(&["File", "Close", "Extra"]);
++        let failure = outcome.result.as_ref().unwrap_err();
++        assert_eq!(failure.reason, "submenu_structure_unproven");
++        assert_eq!(failure.level.failing_depth, 1);
++        assert_eq!(failure.level.available_titles, ["Export", "Close"]);
++        assert!(failure.level.list_complete);
++        assert_eq!(access.performed(), ["perform:3:AXPress"]);
++        assert_eq!(outcome.execution.navigation_accepted, 1);
++        assert_eq!(outcome.execution.final_command_attempts, 0);
++        assert!(outcome.restoration.exact_window_attempted);
++        access.assert_restoration_last();
++        let result = menu_outcome_result(outcome);
++        assert_eq!(
++            result.action_record.unwrap().effect,
++            ActionEffect::Unverifiable
++        );
++        let details = result.structured_content.unwrap();
++        assert_eq!(details["diagnostics"]["failing_depth"], 1);
++        assert_eq!(details["execution"]["navigation_attempts"], 1);
++        assert!(details.get("dispatched").is_none());
++    }
++
++    #[test]
++    fn invoke_menu_first_raw_child_is_denied_for_all_titles_and_native_aliases() {
++        for label in ["Apple", "苹果", "", "File"] {
++            let mut access = FakeMenuAccess::new();
++            access.node(2).title = Ok(Some(label.into()));
++            // Keep the selected first branch unique, even with an app-looking title.
++            access.node(3).title = Ok(Some("Other".into()));
++            let outcome = access.run(&[label]);
++            assert_eq!(outcome.result.unwrap_err().code, "system_menu_unsupported");
++            assert!(access.performed().is_empty());
++            access.assert_restoration_last();
++        }
++        let mut access = FakeMenuAccess::new();
++        let mut alias = access.nodes[&2].clone();
++        alias.title = Ok(Some("Alias".into()));
++        access.nodes.insert(20, alias);
++        access.node(1).children = Ok(vec![2, 3, 20]);
++        let outcome = access.run(&["Alias"]);
++        assert_eq!(outcome.result.unwrap_err().reason, "excluded_menu_identity");
++        assert!(access.performed().is_empty());
++    }
++
++    #[test]
++    fn invoke_menu_first_raw_container_is_never_transparently_flattened() {
++        let mut access = FakeMenuAccess::new();
++        access.node(2).role = Ok(Some("AXMenu".into()));
++        access.node(2).children = Ok(vec![10]);
++        access.node(10).parent = Some(2);
++        let outcome = access.run(&["Clock"]);
++        assert_eq!(outcome.result.unwrap_err().code, "menu_path_unavailable");
++        assert!(!access.events.iter().any(|event| event == "children:2"));
++        assert!(access.performed().is_empty());
++    }
++
++    #[test]
++    fn invoke_menu_first_identity_alias_inside_submenu_is_denied() {
++        let mut access = FakeMenuAccess::new();
++        let mut alias = access.nodes[&2].clone();
++        alias.title = Ok(Some("Alias".into()));
++        alias.parent = Some(4);
++        access.nodes.insert(20, alias);
++        access.node(4).children = Ok(vec![20]);
++        let outcome = access.run(&["File", "Alias"]);
++        assert_eq!(outcome.result.unwrap_err().code, "system_menu_unsupported");
++        assert_eq!(access.performed(), ["perform:3:AXPress"]);
++        access.assert_restoration_last();
++    }
++
++    #[test]
++    fn invoke_menu_extras_status_roles_and_ancestry_are_denied() {
++        let mut access = FakeMenuAccess::new();
++        access.bar = Some(9);
++        let outcome = access.run(&["Clock"]);
++        assert_eq!(outcome.result.unwrap_err().code, "system_menu_unsupported");
++        assert!(access.performed().is_empty());
++
++        for role in ["AXExtrasMenuBar", "AXMenuBarExtra", "AXStatusItem"] {
++            let mut access = FakeMenuAccess::new();
++            access.node(3).role = Ok(Some(role.into()));
++            assert_eq!(
++                access.run(&["File"]).result.unwrap_err().code,
++                "system_menu_unsupported"
++            );
++            assert!(access.performed().is_empty());
++        }
++        let mut access = FakeMenuAccess::new();
++        access.node(3).subrole = Some("AXStatusItem".into());
++        assert_eq!(
++            access.run(&["File"]).result.unwrap_err().code,
++            "system_menu_unsupported"
++        );
++        assert!(access.performed().is_empty());
++
++        let mut access = FakeMenuAccess::new();
++        access.node(6).parent = Some(9);
++        let outcome = access.run(&["File", "Close"]);
++        assert_eq!(outcome.result.unwrap_err().reason, "extras_menu_ancestor");
++        assert_eq!(access.performed(), ["perform:3:AXPress"]);
++        access.assert_restoration_last();
++    }
++
++    #[test]
++    fn invoke_menu_foreign_pid_and_unreadable_or_wrong_roles_are_unproven() {
++        for node in [0, 1, 2, 3] {
++            let mut access = FakeMenuAccess::new();
++            access.node(node).pid = 99;
++            assert_eq!(
++                access.run(&["File"]).result.unwrap_err().reason,
++                "foreign_pid"
++            );
++            assert!(access.performed().is_empty());
++        }
++        for role in [
++            Ok(None),
++            Ok(Some("AXButton".into())),
++            Err("AXRole: AX error -25200".into()),
++        ] {
++            let mut access = FakeMenuAccess::new();
++            access.node(3).role = role;
++            assert_eq!(
++                access.run(&["File"]).result.unwrap_err().code,
++                "menu_source_unproven"
++            );
++            assert!(access.performed().is_empty());
++        }
++        let mut access = FakeMenuAccess::new();
++        access.node(3).parent = None;
++        assert_eq!(
++            access.run(&["File"]).result.unwrap_err().reason,
++            "parent_unreadable"
++        );
++        assert!(access.performed().is_empty());
++    }
++
++    #[test]
++    fn invoke_menu_empty_incomplete_and_overbound_children_never_authorize() {
++        for children in [
++            Ok(vec![]),
++            Err("AXChildren: api_error -25200".into()),
++            Err("AXChildren: invalid_entries".into()),
++            Err("AXChildren: wrong_type".into()),
++            Ok(vec![3; MAX_MENU_CHILDREN + 1]),
++        ] {
++            let mut access = FakeMenuAccess::new();
++            access.node(1).children = children;
++            let failure = access.run(&["File"]).result.unwrap_err();
++            assert_eq!(failure.code, "menu_source_unproven");
++            assert!(!failure.level.list_complete);
++            assert!(access.performed().is_empty());
++            access.assert_restoration_last();
++        }
++    }
++
++    #[test]
++    fn invoke_menu_resolution_uses_current_level_choices_and_exact_titles() {
++        let mut access = FakeMenuAccess::new();
++        let failure = access.run(&["file"]).result.unwrap_err();
++        assert_eq!(failure.message, "invoke_menu: path segment 0 was not found");
++        assert_eq!(failure.level.available_titles, ["Apple", "File"]);
++        assert!(access.performed().is_empty());
++
++        let mut access = FakeMenuAccess::new();
++        let failure = access.run(&["File", "Missing"]).result.unwrap_err();
++        assert_eq!(failure.message, "invoke_menu: path segment 1 was not found");
++        assert_eq!(failure.level.available_titles, ["Export", "Close"]);
++        assert!(failure.level.list_complete);
++        assert_eq!(access.performed(), ["perform:3:AXPress"]);
++
++        let mut access = FakeMenuAccess::new();
++        access.node(5).title = Ok(Some(" Close ".into()));
++        let failure = access.run(&["File", "Close"]).result.unwrap_err();
++        assert_eq!(failure.message, "invoke_menu: path segment 1 is ambiguous");
++        assert_eq!(failure.level.available_titles, [" Close ", "Close"]);
++        assert_eq!(access.performed(), ["perform:3:AXPress"]);
++    }
++
++    #[test]
++    fn invoke_menu_unreadable_deeper_children_do_not_reuse_root_choices() {
++        for children in [Ok(vec![]), Err("AXChildren: AX error -25200".into())] {
++            let mut access = FakeMenuAccess::new();
++            access.changes.push((
++                "perform:3:AXPress".into(),
++                vec![GraphChange::Children(4, children.clone())],
++            ));
++            let failure = access.run(&["File", "Close"]).result.unwrap_err();
++            assert_eq!(failure.level.failing_depth, 1);
++            assert!(failure.level.available_titles.is_empty());
++            assert_eq!(failure.level.list_complete, children.is_ok());
++            assert_eq!(access.performed(), ["perform:3:AXPress"]);
++            access.assert_restoration_last();
++        }
++    }
++
++    #[test]
++    fn invoke_menu_required_enabled_and_action_reads_fail_closed() {
++        for enabled in [
++            Ok(None),
++            Err("AXEnabled: wrong_type".into()),
++            Ok(Some(false)),
++        ] {
++            let mut access = FakeMenuAccess::new();
++            access.node(6).enabled = enabled.clone();
++            let failure = access.run(&["File", "Close"]).result.unwrap_err();
++            assert_eq!(
++                failure.code,
++                if enabled == Ok(Some(false)) {
++                    "menu_path_unavailable"
++                } else {
++                    "menu_source_unproven"
++                }
++            );
++            assert_eq!(failure.level.available_titles, ["Export", "Close"]);
++            assert_eq!(access.performed(), ["perform:3:AXPress"]);
++        }
++        for actions in [
++            Ok(vec![]),
++            Err("AXActionNames: AX error -25200".into()),
++            Err("AXActionNames: expected CFString entry".into()),
++            Ok(vec!["AXPress".into(); MAX_MENU_ACTIONS + 1]),
++        ] {
++            let mut access = FakeMenuAccess::new();
++            access.node(6).actions = actions.clone();
++            let failure = access.run(&["File", "Close"]).result.unwrap_err();
++            assert_eq!(
++                failure.code,
++                if actions == Ok(vec![]) {
++                    "menu_path_unavailable"
++                } else {
++                    "menu_source_unproven"
++                }
++            );
++            assert_eq!(access.performed(), ["perform:3:AXPress"]);
++            access.assert_restoration_last();
++        }
++    }
++
++    #[test]
++    fn invoke_menu_unreadable_titles_and_lazy_submenus_refuse() {
++        for title in [
++            Err("AXTitle: wrong_type".into()),
++            Err("AXTitle: AX error -25200".into()),
++        ] {
++            let mut access = FakeMenuAccess::new();
++            access.node(3).title = title;
++            assert_eq!(
++                access.run(&["File"]).result.unwrap_err().code,
++                "menu_source_unproven"
++            );
++            assert!(access.performed().is_empty());
++        }
++        for children in [
++            Ok(vec![]),
++            Err("AXChildren: unsupported".into()),
++            Ok(vec![6]),
++        ] {
++            let mut access = FakeMenuAccess::new();
++            access.node(3).children = children;
++            access.node(6).parent = Some(3);
++            assert_eq!(
++                access.run(&["File", "Close"]).result.unwrap_err().code,
++                "menu_source_unproven"
++            );
++            assert!(access.performed().is_empty());
++            access.assert_restoration_last();
++        }
++    }
++
++    fn menu_with_untitled_separator() -> FakeMenuAccess {
++        let mut access = FakeMenuAccess::new();
++        let mut separator = FakeNode::new(11, "AXMenuItem", "", Some(4), &[]);
++        separator.title = Ok(None);
++        separator.enabled = Ok(None);
++        separator.actions = Ok(vec![]);
++        access.nodes.insert(11, separator);
++        access.node(4).children = Ok(vec![5, 11, 6]);
++        access
++    }
++
++    #[test]
++    fn invoke_menu_absent_title_separator_keeps_valid_sibling_reachable() {
++        let mut access = menu_with_untitled_separator();
++        let outcome = access.run(&["File", "Close"]);
++        assert!(outcome.result.is_ok(), "{:?}", outcome.result);
++        assert_eq!(
++            access.performed(),
++            ["perform:3:AXPress", "perform:6:AXPress"]
++        );
++        for read in ["pid:11", "text:11:AXRole", "element:11:AXParent"] {
++            assert!(access.events.iter().any(|event| event == read), "{read}");
++        }
++        assert!(!access.events.iter().any(|event| event == "actions:11"));
++        access.assert_restoration_last();
++        let failure = access.run(&["File", "Missing"]).result.unwrap_err();
++        assert_eq!(failure.level.available_titles, ["Export", "", "Close"]);
++        assert!(failure.level.list_complete);
++        assert_eq!(failure.message, "invoke_menu: path segment 1 was not found");
++    }
++
++    #[test]
++    fn invoke_menu_title_read_error_with_valid_sibling_still_refuses() {
++        let mut access = menu_with_untitled_separator();
++        access.node(11).title = Err("AXTitle: AX error -25200".into());
++        let failure = access.run(&["File", "Close"]).result.unwrap_err();
++        assert_eq!(failure.code, "menu_source_unproven");
++        assert_eq!(failure.level.failing_depth, 1);
++        assert_eq!(
++            failure.native_error.as_deref(),
++            Some("AXTitle: AX error -25200")
++        );
++        assert!(!failure.level.list_complete);
++        assert_eq!(access.performed(), ["perform:3:AXPress"]);
++        access.assert_restoration_last();
++    }
++
++    #[test]
++    fn invoke_menu_absent_title_does_not_bypass_required_source_checks() {
++        for invalid in ["pid", "role", "parent"] {
++            let mut access = menu_with_untitled_separator();
++            match invalid {
++                "pid" => access.node(11).pid = 99,
++                "role" => access.node(11).role = Ok(None),
++                "parent" => access.node(11).parent = None,
++                _ => unreachable!(),
++            }
++            let failure = access.run(&["File", "Close"]).result.unwrap_err();
++            assert_eq!(failure.code, "menu_source_unproven");
++            assert_eq!(failure.level.failing_depth, 1);
++            assert_eq!(access.performed(), ["perform:3:AXPress"]);
++            access.assert_restoration_last();
++        }
++    }
++
++    #[test]
++    fn invoke_menu_native_attribute_decoder_distinguishes_absence_from_read_failure() {
++        unsafe {
++            for error in [kAXErrorNoValue, kAXErrorAttributeUnsupported] {
++                assert!(matches!(
++                    decode_menu_attribute("AXTitle", std::ptr::null(), error),
++                    Ok(None),
++                ));
++            }
++            assert!(decode_menu_attribute("AXTitle", std::ptr::null(), -25200).is_err());
++            assert!(decode_menu_attribute("AXTitle", std::ptr::null(), kAXErrorSuccess).is_err());
++        }
++    }
++
++    #[test]
++    fn invoke_menu_bar_replacement_during_action_reads_blocks_corresponding_call() {
++        let mut access = FakeMenuAccess::new();
++        access
++            .nodes
++            .insert(21, FakeNode::new(21, "AXMenuBar", "", Some(0), &[2, 3]));
++        access.changes.push((
++            "actions:3".into(),
++            vec![
++                GraphChange::Bar(21),
++                GraphChange::Parent(2, 21),
++                GraphChange::Parent(3, 21),
++            ],
++        ));
++        let failure = access.run(&["File", "Close"]).result.unwrap_err();
++        assert_eq!(failure.code, "menu_context_changed");
++        assert!(access.performed().is_empty());
++        access.assert_restoration_last();
++    }
++
++    #[test]
++    fn invoke_menu_first_branch_replacement_during_reads_blocks_action() {
++        let mut access = FakeMenuAccess::new();
++        access.nodes.insert(
++            22,
++            FakeNode::new(22, "AXMenuBarItem", "New first", Some(1), &[]),
++        );
++        access.changes.push((
++            "actions:3".into(),
++            vec![GraphChange::Children(1, Ok(vec![22, 3]))],
++        ));
++        assert_eq!(
++            access.run(&["File"]).result.unwrap_err().code,
++            "menu_context_changed"
++        );
++        assert!(access.performed().is_empty());
++    }
++
++    #[test]
++    fn invoke_menu_readiness_loss_during_reads_blocks_only_the_affected_action() {
++        for (target, expected_calls) in [(3, 0), (5, 1), (8, 2)] {
++            let mut access = FakeMenuAccess::new();
++            access
++                .changes
++                .push((format!("actions:{target}"), vec![GraphChange::Ready(false)]));
++            let outcome = access.run(&["File", "Export", "PDF"]);
++            assert_eq!(outcome.result.unwrap_err().code, "menu_context_changed");
++            assert_eq!(access.performed().len(), expected_calls);
++            assert!(!access
++                .performed()
++                .iter()
++                .any(|event| *event == format!("perform:{target}:AXPress")));
++            assert_eq!(outcome.execution.final_command_attempts, 0);
++            access.assert_restoration_last();
++        }
++    }
++
++    #[test]
++    fn invoke_menu_submenu_removed_during_action_read_cannot_execute_new_leaf() {
++        let mut access = FakeMenuAccess::new();
++        access.changes.push((
++            "actions:5".into(),
++            vec![GraphChange::Children(5, Ok(vec![]))],
++        ));
++        let outcome = access.run(&["File", "Export", "PDF"]);
++        assert_eq!(
++            outcome.result.unwrap_err().reason,
++            "submenu_structure_unproven"
++        );
++        assert_eq!(access.performed(), ["perform:3:AXPress"]);
++        access.assert_restoration_last();
++    }
++
++    #[test]
++    fn invoke_menu_native_error_after_navigation_reports_uncertain_final_effect() {
++        let mut access = FakeMenuAccess::new();
++        access.action_errors.insert(8, "AX error -25200".into());
++        let outcome = access.run(&["File", "Export", "PDF"]);
++        assert_eq!(access.performed().len(), 3);
++        assert_eq!(outcome.execution.navigation_accepted, 2);
++        assert_eq!(outcome.execution.final_command_attempts, 1);
++        assert_eq!(outcome.execution.final_command_accepted, 0);
++        access.assert_restoration_last();
++        let result = menu_outcome_result(outcome);
++        let details = result.structured_content.unwrap();
++        assert_eq!(details["status"], "unconfirmed");
++        assert_eq!(details["refusal"]["code"], "menu_path_unavailable");
++        assert_eq!(details["diagnostics"]["native_error"], "AX error -25200");
++        assert_eq!(
++            details["diagnostics"]["available_titles"],
++            serde_json::json!(["PDF"])
++        );
++        assert_eq!(details["diagnostics"]["failing_depth"], 2);
++        assert!(!details["refusal"]["message"]
++            .as_str()
++            .unwrap()
++            .contains("menu opened"));
++        assert!(details.get("dispatched").is_none());
++    }
++
++    #[test]
++    fn invoke_menu_native_navigation_error_is_not_retried_or_reported_as_no_effect() {
++        let mut access = FakeMenuAccess::new();
++        access.action_errors.insert(3, "AX error -25200".into());
++        let outcome = access.run(&["File", "Close"]);
++        assert_eq!(access.performed(), ["perform:3:AXPress"]);
++        assert_eq!(outcome.execution.navigation_attempts, 1);
++        assert_eq!(outcome.execution.navigation_accepted, 0);
++        assert_eq!(outcome.execution.final_command_attempts, 0);
++        assert_eq!(outcome.result.unwrap_err().reason, "native_action_failed");
++        access.assert_restoration_last();
++    }
++
++    #[test]
++    fn invoke_menu_preparation_failure_still_attempts_exact_restoration() {
++        let mut access = FakeMenuAccess::new();
++        access
++            .focus_errors
++            .insert((7, 42), "target not stably key".into());
++        let outcome = access.run(&["File", "Close"]);
++        assert_eq!(outcome.result.unwrap_err().reason, "preparation_failed");
++        assert_eq!(outcome.execution.preparation_attempts, 1);
++        assert!(outcome.restoration.exact_window_attempted);
++        assert!(access.performed().is_empty());
++        assert_eq!(access.events, ["prior_focus", "focus:7:42", "focus:8:80"]);
++    }
++
++    #[test]
++    fn invoke_menu_restoration_failures_are_bounded_facts_not_guarantees() {
++        let mut access = FakeMenuAccess::new();
++        access
++            .focus_errors
++            .insert((8, 80), "x".repeat(MAX_DIAGNOSTIC_TEXT + 100));
++        access.activation_error = Some("activation rejected".into());
++        let outcome = access.run(&["File", "Close"]);
++        assert!(outcome.result.is_ok());
++        assert!(outcome.restoration.exact_window_attempted);
++        assert!(!outcome.restoration.exact_window_ready);
++        assert_eq!(
++            outcome
++                .restoration
++                .exact_window_error
++                .as_ref()
++                .unwrap()
++                .len(),
++            MAX_DIAGNOSTIC_TEXT
++        );
++        assert!(outcome.restoration.app_activation_attempted);
++        assert!(!outcome.restoration.app_activation_accepted);
++        assert_eq!(
++            &access.events[access.events.len() - 2..],
++            ["focus:8:80", "activate:8"]
++        );
++        let details = menu_outcome_result(outcome).structured_content.unwrap();
++        assert!(details["restoration"].get("restored").is_none());
++    }
++
++    #[test]
++    fn invoke_menu_same_app_and_missing_prior_window_preserve_restoration_conditions() {
++        for (prior, expected_focus, expected_activation) in [
++            ((Some(7), Some(42)), 1, false),
++            ((Some(7), Some(43)), 2, false),
++            ((Some(8), None), 1, true),
++            ((None, None), 1, false),
++        ] {
++            let mut access = FakeMenuAccess::new();
++            access.prior = prior;
++            access
++                .focus_errors
++                .insert((7, 43), "prior window unavailable".into());
++            let outcome = access.run(&["File", "Close"]);
++            assert!(outcome.result.is_ok());
++            assert_eq!(
++                access
++                    .events
++                    .iter()
++                    .filter(|event| event.starts_with("focus:"))
++                    .count(),
++                expected_focus
++            );
++            assert_eq!(
++                outcome.restoration.app_activation_attempted,
++                expected_activation
++            );
++            assert_eq!(
++                outcome.restoration.app_activation_accepted,
++                expected_activation
++            );
++        }
++    }
++
++    #[test]
++    fn invoke_menu_native_action_decoder_rejects_incomplete_or_untyped_arrays_without_ax() {
++        use core_foundation::base::CFType;
++        // Ordinary CF objects, not AXUIElements or desktop inputs.
++        let decode = |values: Vec<CFType>, error| {
++            let array = CFArray::from_CFTypes(&values);
++            unsafe {
++                CFRetain(array.as_CFTypeRef());
++                decode_menu_actions(array.as_concrete_TypeRef(), error)
++            }
++        };
++        assert_eq!(decode(vec![], 0).unwrap(), Vec::<String>::new());
++        assert_eq!(
++            decode(vec![CFString::new("AXPress").as_CFType()], 0).unwrap(),
++            ["AXPress"]
++        );
++        assert!(decode(vec![CFBoolean::true_value().as_CFType()], 0).is_err());
++        assert!(decode(vec![CFString::new("AXPress").as_CFType()], -25200)
++            .unwrap_err()
++            .contains("-25200"));
++        assert!(decode(
++            vec![CFString::new("AXPress").as_CFType(); MAX_MENU_ACTIONS + 1],
++            0
++        )
++        .is_err());
++        unsafe {
++            assert!(decode_menu_actions(std::ptr::null(), 0).is_err());
++            let wrong_type = CFString::new("not an array");
++            CFRetain(wrong_type.as_CFTypeRef());
++            assert!(decode_menu_actions(wrong_type.as_CFTypeRef() as CFArrayRef, 0).is_err());
++        }
++    }
++
++    #[test]
++    fn invoke_menu_worker_error_has_unknown_effects_and_bounded_native_error() {
++        let result = worker_failure(&"x".repeat(MAX_DIAGNOSTIC_TEXT + 10));
++        assert_eq!(
++            result.action_record.unwrap().effect,
++            ActionEffect::Unverifiable
++        );
++        let details = result.structured_content.unwrap();
++        assert_eq!(details["execution"]["state"], "unknown");
++        assert!(details["execution"].get("final_command_attempts").is_none());
++        assert_eq!(
++            details["diagnostics"]["native_error"]
++                .as_str()
++                .unwrap()
++                .len(),
++            MAX_DIAGNOSTIC_TEXT
++        );
++        assert_eq!(details["diagnostics"]["failing_depth"], Value::Null);
++    }
++
++    #[test]
++    fn invoke_menu_preflight_refusal_records_only_known_zero_effects() {
++        let result = refusal("invoke_menu: window_id does not belong to pid".into());
++        assert_eq!(result.action_record.unwrap().effect, ActionEffect::Refused);
++        let details = result.structured_content.unwrap();
++        assert_eq!(details["execution"]["preparation_attempts"], 0);
++        assert_eq!(details["restoration"]["exact_window_attempted"], false);
++    }
++
++    struct MenuRegistryProbe(Arc<std::sync::Mutex<FakeMenuAccess>>);
++
++    #[async_trait]
++    impl Tool for MenuRegistryProbe {
++        fn def(&self) -> &ToolDef {
++            super::def()
++        }
++
++        async fn invoke(&self, args: Value) -> ToolResult {
++            let input: InvokeMenuInput =
++                cua_driver_core::tool_args::parse_typed_input("invoke_menu", args).unwrap();
++            let path = normalized_path(input.path).unwrap();
++            menu_outcome_result(invoke_with_restoration(
++                &mut *self.0.lock().unwrap(),
++                i32::try_from(input.pid).unwrap(),
++                u32::try_from(input.window_id).unwrap(),
++                &path,
++            ))
++        }
++    }
++
++    #[tokio::test]
++    async fn invoke_menu_registry_projection_preserves_success_facts_and_error_diagnostics() {
++        use cua_driver_core::{
++            authorization::PermissionMode,
++            session_authorization::{SessionAuthorizationRegistry, SessionModeCeiling},
++            tool::ToolRegistry,
++        };
++        // Only the native I/O is substituted. This deliberately does not claim
++        // to exercise InvokeMenuTool's real window-list validation or AX.
++        for case in ["success", "leaf_with_suffix", "native_error"] {
++            let mut graph = FakeMenuAccess::new();
++            if case == "native_error" {
++                graph.action_errors.insert(6, "AX error -25200".into());
++            }
++            graph.focus_errors.insert((8, 80), "x".repeat(1000));
++            let graph = Arc::new(std::sync::Mutex::new(graph));
++            let mut registry = ToolRegistry::new();
++            registry.register(Box::new(MenuRegistryProbe(Arc::clone(&graph))));
++            let ceiling = SessionModeCeiling::for_trusted_sessions(
++                [PermissionMode::Standard],
++                false,
++                Duration::from_secs(60),
++                Duration::from_secs(30),
++            )
++            .unwrap();
++            let context = SessionAuthorizationRegistry::with_ceiling(ceiling)
++                .compatibility_context(PermissionMode::Standard, None)
++                .unwrap();
++            let path = if case == "leaf_with_suffix" {
++                serde_json::json!(["File", "Close", "Extra"])
++            } else {
++                serde_json::json!(["File", "Close"])
++            };
++            let result = registry
++                .invoke_with_context(
++                    "invoke_menu",
++                    serde_json::json!({
++                        "pid": 7, "window_id": 42, "path": path, "session": "menu-projection"
++                    }),
++                    context,
++                )
++                .await;
++            let record = result
++                .action_record
++                .as_ref()
++                .expect("real producer record survives registry");
++            assert_eq!(record.effect, ActionEffect::Unverifiable);
++            let structured = result.structured_content.as_ref().unwrap();
++            if case == "success" {
++                assert_ne!(result.is_error, Some(true), "{result:?}");
++                assert_eq!(structured["effect"], "unverifiable");
++                assert_eq!(structured["route"], "accessibility");
++                assert_eq!(structured["delivery"]["mode"], "foreground");
++                let summary = structured["summary"].as_str().unwrap();
++                assert!(summary.len() < 4096);
++                let facts: Value = serde_json::from_str(
++                    summary
++                        .split_once("Execution/restoration facts: ")
++                        .unwrap()
++                        .1,
++                )
++                .unwrap();
++                assert_eq!(facts["execution"]["navigation_accepted"], 1);
++                assert_eq!(facts["execution"]["final_command_accepted"], 1);
++                assert_eq!(facts["restoration"]["exact_window_attempted"], true);
++                assert_eq!(facts["restoration"]["exact_window_ready"], false);
++                assert_eq!(
++                    facts["restoration"]["exact_window_error"]
++                        .as_str()
++                        .unwrap()
++                        .len(),
++                    MAX_DIAGNOSTIC_TEXT
++                );
++                assert_eq!(facts["restoration"]["app_activation_accepted"], true);
++                assert_eq!(
++                    serde_json::from_str::<Value>(record.detail.as_ref().unwrap()).unwrap(),
++                    facts
++                );
++                assert!(structured.get("execution").is_none());
++                cua_driver_contract::validate_success_output("invoke_menu", structured.clone())
++                    .unwrap();
++            } else {
++                assert_eq!(result.is_error, Some(true));
++                assert_eq!(structured["execution"]["navigation_accepted"], 1);
++                assert_eq!(structured["diagnostics"]["failing_depth"], 1);
++                assert_eq!(
++                    structured["diagnostics"]["available_titles"],
++                    serde_json::json!(["Export", "Close"])
++                );
++                assert_eq!(structured["diagnostics"]["list_complete"], true);
++                assert_eq!(structured["restoration"]["exact_window_attempted"], true);
++                assert!(structured.get("dispatched").is_none());
++                assert_eq!(
++                    structured["execution"]["final_command_attempts"],
++                    if case == "native_error" { 1 } else { 0 }
++                );
++                assert_eq!(
++                    structured["refusal"]["code"],
++                    if case == "native_error" {
++                        "menu_path_unavailable"
++                    } else {
++                        "menu_source_unproven"
++                    }
++                );
++            }
++            let graph = graph.lock().unwrap();
++            assert_eq!(
++                graph.performed().len(),
++                if case == "leaf_with_suffix" { 1 } else { 2 }
++            );
++            assert_eq!(graph.events.last().map(String::as_str), Some("activate:8"));
++        }
++    }
+ 
+     #[test]
+     fn path_normalization_rejects_empty_segments() {
+@@ -488,6 +2293,9 @@ mod tests {
+             vec!["Window", "Left"]
+         );
+         assert!(normalized_path(vec!["Window".into(), "  ".into()]).is_err());
++        assert!(normalized_path(vec![]).is_err());
++        assert!(normalized_path(vec!["File".into(); 17]).is_err());
++        assert!(normalized_path(vec!["File".into(); 16]).is_ok());
+     }
+ 
+     #[test]
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/mod.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/mod.rs
-index e5d6b5a..3c84305 100644
+index e5d6b5adde33663f9894c12ef6d77bc57485ec16..3c843055752b2523bc5690292e0d04951afeeca7 100644
 --- a/libs/cua-driver/rust/crates/platform-macos/src/tools/mod.rs
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/mod.rs
 @@ -214,9 +214,6 @@ async fn decide_background_window_action(
@@ -3428,7 +6192,7 @@ index e5d6b5a..3c84305 100644
 +    }
 +}
 diff --git a/libs/cua-driver/tests/fixtures/apps/macos/appkit/main.swift b/libs/cua-driver/tests/fixtures/apps/macos/appkit/main.swift
-index 4621a46..f8f0125 100644
+index 4621a462796ba5a51c869a1a9effb21f66552b53..f8f0125ce7717d7e6ed626d114cab79c3ebd2ef3 100644
 --- a/libs/cua-driver/tests/fixtures/apps/macos/appkit/main.swift
 +++ b/libs/cua-driver/tests/fixtures/apps/macos/appkit/main.swift
 @@ -55,6 +55,11 @@ let kMenuActionAID = "lbl-menu-action"

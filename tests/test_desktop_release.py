@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,8 @@ VERSION = "3.1.2-rc.1"
 SOURCE = "a" * 40
 INNER_TAG = "gh-v3.2.11rc1"
 WINDOWS_TARGET = "x86_64-pc-windows-msvc"
+WINDOWS_HISTORY_TAG = "gh-v3.2.11rc7"
+WINDOWS_HISTORY_SOURCE = "c9bc6cdb239cc749e1056611124225b243289bbf"
 INNER_LAYERS = (
     "installer-certum-authenticode-timestamped\n"
     "shell-certum-authenticode-timestamped\n"
@@ -312,7 +315,7 @@ def test_manual_prepare_retains_optional_signing_and_native_version(tmp_path):
                     "signingIdentity": "-",
                 },
                 "resources": {
-                    "../cua-driver/policy.yaml": "computer-use/policy.yaml",
+                    "../cua-driver/policy-macos.yaml": "computer-use/policy.yaml",
                     "../cua-driver/tools-v0.31.0.json": "computer-use/tools-v0.31.0.json",
                     "../cua-driver/LICENSE.md": "computer-use/LICENSE.md",
                     "../cua-driver/sources.json": "computer-use/sources.json",
@@ -346,8 +349,12 @@ def test_prepare_packages_platform_specific_computer_use_assets(tmp_path, target
     assert not environment.exists()
 
 
-def test_real_assembled_assets_pass_the_release_consumer(tmp_path):
+def test_real_assembled_assets_pass_the_release_consumer(tmp_path, monkeypatch):
     directory = assemble_assets(tmp_path)
+    monkeypatch.setattr(
+        release.subprocess, "check_output",
+        lambda *_args, **_kwargs: pytest.fail("current profile must not consult Git history"),
+    )
     paths = release.verify(directory, TAG, SOURCE)
     assert len(paths) == len({path.name for path in paths}) == 10
     assert {path.suffix for path in paths} >= {".dmg", ".exe"}
@@ -410,7 +417,7 @@ def test_rc_intel_producers_fail_before_build_or_signing(tmp_path, monkeypatch):
     assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize(("tag", "source_sha", "installer_hashes"), [
+HISTORICAL_RELEASES = [
     ("v3.2.7", "af7d0fb9ceebf7c961bdd21afa36e2bf6898f84b", {
         "aarch64-apple-darwin": "5eecefe71e1ea5f9fb2385fef0e1a8d6c08c2621bd68dabfe72c3dab63b1c3e5",
         "x86_64-apple-darwin": "f369db14850b0cc2f29ba59b638a86abc893ddf8e476fdef3c51d61522202b9c",
@@ -425,13 +432,10 @@ def test_rc_intel_producers_fail_before_build_or_signing(tmp_path, monkeypatch):
         "aarch64-apple-darwin": "e0e31ce04527de795781d8e0dd4a2edd07ed5988bc72f589bdd7311c9cc9f5f2",
         WINDOWS_TARGET: "819d4821632f07b006e1410a66e4e76dd543fe02efeb4841ba9d3a3adc4eb610",
     }),
-])
-def test_public_release_metadata_remains_verifiable(tmp_path, tag, source_sha, installer_hashes):
-    """All published sidecars, not synthetic provenance. This proves metadata compatibility,
-    not installer authenticity or update acceptance. Only the large installer is substituted.
-    Inputs: github.com/avibe-bot/avibe/releases/download/{tag}/{name}; expected installer
-    digests independently transcribed from GitHub's releases/expanded_assets/{tag} listing.
-    """
+]
+
+
+def public_release_assets(tmp_path, tag, installer_hashes):
     directory = tmp_path / tag
     shutil.copytree(ROOT / "tests/fixtures/desktop_release" / tag, directory)
     for target, public_digest in installer_hashes.items():
@@ -443,7 +447,253 @@ def test_public_release_metadata_remains_verifiable(tmp_path, tag, source_sha, i
         published = f"{public_digest}  {installer.name}".encode()
         assert original.splitlines().count(published) == 1
         sums.write_bytes(original.replace(published, f"{release.digest(installer)}  {installer.name}".encode()))
+    return directory
+
+
+def trusted_historical_git(monkeypatch, *, fault=None):
+    """Substitute only Git I/O, never the verifier's source selection or comparison."""
+    manifest = (ROOT / "tests/fixtures/desktop_release/historical-c1d-sources.json").read_text(encoding="utf-8")
+    assert hashlib.sha256(manifest.encode("utf-8")).hexdigest() == (
+        "4fd3e168b0ffd7f633f8847feb1d57bb1f6ea7f0c6f129e6d9875407d9a442a3"
+    )
+    tags = {tag: source for tag, source, _ in HISTORICAL_RELEASES}
+    tags[WINDOWS_HISTORY_TAG] = WINDOWS_HISTORY_SOURCE
+    calls = []
+    for key in ("GIT_NO_LAZY_FETCH", "GIT_NO_REPLACE_OBJECTS"):
+        monkeypatch.setenv(key, "0")
+
+    def read(command, **kwargs):
+        assert command[:3] == ["git", "-C", str(ROOT)]
+        assert kwargs["encoding"] == "utf-8"
+        for key in ("GIT_NO_LAZY_FETCH", "GIT_NO_REPLACE_OBJECTS"):
+            assert kwargs["env"][key] == "1"
+            assert os.environ[key] == "0"  # Override only these Git children.
+        args = command[3:]
+        calls.append(args)
+        if args[:2] == ["rev-parse", "--verify"]:
+            if fault == "missing-tag":
+                raise subprocess.CalledProcessError(128, command, stderr="missing local tag")
+            assert args[2].startswith("refs/tags/") and args[2].endswith("^{commit}")
+            tag = args[2][len("refs/tags/"):-len("^{commit}")]
+            if fault == "tag-source-swap":
+                return "b" * 40 + "\n"
+            return (SOURCE if tag in {TAG, INNER_TAG} else tags[tag]) + "\n"
+        assert args[0] == "show"
+        source, name = args[1].split(":", 1)
+        assert name == "desktop/cua-driver/sources.json"
+        if fault in {"missing-object", "missing-manifest"}:
+            raise subprocess.CalledProcessError(128, command, stderr=fault)
+        if fault == "malformed-manifest":
+            return '{"schema_version":1,"driver":{}}\n'
+        if fault == "invalid-json":
+            return "not json\n"
+        if source == SOURCE:
+            return release.CUA_DRIVER_SOURCES.read_text(encoding="utf-8")
+        assert source in tags.values()
+        return manifest
+
+    monkeypatch.setattr(release.subprocess, "check_output", read)
+    return calls
+
+
+@pytest.mark.parametrize(("tag", "source_sha", "installer_hashes"), HISTORICAL_RELEASES)
+def test_public_release_metadata_remains_verifiable(tmp_path, monkeypatch, tag, source_sha, installer_hashes):
+    """Real public sidecars remain verifiable against independent tag-source pins.
+
+    This proves metadata compatibility, not installer authenticity or update acceptance.
+    Sidecars: github.com/avibe-bot/avibe/releases/download/{tag}/{name}.
+    Installer digests: releases/expanded_assets/{tag}. Trusted source fixture:
+    independently read Git objects documented in fixtures/desktop_release/README.md.
+    """
+    directory = public_release_assets(tmp_path, tag, installer_hashes)
+    calls = trusted_historical_git(monkeypatch)
+    monkeypatch.chdir(tmp_path)  # Never resolve history in a caller/Bot repository.
     assert len(release.verify(directory, tag, source_sha)) == 5 * len(installer_hashes)
+    assert calls
+    assert calls == [
+        entry
+        for target in release.release_targets(tag) if "darwin" in target
+        for entry in [
+            ["rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"],
+            ["show", f"{source_sha}:desktop/cua-driver/sources.json"],
+        ]
+    ]
+
+
+@pytest.mark.parametrize("fault", [
+    "tag-source-swap", "missing-tag", "missing-object", "missing-manifest",
+    "malformed-manifest", "invalid-json", "altered-old-profile", "bad-cdhash",
+    "bad-origin", "bad-signature", "bad-hash",
+])
+def test_historical_release_requires_bound_source_and_retains_other_checks(tmp_path, monkeypatch, fault):
+    tag, source_sha, installer_hashes = HISTORICAL_RELEASES[-1]
+    directory = public_release_assets(tmp_path, tag, installer_hashes)
+    target = "aarch64-apple-darwin"
+    version = release.desktop_version_from_tag(tag)
+    names = release.asset_names(version, target)
+    source = json.loads((directory / names[2]).read_text())
+    if fault == "altered-old-profile":
+        source["computer_use_driver"]["patch_contract"] = "unreviewed contract"
+    elif fault == "bad-cdhash":
+        source["computer_use_driver"]["packaged_cdhash"] = "invalid"
+    elif fault == "bad-origin":
+        source["computer_use_driver"]["build_origin"] = "upstream_release"
+    if fault in {"altered-old-profile", "bad-cdhash", "bad-origin"}:
+        rewrite_record(directory, target, source=source, version=version)
+    elif fault == "bad-signature":
+        rewrite_record(directory, target, signature="app-adhoc\n", version=version)
+    elif fault == "bad-hash":
+        (directory / names[0]).write_bytes(b"modified after recorded checksum")
+    calls = trusted_historical_git(monkeypatch, fault=fault)
+    expected = (
+        "hash mismatch" if fault == "bad-hash" else
+        "signature policy" if fault == "bad-signature" else
+        "tag.*source" if fault == "tag-source-swap" else
+        "local historical" if fault in {
+            "missing-tag", "missing-object", "missing-manifest", "malformed-manifest", "invalid-json",
+        } else "Driver provenance mismatch"
+    )
+    with pytest.raises(ValueError, match=expected):
+        release.verify(directory, tag, source_sha)
+    if fault == "bad-hash":
+        assert calls == []  # Do not catch/reinterpret a hash failure as historical.
+    elif fault in {"tag-source-swap", "missing-tag"}:
+        assert len(calls) == 1  # Refuse before reading a manifest for an unbound tag.
+    else:
+        assert calls[-1] == ["show", f"{source_sha}:desktop/cua-driver/sources.json"]
+
+
+def test_old_driver_profile_cannot_be_selected_by_a_current_release_sidecar(tmp_path, monkeypatch):
+    directory = assemble_assets(tmp_path)
+    target = "aarch64-apple-darwin"
+    names = release.asset_names(VERSION, target)
+    source = json.loads((directory / names[2]).read_text())
+    old_sidecar = ROOT / "tests/fixtures/desktop_release/gh-v3.2.10rc1/Avibe_3.2.10-rc.1_aarch64-apple-darwin.SOURCE.json"
+    source["computer_use_driver"] = json.loads(old_sidecar.read_text())["computer_use_driver"]
+    rewrite_record(directory, target, source=source)
+    calls = trusted_historical_git(monkeypatch)
+    with pytest.raises(ValueError, match="Driver provenance mismatch"):
+        release.verify(directory, TAG, SOURCE)
+    assert calls == [
+        ["rev-parse", "--verify", f"refs/tags/{TAG}^{{commit}}"],
+        ["show", f"{SOURCE}:desktop/cua-driver/sources.json"],
+    ]
+
+
+def test_current_prepared_driver_consumer_rejects_historical_profile_without_git(tmp_path, monkeypatch):
+    """History is a verifier-only compatibility path, never a producer bypass."""
+    target = "aarch64-apple-darwin"
+    prepared = tmp_path / "prepared-cua-driver"
+    prepared.write_bytes(b"test-owned helper bytes")
+    old_sidecar = ROOT / "tests/fixtures/desktop_release/gh-v3.2.10rc1/Avibe_3.2.10-rc.1_aarch64-apple-darwin.SOURCE.json"
+    provenance = json.loads(old_sidecar.read_text())["computer_use_driver"]
+    provenance["prepared_binary_sha256"] = release.digest(prepared)
+    path = tmp_path / "provenance.json"
+    path.write_text(json.dumps(provenance), encoding="utf-8")
+    monkeypatch.setattr(
+        release.subprocess, "check_output",
+        lambda *_args, **_kwargs: pytest.fail("producer must not consult historical pins"),
+    )
+    with pytest.raises(ValueError, match="Invalid prepared Cua Driver provenance"):
+        release.verify_driver_prepared(target, prepared, path)
+
+
+def published_windows_inner_source():
+    path = ROOT / "tests/fixtures/desktop_release/gh-v3.2.11rc7/Avibe_3.2.11-rc.7_x86_64-pc-windows-msvc.SOURCE.json"
+    raw = path.read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == "937891bd64be1fa1e5bef5b5af3b378c8ddb4bb7ea38e9855bbf1db7aa52cb94"
+    return raw
+
+
+@pytest.mark.parametrize("fault", [
+    None, "tag-source-swap", "missing-tag", "missing-object", "missing-manifest",
+    "changed-chain", "changed-order", "new-source-old-chain", "target", "origin",
+    "installed-payload", "unsigned-driver", "extra-field", "signature", "hash",
+])
+def test_published_windows_schema_five_binds_historical_chain_and_signed_fields(tmp_path, monkeypatch, fault):
+    """The real RC7 schema5 chain needs history; schema4 fixtures cannot cover it."""
+    tag, source_sha = (
+        (INNER_TAG, SOURCE) if fault == "new-source-old-chain"
+        else (WINDOWS_HISTORY_TAG, WINDOWS_HISTORY_SOURCE)
+    )
+    version = release.desktop_version_from_tag(tag)
+    directory = assemble_assets(tmp_path, source=source_sha, tag=tag, inner_signed=True)
+    names = release.asset_names(version, WINDOWS_TARGET)
+    raw = published_windows_inner_source()
+    record = json.loads(raw)
+    driver = record["computer_use_driver"]
+    if fault == "new-source-old-chain":
+        record.update(tag=tag, source_sha=source_sha, version=version,
+                      package_version=release.package_version_from_release_tag(tag))
+    elif fault == "changed-chain":
+        driver["patch_chain"][0]["sha256"] = "0" * 64
+    elif fault == "changed-order":
+        driver["patch_order"].reverse()
+    elif fault == "target":
+        driver["target"] = "aarch64-pc-windows-msvc"
+    elif fault == "origin":
+        driver["build_origin"] = "upstream_release"
+    elif fault == "installed-payload":
+        record["installed_sha256"]["computer-use/cua-driver.exe"] = "0" * 64
+    elif fault == "unsigned-driver":
+        driver["prepared_binary_sha256"] = driver["packaged_sha256"]
+    elif fault == "extra-field":
+        driver["packaged_cdhash"] = "5" * 40
+    modified = fault in {
+        "new-source-old-chain", "changed-chain", "changed-order", "target", "origin",
+        "installed-payload", "unsigned-driver", "extra-field",
+    }
+    (directory / names[2]).write_bytes(raw)
+    rewrite_record(
+        directory, WINDOWS_TARGET, version=version, source=record if modified else None,
+        signature="installer-unsigned\n" if fault == "signature" else None,
+    )
+    if fault == "hash":
+        (directory / names[0]).write_bytes(b"modified after recorded checksum")
+    calls = trusted_historical_git(monkeypatch, fault=fault)
+    if fault is None:
+        assert (directory / names[2]).read_bytes() == raw
+        assert len(release.verify(directory, tag, source_sha)) == 10
+    else:
+        expected = (
+            "hash mismatch" if fault == "hash" else
+            "signature policy" if fault == "signature" else
+            "installed Windows payload" if fault == "installed-payload" else
+            "tag.*source" if fault == "tag-source-swap" else
+            "local historical" if fault in {"missing-tag", "missing-object", "missing-manifest"} else
+            "Windows Cua Driver provenance"
+        )
+        with pytest.raises(ValueError, match=expected):
+            release.verify(directory, tag, source_sha)
+    if fault == "hash":
+        assert calls == []
+    elif fault in {"tag-source-swap", "missing-tag"}:
+        assert calls == [["rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"]]
+    else:
+        assert calls == [
+            ["rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"],
+            ["show", f"{source_sha}:desktop/cua-driver/sources.json"],
+        ]
+
+
+@pytest.mark.parametrize("consumer", ["record-validator", "prepared"])
+def test_windows_producers_reject_old_schema_five_chain_without_history(tmp_path, monkeypatch, consumer):
+    driver = json.loads(published_windows_inner_source())["computer_use_driver"]
+    monkeypatch.setattr(
+        release.subprocess, "check_output",
+        lambda *_args, **_kwargs: pytest.fail("Windows producer must not consult historical pins"),
+    )
+    if consumer == "record-validator":
+        with pytest.raises(ValueError, match="Windows Cua Driver provenance"):
+            release.validate_windows_driver_record(WINDOWS_TARGET, driver, inner_signed=True)
+    else:
+        prepared = tmp_path / "cua-driver.exe"
+        prepared.write_bytes(windows_pe_bytes())
+        driver["prepared_binary_sha256"] = release.digest(prepared)
+        provenance = tmp_path / "provenance.json"
+        provenance.write_text(json.dumps(driver), encoding="utf-8")
+        with pytest.raises(ValueError, match="Invalid prepared Cua Driver provenance"):
+            release.verify_driver_prepared(WINDOWS_TARGET, prepared, provenance)
 
 
 @pytest.mark.parametrize("tag", [INNER_TAG, "v3.2.11"])
