@@ -516,10 +516,28 @@ final class HealthRecordingUITests: RealGateUITestCase {
         var labels = Set<String>()
         var frames: [[Double]] = []
         var signOut = false
-        func visit(_ node: XCUIElementSnapshot) -> Bool {
+        func record(_ frame: CGRect) {
+            frames.append([frame.minX, frame.minY, frame.width, frame.height].map { (Double($0) * 10).rounded() / 10 })
+        }
+        /// Whether `node` is the deepest element showing "@" (its parent records it together
+        /// with its neighbours: a nowrap span can split "ci@" from "example.com"), or holds one.
+        enum Shows { case no, deepest, inside }
+        func visit(_ node: XCUIElementSnapshot) -> Shows {
+            let kids = node.children
             var inside = false
-            for child in node.children {
-                if visit(child) { inside = true }
+            for (i, child) in kids.enumerated() {
+                switch visit(child) {
+                case .no:
+                    break
+                case .inside:
+                    inside = true
+                case .deepest:
+                    inside = true
+                    var frame = child.frame
+                    if i > 0 { frame = frame.union(kids[i - 1].frame) }
+                    if i + 1 < kids.count { frame = frame.union(kids[i + 1].frame) }
+                    record(frame)
+                }
             }
             if node.elementType == .staticText, !node.label.isEmpty {
                 labels.insert(node.label)
@@ -530,13 +548,12 @@ final class HealthRecordingUITests: RealGateUITestCase {
             if shows && node.label.contains("signed out of") {
                 signOut = true
             }
-            if shows && !inside {
-                let f = node.frame
-                frames.append([f.minX, f.minY, f.width, f.height].map { (Double($0) * 10).rounded() / 10 })
-            }
-            return shows || inside
+            if inside { return .inside }
+            return shows ? .deepest : .no
         }
-        _ = visit(root)
+        if visit(root) == .deepest {
+            record(root.frame)
+        }
         if phase == "recorded" {
             if screenPoints.isEmpty {
                 screenPoints = [Double(root.frame.width), Double(root.frame.height)]

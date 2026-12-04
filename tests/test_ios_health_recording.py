@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,8 @@ PHASE_A = "Phase A: seed, sign in, and open the instance (not recorded)"
 PHASE_B = "Phase B: record the Health flow"
 VERIFY_RECORDING = "Verify the recording and plan its masks"
 MASK = "Mask the account address and cut the recording"
+OCR = "Read the masked video for the account address (OCR)"
+HASHES = "$RUNNER_TEMP/account-hashes.json"
 UPLOAD_VIDEO = "Upload the Health flow video"
 UPLOAD_FAILURE = "Upload phase B failure summary"
 RAW_VIDEO = "$RUNNER_TEMP/raw-health-flow.mp4"
@@ -58,7 +61,9 @@ def test_workflow_is_dispatch_only_master_environment_and_sha_pinned():
     triggers = wf.get("on", wf.get(True))
     assert set(triggers) == {"workflow_dispatch"}
     inputs = triggers["workflow_dispatch"]["inputs"]
-    assert set(inputs) == {"source_sha", "instance_url", "run_label"}
+    assert set(inputs) == {"source_sha", "instance_url", "run_label", "upload"}
+    # The first dispatch proves the pipeline and uploads nothing.
+    assert inputs["upload"]["type"] == "boolean" and inputs["upload"]["default"] is False
     assert inputs["source_sha"]["required"] is True
     assert inputs["instance_url"]["required"] is True
     assert wf["permissions"] == {"contents": "read"}
@@ -100,6 +105,7 @@ def test_steps_run_in_order_and_everything_is_built_before_secrets():
         _index(PHASE_B),
         _index(VERIFY_RECORDING),
         _index(MASK),
+        _index(OCR),
         _index(UPLOAD_VIDEO),
     ]
     assert order == sorted(order)
@@ -141,13 +147,14 @@ def test_secrets_reach_only_phase_a_which_uploads_nothing():
 
 def test_only_the_masked_video_and_timings_are_uploaded_on_success_for_three_days():
     upload = _step(UPLOAD_VIDEO)
-    assert "if" not in upload, "the video upload must run only when every earlier step succeeded"
+    # Only when asked, and only when every earlier step (masks, read-back, OCR) succeeded.
+    assert upload["if"] == "${{ success() && inputs.upload }}"
     assert upload["with"]["name"] == "health-flow-video-${{ github.run_id }}"
     assert upload["with"]["path"].splitlines() == [
         "${{ runner.temp }}/health-flow-video/health-flow.mp4",
         "${{ runner.temp }}/health-flow-video/health-flow-timings.json",
     ]
-    assert upload["with"]["retention-days"] == 3
+    assert upload["with"]["retention-days"] == 1
     assert upload["with"]["if-no-files-found"] == "error"
 
     # The uploaded mp4 is the mask step's output; the recorder writes only the raw file.
@@ -163,14 +170,22 @@ def test_only_the_masked_video_and_timings_are_uploaded_on_success_for_three_day
     assert failure["if"] == "${{ failure() && steps.recorded-flow.outcome == 'failure' }}"
     assert _step(PHASE_B)["id"] == "recorded-flow"
     assert failure["with"]["path"] == "${{ runner.temp }}/health-recording-failure/summary.json"
-    assert failure["with"]["retention-days"] == 3
+    assert failure["with"]["retention-days"] == 1
 
     uploads = [s for s in _steps() if s.get("uses", "").startswith("actions/upload-artifact@")]
     assert [s["name"] for s in uploads] == [UPLOAD_VIDEO, UPLOAD_FAILURE]
+    for step in uploads:
+        assert "account-hashes" not in step["with"]["path"]
+
+    # The OCR layer reads the uploaded file itself, with the hash file phase A wrote.
+    ocr = _step(OCR)["run"]
+    assert f'[ -s "{HASHES}" ]' in ocr and "ios/scripts/ocr_check.swift" in ocr
+    assert f'"{MASKED_VIDEO}"' in ocr and f'"{HASHES}"' in ocr
+    assert "secrets." not in yaml.safe_dump(_step(OCR)) and "TEST_RUNNER_GATE" not in ocr
 
     cleanup = _steps()[-1]
     assert cleanup["if"] == "${{ always() }}"
-    assert f'"{RAW_VIDEO}"' in cleanup["run"]
+    assert f'"{RAW_VIDEO}"' in cleanup["run"] and f'"{HASHES}"' in cleanup["run"]
     assert 'xcrun simctl delete "$PRIVATE_SIMULATOR_ID"' in cleanup["run"]
 
 
@@ -205,16 +220,28 @@ def test_secret_names_appear_in_phase_a_shell_only_in_the_presence_check_and_its
         f"No matches found for {email.upper()} and {password}\n",
         encoding="utf-8",
     )
+    hashes = log.with_suffix(".hashes.json")
     try:
         result = subprocess.run(
-            [sys.executable, "-", str(log)], input=_python(PHASE_A), capture_output=True, text=True,
-            env={**os.environ, "TEST_RUNNER_GATE_EMAIL": email, "TEST_RUNNER_GATE_PASSWORD": password},
+            [sys.executable, "-", str(log), str(hashes)], input=_python(PHASE_A), capture_output=True, text=True,
+            env={**os.environ, "TEST_RUNNER_GATE_EMAIL": f" {email.upper()} ", "TEST_RUNNER_GATE_PASSWORD": password},
+        )
+        assert result.returncode == 0, result.stderr
+        assert email.lower() not in result.stdout.lower() and password not in result.stdout
+        assert result.stdout.count("[REDACTED") >= 4
+        # The OCR layer's salted hashes: the address, its local part and its domain; mode 600, no plaintext.
+        assert hashes.stat().st_mode & 0o777 == 0o600
+        stored = hashes.read_text(encoding="utf-8")
+        assert "ci.owner" not in stored and "example" not in stored and password not in stored
+        data = json.loads(stored)
+        assert len(data["salt"]) == 32
+        assert sorted(data["hashes"]) == sorted(
+            hashlib.sha256((data["salt"] + v).encode()).hexdigest() for v in (email, "ci.owner", "example.test")
         )
     finally:
         log.unlink()
-    assert result.returncode == 0, result.stderr
-    assert email.lower() not in result.stdout.lower() and password not in result.stdout
-    assert result.stdout.count("[REDACTED") >= 4
+        hashes.unlink(missing_ok=True)
+    assert 'account_hashes="$RUNNER_TEMP/account-hashes.json"' in _step(PHASE_A)["run"]
 
 
 def _mvhd(timescale: int, duration: int, version: int = 0) -> bytes:
@@ -269,7 +296,7 @@ def _verify(tmp_path: Path, video: Path, report: dict | None, **env: str) -> tup
         report_path.write_text(json.dumps(report), encoding="utf-8")
     plan_path, timings_path = tmp_path / "plan.json", tmp_path / "timings.json"
     environment = {k: v for k, v in os.environ.items() if not k.startswith("RECORDER_")}
-    environment.update({"RECORDER_STARTED_EPOCH": str(STARTED), "RECORDER_SIGINT_EPOCH": str(STARTED + 100), **env})
+    environment.update({"RECORDER_STARTED_EPOCH": str(STARTED), "RECORDER_SIGINT_EPOCH": str(STARTED + 95.2), **env})
     result = subprocess.run(
         [sys.executable, "-", str(video), str(report_path), str(plan_path), str(timings_path)],
         input=_python(VERIFY_RECORDING), capture_output=True, text=True, env=environment,
@@ -321,6 +348,17 @@ def test_mask_plan_keeps_an_address_masked_until_the_flow_moves_on(tmp_path):
     assert not _covers(masks, 30.0, 5, 790)
 
 
+def test_mask_plan_covers_a_domain_split_from_its_at_sign(tmp_path):
+    # KeptTail wraps "example.com" in its own nowrap span: the "@" element ends at "ci@", and the
+    # domain follows on the same line or wraps to the next, with no "@" of its own.
+    at_part = [16.0, 600.0, 230.0, 16.0]
+    samples = _samples(rect=at_part)
+    result, plan, _ = _verify(tmp_path, _mp4(tmp_path / "raw.mp4", seconds=95), _report(samples))
+    assert result.returncode == 0, result.stderr
+    for x, y in ((260, 608), (380, 608), (30, 626)):  # the rest of the line, its end, the next line
+        assert _covers(plan["masks"], 80.0, x, y), (x, y)
+
+
 def test_mask_plan_keeps_an_address_seen_on_the_devices_page_until_the_cut(tmp_path):
     # The reach panel's address leaves the accessibility tree when the dialog opens at 66 s,
     # but stays visible behind its translucent backdrop.
@@ -348,6 +386,7 @@ def test_recording_check_fails_closed(tmp_path):
         "killed": (dict(seconds=95), _report(), {"RECORDER_KILLED": "1"}),
         "longer than the recorder ran": (dict(seconds=95), _report(), {"RECORDER_SIGINT_EPOCH": str(STARTED + 80)}),
         "start lag above the time pad": (dict(seconds=95), _report(), {"RECORDER_SIGINT_EPOCH": str(STARTED + 93.9)}),
+        "first frame later than the start line": (dict(seconds=95), _report(), {"RECORDER_SIGINT_EPOCH": str(STARTED + 96.1)}),
         "no report": (dict(seconds=95), None, {}),
         "no samples": (dict(seconds=95), _report([]), {}),
         "a blind sampler: no address anywhere": (dict(seconds=95), _report(_samples(address_from=None, sign_out_from=None)), {}),

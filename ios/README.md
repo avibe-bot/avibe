@@ -1692,8 +1692,13 @@ Settings > Devices. Settings > Devices shows the account's address: the test
 records where an "@" is on screen, the run fails unless it saw the address on
 the Devices page and in the device dialog, and `ios/scripts/mask_recording.swift`
 blacks those areas out, cuts the video to the first and last samples, and
-reads every mask back. Only that masked 30–300 s mp4 and its timings are uploaded, for
-3 days; phase B's log is never printed or uploaded. The instance must run
+reads every mask back. `ios/scripts/ocr_check.swift` then reads the masked
+video with text recognition every 0.25 s and fails on any "@" or a match with
+salted hashes of the address, its local part and its domain, which phase A
+writes to a mode-600 file that is never uploaded. Dispatch it first with
+`upload` off (the default): that run proves the pipeline and uploads nothing.
+With `upload` on, only the masked 30–300 s mp4 and its timings are uploaded,
+for 1 day; phase B's log is never printed or uploaded. The instance must run
 3.2.12rc or later with the device channel on, be owned by the CI account,
 have Health not yet connected, and have a Main Bot with a working model.
 

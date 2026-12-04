@@ -23,8 +23,12 @@ run-name: ios-health-recording ${{ inputs.source_sha }} ${{ inputs.run_label }}
 #   blacked out there and cut to the first and last samples by
 #   `ios/scripts/mask_recording.swift`, which reads every mask back from the
 #   written file. Any doubt fails the run.
-# - Only on success is the video uploaded: the masked mp4 and a JSON of step
-#   timings and masks, never the raw recording or any `.xcresult`.
+# - A second, independent layer reads the masked video with text recognition
+#   and compares it with salted hashes of the address that phase A wrote to a
+#   mode-600 file (never uploaded); any "@" or hash match fails the run.
+# - The video is uploaded only with `upload` on and every check passed: the
+#   masked mp4 and a JSON of step timings and masks, kept 1 day; never the raw
+#   recording, the hash file or any `.xcresult`. The first run leaves it off.
 on:
   workflow_dispatch:
     inputs:
@@ -41,6 +45,11 @@ on:
         required: false
         default: ""
         type: string
+      upload:
+        description: "Upload the video when every check passes. Leave off for the first run: it proves the pipeline and uploads nothing"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -267,6 +276,7 @@ jobs:
 
           raw_log="$RUNNER_TEMP/raw-setup.log"
           xcresult="$RUNNER_TEMP/HealthRecordingSetup.xcresult"
+          account_hashes="$RUNNER_TEMP/account-hashes.json"
 
           # Phase A signs in: nothing it writes is uploaded or kept.
           cleanup() {
@@ -295,7 +305,8 @@ jobs:
             test-without-building \
             > "$raw_log" 2>&1 || status=$?
 
-          /usr/bin/python3 - "$raw_log" <<'PY'
+          /usr/bin/python3 - "$raw_log" "$account_hashes" <<'PY'
+          import hashlib
           import json
           import os
           from pathlib import Path
@@ -304,6 +315,17 @@ jobs:
           from urllib.parse import quote
 
           raw_log_path = Path(sys.argv[1])
+
+          # Salted hashes of the address, its local part and its domain for the OCR check of the
+          # finished video. Mode 600, never printed or uploaded; the salt lives only in this file.
+          address = os.environ.get("TEST_RUNNER_GATE_EMAIL", "").strip().lower()
+          if "@" in address:
+              salt = os.urandom(16).hex()
+              local, _, domain = address.partition("@")
+              hashes = sorted({hashlib.sha256((salt + v).encode()).hexdigest() for v in (address, local, domain) if v})
+              fd = os.open(sys.argv[2], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+              with os.fdopen(fd, "w", encoding="utf-8") as hash_file:
+                  json.dump({"salt": salt, "hashes": hashes}, hash_file)
           email_val = os.environ.get("TEST_RUNNER_GATE_EMAIL", "")
           email_pattern = re.compile(re.escape(email_val), re.IGNORECASE) if email_val else None
 
@@ -491,6 +513,7 @@ jobs:
           MAX_SAMPLE_GAP = 6.0   # seconds between screen samples from the Devices step on
           TIME_PAD = 1.0         # seconds added around every masked interval
           RECT_PAD = 6.0         # points added around every masked rectangle
+          LINE_PAD = 24.0        # points above and below: the line before and after, at full width
           BAND_PAD = 0.05        # of the screen height, above a band that runs to the bottom
           HEADER = 0.10          # of the screen height: an address must show below the header
           # The Devices page (about 2 s of pauses sampled every 0.4 s) and the device dialog
@@ -592,8 +615,9 @@ jobs:
                   fail("The device dialog's sign-out line, which names the account, was never seen; the sampler cannot be trusted")
 
               def box(rects):
-                  return [min(r[0] for r in rects) - RECT_PAD, min(r[1] for r in rects) - RECT_PAD,
-                          max(r[0] + r[2] for r in rects) + RECT_PAD, max(r[1] + r[3] for r in rects) + RECT_PAD]
+                  # Full width and a line above and below: a nowrap span can carry the domain away
+                  # from the "@" to the rest of the line or the next one.
+                  return [0.0, min(r[1] for r in rects) - LINE_PAD, width, max(r[1] + r[3] for r in rects) + LINE_PAD]
 
               def kept_until(t):
                   if t >= devices_start:
@@ -640,8 +664,8 @@ jobs:
               fail(f"The recording lasts {seconds:.1f}s; expected {MIN_SECONDS}-{MAX_SECONDS}s")
           started = float(os.environ["RECORDER_STARTED_EPOCH"])
           wall = float(os.environ["RECORDER_SIGINT_EPOCH"]) - started
-          if seconds > wall + TIME_PAD:
-              fail(f"The recording lasts {seconds:.1f}s but the recorder ran {wall:.1f}s; its timeline cannot be trusted")
+          if abs(seconds - wall) > TIME_PAD:
+              fail(f"The recording lasts {seconds:.1f}s but the recorder ran {wall:.1f}s; its timeline cannot be trusted (more than {TIME_PAD}s apart)")
 
           report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else {}
           steps = report.get("steps", [])
@@ -677,7 +701,19 @@ jobs:
             "$RUNNER_TEMP/health-flow-video/health-flow.mp4"
           rm -f "$RUNNER_TEMP/raw-health-flow.mp4"
 
+      - name: Read the masked video for the account address (OCR)
+        run: |
+          set -euo pipefail
+          # A second layer that does not trust the sampler: text recognition on a frame every
+          # 0.25 s, compared with the salted hashes phase A wrote; prints only counts.
+          [ -s "$RUNNER_TEMP/account-hashes.json" ]
+          xcrun swiftc -O ios/scripts/ocr_check.swift -o "$RUNNER_TEMP/ocr_check"
+          "$RUNNER_TEMP/ocr_check" \
+            "$RUNNER_TEMP/health-flow-video/health-flow.mp4" \
+            "$RUNNER_TEMP/account-hashes.json"
+
       - name: Upload the Health flow video
+        if: ${{ success() && inputs.upload }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: health-flow-video-${{ github.run_id }}
@@ -685,7 +721,7 @@ jobs:
             ${{ runner.temp }}/health-flow-video/health-flow.mp4
             ${{ runner.temp }}/health-flow-video/health-flow-timings.json
           if-no-files-found: error
-          retention-days: 3
+          retention-days: 1
 
       - name: Upload phase B failure summary
         if: ${{ failure() && steps.recorded-flow.outcome == 'failure' }}
@@ -694,7 +730,7 @@ jobs:
           name: health-flow-failure-${{ github.run_id }}
           path: ${{ runner.temp }}/health-recording-failure/summary.json
           if-no-files-found: ignore
-          retention-days: 3
+          retention-days: 1
 
       - name: Remove recordings, result bundles, and the private simulator
         if: ${{ always() }}
@@ -705,6 +741,7 @@ jobs:
             "$RUNNER_TEMP/health-recording-failure" \
             "$RUNNER_TEMP/health-recording-report.json" \
             "$RUNNER_TEMP/health-flow-mask-plan.json" \
+            "$RUNNER_TEMP/account-hashes.json" \
             "$RUNNER_TEMP/HealthRecordingSetup.xcresult" \
             "$RUNNER_TEMP/HealthRecording.xcresult" \
             "$RUNNER_TEMP/raw-setup.log" \
