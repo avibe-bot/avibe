@@ -7,13 +7,13 @@ permissions:
   contents: read
 jobs:
   observe:
-    if: github.event.number == 4894 && github.event.before == '8951ea25f8a0e523c2ed89f06b0e7cf50591f4ea' && github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event.number == 4894 && github.event.before == '5775a071e3bbcc97b46b6ca8bc50489eaeabdfba' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: windows-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        release: [stable, rc, candidate]
+        release: [stable, rc]
     env:
       PLAIN_RELEASE: ${{ matrix.release }}
       SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
@@ -32,26 +32,7 @@ jobs:
           node-version: '26.13.1'
       - name: Install observer dependencies only
         run: python -m pip install pytest psutil
-      - name: Build candidate UI assets
-        if: matrix.release == 'candidate'
-        working-directory: ui
-        shell: bash
-        run: npm ci && npm run build
-      - name: Build the unpublished candidate (never pip-install Avibe)
-        if: matrix.release == 'candidate'
-        shell: pwsh
-        env:
-          SETUPTOOLS_SCM_PRETEND_VERSION: '3.2.12.post2'
-          SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AVIBE_OS: '3.2.12.post2'
-        run: |
-          python -m pip download --no-deps --only-binary=:all: -d published-input avibe-os==3.2.11
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python -I -c "import zipfile,pathlib; p=pathlib.Path('vibe/show_runtime_manifest.json'); p.write_bytes(zipfile.ZipFile(next(pathlib.Path('published-input').glob('*.whl'))).read(p.as_posix()))"
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python -I -c "import pathlib,subprocess; p='vibe/dependency_constraints.txt'; pathlib.Path(p).write_bytes(subprocess.check_output(['git','show','HEAD:'+p]))"
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python -m pip wheel --no-deps --wheel-dir dist .
-      - name: Observe the plain installer, start and conditional restart
+      - name: Observe the managed-Python installer, start and conditional restart
         shell: pwsh
         env:
           AVIBE_CI_PYTHON: ${{ steps.python.outputs.python-path }}

@@ -187,7 +187,12 @@ RC = 'https://github.com/avibe-bot/avibe/releases/download/gh-v3.2.12rc1/avibe_o
 
 
 def install_plain(service, release):
-    env = service.env.copy()
+    env = dict(service.env, UV_PYTHON_PREFERENCE='only-managed')
+    # On x64 Install-VibeFromSources and Invoke-UvToolInstallAttempt compose these
+    # arguments regardless of UV_PYTHON_PREFERENCE (read by uv, not install.ps1).
+    # No second/unmanaged install: emit the source-derived argv, marking path operands.
+    emit(default_x64_uv_argv_source='install.ps1, not a second invocation',
+         default_x64_uv_args=['tool', 'install', '--python', '>=3.10', '<resolved-wheel>', '--force', '--refresh', '--constraints', '<constraints-file>'])
     for key in ('AVIBE_INSTALL_PACKAGE_SPEC', 'VIBE_INSTALL_PACKAGE_SPEC'):
         env.pop(key, None)
     if release == 'rc':
@@ -200,7 +205,7 @@ $v = Get-Command vibe -CommandType Application -ErrorAction Stop | Select-Object
 Write-Output ('winner=' + $v.Source)
 Write-Output ('effective-path=' + $env:Path)
 $u = Get-Command uv -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($u) { & $u.Source --version }
+if ($u) { & $u.Source --version; Write-Output ('managed-root=' + (& $u.Source python dir)) }
 '''
     r = shell(service, INSTALL + '\n' + suffix, env=env, timeout=350)
     win = re.search(r'^winner=(.+)$', r.stdout, re.M)
@@ -216,19 +221,22 @@ if ($u) { & $u.Source --version }
     ver = execute(service, [str(expected), 'version']); actual = re.search(r'^avibe-os ([\w.]+)\s*$', ver.stdout, re.M)
     emit(version_exit=ver.returncode, installed_version=actual[1] if actual else None)
     require(ver.returncode == 0 and actual and actual[1] == VERSIONS[release], 'release identity')
-    return expected
+    managed_root = re.search(r'^managed-root=(.+)$', r.stdout, re.M)
+    return expected, Path(managed_root[1].strip()) if managed_root else None
 
 
-def interpreter_layout(service):
+def interpreter_layout(service, managed_root):
     generation = service.avibe_home / 'runtime/install-generations'
     layouts = []
     for cfg in generation.glob('*/uv/tools/*/pyvenv.cfg'):
         pairs = [line.partition('=') for line in cfg.read_text(encoding='utf-8-sig').splitlines() if '=' in line]
         keys = [k.strip() for k, _, _ in pairs if re.fullmatch(r'[a-zA-Z0-9_-]{1,40}', k.strip())]
         base = next((Path(v.strip()) for k, _, v in pairs if k.strip().lower() == 'home' and v.strip()), None)
-        managed = base and any(base.parts[i:i+2] == ('uv', 'python') for i in range(len(base.parts)-1))
+        managed = bool(base and managed_root and base.resolve().is_relative_to(managed_root.resolve()))
         emit(config=cfg.name, first_key=keys[0] if keys else None, keys=keys, home='uv-managed' if managed else 'other')
+        require(managed, 'pyvenv.cfg home is not under uv python dir')
         layouts.append((cfg.parent, base))
+    require(len(layouts) == 1, 'expected one installed tool environment')
     emit(tool_layouts=len(layouts)); return layouts
 
 
@@ -313,7 +321,7 @@ def main():
     present = bool(shutil.which('vibe', path=service.env['PATH']))
     emit(before_install_launcher=present, no_pip_avibe=check.returncode==0)
     require(not present and check.returncode == 0, 'plain precondition')
-    launcher = install_plain(service, release); layouts = interpreter_layout(service)
+    launcher, managed_root = install_plain(service, release); layouts = interpreter_layout(service, managed_root)
     try:
         rc = observed_command(service, launcher, 'start', layouts)
         good, before = poll(service, version, stage='after initial start')
