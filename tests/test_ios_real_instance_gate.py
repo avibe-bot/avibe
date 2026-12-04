@@ -269,6 +269,58 @@ def _run_shape_check(email: str, password: str) -> subprocess.CompletedProcess:
     )
 
 
+ALLOWED_SECRET_SHELL_LINE = (
+    'if [ -z "${TEST_RUNNER_GATE_EMAIL:-}" ] || [ -z "${TEST_RUNNER_GATE_PASSWORD:-}" ]; then'
+)
+SECRET_ENV_NAMES = ("TEST_RUNNER_GATE_EMAIL", "TEST_RUNNER_GATE_PASSWORD")
+
+
+def _strip_quoted_python_heredocs(run_script: str) -> list[str]:
+    """Return shell lines outside the two single-quoted python heredocs (`SHAPE_PY`, `PY`)."""
+    shell_lines: list[str] = []
+    in_heredoc: str | None = None
+    for line in run_script.splitlines():
+        stripped = line.strip()
+        if in_heredoc is not None:
+            if stripped == in_heredoc:
+                in_heredoc = None
+            continue
+        shell_lines.append(line)
+        match = re.search(r"<<'(SHAPE_PY|PY)'\s*$", line)
+        if match:
+            in_heredoc = match.group(1)
+    assert in_heredoc is None, f"Unclosed heredoc: {in_heredoc}"
+    return shell_lines
+
+
+def _assert_secret_step_shell_lines_safe(run_script: str) -> None:
+    assert "${{" not in run_script
+    assert "set -x" not in run_script
+    assert "set -o xtrace" not in run_script
+
+    shell_lines = _strip_quoted_python_heredocs(run_script)
+    for line in shell_lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        # Reject unquoted heredocs (which expand shell variables).
+        heredoc = re.search(r"<<-?\s*([^\s]+)", stripped)
+        if heredoc:
+            delim = heredoc.group(1)
+            assert delim.startswith("'") and delim.endswith("'"), (
+                f"Unquoted heredoc in secret step: {stripped!r}"
+            )
+        # Reject environment dump commands.
+        assert not re.search(r"(^|[;&|]\s*)(printenv|env)(\s|$)", stripped), (
+            f"Environment dump forbidden in secret step: {stripped!r}"
+        )
+        # Outside the two quoted python heredocs, only the exact -z non-empty check may name secrets.
+        if any(name in stripped for name in SECRET_ENV_NAMES):
+            assert stripped == ALLOWED_SECRET_SHELL_LINE, (
+                f"Unexpected secret reference in shell line: {stripped!r}"
+            )
+
+
 def test_credential_shape_check_stays_secret_safe_and_diagnoses_inputs():
     _, wf = _load_workflow()
     steps = wf["jobs"]["gate"]["steps"]
@@ -281,12 +333,13 @@ def test_credential_shape_check_stays_secret_safe_and_diagnoses_inputs():
     assert [step["name"] for step in secret_steps] == ["Run RealInstanceGateUITests"]
 
     run_script = secret_steps[0]["run"]
-    assert "${{" not in run_script
-    assert "set -x" not in run_script
-    assert "set -o xtrace" not in run_script
-    assert not re.search(r'echo\s+["\']?\$TEST_RUNNER_GATE_(EMAIL|PASSWORD)', run_script)
-    assert not re.search(r'printf\b[^\n]*TEST_RUNNER_GATE_(EMAIL|PASSWORD)', run_script)
+    _assert_secret_step_shell_lines_safe(run_script)
     assert run_script.index("SHAPE_PY") < run_script.index("/usr/bin/xcodebuild")
+
+    # Password readback in Swift must not log exact password length.
+    swift_text = GATE_TEST.read_text(encoding="utf-8")
+    assert "masked_length=" not in swift_text
+    assert "expected=\\(expectedPasswordLength)" not in swift_text
 
     # Valid email + clean password: exits 0, logs booleans/length classes only.
     sample_email = "gate-user@example.test"
@@ -335,3 +388,22 @@ def test_credential_shape_check_stays_secret_safe_and_diagnoses_inputs():
         if bad_email.strip():
             assert bad_email.strip() not in res.stdout and bad_email.strip() not in res.stderr
         assert sample_pw not in res.stdout and sample_pw not in res.stderr
+
+
+def test_secret_step_guard_rejects_common_shell_leak_patterns():
+    leaky_snippets = [
+        'echo "TEST_RUNNER_GATE_EMAIL=$TEST_RUNNER_GATE_EMAIL" >> "$GITHUB_ENV"',
+        'echo "${TEST_RUNNER_GATE_EMAIL}"',
+        'echo "e=$TEST_RUNNER_GATE_EMAIL"',
+        'echo "pw=$TEST_RUNNER_GATE_PASSWORD" >> "$GITHUB_OUTPUT"',
+        "printenv",
+        "env | sort",
+        "cat <<EOF\n$TEST_RUNNER_GATE_EMAIL\nEOF",
+    ]
+    for snippet in leaky_snippets:
+        script = f"{ALLOWED_SECRET_SHELL_LINE}\n  exit 1\nfi\n{snippet}\n"
+        try:
+            _assert_secret_step_shell_lines_safe(script)
+        except AssertionError:
+            continue
+        raise AssertionError(f"Secret step guard failed to reject leaky snippet: {snippet!r}")

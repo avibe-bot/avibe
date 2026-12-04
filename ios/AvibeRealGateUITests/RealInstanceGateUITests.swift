@@ -337,7 +337,7 @@ final class RealInstanceGateUITests: XCTestCase {
         passwordField.typeText(config.password)
         Thread.sleep(forTimeInterval: 0.15)
 
-        // Check password field non-emptiness and masked bullet length (never log the value).
+        // Check password field non-emptiness and masked bullet length (booleans only; never log value or exact length).
         let expectedPasswordLength = config.password.count
         if let rawPasswordValue = passwordField.value as? String {
             let placeholder = passwordField.placeholderValue
@@ -345,18 +345,15 @@ final class RealInstanceGateUITests: XCTestCase {
             let isEmpty = rawPasswordValue.isEmpty || isPlaceholder
             let maskChars: Set<Character> = ["\u{2022}", "\u{25CF}", "*"]
             let isBulletMask = !isEmpty && rawPasswordValue.allSatisfy { maskChars.contains($0) }
-            let maskedLength = isEmpty ? 0 : rawPasswordValue.count
-            let lengthMatches = isBulletMask && (maskedLength == expectedPasswordLength)
+            let lengthMatches = isBulletMask && (rawPasswordValue.count == expectedPasswordLength)
             print(
                 "[real-gate] password field after typing: "
-                    + "non_empty=\(!isEmpty) is_placeholder=\(isPlaceholder) "
-                    + "is_bullet_mask=\(isBulletMask) masked_length=\(maskedLength) "
-                    + "expected=\(expectedPasswordLength) length_matches=\(lengthMatches)"
+                    + "non_empty=\(!isEmpty) length_matches=\(lengthMatches)"
             )
         } else {
             print(
                 "[real-gate] password field after typing: "
-                    + "readable=false non_empty=false expected=\(expectedPasswordLength)"
+                    + "readable=false non_empty=false length_matches=false"
             )
         }
 
