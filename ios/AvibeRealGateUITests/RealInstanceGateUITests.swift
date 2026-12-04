@@ -19,34 +19,7 @@ import XCTest
 ///      and iOS 27's `HealthPrivacyService` read sheet (Select All -> scroll -> Continue ->
 ///      "All Recorded Data and Future Data" -> Allow), then stays in foreground so the
 ///      page approval, consent POST, and upload of the seeded day finish cleanly.
-final class RealInstanceGateUITests: XCTestCase {
-    private let avibeBundleID = "bot.avibe.ios"
-    private let seedHelperBundleID = "bot.avibe.ios.health-seed-helper"
-    private let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-    private let healthPrivacy = XCUIApplication(bundleIdentifier: "com.apple.HealthPrivacyService")
-
-    /// Expected deterministic values written by `AvibeHealthSeedHelper`.
-    private let expectedSeededSteps = 4321.0
-    private let expectedSeededSleepMinutes = 420
-
-    /// Foreground dwell after the iOS Health sheet dismisses so page approval,
-    /// consent POST, manifest, recent-first Health upload, and claim settlement finish.
-    private let postHealthUploadDwellSeconds: TimeInterval = 45
-
-    private struct GateConfig {
-        let email: String
-        let password: String
-        let instanceURL: String
-        let instanceHost: String
-        let timeoutMinutes: Int
-    }
-
-    override func setUp() {
-        super.setUp()
-        continueAfterFailure = false
-        XCUIDevice.shared.orientation = .portrait
-    }
-
+final class RealInstanceGateUITests: RealGateUITestCase {
     func testRealInstanceGate() {
         let suiteStart = Date()
         let config = loadConfigOrFail()
@@ -101,10 +74,45 @@ final class RealInstanceGateUITests: XCTestCase {
         }
         summary["foregroundGate"] = gateResult
     }
+}
+
+/// Shared stages and drivers for the `AvibeRealGateUITests` target (the real-instance gate and
+/// `HealthRecordingUITests`). It declares no test methods, so it runs nothing by itself.
+class RealGateUITestCase: XCTestCase {
+    let avibeBundleID = "bot.avibe.ios"
+    private let seedHelperBundleID = "bot.avibe.ios.health-seed-helper"
+    private let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+    let healthPrivacy = XCUIApplication(bundleIdentifier: "com.apple.HealthPrivacyService")
+
+    /// Expected deterministic values written by `AvibeHealthSeedHelper`.
+    private let expectedSeededSteps = 4321.0
+    private let expectedSeededSleepMinutes = 420
+
+    /// Foreground dwell after the iOS Health sheet dismisses so page approval,
+    /// consent POST, manifest, recent-first Health upload, and claim settlement finish.
+    private let postHealthUploadDwellSeconds: TimeInterval = 45
+
+    /// Whether `attachScreenshot` records anything; a subclass that must keep the
+    /// signed-in surfaces out of its result bundle turns it off.
+    var capturesScreenshots: Bool { true }
+
+    struct GateConfig {
+        let email: String
+        let password: String
+        let instanceURL: String
+        let instanceHost: String
+        let timeoutMinutes: Int
+    }
+
+    override func setUp() {
+        super.setUp()
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+    }
 
     // MARK: - Configuration
 
-    private func loadConfigOrFail() -> GateConfig {
+    func loadConfigOrFail(requireCredentials: Bool = true) -> GateConfig {
         let env = ProcessInfo.processInfo.environment
         let email = (env["GATE_EMAIL"] ?? env["TEST_RUNNER_GATE_EMAIL"] ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -114,10 +122,10 @@ final class RealInstanceGateUITests: XCTestCase {
         let rawTimeout = (env["GATE_TIMEOUT_MINUTES"] ?? env["TEST_RUNNER_GATE_TIMEOUT_MINUTES"] ?? "20")
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
-        if email.isEmpty {
+        if requireCredentials && email.isEmpty {
             XCTFail("Stage 0 (config): GATE_EMAIL environment variable is missing or empty")
         }
-        if password.isEmpty {
+        if requireCredentials && password.isEmpty {
             XCTFail("Stage 0 (config): GATE_PASSWORD environment variable is missing or empty")
         }
         guard let parsed = URL(string: instanceURL),
@@ -140,7 +148,7 @@ final class RealInstanceGateUITests: XCTestCase {
 
     // MARK: - Stage 1: Seed Health Day
 
-    private func runHealthSeedStage(deadline: Date) -> [String: Any] {
+    func runHealthSeedStage(deadline: Date) -> [String: Any] {
         let stageStart = Date()
         let helper = XCUIApplication(bundleIdentifier: seedHelperBundleID)
         helper.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
@@ -198,7 +206,7 @@ final class RealInstanceGateUITests: XCTestCase {
 
     // MARK: - Stage 2: Password Sign-In (Zero Screenshots / Zero AX Dumps)
 
-    private func runPasswordSignInStage(
+    func runPasswordSignInStage(
         in app: XCUIApplication,
         config: GateConfig,
         deadline: Date
@@ -365,7 +373,7 @@ final class RealInstanceGateUITests: XCTestCase {
         return ["ok": false, "elapsedSeconds": roundElapsed(since: stageStart)]
     }
 
-    private func isOnInstancesOrEmptyScreen(in webView: XCUIElement) -> Bool {
+    func isOnInstancesOrEmptyScreen(in webView: XCUIElement) -> Bool {
         if webView.staticTexts["Where shall we begin?"].firstMatch.exists { return true }
         if webView.staticTexts["Bring your work along."].firstMatch.exists { return true }
         if webView.buttons["Refresh instances"].firstMatch.exists { return true }
@@ -394,7 +402,7 @@ final class RealInstanceGateUITests: XCTestCase {
 
     // MARK: - Stage 3: Open Target Instance
 
-    private func runOpenInstanceStage(
+    func runOpenInstanceStage(
         in app: XCUIApplication,
         host: String,
         deadline: Date
@@ -514,7 +522,7 @@ final class RealInstanceGateUITests: XCTestCase {
 
     // MARK: - Stage 4 & 5: Bounded Foreground Gate Loop (Alarm + Health)
 
-    private func runForegroundGateLoop(
+    func runForegroundGateLoop(
         in app: XCUIApplication,
         deadline: Date,
         timeoutMinutes: Int
@@ -694,7 +702,7 @@ final class RealInstanceGateUITests: XCTestCase {
 
     // MARK: - Health Leg
 
-    private func handleHealthConnect(
+    func handleHealthConnect(
         in app: XCUIApplication,
         index: Int,
         deadline: Date
@@ -779,7 +787,7 @@ final class RealInstanceGateUITests: XCTestCase {
         ]
     }
 
-    private func inspectHealthAlert(in app: XCUIApplication) -> String? {
+    func inspectHealthAlert(in app: XCUIApplication) -> String? {
         let alert = app.alerts["Connect Apple Health"].firstMatch
         guard alert.exists else { return nil }
         var alertTexts: [String] = []
@@ -807,7 +815,7 @@ final class RealInstanceGateUITests: XCTestCase {
 
     // MARK: - System Alert Handling (Notifications / Save Password)
 
-    private func dismissSystemAlertsIfPresent() -> String? {
+    func dismissSystemAlertsIfPresent() -> String? {
         let alert = springboard.alerts.firstMatch
         guard alert.exists else { return nil }
         let title = alert.label
@@ -978,7 +986,7 @@ final class RealInstanceGateUITests: XCTestCase {
         return nil
     }
 
-    private func hasHealthSheetIndicators(in app: XCUIApplication) -> Bool {
+    func hasHealthSheetIndicators(in app: XCUIApplication) -> Bool {
         let summary = snapshotControls(in: app)
         if summary.navBars.contains(where: { $0.contains("Health") }) { return true }
         if summary.buttonIdentifiers.contains(where: { $0.hasPrefix("UIA.Health.") }) { return true }
@@ -1172,11 +1180,12 @@ final class RealInstanceGateUITests: XCTestCase {
         return object
     }
 
-    private func roundElapsed(since start: Date) -> Double {
+    func roundElapsed(since start: Date) -> Double {
         (Date().timeIntervalSince(start) * 100).rounded() / 100
     }
 
     private func attachScreenshot(named name: String) {
+        guard capturesScreenshots else { return }
         let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         attachment.name = name
         attachment.lifetime = .keepAlways
@@ -1190,7 +1199,7 @@ final class RealInstanceGateUITests: XCTestCase {
         add(attachment)
     }
 
-    private func attachJSON(_ object: [String: Any], named name: String) {
+    func attachJSON(_ object: [String: Any], named name: String) {
         guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]) else {
             return
         }

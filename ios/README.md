@@ -1678,6 +1678,22 @@ iOS XCTest runs live in two physically separated manual 4-shard workflows
   manual iOS-lead PR head check; never required and never queried or accepted
   as RC proof.
 
+Two more dispatch-only workflows (from `master`, exact master-ancestor
+`source_sha`, environment `ios-real-pairing`) build the real App with
+`DeviceChannelRelease.shipsV1` on and drive it against a real instance with a
+seeded Health day, using `ios/AvibeRealGateUITests`:
+`.github/workflows/ios-real-instance-gate.yml` (the alarm and Health gate) and
+`.github/workflows/ios-health-recording.yml`, which records the Apple Health
+flow for the App Review notes. Its phase A signs in unrecorded and uploads
+nothing; phase B, recorded with `simctl io recordVideo` and run without
+credentials, asks the Main Bot to connect Health, allows both sheets, asks
+about sleep and steps, and clears the Health data in Settings > Devices. Only
+a finished 30–300 s mp4 and its step timings are uploaded, for 3 days. The
+instance must run 3.2.12rc or later with the device channel on, be owned by
+the CI account, have Health not yet connected, and have a Main Bot with a
+working model; Settings > Devices shows that account's address, so check the
+video before it is attached.
+
 Non-RC reviewed iOS methods remain accounted for in `ios/ci/reviewed-tests.tsv`,
 `ios/ci/rc-candidate-set.tsv`, and `ios/ci/test-owners.tsv` — they are not
 auto-run, deleted, or faked as passing.
