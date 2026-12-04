@@ -12,6 +12,7 @@ from uuid import uuid4
 import aiohttp
 import pytest
 from websockets.asyncio.server import serve
+from websockets.exceptions import ConnectionClosed
 
 from config.paths import get_state_dir
 from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway, SETTLED_BY_TERMINAL_RESULT
@@ -122,11 +123,6 @@ async def fixture_hub(tmp, monkeypatch, *, mode="ok", with_alternate=False, prot
         assert sock.request.headers["Authorization"] == "Bearer synthetic-loopback"
         assert sock.request.headers["X-Responses-Prefix"] == record.prefix
         assert sock.request.headers["X-Responses-Model"] == routed
-        if sock.subprotocol is None:
-            # Old engines can accept the upgrade without selecting the required dialect.
-            async for raw in sock:
-                frames.append(json.loads(raw))
-            return
         binding = dict(
             generation=str(uuid4()),
             auth_index="fixture-principal",
@@ -139,8 +135,16 @@ async def fixture_hub(tmp, monkeypatch, *, mode="ok", with_alternate=False, prot
             await sock.wait_closed()
             return
         ready = {"type": "native.ready", **binding}
-        if sock.subprotocol == "responses.native.v2":
+        if sock.subprotocol != "responses.native.v1":
             ready.update(capability="responses.native.v2", engine_version=ENGINE_VERSION)
+        if sock.subprotocol is None:
+            # Even a valid v2 READY cannot substitute for WS selection. Don't let a READY timeout pass this test.
+            try:
+                await sock.send(json.dumps(ready))
+                frames.append(json.loads(await sock.recv()))
+            except ConnectionClosed:
+                pass  # Correct client: closed before any create.
+            return
         await sock.send(json.dumps(ready) if ready_frame is None else ready_frame(ready))
         remembered = None
         async for raw in sock:

@@ -5,6 +5,7 @@ from uuid import UUID
 
 import aiohttp
 import pytest
+from websockets.asyncio.client import ClientConnection
 
 from tests import test_native_responses_gateway as gw
 from tests.test_vibey_agent import engine  # noqa: F401
@@ -24,12 +25,21 @@ async def test_required_v2_refuses_without_a_single_create(engine, tmp_path, mon
                  'model': {'model': 'other/route'}, 'bool-epoch': {'registration_epoch': True}, 'extra': {'observation': {}}}
         return json.dumps({**frame, **patch.get(fault, {})})
 
+    reads = []
+    original_recv = ClientConnection.recv
+
+    async def observed_recv(sock, *args, **kwargs):
+        reads.append(sock.subprotocol)
+        return await original_recv(sock, *args, **kwargs)
+
+    monkeypatch.setattr(ClientConnection, 'recv', observed_recv)
     protocol = 'responses.native.v1' if fault == 'v1-only' else 'responses.native.v2'
     async with gw.fixture_hub(tmp_path, monkeypatch, protocol=protocol, ready_frame=render) as hub, aiohttp.ClientSession() as client:
         hop = await gw.launch(hub, gw.claim(engine, 'session_v2', 'turn_v2'))
         gw.accept(engine, 'turn_v2')
         result, = await gw.exchange(client, hop)
         gw.assert_http_handback(result)  # Pre-write only. No v1 retry or other model write by the negotiator.
+        assert reads == ([] if fault == 'v1-only' else ['responses.native.v2'])
         assert hub.offers == [('responses.native.v2',)] and not hub.frames and not hub.gateway._native.pool._entries
 
 
