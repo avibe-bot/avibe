@@ -78,9 +78,25 @@ afterEach(() => {
   Reflect.deleteProperty(window, '__AVIBE_DESKTOP_SHELL__');
   Reflect.deleteProperty(window, '__AVIBE_DESKTOP_PET_SETTINGS__');
   Reflect.deleteProperty(window, '__TAURI_INTERNALS__');
+  Reflect.deleteProperty(window, 'avibeNative');
 });
 
 describe('SettingsShortcutsPage', () => {
+  it.each(['Web', 'iOS'])('hides Desktop built-ins in %s even with an Apple platform', (host) => {
+    Object.defineProperty(navigator, 'platform', { configurable: true, value: 'MacIntel' });
+    if (host === 'iOS') {
+      Object.defineProperty(window, 'avibeNative', { configurable: true, value: {
+        contract: 1, platform: 'ios', shellVersion: 'test', capabilities: {},
+        call: vi.fn(), on: () => () => {},
+      } });
+    }
+    renderPage();
+    expect(screen.queryByText('Built-in shortcuts')).toBeNull();
+    expect(screen.queryByText('⌘1–⌘9')).toBeNull();
+    expect(screen.queryByText('Switch Bot')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Change Chat voice input shortcut' })).toBeTruthy();
+  });
+
   it('lists built-ins only on Desktop and rejects Bot chords for both action and native controls', async () => {
     const web = renderPage();
     expect(screen.queryByText('Built-in shortcuts')).toBeNull();

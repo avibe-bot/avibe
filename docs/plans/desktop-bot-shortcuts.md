@@ -9,6 +9,10 @@ Contract: issue #4845, updated December 4, 2026.
 - The existing foreground-window/dialog/capture guard owns keyboard exclusion.
   Already-selected and absent targets are inert. Web, native child app windows,
   regular sessions, Agent sessions, and Option+digit Dock switching are unchanged.
+- Both keyboard registration and the complete built-in Settings section use the
+  existing `isDesktopShell()` marker, never a UA or viewport guess. Web and iOS
+  register no Bot shortcuts and show no built-in section, including on devices
+  reporting an Apple platform.
 - Hold the command modifier alone for 500 ms to reveal the first nine numbers.
   Another key, release, blur or visibility change clears the hint. Tooltip and
   Settings expose the chords without an onboarding surface.
@@ -23,5 +27,6 @@ low-cost menu item. The optional menu is outside this UI-only change.
 
 Validation: matcher/mapping, hold timing/cancellation, reservation/load behavior,
 sidebar integration and Settings tests; UI build and lint; hermetic Desktop-width
-browser captures in English/Chinese and light/dark themes. Native macOS/Windows
+browser captures in English/Chinese and light/dark themes, plus English/Chinese
+Web and iOS-host settings captures proving the section is absent. Native macOS/Windows
 keyboard delivery is checked on the official test release, not a local package.

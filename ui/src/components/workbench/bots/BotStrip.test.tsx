@@ -79,6 +79,30 @@ describe('BotStrip', () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
     Reflect.deleteProperty(window, '__AVIBE_DESKTOP_SHELL__');
+    Reflect.deleteProperty(window, 'avibeNative');
+  });
+
+  it.each(['Web', 'iOS'])('does not register Bot keyboard listeners in %s, regardless of Apple platform', (host) => {
+    vi.useFakeTimers();
+    Object.defineProperty(navigator, 'platform', { configurable: true, value: 'MacIntel' });
+    if (host === 'iOS') {
+      Object.defineProperty(window, 'avibeNative', { configurable: true, value: {
+        contract: 1, platform: 'ios', shellVersion: 'test', capabilities: {},
+        call: vi.fn(), on: () => () => {},
+      } });
+    }
+    const addListener = vi.spyOn(window, 'addEventListener');
+    renderStrip(state());
+    expect(addListener.mock.calls.filter(([type]) => type === 'keydown' || type === 'keyup')).toHaveLength(0);
+    fireEvent.keyDown(window, { code: 'MetaLeft', metaKey: true });
+    act(() => vi.advanceTimersByTime(600));
+    expect(document.querySelectorAll('[data-bot-shortcut-number]')).toHaveLength(0);
+    for (let digit = 1; digit <= 9; digit++) {
+      const event = new KeyboardEvent('keydown', { code: `Digit${digit}`, metaKey: true, cancelable: true });
+      window.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(false);
+    }
+    expect(screen.getByRole('button', { name: 'Vibey' }).hasAttribute('aria-keyshortcuts')).toBe(false);
   });
 
   it('uses the displayed order on Desktop, guards keyboard owners, and leaves Web alone', () => {

@@ -17,14 +17,18 @@ const turnState = {
   background_activities: [], pending_activity_output_count: 0, connection: 'connected',
 };
 
-async function fixture(page, lang, desktop = true, apple = true) {
+async function fixture(page, lang, desktop = true, apple = true, ios = false) {
   const denied = await serveProduct(page, lang);
-  await page.addInitScript(({ lang, desktop, apple }) => {
+  await page.addInitScript(({ lang, desktop, apple, ios }) => {
     localStorage.setItem('i18nextLng', lang);
     Object.defineProperty(navigator, 'platform', { value: apple ? 'MacIntel' : 'Win32' });
     if (desktop) Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { value: true });
+    if (ios) window.__AVIBE_BROWSER_ISOLATION__.setNativeMock({
+      contract: 1, platform: 'ios', shellVersion: 'fixture', capabilities: {},
+      on: () => () => {}, call: async () => null,
+    });
     if (typeof AudioWorklet !== 'undefined') AudioWorklet.prototype.addModule = async () => undefined;
-  }, { lang, desktop, apple });
+  }, { lang, desktop, apple, ios });
   await page.route('**/api/bots', (route) => route.fulfill({ json: { ok: true, bots } }));
   for (const bot of bots) {
     const session = {
@@ -104,6 +108,27 @@ for (const desktop of [false, true]) {
     console.log(`${desktop ? 'Windows Desktop' : 'Web'}: scope check passed`);
   } finally {
     await browser.close();
+  }
+}
+for (const lang of ['en', 'zh']) {
+  for (const host of ['web', 'ios']) {
+    const browser = await launchSafeBrowser({ contextOptions: { viewport: DESKTOP, colorScheme: 'light' } });
+    try {
+      const page = await browser.context.newPage();
+      await fixture(page, lang, false, true, host === 'ios');
+      await page.goto(`${ORIGIN}/chat/ses_main`);
+      await expect(page.locator('main').getByRole('textbox').first()).toBeVisible();
+      await page.keyboard.press('Meta+Digit2');
+      await expect(page).toHaveURL(/\/chat\/ses_main/);
+      await page.goto(`${ORIGIN}/settings/shortcuts?theme=light`);
+      await expect(page.getByRole('heading', { name: lang === 'en' ? 'Shortcuts' : '快捷键', exact: true })).toBeVisible();
+      await expect(page.getByText(lang === 'en' ? 'Built-in shortcuts' : '内置快捷键', { exact: true })).toHaveCount(0);
+      await assertSafePage(page);
+      await page.screenshot({ path: `${shots}${lang}-${host}-settings.png` });
+      console.log(`${lang}/${host}: no Bot navigation or built-in section; screenshot captured`);
+    } finally {
+      await browser.close();
+    }
   }
 }
 console.log(`Screenshots: ${shots}`);
