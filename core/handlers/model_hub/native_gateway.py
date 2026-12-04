@@ -10,7 +10,7 @@ import secrets
 
 from aiohttp import web
 
-from config.v2_config import ModelHubSourceConfig
+from config.v2_config import ModelHubConfig, ModelHubSourceConfig
 from vibe.model_hub_runtime import native_responses_wire as wire
 from vibe.model_hub_runtime.supervisor import EngineUnavailableError
 from .adapter import RawCallOutcome, RawOutcomeKind
@@ -21,6 +21,7 @@ from .hosted_admission import hosted_content
 from .native_error import ReceivedUpstreamError
 from .native_refusal import NativeRefusal, PendingFirstBind
 from .native_turn_authority import TurnWitness, read_witness
+from .revocations import InvalidRevocationJournal
 from .resolver import resolve_model_hub_turn
 from .responses_sockets import AmbiguousWrite, AuthorizedTurn, Binding, NotSent, Parent, ResponsesSocketPool
 from .stream_wire import extract_protocol_usage
@@ -197,20 +198,30 @@ class NativeGateway:
             )
             return secret
 
-    def _read_authority_config(self):
+    def _read_authority_config(self) -> ModelHubConfig | NativeRefusal:
         """Worker only: the config and revocation journal can both require file and lock I/O."""
         service = self.gateway.service
         try:
             config = service.store.load()
-            return None if service.revocations.list() else config
-        except (OSError, ValueError):
-            return None
+        except OSError:
+            return NativeRefusal.CONFIG_READ
+        except ValueError:
+            return NativeRefusal.CONFIG_INVALID
+        if not isinstance(config, ModelHubConfig):
+            return NativeRefusal.CONFIG_INVALID
+        try:
+            pending = service.revocations.list()
+        except (InvalidRevocationJournal, ValueError):
+            return NativeRefusal.REVOCATION_INVALID
+        except OSError:
+            return NativeRefusal.REVOCATION_READ
+        return NativeRefusal.REVOCATION_PENDING if pending else config
 
     def _source(self, config, requested, route, identity, generation=None) -> ModelHubSourceConfig | NativeRefusal:
         # Loop only: combine the fresh file snapshot with current, loop-owned recovery state.
         service = self.gateway.service
-        if config is None:
-            return NativeRefusal.AUTHORITY
+        if isinstance(config, NativeRefusal):
+            return config
         if not service._engine_synced:
             return NativeRefusal.SYNC
         if config.agents["vibey"].mode != "hub":
