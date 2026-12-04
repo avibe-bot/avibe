@@ -407,3 +407,123 @@ def test_secret_step_guard_rejects_common_shell_leak_patterns():
         except AssertionError:
             continue
         raise AssertionError(f"Secret step guard failed to reject leaky snippet: {snippet!r}")
+
+
+EVIDENCE_LINE = re.compile(
+    r"^\[real-gate\] screen=(consent|workbench|instance-list|sign-in|error|unknown) "
+    r"composerFound=(true|false) consentShown=(true|false) awaitingBanner=(true|false) "
+    r"alertShown=(true|false) buttons=\d+ statics=\d+$"
+)
+
+
+def _swift_func_body(text: str, signature: str) -> str:
+    start = text.index(signature)
+    brace = text.index("{", start)
+    depth = 0
+    for i in range(brace, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : i + 1]
+    raise AssertionError(f"unbalanced braces after {signature}")
+
+
+def test_screen_evidence_log_line_and_screen_classes_are_the_public_contract():
+    """The log line is public (repo + downloadable artifact): closed alphabet and integers only.
+
+    Only the printed bytes are pinned, by position, so renaming a Swift identifier
+    cannot break it. The consent/Continue and screenshot control flow has no
+    seam a Python test can run; the Mac gate re-run is what exercises it.
+    """
+    text = GATE_TEST.read_text(encoding="utf-8")
+    # The one print() that emits the line, found by its literal prefix.
+    start = text.rindex("print(", 0, text.index('"[real-gate] screen='))
+    depth, end = 0, start
+    for end in range(text.index("(", start), len(text)):
+        depth += text[end] == "("
+        depth -= text[end] == ")"
+        if depth == 0:
+            break
+    printed = text[start : end + 1]
+    template = "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', printed))
+    # One interpolation per field, in order: class, four booleans, two integers.
+    values = iter(["instance-list", "true", "false", "false", "true", "12", "34"])
+    interpolations = re.findall(r"\\\([^)]*\)", template)
+    assert len(interpolations) == 7, interpolations
+    line = re.sub(r"\\\([^)]*\)", lambda _m: next(values), template)
+    assert EVIDENCE_LINE.match(line), line
+
+    # Nothing label- or config-derived may reach the log line.
+    assert not re.search(r"\.(label|value|placeholderValue)\b", printed)
+
+    # The emitted screen classes: the contiguous run of `case` lines that holds the
+    # "instance-list" raw value, read by emitted value (raw string, else case name).
+    lines = text.splitlines()
+    anchor = next(n for n, line in enumerate(lines) if re.search(r'case\s+\w+\s*=\s*"instance-list"', line))
+    first = anchor
+    while re.match(r"\s*case\s", lines[first - 1]):
+        first -= 1
+    last = anchor
+    while re.match(r"\s*case\s", lines[last + 1]):
+        last += 1
+    emitted = set()
+    for line in lines[first : last + 1]:
+        m = re.match(r'\s*case\s+(\w+)(?:\s*=\s*"([^"]+)")?\s*$', line)
+        assert m, line
+        emitted.add(m.group(2) or m.group(1))
+    assert emitted == {"consent", "workbench", "instance-list", "sign-in", "error", "unknown"}
+
+
+def test_screen_evidence_names_and_failure_constant_are_pinned():
+    text = GATE_TEST.read_text(encoding="utf-8")
+    # Public values only (attachment names, the failure line, the page text matched), as string literals.
+    for literal in (
+        "03-after-open",
+        "04-timeout",
+        "Stage 3 (open-instance): consent page not passed",
+        "one of your instances",
+    ):
+        assert f'"{literal}"' in text, literal
+
+
+def _swift_string_lists(text: str) -> list[list[str]]:
+    """Every `["a", "b", ...]` string-array literal in the Swift file, by value (no declaration names)."""
+    lists = re.findall(r'\[\s*"[^"\n]*"(?:\s*,\s*"[^"\n]*")*\s*\]', text)
+    return [re.findall(r'"([^"\n]*)"', item) for item in lists]
+
+
+def test_evidence_rules_survive_renames_screenshots_host_match_and_precedence():
+    text = GATE_TEST.read_text(encoding="utf-8")
+    lists = _swift_string_lists(text)
+
+    # Only the message-free workbench may be screenshotted: the consent page shows
+    # "Continue as <account email>", and sign-in / instance-list / unknown / error can too.
+    assert ["workbench"] in lists
+
+    # The consent host is matched exactly (case-insensitive), never as a substring, so
+    # `qa.avibe.bot.evil.com` or an Agent message mentioning the host cannot pass.
+    assert '"label ==[c] %@"' in text
+
+    # First match wins and the composer screen is the workbench before consent text counts.
+    orders = [item for item in lists if "workbench" in item and "consent" in item]
+    assert len(orders) == 1
+    assert orders[0].index("workbench") < orders[0].index("consent")
+    assert set(orders[0]) <= {"workbench", "error", "consent", "instance-list", "sign-in"}
+
+
+def test_workflow_artifact_allowlist_is_unchanged_apart_from_the_two_evidence_shots():
+    raw, _ = _load_workflow()
+    match = re.search(r"allowed_prefixes = \((.*?)\n\s*\)", raw, re.DOTALL)
+    assert match
+    assert re.findall(r'"([^"]+)"', match.group(1)) == [
+        "01-health-seed",
+        "03-after-open",
+        "04-timeout",
+        "05-health-consent",
+        "06-health-sheet",
+        "real-instance-gate-summary",
+    ]
+    assert 'suffix not in (".png", ".json", ".txt")' in raw
+    assert 'att.get("isAssociatedWithFailure")' in raw

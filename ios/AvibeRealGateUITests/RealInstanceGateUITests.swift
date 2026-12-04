@@ -64,7 +64,7 @@ final class RealInstanceGateUITests: RealGateUITestCase {
 
         // Stage 3: Select and open the target instance (NO screenshots of instance list).
         let openResult = XCTContext.runActivity(named: "03-open-instance") { _ in
-            runOpenInstanceStage(in: avibe, host: config.instanceHost, deadline: globalDeadline)
+            runOpenInstanceStage(in: avibe, host: config.instanceHost, deadline: globalDeadline, captureEvidence: true)
         }
         summary["openInstance"] = openResult
 
@@ -486,10 +486,33 @@ class RealGateUITestCase: XCTestCase {
     func runOpenInstanceStage(
         in app: XCUIApplication,
         host: String,
-        deadline: Date
+        deadline: Date,
+        captureEvidence: Bool = false
     ) -> [String: Any] {
         let stageStart = Date()
         let webView = app.webViews.firstMatch
+
+        // Every exit goes through here so the screen evidence line is printed whether Stage 3
+        // passes or fails; only the real gate asks for it. A screenshot (`03-after-open`) is
+        // taken on failure only: a successful open prints the line and attaches nothing.
+        func finish(_ failure: String?, _ extra: [String: Any] = [:]) -> [String: Any] {
+            if captureEvidence {
+                reportScreenEvidence(
+                    in: app,
+                    screenshotName: GateEvidence.afterOpenShot,
+                    allowWorkbenchShot: failure != nil
+                )
+            }
+            var result: [String: Any] = ["elapsedSeconds": roundElapsed(since: stageStart)]
+            if let failure {
+                XCTFail(failure)
+                result["ok"] = false
+            } else {
+                result["ok"] = true
+            }
+            result.merge(extra) { _, new in new }
+            return result
+        }
 
         // Poll (and refresh) up to 90s for the instance host to appear online in the catalog,
         // accommodating slight startup overlap with the instance-side account-add script.
@@ -535,51 +558,78 @@ class RealGateUITestCase: XCTestCase {
             let reason = seenOffline
                 ? "target instance '\(host)' stayed Offline in the catalog"
                 : "target instance '\(host)' did not appear in the instance catalog within 90s"
-            XCTFail("Stage 3 (open-instance): \(reason)")
-            return ["ok": false, "seenOffline": seenOffline, "elapsedSeconds": roundElapsed(since: stageStart)]
+            return finish("Stage 3 (open-instance): \(reason)", ["seenOffline": seenOffline])
         }
 
-        // Wait for the runtime page to finish opening (instance list gone, loading overlays gone).
+        // Wait for the Main Bot workbench. Passing needs its composer: "not on the list, nothing
+        // loading, a WebView exists" also holds on avibe.bot's consent page.
         let openDeadline = min(deadline, Date().addingTimeInterval(90))
         var stableLoadedTicks = 0
+        var consentTappedAt: Date?
+        var leftConsentAfterTap = false
+        var awaitingUserSince: Date?
         while Date() < openDeadline {
             _ = dismissSystemAlertsIfPresent()
 
             // Fail fast on explicit native/instance-open failures.
             if app.descendants(matching: .any)["listener-recovery-failure"].firstMatch.exists {
-                XCTFail("Stage 3 (open-instance): native listener recovery failure screen appeared while opening '\(host)'")
-                return ["ok": false, "elapsedSeconds": roundElapsed(since: stageStart)]
+                return finish("Stage 3 (open-instance): native listener recovery failure screen appeared while opening '\(host)'")
             }
             if app.descendants(matching: .any)["runtime-open-timeout-notice"].firstMatch.exists {
-                XCTFail("Stage 3 (open-instance): runtime-open-timeout-notice appeared while opening '\(host)'")
-                return ["ok": false, "elapsedSeconds": roundElapsed(since: stageStart)]
-            }
-            if app.descendants(matching: .any)["runtime-open-awaiting-user"].firstMatch.exists {
-                XCTFail("Stage 3 (open-instance): instance OIDC requested interactive user sign-in (runtime-open-awaiting-user)")
-                return ["ok": false, "elapsedSeconds": roundElapsed(since: stageStart)]
-            }
-            let openFailed = webView.staticTexts.matching(
-                NSPredicate(format: "label CONTAINS %@", "Couldn’t open")
-            ).firstMatch
-            if openFailed.exists {
-                XCTFail("Stage 3 (open-instance): instance list reported '\(openFailed.label)'")
-                return ["ok": false, "elapsedSeconds": roundElapsed(since: stageStart)]
+                return finish("Stage 3 (open-instance): runtime-open-timeout-notice appeared while opening '\(host)'")
             }
 
-            let stillOnList = isOnInstancesOrEmptyScreen(in: webView)
+            let screen = classifyGateScreen(in: app)
+
+            // A member who is not the owner reaches avibe.bot's consent page for this instance.
+            // A person taps Continue, so the gate does too: once per run, and only when the
+            // page names the gate's instance (host compared in code, never printed).
+            if screen == .consent {
+                stableLoadedTicks = 0
+                awaitingUserSince = nil
+                if let tappedAt = consentTappedAt {
+                    // Still there after the tap, or back again: Continue did not get through.
+                    if leftConsentAfterTap || Date().timeIntervalSince(tappedAt) > GateEvidence.consentSettleSeconds {
+                        return finish(GateEvidence.consentNotPassed)
+                    }
+                } else {
+                    guard consentNames(host: host, in: webView) else {
+                        return finish(GateEvidence.consentNotPassed)
+                    }
+                    let continueButton = webView.buttons["Continue"].firstMatch
+                    if continueButton.exists && continueButton.isHittable {
+                        continueButton.tap()
+                        consentTappedAt = Date()
+                    }
+                }
+                Thread.sleep(forTimeInterval: 0.6)
+                continue
+            }
+            if consentTappedAt != nil { leftConsentAfterTap = true }
+
+            // Interactive sign-in requested by the App; give a page that is still arriving a moment.
+            if app.descendants(matching: .any)["runtime-open-awaiting-user"].firstMatch.exists {
+                let since = awaitingUserSince ?? Date()
+                awaitingUserSince = since
+                if Date().timeIntervalSince(since) > GateEvidence.awaitingUserSeconds {
+                    return finish("Stage 3 (open-instance): instance OIDC requested interactive user sign-in (runtime-open-awaiting-user)")
+                }
+            } else {
+                awaitingUserSince = nil
+            }
+            if screen == .error {
+                return finish("Stage 3 (open-instance): the app reported it could not open '\(host)'")
+            }
+
             let loadingOverlay = app.descendants(matching: .any)["runtime-open-progress"].firstMatch.exists
                 || app.descendants(matching: .any)["listener-recovery-progress"].firstMatch.exists
                 || app.descendants(matching: .any)["held-retry-progress"].firstMatch.exists
                 || app.descendants(matching: .any)["runtime-skeleton"].firstMatch.exists
 
-            if !stillOnList && !loadingOverlay && webView.exists && app.state == .runningForeground {
+            if screen == .workbench && !loadingOverlay && app.state == .runningForeground {
                 stableLoadedTicks += 1
                 if stableLoadedTicks >= 4 {
-                    return [
-                        "ok": true,
-                        "host": host,
-                        "elapsedSeconds": roundElapsed(since: stageStart),
-                    ]
+                    return finish(nil, ["host": host, "consentTapped": consentTappedAt != nil])
                 }
             } else {
                 stableLoadedTicks = 0
@@ -588,8 +638,121 @@ class RealGateUITestCase: XCTestCase {
             Thread.sleep(forTimeInterval: 0.6)
         }
 
-        XCTFail("Stage 3 (open-instance): timed out after 90s waiting for '\(host)' runtime page to finish loading")
-        return ["ok": false, "elapsedSeconds": roundElapsed(since: stageStart)]
+        return finish("Stage 3 (open-instance): timed out after 90s waiting for '\(host)' runtime page to finish loading")
+    }
+
+    // MARK: - Screen classification and evidence
+
+    /// Closed alphabet for what the instance WebView shows; the raw values are what gets printed.
+    enum GateScreen: String {
+        case consent
+        case workbench
+        case instanceList = "instance-list"
+        case signIn = "sign-in"
+        case error
+        case unknown
+    }
+
+    enum GateEvidence {
+        static let afterOpenShot = "03-after-open"
+        static let timeoutShot = "04-timeout"
+        static let consentNotPassed = "Stage 3 (open-instance): consent page not passed"
+        /// avibe.bot's consent page: "<instance> isn't one of your instances. If you continue, ..."
+        /// (the apostrophe differs between renderings, so only the tail is matched).
+        static let consentMarker = "one of your instances"
+        /// The consent page prints the bare instance host in its own element; matched exactly
+        /// (`qa.avibe.bot.evil.com` or an Agent message that mentions the host must not count).
+        static let hostMatchFormat = "label ==[c] %@"
+        /// Screens that may be screenshotted. Never `consent` (it shows the signed-in account's
+        /// email), `sign-in`, `instance-list`, `unknown` or `error`.
+        static let screenshotScreens = ["workbench"]
+        /// First match wins: a screen with the Main Bot composer is the workbench even when an
+        /// Agent message quotes the consent text.
+        static let classificationOrder = ["workbench", "error", "consent", "instance-list", "sign-in"]
+        static let consentSettleSeconds: TimeInterval = 8
+        static let awaitingUserSeconds: TimeInterval = 15
+    }
+
+    /// The Main Bot composer, as the Health recording test reads it: placeholder "Message {{name}}…"
+    /// when idle, "{{name}} is on it — …" while a turn runs (the recording flows reopen a busy Bot).
+    private var gateComposerPredicate: NSPredicate {
+        NSPredicate(
+            format: "label BEGINSWITH %@ OR placeholderValue BEGINSWITH %@ OR label CONTAINS %@ OR placeholderValue CONTAINS %@",
+            "Message ", "Message ", " is on it", " is on it"
+        )
+    }
+
+    private func composerExists(in webView: XCUIElement) -> Bool {
+        webView.textViews.matching(gateComposerPredicate).firstMatch.exists
+            || webView.textFields.matching(gateComposerPredicate).firstMatch.exists
+    }
+
+    private func consentShown(in webView: XCUIElement) -> Bool {
+        webView.staticTexts.matching(
+            NSPredicate(format: "label CONTAINS[c] %@", GateEvidence.consentMarker)
+        ).firstMatch.exists
+    }
+
+    /// Whether an element on the consent page is exactly the gate's instance host.
+    private func consentNames(host: String, in webView: XCUIElement) -> Bool {
+        webView.descendants(matching: .any).matching(
+            NSPredicate(format: GateEvidence.hostMatchFormat, host)
+        ).firstMatch.exists
+    }
+
+    func classifyGateScreen(in app: XCUIApplication) -> GateScreen {
+        let webView = app.webViews.firstMatch
+        guard webView.exists else { return .unknown }
+        for name in GateEvidence.classificationOrder {
+            guard let candidate = GateScreen(rawValue: name) else { continue }
+            switch candidate {
+            case .workbench where composerExists(in: webView):
+                return .workbench
+            case .error where webView.staticTexts.matching(
+                NSPredicate(format: "label CONTAINS %@", "Couldn’t open")
+            ).firstMatch.exists:
+                return .error
+            case .consent where consentShown(in: webView):
+                return .consent
+            case .instanceList where isOnInstancesOrEmptyScreen(in: webView):
+                return .instanceList
+            case .signIn where webView.buttons["Continue with email"].firstMatch.exists
+                || webView.buttons["Sign in with password"].firstMatch.exists
+                || webView.secureTextFields.firstMatch.exists:
+                return .signIn
+            default:
+                continue
+            }
+        }
+        return .unknown
+    }
+
+    /// Prints ONE line of booleans, a closed class and counts (no label text, host or email), and
+    /// attaches ONE screenshot only for an allowed `workbench`. `consent` shows the signed-in
+    /// account's email, and `sign-in`, `unknown`, `error` and `instance-list` can too, so they
+    /// never get one, nor does a screen with a system alert over it.
+    func reportScreenEvidence(
+        in app: XCUIApplication,
+        screenshotName: String,
+        allowWorkbenchShot: Bool = true
+    ) {
+        let webView = app.webViews.firstMatch
+        let screen = classifyGateScreen(in: app)
+        let composerFound = webView.exists && composerExists(in: webView)
+        let consentIsShown = webView.exists && consentShown(in: webView)
+        let awaitingBanner = app.descendants(matching: .any)["runtime-open-awaiting-user"].firstMatch.exists
+        let alertShown = springboard.alerts.firstMatch.exists || app.alerts.firstMatch.exists
+        let buttons = webView.exists ? webView.buttons.count : 0
+        let statics = webView.exists ? webView.staticTexts.count : 0
+        print(
+            "[real-gate] screen=\(screen.rawValue) composerFound=\(composerFound) "
+                + "consentShown=\(consentIsShown) awaitingBanner=\(awaitingBanner) "
+                + "alertShown=\(alertShown) buttons=\(buttons) statics=\(statics)"
+        )
+        let shootable = GateEvidence.screenshotScreens.contains(screen.rawValue) && allowWorkbenchShot
+        if shootable && !alertShown {
+            attachScreenshot(named: screenshotName)
+        }
     }
 
     private func findInstanceRow(matchingHost host: String, in webView: XCUIElement) -> XCUIElement? {
@@ -712,6 +875,13 @@ class RealGateUITestCase: XCTestCase {
             waitingFor = "Health consent sheet ('health.allow') did not arrive"
         }
 
+        // A workbench screenshot here is allowed only while neither leg ever started: once the
+        // instance drives the alarm or Health legs, the Bot's page can hold Agent content.
+        reportScreenEvidence(
+            in: app,
+            screenshotName: GateEvidence.timeoutShot,
+            allowWorkbenchShot: alarmEvents.isEmpty && healthEvents.isEmpty && !alarmLegDone && !healthLegDone
+        )
         XCTFail(
             "Stage 4/5 (foreground-gate): timed out after \(timeoutMinutes)m — "
                 + "alarmLegDone=\(alarmLegDone), healthLegDone=\(healthLegDone) (\(waitingFor))"
