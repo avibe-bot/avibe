@@ -581,6 +581,19 @@ def _sqlite_schema_template_factory(tmp_path_factory):
 
 
 @pytest.fixture
+def configured_service_lock(_isolate_vibe_remote_home):
+    """The exclusive service lifetime for a configured-peer launch in this test's home."""
+    from vibe import runtime
+
+    assert not runtime.service_instance_lock_attached_to_process()
+    runtime.acquire_service_instance_lock()
+    try:
+        yield
+    finally:
+        runtime.release_service_instance_lock(verify_owner=True)
+
+
+@pytest.fixture
 def sqlite_schema_db_factory(sqlite_db_factory, _sqlite_schema_template_factory):
     """Opt ordinary setup into private raw schemas; constructors/imports stay real."""
     def create(db_path: Path) -> Path:

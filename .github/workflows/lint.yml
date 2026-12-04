@@ -1635,6 +1635,9 @@ jobs:
           tests/agent_core/tools/test_args.py tests/agent_core/tools/test_database_file_reads.py
           tests/test_file_browser_backend.py::test_entry_ops_handle_cyclic_symlink
 
+      - name: Verify configured ACP ownership across service lifetimes
+        run: python -m pytest -q -ra tests/test_configured_child_owner.py
+
       - name: Verify Vibey's tool lines
         run: python -m pytest -q -ra tests/test_vibey_agent.py -k relative_tool_path
 

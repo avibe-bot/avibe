@@ -17,6 +17,12 @@ After committing a Settings mutation, call `await vibe.internal_client.reconcile
 
 Configured retirement allows 7 s for interrupt and 14 s to join all owned sessions concurrently, including a close already in flight. Each peer gets 1 s after EOF and 1 s after TERM before escalation; the remaining drain budget covers identity-checked reaping and terminal settlement. Controller shutdown drains all configured adapters concurrently (17 s thread-side limit). The controller bounds the entire configured reconcile request, including contention, at 26 s, inside the default 30 s IPC read timeout. An expired wait never releases ownership of an unfinished reap.
 
+## Recovery after controller loss
+
+Before a configured peer starts, the service lock holder atomically records its immutable backend ID and the fingerprint of its fresh process marker. Once spawned, the same receipt gains PID and OS birth time. Receipts are private under the instance state directory and contain no command, raw marker, prompt, or environment. A failed receipt write prevents launch. A close retains the receipt until identity-checked process cleanup is confirmed.
+
+After readiness, the joined maintenance worker inspects up to 32 directory entries and attempts one stale receipt per pass, independent of the settings registry. Unconfirmed or unreadable receipts survive for retry, including after definition deletion. A pending prior receipt prevents a new spawn for that backend only. This identifies service-owned peers and their identifiable descendants, not unrelated same-user processes; PID or group number alone is never proof. No receipts are synthesized for processes launched by older builds.
+
 ## Registration contract
 
 `modules.agents.acp.models.parse_model_catalog(session_payload)` returns ordered `{id, label, reasoning_efforts?}` rows. IDs are wire values. Only the current model gets observed effort choices; omission means not observed. An empty list means no model menu. Runtime validates the requested model and effort against the actual peer and, for modern options, its returned selection; the registration receipt is not a promise about a later launch. With no advertised model and no requested model Avibe does not send a model RPC. Native fork/import, Bots, vendor installation and sign-in remain outside this adapter.
