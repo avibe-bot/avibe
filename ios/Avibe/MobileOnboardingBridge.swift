@@ -507,8 +507,8 @@ private final class MobileBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
         }
     }
 
-    /// A session answer for the page. A signed-in account that this generation's provider
-    /// sign-in created carries `new_account: true`, a hint for the empty state only. A
+    /// A session answer for the page. A signed-in account that this generation's sign-in
+    /// created carries `new_account: true`, a hint for the empty state only. A
     /// signed-out answer carries `providers` and `passkey`, the ways in avibe.bot offers the App:
     /// read now when that answers within 2 s, otherwise the last ones it advertised; Welcome
     /// shows only those.

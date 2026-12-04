@@ -982,6 +982,7 @@ AvibeTests	MobileAuthTransportIntegrationTests	testPushManagementPreservesInt64R
 AvibeTests	MobileAuthTransportIntegrationTests	testReadinessRejectsCrossOriginRedirect	GATING	1.1	class default
 AvibeTests	MobileAuthTransportIntegrationTests	testSecondFactorIsReadAndPassedInsideTheAccountStore	GATING	5.8	class default
 AvibeTests	MobileAuthTransportIntegrationTests	testTheTransportsWebViewIsNoOtherDocumentOfAnInstance	GATING	0.0	class default
+AvibeTests	MobileAuthTransportIntegrationTests	testVerifyOTPReportsAccountCreatedOnlyWhenUserTimestampsIndicateANewAccount	GATING	6.0	class default
 AvibeTests	MobileOnboardingTests	testABackgroundSweepRemovesNothingOnceANewerTransitionRecordsARetainedView	GATING	3.5	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testAFailedSessionCheckKeepsTheAccountItsDataAndPush	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testALateCleanupKeepsTheNewerAccountsPushRecord	GATING	0.1	sign-in / account / store-removal boundary
@@ -1024,6 +1025,7 @@ AvibeTests	MobileOnboardingTests	testBundledPageFillsItsContainerAndUsesTheKeybo
 AvibeTests	MobileOnboardingTests	testBundledPageInstallsTheMobileBridgeAtItsTrustedOrigin	NIGHTLY	1.6	sheet layout / scrolling / gesture
 AvibeTests	MobileOnboardingTests	testBundledPageLoadsItsReactApplicationThroughTheAppScheme	NIGHTLY	1.3	sheet layout / scrolling / gesture
 AvibeTests	MobileOnboardingTests	testBundledPageReachesTheWindowEdgesAndPadsEachSafeAreaOnce	NIGHTLY	1.9	sheet layout / scrolling / gesture
+AvibeTests	MobileOnboardingTests	testBundledPageReceivesNewAccountHintAfterEmailCodeSignIn	GATING	2.5	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testBundledPageSendsACompletedAuthenticatorCodeThroughTheBridge	GATING	2.7	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testBundledPageSignsInWithThePasswordThroughTheBridge	GATING	3.1	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testColdLaunchSecondFactorKeepsTheSelectionForTheSameAccount	GATING	0.1	sign-in / account / store-removal boundary
@@ -1035,6 +1037,7 @@ AvibeTests	MobileOnboardingTests	testColdStartStaleSelectionUsesAuthenticatedAcc
 AvibeTests	MobileOnboardingTests	testDebugControlPlaneOverrideIsBuildBounded	NIGHTLY	0.0	sheet layout / scrolling / gesture
 AvibeTests	MobileOnboardingTests	testDetachFailureStillCompletesLogoutAfterImmediateRevocation	GATING	0.1	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	MobileOnboardingTests	testEachAccountPushRevokeNamesItsReason	GATING	0.1	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testEmailCodeSignInSetsNewAccountHintOnlyForNewAccountsAndRetiresOnTransitions	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testEnableNotificationsAfterSignOutAndSignInInSameSessionSucceeds	GATING	0.9	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testExplicitLogoutDetachesEvenWithoutSnapshotOrSelection	GATING	0.0	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	MobileOnboardingTests	testExternalURLAllowlistAddsOnlyTheAccountSecurityAndDownloadPages	GATING	0.2	sign-in / account / store-removal boundary

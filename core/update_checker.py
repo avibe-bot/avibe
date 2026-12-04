@@ -30,11 +30,13 @@ from vibe.build_identity import get_build_identity
 from vibe.i18n import t as i18n_t
 from vibe.upgrade import (
     PACKAGE_NAME,
+    WINDOWS_PIP_INSTALL,
     get_latest_version_info,
     get_running_vibe_path,
     has_newer_version,
     is_desktop_managed_runtime,
     prerelease_updates_enabled,
+    windows_pip_self_update_blocked,
 )
 
 if TYPE_CHECKING:
@@ -366,6 +368,8 @@ class UpdateChecker:
         service_main_path = runtime.get_service_main_path()
         if service_main_path.name == "main.py":
             return False, f"service is running from source checkout at {service_main_path}"
+        if windows_pip_self_update_blocked():
+            return False, WINDOWS_PIP_INSTALL
 
         normalized_version = str(current_version or "").strip()
         if not _STABLE_PACKAGE_VERSION_RE.fullmatch(normalized_version):
@@ -464,6 +468,8 @@ class UpdateChecker:
             if not await self._release_announced(latest, listed=version_info.get("announced") is True):
                 return
             unattended_supported, unattended_reason = self._supports_unattended_self_update(current)
+            if unattended_reason == WINDOWS_PIP_INSTALL:
+                return  # Do not offer an update that this installation cannot perform.
 
             # Notification flow — failure must not block auto-update
             if notify:

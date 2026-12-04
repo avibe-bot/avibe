@@ -875,12 +875,13 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
 
         let cooldown = try await transport.requestOTP(email: "alex@example.com")
         XCTAssertEqual(cooldown, 7)
-        let discovery = try await transport.verifyOTP(
+        let verification = try await transport.verifyOTP(
             email: "alex@example.com",
             code: "123456"
         )
-        guard case .signedIn(let snapshot) = discovery else {
-            return XCTFail("Expected a signed-in session, got \(discovery)")
+        XCTAssertFalse(verification.accountCreated)
+        guard case .signedIn(let snapshot) = verification.discovery else {
+            return XCTFail("Expected a signed-in session, got \(verification)")
         }
         XCTAssertEqual(snapshot.account.email, "alex@example.com")
 
@@ -909,6 +910,260 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
             logoutRequest.headers["origin"],
             WebOrigin(url: baseURL, requiresHTTPS: false)?.serialized
         )
+    }
+
+    func testVerifyOTPReportsAccountCreatedOnlyWhenUserTimestampsIndicateANewAccount() async throws {
+        struct VerifyCase {
+            let name: String
+            let verifyBody: String
+            let expectedAccountCreated: Bool
+        }
+
+        let cases: [VerifyCase] = [
+            VerifyCase(
+                name: "new user after 5 minutes of email-code entry latency",
+                verifyBody: """
+                {
+                  "access_token": "fixture-access",
+                  "refresh_token": "fixture-refresh",
+                  "user": {
+                    "id": "u-0",
+                    "email": "alex@example.com",
+                    "created_at": "2026-12-05T00:00:00Z",
+                    "email_confirmed_at": "2026-12-05T00:05:00Z",
+                    "last_sign_in_at": "2026-12-05T00:05:00Z"
+                  }
+                }
+                """,
+                expectedAccountCreated: true
+            ),
+            VerifyCase(
+                name: "existing user with older email_confirmed_at",
+                verifyBody: """
+                {
+                  "access_token": "fixture-access",
+                  "refresh_token": "fixture-refresh",
+                  "user": {
+                    "created_at": "2026-12-04T00:00:00Z",
+                    "email_confirmed_at": "2026-12-04T00:02:00Z",
+                    "last_sign_in_at": "2026-12-05T00:00:00Z"
+                  }
+                }
+                """,
+                expectedAccountCreated: false
+            ),
+            VerifyCase(
+                name: "garbled email_confirmed_at does not fall back to created_at",
+                verifyBody: """
+                {
+                  "access_token": "fixture-access",
+                  "refresh_token": "fixture-refresh",
+                  "user": {
+                    "created_at": "2026-12-05T00:00:00Z",
+                    "email_confirmed_at": "not-a-date",
+                    "last_sign_in_at": "2026-12-05T00:00:00Z"
+                  }
+                }
+                """,
+                expectedAccountCreated: false
+            ),
+            VerifyCase(
+                name: "same instant",
+                verifyBody: """
+                {
+                  "access_token": "fixture-access",
+                  "refresh_token": "fixture-refresh",
+                  "user": {
+                    "id": "u-1",
+                    "email": "alex@example.com",
+                    "created_at": "2026-12-05T00:00:00Z",
+                    "last_sign_in_at": "2026-12-05T00:00:00Z"
+                  }
+                }
+                """,
+                expectedAccountCreated: true
+            ),
+            VerifyCase(
+                name: "60 seconds after creation",
+                verifyBody: """
+                {
+                  "access_token": "fixture-access",
+                  "refresh_token": "fixture-refresh",
+                  "user": {
+                    "created_at": "2026-12-05T00:00:00Z",
+                    "last_sign_in_at": "2026-12-05T00:01:00Z"
+                  }
+                }
+                """,
+                expectedAccountCreated: true
+            ),
+            VerifyCase(
+                name: "5 seconds before creation",
+                verifyBody: """
+                {
+                  "access_token": "fixture-access",
+                  "refresh_token": "fixture-refresh",
+                  "user": {
+                    "created_at": "2026-12-05T00:00:00Z",
+                    "last_sign_in_at": "2026-12-04T23:59:55Z"
+                  }
+                }
+                """,
+                expectedAccountCreated: true
+            ),
+            VerifyCase(
+                name: "61 seconds after creation",
+                verifyBody: """
+                {
+                  "access_token": "fixture-access",
+                  "refresh_token": "fixture-refresh",
+                  "user": {
+                    "created_at": "2026-12-05T00:00:00Z",
+                    "last_sign_in_at": "2026-12-05T00:01:01Z"
+                  }
+                }
+                """,
+                expectedAccountCreated: false
+            ),
+            VerifyCase(
+                name: "6 seconds before creation",
+                verifyBody: """
+                {
+                  "access_token": "fixture-access",
+                  "refresh_token": "fixture-refresh",
+                  "user": {
+                    "created_at": "2026-12-05T00:00:00Z",
+                    "last_sign_in_at": "2026-12-04T23:59:54Z"
+                  }
+                }
+                """,
+                expectedAccountCreated: false
+            ),
+            VerifyCase(
+                name: "existing account created a day ago",
+                verifyBody: """
+                {
+                  "access_token": "fixture-access",
+                  "refresh_token": "fixture-refresh",
+                  "user": {
+                    "created_at": "2026-12-04T00:00:00Z",
+                    "last_sign_in_at": "2026-12-05T00:00:00Z"
+                  }
+                }
+                """,
+                expectedAccountCreated: false
+            ),
+            VerifyCase(
+                name: "missing user object",
+                verifyBody: """
+                {
+                  "access_token": "fixture-access",
+                  "refresh_token": "fixture-refresh"
+                }
+                """,
+                expectedAccountCreated: false
+            ),
+            VerifyCase(
+                name: "missing last_sign_in_at",
+                verifyBody: """
+                {
+                  "access_token": "fixture-access",
+                  "refresh_token": "fixture-refresh",
+                  "user": {
+                    "created_at": "2026-12-05T00:00:00Z"
+                  }
+                }
+                """,
+                expectedAccountCreated: false
+            ),
+            VerifyCase(
+                name: "garbled timestamps",
+                verifyBody: """
+                {
+                  "access_token": "fixture-access",
+                  "refresh_token": "fixture-refresh",
+                  "user": {
+                    "created_at": "not-a-date",
+                    "last_sign_in_at": "2026-12-05T00:00:00Z"
+                  }
+                }
+                """,
+                expectedAccountCreated: false
+            ),
+            VerifyCase(
+                name: "non-string timestamps",
+                verifyBody: """
+                {
+                  "access_token": "fixture-access",
+                  "refresh_token": "fixture-refresh",
+                  "user": {
+                    "created_at": 1796428800000,
+                    "last_sign_in_at": 1796428800000
+                  }
+                }
+                """,
+                expectedAccountCreated: false
+            ),
+        ]
+
+        let state = HTTPFixtureState()
+        let verifyCalls = HTTPFixtureState()
+        let sessionJSON = Self.sessionJSON
+        let server = try LocalHTTPServer { request in
+            state.record(request)
+            switch (request.method, request.path) {
+            case ("GET", "/api/config/auth"):
+                let baseURL = state.baseURL!
+                return .json(
+                    """
+                    {
+                      "supabase_url": "\(baseURL.absoluteString)",
+                      "supabase_anon_key": "fixture-anon"
+                    }
+                    """
+                )
+            case ("POST", "/auth/v1/verify"):
+                let index = verifyCalls.requests().count
+                verifyCalls.record(request)
+                return .json(cases[index].verifyBody)
+            case ("POST", "/auth/callback"):
+                return .json(
+                    "{}",
+                    headers: [("Set-Cookie", "avibe_session=fixture-session; Path=/; HttpOnly")]
+                )
+            case ("GET", "/api/mobile/session"):
+                return .json(sessionJSON)
+            default:
+                return .status(404)
+            }
+        }
+        let baseURL = try await server.start()
+        state.baseURL = baseURL
+        addTeardownBlock {
+            server.stop()
+        }
+
+        let transport = MobileAuthTransport(
+            controlPlaneURL: baseURL,
+            websiteDataStore: .nonPersistent(),
+            deadlines: Self.readyAfterWebContentLaunch
+        )
+
+        for testCase in cases {
+            let verification = try await transport.verifyOTP(
+                email: "alex@example.com",
+                code: "123456"
+            )
+            XCTAssertEqual(
+                verification.accountCreated,
+                testCase.expectedAccountCreated,
+                "case: \(testCase.name)"
+            )
+            guard case .signedIn(let snapshot) = verification.discovery else {
+                return XCTFail("Expected signed-in session for \(testCase.name)")
+            }
+            XCTAssertEqual(snapshot.account.email, "alex@example.com")
+        }
     }
 
     func testSecondFactorIsReadAndPassedInsideTheAccountStore() async throws {
@@ -1026,7 +1281,8 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
             email: "alex@example.com",
             code: "123456"
         )
-        XCTAssertEqual(afterOTP, .secondFactorRequired(expectedRequirement))
+        XCTAssertEqual(afterOTP.discovery, .secondFactorRequired(expectedRequirement))
+        XCTAssertFalse(afterOTP.accountCreated)
         let restored = try await transport.fetchSession()
         XCTAssertEqual(restored, .secondFactorRequired(expectedRequirement))
 

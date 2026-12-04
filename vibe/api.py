@@ -115,6 +115,7 @@ from vibe.upgrade import (
     format_deferred_activation_log,
     get_latest_version_info,
     prerelease_updates_enabled,
+    self_update_block,
     get_running_vibe_path,
     exact_release_spec,
     has_newer_version,
@@ -8062,12 +8063,21 @@ def get_version_info(*, explicit: bool = False) -> dict:
         result["auto_update"] = auto_update
         result["host_actions"] = ["check", "prereleases", "auto_update"]
         if build.kind == "package":
-            result["host_actions"].append("install")
+            if block := self_update_block():
+                result["self_update_block"] = block
+            else:
+                result["host_actions"].append("install")
     from vibe.device_update_hold import should_skip_version_hold_read, update_hold
 
     if not should_skip_version_hold_read() and (hold := update_hold()) is not None:
         result["update_hold"] = hold
     return result
+
+
+def self_update_refusal() -> dict | None:
+    if block := self_update_block():
+        return {**block, "ok": False, "output": None, "activation_notice": None, "restarting": False}
+    return None
 
 
 def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> dict:
@@ -8102,6 +8112,8 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
             "restarting": False,
             "code": "desktop_managed_runtime",
         }
+    if refusal := self_update_refusal():
+        return refusal
     from vibe.device_update_hold import hold_upgrade_response, update_hold
 
     if (hold := update_hold()) is not None:

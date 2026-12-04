@@ -1475,6 +1475,157 @@ final class MobileOnboardingTests: XCTestCase {
         XCTAssertFalse(coordinator.accountWasJustCreated)
     }
 
+    func testEmailCodeSignInSetsNewAccountHintOnlyForNewAccountsAndRetiresOnTransitions() async throws {
+        let defaults = makeDefaults()
+        let store = makeAccountStore(defaults: defaults)
+        let newAccount = snapshot(accountID: "account-new", instances: [])
+        let existingAccount = snapshot(accountID: "account-existing", instances: [])
+        let twoFactorAccount = snapshot(accountID: "account-2fa", instances: [])
+        let requirement = MobileSecondFactorRequirement(
+            email: "twofactor@example.com",
+            gate: .challenge,
+            methods: [.totp]
+        )
+
+        let newOTPTransport = FakeMobileAuthTransport()
+        newOTPTransport.verifyOTPAccountCreated = true
+        newOTPTransport.verifyOTPHandler = { _, _ in newAccount }
+
+        let existingOTPTransport = FakeMobileAuthTransport()
+        existingOTPTransport.verifyOTPAccountCreated = false
+        existingOTPTransport.verifyOTPHandler = { _, _ in existingAccount }
+
+        let passwordTransport = FakeMobileAuthTransport()
+        passwordTransport.signInWithPasswordHandler = { _, _ in
+            MobilePasswordSignInDiscovery(
+                discovery: .signedIn(existingAccount),
+                weakPasswordReasons: nil
+            )
+        }
+
+        let twoFactorTransport = FakeMobileAuthTransport()
+        twoFactorTransport.verifyOTPAccountCreated = true
+        twoFactorTransport.secondFactor = requirement
+        twoFactorTransport.verifySecondFactorHandler = { _ in
+            .signedIn(twoFactorAccount)
+        }
+
+        let coordinator = makeCoordinator(
+            defaults: defaults,
+            websiteDataStore: store,
+            transports: [
+                newOTPTransport,
+                existingOTPTransport,
+                passwordTransport,
+                twoFactorTransport,
+                FakeMobileAuthTransport(),
+            ]
+        )
+        coordinator.activateAccountSurface()
+
+        // 1. Email code that created the account sets the hint.
+        let newState = try await coordinator.verifyOTP(email: "new@example.com", code: "123456")
+        XCTAssertEqual(newState, .signedIn(snapshot: newAccount, selectedInstanceID: nil))
+        XCTAssertTrue(coordinator.accountWasJustCreated)
+
+        // 2. Sign-out retires the hint.
+        _ = try await coordinator.logout()
+        XCTAssertFalse(coordinator.accountWasJustCreated)
+
+        // 3. Email code for an existing account leaves the hint false.
+        let existingState = try await coordinator.verifyOTP(email: "existing@example.com", code: "123456")
+        XCTAssertEqual(existingState, .signedIn(snapshot: existingAccount, selectedInstanceID: nil))
+        XCTAssertFalse(coordinator.accountWasJustCreated)
+        _ = try await coordinator.logout()
+
+        // 4. Password sign-in never sets the hint.
+        let passwordResult = try await coordinator.signInWithPassword(
+            email: "existing@example.com",
+            password: "correct horse battery staple"
+        )
+        XCTAssertEqual(passwordResult.state, .signedIn(snapshot: existingAccount, selectedInstanceID: nil))
+        XCTAssertFalse(coordinator.accountWasJustCreated)
+        _ = try await coordinator.logout()
+
+        // 5. Second-factor completion never sets the hint, even if verifyOTP
+        // reported accountCreated alongside a second-factor challenge.
+        let owedState = try await coordinator.verifyOTP(email: "twofactor@example.com", code: "123456")
+        guard case .twoFactorRequired = owedState else {
+            return XCTFail("Expected second factor, got \(owedState)")
+        }
+        XCTAssertFalse(coordinator.accountWasJustCreated)
+        let provedState = try await coordinator.verifySecondFactor(method: .totp, code: "287082")
+        XCTAssertEqual(provedState, .signedIn(snapshot: twoFactorAccount, selectedInstanceID: nil))
+        XCTAssertFalse(coordinator.accountWasJustCreated)
+    }
+
+    func testBundledPageReceivesNewAccountHintAfterEmailCodeSignIn() async throws {
+        let newAccount = snapshot(accountID: "account-new", instances: [])
+        let existingAccount = snapshot(accountID: "account-existing", instances: [])
+
+        let signedOutTransport = FakeMobileAuthTransport()
+        let newOTPTransport = FakeMobileAuthTransport()
+        newOTPTransport.verifyOTPAccountCreated = true
+        newOTPTransport.verifyOTPHandler = { _, _ in newAccount }
+        let existingOTPTransport = FakeMobileAuthTransport()
+        existingOTPTransport.verifyOTPAccountCreated = false
+        existingOTPTransport.verifyOTPHandler = { _, _ in existingAccount }
+
+        let coordinator = makeCoordinator(
+            defaults: makeDefaults(),
+            transports: [
+                signedOutTransport,
+                newOTPTransport,
+                existingOTPTransport,
+                FakeMobileAuthTransport(),
+            ]
+        )
+        let controller = MobileOnboardingViewController(
+            coordinator: coordinator,
+            startScreen: .instances
+        )
+        let (window, webView) = try present(controller, size: CGSize(width: 390, height: 844))
+        defer { window.isHidden = true }
+
+        let welcome = try await waitForJavaScriptValue(in: webView) {
+            Self.enabledButtonScript("Continue with email")
+        }
+        XCTAssertTrue(welcome, "Welcome shows once the page's launch read has answered")
+
+        let newAnswer = try await webView.callAsyncJavaScript(
+            """
+            const state = await window.avibeMobile.call('auth.verifyOtp', {
+              email: 'new@example.com',
+              code: '123456'
+            });
+            return {status: state.status, newAccount: state.new_account === true};
+            """,
+            arguments: [:],
+            in: nil,
+            contentWorld: .page
+        ) as? [String: Any]
+        XCTAssertEqual(newAnswer?["status"] as? String, "signedIn")
+        XCTAssertEqual(newAnswer?["newAccount"] as? Bool, true)
+        XCTAssertTrue(coordinator.accountWasJustCreated)
+
+        let afterLogoutAndExisting = try await webView.callAsyncJavaScript(
+            """
+            await window.avibeMobile.call('session.logout');
+            const state = await window.avibeMobile.call('auth.verifyOtp', {
+              email: 'existing@example.com',
+              code: '123456'
+            });
+            return {status: state.status, hasNewAccount: 'new_account' in state};
+            """,
+            arguments: [:],
+            in: nil,
+            contentWorld: .page
+        ) as? [String: Any]
+        XCTAssertEqual(afterLogoutAndExisting?["status"] as? String, "signedIn")
+        XCTAssertEqual(afterLogoutAndExisting?["hasNewAccount"] as? Bool, false)
+        XCTAssertFalse(coordinator.accountWasJustCreated)
+    }
+
     func testAnExchangeThatFailsRotatesTheStoreAndIsNeverRetried() async throws {
         for failure in [
             MobileAccountError.invalidOrExpired,
@@ -7497,6 +7648,7 @@ private final class FakeMobileAuthTransport: MobileAuthTransporting {
         PushManagementResponse(statusCode: 200, body: [:])
     }
     var requestOTPHandler: (String) async throws -> Int = { _ in 60 }
+    var verifyOTPAccountCreated = false
     var verifyOTPHandler: (
         String,
         String
@@ -7549,14 +7701,23 @@ private final class FakeMobileAuthTransport: MobileAuthTransporting {
     func verifyOTP(
         email: String,
         code: String
-    ) async throws -> MobileSessionDiscovery {
+    ) async throws -> MobileOTPVerificationDiscovery {
         if let secondFactor {
-            return .secondFactorRequired(secondFactor)
+            return MobileOTPVerificationDiscovery(
+                discovery: .secondFactorRequired(secondFactor),
+                accountCreated: verifyOTPAccountCreated
+            )
         }
         if let session {
-            return .signedIn(session)
+            return MobileOTPVerificationDiscovery(
+                discovery: .signedIn(session),
+                accountCreated: verifyOTPAccountCreated
+            )
         }
-        return .signedIn(try await verifyOTPHandler(email, code))
+        return MobileOTPVerificationDiscovery(
+            discovery: .signedIn(try await verifyOTPHandler(email, code)),
+            accountCreated: verifyOTPAccountCreated
+        )
     }
 
     func signInWithPassword(
