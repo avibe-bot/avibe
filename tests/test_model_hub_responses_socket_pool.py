@@ -24,7 +24,7 @@ from core.handlers.model_hub.responses_sockets import (
 
 
 SCOPE = Binding(
-    "session-a", "branch-a", "source-a", "credential-a", "auth-a", "model-a", "route/model-a"
+    "session-a", "branch-a", "source-a", "credential-a", "auth-a", "version-a", "model-a", "route/model-a"
 )
 TURN = AuthorizedTurn("turn-1", SCOPE)
 FULL = {"type": "response.create", "model": "route/model-a", "input": ["first", "second"]}
@@ -33,7 +33,7 @@ RECEIPT = CommittedResponse(READY.auth_index, READY.model, READY.generation, "re
 
 
 @asynccontextmanager
-async def peer(protocol="responses.native.v1"):
+async def peer(protocol="responses.native.v2"):
     frames = []
     connected = asyncio.Queue()
 
@@ -47,7 +47,7 @@ async def peer(protocol="responses.native.v1"):
         port = server.sockets[0].getsockname()[1]
 
         async def dial():
-            return await connect(f"ws://127.0.0.1:{port}", subprotocols=["responses.native.v1"], proxy=None)
+            return await connect(f"ws://127.0.0.1:{port}", subprotocols=["responses.native.v2"], proxy=None)
 
         yield dial, connected, frames
 
@@ -74,6 +74,7 @@ async def test_only_exact_authorized_owner_latest_parent_and_receipt_keep_origin
                 "source",
                 "credential_generation",
                 "engine_generation",
+                "engine_version",
                 "model",
                 "routed_model",
             ):
@@ -199,12 +200,12 @@ async def test_active_socket_uses_http_silence_budget_per_read_not_per_turn(monk
         await connected.put(socket)
         await socket.wait_closed()
 
-    async with serve(hold, "127.0.0.1", 0, subprotocols=["responses.native.v1"], ping_interval=None) as server:
+    async with serve(hold, "127.0.0.1", 0, subprotocols=["responses.native.v2"], ping_interval=None) as server:
         port = server.sockets[0].getsockname()[1]
 
         async def owner():
             with pool.turn(lambda: TURN) as work:
-                work.attach(await connect(f"ws://127.0.0.1:{port}", subprotocols=["responses.native.v1"],
+                work.attach(await connect(f"ws://127.0.0.1:{port}", subprotocols=["responses.native.v2"],
                                           ping_interval=None, proxy=None))
                 work.bind_ready(READY)
                 await work.send_create(FULL)
@@ -244,10 +245,10 @@ async def test_lost_ack_after_attempt_never_replays_on_a_new_connection():
         await socket.close()
 
     try:
-        async with serve(lose_ack, "127.0.0.1", 0, subprotocols=["responses.native.v1"]) as server:
+        async with serve(lose_ack, "127.0.0.1", 0, subprotocols=["responses.native.v2"]) as server:
             port = server.sockets[0].getsockname()[1]
             with pytest.raises(AmbiguousWrite), pool.turn(lambda: TURN) as work:
-                work.attach(await connect(f"ws://127.0.0.1:{port}", subprotocols=["responses.native.v1"], proxy=None))
+                work.attach(await connect(f"ws://127.0.0.1:{port}", subprotocols=["responses.native.v2"], proxy=None))
                 work.bind_ready(READY)
                 await work.send_create(FULL)
                 await work.receive()

@@ -28,6 +28,7 @@ from vibe.model_hub_runtime.supervisor import EngineSupervisor
 
 MODEL = "shared-model"
 MANIFEST = "a" * 64
+ENGINE_VERSION = "fixture-engine.1"
 
 
 def claim(db, session, turn, actor="u1", *, platform="telegram", source="user", metadata=None):
@@ -88,7 +89,7 @@ async def settle(db, router, turn):
 
 
 @asynccontextmanager
-async def fixture_hub(tmp, monkeypatch, *, mode="ok", with_alternate=False):
+async def fixture_hub(tmp, monkeypatch, *, mode="ok", with_alternate=False, protocol="responses.native.v2", ready_frame=None):
     frames = []
     connections = []
     store = EngineStateStore(tmp / "engine-state")
@@ -121,7 +122,11 @@ async def fixture_hub(tmp, monkeypatch, *, mode="ok", with_alternate=False):
         assert sock.request.headers["Authorization"] == "Bearer synthetic-loopback"
         assert sock.request.headers["X-Responses-Prefix"] == record.prefix
         assert sock.request.headers["X-Responses-Model"] == routed
-        assert sock.subprotocol == "responses.native.v1"
+        if sock.subprotocol is None:
+            # Old engines can accept the upgrade without selecting the required dialect.
+            async for raw in sock:
+                frames.append(json.loads(raw))
+            return
         binding = dict(
             generation=str(uuid4()),
             auth_index="fixture-principal",
@@ -133,7 +138,10 @@ async def fixture_hub(tmp, monkeypatch, *, mode="ok", with_alternate=False):
             await sock.send('{"type":"native.ready"}')
             await sock.wait_closed()
             return
-        await sock.send(json.dumps({"type": "native.ready", **binding}))
+        ready = {"type": "native.ready", **binding}
+        if sock.subprotocol == "responses.native.v2":
+            ready.update(capability="responses.native.v2", engine_version=ENGINE_VERSION)
+        await sock.send(json.dumps(ready) if ready_frame is None else ready_frame(ready))
         remembered = None
         async for raw in sock:
             frame = json.loads(raw)
@@ -183,24 +191,35 @@ async def fixture_hub(tmp, monkeypatch, *, mode="ok", with_alternate=False):
                     }
                 )
             )
+            # Synthetic provider boundary for byte-accounting only; not evidence about the CPA implementation.
+            provider_frame = frame.copy()
+            if sock.subprotocol == "responses.native.v2":
+                del provider_frame['event_id']
+            provider_bytes = json.dumps(provider_frame, ensure_ascii=False, separators=(',', ':')).encode()
             await sock.send(
                 json.dumps(
                     {
                         "type": "native.committed",
                         "event_id": event,
                         "response_id": response,
-                        "frame_bytes": len(raw.encode()),
+                        "frame_bytes": len(provider_bytes),
                         **binding,
                         **({"registration_epoch": 2} if mode == "changed_epoch" else {}),
                     }
                 )
             )
 
-    async with serve(strict_peer, "127.0.0.1", 0, subprotocols=["responses.native.v1"]) as server:
+    offers = []
+
+    def select_protocol(_sock, offered):
+        offers.append(tuple(offered))
+        return protocol if protocol in offered else None
+
+    async with serve(strict_peer, "127.0.0.1", 0, subprotocols=[protocol], select_subprotocol=select_protocol) as server:
         port = server.sockets[0].getsockname()[1]
         # Attach the simulated live engine at the supervisor process boundary, never inject a Hub route or grant.
         supervisor._connection = EngineConnection(f"http://127.0.0.1:{port}", "synthetic-mgmt", "synthetic-loopback")
-        supervisor._generation = SimpleNamespace(manifest_sha256=MANIFEST)
+        supervisor._generation = SimpleNamespace(manifest_sha256=MANIFEST, runtime_version=ENGINE_VERSION)
         supervisor._process = SimpleNamespace(poll=lambda: None)
         supervisor._native_launch = "synthetic-process"
         gateway = ModelHubTurnGateway(service)
@@ -209,6 +228,7 @@ async def fixture_hub(tmp, monkeypatch, *, mode="ok", with_alternate=False):
             yield SimpleNamespace(
                 controller=SimpleNamespace(model_hub_runtime=router),
                 gateway=gateway,
+                offers=offers,
                 frames=frames,
                 sockets=connections,
                 service=service,
