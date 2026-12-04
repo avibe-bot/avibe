@@ -648,3 +648,86 @@ def test_current_candidate_unreadable_earlier_proof_returns_unknown_unless_overl
     assert entry_x["flagged_method"] == METHOD_A
     assert entry_x["escalate_to"] == "ses3eqbd6mtfe"
     assert doc_x["candidates"][-1]["recurrence"]["recurrence_status"] == "consecutive_recurrence_flagged"
+
+
+def test_ledger_reads_v2_multi_method_retries_flags_2_consecutive_candidates_and_ignores_drill_runs() -> None:
+    """v2 in_shard_retry + shard_rerun collapse by distinct SHA, flag 2 consecutive candidates, and ignore drill runs."""
+    sha_a, sha_b, sha_drill = "1" * 40, "2" * 40, "3" * 40
+
+    def _v2_zip(sha: str, run_id: int, attempt: int, records: list[dict], *, publishable: bool = True) -> bytes:
+        payload = {
+            "schema_version": 2,
+            "publishable_rc_proof": publishable,
+            "mode": "rc" if publishable else "rc-drill",
+            "source_sha": sha,
+            "run_id": str(run_id),
+            "run_attempt": str(attempt),
+            "retried_methods": sorted({r["method"] for r in records}),
+            "retry_records": records,
+        }
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("candidate-proof.json", json.dumps(payload))
+        return buf.getvalue()
+
+    rec_a1 = {
+        "kind": "in_shard_retry",
+        "method": METHOD_A,
+        "first_pass": {"first_failure_reason": "XCTAssertTrue failed"},
+    }
+    rec_a2 = {
+        "kind": "shard_rerun",
+        "method": METHOD_B,
+        "first_failure_reason": "attempt-1 timeout",
+    }
+    rec_b1 = {
+        "kind": "in_shard_retry",
+        "method": METHOD_A,
+        "first_pass": {"first_failure_reason": "second consecutive failure"},
+    }
+
+    drill_run = {
+        "id": 903,
+        "path": ".github/workflows/ios-gate.yml",
+        "head_branch": "master",
+        "event": "workflow_dispatch",
+        "status": "completed",
+        "conclusion": "success",
+        "run_attempt": 2,
+        "head_sha": sha_drill,
+        "display_title": f"ios-gate drill {sha_drill}",
+        "created_at": "2026-12-04T10:30:00Z",
+        "updated_at": "2026-12-04T10:35:00Z",
+    }
+    api = FakeLedgerApi(
+        runs=[
+            _run(901, sha_a, attempt=2, at="2026-12-04T08:00:00Z"),
+            # Same-SHA redispatch on sha_a that is clean must NOT erase sha_a's earlier retries or count as 2nd candidate!
+            _run(902, sha_a, attempt=1, at="2026-12-04T09:00:00Z"),
+            drill_run,
+            _run(904, sha_b, attempt=1, at="2026-12-04T11:00:00Z"),
+        ],
+        artifacts={
+            901: [{"id": 9011, "name": "ios-gate-rc-proof-2", "expired": False}],
+            902: [{"id": 9021, "name": "ios-gate-rc-proof-1", "expired": False}],
+            903: [{"id": 9031, "name": "ios-gate-rc-proof-2", "expired": False}],
+            904: [{"id": 9041, "name": "ios-gate-rc-proof-1", "expired": False}],
+        },
+        zips={
+            9011: _v2_zip(sha_a, 901, 2, [rec_a1, rec_a2]),
+            9021: _v2_zip(sha_a, 902, 1, []),
+            9031: _v2_zip(sha_drill, 903, 2, [rec_b1], publishable=False),
+            9041: _v2_zip(sha_b, 904, 1, [rec_b1]),
+        },
+    )
+    candidates, err = ledger.collect_distinct_candidates(api)
+    assert err is None
+    assert [c["source_sha"] for c in candidates] == [sha_a, sha_b]
+    doc = ledger.build_ledger(candidates, repository=REPO)
+    assert doc["distinct_candidate_count"] == 2
+    assert doc["candidates"][0]["retried_methods"] == sorted([METHOD_A, METHOD_B])
+    assert doc["candidates"][1]["recurrence"]["flagged"] is True
+    assert doc["candidates"][1]["recurrence"]["flagged_methods"] == [METHOD_A]
+    md = ledger.format_markdown(doc)
+    assert "before the 3rd candidate ships" in md
+    assert sha_drill[:12] not in md

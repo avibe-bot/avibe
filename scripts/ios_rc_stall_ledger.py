@@ -177,6 +177,7 @@ def _read_run_all_attempt_proofs(
             or str(proof.get("run_id")) != str(run_id)
             or str(proof.get("run_attempt")) != str(attempt_num)
             or proof.get("mode") != "rc"
+            or proof.get("publishable_rc_proof") is False
         ):
             errors.append(f"mismatched proof identity in {expected_name} on run {run_id} attempt {attempt_num}")
             continue
@@ -216,7 +217,7 @@ def _merge_stall_retries(
     for item in [*existing, *incoming]:
         if not isinstance(item, dict):
             continue
-        key = (item.get("run_id"), item.get("run_attempt"), item.get("method"))
+        key = (item.get("run_id"), item.get("run_attempt"), item.get("method"), item.get("kind"))
         if key not in seen:
             seen.add(key)
             merged.append(item)
@@ -250,8 +251,41 @@ def _candidate_entry_from_proofs(
                 "run_id": p_run_id,
                 "run_attempt": p_attempt,
                 "method": method,
+                "kind": "stall_retry",
                 "stall_retry": detail,
             })
+        raw_records = proof.get("retry_records")
+        if isinstance(raw_records, list):
+            for rec in raw_records:
+                if not isinstance(rec, dict):
+                    continue
+                rec_method = rec.get("method")
+                if not isinstance(rec_method, str) or not rec_method:
+                    continue
+                retried_methods_set.add(rec_method)
+                latest_retried_method = rec_method
+                latest_stall_retry = rec
+                fp = rec.get("first_pass")
+                reason = (
+                    fp.get("first_failure_reason")
+                    if isinstance(fp, dict) and isinstance(fp.get("first_failure_reason"), str)
+                    else rec.get("first_failure_reason")
+                )
+                stall_retries.append({
+                    "run_id": p_run_id,
+                    "run_attempt": p_attempt,
+                    "method": rec_method,
+                    "kind": str(rec.get("kind") or "in_shard_retry"),
+                    "first_failure_reason": reason if isinstance(reason, str) else "",
+                    "stall_retry": rec,
+                })
+        raw_methods = proof.get("retried_methods")
+        if isinstance(raw_methods, list):
+            for rm in raw_methods:
+                if isinstance(rm, str) and rm:
+                    retried_methods_set.add(rm)
+                    if latest_retried_method is None:
+                        latest_retried_method = rm
 
     retried_methods = sorted(retried_methods_set)
     proof_readable = bool(proofs) and not proof_errors
@@ -789,12 +823,13 @@ def format_markdown(ledger: dict[str, Any]) -> str:
     flagged = ledger.get("flagged_recurrences") or []
     if flagged:
         lines.append("")
-        lines.append("#### FLAGGED: Consecutive-RC Stall-Retry Recurrence (Escalate to iOS lead `ses3eqbd6mtfe`)")
+        lines.append("#### FLAGGED: Consecutive-RC Retry Recurrence (Fix or explicitly bound with verification before 3rd candidate)")
         for item in flagged:
             lines.append(
                 f"- **RED FLAG** `{item['method']}`: retried in two consecutive RC candidates "
                 f"`{item['previous_candidate_sha'][:12]}` -> `{item['current_candidate_sha'][:12]}` "
-                f"(run {item['current_run_id']} attempt {item['current_run_attempt']}) -> escalate to `{item['escalate_to']}`"
+                f"(run {item['current_run_id']} attempt {item['current_run_attempt']}) -> escalate to iOS lead `{item['escalate_to']}` "
+                "(must fix or explicitly bound with documented scope and verification before the 3rd candidate ships)"
             )
     gaps = ledger.get("unknown_gaps") or []
     if gaps:

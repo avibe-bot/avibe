@@ -14,16 +14,24 @@ Trust boundary:
 - Trusted RC runs require server-side workflow path ``.github/workflows/ios-gate.yml``,
   server-side ``head_branch == "master"``, server-side ``event == "workflow_dispatch"``,
   and exact server-side ``run.display_title == f"ios-gate rc {source_sha}"``
-  (GitHub's evaluated ``run-name``, with no fallback to ``run.name``).
+  (GitHub's evaluated ``run-name``, with no fallback to ``run.name``). Non-publishable
+  diagnostic drill runs (``ios-gate drill <sha>``, ``mode="rc-drill"``,
+  ``publishable_rc_proof=false``) are rejected across all attempts even if artifacts
+  are renamed.
 - BOTH ``source_sha`` AND ``workflow_sha`` (``run.head_sha``) are independently
   proven to be ancestors of ``refs/heads/master`` via GitHub's compare API.
-- ``rc_set_sha256`` is independently recomputed from GitHub's
-  ``ios/ci/rc-candidate-set.tsv`` at exact ``source_sha`` and matched against
-  ``candidate-proof.json``.
-- Exact-attempt jobs (``actions/runs/{run_id}/attempts/{run_attempt}/jobs``)
-  must show unique ``completed/success`` for ``gate-build``, all four
-  ``gate-shard (0..3)``, and ``ios-gate-verdict`` with matching ``run_id``,
-  ``run_attempt``, and ``head_sha``.
+- ``rc_set_sha256`` (and for schema v2, every exact RC method ID) is independently
+  recomputed from GitHub's ``ios/ci/rc-candidate-set.tsv`` at exact ``source_sha``.
+- Schema v1 (historical ``#4817``) proofs verify exact-attempt single-attempt jobs and
+  optional isolated ``ios-gate-stall-retry-evidence-<attempt>`` artifacts without ever
+  forgiving missing v2 evidence.
+- Schema v2 proofs independently resolve every job's latest *actually executed* attempt
+  across ``1..run_attempt`` (distinguishing GitHub's cloned green jobs from real new
+  executions), fail closed if any shard re-ran and concluded non-success or lacks
+  evidence (never falling back to an earlier green), verify the immutable build input
+  artifact ID, and independently download and re-verify all 4 shard evidence zips
+  (``ios-gate-evidence-<producing_attempt>-<shard>``) including in-shard 1x retries and
+  prior failed shard attempts.
 - Earlier non-green RC runs on the exact same ``source_sha`` are never erased
   and are surfaced in the proof summary line.
 """
@@ -53,6 +61,7 @@ IOS_GATE_WORKFLOW = "ios-gate.yml"
 IOS_GATE_WORKFLOW_NAME = "ios-gate"
 IOS_GATE_WORKFLOW_PATH = ".github/workflows/ios-gate.yml"
 RC_RUN_NAME_PREFIX = "ios-gate rc "
+DRILL_RUN_NAME_PREFIX = "ios-gate drill "
 IOS_OPTIONAL_PR_WORKFLOW_PATH = ".github/workflows/ios-optional-pr.yml"
 IOS_SHELL_WORKFLOW_PATH = ".github/workflows/ios-shell.yml"
 RC_CANDIDATE_SET_PATH = "ios/ci/rc-candidate-set.tsv"
@@ -73,15 +82,19 @@ RC_VERDICT_JOB = "ios-gate-verdict"
 REQUIRED_RC_JOBS = frozenset({RC_BUILD_JOB, *RC_SHARD_JOBS, RC_VERDICT_JOB})
 NIGHTLY_ONLY_JOBS = frozenset({"guard-shards", "nightly-watcher"})
 BAD_JOB_CONCLUSIONS = frozenset({"failure", "cancelled", "timed_out", "action_required", "stale"})
+RC_INPUT_ARTIFACT_PREFIX = "ios-gate-input-"
+RC_EVIDENCE_ARTIFACT_PREFIX = "ios-gate-evidence-"
 RC_PROOF_ARTIFACT_PREFIX = "ios-gate-rc-proof-"
+RC_DRILL_PROOF_ARTIFACT_PREFIX = "ios-gate-drill-proof-"
 RC_STALL_RETRY_PLAN_PREFIX = "ios-gate-stall-retry-plan-"
 RC_STALL_RETRY_EVIDENCE_PREFIX = "ios-gate-stall-retry-evidence-"
 RC_PROOF_FILENAME = "candidate-proof.json"
 RC_BUCKETS = frozenset({"MAIN_PATH", "BOUNDARY_CONFIRMED", "BOUNDARY_PRESUMED"})
 RC_EXCLUDED_BUCKETS = frozenset({"RETAIN_NOT_AUTOMATIC", "REMAINING_NIGHTLY_ONLY"})
 ALL_RC_BUCKETS = RC_BUCKETS | RC_EXCLUDED_BUCKETS
-MAX_PROOF_ZIP_BYTES = 2 * 1024 * 1024
+MAX_PROOF_ZIP_BYTES = 4 * 1024 * 1024
 MAX_RETRY_EVIDENCE_ZIP_BYTES = 16 * 1024 * 1024
+MAX_SHARD_EVIDENCE_ZIP_BYTES = 24 * 1024 * 1024
 MIN_RC_CANDIDATE_COUNT = 284
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 SHA64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -148,6 +161,39 @@ class IosStallRetryProof:
 
 
 @dataclass(frozen=True)
+class IosMethodRetryRecord:
+    kind: str  # "in_shard_retry" | "shard_rerun"
+    method: str
+    shard_index: int
+    shard_attempt: int
+    target: str
+    first_failure_reason: str
+    first_failed_attempt: int | None = None
+    first_pass_report_sha256: str | None = None
+    retry_report_sha256: str | None = None
+
+    def short_notice(self) -> str:
+        reason = " ".join(self.first_failure_reason.split())[:220]
+        if self.kind == "shard_rerun" and self.first_failed_attempt is not None:
+            return (
+                f"{self.method} (shard {self.shard_index}, failed attempt {self.first_failed_attempt} -> "
+                f"passed attempt {self.shard_attempt}; reason: {reason})"
+            )
+        return f"{self.method} (shard {self.shard_index} attempt {self.shard_attempt} in-shard retry; reason: {reason})"
+
+
+@dataclass(frozen=True)
+class IosShardProvenance:
+    shard_index: int
+    producing_attempt: int
+    producing_job_id: int
+    evidence_artifact_id: int
+    method_count: int
+    cloned_from_attempt: int | None = None
+    prior_attempts: tuple[dict[str, Any], ...] = ()
+
+
+@dataclass(frozen=True)
 class IosCandidateProof:
     run_id: int
     run_attempt: int
@@ -166,14 +212,75 @@ class IosCandidateProof:
     verdict_job_id: int = 0
     prior_non_green_runs: tuple[str, ...] = ()
     stall_retry: IosStallRetryProof | None = None
+    schema_version: int = 1
+    build_attempt: int | None = None
+    shard_provenance: tuple[IosShardProvenance, ...] = ()
+    retry_records: tuple[IosMethodRetryRecord, ...] = ()
+    retried_methods: tuple[str, ...] = ()
+    recurrence_status: str | None = None
+    recurrence_flagged: bool = False
+    recurrence_flagged_methods: tuple[str, ...] = ()
+    recurrence_escalate_to: str | None = None
+    recurrence_previous_candidate_sha: str | None = None
+    recurrence_unknown_reason: str | None = None
+
+    def has_retries(self) -> bool:
+        return self.stall_retry is not None or bool(self.retry_records) or bool(self.retried_methods)
+
+    def mixed_attempt_notice(self) -> str | None:
+        if not self.shard_provenance:
+            return None
+        attempts = {sp.producing_attempt for sp in self.shard_provenance}
+        has_prior = any(sp.prior_attempts for sp in self.shard_provenance)
+        if len(attempts) <= 1 and not has_prior and (self.build_attempt is None or self.build_attempt == self.run_attempt):
+            return None
+        per_shard = ", ".join(f"s{sp.shard_index}=a{sp.producing_attempt}" for sp in self.shard_provenance)
+        prior_bits = []
+        for sp in self.shard_provenance:
+            for pa in sp.prior_attempts:
+                prior_bits.append(f"s{sp.shard_index} a{pa.get('attempt')}={pa.get('conclusion')}")
+        build_part = f"build=a{self.build_attempt}; " if self.build_attempt is not None else ""
+        prior_part = f"; prior shard attempts: {', '.join(prior_bits)}" if prior_bits else ""
+        return f"mixed-attempt shards ({build_part}{per_shard}{prior_part})"
+
+    def retry_notice(self) -> str | None:
+        if self.stall_retry is not None:
+            return self.stall_retry.rc_notice()
+        if not self.retry_records:
+            return None
+        count = len(self.retry_records)
+        label = "1 method" if count == 1 else f"{count} methods"
+        details = "; ".join(rec.short_notice() for rec in self.retry_records)
+        parts = [f"{label} passed on retry: {details}"]
+        if self.recurrence_flagged:
+            flagged_names = ", ".join(self.recurrence_flagged_methods) or ", ".join(self.retried_methods)
+            prev = (
+                f" ({self.recurrence_previous_candidate_sha[:12]} -> current)"
+                if self.recurrence_previous_candidate_sha
+                else ""
+            )
+            parts.append(
+                f"FLAGGED 2 consecutive RC candidates [{flagged_names}]{prev}: "
+                f"fix or explicitly bound with verification before 3rd candidate -> "
+                f"{self.recurrence_escalate_to or 'ses3eqbd6mtfe'}"
+            )
+        elif self.recurrence_status and self.recurrence_status.startswith("unknown_"):
+            reason = f": {self.recurrence_unknown_reason}" if self.recurrence_unknown_reason else ""
+            parts.append(f"ledger recurrence {self.recurrence_status}{reason}")
+        return "; ".join(parts)
 
     def summary_fragment(self, *, include_stall_retry: bool = True) -> str:
         base = (
             f"run {self.run_id} attempt {self.run_attempt}, workflow_sha {self.workflow_sha[:12]}, "
             f"{self.verdict_job}, rc_set_sha256={self.rc_set_sha256}"
         )
-        if include_stall_retry and self.stall_retry is not None:
-            base = f"{base}; {self.stall_retry.rc_notice()}"
+        mixed = self.mixed_attempt_notice()
+        if mixed:
+            base = f"{base}; {mixed}"
+        if include_stall_retry:
+            notice = self.retry_notice()
+            if notice:
+                base = f"{base}; {notice}"
         if self.prior_non_green_runs:
             return f"{base}; earlier non-green RC runs on record: {', '.join(self.prior_non_green_runs)}"
         return base
@@ -181,6 +288,10 @@ class IosCandidateProof:
 
 def expected_rc_run_name(source_sha: str) -> str:
     return f"{RC_RUN_NAME_PREFIX}{_normalize_sha40(source_sha, label='source')}"
+
+
+def expected_drill_run_name(source_sha: str) -> str:
+    return f"{DRILL_RUN_NAME_PREFIX}{_normalize_sha40(source_sha, label='source')}"
 
 
 def _normalize_sha40(value: Any, *, label: str) -> str:
@@ -357,8 +468,8 @@ def _require_on_master(api: Any, sha: str, *, label: str) -> None:
         raise IosCandidateProofError(f"{label} {sha} is not on {MASTER_BRANCH}")
 
 
-def compute_rc_set_digest(tsv_text: str) -> tuple[int, str]:
-    """Compute ``(rc_count, rc_set_sha256)`` from ``ios/ci/rc-candidate-set.tsv`` text."""
+def parse_rc_candidate_set(tsv_text: str) -> tuple[dict[str, str], str]:
+    """Parse ``ios/ci/rc-candidate-set.tsv`` into ``(rc_entries, rc_set_sha256)``."""
     reader = csv.reader(io.StringIO(tsv_text), delimiter="\t", strict=True)
     header = next(reader, None)
     if header != ["target", "class", "method", "bucket", "median_s", "evidence"]:
@@ -380,14 +491,45 @@ def compute_rc_set_digest(tsv_text: str) -> tuple[int, str]:
             f"{RC_CANDIDATE_SET_PATH} has only {len(rc_entries)} RC methods (< {MIN_RC_CANDIDATE_COUNT})"
         )
     canonical = "".join(f"{method}\t{rc_entries[method]}\n" for method in sorted(rc_entries))
-    return len(rc_entries), hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return rc_entries, hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def compute_rc_set_digest(tsv_text: str) -> tuple[int, str]:
+    """Compute ``(rc_count, rc_set_sha256)`` from ``ios/ci/rc-candidate-set.tsv`` text."""
+    rc_entries, digest = parse_rc_candidate_set(tsv_text)
+    return len(rc_entries), digest
+
+
+def expected_rc_set_details_from_github(api: Any, source_sha: str) -> tuple[frozenset[str], str]:
+    """Fetch ``ios/ci/rc-candidate-set.tsv`` at exact ``source_sha`` and return ``(method_ids, sha256)``."""
+    payload = api.get(f"contents/{RC_CANDIDATE_SET_PATH}", query={"ref": source_sha})
+    tsv_text = _decode_github_file(payload, path=RC_CANDIDATE_SET_PATH, sha=source_sha)
+    rc_entries, digest = parse_rc_candidate_set(tsv_text)
+    return frozenset(rc_entries), digest
 
 
 def expected_rc_set_from_github(api: Any, source_sha: str) -> tuple[int, str]:
     """Fetch ``ios/ci/rc-candidate-set.tsv`` at exact ``source_sha`` and compute its RC digest."""
-    payload = api.get(f"contents/{RC_CANDIDATE_SET_PATH}", query={"ref": source_sha})
-    tsv_text = _decode_github_file(payload, path=RC_CANDIDATE_SET_PATH, sha=source_sha)
-    return compute_rc_set_digest(tsv_text)
+    methods, digest = expected_rc_set_details_from_github(api, source_sha)
+    return len(methods), digest
+
+
+def _parse_json_unique(raw_bytes: bytes, *, label: str) -> dict[str, Any]:
+    def unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise IosCandidateProofError(f"Duplicate key in {label}: {key!r}")
+            result[key] = value
+        return result
+
+    try:
+        parsed = json.loads(raw_bytes.decode("utf-8"), object_pairs_hook=unique_pairs)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise IosCandidateProofError(f"{label} is malformed JSON") from None
+    if not isinstance(parsed, dict):
+        raise IosCandidateProofError(f"{label} must be a JSON object")
+    return parsed
 
 
 def _parse_proof_zip(raw_zip: bytes) -> dict[str, Any]:
@@ -404,22 +546,243 @@ def _parse_proof_zip(raw_zip: bytes) -> dict[str, Any]:
             raw_json = archive.read(RC_PROOF_FILENAME)
     except zipfile.BadZipFile:
         raise IosCandidateProofError("iOS RC proof artifact is not a valid zip archive") from None
+    return _parse_json_unique(raw_json, label="iOS RC proof JSON")
 
-    def unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        for key, value in pairs:
-            if key in result:
-                raise IosCandidateProofError(f"Duplicate key in iOS RC proof JSON: {key!r}")
-            result[key] = value
-        return result
 
-    try:
-        parsed = json.loads(raw_json.decode("utf-8"), object_pairs_hook=unique_pairs)
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        raise IosCandidateProofError("iOS RC proof JSON is malformed") from None
-    if not isinstance(parsed, dict):
-        raise IosCandidateProofError("iOS RC proof payload must be a JSON object")
-    return parsed
+def _is_cloned_from_previous_success(prev_job: dict[str, Any], curr_job: dict[str, Any]) -> bool:
+    """Return True iff GitHub cloned ``prev_job`` (completed/success) into ``curr_job`` without re-executing.
+
+    Verified against live GitHub Actions failed-jobs reruns: a cloned job gets a
+    new ``id`` and ``created_at``, while preserving the exact prior green job's
+    ``started_at``, ``completed_at``, ``runner_id``, and ``runner_name``. Any
+    missing or differing field fails closed by classifying ``curr_job`` as a new
+    execution (which then demands fresh evidence for the newer attempt).
+    """
+    if (
+        prev_job.get("status") != "completed"
+        or prev_job.get("conclusion") != "success"
+        or curr_job.get("status") != "completed"
+        or curr_job.get("conclusion") != "success"
+    ):
+        return False
+    prev_start = prev_job.get("started_at")
+    prev_end = prev_job.get("completed_at")
+    curr_start = curr_job.get("started_at")
+    curr_end = curr_job.get("completed_at")
+    prev_runner_id = prev_job.get("runner_id")
+    curr_runner_id = curr_job.get("runner_id")
+    prev_runner_name = prev_job.get("runner_name")
+    curr_runner_name = curr_job.get("runner_name")
+    return (
+        isinstance(prev_start, str)
+        and bool(prev_start)
+        and prev_start == curr_start
+        and isinstance(prev_end, str)
+        and bool(prev_end)
+        and prev_end == curr_end
+        and type(prev_runner_id) is int
+        and prev_runner_id > 0
+        and prev_runner_id == curr_runner_id
+        and isinstance(prev_runner_name, str)
+        and bool(prev_runner_name)
+        and prev_runner_name == curr_runner_name
+    )
+
+
+def resolve_effective_job_attempts(
+    api: Any,
+    *,
+    run_id: int,
+    current_attempt: int,
+    workflow_sha: str,
+    expected_build_attempt: int | None = None,
+    require_verdict_completed: bool = True,
+    allow_verdict_in_progress: bool = False,
+) -> dict[str, Any]:
+    """Server-side resolver for latest *actually executed* attempt of ``gate-build`` and ``gate-shard (0..3)``.
+
+    Walks ``attempts/1/jobs`` through ``attempts/{current_attempt}/jobs`` in order:
+    - Distinguishes GitHub-cloned prior green jobs from real new executions.
+    - If a shard or ``gate-build`` actually re-executed in a newer attempt and is
+      red, cancelled, timed out, queued, in progress, or skipped, FAILS CLOSED
+      immediately — never falls back to an earlier green or picks "last green".
+    - If ``gate-build`` re-executed in a newer attempt, refuses any shard whose
+      producing attempt precedes ``effective_build_attempt``.
+    - Records every earlier actually-executed attempt in ``prior_attempts`` so
+      cross-attempt failure history is never erased.
+    """
+    workflow_sha = _normalize_sha40(workflow_sha, label="workflow_sha")
+    if type(run_id) is not int or run_id < 1 or type(current_attempt) is not int or current_attempt < 1:
+        raise IosCandidateProofError(f"Invalid run_id/current_attempt ({run_id!r}/{current_attempt!r})")
+
+    tracked = (RC_BUILD_JOB, *RC_SHARD_JOBS)
+    latest: dict[str, dict[str, Any]] = {}
+    prior_executions: dict[str, list[dict[str, Any]]] = {name: [] for name in tracked}
+    current_attempt_jobs: dict[str, dict[str, Any]] = {}
+
+    for attempt in range(1, current_attempt + 1):
+        jobs = _paged(api, f"actions/runs/{run_id}/attempts/{attempt}/jobs", query={})
+        seen_in_attempt: dict[str, dict[str, Any]] = {}
+        for job in jobs:
+            name = job.get("name")
+            if not isinstance(name, str):
+                continue
+            conclusion = job.get("conclusion")
+            if name in NIGHTLY_ONLY_JOBS and conclusion == "success":
+                raise IosCandidateProofError(
+                    f"ios-gate run {run_id} attempt {attempt} ran nightly job {name!r}; nightly is not RC proof"
+                )
+            if attempt == current_attempt and conclusion in BAD_JOB_CONCLUSIONS:
+                raise IosCandidateProofError(
+                    f"ios-gate run {run_id} attempt {attempt} job {name!r} concluded {conclusion!r}"
+                )
+            if name in REQUIRED_RC_JOBS or name in {RC_ADJUDICATE_JOB, RC_RETRY_JOB}:
+                job_run_id = job.get("run_id")
+                if job_run_id is not None and job_run_id != run_id:
+                    raise IosCandidateProofError(
+                        f"ios-gate run {run_id} attempt {attempt} job {name!r} identity mismatch (run_id={job_run_id!r})"
+                    )
+                job_attempt = job.get("run_attempt")
+                if job_attempt is not None and job_attempt != attempt:
+                    raise IosCandidateProofError(
+                        f"ios-gate run {run_id} attempt {attempt} job {name!r} identity mismatch (run_attempt={job_attempt!r})"
+                    )
+                job_sha = job.get("head_sha")
+                if job_sha is not None and (not isinstance(job_sha, str) or job_sha.lower() != workflow_sha):
+                    raise IosCandidateProofError(
+                        f"ios-gate run {run_id} attempt {attempt} job {name!r} identity mismatch (head_sha={job_sha!r})"
+                    )
+                if name in seen_in_attempt:
+                    raise IosCandidateProofError(
+                        f"ios-gate run {run_id} attempt {attempt} has duplicate job {name!r}"
+                    )
+                seen_in_attempt[name] = job
+
+        if attempt == current_attempt:
+            current_attempt_jobs = seen_in_attempt
+            for legacy_job in (RC_ADJUDICATE_JOB, RC_RETRY_JOB):
+                if legacy_job in seen_in_attempt and seen_in_attempt[legacy_job].get("conclusion") != "skipped":
+                    raise IosCandidateProofError(
+                        f"ios-gate v2 run {run_id} attempt {attempt} unexpectedly executed legacy job {legacy_job!r}"
+                    )
+
+        for name in tracked:
+            curr = seen_in_attempt.get(name)
+            if curr is None:
+                continue
+            job_id = curr.get("id")
+            if type(job_id) is not int or job_id < 1:
+                raise IosCandidateProofError(
+                    f"ios-gate run {run_id} attempt {attempt} job {name!r} missing valid numeric id"
+                )
+            prev = latest.get(name)
+            if prev is not None and _is_cloned_from_previous_success(prev["job"], curr):
+                latest[name] = {
+                    **prev,
+                    "cloned_from_attempt": prev["producing_attempt"],
+                    "attempt_job_id": job_id,
+                }
+            else:
+                if prev is not None:
+                    prior_executions[name].append({
+                        "attempt": prev["producing_attempt"],
+                        "job_id": prev["producing_job_id"],
+                        "status": prev["status"],
+                        "conclusion": prev["conclusion"],
+                    })
+                latest[name] = {
+                    "producing_attempt": attempt,
+                    "producing_job_id": job_id,
+                    "attempt_job_id": job_id,
+                    "cloned_from_attempt": None,
+                    "status": curr.get("status"),
+                    "conclusion": curr.get("conclusion"),
+                    "job": curr,
+                }
+
+    missing_current = sorted(REQUIRED_RC_JOBS - set(current_attempt_jobs))
+    if missing_current:
+        raise IosCandidateProofError(
+            f"ios-gate run {run_id} attempt {current_attempt} missing required jobs: {missing_current}"
+        )
+
+    build_state = latest.get(RC_BUILD_JOB)
+    if (
+        build_state is None
+        or build_state["status"] != "completed"
+        or build_state["conclusion"] != "success"
+    ):
+        raise IosCandidateProofError(
+            f"ios-gate run {run_id} attempt {current_attempt} latest {RC_BUILD_JOB!r} is "
+            f"{None if build_state is None else build_state['status']}/"
+            f"{None if build_state is None else build_state['conclusion']}, expected completed/success"
+        )
+    effective_build_attempt = build_state["producing_attempt"]
+    if expected_build_attempt is not None and effective_build_attempt != expected_build_attempt:
+        raise IosCandidateProofError(
+            f"ios-gate run {run_id} attempt {current_attempt} resolved build_attempt={effective_build_attempt} "
+            f"!= expected {expected_build_attempt}"
+        )
+
+    shards_out: dict[int, dict[str, Any]] = {}
+    for index in range(4):
+        shard_name = f"gate-shard ({index})"
+        st = latest.get(shard_name)
+        if st is None or st["status"] != "completed" or st["conclusion"] != "success":
+            raise IosCandidateProofError(
+                f"ios-gate run {run_id} attempt {current_attempt} latest {shard_name!r} is "
+                f"{None if st is None else st['status']}/{None if st is None else st['conclusion']} "
+                "(refusing to fall back to any earlier green attempt)"
+            )
+        if st["producing_attempt"] < effective_build_attempt:
+            raise IosCandidateProofError(
+                f"ios-gate run {run_id} attempt {current_attempt} {shard_name!r} producing_attempt "
+                f"{st['producing_attempt']} precedes build_attempt {effective_build_attempt}"
+            )
+        shards_out[index] = {
+            "shard_index": index,
+            "producing_attempt": st["producing_attempt"],
+            "producing_job_id": st["producing_job_id"],
+            "cloned_from_attempt": st["cloned_from_attempt"],
+            "prior_attempts": list(prior_executions[shard_name]),
+        }
+
+    verdict_job = current_attempt_jobs[RC_VERDICT_JOB]
+    verdict_job_id = verdict_job.get("id")
+    if type(verdict_job_id) is not int or verdict_job_id < 1:
+        raise IosCandidateProofError(
+            f"ios-gate run {run_id} attempt {current_attempt} job {RC_VERDICT_JOB!r} missing valid numeric id"
+        )
+    v_status = verdict_job.get("status")
+    v_conclusion = verdict_job.get("conclusion")
+    if require_verdict_completed:
+        if v_status != "completed" or v_conclusion != "success":
+            raise IosCandidateProofError(
+                f"ios-gate run {run_id} attempt {current_attempt} job {RC_VERDICT_JOB!r} is "
+                f"{v_status}/{v_conclusion}, expected completed/success"
+            )
+    elif allow_verdict_in_progress:
+        if v_conclusion in BAD_JOB_CONCLUSIONS or v_status not in {"queued", "in_progress", "completed"}:
+            raise IosCandidateProofError(
+                f"ios-gate run {run_id} attempt {current_attempt} job {RC_VERDICT_JOB!r} has invalid live state "
+                f"{v_status}/{v_conclusion}"
+            )
+        if v_status == "completed" and v_conclusion != "success":
+            raise IosCandidateProofError(
+                f"ios-gate run {run_id} attempt {current_attempt} job {RC_VERDICT_JOB!r} concluded {v_conclusion!r}"
+            )
+
+    return {
+        "run_id": run_id,
+        "current_attempt": current_attempt,
+        "workflow_sha": workflow_sha,
+        "build_attempt": effective_build_attempt,
+        "build_job_id": build_state["producing_job_id"],
+        "build_cloned_from_attempt": build_state["cloned_from_attempt"],
+        "build_prior_attempts": list(prior_executions[RC_BUILD_JOB]),
+        "verdict_job_id": verdict_job_id,
+        "shards": shards_out,
+    }
 
 
 def _is_wait_timeout_error(error: str) -> bool:
@@ -663,7 +1026,7 @@ def _verify_retry_evidence_zip(
     *,
     verified: IosCandidateProof,
 ) -> None:
-    """Independently verify raw isolated retry evidence zip against ``candidate-proof.json``."""
+    """Independently verify raw isolated retry evidence zip against v1 ``candidate-proof.json``."""
     sr = verified.stall_retry
     assert sr is not None
     if not raw_zip or len(raw_zip) > MAX_RETRY_EVIDENCE_ZIP_BYTES:
@@ -686,13 +1049,8 @@ def _verify_retry_evidence_zip(
         raise IosCandidateProofError("Stall-retry evidence retry.json digest does not match candidate-proof.json")
     if hashlib.sha256(log_bytes).hexdigest() != sr.retry_log_sha256:
         raise IosCandidateProofError("Stall-retry evidence retry.log digest does not match candidate-proof.json")
-    try:
-        receipt = json.loads(receipt_bytes.decode("utf-8"))
-        report = json.loads(report_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        raise IosCandidateProofError("Stall-retry evidence JSON is malformed") from None
-    if not isinstance(receipt, dict) or not isinstance(report, dict):
-        raise IosCandidateProofError("Stall-retry evidence JSON must be objects")
+    receipt = _parse_json_unique(receipt_bytes, label="stall-retry retry-receipt.json")
+    report = _parse_json_unique(report_bytes, label="stall-retry retry.json")
 
     ident = receipt.get("identity")
     if (
@@ -716,7 +1074,21 @@ def _verify_retry_evidence_zip(
     ):
         raise IosCandidateProofError("Stall-retry retry-receipt.json identity or digests mismatch")
 
-    # Verify the raw isolated xcresult tree itself shows ONLY sr.method Passed, zero skips/failures/flaky.
+    cases = _extract_xcresult_cases(report, expected_target=sr.target, allow_failed=False)
+    if cases != {sr.method: "Passed"}:
+        raise IosCandidateProofError(f"Stall-retry retry.json final outcomes do not match exact retried method Passed: {cases!r}")
+
+
+def _extract_xcresult_cases(
+    report: dict[str, Any],
+    *,
+    expected_target: str,
+    allow_failed: bool,
+) -> dict[str, str]:
+    """Walk raw xcresult JSON tree; reject skips, flaky, expected failures, repetitions, duplicates, wrong bundles."""
+    test_nodes = report.get("testNodes")
+    if not isinstance(test_nodes, list):
+        raise IosCandidateProofError(f"{expected_target}: xcresult JSON missing testNodes")
     cases: dict[str, list[Any]] = {}
 
     def visit(node: Any, bundle: str | None = None) -> None:
@@ -726,23 +1098,312 @@ def _verify_retry_evidence_zip(
         if kind in ("Unit test bundle", "UI test bundle"):
             bundle = node.get("name")
         result = node.get("result")
-        if result in {"Failed", "Skipped", "Expected Failure", "Flaky"}:
-            raise IosCandidateProofError(f"Stall-retry retry.json contains non-passing node: {node.get('name')} ({result})")
+        if result in {"Skipped", "Expected Failure", "Flaky"}:
+            raise IosCandidateProofError(
+                f"{expected_target}: contains non-passing node: {node.get('name')} ({result})"
+            )
+        if kind == "Repetition":
+            raise IosCandidateProofError(
+                f"{expected_target}: XCTest Repetition node not allowed ({node.get('name')})"
+            )
+        if result == "Failed" and not allow_failed:
+            raise IosCandidateProofError(
+                f"{expected_target}: failed XCTest node where pass is required: {node.get('name')}"
+            )
         if kind == "Test Case":
-            if bundle != sr.target:
-                raise IosCandidateProofError(f"Stall-retry retry.json ran unexpected target bundle: {bundle!r}")
+            if bundle != expected_target:
+                raise IosCandidateProofError(
+                    f"{expected_target}: unexpected XCTest bundle {bundle!r}"
+                )
             node_id = str(node.get("nodeIdentifier", "")).removesuffix("()")
-            cases.setdefault(f"{bundle}/{node_id}", []).append(result)
+            full_id = f"{bundle}/{node_id}"
+            cases.setdefault(full_id, []).append(result)
         for child in node.get("children", []):
             visit(child, bundle)
 
-    test_nodes = report.get("testNodes")
-    if not isinstance(test_nodes, list):
-        raise IosCandidateProofError("Stall-retry retry.json missing testNodes")
     for top in test_nodes:
         visit(top)
-    if cases != {sr.method: ["Passed"]}:
-        raise IosCandidateProofError(f"Stall-retry retry.json final outcomes do not match exact retried method Passed: {cases!r}")
+    if not cases:
+        raise IosCandidateProofError(f"{expected_target}: xcresult JSON contains zero test cases")
+    out: dict[str, str] = {}
+    for method, results in cases.items():
+        if len(results) != 1 or results[0] not in ({"Passed", "Failed"} if allow_failed else {"Passed"}):
+            raise IosCandidateProofError(f"{expected_target}: invalid test case results for {method}: {results!r}")
+        out[method] = str(results[0])
+    return out
+
+
+def _validate_clean_first_pass_log(log_text: str, *, target: str, expected_failed: set[str]) -> None:
+    """Reject crashes, restarts, independent driver/xcodebuild errors, and unattributed failures."""
+    current: tuple[str, str, str] | None = None
+    failed_ids: set[str] = set()
+    erred_ids: set[str] = set()
+    ended = False
+    driver_ended = False
+    prev_raw: str | None = None
+    for line in log_text.splitlines():
+        raw = stall_retry._ACTIONS_STAMP.sub("", line)
+        prev, prev_raw = prev_raw, raw
+        record = raw.strip()
+        if stall_retry._RESTARTED in line:
+            raise IosCandidateProofError(f"{target}: first-pass log shows process crash/restart")
+        error_of = stall_retry._ERROR_OF.search(line)
+        if error_of:
+            err_tuple = (error_of["target"], error_of["cls"], error_of["method"])
+            if current is None or err_tuple != current:
+                raise IosCandidateProofError(f"{target}: first-pass XCTest error outside its own method")
+            erred_ids.add(f"{err_tuple[0]}/{err_tuple[1]}/{err_tuple[2]}")
+        if (
+            stall_retry._DRIVER_ERROR.match(record)
+            and not stall_retry._is_split_process_assertion_continuation(prev, raw)
+        ) or (not error_of and stall_retry._FILE_ERROR.search(record)):
+            raise IosCandidateProofError(f"{target}: independent xcodebuild/driver error in first-pass log: {record}")
+        if stall_retry._SELECTED_END.fullmatch(record):
+            if ended or not failed_ids or current is not None:
+                raise IosCandidateProofError(f"{target}: unexpected selected suite completion in first-pass log")
+            ended = True
+            continue
+        if record == stall_retry._EXECUTE_FAILED:
+            if not ended or driver_ended:
+                raise IosCandidateProofError(f"{target}: unexpected xcodebuild completion in first-pass log")
+            driver_ended = True
+            continue
+        case = stall_retry._CASE.search(line)
+        if case:
+            if ended:
+                raise IosCandidateProofError(f"{target}: test activity after selected suite ended")
+            full_id = f"{case['target']}/{case['cls']}/{case['method']}"
+            if case["event"] == "started":
+                current = (case["target"], case["cls"], case["method"])
+            elif case["event"] == "failed":
+                if current != (case["target"], case["cls"], case["method"]) or case["target"] != target:
+                    raise IosCandidateProofError(f"{target}: {full_id} failed outside its own lines")
+                failed_ids.add(full_id)
+                current = None
+            else:
+                current = None
+    if not ended or not driver_ended:
+        raise IosCandidateProofError(f"{target}: first-pass xcodebuild log did not complete cleanly")
+    if erred_ids - failed_ids:
+        raise IosCandidateProofError(f"{target}: first-pass XCTest error without matching failed line")
+    if failed_ids != expected_failed:
+        raise IosCandidateProofError(
+            f"{target}: first-pass log failed methods {sorted(failed_ids)} != xcresult failed {sorted(expected_failed)}"
+        )
+
+
+def _validate_clean_retry_log(log_text: str, *, target: str) -> None:
+    prev_raw: str | None = None
+    for line in log_text.splitlines():
+        raw = stall_retry._ACTIONS_STAMP.sub("", line)
+        prev, prev_raw = prev_raw, raw
+        record = raw.strip()
+        if stall_retry._RESTARTED in line:
+            raise IosCandidateProofError(f"{target}: retry log shows process crash/restart")
+        if (
+            stall_retry._DRIVER_ERROR.match(record)
+            and not stall_retry._is_split_process_assertion_continuation(prev, raw)
+        ):
+            raise IosCandidateProofError(f"{target}: independent xcodebuild/driver error in retry log: {record}")
+
+
+def _verify_v2_shard_evidence_zip(
+    raw_zip: bytes,
+    *,
+    repository: str,
+    run_id: int,
+    workflow_sha: str,
+    source_sha: str,
+    event: str,
+    build_attempt: int,
+    plan_sha: str,
+    products_sha: str,
+    products_id: str,
+    shard_index: int,
+    producing_attempt: int,
+    claimed_methods: list[str],
+) -> tuple[set[str], list[IosMethodRetryRecord]]:
+    """Independently verify one v2 shard evidence zip (receipt, raw xcresult JSONs, logs, timings, 1x retries)."""
+    if not raw_zip or len(raw_zip) > MAX_SHARD_EVIDENCE_ZIP_BYTES:
+        raise IosCandidateProofError(
+            f"Shard {shard_index} evidence archive is empty or exceeds size bound"
+        )
+    members: dict[str, bytes] = {}
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_zip)) as archive:
+            names = archive.namelist()
+            if len(names) != len(set(names)):
+                raise IosCandidateProofError(f"Shard {shard_index} evidence zip has duplicate members")
+            total_uncompressed = 0
+            for name in names:
+                info = archive.getinfo(name)
+                if info.is_dir() or "/" in name or "\\" in name:
+                    raise IosCandidateProofError(f"Shard {shard_index} evidence zip has unexpected member path {name!r}")
+                total_uncompressed += info.file_size
+                if info.file_size > MAX_SHARD_EVIDENCE_ZIP_BYTES or total_uncompressed > MAX_SHARD_EVIDENCE_ZIP_BYTES * 2:
+                    raise IosCandidateProofError(f"Shard {shard_index} evidence zip member {name!r} exceeds size bound")
+                members[name] = archive.read(name)
+    except zipfile.BadZipFile:
+        raise IosCandidateProofError(f"Shard {shard_index} evidence artifact is not a valid zip archive") from None
+
+    if "receipt.json" not in members:
+        raise IosCandidateProofError(f"Shard {shard_index} evidence zip missing receipt.json")
+    receipt = _parse_json_unique(members["receipt.json"], label=f"shard {shard_index} receipt.json")
+    ident = receipt.get("identity")
+    if (
+        not isinstance(ident, dict)
+        or receipt.get("index") != shard_index
+        or ident.get("repository") != repository
+        or ident.get("workflow_path") != IOS_GATE_WORKFLOW_PATH
+        or ident.get("workflow_ref") != MASTER_REF
+        or str(ident.get("workflow_sha", "")).lower() != workflow_sha
+        or str(ident.get("source_sha", "")).lower() != source_sha
+        or ident.get("run") != str(run_id)
+        or ident.get("attempt") != str(producing_attempt)
+        or ident.get("event") != event
+        or ident.get("mode") != "rc"
+        or receipt.get("build_attempt") != str(build_attempt)
+        or receipt.get("plan") != plan_sha
+        or receipt.get("products") != products_sha
+        or receipt.get("products_id") != products_id
+    ):
+        raise IosCandidateProofError(f"Shard {shard_index} receipt.json identity/build/plan/products mismatch")
+
+    executions = receipt.get("executions")
+    if not isinstance(executions, dict) or not executions:
+        raise IosCandidateProofError(f"Shard {shard_index} receipt.json missing executions")
+
+    expected_by_target: dict[str, set[str]] = {}
+    for m in claimed_methods:
+        if not isinstance(m, str) or not METHOD_ID_RE.fullmatch(m):
+            raise IosCandidateProofError(f"Shard {shard_index}: invalid claimed method {m!r}")
+        target = m.split("/", 1)[0]
+        expected_by_target.setdefault(target, set()).add(m)
+    if set(executions) != set(expected_by_target):
+        raise IosCandidateProofError(
+            f"Shard {shard_index}: receipt targets {sorted(executions)} != proof targets {sorted(expected_by_target)}"
+        )
+
+    expected_files = {"receipt.json", *(f"{t}.json" for t in executions)}
+    for target, exe in executions.items():
+        if not isinstance(exe, dict):
+            raise IosCandidateProofError(f"Shard {shard_index} {target}: malformed execution entry")
+        if exe.get("exit") == 65:
+            expected_files.add(f"{target}.log")
+            expected_files.add(f"{target}-timing.json")
+            retries = exe.get("retries")
+            if not isinstance(retries, list) or not retries:
+                raise IosCandidateProofError(f"Shard {shard_index} {target}: exit 65 without verified in-shard retries")
+            for idx, r_entry in enumerate(retries):
+                if not isinstance(r_entry, dict):
+                    raise IosCandidateProofError(f"Shard {shard_index} {target}: malformed retry entry")
+                expected_files.add(f"{target}-retry-{idx}.json")
+                expected_files.add(f"{target}-retry-{idx}.log")
+    if set(members) != expected_files:
+        raise IosCandidateProofError(
+            f"Shard {shard_index}: evidence zip files {sorted(members)} != expected {sorted(expected_files)}"
+        )
+
+    passed_methods: set[str] = set()
+    retry_records: list[IosMethodRetryRecord] = []
+    for target, target_expected in expected_by_target.items():
+        exe = executions[target]
+        code = exe.get("exit")
+        if type(code) is not int:
+            raise IosCandidateProofError(f"Shard {shard_index} {target}: invalid xcodebuild exit {code!r}")
+        report_bytes = members[f"{target}.json"]
+        report_sha = hashlib.sha256(report_bytes).hexdigest()
+        if exe.get("report") != report_sha:
+            raise IosCandidateProofError(f"Shard {shard_index} {target}: report digest mismatch")
+        report = _parse_json_unique(report_bytes, label=f"shard {shard_index} {target}.json")
+        if code == 0:
+            if any(k in exe for k in ("log", "timing", "retries")):
+                raise IosCandidateProofError(f"Shard {shard_index} {target}: unexpected retry/log fields on exit 0")
+            cases = _extract_xcresult_cases(report, expected_target=target, allow_failed=False)
+            if set(cases) != target_expected:
+                raise IosCandidateProofError(
+                    f"Shard {shard_index} {target}: xcresult methods do not match proof shard method set"
+                )
+            passed_methods.update(cases)
+            continue
+
+        if code != 65:
+            raise IosCandidateProofError(f"Shard {shard_index} {target}: unsupported xcodebuild exit {code}")
+        log_bytes = members[f"{target}.log"]
+        timing_bytes = members[f"{target}-timing.json"]
+        if exe.get("log") != hashlib.sha256(log_bytes).hexdigest():
+            raise IosCandidateProofError(f"Shard {shard_index} {target}: first-pass log digest mismatch")
+        if exe.get("timing") != hashlib.sha256(timing_bytes).hexdigest():
+            raise IosCandidateProofError(f"Shard {shard_index} {target}: first-pass timing digest mismatch")
+        cases = _extract_xcresult_cases(report, expected_target=target, allow_failed=True)
+        if set(cases) != target_expected:
+            raise IosCandidateProofError(
+                f"Shard {shard_index} {target}: first-pass xcresult methods do not match shard method set"
+            )
+        failed_methods = sorted(m for m, state in cases.items() if state == "Failed")
+        if not failed_methods:
+            raise IosCandidateProofError(f"Shard {shard_index} {target}: exit 65 with zero Failed methods")
+        _validate_clean_first_pass_log(
+            log_bytes.decode("utf-8", errors="replace"),
+            target=target,
+            expected_failed=set(failed_methods),
+        )
+        timing_doc = _parse_json_unique(timing_bytes, label=f"shard {shard_index} {target}-timing.json")
+        case_timings = stall_retry.parse_timing_payload(timing_doc, expected_target=target)
+        retries = exe.get("retries")
+        if not isinstance(retries, list) or len(retries) != len(failed_methods):
+            raise IosCandidateProofError(
+                f"Shard {shard_index} {target}: retry count {len(retries) if isinstance(retries, list) else None} "
+                f"!= failed method count {len(failed_methods)}"
+            )
+        seen_retry_digests: set[str] = {report_sha}
+        for r_idx, (method, r_entry) in enumerate(zip(failed_methods, retries)):
+            timing = case_timings.get(method)
+            if timing is None or not timing.first_failure_message.strip():
+                raise IosCandidateProofError(
+                    f"Shard {shard_index} {target}: missing first_failure_message timing for {method}"
+                )
+            r_report_name = f"{target}-retry-{r_idx}.json"
+            r_log_name = f"{target}-retry-{r_idx}.log"
+            if (
+                r_entry.get("method") != method
+                or type(r_entry.get("exit")) is not int
+                or r_entry.get("exit") != 0
+                or r_entry.get("report_file") != r_report_name
+                or r_entry.get("log_file") != r_log_name
+            ):
+                raise IosCandidateProofError(f"Shard {shard_index} {target}: invalid retry entry for {method}")
+            r_report_bytes = members[r_report_name]
+            r_log_bytes = members[r_log_name]
+            r_report_sha = hashlib.sha256(r_report_bytes).hexdigest()
+            r_log_sha = hashlib.sha256(r_log_bytes).hexdigest()
+            if r_entry.get("report") != r_report_sha or r_entry.get("log") != r_log_sha:
+                raise IosCandidateProofError(f"Shard {shard_index} {target}: retry artifact digest mismatch for {method}")
+            if r_report_sha in seen_retry_digests:
+                raise IosCandidateProofError(f"Shard {shard_index} {target}: duplicate retry report digest for {method}")
+            seen_retry_digests.add(r_report_sha)
+            r_report = _parse_json_unique(r_report_bytes, label=f"shard {shard_index} {r_report_name}")
+            r_cases = _extract_xcresult_cases(r_report, expected_target=target, allow_failed=False)
+            if r_cases != {method: "Passed"}:
+                raise IosCandidateProofError(
+                    f"Shard {shard_index} {target}: isolated retry for {method} produced {r_cases!r}"
+                )
+            _validate_clean_retry_log(r_log_bytes.decode("utf-8", errors="replace"), target=target)
+            retry_records.append(
+                IosMethodRetryRecord(
+                    kind="in_shard_retry",
+                    method=method,
+                    shard_index=shard_index,
+                    shard_attempt=producing_attempt,
+                    target=target,
+                    first_failure_reason=timing.first_failure_message,
+                    first_pass_report_sha256=report_sha,
+                    retry_report_sha256=r_report_sha,
+                )
+            )
+        passed_methods.update(target_expected)
+
+    return passed_methods, retry_records
 
 
 def _verify_attempt_jobs(
@@ -753,6 +1414,7 @@ def _verify_attempt_jobs(
     workflow_sha: str,
     has_stall_retry: bool = False,
 ) -> int:
+    """Verify exact-attempt jobs for historical schema v1 (``#4817``) proofs."""
     counts: dict[str, int] = {}
     verdict_job_id = 0
     retry_job_conclusions: list[str | None] = []
@@ -834,7 +1496,7 @@ def _verify_attempt_jobs(
     return verdict_job_id
 
 
-def _validate_proof_payload(
+def _validate_common_proof_fields(
     proof: dict[str, Any],
     *,
     repository: str,
@@ -845,9 +1507,9 @@ def _validate_proof_payload(
     source_sha: str,
     expected_rc_count: int,
     expected_rc_set_sha256: str,
-) -> IosCandidateProof:
-    if proof.get("schema_version") != 1:
-        raise IosCandidateProofError(f"Unsupported iOS RC proof schema_version: {proof.get('schema_version')!r}")
+) -> tuple[str, str, str, str, int, int, int]:
+    if proof.get("publishable_rc_proof") is False:
+        raise IosCandidateProofError("Diagnostic/non-publishable iOS gate proof cannot certify an RC candidate")
     if proof.get("repository") != repository:
         raise IosCandidateProofError("iOS RC proof repository mismatch")
     if proof.get("workflow_path") != IOS_GATE_WORKFLOW_PATH or proof.get("workflow_ref") != MASTER_REF:
@@ -904,7 +1566,223 @@ def _validate_proof_payload(
             f"iOS RC proof method counts invalid (rc={rc_count!r}, expected_rc={expected_rc_count}, "
             f"assigned={assigned!r}, passed={passed!r}, skipped={skipped!r})"
         )
-    stall_retry = _validate_stall_retry_payload(proof)
+    return plan_sha, products_sha, products_id, rc_set_sha256, rc_count, assigned, passed
+
+
+def _validate_proof_payload(
+    proof: dict[str, Any],
+    *,
+    repository: str,
+    run_id: int,
+    run_attempt: int,
+    workflow_sha: str,
+    event: str,
+    source_sha: str,
+    expected_rc_count: int,
+    expected_rc_set_sha256: str,
+) -> IosCandidateProof:
+    """Validate schema v1 (historical ``#4817``) or schema v2 structural fields."""
+    schema_version = proof.get("schema_version")
+    if schema_version not in (1, 2):
+        raise IosCandidateProofError(f"Unsupported iOS RC proof schema_version: {schema_version!r}")
+    plan_sha, products_sha, products_id, rc_set_sha256, rc_count, assigned, passed = _validate_common_proof_fields(
+        proof,
+        repository=repository,
+        run_id=run_id,
+        run_attempt=run_attempt,
+        workflow_sha=workflow_sha,
+        event=event,
+        source_sha=source_sha,
+        expected_rc_count=expected_rc_count,
+        expected_rc_set_sha256=expected_rc_set_sha256,
+    )
+    if schema_version == 1:
+        stall_retry_obj = _validate_stall_retry_payload(proof)
+        return IosCandidateProof(
+            run_id=run_id,
+            run_attempt=run_attempt,
+            workflow_sha=workflow_sha,
+            source_sha=source_sha,
+            event=event,
+            mode="rc",
+            verdict_job=RC_VERDICT_JOB,
+            plan_sha=plan_sha,
+            products_sha=products_sha,
+            products_id=products_id,
+            rc_candidate_count=rc_count,
+            assigned_count=assigned,
+            passed_count=passed,
+            rc_set_sha256=rc_set_sha256,
+            stall_retry=stall_retry_obj,
+            schema_version=1,
+            retried_methods=(stall_retry_obj.method,) if stall_retry_obj is not None else (),
+        )
+
+    # Schema v2 structural validation (cryptographic shard zip & multi-attempt job verification follow).
+    if proof.get("publishable_rc_proof") is not True:
+        raise IosCandidateProofError("Schema v2 RC proof must explicitly set publishable_rc_proof=true")
+    raw_build_attempt = proof.get("build_attempt")
+    if not isinstance(raw_build_attempt, str) or not POS_INT_RE.fullmatch(raw_build_attempt):
+        raise IosCandidateProofError(f"Schema v2 RC proof missing valid build_attempt: {raw_build_attempt!r}")
+    build_attempt = int(raw_build_attempt)
+    if build_attempt > run_attempt:
+        raise IosCandidateProofError(
+            f"Schema v2 RC proof build_attempt {build_attempt} exceeds run_attempt {run_attempt}"
+        )
+    if type(proof.get("build_job_id")) is not int or proof["build_job_id"] < 1:
+        raise IosCandidateProofError("Schema v2 RC proof missing valid build_job_id")
+    raw_prov = proof.get("shard_provenance")
+    if not isinstance(raw_prov, list) or len(raw_prov) != 4:
+        raise IosCandidateProofError("Schema v2 RC proof must list exact shard_provenance for shards 0..3")
+    prov_items: list[IosShardProvenance] = []
+    for expected_idx, item in enumerate(raw_prov):
+        if not isinstance(item, dict):
+            raise IosCandidateProofError(f"Schema v2 shard_provenance[{expected_idx}] must be an object")
+        s_idx = item.get("shard_index")
+        p_att = item.get("producing_attempt")
+        p_job = item.get("producing_job_id")
+        ev_id = item.get("evidence_artifact_id")
+        methods = item.get("methods")
+        outcomes = item.get("outcomes")
+        cloned_from = item.get("cloned_from_attempt")
+        prior_attempts = item.get("prior_attempts")
+        if (
+            s_idx != expected_idx
+            or type(p_att) is not int
+            or not (build_attempt <= p_att <= run_attempt)
+            or type(p_job) is not int
+            or p_job < 1
+            or type(ev_id) is not int
+            or ev_id < 1
+            or not isinstance(methods, list)
+            or not methods
+            or not isinstance(outcomes, dict)
+            or set(outcomes) != set(methods)
+            or any(v != "Passed" for v in outcomes.values())
+            or (cloned_from is not None and (type(cloned_from) is not int or cloned_from != p_att))
+            or not isinstance(prior_attempts, list)
+        ):
+            raise IosCandidateProofError(f"Schema v2 shard_provenance[{expected_idx}] is invalid")
+        prov_items.append(
+            IosShardProvenance(
+                shard_index=s_idx,
+                producing_attempt=p_att,
+                producing_job_id=p_job,
+                evidence_artifact_id=ev_id,
+                method_count=len(methods),
+                cloned_from_attempt=cloned_from,
+                prior_attempts=tuple(prior_attempts),
+            )
+        )
+
+    raw_retry_records = proof.get("retry_records")
+    raw_retried_methods = proof.get("retried_methods")
+    if not isinstance(raw_retry_records, list) or not isinstance(raw_retried_methods, list):
+        raise IosCandidateProofError("Schema v2 RC proof must include retry_records and retried_methods lists")
+    if any(not isinstance(m, str) or not METHOD_ID_RE.fullmatch(m) for m in raw_retried_methods):
+        raise IosCandidateProofError("Schema v2 RC proof has invalid retried_methods entries")
+    parsed_records: list[IosMethodRetryRecord] = []
+    for rec in raw_retry_records:
+        if not isinstance(rec, dict):
+            raise IosCandidateProofError("Schema v2 retry_records entry must be an object")
+        kind = rec.get("kind")
+        method = rec.get("method")
+        s_idx = rec.get("shard_index")
+        s_att = rec.get("shard_attempt")
+        target = rec.get("target")
+        if (
+            kind not in {"in_shard_retry", "shard_rerun"}
+            or not isinstance(method, str)
+            or not METHOD_ID_RE.fullmatch(method)
+            or type(s_idx) is not int
+            or s_idx not in {0, 1, 2, 3}
+            or not isinstance(target, str)
+            or not method.startswith(f"{target}/")
+        ):
+            raise IosCandidateProofError("Schema v2 retry_records entry has invalid identity")
+        if kind == "in_shard_retry":
+            if not isinstance(s_att, str) or not POS_INT_RE.fullmatch(s_att):
+                raise IosCandidateProofError("Schema v2 in_shard_retry missing shard_attempt")
+            fp = rec.get("first_pass")
+            rt = rec.get("retry")
+            if (
+                not isinstance(fp, dict)
+                or not isinstance(rt, dict)
+                or not isinstance(fp.get("first_failure_reason"), str)
+                or not fp["first_failure_reason"].strip()
+                or not isinstance(fp.get("report_sha256"), str)
+                or not SHA64_RE.fullmatch(fp["report_sha256"])
+                or not isinstance(rt.get("report_sha256"), str)
+                or not SHA64_RE.fullmatch(rt["report_sha256"])
+                or rt["report_sha256"] == fp["report_sha256"]
+            ):
+                raise IosCandidateProofError(f"Schema v2 in_shard_retry for {method} lacks valid first_pass/retry receipts")
+            parsed_records.append(
+                IosMethodRetryRecord(
+                    kind="in_shard_retry",
+                    method=method,
+                    shard_index=s_idx,
+                    shard_attempt=int(s_att),
+                    target=target,
+                    first_failure_reason=fp["first_failure_reason"],
+                    first_pass_report_sha256=fp["report_sha256"],
+                    retry_report_sha256=rt["report_sha256"],
+                )
+            )
+        else:
+            first_att = rec.get("first_failed_attempt")
+            recov_att = rec.get("recovered_attempt")
+            reason = rec.get("first_failure_reason")
+            if (
+                type(first_att) is not int
+                or type(recov_att) is not int
+                or not (1 <= first_att < recov_att <= run_attempt)
+                or not isinstance(reason, str)
+                or not reason.strip()
+            ):
+                raise IosCandidateProofError(f"Schema v2 shard_rerun record for {method} is invalid")
+            parsed_records.append(
+                IosMethodRetryRecord(
+                    kind="shard_rerun",
+                    method=method,
+                    shard_index=s_idx,
+                    shard_attempt=recov_att,
+                    target=target,
+                    first_failure_reason=reason,
+                    first_failed_attempt=first_att,
+                )
+            )
+
+    expected_retried_set = sorted({r.method for r in parsed_records})
+    if sorted(set(raw_retried_methods)) != expected_retried_set:
+        raise IosCandidateProofError(
+            f"Schema v2 retried_methods {raw_retried_methods!r} != retry_records methods {expected_retried_set!r}"
+        )
+
+    ledger_entry = proof.get("stall_ledger_entry")
+    rec_status = None
+    rec_flagged = False
+    rec_flagged_methods: tuple[str, ...] = ()
+    rec_escalate = None
+    rec_prev_sha = None
+    rec_unknown = None
+    if isinstance(ledger_entry, dict):
+        if isinstance(ledger_entry.get("recurrence_status"), str):
+            rec_status = ledger_entry["recurrence_status"]
+        if type(ledger_entry.get("flagged")) is bool:
+            rec_flagged = ledger_entry["flagged"]
+        raw_fm = ledger_entry.get("flagged_methods")
+        if isinstance(raw_fm, list) and all(isinstance(x, str) for x in raw_fm):
+            rec_flagged_methods = tuple(raw_fm)
+        elif isinstance(ledger_entry.get("flagged_method"), str):
+            rec_flagged_methods = (ledger_entry["flagged_method"],)
+        if isinstance(ledger_entry.get("escalate_to"), str):
+            rec_escalate = ledger_entry["escalate_to"]
+        if isinstance(ledger_entry.get("previous_candidate_sha"), str):
+            rec_prev_sha = ledger_entry["previous_candidate_sha"].lower()
+        if isinstance(ledger_entry.get("unknown_reason"), str):
+            rec_unknown = ledger_entry["unknown_reason"]
+
     return IosCandidateProof(
         run_id=run_id,
         run_attempt=run_attempt,
@@ -920,15 +1798,246 @@ def _validate_proof_payload(
         assigned_count=assigned,
         passed_count=passed,
         rc_set_sha256=rc_set_sha256,
-        stall_retry=stall_retry,
+        schema_version=2,
+        build_attempt=build_attempt,
+        shard_provenance=tuple(prov_items),
+        retry_records=tuple(parsed_records),
+        retried_methods=tuple(expected_retried_set),
+        recurrence_status=rec_status,
+        recurrence_flagged=rec_flagged,
+        recurrence_flagged_methods=rec_flagged_methods,
+        recurrence_escalate_to=rec_escalate,
+        recurrence_previous_candidate_sha=rec_prev_sha,
+        recurrence_unknown_reason=rec_unknown,
     )
+
+
+def extract_prior_failed_methods_from_zip(raw_zip: bytes) -> list[dict[str, str]]:
+    """Best-effort strict parser for failed methods recorded in a prior attempt's shard evidence zip.
+
+    Used by both ``method_gate.py`` (during ``resolve-evidence`` / ``verdict``)
+    and ``ios_candidate_proof.py`` (during independent consumer verification) so
+    a failed method from an earlier attempt of a shard is never erased when that
+    shard is re-run and passes in a later attempt.
+    """
+    if not raw_zip or len(raw_zip) > MAX_SHARD_EVIDENCE_ZIP_BYTES:
+        return []
+    members: dict[str, bytes] = {}
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_zip)) as archive:
+            total = 0
+            for name in archive.namelist():
+                info = archive.getinfo(name)
+                if info.is_dir() or "/" in name or "\\" in name:
+                    continue
+                total += info.file_size
+                if info.file_size > MAX_SHARD_EVIDENCE_ZIP_BYTES or total > MAX_SHARD_EVIDENCE_ZIP_BYTES * 2:
+                    return []
+                members[name] = archive.read(name)
+    except zipfile.BadZipFile:
+        return []
+
+    found: dict[str, str] = {}
+    for target in ("AvibeTests", "AvibeSheetFixtureTests"):
+        report_bytes = members.get(f"{target}.json")
+        if not report_bytes:
+            continue
+        try:
+            report = json.loads(report_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(report, dict) or not isinstance(report.get("testNodes"), list):
+            continue
+        timing_map: dict[str, str] = {}
+        timing_bytes = members.get(f"{target}-timing.json")
+        if timing_bytes:
+            try:
+                timing_doc = json.loads(timing_bytes.decode("utf-8"))
+                parsed_timings = stall_retry.parse_timing_payload(timing_doc, expected_target=target)
+                for m, ev in parsed_timings.items():
+                    if ev.first_failure_message.strip():
+                        timing_map[m] = ev.first_failure_message
+            except Exception:
+                pass
+
+        def visit(node: Any, bundle: str | None = None) -> None:
+            if not isinstance(node, dict):
+                return
+            kind = node.get("nodeType")
+            if kind in ("Unit test bundle", "UI test bundle"):
+                bundle = node.get("name")
+            if kind == "Test Case" and bundle == target and node.get("result") == "Failed":
+                node_id = str(node.get("nodeIdentifier", "")).removesuffix("()")
+                full_id = f"{bundle}/{node_id}"
+                if METHOD_ID_RE.fullmatch(full_id):
+                    found[full_id] = timing_map.get(
+                        full_id,
+                        f"failed in prior shard attempt ({target})",
+                    )
+            for child in node.get("children", []):
+                visit(child, bundle)
+
+        for top in report["testNodes"]:
+            visit(top)
+
+    return [{"method": m, "first_failure_reason": found[m]} for m in sorted(found)]
+
+
+def _verify_v2_run_end_to_end(
+    api: Any,
+    *,
+    proof_payload: dict[str, Any],
+    verified: IosCandidateProof,
+    artifacts: list[dict[str, Any]],
+    repository: str,
+    run_id: int,
+    attempt: int,
+    workflow_sha: str,
+    event: str,
+    source_sha: str,
+    expected_rc_methods: frozenset[str],
+) -> int:
+    """Independently re-verify v2 multi-attempt jobs, build input artifact ID, and all 4 shard evidence zips."""
+    assert verified.build_attempt is not None
+    resolved = resolve_effective_job_attempts(
+        api,
+        run_id=run_id,
+        current_attempt=attempt,
+        workflow_sha=workflow_sha,
+        expected_build_attempt=verified.build_attempt,
+        require_verdict_completed=True,
+    )
+    if proof_payload.get("build_job_id") != resolved["build_job_id"]:
+        raise IosCandidateProofError(
+            f"Schema v2 build_job_id {proof_payload.get('build_job_id')!r} != server-verified {resolved['build_job_id']}"
+        )
+
+    # Verify the immutable build input artifact record for build_attempt matches proof products_id.
+    input_art_name = f"{RC_INPUT_ARTIFACT_PREFIX}{verified.build_attempt}"
+    input_arts = [a for a in artifacts if a.get("name") == input_art_name]
+    if len(input_arts) != 1 or str(input_arts[0].get("id")) != verified.products_id:
+        raise IosCandidateProofError(
+            f"Schema v2 {input_art_name} artifact identity does not match proof products_id={verified.products_id}"
+        )
+
+    # Reject any run carrying a drill proof artifact alongside an RC proof artifact.
+    if any(str(a.get("name", "")).startswith(RC_DRILL_PROOF_ARTIFACT_PREFIX) for a in artifacts):
+        raise IosCandidateProofError("Run carries non-publishable drill proof artifact")
+
+    # Independently verify all 4 shard provenance records and download + re-verify all 4 shard evidence zips.
+    all_passed_methods: set[str] = set()
+    observed_in_shard_retries: list[IosMethodRetryRecord] = []
+    observed_prior_failed_methods: set[str] = set()
+    raw_prov_list = proof_payload["shard_provenance"]
+    for idx in range(4):
+        raw_prov = raw_prov_list[idx]
+        srv = resolved["shards"][idx]
+        if (
+            raw_prov["producing_attempt"] != srv["producing_attempt"]
+            or raw_prov["producing_job_id"] != srv["producing_job_id"]
+            or raw_prov.get("cloned_from_attempt") != srv["cloned_from_attempt"]
+        ):
+            raise IosCandidateProofError(
+                f"Shard {idx} provenance mismatch against server-verified attempt history"
+            )
+        expected_prior_tuples = [
+            (p["attempt"], p["job_id"], p["conclusion"]) for p in srv["prior_attempts"]
+        ]
+        claimed_prior_tuples = [
+            (p.get("attempt"), p.get("job_id"), p.get("conclusion"))
+            for p in raw_prov.get("prior_attempts", [])
+            if isinstance(p, dict)
+        ]
+        if claimed_prior_tuples != expected_prior_tuples:
+            raise IosCandidateProofError(
+                f"Shard {idx} prior_attempts history {claimed_prior_tuples!r} != server-verified {expected_prior_tuples!r}"
+            )
+        # If a prior failed attempt of this shard uploaded evidence, verify none of its failed methods were erased.
+        for prior in srv["prior_attempts"]:
+            prior_att = prior["attempt"]
+            prior_ev_name = f"{RC_EVIDENCE_ARTIFACT_PREFIX}{prior_att}-{idx}"
+            prior_arts = [
+                a for a in artifacts
+                if a.get("name") == prior_ev_name and not a.get("expired", False) and type(a.get("id")) is int
+            ]
+            if len(prior_arts) == 1:
+                try:
+                    prior_zip = api.get_bytes(f"actions/artifacts/{prior_arts[0]['id']}/zip")
+                except Exception:
+                    prior_zip = b""
+                for fm in extract_prior_failed_methods_from_zip(prior_zip):
+                    observed_prior_failed_methods.add(fm["method"])
+
+        ev_name = f"{RC_EVIDENCE_ARTIFACT_PREFIX}{srv['producing_attempt']}-{idx}"
+        ev_arts = [
+            a for a in artifacts
+            if a.get("name") == ev_name and not a.get("expired", False)
+        ]
+        if len(ev_arts) != 1 or ev_arts[0].get("id") != raw_prov["evidence_artifact_id"]:
+            raise IosCandidateProofError(
+                f"Shard {idx} evidence artifact {ev_name} missing, expired, or ID mismatch"
+            )
+        ev_zip = api.get_bytes(f"actions/artifacts/{ev_arts[0]['id']}/zip")
+        shard_methods, shard_retries = _verify_v2_shard_evidence_zip(
+            ev_zip,
+            repository=repository,
+            run_id=run_id,
+            workflow_sha=workflow_sha,
+            source_sha=source_sha,
+            event=event,
+            build_attempt=verified.build_attempt,
+            plan_sha=verified.plan_sha,
+            products_sha=verified.products_sha,
+            products_id=verified.products_id,
+            shard_index=idx,
+            producing_attempt=srv["producing_attempt"],
+            claimed_methods=raw_prov["methods"],
+        )
+        if all_passed_methods & shard_methods:
+            raise IosCandidateProofError(f"Shard {idx}: duplicate method across shards")
+        all_passed_methods.update(shard_methods)
+        observed_in_shard_retries.extend(shard_retries)
+
+    if len(all_passed_methods) != verified.assigned_count:
+        raise IosCandidateProofError(
+            f"Verified shard methods count {len(all_passed_methods)} != proof assigned_count {verified.assigned_count}"
+        )
+    missing_rc = expected_rc_methods - all_passed_methods
+    if missing_rc:
+        raise IosCandidateProofError(
+            f"Verified shard methods omit {len(missing_rc)} required RC candidate methods "
+            f"(first: {sorted(missing_rc)[0]})"
+        )
+
+    # Every in-shard retry observed in the raw shard evidence zips MUST be declared faithfully in candidate-proof.json.
+    claimed_in_shard = [
+        (r.shard_index, r.shard_attempt, r.method, r.first_pass_report_sha256, r.retry_report_sha256)
+        for r in verified.retry_records
+        if r.kind == "in_shard_retry"
+    ]
+    observed_in_shard = [
+        (r.shard_index, r.shard_attempt, r.method, r.first_pass_report_sha256, r.retry_report_sha256)
+        for r in observed_in_shard_retries
+    ]
+    if sorted(claimed_in_shard) != sorted(observed_in_shard):
+        raise IosCandidateProofError(
+            "Schema v2 candidate-proof.json retry_records do not match raw shard evidence zips"
+        )
+    missing_prior_history = observed_prior_failed_methods - set(verified.retried_methods)
+    if missing_prior_history:
+        raise IosCandidateProofError(
+            f"Schema v2 candidate-proof.json erased prior-attempt failed method(s): {sorted(missing_prior_history)}"
+        )
+
+    return resolved["verdict_job_id"]
 
 
 def prove_ios_candidate(api: Any, *, repository: str, source_sha: str) -> IosCandidateProof:
     """Verify a passing trusted ``ios-gate.yml`` RC ``workflow_dispatch`` run for exact ``source_sha``."""
     source_sha = _normalize_sha40(source_sha, label="source")
     _require_on_master(api, source_sha, label="candidate source_sha")
-    expected_rc_count, expected_rc_set_sha256 = expected_rc_set_from_github(api, source_sha)
+    expected_rc_methods, expected_rc_set_sha256 = expected_rc_set_details_from_github(api, source_sha)
+    expected_rc_count = len(expected_rc_methods)
     wanted_run_name = expected_rc_run_name(source_sha)
 
     workflow_runs_path = f"actions/workflows/{urllib.parse.quote(IOS_GATE_WORKFLOW, safe='')}/runs"
@@ -1013,35 +2122,65 @@ def prove_ios_candidate(api: Any, *, repository: str, source_sha: str) -> IosCan
                 expected_rc_count=expected_rc_count,
                 expected_rc_set_sha256=expected_rc_set_sha256,
             )
-            retry_plan_name = f"{RC_STALL_RETRY_PLAN_PREFIX}{attempt}"
-            retry_evidence_name = f"{RC_STALL_RETRY_EVIDENCE_PREFIX}{attempt}"
-            retry_plan_arts = [
-                art for art in artifacts
-                if art.get("name") == retry_plan_name and not art.get("expired", False)
-            ]
-            retry_ev_arts = [
-                art for art in artifacts
-                if art.get("name") == retry_evidence_name and not art.get("expired", False)
-            ]
-            if verified.stall_retry is not None:
-                if len(retry_plan_arts) != 1 or len(retry_ev_arts) != 1 or type(retry_ev_arts[0].get("id")) is not int:
+            if verified.schema_version == 1:
+                if any(str(a.get("name", "")).startswith(RC_DRILL_PROOF_ARTIFACT_PREFIX) for a in artifacts):
+                    raise IosCandidateProofError("Run carries non-publishable drill proof artifact")
+                retry_plan_name = f"{RC_STALL_RETRY_PLAN_PREFIX}{attempt}"
+                retry_evidence_name = f"{RC_STALL_RETRY_EVIDENCE_PREFIX}{attempt}"
+                retry_plan_arts = [
+                    art for art in artifacts
+                    if art.get("name") == retry_plan_name and not art.get("expired", False)
+                ]
+                retry_ev_arts = [
+                    art for art in artifacts
+                    if art.get("name") == retry_evidence_name and not art.get("expired", False)
+                ]
+                if verified.stall_retry is not None:
+                    if len(retry_plan_arts) != 1 or len(retry_ev_arts) != 1 or type(retry_ev_arts[0].get("id")) is not int:
+                        raise IosCandidateProofError(
+                            f"Stall-retry proof requires exact-attempt {retry_plan_name} and {retry_evidence_name}"
+                        )
+                    retry_ev_zip = api.get_bytes(f"actions/artifacts/{retry_ev_arts[0]['id']}/zip")
+                    _verify_retry_evidence_zip(retry_ev_zip, verified=verified)
+                elif retry_ev_arts:
                     raise IosCandidateProofError(
-                        f"Stall-retry proof requires exact-attempt {retry_plan_name} and {retry_evidence_name}"
+                        f"Run carries {retry_evidence_name} without declaring stall_retry in candidate-proof.json"
                     )
-                retry_ev_zip = api.get_bytes(f"actions/artifacts/{retry_ev_arts[0]['id']}/zip")
-                _verify_retry_evidence_zip(retry_ev_zip, verified=verified)
-            elif retry_ev_arts:
-                raise IosCandidateProofError(
-                    f"Run carries {retry_evidence_name} without declaring stall_retry in candidate-proof.json"
+                jobs = _paged(api, f"actions/runs/{run_id}/attempts/{attempt}/jobs", query={})
+                if attempt > 1:
+                    prev_jobs = _paged(api, f"actions/runs/{run_id}/attempts/{attempt - 1}/jobs", query={})
+                    prev_by_name = {
+                        j["name"]: j for j in prev_jobs if isinstance(j.get("name"), str)
+                    }
+                    for curr_job in jobs:
+                        j_name = curr_job.get("name")
+                        if j_name in REQUIRED_RC_JOBS and j_name in prev_by_name:
+                            if _is_cloned_from_previous_success(prev_by_name[j_name], curr_job):
+                                raise IosCandidateProofError(
+                                    f"Schema v1 proof cannot span cloned cross-attempt job {j_name!r} "
+                                    f"(attempt {attempt} cloned from {attempt - 1}; schema v2 required)"
+                                )
+                verdict_job_id = _verify_attempt_jobs(
+                    jobs,
+                    run_id=run_id,
+                    run_attempt=attempt,
+                    workflow_sha=workflow_sha,
+                    has_stall_retry=(verified.stall_retry is not None),
                 )
-            jobs = _paged(api, f"actions/runs/{run_id}/attempts/{attempt}/jobs", query={})
-            verdict_job_id = _verify_attempt_jobs(
-                jobs,
-                run_id=run_id,
-                run_attempt=attempt,
-                workflow_sha=workflow_sha,
-                has_stall_retry=(verified.stall_retry is not None),
-            )
+            else:
+                verdict_job_id = _verify_v2_run_end_to_end(
+                    api,
+                    proof_payload=proof_payload,
+                    verified=verified,
+                    artifacts=artifacts,
+                    repository=repository,
+                    run_id=run_id,
+                    attempt=attempt,
+                    workflow_sha=workflow_sha,
+                    event=str(event),
+                    source_sha=source_sha,
+                    expected_rc_methods=expected_rc_methods,
+                )
             return IosCandidateProof(
                 run_id=verified.run_id,
                 run_attempt=verified.run_attempt,
@@ -1060,6 +2199,17 @@ def prove_ios_candidate(api: Any, *, repository: str, source_sha: str) -> IosCan
                 verdict_job_id=verdict_job_id,
                 prior_non_green_runs=tuple(prior_non_green),
                 stall_retry=verified.stall_retry,
+                schema_version=verified.schema_version,
+                build_attempt=verified.build_attempt,
+                shard_provenance=verified.shard_provenance,
+                retry_records=verified.retry_records,
+                retried_methods=verified.retried_methods,
+                recurrence_status=verified.recurrence_status,
+                recurrence_flagged=verified.recurrence_flagged,
+                recurrence_flagged_methods=verified.recurrence_flagged_methods,
+                recurrence_escalate_to=verified.recurrence_escalate_to,
+                recurrence_previous_candidate_sha=verified.recurrence_previous_candidate_sha,
+                recurrence_unknown_reason=verified.recurrence_unknown_reason,
             )
         except Exception as exc:
             rejection_reasons.append(f"run {run_id} attempt {attempt}: {exc}")
