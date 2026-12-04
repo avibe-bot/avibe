@@ -1,0 +1,64 @@
+name: Windows running pip upgrade observation
+
+on:
+  # The first observation can run on its own PR head, before the workflow
+  # exists on the default branch. No ordinary PR or subsequent push runs it.
+  pull_request:
+    types: [opened]
+    paths:
+      - '.github/workflows/windows-running-pip-upgrade.yml'
+      - 'tests/e2e/test_windows_running_pip_upgrade.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  observe:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        id: python
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '26.13.1'
+      - name: Build candidate UI assets
+        working-directory: ui
+        shell: bash
+        run: npm ci && npm run build
+      - name: Install the published wheel and build the local candidate
+        shell: pwsh
+        env:
+          AVIBE_CI_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          if ((git rev-parse HEAD) -ne $env:SOURCE_SHA) { throw 'Unexpected source checkout' }
+          & $env:AVIBE_CI_PYTHON -I -c "import sys,sysconfig; assert sys.prefix==sys.base_prefix and sys.version_info[:2]==(3,12) and sysconfig.get_platform()=='win-amd64'"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $env:AVIBE_CI_PYTHON -m pip install --only-binary=avibe-os avibe-os==3.2.11 pytest
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # Use the validated runtime manifest from the published wheel as the build input.
+          & $env:AVIBE_CI_PYTHON -I -c "from importlib.metadata import distribution; from shutil import copyfile; p='vibe/show_runtime_manifest.json'; copyfile(distribution('avibe-os').locate_file(p),p)"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # Stable, forward-only test metadata for this local wheel only.
+          $env:SETUPTOOLS_SCM_PRETEND_VERSION = '3.2.12.post1'
+          $env:SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AVIBE_OS = $env:SETUPTOOLS_SCM_PRETEND_VERSION
+          & $env:AVIBE_CI_PYTHON -m pip wheel --no-deps --wheel-dir dist .
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Observe one running-service upgrade
+        shell: pwsh
+        env:
+          AVIBE_CI_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          & $env:AVIBE_CI_PYTHON -m tests.e2e.test_windows_running_pip_upgrade
+          exit $LASTEXITCODE
