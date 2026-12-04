@@ -1251,7 +1251,7 @@ def test_unknown_stored_choice_reads_as_five_minutes_and_never_a_longer_grant(st
     assert vs.normalize_grant_duration(None, default=stored)["ttl_seconds"] == 300
     # An unreadable copy that does not match the choice is the newer write: 5 minutes, not the old choice.
     assert vs._normalize_vault_settings({vs.LAST_GRANT_DURATION_KEY: 1800, "last_grant_ttl": stored})["last_grant_ttl"] == (
-        1800 if stored is None else 300
+        1800 if stored in (None, 900) else 300  # 900 is the copy kept for 1800 and 3600
     )
     assert vs._normalize_vault_settings({vs.LAST_GRANT_DURATION_KEY: stored, "last_grant_ttl": "one-time"})["last_grant_ttl"] == "one-time"
 
