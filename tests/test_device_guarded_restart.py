@@ -61,6 +61,7 @@ def test_restart_reaches_ready_when_an_old_worker_becomes_unidentifiable_after_s
                 with main._shipping_preparation() as prepare:
                     prepare(config)
                 assert time.monotonic() - before <= 10
+                assert prepare.device_storage.state == 'waiting'
                 assert not getattr(prepare, 'device_staged_generation', None)
                 runtime.mark_service_instance_started()
                 return supervisor.StartedRuntime(os.getpid(), None)
@@ -73,7 +74,7 @@ def test_restart_reaches_ready_when_an_old_worker_becomes_unidentifiable_after_s
             with closing(SQLiteSessionsService(registry)) as sessions:
                 assert sessions.classify_reserved_agent_session('missing') == RESERVATION_ABSENT
             with closing(sqlite3.connect(registry.as_uri() + '?mode=ro', uri=True)) as db:
-                assert db.execute('SELECT operation_id FROM system_schedule_operations').fetchall() == [('guarded-alarm',)]
+                assert db.execute('SELECT operation_id FROM device_sealed_system_schedule_operations').fetchall() == [('guarded-alarm',)]
             assert worker.poll() is None
         finally:
             worker.stdin.close()
