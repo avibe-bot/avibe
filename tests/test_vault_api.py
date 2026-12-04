@@ -1570,6 +1570,62 @@ def test_agent_bindings_batch_rejects_mixed_duration_fields(monkeypatch):
     assert exc.value.code == "invalid_request"
 
 
+def test_one_shot_request_gets_one_time_contexts_whatever_duration_is_asked(monkeypatch):
+    monkeypatch.setattr(api, "_require_avault_grant_delivery_surface", lambda _feature: None)
+    monkeypatch.setattr(api, "avault_agent_pubkey", Mock(return_value={"public_key": "agent-pk", "fingerprint": "agent-fp"}))
+    api.create_vault_secret(
+        {
+            "name": "PROTECTED_ASK",
+            "protection": "protected",
+            "policy": {"always_ask": True},
+            "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"},
+        }
+    )
+    with api._vault_engine().begin() as conn:
+        request = vault_service.create_access_request(conn, "PROTECTED_ASK")
+    assert request["card"]["grant_options"][0]["one_shot"] is True
+
+    result = api.create_vault_agent_bindings_batch({"request_id": request["id"], "grant_duration": 3600})
+
+    assert result["grant_duration"] == "one-time"
+    assert result["ttl_seconds"] == 60
+    context = _verified_signed_context(result["items"][0]["context"])
+    assert context["display"]["grantTtlSeconds"] == 60
+    assert context["release"]["ttlSecs"] == 60
+
+
+def test_binding_issued_for_a_retired_duration_is_refused_cleanly_not_as_a_server_error(monkeypatch):
+    monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed("api")))
+    monkeypatch.setattr(api, "_require_avault_grant_delivery_surface", lambda _feature: None)
+    monkeypatch.setattr(api, "avault_agent_pubkey", lambda: dict(TEST_AGENT_PUBKEY))
+    monkeypatch.setattr(api, "avault_agent_grant", Mock(return_value={"granted": 1, "ttl_secs": 300}))
+    api.create_vault_secret(
+        {
+            "name": "A_KEY",
+            "protection": "protected",
+            "sealed": {"ciphertext": "ct-a", "nonce": "n-a", "wrap_meta": "wm-a"},
+        }
+    )
+    requested = api.request_vault_access({"name": "A_KEY", "session_id": "ses_1"})
+    request_id = requested["request"]["id"]
+    issued = _issued_agent_dek_payload(request_id)
+    # A binding issued before the upgrade and approved after it carries the retired 15 minutes.
+    with api._vault_engine().begin() as conn:
+        _, delivery = vault_service._request_json_payloads(vault_service._load_request_row(conn, request_id))
+        for record in delivery["agent_binding_approvals"]:
+            record["grant_duration"] = 900
+        conn.execute(
+            vault_service.vault_requests.update()
+            .where(vault_service.vault_requests.c.id == request_id)
+            .values(delivery=json.dumps(delivery))
+        )
+
+    with pytest.raises(api.VaultApiError) as exc:
+        api.create_vault_grant({"request_id": request_id, "session_id": "ses_1", **issued})
+
+    assert exc.value.code == "invalid_grant"
+
+
 def test_agent_bindings_batch_retries_replace_stale_approval_records(monkeypatch):
     monkeypatch.setattr(api, "_require_avault_grant_delivery_surface", lambda _feature: None)
     monkeypatch.setattr(api, "avault_agent_pubkey", Mock(return_value={"public_key": "agent-pk", "fingerprint": "agent-fp"}))

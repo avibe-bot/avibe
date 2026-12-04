@@ -3358,6 +3358,7 @@ def create_vault_agent_bindings_batch(payload: dict) -> dict:
             duration = vault_service.normalize_grant_duration(
                 _grant_duration_value_from_payload(payload),
                 default=option.get("default_grant_duration") or vault_service.get_vault_settings(conn)["last_grant_ttl"],
+                one_shot=option["one_shot"],
             )
             grantable_members = vault_service.request_grantable_member_metas(conn, request_id)
             protected_metas = [member for member in grantable_members if member.get("protection") == "protected"]
@@ -3530,6 +3531,7 @@ def create_vault_agent_binding(payload: dict) -> dict:
             duration = vault_service.normalize_grant_duration(
                 grant_duration_value,
                 default=option.get("default_grant_duration") or vault_service.get_vault_settings(conn)["last_grant_ttl"],
+                one_shot=option["one_shot"],
             )
             record_meta = _vault_record_meta(conn, requested_name)
             name = str(record_meta.get("record_name") or requested_name)
@@ -5751,13 +5753,17 @@ def create_vault_grant(payload: dict) -> dict:
             validate_avault_agent_pubkey(expected_pubkey)
         except AvaultError as exc:
             raise _vault_api_error_from_avault(exc, prefix="avault agent grant failed") from exc
-        binding = _validate_agent_binding_approvals(
-            request_for_grant or {},
-            grant_id=option["grant_id"],
-            agent_deks=agent_deks,
-            expected_pubkey=expected_pubkey,
-            grant_duration=grant_duration,
-        )
+        try:
+            binding = _validate_agent_binding_approvals(
+                request_for_grant or {},
+                grant_id=option["grant_id"],
+                agent_deks=agent_deks,
+                expected_pubkey=expected_pubkey,
+                grant_duration=grant_duration,
+            )
+        except vault_service.InvalidGrantError as exc:
+            # A binding issued before the options changed can carry a duration no longer offered.
+            raise VaultApiError(str(exc), code="invalid_grant") from exc
         if grant_duration is None:
             grant_duration = binding["grant_duration"]
         binding_grant_expires_at = binding["expires_at"]
