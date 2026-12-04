@@ -557,7 +557,7 @@ def _parse_simlog_timestamp(line: str) -> datetime | None:
         iso += '+00:00'
     try:
         return datetime.fromisoformat(iso).astimezone(timezone.utc)
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
 
 
@@ -575,10 +575,13 @@ def _slow_wait_log_window(slow_notes: list[str]) -> tuple[datetime | None, datet
                 continue
     if not starts:
         return None, None
-    return (
-        min(starts) - timedelta(seconds=SLOW_WAIT_LOG_MARGIN_S),
-        max(clocks) + timedelta(seconds=SLOW_WAIT_LOG_END_MARGIN_S),
-    )
+    try:
+        return (
+            min(starts) - timedelta(seconds=SLOW_WAIT_LOG_MARGIN_S),
+            max(clocks) + timedelta(seconds=SLOW_WAIT_LOG_END_MARGIN_S),
+        )
+    except (ValueError, OverflowError):
+        return None, None
 
 
 def dump_slow_wait_simulator_log(notes: list[str]) -> None:
@@ -708,8 +711,9 @@ def dump_slow_wait_simulator_log(notes: list[str]) -> None:
 
         raw_lines = text.splitlines()
         in_window_lines: list[str] = []
-        dropped_head = 0
-        dropped_tail = 0
+        before_window = 0
+        after_window = 0
+        has_timestamp_before_window = False
         if window_start is not None and window_end is not None:
             parsed = [(line, _parse_simlog_timestamp(line)) for line in raw_lines]
             if any(ts is not None for _, ts in parsed):
@@ -718,6 +722,7 @@ def dump_slow_wait_simulator_log(notes: list[str]) -> None:
                     if ts is not None:
                         if ts < window_start:
                             state = 'before'
+                            has_timestamp_before_window = True
                         elif ts > window_end:
                             state = 'after'
                         else:
@@ -725,24 +730,31 @@ def dump_slow_wait_simulator_log(notes: list[str]) -> None:
                     if state == 'in':
                         in_window_lines.append(line)
                     elif state == 'before':
-                        dropped_head += 1
+                        before_window += 1
                     else:
-                        dropped_tail += 1
+                        after_window += 1
             else:
                 in_window_lines = raw_lines
         else:
             in_window_lines = raw_lines
-        outside_window = dropped_head + dropped_tail
+        outside_window = before_window + after_window
+        possible_timezone_mismatch = (
+            window_start is not None and not in_window_lines and outside_window > 0
+        )
+        window_start_may_be_lost = (
+            window_start is not None and dropped_bytes > 0 and not has_timestamp_before_window
+        )
+        candidate_lines = raw_lines if possible_timezone_mismatch else in_window_lines
 
-        if len(in_window_lines) > SLOW_WAIT_LOG_MAX_LINES:
-            dropped_middle = len(in_window_lines) - SLOW_WAIT_LOG_MAX_LINES
+        if len(candidate_lines) > SLOW_WAIT_LOG_MAX_LINES:
+            over_cap = len(candidate_lines) - SLOW_WAIT_LOG_MAX_LINES
             kept_lines = (
-                in_window_lines[:SLOW_WAIT_LOG_HEAD_LINES]
-                + in_window_lines[-SLOW_WAIT_LOG_TAIL_LINES:]
+                candidate_lines[:SLOW_WAIT_LOG_HEAD_LINES]
+                + candidate_lines[-SLOW_WAIT_LOG_TAIL_LINES:]
             )
         else:
-            dropped_middle = 0
-            kept_lines = in_window_lines
+            over_cap = 0
+            kept_lines = candidate_lines
 
         if window_start is not None and window_end is not None:
             window_range = (
@@ -752,15 +764,21 @@ def dump_slow_wait_simulator_log(notes: list[str]) -> None:
         else:
             window_range = 'unfiltered'
 
+        extra_flags = ''
+        if possible_timezone_mismatch:
+            extra_flags += ' in_window=0 possible_timezone_mismatch'
+        if window_start_may_be_lost:
+            extra_flags += ' window_start_may_be_lost=true'
+
         stop_token = f'slow-wait-simlog-{secrets.token_hex(16)}'
         print('::group::iOS simulator log during a slow-wait (best effort)', flush=True)
         print(f'::stop-commands::{stop_token}', flush=True)
         try:
             print(
                 f'  window=--last {window_minutes}m range={window_range} '
-                f'dropped_bytes={dropped_bytes} dropped_head={dropped_head} '
-                f'dropped_middle={dropped_middle} dropped_tail={dropped_tail} '
-                f'outside_window={outside_window} '
+                f'dropped_bytes={dropped_bytes} before_window={before_window} '
+                f'after_window={after_window} outside_window={outside_window} '
+                f'over_cap={over_cap}{extra_flags} '
                 f'predicate={SLOW_WAIT_LOG_PREDICATE}',
                 flush=True,
             )

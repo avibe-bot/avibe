@@ -2594,7 +2594,7 @@ def test_slow_wait_notice_runs_one_simulator_log_read_with_exact_args_and_saniti
     assert '--last 8m' in body[0]
     assert 'range=2026-12-03T21:50:27.739Z..2026-12-03T21:58:32.039Z' in body[0]
     assert (
-        'dropped_bytes=0 dropped_head=0 dropped_middle=0 dropped_tail=0 outside_window=0'
+        'dropped_bytes=0 before_window=0 after_window=0 outside_window=0 over_cap=0'
         in body[0]
     )
     assert EXPECTED_SIMLOG_PREDICATE in body[0]
@@ -2651,7 +2651,7 @@ def test_slow_wait_simulator_log_keeps_head_and_tail_in_window_and_caps_line_len
     end = lines.index('::endgroup::')
     header, *log_lines = lines[start + 2:end - 1]
     assert (
-        'dropped_bytes=0 dropped_head=0 dropped_middle=300 dropped_tail=0 outside_window=0'
+        'dropped_bytes=0 before_window=0 after_window=0 outside_window=0 over_cap=300'
         in header
     )
     assert len(log_lines) == 400
@@ -2738,7 +2738,7 @@ def test_slow_wait_simulator_log_filters_to_stall_window_and_keeps_continuations
     end = lines.index('::endgroup::')
     header, *log_lines = lines[start + 2:end - 1]
     assert 'range=2026-12-03T21:50:27.739Z..2026-12-03T21:58:32.039Z' in header
-    assert 'dropped_head=4 dropped_middle=0 dropped_tail=2 outside_window=6' in header
+    assert 'before_window=4 after_window=2 outside_window=6 over_cap=0' in header
     assert log_lines == [
         '  2026-12-03 21:50:28.000 Df ScreenTimeSettingsAgent[2] in-window-start',
         '    in-window-continuation',
@@ -2773,7 +2773,7 @@ def test_slow_wait_simulator_log_filters_to_stall_window_and_keeps_continuations
     end = lines.index('::endgroup::')
     header, *log_lines = lines[start + 2:end - 1]
     assert 'range=2026-12-04T05:29:09.852Z..2026-12-04T05:36:43.852Z' in header
-    assert 'dropped_head=1 dropped_middle=0 dropped_tail=1 outside_window=2' in header
+    assert 'before_window=1 after_window=1 outside_window=2 over_cap=0' in header
     assert log_lines == [
         '  2026-12-04 05:31:10.000 Df ScreenTimeSettingsAgent[2] stall-start',
         '  2026-12-04 05:35:43.852 Df Avibe[3] stall-end',
@@ -2813,13 +2813,144 @@ def test_slow_wait_simulator_log_keeps_early_stall_window_before_1800_post_run_n
     end = lines.index('::endgroup::')
     header, *log_lines = lines[start + 2:end - 1]
     assert (
-        'dropped_bytes=0 dropped_head=0 dropped_middle=0 dropped_tail=1800 outside_window=1800'
+        'dropped_bytes=0 before_window=0 after_window=1800 outside_window=1800 over_cap=0'
         in header
     )
     assert len(log_lines) == 20
     assert log_lines[0].endswith('stall-event-00')
     assert log_lines[-1].endswith('stall-event-19')
     assert all('NO POLICIES APPLY' not in line for line in log_lines)
+
+
+def test_slow_wait_simulator_log_handles_extreme_year_overflow_without_raising(monkeypatch, capsys):
+    monkeypatch.setenv('SIMULATOR_ID', 'toy-device')
+    monkeypatch.setattr(
+        subprocess, 'run',
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=b'', stderr=b''),
+    )
+    real_popen = subprocess.Popen
+    recorded_cmds = []
+
+    def fake_popen(cmd, **kwargs):
+        recorded_cmds.append(cmd)
+        payload = (
+            '0001-01-01 00:00:00.000+0500 Df dasd[1] extreme-underflow-offset\n'
+            '9999-12-31 23:59:59.000-0500 Df dasd[1] extreme-overflow-offset\n'
+            '2026-12-03 21:55:00.000 Df Avibe[2] ordinary-line\n'
+        )
+        return real_popen(
+            [sys.executable, '-c', f'import sys; sys.stdout.write({payload!r})'],
+            stdout=kwargs.get('stdout'), stderr=kwargs.get('stderr'),
+        )
+
+    monkeypatch.setattr(subprocess, 'Popen', fake_popen)
+
+    for extreme_note in (
+        '[popup-test] slow-wait ended: clocks at 0001-01-01T00:01:00Z, 10.0 s into the wait',
+        '[popup-test] slow-wait ended: clocks at 9999-12-31T23:59:30Z, 10.0 s into the wait',
+    ):
+        recorded_cmds.clear()
+        gate.dump_slow_wait_simulator_log([extreme_note])
+        assert recorded_cmds[-1][6:8] == ['--last', '30m']
+        lines = capsys.readouterr().out.splitlines()
+        start = lines.index('::group::iOS simulator log during a slow-wait (best effort)')
+        end = lines.index('::endgroup::')
+        header, *log_lines = lines[start + 2:end - 1]
+        assert 'range=unfiltered' in header
+        assert len(log_lines) == 3
+
+    # Extreme-year timestamp inside log stream during a normal window does not raise.
+    _freeze_utc(monkeypatch, datetime(2026, 12, 3, 21, 58, 0, tzinfo=timezone.utc))
+    gate.dump_slow_wait_simulator_log([REAL_SLOW_WAIT_ENDED])
+    lines = capsys.readouterr().out.splitlines()
+    start = lines.index('::group::iOS simulator log during a slow-wait (best effort)')
+    end = lines.index('::endgroup::')
+    header, *log_lines = lines[start + 2:end - 1]
+    assert 'before_window=2 after_window=0 outside_window=2 over_cap=0' in header
+    assert log_lines == ['  2026-12-03 21:55:00.000 Df Avibe[2] ordinary-line']
+
+
+def test_slow_wait_simulator_log_falls_back_to_unfiltered_tail_on_possible_timezone_mismatch(
+    monkeypatch, capsys,
+):
+    monkeypatch.setenv('SIMULATOR_ID', 'toy-device')
+    monkeypatch.setattr(
+        subprocess, 'run',
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=b'', stderr=b''),
+    )
+    _freeze_utc(monkeypatch, datetime(2026, 12, 3, 21, 58, 0, tzinfo=timezone.utc))
+    real_popen = subprocess.Popen
+
+    # All 500 lines are shifted -8 hours (e.g. local Pacific time vs UTC window) -> 0 in-window.
+    def popen_shifted_tz(cmd, **kwargs):
+        script = (
+            'for i in range(500):\n'
+            '    print(f"2026-12-03 13:55:00.{i:03d} Df ScreenTimeSettingsAgent[1] shifted-{i:03d}")\n'
+        )
+        return real_popen([sys.executable, '-c', script], stdout=kwargs.get('stdout'), stderr=kwargs.get('stderr'))
+
+    monkeypatch.setattr(subprocess, 'Popen', popen_shifted_tz)
+    gate.dump_slow_wait_simulator_log([REAL_SLOW_WAIT_ENDED])
+    lines = capsys.readouterr().out.splitlines()
+    start = lines.index('::group::iOS simulator log during a slow-wait (best effort)')
+    end = lines.index('::endgroup::')
+    header, *log_lines = lines[start + 2:end - 1]
+    assert 'before_window=500 after_window=0 outside_window=500 over_cap=100' in header
+    assert 'in_window=0 possible_timezone_mismatch' in header
+    assert len(log_lines) == 400
+    assert log_lines[0].endswith('shifted-000')
+    assert log_lines[149].endswith('shifted-149')
+    assert log_lines[150].endswith('shifted-250')
+    assert log_lines[-1].endswith('shifted-499')
+
+
+def test_slow_wait_simulator_log_flags_window_start_may_be_lost_when_byte_buffer_drops_head(
+    monkeypatch, capsys,
+):
+    monkeypatch.setenv('SIMULATOR_ID', 'toy-device')
+    monkeypatch.setattr(
+        subprocess, 'run',
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=b'', stderr=b''),
+    )
+    _freeze_utc(monkeypatch, datetime(2026, 12, 3, 21, 58, 0, tzinfo=timezone.utc))
+    real_popen = subprocess.Popen
+
+    # 1. > 2 MB stream where all surviving timestamps are >= window_start -> flag set.
+    def popen_lost_start(cmd, **kwargs):
+        script = (
+            'import sys\n'
+            'sys.stdout.write("2026-12-03 21:50:00.000 Df DROPPED-PRE-WINDOW\\n")\n'
+            'sys.stdout.write(("2026-12-03 21:55:00.000 Df " + "A" * 996 + "\\n") * 2200)\n'
+        )
+        return real_popen([sys.executable, '-c', script], stdout=kwargs.get('stdout'), stderr=kwargs.get('stderr'))
+
+    monkeypatch.setattr(subprocess, 'Popen', popen_lost_start)
+    gate.dump_slow_wait_simulator_log([REAL_SLOW_WAIT_ENDED])
+    lines = capsys.readouterr().out.splitlines()
+    start = lines.index('::group::iOS simulator log during a slow-wait (best effort)')
+    end = lines.index('::endgroup::')
+    header = lines[start + 2]
+    assert 'window_start_may_be_lost=true' in header
+
+    # 2. > 2 MB stream where a pre-window timestamp still survives in the tail buffer -> flag NOT set.
+    def popen_start_intact(cmd, **kwargs):
+        script = (
+            'import sys\n'
+            'sys.stdout.write(("2026-12-03 21:40:00.000 Df " + "B" * 996 + "\\n") * 1500)\n'
+            'sys.stdout.write("2026-12-03 21:50:00.000 Df SURVIVING-PRE-WINDOW\\n")\n'
+            'sys.stdout.write(("2026-12-03 21:55:00.000 Df " + "C" * 996 + "\\n") * 1000)\n'
+        )
+        return real_popen([sys.executable, '-c', script], stdout=kwargs.get('stdout'), stderr=kwargs.get('stderr'))
+
+    monkeypatch.setattr(subprocess, 'Popen', popen_start_intact)
+    gate.dump_slow_wait_simulator_log([REAL_SLOW_WAIT_ENDED])
+    lines = capsys.readouterr().out.splitlines()
+    start = lines.index('::group::iOS simulator log during a slow-wait (best effort)')
+    end = lines.index('::endgroup::')
+    header = lines[start + 2]
+    match = re.search(r'dropped_bytes=(\d+)', header)
+    assert match and int(match.group(1)) > 0
+    assert 'window_start_may_be_lost' not in header
 
 
 @pytest.mark.parametrize('failure', ['timeout', 'nonzero', 'empty', 'exception'])
