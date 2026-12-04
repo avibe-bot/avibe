@@ -12,49 +12,49 @@
     {
       "platform": "darwin-arm64",
       "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.12-3/CLIProxyAPI_8.1.12_darwin_aarch64.tar.gz",
-      "size_bytes": 49980307,
-      "sha256": "344b6ce4ccb04dd4cd3bf1b4ffca8db5b1e4f668483a44b84ceaba78c232417e",
-      "binary_sha256": "528a898af35887b8d0ad253cd82a6ea855a45e5a1620b313a8cc9da1b3afa0a5",
+      "size_bytes": 49979856,
+      "sha256": "b4b4c5c48e9fc1d4995b4a89946d4d975e90dd5fdd80ecff4fa67ad38449a0ca",
+      "binary_sha256": "00289dec7e0db39fe886c5a30021cce44e09d46326049b6efb70fb87b52450aa",
       "bin_path": "cli-proxy-api"
     },
     {
       "platform": "darwin-x64",
       "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.12-3/CLIProxyAPI_8.1.12_darwin_amd64.tar.gz",
-      "size_bytes": 53140050,
-      "sha256": "0f596524c9eaacea668b6f93ebb0fd35f701023b743105ea49ca266f210b581a",
-      "binary_sha256": "0075bddec4494b2f5e47e6122dcea7cd46f750809a4daec2cda8ca7def1ad0d3",
+      "size_bytes": 53143818,
+      "sha256": "03b86a5b30b97676e19a4baca0998f65b617c09aaf719e90f7f3ee345684f9e2",
+      "binary_sha256": "c431b7de4232b792ccd4f26e7a729eecb0a7e047a30d370c26e292519a026f29",
       "bin_path": "cli-proxy-api"
     },
     {
       "platform": "linux-amd64",
       "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.12-3/CLIProxyAPI_8.1.12_linux_amd64.tar.gz",
-      "size_bytes": 50777947,
-      "sha256": "d4fa9d60098714f45aff85588cf2479f9c589820ea98550b1e704edfd62759da",
-      "binary_sha256": "52803d1e73f52f2d2257e8c6e54757ad280bf2c80fd7be7e2db5f082b6cfb5e4",
+      "size_bytes": 50777950,
+      "sha256": "87e771f31856c8b7af7b1de40417fd60fa961abec9d304056806160a6b6d7000",
+      "binary_sha256": "c0397edd55469baa2023a3962a068eb3b97bc716090a45f8dd0315112b5a093c",
       "bin_path": "cli-proxy-api"
     },
     {
       "platform": "linux-arm64",
       "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.12-3/CLIProxyAPI_8.1.12_linux_aarch64.tar.gz",
-      "size_bytes": 46530895,
-      "sha256": "2f7acda4f0f13098899e7f759746e0745117d2add933a068da47021ff7759197",
-      "binary_sha256": "f3889011e6b09935323d812cd097cc41e1dc3ab5bd73a56227f0ec9eea8c282b",
+      "size_bytes": 46532088,
+      "sha256": "c7492684704f91a8344fa7d364b652bf812f5df9dc50d0a6d975b9b519e68779",
+      "binary_sha256": "b31e299a9ca85a822e1aeb7ee71410806d2fb710d65daf305c7039ba22e74912",
       "bin_path": "cli-proxy-api"
     },
     {
       "platform": "windows-amd64",
       "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.12-3/CLIProxyAPI_8.1.12_windows_amd64.tar.gz",
-      "size_bytes": 51389184,
-      "sha256": "247afe7ec05b4f3fef8967b55047e0a4d629250bf3a8387c6444e07e5527cf99",
-      "binary_sha256": "170f0634627976f319cfdc43438443eb10b1fe9979fa20f27de5bcf46a1be508",
+      "size_bytes": 51390560,
+      "sha256": "c12f132e8496c611d7516c2481e5fdabba1e33d200831885c592d325a12e126b",
+      "binary_sha256": "f47455f723f73ffe02d0f2a53866e7ff1961820cca290f7c3d3114f50d870e36",
       "bin_path": "cli-proxy-api.exe"
     },
     {
       "platform": "windows-arm64",
       "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.12-3/CLIProxyAPI_8.1.12_windows_aarch64.tar.gz",
-      "size_bytes": 46815088,
-      "sha256": "d13cf79c68bfc170fba68384547e509933ad094232f1c3d3c4a42a018d1832d8",
-      "binary_sha256": "b8db6393017623a849d6246be87607aff569a12586f4eaf45026829f183888db",
+      "size_bytes": 46816022,
+      "sha256": "2d6a06972edc5a717ea4d2ef7a608c85ed3859bbf17e84524fb80668d7dbf240",
+      "binary_sha256": "6291869e6a73bbd475cd184f21981d36bff083051e6deccae21b6530ca02f14f",
       "bin_path": "cli-proxy-api.exe"
     }
   ],
@@ -103,7 +103,7 @@
       },
       {
         "path": "patches/model-hub-cpa-v8.1.12/native-provider-boundary-v2.patch",
-        "sha256": "05c4b2ccc9949d3137dcb8b22005f66edd0bc60d73ec6111bcc2613150d9ef90"
+        "sha256": "d279d9656d70f066297f225bb3339dd0973b4e9bf0d2412acaa6f95e500e35f1"
       }
     ],
     "source_date_epoch": 0
