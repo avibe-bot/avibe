@@ -1013,8 +1013,6 @@ fi
         "curl",
         r'''
 case "$*" in
-    *' https://github.com/anomalyco/opencode/releases/latest')
-        printf 'https://github.com/anomalyco/opencode/releases/tag/v1.99.0' ;;
     *' https://opencode.ai/install')
         [ "$TEST_FAIL_STAGE" != opencode-download ] || exit 23
         cat <<'INSTALLER'
@@ -1088,8 +1086,8 @@ def test_build_base_executes_backend_heredoc_and_post_bootstrap(tmp_path: Path, 
     # #2235: a freshly launched container has no network until first boot finishes.
     assert events[:3] == [f"cloud-init|{outer_home}", "cloud-init status --wait", f"apt-get|{outer_home}"]
     assert events[events.index(f"sudo|{outer_home}") + 1:] == [
-        # OpenCode: the release redirect names the version, then the installer downloads it.
-        f"npm|{service_home}", f"curl|{service_home}", f"curl|{service_home}",
+        # OpenCode installs the pinned 1.x version directly through opencode.ai/install.
+        f"npm|{service_home}", f"curl|{service_home}",
         f"claude|{service_home}", f"codex|{service_home}", f"opencode|{service_home}",
         f"curl|{outer_home}", f"askill|{outer_home}", f"node|{outer_home}", f"npm|{outer_home}",
         f"cloud-init|{outer_home}", "cloud-init clean --logs",
@@ -6626,25 +6624,31 @@ def test_restart_waits_for_service_and_status_running() -> None:
     assert "'\"state\":\"running\"'" in joined
 
 
-# opencode.ai/install as released: without --version it asks the unauthenticated
-# GitHub REST API for the latest tag, and stops when that answer has none.
+# opencode.ai/install as released: it only installs OpenCode 1.x (refusing 2+
+# with "not an OpenCode 1 release"), and without --version it may fall back to
+# the unauthenticated GitHub REST API.
 _OPENCODE_INSTALLER = r"""
 version=""
 while [ $# -gt 0 ]; do
   case "$1" in --version) version="$2"; shift 2 ;; *) shift ;; esac
 done
+version="${version#v}"
+if [[ "$version" =~ ^([0-9]+)\. ]] && [ "${BASH_REMATCH[1]}" -ge 2 ]; then
+  echo "Error: OpenCode ${version} is not an OpenCode 1 release, so this installer can't install it." >&2
+  exit 1
+fi
 if [ -z "$version" ]; then
   version=$(curl -s https://api.github.com/repos/anomalyco/opencode/releases/latest | sed -n 's/.*"tag_name": *"v\([^"]*\)".*/\1/p')
   [ -n "$version" ] || { echo "Failed to fetch version information"; exit 1; }
 fi
 echo "$version" > "$INSTALLED"
 """
-# GitHub as a shared egress address sees it once its REST budget is spent: the
-# API refuses, while the release page still redirects to the latest tag.
+# GitHub as a shared egress address sees it once its REST budget is spent and
+# upstream /releases/latest has moved to OpenCode 2.x.
 _RATE_LIMITED_CURL = r"""#!/bin/sh
 case "$*" in
   *api.github.com*) echo '{"message":"API rate limit exceeded"}' ;;
-  *releases/latest*) echo "https://github.com/anomalyco/opencode/releases/tag/v1.99.0" ;;
+  *releases/latest*) echo "https://github.com/anomalyco/opencode/releases/tag/v2.4.4" ;;
   *opencode.ai/install*) cat "$INSTALLER" ;;
   *) exit 22 ;;
 esac
@@ -6693,9 +6697,9 @@ def _generated_opencode_install(source: str) -> str:
 
 @pytest.mark.parametrize("source", ["build-base", "legacy-migration"])
 def test_opencode_installs_when_the_github_rest_api_is_rate_limited(tmp_path: Path, source: str) -> None:
-    # A fresh regression instance failed `up` with "Failed to fetch version
-    # information" whenever the shared address had spent its unauthenticated
-    # GitHub REST budget, which the installer uses to resolve "latest".
+    # A fresh regression instance must install the pinned OpenCode 1.x release
+    # even when the GitHub REST API is rate-limited and /releases/latest points
+    # to OpenCode 2.x (which opencode.ai/install refuses).
     steps = _generated_opencode_install(source)
     assert steps
     fake_bin = tmp_path / "bin"
@@ -6718,5 +6722,29 @@ def test_opencode_installs_when_the_github_rest_api_is_rate_limited(tmp_path: Pa
     result = subprocess.run(["bash", "-euo", "pipefail", "-c", steps], env=env, capture_output=True, text=True)
 
     assert result.returncode == 0, result.stdout + result.stderr
-    # The installer got the latest tag from the release redirect, not the API.
-    assert installed.read_text(encoding="utf-8").strip() == "1.99.0"
+    assert installed.read_text(encoding="utf-8").strip() == incus_regression.REGRESSION_OPENCODE_VERSION
+
+
+@pytest.mark.parametrize("bad_version", ["2.4.4", "v2.0.0", "0.9.1", "latest", "", "1.19"])
+def test_build_opencode_install_sh_rejects_unsupported_versions(bad_version: str) -> None:
+    with pytest.raises(ValueError, match="only supports OpenCode 1.x"):
+        incus_regression.build_opencode_install_sh(bad_version)
+
+
+def test_build_opencode_install_sh_reports_clear_error_on_installer_failure(tmp_path: Path) -> None:
+    steps = f"opencode_home={shlex.quote(str(tmp_path))}\n{incus_regression.build_opencode_install_sh('v1.19.6')}"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    curl = fake_bin / "curl"
+    curl.write_text("#!/bin/sh\nprintf 'exit 7\\n'\n", encoding="utf-8")
+    curl.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+        "HOME": str(tmp_path),
+    }
+
+    result = subprocess.run(["bash", "-euo", "pipefail", "-c", steps], env=env, capture_output=True, text=True)
+
+    assert result.returncode == 7
+    assert "Failed to install OpenCode 1.19.6 via https://opencode.ai/install (exit 7)" in result.stderr

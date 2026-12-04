@@ -51,20 +51,37 @@ SERVICE_HOME = f"/home/{SERVICE_USER}"
 AVIBE_HOME = f"{SERVICE_HOME}/.avibe"
 LEGACY_HOME = f"{SERVICE_HOME}/.vibe_remote"
 SOURCE_DIR = "/opt/avibe/source"
-# OpenCode's installer resolves "latest" through the unauthenticated GitHub REST
-# API, whose hourly budget a shared egress address exhausts; it then stops with
-# "Failed to fetch version information". The release page's redirect names the
-# same latest tag without that budget, and an explicit --version makes the
-# installer download straight from the release. One line, so it can sit inside
+# Avibe's OpenCode installer (https://opencode.ai/install) and desktop npm
+# backend (opencode-ai) target OpenCode 1.x; the upstream installer refuses
+# OpenCode 2+ versions ("not an OpenCode 1 release"), and GitHub's
+# /releases/latest now redirects to 2.x. Pinning a verified 1.x release avoids
+# both the unauthenticated GitHub REST API rate limit and upstream major bumps
+# while keeping fresh environments deterministic. One line, so it can sit inside
 # the dedented scripts below, including a quoted heredoc.
-OPENCODE_INSTALL_SH = (
-    "opencode_release=$(curl -fsSIL --retry 3 --retry-delay 2 --retry-all-errors -o /dev/null "
-    "-w '%{url_effective}' https://github.com/anomalyco/opencode/releases/latest); "
-    'case "$opencode_release" in */releases/tag/v?*) opencode_version=${opencode_release##*/releases/tag/v} ;; '
-    '*) echo "Could not resolve the latest OpenCode release" >&2; exit 1 ;; esac; '
-    "curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors https://opencode.ai/install "
-    '| HOME="$opencode_home" bash -s -- --no-modify-path --version "$opencode_version"'
-)
+REGRESSION_OPENCODE_MAJOR = 1
+REGRESSION_OPENCODE_VERSION = "1.19.6"
+
+
+def build_opencode_install_sh(version: str = REGRESSION_OPENCODE_VERSION) -> str:
+    """Return a one-line shell snippet that installs a supported OpenCode 1.x release."""
+    normalized = version.strip().removeprefix("v")
+    if not re.fullmatch(rf"{REGRESSION_OPENCODE_MAJOR}\.[0-9]+\.[0-9]+", normalized):
+        raise ValueError(
+            f"Unsupported OpenCode version {version!r}: "
+            f"https://opencode.ai/install only supports OpenCode {REGRESSION_OPENCODE_MAJOR}.x"
+        )
+    quoted_version = shlex.quote(normalized)
+    return (
+        f"opencode_version={quoted_version}; "
+        "curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors https://opencode.ai/install "
+        '| HOME="$opencode_home" bash -s -- --no-modify-path --version "$opencode_version" '
+        "|| { rc=$?; "
+        'echo "Failed to install OpenCode ${opencode_version} via https://opencode.ai/install (exit ${rc})" >&2; '
+        'exit "$rc"; }'
+    )
+
+
+OPENCODE_INSTALL_SH = build_opencode_install_sh()
 # The regression base installs Node from NodeSource's rolling 22.x channel,
 # which can lag an upstream security release; refuse to publish a base whose
 # Node is older than the patched floor.
@@ -2052,7 +2069,10 @@ def migrate_legacy_backend_runtimes(runner: Runner, target: RegressionTarget, *,
                         echo "Migrating legacy OpenCode into {SERVICE_HOME}/.opencode"
                         opencode_home={shlex.quote(SERVICE_HOME)}
                         {OPENCODE_INSTALL_SH}
-                        test -x "{SERVICE_HOME}/.opencode/bin/opencode"
+                        if [ ! -x "{SERVICE_HOME}/.opencode/bin/opencode" ]; then
+                            echo "OpenCode installer did not produce {SERVICE_HOME}/.opencode/bin/opencode" >&2
+                            exit 1
+                        fi
                         ln -sfn "{SERVICE_HOME}/.opencode/bin/opencode" "$user_bin/opencode"
                     fi
                 fi
