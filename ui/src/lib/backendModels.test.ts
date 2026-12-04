@@ -3,7 +3,16 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { blankBackendModel, candidateBackendModel } from '../components/settings/models/backendCatalog';
 import type { AgentSupply, BackendModel } from '../components/settings/models/types';
 import { ApiError, type ApiContextType } from '../context/ApiContext';
-import { fetchBackendModels, loadBackendModelsWithRefresh, modelOptionLabel, supersedesHubAnswer } from './backendModels';
+import {
+  directTrialCatalogModels,
+  fetchBackendFastModels,
+  fetchBackendModelLabels,
+  fetchBackendModels,
+  loadBackendModelsWithRefresh,
+  modelOptionLabel,
+  readHubBackendModels,
+  supersedesHubAnswer,
+} from './backendModels';
 import { resolveEffortOptions } from './effortOptions';
 
 /** No Model Hub record to read, which is what every pre-Hub server, unreadable
@@ -515,5 +524,130 @@ describe('loadBackendModelsWithRefresh', () => {
     expect(readModelHubAgentCatalogForModelPicker).toHaveBeenCalledOnce();
 
     cancel();
+  });
+});
+
+describe('direct assistant_trial catalog', () => {
+  it('consumes a direct assistant_trial catalog with labels and per-model efforts without Hub or native probes', async () => {
+    const claudeModels = vi.fn();
+    const readOpencodeOptionsForModelPicker = vi.fn();
+    const trialAgent = {
+      backend: 'acp_kimi',
+      mode: 'direct' as const,
+      source: 'assistant_trial',
+      catalog_models: [
+        {
+          id: 'kimi-k2',
+          display_name: 'Kimi K2',
+          reasoning_efforts: ['low', 'high'],
+          routeable: true,
+        },
+        {
+          id: 'kimi-fast',
+          display_name: 'Kimi Fast',
+          reasoning_efforts: [],
+          routeable: true,
+        },
+        {
+          id: 'constructor',
+          display_name: 'Constructor Safe',
+          reasoning_efforts: ['medium'],
+          routeable: true,
+        },
+        {
+          id: 'kimi-unrouteable',
+          display_name: 'Hidden',
+          reasoning_efforts: ['high'],
+          routeable: false,
+        },
+      ],
+    };
+    const api = {
+      readModelHubAgentCatalogForModelPicker: vi.fn().mockResolvedValue(trialAgent),
+      claudeModels,
+      readOpencodeOptionsForModelPicker,
+    } as unknown as ApiContextType;
+
+    const result = await fetchBackendModels(api, 'acp_kimi');
+
+    expect(result.models).toEqual(['kimi-k2', 'kimi-fast', 'constructor']);
+    expect(result.catalogSource).toBe('assistant_trial');
+    expect(result.effortMenus).toBeUndefined();
+    expect(result.fastModels).toBeUndefined();
+    expect(result.fastUnconfirmed).toBeUndefined();
+    expect(result.hubUnread).toBeUndefined();
+    expect(modelOptionLabel('kimi-k2', result.modelLabels)).toBe('Kimi K2');
+    expect(modelOptionLabel('constructor', result.modelLabels)).toBe('Constructor Safe');
+    expect(modelOptionLabel('toString', result.modelLabels)).toBe('toString');
+    expect(resolveEffortOptions('acp_kimi', 'kimi-k2', result.reasoningOptions)).toEqual(['low', 'high']);
+    expect(resolveEffortOptions('acp_kimi', 'kimi-fast', result.reasoningOptions)).toEqual([]);
+    expect(resolveEffortOptions('acp_kimi', null, result.reasoningOptions)).toEqual([]);
+    expect(claudeModels).not.toHaveBeenCalled();
+    expect(readOpencodeOptionsForModelPicker).not.toHaveBeenCalled();
+
+    // Closed pickers read persisted display labels; Hub-only and fast-tier reads ignore direct trial catalogs.
+    await expect(fetchBackendModelLabels(api, 'acp_kimi')).resolves.toEqual({
+      'kimi-k2': 'Kimi K2',
+      'kimi-fast': 'Kimi Fast',
+      constructor: 'Constructor Safe',
+    });
+    await expect(fetchBackendFastModels(api, 'acp_kimi')).resolves.toEqual({ offered: [], unconfirmed: [] });
+    await expect(readHubBackendModels(api, 'acp_kimi')).resolves.toBeNull();
+  });
+
+  it('treats an empty direct assistant_trial catalog as authoritative with no models or efforts', async () => {
+    const api = {
+      readModelHubAgentCatalogForModelPicker: vi.fn().mockResolvedValue({
+        backend: 'acp_goose',
+        mode: 'direct' as const,
+        source: 'assistant_trial',
+        catalog_models: [],
+      }),
+    } as unknown as ApiContextType;
+
+    const result = await fetchBackendModels(api, 'acp_goose');
+
+    expect(result.models).toEqual([]);
+    expect(result.catalogSource).toBe('assistant_trial');
+    expect(result.effortMenus).toBeUndefined();
+    expect(result.hubUnread).toBeUndefined();
+    expect(resolveEffortOptions('acp_goose', null, result.reasoningOptions)).toEqual([]);
+    await expect(fetchBackendModelLabels(api, 'acp_goose')).resolves.toEqual({});
+  });
+
+  it('ignores non-trial direct replies and backend mismatches', () => {
+    expect(
+      directTrialCatalogModels(
+        {
+          backend: 'acp_kimi',
+          mode: 'direct',
+          source: 'other',
+          catalog_models: [{ id: 'x', display_name: 'X', reasoning_efforts: [], routeable: true }],
+        },
+        'acp_kimi',
+      ),
+    ).toBeNull();
+    expect(
+      directTrialCatalogModels(
+        {
+          backend: 'acp_other',
+          mode: 'direct',
+          source: 'assistant_trial',
+          catalog_models: [{ id: 'x', display_name: 'X', reasoning_efforts: [], routeable: true }],
+        },
+        'acp_kimi',
+      ),
+    ).toBeNull();
+    expect(
+      directTrialCatalogModels(
+        {
+          backend: 'acp_kimi',
+          mode: 'direct',
+          source: 'assistant_trial',
+          catalog_models: null,
+        },
+        'acp_kimi',
+      ),
+    ).toBeNull();
   });
 });
