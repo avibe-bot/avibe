@@ -417,7 +417,7 @@ release.** Cross-request inbox "approve all pending" is cut — with selector
 batching in place it has no remaining need.
 
 **Approver-chosen grant duration.** The card's fixed "Duration" line becomes a
-control directly above the approve button: **One-time / 5 min / 15 min**,
+control directly above the approve button: **One-time / 5 min / 30 min / 1 hour**,
 defaulting to the approver's remembered last choice (persisted daemon-side in
 vault settings when an approval completes, never when contexts are issued;
 first-ever default 5 min). One-time means the agent may
@@ -520,7 +520,7 @@ preference, not a sandbox-enforced policy.
 
 Unchanged: 30-min pending-request TTL, 120-s challenge TTL (internal). The
 per-selector grant-TTL defaults are **replaced** by the approver-chosen
-One-time / 5 min / 15 min control (§7.1).
+One-time / 5 min / 30 min / 1 hour control (§7.1).
 
 **Grant TTL ≠ plaintext lifetime** (product copy must say this): during the
 grant window the only cached materials are per-secret DEKs inside the resident
@@ -585,7 +585,7 @@ same as the #845/#846 pattern.
    protected members of the selector) is a **MUST this release**; cross-request
    inbox "approve all" is cut as unnecessary once selector batching exists.
    Grant duration becomes an approver-chosen control on the card: One-time /
-   5 min / 15 min, remembered last choice (§7.1).
+   5 min / 30 min / 1 hour, remembered last choice (§7.1).
 5. **Per-secret strictness** — not built; global Strict covers the need.
 6. **Creation** — parent-form-only for both static and keypair; single path,
    no per-creation choices; keypair import cut; anti-phishing mark deferred

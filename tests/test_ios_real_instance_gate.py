@@ -246,3 +246,164 @@ def test_flip_and_verify_fail_unless_exactly_one_declaration(tmp_path):
         assert flip.returncode != 0, name
         assert "Expected exactly one shipsV1 declaration" in flip.stderr, name
         assert not after.startswith("0:"), name
+
+
+def _extract_shape_check_script() -> str:
+    run_script = _step_run("Run RealInstanceGateUITests")
+    match = re.search(r"<<'SHAPE_PY'\n(.*?)\nSHAPE_PY\n", run_script + "\n", re.S)
+    assert match, "Expected SHAPE_PY credential shape check in Run RealInstanceGateUITests"
+    return match.group(1)
+
+
+def _run_shape_check(email: str, password: str) -> subprocess.CompletedProcess:
+    script = _extract_shape_check_script()
+    return subprocess.run(
+        [sys.executable, "-"],
+        input=script,
+        env={
+            "TEST_RUNNER_GATE_EMAIL": email,
+            "TEST_RUNNER_GATE_PASSWORD": password,
+        },
+        capture_output=True,
+        text=True,
+    )
+
+
+ALLOWED_SECRET_SHELL_LINE = (
+    'if [ -z "${TEST_RUNNER_GATE_EMAIL:-}" ] || [ -z "${TEST_RUNNER_GATE_PASSWORD:-}" ]; then'
+)
+SECRET_ENV_NAMES = ("TEST_RUNNER_GATE_EMAIL", "TEST_RUNNER_GATE_PASSWORD")
+
+
+def _strip_quoted_python_heredocs(run_script: str) -> list[str]:
+    """Return shell lines outside the two single-quoted python heredocs (`SHAPE_PY`, `PY`)."""
+    shell_lines: list[str] = []
+    in_heredoc: str | None = None
+    for line in run_script.splitlines():
+        stripped = line.strip()
+        if in_heredoc is not None:
+            if stripped == in_heredoc:
+                in_heredoc = None
+            continue
+        shell_lines.append(line)
+        match = re.search(r"<<'(SHAPE_PY|PY)'\s*$", line)
+        if match:
+            in_heredoc = match.group(1)
+    assert in_heredoc is None, f"Unclosed heredoc: {in_heredoc}"
+    return shell_lines
+
+
+def _assert_secret_step_shell_lines_safe(run_script: str) -> None:
+    assert "${{" not in run_script
+    assert "set -x" not in run_script
+    assert "set -o xtrace" not in run_script
+
+    shell_lines = _strip_quoted_python_heredocs(run_script)
+    for line in shell_lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        # Reject unquoted heredocs (which expand shell variables).
+        heredoc = re.search(r"<<-?\s*([^\s]+)", stripped)
+        if heredoc:
+            delim = heredoc.group(1)
+            assert delim.startswith("'") and delim.endswith("'"), (
+                f"Unquoted heredoc in secret step: {stripped!r}"
+            )
+        # Reject environment dump commands.
+        assert not re.search(r"(^|[;&|]\s*)(printenv|env)(\s|$)", stripped), (
+            f"Environment dump forbidden in secret step: {stripped!r}"
+        )
+        # Outside the two quoted python heredocs, only the exact -z non-empty check may name secrets.
+        if any(name in stripped for name in SECRET_ENV_NAMES):
+            assert stripped == ALLOWED_SECRET_SHELL_LINE, (
+                f"Unexpected secret reference in shell line: {stripped!r}"
+            )
+
+
+def test_credential_shape_check_stays_secret_safe_and_diagnoses_inputs():
+    _, wf = _load_workflow()
+    steps = wf["jobs"]["gate"]["steps"]
+    secret_steps = [
+        step
+        for step in steps
+        if any(name in yaml.safe_dump(step) for name in SECRET_NAMES)
+        or "secrets." in yaml.safe_dump(step)
+    ]
+    assert [step["name"] for step in secret_steps] == ["Run RealInstanceGateUITests"]
+
+    run_script = secret_steps[0]["run"]
+    _assert_secret_step_shell_lines_safe(run_script)
+    assert run_script.index("SHAPE_PY") < run_script.index("/usr/bin/xcodebuild")
+
+    # Password readback in Swift must not log exact password length.
+    swift_text = GATE_TEST.read_text(encoding="utf-8")
+    assert "masked_length=" not in swift_text
+    assert "expected=\\(expectedPasswordLength)" not in swift_text
+
+    # Valid email + clean password: exits 0, logs booleans/length classes only.
+    sample_email = "gate-user@example.test"
+    sample_pw = "CorrectHorseBattery99!"
+    ok = _run_shape_check(sample_email, sample_pw)
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    assert (
+        "email_shape: length_class=6-253, one_at=true, dot_after_at=true, "
+        "has_whitespace_or_control=false, had_edge_whitespace=false, "
+        "has_quote_or_angle=false, ascii_only=true"
+    ) in ok.stdout
+    assert "password_shape: length_class=6-253, has_leading_or_trailing_whitespace=false" in ok.stdout
+    assert sample_email not in ok.stdout and sample_email not in ok.stderr
+    assert sample_pw not in ok.stdout and sample_pw not in ok.stderr
+
+    # Edge whitespace/newlines on email are trimmed by loadConfigOrFail, so they inform without failing.
+    email_edge_ws = _run_shape_check(f" {sample_email}\n", sample_pw)
+    assert email_edge_ws.returncode == 0, email_edge_ws.stdout + email_edge_ws.stderr
+    assert "has_whitespace_or_control=false" in email_edge_ws.stdout
+    assert "had_edge_whitespace=true" in email_edge_ws.stdout
+    assert sample_email not in email_edge_ws.stdout and sample_email not in email_edge_ws.stderr
+
+    # Password edge whitespace is flagged (password is not trimmed) without leaking the password.
+    pw_ws_val = "  edge-secret-pw  "
+    pw_ws = _run_shape_check(sample_email, pw_ws_val)
+    assert pw_ws.returncode == 0
+    assert "has_leading_or_trailing_whitespace=true" in pw_ws.stdout
+    assert "edge-secret-pw" not in pw_ws.stdout and "edge-secret-pw" not in pw_ws.stderr
+
+    # Malformed emails fail before xcodebuild with ::error:: naming only failed checks.
+    bad_cases = [
+        ("missing-at.example.test", ["one_at=false", "dot_after_at=false"]),
+        ("two@@example.test", ["one_at=false", "dot_after_at=false"]),
+        ("user@localhost", ["dot_after_at=false"]),
+        ("   \n", ["one_at=false", "dot_after_at=false"]),
+        ("user name@example.test", ["has_whitespace_or_control=true"]),
+        ("user\nname@example.test", ["has_whitespace_or_control=true"]),
+        ("user\x07@example.test", ["has_whitespace_or_control=true"]),
+    ]
+    for bad_email, expected_tokens in bad_cases:
+        res = _run_shape_check(bad_email, sample_pw)
+        assert res.returncode == 1, bad_email
+        assert "::error::" in res.stdout, bad_email
+        for token in expected_tokens:
+            assert token in res.stdout, (bad_email, token, res.stdout)
+        if bad_email.strip():
+            assert bad_email.strip() not in res.stdout and bad_email.strip() not in res.stderr
+        assert sample_pw not in res.stdout and sample_pw not in res.stderr
+
+
+def test_secret_step_guard_rejects_common_shell_leak_patterns():
+    leaky_snippets = [
+        'echo "TEST_RUNNER_GATE_EMAIL=$TEST_RUNNER_GATE_EMAIL" >> "$GITHUB_ENV"',
+        'echo "${TEST_RUNNER_GATE_EMAIL}"',
+        'echo "e=$TEST_RUNNER_GATE_EMAIL"',
+        'echo "pw=$TEST_RUNNER_GATE_PASSWORD" >> "$GITHUB_OUTPUT"',
+        "printenv",
+        "env | sort",
+        "cat <<EOF\n$TEST_RUNNER_GATE_EMAIL\nEOF",
+    ]
+    for snippet in leaky_snippets:
+        script = f"{ALLOWED_SECRET_SHELL_LINE}\n  exit 1\nfi\n{snippet}\n"
+        try:
+            _assert_secret_step_shell_lines_safe(script)
+        except AssertionError:
+            continue
+        raise AssertionError(f"Secret step guard failed to reject leaky snippet: {snippet!r}")

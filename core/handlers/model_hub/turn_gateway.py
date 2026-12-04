@@ -1270,7 +1270,7 @@ class ModelHubTurnGateway:
         if HANDBACK_HEADER in request.headers:
             # Ordinary calls can be routed without a live attribution. A full resend is
             # different: require the exact still-owned Turn after the body read and parse.
-            if (not stream or pin_source_id or payload.get("store") is not False
+            if (not stream or payload.get("store") is not False
                     or not isinstance(payload.get("input"), list)
                     or payload.keys() & {"previous_response_id", "conversation"}
                     or not await self._native.take_handback(

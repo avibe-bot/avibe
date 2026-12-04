@@ -20,6 +20,17 @@ def main() -> None:
             raise PermissionError('release fixture cannot reach other services')
 
     sys.addaudithook(local_only)
+    if action == 'build-paired':
+        from config import paths
+        from storage import migrations
+
+        db = home / 'state/vibe.sqlite'
+        assert paths.get_sqlite_state_path() == db and not db.exists()
+        assert migrations.alembic_dir().resolve() == tree / 'storage/alembic'
+        # Use the released service's entry: it owns the lock, binds the exact
+        # registry, runs the shipped graph and finishes the genuine empty cut.
+        migrations.run_migrations(db, move_empty=True)
+        return
     if action == 'initialize':
         from config import paths
         from storage import importer

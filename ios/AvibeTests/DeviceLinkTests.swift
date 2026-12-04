@@ -1244,9 +1244,9 @@ final class DeviceLinkTests: XCTestCase {
             deviceLinkAdmission: admission
         )
         let webView = WKWebView(frame: .zero, configuration: configuration)
-        let probe = DeviceLinkLoadProbe()
+        let probe = FixtureDocumentLoadProbe()
         webView.navigationDelegate = probe
-        try await probe.load("<!doctype html><p>instance</p>", baseURL: try XCTUnwrap(URL(string: origin)), in: webView)
+        try await probe.loadHTML("<!doctype html><p>instance</p>", baseURL: try XCTUnwrap(URL(string: origin)), in: webView)
         return webView
     }
 
@@ -1517,37 +1517,5 @@ private final class DeviceLinkMemoryKeychain: PushKeychainItemAccessing {
     func delete(_ query: [String: Any]) -> OSStatus {
         if let status { return status }
         return items.removeValue(forKey: key(query)) == nil ? errSecItemNotFound : errSecSuccess
-    }
-}
-
-private final class DeviceLinkLoadProbe: NSObject, WKNavigationDelegate {
-    private var continuation: CheckedContinuation<Void, Error>?
-
-    @MainActor
-    func load(_ html: String, baseURL: URL, in webView: WKWebView) async throws {
-        let deadline = WebKitReadiness.pageLoadDeadline(page: webView) { [weak self] in
-            self?.continuation?.resume(throwing: $0)
-            self?.continuation = nil
-        }
-        defer { deadline.cancel() }
-        try await withCheckedThrowingContinuation { continuation in
-            self.continuation = continuation
-            webView.loadHTMLString(html, baseURL: baseURL)
-        }
-    }
-
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        continuation?.resume()
-        continuation = nil
-    }
-
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        continuation?.resume(throwing: error)
-        continuation = nil
-    }
-
-    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        continuation?.resume(throwing: error)
-        continuation = nil
     }
 }

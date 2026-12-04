@@ -68,6 +68,7 @@ import { VaultHandoffReturn } from './VaultHandoffReturn';
 import { prefetchRoutePages } from '../routePages';
 import { WebPushReconciler } from './workbench/WebPushReconciler';
 import { NativeDeviceReporter } from './workbench/NativeDeviceReporter';
+import { useDeviceChannelRestartHint } from '../lib/useDeviceChannelVersion';
 import { SystemScheduleForwarder } from './workbench/SystemScheduleForwarder';
 
 const MACOS_SESSION_NOTICE_REFRESH_MS = 30_000;
@@ -98,14 +99,19 @@ const MacOSLoginSessionNotice: React.FC<{ overlay?: boolean }> = ({ overlay = fa
     };
   }, [api]);
 
+  // The phone link has failed through every back-off on a quiet unmoved home (the instance said so itself).
+  const restartHint = useDeviceChannelRestartHint();
   // An ended session breaks everything the service starts; outside the desktop session only the
-  // Keychain is out of reach, so that one is a warning. Any other state shows nothing.
+  // Keychain is out of reach, so that one is a warning. The restart sentence is a warning too.
+  // Any other state shows nothing.
   const stale = state === 'stale_login_session';
   const copy = stale
     ? 'errors.stale_login_session'
     : state === 'outside_gui_session'
       ? 'errors.outside_gui_session'
-      : null;
+      : restartHint
+        ? 'errors.restart_to_link_phone'
+        : null;
   const noticeRef = useRef<HTMLDivElement>(null);
 
   useLayoutEffect(() => {
