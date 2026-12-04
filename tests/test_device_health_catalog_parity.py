@@ -480,7 +480,7 @@ def test_first_observation_must_match_retained_health_enrollment(install, monkey
 
 @pytest.mark.no_sqlite_template
 @pytest.mark.parametrize('layout', ['named-hold', 'paired', 'empty'])
-def test_signed_device_list_wait_uses_the_named_hold_observation(install, tmp_path, monkeypatch, layout):
+def test_signed_device_list_wait_uses_the_named_hold_observation(install, tmp_path, monkeypatch, layout, released_device_data):
     import os
     from datetime import datetime
     from tests.fixtures.device_fresh_paired import started_pair
@@ -490,7 +490,9 @@ def test_signed_device_list_wait_uses_the_named_hold_observation(install, tmp_pa
     pair_health_install(install, monkeypatch)
     signed = client(login(install, 'owner', 'owner'))
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
-    if layout == 'paired':
+    if layout == 'named-hold':
+        released_device_data()
+    elif layout == 'paired':
         with started_pair(monkeypatch, install, test_root=tmp_path):
             pass
     pid = os.getpid()
