@@ -10645,6 +10645,9 @@ async def device_health_clear(starlette_request: FastAPIRequest):
                 def begin(reg):
                     return retire.begin_erase(reg,caller='devices',source=retire.paired(reg,open_paired_source))
                 with _device_health_access(viewer, clearing=True) as (context, reg, _), admitted_health_command(context):
+                    from vibe.device_storage_state import current_state
+                    if current_state().state != 'ready':
+                        raise MobileError('private_storage_unavailable', 503)
                     if reg is None:
                         with settings_writer() as reg:
                             intent = begin(reg)

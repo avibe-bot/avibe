@@ -92,3 +92,56 @@ def test_device_storage_answers(tmp_path, monkeypatch, released_device_data, cas
             assert listing['device_storage'] == {'state': 'unusable'}
             assert all('next' not in page['device_storage'] for page in pages.values())
         assert answer == json.loads(ANSWERS.read_text(encoding='utf-8'))[case]
+
+
+@pytest.mark.no_sqlite_template
+def test_health_clear_does_not_open_physically_paired_but_unstaged_store(tmp_path, monkeypatch, released_device_data):
+    import main
+    from core import device_channel_release
+    from storage import device_cutover
+    from storage.importer import repair_sqlite_state
+    from storage.lock import migration_lock_path_for
+    from vibe.device_cutover_handoff import prepare_device_storage
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'instance'))
+    monkeypatch.delenv('AVIBE_SESSION_ID', raising=False)
+    monkeypatch.setattr(device_cutover_processes.psutil, 'pids', lambda: [os.getpid()])
+    cfg = V2Config.default()
+    cfg.save()
+    with monkeypatch.context() as released:
+        released.setattr(device_channel_release, 'SHIPS_V1', False)
+        repair_sqlite_state(include_counts=False)
+    released_device_data()
+    reg = paths.get_sqlite_state_path()
+    assert reg.resolve().is_relative_to(tmp_path.resolve())
+    with ExitStack() as stack:
+        stack.callback(runtime.release_service_instance_lock)
+        with main._shipping_preparation() as first:
+            first(cfg)
+        assert first.device_storage.state == 'ready'
+        runtime.release_service_instance_lock()
+        # Preserve the physical pair; only the next start's optional attempt loses its lock.
+        def held_during_optional_attempt(**kwargs):
+            with MigrationFileLock(migration_lock_path_for(reg), timeout_seconds=0):
+                return prepare_device_storage(**kwargs)
+        with monkeypatch.context() as restart:
+            restart.setattr('vibe.device_cutover_handoff.prepare_device_storage', held_during_optional_attempt)
+            with main._shipping_preparation() as second:
+                second(cfg)
+        assert second.device_storage.state == 'waiting' and not getattr(second, 'device_staged_generation', None)
+        runtime.mark_service_instance_started()
+        with closing(sqlite3.connect(reg.as_uri() + '?mode=ro', uri=True)) as db:
+            db.execute('BEGIN')
+            source = device_cutover.open_paired_source(db)
+            assert source.existing_store() is not None  # File proof alone would admit the old route.
+        origin, _ = stack.enter_context(serving_prepared_origin(monkeypatch, second))
+        def forbidden_private_open(*args, **kwargs):
+            pytest.fail('unstaged Health Clear opened private storage')
+        monkeypatch.setattr(device_cutover, 'open_paired_source', forbidden_private_open)
+        with httpx.Client(base_url=origin, trust_env=False) as browser:
+            token = browser.get('/api/csrf-token').json()['csrf_token']
+            reply = browser.post('/api/devices/health/clear', json={}, headers={
+                'Origin': origin, 'X-Vibe-CSRF-Token': token,
+            })
+            assert reply.status_code == 503 and reply.json() == {'error': 'private_storage_unavailable'}
+            assert browser.get('/api/devices').status_code == 200
