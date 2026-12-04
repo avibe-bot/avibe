@@ -562,6 +562,15 @@ jobs:
 
       - uses: ./.github/actions/device-test-seed
 
+      - name: Fetch a release from before SQLite migrations
+        shell: bash
+        run: |
+          # Keep the release-window test's denominator independent on shallow shards.
+          # The required release guard still enumerates every tag with full history.
+          tag=refs/tags/v1.0.0
+          git fetch --no-tags --depth=1 origin "$tag:$tag"
+          test "$(git rev-parse --verify "$tag^{commit}")" = fd7678278c4f703c84f3f026365d57e17e3cd0a6
+
       # Editable installs require the force-included directory, but unit tests
       # build their own UI fixtures and do not need the production bundle.
       - name: Prepare minimal UI asset placeholder
