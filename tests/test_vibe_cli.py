@@ -4636,6 +4636,56 @@ def test_desktop_receipt_start_shares_readiness_and_does_not_wait_twice(monkeypa
     assert "@avibe-desktop-start:" in capsys.readouterr().out
 
 
+def test_desktop_receipt_budget_starts_after_cutover_preflight(monkeypatch):
+    """Lazy-importing/checking cutover preflight must not consume the readiness budget."""
+    from vibe import device_cutover_handoff
+
+    config = SimpleNamespace(
+        has_configured_platform_credentials=lambda: True,
+        ui=SimpleNamespace(setup_host="127.0.0.1", setup_port=5123, open_browser=False),
+    )
+    now = [100.0]
+    observed_timeout = []
+
+    monkeypatch.setattr(cli.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(cli.paths, "ensure_data_dirs", lambda: None)
+    monkeypatch.setattr(cli, "_guard_cli_default_state_migration", lambda: None)
+    monkeypatch.setattr(cli, "_ensure_config", lambda: config)
+    monkeypatch.setattr(cli, "_handover_superseded_desktop_runtime", lambda **kwargs: 0)
+    monkeypatch.setattr(vibe.runtime, "claim_desktop_runtime_start", lambda: None)
+    monkeypatch.setattr(cli, "_write_status", lambda *args: None)
+    monkeypatch.setattr(vibe.runtime, "write_status", lambda *args: None)
+    monkeypatch.setattr(vibe.runtime, "effective_ui_bind_host", lambda _config: "127.0.0.1")
+    monkeypatch.setattr(cli, "_in_ssh_session", lambda: False)
+    monkeypatch.setattr(cli, "_open_browser", lambda _url: pytest.fail("desktop mode must not open a browser"))
+    monkeypatch.setattr(vibe.runtime, "claim_ready_service", lambda *args, **kwargs: None)
+    monkeypatch.setattr("vibe.install_generations.collect_install_generations", lambda *_args: None)
+
+    def slow_preflight():
+        now[0] += 0.5
+        return False
+
+    def start_service(**kwargs):
+        kwargs["start_info"].capture(1234, reused=True)
+        return 1234
+
+    def start_ui(host, port, **kwargs):
+        kwargs["start_info"].capture(5678, reused=True)
+        return 5678
+
+    def wait_ready(pid, host, port, *, timeout):
+        observed_timeout.append(timeout)
+        return pid
+
+    monkeypatch.setattr(device_cutover_handoff, "pending_file_move_before_ui", slow_preflight)
+    monkeypatch.setattr(vibe.runtime, "start_service", start_service)
+    monkeypatch.setattr(vibe.runtime, "start_ui", start_ui)
+    monkeypatch.setattr(vibe.runtime, "wait_for_desktop_startup_ready", wait_ready)
+
+    assert cli.cmd_start(open_browser=False, desktop_receipt=True, desktop_ready_timeout=1.0) == 0
+    assert observed_timeout == [1.0]
+
+
 @pytest.mark.parametrize("service_reused", [False, True])
 @pytest.mark.parametrize("ui_reused", [False, True])
 def test_desktop_receipt_requires_combined_readiness_even_when_service_is_alive(
