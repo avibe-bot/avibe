@@ -167,6 +167,8 @@ export type DevicesSnapshot = {
   unbind?: UnbindReport;
   /** Present only while device features have waited >60 s on another program (`device_channel_wait`). */
   deviceChannelWait?: DeviceChannelWait;
+  /** True only on a quiet home left unmoved at its start (`device_channel_restart`): one restart links a phone. */
+  deviceChannelRestart?: true;
 };
 
 /** `unbinding`: running, continues by itself. `unbound`: done. `notUnbound`: avibe.bot refused it,
@@ -217,6 +219,7 @@ export function devicesFromWire(raw: unknown): DevicesSnapshot {
     proxyAccess: proxyAccessFromWire(body.unauthenticated_proxy_access),
     unbind: unbindFromWire(body.unbind),
     ...(deviceChannelWait ? { deviceChannelWait } : {}),
+    ...(body.device_channel_restart === true ? { deviceChannelRestart: true as const } : {}),
   };
 }
 

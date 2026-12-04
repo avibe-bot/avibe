@@ -1678,6 +1678,37 @@ iOS XCTest runs live in two physically separated manual 4-shard workflows
   manual iOS-lead PR head check; never required and never queried or accepted
   as RC proof.
 
+Two more dispatch-only workflows (from `master`, exact master-ancestor
+`source_sha`, environment `ios-real-pairing`) build the real App with
+`DeviceChannelRelease.shipsV1` on and drive it against a real instance with a
+seeded Health day, using `ios/AvibeRealGateUITests`:
+`.github/workflows/ios-real-instance-gate.yml` (the alarm and Health gate) and
+`.github/workflows/ios-health-recording.yml`, which records the Apple Health
+flow for the App Review notes. Its phase A signs in unrecorded and uploads
+nothing; phase B, recorded with `simctl io recordVideo` on a private
+simulator and run without credentials, asks the Main Bot to connect Health,
+allows both sheets, asks about sleep and steps, and clears the Health data in
+Settings > Devices. Settings > Devices shows the account's address: the test
+records where an "@" is on screen, the run fails unless it saw the address on
+the Devices page and in the device dialog, and `ios/scripts/mask_recording.swift`
+blacks those areas out, cuts the video to the first and last samples, and
+reads every mask back. `ios/scripts/ocr_check.swift` then reads the masked
+video with text recognition every 0.25 s and fails on any "@" or a match with
+salted hashes of the address, its local part (also with only its letters and
+digits) and its domain, which phase A writes to a mode-600 file that is never
+uploaded. A domain that is the product's own (`avibe.bot` and its subdomains,
+which every instance host shares) is not hashed: the masks alone cover it, and
+the OCR summary says `domain checked: False`. A local part with fewer than 4
+letters and digits gets no normalized hash, and the summary says
+`local normalized checked: False`. Dispatch it first with `upload`
+off (the default): that run proves the pipeline and uploads nothing. If the
+OCR reports a hit while the positive control passed, first check whether it
+read the page's own `avibe.bot` text.
+With `upload` on, only the masked 30–300 s mp4 and its timings are uploaded,
+for 1 day; phase B's log is never printed or uploaded. The instance must run
+3.2.12rc or later with the device channel on, be owned by the CI account,
+have Health not yet connected, and have a Main Bot with a working model.
+
 Non-RC reviewed iOS methods remain accounted for in `ios/ci/reviewed-tests.tsv`,
 `ios/ci/rc-candidate-set.tsv`, and `ios/ci/test-owners.tsv` — they are not
 auto-run, deleted, or faked as passing.

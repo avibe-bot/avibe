@@ -169,7 +169,7 @@ final class DeviceDescriptionTests: XCTestCase {
                 deviceDescription: { answer }
             )
         )
-        let probe = DeviceWebViewLoadProbe()
+        let probe = FixtureDocumentLoadProbe()
         webView.navigationDelegate = probe
         try await probe.loadHTML(
             """
@@ -246,7 +246,7 @@ final class DeviceDescriptionTests: XCTestCase {
                 }
             )
         )
-        let probe = DeviceWebViewLoadProbe()
+        let probe = FixtureDocumentLoadProbe()
         webView.navigationDelegate = probe
         try await probe.loadHTML(
             """
@@ -448,40 +448,4 @@ private final class DeviceTestNotificationCenter: PushNotificationCentering {
 private final class DeviceTestBadgeCenter: AppBadgeCentering {
     func badgeAllowed() async -> Bool { true }
     func setBadgeCount(_ count: Int) async throws {}
-}
-
-private final class DeviceWebViewLoadProbe: NSObject, WKNavigationDelegate {
-    private var continuation: CheckedContinuation<Void, Error>?
-
-    @MainActor
-    func loadHTML(_ html: String, baseURL: URL, in webView: WKWebView) async throws {
-        let deadline = WebKitReadiness.pageLoadDeadline(page: webView) { [weak self] in
-            self?.continuation?.resume(throwing: $0)
-            self?.continuation = nil
-        }
-        defer { deadline.cancel() }
-        try await withCheckedThrowingContinuation { continuation in
-            self.continuation = continuation
-            webView.loadHTMLString(html, baseURL: baseURL)
-        }
-    }
-
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation?) {
-        continuation?.resume()
-        continuation = nil
-    }
-
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation?, withError error: Error) {
-        continuation?.resume(throwing: error)
-        continuation = nil
-    }
-
-    func webView(
-        _ webView: WKWebView,
-        didFailProvisionalNavigation navigation: WKNavigation?,
-        withError error: Error
-    ) {
-        continuation?.resume(throwing: error)
-        continuation = nil
-    }
 }

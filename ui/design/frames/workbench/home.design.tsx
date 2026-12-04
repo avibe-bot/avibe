@@ -93,6 +93,16 @@ const designFrames = frames([
     render: home,
   },
   {
+    name: 'phone-restart-to-link',
+    title: '工作台 · 手机 · 手机连接在三次退避后仍失败，而且实例自己说了「重启一次」：通知条里一句话',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    route: '/',
+    fixtures: { ...fixtures, deviceChannelRestartHint: true },
+    render: home,
+  },
+  {
     name: 'desktop-stale-session',
     title: '工作台 · 桌面 · 服务所在的登录会话已结束（错误）',
     width: 1440,

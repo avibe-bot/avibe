@@ -184,6 +184,24 @@ _QUOTA_PATTERNS = re.compile(
     r"billing[_ -]?(?:limit|exhausted)|usage[_ -]?limit|credit[_ -]?balance)",
     re.IGNORECASE,
 )
+_IN_FLIGHT_CREDIT_402_PATTERNS = re.compile(
+    r"(?:in[- ]?flight\s+requests?[^.\n]{0,80}(?:settle|retry)|"
+    r"(?:exceed|insufficient)[^.\n]{0,80}(?:credits?|balance)[^.\n]{0,80}in[- ]?flight|"
+    r"openrouter_in_flight_budget)",
+    re.IGNORECASE,
+)
+_REQUEST_CREDIT_CAP_402_PATTERNS = re.compile(
+    r"(?:requires?\s+more\s+credits?,\s*or\s+fewer\s+max_tokens|"
+    r"can\s+only\s+afford\s+\d+\s+tokens?)",
+    re.IGNORECASE,
+)
+_CREDIT_EXHAUSTED_402_PATTERNS = re.compile(
+    r"(?:insufficient[_ -]?(?:credits?|balance|funds)|"
+    r"(?:out\s+of|no\s+(?:remaining\s+)?|not\s+enough|exceed(?:s|ed|ing)?\s+(?:your\s+)?(?:available\s+)?)\s*credits?|"
+    r"credit[_ -]?balance\s+is\s+(?:too\s+low|exhausted|empty))",
+    re.IGNORECASE,
+)
+_IN_FLIGHT_CREDIT_RETRY_DELAYS: Final[tuple[int, ...]] = (2, 4, 8, 16, 30)
 
 
 @dataclass(frozen=True)
@@ -195,6 +213,10 @@ class ResolutionDecision:
     downstream_status: int | None = None
     # Derived upstream advice only; no header values cross classification.
     retry_at: datetime | None = None
+    # Optional shorter backoff sequence for transient in-flight credit limits.
+    retry_delays: tuple[int, ...] | None = None
+    # False keeps transient recovery in memory without persisting Source cooldown state.
+    write_health: bool = True
 
 
 _TERMINAL_OUTCOME_CATEGORIES: Mapping[
@@ -277,12 +299,41 @@ def _status_clears_request(http_status: int | None) -> bool:
     return http_status in (408, 429) or (http_status is not None and 500 <= http_status <= 599)
 
 
+def _classify_credit_402(outcome: RawCallOutcome) -> ResolutionDecision | None:
+    """Classify an explicit credit/payment HTTP 402 from bounded upstream text.
+
+    Opaque 402 bodies (HTML, empty envelopes, unrecognized proxy text) return
+    None so they keep the MH-ROUTING-016 request-scoped surface path without
+    poisoning Source health.
+    """
+
+    if outcome.kind != RawOutcomeKind.HTTP_ERROR or outcome.http_status != 402:
+        return None
+    detail = (outcome.upstream_detail or "").strip()
+    if not detail:
+        return None
+    if _IN_FLIGHT_CREDIT_402_PATTERNS.search(detail):
+        return ResolutionDecision(
+            "fallback",
+            reason="rate_limited",
+            cooldown_seconds=_IN_FLIGHT_CREDIT_RETRY_DELAYS[0],
+            retry_delays=_IN_FLIGHT_CREDIT_RETRY_DELAYS,
+            write_health=False,
+        )
+    if _REQUEST_CREDIT_CAP_402_PATTERNS.search(detail):
+        return ResolutionDecision("fallback", reason="request_refused", downstream_status=400)
+    if _CREDIT_EXHAUSTED_402_PATTERNS.search(detail):
+        return ResolutionDecision("fallback", reason="balance_exhausted")
+    return None
+
+
 def _classify_unstreamed(
     outcome: RawCallOutcome,
     *,
     refresh_attempted: bool = False,
 ) -> ResolutionDecision:
-    clears_request = _status_clears_request(outcome.http_status)
+    credit_402 = _classify_credit_402(outcome)
+    clears_request = _status_clears_request(outcome.http_status) or credit_402 is not None
     # Signed machine-code rows precede every transport and status heuristic,
     # except that a status clearing the request outranks the request family.
     machine_rows = (
@@ -340,6 +391,8 @@ def _classify_unstreamed(
             reason="rate_limited",
             cooldown_seconds=60,
         )
+    if credit_402 is not None:
+        return credit_402
     if (
         outcome.kind == RawOutcomeKind.HTTP_ERROR
         and outcome.http_status is not None and 400 <= outcome.http_status < 500

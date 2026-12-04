@@ -17,7 +17,8 @@ from .adapter import RawCallOutcome, RawOutcomeKind
 from .async_owner import run_owned_in_thread
 from .capability_evidence import identity_digest
 from .classification import ResolutionDecision
-from .hosted_admission import hosted_content
+from .hosted_admission import PIN_SOURCE_HEADER
+from .native_content import classify, pin_headers, replayable_search_event
 from .native_error import ReceivedUpstreamError
 from .native_refusal import NativeRefusal, PendingFirstBind
 from .native_turn_authority import TurnWitness, read_witness
@@ -41,6 +42,7 @@ class _Launch:
     identity: str
     credential_ref: str
     handback: str | None = None
+    pinned_handback: bool = False
 
 
 def _line(value):
@@ -51,7 +53,7 @@ def _result(value, status=200):
     return web.Response(status=status, body=_line(value), content_type="application/x-ndjson", headers=_HEADERS)
 
 
-def _request(raw, model):
+def _request(raw, model, pins, source):
     envelope = json.loads(raw, object_pairs_hook=wire._object)
     if not isinstance(envelope, dict) or set(envelope) != {"request", "parent"}:
         raise NotSent
@@ -73,10 +75,10 @@ def _request(raw, model):
         ):
             raise NotSent
         parent = Parent(**parent)
-    # The ordinary resolver owns specialized hosted tools and tier overrides; don't bypass either.
-    if hosted_content(body, "openai_responses", pinned=True) or "service_tier" in body:
+    content = classify(body, pins, source)
+    if content.refusals:
         raise NotSent
-    return body, parent
+    return body, parent, content.search
 
 
 class NativeGateway:
@@ -184,6 +186,7 @@ class NativeGateway:
                 source.id,
                 launch.source_identity,
                 route.launch,
+                route.engine_version,
                 route.model,
                 route.routed_model,
             )
@@ -253,13 +256,13 @@ class NativeGateway:
             del self.launches[grant.witness.turn]
         return FRESH
 
-    def _offer_http(self, token, grant):
+    def _offer_http(self, token, grant, pinned):
         """Convert—not copy—one live launch to a single-use full-HTTP handback."""
         turn = grant.witness.turn
         if not self._owns(token, turn, grant):
             return FRESH
         marker = secrets.token_hex(16)
-        self.launches[turn] = replace(grant, secret="", handback=marker)
+        self.launches[turn] = replace(grant, secret="", handback=marker, pinned_handback=pinned)
         return {**FRESH, "http_handback": marker}
 
     def handback_for(self, request, token):
@@ -270,6 +273,9 @@ class NativeGateway:
         grant = self.launches.get(turns[0])
         if (grant is None or grant.handback is None or not secrets.compare_digest(markers[0], grant.handback)
                 or not self._owns(token, turns[0], grant)):
+            return None
+        expected = ((PIN_SOURCE_HEADER, grant.authorized.binding.source),) if grant.pinned_handback else ()
+        if pin_headers(request.headers) != expected:
             return None
         return grant
 
@@ -328,8 +334,11 @@ class NativeGateway:
         if session in self.pending:
             # A concurrent owner may already have sent this logical request.
             return _result({"disposition": "not_sent"})
+        pins = pin_headers(request.headers)
+        if pins and pins != ((PIN_SOURCE_HEADER, grant.authorized.binding.source),):
+            return _result({'disposition': 'not_sent'})
         if len(self.pending) >= 32:
-            return _result(self._offer_http(token, grant))
+            return _result(self._offer_http(token, grant, bool(pins)))
         if (
             request.content_length is None
             or request.content_length > 64 << 20
@@ -341,15 +350,16 @@ class NativeGateway:
             with self.gateway._own_turn_call(turn):
                 try:
                     raw = await asyncio.wait_for(request.read(), timeout=20)
-                    body, parent = await run_owned_in_thread(_request, raw, grant.authorized.binding.model)
+                    binding = grant.authorized.binding
+                    body, parent, search = await run_owned_in_thread(_request, raw, binding.model, pins, binding.source)
                 except (ValueError, RecursionError, NotSent, asyncio.TimeoutError, web.HTTPRequestEntityTooLarge):
                     return _result({"disposition": "not_sent"} if self._owns(token, turn, grant) else FRESH)
                 # The parse-error path above cannot reinterpret a model attempt or start a second response.
-                return await self._exchange(request, token, grant, body, parent)
+                return await self._exchange(request, token, grant, body, parent, search)
         finally:
             self.pending.discard(session)
 
-    async def _exchange(self, request, token, grant, body, parent):
+    async def _exchange(self, request, token, grant, body, parent, search):
         service = self.gateway.service
         adapter = service.adapter
         turn, binding = grant.witness.turn, grant.authorized.binding
@@ -357,6 +367,7 @@ class NativeGateway:
         response = None
         usage = None
         visible = False
+        reusable = True
         work = None
         received = None
         gen = None
@@ -372,8 +383,11 @@ class NativeGateway:
                 terminal.hand_back()
                 return _result(self._revoke(grant))
 
+            # A delta may only continue the same declaration/pin policy as the committed physical connection.
+            authorized = replace(grant.authorized, binding=replace(binding, tool_policy="pinned_search")) if search else grant.authorized
+
             def live():
-                return grant.authorized if self._owns(token, turn, grant) else None
+                return authorized if self._owns(token, turn, grant) else None
 
             async def snapshot():
                 if await run_owned_in_thread(self._witness, grant.witness) != grant.witness:
@@ -382,6 +396,7 @@ class NativeGateway:
                 if (
                     route is None
                     or route.credential_ref != grant.credential_ref
+                    or route.engine_version != binding.engine_version
                     or route.launch != binding.engine_generation
                     or route.routed_model != binding.routed_model
                 ):
@@ -398,6 +413,17 @@ class NativeGateway:
                 source = self._source(config, grant.requested, route, grant.identity, gen)
                 if not isinstance(source, ModelHubSourceConfig):
                     raise NotSent
+                if search:
+                    # The original wire pin was matched to this binding before parsing. Resolve it as HTTP does,
+                    # against immutable launch provenance, then re-read the Turn's policy and current call evidence.
+                    primary = terminal.primary_origin
+                    frozen = registry.turn_hosted_tools(turn)
+                    if (terminal.pinned_hop(binding.source, None) != (route.source, route.model)
+                            or primary.identity != grant.identity or frozen is None):
+                        raise NotSent
+                    policy = service.hosted_tools_for_hop(source, binding.model, frozen).get('web_search', {})
+                    if policy.get('declaration') != {'type': 'web_search'}:
+                        raise NotSent
                 return source
 
             async def before_write():
@@ -407,6 +433,8 @@ class NativeGateway:
                 if service._mutation_lock.locked() or adapter._routing_lock.locked():
                     raise NotSent
                 validate(*latest)
+                if search and not registry.claim_pinned_identity(turn, binding.source, grant.identity, False):
+                    raise NotSent
 
             async def commit_check():
                 # observe calls us only after a matched engine commit AND provider terminal. There
@@ -419,8 +447,10 @@ class NativeGateway:
                 validate(*(await snapshot()))
 
             async def emit(event):
-                nonlocal visible, usage
+                nonlocal visible, usage, reusable
                 visible = True
+                if search and reusable:
+                    reusable = await run_owned_in_thread(replayable_search_event, event)
                 report = extract_protocol_usage("openai_responses", event)
                 if report is not None:
                     usage = report if usage is None else usage.merge(report)
@@ -446,7 +476,7 @@ class NativeGateway:
                         raise NotSent
                     owned.callback(service.recovery.release, source.id, gen)
                 if work.ready is None:
-                    work.bind_ready(await wire.negotiate(work, await wire.dial(route), route.routed_model))
+                    work.bind_ready(await wire.negotiate(work, await wire.dial(route), route))
                 event_id = await wire.submit(work, body, work.ready, parent, before_write)
                 terminal.begin_attempt(
                     source_id=binding.source,
@@ -469,6 +499,11 @@ class NativeGateway:
                     disposition = received.disposition()
                 else:
                     disposition = result
+                    if disposition['disposition'] == 'committed' and not reusable:
+                        # A successful call still settles and reaches the transcript. Its physical connection
+                        # and server-side parent are retired before returning the receipt, even to a raw caller.
+                        self.pool.invalidate(binding.session)
+                        disposition['reusable'] = False
             except NotSent:
                 disposition = {"disposition": "unknown"} if work is not None and work.attempted else FRESH
             except AmbiguousWrite:
@@ -519,7 +554,7 @@ class NativeGateway:
                     terminal.hand_back()
             if disposition["disposition"] == "not_sent":
                 owned.close()
-                disposition = self._offer_http(token, grant)
+                disposition = self._offer_http(token, grant, search)
             if response is None:
                 return _result(disposition)
             await response.write(_line(disposition))

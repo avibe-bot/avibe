@@ -48,9 +48,11 @@ from core.handlers.model_hub.provenance import (
     supply_interruption_reason,
 )
 from core.handlers.model_hub.resolver import (
+    OPENROUTER_MAX_OUTPUT_TOKENS,
     BackendName,
     CacheTtl,
     ModelHubTurnResolution,
+    is_openrouter_source,
     resolve_model_hub_turn,
     source_after_cooldown_recovery,
     source_eligible_for_backend,
@@ -1324,12 +1326,15 @@ class ModelHubRuntimeRouter:
             raise ModelHubError("mapping_target_unavailable", status=409)
         model = next((model for model in config.agents[backend].models if model.id == requested_model), None)
         hub = source.supply_channel != "native_cli"
+        max_output_tokens = model.max_output_tokens if model is not None else None
+        if backend == "vibey" and hub and is_openrouter_source(source) and max_output_tokens is not None:
+            max_output_tokens = min(max_output_tokens, OPENROUTER_MAX_OUTPUT_TOKENS)
         return ModelHubLaunch(
             backend=backend, channel="hub" if hub else "native_cli",
             requested_model=requested_model, target_model=resolution.target_model,
             runtime_model=resolution.target_model, source_id=source.id,
             context_window=model.context_window if model is not None else None,
-            max_output_tokens=model.max_output_tokens if model is not None else None,
+            max_output_tokens=max_output_tokens,
             supports_tools=model.supports_tools if model is not None else None,
             supports_reasoning=model.supports_reasoning if model is not None else None,
             reasoning_efforts=(

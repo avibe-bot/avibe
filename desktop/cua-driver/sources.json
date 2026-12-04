@@ -17,7 +17,7 @@
       "target": "x86_64-pc-windows-msvc",
       "managed_policy": "policy.yaml",
       "tool_snapshot": "tools-windows-v0.31.0.json",
-      "tool_snapshot_sha256": "20bfe2c6c205c22e35465706736704f5f8effbab88a1e79357646f556d9a5cad",
+      "tool_snapshot_sha256": "73bfd2054d93bbc57e8ee3a6bb99d5ddda0e25cc08a1d0713c5902eb599e9d15",
       "patch_order": [
         "patches/0001-macos-raw-single-click.patch",
         "patches/0002-windows-security-boundary.patch"
@@ -25,7 +25,7 @@
       "patch": {
         "variant": "avibe-windows-security-boundary-v1",
         "file": "patches/0002-windows-security-boundary.patch",
-        "sha256": "5f277c1bfc5e0e3d07710e903cf15a68ef5ee3d07f87de1fbe0cf64f364a10a0",
+        "sha256": "4a069466f84c2e10178a9f4d4e76dde97301dfaefd81275db0811c7eabcf1896",
         "contract": "ordinary-user Windows Computer Use admission; conventional MCP wire; no privileged fallback"
       },
       "patches": [
@@ -35,7 +35,7 @@
         },
         {
           "file": "patches/0002-windows-security-boundary.patch",
-          "sha256": "5f277c1bfc5e0e3d07710e903cf15a68ef5ee3d07f87de1fbe0cf64f364a10a0"
+          "sha256": "4a069466f84c2e10178a9f4d4e76dde97301dfaefd81275db0811c7eabcf1896"
         }
       ]
     },
