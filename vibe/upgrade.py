@@ -728,7 +728,7 @@ def defer_upgrade_activation(
             stdin=subprocess.DEVNULL,
             stdout=log,
             stderr=subprocess.STDOUT,
-            start_new_session=True,
+            **runtime_mod.isolated_subprocess_kwargs(console=False),
             close_fds=True,
             cwd=get_safe_cwd(),
             # Activation is Avibe's own work: it runs after this process exits,

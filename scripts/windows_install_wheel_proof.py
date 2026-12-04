@@ -30,6 +30,7 @@ def select(api, repo, requested):
         else [sha(c["sha"]) for c in api.get("commits", query={"sha": "master", "per_page": LIMIT})]
     )
     workflow = api.get("actions/workflows/lint.yml")["id"]
+    retained_wheel_without_proof = False
     for commit in commits:
         q = {"head_sha": commit, "status": "completed", "per_page": 100}
         if not requested:
@@ -63,16 +64,18 @@ def select(api, repo, requested):
                     and not a["expired"]
                     and builds[0]["started_at"] <= a["created_at"] <= builds[0]["completed_at"]
                 ]
+                if name == 'vibe-wheel-linux' and matches:
+                    retained_wheel_without_proof = True
                 if len(matches) != 1:
                     break
                 ids.append(str(int(matches[0]["id"])))
             if len(ids) == 2:
                 return commit, run, ",".join(ids)
-    raise RuntimeError(
-        "No completed lint wheel for requested commit"
-        if requested
-        else f"No retained lint wheel among latest {LIMIT} master commits"
-    )
+    if requested:
+        raise RuntimeError('No completed lint wheel for requested commit')
+    if retained_wheel_without_proof:
+        raise RuntimeError('Retained lint wheel has no unique attempt-matched proof')
+    return None
 
 
 def verify(api, requested, dist):
@@ -95,7 +98,16 @@ def main():
     api = GitHubApi(repo, os.environ["GH_TOKEN"])
     requested = os.environ["REQUESTED_COMMIT"]
     if sys.argv[1:] == ["select"]:
-        commit, run, artifact = select(api, repo, requested)
+        selection = select(api, repo, requested)
+        if selection is None:
+            if requested or os.environ['GITHUB_EVENT_NAME'] != 'schedule':
+                raise RuntimeError('No completed lint wheel for dispatch')
+            notice = 'NOT RUN: no lint wheel within retention'
+            print(notice)
+            with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+                print(notice, file=summary)
+            return
+        commit, run, artifact = selection
         print(f"Windows install-command start: commit {commit}; lint run {run}; artifact {artifact}")
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
             print(f"commit={commit}\nrun={run}\nartifact={artifact}", file=out)

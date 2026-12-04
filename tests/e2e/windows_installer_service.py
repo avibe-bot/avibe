@@ -11,6 +11,9 @@ import tempfile
 import time
 import urllib.request
 
+from email.parser import BytesParser
+from zipfile import ZipFile
+
 import psutil
 
 from tests.e2e.test_model_hub_service_acceptance import (
@@ -120,7 +123,7 @@ def stopped(service):
 
 def main():
     parser = argparse.ArgumentParser()
-    for key in ("launcher", "python"):
+    for key in ("launcher", "python", "wheel", "managed-dir"):
         parser.add_argument("--" + key, type=Path, required=True)
     args = parser.parse_args()
     if os.name != "nt" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
@@ -129,7 +132,14 @@ def main():
         s = Install(Path(root), args.launcher.resolve(), args.python.resolve())
         s.seed_config()
         initial = s.vibe("version").stdout.strip().split()[-1]
-        assert initial, "Installed launcher did not report its version"
+        with ZipFile(args.wheel) as archive:
+            metadata, = [name for name in archive.namelist() if name.count('/') == 1 and name.endswith('.dist-info/METADATA')]
+            expected = BytesParser().parsebytes(archive.read(metadata))['Version']
+        assert expected and initial == expected, f'Installed version {initial!r} differs from wheel version {expected!r}'
+        base = Path(json.loads(s.python('-I', '-c', 'import json, sys; print(json.dumps(sys._base_executable))').stdout))
+        assert base.is_absolute() and base.is_file(), 'Installed environment did not identify its base interpreter'
+        kind = 'uv-managed' if base.resolve().is_relative_to(args.managed_dir.resolve()) else 'machine'
+        print(f'Installed version matches verified wheel: {initial}; uv selected {kind} Python', flush=True)
         deadline = time.monotonic() + 30
         s.vibe("start", "--no-open-browser", timeout=30)
         ready(s, initial, deadline)

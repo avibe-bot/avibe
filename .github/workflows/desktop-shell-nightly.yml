@@ -40,7 +40,7 @@ jobs:
       actions: read
       contents: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
       - name: Select completed lint producer for Windows install-command start
@@ -49,7 +49,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REQUESTED_COMMIT: ${{ inputs.install_commit }}
         run: python scripts/windows_install_wheel_proof.py select
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        if: steps.select.outputs.run != ''
         with:
           github-token: ${{ github.token }}
           run-id: ${{ steps.select.outputs.run }}
@@ -57,16 +58,19 @@ jobs:
           merge-multiple: true
           path: dist
       - name: Verify Windows install-command wheel and source tree
+        if: steps.select.outputs.run != ''
         env:
           GH_TOKEN: ${{ github.token }}
           REQUESTED_COMMIT: ${{ steps.select.outputs.commit }}
         run: python scripts/windows_install_wheel_proof.py verify
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        if: steps.select.outputs.run != ''
         with:
           ref: ${{ steps.select.outputs.commit }}
           persist-credentials: false
           path: source
       - name: Install the verified wheel and exercise Windows install-command start
+        if: steps.select.outputs.run != ''
         shell: pwsh
         working-directory: source
         run: |
@@ -79,7 +83,9 @@ jobs:
           $launcher = (Get-Command vibe -CommandType Application | Select-Object -First 1).Source
           $pythons = @(Get-Item "$env:USERPROFILE\.avibe\runtime\install-generations\*\uv\tools\avibe-os\Scripts\python.exe")
           if ($pythons.Count -ne 1) { throw 'Expected exactly one installed environment' }
-          uv run --isolated --no-project --with pytest --with psutil python -m tests.e2e.windows_installer_service --launcher $launcher --python $pythons[0].FullName
+          $managedDir = (uv python dir).Trim()
+          if ($LASTEXITCODE -or -not $managedDir) { throw 'Could not determine the uv-managed Python directory' }
+          uv run --isolated --no-project --with pytest --with psutil python -m tests.e2e.windows_installer_service --launcher $launcher --python $pythons[0].FullName --wheel $wheels[0].FullName --managed-dir $managedDir
           exit $LASTEXITCODE
   clippy:
     if: github.event_name == 'schedule' || !inputs.install_commit
