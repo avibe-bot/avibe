@@ -1502,6 +1502,33 @@ def _log_path(name: str) -> Path:
     return paths.get_runtime_dir() / name
 
 
+def _owned_python_options(argv, env):
+    """Keep the selected virtualenv, but give Popen a handle to its worker, not its redirector."""
+    if sys.platform != 'win32' or not argv:
+        return {'env': env}
+    python = Path(argv[0])
+    if not python.is_absolute() or python.name.lower() not in ('python.exe', 'pythonw.exe'):
+        return {'env': env}
+    if not (python.parent.parent / 'pyvenv.cfg').is_file():
+        return {'env': env}
+    if os.path.normcase(str(python)) == os.path.normcase(sys.executable):
+        base = sys._base_executable
+    else:
+        # Rollback and deferred activation may select a different Python installation.
+        # Ask that interpreter, not the current environment or the machine's PATH.
+        base = subprocess.check_output(
+            [str(python), '-I', '-S', '-c', 'import sys; print(sys._base_executable)'],
+            env=env, text=True, timeout=15,
+        ).strip()
+    if not base or not Path(base).is_absolute() or not Path(base).is_file():
+        raise RuntimeError('Cannot locate the selected virtual environment’s base Python')
+    if python.samefile(base):
+        return {'env': env}
+    # As in multiprocessing on Windows: lpApplicationName is the base image,
+    # argv[0] identifies the requested generation and CPython opens that venv.
+    return {'executable': base, 'env': {**(os.environ if env is None else env), '__PYVENV_LAUNCHER__': str(python)}}
+
+
 def _spawn_runtime_log_sink(path: Path) -> subprocess.Popen:
     return subprocess.Popen(
         [
@@ -1519,6 +1546,7 @@ def _spawn_runtime_log_sink(path: Path) -> subprocess.Popen:
         stderr=subprocess.DEVNULL,
         cwd=str(get_working_dir()),
         close_fds=True,
+        **_owned_python_options([sys.executable], None),
         **isolated_subprocess_kwargs(console=False),
     )
 
@@ -1642,7 +1670,7 @@ def _spawn_owned_process(
             stderr=stderr_sink.stdin,
             cwd=str(get_working_dir()),
             close_fds=True,
-            env=independent_process_env(env),
+            **_owned_python_options(args, independent_process_env(env)),
             **isolated_subprocess_kwargs(console=False),
         )
         # Closing can fail too, so it happens inside this region and before the

@@ -25,6 +25,28 @@ from vibe import runtime
 MARKER = "avibe-spawn-ownership-probe"
 
 
+@pytest.mark.parametrize('foreign', [False, True])
+def test_owned_venv_python_uses_real_image_and_keeps_selected_generation(monkeypatch, tmp_path, foreign):
+    python = tmp_path / 'venv' / 'Scripts' / 'python.exe'
+    python.parent.mkdir(parents=True)
+    python.touch()
+    (python.parent.parent / 'pyvenv.cfg').touch()
+    base = tmp_path / 'base' / 'python.exe'
+    base.parent.mkdir()
+    base.touch()
+    monkeypatch.setattr(runtime, 'sys', SimpleNamespace(platform='win32', executable=str(tmp_path / 'other' if foreign else python), _base_executable=str(base)))
+    probes = []
+    def probe(argv, **kwargs):
+        probes.append(argv[0]); return str(base)
+    monkeypatch.setattr(runtime.subprocess, 'check_output', probe)
+    env = {'AVIBE_HOME': 'isolated'}
+    argv = [str(python), '-c', 'pass']
+    assert runtime._owned_python_options(argv, env) == {'executable': str(base), 'env': {**env, '__PYVENV_LAUNCHER__': str(python)}}
+    assert probes == ([str(python)] if foreign else [])
+    assert argv[0] == str(python) and env == {'AVIBE_HOME': 'isolated'}
+    assert runtime._owned_python_options([str(base), '-c', 'pass'], env) == {'env': env}
+
+
 def test_background_spawn_and_all_its_helpers_are_windowless_without_desktop_markers(monkeypatch, tmp_path):
     """The owning spawn boundary applies its policy to the entire child tree."""
     monkeypatch.setattr(process_isolation, "os", SimpleNamespace(name="nt", environ={}))
