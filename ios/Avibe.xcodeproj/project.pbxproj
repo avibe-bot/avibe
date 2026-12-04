@@ -210,6 +210,7 @@
 		A15B00000000000000000019 /* contract_vectors.json in Resources */ = {isa = PBXBuildFile; fileRef = A15A00000000000000000006 /* contract_vectors.json */; };
 		F10000000000000000000021 /* HealthSeedHelperApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000011 /* HealthSeedHelperApp.swift */; };
 		F30000000000000000000021 /* RealInstanceGateUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F30000000000000000000011 /* RealInstanceGateUITests.swift */; };
+		F30000000000000000000022 /* HealthRecordingUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F30000000000000000000012 /* HealthRecordingUITests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -446,6 +447,7 @@
 		F10000000000000000000013 /* AvibeHealthSeedHelper.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = AvibeHealthSeedHelper.entitlements; sourceTree = "<group>"; };
 		F30000000000000000000003 /* AvibeRealGateUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = AvibeRealGateUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		F30000000000000000000011 /* RealInstanceGateUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RealInstanceGateUITests.swift; sourceTree = "<group>"; };
+		F30000000000000000000012 /* HealthRecordingUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthRecordingUITests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -798,6 +800,7 @@
 		F30000000000000000000002 /* AvibeRealGateUITests */ = {
 			isa = PBXGroup;
 			children = (
+				F30000000000000000000012 /* HealthRecordingUITests.swift */,
 				F30000000000000000000011 /* RealInstanceGateUITests.swift */,
 			);
 			path = AvibeRealGateUITests;
@@ -1472,6 +1475,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				F30000000000000000000022 /* HealthRecordingUITests.swift in Sources */,
 				F30000000000000000000021 /* RealInstanceGateUITests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

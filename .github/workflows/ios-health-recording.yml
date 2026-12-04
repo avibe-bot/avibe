@@ -1,0 +1,849 @@
+name: ios-health-recording
+run-name: ios-health-recording ${{ inputs.source_sha }} ${{ inputs.run_label }}
+
+# Manually dispatched simulator recording of the Apple Health flow for the
+# App Review notes: the real App, built as the real-instance gate builds it,
+# against a real instance, with a seeded Health day.
+#
+# Security boundaries (the same as ios-real-instance-gate.yml):
+# - workflow_dispatch only, from master, under the master-only environment
+#   `ios-real-pairing`.
+# - Checks out an explicit 40-hex `source_sha` verified to be an ancestor of
+#   `origin/master` before any code from the checkout executes.
+# - Builds everything before any secret is loaded. `AVIBE_CI_PAIRING_EMAIL`
+#   and `AVIBE_CI_PAIRING_PASSWORD` reach ONLY the phase A step (seed, sign-in,
+#   open the instance), which is not recorded and uploads nothing; its raw log
+#   is redacted before it is printed and its `.xcresult` is deleted.
+# - Phase B (the recorded flow) runs without credentials on a private simulator
+#   created for this run and deleted at the end. Its log is never printed or
+#   uploaded (XCTest quotes on-screen text in it); only a whitelist summary is.
+# - Settings > Devices shows the account's address. The test records where an
+#   "@" is on screen (rectangles and times only); the run fails unless it saw
+#   the address on the Devices page and in the device dialog. The video is
+#   blacked out there and cut to the first and last samples by
+#   `ios/scripts/mask_recording.swift`, which reads every mask back from the
+#   written file. Any doubt fails the run.
+# - A second, independent layer reads the masked video with text recognition
+#   and compares it with salted hashes of the address that phase A wrote to a
+#   mode-600 file (never uploaded); any "@" or hash match fails the run.
+# - The video is uploaded only with `upload` on and every check passed: the
+#   masked mp4 and a JSON of step timings and masks, kept 1 day; never the raw
+#   recording, the hash file or any `.xcresult`. The first run leaves it off.
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: "Exact 40-character lowercase commit SHA of the release candidate (must be an ancestor of origin/master)"
+        required: true
+        type: string
+      instance_url:
+        description: "Public HTTPS origin of the instance (e.g. https://example.avibe.bot)"
+        required: true
+        type: string
+      run_label:
+        description: "Optional run identifier shown in the run name (A-Za-z0-9._-)"
+        required: false
+        default: ""
+        type: string
+      upload:
+        description: "Upload the video when every check passes. Leave off for the first run: it proves the pipeline and uploads nothing"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-health-recording
+  cancel-in-progress: false
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  record:
+    runs-on: xcode-27
+    environment: ios-real-pairing
+    timeout-minutes: 75
+    steps:
+      - name: Record job start time
+        run: |
+          set -euo pipefail
+          echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify master dispatch, exact source_sha ancestor, inputs, and toolchain
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          INSTANCE_URL: ${{ inputs.instance_url }}
+          RUN_LABEL: ${{ inputs.run_label }}
+        run: |
+          set -euo pipefail
+          [ "$GITHUB_REF" = "refs/heads/master" ]
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]
+          git merge-base --is-ancestor "$SOURCE_SHA" origin/master
+
+          /usr/bin/python3 - <<'PY'
+          import os
+          import re
+          from urllib.parse import urlparse
+
+          raw_url = os.environ["INSTANCE_URL"]
+          if not raw_url or raw_url != raw_url.strip() or any(ord(ch) < 33 or ord(ch) == 127 for ch in raw_url):
+              raise SystemExit("instance_url must be a clean HTTPS origin without whitespace or control characters")
+          parsed = urlparse(raw_url)
+          if parsed.scheme != "https":
+              raise SystemExit("instance_url must use https://")
+          if parsed.username is not None or parsed.password is not None:
+              raise SystemExit("instance_url must not contain credentials")
+          if parsed.params or parsed.query or parsed.fragment or parsed.path not in ("", "/"):
+              raise SystemExit("instance_url must be a bare origin without path, query, or fragment")
+          host = parsed.hostname or ""
+          if not host or "." not in host or not re.fullmatch(r"[A-Za-z0-9.-]+", host):
+              raise SystemExit("instance_url must have a valid public hostname")
+          if host.startswith((".", "-")) or host.endswith((".", "-")) or ".." in host:
+              raise SystemExit("instance_url hostname is malformed")
+          port = parsed.port
+          normalized = f"https://{host}:{port}" if port else f"https://{host}"
+
+          label = os.environ.get("RUN_LABEL", "").strip()
+          if label and not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", label):
+              raise SystemExit("run_label must match [A-Za-z0-9._-]{1,64}")
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+              env_file.write(f"GATE_INSTANCE_URL={normalized}\n")
+          PY
+
+          [ -d "$DEVELOPER_DIR" ]
+          xcodebuild -version
+          [ "$(xcodebuild -version | sed -n '1p')" = "Xcode 27.2" ]
+          [ "$(xcrun --sdk iphonesimulator --show-sdk-version)" = "27.2" ]
+
+      - name: Flip DeviceChannelRelease.shipsV1 to true (job-only patch)
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("ios/Avibe/DeviceLink.swift")
+          text = path.read_text(encoding="utf-8")
+          off = "    static let shipsV1 = false"
+          on = "    static let shipsV1 = true"
+          counts = (text.count(off), text.count(on))
+          if counts == (1, 0):
+              path.write_text(text.replace(off, on, 1), encoding="utf-8")
+          elif counts == (0, 1):
+              print("DeviceChannelRelease.shipsV1 already on")
+          else:
+              raise SystemExit(f"Expected exactly one shipsV1 declaration, found false={counts[0]} true={counts[1]}")
+          PY
+
+      - name: Verify DeviceChannelRelease.shipsV1 is true
+        run: |
+          set -euo pipefail
+          [ "$(grep -cE '^[[:space:]]*static let shipsV1 = true$' ios/Avibe/DeviceLink.swift)" = 1 ]
+          ! grep -qE '^[[:space:]]*static let shipsV1 = false$' ios/Avibe/DeviceLink.swift
+
+      - name: Create a private iOS 27.2 simulator for this run
+        run: |
+          set -euo pipefail
+          # A device of its own, deleted at the end, so no other job on the host can erase it or
+          # appear in the recording; the real-instance gate keeps the shared one.
+          xcrun simctl list devices available --json > "$RUNNER_TEMP/ios-simulators.json"
+          device_type="$(
+            /usr/bin/python3 - "$RUNNER_TEMP/ios-simulators.json" <<'PY'
+          import json
+          import sys
+
+          runtime = "com.apple.CoreSimulator.SimRuntime.iOS-27-2"
+          with open(sys.argv[1], encoding="utf-8") as source:
+              devices = json.load(source)["devices"].get(runtime, [])
+          avail = [d for d in devices if d.get("isAvailable")]
+          for want in ("iPhone 18 Pro Max", "iPhone 18 Pro"):
+              matches = sorted((d for d in avail if d.get("name") == want), key=lambda d: d["udid"])
+              if matches and matches[0].get("deviceTypeIdentifier"):
+                  print(f"Device type: {want}", file=sys.stderr)
+                  print(matches[0]["deviceTypeIdentifier"])
+                  raise SystemExit(0)
+          raise SystemExit(f"No available iPhone 18 Pro Max / iPhone 18 Pro for {runtime}")
+          PY
+          )"
+          simulator_id="$(xcrun simctl create "health-recording-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "$device_type" com.apple.CoreSimulator.SimRuntime.iOS-27-2)"
+          [[ "$simulator_id" =~ ^[0-9A-F-]{36}$ ]]
+          echo "SIMULATOR_ID=$simulator_id" >> "$GITHUB_ENV"
+          echo "PRIVATE_SIMULATOR_ID=$simulator_id" >> "$GITHUB_ENV"
+
+      - name: Request early simulator boot
+        run: xcrun simctl boot "$SIMULATOR_ID" || echo "Early boot did not start; checking readiness later."
+
+      - name: Prepare published iroh App artifact
+        run: python3 ios/scripts/prepare_iroh_app.py stage --staging ios/Avibe/IrohLib
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Build bundled mobile UI
+        working-directory: ui
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run build:mobile
+
+      - name: Generate license notices and verify mobile bundle
+        run: |
+          set -euo pipefail
+          python3 ios/scripts/app_licenses.py generate --bundle ios/Avibe/Resources/MobileApp --support-zip ios/Avibe/IrohLib/IrohLib-support.zip
+          ios/scripts/verify_mobile_bundle.sh ios/Avibe/Resources/MobileApp
+
+      - name: Build real Avibe, Health seed helper, and AvibeRealGateUITests
+        id: gate-build
+        run: |
+          set -euo pipefail
+          build_start="$(date +%s)"
+          # Use Xcode's native iOS Simulator ad-hoc signing so ProcessProductPackaging
+          # embeds com.apple.developer.healthkit into Mach-O __TEXT,__entitlements
+          # while keeping LC_CODE_SIGNATURE AMFI-valid on Apple Silicon.
+          xcodebuild \
+            -project ios/Avibe.xcodeproj \
+            -scheme AvibeRealGate \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+            -derivedDataPath "$RUNNER_TEMP/RealGateDerivedData" \
+            -parallel-testing-enabled NO \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            build-for-testing
+          build_end="$(date +%s)"
+          echo "BUILD_SECONDS=$((build_end - build_start))" >> "$GITHUB_ENV"
+          ios/scripts/verify_iroh_app_product.sh \
+            ios/Avibe/IrohLib \
+            "$RUNNER_TEMP/RealGateDerivedData/Build/Products/Debug-iphonesimulator/Avibe.app/Avibe" \
+            "$RUNNER_TEMP/RealGateDerivedData/Build/Products/Debug-iphonesimulator/Avibe.app/Avibe.debug.dylib" \
+            YES
+
+      - name: Verify simulator HealthKit entitlements and code signatures
+        run: |
+          set -euo pipefail
+          PRODUCTS="$RUNNER_TEMP/RealGateDerivedData/Build/Products/Debug-iphonesimulator"
+          for name in Avibe AvibeHealthSeedHelper; do
+            app="$PRODUCTS/$name.app"
+            bin="$app/$name"
+            codesign -dv "$app" 2>&1
+            # Do not use `grep -q` under `pipefail`: closing the pipe early sends
+            # SIGPIPE (141) to `strings` on large binaries.
+            if ! strings "$bin" | grep -F "com.apple.developer.healthkit" >/dev/null; then
+              echo "::error::$name binary does not embed com.apple.developer.healthkit in __TEXT,__entitlements"
+              exit 1
+            fi
+          done
+
+      - name: Boot simulator and install Avibe and Health seed helper
+        run: |
+          set -euo pipefail
+          xcrun simctl boot "$SIMULATOR_ID" 2>/dev/null || true
+          xcrun simctl bootstatus "$SIMULATOR_ID" -b
+          PRODUCTS="$RUNNER_TEMP/RealGateDerivedData/Build/Products/Debug-iphonesimulator"
+          xcrun simctl install "$SIMULATOR_ID" "$PRODUCTS/Avibe.app"
+          xcrun simctl install "$SIMULATOR_ID" "$PRODUCTS/AvibeHealthSeedHelper.app"
+
+      - name: "Phase A: seed, sign in, and open the instance (not recorded)"
+        timeout-minutes: 25
+        env:
+          TEST_RUNNER_GATE_EMAIL: ${{ secrets.AVIBE_CI_PAIRING_EMAIL }}
+          TEST_RUNNER_GATE_PASSWORD: ${{ secrets.AVIBE_CI_PAIRING_PASSWORD }}
+          TEST_RUNNER_GATE_INSTANCE_URL: ${{ env.GATE_INSTANCE_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TEST_RUNNER_GATE_EMAIL:-}" ] || [ -z "${TEST_RUNNER_GATE_PASSWORD:-}" ]; then
+            echo "::error::Required ios-real-pairing credentials are not configured."
+            exit 1
+          fi
+
+          raw_log="$RUNNER_TEMP/raw-setup.log"
+          xcresult="$RUNNER_TEMP/HealthRecordingSetup.xcresult"
+          account_hashes="$RUNNER_TEMP/account-hashes.json"
+
+          # Phase A signs in: nothing it writes is uploaded or kept.
+          cleanup() {
+            rm -rf "$xcresult" "$raw_log"
+          }
+          trap cleanup EXIT INT TERM
+
+          status=0
+          # Runs only the prebuilt test-without-building binary from the verified
+          # master-ancestor source_sha; no repository script runs in this step.
+          /usr/bin/xcodebuild \
+            -project ios/Avibe.xcodeproj \
+            -scheme AvibeRealGate \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+            -derivedDataPath "$RUNNER_TEMP/RealGateDerivedData" \
+            -parallel-testing-enabled NO \
+            -only-testing:AvibeRealGateUITests/HealthRecordingUITests/testRecordingSetup \
+            -resultBundlePath "$xcresult" \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            test-without-building \
+            > "$raw_log" 2>&1 || status=$?
+
+          /usr/bin/python3 - "$raw_log" "$account_hashes" <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import sys
+          from urllib.parse import quote
+
+          raw_log_path = Path(sys.argv[1])
+
+          # Salted hashes for the OCR check of the finished video: the address, its local part,
+          # the local part with only letters and digits left (Vision misreads punctuation), and
+          # the domain, unless it is the product's own (every instance host ends in avibe.bot;
+          # the masks alone cover it then, and only a flag says so). Mode 600, never printed or
+          # uploaded; the salt lives only in this file.
+          address = os.environ.get("TEST_RUNNER_GATE_EMAIL", "").strip().lower()
+          if "@" in address:
+              salt = os.urandom(16).hex()
+              local, _, domain = address.rpartition("@")
+
+              def salted(value: str) -> str:
+                  return hashlib.sha256((salt + value).encode()).hexdigest()
+
+              product_domain = domain == "avibe.bot" or domain.endswith(".avibe.bot")
+              record = {"salt": salt, "address": salted(address), "local": salted(local),
+                        "domain_is_product_domain": product_domain}
+              if not product_domain:
+                  record["domain"] = salted(domain)
+              normalized = re.sub(r"[^a-z0-9]", "", local)
+              if len(normalized) >= 4:
+                  record["local_normalized"] = salted(normalized)
+              fd = os.open(sys.argv[2], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+              with os.fdopen(fd, "w", encoding="utf-8") as hash_file:
+                  json.dump(record, hash_file)
+          email_val = os.environ.get("TEST_RUNNER_GATE_EMAIL", "")
+          email_pattern = re.compile(re.escape(email_val), re.IGNORECASE) if email_val else None
+
+          redactions = []
+          for key in ("TEST_RUNNER_GATE_EMAIL", "TEST_RUNNER_GATE_PASSWORD"):
+              val = os.environ.get(key, "")
+              if val:
+                  for candidate in {val, val.lower(), json.dumps(val)[1:-1], quote(val, safe="")}:
+                      if candidate:
+                          redactions.append(candidate)
+          # Longest first so partial overlaps cannot leak fragments.
+          redactions.sort(key=len, reverse=True)
+
+          type_pattern = re.compile(r"(Type\s+)(['\"])(?:\\.|(?!\2).)*\2")
+          typing_pattern = re.compile(r"(Typing\s+)(['\"])(?:\\.|(?!\2).)*\2")
+
+          def scrub(text: str) -> str:
+              out = type_pattern.sub(r"\1'[REDACTED_INPUT]'", text)
+              out = typing_pattern.sub(r"\1'[REDACTED_INPUT]'", out)
+              if email_pattern is not None:
+                  out = email_pattern.sub("[REDACTED]", out)
+              for needle in redactions:
+                  out = out.replace(needle, "[REDACTED]")
+              return out
+
+          if raw_log_path.is_file():
+              sanitized = scrub(raw_log_path.read_text(encoding="utf-8", errors="replace"))
+              sys.stdout.write(sanitized)
+              if sanitized and not sanitized.endswith("\n"):
+                  sys.stdout.write("\n")
+          PY
+
+          exit "$status"
+
+      - name: "Phase B: record the Health flow"
+        id: recorded-flow
+        timeout-minutes: 25
+        env:
+          TEST_RUNNER_GATE_INSTANCE_URL: ${{ env.GATE_INSTANCE_URL }}
+        run: |
+          set -euo pipefail
+          raw_log="$RUNNER_TEMP/raw-recording.log"
+          xcresult="$RUNNER_TEMP/HealthRecording.xcresult"
+          raw_video="$RUNNER_TEMP/raw-health-flow.mp4"
+          recorder_log="$RUNNER_TEMP/recorder.log"
+          failure_dir="$RUNNER_TEMP/health-recording-failure"
+          recorder_pid=""
+
+          # SIGINT lets simctl finish writing the mp4; it gets 60 s before it is killed, and a
+          # killed recorder leaves no movie header, so the verification step refuses the file.
+          stop_recorder() {
+            if [ -z "$recorder_pid" ]; then
+              return 0
+            fi
+            echo "RECORDER_SIGINT_EPOCH=$(/usr/bin/python3 -c 'import time; print(f"{time.time():.3f}")')" >> "$GITHUB_ENV"
+            kill -INT "$recorder_pid" 2>/dev/null || true
+            for _ in $(seq 1 120); do
+              kill -0 "$recorder_pid" 2>/dev/null || break
+              sleep 0.5
+            done
+            if kill -0 "$recorder_pid" 2>/dev/null; then
+              echo "::warning::simctl recordVideo did not end on SIGINT within 60s; killed"
+              echo "RECORDER_KILLED=1" >> "$GITHUB_ENV"
+              kill -KILL "$recorder_pid" 2>/dev/null || true
+            fi
+            wait "$recorder_pid" 2>/dev/null || true
+            recorder_pid=""
+          }
+          cleanup() {
+            stop_recorder
+            rm -rf "$xcresult" "$raw_log"
+          }
+          trap cleanup EXIT INT TERM
+
+          mkdir -p "$failure_dir"
+          rm -f "$raw_video"
+          # A background job of a non-interactive shell starts with SIGINT ignored, and an
+          # ignored signal survives exec; reset it so the recorder can end on SIGINT.
+          /usr/bin/python3 -c 'import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execvp(sys.argv[1], sys.argv[1:])' \
+            xcrun simctl io "$SIMULATOR_ID" recordVideo --codec=h264 --force "$raw_video" > "$recorder_log" 2>&1 &
+          recorder_pid=$!
+          # The masks are placed by wall clock from this moment, so it is taken within 0.05 s of
+          # simctl's "Recording started" line; without that line the run stops (no fallback).
+          started_epoch=""
+          for _ in $(seq 1 300); do
+            if grep -q "Recording started" "$recorder_log"; then
+              started_epoch="$(/usr/bin/python3 -c 'import time; print(f"{time.time():.3f}")')"
+              break
+            fi
+            kill -0 "$recorder_pid" 2>/dev/null || break
+            sleep 0.05
+          done
+          if [ -z "$started_epoch" ]; then
+            cat "$recorder_log"
+            echo "::error::simctl recordVideo printed no 'Recording started' line within 15s"
+            exit 1
+          fi
+          echo "RECORDER_STARTED_EPOCH=$started_epoch" >> "$GITHUB_ENV"
+
+          status=0
+          # The log is never printed or uploaded: XCTest's element queries quote what is on the
+          # screen, which includes the account address and the Agent's Health numbers.
+          /usr/bin/xcodebuild \
+            -project ios/Avibe.xcodeproj \
+            -scheme AvibeRealGate \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+            -derivedDataPath "$RUNNER_TEMP/RealGateDerivedData" \
+            -parallel-testing-enabled NO \
+            -only-testing:AvibeRealGateUITests/HealthRecordingUITests/testRecordedHealthFlow \
+            -resultBundlePath "$xcresult" \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            test-without-building \
+            > "$raw_log" 2>&1 || status=$?
+
+          stop_recorder
+          if [ "$status" != 0 ]; then
+            rm -f "$raw_video"
+          fi
+
+          /usr/bin/python3 - "$raw_log" "$RUNNER_TEMP/health-recording-report.json" "$failure_dir" "$status" <<'PY'
+          import json
+          from pathlib import Path
+          import re
+          import sys
+
+          raw_log_path, report_path, failure_dir = map(Path, sys.argv[1:4])
+          status = int(sys.argv[4])
+          text = raw_log_path.read_text(encoding="utf-8", errors="replace") if raw_log_path.is_file() else ""
+
+          # Only lines the test prints itself, and only in a closed alphabet (no "@").
+          for line in re.findall(r"\[health-recording\] [A-Za-z0-9 :;=_.()-]+$", text, re.M):
+              print(line)
+
+          # The test prints its report between these markers (in tearDown, so also on failure).
+          blocks = re.findall(r"HEALTH_RECORDING_TIMINGS_BEGIN\n(.*?)\nHEALTH_RECORDING_TIMINGS_END", text, re.S)
+          report = json.loads(blocks[-1]) if blocks else {}
+          if status == 0:
+              report_path.write_text(json.dumps(report), encoding="utf-8")
+
+          # A whitelist summary: step names, seconds, ok flags, and the failing stage codes.
+          steps = []
+          for step in report.get("steps", []):
+              name = step.get("step")
+              if isinstance(name, str) and re.fullmatch(r"[0-9a-z-]{1,40}", name):
+                  seconds = step.get("seconds")
+                  steps.append({
+                      "step": name,
+                      "seconds": seconds if isinstance(seconds, (int, float)) else None,
+                      "ok": step.get("ok") is True,
+                  })
+          summary = {
+              "exitCode": status,
+              "failedStages": sorted(set(re.findall(r"Phase B \(([a-z-]{1,40})\)", text))),
+              "steps": steps,
+          }
+          print(json.dumps(summary, sort_keys=True))
+          if status != 0:
+              (failure_dir / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")
+          PY
+
+          exit "$status"
+
+      - name: Verify the recording and plan its masks
+        run: |
+          set -euo pipefail
+          out_dir="$RUNNER_TEMP/health-flow-video"
+          mkdir -p "$out_dir"
+          /usr/bin/python3 - "$RUNNER_TEMP/raw-health-flow.mp4" "$RUNNER_TEMP/health-recording-report.json" "$RUNNER_TEMP/health-flow-mask-plan.json" "$out_dir/health-flow-timings.json" <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import struct
+          import sys
+
+          video, report_path, plan_path, timings_path = map(Path, sys.argv[1:5])
+          MIN_BYTES = 200 * 1024
+          MIN_SECONDS, MAX_SECONDS = 30, 300
+          DEVICES_STEP = "07-open-this-iphone"
+          MAX_SAMPLE_GAP = 6.0   # seconds between screen samples from the Devices step on
+          TIME_PAD = 1.0         # seconds added around every masked interval
+          RECT_PAD = 6.0         # points added around every masked rectangle
+          LINE_PAD = 24.0        # points above and below: the line before and after, at full width
+          BAND_PAD = 0.05        # of the screen height, above a band that runs to the bottom
+          HEADER = 0.10          # of the screen height: an address must show below the header
+          # The Devices page (about 2 s of pauses sampled every 0.4 s) and the device dialog
+          # (about 5 s) each show the address in several samples; 3 is far below what a working
+          # sampler sees and far above what a blind one does (0).
+          MIN_ADDRESS_SAMPLES = 3
+
+          def fail(message: str) -> None:
+              raise SystemExit(message)
+
+          def mp4_duration_seconds(path: Path) -> float:
+              """Duration from the movie header (moov/mvhd) of an ISO base media file."""
+              with path.open("rb") as handle:
+                  handle.seek(0, os.SEEK_END)
+                  end = handle.tell()
+                  offset = 0
+                  while offset + 8 <= end:
+                      handle.seek(offset)
+                      size, kind = struct.unpack(">I4s", handle.read(8))
+                      header = 8
+                      if size == 1:
+                          size = struct.unpack(">Q", handle.read(8))[0]
+                          header = 16
+                      elif size == 0:
+                          size = end - offset
+                      if size < header:
+                          break
+                      if kind == b"moov":
+                          moov = handle.read(size - header)
+                          inner = 0
+                          while inner + 8 <= len(moov):
+                              child_size, child_kind = struct.unpack(">I4s", moov[inner:inner + 8])
+                              if child_size < 8:
+                                  break
+                              if child_kind == b"mvhd":
+                                  body = moov[inner + 8:inner + child_size]
+                                  if body[0] == 1:
+                                      timescale, duration = struct.unpack(">IQ", body[20:32])
+                                  else:
+                                      timescale, duration = struct.unpack(">II", body[12:20])
+                                  if timescale == 0:
+                                      break
+                                  return duration / timescale
+                              inner += child_size
+                          break
+                      offset += size
+              fail("The recording did not end normally: no movie header (moov/mvhd), the recorder did not finish writing")
+
+          def mask_plan(samples, screen, steps, started, video_seconds):
+              """Black rectangles over every element that showed an "@", in video seconds.
+
+              A rectangle seen in a sample is masked from the sample before it until the flow
+              moves on: the start of the next step, or the cut for anything seen from the Devices
+              step on (a dialog hides the page behind it from the accessibility tree, not from
+              view). Between two samples that both show addresses, the box around both is kept the
+              same way, which covers a scroll. Where an address appears or disappears between two
+              samples, a full-width band from above it to the bottom covers a sheet sliding or a
+              page pushing in. The video is cut to the first and last samples. Fails unless the
+              sampler saw the address on the Devices page and in the device dialog.
+              """
+              width, height = (float(v) for v in screen) if len(screen) == 2 else (0.0, 0.0)
+              if width <= 0 or height <= 0:
+                  fail("The test did not report the screen size")
+              devices = next((s for s in steps if s.get("step") == DEVICES_STEP), None)
+              if devices is None or not isinstance(devices.get("startEpoch"), (int, float)):
+                  fail(f"The test did not reach {DEVICES_STEP}")
+              devices_start = float(devices["startEpoch"]) - started
+              points = sorted(
+                  (float(s["t"]) - started, [list(map(float, r)) for r in s.get("rects", [])], s.get("signOut") is True)
+                  for s in samples
+              )
+              if not points:
+                  fail("The test recorded no screen samples")
+              trim_start = max(0.0, points[0][0])
+              trim_end = min(points[-1][0], video_seconds)
+              step_starts = sorted(float(s["startEpoch"]) - started for s in steps if isinstance(s.get("startEpoch"), (int, float)))
+
+              # Every moment of the opening step and from the Devices step on must be close to a sample.
+              first_step_end = next((t for t in step_starts if t > trim_start), trim_end)
+              for lo, hi in ((trim_start, first_step_end), (devices_start, trim_end)):
+                  previous = lo
+                  for t, _, _ in points:
+                      if lo <= t <= hi:
+                          if t - previous > MAX_SAMPLE_GAP:
+                              fail(f"Screen samples are {t - previous:.1f}s apart at {t:.1f}s; at most {MAX_SAMPLE_GAP}s is allowed")
+                          previous = t
+                  if hi - previous > MAX_SAMPLE_GAP:
+                      fail(f"No screen sample in the {hi - previous:.1f}s before {hi:.1f}s")
+
+              # Positive control: a sampler that went blind would plan no masks at all.
+              shown = [
+                  t for t, rects, _ in points
+                  if t >= devices_start and any(HEADER * height <= r[1] < height and r[2] > 0 and r[3] > 0 for r in rects)
+              ]
+              if len(shown) < MIN_ADDRESS_SAMPLES:
+                  fail(f"Only {len(shown)} samples from {DEVICES_STEP} on showed the account address below the header; "
+                       f"at least {MIN_ADDRESS_SAMPLES} are required, so the sampler cannot be trusted")
+              if not any(sign_out for t, _, sign_out in points if t >= devices_start):
+                  fail("The device dialog's sign-out line, which names the account, was never seen; the sampler cannot be trusted")
+
+              def box(rects):
+                  # Full width and a line above and below: a nowrap span can carry the domain away
+                  # from the "@" to the rest of the line or the next one.
+                  return [0.0, min(r[1] for r in rects) - LINE_PAD, width, max(r[1] + r[3] for r in rects) + LINE_PAD]
+
+              def kept_until(t):
+                  if t >= devices_start:
+                      return trim_end
+                  return next((s for s in step_starts if s > t), trim_end)
+
+              masks = []
+              def add(start, end, x0, y0, x1, y1):
+                  x0, y0, x1, y1 = max(0.0, x0), max(0.0, y0), min(width, x1), min(height, y1)
+                  start, end = max(trim_start, start - TIME_PAD), min(trim_end, end + TIME_PAD)
+                  if x1 > x0 and y1 > y0 and end > start:
+                      masks.append({"start": round(start, 3), "end": round(end, 3), "x": round(x0, 2),
+                                    "y": round(y0, 2), "width": round(x1 - x0, 2), "height": round(y1 - y0, 2)})
+
+              for i, (t, rects, _) in enumerate(points):
+                  if not rects:
+                      continue
+                  before = points[i - 1][0] if i > 0 else trim_start
+                  for r in rects:
+                      add(before, kept_until(t), *box([r]))
+                  for j in (i - 1, i + 1):
+                      if not 0 <= j < len(points):
+                          continue
+                      lo, hi = sorted((t, points[j][0]))
+                      if points[j][1]:
+                          add(lo, kept_until(hi), *box(rects + points[j][1]))
+                      else:
+                          add(lo, hi, 0.0, box(rects)[1] - BAND_PAD * height, width, height)
+              if not masks:
+                  fail("Addresses were on screen but no mask was planned")
+              seen = sum(1 for _, rects, _ in points if rects)
+              return {"screenWidth": width, "screenHeight": height, "trimStart": round(trim_start, 3),
+                      "trimEnd": round(trim_end, 3), "masks": masks}, seen
+
+          if not video.is_file():
+              fail("The recording was not written")
+          if os.environ.get("RECORDER_KILLED") == "1":
+              fail("The recording did not end normally: the recorder ignored SIGINT and was killed")
+          size = video.stat().st_size
+          if size <= MIN_BYTES:
+              fail(f"The recording is {size} bytes; expected more than {MIN_BYTES}")
+          seconds = mp4_duration_seconds(video)
+          if not (MIN_SECONDS <= seconds <= MAX_SECONDS):
+              fail(f"The recording lasts {seconds:.1f}s; expected {MIN_SECONDS}-{MAX_SECONDS}s")
+          started = float(os.environ["RECORDER_STARTED_EPOCH"])
+          wall = float(os.environ["RECORDER_SIGINT_EPOCH"]) - started
+          if abs(seconds - wall) > TIME_PAD:
+              fail(f"The recording lasts {seconds:.1f}s but the recorder ran {wall:.1f}s; its timeline cannot be trusted (more than {TIME_PAD}s apart)")
+
+          report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else {}
+          steps = report.get("steps", [])
+          plan, seen = mask_plan(report.get("samples", []), report.get("screen", []), steps, started, seconds)
+          kept = plan["trimEnd"] - plan["trimStart"]
+          if kept < MIN_SECONDS:
+              fail(f"The recording lasts {kept:.1f}s after cutting; expected at least {MIN_SECONDS}s")
+          plan_path.write_text(json.dumps(plan), encoding="utf-8")
+
+          for step in steps:
+              if isinstance(step.get("startEpoch"), (int, float)):
+                  step["videoOffsetSeconds"] = round(step["startEpoch"] - started - plan["trimStart"], 2)
+          timings = {
+              "rawVideoSeconds": round(seconds, 2),
+              "videoSeconds": round(kept, 3),
+              "rawTrimStartSeconds": plan["trimStart"],
+              "samplesWithAddresses": seen,
+              "masks": plan["masks"],
+              "steps": [{k: s[k] for k in ("step", "seconds", "ok", "videoOffsetSeconds") if k in s} for s in steps],
+          }
+          timings_path.write_text(json.dumps(timings, indent=2, sort_keys=True), encoding="utf-8")
+          print(f"Recording: {seconds:.1f}s, {size} bytes; {seen} samples showed an address; {len(plan['masks'])} masks; "
+                f"kept {plan['trimStart']:.1f}-{plan['trimEnd']:.1f}s")
+          PY
+
+      - name: Mask the account address and cut the recording
+        run: |
+          set -euo pipefail
+          xcrun swiftc -O ios/scripts/mask_recording.swift -o "$RUNNER_TEMP/mask_recording"
+          "$RUNNER_TEMP/mask_recording" \
+            "$RUNNER_TEMP/raw-health-flow.mp4" \
+            "$RUNNER_TEMP/health-flow-mask-plan.json" \
+            "$RUNNER_TEMP/health-flow-video/health-flow.mp4"
+          rm -f "$RUNNER_TEMP/raw-health-flow.mp4"
+
+      - name: Read the masked video for the account address (OCR)
+        run: |
+          set -euo pipefail
+          # A second layer that does not trust the sampler: text recognition on a frame every
+          # 0.25 s, compared with the salted hashes phase A wrote. The readings stay in a mode-600
+          # file that is deleted here; only counts are printed.
+          readings="$RUNNER_TEMP/ocr-readings.jsonl"
+          trap 'rm -f "$readings"' EXIT INT TERM
+          rm -f "$readings"
+          [ -s "$RUNNER_TEMP/account-hashes.json" ]
+          xcrun swiftc -O ios/scripts/ocr_check.swift -o "$RUNNER_TEMP/ocr_check"
+          "$RUNNER_TEMP/ocr_check" "$RUNNER_TEMP/health-flow-video/health-flow.mp4" "$readings"
+          /usr/bin/python3 - "$RUNNER_TEMP/account-hashes.json" "$readings" <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          import re
+          import sys
+
+          stored = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          salt = stored["salt"]
+          whole = {stored["address"], stored["local"]}
+          domain = stored.get("domain")
+          if domain is None and stored.get("domain_is_product_domain") is not True:
+              raise SystemExit("The hash file has no domain hash and no product-domain flag")
+          if domain is not None:
+              whole.add(domain)
+          normalized = stored.get("local_normalized")
+
+          def salted(value: str) -> str:
+              return hashlib.sha256((salt + value).encode()).hexdigest()
+
+          EDGES = "".join(chr(c) for c in range(33, 127) if not chr(c).isalnum() and chr(c) != "@")
+
+          def tokens(line: str) -> list[str]:
+              out = []
+              for raw in line.lower().split():
+                  for token in (raw, raw.strip(EDGES + "\u00a9\u00ae\u2019\u201d")):
+                      if token and token not in out:
+                          out.append(token)
+              return out
+
+          def matches(line: str) -> bool:
+              """Whether a reading shows the address, its local part, or its domain."""
+              candidates = {line.lower()}
+              for token in tokens(line):
+                  candidates.add(token)
+                  around = token.split("@")
+                  candidates.update(around)
+                  for piece in around:
+                      candidates.update(piece.split("."))
+              if any(salted(c) in whole for c in candidates):
+                  return True
+              for token in tokens(line):
+                  # A domain fused to a misread "@" ("ciaexample.com"): every suffix that still has
+                  # a dot, compared with the domain only, never the local part inside a word.
+                  if domain is not None:
+                      suffixes = {token[i:] for i in range(len(token)) if "." in token[i:]}
+                      if any(salted(c) == domain for c in suffixes):
+                          return True
+              # A local part whose punctuation was misread, dropped or read as a space: the letters
+              # and digits of every run of consecutive alphanumeric pieces of the whole reading, at
+              # least 4 and at most 64 (the longest local part) long.
+              if normalized is not None:
+                  runs = re.findall(r"[a-z0-9]+", line.lower())
+                  for i in range(len(runs)):
+                      joined = ""
+                      for run in runs[i:]:
+                          joined += run
+                          if len(joined) > 64:
+                              break
+                          if len(joined) >= 4 and salted(joined) == normalized:
+                              return True
+              return False
+
+          frames = readings = at_signs = hits = 0
+          for row in Path(sys.argv[2]).read_text(encoding="utf-8").splitlines():
+              frames += 1
+              for text in json.loads(row):
+                  readings += 1
+                  if "@" in text or "\uff20" in text:
+                      at_signs += 1
+                  if matches(text):
+                      hits += 1
+          print(f"OCR: {frames} frames, {readings} readings, {at_signs} with an @, {hits} matching the account"
+                f" (domain checked: {domain is not None}, local normalized checked: {normalized is not None})")
+          if frames == 0 or readings == 0:
+              raise SystemExit("No text was read at all; the OCR check cannot be trusted")
+          if at_signs or hits:
+              raise SystemExit("The account address, or part of it, is readable in the video")
+          PY
+
+      - name: Upload the Health flow video
+        if: ${{ success() && inputs.upload }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: health-flow-video-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/health-flow-video/health-flow.mp4
+            ${{ runner.temp }}/health-flow-video/health-flow-timings.json
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload phase B failure summary
+        if: ${{ failure() && steps.recorded-flow.outcome == 'failure' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: health-flow-failure-${{ github.run_id }}
+          path: ${{ runner.temp }}/health-recording-failure/summary.json
+          if-no-files-found: ignore
+          retention-days: 1
+
+      - name: Remove recordings, result bundles, and the private simulator
+        if: ${{ always() }}
+        run: |
+          rm -rf \
+            "$RUNNER_TEMP/raw-health-flow.mp4" \
+            "$RUNNER_TEMP/health-flow-video" \
+            "$RUNNER_TEMP/health-recording-failure" \
+            "$RUNNER_TEMP/health-recording-report.json" \
+            "$RUNNER_TEMP/health-flow-mask-plan.json" \
+            "$RUNNER_TEMP/account-hashes.json" \
+            "$RUNNER_TEMP/ocr-readings.jsonl" \
+            "$RUNNER_TEMP/HealthRecordingSetup.xcresult" \
+            "$RUNNER_TEMP/HealthRecording.xcresult" \
+            "$RUNNER_TEMP/raw-setup.log" \
+            "$RUNNER_TEMP/raw-recording.log" \
+            "$RUNNER_TEMP/RealGateDerivedData/Logs"
+          if [ -n "${PRIVATE_SIMULATOR_ID:-}" ]; then
+            xcrun simctl shutdown "$PRIVATE_SIMULATOR_ID" 2>/dev/null || true
+            xcrun simctl delete "$PRIVATE_SIMULATOR_ID" 2>/dev/null || true
+          fi
