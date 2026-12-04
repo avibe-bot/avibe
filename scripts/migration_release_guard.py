@@ -58,6 +58,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import functools
 import hashlib
 import itertools
 import json
@@ -69,7 +70,7 @@ import subprocess
 import sys
 import tempfile
 from collections import defaultdict, deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from decimal import Decimal
@@ -170,6 +171,12 @@ def version_key(tag: str) -> tuple[Version, str]:
     return (version, tag)
 
 
+_GIT_OBJECT_ID = re.compile(r"^[0-9a-f]{40,64}$")
+_GIT_OBJECT_TYPES = frozenset({"tree", "blob", "commit", "tag"})
+# Content-addressed git blobs are immutable for a given repository root and object ID.
+_GIT_BLOB_TEXT_CACHE: dict[tuple[Path, str], str] = {}
+
+
 def tree_at(tag: str, path: str) -> str | None:
     """The git object id of ``path`` as ``tag`` shipped it, or ``None`` if it shipped none."""
     result = subprocess.run(
@@ -180,6 +187,42 @@ def tree_at(tag: str, path: str) -> str | None:
         cwd=REPO_ROOT,
     )
     return result.stdout.strip() or None
+
+
+def _tree_ids_at(tags: Sequence[str], path: str) -> dict[str, str | None]:
+    """Batch ``tree_at(tag, path)`` across ``tags`` with one ``git cat-file`` process."""
+    if not tags:
+        return {}
+    if any("\n" in tag or "\r" in tag for tag in tags) or "\n" in path or "\r" in path:
+        return {tag: tree_at(tag, path) for tag in tags}
+    queries = "".join(f"{tag}^{{}}:{path}\n" for tag in tags)
+    result = subprocess.run(
+        ["git", "cat-file", "--batch-check=%(objectname) %(objecttype)"],
+        input=queries,
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=REPO_ROOT,
+    )
+    if result.returncode != 0:
+        raise MigrationGuardError(f"git cat-file --batch-check failed: {result.stderr.strip()}")
+    lines = result.stdout.splitlines()
+    if len(lines) != len(tags):
+        raise MigrationGuardError(
+            f"git cat-file --batch-check returned {len(lines)} line(s) for {len(tags)} tag(s)"
+        )
+    resolved: dict[str, str | None] = {}
+    for tag, line in zip(tags, lines):
+        oid, sep, kind = line.partition(" ")
+        if sep and kind in _GIT_OBJECT_TYPES and _GIT_OBJECT_ID.match(oid):
+            resolved[tag] = oid
+        elif line.endswith((" missing", " ambiguous")):
+            resolved[tag] = None
+        else:
+            raise MigrationGuardError(
+                f"git cat-file --batch-check returned unexpected output for {tag!r}:{path!r}: {line!r}"
+            )
+    return resolved
 
 
 def versions_tree(tag: str) -> str | None:
@@ -203,13 +246,33 @@ def releases_with_state_but_no_graph() -> list[str]:
     upgrade property never builds, and it would do so by falling out of the window rather
     than by failing, which is the failure mode with no symptom. Reported instead.
     """
-    return [tag for tag in release_tag_names() if tree_at(tag, STATE_PACKAGE_PATH) and not versions_tree(tag)]
+    tags = release_tag_names()
+    state_trees = _tree_ids_at(tags, STATE_PACKAGE_PATH)
+    version_trees = _tree_ids_at(tags, VERSIONS_PATH)
+    return [tag for tag in tags if state_trees[tag] and not version_trees[tag]]
 
 
 def release_tag_names() -> list[str]:
     """Every release tag the publisher can build, oldest first, whether or not it shipped a graph."""
     names = _git("tag", "-l", "v*", "-l", "gh-v*").split()
     return sorted((tag for tag in names if release_version(tag)), key=version_key)
+
+
+def _released_version_trees() -> list[tuple[str, str]]:
+    """``[(tag, versions_tree_oid)]`` for every release tag carrying migrations, oldest first."""
+    tags = release_tag_names()
+    version_trees = _tree_ids_at(tags, VERSIONS_PATH)
+    found = [(tag, oid) for tag in tags if (oid := version_trees[tag])]
+    if not found:
+        # A guard that reads "no baseline" as "nothing to compare, therefore fine" passes
+        # forever while proving nothing. Refuse instead, and name the cause: a shallow
+        # checkout is the way this happens in practice.
+        raise MigrationGuardError(
+            f"no release tag carries {VERSIONS_PATH}, so there is no shipped graph to compare "
+            "against; a shallow checkout without tags produces exactly this (CI needs "
+            "actions/checkout with fetch-depth: 0)"
+        )
+    return found
 
 
 def released_tags() -> list[str]:
@@ -220,17 +283,7 @@ def released_tags() -> list[str]:
     cutoff would instead stop covering a release on a schedule unrelated to whether
     anyone is still running it.
     """
-    tags = [tag for tag in release_tag_names() if versions_tree(tag)]
-    if not tags:
-        # A guard that reads "no baseline" as "nothing to compare, therefore fine" passes
-        # forever while proving nothing. Refuse instead, and name the cause: a shallow
-        # checkout is the way this happens in practice.
-        raise MigrationGuardError(
-            f"no release tag carries {VERSIONS_PATH}, so there is no shipped graph to compare "
-            "against; a shallow checkout without tags produces exactly this (CI needs "
-            "actions/checkout with fetch-depth: 0)"
-        )
-    return tags
+    return [tag for tag, _ in _released_version_trees()]
 
 
 def latest_released_tag() -> str:
@@ -252,19 +305,102 @@ def released_graphs() -> list[str]:
     The unit is a graph, not a tag. What puts a database in the field is a versions
     directory, so the many prerelease tags that ship a byte-identical one all put the same
     database there and building it once is building it for all of them. That is what makes
-    covering every installable tag affordable: one ``git rev-parse`` per tag instead of one
-    database per tag, with no release left unexercised.
+    covering every installable tag affordable: one batched ``git cat-file`` check instead
+    of one database per tag, with no release left unexercised.
     """
     graphs: dict[str, str] = {}
-    for tag in released_tags():
-        graphs.setdefault(str(versions_tree(tag)), tag)
+    for tag, tree_oid in _released_version_trees():
+        graphs.setdefault(tree_oid, tag)
     return sorted(graphs.values(), key=version_key)
+
+
+def _read_git_blobs(oids: Sequence[str]) -> dict[str, str]:
+    """Read immutable git blob objects in one ``git cat-file --batch`` call."""
+    missing = list(dict.fromkeys(oid for oid in oids if (REPO_ROOT, oid) not in _GIT_BLOB_TEXT_CACHE))
+    if missing:
+        result = subprocess.run(
+            ["git", "cat-file", "--batch"],
+            input=("".join(f"{oid}\n" for oid in missing)).encode("ascii"),
+            capture_output=True,
+            check=False,
+            cwd=REPO_ROOT,
+        )
+        if result.returncode != 0:
+            raise MigrationGuardError(
+                f"git cat-file --batch failed: {result.stderr.decode('utf-8', 'replace').strip()}"
+            )
+        buf = result.stdout
+        pos = 0
+        for expected_oid in missing:
+            nl = buf.find(b"\n", pos)
+            if nl < 0:
+                raise MigrationGuardError(f"git cat-file --batch truncated before {expected_oid}")
+            header = buf[pos:nl].decode("utf-8", "replace")
+            parts = header.split(" ")
+            if len(parts) != 3 or parts[0] != expected_oid or parts[1] != "blob":
+                raise MigrationGuardError(
+                    f"git cat-file --batch returned unexpected header for {expected_oid}: {header!r}"
+                )
+            try:
+                size = int(parts[2])
+            except ValueError as exc:
+                raise MigrationGuardError(
+                    f"git cat-file --batch returned non-integer size for {expected_oid}: {header!r}"
+                ) from exc
+            if size < 0:
+                raise MigrationGuardError(
+                    f"git cat-file --batch returned negative size for {expected_oid}: {header!r}"
+                )
+            start = nl + 1
+            end = start + size
+            if end + 1 > len(buf) or buf[end : end + 1] != b"\n":
+                raise MigrationGuardError(f"git cat-file --batch truncated payload for {expected_oid}")
+            raw = buf[start:end]
+            pos = end + 1
+            # Match subprocess.run(..., text=True) UTF-8 decoding and universal-newline normalization.
+            _GIT_BLOB_TEXT_CACHE[(REPO_ROOT, expected_oid)] = (
+                raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+            )
+        if pos != len(buf):
+            raise MigrationGuardError("git cat-file --batch returned trailing bytes")
+    return {oid: _GIT_BLOB_TEXT_CACHE[(REPO_ROOT, oid)] for oid in oids}
 
 
 def released_sources(tag: str) -> dict[str, str]:
     """``{filename: source}`` for the migration files exactly as ``tag`` shipped them."""
-    names = _git("ls-tree", "--name-only", f"{tag}:{VERSIONS_PATH}").split()
-    return {name: _git("show", f"{tag}:{VERSIONS_PATH}/{name}") for name in names if name.endswith(".py")}
+    result = subprocess.run(
+        ["git", "ls-tree", "-z", f"{tag}:{VERSIONS_PATH}"],
+        capture_output=True,
+        check=False,
+        cwd=REPO_ROOT,
+    )
+    if result.returncode != 0:
+        raise MigrationGuardError(
+            f"git ls-tree -z {tag}:{VERSIONS_PATH} failed: {result.stderr.decode('utf-8', 'replace').strip()}"
+        )
+    entries: list[tuple[str, str, str]] = []
+    blob_oids: list[str] = []
+    for record in result.stdout.split(b"\x00"):
+        if not record:
+            continue
+        meta, sep, raw_name = record.partition(b"\t")
+        if not sep:
+            raise MigrationGuardError(f"unexpected git ls-tree record for {tag}:{VERSIONS_PATH}")
+        name = raw_name.decode("utf-8")
+        if not name.endswith(".py"):
+            continue
+        meta_parts = meta.decode("ascii").split(" ")
+        if len(meta_parts) != 3:
+            raise MigrationGuardError(f"unexpected git ls-tree metadata for {tag}:{VERSIONS_PATH}/{name}")
+        _mode, obj_type, oid = meta_parts
+        entries.append((name, obj_type, oid))
+        if obj_type == "blob":
+            blob_oids.append(oid)
+    blobs = _read_git_blobs(blob_oids)
+    return {
+        name: blobs[oid] if obj_type == "blob" else _git("show", f"{tag}:{VERSIONS_PATH}/{name}")
+        for name, obj_type, oid in entries
+    }
 
 
 def working_tree_sources() -> dict[str, str]:
@@ -357,17 +493,16 @@ MIGRATION_SAFETY_FIELD = "MIGRATION_SAFETY"
 MIGRATION_SAFETY_KINDS = frozenset({"additive", "deduplicate", "backfill", "copy"})
 
 
-def declared_graph_fields(source: str) -> dict[str, object]:
-    """The graph declarations a migration module makes, in either form Python allows.
+_IMMUTABLE_LITERAL_TYPES = (str, bytes, int, float, bool, type(None), _ComputedMetadata)
 
-    ``revision: str = "..."`` is an ``AnnAssign``, and reading only ``Assign`` does not
-    merely lose the annotation -- it drops the migration out of the graph entirely, so it
-    is compared against nothing and any rechain of it passes.
 
-    Edge values are normalized with Alembic's own ``to_tuple``, exactly as ``Script``
-    does, so the guard's notion of "the same parent" is Alembic's notion and re-spelling
-    a value it already treats as equal is not reported as drift.
-    """
+def _is_cacheable_value(value: object) -> bool:
+    if isinstance(value, tuple):
+        return all(_is_cacheable_value(item) for item in value)
+    return isinstance(value, _IMMUTABLE_LITERAL_TYPES)
+
+
+def _parse_declared_graph_fields(source: str) -> dict[str, object]:
     declared: dict[str, object] = {}
     for node in ast.parse(source).body:
         if isinstance(node, ast.Assign) and len(node.targets) == 1:
@@ -385,6 +520,31 @@ def declared_graph_fields(source: str) -> dict[str, object]:
             continue
         declared[target.id] = literal if target.id == "revision" else to_tuple(literal, default=())
     return declared
+
+
+@functools.lru_cache(maxsize=4096)
+def _declared_graph_fields_cached(source: str) -> tuple[tuple[str, object], ...] | None:
+    declared = _parse_declared_graph_fields(source)
+    if all(_is_cacheable_value(value) for value in declared.values()):
+        return tuple(declared.items())
+    return None
+
+
+def declared_graph_fields(source: str) -> dict[str, object]:
+    """The graph declarations a migration module makes, in either form Python allows.
+
+    ``revision: str = "..."`` is an ``AnnAssign``, and reading only ``Assign`` does not
+    merely lose the annotation -- it drops the migration out of the graph entirely, so it
+    is compared against nothing and any rechain of it passes.
+
+    Edge values are normalized with Alembic's own ``to_tuple``, exactly as ``Script``
+    does, so the guard's notion of "the same parent" is Alembic's notion and re-spelling
+    a value it already treats as equal is not reported as drift.
+    """
+    cached = _declared_graph_fields_cached(source)
+    if cached is not None:
+        return dict(cached)
+    return _parse_declared_graph_fields(source)
 
 
 def declared_migration_safety(source: str) -> str | _ComputedMetadata | None:
@@ -442,6 +602,33 @@ def revision_claims(sources: dict[str, str]) -> dict[str, list[tuple[str, dict[s
     return claims
 
 
+def _graph_from_claims(
+    claims: dict[str, list[tuple[str, dict[str, object]]]],
+) -> dict[str, tuple[str, dict[str, object]]]:
+    return {revision: claimants[0] for revision, claimants in claims.items() if len(claimants) == 1}
+
+
+def _ungraphable_from_claims(
+    sources: dict[str, str],
+    claims: dict[str, list[tuple[str, dict[str, object]]]],
+) -> dict[str, str]:
+    reasons: dict[str, str] = {}
+    for revision, claimants in claims.items():
+        names = [name for name, _ in claimants]
+        for name, edges in claimants:
+            if revision.startswith("<computed:") or any(value is COMPUTED for value in edges.values()):
+                reasons[name] = "computes its migration metadata"
+            elif len(claimants) > 1:
+                others = ", ".join(other for other in names if other != name)
+                reasons[name] = f"declares revision {revision!r}, which {others} also declares"
+
+    keyed = {name for claimants in claims.values() for name, _ in claimants}
+    for name in sources:
+        if name not in keyed and is_migration_source(name):
+            reasons[name] = "declares no module-level revision"
+    return reasons
+
+
 def revision_graph(sources: dict[str, str]) -> dict[str, tuple[str, dict[str, object]]]:
     """``{revision: (filename, {edge_field: value})}`` for identifiers naming one migration.
 
@@ -452,9 +639,7 @@ def revision_graph(sources: dict[str, str]) -> dict[str, tuple[str, dict[str, ob
     nothing can be read. Dropping it here instead would be silently destructive on a
     released tree, whose files are the only surviving record of what that release declared.
     """
-    return {
-        revision: claims[0] for revision, claims in revision_claims(sources).items() if len(claims) == 1
-    }
+    return _graph_from_claims(revision_claims(sources))
 
 
 def ungraphable_sources(sources: dict[str, str]) -> dict[str, str]:
@@ -475,22 +660,7 @@ def ungraphable_sources(sources: dict[str, str]) -> dict[str, str]:
     Every caller reading a source tree owes this its output: a tree is compared only
     alongside the reasons parts of it cannot be, or refused outright.
     """
-    reasons: dict[str, str] = {}
-    claims = revision_claims(sources)
-    for revision, claimants in claims.items():
-        names = [name for name, _ in claimants]
-        for name, edges in claimants:
-            if revision.startswith("<computed:") or any(value is COMPUTED for value in edges.values()):
-                reasons[name] = "computes its migration metadata"
-            elif len(claimants) > 1:
-                others = ", ".join(other for other in names if other != name)
-                reasons[name] = f"declares revision {revision!r}, which {others} also declares"
-
-    keyed = {name for claimants in claims.values() for name, _ in claimants}
-    for name in sources:
-        if name not in keyed and is_migration_source(name):
-            reasons[name] = "declares no module-level revision"
-    return reasons
+    return _ungraphable_from_claims(sources, revision_claims(sources))
 
 
 def shipped_head_revisions(sources: dict[str, str]) -> set[str]:
@@ -504,13 +674,14 @@ def shipped_head_revisions(sources: dict[str, str]) -> set[str]:
     ancestor looking like a head, so an upgrade that stopped early there would satisfy the
     assertion this exists to make.
     """
-    unreadable = ungraphable_sources(sources)
+    claims = revision_claims(sources)
+    unreadable = _ungraphable_from_claims(sources, claims)
     if unreadable:
         raise MigrationGuardError(
             "cannot locate the head of a graph whose metadata is unreadable: "
             + "; ".join(f"{name} {reason}" for name, reason in sorted(unreadable.items()))
         )
-    graph = revision_graph(sources)
+    graph = _graph_from_claims(claims)
     parents = {parent for _, edges in graph.values() for parent in edges["down_revision"]}
     return set(graph) - parents
 
@@ -528,13 +699,14 @@ def rechained_revisions(baseline: str | None = None) -> list[str]:
     working_tree = working_tree_sources()
     shipped_tree = released_sources(baseline)
     claimed = revision_claims(working_tree)
-    current = revision_graph(working_tree)
+    current = _graph_from_claims(claimed)
+    shipped_claims = revision_claims(shipped_tree)
     # Both trees, because a comparison is only as trustworthy as its less readable side.
     # A released declaration nobody can read is not one to pass over quietly: those files
     # are the only surviving record of what the release shipped, so losing one loses the
     # thing every later revision would have been held to.
-    unreadable_now = ungraphable_sources(working_tree)
-    unreadable_then = ungraphable_sources(shipped_tree)
+    unreadable_now = _ungraphable_from_claims(working_tree, claimed)
+    unreadable_then = _ungraphable_from_claims(shipped_tree, shipped_claims)
     problems = [
         f"{name} {reason}, so the guard cannot hold it to {baseline}"
         for name, reason in sorted(unreadable_now.items())
@@ -544,7 +716,7 @@ def rechained_revisions(baseline: str | None = None) -> list[str]:
         for name, reason in sorted(unreadable_then.items())
         if name not in unreadable_now
     ]
-    for revision, (name, shipped) in sorted(revision_graph(shipped_tree).items()):
+    for revision, (name, shipped) in sorted(_graph_from_claims(shipped_claims).items()):
         if name in unreadable_then:
             # The baseline's own declaration is what cannot be read, so there is nothing
             # to compare against and the reason above is the whole report.

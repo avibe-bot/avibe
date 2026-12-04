@@ -2043,3 +2043,114 @@ def test_desktop_shell_moves_full_clippy_to_nightly_and_reuses_workspace_targets
         )
         for sub, args, passthrough in nightly_cargo
     )
+
+
+def test_migration_release_guard_lanes_cover_exact_suite_and_fail_closed(tmp_path: Path) -> None:
+    """migration-release-guard splits its exact target list across concurrent lanes and fails closed."""
+    from scripts import ci_migration_release_guard_lanes as guard_lanes
+
+    job = _jobs()["migration-release-guard"]
+    assert "AVIBE_CI_JUNIT_DIR" in job.get("env", {})
+    guard_steps = [
+        step for step in job["steps"] if "ci_migration_release_guard_lanes.py" in (step.get("run") or "")
+    ]
+    assert len(guard_steps) == 1
+    script = re.sub(r"\\\r?\n", " ", guard_steps[0]["run"])
+    cmd_lines = [
+        line.strip()
+        for line in script.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert len(cmd_lines) == 1
+    tokens = shlex.split(cmd_lines[0])
+    script_index = tokens.index("scripts/ci_migration_release_guard_lanes.py")
+    lanes = guard_lanes._parse_args(tokens[script_index + 1 :])
+    assert len(lanes) == 4
+    expected_targets = {
+        "tests/test_migration_release_guard.py",
+        "tests/test_github_read_retry.py",
+        "tests/test_device_health_release_compat.py",
+        "tests/test_device_cutover_released.py",
+        "tests/test_device_legacy_cut.py",
+        "tests/test_device_legacy_notice.py",
+        "tests/test_device_legacy_attachment.py",
+        "tests/test_device_sealed_health_adopt.py",
+        "tests/test_device_sealed_health_upgrade.py",
+        "tests/test_epoch3_low_space.py::test_low_space_released_home_defers_at_declared_parent[v3.2.9]",
+        "tests/test_device_guarded_restart.py::test_upgrade_job_stops_and_starts_without_a_device_census[v3.2.7]",
+        "tests/test_mobile_health_history.py::test_actual_4509_store_roundtrip_when_release_source_is_available",
+    }
+    flattened = [target for lane in lanes for target in lane]
+    assert len(flattened) == len(expected_targets)
+    assert set(flattened) == expected_targets
+
+    # Passing concurrent lanes succeed and keep distinct per-lane JUnit XML files.
+    t_pass_a = tmp_path / "test_pass_a.py"
+    t_pass_b = tmp_path / "test_pass_b.py"
+    t_skip = tmp_path / "test_skip.py"
+    t_fail = tmp_path / "test_fail.py"
+    t_empty = tmp_path / "test_empty.py"
+    t_pass_a.write_text("def test_a():\n    assert True\n", encoding="utf-8")
+    t_pass_b.write_text("def test_b():\n    assert True\n", encoding="utf-8")
+    t_skip.write_text("import pytest\ndef test_s():\n    pytest.skip('no tags')\n", encoding="utf-8")
+    t_fail.write_text("def test_f():\n    assert False\n", encoding="utf-8")
+    t_empty.write_text("x = 1\n", encoding="utf-8")
+
+    launcher = str(ROOT / "scripts/ci_migration_release_guard_lanes.py")
+    base_env = {**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_ADDOPTS": ""}
+
+    ok = subprocess.run(
+        [sys.executable, launcher, "--lane", str(t_pass_a), "--lane", str(t_pass_b)],
+        cwd=tmp_path,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    assert "[lane 0]" in ok.stdout and "[lane 1]" in ok.stdout
+
+    # Any skipped test fails closed even when another lane passes.
+    skipped = subprocess.run(
+        [sys.executable, launcher, "--lane", str(t_pass_a), "--lane", str(t_skip)],
+        cwd=tmp_path,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert skipped.returncode == 1
+    assert "skipped" in skipped.stderr.lower()
+
+    # Any failing test fails closed.
+    failed = subprocess.run(
+        [sys.executable, launcher, "--lane", str(t_pass_a), "--lane", str(t_fail)],
+        cwd=tmp_path,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert failed.returncode == 1
+
+    # An empty lane (pytest exit 5) fails closed.
+    empty = subprocess.run(
+        [sys.executable, launcher, "--lane", str(t_pass_a), "--lane", str(t_empty)],
+        cwd=tmp_path,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert empty.returncode == 1
+
+    # Duplicate target across lanes is rejected.
+    dup = subprocess.run(
+        [sys.executable, launcher, "--lane", str(t_pass_a), "--lane", str(t_pass_a)],
+        cwd=tmp_path,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert dup.returncode == 2

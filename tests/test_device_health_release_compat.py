@@ -6,14 +6,17 @@ channel-read and listener-replacement checks below still run this checkout.
 """
 from __future__ import annotations
 
+import atexit
+import io
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
-from zipfile import ZipFile
 
 import pytest
 
@@ -21,33 +24,59 @@ ROOT = Path(__file__).resolve().parents[1]
 PROBE = ROOT / 'tests/fixtures/released_health_phone.py'
 CONTROL = 'e235353b85c7c543a088732d1300c5475a6b8ffe'
 RELEASES = ('v3.2.9', 'gh-v3.2.10rc1', 'gh-v3.2.10rc2', 'gh-v3.2.10rc3', 'gh-v3.2.10rc4')
+_SOURCE_CACHE_ROOT: tempfile.TemporaryDirectory[str] | None = None
+_SOURCE_ARCHIVE_CACHE: dict[tuple[str, tuple[str, ...]], Path] = {}
+
+
+def _source_cache_dir() -> Path:
+    global _SOURCE_CACHE_ROOT
+    if _SOURCE_CACHE_ROOT is None or not Path(_SOURCE_CACHE_ROOT.name).is_dir():
+        _SOURCE_CACHE_ROOT = tempfile.TemporaryDirectory(prefix='avibe-release-source-cache-')
+        atexit.register(_SOURCE_CACHE_ROOT.cleanup)
+    return Path(_SOURCE_CACHE_ROOT.name)
 
 
 def source(revision, dest, *extra_paths, required_sha=None, product_only=False):
+    git = shutil.which('git')
     if required_sha is not None:
-        git = shutil.which('git')
         tag = f'refs/tags/{revision}'
         resolved = (subprocess.run([git, 'rev-parse', '--verify', f'{tag}^{{commit}}'], cwd=ROOT,
                                    capture_output=True, text=True) if git else None)
         if not resolved or resolved.returncode or resolved.stdout.strip() != required_sha:
             pytest.fail(f'Require {tag} at {required_sha}; run: git fetch --no-tags --depth=1 origin {tag}:{tag}',
                         pytrace=False)
-        revision = required_sha  # Archive the verified object, not the mutable name.
-    elif not shutil.which('git') or subprocess.run(
-        ['git', 'cat-file', '-e', f'{revision}^{{commit}}'], cwd=ROOT, capture_output=True,
-    ).returncode:
-        pytest.skip('requires local release history; required in the full-history release guard')
-    archive = dest / 'source.zip'
+        commit_sha = required_sha  # Archive the verified object, not the mutable name.
+    else:
+        resolved = (subprocess.run([git, 'rev-parse', '--verify', '--quiet', f'{revision}^{{commit}}'], cwd=ROOT,
+                                   capture_output=True, text=True) if git else None)
+        if not resolved or resolved.returncode or not resolved.stdout.strip():
+            pytest.skip('requires local release history; required in the full-history release guard')
+        commit_sha = resolved.stdout.strip()
     # Releases before the mobile entry points shipped do not have their test modules.
     test_paths = () if product_only else ('tests/__init__.py', 'tests/ui_server_test_helpers.py',
                                          'tests/test_mobile_health.py', 'tests/test_instance_device_registry.py',
                                          'tests/test_remote_access_vibe_cloud.py')
-    subprocess.run(['git', 'archive', '--format=zip', '-o', str(archive), revision,
-                    'config', 'core', 'vibe', 'storage', 'modules', 'main.py', 'pyproject.toml', *test_paths, *extra_paths],
-                   cwd=ROOT, check=True)
-    with ZipFile(archive) as bundle:
-        bundle.extractall(dest)
-    archive.unlink()
+    archive_paths = (
+        'config', 'core', 'vibe', 'storage', 'modules', 'main.py', 'pyproject.toml', *test_paths, *extra_paths,
+    )
+    cache_key = (commit_sha, archive_paths)
+    cached = _SOURCE_ARCHIVE_CACHE.get(cache_key)
+    if cached is None or not cached.is_dir():
+        raw = subprocess.run(
+            [git, 'archive', '--format=tar', commit_sha, *archive_paths],
+            cwd=ROOT,
+            capture_output=True,
+            check=True,
+        ).stdout
+        staging = Path(tempfile.mkdtemp(dir=_source_cache_dir()))
+        with tarfile.open(fileobj=io.BytesIO(raw), mode='r:') as bundle:
+            if hasattr(tarfile, 'tar_filter'):
+                bundle.extractall(staging, filter='tar')
+            else:
+                bundle.extractall(staging)
+        _SOURCE_ARCHIVE_CACHE[cache_key] = staging
+        cached = staging
+    shutil.copytree(cached, dest, symlinks=True, dirs_exist_ok=True)
     return dest
 
 
