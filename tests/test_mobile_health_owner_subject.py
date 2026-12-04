@@ -941,32 +941,35 @@ def test_unproven_legacy_phone_disconnect_is_blocked_but_cli_revoke_recovers(pre
 
 
 @pytest.mark.parametrize('history', [0, 3000])
-def test_owner_migration_work_is_bounded_by_live_records(store, mobile_http, monkeypatch, history, record_property):
-    """Count SQLite VM work, not machine-dependent timing, while the registry lock is held."""
-    from contextlib import contextmanager
+def test_owner_migration_work_is_bounded_by_live_records(prepare_moved_device, monkeypatch, history, record_property):
+    """Measure indexing and repeat lookup under the live registry writer, not startup time."""
+    from contextlib import closing, contextmanager
+    import sqlite3
+    from config import paths
+    from storage import device_cutover as cut, device_legacy_health as legacy
     from sqlalchemy import event
-    _, projection = mobile_http
-    paired, _ = pair_device(store)
-    link_device(paired['device_id'])
-    projection['access']['owner']['user_id'] = SUBJECT
-    with store.transaction() as conn:
-        # Both unproven legacy history and already-migrated history must be irrelevant.
-        conn.executemany(
-            "INSERT INTO requests(id,operation,instance_id,owner,owner_subject,metrics,state,created_at,"
-            "expires_at,ended_at,caller) VALUES(?,'health.connect',?,?,?,?, 'canceled',?,?,?,'fixture')",
-            [(f'history-{i}', IDENTITY['id'], IDENTITY['owner'], SUBJECT if i % 2 else None,
-              '[]', '2026-11-01', '2026-11-02', '2026-11-02') for i in range(history)])
-        conn.executemany("INSERT INTO pairings(code_hash,request_id,instance_id,owner,expires_at) VALUES(?,?,?,?,?)",
-                         [(f'old-code-{i}', f'history-{i}', IDENTITY['id'], IDENTITY['owner'], '2026-11-02')
-                          for i in range(history)])
-    binding = device_binding(V2Config.load())
-    if history:
-        with get_cached_sqlite_engine().begin() as conn:
-            conn.execute(insert(device_health_links), [
-                dict(mobile_id=f'old-registry-{i}', binding=binding,
-                     subject=SUBJECT, device_id='retired-phone', linked_at='2026-11-01')
-                for i in range(history)])
-    original_transaction = store.transaction
+
+    def configure():
+        cfg = V2Config.load()
+        main = paths.get_sqlite_state_path()
+        with closing(sqlite3.connect((main.parent / 'mobile/mobile.sqlite3').as_uri() + '?mode=rw', uri=True)) as db, db:
+            db.executemany("INSERT INTO requests(id,operation,instance_id,owner,owner_subject,metrics,state,created_at,"
+                           "expires_at,ended_at,caller) VALUES(?,'health.connect',?,?,?,?, 'canceled',?,?,?,'fixture')",
+                           [(f'mreq_{i:032x}', cfg.remote_access.vibe_cloud.instance_id, IDENTITY['owner'],
+                             'owner' if i % 2 else None, '[]', '2026-11-01', '2026-11-02', '2026-11-02')
+                            for i in range(history)])
+            db.executemany('INSERT INTO pairings(code_hash,request_id,instance_id,owner,expires_at) VALUES(?,?,?,?,?)',
+                           [(f'{i:064x}', f'mreq_{i:032x}', cfg.remote_access.vibe_cloud.instance_id,
+                             IDENTITY['owner'], '2026-11-02') for i in range(history)])
+        with closing(sqlite3.connect(main.as_uri() + '?mode=rw', uri=True)) as db, db:
+            db.executemany('INSERT INTO device_health_links(mobile_id,binding,subject,device_id,linked_at) VALUES(?,?,?,?,?)',
+                           [(f'old-registry-{i}', device_binding(cfg), 'owner', 'retired-phone', '2026-11-01')
+                            for i in range(history)])
+        return cfg
+
+    moved = prepare_moved_device('pair-signed-null', configure=configure)
+    _live_owner(monkeypatch, V2Config.load(), 'owner', None)
+    original_transaction = cut.SealedMobileStore.transaction
     vm_steps = [0]
     statements = []
     registry_statements = []
@@ -977,8 +980,8 @@ def test_owner_migration_work_is_bounded_by_live_records(store, mobile_http, mon
         return int(vm_steps[0] > 12000)
 
     @contextmanager
-    def measured():
-        with original_transaction() as conn:
+    def measured(store, **kwargs):
+        with original_transaction(store, **kwargs) as conn:
             conn.set_progress_handler(progress, 100)
             conn.set_trace_callback(statements.append)
             try:
@@ -991,12 +994,14 @@ def test_owner_migration_work_is_bounded_by_live_records(store, mobile_http, mon
         if 'device_health_links' in statement and statement.lstrip().upper().startswith('SELECT'):
             registry_statements.append((statement, parameters))
 
-    monkeypatch.setattr(store, 'transaction', measured)
+    monkeypatch.setattr(cut.SealedMobileStore, 'transaction', measured)
     engine = get_cached_sqlite_engine()
     event.listen(engine, 'before_cursor_execute', capture)
     try:
-        assert mobile_health.current_identity(store)['owner_subject'] == SUBJECT
+        with legacy.prepared_health_index(moved) as index, devices._live_transaction() as (reg, owner, _, _):
+            assert index(reg, owner)
         first_steps = vm_steps[0]
+        assert statements and registry_statements
         with engine.connect() as conn:
             for sql, parameters in registry_statements:
                 plan = [r[3] for r in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + sql, parameters)]
@@ -1005,17 +1010,11 @@ def test_owner_migration_work_is_bounded_by_live_records(store, mobile_http, mon
         vm_steps[0] = 0
         statements.clear()
         registry_statements.clear()
-        assert mobile_health.current_identity(store)['owner_subject'] == SUBJECT
-        with original_transaction() as conn:
-            plans = [(sql, [r[3] for r in conn.execute('EXPLAIN QUERY PLAN ' + sql)])
-                     for sql in statements if sql.lstrip().upper().startswith(('SELECT', 'UPDATE', 'DELETE'))]
-        if vm_steps[0] >= 2500:
-            pytest.fail(f"{vm_steps[0]} VM steps:\n" + "\n".join(f"{sql}: {plan}" for sql, plan in plans))
-        assert first_steps < 12000
-        assert registry_statements == []  # No migration means no registry history lookup.
-        for sql, plan in plans:
-            assert any('SEARCH' in detail for detail in plan), (sql, plan)
-            assert not any('SCAN ' in detail or 'TEMP B-TREE' in detail for detail in plan), (sql, plan)
+        with legacy.prepared_health_index(moved) as index, devices._live_transaction() as (reg, owner, _, _):
+            assert not index(reg, owner)
+        assert statements == []  # The indexed owner no longer opens the live private store.
+        assert first_steps < 12000 and vm_steps[0] < 2500
+        assert registry_statements == []
         record_property('migration_vm_steps', first_steps)
         record_property('steady_vm_steps', vm_steps[0])
     finally:
