@@ -13,7 +13,8 @@ use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
 use avibe_runtime_host::notifications::{
-    AnswerRequest, NotificationReceipt, NotificationRegistry, NotificationSnapshot, MAX_ANSWER_OPTIONS,
+    AnswerRequest, NotificationDecision, NotificationDecisionLog, NotificationObservation, NotificationReceipt,
+    NotificationRegistry, NotificationSnapshot, MAX_ANSWER_OPTIONS,
 };
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -31,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use tauri::plugin::{Builder, TauriPlugin};
 use tauri::{AppHandle, RunEvent};
 
+use super::inspection::DeliveredNotification;
 use super::{AnswerCatalog, NotificationCopy};
 
 /// The `userInfo` key holding the `avibe://` link a click opens.
@@ -127,6 +129,45 @@ pub(super) async fn authorization() -> &'static str {
     receiver.await.unwrap_or("unavailable")
 }
 
+pub(super) async fn delivered_notifications(limit: usize) -> Vec<DeliveredNotification> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    {
+        let sender = Mutex::new(Some(sender));
+        let delivered = RcBlock::new(move |shown: NonNull<NSArray<UNNotification>>| {
+            // SAFETY: the center passes a valid array for the call.
+            let mut rows = unsafe { shown.as_ref() }
+                .iter()
+                .map(|notification| {
+                    let request = notification.request();
+                    let content = request.content();
+                    let seconds = notification.date().timeIntervalSince1970();
+                    let delivered_at = chrono::DateTime::from_timestamp_millis((seconds * 1_000.0) as i64)
+                        .map(|moment| moment.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+                        .unwrap_or_else(|| "unknown".to_owned());
+                    (
+                        seconds,
+                        DeliveredNotification {
+                            identifier: request.identifier().to_string(),
+                            delivered_at,
+                            title: content.title().to_string(),
+                            subtitle: content.subtitle().to_string(),
+                            category_identifier: content.categoryIdentifier().to_string(),
+                            thread_identifier: content.threadIdentifier().to_string(),
+                        },
+                    )
+                })
+                .collect::<Vec<_>>();
+            rows.sort_by(|left, right| right.0.total_cmp(&left.0));
+            rows.truncate(limit);
+            if let Some(sender) = sender.lock().expect("delivered notifications reply").take() {
+                let _ = sender.send(rows.into_iter().map(|(_, row)| row).collect());
+            }
+        });
+        center().getDeliveredNotificationsWithCompletionHandler(&delivered);
+    }
+    receiver.await.unwrap_or_default()
+}
+
 /// Avibe's own page in System Settings › Notifications.
 pub(super) fn settings_url(identifier: &str) -> String {
     format!("x-apple.systempreferences:com.apple.Notifications-Settings.extension?id={identifier}")
@@ -192,19 +233,25 @@ fn content(copy: &NotificationCopy, extra: &Extra) -> Retained<UNMutableNotifica
 /// What a post waits on while macOS decides: whether it is still wanted once
 /// permission is known (the first post may wait on the user's answer), and
 /// what to do when it was posted or was not.
-pub(super) struct Outcome {
-    pub still_wanted: Box<dyn Fn() -> bool + Send + Sync>,
-    pub posted: Box<dyn Fn() + Send + Sync>,
-    pub refused: Box<dyn Fn() + Send + Sync>,
+struct Outcome {
+    still_wanted: Box<dyn Fn() -> bool + Send + Sync>,
+    posted: Box<dyn Fn() + Send + Sync>,
+    refused: Box<dyn Fn(PostFailure) + Send + Sync>,
 }
 
-impl Outcome {
-    /// A one-off notice: wanted whenever macOS allows it, tracked by nothing.
-    fn notice() -> Self {
-        Self {
-            still_wanted: Box::new(|| true),
-            posted: Box::new(|| {}),
-            refused: Box::new(|| {}),
+#[derive(Clone, Copy)]
+enum PostFailure {
+    PermissionDenied,
+    NoLongerWanted,
+    SubmissionFailed,
+}
+
+impl PostFailure {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::PermissionDenied => "system_permission_denied",
+            Self::NoLongerWanted => "delivery_stopped",
+            Self::SubmissionFailed => "system_submission_failed",
         }
     }
 }
@@ -228,8 +275,12 @@ fn post(identifier: String, copy: NotificationCopy, extra: Extra, outcome: Outco
     }
     let outcome = Arc::new(outcome);
     authorized(move |granted| {
-        if !granted || !(outcome.still_wanted)() {
-            (outcome.refused)();
+        if !granted {
+            (outcome.refused)(PostFailure::PermissionDenied);
+            return;
+        }
+        if !(outcome.still_wanted)() {
+            (outcome.refused)(PostFailure::NoLongerWanted);
             return;
         }
         let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
@@ -243,7 +294,7 @@ fn post(identifier: String, copy: NotificationCopy, extra: Extra, outcome: Outco
                 (outcome.posted)();
             } else {
                 eprintln!("The desktop notification could not be submitted to the operating system.");
-                (outcome.refused)();
+                (outcome.refused)(PostFailure::SubmissionFailed);
             }
         });
         if extra.category.is_none() {
@@ -264,14 +315,32 @@ fn post(identifier: String, copy: NotificationCopy, extra: Extra, outcome: Outco
 /// it only once macOS accepted the post keeps the delivery grace honest.
 fn tracked(
     receipt: &Arc<NotificationReceipt>,
-    registry: Arc<Mutex<NotificationRegistry>>,
+    tracking: (Arc<Mutex<NotificationRegistry>>, NotificationDecisionLog),
     still_wanted: Box<dyn Fn() -> bool + Send + Sync>,
 ) -> Outcome {
+    let (registry, decision_log) = tracking;
     let (posted, id) = (receipt.clone(), receipt.id());
+    let failed = receipt.clone();
+    let posted_log = decision_log.clone();
     Outcome {
         still_wanted,
-        posted: Box::new(move || posted.posted()),
-        refused: Box::new(move || {
+        posted: Box::new(move || {
+            posted.posted();
+            if let Some(observation) = posted.observation() {
+                posted_log.record(observation, NotificationDecision::Delivered, "system_accepted");
+            }
+        }),
+        refused: Box::new(move |failure| {
+            if let Some(observation) = failed.observation() {
+                let (decision, reason) = if matches!(failure, PostFailure::NoLongerWanted) && failed.superseded() {
+                    (NotificationDecision::Coalesced, "answer_notification")
+                } else if matches!(failure, PostFailure::NoLongerWanted) && failed.retired() {
+                    (NotificationDecision::Suppressed, "already_read")
+                } else {
+                    (NotificationDecision::Suppressed, failure.reason())
+                };
+                decision_log.record(observation, decision, reason);
+            }
             registry.lock().expect("notification registry lock").forget(id);
         }),
     }
@@ -281,7 +350,7 @@ fn tracked(
 pub(super) fn show(
     receipt: &Arc<NotificationReceipt>,
     copy: NotificationCopy,
-    registry: Arc<Mutex<NotificationRegistry>>,
+    tracking: (Arc<Mutex<NotificationRegistry>>, NotificationDecisionLog),
     still_wanted: Box<dyn Fn() -> bool + Send + Sync>,
 ) {
     let extra = Extra {
@@ -293,7 +362,7 @@ pub(super) fn show(
         identifier(receipt),
         copy,
         extra,
-        tracked(receipt, registry, still_wanted),
+        tracked(receipt, tracking, still_wanted),
     );
 }
 
@@ -383,7 +452,7 @@ pub(super) fn show_question(
     request: &AnswerRequest,
     source: Option<String>,
     labels: &AnswerCatalog,
-    registry: Arc<Mutex<NotificationRegistry>>,
+    tracking: (Arc<Mutex<NotificationRegistry>>, NotificationDecisionLog),
     still_wanted: Box<dyn Fn() -> bool + Send + Sync>,
 ) {
     let mut extra = Extra {
@@ -412,12 +481,17 @@ pub(super) fn show_question(
         identifier(receipt),
         copy,
         extra,
-        tracked(receipt, registry, still_wanted),
+        tracked(receipt, tracking, still_wanted),
     );
 }
 
 /// Posts a one-off notice that no unread reconciliation tracks; a click opens `opens`.
-pub(super) fn notice(copy: NotificationCopy, opens: Option<String>) {
+pub(super) fn notice(
+    copy: NotificationCopy,
+    opens: Option<String>,
+    decision_log: NotificationDecisionLog,
+    observation: Arc<NotificationObservation>,
+) {
     // Unique across launches, so a notice never replaces an earlier one still shown.
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let started = std::time::SystemTime::now()
@@ -433,7 +507,19 @@ pub(super) fn notice(copy: NotificationCopy, opens: Option<String>) {
         format!("avibe:notice:{started}:{sequence}"),
         copy,
         extra,
-        Outcome::notice(),
+        Outcome {
+            still_wanted: Box::new(|| true),
+            posted: Box::new({
+                let decision_log = decision_log.clone();
+                let observation = observation.clone();
+                move || {
+                    decision_log.record(&observation, NotificationDecision::Delivered, "system_accepted");
+                }
+            }),
+            refused: Box::new(move |failure| {
+                decision_log.record(&observation, NotificationDecision::Suppressed, failure.reason());
+            }),
+        },
     );
 }
 

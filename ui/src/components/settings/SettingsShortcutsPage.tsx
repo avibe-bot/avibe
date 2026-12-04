@@ -23,8 +23,12 @@ import {
   desktopPetShortcutMatchesAction,
   desktopPetShortcutsEqual,
   formatDesktopPetShortcut,
+  desktopPetOwnsBotShortcut,
 } from '@/lib/desktopPetShortcuts';
 import type { DesktopPetSettings } from '@/lib/desktopShell';
+import { isDesktopShell } from '@/lib/desktopShell';
+import { botIndexFromShortcut, botShortcutLabel } from '@/lib/botShortcuts';
+import { archiveSessionShortcutLabel } from '../workbench/chatShortcuts';
 import { useDesktopPetSettings } from '@/lib/useDesktopPetSettings';
 import { Button } from '@/components/ui/button';
 import { Select } from '@/components/ui/select';
@@ -39,6 +43,8 @@ export const SettingsShortcutsPage: React.FC = () => {
   const { t } = useTranslation();
   const shortcuts = useActionShortcuts();
   const pet = useDesktopPetSettings();
+  const occupiedBotShortcuts = Array.from({ length: 9 }, (_, index) => index)
+    .filter((index) => desktopPetOwnsBotShortcut(index, pet.state));
   const [capturing, setCapturing] = useState<CaptureId | null>(null);
   const [error, setError] = useState<{ id: CaptureId; message: string } | null>(null);
   const [persistError, setPersistError] = useState<string | null>(null);
@@ -63,6 +69,10 @@ export const SettingsShortcutsPage: React.FC = () => {
       return;
     }
     if (isAltGraphShortcutEvent(event.nativeEvent)) {
+      setError({ id, message: t('settings.shortcuts.reserved') });
+      return;
+    }
+    if (isDesktopShell() && botIndexFromShortcut(event.nativeEvent) !== null) {
       setError({ id, message: t('settings.shortcuts.reserved') });
       return;
     }
@@ -282,6 +292,36 @@ export const SettingsShortcutsPage: React.FC = () => {
         <p role="alert" className="text-xs text-destructive-ink">
           {persistError}
         </p>
+      )}
+      {/* ui/design: settings/shortcuts/desktop-built-in */}
+      {isDesktopShell() && (
+        <SettingsPanel
+          title={t('settings.shortcuts.builtIn.title')}
+          description={t('settings.shortcuts.builtIn.description')}
+        >
+          <SettingsRow
+            title={t('settings.shortcuts.builtIn.switchBot')}
+            description={(
+              <>
+                <span>{t('settings.shortcuts.builtIn.switchBotDescription')}</span>
+                {occupiedBotShortcuts.map((index) => (
+                  <span key={index} className="mt-1 block text-foreground">
+                    {t('settings.shortcuts.builtIn.usedByMini', { shortcut: botShortcutLabel(index) })}
+                  </span>
+                ))}
+              </>
+            )}
+            control={<kbd className="text-xs font-semibold text-foreground">{t(isApplePlatform() ? 'settings.shortcuts.builtIn.botMac' : 'settings.shortcuts.builtIn.botWindows')}</kbd>}
+          />
+          <SettingsRow
+            title={t('settings.shortcuts.builtIn.switchDock')}
+            control={<kbd className="text-xs font-semibold text-foreground">{t(isApplePlatform() ? 'settings.shortcuts.builtIn.dockMac' : 'settings.shortcuts.builtIn.dockWindows')}</kbd>}
+          />
+          <SettingsRow
+            title={t('settings.shortcuts.builtIn.archiveConversation')}
+            control={<kbd className="text-xs font-semibold text-foreground">{archiveSessionShortcutLabel()}</kbd>}
+          />
+        </SettingsPanel>
       )}
       <SettingsPanel
         title={

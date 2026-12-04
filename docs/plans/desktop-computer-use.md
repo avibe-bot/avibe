@@ -878,9 +878,13 @@ restart semantics. These are source/CI checks, not installed-app or owner-deskto
     dialogs, and only the native toggle-on action may prompt. The policy
     applies to every caller, the shell included, so the shell's health check
     uses `health_report` instead.
-  - `move_cursor` and `invoke_menu` are excluded: the first moves the user's
-    real pointer outside any window action, and `invoke_menu` activates the
-    target and restores the previous app only on a best-effort basis.
+  - `move_cursor` remains excluded: it moves the user's real pointer outside
+    any window action. `invoke_menu` was excluded from the original 28/29-tool
+    snapshots. #3931 adds it only to the new macOS snapshot as one exact-window
+    semantic path command, with per-hop source/readiness checks and system-menu
+    exclusion. It activates the target and attempts best-effort restoration;
+    cancellation does not guarantee native work has stopped. Released snapshots
+    and Windows retain their original tool sets and keyboard behavior.
     `bring_to_front` was excluded in v1 and is admitted by #3050 as explicit,
     exact-window activation.
   - **Focus boundary (macOS).** Background delivery is the default and asks

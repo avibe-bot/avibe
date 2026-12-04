@@ -4,6 +4,8 @@ import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 
 import { isApplePlatform } from './platform';
+import { isDesktopShell } from './desktopShell';
+import { botIndexFromShortcut } from './botShortcuts';
 
 export type ActionShortcutId = 'voiceInput' | 'showPageAnnotation' | 'switchModel';
 
@@ -259,6 +261,8 @@ export function isReservedActionShortcut(
 ): boolean {
   // Both Chat composer implementations submit every non-Shift Enter.
   return (
+    (isDesktopShell() && botIndexFromShortcut(shortcut) !== null)
+    ||
     (id === 'voiceInput' || id === 'switchModel')
     && !shortcut.shiftKey
     && (shortcut.code === 'Enter' || shortcut.code === 'NumpadEnter')

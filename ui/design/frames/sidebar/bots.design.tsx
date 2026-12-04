@@ -81,6 +81,16 @@ const holdFrame = (name: string, title: string, render: () => ReactNode, fixture
 
 const designFrames = frames([
   {
+    name: 'desktop-command-held', title: 'Desktop · 按住 ⌘ 显示伙伴编号',
+    width: 248, height: 360, status: 'shipped',
+    fixtures: {
+      ...team, desktopShell: true, desktopPlatform: 'macos',
+      api: { ...team.api, '/api/session': { remote: false, instance_kind: 'personal', instance_role: 'owner' } },
+    },
+    keyHold: 'Meta', wait: 600,
+    render: sidebar,
+  },
+  {
     name: 'new-user',
     title: '伙伴 · 只有歪比',
     width: 248,

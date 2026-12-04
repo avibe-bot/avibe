@@ -44,9 +44,11 @@ COMPUTER_USE_STATE_DIR_ENV = "AVIBE_COMPUTER_USE_STATE_DIR"
 COMPUTER_USE_STATE_FILE = "computer-use.json"
 COMPUTER_USE_LOCK_FILE = "computer-use.lock"
 COMPUTER_USE_TOOL_SNAPSHOT_SHA256 = (
-    "45e30d82b6744d334029fae30b350a9e611fe5fe6f90b403126f6a4d819dc456"
+    "3fe24ebf57c56f778e91cdba2ec77d4c3882e68477acb4919c6d3a25374eba97"
 )
 
+# Released 29-tool surface, also used by Windows. Never widen this tuple when
+# adding a macOS-only tool: historical snapshot digests keep their exact sets.
 COMPUTER_USE_TOOL_NAMES = (
     "list_apps",
     "list_windows",
@@ -78,12 +80,16 @@ COMPUTER_USE_TOOL_NAMES = (
     "list_sessions",
     "health_report",
 )
+COMPUTER_USE_MACOS_TOOL_NAMES = (*COMPUTER_USE_TOOL_NAMES, "invoke_menu")
 
-# Each approved snapshot digest and the exact tool set it advertises. Desktop
-# shells released before window activation still bundle the previous snapshot;
-# a newer Runtime they adopt keeps Computer Use available without activation.
+# Each approved snapshot digest and its exact tool set. A newer Runtime adopted
+# by an older desktop keeps its original surface, without menu invocation or
+# (for the oldest snapshot) window activation.
 COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS: Mapping[str, frozenset[str]] = {
-    COMPUTER_USE_TOOL_SNAPSHOT_SHA256: frozenset(COMPUTER_USE_TOOL_NAMES),
+    COMPUTER_USE_TOOL_SNAPSHOT_SHA256: frozenset(COMPUTER_USE_MACOS_TOOL_NAMES),
+    "45e30d82b6744d334029fae30b350a9e611fe5fe6f90b403126f6a4d819dc456": frozenset(
+        COMPUTER_USE_TOOL_NAMES
+    ),
     "d46448a2f8a03c7be23d52c8089f5a86b3abb61add102b950170d89cc238a944": frozenset(
         COMPUTER_USE_TOOL_NAMES
     ),
