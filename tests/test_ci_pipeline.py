@@ -1851,3 +1851,62 @@ def test_iroh_apple_gate_pr_paths_exclude_unrelated_release_backstop() -> None:
     assert "packaging/iroh-apple/**" in paths
     assert "scripts/cargo_notices.py" in paths
     assert "scripts/ci_release_backstop.py" not in paths
+
+
+def test_desktop_shell_moves_full_clippy_to_nightly_and_reuses_workspace_targets() -> None:
+    from scripts.ci_manifest_guard import WORKFLOW_NAMES
+
+    shell_text = (ROOT / ".github/workflows/desktop-shell.yml").read_text(encoding="utf-8")
+    shell = yaml.safe_load(shell_text)
+    assert set(shell["jobs"]) == {"windows-driver", "shell"}
+    assert "cargo clippy" not in shell_text
+
+    steps = shell["jobs"]["shell"]["steps"]
+    by_name = {step["name"]: step for step in steps if "name" in step}
+
+    # Test Rust keeps all lib/bin/integration tests, doctests, and the
+    # release-consumed `verify_update` example.
+    test_run = by_name["Test Rust"]["run"]
+    assert "cargo test --locked --workspace --all-features --lib --bins --tests" in test_run
+    assert "cargo test --locked --workspace --all-features --doc" in test_run
+    assert "cargo build --locked --workspace --all-features --example verify_update" in test_run
+
+    # All subsequent probe/test invocations reuse the workspace-unified feature
+    # graph instead of recompiling `-p avibe-desktop`.
+    for step_name in (
+        "Verify real Windows account credential storage (must run exactly once)",
+        "Test authenticated Desktop CONNECT against the verified sidecar",
+        "Verify the direct path's WebView adapters in a real WebView",
+        "Verify elevated shell cannot start the Computer Use driver",
+        "Verify retired Workbench web views stop in a real WebView",
+        "Verify a Show window opens through the shell launch path",
+        "Verify the composer draws its caret in a real WebView",
+    ):
+        run = by_name[step_name]["run"]
+        assert "--workspace --all-features" in run, step_name
+        assert "-p avibe-desktop" not in run, step_name
+
+    # Ordinary-user Windows Computer Use script reuses the same workspace lib artifact.
+    cu_script = (ROOT / "desktop/scripts/test-windows-computer-use-process.ps1").read_text(encoding="utf-8")
+    assert "cargo test --locked --workspace --all-features --lib --no-run --message-format=json" in cu_script
+    assert "-p avibe-desktop" not in cu_script
+
+    # Nightly workflow owns full-target Clippy (including all examples) on both
+    # macOS and Windows, is staggered on schedule, and is actionlint-guarded.
+    assert "desktop-shell-nightly.yml" in WORKFLOW_NAMES
+    nightly = yaml.safe_load(
+        (ROOT / ".github/workflows/desktop-shell-nightly.yml").read_text(encoding="utf-8")
+    )
+    triggers = nightly.get(True) or nightly.get("on") or {}
+    assert any(isinstance(item, dict) and item.get("cron") for item in triggers.get("schedule", []))
+    assert "workflow_dispatch" in triggers
+    assert nightly["permissions"] == {"contents": "read"}
+    assert nightly["concurrency"] == {"group": "desktop-shell-nightly", "cancel-in-progress": False}
+
+    clippy_job = nightly["jobs"]["clippy"]
+    assert clippy_job["strategy"]["fail-fast"] is False
+    oses = {entry["os"]: entry for entry in clippy_job["strategy"]["matrix"]["include"]}
+    assert set(oses) == {"macos-26", "windows-latest"}
+    assert oses["macos-26"]["developer_dir"] == "/Applications/Xcode_26.6.app/Contents/Developer"
+    clippy_runs = "\n".join(step.get("run", "") for step in clippy_job["steps"])
+    assert "cargo clippy --locked --workspace --all-targets --all-features -- -D warnings" in clippy_runs
