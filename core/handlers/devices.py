@@ -1,7 +1,7 @@
 """Instance-side device operations. Callers pass signed request facts, not body-supplied identity."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import json
 import time
@@ -72,7 +72,7 @@ def _live_observation():
     observed = live_owner(config)
     if not observed.get('owner_subject') or observed['id'] != expected[0]:
         raise MobileError('instance_not_eligible', 403)
-    owner = registry.Owner(expected[1], expected[0], observed['owner_subject'], expected[2])
+    owner = registry.Owner(expected[1], expected[0], observed['owner_subject'], expected[2], observed.get('owner') or '')
     # Commit the transition separately: refusing the operation must never roll it back.
     with _scope_write(expected) as db:
         accepted = registry.observe(db, owner, ticket, int(time.time()))
@@ -108,7 +108,8 @@ def run_with_output(write, command, *args, **kwargs):
 def invocation():
     _enabled()
     from core.handlers import device_schedule
-    return device_schedule.invocation()
+    from storage.device_cutover import open_paired_source
+    return device_schedule.invocation(open_source=open_paired_source)
 
 
 def create_request(ctx, operation, args, *, device=None, wait=0):
@@ -120,25 +121,25 @@ def create_request(ctx, operation, args, *, device=None, wait=0):
 def health_status(ctx):
     _enabled()
     from core.handlers.device_health_service import status
-    return status(ctx)
+    return status(ctx, open_source=ctx.open_source)
 
 
 def health_read(ctx, names, *, period=None, start=None, end=None, by=None, max_age=None):
     _enabled()
     from core.handlers.device_health_service import read
-    return read(ctx,names,period=period,start=start,end=end,by=by,max_age=max_age)
+    return read(ctx,names,period=period,start=start,end=end,by=by,max_age=max_age,open_source=ctx.open_source)
 
 
 def disconnect_health(ctx, *, device=None):
     _enabled()
     from core.handlers.device_health_service import disconnect
-    return disconnect(ctx,device=device)
+    return disconnect(ctx,device=device,open_source=ctx.open_source)
 
 
 def erase_health(ctx, *, device=None):
     _enabled()
     from core.handlers.device_health_service import erase
-    return erase(ctx,device=device)
+    return erase(ctx,device=device,open_source=ctx.open_source)
 
 
 def list_devices(ctx):
@@ -177,7 +178,12 @@ def cancel_item(ctx, capability, item_id, *, device=None, wait=0):
     return device_schedule.cancel_item(ctx, capability, item_id, device=device, wait=wait)
 
 
-def issue_link(viewer, instance, data):
+def issue_paired_link(viewer, instance, data):
+    from storage.device_cutover import open_paired_source
+    return issue_link(viewer, instance, data, open_source=open_paired_source)
+
+
+def issue_link(viewer, instance, data, *, open_source=None):
     _enabled()
     object_fields(data, {'challenge'}, {'mode'})
     if ('mode' in data and data['mode'] != 'rotate') or not isinstance(data['challenge'], str) or not registry.TOKEN.fullmatch(data['challenge']):
@@ -188,15 +194,31 @@ def issue_link(viewer, instance, data):
     expected = _scope(V2Config.load())
     if (instance, binding) != expected[:2]:
         raise MobileError('instance_not_eligible', 403)
-    with _preflight_read() as db:
-        registry.issuer(db, binding, subject, sid, int(time.time()))
-    with _live_transaction() as (db, owner, now, _):
-        if expected != (owner.instance, owner.binding, owner.pairing_epoch):
-            raise MobileError('instance_not_eligible', 403)
-        return registry.issue(db, owner, subject, sid, now, challenge=data['challenge'], rotate='mode' in data)
+    from storage.device_legacy_health import prepared_health_index
+    from storage.device_legacy_provider import serving_errors
+    with serving_errors():
+        with _preflight_read() as db:
+            registry.issuer(db, binding, subject, sid, int(time.time()))
+            selected = open_source(db) if open_source is not None else None
+        # Hash/borrow evidence before the writer. Only index on a live owner
+        # observation and an admitted code issuance in the same transaction.
+        indexing = prepared_health_index(selected) if open_source is not None else nullcontext()
+        with indexing as index, _live_transaction() as (db, owner, now, _):
+            if expected != (owner.instance, owner.binding, owner.pairing_epoch):
+                raise MobileError('instance_not_eligible', 403)
+            if open_source is not None and open_source(db) != selected:
+                raise MobileError('private_storage_unavailable', 503)
+            issued = registry.issue(db, owner, subject, sid, now, challenge=data['challenge'], rotate='mode' in data)
+            if index is not None and subject == owner.subject:
+                from storage.device_health_source import transfer_pending
+                # The installation code is not Health consent. Never index or
+                # adopt the previous owner's enrollment while its erase is owed.
+                if not transfer_pending(db):
+                    index(db, owner)
+            return issued
 
 
-def redeem_link(data, prior):
+def redeem_link(data, prior, *, open_source=None):
     _enabled()
     object_fields(data, {'code', 'credential'})
     registry.digest(data['credential'])
@@ -205,7 +227,7 @@ def redeem_link(data, prior):
         adoption = prior is not None and code['prior_digest'] is None
     if adoption:
         from core.handlers.device_health_transaction import live_writer
-        with live_writer() as w:
+        with live_writer(open_source=open_source) as w:
             return w.adopt(data['code'], data['credential'], prior)
     with _live_transaction() as (db, owner, now, _):
         return registry.redeem(db, owner, data['code'], data['credential'], prior, now)
@@ -217,7 +239,7 @@ def _existing_store():
     return MobileStore(existing_only=True)
 
 
-def report_manifest(token, data):
+def report_manifest(token, data, *, open_source=None):
     _enabled()
     with _preflight_read() as db:
         registry.known_device(db, token, int(time.time()))
@@ -231,7 +253,8 @@ def report_manifest(token, data):
         result = {'device_channel': 1, 'device_id': row['device_id'], 'link_epoch': row['epoch'],
                   'accepted_at': datetime.fromtimestamp(now, timezone.utc).isoformat()}
         if row['grant_id'] is not None:
-            with private_writer(db, owner, started=started, token=token) as w:
+            from storage.device_health_retirement import paired
+            with private_writer(db, owner, started=started, token=token, source=paired(db, open_source)) as w:
                 try:
                     grant, _, _ = w.recover(token, row['grant_id'])
                 except MobileError as exc:
@@ -250,7 +273,7 @@ def report_manifest(token, data):
     return result
 
 
-def issue_health_approval(context, viewer, data):
+def issue_health_approval(context, viewer, data, *, open_source=None):
     _enabled()
     from core.handlers.device_health_transaction import live_writer
     from core.mobile_health_authority import require_health_authority
@@ -263,11 +286,11 @@ def issue_health_approval(context, viewer, data):
         raise MobileError('instance_not_eligible', 403)
     with _preflight_read() as db:
         registry.issuer(db, viewer[0], viewer[1], viewer[3], int(time.time()))
-    with live_writer() as w:
+    with live_writer(open_source=open_source) as w:
         return w.approve(context, viewer, data['id'], data['metrics'], data['display_id'])
 
 
-def consume_health_consent(token, data):
+def consume_health_consent(token, data, *, open_source=None):
     _enabled()
     from core.handlers.device_health_transaction import live_writer
     from core.handlers.device_schedule import _lease_input
@@ -276,14 +299,14 @@ def consume_health_consent(token, data):
     text(data['id']); metrics(data['metrics']); _lease_input(data['lease_token'])
     with _preflight_read() as db:
         precheck_consent(db, token, data['approval'], int(time.time()))
-    with live_writer(token=token) as w:
+    with live_writer(token=token, open_source=open_source) as w:
         return w.consume(token, data['id'], data['lease_token'], data['metrics'], data['approval'])
 
 
-def upload_health_days(token, data):
+def upload_health_days(token, data, *, open_source=None):
     _enabled()
     from core.handlers.device_health_transaction import live_writer
     with _preflight_read() as db:
         registry.known_device(db, token, int(time.time()))
-    with live_writer(token=token, upload=data) as w:
+    with live_writer(token=token, upload=data, open_source=open_source) as w:
         return w.upload(token, data)

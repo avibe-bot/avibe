@@ -70,6 +70,7 @@ WAIT_REASONS: frozenset[str] = frozenset(
         "registry_uninitialized",
         "installer_busy",
         "private_store_unavailable",
+        "device_cut_space_short",
     }
 )
 
@@ -186,6 +187,11 @@ _B8_REGISTRY_UNINITIALIZED = (
     "Avibe is getting its database ready and will restart once by itself; device features "
     "start by themselves when that is done."
 )
+_B9_SPACE_SHORT = (
+    "Device features are not ready: a disk Avibe stores its data on has less than 256 MB free. "
+    "Free some space, then restart Avibe; until then Avibe installs no updates, and "
+    "everything else works."
+)
 
 
 @dataclass(frozen=True)
@@ -300,6 +306,11 @@ _REASON_SPECS: dict[str, ReasonSpec] = {
         kind="wait",
         template=_B6_PRIVATE_STORE_UNAVAILABLE,
         fallback=_B6_PRIVATE_STORE_UNAVAILABLE,
+    ),
+    "device_cut_space_short": ReasonSpec(
+        kind="wait",
+        template=_B9_SPACE_SHORT,
+        fallback=_B9_SPACE_SHORT,
     ),
     "record_conflict": ReasonSpec(
         kind="wait",

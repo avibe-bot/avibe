@@ -428,6 +428,7 @@ def test_docs_fast_path_keeps_only_the_existing_dependency_free_guidance_check()
     (".github/PULL_REQUEST_TEMPLATE.md", True),
     ("ui/src/App.tsx", False),
     ("ios/Avibe/NavigationPolicy.swift", False),
+    ("tests/fixtures/device_channel_wire/redeem.json", False),
     ("scripts/ci_scope.py", False),
     ("unknown/input", False),
     ("storage/alembic/env.py", False),
@@ -893,6 +894,7 @@ def test_base_sensitive_request_files_do_not_trigger_other_prs_and_parallel_file
     ('tests/fixtures/live_activity/contract_vectors.json', set(), set()),
     ('scripts/cargo_notices.py', set(), set()),
     ('tests/fixtures/system_schedule_contract_vectors.json', set(), set()),
+    ('tests/fixtures/device_channel_wire/redeem.json', set(), set()),
 ])
 def test_ios_paths_use_linux_floor_and_manifest_guard_without_pr_simulator(path, expected_groups, expected_extra):
     from scripts.ci_fast_pr import LINUX, selected

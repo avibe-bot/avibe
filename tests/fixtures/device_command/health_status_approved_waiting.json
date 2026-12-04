@@ -1,0 +1,7 @@
+{
+  "diagnostic": {
+    "code": "health_approved_waiting_for_phone"
+  },
+  "read_allowed": false,
+  "sync_state": "unknown"
+}

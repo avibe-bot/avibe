@@ -14931,11 +14931,11 @@ def _available_alembic_revisions(alembic_versions_dir: Path) -> set[str]:
 
 
 def _current_sqlite_revision() -> str | None:
-    db_path = paths.get_sqlite_state_path().expanduser()
-    if not db_path.exists():
-        return None
+    from contextlib import closing
+
+    db_path = paths.get_sqlite_state_path().expanduser().absolute()
     try:
-        with sqlite3.connect(db_path) as conn:
+        with closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True)) as conn:
             row = conn.execute("select version_num from alembic_version").fetchone()
     except sqlite3.Error:
         return None
@@ -16126,9 +16126,18 @@ def cmd_start(
                 runtime.SERVICE_SLOW_START_TIMEOUT_SECONDS
                 if desktop_ready_timeout is None else desktop_ready_timeout
             )
+        from vibe import device_cutover_handoff
+        # Decide before spawn: the service may already be holding the registry
+        # writer by the time start_service returns. This never authorizes a stop.
+        order_ui = device_cutover_handoff.pending_file_move_before_ui()
         service_pid = runtime.start_service(**service_kwargs)
         started_service_pid = service_start.pid or service_pid
         service_reused = service_start.reused
+        if order_ui and not service_reused:
+            remaining = None if startup_deadline is None else max(0.0, startup_deadline - time.monotonic())
+            ready_pid = device_cutover_handoff.service_ready_before_ui(service_pid, timeout=remaining)
+            runtime.claim_ready_service(ready_pid, started_pid=service_pid)
+            service_pid = ready_pid
         if not service_reused:
             from vibe.restart_supervisor import OUTSIDE_DESKTOP_SESSION_WARNING, outside_desktop_session
 

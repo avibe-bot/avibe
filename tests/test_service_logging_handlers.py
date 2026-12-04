@@ -192,15 +192,27 @@ def test_main_import_does_not_load_controller() -> None:
 def test_main_acquires_lock_before_loading_config(monkeypatch):
     events = []
 
-    monkeypatch.setattr(main, "acquire_service_instance_lock", lambda: events.append("lock"))
-    monkeypatch.setattr(main, "load_config", lambda: events.append("load_config") or (_ for _ in ()).throw(RuntimeError("stop")))
-    monkeypatch.setattr(main, "release_service_instance_lock", lambda: events.append("release"))
+    from vibe import runtime
+
+    def load_config():
+        assert runtime.current_process_owns_service_instance()
+        events.append("load_config_while_locked")
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(main, "load_config", load_config)
+
+    def release(*, verify_owner):
+        assert verify_owner is True
+        runtime.release_service_instance_lock(verify_owner=verify_owner)
+        events.append("release")
+
+    monkeypatch.setattr(main, "release_service_instance_lock", release)
 
     with pytest.raises(SystemExit) as exc:
         main.main()
 
     assert exc.value.code == 1
-    assert events == ["lock", "load_config", "release"]
+    assert events == ["load_config_while_locked", "release"]
 
 
 def test_shutdown_intent_missing_is_logged_not_ignored(monkeypatch, caplog):

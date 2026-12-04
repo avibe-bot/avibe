@@ -71,6 +71,7 @@ class Admission:
     def __init__(self):
         self.idle_from = self.idle_until = None
         self.bearer_until = None
+        self.empty_poll_replied = False
         self.first_deadline = None
         self.push_deadline = None
         self.ttl = None

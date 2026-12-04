@@ -101,7 +101,7 @@ class _HealthWriter:
             raise MobileError('instance_eligibility_unavailable', 503)
         self.reg, self.private, self.store, self.owner, self.now = reg, private, store, owner, now
         self.paired_source = source
-        self.published = self.work_changed = False
+        self.published = self.work_changed = self.consumed_consent = False
         self.delivery_deadline = self.service_link = None
 
     def _changed(self):
@@ -274,7 +274,7 @@ class _HealthWriter:
                    mode='expand' if mine else 'new',request=rid)
         registry._consume(self.reg,code)
         sources.publish(self.reg,self.owner,link,src,grant,self.now,replay=[registry.digest(approval),intent])
-        self.published = True
+        self.published = self.consumed_consent = True
         return {'grant_id':grant.id}
 
     def adopt(self, code, candidate, old_token):

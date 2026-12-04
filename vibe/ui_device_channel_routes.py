@@ -116,9 +116,17 @@ def guard_workbench_document(scope, send):
     return guarded
 
 
-async def _attached_claim(request, operation, token, data):
+async def _attached_claim(request, operation, token, data, *, open_source, ticket):
+    from functools import partial
+    from anyio import from_thread, to_thread
     from core.handlers.device_schedule import PollAttachment
+    from vibe.ui_server import device_listener_ticket
     detached = PollAttachment()
+
+    def recheck():
+        # The poll worker holds neither writer. Run the async proof on its parent ASGI loop.
+        if from_thread.run(device_listener_ticket) != ticket:
+            raise MobileError('device_channel_not_ready', 503)
 
     async def disconnect():
         while (await request.receive())['type'] != 'http.disconnect':
@@ -128,7 +136,8 @@ async def _attached_claim(request, operation, token, data):
 
     listener = asyncio.create_task(disconnect())
     try:
-        return await asyncio.to_thread(operation, token, data, detached=detached)
+        return await to_thread.run_sync(partial(operation, token, data, detached=detached, open_source=open_source,
+                                                recheck=recheck))
     finally:
         detached.signal()
         await asyncio.to_thread(detached.set)
@@ -139,34 +148,49 @@ async def _attached_claim(request, operation, token, data):
 def register_device_channel_routes(app):
     async def dispatch(request: Request):
         async def handler():
+            from vibe.ui_server import device_listener_ticket
+            path = request.scope['path']
+            native = (request.method, path) in CHANNEL_NATIVE_ROUTES
+            proved = False
+
+            def reply(payload, status=200, headers=NO_STORE):
+                if native and proved:
+                    payload = {**payload, 'device_channel': 1}
+                return JSONResponse(payload, status_code=status, headers=headers)
+
             try:
                 from core.handlers import devices
-                path = request.scope['path']
+                from storage.device_cutover import open_paired_source
                 if request.scope.get('raw_path') != path.encode('ascii') or request.scope.get('query_string'):
                     raise MobileError('device_unauthorized', 401)
-                if path in {SIGNED_LINK_PATH, SIGNED_APPROVAL_PATH}:
-                    # Not in CHANNEL_NATIVE_ROUTES: signed session, origin and CSRF
-                    # checks ran in the shared dispatcher. Loopback is not a SID.
+                signed = path in {SIGNED_LINK_PATH, SIGNED_APPROVAL_PATH}
+                if signed:
+                    # Signed session, origin and CSRF checks ran in the shared dispatcher.
                     from vibe.ui_server import _device_viewer, _request_authorization_context
                     viewer = _device_viewer()
                     if not viewer or not viewer[1] or not viewer[3]:
                         raise MobileError('instance_not_eligible', 403)
+                ticket = await device_listener_ticket()
+                if not ticket:
+                    raise MobileError('device_channel_not_ready', 503)
+                proved = True
+                if signed:
                     data = await body(request, limit=4096)
                     context = _request_authorization_context()
                     if path == SIGNED_APPROVAL_PATH:
-                        result = await asyncio.to_thread(devices.issue_health_approval, context, viewer, data)
+                        result = await asyncio.to_thread(devices.issue_health_approval, context, viewer, data, open_source=open_paired_source)
                     else:
-                        result = await asyncio.to_thread(devices.issue_link, viewer, context.instance_id, data)
+                        result = await asyncio.to_thread(devices.issue_paired_link, viewer, context.instance_id, data)
                 elif path == REDEEM_PATH:
                     prior = credential(request) if 'authorization' in request.headers else None
                     data = await body(request, limit=4096)
-                    result = await asyncio.to_thread(devices.redeem_link, data, prior)
+                    result = await asyncio.to_thread(devices.redeem_link, data, prior, open_source=open_paired_source)
                 elif path in {MANIFEST_PATH, CONSENT_PATH, DAYS_PATH}:
                     token = credential(request)
                     data = await body(request, limit=256 * 1024 if path == DAYS_PATH else 16384)
                     operation = {MANIFEST_PATH: devices.report_manifest, CONSENT_PATH: devices.consume_health_consent,
                                  DAYS_PATH: devices.upload_health_days}[path]
-                    result = await asyncio.to_thread(operation, token, data)
+                    result = await asyncio.to_thread(operation, token, data, open_source=open_paired_source)
                 elif path in {CLAIM_PATH, PROGRESS_PATH, RESULT_PATH}:
                     from core.handlers import device_schedule
                     token = credential(request)
@@ -174,9 +198,9 @@ def register_device_channel_routes(app):
                     operation = {CLAIM_PATH: device_schedule.claim_once, PROGRESS_PATH: device_schedule.progress,
                                  RESULT_PATH: device_schedule.result}[path]
                     if path == CLAIM_PATH:
-                        result = await _attached_claim(request, operation, token, data)
+                        result = await _attached_claim(request, operation, token, data, open_source=open_paired_source, ticket=ticket)
                     else:
-                        result = await asyncio.to_thread(operation, token, data)
+                        result = await asyncio.to_thread(operation, token, data, open_source=open_paired_source)
                 elif path == LINK_PATH:
                     token = credential(request)
                     data = await body(request, optional=True, limit=4096)
@@ -185,9 +209,12 @@ def register_device_channel_routes(app):
                         raise MobileError('invalid_payload')
                     await asyncio.to_thread(_close, token, data.get('code'))
                     return Response(status_code=204, headers=NO_STORE)
-                return JSONResponse(result, headers=NO_STORE)
+                return reply(result)
             except MobileError as err:
-                return JSONResponse({"ok": False, "code": err.code}, status_code=err.status, headers=NO_STORE)
+                if err.code == 'device_channel_not_ready':
+                    return JSONResponse({'ok': False, 'code': err.code, 'device_channel': 0}, status_code=503,
+                                        headers={**NO_STORE, 'Retry-After': '2'})
+                return reply({'ok': False, 'code': err.code}, err.status)
             except (
                 SQLAlchemyError,
                 SQLiteError,
@@ -197,11 +224,7 @@ def register_device_channel_routes(app):
                 DatabaseDiskFullError,
                 UnsafeDefaultStateMigrationError,
             ):
-                return JSONResponse(
-                    {"ok": False, "code": "registry_unavailable"},
-                    status_code=503,
-                    headers={**NO_STORE, "Retry-After": "30"},
-                )
+                return reply({'ok': False, 'code': 'registry_unavailable'}, 503, {**NO_STORE, 'Retry-After': '30'})
 
         return await app.dispatch_native_request(request, handler, parse_json=False)
 

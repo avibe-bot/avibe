@@ -65,8 +65,8 @@ def _table_locked(_tmp_path) -> sqlite3.OperationalError:
 
 def _wrapped_busy(tmp_path) -> OperationalError:
     path = tmp_path / "wrapped.sqlite"
-    engine = create_sqlite_engine(path)
     holder = sqlite3.connect(path, isolation_level=None)
+    engine = create_sqlite_engine(path)
     try:
         with engine.connect() as conn:
             conn.exec_driver_sql("PRAGMA busy_timeout = 0")

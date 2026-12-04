@@ -9,6 +9,7 @@
     "path": "/api/device/v1/requests/claim"
   },
   "response": {
+    "device_channel": 1,
     "requests": [
       {
         "args": {
@@ -19,12 +20,12 @@
         "deadline_at": "2026-11-30T14:00:00.000Z",
         "device_id": "7df2a31cc48c244bc6e3914e103166ecfec5dff3f7fdc07b716a002a93564ccf",
         "generation": 1,
-        "id": "dreq_8ed64b58fea40ac6e741f432be2c7b76",
+        "id": "dreq_2732acb2100f3ee0d8cc7482c7f99a98",
         "instance_id": "inst_fixture_001",
-        "item_id": "dreq_8ed64b58fea40ac6e741f432be2c7b76",
+        "item_id": "dreq_2732acb2100f3ee0d8cc7482c7f99a98",
         "lease_expires_at": "2026-11-30T12:01:00.000Z",
-        "lease_token": "WmV9T9GEc1OhJJ-7dk39h89X0k9KEeAhShg9RVDUjpw",
-        "link_epoch": "750ac853d220ba33ac1eb72f4280cc10",
+        "lease_token": "99ytcQgHJBm86XhRDvfcxlrfKqZhTKL65PwUEihAaIA",
+        "link_epoch": "e39659d9919d9e4fc87f5946104cbc90",
         "operation": "reminder.create",
         "session_id": "ses_fixture_001"
       }

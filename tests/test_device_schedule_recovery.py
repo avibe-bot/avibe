@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import shutil
 import time
 from types import SimpleNamespace
 
@@ -13,21 +14,68 @@ from core.handlers import device_schedule as service, device_schedule_recovery a
 from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as registry, device_request_store as queue
 from storage.db import get_cached_sqlite_engine
-from storage.mobile_store import MobileStore
+from storage.mobile_store import mobile_store_path
 from storage.models import agent_runs, agent_sessions
-from tests.test_device_channel_schedule_flow import create, flow as flow
+from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
+from tests.test_device_channel_schedule_flow import create, flow as flow, paired_store
 from tests.test_device_channel_service import enrollment as enrollment
 from vibe.authorization import AuthorizationContext
 
 
+@pytest.mark.asyncio
+async def test_switched_scheduler_does_not_spend_a_released_callback(monkeypatch, tmp_path, tagged_device_seed):
+    from storage import mobile_store, device_link_read_proof
+    from unittest.mock import AsyncMock, Mock
+
+    from storage.importer import ensure_sqlite_state
+    released = tagged_device_seed('cancelled-callback')
+    home = tmp_path / 'scheduler-instance'
+    shutil.copytree(released, home)
+    monkeypatch.setenv('AVIBE_HOME', str(home))
+    request_id = json.loads((released.parent / 'cancelled-request.json').read_text())
+    private = mobile_store_path()
+    assert private.is_relative_to(home) and not private.samefile(released / 'state/mobile/mobile.sqlite3')
+    ensure_sqlite_state()
+    before_runs = runs()
+    def saved():
+        # Observe the released file read-only, independently of either product opener.
+        from contextlib import closing
+        import sqlite3
+        with closing(sqlite3.connect(private.as_uri() + '?mode=ro', uri=True)) as db:
+            return tuple(db.execute('SELECT callback_run, callback_state FROM requests WHERE id=? AND callback_session=?',
+                                    (request_id, 'waiting-session')).fetchone())
+    before = saved()
+    assert before[0] and before[1] == 'pending'
+    monkeypatch.setattr(mobile_store, 'mobile_job_mode', lambda: pytest.fail('probed the released store'))
+    monkeypatch.setattr(device_link_read_proof, 'has_witness', lambda: False)
+    svc = scheduled_tasks.ScheduledTaskService.__new__(scheduled_tasks.ScheduledTaskService)
+    svc.scheduler = Mock()
+    svc.scheduler.get_job.return_value = None
+    svc._run_runtime_sync = AsyncMock(side_effect=lambda fn, *a, **kw: fn(*a, **kw))
+    svc._reconcile_device_channel = AsyncMock()
+    svc._mobile_dirty = svc._mobile_deliver = True
+    await svc._reconcile_mobile_jobs()
+    svc._reconcile_device_channel.assert_awaited_once()
+    # Already dequeued jobs can run after the scheduler removes their interval.
+    await svc._mobile_maintenance(callbacks_only=True)
+    await svc._mobile_maintenance(callbacks_only=False)
+    assert saved() == before
+    assert runs() == before_runs
+
+
 def states():
-    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+    with paired_store().transaction(read_only=True) as db:
         return {r['id']: (r['state'], r['continuation'], r['callback_run']) for r in db.execute('SELECT * FROM channel_requests')}
 
 
 def runs():
     with get_cached_sqlite_engine().connect() as db:
         return {r.id: (r.session_id, r.source_actor, json.loads(r.metadata_json), r.status) for r in db.execute(agent_runs.select())}
+
+
+def fixture_store(ctx):
+    with devices._preflight_read() as reg:
+        return ctx.open_source(reg).mobile_store()
 
 
 @pytest.fixture
@@ -40,14 +88,15 @@ def pair(flow):
     when = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
     ids = [devices.create_request(ctx, 'alarm.create', {'title':device, 'at':when}, device=device)['request']['id']
            for device in ('phone', 'second')]
-    with MobileStore(existing_only=True).transaction() as db:
+    with fixture_store(ctx).transaction() as db:
         db.execute('UPDATE channel_requests SET deadline=0')
     return ids
 
 
 @pytest.fixture
 def parent_channel_store(flow):
-    store = MobileStore()
+    with devices._preflight_read() as reg:
+        store = flow[0].open_source(reg).mobile_store(create=True)
     with store.transaction() as db:
         db.executescript((Path(__file__).parent / 'fixtures' / 'channel_queue_7eaaa5cb.sql').read_text())
     queue.install(store)
@@ -109,12 +158,12 @@ def test_two_phone_recovery_boundaries(flow, pair, monkeypatch, boundary):
         monkeypatch.setattr(queue, 'expire', cross_after_stage)
     elif boundary == 'dispatch':
         dispatch = recovery._dispatch
-        def invalidate_before_dispatch(store, caller, hint, rid):
+        def invalidate_before_dispatch(store, caller, hint, rid, **selection):
             if rid == first:
                 with engine.begin() as db:
                     db.execute(registry.links.update().where(registry.links.c.device_id=='phone').values(epoch='broken'))
                 seen.append('dispatch')
-            return dispatch(store, caller, hint, rid)
+            return dispatch(store, caller, hint, rid, **selection)
         monkeypatch.setattr(recovery, '_dispatch', invalidate_before_dispatch)
     elif boundary == 'enqueue_final':
         enqueue = scheduled_tasks.enqueue_session_callback
@@ -128,7 +177,7 @@ def test_two_phone_recovery_boundaries(flow, pair, monkeypatch, boundary):
             return result
         monkeypatch.setattr(scheduled_tasks, 'enqueue_session_callback', cross_after_insert)
     else:
-        with MobileStore(existing_only=True).transaction() as db:
+        with paired_store().transaction() as db:
             db.execute("UPDATE channel_requests SET callback_run='broken' WHERE id=?", (first,))
     store = scheduled_tasks.TaskExecutionStore()
     if boundary in ('common_proof', 'store'):
@@ -160,7 +209,7 @@ def test_unready_binding_then_ready_preserves_obligation(flow, monkeypatch, tmp_
         instance_kind='organization', is_remote=True))
     remote = create(ctx)['id']
     local = create(origin)['id']
-    with MobileStore(existing_only=True).transaction() as db:
+    with paired_store().transaction() as db:
         db.execute('UPDATE channel_requests SET deadline=0')
     monkeypatch.setattr(access, '_configured_resource_instance', lambda: ('instance','organization'))
     generation = binding.begin_instance_binding_transition(instance_id='instance', instance_kind='organization')['generation']
@@ -184,10 +233,11 @@ def test_unready_binding_then_ready_preserves_obligation(flow, monkeypatch, tmp_
 
 
 @pytest.mark.parametrize('stage', ['pending', 'owed', 'detached_item'])
+@pytest.mark.parametrize('flow', ['paired'], indirect=True)
 def test_other_phones_epoch_cannot_prove_retirement(flow, pair, stage):
     ctx, _, _, post = flow
     rid = pair[0]
-    store = MobileStore(existing_only=True)
+    store = fixture_store(ctx)
     with store.transaction() as db:
         db.execute('UPDATE channel_requests SET deadline=? WHERE id=?', (time.time()+3600, rid))
         epoch, stable = db.execute('SELECT epoch,callback_run FROM channel_requests WHERE id=?', (rid,)).fetchone()
@@ -195,7 +245,7 @@ def test_other_phones_epoch_cannot_prove_retirement(flow, pair, stage):
         from tests.test_device_channel_schedule_flow import retained_result
         from vibe import ui_device_channel_routes as routes
         payload = retained_result(post)
-        assert payload['id'] == rid and post(routes.RESULT_PATH,payload).json() == {'state':'done'}
+        assert payload['id'] == rid and post(routes.RESULT_PATH,payload).json() == {'device_channel': 1, 'state':'done'}
     if stage == 'detached_item':
         with store.transaction() as db:
             db.execute("UPDATE channel_requests SET continuation='sent' WHERE id=?", (rid,))
@@ -206,7 +256,7 @@ def test_other_phones_epoch_cannot_prove_retirement(flow, pair, stage):
     # B has a perfectly well-formed different epoch: positive replacement for B,
     # never for the requests, callback or managed item owned by A.
     with pytest.raises(MobileError, match='private_storage_unavailable') as exc:
-        recovery._maintain(time.time())
+        recovery._maintain(time.time(), open_source=ctx.open_source)
     assert exc.value.status == 503
     with store.transaction() as db:
         assert db.execute('SELECT device FROM channel_epochs WHERE epoch=?', (epoch,)).fetchone()[0] == 'second'
@@ -218,7 +268,7 @@ def test_other_phones_epoch_cannot_prove_retirement(flow, pair, stage):
         claim, = post(routes.CLAIM_PATH, dict(request_id=rid, allow_create=True, wait_seconds=0, exclude=[])).json()['requests']
         assert claim['id'] == rid
     elif stage == 'owed':
-        assert recovery.recover(scheduled_tasks.TaskExecutionStore())[1]
+        assert recovery.recover_paired(scheduled_tasks.TaskExecutionStore())[1]
         assert runs()[stable][1] == 'device:' + rid
     else:
         assert devices.cancel_item(ctx, 'alarm', rid)['request']['operation'] == 'alarm.cancel'
@@ -227,7 +277,7 @@ def test_other_phones_epoch_cannot_prove_retirement(flow, pair, stage):
 @pytest.mark.parametrize('already_committed', [False, True])
 def test_archived_session_suppressed_unless_run_already_committed(flow, monkeypatch, already_committed):
     req = create(flow[0])['id']
-    with MobileStore(existing_only=True).transaction() as db:
+    with paired_store().transaction() as db:
         db.execute('UPDATE channel_requests SET deadline=0')
     stable = states()[req][2]
     store = scheduled_tasks.TaskExecutionStore()

@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from core.handlers import mobile_health
+from core.handlers import devices, mobile_health
 from core.mobile_health_contract import LEGACY_METRICS, MobileError, validate_result, validate_upload
 from storage import mobile_store
 from storage.mobile_store import MobileStore
@@ -35,6 +35,11 @@ def clock(monkeypatch):
 @pytest.fixture
 def store(clock):
     return MobileStore()
+
+
+@pytest.fixture
+def paired_store(clock, prepare_moved_device, tmp_path):
+    return prepare_moved_device('empty-file', configure=lambda: _save_config(tmp_path)).mobile_store()
 
 
 def legacy_initial_request(store, identity=IDENTITY):
@@ -91,231 +96,112 @@ def device_for(store, paired):
     return store.authenticate(paired["credential"], IDENTITY)
 
 
-def test_pairing_is_one_use_request_bound_and_stores_only_hashes(store, clock):
-    """A replay or competing code must not replace a request's paired device."""
-    request, _ = store.create_request("health.connect", IDENTITY, names=["steps"])
-    first = store.issue_pairing(request["id"], IDENTITY)
-    second = store.issue_pairing(request["id"], IDENTITY)
-    payload = {"pairing_code": first["pairing_code"], "device_name": "假 iPhone", "platform": "ios",
-               "app_version": "1", "metrics": ["steps"]}
-    paired = store.pair(payload, IDENTITY)
-    for code in (first["pairing_code"], second["pairing_code"]):
-        with pytest.raises(MobileError, match="device_unauthorized"):
-            store.pair({**payload, "pairing_code": code}, IDENTITY)
-    with store.transaction() as conn:
-        row = dict(conn.execute("SELECT * FROM devices").fetchone())
-        assert row["credential_hash"] == hashlib.sha256(paired["credential"].encode()).hexdigest()
-        assert paired["credential"] not in json.dumps(row)
-        assert conn.execute("SELECT count(*) FROM pairings").fetchone()[0] == 0
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
-    assert store.path.stat().st_mode & 0o777 == 0o600
-    assert store.show_request(request["id"])["state"] == "queued"
-    store.cancel_request(request["id"])  # Finish the first connection before requesting another.
-    other_request, _ = store.create_request("health.connect", IDENTITY, names=["steps"])
-    code = store.issue_pairing(other_request["id"], IDENTITY)
-    clock[0] += timedelta(minutes=5)
-    with pytest.raises(MobileError, match="device_unauthorized"):
-        store.pair({**payload, "pairing_code": code["pairing_code"]}, IDENTITY)
+def test_history_follows_the_owner_and_the_connected_phone_wins_a_shared_day(prepare_moved_device, monkeypatch, clock):
+    from tests.fixtures.device_owner_history import owner_phones, upload, read
+    _, ctx, add = owner_phones(prepare_moved_device, monkeypatch)
+    first, a = add('phone-a')
+    upload(ctx, first, a, '2026-11-16', 16, 2)
+    ended = upload(ctx, first, a, '2026-11-17', 170, 3)
+    second, b = add('phone-b')
+    # The ended phone cannot upload under its retired grant. Move only the
+    # private receipt clock back so receipt order deliberately opposes source priority.
+    clock[0] -= timedelta(seconds=1)
+    current = upload(ctx, second, b, '2026-11-17', 17, 2)
+    assert current['received_at'] < ended['received_at']
+    items = read(ctx, '2026-11-16', '2026-11-17')
+    assert [i['value'] for i in items] == [{'count': 16}, {'count': 17}]
+    assert items[1]['received_at'] == current['received_at']
 
 
-def test_targeted_disconnect_preserves_other_phone_data_and_pending_pairing(store, clock):
-    # Separate completed connections may belong to different installations.
-    assert not store.status()['connected']
-    assert not store.status()['connected']
-    first, req_a = pair_device(store, installation="phone-a")
-    store.upload(device_for(store, first), upload_payload())
-    store.cancel_request(req_a["id"])
+def test_later_receipt_wins_a_day_only_ended_phones_hold(prepare_moved_device, monkeypatch, clock):
+    from tests.fixtures.device_owner_history import owner_phones, upload, read
+    _, ctx, add = owner_phones(prepare_moved_device, monkeypatch)
+    day = '2026-11-16'
+    first, a = add('phone-a')
+    earlier = upload(ctx, first, a, day, 4, 2)
+    second, b = add('phone-b')
     clock[0] += timedelta(seconds=1)
-    second, req_b = pair_device(store, installation="phone-b", legacy_initial=True)
-    assert req_b['id'] != req_a['id']
-    store.upload(device_for(store, second), upload_payload())
-    store.cancel_request(req_b["id"])
-    pending, _ = store.create_request("health.connect", IDENTITY)
-    code = store.issue_pairing(pending["id"], IDENTITY)
-
-    store.revoke(device_id=first["device_id"])
-
-    with pytest.raises(MobileError, match="device_revoked"):
-        device_for(store, first)
-    assert device_for(store, second)["id"] == second["device_id"]
-    with store.transaction() as conn:
-        # Ending one phone's link keeps the owner's history.
-        assert sorted((r[0], r[1]) for r in conn.execute(
-            "SELECT device_id,count(*) FROM health_days GROUP BY device_id"
-        )) == sorted([(first["device_id"], 2), (second["device_id"], 2)])
-    store.precheck_pairing({"pairing_code": code["pairing_code"]})
+    later = upload(ctx, second, b, day, 9, 2)
+    add('phone-c')
+    assert later['received_at'] > earlier['received_at']
+    item, = read(ctx, day, day)
+    assert item['value'] == {'count': 9} and item['received_at'] == later['received_at']
 
 
-def test_history_follows_the_owner_and_the_connected_phone_wins_a_shared_day(store, clock):
-    first, request = pair_device(store, installation="phone-a")
-    store.upload(device_for(store, first), upload_payload(day="2026-11-16"))
-    store.cancel_request(request["id"])
-    clock[0] += timedelta(seconds=1)
-    # A replacement pairing of the same installation continues the history.
-    again, request = pair_device(store, installation="phone-a", legacy_initial=True)
-    with pytest.raises(MobileError, match="device_revoked"):
-        device_for(store, first)
-    store.upload(device_for(store, again), upload_payload(day="2026-11-17"))
-    store.cancel_request(request["id"])
-    clock[0] += timedelta(seconds=1)
-    # A new iPhone continues it as well; an older phone still linked loses a shared day to it.
-    new, _ = pair_device(store, installation="phone-b", legacy_initial=True)
-    store.upload(device_for(store, new), upload_payload(day="2026-11-18"))
-    clock[0] += timedelta(seconds=1)
-    store.upload(device_for(store, again), upload_payload(seq=2, day="2026-11-18"))
-    items = store.read(["steps"], "2026-11-16", "2026-11-18", caller="codex")["metrics"]["steps"]["items"]
-    assert [item["value"] is not None for item in items] == [True, True, True]
-    with store.transaction() as conn:
-        mine = conn.execute("SELECT received_at FROM health_days WHERE device_id=? AND day='2026-11-18'",
-                            (new["device_id"],)).fetchone()[0]
-    assert items[2]["received_at"] == mine
+def test_an_empty_day_never_blanks_a_day_with_data(prepare_moved_device, monkeypatch):
+    from core.handlers import devices
+    from tests.fixtures.device_owner_history import owner_phones, read, upload
+    _, ctx, add = owner_phones(prepare_moved_device, monkeypatch)
+    first, grant = add('phone-a', ('steps', 'sleep'))
+    day = '2026-11-16'
+    def send(seq, day, *, empty=False, partial=False):
+        body = upload_payload(seq=seq, day=day, empty=empty)
+        if partial:
+            body['items'][0]['value'] = {'count': 1234}
+            body['items'][1]['value'].update(asleep_minutes=380.0, stages={'core': 280.0})
+        return devices.upload_health_days(first.token, dict(body, grant_id=grant, stream='recent'), open_source=ctx.open_source)
+    def both():
+        return devices.health_read(ctx, ['steps', 'sleep'], start=day, end=day)['metrics']
+    send(2, day)
+    send(3, day, empty=True)
+    items = both()
+    assert items['steps']['items'][0]['value'] == {'count': 987654321}
+    assert items['sleep']['items'][0]['availability'] == 'ok'
+    send(4, '2026-11-17', empty=True)
+    send(5, '2026-11-17')
+    assert read(ctx, '2026-11-17', '2026-11-17')[0]['value'] == {'count': 987654321}
+    send(6, day, partial=True)
+    items = both()
+    assert items['steps']['items'][0]['value'] == {'count': 1234}
+    sleep = items['sleep']['items'][0]['value']
+    assert sleep['asleep_minutes'] == 380.0 and sleep['stages'] == {'core': 280.0}
+    second, successor = add('phone-b')
+    upload(ctx, second, successor, day, None, 2)
+    assert read(ctx, day, day)[0]['value'] == {'count': 1234}
 
 
-def test_kept_history_without_a_phone_still_counts_as_held_for_a_reset(store, clock):
-    assert not store.holds_health()
-    paired, _ = pair_device(store)
-    store.upload(device_for(store, paired), upload_payload())
-    store.revoke(device_id=paired["device_id"])
-    assert store.active_device() is None and store.holds_health()
-    store.revoke()
-    assert not store.holds_health()
+def test_health_read_audit_upgrades_v1_without_breaking_its_named_insert_and_cleanup(prepare_moved_device, clock):
+    from contextlib import closing
+    from config.v2_config import V2Config
 
+    v1_insert = ('INSERT INTO accesses(at,caller,session_id,operation,metrics,from_day,to_day) '
+                 'VALUES(?,?,?,?,?,?,?)')
+    v1_row = (clock[0].isoformat(), 'v1', None, 'health.read', '["steps"]', '2026-11-18', '2026-11-18')
 
-def test_an_unreadable_store_is_never_taken_for_nothing_to_clear(store, monkeypatch):
-    assert not mobile_store.health_held()
-    pair_device(store)
-    assert mobile_store.health_held()
+    def configure():
+        # Exercise the same schema writer the cut invokes, on the old test's
+        # synthetic missing-column shape, before the real move verifies the input.
+        with closing(sqlite3.connect(mobile_store.mobile_store_path())) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('ALTER TABLE accesses DROP COLUMN device_id')
+            db.execute(v1_insert, v1_row)
+            mobile_store.install_mobile_schema(db)
+            assert db.execute('PRAGMA user_version').fetchone()[0] == 2
+        return V2Config.default()
 
-    def locked(*_args, **_kwargs):
-        raise MobileError("private_storage_unavailable", 503)
-
-    original = mobile_store.MobileStore.holds_health
-    monkeypatch.setattr(mobile_store.MobileStore, "holds_health", locked)
-    assert mobile_store.health_held()
-    monkeypatch.setattr(mobile_store.MobileStore, "holds_health", original)
-    store.revoke()
-    assert not mobile_store.health_held()
-    real_lstat = mobile_store.os.lstat
-    target = str(mobile_store.mobile_store_path())
-
-    def denied(path, *args, **kwargs):
-        if str(path) == target:
-            raise PermissionError(13, "denied")
-        return real_lstat(path, *args, **kwargs)
-
-    monkeypatch.setattr(mobile_store.os, "lstat", denied)
-    assert mobile_store.health_held()
-
-
-def test_later_receipt_wins_a_day_only_ended_phones_hold(store, clock):
-    first, request = pair_device(store, installation="phone-a")
-    store.upload(device_for(store, first), upload_payload(day="2026-11-16"))
-    store.cancel_request(request["id"])
-    clock[0] += timedelta(seconds=1)
-    second, request = pair_device(store, installation="phone-b", legacy_initial=True)
-    store.upload(device_for(store, second), upload_payload(day="2026-11-16"))
-    store.cancel_request(request["id"])
-    store.revoke(device_id=first["device_id"])
-    store.revoke(device_id=second["device_id"])
-    clock[0] += timedelta(seconds=1)
-    pair_device(store, installation="phone-c", legacy_initial=True)
-    item = store.read(["steps"], "2026-11-16", "2026-11-16", caller="codex")["metrics"]["steps"]["items"][0]
-    with store.transaction() as conn:
-        later = conn.execute("SELECT received_at FROM health_days WHERE device_id=? AND metric='steps'",
-                             (second["device_id"],)).fetchone()[0]
-    assert item["received_at"] == later
-
-
-def test_an_empty_day_never_blanks_a_day_with_data(store, clock):
-    """A withdrawn iOS read permission reads as empty; whole-day replacement still applies otherwise."""
-    paired, request = pair_device(store, installation="phone-a")
-    device = device_for(store, paired)
-    store.upload(device, upload_payload(day="2026-11-16"))
-    store.upload(device, upload_payload(seq=2, day="2026-11-16", empty=True))
-    items = store.read(["steps", "sleep"], "2026-11-16", "2026-11-16", caller="codex")["metrics"]
-    assert items["steps"]["items"][0]["value"] == {"count": 987654321}
-    assert items["sleep"]["items"][0]["availability"] == "ok"
-    # An empty day may be replaced by data.
-    store.upload(device, upload_payload(seq=3, day="2026-11-17", empty=True))
-    store.upload(device, upload_payload(seq=4, day="2026-11-17"))
-    assert store.read(["steps"], "2026-11-17", "2026-11-17", caller="codex")["metrics"]["steps"]["items"][0]["value"]
-    # Data replaces data as a whole day, including a partly present one.
-    partial = upload_payload(seq=5, day="2026-11-16")
-    for item in partial["items"]:
-        if item["metric"] == "steps":
-            item["value"] = {"count": 1234}
-        else:
-            item["value"] = {**item["value"], "asleep_minutes": 380.0, "stages": {"core": 280.0}}
-    store.upload(device, partial)
-    days = store.read(["steps", "sleep"], "2026-11-16", "2026-11-16", caller="codex")["metrics"]
-    assert days["steps"]["items"][0]["value"] == {"count": 1234}
-    sleep = days["sleep"]["items"][0]["value"]
-    assert sleep["asleep_minutes"] == 380.0 and sleep["stages"] == {"core": 280.0}
-    # Across phones too: the connected phone's empty day does not hide an ended phone's data.
-    store.cancel_request(request["id"])
-    clock[0] += timedelta(seconds=1)
-    store.revoke(device_id=paired["device_id"])
-    new, _ = pair_device(store, installation="phone-b", legacy_initial=True)
-    store.upload(device_for(store, new), upload_payload(day="2026-11-16", empty=True))
-    item = store.read(["steps"], "2026-11-16", "2026-11-16", caller="codex")["metrics"]["steps"]["items"][0]
-    assert item["value"] == {"count": 1234}
-
-
-def test_owner_change_and_explicit_clear_remove_history_of_ended_links(store, clock):
-    paired, _ = pair_device(store)
-    store.upload(device_for(store, paired), upload_payload())
-    assert store.revoke(device_id=paired["device_id"], caller="devices") == {"purged": False}
-    with store.transaction() as conn:
-        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 2
-    # Same owner: nothing to retire, history stays.
-    store.retire_other_identities(instance=IDENTITY["id"], owner=IDENTITY["owner"], expected_device=None)
-    with store.transaction() as conn:
-        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 2
-    store.retire_other_identities(instance=IDENTITY["id"], owner="someone-else@example.test", expected_device=None)
-    with store.transaction() as conn:
-        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 0
-    assert b"987654321" not in store.path.read_bytes()
-
-    again, _ = pair_device(store, installation="other-install")
-    store.upload(device_for(store, again), upload_payload())
-    store.revoke(device_id=again["device_id"])
-    assert store.revoke(caller="codex") == {"purged": True}
-    with store.transaction() as conn:
-        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 0
-
-
-def test_health_read_audit_upgrades_v1_without_breaking_its_named_insert_and_cleanup(store, clock):
-    # Released rows omitted device_id. Preserve unattributed audit history while
-    # the subject migration version fence separately refuses old binaries.
-    with store.transaction() as conn:
-        conn.execute('ALTER TABLE accesses DROP COLUMN device_id')
-        v1_insert = ('INSERT INTO accesses(at,caller,session_id,operation,metrics,from_day,to_day) '
-                     'VALUES(?,?,?,?,?,?,?)')
-        v1_row = (clock[0].isoformat(), 'v1', None, 'health.read', '["steps"]', '2026-11-18', '2026-11-18')
-        conn.execute(v1_insert, v1_row)
-    upgraded = MobileStore(store.path)
+    source = prepare_moved_device('empty-file', configure=configure)
+    upgraded = source.mobile_store()
     paired, _ = pair_device(upgraded)
     upgraded.read(['steps'], '2026-11-18', '2026-11-18', caller='v2')
     with upgraded.transaction() as conn:
-        assert conn.execute('PRAGMA user_version').fetchone()[0] == 2
         conn.execute(v1_insert, v1_row)
         conn.execute('DELETE FROM accesses WHERE at<=?', ((clock[0] - timedelta(days=90)).isoformat(),))
         assert [r[0] for r in conn.execute("SELECT device_id FROM accesses WHERE operation='health.read' ORDER BY id")] == [None, paired['device_id'], None]
-    MobileStore(store.path)  # Reopen is idempotent.
+    assert source.mobile_store().active_device()['id'] == paired['device_id']  # Reopen is idempotent.
 
 
-def test_day_window_is_atomic_monotonic_and_preserves_empty_and_failure(store):
+def test_day_window_is_atomic_monotonic_and_preserves_empty_and_failure(paired_store):
     """Incomplete uploads cannot partially replace data; failures keep prior days."""
-    paired, _ = pair_device(store)
-    device = device_for(store, paired)
+    paired, _ = pair_device(paired_store)
+    device = device_for(paired_store, paired)
     first = upload_payload(empty=True)
     incomplete = {**first, "items": first["items"][:1]}
     with pytest.raises(MobileError, match="incomplete_window"):
-        store.upload(device, incomplete)
-    store.upload(device, first)
+        paired_store.upload(device, incomplete)
+    paired_store.upload(device, first)
     with pytest.raises(MobileError, match="stale_seq"):
-        store.upload(device, first)
-    read = store.read(["steps", "sleep"], "2026-11-17", "2026-11-18", caller="codex", max_age=21600)
+        paired_store.upload(device, first)
+    read = paired_store.read(["steps", "sleep"], "2026-11-17", "2026-11-18", caller="codex", max_age=21600)
     for name in ("steps", "sleep"):
         items = read["metrics"][name]["items"]
         assert items[0]["availability"] == "not_synced"
@@ -327,282 +213,88 @@ def test_day_window_is_atomic_monotonic_and_preserves_empty_and_failure(store):
     failed["failures"] = [{
         "metric": "sleep", "at": "2026-11-18T08:35:00+08:00", "code": "protected_data_unavailable",
     }]
-    store.upload(device, failed)
-    assert store.status()["metrics"]["sleep"]["last_failure"]["code"] == "protected_data_unavailable"
-    assert store.read(["sleep"], "2026-11-18", "2026-11-18", caller="codex")[
+    paired_store.upload(device, failed)
+    assert paired_store.status()["metrics"]["sleep"]["last_failure"]["code"] == "protected_data_unavailable"
+    assert paired_store.read(["sleep"], "2026-11-18", "2026-11-18", caller="codex")[
         "metrics"]["sleep"]["items"][0]["value"] is None
     validate_upload(upload_payload(), allowed_metrics=["steps", "sleep"])
 
 
-def test_claims_are_bound_leased_bounded_and_results_are_value_free(store, clock):
-    """Reclaims rotate tokens; the same phone ledger can report without reexecution."""
-    paired, connect = pair_device(store)
-    device = device_for(store, paired)
-    assert store.claim(device["id"], maximum=1, request_id="mreq_" + "0" * 32) == {"requests": []}
-    first = store.claim(device["id"], maximum=1, request_id=connect["id"])["requests"][0]
-    assert first["operation"] == "health.connect"
-    assert store.claim(device["id"], maximum=1)["requests"] == []
-    # The fake phone's execution ledger survives reclaim and stores status only.
-    executions = {}
-    store.upload(device, upload_payload())
-    executions[first["id"]] = {"steps": "ok", "sleep": "ok"}
-    clock[0] += timedelta(seconds=61)
-    reclaimed = store.claim(device["id"], maximum=1)["requests"][0]
-    assert reclaimed["id"] == first["id"] and reclaimed["claim_token"] != first["claim_token"]
-    with pytest.raises(MobileError, match="claim_mismatch"):
-        store.result(device, first["id"], {"claim_token": first["claim_token"], "outcome": "succeeded",
-                     "result": {"metrics": executions[first["id"]]}})
-    result = {"claim_token": reclaimed["claim_token"], "outcome": "succeeded",
-              "result": {"metrics": executions[reclaimed["id"]]}}
-    assert store.result(device, connect["id"], result) == {"state": "succeeded"}
-    assert store.result(device, connect["id"], result) == {"state": "succeeded"}
-    assert len(executions) == 1
-    bad = {**result, "result": {"metrics": {"steps": {"count": 987654321}}}}
-    with pytest.raises(MobileError, match="invalid_payload"):
-        store.result(device, connect["id"], bad)
-    refresh, new = store.create_request("health.refresh", IDENTITY)
-    again, fresh = store.create_request("health.refresh", IDENTITY)
-    assert new and not fresh and refresh["id"] == again["id"]
-    claim = store.claim(device["id"], maximum=1)["requests"][0]
-    store.cancel_request(claim["id"])
-    assert store.result(device, claim["id"], {
-        "claim_token": claim["claim_token"], "outcome": "failed", "error": {"code": "internal"},
-    }) == {"state": "canceled"}
-    with store.transaction() as conn:
-        assert conn.execute("SELECT late_result FROM requests WHERE id=?", (claim["id"],)).fetchone()[0] == 1
-    next_request, _ = store.create_request("health.refresh", IDENTITY)
-    for _ in range(3):
-        assert store.claim(device["id"], maximum=1)["requests"]
-        clock[0] += timedelta(seconds=61)
-    assert store.claim(device["id"], maximum=1)["requests"] == []
-    assert store.show_request(next_request["id"])["state"] == "failed"
-
-
-def test_health_days_never_age_out_and_outlive_credential_expiry_until_cleared(store, clock):
-    """No age limit; an expired credential ends sync, not history; clearing scrubs pages."""
-    paired, request = pair_device(store)
-    device = device_for(store, paired)
-    store.upload(device, upload_payload(day="2026-10-19"))
-    store.upload(device, upload_payload(seq=2, day="2026-10-20"))
-    with store.transaction() as conn:
-        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 4
-    clock[0] += timedelta(days=40)
-    device = device_for(store, paired)
-    store.cleanup()
-    store.upload(device, upload_payload(seq=3, day="2026-12-28"))
-    old = store.read(["steps"], "2026-10-19", "2026-10-20", caller="codex")["metrics"]["steps"]["items"]
-    assert [item["value"] is not None for item in old] == [True, True]
-    with store.transaction() as conn:
-        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 6
-    store.cancel_request(request["id"])
-    clock[0] += timedelta(days=8)
-    store.cleanup()
-    with pytest.raises(MobileError, match="request_not_found"):
-        store.show_request(request["id"])
-    clock[0] += timedelta(days=90)
-    store.cleanup()
-    with pytest.raises(MobileError, match="device_revoked"):
-        device_for(store, paired)
-    with store.transaction() as conn:
-        assert conn.execute("SELECT count(*) FROM accesses").fetchone()[0] == 0
-        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 6
-    reconnected, _ = pair_device(store)
-    old = store.read(["steps"], "2026-10-19", "2026-10-20", caller="codex")["metrics"]["steps"]["items"]
-    assert [item["value"] is not None for item in old] == [True, True]
-    store.revoke(caller="codex")
-    with store.transaction() as conn:
-        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 0
-    assert b"987654321" not in store.path.read_bytes()
-
-
-def test_waiter_and_callback_compete_transactionally_and_dead_process_hands_over(store, clock, monkeypatch):
-    """A terminal request produces either a synchronous continuation or one stable Run."""
-    from storage.lock import MigrationFileLock
-    waiter = "a" * 32
-    lock = MigrationFileLock(store.waiter_path(waiter), timeout_seconds=0)
-    lock.acquire()
-    request, _ = store.create_request(
-        "health.connect", IDENTITY, callback_session="ses_synthetic", waiter_id=waiter, wait_seconds=20,
-    )
-    store.cancel_request(request["id"])
-    assert store.pending_callbacks() == []
-    assert store.finish_wait(request["id"], waiter, consumed=True)
-    lock.release()
-    assert store.pending_callbacks() == []
-    dead_waiter = "b" * 32
-    dead_lock = MigrationFileLock(store.waiter_path(dead_waiter), timeout_seconds=0)
-    dead_lock.acquire()
-    second, _ = store.create_request(
-        "health.connect", IDENTITY, callback_session="ses_synthetic", waiter_id=dead_waiter, wait_seconds=20,
-    )
-    store.cancel_request(second["id"])
-    dead_lock.release()
-    callbacks = store.pending_callbacks()
-    assert [row["id"] for row in callbacks] == [second["id"]]
-    assert not store.finish_wait(second["id"], dead_waiter, consumed=True)
-    assert store.pending_callbacks()[0]["callback_run"] == callbacks[0]["callback_run"]
-    sent = {}
-    def enqueue(_request_store, **kwargs):
-        sent[kwargs["run_id"]] = kwargs
-        return SimpleNamespace(id=kwargs["run_id"])
-    monkeypatch.setattr("core.scheduled_tasks.enqueue_session_callback", enqueue)
-    mobile_health.deliver_callbacks(store, object())
-    mobile_health.deliver_callbacks(store, object())
-    assert len(sent) == 1 and "987654321" not in json.dumps(sent)
-
-
-@pytest.mark.parametrize("killed,elapsed,reclaimed", [(True, 21, True), (False, 21, False), (True, 19, False)])
-def test_abandoned_waiter_requires_both_expiry_and_a_free_process_lock(
-    store, clock, tmp_path, killed, elapsed, reclaimed,
-):
-    import subprocess
+def test_health_days_never_age_out_and_outlive_credential_expiry_until_cleared(prepare_moved_device, monkeypatch):
     import time
-    import psutil
-    from storage.lock import MigrationFileLock, probe_lock_holder
-
-    ready = tmp_path / "waiter-ready.json"
-    waiter = "a" * 32
-    driver = """
-import json, os, sys
-from pathlib import Path
-from storage import mobile_store
-from storage.lock import MigrationFileLock
-mobile_store._now = lambda: sys.argv[4]
-store = mobile_store.MobileStore(Path(sys.argv[1]))
-with MigrationFileLock(store.waiter_path(sys.argv[3]), timeout_seconds=0):
-    request, _ = store.create_request("health.connect",
-        {"id":"inst_123", "owner":"owner@example.test"}, waiter_id=sys.argv[3], wait_seconds=20)
-    ready = Path(sys.argv[2])
-    stage = ready.with_suffix(".tmp")
-    stage.write_text(json.dumps({"id":request["id"], "pid":os.getpid()}))
-    stage.replace(ready)
-    sys.stdin.buffer.read(1)
-"""
-    process = subprocess.Popen(
-        [sys.executable, "-c", driver, str(store.path), str(ready), waiter, clock[0].isoformat()],
-        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-    )
-    actual = None
-    try:
-        until = time.monotonic() + 10
-        while not ready.exists() and process.poll() is None and time.monotonic() < until:
-            time.sleep(0.01)
-        assert ready.exists(), "Synthetic waiter did not publish its ready marker"
-        record = json.loads(ready.read_text())
-        actual = psutil.Process(record["pid"])
-        launcher = psutil.Process(process.pid)
-        assert actual == launcher or actual in launcher.children(recursive=True)
-        assert probe_lock_holder(store.waiter_path(waiter)) == "held"
-        if killed:
-            actual.kill()
-            process.wait(timeout=10)
-            assert probe_lock_holder(store.waiter_path(waiter)) == "free"
-        clock[0] += timedelta(seconds=elapsed)
-        before = store.show_request(record["id"])
-        new_waiter = "b" * 32
-        with MigrationFileLock(store.waiter_path(new_waiter), timeout_seconds=0):
-            assert store.arm_wait(record["id"], new_waiter, 20) == reclaimed
-        assert store.show_request(record["id"]) == before
-        with store.transaction() as conn:
-            row = conn.execute("SELECT * FROM requests WHERE id=?", (record["id"],)).fetchone()
-            assert row["callback_session"] is None
-            assert row["waiter_id"] == (new_waiter if reclaimed else waiter)
-    finally:
-        if actual is not None and actual.is_running():
-            try:
-                actual.kill()
-            except psutil.NoSuchProcess:
-                pass
-        if process.poll() is None:
-            process.kill()
-        process.wait(timeout=10)
-        if process.stdin:
-            process.stdin.close()
-        if process.stderr:
-            process.stderr.close()
+    from core.handlers import devices, device_schedule_recovery as recovery
+    from storage import device_health_retirement as retire, device_channel_registry as links
+    from tests.fixtures.device_owner_history import owner_phones, upload, read
+    store, ctx, add = owner_phones(prepare_moved_device, monkeypatch)
+    first, g = add('old-phone')
+    days = ('2020-10-19', '2020-10-20')
+    for seq, day in enumerate(days, 2):
+        upload(ctx, first, g, day, 987654321, seq)
+    def old_days():
+        return [i['value'] for i in read(ctx, *days)]
+    assert old_days() == [{'count': 987654321}] * 2
+    with retire.writer() as reg:
+        reg.execute(links.links.update().where(links.links.c.epoch == first.epoch).values(last_seen=int(time.time())-links.IDLE-1))
+    recovery._maintain(None, open_source=ctx.open_source)
+    with pytest.raises(MobileError):
+        upload(ctx, first, g, days[0], 99, 4)
+    add('reconnected-phone')
+    assert old_days() == [{'count': 987654321}] * 2
+    assert devices.erase_health(ctx) == {'purged': True}
+    with store.transaction(read_only=True) as conn:
+        assert conn.execute('SELECT count(*) FROM health_days').fetchone()[0] == 0
+    assert b'987654321' not in store.path.read_bytes()
 
 
-@pytest.mark.parametrize("callback_session", [None, "ses_synthetic"])
-def test_reclaimed_cli_waiter_keeps_results_and_rejects_the_old_continuation(
-    store, clock, monkeypatch, callback_session,
-):
-    from storage.lock import MigrationFileLock
+@pytest.fixture
+def channel_owner(prepare_moved_device, monkeypatch):
+    """A signed owner on a fresh link, after the real move of the released empty file."""
+    from dataclasses import replace
+    from storage.remote_access_authorization_service import reconcile_instance_binding
+    from tests.test_device_health_service import signed_phones
+    from tests.test_instance_device_registry import mock_device_access
+    from tests.test_remote_access_vibe_cloud import _config
 
-    request, _ = store.create_request(
-        "health.connect", IDENTITY, names=["steps", "sleep"], callback_session=callback_session,
-    )
-    paired, _ = pair_device(store)
-    device = device_for(store, paired)
-    old_waiter = "a" * 32
-    with MigrationFileLock(store.waiter_path(old_waiter), timeout_seconds=0):
-        assert store.arm_wait(request["id"], old_waiter, 20)
-    clock[0] += timedelta(seconds=21)
-    claim = store.claim(device["id"], maximum=1, request_id=request["id"])["requests"][0]
-    store.upload(device, upload_payload())
-    store.result(device, request["id"], {
-        "claim_token": claim["claim_token"], "outcome": "succeeded",
-        "result": {"metrics": {"steps": "ok", "sleep": "ok"}},
-    })
-    before = store.show_request(request["id"])
-    wait = cli_mobile.wait_for_request
+    def start(kind="personal", organization=None, access_mode="allowlist", entries=()):
+        config = _config()
+        cloud = config.remote_access.vibe_cloud
+        cloud.instance_kind, cloud.instance_secret = kind, "fixture-runtime-credential"
+        projection = {"instance": {"id": cloud.instance_id, "organization": organization, "access_mode": access_mode},
+                      "access": {"owner": {"user_id": "owner", "email": "owner@test.invalid"}, "entries": list(entries)}}
+        monkeypatch.setattr(permissions, "_get_current_permissions", lambda _: SimpleNamespace(source="live", projection=projection))
+        mock_device_access(monkeypatch, {"owner": ("owner", "owner")})
 
-    def old_waiter_arrives_late(*args, **kwargs):
-        assert not store.finish_wait(request["id"], old_waiter, consumed=True)
-        with pytest.raises(MobileError, match="device_wait_timeout"):
-            mobile_health.wait_for_request(store, request["id"], 0, waiter_id=old_waiter)
-        assert store.pending_callbacks() == []
-        return wait(*args, **kwargs)
+        def configure():
+            config.save()
+            assert reconcile_instance_binding(instance_id=cloud.instance_id, instance_kind=kind)["ready"]
+            return config
 
-    monkeypatch.setattr(cli_mobile, "wait_for_request", old_waiter_arrives_late)
-    args = cli.build_parser().parse_args(["mobile", "requests", "await", request["id"], "--timeout", "20"])
-    assert cli_mobile.execute(args)["request"] == before
-    assert store.show_request(request["id"]) == before
-    assert store.pending_callbacks() == []
-    with pytest.raises(MobileError, match="continuation_owned"):
-        cli_mobile.execute(args)
+        source = prepare_moved_device("empty-file", configure=configure)
+        env = signed_phones(config)
+        phone, _ = env.add("health-owner-phone")
+        phone.ctx = replace(phone.ctx, instance_kind=kind)
+        return phone, replace(env.ctx, authority=phone.ctx), config, source
+
+    return start
 
 
-def test_concurrent_reclaimers_elect_one_waiter(store, clock):
-    from concurrent.futures import ThreadPoolExecutor
-    import threading
-    from storage.lock import MigrationFileLock
-
-    old = "a" * 32
-    with MigrationFileLock(store.waiter_path(old), timeout_seconds=0):
-        request, _ = store.create_request("health.connect", IDENTITY, waiter_id=old, wait_seconds=20)
-    clock[0] += timedelta(seconds=21)
-    barrier = threading.Barrier(2)
-
-    def compete(waiter):
-        with MigrationFileLock(store.waiter_path(waiter), timeout_seconds=0):
-            barrier.wait(timeout=5)
-            return waiter, store.arm_wait(request["id"], waiter, 20)
-
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        results = list(executor.map(compete, ["b" * 32, "c" * 32]))
-    assert sum(armed for _, armed in results) == 1
-    for waiter, armed in results:
-        assert store.finish_wait(request["id"], waiter, consumed=True) == armed
-    assert not store.finish_wait(request["id"], old, consumed=True)
+def upload_days(phone, ctx, grant, payload=None):
+    body = upload_payload(seq=2, names=["steps"]) if payload is None else payload
+    ack = devices.upload_health_days(phone.token, dict(body, grant_id=grant, stream="recent"), open_source=ctx.open_source)
+    assert (ack["accepted_seq"], ack["grant_id"]) == (body["device_seq"], grant)
 
 
-def test_refresh_timeout_retains_existing_data_and_never_reports_success(store, monkeypatch, capsys):
-    """A phone that does not answer must produce the documented error envelope."""
-    paired, _ = pair_device(store)
-    store.upload(device_for(store, paired), upload_payload())
-    monkeypatch.setattr(cli_mobile, "current_identity", lambda _store: IDENTITY)
-    monkeypatch.setattr(cli_mobile, "notify_phone", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(cli_mobile, "publish_request_card", lambda *_args, **_kwargs: None)
-    args = cli.build_parser().parse_args([
-        "mobile", "health", "read", "--metric", "steps", "--from", "2026-11-18", "--to", "2026-11-18",
-        "--refresh", "--wait", "0", "--no-callback",
-    ])
-    assert cli_mobile.cmd_mobile(args) == 1
-    result = json.loads(capsys.readouterr().out)
-    assert result["schema_version"] == 1 and not result["ok"]
-    assert result["code"] == "device_wait_timeout"
-    assert result["details"]["request_id"]
-    assert result["details"]["data"]["metrics"]["steps"]["items"][0]["value"]["count"] == 987654321
+def test_refresh_timeout_retains_existing_data_and_never_reports_success(channel_owner):
+    from tests.test_device_health_service import connect
+
+    phone, ctx, _, _ = channel_owner()
+    upload_days(phone, ctx, connect(phone, ctx, ["steps"]))
+    # These are the two real service calls that the read --refresh adapter combines.
+    pending = devices.create_request(ctx, "health.refresh", {"metrics": ["steps"]}, wait=0)["request"]
+    data = devices.health_read(ctx, ["steps"], start="2026-11-18", end="2026-11-18")
+    assert pending["state"] == "waiting_for_device"
+    assert devices.show_request(ctx, pending["id"])["request"]["state"] == "waiting_for_device"
+    assert data["metrics"]["steps"]["items"][0]["value"]["count"] == 987654321
 
 
 def test_skill_examples_parse_with_real_cli_parser_and_invalid_windows_fail():
@@ -638,64 +330,6 @@ def mobile_http(monkeypatch, tmp_path, store):
     return ui_server.app.test_client(), projection
 
 
-def test_device_http_auth_scope_owner_pairing_and_no_cookie_health_read(store, mobile_http, caplog):
-    """Real request hooks cannot turn a browser cookie or route alias into device authority."""
-    client, projection = mobile_http
-    request, _ = store.create_request("health.connect", IDENTITY, names=["steps"])
-    assert client.post("/api/mobile/pairings", json={"request_id": request["id"]}).status_code == 403
-    headers = csrf_headers(client)
-    code = client.post("/api/mobile/pairings", json={"request_id": request["id"]}, headers=headers)
-    assert code.status_code == 200
-    pair = client.post("/api/mobile/device/v1/pair", json={
-        "pairing_code": code.get_json()["pairing_code"], "device_name": "假设备",
-        "platform": "ios", "app_version": "1", "metrics": ["steps"],
-    })
-    assert pair.status_code == 200
-    credential = pair.get_json()["credential"]
-    auth = {"Authorization": f"Bearer {credential}"}
-    upload = upload_payload(names=("steps",))
-    assert client.put("/api/mobile/device/v1/health/days", json=upload, headers=headers).status_code == 401
-    uploaded = client.put("/api/mobile/device/v1/health/days", json=upload, headers=auth)
-    assert uploaded.status_code == 200, uploaded.text
-    assert "set-cookie" not in uploaded.headers
-    status = client.get(f"/api/mobile/requests/{request['id']}")
-    assert status.status_code == 200
-    assert set(status.get_json()) == {
-        "id", "operation", "state", "created_at", "expires_at", "requires_user", "metrics", "error", "minimum_health_version",
-    }
-    for path in ("/api/mobile/health", "/api/mobile/device/v1/health/days"):
-        assert client.get(path, headers=headers).status_code in {404, 405}
-    for path in (
-        "/api/mobile/device/v1/health%2Fdays", "/api/mobile/device/v1/health/days/",
-        "/api/mobile/device/v1/%68ealth/days",
-    ):
-        response = client.put(path, json=upload, headers=auth)
-        assert response.status_code != 200
-    assert client.post("/api/mobile/pairings", json={"request_id": request["id"]}, headers=auth).status_code == 403
-    assert "987654321" not in caplog.text
-    assert client.put("/api/mobile/device/v1/health/days", content=" " * (256 * 1024 + 1),
-                      headers={**auth, "Content-Type": "application/json"}).status_code == 413
-    projection["access"]["owner"]["email"] = "next-owner@example.test"
-    denied = client.put("/api/mobile/device/v1/health/days", json=upload, headers=auth)
-    # A live owner change revokes the previous owner's device before it authenticates.
-    assert denied.status_code == 403 and denied.get_json()["code"] == "device_revoked"
-    with store.transaction() as conn:
-        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 0
-
-
-def _health_days(store) -> int:
-    with store.transaction() as conn:
-        return conn.execute("SELECT count(*) FROM health_days").fetchone()[0]
-
-
-def _set_instance_kind(kind: str) -> None:
-    from config.v2_config import V2Config
-
-    config = V2Config.load()
-    config.remote_access.vibe_cloud.instance_kind = kind
-    config.save()
-
-
 ORG = {"id": "org_synthetic", "name": "Synthetic organization"}
 SHARED = [
     {"kind": "email", "value": "colleague@example.test", "role": "member"},
@@ -704,137 +338,109 @@ SHARED = [
 
 
 @pytest.mark.parametrize("kind, organization, access_mode, entries", [
-    ("personal", None, "allowlist", []),
     ("personal", None, "allowlist", SHARED),
     ("personal", None, "public", []),
     ("organization", ORG, "allowlist", []),
     ("organization", ORG, "allowlist", SHARED),
     ("organization", ORG, "public", SHARED),
-], ids=["personal", "personal-shared", "personal-public", "org", "org-shared", "org-public"])
-def test_owner_syncs_on_any_instance_kind_or_sharing(store, mobile_http, kind, organization, access_mode, entries):
-    """Max 2026-11-20: who may reach the instance (and its Agents) is the owner's own access setting."""
-    client, projection = mobile_http
-    _set_instance_kind(kind)
-    projection["instance"].update({"organization": organization, "access_mode": access_mode})
-    projection["access"]["entries"] = entries
-    request, _ = store.create_request("health.connect", IDENTITY, names=["steps", "sleep"])
-    code = client.post("/api/mobile/pairings", json={"request_id": request["id"]}, headers=csrf_headers(client))
-    assert code.status_code == 200, code.text
-    pair = client.post("/api/mobile/device/v1/pair", json={
-        "pairing_code": code.get_json()["pairing_code"], "device_name": "假设备",
-        "platform": "ios", "app_version": "1", "metrics": ["steps", "sleep"],
-    })
-    assert pair.status_code == 200, pair.text
-    auth = {"Authorization": f"Bearer {pair.get_json()['credential']}"}
-    uploaded = client.put("/api/mobile/device/v1/health/days", json=upload_payload(), headers=auth)
-    assert uploaded.status_code == 200, uploaded.text
-    assert mobile_health.current_identity(store)["owner"] == "owner@example.test"
-    assert _health_days(store) > 0 and store.status()["connected"]
+], ids=["personal-shared", "personal-public", "org", "org-shared", "org-public"])
+def test_owner_syncs_on_any_instance_kind_or_sharing(channel_owner, kind, organization, access_mode, entries):
+    from tests.test_device_health_service import connect
+
+    phone, ctx, _, _ = channel_owner(kind, organization, access_mode, entries)
+    grant = connect(phone, ctx, ["steps", "sleep"])
+    upload_days(phone, ctx, grant, upload_payload(seq=2))
+    data = devices.health_read(ctx, ["steps", "sleep"], start="2026-11-18", end="2026-11-18")
+    assert data["metrics"]["steps"]["items"][0]["value"]["count"] == 987654321
+    assert data["metrics"]["sleep"]["items"][0]["availability"] == "ok"
 
 
 @pytest.mark.parametrize("failure", [
     "cached-projection", "permissions-unavailable", "missing-credentials", "no-owner", "other-instance",
 ])
-def test_unconfirmed_eligibility_pauses_without_revoking_or_purging(store, mobile_http, monkeypatch, failure):
-    """Only a live, confirmed owner change (or an explicit revoke/unpair) may purge."""
-    client, projection = mobile_http
-    paired, _ = pair_device(store)
-    auth = {"Authorization": f"Bearer {paired['credential']}"}
-    assert client.put("/api/mobile/device/v1/health/days", json=upload_payload(), headers=auth).status_code == 200
-    before = _health_days(store)
-    if failure == "cached-projection":
-        monkeypatch.setattr(permissions, "get_current_permissions", lambda *_a: SimpleNamespace(source="cache"))
-    elif failure == "permissions-unavailable":
-        def unavailable(*_a):
-            raise permissions.PermissionsError("synthetic 403 without an owner answer")
-        monkeypatch.setattr(permissions, "get_current_permissions", unavailable)
-    elif failure == "missing-credentials":
-        from config.v2_config import V2Config
-        config = V2Config.load()
-        config.remote_access.vibe_cloud.instance_secret = ""
-        config.save()
-    elif failure == "no-owner":
-        projection["access"]["owner"]["email"] = None
-    else:
-        projection["instance"]["id"] = "inst_other"
-    response = client.put("/api/mobile/device/v1/health/days", json=upload_payload(seq=2), headers=auth)
-    assert response.status_code == 503, response.text
-    assert response.get_json()["code"] == "instance_eligibility_unavailable"
-    with pytest.raises(MobileError, match="instance_eligibility_unavailable"):
-        mobile_health.current_identity(store)
-    assert mobile_health.maintenance_pass(SimpleNamespace(), check_eligibility=True) is False
-    assert store.status()["connected"] and _health_days(store) == before
+def test_unconfirmed_eligibility_pauses_without_revoking_or_purging(channel_owner, monkeypatch, failure):
+    from tests.test_device_health_service import connect, values
+    from vibe import runtime
+
+    phone, ctx, config, source = channel_owner()
+    grant = connect(phone, ctx, ["steps"])
+    store = source.mobile_store()
+    upload_days(phone, ctx, grant)
+    # Capture the registry grant/epoch as well as the private enrollment and daily values.
+    def retained():
+        from storage.device_channel_registry import links
+        with devices._preflight_read() as reg:
+            row = reg.execute(links.select().where(links.c.epoch == phone.epoch)).mappings().one()
+        return (row["grant_id"], row["epoch"], store.active_device()["id"], values(store))
+
+    before = retained()
+    assert before[:2] == (grant, phone.epoch) and before[2] and before[3]
+    if failure == "missing-credentials":
+        import asyncio
+        from core.scheduled_tasks import ScheduledTaskService, _LINK_OWNER_JOB
+        from storage import device_legacy_notice
+        from unittest.mock import Mock
+
+        # Let the shipping scheduler install its actual periodic callback while the pairing is live.
+        scheduler = ScheduledTaskService(controller=SimpleNamespace())
+        scheduler._mobile_dirty = True
+        asyncio.run(scheduler._reconcile_mobile_jobs())
+        sweep = scheduler.scheduler.get_job(_LINK_OWNER_JOB)
+        assert sweep is not None
+    original = permissions._get_current_permissions
+
+    def unavailable(cfg):
+        if failure == "permissions-unavailable":
+            raise permissions.PermissionsError("issuer returned no owner answer")
+        if failure == "cached-projection":
+            return SimpleNamespace(source="cache")
+        result = original(cfg)
+        if failure == "no-owner":
+            return SimpleNamespace(source="live", projection={**result.projection, "access": {"owner": None}})
+        return SimpleNamespace(source="live", projection={**result.projection, "instance": {"id": "inst_other"}})
+
+    with monkeypatch.context() as m:
+        if failure == "missing-credentials":
+            m.setattr(config.remote_access.vibe_cloud, "instance_secret", "")
+            config.save()
+        else:
+            m.setattr(permissions, "_get_current_permissions", unavailable)
+        with pytest.raises(MobileError, match="instance_eligibility_unavailable"):
+            mobile_health.live_owner()
+        # A completely unpaired configuration is refused even before the channel consults the issuer.
+        code, status = ("instance_not_eligible", 403) if failure == "missing-credentials" else ("instance_eligibility_unavailable", 503)
+        with pytest.raises(MobileError, match=code) as refused:
+            upload_days(phone, ctx, grant, upload_payload(seq=3, names=["steps"]))
+        assert refused.value.status == status
+        runtime.acquire_service_instance_lock()
+        try:
+            if failure == "missing-credentials":
+                # The ON scheduler runs a link-only sweep, not the bare private Health maintenance pass.
+                # Exercise a callback already scheduled when the secret vanished, then the next tick.
+                asyncio.run(sweep.func())
+                retry = Mock(wraps=device_legacy_notice.retry_pending)
+                m.setattr(device_legacy_notice, "retry_pending", retry)
+                scheduler._device_notice_retry_after = 0
+                scheduler._mobile_dirty = True
+                asyncio.run(scheduler._reconcile_mobile_jobs())
+                retry.assert_called_once_with()
+                assert scheduler.scheduler.get_job(_LINK_OWNER_JOB) is None
+            else:
+                assert mobile_health.maintenance_pass(None, check_eligibility=True, open_source=ctx.open_source) is False
+        finally:
+            runtime.release_service_instance_lock()
+        assert retained() == before
+    if failure == "missing-credentials":
+        config.save()  # Restore the exact original pairing, not a new grant.
+    upload_days(phone, ctx, grant, upload_payload(seq=3, names=["steps"]))
 
 
-def test_delayed_owner_check_cannot_purge_after_same_instance_rotation(store, mobile_http, monkeypatch):
-    from config.v2_config import V2Config
-
-    paired, _ = pair_device(store)
-    auth = {'Authorization': f"Bearer {paired['credential']}"}
-    client, projection = mobile_http
-    assert client.put('/api/mobile/device/v1/health/days', json=upload_payload(), headers=auth).status_code == 200
-    before = _health_days(store)
-
-    def late_answer(_):
-        config = V2Config.load()
-        config.remote_access.vibe_cloud.instance_secret = 'new-fixture-key'
-        config.save()
-        return SimpleNamespace(source='live', projection={**projection, 'access': {'owner': {'email': 'prior@example.test'}}})
-
-    with monkeypatch.context() as patch:
-        patch.setattr(permissions, 'get_current_permissions', late_answer)
-        with pytest.raises(MobileError, match='instance_eligibility_unavailable'):
-            mobile_health.current_identity(store)
-    assert _health_days(store) == before and before > 0
-    assert client.put('/api/mobile/device/v1/health/days', json=upload_payload(seq=2), headers=auth).status_code == 200
-
-
-def test_live_permissions_unavailability_pauses_and_device_signout_revokes(store, mobile_http, monkeypatch):
-    client, _ = mobile_http
-    paired, _ = pair_device(store)
-    auth = {"Authorization": f"Bearer {paired['credential']}"}
-    monkeypatch.setattr(permissions, "get_current_permissions", lambda *_args: SimpleNamespace(source="cache"))
-    response = client.put("/api/mobile/device/v1/health/days", json=upload_payload(), headers=auth)
-    assert response.status_code == 503 and response.headers["Retry-After"] == "30"
-    monkeypatch.setattr("vibe.ui_mobile_routes.current_identity", lambda _store: IDENTITY)
-    assert client.delete("/api/mobile/device/v1/", headers=auth).status_code == 200
-    response = client.post("/api/mobile/device/v1/requests/claim",
-                           json={"wait_seconds": 0, "max": 1}, headers=auth)
-    assert response.status_code == 403 and response.get_json()["code"] == "device_revoked"
-
-
-@pytest.mark.parametrize("endpoint", ["/health", "/"])
-@pytest.mark.parametrize("content_type", [None, "application/json"])
-def test_empty_device_delete_revokes_with_explicit_zero_length(
-    store, mobile_http, endpoint, content_type,
-):
-    client, _ = mobile_http
-    paired, _ = pair_device(store)
-    store.upload(device_for(store, paired), upload_payload())
-    auth = {"Authorization": f"Bearer {paired['credential']}", "Content-Length": "0"}
-    if content_type:
-        auth["Content-Type"] = content_type
-    # Nonempty bodies still require an empty JSON object, without changing state.
-    path = "/api/mobile/device/v1" + endpoint
-    assert client.delete(path, json={"unexpected": True}, headers=auth).status_code == 422
-    assert store.status()["connected"]
-    response = client.delete(path, content=b"", headers=auth)
-    assert response.status_code == 200
-    assert not store.status()["connected"]
-    with store.transaction() as conn:
-        # The phone ending its link is not a clear: the owner's history stays.
-        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 2
-    rejected = client.post("/api/mobile/device/v1/requests/claim",
-                           json={"wait_seconds": 0, "max": 1}, headers=auth)
-    assert rejected.status_code == 403 and rejected.get_json()["code"] == "device_revoked"
-
-
-def test_mobile_health_cannot_enter_general_data_query(store, tmp_path):
+def test_mobile_health_cannot_enter_general_data_query(paired_store, tmp_path):
     """Separate file ownership, not a table filter, protects generic exports."""
     from storage.pagination import PageRequest
     from storage.read_only_query import ReadOnlyQueryError, run_read_only_query
-    paired, _ = pair_device(store)
-    store.upload(device_for(store, paired), upload_payload())
+    paired, _ = pair_device(paired_store)
+    paired_store.upload(device_for(paired_store, paired), upload_payload())
     general = tmp_path / "general.sqlite3"
     with sqlite3.connect(general) as conn:
         conn.execute("CREATE TABLE ordinary(id TEXT)")
@@ -844,8 +450,8 @@ def test_mobile_health_cannot_enter_general_data_query(store, tmp_path):
     with pytest.raises(ReadOnlyQueryError):
         run_read_only_query("SELECT * FROM health_days", db_path=general, page_request=PageRequest())
     with pytest.raises(ReadOnlyQueryError):
-        run_read_only_query(f"ATTACH DATABASE '{store.path}' AS mobile", db_path=general, page_request=PageRequest())
-    with store.transaction() as conn:
+        run_read_only_query(f"ATTACH DATABASE '{paired_store.path}' AS mobile", db_path=general, page_request=PageRequest())
+    with paired_store.transaction() as conn:
         assert "987654321" not in json.dumps([dict(row) for row in conn.execute("SELECT * FROM accesses")])
 
 
@@ -865,42 +471,47 @@ def test_untrusted_status_shapes_fail_with_fixed_codes(invalid):
             validate_result(payload, ["steps"])
 
 
-def test_cancellation_does_not_fabricate_native_user_decline(store):
-    request, _ = store.create_request("health.connect", IDENTITY)
-    store.cancel_request(request["id"])
-    with pytest.raises(MobileError, match="request_terminal"):
-        mobile_health.wait_for_request(store, request["id"], 0, waiter_id=None)
+def test_metadata_exposes_only_allowlisted_failure_status(channel_owner, monkeypatch):
+    from tests.fixtures.device_serving_origin import paired_http_client
+    from tests.test_device_native_health_delivery import bearer, result
+    from vibe.ui_device_channel_routes import RESULT_PATH
+
+    phone, ctx, config, _ = channel_owner()
+    rid = devices.create_request(ctx, "health.connect", {}, device=phone.device)["request"]["id"]
+    claim = phone.claim(rid)
+    receipt = {"outcome": "failed", "error": {"code": "user_declined"}}
+    with paired_http_client(monkeypatch, config) as client:
+        reply = client.post(RESULT_PATH, headers=bearer(phone), json=result(claim, receipt))
+        assert reply.status_code == 200 and reply.json() == {"state": "declined", "device_channel": 1}
+    shown = devices.show_request(ctx, rid)["request"]
+    assert (shown["state"], shown["reason"]) == ("declined", "user_declined")
+    encoded = json.dumps(shown)
+    for secret in (phone.token, claim["lease_token"], config.remote_access.vibe_cloud.instance_secret):
+        assert secret not in encoded
+    assert not {"receipt", "result", "lease_token", "credential"} & shown.keys()
 
 
-def test_metadata_exposes_only_allowlisted_failure_status(store, mobile_http):
-    client, _ = mobile_http
-    paired, request = pair_device(store)
-    device = device_for(store, paired)
-    claim = store.claim(device["id"], maximum=1)["requests"][0]
-    store.result(device, request["id"], {
-        "claim_token": claim["claim_token"], "outcome": "failed", "error": {"code": "user_declined"},
-    })
-    response = client.get(f"/api/mobile/requests/{request['id']}")
-    assert response.status_code == 200
-    payload = response.get_json()
-    assert payload["state"] == "failed" and payload["error"] == {"code": "user_declined"}
-    assert not {"result", "claim_token", "credential"} & payload.keys()
+def test_remote_device_bearer_cannot_acquire_browser_owner_authority(channel_owner, monkeypatch):
+    from tests.fixtures.device_serving_origin import paired_http_client
+    from tests.test_device_health_service import connect
+    from tests.test_device_native_health_delivery import bearer
+    from vibe import ui_device_channel_routes as routes
 
-
-def test_remote_device_bearer_cannot_acquire_browser_owner_authority(store, mobile_http):
-    client, _ = mobile_http
-    paired, _ = pair_device(store)
-    auth = {"Authorization": "Bearer " + paired["credential"]}
+    phone, ctx, config, _ = channel_owner()
+    grant = connect(phone, ctx, ["steps"])
+    auth = bearer(phone)
+    body = dict(upload_payload(seq=2, names=["steps"]), stream="recent", grant_id=grant)
+    with paired_http_client(monkeypatch, config) as native:
+        uploaded = native.put(routes.DAYS_PATH, json=body, headers=auth)
+        assert uploaded.status_code == 200 and uploaded.json()["accepted_seq"] == 2
+        assert "set-cookie" not in uploaded.headers
+    browser = ui_server.app.test_client()
     remote = {"base_url": "https://alex.avibe.bot", "environ_base": {"REMOTE_ADDR": "203.0.113.10"}}
-    response = client.put("/api/mobile/device/v1/health/days", json=upload_payload(), headers=auth, **remote)
-    assert response.status_code == 200
-    assert "set-cookie" not in response.headers
-    assert client.get("/api/permissions", headers=auth, **remote).status_code == 401
-    assert client.post("/api/mobile/pairings", json={"request_id": "mreq_" + "0" * 32},
-                       headers=auth, **remote).status_code == 401
-    response = client.post("/api/mobile/device/v1/requests/claim", json={"max": 1, "wait_seconds": 0},
+    assert browser.get("/api/permissions", headers=auth, **remote).status_code == 401
+    assert browser.post(routes.SIGNED_LINK_PATH, json={}, headers=auth, **remote).status_code == 401
+    refused = browser.post(routes.CLAIM_PATH, json={"wait_seconds": 0, "exclude": [], "allow_create": True},
                            headers={**auth, "Host": "unrelated.example.test"}, **remote)
-    assert response.status_code == 503
+    assert refused.status_code == 503
 
 
 def test_private_storage_rejects_linked_files_and_directories(tmp_path):
@@ -918,42 +529,40 @@ def test_private_storage_rejects_linked_files_and_directories(tmp_path):
         MobileStore(alias / "other.sqlite3")
 
 
-def test_private_storage_without_descriptor_chmod_still_rejects_links(tmp_path, monkeypatch):
+def test_private_storage_without_descriptor_chmod_still_rejects_links(tmp_path, monkeypatch, paired_store):
+    from storage.device_cutover import CutoverNotReady
+
     monkeypatch.delattr(os, "fchmod", raising=False)
     monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
-    private = tmp_path / "mobile"
-    store = MobileStore(private / "mobile.sqlite3")
+    source = paired_store.source
+    store = source.existing_store()
     assert store.path.stat().st_mode & 0o777 == 0o600
-    assert private.stat().st_mode & 0o777 == 0o700
+    assert store.path.parent.stat().st_mode & 0o777 == 0o700
     ordinary = tmp_path / "ordinary.db"
     ordinary.write_bytes(b"synthetic")
-    link = private / "linked.sqlite3"
-    link.symlink_to(ordinary)
-    with pytest.raises(MobileError, match="private_storage_unavailable"):
-        MobileStore(link)
+    store.path.rename(store.path.with_suffix('.saved'))
+    store.path.symlink_to(ordinary)
+    with pytest.raises(CutoverNotReady):
+        source.existing_store()
     assert ordinary.read_bytes() == b"synthetic"
 
 
-def test_relative_cli_windows_use_phone_calendar_and_freshness_uses_instants(store):
-    paired, _ = pair_device(store)
-    device = device_for(store, paired)
-    store.manifest(device, {
-        "contract": 1, "app_version": "1", "os_version": "26", "timezone": "America/Los_Angeles",
-        "metrics": ["steps", "sleep"], "background_delivery": True, "push_wake": True,
-    })
-    args = cli.build_parser().parse_args(["mobile", "health", "read", "--period", "today"])
-    assert cli_mobile._window(args, today=store.calendar_today()) == ("2026-11-17", "2026-11-17")
-    payload = upload_payload(names=("steps",), day="2026-11-17")
+def test_relative_cli_windows_use_phone_calendar_and_freshness_uses_instants(channel_owner):
+    from tests.test_device_health_service import connect
+
+    phone, ctx, _, _ = channel_owner()
+    grant = connect(phone, ctx, ["steps"])
+    payload = upload_payload(seq=2, names=["steps"], day="2026-11-17")
     payload["window"]["to"] = "2026-11-18"
     earlier = {**payload["items"][0], "queried_at": "2026-11-18T01:00:00+08:00"}
     later = {**earlier, "day": "2026-11-18", "queried_at": "2026-11-17T23:00:00+00:00"}
     payload["items"] = [earlier, later]
-    store.upload(device, payload)
-    data = store.read(["steps"], "2026-11-17", "2026-11-18", caller="test")
+    upload_days(phone, ctx, grant, payload)
+    data = devices.health_read(ctx, ["steps"], start="2026-11-17", end="2026-11-18")
     assert data["metrics"]["steps"]["freshness"]["queried_at"] == earlier["queried_at"]
 
 
-def test_browser_file_media_and_show_surfaces_cannot_export_mobile_storage(store, mobile_http, tmp_path):
+def test_browser_file_media_and_show_surfaces_cannot_export_mobile_storage(paired_store, tmp_path):
     """The private-tree invariant holds across file aliases and parent copies."""
     from urllib.parse import quote
     from core import file_browser_service as files
@@ -961,9 +570,10 @@ def test_browser_file_media_and_show_surfaces_cannot_export_mobile_storage(store
     from storage import media_service
     from storage.db import get_cached_sqlite_engine
 
+    store = paired_store
     paired, _ = pair_device(store)
     store.upload(device_for(store, paired), upload_payload())
-    client, _ = mobile_http
+    client = ui_server.app.test_client()
     alias = tmp_path / "alias.db"
     alias.symlink_to(store.path)
     folder_alias = tmp_path / "alias-dir"
@@ -1011,7 +621,7 @@ def test_browser_file_media_and_show_surfaces_cannot_export_mobile_storage(store
     assert response.status_code == 404
 
 
-def test_private_identity_covers_hard_links_and_literal_percent_roots(store, tmp_path, monkeypatch):
+def test_private_identity_covers_hard_links_and_literal_percent_roots(tmp_path, monkeypatch):
     from contextlib import contextmanager
     from config import paths
     from core import file_browser_service as files
@@ -1055,7 +665,7 @@ def test_private_identity_covers_hard_links_and_literal_percent_roots(store, tmp
 @pytest.mark.parametrize("surface", ["file", "register", "media", "show", "runtime", "metadata"])
 @pytest.mark.parametrize("alias_kind", ["fd", "symlink"])
 def test_fd_aliases_cannot_publish_private_bytes(
-    store, mobile_http, tmp_path, surface, alias_kind, spelling,
+    paired_store, tmp_path, surface, alias_kind, spelling,
 ):
     """All path consumers refuse descriptor aliases, including previously minted media."""
     from urllib.parse import quote
@@ -1064,11 +674,11 @@ def test_fd_aliases_cannot_publish_private_bytes(
     from storage.db import get_cached_sqlite_engine
     from storage.models import media_objects
 
-    secret = store.path.parent / "synthetic.txt"
+    secret = paired_store.path.parent / "synthetic.txt"
     secret.write_text("synthetic-private-marker")
     ordinary = tmp_path / "ordinary.txt"
     ordinary.write_text("ordinary")
-    client, _ = mobile_http
+    client = ui_server.app.test_client()
     if surface in {"register", "media"}:
         from storage.importer import ensure_sqlite_state
 
@@ -1119,7 +729,7 @@ def test_fd_aliases_cannot_publish_private_bytes(
 @pytest.mark.parametrize("operation", ["search", "replace"])
 @pytest.mark.parametrize("via_symlink", [False, True])
 def test_descriptor_text_operations_refuse_the_namespace(
-    store, tmp_path, spelling, operation, via_symlink,
+    paired_store, tmp_path, spelling, operation, via_symlink,
 ):
     from core import file_browser_service as files
 
@@ -1130,7 +740,7 @@ def test_descriptor_text_operations_refuse_the_namespace(
         alias = tmp_path / "descriptor-root"
         alias.symlink_to(root, target_is_directory=True)
         root = alias
-    secret = store.path.parent / "synthetic.txt"
+    secret = paired_store.path.parent / "synthetic.txt"
     secret.write_text("synthetic-private-marker")
     with secret.open("rb"):
         with pytest.raises(files.FileBrowserError) as failure:
@@ -1147,11 +757,11 @@ def test_descriptor_text_operations_refuse_the_namespace(
 @pytest.mark.parametrize("lossy", [False, True])
 @pytest.mark.parametrize("replacement_time", ["before_open", "after_open"])
 def test_search_reader_checks_and_consumes_the_same_open_object(
-    store, tmp_path, monkeypatch, lossy, replacement_time,
+    paired_store, tmp_path, monkeypatch, lossy, replacement_time,
 ):
     from core import file_browser_service as files
 
-    secret = store.path.parent / "synthetic.txt"
+    secret = paired_store.path.parent / "synthetic.txt"
     secret.write_text("synthetic-private-marker")
     ordinary = tmp_path / "ordinary.txt"
     ordinary.write_text("ordinary")
@@ -1178,11 +788,11 @@ def test_search_reader_checks_and_consumes_the_same_open_object(
 
 @pytest.mark.parametrize("operation", ["search", "replace"])
 def test_text_consumers_skip_private_objects_substituted_at_open(
-    store, tmp_path, monkeypatch, operation,
+    paired_store, tmp_path, monkeypatch, operation,
 ):
     from core import file_browser_service as files
 
-    secret = store.path.parent / "synthetic.txt"
+    secret = paired_store.path.parent / "synthetic.txt"
     secret.write_text("synthetic-private-marker")
     ordinary = tmp_path / "ordinary.txt"
     ordinary.write_text("ordinary")
@@ -1203,7 +813,7 @@ def test_text_consumers_skip_private_objects_substituted_at_open(
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX named pipes")
-def test_search_reader_keeps_the_early_nonregular_file_screen(store, tmp_path, monkeypatch):
+def test_search_reader_keeps_the_early_nonregular_file_screen(tmp_path, monkeypatch):
     from core import file_browser_service as files
 
     fifo = tmp_path / "ordinary.fifo"
@@ -1213,7 +823,7 @@ def test_search_reader_keeps_the_early_nonregular_file_screen(store, tmp_path, m
 
 
 @pytest.mark.parametrize("kind", ["file", "directory", "symlink"])
-def test_cross_device_move_preserves_source_timestamps(store, tmp_path, monkeypatch, kind):
+def test_cross_device_move_preserves_source_timestamps(tmp_path, monkeypatch, kind):
     from core import file_browser_service as files
 
     source = tmp_path / "source"
@@ -1251,7 +861,7 @@ def test_cross_device_move_preserves_source_timestamps(store, tmp_path, monkeypa
 
 
 @pytest.mark.skipif(not hasattr(os, "setxattr"), reason="Extended attributes are not supported")
-def test_cross_device_move_preserves_extended_attributes(store, tmp_path, monkeypatch):
+def test_cross_device_move_preserves_extended_attributes(tmp_path, monkeypatch):
     from core import file_browser_service as files
 
     source = tmp_path / "source"
@@ -1275,7 +885,7 @@ def test_cross_device_move_preserves_extended_attributes(store, tmp_path, monkey
     assert os.getxattr(destination, "user.avibe-synthetic") == b"synthetic metadata"
 
 
-def test_cross_device_metadata_failure_keeps_source_and_discards_stage(store, tmp_path, monkeypatch):
+def test_cross_device_metadata_failure_keeps_source_and_discards_stage(tmp_path, monkeypatch):
     from core import file_browser_service as files
 
     source = tmp_path / "source"
@@ -1303,7 +913,7 @@ def test_cross_device_metadata_failure_keeps_source_and_discards_stage(store, tm
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Requires real Linux procfs")
 @pytest.mark.parametrize("namespace", ["fd", "map_files"])
-def test_linux_proc_descriptor_namespaces_are_denied_before_output(store, tmp_path, namespace):
+def test_linux_proc_descriptor_namespaces_are_denied_before_output(tmp_path, namespace):
     """Use actual procfs links; an ordinary target must not erase namespace policy."""
     import mmap
     from core import file_browser_service as files
@@ -1329,12 +939,12 @@ def test_linux_proc_descriptor_namespaces_are_denied_before_output(store, tmp_pa
 
 @pytest.mark.parametrize("replacement_time", ["before_open", "after_open"])
 def test_file_content_validates_and_consumes_the_same_open_object(
-    store, tmp_path, monkeypatch, replacement_time,
+    paired_store, tmp_path, monkeypatch, replacement_time,
 ):
     """A private object substituted at open is denied; a later path swap is never reopened."""
     from core import file_browser_service as files
 
-    secret = store.path.parent / "synthetic.txt"
+    secret = paired_store.path.parent / "synthetic.txt"
     secret.write_bytes(b"synthetic-private-marker")
     ordinary = tmp_path / "ordinary.txt"
     ordinary.write_bytes(b"ordinary")
@@ -1362,10 +972,10 @@ def test_file_content_validates_and_consumes_the_same_open_object(
     assert len(opened) == 1
 
 
-def test_copy_rejects_private_object_substituted_at_open_before_creating_output(store, tmp_path, monkeypatch):
+def test_copy_rejects_private_object_substituted_at_open_before_creating_output(paired_store, tmp_path, monkeypatch):
     from core import file_browser_service as files
 
-    secret = store.path.parent / "synthetic.txt"
+    secret = paired_store.path.parent / "synthetic.txt"
     secret.write_bytes(b"synthetic-private-marker")
     ordinary = tmp_path / "ordinary.txt"
     ordinary.write_bytes(b"ordinary")
@@ -1385,7 +995,7 @@ def test_copy_rejects_private_object_substituted_at_open_before_creating_output(
 
 
 @pytest.mark.parametrize("operation", ["copy", "exdev"])
-def test_ordinary_large_directory_copy_and_cross_device_move_keep_working(store, tmp_path, monkeypatch, operation):
+def test_ordinary_large_directory_copy_and_cross_device_move_keep_working(tmp_path, monkeypatch, operation):
     from core import file_browser_service as files
 
     source = tmp_path / "ordinary-tree"
@@ -1418,12 +1028,12 @@ def test_ordinary_large_directory_copy_and_cross_device_move_keep_working(store,
 @pytest.mark.parametrize("overwrite", [False, True])
 @pytest.mark.parametrize("link_kind", ["hardlink", "symlink-file", "symlink-directory"])
 def test_recursive_export_refuses_private_descendants_without_publishing_or_removing_source(
-    store, tmp_path, monkeypatch, operation, overwrite, link_kind,
+    paired_store, tmp_path, monkeypatch, operation, overwrite, link_kind,
 ):
     """Even small deeply nested aliases cannot be laundered into a new public inode."""
     from core import file_browser_service as files
 
-    secret = store.path.parent / "synthetic.txt"
+    secret = paired_store.path.parent / "synthetic.txt"
     secret.write_bytes(b"synthetic-private-marker")
     source = tmp_path / "public"
     nested = source / "one" / "two"
@@ -1467,12 +1077,12 @@ def test_recursive_export_refuses_private_descendants_without_publishing_or_remo
 
 @pytest.mark.parametrize("operation", ["copy", "exdev"])
 def test_copy_checks_again_after_measurement_and_discards_partial_stage(
-    store, tmp_path, monkeypatch, operation,
+    paired_store, tmp_path, monkeypatch, operation,
 ):
     """A measured tree is not authority to consume subsequently replaced descendants."""
     from core import file_browser_service as files
 
-    secret = store.path.parent / "synthetic.txt"
+    secret = paired_store.path.parent / "synthetic.txt"
     secret.write_bytes(b"synthetic-private-marker")
     source = tmp_path / "public"
     source.mkdir()
@@ -1516,7 +1126,7 @@ def test_copy_checks_again_after_measurement_and_discards_partial_stage(
 
 @pytest.mark.parametrize("error_number", [errno.EACCES, errno.EPERM])
 def test_inaccessible_public_link_does_not_hide_other_listing_or_search_results(
-    store, tmp_path, monkeypatch, error_number,
+    tmp_path, monkeypatch, error_number,
 ):
     """A target-specific failure refuses that entry, not the traversal's snapshot."""
     from core import file_browser_service as files
@@ -1553,26 +1163,28 @@ def test_inaccessible_public_link_does_not_hide_other_listing_or_search_results(
 
 
 @pytest.mark.parametrize("failure", ["root", "scan"])
-def test_unverifiable_private_snapshot_refuses_every_later_entry(store, tmp_path, monkeypatch, failure):
+def test_unverifiable_private_snapshot_refuses_every_later_entry(paired_store, tmp_path, monkeypatch, failure):
     from core.mobile_storage_boundary import MobileStorageBoundary
 
     first, second = tmp_path / "first.txt", tmp_path / "second.txt"
     first.write_text("ordinary")
     second.write_text("ordinary")
-    original_stat, original_scandir = os.stat, os.scandir
+    original_stat, original_scandir = Path.stat, os.scandir
     broken = [True]
 
     def root_stat(path, *args, **kwargs):
-        if broken[0] and not isinstance(path, int) and Path(path) == store.path.parent:
+        if broken[0] and not isinstance(path, int) and Path(path) == paired_store.path.parent:
             raise PermissionError(errno.EACCES, "Synthetic private root failure")
         return original_stat(path, *args, **kwargs)
 
     def private_scan(path):
-        if broken[0] and Path(path) == store.path.parent:
+        if broken[0] and Path(path) == paired_store.path.parent:
             raise PermissionError(errno.EACCES, "Synthetic private snapshot failure")
         return original_scandir(path)
 
-    monkeypatch.setattr(os, "stat", root_stat if failure == "root" else original_stat)
+    # Python 3.10's pathlib retains its original stat accessor. Inject the
+    # filesystem refusal at Path.stat, the same boundary on both interpreters.
+    monkeypatch.setattr(Path, "stat", root_stat if failure == "root" else original_stat)
     monkeypatch.setattr(os, "scandir", private_scan if failure == "scan" else original_scandir)
     boundary = MobileStorageBoundary()
     assert boundary.is_private_path(first)
@@ -1635,7 +1247,7 @@ def test_absent_private_root_cannot_be_preplanted_through_a_firmlink(tmp_path, m
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS filesystem identity aliases")
 @pytest.mark.parametrize("kind", ["firmlink", "inode"])
 def test_macos_identity_aliases_cannot_read_export_or_mutate_private_health(
-    store, mobile_http, tmp_path, kind,
+    paired_store, tmp_path, kind,
 ):
     from urllib.parse import quote
     from core import file_browser_service as files
@@ -1643,9 +1255,9 @@ def test_macos_identity_aliases_cannot_read_export_or_mutate_private_health(
     from storage import media_service
     from storage.db import get_cached_sqlite_engine
 
-    paired, _ = pair_device(store)
-    store.upload(device_for(store, paired), upload_payload())
-    client, _ = mobile_http
+    paired, _ = pair_device(paired_store)
+    paired_store.upload(device_for(paired_store, paired), upload_payload())
+    client = ui_server.app.test_client()
 
     def alias(path):
         canonical = Path(os.path.realpath(path))
@@ -1657,7 +1269,7 @@ def test_macos_identity_aliases_cannot_read_export_or_mutate_private_health(
         assert result.exists() and os.path.samefile(canonical, result)
         return result
 
-    db, directory, ancestor = alias(store.path), alias(store.path.parent), alias(store.path.parent.parent)
+    db, directory, ancestor = alias(paired_store.path), alias(paired_store.path.parent), alias(paired_store.path.parent.parent)
     assert is_mobile_private_path(db)
     assert is_mobile_private_path(directory)
     assert is_mobile_private_path(ancestor, include_ancestors=True)
@@ -1682,178 +1294,52 @@ def test_macos_identity_aliases_cannot_read_export_or_mutate_private_health(
             media_service.register(conn, scope_id=None, session_id=None, kind="file",
                                    source="test", local_path=str(db))
     assert ui_server._is_show_page_runtime_denied_path(f"@fs{db}", session_id="ses_fake")
-    assert store.path.exists() and not (tmp_path / "exported.db").exists()
+    assert paired_store.path.exists() and not (tmp_path / "exported.db").exists()
 
 
-def test_unknown_expired_and_used_pairing_codes_do_not_query_live_permissions(
-    store, mobile_http, monkeypatch, clock,
-):
-    client, _ = mobile_http
-    checks = []
-    def current(_store):
-        checks.append(True)
-        return IDENTITY
-    monkeypatch.setattr("vibe.ui_mobile_routes.current_identity", current)
-    request, _ = store.create_request("health.connect", IDENTITY, names=["steps"])
-    pairing = store.issue_pairing(request["id"], IDENTITY)
-    payload = {"pairing_code": "unknown", "device_name": "假设备", "platform": "ios",
-               "app_version": "1", "metrics": ["steps"]}
-    route = "/api/mobile/device/v1/pair"
-    assert client.post(route, json=payload).status_code == 401
-    assert checks == []
-    payload["pairing_code"] = pairing["pairing_code"]
-    assert client.post(route, json=payload).status_code == 200
-    assert len(checks) == 1
-    assert client.post(route, json=payload).status_code == 401
-    assert len(checks) == 1
-    store.cancel_request(request["id"])
-    other, _ = store.create_request("health.connect", IDENTITY, names=["steps"])
-    expiry = store.issue_pairing(other["id"], IDENTITY)
-    clock[0] += timedelta(minutes=5)
-    payload["pairing_code"] = expiry["pairing_code"]
-    assert client.post(route, json=payload).status_code == 401
-    assert len(checks) == 1
+def test_unknown_expired_and_used_pairing_codes_do_not_query_live_permissions(channel_owner, monkeypatch):
+    import secrets
+    from datetime import datetime
+    from tests.test_device_channel_service import candidate
+
+    phone, ctx, _, _ = channel_owner()
+    def issue(challenge):
+        return devices.issue_link(phone.viewer, phone.ctx.instance_id, {"challenge": challenge, "mode": "rotate"},
+                                  open_source=ctx.open_source)
+
+    # One genuine rotation, then its spent code; unknown and expired codes have the same preflight.
+    replacement, challenge = candidate()
+    spent = issue(challenge)["code"]
+
+    def redeem(code, credential, prior):
+        return devices.redeem_link({"code": code, "credential": credential}, prior, open_source=ctx.open_source)
+
+    assert redeem(spent, replacement, phone.token)["link_epoch"] == phone.epoch
+    unused, challenge = candidate()
+    pending = issue(challenge)
+    monkeypatch.setattr(devices, "live_owner", lambda *_: pytest.fail("unusable code queried live permissions"))
+    for code in (secrets.token_urlsafe(32), spent):
+        with pytest.raises(MobileError, match="device_unauthorized") as err:
+            redeem(code, replacement, phone.token)
+        assert err.value.status == 401
+    monkeypatch.setattr(devices, "time", SimpleNamespace(time=lambda: datetime.fromisoformat(pending["expires_at"]).timestamp()))
+    with pytest.raises(MobileError, match="device_unauthorized") as err:
+        redeem(pending["code"], unused, replacement)
+    assert err.value.status == 401
 
 
-def test_invalid_callback_and_notification_failure_release_waiter(store, monkeypatch, capsys):
-    """Failure before polling must leave a future callback free to continue."""
-    monkeypatch.setattr(cli_mobile, "current_identity", lambda _store: IDENTITY)
-    args = cli.build_parser().parse_args([
-        "mobile", "health", "connect", "--callback-session-id", "ses_missing",
-    ])
-    assert cli_mobile.cmd_mobile(args) == 1
-    assert json.loads(capsys.readouterr().out)["code"] == "invalid_session_id"
-    def failed_card(*_args):
-        raise MobileError("request_notification_unavailable", 503)
-    monkeypatch.setattr(cli_mobile, "publish_request_card", failed_card)
-    args = cli.build_parser().parse_args(["mobile", "health", "connect", "--wait", "1", "--no-callback"])
-    assert cli_mobile.cmd_mobile(args) == 1
-    with store.transaction() as conn:
-        assert conn.execute("SELECT waiter_id FROM requests").fetchone()[0] is None
-
-
-@pytest.mark.parametrize("operation", ["health.connect", "health.refresh"])
-@pytest.mark.parametrize("failed_step", ["publish_request_card", "notify_phone"])
-def test_initial_delivery_failure_cancels_only_new_request_and_retry_can_deliver(
-    store, monkeypatch, operation, failed_step,
-):
-    """A concurrent coalesced caller cannot cancel or strand the creator's request."""
-    from concurrent.futures import ThreadPoolExecutor
-    import threading
-
-    if operation == "health.refresh":
-        pair_device(store)
-    entered, release = threading.Event(), threading.Event()
-    calls = []
-    failed_request = []
-
-    def card(request, _session):
-        calls.append(("publish_request_card", request["id"]))
-        fail_if_selected("publish_request_card", request)
-
-    def phone(_store, request, _identity, **_kwargs):
-        calls.append(("notify_phone", request["id"]))
-        fail_if_selected("notify_phone", request)
-
-    def fail_if_selected(step, request):
-        if step == failed_step and not failed_request:
-            failed_request.append(request["id"])
-            entered.set()
-            assert release.wait(5)
-            raise MobileError("request_notification_unavailable", 503)
-
-    monkeypatch.setattr(cli_mobile, "publish_request_card", card)
-    monkeypatch.setattr(cli_mobile, "notify_phone", phone)
-    monkeypatch.setattr(cli_mobile, "_callback", lambda _args: "ses_synthetic")
-    initial_args = SimpleNamespace(wait=1)
-    retry_args = SimpleNamespace(wait=0)
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        future = executor.submit(cli_mobile._request, store, operation, IDENTITY, initial_args)
-        try:
-            assert entered.wait(5)
-            coalesced = cli_mobile._request(store, operation, IDENTITY, retry_args)
-            assert coalesced["id"] == failed_request[0] and coalesced["state"] == "queued"
-            # Coalescing never reruns delivery or changes continuation ownership.
-            assert sum(step == failed_step for step, _ in calls) == 1
-        finally:
-            release.set()
-        with pytest.raises(MobileError, match="request_notification_unavailable"):
-            future.result(timeout=5)
-    assert store.show_request(failed_request[0])["state"] == "canceled"
-    assert store.pending_callbacks() == []
-    with store.transaction() as conn:
-        row = conn.execute("SELECT * FROM requests WHERE id=?", (failed_request[0],)).fetchone()
-        assert row["waiter_id"] is None and row["callback_state"] == "consumed"
-    retry = cli_mobile._request(store, operation, IDENTITY, retry_args)
-    assert retry["id"] != failed_request[0] and retry["state"] == "queued"
-    assert ("publish_request_card", retry["id"]) in calls
-    assert ("notify_phone", retry["id"]) in calls
-
-
-def test_native_health_push_filters_owner_and_keeps_budget_across_endpoint_rotation(
-    store, mobile_http, monkeypatch, clock,
-):
-    from core import web_push
-    from storage import remote_access_authorization_service as authorizations, web_push_service
-    from storage.db import get_cached_sqlite_engine
-
-    engine = get_cached_sqlite_engine()
-    for subject, state, owner, email in (
-        ("owner", "current", True, IDENTITY["owner"]),
-        ("viewer", "current", False, "viewer@example.test"),
-        ("stale", "revoked", True, IDENTITY["owner"]),
-        ("wrong-account", "current", True, "wrong@example.test"),
-    ):
-        authorizations.upsert_scoped(
-            reference=None, instance_id=IDENTITY["id"], subject=subject, email=email,
-            scope_kind="instance", scope_ref=IDENTITY["id"], authorization_state=state,
-            last_checked_at=1, updated_at=1,
-            claims={"email": email, "vibe_instance_id": IDENTITY["id"],
-                    "vibe_instance_role": "owner" if owner else "viewer",
-                    "vibe_instance_access_source": "owner" if owner else "allowlist"},
-        )
-        with engine.begin() as conn:
-            web_push_service.upsert_subscription(
-                conn, user_key=f"remote:{subject}", device_id=subject,
-                payload={"endpoint": "https://avibe.bot/api/push/apns/" + subject[0] * 43,
-                         "keys": {"p256dh": "fake-key", "auth": "fake-auth"}},
-            )
-    with engine.begin() as conn:
-        web_push_service.upsert_subscription(
-            conn, user_key="remote:owner", device_id="web-browser",
-            payload={"endpoint": "https://browser.example.test/push",
-                     "keys": {"p256dh": "fake-key", "auth": "fake-auth"}},
-        )
-    sent = []
-    monkeypatch.setattr(web_push, "send_web_push", lambda **kwargs: sent.append(kwargs))
-    request, _ = store.create_request("health.connect", IDENTITY)
-    for _ in range(4):
-        mobile_health.notify_phone(store, request, IDENTITY, caller="synthetic Agent")
-    assert len(sent) == 3
-    assert {row["subscription"]["user_key"] for row in sent} == {"remote:owner"}
-    assert all(row["payload"]["kind"] == "health.request" for row in sent)
-    with engine.begin() as conn:
-        web_push_service.upsert_subscription(
-            conn, user_key="remote:owner", device_id="owner",
-            payload={"endpoint": "https://avibe.bot/api/push/apns/" + "z" * 43,
-                     "keys": {"p256dh": "fake-key", "auth": "fake-auth"}},
-        )
-    mobile_health.notify_phone(store, request, IDENTITY, caller="synthetic Agent")
-    assert len(sent) == 3
-    clock[0] += timedelta(hours=1)
-    mobile_health.notify_phone(store, request, IDENTITY, caller="synthetic Agent")
-    assert len(sent) == 4 and "987654321" not in json.dumps(sent)
-
-
-def test_replacement_keeps_days_no_longer_readable_on_phone(store):
-    """A retained day HealthKit can no longer return survives a replacement's empty backfill."""
-    first, setup = pair_device(store)
-    store.cancel_request(setup["id"])
-    store.upload(device_for(store, first), upload_payload(day="2026-11-01"))
-    assert store.read(["steps"], "2026-11-01", "2026-11-01", caller="test")["metrics"]["steps"]["items"][0]["value"]
-    second, _ = pair_device(store, legacy_initial=True)
-    store.upload(device_for(store, second), upload_payload(day="2026-11-01", empty=True))
-    assert store.read(["steps"], "2026-11-01", "2026-11-01", caller="test")["metrics"]["steps"]["items"][0]["value"]
+def test_replacement_keeps_days_no_longer_readable_on_phone(prepare_moved_device, monkeypatch):
+    from tests.fixtures.device_owner_history import owner_phones, upload, read
+    _, ctx, add = owner_phones(prepare_moved_device, monkeypatch)
+    first, a = add('phone-a')
+    # First recent upload at connect initializes the replacement's history cursor to today.
+    day = (datetime.now(timezone.utc).date() - timedelta(days=1)).isoformat()
+    receipt = upload(ctx, first, a, day, 71, 2)
+    second, b = add('phone-b')
+    ack = upload(ctx, second, b, day, None, 1, history=True)
+    assert ack['history']['complete']
+    item, = read(ctx, day, day)
+    assert item['value'] == {'count': 71} and item['received_at'] == receipt['received_at']
 
 
 def heart_manifest(names, **extra):
@@ -1861,89 +1347,22 @@ def heart_manifest(names, **extra):
                 metrics=names, background_delivery=True, push_wake=False, **extra)
 
 
-def test_heart_expansion_preserves_identity_history_and_request_scopes(store):
-    from core.mobile_health_contract import METRICS
-    paired, setup = pair_device(store)
-    store.cancel_request(setup["id"])
-    old = device_for(store, paired)
-    store.upload(old, upload_payload(day="2026-11-01"))
-    refresh, _ = store.create_request("health.refresh", IDENTITY)
-    expansion, _ = store.create_request("health.connect", IDENTITY, names=["hrv"])
-    assert expansion["minimum_health_version"] == 2
-    assert expansion["metrics"] == [m for m in METRICS if m not in ["steps", "sleep"]]
-    code = store.issue_pairing(expansion["id"], IDENTITY)
-    assert code["supported_metrics"] == list(METRICS)
-    assert code["expansion"] is True
-    assert all(r["id"] != expansion["id"] for r in store.claim(old["id"], maximum=10)["requests"])
-    response = store.manifest(old, heart_manifest(list(METRICS),
-                              pairing_code=code["pairing_code"], request_id=expansion["id"]))
-    assert response["confirmed_metrics"] == list(METRICS)
-    assert device_for(store, paired)["device_seq"] == 1
-    assert store.show_request(refresh["id"])["metrics"] == ["steps", "sleep"]
-    assert store.read(["steps"], "2026-11-01", "2026-11-01", caller="test")["metrics"]["steps"]["items"][0]["value"]
-    # The exact approved request is idempotent after the response was lost.
-    assert store.manifest(old, heart_manifest(list(METRICS),
-                          pairing_code=code["pairing_code"], request_id=expansion["id"]))["confirmed_metrics"] == response["confirmed_metrics"]
-    assert store.manifest(old, heart_manifest(list(METRICS)))["confirmed_metrics"] == list(METRICS)
-
-
-def test_heart_values_and_missing_rows_are_distinct(store):
+def test_heart_values_and_missing_rows_are_distinct(paired_store):
     values = {"heart_rate": {"min_bpm": 50, "average_bpm": 70.5, "max_bpm": 130},
               "resting_heart_rate": {"bpm": 55}, "hrv": {"sdnn_ms": 42.5}}
-    paired, _ = pair_device(store, names=list(values))
-    device = device_for(store, paired)
+    paired, _ = pair_device(paired_store, names=list(values))
+    device = device_for(paired_store, paired)
     payload = upload_payload(names=tuple(values))
     for row in payload["items"]:
         row["value"] = values[row["metric"]]
-    store.upload(device, payload)
-    result = store.read(list(values), "2026-11-17", "2026-11-18", caller="test")
+    paired_store.upload(device, payload)
+    result = paired_store.read(list(values), "2026-11-17", "2026-11-18", caller="test")
     for name, value in values.items():
         assert result["metrics"][name]["items"][0]["availability"] == "not_synced"
         assert result["metrics"][name]["items"][1]["value"] == value
     payload["items"][0]["value"]["average_bpm"] = 140
     with pytest.raises(MobileError, match="invalid_payload"):
         validate_upload(payload, allowed_metrics=list(values))
-
-
-@pytest.mark.parametrize("failure,code,status", [
-    ("wrong-device", "request_not_found", 404),
-    ("expired", "request_terminal", 410),
-    ("wrong-union", "unsupported_metric", 422),
-    ("revoked", "device_revoked", 403),
-    ("missing-code", "request_terminal", 410),
-])
-def test_heart_expansion_failure_cannot_change_existing_data_or_consent(store, clock, failure, code, status):
-    from core.mobile_health_contract import METRICS
-    other, setup = pair_device(store, installation="other-phone")
-    store.cancel_request(setup["id"])
-    clock[0] += timedelta(seconds=1)
-    paired, setup = pair_device(store, legacy_initial=True)
-    store.cancel_request(setup["id"])
-    original = device_for(store, paired)
-    store.upload(original, upload_payload(day="2026-11-01"))
-    request, _ = store.create_request("health.connect", IDENTITY)
-    pairing_code = store.issue_pairing(request["id"], IDENTITY)["pairing_code"]
-    target = original
-    names = list(METRICS)
-    if failure == "wrong-device":
-        target = device_for(store, other)
-    elif failure == "expired":
-        clock[0] += timedelta(minutes=6)
-    elif failure == "wrong-union":
-        names.remove("heart_rate")
-    elif failure == "revoked":
-        store.revoke(device_id=original["id"])
-    elif failure == "missing-code":
-        pairing_code = "invalid-code"
-    with pytest.raises(MobileError, match=code) as caught:
-        store.manifest(target, heart_manifest(names, pairing_code=pairing_code, request_id=request["id"]))
-    assert caught.value.status == status
-    if failure != "revoked":
-        assert json.loads(device_for(store, paired)["metrics"]) == ["steps", "sleep"]
-        with store.transaction() as conn:
-            assert conn.execute("SELECT count(*) FROM health_days WHERE device_id=?", (original["id"],)).fetchone()[0] == 2
-    else:
-        assert store.show_request(request["id"])["state"] == "canceled"
 
 
 @pytest.mark.parametrize("metric,value", [
@@ -1961,120 +1380,22 @@ def test_heart_values_reject_invalid_numbers_and_unknown_fields(metric, value):
         validate_upload(payload, allowed_metrics=[metric])
 
 
-def test_legacy_device_on_new_instance_keeps_four_metric_claims(store):
-    from core.mobile_health_contract import LEGACY_METRICS, METRICS
-    paired, _ = pair_device(store, names=list(LEGACY_METRICS))
-    device = device_for(store, paired)
-    response = store.manifest(device, heart_manifest(list(LEGACY_METRICS)))
-    assert response["supported_metrics"] == list(METRICS)
-    refresh, _ = store.create_request("health.refresh", IDENTITY, names=["hrv"])
-    assert refresh["metrics"] == list(LEGACY_METRICS)
-    result = store.read(["hrv"], "2026-11-18", "2026-11-18", caller="test")["metrics"]["hrv"]
-    assert result["confirmation_required"]
-    assert result["items"][0]["availability"] == "not_synced"
+def test_legacy_device_on_new_instance_keeps_four_metric_claims(channel_owner):
+    from tests.test_device_health_service import connect
 
-@pytest.mark.parametrize("expand", [False, True])
-def test_connect_has_one_full_scope_and_keeps_the_first_continuation(store, expand):
-    from core.mobile_health_contract import METRICS
-    confirmed = ["steps", "sleep"] if expand else []
-    if expand:
-        _, setup = pair_device(store, names=confirmed)
-        store.cancel_request(setup["id"])
-    first, _ = store.create_request("health.connect", IDENTITY, names=["heart_rate"],
-                                    callback_session="first-owner")
-    second, created = store.create_request("health.connect", IDENTITY, names=["hrv"],
-                                          callback_session="second-owner")
-    assert first["metrics"] == [m for m in METRICS if m not in confirmed]
-    assert not created and second == first
-    with store.transaction() as conn:
-        assert conn.execute("SELECT count(*) FROM requests WHERE state IN ('queued','claimed')").fetchone()[0] == 1
-        assert conn.execute("SELECT callback_session FROM requests WHERE id=?", (first["id"],)).fetchone()[0] == "first-owner"
-
-
-@pytest.mark.parametrize("expand", [False, True])
-def test_concurrent_connect_callers_share_one_transactional_request(store, expand):
-    from concurrent.futures import ThreadPoolExecutor
-    from threading import Barrier
-    from core.mobile_health_contract import METRICS
-
-    confirmed = ["steps", "sleep"] if expand else []
-    if expand:
-        _, setup = pair_device(store, names=confirmed)
-        store.cancel_request(setup["id"])
-    barrier = Barrier(4)
-
-    def request(index):
-        barrier.wait(timeout=5)
-        return store.create_request("health.connect", IDENTITY,
-                                    callback_session=f"caller-{index}")
-
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        answers = list(pool.map(request, range(4)))
-    assert sum(created for _, created in answers) == 1
-    assert len({row["id"] for row, _ in answers}) == 1
-    assert all(row["metrics"] == [m for m in METRICS if m not in confirmed] for row, _ in answers)
-    with store.transaction() as conn:
-        assert conn.execute("SELECT count(*) FROM requests WHERE state IN ('queued','claimed')").fetchone()[0] == 1
-
-
-def test_bound_connect_still_waiting_for_sync_is_the_only_pending_connect(store):
-    _, bound = pair_device(store)
-    repeated, created = store.create_request("health.connect", IDENTITY)
-    assert not created and repeated["id"] == bound["id"]
-
+    phone, ctx, _, _ = channel_owner()
+    connect(phone, ctx, list(LEGACY_METRICS))
+    with pytest.raises(MobileError, match="confirmation_required"):
+        devices.create_request(ctx, "health.refresh", {"metrics": ["hrv"]})
+    metric = devices.health_read(ctx, ["hrv"], period="today")["metrics"]["hrv"]
+    assert metric["confirmation_required"] is True
+    assert metric["items"][0]["availability"] == "not_synced"
 
 def test_connect_flag_is_removed_while_read_metric_stays_selective():
     with pytest.raises(SystemExit):
         cli.build_parser().parse_args(["mobile", "health", "connect", "--metric", "hrv"])
     args = cli.build_parser().parse_args(["mobile", "health", "read", "--metric", "hrv"])
     assert args.metric == "hrv"
-
-
-@pytest.mark.parametrize("expand", [False, True])
-def test_confirmed_scope_transition_atomically_settles_stale_connect_cards(store, expand):
-    from core.mobile_health_contract import LEGACY_METRICS, METRICS
-    if expand:
-        paired, setup = pair_device(store, names=list(LEGACY_METRICS))
-        store.cancel_request(setup["id"])
-        device = device_for(store, paired)
-        store.upload(device, upload_payload())
-    winning, _ = store.create_request("health.connect", IDENTITY)
-    code = store.issue_pairing(winning["id"], IDENTITY)["pairing_code"]
-    # Persisted rows from the superseded selective-request model. They cannot
-    # be created concurrently through the new API, but must become harmless.
-    with store.transaction() as conn:
-        template = dict(conn.execute("SELECT * FROM requests WHERE id=?", (winning["id"],)).fetchone())
-        for digit, scope, target, owner in [
-            ("a", ["hrv"] if expand else ["steps"], template["consent_device_id"], IDENTITY["owner"]),
-            ("b", ["hrv"], "old-device" if expand else None, IDENTITY["owner"]),
-            ("c", ["steps"], None, "another-owner@example.test"),
-        ]:
-            row = dict(template, id="mreq_" + digit * 32, metrics=json.dumps(scope), consent_device_id=target,
-                       owner=owner, callback_session="callback-" + digit)
-            conn.execute(f"INSERT INTO requests({','.join(row)}) VALUES({','.join('?' for _ in row)})", tuple(row.values()))
-    stale_code = store.issue_pairing("mreq_" + "a" * 32, IDENTITY)["pairing_code"]
-    if expand:
-        store.manifest(device, heart_manifest(list(METRICS), pairing_code=code, request_id=winning["id"]))
-        assert device_for(store, paired)["device_seq"] == 1
-        with store.transaction() as conn:
-            assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 2
-    else:
-        paired = store.pair({"pairing_code": code, "device_name": "Legacy iPhone", "platform": "ios",
-                             "app_version": "1", "metrics": list(LEGACY_METRICS)}, IDENTITY)
-    assert store.show_request("mreq_" + "a" * 32)["state"] == "succeeded"
-    assert store.show_request("mreq_" + "a" * 32)["result"] is None  # No invented sync result.
-    assert store.show_request("mreq_" + "b" * 32)["state"] == "canceled"
-    assert store.show_request("mreq_" + "c" * 32)["state"] == "queued"
-    assert store.show_request(winning["id"])["state"] == "queued"  # Winner still needs upload/ACK.
-    with pytest.raises(MobileError) as error:
-        store.issue_pairing("mreq_" + "a" * 32, IDENTITY)
-    assert (error.value.code, error.value.status) == ("request_terminal", 410)
-    with pytest.raises(MobileError) as error:
-        store.pair({"pairing_code": stale_code, "device_name": "Stale card", "platform": "ios",
-                    "app_version": "1", "metrics": ["steps"]}, IDENTITY)
-    assert error.value.status == 401
-    with store.transaction() as conn:
-        assert conn.execute("SELECT callback_session FROM requests WHERE id=?", ("mreq_" + "a" * 32,)).fetchone()[0] == "callback-a"
 
 
 @pytest.mark.parametrize("average", [72.00000000000001, 71.99999999999999, 72.0005, 71.9995])
@@ -2095,21 +1416,3 @@ def test_heart_rounding_tolerance_never_hides_invalid_ranges(value):
     with pytest.raises(MobileError) as error:
         validate_upload(payload, allowed_metrics=["heart_rate"])
     assert (error.value.code, error.value.status) == ("invalid_payload", 422)
-
-
-def test_heart_expansion_migration_preserves_released_rows_and_old_named_writers(store):
-    paired, request = pair_device(store)
-    store.upload(device_for(store, paired), upload_payload())
-    with store.transaction() as conn:
-        before = {table: [dict(row) for row in conn.execute(f"SELECT * FROM {table}")]
-                  for table in ("devices", "health_days", "metric_sync")}
-        conn.execute("DROP INDEX requests_consent_owner")
-        conn.execute("ALTER TABLE requests DROP COLUMN consent_device_id")
-    upgraded = MobileStore(store.path)
-    with upgraded.transaction() as conn:
-        for table, rows in before.items():
-            assert [dict(row) for row in conn.execute(f"SELECT * FROM {table}")] == rows
-        # Named legacy updates retain their data shape; schema v2 refuses old binaries.
-        conn.execute("UPDATE requests SET caller=? WHERE id=?", ("released-writer", request["id"]))
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
-    assert upgraded.show_request(request["id"])["minimum_health_version"] == 1

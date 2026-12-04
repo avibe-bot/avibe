@@ -26,12 +26,16 @@ def legacy_phone(store, phone):
     return paired, identity
 
 
+def paired_writer():
+    return tx.live_writer(open_source=devices.invocation().open_source)
+
+
 def index(store):
     with devices._live_transaction() as (reg,owner,_,_started):
         observed = store.active_device()
         identity = dict(id=owner.instance,owner='owner@test.invalid',owner_subject=owner.subject)
         mobile_health.reconcile_live_owner(store,identity,observed,True,reg,owner.binding)
-    with tx.live_writer() as w:
+    with paired_writer() as w:
         source.index_legacy(w.reg,w.private,w.owner,w.now)
 
 
@@ -54,33 +58,36 @@ def test_only_current_proven_legacy_installation_can_be_adopted(phones, replace_
     raw, code = b.admission()
     for candidate, admission, prior in [(wrong,wrong_code,current['credential']),(raw,code,old['credential']),
                                         (raw,code,secrets.token_urlsafe(32))]:
-        with pytest.raises(MobileError), tx.live_writer() as w:
+        with pytest.raises(MobileError), paired_writer() as w:
             w.adopt(admission,candidate,prior)
     if replace_first:
         c = add('member','new-installation').enroll()
         claim, _, gid = c.setup(['sleep'])
         assert claim['args']['replaces_device_name'] == 'Work device'
-        with tx.live_writer() as w:
+        with paired_writer() as w:
             assert w.recover(c.token,gid)[2]['device_seq'] == 0
             registry.revoke(w.reg,registry.scoped(registry.links,w.owner,c.device,link_subject=c.ctx.subject),int(w.now))
-        index(store)  # must not fall back to the other still-active released row
-        with pytest.raises(MobileError), tx.live_writer() as w:
+        # Re-indexing must not select an older released row after replacement.
+        # The released owner-migration prelude is not part of this operation.
+        with paired_writer() as w:
+            source.index_legacy(w.reg, w.private, w.owner, w.now)
+        with pytest.raises(MobileError), paired_writer() as w:
             w.adopt(code,raw,current['credential'])
     else:
-        with tx.live_writer() as w:
+        with paired_writer() as w:
             reply = w.adopt(code,raw,current['credential'])
             assert reply['device_id'] == b.device
         # Recover only with the candidate after a lost reply.
-        with tx.live_writer() as w:
+        with paired_writer() as w:
             link = registry.known_device(w.reg,raw,w.now)
             grant, _, dev = w.recover(raw,link['grant_id'])
             assert grant.mobile == current['device_id'] and dev['device_seq'] == 21
             assert json.loads(dev['metrics']) == ['steps'] and history.progress(w.private,grant.mobile) == frontier
             assert tuple(w.private.execute('SELECT id,device_id,state,callback_run,waiter_id FROM requests WHERE id=?',
                                            (before[0],)).fetchone()) == before
-        with pytest.raises(MobileError), tx.live_writer() as w:
+        with pytest.raises(MobileError), paired_writer() as w:
             w.adopt(code,raw,current['credential'])
-    with tx.live_writer() as w:
+    with paired_writer() as w:
         assert w.reg.scalar(select(registry.digests.c.state).where(
             registry.digests.c.digest == registry.digest(current['credential']))) == 'adoption_spent'
 
@@ -93,18 +100,18 @@ def test_native_activity_preserves_exact_source_through_normal_cleanup(phones,mo
         old, _ = legacy_phone(store,p)
         index(store)
         raw, code = p.admission()
-        with tx.live_writer() as w:
+        with paired_writer() as w:
             reply = w.adopt(code,raw,old['credential'])
         p.token,p.epoch = raw,reply['link_epoch']
         manifest = devices.report_manifest(raw,dict(contract=1,app_version='1',os_version='1',timezone='UTC',
-                                                    capabilities={'health':'available'}))
+                                                    capabilities={'health':'available'}), open_source=devices.invocation().open_source)
         gid = manifest['grant_id']
     else:
         p.enroll()
         _, _, gid = p.setup(['steps'])
     now = datetime.now(timezone.utc)
     last = (now-timedelta(days=59)).isoformat()
-    with tx.live_writer() as w:
+    with paired_writer() as w:
         grant,link,_ = w.recover(p.token,gid)
         w.private.execute('UPDATE devices SET last_seen=? WHERE id=?',(last,grant.mobile))
         w.reg.execute(registry.links.update().where(source._link_key(w.owner,link)).values(
@@ -130,14 +137,14 @@ def test_pending_owner_check_preserves_code_and_adoption_right(phones):
     old, _ = legacy_phone(store,p)
     index(store)
     raw,code = p.admission()
-    with tx.live_writer() as w:
+    with paired_writer() as w:
         checks.queue(w.reg,binding=w.owner.binding,epoch=w.owner.pairing_epoch,subject=w.owner.subject,
                      device=p.device,email='',now=int(w.now))
         assert w.reg.scalar(select(checks.checks.c.operation).where(checks.checks.c.mobile_id == old['device_id']))
-    with pytest.raises(MobileError) as exc, tx.live_writer() as w:
+    with pytest.raises(MobileError) as exc, paired_writer() as w:
         w.adopt(code,raw,old['credential'])
     assert exc.value.status == 503
-    with tx.live_writer() as w:
+    with paired_writer() as w:
         w.reg.execute(checks.checks.delete().where(checks.checks.c.mobile_id == old['device_id']))
         assert w.adopt(code,raw,old['credential'])['device_id'] == p.device
 
@@ -148,7 +155,7 @@ def test_adoption_requires_one_unbroken_observed_owner_interval(phones, observat
     p = add('owner','indexed')
     old, _ = legacy_phone(store,p)
     index(store)
-    with tx.live_writer() as w:
+    with paired_writer() as w:
         owner,now = w.owner,int(w.now)
     other = replace(owner,subject='other-owner')
     engine = get_cached_sqlite_engine()
@@ -169,13 +176,23 @@ def test_adoption_requires_one_unbroken_observed_owner_interval(phones, observat
     for _ in range(3):
         assert observe(owner,reserve())
     raw,code = p.admission()
+    if observations == 'transfer-and-return':
+        # A new installation code may be issued, but cannot adopt Health while the erase is owed.
+        with pytest.raises(MobileError, match='private_storage_unavailable'):
+            devices.redeem_link({'code':code, 'credential':raw}, old['credential'], open_source=devices.invocation().open_source)
+        with engine.connect() as reg:
+            assert source.transfer_pending(reg)
+            assert registry.known_code(reg,code,now)['digest'] == registry.digest(code)
+        with store.transaction(read_only=True) as db:
+            assert db.execute('SELECT id FROM devices WHERE id=?', (old['device_id'],)).fetchone()
+        return
     if observations == 'same':
-        with tx.live_writer() as w:
+        with paired_writer() as w:
             assert w.adopt(code,raw,old['credential'])['device_id'] == p.device
     else:
-        with pytest.raises(MobileError,match='device_unauthorized'), tx.live_writer() as w:
+        with pytest.raises(MobileError,match='device_unauthorized'), paired_writer() as w:
             w.adopt(code,raw,old['credential'])
-        with tx.live_writer() as w:
+        with paired_writer() as w:
             assert registry.known_code(w.reg,code,w.now)['digest'] == registry.digest(code)
             src = w._source()
             assert src.grant is None and src.legacy is None
@@ -195,13 +212,13 @@ def test_ended_legacy_source_requires_new_signed_consent(phones, end):
     new = add('member','fresh').enroll()
     claim = new.claim(new.enqueue())
     assert 'replaces_device_name' not in claim['args']
-    with tx.live_writer() as w:
+    with paired_writer() as w:
         assert source.slot(w.reg,w.owner)['kind'] == 'ended_legacy'
     raw, code = old_phone.admission()
-    with pytest.raises(MobileError), tx.live_writer() as w:
+    with pytest.raises(MobileError), paired_writer() as w:
         w.adopt(code,raw,old['credential'])
     gid = new.consume(claim,['sleep'],new.approve(claim,['sleep']))
-    with tx.live_writer() as w:
+    with paired_writer() as w:
         assert w.recover(new.token,gid)[2]['device_seq'] == 0
 
 

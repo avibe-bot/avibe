@@ -4,9 +4,9 @@
     "expires_at": "2026-12-01T12:00:00.000Z",
     "instance_id": "inst_fixture_001",
     "kind": "device.request",
-    "link_epoch": "750ac853d220ba33ac1eb72f4280cc10",
+    "link_epoch": "e39659d9919d9e4fc87f5946104cbc90",
     "operation": "health.connect",
-    "request_id": "dreq_bd41365282eea0107ac17081e41869ff",
-    "tag": "device:dreq_bd41365282eea0107ac17081e41869ff"
+    "request_id": "dreq_002a68c1ff3453859daa1efa37704cd7",
+    "tag": "device:dreq_002a68c1ff3453859daa1efa37704cd7"
   }
 }

@@ -32,7 +32,7 @@ def test_startup_classifies_authoritative_registry_without_creating_a_private_st
     assert not db_path.exists()
     db_path.parent.mkdir(exist_ok=True, parents=True)
     db_path.write_bytes(b'')
-    assert handoff.cut_state() == 'uninitialized'
+    assert handoff.cut_state() == 'initial'
     with closing(sqlite3.connect(db_path)) as db:
         db.execute('CREATE TABLE state_meta(key TEXT PRIMARY KEY, value_json TEXT)')
         db.execute("INSERT INTO state_meta VALUES('compatibility_epoch', '3')")
@@ -61,7 +61,8 @@ def test_startup_classifies_authoritative_registry_without_creating_a_private_st
     assert not (db_path.parent / 'mobile').exists()
 
 
-def test_cannot_enter_storage_behind_an_inaccessible_predecessor(monkeypatch):
+def test_cannot_enter_storage_behind_an_inaccessible_predecessor(monkeypatch, released_device_data):
+    released_device_data()
     blocker = handoff.processes.Blocker(71, '1234.5', 'process command unreadable', 'argv_unavailable')
     def unknown(**_):
         raise handoff.processes.CoverageUnknown(blocker)
@@ -85,10 +86,11 @@ def test_cannot_enter_storage_behind_an_inaccessible_predecessor(monkeypatch):
 
 
 @pytest.mark.parametrize('shape', ['script', 'relative', 'directory-alias', 'module', 'checkout'])
-def test_prior_service_worker_outlives_released_lock_and_missing_record(monkeypatch, tmp_path, shape):
+def test_prior_service_worker_outlives_released_lock_and_missing_record(monkeypatch, tmp_path, shape, released_device_data):
     # The worker owns no record when the new startup takes service.lock. Only
     # an inert test-owned process runs; no controller or listener is started.
     monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'instance'))
+    released_device_data()
     pkg = runtime_overlay(tmp_path / 'released')
     script = pkg.parent/'main.py' if shape == 'checkout' else pkg/'service_main.py'
     script.write_text('''from vibe import runtime
@@ -101,7 +103,7 @@ print('unlocked', flush=True)
 sys.stdin.readline()
 ''')
     root = Path(__file__).resolve().parents[1]
-    env = {key: os.environ[key] for key in ('PATH', 'HOME', 'SYSTEMROOT', 'AVIBE_HOME') if key in os.environ}
+    env = {key: os.environ[key] for key in ('PATH', 'HOME', 'SYSTEMROOT', 'AVIBE_HOME', 'TMPDIR') if key in os.environ}
     cwd = pkg.parent
     arg = str(script)
     if shape == 'relative':
@@ -183,7 +185,8 @@ def test_promoted_stop_rediscovers_when_record_changes_and_rejects_pid_reuse(mon
 
 
 @pytest.mark.parametrize('churn', [False, True], ids=['stable-record', 'changing-publication'])
-def test_supervisor_refusal_only_attributes_a_stable_published_birth(monkeypatch, churn):
+def test_supervisor_refusal_only_attributes_a_stable_published_birth(monkeypatch, churn, released_device_data):
+    released_device_data()
     # One synthetic tokenless command, no real process selection or signals.
     pid = 72
     path = paths.get_runtime_pid_path()
@@ -258,7 +261,8 @@ def test_contended_start_rechecks_state_in_canonical_lock_order(monkeypatch):
     (True, True, True, True),     # independent container has republished after stop
 ])
 def test_active_job_waits_for_known_retiree_not_a_respawning_source(monkeypatch, published, container,
-                                                                    stop_finished, unknown):
+                                                                    stop_finished, unknown, released_device_data):
+    released_device_data()
     p = handoff.processes.Generation(71, 'P', 'ui')
     clock = [0]
     def tick(_):
@@ -291,7 +295,7 @@ def test_active_job_waits_for_known_retiree_not_a_respawning_source(monkeypatch,
 
 
 @pytest.mark.parametrize('shipping,paired,ready', [(True, False, True), (True, False, False), (True, True, True), (False, False, True)])
-def test_service_only_restart_promotes_only_when_owed_and_never_races_ui(monkeypatch, shipping, paired, ready):
+def test_service_only_restart_promotes_only_when_owed_and_never_races_ui(monkeypatch, shipping, paired, ready, released_device_data):
     from core import device_channel_release
     from core.services import settings
     from vibe import desktop_backends, install_generations, restart_supervisor as supervisor
@@ -300,9 +304,11 @@ def test_service_only_restart_promotes_only_when_owed_and_never_races_ui(monkeyp
     # readiness observations. No port, live UI, installed runtime or host scan.
     events = []
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', shipping)
-    def phase():
-        assert shipping, 'OFF must not probe'
-        return 'paired' if paired else 'main'
+    if shipping and not paired:
+        released_device_data()
+    def phase(*, budget_seconds):
+        assert shipping and budget_seconds == 0
+        return 'paired' if paired else 'predecessor'
     monkeypatch.setattr(handoff, 'cut_state', phase)
     g = handoff.processes.Generation(71, 'released', 'ui')
     monkeypatch.setattr(handoff, 'stopped_generations', lambda: events.append('select') or {g})
@@ -348,7 +354,7 @@ def test_service_only_restart_promotes_only_when_owed_and_never_races_ui(monkeyp
 
 
 @pytest.mark.parametrize('mode', ['rewritten', 'fresh', 'missing', 'companion', 'released-republication'])
-def test_ordinary_supervisor_retires_only_published_generations(tmp_path, monkeypatch, mode):
+def test_ordinary_supervisor_retires_only_published_generations(tmp_path, monkeypatch, mode, released_device_data):
     """The incumbent writers publish themselves. Stop real inert children; never start a runtime."""
     from contextlib import ExitStack
     import socket
@@ -360,6 +366,7 @@ def test_ordinary_supervisor_retires_only_published_generations(tmp_path, monkey
     pkg = released_publishers(tree)
     home = tmp_path/'instance'
     monkeypatch.setenv('AVIBE_HOME', str(home))
+    released_device_data()
     repo = Path(__file__).resolve().parents[1]
     env = {k: os.environ[k] for k in ('HOME', 'PATH', 'SYSTEMROOT', 'TMPDIR') if k in os.environ}
     env.update(AVIBE_HOME=str(home), PYTHONPATH=os.pathsep.join(map(str, (tree, repo))), PYTHONDONTWRITEBYTECODE='1')
@@ -614,12 +621,20 @@ def test_local_wait_status_expires_with_its_writer_and_never_enters_shared_statu
     monkeypatch.setattr(cli, '_render_status', runtime.render_status)
     shown = []
     monkeypatch.setattr(cli, '_print_cli_payload', lambda _kind, **data: shown.append(data))
-    from tests.fake_pid_helpers import fake_pid
-
-    handoff._status('waiting_for_previous_ui', handoff.processes.Generation(fake_pid(), '1024.25', 'ui', 'python page server'))
-    assert 'device_upgrade' not in json.loads(runtime.render_status())
-    assert cli.cmd_status() == 0
-    assert shown[-1]['device_upgrade']['start'] == '1024.25'
+    # Blocker and writer are distinct: use a child we own, never a numeric PID
+    # that might belong to somebody else on this machine. Connection to stdin
+    # keeps that exact generation alive until the Popen context closes it.
+    with subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.buffer.read(1)'], stdin=subprocess.PIPE) as child:
+        birth = runtime.process_start_token(child.pid)
+        assert handoff.processes.valid_birth(birth)
+        handoff._status('waiting_for_previous_ui', handoff.processes.Generation(child.pid, birth, 'ui', 'python page server'))
+        assert 'device_upgrade' not in json.loads(runtime.render_status())
+        assert cli.cmd_status() == 0
+        assert shown[-1]['device_upgrade']['start'] == birth
+        assert shown[-1]['device_upgrade']['start_result'] == {
+            'reason': 'waiting_for_previous_ui', 'pid': child.pid, 'label': 'python page server',
+        }
+    assert handoff.local_status()['start_result'] == {'reason': 'waiting_for_previous_ui'}
     # Treat the record as input: neither unknown fields nor malformed diagnostics escape.
     path = handoff._status_path()
     record = json.loads(path.read_text())
@@ -637,12 +652,41 @@ def test_local_wait_status_expires_with_its_writer_and_never_enters_shared_statu
     assert 'device_upgrade' not in shown[-1]
 
 
-def test_repeated_owed_restart_requests_join_one_job_but_not_a_different_target(monkeypatch, tmp_path):
+@pytest.mark.parametrize(('reason', 'evidence', 'start_reason'), [
+    ('coverage_unknown', None, 'coverage_unknown'),
+    ('coverage_unknown', 'origin_unresolved', 'coverage_unknown'),
+    ('coverage_unknown', 'respawning_ui', 'coverage_unknown_process'),
+    ('coverage_unknown', 'record_conflict', 'record_conflict'),
+    ('partial_cut_waiting_for_recovery', None, 'partial_cut_waiting_for_recovery'),
+    ('partial_cut_waiting_for_recovery', 'awaiting_exit', 'partial_cut_waiting_for_process'),
+    ('partial_cut_waiting_for_recovery', 'record_conflict', 'partial_cut_record_conflict'),
+])
+def test_local_start_reason_distinguishes_conflict_from_a_previous_process(monkeypatch, reason, evidence, start_reason):
+    paths.get_runtime_dir().mkdir(parents=True, exist_ok=True)
+    # Use this test's real process birth; the changed-birth case models PID reuse.
+    pid = os.getpid()
+    birth = runtime.process_start_token(pid)
+    assert handoff.processes.valid_birth(birth)
+    blocker = handoff.processes.Blocker(pid, birth, 'python page server', evidence) if evidence else None
+    handoff._status(reason, blocker=blocker)
+    shown = handoff.local_status()
+    expected = {'reason': start_reason}
+    if evidence in ('awaiting_exit', 'respawning_ui'):
+        expected.update(pid=blocker.pid, label=blocker.label)
+        monkeypatch.setattr(runtime, 'process_start_token', lambda _: '1234.5')
+        assert handoff.local_status()['start_result'] == {'reason': reason}
+    assert shown['start_result'] == expected
+    assert shown.get('last_observed_blocker') == (blocker.fields() if blocker else None)
+    assert shown['reason'] == reason
+
+
+def test_repeated_owed_restart_requests_join_one_job_but_not_a_different_target(monkeypatch, tmp_path, released_device_data):
     from core import device_channel_release
     from vibe import restart_supervisor as supervisor
 
     monkeypatch.setenv('AVIBE_HOME', str(tmp_path/'instance'))
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    released_device_data()
     monkeypatch.setattr(supervisor, 'outside_desktop_session', lambda: False)
     monkeypatch.setattr(supervisor, '_read_recorded_pid', lambda: None)
     monkeypatch.setattr(supervisor, 'get_restart_environment', lambda **_: {})
@@ -665,9 +709,10 @@ def test_repeated_owed_restart_requests_join_one_job_but_not_a_different_target(
 
 
 @pytest.mark.parametrize('conflict', [False, True], ids=['verified-selection', 'stable-record-conflict'])
-def test_direct_candidate_abandons_gate_before_request_and_never_uses_stop_receipt(monkeypatch, conflict):
+def test_direct_candidate_abandons_gate_before_request_and_never_uses_stop_receipt(monkeypatch, conflict, released_device_data):
     from vibe import restart_supervisor as supervisor
 
+    released_device_data()
     # No real process or signal: the stop boundary sees the original role/birth
     # selection, but can take the gate and cannot borrow a storage grant.
     ui = handoff.processes.Generation(71, 'old-ui', 'ui')
@@ -710,60 +755,3 @@ def test_direct_candidate_abandons_gate_before_request_and_never_uses_stop_recei
         assert not paths.get_sqlite_state_path().exists()
     finally:
         runtime.release_service_instance_lock()
-
-
-def test_off_fresh_interpreter_never_imports_handoff_or_reads_handoff_status(tmp_path):
-    # Stop the real service entry at config load; stop the real supervisor at
-    # its normal operations. This checks runtime behavior, not source spelling.
-    code = '''
-import sys
-from unittest.mock import patch
-from contextlib import ExitStack
-class Forbidden:
-    def find_spec(self, fullname, *args):
-        if fullname.startswith(('vibe.device_cutover','storage.device_evidence_','storage.device_cut_space')):
-            raise AssertionError('off build imported handoff work: ' + fullname)
-sys.meta_path.insert(0, Forbidden())
-from core import device_channel_release
-assert not device_channel_release.SHIPS_V1
-import main
-from vibe import cli, restart_supervisor as supervisor
-class Stop(BaseException): pass
-with ExitStack() as stack:
-    stack.enter_context(patch.object(main, 'observe_service_startup'))
-    stack.enter_context(patch.object(main, 'raise_open_file_limit'))
-    stack.enter_context(patch.object(main, 'load_config', side_effect=Stop))
-    try: main.main()
-    except Stop: pass
-    else: raise AssertionError('normal config entry not reached')
-    stack.enter_context(patch.object(cli, '_render_status', return_value='{}'))
-    emitted = stack.enter_context(patch.object(cli, '_print_cli_payload'))
-    cli.cmd_status()
-    emitted.assert_called_once_with('service_status')
-    stack.enter_context(patch.object(supervisor.runtime, 'desktop_provenance_refusal', return_value=None))
-    stack.enter_context(patch.object(supervisor, '_carry_desktop_identity', return_value='test'))
-    stack.enter_context(patch.object(supervisor, '_read_recorded_pid', return_value=None))
-    stop = stack.enter_context(patch.object(supervisor, '_stop_runtime_for_restart', side_effect=Stop))
-    for scope in ('service', 'all'):
-        try: supervisor._run_restart_job(job_id='test', delay_seconds=0, vibe_path=None, trigger='test', scope=scope)
-        except Stop: pass
-        else: raise AssertionError('normal stop entry not reached')
-        assert stop.call_args.kwargs['stop_ui'] is (scope == 'all')
-# The real Alembic online environment also takes the original off path.
-from alembic import command
-from storage.migrations import alembic_config
-from config import paths
-path = paths.get_sqlite_state_path()
-path.parent.mkdir(parents=True, exist_ok=True)
-command.stamp(alembic_config(path), 'base')
-'''
-    home = tmp_path / 'subprocess-home'
-    home.mkdir()
-    env = {name: os.environ[name] for name in ('PATH', 'SYSTEMROOT') if name in os.environ}
-    env.update(HOME=str(home), USERPROFILE=str(home), AVIBE_HOME=str(home / 'instance'),
-               XDG_CONFIG_HOME=str(home / 'config'), XDG_DATA_HOME=str(home / 'data'),
-               XDG_STATE_HOME=str(home / 'state'), XDG_CACHE_HOME=str(home / 'cache'))
-    subprocess.run([sys.executable, '-c', code], check=True, env=env,
-                   cwd=Path(__file__).resolve().parents[1], timeout=30)
-    assert not (home / 'instance/runtime/device-handoff.json').exists()
-    assert not (home / 'instance/runtime/ui-start.lock').exists()

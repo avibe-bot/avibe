@@ -20,14 +20,14 @@ def verified_reference(claims):
     return None
 
 
-def pairing_epoch(config):
+def pairing_epoch(config, *, instance_id=None):
     """Identity of the authenticated issuer pairing, even while remote access is Off."""
     if config is None:
         return None
     cloud = config.remote_access.vibe_cloud
     if not cloud.instance_secret or not cloud.instance_id:
         return None
-    identity = [cloud.backend_url.rstrip('/'), cloud.instance_id, cloud.instance_secret]
+    identity = [cloud.backend_url.rstrip('/'), cloud.instance_id if instance_id is None else instance_id, cloud.instance_secret]
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 

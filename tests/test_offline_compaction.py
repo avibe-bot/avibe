@@ -336,6 +336,8 @@ def test_failed_maintenance_releases_both_locks_and_closes_database(state, child
 def rollback_point(restore_state_dir):
     target = restore_state_dir / "vibe.sqlite"
     with closing(sqlite3.connect(target)) as conn:
+        conn.execute("create table alembic_version (version_num text primary key)")
+        conn.execute("insert into alembic_version values ('20260806_0047')")
         conn.execute("create table notes (value text)")
         conn.execute("insert into notes values ('before')")
         conn.commit()
@@ -518,6 +520,9 @@ def spawn(*args, hand_over, **kwargs):
     print('spawn admitted')
     return process
 runtime._spawn_owned_process = spawn
+# This child tests the real maintenance gate, not login-shell discovery.
+# Keep its two synchronization lines independent of the host's PATH.
+runtime.runtime_environment = lambda: dict(os.environ)
 runtime.read_status = lambda: {}
 runtime.write_status = lambda *args: None
 settings.load_config = lambda: V2Config.default()

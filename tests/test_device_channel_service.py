@@ -12,6 +12,7 @@ from core.mobile_health_contract import MobileError
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
 from storage.models import remote_device_sessions
+from tests.fixtures.device_legacy_upgrade import seal_home  # noqa: F401
 from vibe import ui_server
 from vibe import ui_device_channel_routes as routes
 
@@ -22,8 +23,10 @@ def candidate():
 
 
 @pytest.fixture
-def enrollment(monkeypatch):
+def enrollment(monkeypatch, request):
     from tests.device_channel_fixture import enable_channel
+    if getattr(request, 'param', None) == 'guarded':
+        request.getfixturevalue('released_device_data')()
     enable_channel(monkeypatch)
     ensure_sqlite_state()
     now = int(time.time())
@@ -41,7 +44,8 @@ def enrollment(monkeypatch):
     return ('binding','person',True,'signed')
 
 
-def test_signed_issue_native_redeem_manifest_and_retire(enrollment, monkeypatch):
+@pytest.mark.parametrize('enrollment', ['guarded'], indirect=True)
+def test_signed_issue_native_redeem_manifest_and_retire(enrollment, monkeypatch, request):
     token, challenge = candidate()
     client = ui_server.app.test_client()
     # The signed endpoint never inherits the native origin/CSRF exemption.
@@ -54,18 +58,38 @@ def test_signed_issue_native_redeem_manifest_and_retire(enrollment, monkeypatch)
     context = SimpleNamespace(instance_id='instance')
     original = ui_server._request_authorization_context
     monkeypatch.setattr(ui_server, '_request_authorization_context',lambda *a,**kw: original(*a,**kw) if a or kw else context)
+    # The earlier additive fixture stops before the cut. A signed request
+    # cannot issue against that main; the same caller can issue after pairing.
+    refused = client.post(routes.SIGNED_LINK_PATH, json={'challenge':challenge},headers=headers)
+    assert refused.status_code == 503 and refused.json()['code'] == 'device_channel_not_ready'
+    assert refused.json()['device_channel'] == 0
+    from core.handlers.devices import registry
+    with get_cached_sqlite_engine().connect() as reg:
+        assert reg.execute(registry.codes.select()).first() is None
+    # The actual service preparation now moves this same guarded registry.
+    from config.v2_config import V2Config
+    from contextlib import ExitStack
+    from tests.fixtures.device_serving_origin import paired_http_client
+    stack = ExitStack()
+    request.addfinalizer(stack.close)
+    config = V2Config.default()
+    config.save()
+    client = stack.enter_context(paired_http_client(monkeypatch, config))
+    csrf = client.get('/api/csrf-token')
+    headers = {'Origin': str(client.base_url).rstrip('/'), ui_server.CSRF_HEADER_NAME: csrf.cookies[ui_server.CSRF_COOKIE_NAME]}
     issue = client.post(routes.SIGNED_LINK_PATH, json={'challenge':challenge},headers=headers)
     assert issue.status_code == 200, issue.text
     redeem = client.post(routes.REDEEM_PATH,json={'code':issue.json()['code'],'credential':token})
-    assert redeem.status_code == 200 and redeem.json()['device_id']=='phone'
+    assert redeem.status_code == 200 and redeem.json()['device_id']=='phone' and redeem.json()['device_channel'] == 1
     manifest = {'contract':1,'app_version':'1','os_version':'1','timezone':'UTC','capabilities':{'alarm':'authorized'}}
     auth = {'Authorization':'Bearer '+token}
     reply = client.put(routes.MANIFEST_PATH,headers=auth,json=manifest)
     assert reply.status_code == 200 and reply.json()['link_epoch']==redeem.json()['link_epoch']
-    assert 'grant_id' not in reply.json()
-    assert client.delete(routes.LINK_PATH,headers=auth).status_code == 204
+    assert reply.json()['device_channel'] == 1 and 'grant_id' not in reply.json()
+    closed = client.delete(routes.LINK_PATH,headers=auth)
+    assert closed.status_code == 204 and closed.headers['cache-control'] == 'no-store' and not closed.content
     retired = client.put(routes.MANIFEST_PATH,headers=auth,json=manifest)
-    assert retired.status_code == 403 and retired.json() == {'ok':False,'code':'link_revoked'}
+    assert retired.status_code == 403 and retired.json() == {'ok':False,'code':'link_revoked','device_channel':1}
 
 
 def test_ineligible_observation_and_repair_during_get_do_not_issue(enrollment, monkeypatch):

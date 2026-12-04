@@ -162,6 +162,9 @@ def execute(args) -> dict:
     from core.mobile_health_authority import admitted_health_command, health_command_context
 
     with admitted_health_command(health_command_context()):
+        from core import device_channel_release
+        if device_channel_release.SHIPS_V1:
+            raise MobileError('contract_unsupported', 426)
         return _execute(args)
 
 
