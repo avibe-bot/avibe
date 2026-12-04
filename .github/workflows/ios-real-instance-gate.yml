@@ -284,7 +284,9 @@ jobs:
                   return "6-253"
               return "254+"
 
-          email = os.environ.get("TEST_RUNNER_GATE_EMAIL", "")
+          raw_email = os.environ.get("TEST_RUNNER_GATE_EMAIL", "")
+          email = raw_email.strip()
+          had_edge_whitespace = raw_email != email
           password = os.environ.get("TEST_RUNNER_GATE_PASSWORD", "")
 
           one_at = email.count("@") == 1
@@ -302,6 +304,7 @@ jobs:
               f"one_at={str(one_at).lower()}, "
               f"dot_after_at={str(dot_after_at).lower()}, "
               f"has_whitespace_or_control={str(has_whitespace_or_control).lower()}, "
+              f"had_edge_whitespace={str(had_edge_whitespace).lower()}, "
               f"has_quote_or_angle={str(has_quote_or_angle).lower()}, "
               f"ascii_only={str(ascii_only).lower()}"
           )

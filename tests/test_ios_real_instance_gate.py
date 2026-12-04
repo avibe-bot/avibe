@@ -295,13 +295,21 @@ def test_credential_shape_check_stays_secret_safe_and_diagnoses_inputs():
     assert ok.returncode == 0, ok.stdout + ok.stderr
     assert (
         "email_shape: length_class=6-253, one_at=true, dot_after_at=true, "
-        "has_whitespace_or_control=false, has_quote_or_angle=false, ascii_only=true"
+        "has_whitespace_or_control=false, had_edge_whitespace=false, "
+        "has_quote_or_angle=false, ascii_only=true"
     ) in ok.stdout
     assert "password_shape: length_class=6-253, has_leading_or_trailing_whitespace=false" in ok.stdout
     assert sample_email not in ok.stdout and sample_email not in ok.stderr
     assert sample_pw not in ok.stdout and sample_pw not in ok.stderr
 
-    # Password edge whitespace is flagged without leaking the password.
+    # Edge whitespace/newlines on email are trimmed by loadConfigOrFail, so they inform without failing.
+    email_edge_ws = _run_shape_check(f" {sample_email}\n", sample_pw)
+    assert email_edge_ws.returncode == 0, email_edge_ws.stdout + email_edge_ws.stderr
+    assert "has_whitespace_or_control=false" in email_edge_ws.stdout
+    assert "had_edge_whitespace=true" in email_edge_ws.stdout
+    assert sample_email not in email_edge_ws.stdout and sample_email not in email_edge_ws.stderr
+
+    # Password edge whitespace is flagged (password is not trimmed) without leaking the password.
     pw_ws_val = "  edge-secret-pw  "
     pw_ws = _run_shape_check(sample_email, pw_ws_val)
     assert pw_ws.returncode == 0
@@ -313,8 +321,10 @@ def test_credential_shape_check_stays_secret_safe_and_diagnoses_inputs():
         ("missing-at.example.test", ["one_at=false", "dot_after_at=false"]),
         ("two@@example.test", ["one_at=false", "dot_after_at=false"]),
         ("user@localhost", ["dot_after_at=false"]),
-        ("user@example.test\n", ["has_whitespace_or_control=true"]),
-        (" user@example.test", ["has_whitespace_or_control=true"]),
+        ("   \n", ["one_at=false", "dot_after_at=false"]),
+        ("user name@example.test", ["has_whitespace_or_control=true"]),
+        ("user\nname@example.test", ["has_whitespace_or_control=true"]),
+        ("user\x07@example.test", ["has_whitespace_or_control=true"]),
     ]
     for bad_email, expected_tokens in bad_cases:
         res = _run_shape_check(bad_email, sample_pw)
@@ -322,5 +332,6 @@ def test_credential_shape_check_stays_secret_safe_and_diagnoses_inputs():
         assert "::error::" in res.stdout, bad_email
         for token in expected_tokens:
             assert token in res.stdout, (bad_email, token, res.stdout)
-        assert bad_email.strip() not in res.stdout and bad_email.strip() not in res.stderr
+        if bad_email.strip():
+            assert bad_email.strip() not in res.stdout and bad_email.strip() not in res.stderr
         assert sample_pw not in res.stdout and sample_pw not in res.stderr
