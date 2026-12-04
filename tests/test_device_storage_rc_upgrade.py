@@ -66,6 +66,12 @@ else:
         cut.verify_sealed_source=lambda **kwargs: os._exit(71)
     with main._shipping_preparation() as prepare: prepare(V2Config.load())
     assert bool(getattr(prepare,'device_staged_generation',None)) == (sys.argv[2]=='paired')
+    if sys.argv[2] == 'waiting':
+        # rc1 derives both its deferral and its update hold from this home;
+        # a hand-authored JSON blob would not exercise the released gate.
+        from vibe.device_update_hold import update_hold
+        assert h.local_status()['reason'] == 'coverage_unknown'
+        assert update_hold()['reason'] == 'coverage_unknown'
 runtime.mark_service_instance_started()
 assert runtime.service_instance_started(os.getpid())
 runtime.release_service_instance_lock()
