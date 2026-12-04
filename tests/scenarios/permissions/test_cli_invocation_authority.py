@@ -240,7 +240,7 @@ def test_permissions_026_health_commands_answer_every_role_as_the_owner(role, en
 
 @pytest.mark.parametrize("populated", [False, True])
 def test_permissions_026_health_commands_refuse_an_unproven_caller_before_health_work(populated, request, monkeypatch):
-    """Refusal must precede lookup, upload discovery, private I/O and argument validation."""
+    """PERMISSIONS-026: Refusal must precede lookup, upload discovery, private I/O and argument validation."""
     from core.caller_context import background_command_env
     from storage import mobile_read_proof, mobile_store, remote_access_authorization_service as binding
 
@@ -307,7 +307,7 @@ def test_permissions_026_health_commands_refuse_an_unproven_caller_before_health
 
 @pytest.mark.parametrize('role', [None, 'owner', 'member', 'viewer'])
 def test_permissions_026_health_revoke_still_erases_offline(enrolled_health, monkeypatch, role):
-    """An admitted caller can erase retained data without contacting the issuer."""
+    """PERMISSIONS-026: An admitted caller can erase retained data without contacting the issuer."""
     from vibe import permissions, remote_access
 
     instance, _, source = enrolled_health
@@ -361,7 +361,7 @@ def test_permissions_026_health_explicit_context_matches_current_binding_kind():
 
 
 def test_permissions_026_health_admits_only_a_context_with_a_recognized_role(prepare_moved_device):
-    """A blank or role-less context is not an admitted account, even with an already-open store."""
+    """PERMISSIONS-026: A blank or role-less context is not an admitted account, even with an already-open store."""
     from config.v2_config import V2Config
     from core.mobile_health_authority import require_health_authority
     from vibe.authorization import instance_owner_context
