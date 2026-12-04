@@ -1616,7 +1616,7 @@ def test_one_shot_single_binding_is_one_time_whatever_duration_is_asked(monkeypa
 
     assert binding["grant_duration"] == "one-time"
     assert binding["ttl_seconds"] == 60
-    assert binding["binding"]["release"]["ttlSecs"] == 60
+    assert binding["binding"]["context"]["ttlSecs"] == 60
 
 
 def test_binding_issued_for_a_retired_duration_is_refused_cleanly_not_as_a_server_error(monkeypatch):
