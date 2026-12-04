@@ -7,6 +7,7 @@ import pytest
 import json
 
 from scripts.ci_unit_test_shards import (
+    DEFAULT_PLANNING_WEIGHTS_PATH,
     DEFAULT_WATCHDOG_MULTIPLIER,
     discover_unit_test_files,
     load_timings,
@@ -68,9 +69,9 @@ def test_plan_shards_rejects_invalid_shard_total(tmp_path: Path, shard_total: in
 @pytest.mark.parametrize("shard_total", [1, 8, 16, 24, 30, 32, 48])
 def test_measured_plan_runs_every_discovered_file_exactly_once(shard_total: int) -> None:
     files = discover_unit_test_files()
-    shards = plan_shards(files, shard_total, load_timings())
-
-    assert sorted(path for _, selected in shards for path in selected) == files
+    for weights in (load_timings(), load_timings(DEFAULT_PLANNING_WEIGHTS_PATH)):
+        shards = plan_shards(files, shard_total, weights)
+        assert sorted(path for _, selected in shards for path in selected) == files
 
 
 def test_watchdog_budget_scales_with_the_file_own_recorded_cost(tmp_path: Path) -> None:
@@ -117,13 +118,13 @@ def test_main_emits_budgets_only_when_a_floor_is_requested(
         encoding="utf-8",
     )
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("CI_PR_SHARD_WEIGHTS", "true")
-    (tmp_path / "scripts" / "ci_pr_unit_weights.json").write_text(
+    monkeypatch.setenv("CI_UNIT_SHARD_WEIGHTS", "true")
+    (tmp_path / "scripts" / "ci_unit_shard_weights.json").write_text(
         json.dumps({"tests/test_measured.py": 10, "tests/test_new.py": 600}), encoding="utf-8"
     )
     assert main(["0", "2"]) == 0
     assert capsys.readouterr().out.splitlines() == ["tests/test_new.py"]
-    # Despite changing placement, the PR-only weights must not change file deadlines.
+    # Despite changing placement, scheduling weights must not change file deadlines.
     assert measured.is_file()
 
     assert main(["0", "1"]) == 0
