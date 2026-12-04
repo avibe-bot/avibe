@@ -247,6 +247,7 @@ AvibeTests	MobileAuthTransportIntegrationTests	testProviderStartAndExchangesPost
 AvibeTests	MobileAuthTransportIntegrationTests	testReadinessRejectsCrossOriginRedirect	BOUNDARY_CONFIRMED	1.1	Loss: a redirected readiness load would leave the hidden auth WebView on another origin, where the sign-in scripts (email, OTP, password) would then run and post. Guards MobileAuthTransport navigation policy sameOrigin (Avibe/MobileAuthTransport.swift:841-877).
 AvibeTests	MobileAuthTransportIntegrationTests	testSecondFactorIsReadAndPassedInsideTheAccountStore	RETAIN_NOT_AUTOMATIC	5.8	2FA wire on the real transport (TOTP, recovery, passkey JSON, proved cookie in the same store). Server enforces the second factor; the client cannot make a signed-in snapshot without the session read, so no bypass. Visible when signing in with 2FA.
 AvibeTests	MobileAuthTransportIntegrationTests	testTheTransportsWebViewIsNoOtherDocumentOfAnInstance	RETAIN_NOT_AUTOMATIC	0.0	Functional direction only: the hidden auth WebView must not count as another instance document, else direct hand-overs are refused (fallback to public; slower). No boundary asserted.
+AvibeTests	MobileAuthTransportIntegrationTests	testVerifyOTPReportsAccountCreatedOnlyWhenUserTimestampsIndicateANewAccount	RETAIN_NOT_AUTOMATIC	6.0	OTP verify accountCreated timestamp window on real transport. Functional hint for empty-list copy; no credential or session boundary.
 AvibeTests	MobileOnboardingTests	testABackgroundSweepRemovesNothingOnceANewerTransitionRecordsARetainedView	BOUNDARY_CONFIRMED	3.5	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testAFailedSessionCheckKeepsTheAccountItsDataAndPush	BOUNDARY_CONFIRMED	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testALateCleanupKeepsTheNewerAccountsPushRecord	BOUNDARY_CONFIRMED	0.1	sign-in / account / store-removal boundary
@@ -279,6 +280,7 @@ AvibeTests	MobileOnboardingTests	testAuthenticatedAccountWaitsWhenScheduleOwnerC
 AvibeTests	MobileOnboardingTests	testAvibePagesStayOnTheControlPlaneAndOnlyDeletionFinishesAtDone	BOUNDARY_CONFIRMED	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testBridgeRequestDescriptionsNameParametersWithoutValues	BOUNDARY_CONFIRMED	0.1	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	MobileOnboardingTests	testBundledOriginAndResourcePathStayClosed	BOUNDARY_CONFIRMED	0.0	Opus read: boundary (see opus-classification-read.md (A))
+AvibeTests	MobileOnboardingTests	testBundledPageReceivesNewAccountHintAfterEmailCodeSignIn	RETAIN_NOT_AUTOMATIC	2.5	Bundled bridge relays new_account hint for email-code sign-in. Functional empty-state hint; coordinator generation lifecycle held by BOUNDARY_CONFIRMED coordinator test.
 AvibeTests	MobileOnboardingTests	testBundledPageSendsACompletedAuthenticatorCodeThroughTheBridge	MAIN_PATH	2.7	read
 AvibeTests	MobileOnboardingTests	testBundledPageSignsInWithThePasswordThroughTheBridge	MAIN_PATH	3.1	read
 AvibeTests	MobileOnboardingTests	testColdLaunchSecondFactorKeepsTheSelectionForTheSameAccount	BOUNDARY_CONFIRMED	0.1	sign-in / account / store-removal boundary
@@ -287,6 +289,7 @@ AvibeTests	MobileOnboardingTests	testColdStartDifferentAccountDetachesThePersist
 AvibeTests	MobileOnboardingTests	testColdStartStaleSelectionUsesAuthenticatedAccountOwnerFence	BOUNDARY_CONFIRMED	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testDetachFailureStillCompletesLogoutAfterImmediateRevocation	BOUNDARY_CONFIRMED	0.1	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	MobileOnboardingTests	testEachAccountPushRevokeNamesItsReason	BOUNDARY_CONFIRMED	0.1	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testEmailCodeSignInSetsNewAccountHintOnlyForNewAccountsAndRetiresOnTransitions	BOUNDARY_CONFIRMED	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testEnableNotificationsAfterSignOutAndSignInInSameSessionSucceeds	BOUNDARY_CONFIRMED	0.9	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testExplicitLogoutDetachesEvenWithoutSnapshotOrSelection	BOUNDARY_CONFIRMED	0.0	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	MobileOnboardingTests	testExternalURLAllowlistAddsOnlyTheAccountSecurityAndDownloadPages	BOUNDARY_CONFIRMED	0.2	sign-in / account / store-removal boundary

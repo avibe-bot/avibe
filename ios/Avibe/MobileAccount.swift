@@ -74,6 +74,14 @@ enum MobileWeakPasswordReason: String, Equatable {
     case pwned
 }
 
+/// What an email-code verification settled: the session read after it, and
+/// whether Supabase's response indicated this sign-in created the account.
+/// Missing or unparseable timestamps yield `false`.
+struct MobileOTPVerificationDiscovery: Equatable {
+    let discovery: MobileSessionDiscovery
+    let accountCreated: Bool
+}
+
 /// What a password sign-in found. `weakPasswordReasons` is `nil` unless
 /// Supabase reported `weak_password`.
 struct MobilePasswordSignInDiscovery: Equatable {
@@ -564,7 +572,7 @@ enum PushRevokeReason: String, CaseIterable {
 @MainActor
 protocol MobileAuthTransporting: AnyObject {
     func requestOTP(email: String) async throws -> Int
-    func verifyOTP(email: String, code: String) async throws -> MobileSessionDiscovery
+    func verifyOTP(email: String, code: String) async throws -> MobileOTPVerificationDiscovery
     /// Supabase's password grant, then the same callback and session read as
     /// `verifyOTP`. The password is sent only to the grant; it is never
     /// returned, logged, or kept. Throws `signedOut` for the session's `401`.
@@ -724,9 +732,9 @@ final class MobileSessionCoordinator {
     private let passkeyAuthenticator: MobilePasskeyAuthenticating
     private let webAuthenticator: MobileWebAuthenticating
     private let appleAuthorizer: MobileAppleAuthorizing
-    /// The account generation whose provider sign-in the backend attested created the account.
+    /// The account generation whose sign-in created the account (provider exchange or email code).
     /// Memory only: any account transition moves the generation on, which retires it.
-    private var providerCreatedGeneration: Int?
+    private var accountCreatedGeneration: Int?
     private let onOpenRuntime: (MobileRuntimeContext) -> Void
     private let onPrepareAccountTransition: () -> [
         WebsiteDataStoreReleaseBarrier
@@ -1076,18 +1084,21 @@ final class MobileSessionCoordinator {
                 clearSelection: true
             )
             do {
-                let discovery = try await self.requireTransport().verifyOTP(
+                let verification = try await self.requireTransport().verifyOTP(
                     email: normalizedEmail,
                     code: code
                 )
                 try self.requireCurrentGeneration(loginGeneration)
                 try await self.settleKeptPush(
-                    for: discovery, generation: loginGeneration
+                    for: verification.discovery, generation: loginGeneration
                 )
                 self.clearStoredSelection()
                 self.signedOutStoreIsFresh = false
                 self.secondFactorEmail = normalizedEmail
-                return try self.state(for: discovery)
+                if verification.accountCreated, case .signedIn = verification.discovery {
+                    self.accountCreatedGeneration = loginGeneration
+                }
+                return try self.state(for: verification.discovery)
             } catch {
                 if self.generation == loginGeneration {
                     try await self.replaceWithFreshSignedOutStore(generation: loginGeneration)
@@ -1164,10 +1175,10 @@ final class MobileSessionCoordinator {
         await signInMethods(within: seconds)?.providers
     }
 
-    /// Whether the signed-in account was created by this generation's provider sign-in, as the
-    /// backend attested. A hint for the empty state only: it decides nothing.
+    /// Whether the signed-in account was created by this generation's sign-in (provider exchange
+    /// or email code). A hint for the empty state only: it decides nothing.
     var accountWasJustCreated: Bool {
-        providerCreatedGeneration == generation && snapshot != nil
+        accountCreatedGeneration == generation && snapshot != nil
     }
 
     /// Google or GitHub in the system sign-in window, or Sign in with Apple's sheet, then the
@@ -1238,7 +1249,7 @@ final class MobileSessionCoordinator {
                 self.clearStoredSelection()
                 self.secondFactorEmail = nil
                 if exchange.accountCreated {
-                    self.providerCreatedGeneration = loginGeneration
+                    self.accountCreatedGeneration = loginGeneration
                 }
                 return try self.state(for: exchange.discovery)
             } catch {
@@ -1314,6 +1325,8 @@ final class MobileSessionCoordinator {
                 self.clearStoredSelection()
                 self.signedOutStoreIsFresh = false
                 self.secondFactorEmail = normalizedEmail
+                // Password sign-in only authenticates an existing account; it
+                // never sets `accountCreatedGeneration`.
                 return MobilePasswordSignInResult(
                     state: try self.state(for: result.discovery),
                     weakPasswordReasons: result.weakPasswordReasons
@@ -1791,6 +1804,9 @@ final class MobileSessionCoordinator {
             try requireCurrentGeneration(requestGeneration)
             try await settleKeptPush(for: discovery, generation: requestGeneration)
             signedOutStoreIsFresh = false
+            // Completing a second factor never creates an account; do not
+            // carry a new-account hint across it.
+            accountCreatedGeneration = nil
             return try state(for: discovery)
         } catch let error as MobileAccountError
             where error.code == MobileAccountError.signedOut.code
