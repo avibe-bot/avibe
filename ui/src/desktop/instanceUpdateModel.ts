@@ -69,7 +69,11 @@ export function instanceSection(update: InstanceUpdateState, now: number): Insta
   if (!reachable && !followed && !reported && !managedOutageTimedOut && sending !== 'install') return { ...none, model: null };
 
   const can = update.can_manage;
-  const takes = (action: 'prereleases' | 'auto_update' | 'install' | 'check') => !managed || (snapshot.host_actions?.includes(action) ?? false);
+  const takes = (action: 'prereleases' | 'auto_update' | 'install' | 'check') => (
+    managed
+      ? (snapshot.host_actions?.includes(action) ?? false)
+      : (snapshot.host_actions ? snapshot.host_actions.includes(action) : true)
+  );
   const model = managed
     // An account that cannot manage the host is shown no switches, as on a standalone Runtime.
     ? modelFromDesktopRelay(can ? snapshot : { ...snapshot, prereleases: null, auto_update: null }, {
@@ -103,7 +107,7 @@ export function instanceSection(update: InstanceUpdateState, now: number): Insta
   return {
     model,
     target: offered,
-    canUpdate: free && takes('install') && offered !== null,
+    canUpdate: free && takes('install') && !snapshot.self_update_block && offered !== null,
     canSet: { prereleases: free && takes('prereleases'), autoUpdate: free && takes('auto_update') },
     canCheck: update.status === 'ready' && free && takes('check'),
     busy,

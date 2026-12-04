@@ -28,7 +28,7 @@ import { useInstanceAuthorization } from '../context/InstanceAuthorizationContex
 import type { PanelModels, UpdatePanelActions } from './update/UpdatePanel';
 import { lazyPage } from '../lib/lazyPage';
 import type { UpdatePanelModel } from './update/updatePanelModel';
-import { installRunning, keepCheckedOffer, normalizeVersion, remoteRequestSettled } from './update/versions';
+import { installRunning, keepCheckedOffer, normalizeVersion, remoteRequestSettled, selfUpdateBlockFromUpgradeResult } from './update/versions';
 import { useAcceptedInstall } from './update/useAcceptedInstall';
 import {
   REFRESH_MIN_INTERVAL_MS,
@@ -207,6 +207,7 @@ export const VersionBadge: React.FC<{
       setRemoteDisconnected(false);
     }
     setUpgradeResult((previous) => {
+      if (info.self_update_block) return null;
       if (!previous || !('upgrade_result' in previous)) return previous;
       const local = previous.upgrade_result;
       if (local?.state !== 'installed_restart_blocked') return previous;
@@ -557,6 +558,18 @@ export const VersionBadge: React.FC<{
       try {
         // Exactly the version on screen: the Runtime refuses one that is not a newer published release.
         const result = await api.doUpgrade({ ...options, targetVersion: target });
+        const refusalBlock = !('error' in result) ? selfUpdateBlockFromUpgradeResult(result) : null;
+        if (refusalBlock) {
+          setUpgradeResult(null);
+          setVersionInfo((previous) => previous && ({
+            ...previous,
+            self_update_block: refusalBlock,
+            ...(Array.isArray(previous.host_actions)
+              ? { host_actions: previous.host_actions.filter((action) => action !== 'install') }
+              : {}),
+          }));
+          return;
+        }
         setUpgradeResult(result);
         if (result.ok && result.restarting) {
           setRestarting(true);
@@ -855,6 +868,7 @@ export const VersionBadge: React.FC<{
             ok: upgradeResult.ok,
             target: upgradeTarget,
             outcome: 'upgrade_result' in upgradeResult ? upgradeResult.upgrade_result ?? null : null,
+            selfUpdateBlock: !('error' in upgradeResult) ? selfUpdateBlockFromUpgradeResult(upgradeResult) : null,
           },
           prereleases: versionInfo && capabilities.can_manage_instance && !isSourceBuild ? prereleases : null,
           autoUpdate: versionInfo && capabilities.can_manage_instance && !isSourceBuild ? autoUpdate : null,
@@ -920,7 +934,11 @@ export const VersionBadge: React.FC<{
     // A standalone Runtime checks live and keeps both settings in its own config.
     panelActions.check = { run: refresh, disabled: checkDisabled };
     if (manager && !isSourceBuild) {
-      panelActions.update = { run: () => void handleUpgrade(), disabled: upgrading || followingInstall };
+      const installBlocked = Boolean(versionInfo?.self_update_block)
+        || (Array.isArray(versionInfo?.host_actions) && !versionInfo.host_actions.includes('install'));
+      if (!installBlocked) {
+        panelActions.update = { run: () => void handleUpgrade(), disabled: upgrading || followingInstall };
+      }
       if (statusContext) {
         panelActions.restart = { run: () => void handleRestart(), disabled: restarting || upgrading || followingInstall };
       }

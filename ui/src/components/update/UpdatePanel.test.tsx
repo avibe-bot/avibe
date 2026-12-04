@@ -10,6 +10,9 @@ import en from '../../i18n/en.json';
 import zh from '../../i18n/zh.json';
 import { UpdatePanel, UpdateSubjectsPanel, type UpdateSubjectSection } from './UpdatePanel';
 import { modelFromDesktopState, modelFromRuntime } from './updatePanelModel';
+import type { UpdateSnapshot } from './types';
+// Copied from tests/fixtures/windows_pip_self_update.json on backend PR #4894.
+import windowsPipFixture from './__fixtures__/windows_pip_self_update.json';
 
 const i18n = createInstance();
 await i18n.init({ lng: 'en', resources: { en: { translation: en }, zh: { translation: zh } } });
@@ -237,6 +240,59 @@ it('renders cutover-hold in en and zh for named process, unnamed, and record_con
     expect(zhAlert.textContent).toContain(zh.update.status.cutoverHoldNamedTitle);
     expect(zhAlert.textContent).toContain(zh.update.status.cutoverHoldNamedDetail);
     expect(zhAlert.textContent).toContain('python main.py (PID 4242)');
+    expect(screen.queryByRole('button', { name: zh.update.action.update })).toBeNull();
+  } finally {
+    await i18n.changeLanguage('en');
+    cleanup();
+  }
+});
+
+it('renders self_update_block from the backend fixture as selectable plain text with no Update button in en and zh', async () => {
+  const snapshot = windowsPipFixture.snapshot as UpdateSnapshot;
+  const update = vi.fn();
+  const restart = vi.fn();
+
+  render(<I18nextProvider i18n={i18n}>
+    <UpdatePanel
+      model={modelFromRuntime(snapshot, idle)}
+      actions={{ update: { run: update }, restart: { run: restart }, check: { run: () => {} } }}
+    />
+  </I18nextProvider>);
+  const note = screen.getByRole('status');
+  const messageEl = within(note).getByText(snapshot.self_update_block!.message);
+  expect(messageEl.className).toContain('select-text');
+  expect(screen.getByText('3.2.12')).toBeTruthy();
+  expect(screen.getByText('3.2.13')).toBeTruthy();
+  expect(screen.queryByRole('button', { name: en.update.action.update })).toBeNull();
+  expect(screen.queryByRole('button', { name: en.update.action.retry })).toBeNull();
+  expect(screen.queryByRole('button', { name: en.common.restart })).toBeNull();
+  cleanup();
+
+  // Remote standalone Windows pip instance in the two-subject desktop panel: shows the message, no Update button.
+  const { alex, thisApp } = mount(
+    { model: modelFromRuntime(snapshot, idle), actions: { update: { run: update } } },
+    { model: app('available'), actions: { update: { run: () => {} } } },
+  );
+  expect(alex.getByText(snapshot.self_update_block!.message)).toBeTruthy();
+  expect(alex.queryByRole('button', { name: /Update/ })).toBeNull();
+  expect(thisApp.getByRole('button', { name: 'Update this app' })).toBeTruthy();
+  cleanup();
+
+  // Chinese localized message from the backend renders verbatim with no Update button.
+  const zhMessage = '这个 Avibe 是用 pip 安装的，在 Windows 上无法自己更新。运行一次安装命令即可更新，数据和设置都会保留：irm https://avibe.bot/install.ps1 | iex';
+  await i18n.changeLanguage('zh');
+  try {
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel
+        model={modelFromRuntime({
+          ...snapshot,
+          self_update_block: { code: 'windows_pip_install', message: zhMessage },
+        }, idle)}
+        actions={{ update: { run: update } }}
+      />
+    </I18nextProvider>);
+    const zhNote = screen.getByRole('status');
+    expect(within(zhNote).getByText(zhMessage).className).toContain('select-text');
     expect(screen.queryByRole('button', { name: zh.update.action.update })).toBeNull();
   } finally {
     await i18n.changeLanguage('en');

@@ -160,3 +160,54 @@ export function RestartBlockedFrame({
     </div>
   );
 }
+
+/** Standalone Runtime blocked from self-updating (for example, Windows pip install): plain selectable message, no Update button. */
+export function SelfUpdateBlockedFrame({
+  info,
+  zhMessage,
+  checkedAt,
+  phone = false,
+}: {
+  info: VersionInfo;
+  zhMessage: string;
+  checkedAt: string;
+  phone?: boolean;
+}) {
+  const { i18n } = useTranslation();
+  const block = info.self_update_block;
+  const localizedInfo: VersionInfo = block && !i18n.language.startsWith('en')
+    ? { ...info, self_update_block: { ...block, message: zhMessage } }
+    : info;
+  const model = modelFromRuntime(localizedInfo, {
+    checking: false,
+    installing: false,
+    restarting: false,
+    result: null,
+    prereleases: localizedInfo.prereleases ?? false,
+    autoUpdate: localizedInfo.auto_update ?? true,
+    checkedAt,
+  });
+  const actions: UpdatePanelActions = {
+    check: { run: () => {} },
+    setPrereleases: () => {},
+    setAutoUpdate: () => {},
+    close: () => {},
+  };
+  if (phone) {
+    return (
+      <div className="relative h-full bg-background">
+        <div className="absolute inset-0 bg-foreground/10" aria-hidden="true" />
+        <div className="absolute inset-x-3 top-[calc(4.5rem+env(safe-area-inset-top))] overflow-hidden rounded-xl border border-edge bg-popover shadow-elevation-2">
+          <UpdatePanel model={model} actions={actions} />
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="flex h-full items-start justify-center bg-background p-6 text-foreground">
+      <Popover>
+        <UpdatePanel model={model} actions={actions} />
+      </Popover>
+    </div>
+  );
+}

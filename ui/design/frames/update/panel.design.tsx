@@ -6,10 +6,12 @@
 // model comes from that surface's own source through the shipped mapping.
 import type { DesktopRemoteUpdateRequest, VersionInfo } from '@/context/ApiContext';
 import type { DesktopUpdateState } from '@/lib/desktopShell';
+// Copied from tests/fixtures/windows_pip_self_update.json on backend PR #4894.
+import windowsPipFixture from '@/components/update/__fixtures__/windows_pip_self_update.json';
 
 import { frames, type FrameSpec } from '../../frame';
 import { IPHONE_17_PRO } from '../../shell/fixtures';
-import { Phone, RestartBlockedFrame, Surfaces, TrustedView, type SurfaceState } from './surfaces';
+import { Phone, RestartBlockedFrame, SelfUpdateBlockedFrame, Surfaces, TrustedView, type SurfaceState } from './surfaces';
 
 // The design clock reads 2026-11-01 08:00Z, so this check was eight minutes ago.
 const CHECKED_AT = '2026-11-01T07:52:00Z';
@@ -192,6 +194,23 @@ const designFrames = frames([...states.flatMap((state): FrameSpec[] => [
           running_version: '3.2.10',
         },
       }}
+    />
+  ),
+})), ...([
+  { name: 'windows-pip-self-update', title: '更新面板 · Windows pip 安装无法自更新 · 桌面', width: 384, height: 480, phone: false },
+  { name: 'windows-pip-self-update-phone', title: '更新面板 · Windows pip 安装无法自更新 · 手机', width: IPHONE_17_PRO.width, height: 800, phone: true },
+] as const).map((variant): FrameSpec => ({
+  name: variant.name,
+  title: variant.title,
+  width: variant.width,
+  height: variant.height,
+  status: 'shipped',
+  render: () => (
+    <SelfUpdateBlockedFrame
+      checkedAt={CHECKED_AT}
+      phone={variant.phone}
+      info={windowsPipFixture.snapshot as VersionInfo}
+      zhMessage="这个 Avibe 是用 pip 安装的，在 Windows 上无法自己更新。运行一次安装命令即可更新，数据和设置都会保留：irm https://avibe.bot/install.ps1 | iex"
     />
   ),
 }))]);

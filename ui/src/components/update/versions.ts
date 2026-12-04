@@ -1,4 +1,4 @@
-import type { DesktopRemoteUpdateRequest, UpdateSnapshot } from './types';
+import type { DesktopRemoteUpdateRequest, SelfUpdateBlock, UpdateSnapshot } from './types';
 
 // Version helpers every update surface shares. The desktop app stamps SemVer
 // (`3.1.2-rc.3`) and the Runtime reports PEP 440 (`3.1.2rc3`); surfaces show
@@ -101,4 +101,16 @@ export function installRunning(info: UpdateSnapshot | null | undefined): boolean
   if (info.install) return true;
   // Every phase before the request settles, the host's check and its wait for someone there included.
   return Boolean(info.remote_request && !remoteRequestSettled(info.remote_request, info.current));
+}
+
+const SELF_UPDATE_BLOCK_CODES = new Set(['windows_pip_install']);
+
+/** Extract a self-update block from a `POST /api/upgrade` refusal payload. */
+export function selfUpdateBlockFromUpgradeResult(
+  result: { ok: boolean; code?: string; message?: string } | null | undefined,
+): SelfUpdateBlock | null {
+  if (!result || result.ok) return null;
+  if (typeof result.code !== 'string' || !SELF_UPDATE_BLOCK_CODES.has(result.code)) return null;
+  if (typeof result.message !== 'string' || !result.message.trim()) return null;
+  return { code: result.code, message: result.message.trim() };
 }

@@ -57,7 +57,7 @@ const TONE_CLASS: Record<Tone, string> = {
   neutral: 'border-edge bg-muted/30 text-muted shadow-elevation-0',
 };
 
-type Copy = { tone: Tone; title: string; detail?: string; mono?: string; spin?: boolean; offer?: boolean };
+type Copy = { tone: Tone; title: string; detail?: string; mono?: string; spin?: boolean; offer?: boolean; plain?: boolean };
 
 /** One of the two things a two-section panel updates, and the other one's name. */
 type Named = { kind: 'instance' | 'app'; name: string; other: string };
@@ -135,6 +135,9 @@ function useStatusCopy(status: UpdatePanelStatus | null, subject: UpdateSubject,
         detail: t('update.status.cutoverHoldDetail'),
       };
     }
+    case 'self-update-blocked':
+      // ui/design: update/panel/windows-pip-self-update
+      return { tone: 'neutral', title: status.message, plain: true };
     case 'verifying':
       return { tone: 'info', spin: true, title: t('update.status.verifying') };
     case 'updated':
@@ -232,7 +235,7 @@ function StatusNote({ status, copy }: { status: UpdatePanelStatus | null; copy: 
               : copy.tone === 'neutral' ? <Info size={16} className="mt-0.5 shrink-0" />
                 : <AlertCircle size={16} className="mt-0.5 shrink-0" />}
         <div className="min-w-0 space-y-0.5">
-          <p className="font-medium">{copy.title}</p>
+          <p className={copy.plain ? 'select-text break-words font-normal leading-5 text-foreground' : 'font-medium'}>{copy.title}</p>
           {copy.detail && <p className="text-xs opacity-90">{copy.detail}</p>}
           {copy.mono && <p className="break-all font-mono text-xs opacity-90">{copy.mono}</p>}
         </div>

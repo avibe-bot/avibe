@@ -11,6 +11,8 @@ import { VersionBadge } from './VersionBadge';
 import { StatusContext } from '../context/StatusContext';
 import { DESKTOP_CLIENT_STATE_EVENT } from '../desktop/bridge';
 import clientStates from '../desktop/__fixtures__/instance-client-v1/states.json';
+// Copied from tests/fixtures/windows_pip_self_update.json on backend PR #4894.
+import windowsPipFixture from './update/__fixtures__/windows_pip_self_update.json';
 import type { DesktopRemoteUpdateResult, UpdateControlResult, VersionInfo, UpgradeResult } from '../context/ApiContext';
 import {
   DESKTOP_OPEN_UPDATES_EVENT,
@@ -1624,5 +1626,72 @@ describe('host-started desktop update discovery and follow', () => {
     fireEvent.click(screen.getByRole('button', { name: i18n.t('common.restart') }));
     expect(await screen.findByText(i18n.t('settings.restartRefused'))).toBeTruthy();
     expect(screen.getByText(i18n.t('update.status.restartBlocked'))).toBeTruthy();
+  });
+});
+
+describe('Windows pip self-update block contract', () => {
+  const blockedSnapshot = windowsPipFixture.snapshot as VersionInfo;
+  const refusalResponse = windowsPipFixture.refusal as UpgradeResult;
+  const staleOffer: VersionInfo = {
+    current: '3.2.12',
+    latest: '3.2.13',
+    has_update: true,
+    error: null,
+    build: { kind: 'package' },
+    install: null,
+    prereleases: false,
+    auto_update: true,
+    host_actions: ['check', 'prereleases', 'auto_update', 'install'],
+  };
+
+  it('shows the backend message as selectable plain text with no Update button on initial read', async () => {
+    api.getVersion.mockResolvedValueOnce(blockedSnapshot);
+    render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+
+    fireEvent.click(await screen.findByTitle('v3.2.12'));
+    const messageEl = await screen.findByText(blockedSnapshot.self_update_block!.message);
+    expect(messageEl.className).toContain('select-text');
+    expect(screen.getByText('3.2.13')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: i18n.t('update.action.update') })).toBeNull();
+    expect(screen.queryByRole('button', { name: i18n.t('update.action.retry') })).toBeNull();
+    expect(api.doUpgrade).not.toHaveBeenCalled();
+  });
+
+  it('removes Update and shows the message when a refresh returns self_update_block over a stale offer', async () => {
+    api.getVersion.mockResolvedValueOnce(staleOffer);
+    api.requestUpdateControl.mockResolvedValueOnce({ ok: true, snapshot: staleOffer });
+    render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+
+    fireEvent.click(await screen.findByTitle('v3.2.12'));
+    expect(await screen.findByRole('button', { name: i18n.t('update.action.update') })).toBeTruthy();
+
+    // First explicit check populates checkedOffer with a stale offer; a later refresh brings self_update_block.
+    fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.check') }));
+    expect(await screen.findByRole('button', { name: i18n.t('update.action.update') })).toBeTruthy();
+
+    api.requestUpdateControl.mockResolvedValueOnce({ ok: true, snapshot: blockedSnapshot });
+    fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.check') }));
+
+    const messageEl = await screen.findByText(blockedSnapshot.self_update_block!.message);
+    expect(messageEl.className).toContain('select-text');
+    expect(screen.queryByRole('button', { name: i18n.t('update.action.update') })).toBeNull();
+    expect(screen.queryByRole('button', { name: i18n.t('update.action.retry') })).toBeNull();
+    expect(api.doUpgrade).not.toHaveBeenCalled();
+  });
+
+  it('replaces Update with the refusal message and no Retry button when an old page clicks Update', async () => {
+    api.getVersion.mockResolvedValueOnce(staleOffer);
+    api.doUpgrade.mockResolvedValueOnce(refusalResponse);
+    render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+
+    fireEvent.click(await screen.findByTitle('v3.2.12'));
+    fireEvent.click(await screen.findByRole('button', { name: i18n.t('update.action.update') }));
+
+    expect(api.doUpgrade).toHaveBeenCalledOnce();
+    const messageEl = await screen.findByText(windowsPipFixture.refusal.message);
+    expect(messageEl.className).toContain('select-text');
+    expect(screen.queryByText(i18n.t('update.failure.install.title'))).toBeNull();
+    expect(screen.queryByRole('button', { name: i18n.t('update.action.update') })).toBeNull();
+    expect(screen.queryByRole('button', { name: i18n.t('update.action.retry') })).toBeNull();
   });
 });

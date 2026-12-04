@@ -3,7 +3,7 @@
 // desktop-managed host), and a standalone Runtime's package check all map onto
 // this one model, so the same computer reads the same on every surface.
 import type { DesktopUpdateState } from '../../lib/desktopShell';
-import type { UpdateHold, UpdateSnapshot as VersionInfo, UpgradeOutcome } from './types';
+import type { SelfUpdateBlock, UpdateHold, UpdateSnapshot as VersionInfo, UpgradeOutcome } from './types';
 import { isPrereleaseVersion, normalizeVersion, releasePrecedes, remoteRequestSettled } from './versions';
 
 export { remoteRequestSettled };
@@ -33,6 +33,7 @@ export type UpdatePanelStatus =
   | { kind: 'restarting' }
   | { kind: 'restart-blocked' }
   | { kind: 'cutover-hold'; reason: string; pid?: number; label?: string }
+  | { kind: 'self-update-blocked'; code: string; message: string }
   | { kind: 'verifying' }
   | { kind: 'updated'; version: string | null; restarting?: boolean }
   | { kind: 'update-failed'; reason?: UpdateFailure; retry?: boolean };
@@ -54,6 +55,12 @@ export type UpdatePanelModel = {
 
 
 const RECORD_CONFLICT_REASONS = new Set(['record_conflict', 'partial_cut_record_conflict']);
+
+function selfUpdateBlockStatus(block?: SelfUpdateBlock | null): UpdatePanelStatus | null {
+  if (!block || typeof block.message !== 'string' || !block.message.trim()) return null;
+  const code = typeof block.code === 'string' && block.code.trim() ? block.code.trim() : 'self_update_blocked';
+  return { kind: 'self-update-blocked', code, message: block.message.trim() };
+}
 
 function cutoverHoldStatus(hold?: UpdateHold | null): UpdatePanelStatus | null {
   if (!hold || typeof hold.reason !== 'string' || !hold.reason.trim()) return null;
@@ -272,7 +279,7 @@ export function modelFromRuntime(info: VersionInfo, {
   checking: boolean;
   installing: boolean;
   restarting: boolean;
-  result: { ok: boolean; target: string | null; outcome?: UpgradeOutcome | null } | null;
+  result: { ok: boolean; target: string | null; outcome?: UpgradeOutcome | null; selfUpdateBlock?: SelfUpdateBlock | null } | null;
   prereleases: boolean | null;
   autoUpdate?: boolean | null;
   checkedAt: string | null;
@@ -293,6 +300,7 @@ export function modelFromRuntime(info: VersionInfo, {
   const outcome = serverOutcome?.state === 'installed_and_running'
     ? serverOutcome
     : (localBlockedSuperseded ? null : localOutcome) ?? serverOutcome;
+  const blockStatus = selfUpdateBlockStatus(info.self_update_block ?? activeResult?.selfUpdateBlock ?? null);
   const holdStatus = cutoverHoldStatus(
     info.update_hold
       ?? (outcome?.state === 'update_held_by_cutover'
@@ -306,6 +314,7 @@ export function modelFromRuntime(info: VersionInfo, {
     : installing ? { kind: 'installing' }
       : reported?.phase === 'restarting' ? { kind: 'updated', version: reportedTarget, restarting: true }
       : reported ? { kind: 'installing' }
+      : blockStatus && !checking ? blockStatus
       : holdStatus
       ?? (outcome?.state === 'installed_restart_blocked' ? { kind: 'restart-blocked' }
       : outcome?.state === 'install_failed' || (activeResult && !activeResult.ok) ? { kind: 'update-failed', reason: 'install', retry: true }
