@@ -9,6 +9,8 @@ import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationCon
 import { DENIED_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 import i18n from '../../i18n';
 import { DevicesApiError, LostAnswer, devicesApi, type ClaimForm } from './api';
+// Copied from tests/fixtures/device_storage/answers.json at c469c8415284db2141e7ff06995c4f6a39940995 on fix/device-storage-service-first.
+import deviceStorageAnswers from './__fixtures__/device_storage_answers.json';
 import { awayOnClaim, readClaimMarker, writeClaimMarker } from './claimFlow';
 import { DevicesPage } from './DevicesPage';
 import { DevicesPageView } from './DevicesPageView';
@@ -444,15 +446,15 @@ describe('DevicesPage · devices', () => {
     mount();
 
     fireEvent.click(await screen.findByText('iPhone'));
-    fireEvent.click(await screen.findByRole('button', { name: '清空健康数据' }));
+    fireEvent.click(await screen.findByRole('button', { name: '清空设备数据' }));
     expect(clear).not.toHaveBeenCalled();
-    expect(screen.getByText(said('这台 Avibe 上的健康数据会全部删除，所有手机也会断开健康连接。删除后不能恢复。'))).toBeTruthy();
+    expect(screen.getByText(said('这个 Avibe 上的所有设备数据都会删除，已连接的手机也会断开，需要重新连接。删除后不能恢复。'))).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: '清空' }));
     await waitFor(() => expect(clear).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(toasts.show).toHaveBeenCalledExactlyOnceWith('已清空健康数据', 'success'));
+    await waitFor(() => expect(toasts.show).toHaveBeenCalledExactlyOnceWith('已清空设备数据', 'success'));
     // Back on the device detail: Health shows off with no history and no Clear action.
-    await waitFor(() => expect(screen.queryByRole('button', { name: '清空健康数据' })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole('button', { name: '清空设备数据' })).toBeNull());
     expect(screen.getByText(said('没有连接。要用的话，在 iPhone 的 Avibe App 里连接健康。'))).toBeTruthy();
   });
 
@@ -466,11 +468,11 @@ describe('DevicesPage · devices', () => {
     const clear = vi.spyOn(devicesApi, 'clearHealth').mockImplementation(async () => { cleared = true; });
     mount();
 
-    fireEvent.click(await screen.findByRole('button', { name: '清空健康数据' }));
+    fireEvent.click(await screen.findByRole('button', { name: '清空设备数据' }));
     fireEvent.click(await screen.findByRole('button', { name: '清空' }));
     await waitFor(() => expect(clear).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(toasts.show).toHaveBeenCalledExactlyOnceWith('已清空健康数据', 'success'));
-    await waitFor(() => expect(screen.queryByRole('button', { name: '清空健康数据' })).toBeNull());
+    await waitFor(() => expect(toasts.show).toHaveBeenCalledExactlyOnceWith('已清空设备数据', 'success'));
+    await waitFor(() => expect(screen.queryByRole('button', { name: '清空设备数据' })).toBeNull());
   });
 
   it.each(['member', 'guest'] as const)('offers Clear Health data to a signed-in %s when healthHistory is reported, and clears after confirmation', async (who) => {
@@ -482,14 +484,14 @@ describe('DevicesPage · devices', () => {
     const clear = vi.spyOn(devicesApi, 'clearHealth').mockImplementation(async () => { cleared = true; });
     mount('/settings/remote-access', who);
 
-    fireEvent.click(await screen.findByRole('button', { name: '清空健康数据' }));
+    fireEvent.click(await screen.findByRole('button', { name: '清空设备数据' }));
     expect(clear).not.toHaveBeenCalled();
-    expect(screen.getByText(said('这台 Avibe 上的健康数据会全部删除，所有手机也会断开健康连接。删除后不能恢复。'))).toBeTruthy();
+    expect(screen.getByText(said('这个 Avibe 上的所有设备数据都会删除，已连接的手机也会断开，需要重新连接。删除后不能恢复。'))).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: '清空' }));
     await waitFor(() => expect(clear).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(toasts.show).toHaveBeenCalledExactlyOnceWith('已清空健康数据', 'success'));
-    await waitFor(() => expect(screen.queryByRole('button', { name: '清空健康数据' })).toBeNull());
+    await waitFor(() => expect(toasts.show).toHaveBeenCalledExactlyOnceWith('已清空设备数据', 'success'));
+    await waitFor(() => expect(screen.queryByRole('button', { name: '清空设备数据' })).toBeNull());
   });
 
   it('offers Clear Health data to a member in device detail and UnlinkedHealthPanel when healthHistory is reported (including null)', async () => {
@@ -500,7 +502,7 @@ describe('DevicesPage · devices', () => {
     vi.spyOn(devicesApi, 'devices').mockResolvedValue(snapshot([iphone], { healthHistory: null }));
     const detailView = mount('/settings/remote-access', 'member');
     fireEvent.click(await screen.findByText('iPhone'));
-    fireEvent.click(await screen.findByRole('button', { name: '清空健康数据' }));
+    fireEvent.click(await screen.findByRole('button', { name: '清空设备数据' }));
     fireEvent.click(screen.getByRole('button', { name: '清空' }));
     await waitFor(() => expect(clear).toHaveBeenCalledTimes(1));
     detailView.unmount();
@@ -510,7 +512,7 @@ describe('DevicesPage · devices', () => {
       snapshot([chrome], { healthHistory: null, unlinkedHealth: [{ id: 'pairing-9', device: 'iPhone 13', data: ['sleep'] }] }),
     );
     const unlinkedView = mount('/settings/remote-access', 'member');
-    fireEvent.click(await screen.findByRole('button', { name: '清空健康数据' }));
+    fireEvent.click(await screen.findByRole('button', { name: '清空设备数据' }));
     fireEvent.click(screen.getByRole('button', { name: '清空' }));
     await waitFor(() => expect(clear).toHaveBeenCalledTimes(2));
     unlinkedView.unmount();
@@ -519,7 +521,7 @@ describe('DevicesPage · devices', () => {
     vi.spyOn(devicesApi, 'devices').mockResolvedValue(snapshot([chrome], { healthHistory: null }));
     mount('/settings/remote-access', 'member');
     await screen.findByText('Chrome');
-    expect(screen.queryByRole('button', { name: '清空健康数据' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '清空设备数据' })).toBeNull();
   });
 
   it('hides Clear Health data in device detail and UnlinkedHealthPanel when health_history is omitted', async () => {
@@ -531,12 +533,12 @@ describe('DevicesPage · devices', () => {
     await screen.findByText('iPhone 13');
     // UnlinkedHealthPanel renders its disconnect row, but no Clear Health footer without health_history.
     expect(screen.getByRole('button', { name: '断开' })).toBeTruthy();
-    expect(screen.queryByRole('button', { name: '清空健康数据' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '清空设备数据' })).toBeNull();
 
     // Device detail with active Health also omits Clear Health when health_history is omitted.
     fireEvent.click(screen.getByText('iPhone'));
     expect(await screen.findByRole('switch', { name: '健康' })).toBeTruthy();
-    expect(screen.queryByRole('button', { name: '清空健康数据' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '清空设备数据' })).toBeNull();
   });
 
   it('cannot be cancelled or closed by Escape once a destructive confirmation is in flight', async () => {
@@ -546,7 +548,7 @@ describe('DevicesPage · devices', () => {
     vi.spyOn(devicesApi, 'clearHealth').mockImplementation(() => new Promise<void>((resolve) => { finishClear = resolve; }));
     mount();
 
-    fireEvent.click(await screen.findByRole('button', { name: '清空健康数据' }));
+    fireEvent.click(await screen.findByRole('button', { name: '清空设备数据' }));
     fireEvent.click(await screen.findByRole('button', { name: '清空' }));
 
     const dialog = screen.getByRole('dialog');
@@ -1198,7 +1200,7 @@ describe('DevicesPageView · health update required line', () => {
       '请在这台 iPhone 上更新并打开一次 Avibe，才能继续同步。',
       '步数、活动、锻炼和睡眠 · 今天 00:12 同步',
       '健康',
-      '清空健康数据',
+      '清空设备数据',
       '没有连接。要用的话，在 iPhone 的 Avibe App 里连接健康。',
     ],
     [
@@ -1206,7 +1208,7 @@ describe('DevicesPageView · health update required line', () => {
       'Update Avibe on this iPhone and open it once to keep syncing.',
       'Steps, activity, workouts, and sleep · synced today at 00:12',
       'Health',
-      'Clear Health data',
+      'Clear device data',
       'Not connected. To use it, connect Health in the Avibe App on the iPhone.',
     ],
   ] as const)('replaces the stale sync line with plain secondary copy when legacy_health_awaiting_adoption is true, and leaves omitted/false verbatim (%s)', async (
@@ -1378,5 +1380,80 @@ describe('DevicesPageView · device_channel_wait line', () => {
     expect(screen.getByText(expected)).toBeTruthy();
     expect(direct.container.textContent).not.toContain(rawLabel);
     direct.unmount();
+  });
+});
+
+describe('DevicesPage · device_storage states from backend fixture', () => {
+  it.each(['zh', 'en'] as const)('renders ready, waiting, unusable (with Clear), and reset_pending (%s)', async (lang) => {
+    await i18n.changeLanguage(lang);
+    const clearLabel = i18n.t('devices.health.clearAction');
+
+    // 1. ready: ordinary page, no storage notice, no Clear button.
+    const readySnap = devicesFromWire(deviceStorageAnswers.ready.devices_page[lang]);
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue(readySnap);
+    let view = mount();
+    await screen.findByText('Fixture host');
+    expect(screen.queryByRole('button', { name: clearLabel })).toBeNull();
+    expect(screen.queryByText(said(deviceStorageAnswers.waiting.devices_page[lang].device_storage.next))).toBeNull();
+    expect(screen.queryByText(said(deviceStorageAnswers.unusable.devices_page[lang].device_storage.next))).toBeNull();
+    view.unmount();
+
+    // 2. waiting: shows the localized sentence, no Clear action.
+    const waitingSnap = devicesFromWire(deviceStorageAnswers.waiting.devices_page[lang]);
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue(waitingSnap);
+    view = mount();
+    expect(await screen.findByText(said(deviceStorageAnswers.waiting.devices_page[lang].device_storage.next))).toBeTruthy();
+    expect(screen.queryByRole('button', { name: clearLabel })).toBeNull();
+    view.unmount();
+
+    // 3. unusable (with next): shows the localized sentence with Clear beside it, confirms, and clears.
+    toasts.show.mockClear();
+    let cleared = false;
+    vi.spyOn(devicesApi, 'devices').mockImplementation(async () => (
+      cleared ? readySnap : devicesFromWire(deviceStorageAnswers.unusable.devices_page[lang])
+    ));
+    const clear = vi.spyOn(devicesApi, 'clearHealth').mockImplementation(async () => { cleared = true; });
+    view = mount();
+    expect(await screen.findByText(said(deviceStorageAnswers.unusable.devices_page[lang].device_storage.next))).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: clearLabel }));
+    expect(clear).not.toHaveBeenCalled();
+    expect(screen.getByText(said(i18n.t('devices.confirm.healthClearBody')))).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: i18n.t('devices.confirm.healthClearAction') }));
+    await waitFor(() => expect(clear).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(toasts.show).toHaveBeenCalledExactlyOnceWith(i18n.t('devices.health.clearedToast'), 'success'));
+    await waitFor(() => expect(screen.queryByRole('button', { name: clearLabel })).toBeNull());
+    view.unmount();
+
+    // 4. reset_pending (unusable without next): no Clear sentence, no Clear action; keeps unbinding notice intact.
+    const resetSnap = devicesFromWire({
+      ...deviceStorageAnswers.reset_pending.devices_page[lang],
+      unbind: { state: 'unbinding' },
+    });
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue(resetSnap);
+    view = mount();
+    expect(await screen.findByText(i18n.t('devices.unbind.unbinding'))).toBeTruthy();
+    expect(screen.queryByText(said(deviceStorageAnswers.unusable.devices_page[lang].device_storage.next))).toBeNull();
+    expect(screen.queryByRole('button', { name: clearLabel })).toBeNull();
+    view.unmount();
+  });
+
+  it('shows the plain clear-failed line when Clear fails with a backend error and changes nothing', async () => {
+    toasts.show.mockClear();
+    await i18n.changeLanguage('zh');
+    const unusableSnap = devicesFromWire(deviceStorageAnswers.unusable.devices_page.zh);
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue(unusableSnap);
+    vi.spyOn(devicesApi, 'clearHealth').mockRejectedValueOnce(
+      new DevicesApiError(503, 'private_storage_unavailable', { error: 'private_storage_unavailable' }),
+    );
+    mount();
+
+    fireEvent.click(await screen.findByRole('button', { name: '清空设备数据' }));
+    fireEvent.click(screen.getByRole('button', { name: '清空' }));
+
+    expect(await screen.findByText(said('设备数据没有清空，原有内容未作改动。请稍后再试。'))).toBeTruthy();
+    expect(toasts.show).not.toHaveBeenCalled();
+    // Unusable sentence and Clear button remain on screen after the failed clear.
+    expect(screen.getByText(said(deviceStorageAnswers.unusable.devices_page.zh.device_storage.next))).toBeTruthy();
+    expect(screen.getByRole('button', { name: '清空设备数据' })).toBeTruthy();
   });
 });

@@ -97,7 +97,7 @@ export function DevicesPage() {
   const [add, setAdd] = useState<AddKind | undefined>();
   const [busy, setBusy] = useState(false);
   const [switching, setSwitching] = useState(false);
-  const [problem, setProblem] = useState<'functionNeedsDevice' | 'failed' | 'gone' | 'lost' | 'offFromAfar' | 'closedFromAfar' | 'restrictedFromAfar' | undefined>();
+  const [problem, setProblem] = useState<'functionNeedsDevice' | 'failed' | 'clearFailed' | 'gone' | 'lost' | 'offFromAfar' | 'closedFromAfar' | 'restrictedFromAfar' | undefined>();
   // The callback's own refusal arrives as one allowlisted word in the address, read once here.
   const [returned] = useState(() => returnRefusal(location.search));
   // A bind-again started from the connection page comes back here (the claim's return is one
@@ -444,19 +444,33 @@ export function DevicesPage() {
       return void act(async () => { await api.revokeHealth(opened.id); });
     }
     if (confirm === 'health-clear') {
-      return void act(async () => {
-        await api.clearHealth();
-        setSnapshot((current) => ({
-          ...current,
-          healthHistory: false,
-          unlinkedHealth: [],
-          devices: current.devices.map((each) => ({
-            ...each,
-            functions: each.functions.filter((fn) => fn.kind !== 'health'),
-          })),
-        }));
-        showToast(t('devices.health.clearedToast'), 'success');
-      });
+      return void (async () => {
+        setBusy(true);
+        setProblem(undefined);
+        try {
+          await api.clearHealth();
+          setSnapshot((current) => ({
+            ...current,
+            healthHistory: false,
+            unlinkedHealth: [],
+            deviceStorage: current.deviceStorage?.state === 'unusable' ? { state: 'ready' } : current.deviceStorage,
+            devices: current.devices.map((each) => ({
+              ...each,
+              functions: each.functions.filter((fn) => fn.kind !== 'health'),
+            })),
+          }));
+          showToast(t('devices.health.clearedToast'), 'success');
+        } catch (error) {
+          if (error instanceof LostAnswer) setProblem('lost');
+          else setProblem('clearFailed');
+        } finally {
+          if (alive.current) {
+            setBusy(false);
+            setConfirm(undefined);
+          }
+          await load();
+        }
+      })();
     }
     if (confirm === 'remove-others' || confirm === 'remove-all-remote') {
       return void act(async () => {
@@ -530,6 +544,7 @@ export function DevicesPage() {
       proxyAccess={snapshot.proxyAccess}
       deviceChannelWait={snapshot.deviceChannelWait}
       deviceChannelRestart={snapshot.deviceChannelRestart}
+      deviceStorage={snapshot.deviceStorage}
       rebindOffered={rebindOffered}
       problem={problem}
       detail={detail}

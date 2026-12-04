@@ -105,39 +105,6 @@ const states: State[] = [
     desktop: native({ phase: 'idle', checkedAt: null }),
     web: relay({ phase: null, desktop_version: null, prereleases: null, auto_update: null, checked_at: null, host_actions: undefined }),
   },
-  {
-    name: 'cutover-hold-named', title: '等待上一次更新完成（已识别程序）',
-    desktop: native({
-      phase: 'available', latest: OFFERED,
-      updateHold: { reason: 'waiting_for_previous_service', pid: 4242, label: 'python main.py' },
-    }),
-    web: relay({
-      phase: 'available', latest: OFFERED, has_update: true,
-      update_hold: { reason: 'waiting_for_previous_service', pid: 4242, label: 'python main.py' },
-    }),
-  },
-  {
-    name: 'cutover-hold-no-process', title: '等待上一次更新完成（无具体程序）',
-    desktop: native({
-      phase: 'available', latest: OFFERED,
-      updateHold: { reason: 'coverage_unknown' },
-    }),
-    web: relay({
-      phase: 'available', latest: OFFERED, has_update: true,
-      update_hold: { reason: 'coverage_unknown' },
-    }),
-  },
-  {
-    name: 'cutover-hold-record-conflict', title: '等待上一次更新完成（需重启电脑）',
-    desktop: native({
-      phase: 'available', latest: OFFERED,
-      updateHold: { reason: 'record_conflict' },
-    }),
-    web: relay({
-      phase: 'available', latest: OFFERED, has_update: true,
-      update_hold: { reason: 'record_conflict' },
-    }),
-  },
 ];
 
 const designFrames = frames([...states.flatMap((state): FrameSpec[] => [

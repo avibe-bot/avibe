@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+// Copied from tests/fixtures/device_storage/answers.json at c469c8415284db2141e7ff06995c4f6a39940995 on fix/device-storage-service-first.
+import deviceStorageAnswers from './__fixtures__/device_storage_answers.json';
 
 import type { RemoteAccessStatus } from '@/context/ApiContext';
 import {
@@ -82,6 +84,36 @@ describe('devicesFromWire · what the instance says about its own network', () =
       { pid: 41827, label: 'python main.py' },
     ]) {
       expect(wait(bad)).toBeUndefined();
+    }
+  });
+
+  it('parses device_storage for all four backend fixture cases and omits malformed values', () => {
+    expect(devicesFromWire(deviceStorageAnswers.ready.devices_page.en).deviceStorage).toEqual({ state: 'ready' });
+    expect(devicesFromWire(deviceStorageAnswers.waiting.devices_page.en).deviceStorage).toEqual({
+      state: 'waiting',
+      next: 'Restart Avibe once and the phone features come back.',
+    });
+    expect(devicesFromWire(deviceStorageAnswers.waiting.devices_page.zh).deviceStorage).toEqual({
+      state: 'waiting',
+      next: '重启一次 Avibe，手机相关的功能就会恢复。',
+    });
+    expect(devicesFromWire(deviceStorageAnswers.unusable.devices_page.en).deviceStorage).toEqual({
+      state: 'unusable',
+      next: "The device data on this Avibe can't be used. Clear it, then link your phone again.",
+    });
+    expect(devicesFromWire(deviceStorageAnswers.unusable.devices_page.zh).deviceStorage).toEqual({
+      state: 'unusable',
+      next: '这个 Avibe 上的设备数据用不了了。清空后重新连接手机即可。',
+    });
+    expect(devicesFromWire(deviceStorageAnswers.reset_pending.devices_page.en).deviceStorage).toEqual({
+      state: 'unusable',
+    });
+    expect(devicesFromWire(deviceStorageAnswers.reset_pending.devices_page.zh).deviceStorage).toEqual({
+      state: 'unusable',
+    });
+    expect(devicesFromWire({ mine: [] })).not.toHaveProperty('deviceStorage');
+    for (const bad of [null, undefined, 'waiting', [], {}, { state: 'unknown' }]) {
+      expect(devicesFromWire({ mine: [], device_storage: bad }).deviceStorage).toBeUndefined();
     }
   });
 });

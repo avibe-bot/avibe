@@ -140,26 +140,6 @@ describe("a standalone Runtime's own report of an install", () => {
     expect(modelFromRuntime(runtime(null), idle).status)
       .toEqual({ kind: 'available', version: '3.2.8rc4' });
   });
-
-  it('maps update_hold on runtime, desktop state, and desktop relay to cutover-hold', () => {
-    const namedHold = { reason: 'waiting_for_previous_service', pid: 4242, label: 'python main.py' };
-    expect(modelFromRuntime({ ...runtime(null), update_hold: namedHold }, idle).status)
-      .toEqual({ kind: 'cutover-hold', reason: 'waiting_for_previous_service', pid: 4242, label: 'python main.py' });
-
-    const conflictHold = { reason: 'record_conflict', pid: 4242, label: 'python main.py' };
-    expect(modelFromRuntime({ ...runtime(null), update_hold: conflictHold }, idle).status)
-      .toEqual({ kind: 'cutover-hold', reason: 'record_conflict' });
-
-    expect(modelFromDesktopState(
-      { phase: 'available', latest: '3.2.8', channel: 'stable', skippedVersion: null, interactive: true, updateHold: namedHold },
-      { current: '3.2.7' },
-    ).status).toEqual({ kind: 'cutover-hold', reason: 'waiting_for_previous_service', pid: 4242, label: 'python main.py' });
-
-    expect(modelFromDesktopRelay(
-      relay({ phase: 'available', latest: '3.2.8', has_update: true, update_hold: { reason: 'coverage_unknown' } }),
-      { requesting: false, error: null, timedOut: false, disconnected: false },
-    ).status).toEqual({ kind: 'cutover-hold', reason: 'coverage_unknown' });
-  });
 });
 
 describe('a host-started install on a desktop-managed host', () => {

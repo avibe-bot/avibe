@@ -8214,12 +8214,6 @@
       "restarting": "Restarting Avibe…",
       "restartingHost": "The computer running Avibe is restarting it. Reconnecting automatically…",
       "restartBlocked": "The new version is installed, but Avibe couldn't restart by itself. Restart Avibe to finish the update.",
-      "cutoverHoldNamedTitle": "Quit the program below, or restart the computer running Avibe, then update again.",
-      "cutoverHoldNamedDetail": "The update was not installed: the last update hasn't finished, and Avibe is waiting for that program to exit. Automatic updates try again by themselves.",
-      "cutoverHoldMono": "{{label}} (PID {{pid}})",
-      "cutoverHoldTitle": "Restart Avibe; if it is still the same, restart the computer running it, then update again.",
-      "cutoverHoldDetail": "The update was not installed: the last update hasn't finished. Automatic updates try again by themselves.",
-      "cutoverHoldRestartComputerTitle": "Restart the computer running Avibe, then update again.",
       "verifying": "Confirming the new version…",
       "updated": "Update installed",
       "updatedTo": "Updated to {{version}}",
@@ -8501,8 +8495,8 @@
       "heartRate": "heart rate",
       "restingHeartRate": "resting heart rate",
       "hrv": "heart rate variability",
-      "clearAction": "Clear Health data",
-      "clearedToast": "Cleared Health data"
+      "clearAction": "Clear device data",
+      "clearedToast": "Cleared device data"
     },
     "detail": {
       "connection": "Connection",
@@ -8561,8 +8555,8 @@
       "healthOffTitle": "Turn off Health?",
       "healthOffBody": "Sync stops; Health data already synced stays. To sync again, connect Health on the iPhone.",
       "healthOffAction": "Turn off Health",
-      "healthClearTitle": "Clear Health data?",
-      "healthClearBody": "All Health data on this Avibe is deleted and Health is disconnected on every phone. This cannot be undone.",
+      "healthClearTitle": "Clear device data?",
+      "healthClearBody": "All device data on this Avibe will be deleted and linked phones will be disconnected. You will need to link them again. This cannot be undone.",
       "healthClearAction": "Clear",
       "removeOthersTitle": "Sign out all other devices?",
       "removeOthersBody": "Every device but this one, {{count}} in all, is signed out of {{account}}.",
@@ -8839,6 +8833,7 @@
     "problem": {
       "functionNeedsDevice": "Turn this on on that device first.",
       "failed": "That did not go through. Try again.",
+      "clearFailed": "Device data wasn't cleared; nothing was changed. Try again later.",
       "gone": "That device is no longer in the list.",
       "lost": "No answer came back, so it is not known whether it went through. What is shown below was read again.",
       "offFromAfar": "No answer came back, which is what turning it off looks like from here: once remote access is off, this device cannot be answered. To use it again, turn it back on at the computer running Avibe.",

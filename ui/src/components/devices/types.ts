@@ -152,6 +152,16 @@ export type ProxyAccess = { origins: string[]; peerScope: 'single_address' | 'ra
  *  features have waited more than a minute on another program before finishing an update. */
 export type DeviceChannelWait = { pid: number; label: string; since: string };
 
+/** Optional device-storage state (`device_storage` of `GET /api/devices`).
+ *  `ready`: ordinary page.
+ *  `waiting`: non-ready storage waiting on a restart; `next` carries the localized sentence (no action).
+ *  `unusable`: device data cannot be used; when `next` is present, show it with Clear; when `next` is
+ *  absent (e.g. an unlink/reset is already in progress), show no clear sentence and no Clear action. */
+export type DeviceStorageState =
+  | { state: 'ready' }
+  | { state: 'waiting'; next?: string }
+  | { state: 'unusable'; next?: string };
+
 /** The instance's direct state (`GET /api/devices/connection`). */
 export type DirectState = 'ready' | 'off' | 'awaiting-permission' | 'denied' | 'awaiting-certificate' | 'not-running' | 'unknown';
 

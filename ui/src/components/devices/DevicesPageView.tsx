@@ -32,7 +32,7 @@ import {
   newestFirst, othersSignedIn, remoteDevices,
 } from './rules';
 import type {
-  AddKind, Device, DeviceActivity, DeviceChannelWait, DeviceFunction, DevicesConfirm, FunctionKind, OptimizeState, ProxyAccess, Reach,
+  AddKind, Device, DeviceActivity, DeviceChannelWait, DeviceFunction, DevicesConfirm, DeviceStorageState, FunctionKind, OptimizeState, ProxyAccess, Reach,
   UnlinkedHealth,
 } from './types';
 
@@ -122,13 +122,15 @@ export type DevicesPageViewProps = DevicesPageActions & {
   /** Something this page asked for did not happen, or its answer never arrived. `offFromAfar`:
    *  remote access was turned off from this remote device and no answer came back, which is what
    *  turning it off does. */
-  problem?: 'functionNeedsDevice' | 'failed' | 'gone' | 'lost' | 'offFromAfar' | 'closedFromAfar' | 'restrictedFromAfar';
+  problem?: 'functionNeedsDevice' | 'failed' | 'clearFailed' | 'gone' | 'lost' | 'offFromAfar' | 'closedFromAfar' | 'restrictedFromAfar';
   /** The Owner only: origins an operator's declared reverse proxy lets in without a sign-in. */
   proxyAccess?: ProxyAccess;
   /** Present only while device features have waited >60 s on another program (`device_channel_wait`). */
   deviceChannelWait?: DeviceChannelWait;
   /** A quiet home left unmoved at its start: one line above the add-a-device steps says to restart once. */
   deviceChannelRestart?: boolean;
+  /** Optional device-storage state (`device_storage` of `GET /api/devices`). */
+  deviceStorage?: DeviceStorageState;
   /** The device whose detail is open. */
   detail?: string;
   /** A way out was pressed and something would be lost: the confirmation. */
@@ -146,6 +148,7 @@ const noop = () => undefined;
 const problemKeys = {
   functionNeedsDevice: 'devices.problem.functionNeedsDevice',
   failed: 'devices.problem.failed',
+  clearFailed: 'devices.problem.clearFailed',
   gone: 'devices.problem.gone',
   lost: 'devices.problem.lost',
   offFromAfar: 'devices.problem.offFromAfar',
@@ -635,7 +638,7 @@ function UnlinkedHealthPanel({ items, canClear = false, onDisconnect, onClearHea
 
 export function DevicesPageView({
   reach, devices, list, activity = [], moreActivity, viewer = 'owner', operate = false, optimize, viewerAccount, bulk = null, unlinkedHealth = [],
-  healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, deviceChannelRestart = false, detail, confirm, busy, view = 'page', add, ...actions
+  healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, deviceChannelRestart = false, deviceStorage, detail, confirm, busy, view = 'page', add, ...actions
 }: DevicesPageViewProps) {
   const { t, i18n } = useTranslation();
   // The notice about an address changed elsewhere sends the owner to binding again (and then
@@ -770,6 +773,25 @@ export function DevicesPageView({
       {problem && (
         <Notice action={<Button variant="ghost" size="xs" onClick={actions.onDismissNotice}>{t('devices.notice.dismiss')}</Button>}>
           <KeptTail text={t(problemKeys[problem])} />
+        </Notice>
+      )}
+      {deviceStorage?.state === 'waiting' && deviceStorage.next && (
+        /* ui/design: settings/devices/storage-waiting-phone */
+        <Notice tone="plain">
+          <KeptTail text={deviceStorage.next} />
+        </Notice>
+      )}
+      {deviceStorage?.state === 'unusable' && deviceStorage.next && (
+        /* ui/design: settings/devices/storage-unusable-phone */
+        <Notice
+          tone="warning"
+          action={(
+            <Button variant="destructive-soft" size="sm" disabled={busy} onClick={actions.onClearHealth}>
+              {t('devices.health.clearAction')}
+            </Button>
+          )}
+        >
+          <KeptTail text={deviceStorage.next} />
         </Notice>
       )}
 

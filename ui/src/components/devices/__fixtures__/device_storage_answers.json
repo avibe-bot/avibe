@@ -1,0 +1,368 @@
+{
+  "ready": {
+    "devices_page": {
+      "en": {
+        "mine": [
+          {
+            "id": "host",
+            "kind": "host",
+            "group": "mine",
+            "display_name": "Fixture host",
+            "app_version": "fixture",
+            "account": null,
+            "system_version": null,
+            "signed_in_at": null,
+            "last_active_at": null,
+            "push_only": false,
+            "current_path": null,
+            "current": true,
+            "capabilities": {
+              "push_enabled": false
+            },
+            "functions": [],
+            "network_open": null
+          }
+        ],
+        "others": [],
+        "unattributed": [],
+        "device_storage": {
+          "state": "ready"
+        },
+        "health_history": false,
+        "unlinked_health": [],
+        "recent_sign_outs": [],
+        "bulk_action": null
+      },
+      "zh": {
+        "mine": [
+          {
+            "id": "host",
+            "kind": "host",
+            "group": "mine",
+            "display_name": "Fixture host",
+            "app_version": "fixture",
+            "account": null,
+            "system_version": null,
+            "signed_in_at": null,
+            "last_active_at": null,
+            "push_only": false,
+            "current_path": null,
+            "current": true,
+            "capabilities": {
+              "push_enabled": false
+            },
+            "functions": [],
+            "network_open": null
+          }
+        ],
+        "others": [],
+        "unattributed": [],
+        "device_storage": {
+          "state": "ready"
+        },
+        "health_history": false,
+        "unlinked_health": [],
+        "recent_sign_outs": [],
+        "bulk_action": null
+      }
+    },
+    "device_list": {
+      "devices": [
+        {
+          "id": "host",
+          "kind": "host",
+          "host": true,
+          "name": "Fixture host",
+          "reach": "live",
+          "capabilities": {}
+        }
+      ],
+      "device_storage": {
+        "state": "ready"
+      }
+    },
+    "status": {
+      "state": "running",
+      "running": true,
+      "device_storage": {
+        "state": "ready"
+      }
+    }
+  },
+  "waiting": {
+    "devices_page": {
+      "en": {
+        "mine": [
+          {
+            "id": "host",
+            "kind": "host",
+            "group": "mine",
+            "display_name": "Fixture host",
+            "app_version": "fixture",
+            "account": null,
+            "system_version": null,
+            "signed_in_at": null,
+            "last_active_at": null,
+            "push_only": false,
+            "current_path": null,
+            "current": true,
+            "capabilities": {
+              "push_enabled": false
+            },
+            "functions": [],
+            "network_open": null
+          }
+        ],
+        "others": [],
+        "unattributed": [],
+        "device_storage": {
+          "state": "waiting",
+          "next": "Restart Avibe once and the phone features come back."
+        },
+        "health_history": null,
+        "unlinked_health": [],
+        "recent_sign_outs": [],
+        "bulk_action": null
+      },
+      "zh": {
+        "mine": [
+          {
+            "id": "host",
+            "kind": "host",
+            "group": "mine",
+            "display_name": "Fixture host",
+            "app_version": "fixture",
+            "account": null,
+            "system_version": null,
+            "signed_in_at": null,
+            "last_active_at": null,
+            "push_only": false,
+            "current_path": null,
+            "current": true,
+            "capabilities": {
+              "push_enabled": false
+            },
+            "functions": [],
+            "network_open": null
+          }
+        ],
+        "others": [],
+        "unattributed": [],
+        "device_storage": {
+          "state": "waiting",
+          "next": "重启一次 Avibe，手机相关的功能就会恢复。"
+        },
+        "health_history": null,
+        "unlinked_health": [],
+        "recent_sign_outs": [],
+        "bulk_action": null
+      }
+    },
+    "device_list": {
+      "devices": [
+        {
+          "id": "host",
+          "kind": "host",
+          "host": true,
+          "name": "Fixture host",
+          "reach": "live",
+          "capabilities": {}
+        }
+      ],
+      "device_storage": {
+        "state": "waiting",
+        "next": "Restart Avibe once and the phone features come back."
+      }
+    },
+    "status": {
+      "state": "running",
+      "running": true,
+      "device_storage": {
+        "state": "waiting",
+        "next": "Restart Avibe once and the phone features come back."
+      }
+    }
+  },
+  "unusable": {
+    "devices_page": {
+      "en": {
+        "mine": [
+          {
+            "id": "host",
+            "kind": "host",
+            "group": "mine",
+            "display_name": "Fixture host",
+            "app_version": "fixture",
+            "account": null,
+            "system_version": null,
+            "signed_in_at": null,
+            "last_active_at": null,
+            "push_only": false,
+            "current_path": null,
+            "current": true,
+            "capabilities": {
+              "push_enabled": false
+            },
+            "functions": [],
+            "network_open": null
+          }
+        ],
+        "others": [],
+        "unattributed": [],
+        "device_storage": {
+          "state": "unusable",
+          "next": "The device data on this Avibe can't be used. Clear it, then link your phone again."
+        },
+        "health_history": null,
+        "unlinked_health": [],
+        "recent_sign_outs": [],
+        "bulk_action": null
+      },
+      "zh": {
+        "mine": [
+          {
+            "id": "host",
+            "kind": "host",
+            "group": "mine",
+            "display_name": "Fixture host",
+            "app_version": "fixture",
+            "account": null,
+            "system_version": null,
+            "signed_in_at": null,
+            "last_active_at": null,
+            "push_only": false,
+            "current_path": null,
+            "current": true,
+            "capabilities": {
+              "push_enabled": false
+            },
+            "functions": [],
+            "network_open": null
+          }
+        ],
+        "others": [],
+        "unattributed": [],
+        "device_storage": {
+          "state": "unusable",
+          "next": "这个 Avibe 上的设备数据用不了了。清空后重新连接手机即可。"
+        },
+        "health_history": null,
+        "unlinked_health": [],
+        "recent_sign_outs": [],
+        "bulk_action": null
+      }
+    },
+    "device_list": {
+      "devices": [
+        {
+          "id": "host",
+          "kind": "host",
+          "host": true,
+          "name": "Fixture host",
+          "reach": "live",
+          "capabilities": {}
+        }
+      ],
+      "device_storage": {
+        "state": "unusable",
+        "next": "The device data on this Avibe can't be used. Clear it, then link your phone again."
+      }
+    },
+    "status": {
+      "state": "running",
+      "running": true,
+      "device_storage": {
+        "state": "unusable",
+        "next": "The device data on this Avibe can't be used. Clear it, then link your phone again."
+      }
+    }
+  },
+  "reset_pending": {
+    "devices_page": {
+      "en": {
+        "mine": [
+          {
+            "id": "host",
+            "kind": "host",
+            "group": "mine",
+            "display_name": "Fixture host",
+            "app_version": "fixture",
+            "account": null,
+            "system_version": null,
+            "signed_in_at": null,
+            "last_active_at": null,
+            "push_only": false,
+            "current_path": null,
+            "current": true,
+            "capabilities": {
+              "push_enabled": false
+            },
+            "functions": [],
+            "network_open": null
+          }
+        ],
+        "others": [],
+        "unattributed": [],
+        "device_storage": {
+          "state": "unusable"
+        },
+        "unlinked_health": [],
+        "recent_sign_outs": [],
+        "bulk_action": null
+      },
+      "zh": {
+        "mine": [
+          {
+            "id": "host",
+            "kind": "host",
+            "group": "mine",
+            "display_name": "Fixture host",
+            "app_version": "fixture",
+            "account": null,
+            "system_version": null,
+            "signed_in_at": null,
+            "last_active_at": null,
+            "push_only": false,
+            "current_path": null,
+            "current": true,
+            "capabilities": {
+              "push_enabled": false
+            },
+            "functions": [],
+            "network_open": null
+          }
+        ],
+        "others": [],
+        "unattributed": [],
+        "device_storage": {
+          "state": "unusable"
+        },
+        "unlinked_health": [],
+        "recent_sign_outs": [],
+        "bulk_action": null
+      }
+    },
+    "device_list": {
+      "devices": [
+        {
+          "id": "host",
+          "kind": "host",
+          "host": true,
+          "name": "Fixture host",
+          "reach": "live",
+          "capabilities": {}
+        }
+      ],
+      "device_storage": {
+        "state": "unusable"
+      }
+    },
+    "status": {
+      "state": "running",
+      "running": true,
+      "device_storage": {
+        "state": "unusable"
+      }
+    }
+  }
+}
