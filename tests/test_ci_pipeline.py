@@ -2043,6 +2043,206 @@ def test_desktop_shell_moves_full_clippy_to_nightly_and_reuses_workspace_targets
     )
 
 
+def test_migration_release_guard_lanes_cover_exact_suite_and_fail_closed(tmp_path: Path) -> None:
+    """migration-release-guard splits its exact target list across concurrent lanes and fails closed."""
+    from scripts import ci_migration_release_guard_lanes as guard_lanes
+
+    job = _jobs()["migration-release-guard"]
+    assert "AVIBE_CI_JUNIT_DIR" in job.get("env", {})
+    guard_steps = [
+        step for step in job["steps"] if "ci_migration_release_guard_lanes.py" in (step.get("run") or "")
+    ]
+    assert len(guard_steps) == 1
+    script = re.sub(r"\\\r?\n", " ", guard_steps[0]["run"])
+    cmd_lines = [
+        line.strip()
+        for line in script.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert len(cmd_lines) == 1
+    tokens = shlex.split(cmd_lines[0])
+    script_index = tokens.index("scripts/ci_migration_release_guard_lanes.py")
+    lanes = guard_lanes._parse_args(tokens[script_index + 1 :])
+    assert len(lanes) == 4
+    expected_targets = {
+        "tests/test_migration_release_guard.py",
+        "tests/test_github_read_retry.py",
+        "tests/test_device_health_release_compat.py",
+        "tests/test_device_cutover_released.py",
+        "tests/test_device_legacy_cut.py",
+        "tests/test_device_legacy_notice.py",
+        "tests/test_device_legacy_attachment.py",
+        "tests/test_device_sealed_health_adopt.py",
+        "tests/test_device_sealed_health_upgrade.py",
+        "tests/test_epoch3_low_space.py::test_low_space_released_home_defers_at_declared_parent[v3.2.9]",
+        "tests/test_device_guarded_restart.py::test_upgrade_job_stops_and_starts_without_a_device_census[v3.2.7]",
+        "tests/test_mobile_health_history.py::test_actual_4509_store_roundtrip_when_release_source_is_available",
+    }
+    flattened = [target for lane in lanes for target in lane]
+    assert len(flattened) == len(expected_targets)
+    assert set(flattened) == expected_targets
+
+    # Passing concurrent lanes succeed and emit distinct per-lane JUnit XML files when AVIBE_CI_JUNIT_DIR is set.
+    junit_dir = tmp_path / "junit"
+    (tmp_path / "conftest.py").write_text(
+        "import os, time\n"
+        "def pytest_configure(config):\n"
+        "    d = os.environ.get('AVIBE_CI_JUNIT_DIR')\n"
+        "    if d:\n"
+        "        os.makedirs(d, exist_ok=True)\n"
+        "        config.option.xmlpath = os.path.join(d, f'{os.getpid()}-{time.monotonic_ns()}.xml')\n",
+        encoding="utf-8",
+    )
+    t_pass_a = tmp_path / "test_pass_a.py"
+    t_pass_b = tmp_path / "test_pass_b.py"
+    t_skip = tmp_path / "test_skip.py"
+    t_fail = tmp_path / "test_fail.py"
+    t_empty = tmp_path / "test_empty.py"
+    t_pass_a.write_text("def test_a():\n    assert True\n", encoding="utf-8")
+    t_pass_b.write_text("def test_b():\n    assert True\n", encoding="utf-8")
+    t_skip.write_text("import pytest\ndef test_s():\n    pytest.skip('no tags')\n", encoding="utf-8")
+    t_fail.write_text("def test_f():\n    assert False\n", encoding="utf-8")
+    t_empty.write_text("x = 1\n", encoding="utf-8")
+
+    launcher = str(ROOT / "scripts/ci_migration_release_guard_lanes.py")
+    base_env = {
+        **{k: v for k, v in os.environ.items() if k != "AVIBE_CI_JUNIT_DIR"},
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+        "PYTEST_ADDOPTS": "",
+    }
+
+    ok = subprocess.run(
+        [sys.executable, launcher, "--lane", str(t_pass_a), "--lane", str(t_pass_b)],
+        cwd=tmp_path,
+        env={**base_env, "AVIBE_CI_JUNIT_DIR": str(junit_dir)},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    assert "[lane 0]" in ok.stdout and "[lane 1]" in ok.stdout
+    assert len(list(junit_dir.glob("*.xml"))) == 2
+
+    # ANSI-colored pytest summaries still parse accurately.
+    assert guard_lanes._lane_failure_reason(0, "\x1b[32m1 passed\x1b[0m in 0.10s") is None
+    assert guard_lanes._lane_failure_reason(0, "\x1b[33m1 skipped\x1b[0m in 0.10s") is not None
+
+    # Any skipped test fails closed even when another lane passes.
+    skipped = subprocess.run(
+        [sys.executable, launcher, "--lane", str(t_pass_a), "--lane", str(t_skip)],
+        cwd=tmp_path,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert skipped.returncode == 1
+    assert "skipped" in skipped.stderr.lower()
+
+    # Any failing test fails closed.
+    failed = subprocess.run(
+        [sys.executable, launcher, "--lane", str(t_pass_a), "--lane", str(t_fail)],
+        cwd=tmp_path,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert failed.returncode == 1
+
+    # An empty lane (pytest exit 5) fails closed.
+    empty = subprocess.run(
+        [sys.executable, launcher, "--lane", str(t_pass_a), "--lane", str(t_empty)],
+        cwd=tmp_path,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert empty.returncode == 1
+
+    # Duplicate target across lanes is rejected.
+    dup = subprocess.run(
+        [sys.executable, launcher, "--lane", str(t_pass_a), "--lane", str(t_pass_a)],
+        cwd=tmp_path,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert dup.returncode == 2
+
+    # SIGTERM cancellation escalates across owned lane process groups, including a stubborn grandchild
+    # that ignores SIGTERM and closes stdio so the relay thread sees EOF as soon as pytest exits.
+    if os.name == "posix":
+        import signal
+        import time
+        import psutil
+
+        pid_file = tmp_path / "grandchild.pid"
+        pid_tmp = tmp_path / "grandchild.pid.tmp"
+        t_nested = tmp_path / "test_nested.py"
+        grandchild_code = (
+            "import os, pathlib, signal, time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            f"tmp = pathlib.Path({json.dumps(str(pid_tmp))}); "
+            "tmp.write_text(str(os.getpid()), encoding='utf-8'); "
+            f"tmp.replace({json.dumps(str(pid_file))}); "
+            "time.sleep(60)"
+        )
+        t_nested.write_text(
+            "import subprocess, sys\n"
+            "def test_spawn():\n"
+            f"    code = {grandchild_code!r}\n"
+            "    p = subprocess.Popen([sys.executable, '-c', code], stdin=subprocess.DEVNULL, "
+            "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "    p.wait()\n",
+            encoding="utf-8",
+        )
+        proc = subprocess.Popen(
+            [sys.executable, launcher, "--lane", str(t_nested)],
+            cwd=tmp_path,
+            env=base_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        grandchild: psutil.Process | None = None
+        born: float | None = None
+        try:
+            deadline = time.monotonic() + 15.0
+            while not pid_file.exists() or not pid_file.read_text(encoding="utf-8").strip():
+                assert proc.poll() is None and time.monotonic() < deadline
+                time.sleep(0.05)
+            grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            grandchild = psutil.Process(grandchild_pid)
+            born = grandchild.create_time()
+            proc.send_signal(signal.SIGTERM)
+            assert proc.wait(timeout=15) != 0
+            # Verify termination by identity + live status (not bare PID existence, which matches zombies).
+            gone_deadline = time.monotonic() + 5.0
+            while time.monotonic() < gone_deadline:
+                try:
+                    live = psutil.Process(grandchild_pid)
+                    if live.create_time() != born or live.status() == psutil.STATUS_ZOMBIE:
+                        break
+                except psutil.NoSuchProcess:
+                    break
+                time.sleep(0.05)
+            else:
+                pytest.fail(f"stubborn grandchild PID {grandchild_pid} survived launcher SIGTERM escalation")
+        finally:
+            if grandchild is not None and born is not None:
+                try:
+                    if grandchild.is_running() and grandchild.create_time() == born and grandchild.status() != psutil.STATUS_ZOMBIE:
+                        grandchild.kill()
+                except psutil.Error:
+                    pass
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+
 def test_desktop_shell_runs_main_flow_smoke_on_both_platforms_and_fails_closed(tmp_path: Path) -> None:
     import importlib.util
 
