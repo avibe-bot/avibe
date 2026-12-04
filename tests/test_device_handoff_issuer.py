@@ -553,7 +553,7 @@ with cut_graph(Path(sys.argv[1])):
 
 
 @pytest.mark.parametrize('fault', ['before-proof', 'during-bootstrap', 'after-main', 'after-private'])
-def test_dead_holder_never_leaves_admission_for_the_next_start(monkeypatch, tmp_path, fault, released_device_data, tagged_device_seed):
+def test_dead_holder_never_leaves_admission_for_the_next_start(monkeypatch, tmp_path, fault, released_device_data):
     # No listeners, signals, or machine-wide process inventory on a developer
     # host. A dying test process exercises real SQLite and both kernel locks.
     from tests.test_device_health_release_compat import phone_env
@@ -564,10 +564,9 @@ def test_dead_holder_never_leaves_admission_for_the_next_start(monkeypatch, tmp_
     monkeypatch.setenv('AVIBE_HOME', env['AVIBE_HOME'])
     if fault != 'during-bootstrap':
         ensure_sqlite_state()
-    if fault in ('during-bootstrap', 'before-proof'):
-        released_device_data()  # A blocked predecessor is visible only on a home with actual rows.
-    else:
-        copy_released_empty_file(tagged_device_seed, mobile_store_path(), tmp_path)
+    # The retry has a protected enrollment to drain for, including after either seal.
+    # An empty released file alone does not owe a wait for the previous UI.
+    released_device_data()
     code = '''
 import os, sys
 from pathlib import Path
