@@ -279,6 +279,41 @@ final class RealInstanceGateUITests: XCTestCase {
         emailField.tap()
         Thread.sleep(forTimeInterval: 0.25)
         emailField.typeText(config.email)
+        Thread.sleep(forTimeInterval: 0.15)
+
+        // Verify email field readback (counts and booleans only; never log the value or element dump).
+        if let rawEmailValue = emailField.value as? String {
+            let placeholder = emailField.placeholderValue
+            let isPlaceholder = (placeholder != nil && !placeholder!.isEmpty && rawEmailValue == placeholder && rawEmailValue != config.email)
+            let isEmpty = rawEmailValue.isEmpty || isPlaceholder
+            let actualLength = isPlaceholder ? 0 : rawEmailValue.count
+            let expectedLength = config.email.count
+            let containsAt = !isPlaceholder && rawEmailValue.contains("@")
+            let equalsExpected = !isPlaceholder && (rawEmailValue == config.email)
+            print(
+                "[real-gate] email field after typing: "
+                    + "length=\(actualLength) expected=\(expectedLength) "
+                    + "contains_at=\(containsAt) equals_expected=\(equalsExpected) "
+                    + "is_empty=\(isEmpty) is_placeholder=\(isPlaceholder)"
+            )
+            if !equalsExpected {
+                XCTFail(
+                    "Stage 2 (sign-in): the email field did not hold the typed address "
+                        + "(length \(actualLength), expected \(expectedLength))"
+                )
+                return ["ok": false, "error": "email_field_mismatch", "elapsedSeconds": roundElapsed(since: stageStart)]
+            }
+        } else {
+            // XCUITest may return nil for WKWebView text field values; fall back to clearing and retyping once.
+            print(
+                "[real-gate] email field after typing: "
+                    + "readable=false expected=\(config.email.count)"
+            )
+            clearTextField(emailField, in: app, fallbackDeleteCount: max(config.email.count + 8, 32))
+            Thread.sleep(forTimeInterval: 0.2)
+            emailField.typeText(config.email)
+            print("[real-gate] email retyped")
+        }
 
         // Fill Password field — strictly require a SecureTextField so characters remain masked.
         let passwordField = webView.secureTextFields["Password"].firstMatch.exists
@@ -300,6 +335,27 @@ final class RealInstanceGateUITests: XCTestCase {
         passwordField.tap()
         Thread.sleep(forTimeInterval: 0.25)
         passwordField.typeText(config.password)
+        Thread.sleep(forTimeInterval: 0.15)
+
+        // Check password field non-emptiness and masked bullet length (booleans only; never log value or exact length).
+        let expectedPasswordLength = config.password.count
+        if let rawPasswordValue = passwordField.value as? String {
+            let placeholder = passwordField.placeholderValue
+            let isPlaceholder = (placeholder != nil && !placeholder!.isEmpty && rawPasswordValue == placeholder)
+            let isEmpty = rawPasswordValue.isEmpty || isPlaceholder
+            let maskChars: Set<Character> = ["\u{2022}", "\u{25CF}", "*"]
+            let isBulletMask = !isEmpty && rawPasswordValue.allSatisfy { maskChars.contains($0) }
+            let lengthMatches = isBulletMask && (rawPasswordValue.count == expectedPasswordLength)
+            print(
+                "[real-gate] password field after typing: "
+                    + "non_empty=\(!isEmpty) length_matches=\(lengthMatches)"
+            )
+        } else {
+            print(
+                "[real-gate] password field after typing: "
+                    + "readable=false non_empty=false length_matches=false"
+            )
+        }
 
         // Submit the sign-in form.
         let signInButton = webView.buttons["Sign in"].firstMatch
@@ -390,6 +446,30 @@ final class RealInstanceGateUITests: XCTestCase {
             }
         }
         return nil
+    }
+
+    private func clearTextField(
+        _ field: XCUIElement,
+        in app: XCUIApplication,
+        fallbackDeleteCount: Int
+    ) {
+        field.press(forDuration: 1.0)
+        let selectAllMenuItem = app.menuItems["Select All"].firstMatch
+        let selectAllButton = app.buttons["Select All"].firstMatch
+        if selectAllMenuItem.waitForExistence(timeout: 2) && selectAllMenuItem.isHittable {
+            selectAllMenuItem.tap()
+            field.typeText(XCUIKeyboardKey.delete.rawValue)
+        } else if selectAllButton.exists && selectAllButton.isHittable {
+            selectAllButton.tap()
+            field.typeText(XCUIKeyboardKey.delete.rawValue)
+        } else {
+            field.tap()
+            let deletes = String(
+                repeating: XCUIKeyboardKey.delete.rawValue,
+                count: max(fallbackDeleteCount, 1)
+            )
+            field.typeText(deletes)
+        }
     }
 
     // MARK: - Stage 3: Open Target Instance
