@@ -370,7 +370,7 @@ struct NativeView {
     presentation: Mutex<Presentation>,
     windows: Arc<tokio::sync::Mutex<()>>,
     navigation: Mutex<Option<Navigation>>,
-    views: Mutex<Views>,
+    views: Arc<Mutex<Views>>,
 }
 #[derive(Default)]
 struct Views {
@@ -750,7 +750,13 @@ pub fn attach(
         }),
         windows: Arc::new(tokio::sync::Mutex::new(())),
         navigation: Mutex::new(None),
-        views: Mutex::new(Views::default()),
+        views: Arc::new(Mutex::new(Views::default())),
+    });
+    #[cfg(any(target_os = "macos", windows))]
+    app.manage(AccountPaste {
+        views: view.views.clone(),
+        bundle: view.bundle.clone(),
+        read: Arc::new(crate::paste_code::read),
     });
     let coordinator = Arc::new(
         Coordinator::new(
@@ -1245,20 +1251,25 @@ fn app_origin_matches(origin: &Url, url: &Url) -> bool {
 }
 
 pub(crate) fn app_runtime(view: &Webview) -> Option<AppRuntime> {
-    let app = view.app_handle();
+    let runtime = app_runtime_at(view.app_handle(), view.label(), &view.url().ok()?)?;
+    runtime.current(view.app_handle()).then_some(runtime)
+}
+
+/// Native WebKit callbacks already hold the document URL. Reading it back
+/// through Tauri here would re-enter the UI event loop.
+pub(crate) fn app_runtime_at(app: &AppHandle, label: &str, actual: &Url) -> Option<AppRuntime> {
     let client = app.try_state::<Client>()?;
-    let actual = view.url().ok()?;
     let state = client.view.presentation.lock().ok()?;
     let origin = match &state.remote {
         Some(remote) => remote.clone(),
         None => client.view.local_origin.lock().ok()?.as_ref()?.navigation_url(),
     };
     drop(state);
-    if !app_origin_matches(&origin, &actual) {
+    if !app_origin_matches(&origin, actual) {
         return None;
     }
     let views = client.view.views.lock().ok()?;
-    let role = views.runtime.as_ref().filter(|role| role.label == view.label())?;
+    let role = views.runtime.as_ref().filter(|role| role.label == label)?;
     let runtime = AppRuntime {
         label: role.label.clone(),
         window: role.window,
@@ -1273,7 +1284,7 @@ pub(crate) fn app_runtime(view: &Webview) -> Option<AppRuntime> {
     // Capture the published source even while another App owns the serializer.
     // This receipt grants no effects: launch waits for that same lock and
     // revalidates the exact role, document and action before using it.
-    runtime.current(app).then_some(runtime)
+    runtime.receipt_current(app).then_some(runtime)
 }
 
 pub(crate) async fn lock_app_runtime(app: &AppHandle) -> Option<tokio::sync::OwnedMutexGuard<()>> {
@@ -1317,23 +1328,65 @@ pub(crate) fn navigation_loaded(app: &AppHandle, label: &str, generation: u64, u
     }
 }
 fn trusted_page(client: &Client, window: &Webview) -> bool {
+    registered_account(&client.view.views, &client.view.bundle, window, false)
+}
+fn registered_account<R: tauri::Runtime>(
+    views: &Mutex<Views>,
+    bundle: &Url,
+    window: &Webview<R>,
+    require_shown: bool,
+) -> bool {
     if window.window().label() != MAIN_WINDOW {
         return false;
     }
-    let destination = client
-        .view
-        .views
+    let destination = views
         .lock()
         .expect("views")
         .account
         .as_ref()
-        .filter(|owned| owned.label == window.label() && owned.admitted)
+        .filter(|owned| {
+            owned.label == window.label()
+                && owned.admitted
+                && (!require_shown || (owned.shown && owned.loaded && owned.document == 1))
+        })
         .map(|owned| owned.destination.clone());
     destination.is_some_and(|destination| {
         window
             .url()
-            .is_ok_and(|url| url == destination && account_view(&url, &client.view.bundle).is_some())
+            .is_ok_and(|url| url == destination && account_view(&url, bundle).is_some())
     })
+}
+
+/// Only installed alongside the native account registry. The clipboard is read
+/// on demand and the resulting code is never stored in application state.
+pub(crate) struct AccountPaste {
+    views: Arc<Mutex<Views>>,
+    bundle: Url,
+    read: Arc<dyn Fn() -> Result<Option<String>, ()> + Send + Sync>,
+}
+
+#[tauri::command]
+pub(crate) async fn desktop_read_paste_code<R: tauri::Runtime>(
+    window: Webview<R>,
+) -> Result<Option<String>, &'static str> {
+    let denied = "untrusted_desktop_caller";
+    let paste = window.try_state::<AccountPaste>().ok_or(denied)?;
+    let trusted = || registered_account(&paste.views, &paste.bundle, &window, true);
+    if !trusted() {
+        return Err(denied);
+    }
+    let read = paste.read.clone();
+    let result =
+        tauri::async_runtime::spawn_blocking(move || read().map(|raw| crate::paste_code::code(raw.as_deref())))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or("clipboard_read_failed");
+    // An OS paste prompt or delayed clipboard provider can outlive the document.
+    if !trusted() {
+        return Err(denied);
+    }
+    result
 }
 /// Who may drive this computer's updater through the desktop client: the account
 /// page in the main window, or the update popup on its own page while it is open.
@@ -2864,6 +2917,11 @@ impl NativeView {
                 let window = app.get_window(MAIN_WINDOW).ok_or_else(|| failure("main missing"))?;
                 let size = window.inner_size().map_err(failure)?.to_logical::<f64>(window.scale_factor().map_err(failure)?);
                 let expected = url.clone();
+                #[cfg(any(target_os = "macos", windows))]
+                let paste_marker = format!(
+                    "if (window.self === window.top && location.href === {}) Object.defineProperty(window, '__AVIBE_DESKTOP_CODE_PASTE__', {{value:true}});",
+                    serde_json::to_string(url.as_str()).expect("account URL")
+                );
                 let builder = tauri::webview::WebviewBuilder::new(&created_label, tauri::WebviewUrl::External(url))
                     .incognito(true)
                     .auto_resize()
@@ -2917,6 +2975,8 @@ impl NativeView {
                     });
                 #[cfg(target_os = "macos")]
                 let builder = builder.initialization_script(crate::macos_title_bar::inset_script(app.config()));
+                #[cfg(any(target_os = "macos", windows))]
+                let builder = builder.initialization_script(paste_marker);
                 let view = window.add_child(builder, tauri::LogicalPosition::new(0., 0.), size).map_err(failure)?;
                 view.hide().map_err(failure)?;
                 #[cfg(target_os = "macos")]
@@ -3797,6 +3857,95 @@ mod tests {
             remote: remote.then(|| current.clone()),
         };
         (views, presentation)
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn paste_code_ipc_reads_only_for_the_registered_bundled_document() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tauri::{test::MockRuntime, WebviewBuilder, WebviewUrl, WindowBuilder};
+        let bundle: Url = if cfg!(windows) {
+            "http://tauri.localhost/"
+        } else {
+            "tauri://localhost/"
+        }
+        .parse()
+        .unwrap();
+        let url = bundle.join("/account/index.html").unwrap();
+        let (mut roles, _) = home_roles(&bundle, false);
+        roles.account.as_mut().unwrap().destination = url.clone();
+        let views = Arc::new(Mutex::new(roles));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counter = reads.clone();
+        let app = tauri::test::mock_builder()
+            .manage(AccountPaste {
+                views: views.clone(),
+                bundle: bundle.clone(),
+                read: Arc::new(move || match counter.fetch_add(1, Ordering::SeqCst) {
+                    0 => Ok(Some(" 012345\n".into())),
+                    1 => Ok(Some("private text mentioning 123456".into())),
+                    _ => Err(()),
+                }),
+            })
+            .invoke_handler(tauri::generate_handler![desktop_read_paste_code])
+            .build(tauri::generate_context!(test = true))
+            .unwrap();
+        let main = WindowBuilder::new(&app, MAIN_WINDOW).build().unwrap();
+        struct Child(Webview<MockRuntime>);
+        impl AsRef<Webview<MockRuntime>> for Child {
+            fn as_ref(&self) -> &Webview<MockRuntime> {
+                &self.0
+            }
+        }
+        let child = |label: &str| {
+            Child(
+                main.add_child(
+                    WebviewBuilder::new(label, WebviewUrl::External(url.clone())),
+                    tauri::LogicalPosition::new(0., 0.),
+                    tauri::LogicalSize::new(640., 480.),
+                )
+                .unwrap(),
+            )
+        };
+        let invoke = |view: &Child, source: &Url| {
+            tauri::test::get_ipc_response(
+                view,
+                tauri::webview::InvokeRequest {
+                    cmd: "desktop_read_paste_code".into(),
+                    callback: tauri::ipc::CallbackFn(0),
+                    error: tauri::ipc::CallbackFn(1),
+                    url: source.clone(),
+                    body: Default::default(),
+                    headers: Default::default(),
+                    invoke_key: tauri::test::INVOKE_KEY.into(),
+                },
+            )
+            .map(|body| body.deserialize::<serde_json::Value>().unwrap())
+        };
+        let account = child("main-account-2");
+        let denied = Err(serde_json::json!("untrusted_desktop_caller"));
+        assert_eq!(invoke(&child("main-account-3"), &url), denied);
+        for (view, source) in [
+            (&account, "https://remote.example/".parse().unwrap()),
+            (&child("main-runtime-1"), url.clone()),
+            (&child("avibe-app-show-1"), url.clone()),
+        ] {
+            assert!(invoke(view, &source)
+                .unwrap_err()
+                .as_str()
+                .unwrap()
+                .contains("not allowed"));
+        }
+        account.0.navigate(bundle.clone()).unwrap();
+        assert_eq!(invoke(&account, &bundle), denied);
+        account.0.navigate(url.clone()).unwrap();
+        views.lock().unwrap().account.as_mut().unwrap().admitted = false;
+        assert_eq!(invoke(&account, &url), denied);
+        views.lock().unwrap().account.as_mut().unwrap().admitted = true;
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        assert_eq!(invoke(&account, &url), Ok(serde_json::json!("012345")));
+        assert_eq!(invoke(&account, &url), Ok(serde_json::Value::Null));
+        assert_eq!(invoke(&account, &url), Err(serde_json::json!("clipboard_read_failed")));
     }
 
     #[test]

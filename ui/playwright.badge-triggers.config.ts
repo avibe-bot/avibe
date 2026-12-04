@@ -12,8 +12,8 @@ export default defineConfig({
     url: 'http://127.0.0.1:5211/e2e/badge-triggers/fixture.html',
   },
   projects: [
-    { name: 'desktop', use: { ...devices['Desktop Chrome'] } },
-    { name: 'mobile', use: { ...devices['iPhone 13'], browserName: 'chromium' } },
+    { name: 'desktop', testIgnore: ['**/badges-zh-webkit.spec.ts'], use: { ...devices['Desktop Chrome'] } },
+    { name: 'mobile', testIgnore: ['**/badges-zh-webkit.spec.ts'], use: { ...devices['iPhone 13'], browserName: 'chromium' } },
     { name: 'mobile-webkit', use: { ...devices['iPhone 13'] } },
   ],
 });

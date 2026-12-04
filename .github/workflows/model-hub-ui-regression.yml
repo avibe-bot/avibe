@@ -1,15 +1,32 @@
-name: Model Hub UI regression
+name: Nightly browser regression
+
+# Scheduled nightly Linux browser regression at 19:37 UTC (03:37 Beijing time
+# next day). Path `.github/workflows/model-hub-ui-regression.yml` is preserved
+# for run history and Watches.
+#
+# Runner budget:
+# - Hosted Linux (`ubuntu-latest`) ONLY — zero iOS/macOS simulator jobs.
+# - Single fixed workflow concurrency group (`nightly-browser-regression`,
+#   `cancel-in-progress: false`) across schedule, manual dispatch, and retries so
+#   overlapping runs never race or cancel an active run.
+# - Hard 3-stage `needs` serialization:
+#     1. `model-hub-ui` (1 runner)
+#     2. `pet-mini` (`max-parallel: 2`, `fail-fast: false`)
+#     3. `browser-nightly` (`max-parallel: 2`, `fail-fast: false`)
+#   So at most 2 hosted Linux runners are occupied simultaneously across the
+#   entire workflow, a failure in an earlier stage still collects evidence from
+#   later stages, and true cancellation stops later stages from starting.
 
 on:
   schedule:
-    - cron: "37 4 * * *"
+    - cron: "37 19 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: model-hub-ui-regression
+  group: nightly-browser-regression
   cancel-in-progress: false
 
 env:
@@ -30,16 +47,19 @@ jobs:
           cache-dependency-path: ui/package-lock.json
 
       - name: Install UI dependencies
+        timeout-minutes: 10
         working-directory: ui
         run: npm ci
 
       - name: Install Chromium
+        timeout-minutes: 10
         working-directory: ui
         run: npx playwright install --with-deps chromium
 
       # Only suites no pull request lane runs (lint.yml ui-browser-checks):
-      # the provider suite runs in lane 2 on every pull request.
+      # the provider suite runs in browser-nightly below.
       - name: Run Model Catalog browser regression
+        timeout-minutes: 15
         working-directory: ui
         run: npm run test:model-catalog
 
@@ -54,6 +74,8 @@ jobs:
 
   pet-mini:
     name: pet-mini (${{ matrix.project }} ${{ matrix.shard }})
+    needs: [model-hub-ui]
+    if: ${{ !cancelled() && (needs.model-hub-ui.result == 'success' || needs.model-hub-ui.result == 'failure') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     # Browsers and their OS libraries are baked in: no runtime apt/mirror
@@ -66,6 +88,7 @@ jobs:
         shell: bash
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         include:
           - project: chromium
@@ -90,6 +113,7 @@ jobs:
           cache-dependency-path: ui/package-lock.json
 
       - name: Install UI dependencies
+        timeout-minutes: 10
         working-directory: ui
         run: npm ci
 
@@ -109,6 +133,7 @@ jobs:
           JS
 
       - name: Run pet-mini (${{ matrix.project }} ${{ matrix.shard }})
+        timeout-minutes: 30
         working-directory: ui
         run: |
           # Preserve ui/playwright.pet-mini.config.ts workers/retries and fail-fast exit status.
@@ -125,6 +150,112 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: pet-mini-${{ matrix.project }}-${{ matrix.shard_id }}-failure-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ui/e2e/.artifacts
+          if-no-files-found: ignore
+          retention-days: 14
+          include-hidden-files: true
+
+  browser-nightly:
+    name: browser-nightly (${{ matrix.shard }})
+    needs: [model-hub-ui, pet-mini]
+    if: ${{ !cancelled() && needs.model-hub-ui.result != 'cancelled' && (needs.pet-mini.result == 'success' || needs.pet-mini.result == 'failure') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # Browsers and their OS libraries are baked in: no runtime apt/mirror
+    # dependency. Keep this version equal to ui/package-lock.json (tested).
+    container:
+      image: mcr.microsoft.com/playwright:v1.64.1-noble
+      options: --init --ipc=host
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - shard: chat-scroll-and-selection
+            suites: |
+              npm run test:chat-scroll
+              npm run test:chat-selection
+          - shard: chat-and-inbox
+            suites: |
+              npm run test:chat-interactions
+              npm run test:inbox-return
+              npm run test:chat-paging
+              npm run test:project-order
+          - shard: workbench-and-settings
+            suites: |
+              npm run test:workbench-general -- sidebar-floating.spec.ts desktop-window-chrome.spec.ts show-controls-cleanup.spec.ts composer-route-trigger.spec.ts skills-dialog.spec.ts bots.spec.ts project-expansion-return.spec.ts cocoon-script-editor.spec.ts geometry.spec.ts native-keyboard.spec.ts
+              # Against the built app: StrictMode's dev double-mount drops the picker's first open.
+              npm run test:workbench-general-build -- composer-mention-picker.spec.ts inbox-skeleton-loading.spec.ts
+              npm run test:model-provider
+              npm run test:web-fetch
+          - shard: voice-media-and-onboarding
+            suites: |
+              npm run test:voice-shortcut
+              npm run test:home-media -- media-nightly.spec.ts sheet-suspension-nightly.spec.ts
+              npm run test:onboarding-fidelity -- --project=chromium hub-ownership-narrow.spec.ts provider-gate-nightly.spec.ts lineup.spec.ts
+              npm run test:onboarding-fidelity -- --project=webkit-narrow mobile-otp.spec.ts
+          - shard: media-badges-and-vault
+            suites: |
+              npm run test:pdf-preview
+              npm run test:motion
+              npm run test:citations -- --project=mobile --project=mobile-webkit citations-egress.spec.ts
+              npm run test:citations -- citations.spec.ts
+              npm run test:session-dot
+              npm run test:badge-triggers -- --project=mobile --project=mobile-webkit update-popover.spec.ts
+              npm run test:badge-triggers -- badges.spec.ts badges-zh-webkit.spec.ts
+              npm run test:vault-integrity -- --project=webkit entry.spec.ts
+              npm run test:vault-integrity -- --project=chromium entry-save-layout.spec.ts
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install UI dependencies
+        timeout-minutes: 10
+        working-directory: ui
+        run: npm ci
+
+      - name: Verify preinstalled browsers
+        timeout-minutes: 10
+        working-directory: ui
+        run: |
+          # Launch both engines to fail early on missing binaries/libraries.
+          # Do not install here: the matching image already supplies them.
+          node --input-type=module <<'JS'
+          import { chromium, webkit } from 'playwright';
+          for (const engine of [chromium, webkit]) {
+            const browser = await engine.launch();
+            console.log(`${engine.name()}: ${browser.version()}`);
+            await browser.close();
+          }
+          JS
+
+      - name: Run nightly browser suites (${{ matrix.shard }})
+        timeout-minutes: 30
+        working-directory: ui
+        run: |
+          # Time the entire npm command (including built-app preparation), not
+          # just Playwright. Preserve its exit status under GitHub's bash -e.
+          npm() {
+            local started=$SECONDS result=0
+            command npm "$@" || result=$?
+            echo "CI_BROWSER_SUITE seconds=$((SECONDS - started)) exit=$result command=npm $*"
+            return "$result"
+          }
+          ${{ matrix.suites }}
+
+      - name: Upload browser-nightly failure artifacts
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: browser-nightly-${{ matrix.shard }}-failure-${{ github.run_id }}-${{ github.run_attempt }}
           path: ui/e2e/.artifacts
           if-no-files-found: ignore
           retention-days: 14

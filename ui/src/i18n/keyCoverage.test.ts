@@ -921,7 +921,6 @@ const NON_KEY_LITERALS = [
   'app.dismiss',
   'app.openExternal',
   'app.openPage',
-  'app.openShowInSafari',
   'app.returnToInstance',
   'app.setAccountActionAvailable',
   'app.showAccount',

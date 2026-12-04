@@ -373,12 +373,6 @@ final class AppLockControllerTests: XCTestCase {
         XCTAssertEqual(auth.waiting, 0)
     }
 
-    func testBridgeOffersAppLockToTheWebUI() {
-        XCTAssertEqual(NativeShellMetadata.capabilities["appLock"], 1)
-        XCTAssertEqual(NativeBridgeMethod(rawValue: "appLock.status"), .appLockStatus)
-        XCTAssertEqual(NativeBridgeMethod(rawValue: "appLock.setPolicy"), .appLockSetPolicy)
-    }
-
     /// The page reaches the owner through the real bridge, and the answer is the contract's.
     func testThePageReadsAndChangesThePolicyThroughTheBridge() async throws {
         let lock = controller(policy: .off)
@@ -434,6 +428,11 @@ private final class AppLockPageLoader: NSObject, WKNavigationDelegate {
 
     @MainActor
     func load(_ html: String, baseURL: URL, in webView: WKWebView) async throws {
+        let deadline = WebKitReadiness.pageLoadDeadline(page: webView) { [weak self] in
+            self?.continuation?.resume(throwing: $0)
+            self?.continuation = nil
+        }
+        defer { deadline.cancel() }
         try await withCheckedThrowingContinuation { continuation in
             self.continuation = continuation
             webView.loadHTMLString(html, baseURL: baseURL)

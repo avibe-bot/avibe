@@ -74,11 +74,13 @@ FULL = ("run", "run")
 @pytest.mark.parametrize(("path", "docs"), [
     ("AGENTS.md", True),
     ("CONTRIBUTING.md", True),
+    ("docs/release.md", True),
     ("docs/普通 说明.md", True),
     ("docs/guide\twith\nseparators.md", True),
     (".github/PULL_REQUEST_TEMPLATE.md", True),
     ("README.md", False),
     ("README_ZH.md", False),
+    ("LICENSE", False),
     ("core/prompts/agent-instructions.md", False),
     ("skills/use-avibe/SKILL.md", False),
     ("docs/plans/ordinary-plan.md", False),
@@ -88,9 +90,17 @@ FULL = ("run", "run")
     ("docs/plans/agent-core-contracts/context.md", False),
     ("docs/plans/model-hub.md", False),
     ("docs/plans/model-hub-shell-core-coverage.md", False),
+    ("docs/INSTALL_FOR_AI.md", False),
     ("docs/INSTALL_FOR_AI_ZH.md", False),
+    ("docs/CLI.md", False),
+    ("docs/CLI_ZH.md", False),
+    ("docs/COMMANDS.md", False),
+    ("docs/COMMANDS_ZH.md", False),
+    ("docs/testing/ios-direct-interop.md", False),
     ("docs/fixture.json", False),
     (".github/workflows/lint.yml", False),
+    (".github/actionlint.yaml", False),
+    (".github/actions/sqlite-predecessor-contract/action.yml", False),
     ("scripts/ci_docs_only.py", False),
     ("ui/package-lock.json", False),
     ("tests/fixture.md", False),
@@ -675,3 +685,75 @@ def test_guidance_remains_enforced_when_an_agents_only_diff_skips_application_te
     invalid = subprocess.run(command, cwd=repo, env=env, capture_output=True, text=True)
     assert invalid.returncode == 1, invalid.stdout + invalid.stderr
     assert "test_pr_delivery_loop_delegates_waiters_to_background_watch_skill" in invalid.stdout
+
+
+def test_narrative_paths_exclude_packaged_test_read_and_workflow_consumed_docs() -> None:
+    """No packaged, test-read, skill, or workflow-triggered doc may classify as pure narrative."""
+    import tomllib
+    import yaml
+    from scripts.ci_docs_only import narrative_path
+
+    root = SCRIPT.parents[1]
+    pyproject = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    sdist_includes = pyproject["tool"]["hatch"]["build"]["targets"]["sdist"]["include"]
+    for entry in sdist_includes:
+        if "*" not in entry:
+            assert not narrative_path(entry), f"Packaged sdist input must not be narrative_path: {entry}"
+    assert not narrative_path("README.md")
+    assert not narrative_path("README_ZH.md")
+    assert not narrative_path("LICENSE")
+
+    # Workflow-triggered path inputs must never be skipped as pure narrative docs.
+    for workflow_path in sorted((root / ".github/workflows").glob("*.yml")):
+        data = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+        triggers = data.get("on", data.get(True, {}))
+        if isinstance(triggers, dict):
+            for event_cfg in triggers.values():
+                if isinstance(event_cfg, dict):
+                    for pattern in event_cfg.get("paths", ()) or ():
+                        if isinstance(pattern, str) and "*" not in pattern:
+                            assert not narrative_path(pattern), (
+                                f"Workflow {workflow_path.name} consumes {pattern}; it must not be narrative_path"
+                            )
+
+    # Every non-plan doc read by repository tests (excluding AGENTS.md, which runs
+    # tests/test_repository_guidance.py inside `changes`) must not be narrative_path.
+    non_plan_docs = [
+        p.relative_to(root).as_posix()
+        for p in sorted((root / "docs").rglob("*.md"))
+        if not p.relative_to(root).as_posix().startswith("docs/plans/")
+    ]
+    ci_classifier_tests = {
+        "tests/test_ci_docs_only.py",
+        "tests/test_ci_scope.py",
+        "tests/test_repository_guidance.py",
+    }
+    read_by_tests: set[str] = set()
+    for test_file in sorted((root / "tests").rglob("*.py")):
+        rel = test_file.relative_to(root).as_posix()
+        if rel in ci_classifier_tests:
+            continue
+        text = test_file.read_text(encoding="utf-8", errors="ignore")
+        for doc in non_plan_docs:
+            name = Path(doc).name
+            if (
+                f'"{doc}"' in text
+                or f"'{doc}'" in text
+                or (
+                    name not in {"README.md", "release.md"}
+                    and (f'"{name}"' in text or f"'{name}'" in text)
+                    and ('"docs"' in text or "'docs'" in text or "docs/" in text)
+                )
+            ):
+                read_by_tests.add(doc)
+    assert {
+        "docs/CLI.md",
+        "docs/CLI_ZH.md",
+        "docs/COMMANDS.md",
+        "docs/COMMANDS_ZH.md",
+        "docs/INSTALL_FOR_AI.md",
+        "docs/INSTALL_FOR_AI_ZH.md",
+    } <= read_by_tests
+    for doc in sorted(read_by_tests):
+        assert not narrative_path(doc), f"Test-read doc must not be narrative_path: {doc}"
+

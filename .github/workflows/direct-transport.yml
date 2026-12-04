@@ -23,6 +23,11 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # Cancel superseded PR runs; never cancel or serialize master push or manual dispatch.
+  group: avibe-direct-transport-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN: 1.91.0

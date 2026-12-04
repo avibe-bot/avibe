@@ -181,11 +181,11 @@ export const SettingsBackendsPage: React.FC = () => {
         );
       }
       showToast(t('common.saved'), 'success');
-    } catch (e) {
+    } catch {
       setCustomAssistants((prev) =>
         prev.map((item) => (item.id === assistant.id ? assistant : item)),
       );
-      showToast(errorMessage(e) || t('common.saveFailed'), 'error');
+      showToast(t('common.saveFailed'), 'error');
     }
   };
 

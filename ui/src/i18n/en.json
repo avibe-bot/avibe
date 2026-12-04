@@ -182,7 +182,7 @@
         "body": "Background work was canceled."
       },
       "answerRequested": {
-        "title": "Waiting for your answer",
+        "title": "New reply",
         "body": "An Agent is waiting for your answer."
       },
       "answer": {
@@ -369,6 +369,7 @@
       "changeEmail": "Change email",
       "label": "Enter the 6-digit code from your email",
       "paste": "Paste code",
+      "pasteEmpty": "There's no 6-digit code on the clipboard.",
       "pasteDesktopHint": "Can’t read the clipboard. Click the field and press ⌘V or Ctrl+V.",
       "pastePhoneHint": "Can’t read the clipboard. Press and hold the field, then choose Paste.",
       "verify": "Verify and sign in",
@@ -1395,7 +1396,10 @@
           "incomplete_response": "Connected, but the trial message didn't get a complete reply. Send it again.",
           "empty_response": "Connected, but the trial message didn't get a complete reply. Send it again.",
           "reply_too_large": "The reply is too long to show here. Try a shorter message.",
-          "needs_sign_in": "Run it in your terminal to sign in first"
+          "needs_sign_in": "Run it in your terminal to sign in first",
+          "invalid_command": "This command has an unmatched quote. Check it and try again.",
+          "trial_busy": "Too many assistants are being tested right now. Try again in a moment.",
+          "trial_expired": "The last test was a while ago. Test the connection again, then save."
         }
       },
       "activeAuthOauth": "Active: OAuth",
@@ -2906,6 +2910,9 @@
         "expand": "Expand",
         "collapse": "Collapse",
         "truncated": "Truncated",
+        "continuation": {
+          "verified": "Long conversations send only what's new"
+        },
         "unreached": {
           "network": "Could not reach the provider",
           "timeout": "Request timed out before a provider response arrived",
@@ -3462,6 +3469,12 @@
     "experimental": {
       "subtitle": "These features are on trial and may change between versions.",
       "loadFailed": "Could not load the information cocoon. Try again.",
+      "botReplies": {
+        "title": "Bots reply while working",
+        "description": "A Bot can answer you while it works, then carry on. Applies to every Bot.",
+        "loadFailed": "Could not load Bots reply while working. Try again.",
+        "saveFailed": "Couldn't save Bots reply while working. Try again."
+      },
       "sourceFilter": {
         "title": "Information cocoon",
         "summary": "Run your scripts on Vibey's web search, web fetch, file reads and command results.",
@@ -5613,8 +5626,6 @@
       "cancelSend": "Don't send",
       "hideDetails": "Hide details",
       "hideDetailsFailed": "Couldn't save Hide details. Try again.",
-      "replyWhileWorking": "Reply while working",
-      "replyWhileWorkingFailed": "Couldn't save Reply while working. Try again.",
       "editProfile": "Edit profile",
       "reset": "Reset conversation",
       "resetConfirmBody": "A reset only clears {{name}}'s current context. Its long-term memory is kept and the chat history stays; it looks things up from there when it needs to.",
@@ -6096,10 +6107,10 @@
       "pinToDock": "Pin to Dock",
       "pinToDockCaption": "Opens as an app from the Dock",
       "pinnedConfirm": "Pinned — “{{title}}” is in your Dock",
-      "addToHomeBodyInApp": "On the page that opens, tap Share, then choose “Add to Home Screen”.",
+      "addToHomeBodyInApp": "On the page open in Safari, tap Share → \"Add to Home Screen\".",
       "homeScreenOpenFailed": "Could not open the page. Try opening it in your browser or copying the link.",
       "addToHomeTitle": "Add to Home Screen",
-      "addToHomeBodySafari": "Open this Show Page, then use Share → “Add to Home Screen”.",
+      "addToHomeBodySafari": "Open this page in Safari, then use Share → \"Add to Home Screen\".",
       "addToDockTitle": "Add to Dock",
       "addToDockBodySafari": "Open this Show Page in Safari, click the Share button or open the File menu, then choose “Add to Dock”.",
       "openShowPage": "Open Show Page",
@@ -6154,6 +6165,7 @@
     "scrollToBottom": "Scroll to latest",
     "streaming": "Streaming",
     "thinking": "Thinking…",
+    "midTurnReplyTag": "mid-task reply",
     "modelRecovery": {
       "waitingSeconds": "Waiting to retry in about {{seconds}}s",
       "waiting": "Waiting to retry…",
@@ -6315,7 +6327,9 @@
     },
     "media": {
       "preview": "Preview",
-      "download": "Download"
+      "download": "Download",
+      "savedToDownloads": "Saved “{{name}}” to Downloads.",
+      "saveFailed": "Couldn’t save the attachment. Try downloading it again."
     },
     "viewer": {
       "close": "Close",

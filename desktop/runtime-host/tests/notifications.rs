@@ -124,6 +124,7 @@ struct FakeSink {
     answer_actions: AtomicBool,
     defer_answers: AtomicBool,
     pending_answers: Mutex<Vec<PendingPost>>,
+    answer_requests: Mutex<Vec<AnswerRequest>>,
     defer_completions: AtomicBool,
     pending_completions: Mutex<Vec<PendingPost>>,
 }
@@ -145,6 +146,7 @@ impl Default for FakeSink {
             answer_actions: AtomicBool::new(true),
             defer_answers: AtomicBool::new(false),
             pending_answers: Mutex::new(Vec::new()),
+            answer_requests: Mutex::new(Vec::new()),
             defer_completions: AtomicBool::new(false),
             pending_completions: Mutex::new(Vec::new()),
         }
@@ -158,11 +160,12 @@ impl NotificationSink for FakeSink {
 
     fn deliver_answer_request(
         &self,
-        _request: AnswerRequest,
+        request: AnswerRequest,
         source: Option<String>,
         generation: u64,
         receipt: Arc<NotificationReceipt>,
     ) {
+        self.answer_requests.lock().unwrap().push(request);
         if self.defer_answers.load(Ordering::SeqCst) {
             self.pending_answers.lock().unwrap().push((source, generation, receipt));
             return;
@@ -354,6 +357,11 @@ async fn a_posted_answer_replaces_only_its_turns_success_notification() {
     let task = spawn(transport, sink.clone());
     settle().await;
     assert_eq!(*sink.delivered.lock().unwrap(), [NotificationIntent::AnswerRequested]);
+    let requests = sink.answer_requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].options, ["Continue", "Wait"]);
+    assert_eq!(requests[0].revision.as_deref(), Some("a".repeat(64).as_str()));
+    assert_eq!(requests[0].preview.as_deref(), Some("Choose the next step"));
     task.abort();
 }
 
@@ -1370,6 +1378,120 @@ async fn runs_beyond_the_lookup_limit_queue_instead_of_being_dropped() {
         *sink.delivered.lock().unwrap(),
         vec![NotificationIntent::RunSucceeded; 40]
     );
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_recurring_command_success_is_quiet_on_normal_and_overloaded_delivery() {
+    // The Python store test proves this fixture is the actual terminal event,
+    // not a notification-only interpretation of a Task's mutable definition.
+    let fixture: Value = serde_json::from_str(include_str!("fixtures/recurring-command-run.json")).unwrap();
+    for overloaded in [false, true] {
+        let transport = Arc::new(FakeTransport {
+            detail_delay: if overloaded {
+                Duration::from_secs(60)
+            } else {
+                Duration::ZERO
+            },
+            ..FakeTransport::default()
+        });
+        let sink = Arc::new(FakeSink::default());
+        let mut frames = Vec::new();
+        if overloaded {
+            // Occupy the whole lookup backlog so every following candidate
+            // would reach the no-detail fallback, not the ordinary path.
+            frames.extend((0..64).map(|index| run(format!("backlog-{index}"), "watch", 0)));
+        }
+        let mut expected = Vec::new();
+        for session_id in [Value::Null, json!("ses_巡检")] {
+            for (kind, command_cron) in [
+                ("recurring-command", json!("*/5 * * * *")),
+                ("one-shot-command", Value::Null),
+                ("scheduled-agent", Value::Null),
+                ("old-runtime", Value::Null),
+            ] {
+                for (status, intent) in [
+                    ("succeeded", NotificationIntent::RunSucceeded),
+                    ("failed", NotificationIntent::RunFailed),
+                    ("canceled", NotificationIntent::RunCanceled),
+                ] {
+                    let id = format!("{session_id}-{kind}-{status}");
+                    let mut event = fixture["event"].clone();
+                    event["run_id"] = json!(id);
+                    event["session_id"] = session_id.clone();
+                    event["status"] = json!(status);
+                    event["command_cron"] = command_cron.clone();
+                    let metadata = match kind {
+                        "recurring-command" => json!({"command": fixture["command"].clone()}),
+                        "one-shot-command" => json!({"command": {"shell": "echo healthy", "argv": [], "cron": null}}),
+                        "scheduled-agent" => json!({"turn_id": "agent-report"}),
+                        _ => json!({}),
+                    };
+                    transport.details.lock().unwrap().insert(
+                        id,
+                        serde_json::from_value(json!({
+                            "session_id": session_id, "run_type": "scheduled", "metadata": metadata,
+                        }))
+                        .unwrap(),
+                    );
+                    frames.push(frame("runs.updated", event));
+                    if !(kind == "recurring-command" && status == "succeeded") {
+                        expected.push(intent);
+                    }
+                }
+            }
+        }
+        transport.stream(frames, false);
+        let task = spawn(transport.clone(), sink.clone());
+        settle().await;
+        let delivered = sink.delivered.lock().unwrap().clone();
+        for intent in [
+            NotificationIntent::RunSucceeded,
+            NotificationIntent::RunFailed,
+            NotificationIntent::RunCanceled,
+        ] {
+            assert_eq!(
+                delivered.iter().filter(|item| **item == intent).count(),
+                expected.iter().filter(|item| **item == intent).count(),
+                "overloaded={overloaded}, intent={intent:?}",
+            );
+        }
+        assert_eq!(delivered.len(), expected.len());
+        assert_eq!(
+            transport.refetched.lock().unwrap().len(),
+            if overloaded { 16 } else { expected.len() }
+        );
+        task.abort();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn detail_cadence_can_also_suppress_success_without_suppressing_other_outcomes() {
+    let fixture: Value = serde_json::from_str(include_str!("fixtures/recurring-command-run.json")).unwrap();
+    let transport = Arc::new(FakeTransport::default());
+    let sink = Arc::new(FakeSink::default());
+    let frames = ["succeeded", "failed", "canceled"].map(|status| {
+        let mut event = fixture["event"].clone();
+        event["run_id"] = json!(status);
+        event["status"] = json!(status);
+        event.as_object_mut().unwrap().remove("command_cron");
+        transport.details.lock().unwrap().insert(
+            status.into(),
+            serde_json::from_value(json!({
+                "run_type": "scheduled", "metadata": {"command": fixture["command"]},
+            }))
+            .unwrap(),
+        );
+        frame("runs.updated", event)
+    });
+    transport.stream(frames, false);
+    let task = spawn(transport.clone(), sink.clone());
+    settle().await;
+    assert_eq!(transport.refetched.lock().unwrap().len(), 3);
+    let delivered = sink.delivered.lock().unwrap();
+    assert_eq!(delivered.len(), 2);
+    assert!(delivered.contains(&NotificationIntent::RunFailed));
+    assert!(delivered.contains(&NotificationIntent::RunCanceled));
     task.abort();
 }
 

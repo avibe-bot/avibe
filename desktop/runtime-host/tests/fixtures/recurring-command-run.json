@@ -1,0 +1,19 @@
+{
+  "event": {
+    "run_id": "recurring-command",
+    "status": "succeeded",
+    "run_type": "scheduled",
+    "session_id": "ses_巡检",
+    "definition_id": "periodic",
+    "updated_at": "2026-12-03T08:00:01+00:00",
+    "started_at": "2026-12-03T08:00:00+00:00",
+    "completed_at": "2026-12-03T08:00:01+00:00",
+    "cancel_requested": false,
+    "command_cron": "*/5 * * * *"
+  },
+  "command": {
+    "shell": "echo healthy",
+    "argv": [],
+    "cron": "*/5 * * * *"
+  }
+}

@@ -330,8 +330,14 @@ def test_s2_notice_worker_uses_the_converted_database_layout(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("layout", ["symlink", "direct"])
-def test_s2_retire_database_refuses_when_runtime_not_confirmed_offline(tmp_path, layout):
+def test_s2_retire_database_refuses_when_runtime_not_confirmed_offline(tmp_path, monkeypatch, layout):
     from scripts import sqlite_epoch3_s2_measure as s2
+    from vibe import runtime
+
+    # Isolate host-wide process scanning from parallel CI lanes running live
+    # service/UI processes while keeping real offline_maintenance() locks and
+    # pidfile checks active.
+    monkeypatch.setattr(runtime.psutil, "process_iter", lambda *args, **kwargs: iter(()))
 
     home = tmp_path / "trial"
     if layout == "symlink":

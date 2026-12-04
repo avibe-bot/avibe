@@ -10,12 +10,12 @@ import { SegmentedRadio } from '@/components/ui/segmented';
 import { useApi } from '@/context/ApiContext';
 import { useToast } from '@/context/ToastContext';
 import {
+  assistantErrorKeyFrom,
   formatTrialDuration,
   isTrialMessageOnlyError,
   type CustomAssistant,
   type TrialErrorKey,
 } from '@/lib/customAssistants';
-import { errorMessage } from '@/lib/errorMessage';
 import { isComposingKey } from '@/lib/imeComposition';
 
 import { ACP_ASSISTANT_PRESETS } from './acpPresets';
@@ -252,10 +252,10 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
       setStage('result');
     } catch (err) {
       if (controller.signal.aborted || !mountedRef.current) return;
+      const key = assistantErrorKeyFrom(err);
       setMode('custom');
-      setErrorKey('connection_failed');
+      setErrorKey(key ?? 'connection_failed');
       setStage('error');
-      showToast(errorMessage(err) || (t('settings.backends.addAssistant.errors.connection_failed') as string), 'error');
     } finally {
       if (abortRef.current === controller) {
         abortRef.current = null;
@@ -307,8 +307,8 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
       }
     } catch (err) {
       if (controller.signal.aborted || !mountedRef.current) return;
-      setTrialMessageError('connection_failed');
-      showToast(errorMessage(err) || (t('settings.backends.addAssistant.errors.connection_failed') as string), 'error');
+      const key = assistantErrorKeyFrom(err);
+      setTrialMessageError(key ?? 'connection_failed');
     } finally {
       if (mountedRef.current) setSendingTrial(false);
       if (abortRef.current === controller) abortRef.current = null;
@@ -348,7 +348,19 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
       }
     } catch (err) {
       if (!mountedRef.current) return;
-      showToast(errorMessage(err) || (t('common.saveFailed') as string), 'error');
+      const key = assistantErrorKeyFrom(err);
+      if (key === 'trial_expired' || key === 'invalid_command') {
+        setTrialId(null);
+        setMode('custom');
+        setErrorKey(key);
+        setStage('error');
+        return;
+      }
+      if (key === 'trial_busy') {
+        showToast(t('settings.backends.addAssistant.errors.trial_busy') as string, 'error');
+        return;
+      }
+      showToast(t('common.saveFailed') as string, 'error');
     } finally {
       if (mountedRef.current) setSaving(false);
     }
@@ -362,9 +374,9 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
       onRemoved?.(assistant.id);
       if (!mountedRef.current) return;
       onClose();
-    } catch (err) {
+    } catch {
       if (!mountedRef.current) return;
-      showToast(errorMessage(err) || (t('common.saveFailed') as string), 'error');
+      showToast(t('common.saveFailed') as string, 'error');
     } finally {
       if (mountedRef.current) setRemoving(false);
     }
@@ -392,6 +404,12 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
         return t('settings.backends.addAssistant.errors.reply_too_large');
       case 'needs_sign_in':
         return t('settings.backends.addAssistant.errors.needs_sign_in');
+      case 'invalid_command':
+        return t('settings.backends.addAssistant.errors.invalid_command');
+      case 'trial_busy':
+        return t('settings.backends.addAssistant.errors.trial_busy');
+      case 'trial_expired':
+        return t('settings.backends.addAssistant.errors.trial_expired');
       case 'connection_failed':
       default:
         return t('settings.backends.addAssistant.errors.connection_failed');

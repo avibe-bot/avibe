@@ -1,4 +1,5 @@
 import React, { useState, useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
+import i18n from 'i18next';
 import { AlertTriangle, CheckCircle, XCircle, X } from 'lucide-react';
 
 import { canAnimate, motionTiming, playFlip, prefersReducedMotion, readMotionMs, readMotionNumber, releaseVelocity, springTiming, trackGesture, type GestureSample } from '../lib/motion';
@@ -118,6 +119,16 @@ export const ToastProvider: React.FC<{ children: React.ReactNode; initial?: Init
     },
     [cancelTimer, scheduleTimer, leave],
   );
+
+  useEffect(() => {
+    const attachmentSaved = (event: Event) => {
+      const name: unknown = (event as CustomEvent).detail;
+      if (typeof name === 'string') showToast(i18n.t('chat.media.savedToDownloads', { name }));
+      else if (name === null) showToast(i18n.t('chat.media.saveFailed'), 'error');
+    };
+    window.addEventListener('avibe:attachment-saved', attachmentSaved);
+    return () => window.removeEventListener('avibe:attachment-saved', attachmentSaved);
+  }, [showToast]);
 
   const dismissToast = useCallback((id: number) => {
     leave(id);

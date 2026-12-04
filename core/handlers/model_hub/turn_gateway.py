@@ -51,6 +51,7 @@ from .hosted_admission import PIN_MODEL_HEADER, PIN_SOURCE_HEADER, PIN_UNAVAILAB
 from .hosted_images import IMAGE_CALL_MAX_BYTES
 from .hosted_turn import IMAGE_TOOL, TurnHostedTools
 from .request import ModelHubRequest, forwarded_caller_headers
+from .native_gateway import GRANT_HEADER, HANDBACK_HEADER, NativeGateway
 from .retry import RECOVERY_EXHAUSTED_CODE, RECOVERY_EXHAUSTED_MESSAGE
 from .resolver import parse_model_hub_timestamp
 from .stream_wire import (
@@ -506,6 +507,11 @@ class ModelHubTurnGateway:
         self._base_url: str | None = None
         self._turn_requests: dict[str, set[_OwnedGatewayRequest]] = {}
         self._turn_completions: dict[str, asyncio.Task[None]] = {}
+        self._native = NativeGateway(self)
+
+    async def admit_native_launch(self, launch, context, scope: str, turn: str) -> str | None:
+        """Offer the adapter a launch-only grant; an ordinary resolve or preview has no caller witness."""
+        return await self._native.admit(launch, context, scope, turn)
 
     @contextmanager
     def _own_turn_request(self, terminalizer: GatewayTurnTerminalizer, execution: _TurnExecution):
@@ -561,6 +567,7 @@ class ModelHubTurnGateway:
         if existing is not None:
             return existing
         self.correlation.close_turn_admission(turn_id, settled_by=settled_by)
+        self._native.finish(turn_id, canceled=settled_by != SETTLED_BY_TERMINAL_RESULT)
         if not self._turn_requests.get(turn_id):
             finish()
             return None
@@ -742,6 +749,7 @@ class ModelHubTurnGateway:
             self.correlation.retire_scope("vibey", scope)
 
     async def close(self) -> None:
+        self._native.close()
         runner = self._runner
         self._runner = None
         self._site = None
@@ -780,6 +788,7 @@ class ModelHubTurnGateway:
                 client_max_size += 1
             app = web.Application(client_max_size=client_max_size)
             app.router.add_get("/{backend}/v1/models", self._handle_models)
+            app.router.add_post("/vibey/v1/responses/native", self._native.handle)
             # Before the catch-all model route, which would otherwise take it. A hop calls its hosted tools under
             # its own base URL (``vibey-hosted-tools.md`` §6): ``/v1``, or ``/v1beta`` on a ``google`` hop.
             for surface in ("v1", "v1beta"):
@@ -954,7 +963,17 @@ class ModelHubTurnGateway:
         token = self._authorized_token(request, backend)
         if token is None:
             return self._error_response(status=401, code="authentication_error")
-        if backend == "vibey" and (self.correlation.credential_scope(backend, token) or "").startswith(HOOK_SCOPE_PREFIX):
+        if GRANT_HEADER in request.headers:
+            # A native capability on the ordinary path is never forwarded, even on an otherwise valid POST.
+            return self._error_response(status=400, code="invalid_request_error")
+        scope = self.correlation.credential_scope(backend, token) if backend == "vibey" else None
+        if HANDBACK_HEADER in request.headers:
+            if (backend != "vibey" or request.match_info.get("endpoint") != "responses"
+                    or self._native.handback_for(request, token) is None):
+                return self._error_response(status=400, code="invalid_request_error")
+        elif scope is not None:
+            self._native.ordinary(scope)
+        if (scope or "").startswith(HOOK_SCOPE_PREFIX):
             refusal = await _hook_request_refusal(request)
             if refusal is not None:
                 return self._error_response(status=403, code=refusal)
@@ -1247,6 +1266,17 @@ class ModelHubTurnGateway:
                     turn_outcome=REQUEST_NONFALLBACK_TURN_OUTCOME,
                 )
         resolution_model = terminalizer.resolution_model(model_id)
+        if HANDBACK_HEADER in request.headers:
+            # Ordinary calls can be routed without a live attribution. A full resend is
+            # different: require the exact still-owned Turn after the body read and parse.
+            if (not stream or pin_source_id or payload.get("store") is not False
+                    or not isinstance(payload.get("input"), list)
+                    or payload.keys() & {"previous_response_id", "conversation"}
+                    or not await self._native.take_handback(
+                        request, self._authorized_token(request, backend), terminalizer.turn_id, model_id, resolution_model
+                    )):
+                terminalizer.hand_back()
+                return self._error_response(status=400, code="invalid_request_error")
         if resolution_model is None:
             terminalizer.fail("protocol_error")
             return self._terminal_error_response(

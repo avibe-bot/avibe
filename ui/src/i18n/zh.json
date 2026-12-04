@@ -182,7 +182,7 @@
         "body": "后台工作已取消。"
       },
       "answerRequested": {
-        "title": "等你回复",
+        "title": "新回复",
         "body": "Agent 在等你回复。"
       },
       "answer": {
@@ -369,6 +369,7 @@
       "changeEmail": "修改邮箱",
       "label": "输入邮件里的 6 位验证码",
       "paste": "粘贴验证码",
+      "pasteEmpty": "剪贴板里没有 6 位验证码。",
       "pasteDesktopHint": "读不到剪贴板。点一下输入框，按 ⌘V 或 Ctrl+V 粘贴。",
       "pastePhoneHint": "读不到剪贴板。长按输入框，选择「粘贴」。",
       "verify": "验证并登录",
@@ -1395,7 +1396,10 @@
           "incomplete_response": "连上了，但这条试用消息没有收到完整的回复。可以再发一次。",
           "empty_response": "连上了，但这条试用消息没有收到完整的回复。可以再发一次。",
           "reply_too_large": "回复太长，这里显示不下。换一条简短的消息再试。",
-          "needs_sign_in": "请先在终端里运行它并登录"
+          "needs_sign_in": "请先在终端里运行它并登录",
+          "invalid_command": "这条命令的引号没有配对。请检查后再试。",
+          "trial_busy": "正在测试的助手太多了，请稍等一会儿再试。",
+          "trial_expired": "上次测试已经过去一段时间了。请再测试一次连接，然后保存。"
         }
       },
       "activeAuthOauth": "当前：OAuth",
@@ -2906,6 +2910,9 @@
         "expand": "展开",
         "collapse": "收起",
         "truncated": "已截断",
+        "continuation": {
+          "verified": "长对话只发送新增内容"
+        },
         "unreached": {
           "network": "未能连接到供应商",
           "timeout": "请求超时，未收到供应商返回",
@@ -3462,6 +3469,12 @@
     "experimental": {
       "subtitle": "这些功能还在试用，可能随版本调整。",
       "loadFailed": "读取信息茧房失败，请重试。",
+      "botReplies": {
+        "title": "伙伴中途回复",
+        "description": "伙伴干活时可以先回你一条，再接着做。对所有伙伴生效。",
+        "loadFailed": "读取伙伴中途回复设置失败，请重试。",
+        "saveFailed": "没能保存伙伴中途回复设置，请重试。"
+      },
       "sourceFilter": {
         "title": "信息茧房",
         "summary": "用你自己的脚本处理 Vibey 的网页搜索、网页读取、文件读取和命令结果。",
@@ -5613,8 +5626,6 @@
       "cancelSend": "不发了",
       "hideDetails": "隐藏细节",
       "hideDetailsFailed": "「隐藏细节」没能保存，请再试一次。",
-      "replyWhileWorking": "中途回复",
-      "replyWhileWorkingFailed": "「中途回复」没能保存，请再试一次。",
       "editProfile": "编辑资料",
       "reset": "重置对话",
       "resetConfirmBody": "重置只清空{{name}}这次对话的上下文。长期记忆不会丢，聊天记录也都在，需要时它会自己找回来。",
@@ -6096,10 +6107,10 @@
       "pinToDock": "固定到应用栏",
       "pinToDockCaption": "作为应用从应用栏打开",
       "pinnedConfirm": "已固定 —「{{title}}」已在你的应用栏中",
-      "addToHomeBodyInApp": "在打开的页面中点分享，选择“添加到主屏幕”。",
+      "addToHomeBodyInApp": "在 Safari 打开的页面里点「分享」→「添加到主屏幕」。",
       "homeScreenOpenFailed": "未能打开页面。请尝试在浏览器中打开或复制链接。",
       "addToHomeTitle": "添加到主屏幕",
-      "addToHomeBodySafari": "打开此 Show Page，然后通过「分享」→「添加到主屏幕」。",
+      "addToHomeBodySafari": "在 Safari 打开这个页面，点「分享」→「添加到主屏幕」即可添加。",
       "addToDockTitle": "添加到程序坞",
       "addToDockBodySafari": "在 Safari 中打开此 Show Page，点分享按钮或菜单「文件」，选择「添加到程序坞」。",
       "openShowPage": "打开 Show Page",
@@ -6154,6 +6165,7 @@
     "scrollToBottom": "回到最新",
     "streaming": "实时输出中",
     "thinking": "思考中…",
+    "midTurnReplyTag": "中途回复",
     "modelRecovery": {
       "waitingSeconds": "等待重试，预计 {{seconds}} 秒",
       "waiting": "等待重试…",
@@ -6315,7 +6327,9 @@
     },
     "media": {
       "preview": "预览",
-      "download": "下载"
+      "download": "下载",
+      "savedToDownloads": "已将“{{name}}”存到“下载”文件夹。",
+      "saveFailed": "未能保存附件，请重新下载。"
     },
     "viewer": {
       "close": "关闭",

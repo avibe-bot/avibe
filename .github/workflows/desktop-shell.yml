@@ -15,6 +15,10 @@ permissions:
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   CARGO_TERM_COLOR: always
+  # Ephemeral gate builds need debug assertions, not debugger symbols or an
+  # incremental database. The default-feature and all-feature builds still run.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   windows-driver:
@@ -37,7 +41,8 @@ jobs:
       run:
         working-directory: desktop
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Report pinned Apple toolchain
         if: runner.os == 'macOS'
@@ -64,7 +69,8 @@ jobs:
         if: runner.os == 'macOS'
         run: sh scripts/check-restricted-entitlement-refusal.sh
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+      - &node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
         with:
           node-version: "22.23.4"
           cache: "npm"
@@ -117,9 +123,11 @@ jobs:
                       print('fresh=' + str(0 <= age.total_seconds() < 86400).lower(), file=out)
                   break
 
-      - name: Restore desktop debug dependencies on PRs only
+      - name: Restore exact master-built debug dependencies
         id: cargo-read
-        if: github.event_name == 'pull_request' && steps.trusted.outputs.key != ''
+        # A stale generation is still usable by PRs, but master rebuilds it
+        # cold before saving a replacement under the existing space budget.
+        if: steps.trusted.outputs.key != '' && (github.event_name == 'pull_request' || (github.ref == 'refs/heads/master' && steps.trusted.outputs.fresh == 'true'))
         continue-on-error: true
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
@@ -128,7 +136,7 @@ jobs:
 
       - name: Stage cached dependencies before use
         id: reuse
-        if: github.event_name == 'pull_request' && steps.cargo-read.outputs.cache-hit == 'true'
+        if: steps.cargo-read.outputs.cache-hit == 'true'
         continue-on-error: true
         shell: python
         run: |
@@ -148,10 +156,12 @@ jobs:
           cargo --version
           node --version
 
-      - name: Install bootstrap UI dependencies
+      - &desktop-install
+        name: Install bootstrap UI dependencies
         run: npm ci
 
-      - name: Install shared account UI dependencies
+      - &ui-install
+        name: Install shared account UI dependencies
         working-directory: ui
         run: npm ci
 
@@ -178,7 +188,8 @@ jobs:
       # Must precede every cargo step: `tauri::generate_context!` embeds
       # `frontendDist` (../dist) at compile time, so the shell does not compile
       # until the bootstrap UI has been built.
-      - name: Build bootstrap UI
+      - &bootstrap
+        name: Build bootstrap UI
         run: npm run build
 
       - name: Check Rust formatting
@@ -187,8 +198,20 @@ jobs:
       # Every cargo step that resolves dependencies passes --locked, as the
       # release's updater step does: a Cargo.lock that no longer matches the
       # manifests fails here instead of being rewritten silently.
-      - name: Lint Rust
-        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      # Build just the macOS probe first. While it waits on WebKit, compile
+      # (but do not run) the full test suite. No two probes run together.
+      - name: Verify the macOS direct WebView path while compiling tests
+        if: runner.os == 'macOS'
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          cargo build --locked --workspace --all-features --example direct_webview_probe
+          target/debug/examples/direct_webview_probe &
+          probe=$!
+          compile_status=0
+          cargo test --locked --workspace --all-features --no-run || compile_status=$?
+          wait "$probe"
+          exit "$compile_status"
 
       - name: Test Rust
         run: cargo test --locked --workspace --all-features
@@ -224,6 +247,7 @@ jobs:
       # listener's credential reaches nothing else.
       - name: Verify the direct path's WebView adapters in a real WebView
         timeout-minutes: 10
+        if: runner.os == 'Windows'
         run: cargo run --locked -p avibe-desktop --example direct_webview_probe --all-features
 
       # Real WebKit windows on loopback pages, with disposable browsing data.
@@ -252,9 +276,18 @@ jobs:
             python src-tauri/tests/run_cookie_probe.py target/debug/examples/vault_window_probe \
               --root-env AVIBE_VAULT_WINDOW_PROBE_ROOT --timeout 240 --log "$RUNNER_TEMP/vault-window-probe-$1.log" "${@:2}"
           }
-          probe active --set AVIBE_VAULT_WINDOW_PROBE_FOCUS=1
-          probe inactive
-          probe shipping --set AVIBE_VAULT_WINDOW_PROBE_SHIPPING=1
+          # Clippy produces metadata, not the linked test executables. Check
+          # every target while the compiled probes wait on WebKit instead.
+          (
+            probe active --set AVIBE_VAULT_WINDOW_PROBE_FOCUS=1
+            probe inactive
+            probe shipping --set AVIBE_VAULT_WINDOW_PROBE_SHIPPING=1
+          ) &
+          probes=$!
+          compile_status=0
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings && cargo build --locked --workspace || compile_status=$?
+          wait "$probes"
+          exit "$compile_status"
 
       # Hosted Windows runs elevated. Prove ordinary-user admission refuses
       # that token; this does not substitute for non-elevated lifecycle tests.
@@ -280,13 +313,13 @@ jobs:
       - name: Verify launcher stdout closes while Runtime children stay alive
         env:
           AVIBE_TEST_PYTHON: ${{ github.workspace }}/.venv/${{ runner.os == 'Windows' && 'Scripts/python.exe' || 'bin/python' }}
-        run: cargo test --locked -p avibe-runtime-host cmd_start_stdout_reaches_eof -- --ignored --nocapture
+        run: cargo test --locked --workspace --all-features --lib cmd_start_stdout_reaches_eof -- --ignored --nocapture
 
       - name: Verify shell timeout reaches the real startup producer
         env:
           AVIBE_TEST_PYTHON: ${{ github.workspace }}/.venv/${{ runner.os == 'Windows' && 'Scripts/python.exe' || 'bin/python' }}
           AVIBE_DESKTOP_READY_TIMEOUT_SECONDS: "1"
-        run: cargo test --locked -p avibe-runtime-host cmd_start_receipt_timeout_override -- --ignored --nocapture
+        run: cargo test --locked --workspace --all-features --lib cmd_start_receipt_timeout_override -- --ignored --nocapture
 
       - name: Verify Windows installer transaction with isolated native fixtures
         if: runner.os == 'Windows'
@@ -294,6 +327,7 @@ jobs:
         run: ./scripts/test-windows-update.ps1
 
       - name: Build the shell
+        if: runner.os == 'Windows'
         run: cargo build --locked --workspace
 
       - name: Verify macOS SDK and deployment target ceiling
@@ -424,3 +458,18 @@ jobs:
         with:
           path: ${{ runner.temp }}/desktop-debug-deps.tar.gz
           key: ${{ steps.cargo-key.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+  # Windows has no long WebKit waits in which to run clippy. Keep it a
+  # required sibling rather than compiling every dependency twice in series.
+  windows-clippy:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - *checkout
+      - *node
+      - *desktop-install
+      - *ui-install
+      - *bootstrap
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings

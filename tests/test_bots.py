@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 
 import pytest
@@ -444,8 +445,9 @@ def test_hide_details_is_on_until_turned_off_for_that_bot_alone(service):
 def test_reply_while_working_belongs_to_the_active_bots_permanent_session(service):
     from sqlalchemy import event, update
 
-    from core.bots import BotError, reply_while_working
-    from storage.models import agent_sessions
+    from core.bots import reply_while_working
+    from storage import bot_reply_setting
+    from storage.models import agent_sessions, agents
 
     main = service.ensure_main_bot()
     alpha = service.create_bot(display_name="Alpha")
@@ -454,14 +456,20 @@ def test_reply_while_working_belongs_to_the_active_bots_permanent_session(servic
         with service.engine.connect() as conn:
             return reply_while_working(conn, session_id)
 
-    assert not allowed(alpha.session_id)
-    service.update_bot("main", reply_while_working=True)
-    service.ensure_main_bot()  # GET /api/bots repairs this record on each read.
-    assert allowed(main.session_id) and not allowed(alpha.session_id)
-    service.update_bot("alpha", reply_while_working=True)
+    # The old per-Bot opt-in in an upgraded database is inert. The owner
+    # enables the experiment afresh; a newly created Bot inherits it too.
+    with service.engine.begin() as conn:
+        metadata = dict(alpha.agent.metadata)
+        metadata["bot"] = {**metadata["bot"], "reply_while_working": True}
+        conn.execute(update(agents).where(agents.c.id == alpha.agent.id).values(metadata_json=json.dumps(metadata)))
+    assert not allowed(alpha.session_id) and not allowed(main.session_id)
+    with service.engine.begin() as conn:
+        bot_reply_setting.set_enabled(conn, True)
+    beta = service.create_bot(display_name="Beta")
+    assert all(allowed(bot.session_id) for bot in (main, alpha, beta))
     service.remove_bot("alpha")
     assert not allowed(alpha.session_id)
-    assert service.set_bot("alpha", display_name="Alpha").reply_while_working
+    service.set_bot("alpha", display_name="Alpha")
 
     # A Turn-start gate must not scan the entire catalog or the conversation.
     statements = []
@@ -469,9 +477,9 @@ def test_reply_while_working_belongs_to_the_active_bots_permanent_session(servic
         event.listen(conn, "before_cursor_execute", lambda _, __, sql, args, *rest: statements.append((sql, args)))
         assert not reply_while_working(conn, "ordinary") and not statements
         assert reply_while_working(conn, alpha.session_id)
-        [(sql, args)] = statements
-        plan = [row[-1] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, args)]
-        assert all(any(f"SEARCH {table} " in step for step in plan) for table in ("agents", "agent_sessions")), plan
+        plan = [row[-1] for sql, args in list(statements)
+                for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, args)]
+        assert all(any(f"SEARCH {table} " in step for step in plan) for table in ("agents", "agent_sessions", "state_meta")), plan
         assert not any("SCAN" in step or "TEMP B-TREE" in step for step in plan), plan
 
     # Even the right namespace, handle, and an opted-in Agent cannot grant access
@@ -480,8 +488,9 @@ def test_reply_while_working_belongs_to_the_active_bots_permanent_session(servic
         with service.engine.begin() as conn:
             conn.execute(update(agent_sessions).where(agent_sessions.c.id == alpha.session_id).values(**wrong))
         assert not allowed(alpha.session_id)
-        with pytest.raises(BotError, match="not found"):
-            service.update_bot("alpha", reply_while_working=True)
+    with service.engine.begin() as conn:
+        bot_reply_setting.set_enabled(conn, False)
+    assert not allowed(main.session_id) and not allowed(beta.session_id)
 
 
 # --- at most eight custom Bots (D12) ---------------------------------------------------------------------------------

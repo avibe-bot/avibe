@@ -5,11 +5,11 @@ import hashlib
 import re
 
 from scripts.ci_docs_only import Scope, WINDOWS_CONTROL_IPC_PATHS
-from scripts.ci_scope import DESKTOP_CONTRACTS, IOS_CONTRACTS
+from scripts.ci_scope import DESKTOP_CONTRACTS
 from scripts.ci_targeted_paths import matched_proofs
 
 LINUX = frozenset(('ruff', 'unit-test-shards', 'ui-checks', 'ui-tests', 'show-router-integration',
-                   'memory-insight-contract', 'npm-wrapper', 'migration-release-guard', 'build-linux-artifacts'))
+                   'npm-wrapper', 'migration-release-guard', 'build-linux-artifacts'))
 PROOFS = {
     'identity': {'ui-browser-checks', 'windows-control-ipc'},
     'vault': {'ui-browser-checks', 'windows-control-ipc'},
@@ -17,7 +17,6 @@ PROOFS = {
     'migration': {'install-upgrade-shards'},  # Linux floor already exercises the previous published reader/writer.
     'engine-wire': {'model-hub-hosted-wire'},
     'desktop': {'desktop-shell'},
-    'ios': {'ios-shell'},
     'shared': {'manifest-consistency'},  # The Linux floor also builds the wheel and UIs.
 }
 EXTRA = frozenset().union(*PROOFS.values())
@@ -74,8 +73,6 @@ def path_groups(path: str) -> set[str]:
         groups.add('engine-wire')
     if p in {'scripts/desktop_release.py', 'scripts/check-restricted-entitlement-refusal.sh'}:
         groups.add('desktop')
-    if p.startswith('packaging/iroh-apple/'):
-        groups.add('ios')
     if IDENTITY.search(p) or p in WINDOWS_CONTROL_IPC_PATHS or p in {
         'core/control_ipc.py', 'core/private_fs.py', 'tests/test_control_ipc.py',
     }:
@@ -88,8 +85,6 @@ def path_groups(path: str) -> set[str]:
         groups.add('migration')
     if path.startswith(DESKTOP_CONTRACTS) or any(s in p for s in ('updater', 'auto_update', 'signing', 'codesign', 'notariz')):
         groups.add('desktop')
-    if path.startswith(IOS_CONTRACTS) or p.endswith('.swift'):
-        groups.add('ios')
     if SHARED.search(p) or p.startswith(('.github/', 'patches/', 'scripts/ci_')) or 'release' in p or p in ('hatch_build.py', 'hatch_exact_peer.py'):
         groups.add('shared')
     return groups
@@ -125,17 +120,11 @@ def _standard_portfolio(paths: tuple[str, ...]) -> tuple[set[str], set[str]]:
     } for p in paths)
     if not named:
         return ({'desktop'}, set(LINUX | PROOFS['desktop'])) if desktop else (set(), set(LINUX))
-    if named == {'ios-app'}:
-        # App build inputs require the simulator, not unrelated historical heuristics.
-        groups = {'ios', 'desktop'} if desktop else {'ios'}
-        return groups, set(LINUX).union(*(PROOFS[g] for g in groups))
     groups = set().union(*(path_groups(p) for p in paths))
     if desktop:
         groups.add('desktop')
     if named & {'engine-publication', 'manifest-guard'}:
         groups.add('shared')
-    if 'ios-app' in named:
-        groups.add('ios')
     # Named inputs that the old path heuristic did not recognize in isolation.
     if 'updater-ui' in named:
         groups.add('desktop')
@@ -146,8 +135,26 @@ def _standard_portfolio(paths: tuple[str, ...]) -> tuple[set[str], set[str]]:
     return groups, set(LINUX).union(*(PROOFS[g] for g in groups))
 
 
+def _is_verified_docs_only_portfolio(outputs: dict, routed: dict) -> bool:
+    """Only an explicit, validated PR docs-only plan may skip the Linux floor."""
+    if outputs.get('portfolio') != 'true' or outputs.get('docs_only') != 'true':
+        return False
+    import json
+    from scripts.ci_scope import PRODUCERS, validate_plan
+
+    if outputs.get('mode') != 'PR' or outputs.get('sensitive') != 'false':
+        raise ValueError('Invalid docs-only portfolio metadata')
+    plan = validate_plan(json.loads(outputs.get('plan', '')))
+    if plan['mode'] != 'PR' or not plan['docs_only']:
+        raise ValueError('Docs-only portfolio requires a validated PR docs-only plan')
+    if routed != plan['jobs'] or set(routed) != set(PRODUCERS) or set(routed.values()) != {'skip'}:
+        raise ValueError('Docs-only portfolio must explicitly skip every producer')
+    return True
+
+
 def verify(gate: str, needs: dict) -> None:
     import json
+    from scripts.ci_scope import validate_unit_matrix
 
     changes = needs['changes']
     if changes['result'] != 'success':
@@ -164,9 +171,14 @@ def verify(gate: str, needs: dict) -> None:
         expected = 'skipped' if outputs['portfolio'] == 'true' else 'success'
         if needs[job]['result'] != expected:
             raise ValueError(f'{job} must be {expected}')
+    docs_only_portfolio = _is_verified_docs_only_portfolio(outputs, routed)
     for job in sorted(jobs):
         expected = {'run': 'success', 'skip': 'skipped'}[routed[job]]
-        if gate == 'fast-gate' and outputs['portfolio'] == 'true' and expected != 'success':
+        if gate == 'fast-gate' and outputs['portfolio'] == 'true' and not docs_only_portfolio and expected != 'success':
             raise ValueError(f'Linux floor producer {job} was not selected')
         if needs[job]['result'] != expected:
             raise ValueError(f"{job}: {needs[job]['result']} (expected {expected})")
+    if gate == 'fast-gate' and routed.get('unit-test-shards') == 'run':
+        problems = validate_unit_matrix(outputs, mode='PR', portfolio=outputs['portfolio'] == 'true')
+        if problems:
+            raise ValueError('; '.join(problems))

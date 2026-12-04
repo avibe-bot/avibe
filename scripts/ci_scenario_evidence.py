@@ -155,6 +155,8 @@ class Reports:
 
     outcomes: dict[str, dict[str, tuple[str, str]]] = field(default_factory=dict)
     artifacts: dict[str, int] = field(default_factory=dict)
+    artifact_indices: dict[str, list[str]] = field(default_factory=dict)
+    empty_artifacts: dict[str, list[str]] = field(default_factory=dict)
 
     def by_file(self) -> dict[str, list[tuple[str, str, str]]]:
         indexed: dict[str, list[tuple[str, str, str]]] = {}
@@ -169,10 +171,17 @@ def read_reports(junit_dir: Path, repo_root: Path = REPO_ROOT) -> Reports:
 
     reports = Reports()
     for artifact in sorted(path for path in junit_dir.iterdir() if path.is_dir() and path.name.startswith("junit-")):
-        job = artifact.name.removeprefix("junit-").rsplit("-", 1)[0]
+        body = artifact.name.removeprefix("junit-")
+        job, sep, raw_index = body.rpartition("-")
+        if not sep:
+            job, raw_index = body, ""
         reports.artifacts[job] = reports.artifacts.get(job, 0) + 1
+        reports.artifact_indices.setdefault(job, []).append(raw_index)
         outcomes = reports.outcomes.setdefault(job, {})
-        for report in sorted(artifact.rglob("*.xml")):
+        xml_reports = sorted(artifact.rglob("*.xml"))
+        if not xml_reports:
+            reports.empty_artifacts.setdefault(job, []).append(artifact.name)
+        for report in xml_reports:
             for case in ElementTree.parse(report).getroot().iter("testcase"):
                 nodeid = _nodeid(case.get("classname", ""), case.get("name", ""), repo_root)
                 if nodeid is None:
@@ -252,9 +261,7 @@ def matrix_size(job: dict, *, mode: str | None = None) -> int:
             raise ValueError('Unit evidence requires a validated workflow mode')
         matrix = {**matrix, 'python': unit_python_versions(mode)}
         if matrix.get('shard') == '${{ fromJSON(needs.changes.outputs.unit_shards) }}':
-            # Portfolio PRs do not produce scenario evidence. Legacy PRs and
-            # MASTER_FULL use exactly the same shard layout as the dispatcher.
-            matrix['shard'] = unit_shards(False)
+            matrix['shard'] = unit_shards(mode=mode)
     size = 1
     lists = [value for key, value in matrix.items() if key not in ("include", "exclude") and isinstance(value, list)]
     for value in lists:
@@ -598,8 +605,28 @@ def judge(
     problems = []
     for job, expected in lint_runs.items():
         actual = reports.artifacts.get(job, 0)
-        if plan["jobs"][job] == "run" and actual != expected:
-            problems.append(f"{job} left {actual} of {expected} junit reports")
+        if plan["jobs"][job] == "run":
+            if actual != expected:
+                problems.append(f"{job} left {actual} of {expected} junit reports")
+            elif job in reports.artifact_indices:
+                raw_indices = reports.artifact_indices[job]
+                expected_indices = [str(index) for index in range(expected)]
+                if sorted(raw_indices) != sorted(expected_indices):
+                    missing = sorted(set(expected_indices) - set(raw_indices))
+                    extra = sorted(set(raw_indices) - set(expected_indices))
+                    duplicates = sorted({idx for idx in raw_indices if raw_indices.count(idx) > 1})
+                    details = []
+                    if missing:
+                        details.append(f"missing {missing}")
+                    if extra:
+                        details.append(f"unexpected {extra}")
+                    if duplicates:
+                        details.append(f"duplicate {duplicates}")
+                    problems.append(
+                        f"{job} junit shard indices do not match 0..{expected - 1} ({'; '.join(details)})"
+                    )
+            if empty := reports.empty_artifacts.get(job):
+                problems.append(f"{job} left empty junit report artifact(s): {', '.join(empty)}")
         elif plan["jobs"][job] == "skip" and actual:
             problems.append(f"{job} left evidence despite being out of scope")
     unknown = set(reports.artifacts) - set(lint_runs)
@@ -737,7 +764,7 @@ def main(argv: list[str]) -> int:
         return 0
 
     from scripts import pytest_collection
-    from scripts.ci_scope import check_results, plan_from_needs
+    from scripts.ci_scope import check_results, plan_from_needs, validate_unit_matrix
 
     try:
         needs = json.loads(os.environ.get("NEEDS_JSON", ""))
@@ -747,6 +774,11 @@ def main(argv: list[str]) -> int:
             raise ValueError("Scenario evidence mode must match the classified scope")
         producers = tuple(job for job in needs if job != "changes")
         problems = check_results(plan, needs, producers)
+        if plan["jobs"][UNIT_SHARD_JOB] == "run":
+            outputs = needs["changes"].get("outputs", {})
+            if outputs.get("portfolio") == "true":
+                problems.append("scenario-evidence cannot validate a portfolio unit shard layout")
+            problems.extend(validate_unit_matrix(outputs, mode=plan["mode"], portfolio=False))
         if problems:
             raise ValueError("; ".join(problems))
     except (ValueError, KeyError, TypeError) as exc:

@@ -10,7 +10,7 @@ import { useDesktopWindowChrome } from '../../context/DesktopWindowChromeContext
 import { Fragment, forwardRef, memo, useCallback, useContext, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, Navigate, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { Activity, ArrowLeft, ArrowRight, ArrowUpRight, Bell, Bot, ChevronDown, ChevronRight, Clock, Eye, EyeOff, GitFork, Image as ImageIcon, Info, Loader2, MapPin, MessageSquare, MessageSquarePlus, MessageSquareQuote, MessageSquareReply, Pencil, Search, Terminal, Undo2, UploadCloud, X } from 'lucide-react';
+import { Activity, ArrowLeft, ArrowRight, ArrowUpRight, Bell, Bot, ChevronDown, ChevronRight, Clock, Eye, EyeOff, GitFork, Image as ImageIcon, Info, Loader2, MapPin, MessageSquare, MessageSquarePlus, MessageSquareQuote, Pencil, Search, Terminal, Undo2, UploadCloud, X } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import type { TFunction } from 'i18next';
 import clsx from 'clsx';
@@ -39,7 +39,7 @@ import { normalizeChatMessageFontSize } from '../../lib/chatDisplay';
 import { setConfigField } from '../../lib/configMutations';
 import { refreshFastModels } from '../../lib/modelLabelMemory';
 import { annotationStandIn, annotationTitleKey, readAnnotationView } from '../../lib/annotationView';
-import { isAgentActivityBoundaryMessage, isConversationResetNotice, isRetriedFailureNotice, isRetryableFailureNotice, isTerminalAgentMessage, offersContinueOnVibey, isTranscriptMessage, shouldRefreshAgentActivityForMessage } from '../../lib/chatMessageTypes';
+import { isAgentActivityBoundaryMessage, isConversationResetNotice, isMidTurnReplyMessage, isRetriedFailureNotice, isRetryableFailureNotice, isTerminalAgentMessage, offersContinueOnVibey, isTranscriptMessage, shouldRefreshAgentActivityForMessage } from '../../lib/chatMessageTypes';
 import { chatRowKind, drawsEmptyBodyPlaceholder, isAgentAuthored } from '../../lib/chatRowKind';
 import { useIosKeyboardInset } from '../../lib/useIosKeyboardInset';
 import { dismissSoftKeyboard } from '../../lib/softKeyboard';
@@ -1840,6 +1840,15 @@ export const ChatPage: React.FC = () => {
     [api, sessionId, scheduleActivityRefresh, beginTranscriptSnapshotRead],
   );
 
+  const cancelPendingDraftSave = useCallback((targetSessionId: string) => {
+    if (draftPendingRef.current?.sessionId !== targetSessionId) return;
+    if (draftTimerRef.current) {
+      window.clearTimeout(draftTimerRef.current);
+      draftTimerRef.current = null;
+    }
+    draftPendingRef.current = null;
+  }, []);
+
   // Cache every edit synchronously so navigation, a tab close, or a disconnected
   // network cannot lose it. Cloud persistence remains debounced and serialized.
   const onDraftChange = useCallback(
@@ -2761,6 +2770,7 @@ export const ChatPage: React.FC = () => {
           // Archive is terminal. Clear the original session's draft even when
           // this response settles after navigation, and do not return false:
           // false tells Composer to restore a retryable submission.
+          cancelPendingDraftSave(sessionId);
           api.convergeSessionArchived(sessionId);
           if (sessionId === sessionIdRef.current) {
             setWorking(false);
@@ -2806,6 +2816,11 @@ export const ChatPage: React.FC = () => {
           && body?.draft
           && typeof body.draft === 'object'
         ) {
+          // Cancel any debounced autosave still queued for this session before
+          // reconciling: an unchanged blank draft has already converged on the
+          // server, and any text typed while the POST was in flight is rebased
+          // and persisted immediately by reconcileSessionDraftAfterSend.
+          cancelPendingDraftSave(sessionId);
           void api.reconcileSessionDraftAfterSend(sessionId, body.draft);
         }
         // If the user switched chats while this POST was in flight, the response
@@ -2887,6 +2902,7 @@ export const ChatPage: React.FC = () => {
     [
       sessionId,
       api,
+      cancelPendingDraftSave,
       appendMessage,
       addPendingSend,
       movePendingSend,
@@ -5070,7 +5086,7 @@ export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, d
   // name, on a phone also the switch to the other Bots (BotConversationTitle) — in
   // place of the editable title, with its profile and "Hide details" in the ⋯ menu.
   // Its id says it is a Bot's before the Bot list answers; until then the title stays static.
-  const { botForSession, openProfile: openBotProfile, setHideDetails, setReplyWhileWorking } = useBots();
+  const { botForSession, openProfile: openBotProfile, setHideDetails } = useBots();
   const { showToast } = useToast();
   const conversationBot = botForSession(session.id);
   const botConversation = isBotSessionId(session.id);
@@ -5104,18 +5120,6 @@ export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, d
           onSelect: () => {
             void setHideDetails(conversationBot.handle, !conversationBot.hide_details).then((saved) => {
               if (!saved) showToast(t('bots.conversation.hideDetailsFailed'), 'error');
-            });
-          },
-        },
-        {
-          id: 'replyWhileWorking',
-          group: 'organize',
-          icon: MessageSquareReply,
-          label: t('bots.conversation.replyWhileWorking'),
-          checked: conversationBot.reply_while_working,
-          onSelect: () => {
-            void setReplyWhileWorking(conversationBot.handle, !conversationBot.reply_while_working).then((saved) => {
-              if (!saved) showToast(t('bots.conversation.replyWhileWorkingFailed'), 'error');
             });
           },
         },
@@ -5226,8 +5230,15 @@ export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, d
         )}
         {/* Chat hides the brand header, so mount the install nudge here too —
             IM-launched users often land straight in a chat. Renders only on iOS
-            Safari + not-installed; null otherwise. */}
-        <InstallHint />
+            Safari + not-installed; null otherwise. Hidden below `sm` (640px) so
+            phone-width headers keep the avatar, name, chevron/count, and page
+            controls (the Share panel carries the Safari Add-to-Home-Screen
+            instruction); `sm:contents` restores the flex item at wider widths
+            with zero gap when InstallHint returns null (ui/design:
+            chat/header/phone-safari-show-page). */}
+        <div className="hidden sm:contents">
+          <InstallHint />
+        </div>
         {/* Right-aligned actions. The Show Page toggle swaps the chat surface for
             this session's Show Page (the header bar stays); first open initializes
             the page + prompts the agent. It shows its label on desktop and stays
@@ -7491,6 +7502,9 @@ export const MessageRow = memo(function MessageRow({
   const name = agentIdentity
     ? (replyBot ? botDisplayName(replyBot) : null) || agentDisplayName || session.agent_name || message.author_name
     : message.author_name;
+  // Temporary RC indicator: small plain muted tag beside the Bot name above the
+  // bubble for stored mid-Turn reply tool results (metadata.output_id starting "reply:").
+  const showMidTurnReplyTag = isAgent && isMidTurnReplyMessage(message);
   return (
     <div data-message-id={message.id} className={rowClass('justify-start')}>
       <div className="group/message flex max-w-[min(92%,860px)] flex-col items-start gap-1">
@@ -7502,6 +7516,14 @@ export const MessageRow = memo(function MessageRow({
             <RoleAvatar tone={isAgent ? 'mint' : 'muted'}>{agentIdentity ? <BackendAvatar backend={agentBackend ?? session.agent_backend ?? ''} /> : <Info />}</RoleAvatar>
           )}
           {name && <span className="text-[11px] font-medium text-muted">{name}</span>}
+          {showMidTurnReplyTag && (
+            <span
+              data-mid-turn-reply-tag=""
+              className="rounded border border-border/80 bg-foreground/[0.03] px-1.5 py-px text-[10px] leading-tight text-muted"
+            >
+              {t('chat.midTurnReplyTag')}
+            </span>
+          )}
         </div>
         {bodyNode || attachmentsNode ? (
           <div className={isAgent ? AGENT_BUBBLE : SYSTEM_BUBBLE} style={messageFontStyle}>

@@ -50,19 +50,30 @@ for (const backend of ['claude', 'codex', 'opencode']) {
         await activate(page.getByRole('button', { name: text('picker.confirm', { count: 1 }), exact: true }));
         await expect(grip(page, 'claude-candidate-alpha')).toBeVisible();
 
-        for (const exit of ['cancel', 'escape', 'outside'] as const) {
+        for (const exit of ['cancel', 'escape'] as const) {
           await activate(page.getByRole('button', { name: text('catalog.add'), exact: true }));
           await expect(page.getByRole('checkbox', { name: /claude-candidate-beta/ })).toBeVisible();
-          // Raw Escape/coordinate input has no locator actionability wait.
+          // Raw Escape input has no locator actionability wait.
           await page.getByRole('dialog').filter({ has: page.getByRole('checkbox', { name: /claude-candidate-beta/ }) })
             .evaluate(async (node) => { await Promise.all(node.getAnimations().map((animation) => animation.finished)); });
           if (exit === 'cancel') await activate(page.getByRole('button', { name: text('catalog.cancel'), exact: true }));
-          else if (exit === 'escape') await page.keyboard.press('Escape');
-          else if (isMobile) await page.touchscreen.tap(5, 5);
-          else await page.mouse.click(5, 5);
+          else await page.keyboard.press('Escape');
           await expect(grip(page, 'claude-candidate-alpha')).toBeVisible();
           await expect(page.getByRole('dialog')).toHaveCount(1);
         }
+
+        // Clicking or tapping outside keeps the Add models picker open (keepOnOutsideClick, #3634).
+        await activate(page.getByRole('button', { name: text('catalog.add'), exact: true }));
+        await expect(page.getByRole('checkbox', { name: /claude-candidate-beta/ })).toBeVisible();
+        await page.getByRole('dialog').filter({ has: page.getByRole('checkbox', { name: /claude-candidate-beta/ }) })
+          .evaluate(async (node) => { await Promise.all(node.getAnimations().map((animation) => animation.finished)); });
+        if (isMobile) await page.touchscreen.tap(5, 5);
+        else await page.mouse.click(5, 5);
+        await expect(page.getByRole('dialog')).toHaveCount(2);
+        await expect(page.getByRole('checkbox', { name: /claude-candidate-beta/ })).toBeVisible();
+        await page.keyboard.press('Escape');
+        await expect(grip(page, 'claude-candidate-alpha')).toBeVisible();
+        await expect(page.getByRole('dialog')).toHaveCount(1);
 
         await activate(page.getByRole('button', { name: text('catalog.edit', { model: 'Existing model' }), exact: true }));
         await activate(page.getByRole('button', { name: text('modelEditor.cancel'), exact: true }));
