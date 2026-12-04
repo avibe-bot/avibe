@@ -93,3 +93,13 @@ def test_copy_about_the_built_in_names_it_from_the_catalog(lang) -> None:
     assert recovery_step in gateway_off
     always_on = t("error.agentLifecycle.agent_always_enabled.message", lang, agent="vibey")
     assert "`vibey`" in always_on
+    for key in (
+        "error.agentArchive.assistant_settings_required.message",
+        "error.agentArchive.assistant_settings_required.hint",
+        "error.agentLifecycle.assistant_settings_required.message",
+        "error.agentLifecycle.assistant_settings_required.hint",
+    ):
+        text = t(key, lang, agent="acp_kimi")
+        assert text != key and "{agent}" not in text
+        if key.endswith(".message"):
+            assert "`acp_kimi`" in text

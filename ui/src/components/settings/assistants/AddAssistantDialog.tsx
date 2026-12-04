@@ -12,7 +12,9 @@ import { useToast } from '@/context/ToastContext';
 import {
   assistantErrorKeyFrom,
   formatTrialDuration,
+  isPersistedAssistantError,
   isTrialMessageOnlyError,
+  persistedAssistantIdFrom,
   type CustomAssistant,
   type TrialErrorKey,
 } from '@/lib/customAssistants';
@@ -46,6 +48,8 @@ export interface AddAssistantDialogProps {
   assistant?: CustomAssistant | null;
   onSaved: (assistant: CustomAssistant) => void;
   onRemoved?: (id: string) => void;
+  /** Refresh persisted listing via GET when a write commits but runtime reconciliation fails. */
+  onRefresh?: () => Promise<void> | void;
 }
 
 const PermissionNote: React.FC = () => {
@@ -69,6 +73,7 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
   assistant = null,
   onSaved,
   onRemoved,
+  onRefresh,
 }) => {
   const { t } = useTranslation();
   const api = useApi();
@@ -347,6 +352,17 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
         onClose();
       }
     } catch (err) {
+      if (isPersistedAssistantError(err)) {
+        void onRefresh?.();
+        if (!mountedRef.current) return;
+        setTrialId(null);
+        showToast(
+          t('settings.backends.addAssistant.errors.persisted_reconcile_failed') as string,
+          'error',
+        );
+        onClose();
+        return;
+      }
       if (!mountedRef.current) return;
       const key = assistantErrorKeyFrom(err);
       if (key === 'trial_expired' || key === 'invalid_command') {
@@ -374,7 +390,21 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
       onRemoved?.(assistant.id);
       if (!mountedRef.current) return;
       onClose();
-    } catch {
+    } catch (err) {
+      if (isPersistedAssistantError(err)) {
+        if (onRefresh) {
+          void onRefresh();
+        } else {
+          onRemoved?.(persistedAssistantIdFrom(err) ?? assistant.id);
+        }
+        if (!mountedRef.current) return;
+        showToast(
+          t('settings.backends.addAssistant.errors.persisted_reconcile_failed') as string,
+          'error',
+        );
+        onClose();
+        return;
+      }
       if (!mountedRef.current) return;
       showToast(t('common.saveFailed') as string, 'error');
     } finally {

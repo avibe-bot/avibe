@@ -5883,39 +5883,60 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return streamAssistantTrial(payload, options);
     },
     createCustomAssistant: async (payload) => {
-      const { mutateCustomAssistantJson } = await import('../lib/customAssistants');
-      const res = await mutateCustomAssistantJson<{ ok: boolean; assistant: CustomAssistant }>(
-        '/api/settings/assistants',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        },
+      const { isPersistedAssistantError, mutateCustomAssistantJson } = await import(
+        '../lib/customAssistants'
       );
-      clearReadCache();
-      return res;
+      try {
+        const res = await mutateCustomAssistantJson<{ ok: boolean; assistant: CustomAssistant }>(
+          '/api/settings/assistants',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          },
+        );
+        clearReadCache();
+        return res;
+      } catch (err) {
+        if (isPersistedAssistantError(err)) clearReadCache();
+        throw err;
+      }
     },
     updateCustomAssistant: async (id, payload) => {
-      const { mutateCustomAssistantJson } = await import('../lib/customAssistants');
-      const res = await mutateCustomAssistantJson<{ ok: boolean; assistant: CustomAssistant }>(
-        `/api/settings/assistants/${encodeURIComponent(id)}`,
-        {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        },
+      const { isPersistedAssistantError, mutateCustomAssistantJson } = await import(
+        '../lib/customAssistants'
       );
-      clearReadCache();
-      return res;
+      try {
+        const res = await mutateCustomAssistantJson<{ ok: boolean; assistant: CustomAssistant }>(
+          `/api/settings/assistants/${encodeURIComponent(id)}`,
+          {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          },
+        );
+        clearReadCache();
+        return res;
+      } catch (err) {
+        if (isPersistedAssistantError(err)) clearReadCache();
+        throw err;
+      }
     },
     removeCustomAssistant: async (id) => {
-      const { mutateCustomAssistantJson } = await import('../lib/customAssistants');
-      const res = await mutateCustomAssistantJson<{ ok: boolean }>(
-        `/api/settings/assistants/${encodeURIComponent(id)}`,
-        { method: 'DELETE' },
+      const { isPersistedAssistantError, mutateCustomAssistantJson } = await import(
+        '../lib/customAssistants'
       );
-      clearReadCache();
-      return res;
+      try {
+        const res = await mutateCustomAssistantJson<{ ok: boolean }>(
+          `/api/settings/assistants/${encodeURIComponent(id)}`,
+          { method: 'DELETE' },
+        );
+        clearReadCache();
+        return res;
+      } catch (err) {
+        if (isPersistedAssistantError(err)) clearReadCache();
+        throw err;
+      }
     },
     getVaultVmk: () => getCachedJson('/api/vault/vmk', 1500, { handleError: false }),
     listVaultSecrets: (opts) => getCachedJson('/api/vault/secrets', 1500, opts),
