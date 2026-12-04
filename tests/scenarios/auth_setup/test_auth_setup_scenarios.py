@@ -112,6 +112,8 @@ def _arrange_auth_storage(request, _isolate_vibe_remote_home):
         request.getfixturevalue('_auth_channel_listener')
     if '_auth_released_enrollment' in request.fixturenames:
         request.getfixturevalue('_auth_released_enrollment')
+    if 'phones' in request.fixturenames:
+        request.getfixturevalue('phones')  # starts the isolated device-seed writer before the process guard
 
 
 @pytest.fixture(autouse=True)
