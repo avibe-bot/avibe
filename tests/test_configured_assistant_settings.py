@@ -45,8 +45,16 @@ def test_save_requires_matching_trial_and_removal_preserves_routing_identity(tmp
     row = created.get_json()["assistant"]
     key = row["id"]
     assert row["enabled"] and row["capabilities"]["offers_models"] is has_menu
-    from vibe.api import agent_model_options
+    from vibe.api import agent_model_options, remove_vibe_agent
 
+    assert remove_vibe_agent(key)["code"] == "assistant_settings_required"
+    catalog_path = f"/api/models/agents/{key}/models"
+    picker = client.get(catalog_path).get_json()["agent"]
+    assert (picker["mode"], picker["source"]) == ("direct", "assistant_trial")
+    assert [item["id"] for item in picker["catalog_models"]] == (["model-alpha", "model-beta"] if has_menu else [])
+    if has_menu:
+        assert picker["catalog_models"][0] == {"id": "model-alpha", "display_name": "Model Alpha", "routeable": True,
+                                              "reasoning_efforts": ["low", "medium", "high"]}
     menu = agent_model_options(key)
     assert menu["ok"] and menu["source"] == "assistant_trial"
     assert bool(menu["models"]) is has_menu
@@ -55,6 +63,7 @@ def test_save_requires_matching_trial_and_removal_preserves_routing_identity(tmp
     edited = client.patch(BASE + "/" + key, headers=headers, json={"name": "Renamed", "enabled": False})
     assert edited.get_json()["assistant"] == {**row, "name": "Renamed", "enabled": False}
     assert agent_model_options(key)["error"] == "assistant_not_found"
+    assert client.get(catalog_path).status_code == 404
     assert client.delete(BASE + "/" + key, headers=headers).get_json() == {"ok": True}
     assert client.get(BASE).get_json()["assistants"] == [] and applied == [key, key, key]
     with get_cached_sqlite_engine().connect() as conn:

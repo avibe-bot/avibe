@@ -5789,6 +5789,19 @@ async def model_hub_agent_mode_patch(backend):
 @app.route("/api/models/agents/<backend>/models", methods=["GET"])
 def model_hub_agent_models_get(backend):
     from core.handlers.model_hub import ModelHubError
+    from storage.configured_assistants import configured_id
+
+    if configured_id(backend):
+        from vibe.api import agent_model_options
+
+        options = agent_model_options(backend)
+        if not options["ok"]:
+            return jsonify({"ok": False, "error": "assistant_not_found"}), 404
+        return _model_hub_success(agent={
+            "backend": backend, "mode": "direct", "source": "assistant_trial",
+            "catalog_models": [{"id": row["value"], "display_name": row["label"], "routeable": True,
+                                "reasoning_efforts": row["reasoning_efforts"]} for row in options["models"]],
+        })
 
     try:
         agent = _model_hub_service().get_agent_sources(backend)

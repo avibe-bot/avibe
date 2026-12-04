@@ -1180,6 +1180,8 @@ class VibeAgentStore:
             )
             if existing.archived_at is not None:
                 raise AgentArchivedEditError(agent_name=name)
+            if existing.source == "configured" and enabled is not _UNSET and bool(enabled) != existing.enabled:
+                raise ValueError("assistant_settings_required")
             if only_if_model_unset and _clean_optional(existing.model):
                 # Decided under the write lock, so a model chosen meanwhile stands.
                 return existing
@@ -1257,6 +1259,8 @@ class VibeAgentStore:
                 )
                 if agent.archived_at is not None:
                     raise AgentArchivedEditError(agent_name=name)
+                if agent.source == "configured":
+                    raise ValueError("assistant_settings_required")
                 if is_builtin_default_agent(agent):
                     raise ValueError(f"agent '{agent.name}' is built in and cannot be renamed")
                 if is_bot_agent(agent):
@@ -1331,6 +1335,8 @@ class VibeAgentStore:
                 agent,
                 user_context=user_context,
             )
+            if agent.source == "configured" and agent.archived_at is None:
+                raise AgentArchiveError(code="assistant_settings_required", agent_name=agent.name)
             if is_builtin_default_agent(agent):
                 raise AgentArchiveError(
                     code="agent_builtin",
