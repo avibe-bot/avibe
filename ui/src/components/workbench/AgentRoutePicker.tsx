@@ -18,7 +18,13 @@ import {
 } from '../../lib/actionShortcuts';
 import { isComposingKey } from '../../lib/imeComposition';
 import type { EffortMenu, ModelCandidate } from '../settings/models/types';
-import { hubCatalogModels, loadBackendModelsWithRefresh, modelOptionLabel, supersedesHubAnswer } from '../../lib/backendModels';
+import {
+  hubCatalogModels,
+  loadBackendModelsWithRefresh,
+  modelOptionLabel,
+  supersedesHubAnswer,
+  type BackendModels,
+} from '../../lib/backendModels';
 import { useAddModelDialog } from '../../lib/useAddModelDialog';
 import { isEffortSupported, refusedSavedEffort, resolveEffortOptions } from '../../lib/effortOptions';
 import { useSourceNames } from '../../lib/useSourceNames';
@@ -182,6 +188,9 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
   const [effortMenusByBackend, setEffortMenusByBackend] = useState<
     Record<string, Record<string, EffortMenu>>
   >({});
+  const [catalogSourceByBackend, setCatalogSourceByBackend] = useState<
+    Record<string, BackendModels['catalogSource']>
+  >({});
   const loadedModelBackendsRef = useRef<Set<string>>(new Set());
   // Backends whose catalog Model Hub answered: their effort menus are read on
   // every open, even after one open fell back to the native list.
@@ -336,6 +345,7 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
     setModelLabelsByBackend({});
     setReasoningByBackend({});
     setEffortMenusByBackend({});
+    setCatalogSourceByBackend({});
   }, [surfaceActive]);
 
   const grouped = useMemo(() => {
@@ -364,18 +374,21 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
       api,
       backend,
       (result) => {
-        const { models, modelLabels, reasoningOptions, effortMenus, catalogRefreshPending } = result;
+        const { models, modelLabels, reasoningOptions, effortMenus, catalogRefreshPending, catalogSource } = result;
         const knownHub = hubBackendsRef.current.has(backend);
         // A Hub answer marks the backend as Hub, a confirmed Direct one unmarks it
         // (back to the per-mount Direct cache); an unread Hub changes neither.
         if (effortMenus !== undefined) hubBackendsRef.current.add(backend);
         else if (!result.hubUnread) hubBackendsRef.current.delete(backend);
-        reloadOnNextOpen = Boolean(catalogRefreshPending) || hubBackendsRef.current.has(backend);
+        reloadOnNextOpen = Boolean(catalogRefreshPending)
+          || hubBackendsRef.current.has(backend)
+          || catalogSource === 'assistant_trial';
         setLoadingModels(false);
         // A transient Hub failure answers with the native list: the last Hub answer stands.
         if (!supersedesHubAnswer(result, knownHub)) return;
         setReasoningByBackend((prev) => ({ ...prev, [backend]: reasoningOptions ?? {} }));
         setEffortMenusByBackend((prev) => ({ ...prev, [backend]: effortMenus ?? {} }));
+        setCatalogSourceByBackend((prev) => ({ ...prev, [backend]: catalogSource }));
         setModelsByBackend((prev) => ({ ...prev, [backend]: models }));
         setModelLabelsByBackend((prev) => ({ ...prev, [backend]: modelLabels ?? {} }));
         // Closed pickers anywhere name their model from this answer.
@@ -388,6 +401,12 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
       () => {
         loadedBackends.delete(backend);
         setModelsByBackend((prev) => ({ ...prev, [backend]: [] }));
+        setCatalogSourceByBackend((prev) => {
+          if (!Object.prototype.hasOwnProperty.call(prev, backend)) return prev;
+          const next = { ...prev };
+          delete next[backend];
+          return next;
+        });
         // No catalog to consult: the backend's own ladder, as for any unknown model.
         setReasoningByBackend((prev) => ({ ...prev, [backend]: prev[backend] ?? {} }));
         setLoadingModels(false);
@@ -411,6 +430,8 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
   const models = modelsByBackend[backend] ?? [];
   const modelLabels = modelLabelsByBackend[backend] ?? {};
   const backendReasoning = reasoningByBackend[backend] ?? EMPTY_REASONING_OPTIONS;
+  const isDirectTrialCatalog = catalogSourceByBackend[backend] === 'assistant_trial';
+  const assistantOwnedModel = !backendOffersModels || (isDirectTrialCatalog && models.length === 0);
   // Show the search field only when the list is long enough to warrant it, so
   // claude/codex (a handful of models) stay uncluttered.
   const showModelSearch = models.length > 8;
@@ -441,11 +462,14 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
   const catalogAnswered = Object.prototype.hasOwnProperty.call(reasoningByBackend, backend);
   const effortOptions = useMemo(
     () => (
-      catalogAnswered && !(compact && open && !agentPage && keyboardNavActive && resolvedHighlightedModel === null)
+      catalogAnswered
+      && !assistantOwnedModel
+      && (!isDirectTrialCatalog || Object.prototype.hasOwnProperty.call(backendReasoning, previewModel ?? ''))
+      && !(compact && open && !agentPage && keyboardNavActive && resolvedHighlightedModel === null)
         ? resolveEffortOptions(backend, previewModel, backendReasoning)
         : []
     ),
-    [agentPage, backend, backendReasoning, catalogAnswered, compact, keyboardNavActive, open, previewModel, resolvedHighlightedModel],
+    [agentPage, assistantOwnedModel, backend, backendReasoning, catalogAnswered, compact, isDirectTrialCatalog, keyboardNavActive, open, previewModel, resolvedHighlightedModel],
   );
   const effortMenus = effortMenusByBackend[backend];
   const effortNotOn = (previewModel && effortMenus?.[previewModel]?.not_on) || null;
@@ -911,7 +935,7 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
           </div>
         </div>
       ) : null}
-      {!backendOffersModels ? (
+      {(!backendOffersModels || (!loadingModels && assistantOwnedModel)) ? (
         <div className="flex flex-col gap-1 px-2 py-3 text-[11px] text-muted">
           <span>{t('settings.backends.addAssistant.capModelFallback')}</span>
           {!backendCanResume && (
