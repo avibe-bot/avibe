@@ -981,7 +981,7 @@ class RealGateUITestCase: XCTestCase {
     }
 
     /// Whether an element on the consent page is exactly the gate's instance host.
-    private func consentNames(host: String, in webView: XCUIElement) -> Bool {
+    func consentNames(host: String, in webView: XCUIElement) -> Bool {
         webView.descendants(matching: .any).matching(
             NSPredicate(format: GateEvidence.hostMatchFormat, host)
         ).firstMatch.exists
@@ -1042,7 +1042,7 @@ class RealGateUITestCase: XCTestCase {
         }
     }
 
-    private func findInstanceRow(matchingHost host: String, in webView: XCUIElement) -> XCUIElement? {
+    func findInstanceRow(matchingHost host: String, in webView: XCUIElement) -> XCUIElement? {
         let predicate = NSPredicate(format: "label CONTAINS[c] %@", host)
         let button = webView.buttons.matching(predicate).firstMatch
         if button.exists {

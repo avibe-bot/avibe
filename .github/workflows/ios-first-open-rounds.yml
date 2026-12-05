@@ -1,0 +1,409 @@
+name: ios-first-open-rounds
+run-name: ios-first-open-rounds ${{ inputs.source_sha }} rounds=${{ inputs.rounds }}
+
+# Manually dispatched measurement: where does the first open of an instance land after a fresh
+# password sign-in, with the direct path's first bind held back on purpose and without?
+#
+# Each round uninstalls the App, resets the simulator keychain, installs the App again (a new
+# website data store, as for a new user), signs in with the CI account and opens the instance
+# once (`FirstOpenRoundUITests`). Arm `delay` launches the Debug App with
+# `-AvibeDirectBindDelayMs 3500`, a DEBUG-only launch argument that holds the first bind
+# unconfirmed past the 2 s first-load wait, so the first load goes ahead on WebKit's own path
+# and the route is written late; arm `plain` passes nothing. The arms alternate (delay, plain,
+# delay, plain, ...) for `rounds` rounds each (1-12).
+#
+# Security boundaries (the same as ios-real-instance-gate.yml):
+# - workflow_dispatch only, from master, under the master-only environment `ios-real-pairing`.
+# - Checks out an explicit 40-hex `source_sha` verified to be an ancestor of `origin/master`
+#   before any code from the checkout executes.
+# - Builds everything before any secret is loaded. `AVIBE_CI_PAIRING_EMAIL` and
+#   `AVIBE_CI_PAIRING_PASSWORD` reach ONLY the rounds step, which runs the prebuilt UI test and
+#   `simctl`/`find`; no repository script runs in it and it prints nothing from the test's log.
+# - Everything about the rounds is printed by one script, `ios/scripts/first_open_rounds.py`,
+#   taken from this workflow's own revision, in a closed alphabet: no log text, cookie, URL,
+#   host, address, path, token or crash report name. Nothing is uploaded.
+# - The Release configuration of the App is built too, unsigned, and must not contain the hook.
+# The job fails only when it could not measure (build, sign-in, simulator), never for where a
+# round landed.
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: "Exact 40-character lowercase commit SHA (must be an ancestor of origin/master)"
+        required: true
+        type: string
+      instance_url:
+        description: "Public HTTPS origin of the instance (e.g. https://example.avibe.bot)"
+        required: true
+        type: string
+      rounds:
+        description: "Rounds per arm (integer 1-12, default 10); about 3 minutes each, two arms"
+        required: false
+        default: "10"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-first-open-rounds
+  cancel-in-progress: false
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  rounds:
+    runs-on: xcode-27
+    environment: ios-real-pairing
+    timeout-minutes: 150
+    steps:
+      - name: Record job start time
+        run: |
+          set -euo pipefail
+          echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify master dispatch, exact source_sha ancestor, inputs, and toolchain
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          INSTANCE_URL: ${{ inputs.instance_url }}
+          ROUNDS: ${{ inputs.rounds }}
+        run: |
+          set -euo pipefail
+          [ "$GITHUB_REF" = "refs/heads/master" ]
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]
+          git merge-base --is-ancestor "$SOURCE_SHA" origin/master
+
+          /usr/bin/python3 - <<'PY'
+          import os
+          import re
+          from urllib.parse import urlparse
+
+          raw_url = os.environ["INSTANCE_URL"]
+          if not raw_url or raw_url != raw_url.strip() or any(ord(ch) < 33 or ord(ch) == 127 for ch in raw_url):
+              raise SystemExit("instance_url must be a clean HTTPS origin without whitespace or control characters")
+          parsed = urlparse(raw_url)
+          if parsed.scheme != "https":
+              raise SystemExit("instance_url must use https://")
+          if parsed.username is not None or parsed.password is not None:
+              raise SystemExit("instance_url must not contain credentials")
+          if parsed.params or parsed.query or parsed.fragment or parsed.path not in ("", "/"):
+              raise SystemExit("instance_url must be a bare origin without path, query, or fragment")
+          host = parsed.hostname or ""
+          if not host or "." not in host or not re.fullmatch(r"[A-Za-z0-9.-]+", host):
+              raise SystemExit("instance_url must have a valid public hostname")
+          if host.startswith((".", "-")) or host.endswith((".", "-")) or ".." in host:
+              raise SystemExit("instance_url hostname is malformed")
+          port = parsed.port
+          normalized = f"https://{host}:{port}" if port else f"https://{host}"
+
+          raw_rounds = os.environ.get("ROUNDS", "10").strip()
+          if not re.fullmatch(r"[0-9]{1,2}", raw_rounds) or not 1 <= int(raw_rounds) <= 12:
+              raise SystemExit("rounds must be an integer between 1 and 12")
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+              env_file.write(f"GATE_INSTANCE_URL={normalized}\n")
+              env_file.write(f"ROUNDS_PER_ARM={int(raw_rounds)}\n")
+          PY
+
+          # The source must carry the round test and the hook; an older one would measure nothing.
+          [ -f ios/AvibeRealGateUITests/FirstOpenRoundUITests.swift ]
+          grep -qF 'AvibeDirectBindDelayMs' ios/Avibe/DirectPathController.swift
+
+          [ -d "$DEVELOPER_DIR" ]
+          xcodebuild -version
+          [ "$(xcodebuild -version | sed -n '1p')" = "Xcode 27.2" ]
+          [ "$(xcrun --sdk iphonesimulator --show-sdk-version)" = "27.2" ]
+
+      - name: Take the rounds script from this workflow's revision and plan the rounds
+        run: |
+          set -euo pipefail
+          # From the workflow's own revision, not from the App source checkout.
+          tools="$RUNNER_TEMP/first-open-rounds-tools"
+          mkdir -p "$tools"
+          git show "$GITHUB_SHA:ios/scripts/first_open_rounds.py" > "$tools/first_open_rounds.py"
+          git show "$GITHUB_SHA:ios/scripts/host_evidence.py" > "$tools/host_evidence.py"
+          /usr/bin/python3 "$tools/first_open_rounds.py" plan --rounds "$ROUNDS_PER_ARM" > "$RUNNER_TEMP/first-open-rounds-plan.txt"
+          echo "ROUNDS_TOOLS=$tools" >> "$GITHUB_ENV"
+
+      - name: Flip DeviceChannelRelease.shipsV1 to true (job-only patch)
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("ios/Avibe/DeviceLink.swift")
+          text = path.read_text(encoding="utf-8")
+          off = "    static let shipsV1 = false"
+          on = "    static let shipsV1 = true"
+          counts = (text.count(off), text.count(on))
+          if counts == (1, 0):
+              path.write_text(text.replace(off, on, 1), encoding="utf-8")
+          elif counts == (0, 1):
+              print("DeviceChannelRelease.shipsV1 already on")
+          else:
+              raise SystemExit(f"Expected exactly one shipsV1 declaration, found false={counts[0]} true={counts[1]}")
+          PY
+
+      - name: Verify DeviceChannelRelease.shipsV1 is true
+        run: |
+          set -euo pipefail
+          [ "$(grep -cE '^[[:space:]]*static let shipsV1 = true$' ios/Avibe/DeviceLink.swift)" = 1 ]
+          ! grep -qE '^[[:space:]]*static let shipsV1 = false$' ios/Avibe/DeviceLink.swift
+
+      - name: Select the pinned iOS 27.2 simulator
+        run: |
+          set -euo pipefail
+          xcrun simctl list devices available --json > "$RUNNER_TEMP/ios-simulators.json"
+          simulator_id="$(
+            /usr/bin/python3 - "$RUNNER_TEMP/ios-simulators.json" <<'PY'
+          import json
+          import sys
+
+          runtime = "com.apple.CoreSimulator.SimRuntime.iOS-27-2"
+          with open(sys.argv[1], encoding="utf-8") as source:
+              devices = json.load(source)["devices"].get(runtime, [])
+          avail = [d for d in devices if d.get("isAvailable")]
+          for want in ("iPhone 18 Pro Max", "iPhone 18 Pro"):
+              matches = sorted(d["udid"] for d in avail if d.get("name") == want)
+              if matches:
+                  print(f"Picked simulator: {want} ({matches[0]})", file=sys.stderr)
+                  print(matches[0])
+                  raise SystemExit(0)
+          raise SystemExit(f"No available iPhone 18 Pro Max / iPhone 18 Pro for {runtime}")
+          PY
+          )"
+          echo "SIMULATOR_ID=$simulator_id" >> "$GITHUB_ENV"
+
+      - name: Request early simulator boot
+        run: xcrun simctl boot "$SIMULATOR_ID" || echo "Early boot did not start; checking readiness later."
+
+      - name: Prepare published iroh App artifact
+        run: python3 ios/scripts/prepare_iroh_app.py stage --staging ios/Avibe/IrohLib
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Build bundled mobile UI
+        working-directory: ui
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run build:mobile
+
+      - name: Generate license notices and verify mobile bundle
+        run: |
+          set -euo pipefail
+          python3 ios/scripts/app_licenses.py generate --bundle ios/Avibe/Resources/MobileApp --support-zip ios/Avibe/IrohLib/IrohLib-support.zip
+          ios/scripts/verify_mobile_bundle.sh ios/Avibe/Resources/MobileApp
+
+      - name: Build the Debug App and AvibeRealGateUITests
+        id: debug-build
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project ios/Avibe.xcodeproj \
+            -scheme AvibeRealGate \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+            -derivedDataPath "$RUNNER_TEMP/RealGateDerivedData" \
+            -parallel-testing-enabled NO \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            build-for-testing
+          ios/scripts/verify_iroh_app_product.sh \
+            ios/Avibe/IrohLib \
+            "$RUNNER_TEMP/RealGateDerivedData/Build/Products/Debug-iphonesimulator/Avibe.app/Avibe" \
+            "$RUNNER_TEMP/RealGateDerivedData/Build/Products/Debug-iphonesimulator/Avibe.app/Avibe.debug.dylib" \
+            YES
+          # Positive control for the Release check below: the Debug App does carry the hook.
+          if grep -r -a -F -l "AvibeDirectBindDelayMs" "$RUNNER_TEMP/RealGateDerivedData/Build/Products/Debug-iphonesimulator/Avibe.app" >/dev/null; then
+            echo "[rounds] debug build carries the hook=true"
+          else
+            echo "[rounds] debug build carries the hook=false"
+            echo "::error::The Debug App does not contain the bind-delay hook; the delay arm would measure nothing"
+            exit 1
+          fi
+
+      - name: Boot simulator
+        run: |
+          set -euo pipefail
+          xcrun simctl boot "$SIMULATOR_ID" 2>/dev/null || true
+          xcrun simctl bootstatus "$SIMULATOR_ID" -b
+
+      - name: Run the rounds
+        id: rounds
+        timeout-minutes: 105
+        env:
+          TEST_RUNNER_GATE_EMAIL: ${{ secrets.AVIBE_CI_PAIRING_EMAIL }}
+          TEST_RUNNER_GATE_PASSWORD: ${{ secrets.AVIBE_CI_PAIRING_PASSWORD }}
+          TEST_RUNNER_GATE_INSTANCE_URL: ${{ env.GATE_INSTANCE_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TEST_RUNNER_GATE_EMAIL:-}" ] || [ -z "${TEST_RUNNER_GATE_PASSWORD:-}" ]; then
+            echo "::error::Required ios-real-pairing credentials are not configured."
+            exit 1
+          fi
+
+          # Prints nothing from the test's log: it records closed fields per round for the report
+          # step and deletes the raw log and result bundle of every round. No repository script runs.
+          dir="$RUNNER_TEMP/first-open-rounds"
+          records="$dir/records.txt"
+          reports="$HOME/Library/Logs/DiagnosticReports"
+          app="$RUNNER_TEMP/RealGateDerivedData/Build/Products/Debug-iphonesimulator/Avibe.app"
+          raw_log="$RUNNER_TEMP/raw-round.log"
+          xcresult="$RUNNER_TEMP/FirstOpenRound.xcresult"
+          mkdir -p "$dir"
+          : > "$records"
+          cleanup() {
+            rm -rf "$xcresult" "$raw_log"
+          }
+          trap cleanup EXIT INT TERM
+
+          seq=0
+          failed=0
+          in_a_row=0
+          # The plan is read on descriptor 3, so nothing in the loop can consume it from stdin.
+          while read -r k arm <&3; do
+            if ! [[ "$k" =~ ^[0-9]{1,2}$ && "$arm" =~ ^(delay|plain)$ ]]; then
+              echo "::error::The round plan has an unexpected line."
+              exit 1
+            fi
+            seq=$((seq + 1))
+            # A new user: no App container, no keychain item, a new website data store.
+            xcrun simctl terminate "$SIMULATOR_ID" bot.avibe.ios >/dev/null 2>&1 || true
+            xcrun simctl uninstall "$SIMULATOR_ID" bot.avibe.ios >/dev/null 2>&1 || true
+            xcrun simctl keychain "$SIMULATOR_ID" reset >/dev/null 2>&1 || true
+            xcrun simctl install "$SIMULATOR_ID" "$app"
+            find "$reports" -maxdepth 1 -name '*WebKit.Networking*' -print > "$dir/before-$seq.txt" 2>/dev/null || true
+
+            start="$(date +%s)"
+            status=0
+            TEST_RUNNER_ROUND_INDEX="$k" TEST_RUNNER_ROUND_ARM="$arm" /usr/bin/xcodebuild \
+              -project ios/Avibe.xcodeproj \
+              -scheme AvibeRealGate \
+              -configuration Debug \
+              -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+              -derivedDataPath "$RUNNER_TEMP/RealGateDerivedData" \
+              -parallel-testing-enabled NO \
+              -only-testing:AvibeRealGateUITests/FirstOpenRoundUITests/testOneRound \
+              -resultBundlePath "$xcresult" \
+              CODE_SIGN_IDENTITY="-" \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGNING_ALLOWED=YES \
+              CODE_SIGN_STYLE=Manual \
+              DEVELOPMENT_TEAM="" \
+              PROVISIONING_PROFILE_SPECIFIER="" \
+              test-without-building \
+              < /dev/null > "$raw_log" 2>&1 || status=$?
+            end="$(date +%s)"
+            sleep 5
+            find "$reports" -maxdepth 1 -name '*WebKit.Networking*' -print > "$dir/after-$seq.txt" 2>/dev/null || true
+
+            landed=none
+            fresh=none
+            line="$(grep -aoE "\[rounds\] round=$k arm=$arm landed=(workbench|signin|other) fresh=(true|false)$" "$raw_log" | tail -n 1 || true)"
+            if [[ "$line" =~ landed=(workbench|signin|other)\ fresh=(true|false)$ ]]; then
+              landed="${BASH_REMATCH[1]}"
+              fresh="${BASH_REMATCH[2]}"
+            fi
+            stage=none
+            if [ "$status" != 0 ]; then
+              found="$(grep -aoE 'failed - Stage [0-9] \((config|sign-in|open-instance)\)' "$raw_log" | head -n 1 || true)"
+              if [[ "$found" =~ \((config|sign-in|open-instance)\)$ ]]; then
+                stage="${BASH_REMATCH[1]}"
+              else
+                stage=other
+              fi
+            fi
+            ok=0
+            if [ "$status" = 0 ] && [ "$landed" != none ]; then
+              ok=1
+            fi
+            echo "$seq $k $arm $landed $fresh $stage $start $end $ok" >> "$records"
+            rm -rf "$xcresult" "$raw_log"
+
+            if [ "$ok" = 1 ]; then
+              in_a_row=0
+            else
+              failed=$((failed + 1))
+              in_a_row=$((in_a_row + 1))
+              if [ "$in_a_row" -ge 2 ]; then
+                echo "::error::Two rounds in a row could not measure; the remaining rounds were not run."
+                break
+              fi
+            fi
+          done 3< "$RUNNER_TEMP/first-open-rounds-plan.txt"
+
+          if [ "$failed" != 0 ]; then
+            echo "::error::$failed round(s) could not measure (see the report step)."
+            exit 1
+          fi
+
+      - name: Report the rounds (closed alphabet)
+        if: ${{ always() && !cancelled() && steps.rounds.outcome != 'skipped' }}
+        run: |
+          set -euo pipefail
+          # ios/scripts/first_open_rounds.py from this workflow's revision; no secret, nothing
+          # uploaded, never fails the job.
+          /usr/bin/python3 "$ROUNDS_TOOLS/first_open_rounds.py" report \
+            --records "$RUNNER_TEMP/first-open-rounds/records.txt" \
+            --names "$RUNNER_TEMP/first-open-rounds" \
+            || echo "[rounds] report unavailable"
+
+      - name: Build the Release App (unsigned) and prove it excludes the hook
+        if: ${{ always() && !cancelled() && steps.debug-build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project ios/Avibe.xcodeproj \
+            -scheme Avibe \
+            -configuration Release \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+            -derivedDataPath "$RUNNER_TEMP/ReleaseDerivedData" \
+            ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build > "$RUNNER_TEMP/release-build.log" 2>&1 || {
+              tail -n 40 "$RUNNER_TEMP/release-build.log"
+              echo "::error::The unsigned Release simulator build failed"
+              exit 1
+            }
+          app="$RUNNER_TEMP/ReleaseDerivedData/Build/Products/Release-iphonesimulator/Avibe.app"
+          [ -f "$app/Avibe" ]
+          # Do not use `grep -q` under `pipefail`: closing the pipe early sends SIGPIPE to `strings`.
+          in_binary="$(strings -a "$app/Avibe" | grep -c -F "AvibeDirectBindDelayMs" || true)"
+          in_bundle="$(grep -r -a -F -l "AvibeDirectBindDelayMs" "$app" | wc -l | tr -d ' ' || true)"
+          if [ "$in_binary" = 0 ] && [ "$in_bundle" = 0 ]; then
+            echo "[rounds] release build excludes the hook=true"
+          else
+            echo "[rounds] release build excludes the hook=false"
+            echo "::error::The Release App contains the DEBUG-only bind-delay hook"
+            exit 1
+          fi
+
+      - name: Remove round records, result bundles, and logs
+        if: ${{ always() }}
+        run: |
+          rm -rf \
+            "$RUNNER_TEMP/first-open-rounds" \
+            "$RUNNER_TEMP/FirstOpenRound.xcresult" \
+            "$RUNNER_TEMP/raw-round.log" \
+            "$RUNNER_TEMP/release-build.log" \
+            "$RUNNER_TEMP/RealGateDerivedData/Logs" \
+            "$RUNNER_TEMP/ReleaseDerivedData/Logs"
