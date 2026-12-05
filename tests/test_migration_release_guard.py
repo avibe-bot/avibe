@@ -1574,14 +1574,8 @@ def test_no_released_revision_has_been_rechained():
 
 @requires_release_history
 def test_supported_releases_reach_head_over_populated_databases(capsys):
-    """Run the actual writer and current upgrade for each tag in the support window.
-
-    This is the property the v3.0.11 outage violated, and the one no other test in this
-    repository could see: every existing migration test builds its starting database by
-    replaying the current chain from empty, which produces the schema the current graph
-    intends rather than the schema a release actually left behind.
-    """
-    with capsys.disabled():  # Keep per-graph evidence in the successful CI job log.
+    """Each tag inside the support window must reach current head with its own populated database."""
+    with capsys.disabled():  # Publish the support window and per-tag evidence in the CI job log.
         failures, _ = guard.unrepairable_releases()
     assert failures == {}
 
@@ -1618,7 +1612,7 @@ def _scratch_git(repo, *args):
                           cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
 
 
-def test_upgrade_window_rolls_forward_without_coalescing_same_commit_tags(tmp_path, monkeypatch):
+def test_upgrade_window_rolls_forward_without_coalescing_same_commit_tags(tmp_path, monkeypatch, capsys):
     _scratch_git(tmp_path, 'init')
     versions = tmp_path / guard.VERSIONS_PATH
     versions.mkdir(parents=True)
@@ -1644,12 +1638,25 @@ def test_upgrade_window_rolls_forward_without_coalescing_same_commit_tags(tmp_pa
     monkeypatch.setattr(guard, 'schema_gap_after_upgrade', visit)
     assert guard.unrepairable_releases(workers=1) == ({}, {})
     assert visited == [first, 'gh-v9.0.0rc2', second]
+    assert capsys.readouterr().out.splitlines() == [
+        f'Populated upgrade sweep (3 tags): {first}, gh-v9.0.0rc2, {second}',
+        'Not run (0 historical RC tags outside the support window; 0 RC-only graphs not proved): (none)',
+    ]
+    # The prior three RCs share one tree. A fourth RC already has the stable tree.
+    (versions / 'fixture.py').write_text('# a distinct graph directory\n')
+    _scratch_git(tmp_path, 'add', '.')
+    _scratch_git(tmp_path, 'commit', '-m', 'next graph')
+    _scratch_git(tmp_path, 'tag', 'gh-v9.0.0rc11')
     for tag in (stable, 'v9.0.1', 'gh-v10.0.0rc1'):
         _scratch_git(tmp_path, 'tag', tag)  # all at the very same SHA
     visited.clear()
     assert guard.unrepairable_releases(workers=1) == ({}, {})
     assert visited == [stable, 'v9.0.1', 'gh-v10.0.0rc1']
-    assert guard.upgrade_window()[1] == [first, 'gh-v9.0.0rc2', second]
+    assert capsys.readouterr().out.splitlines() == [
+        f'Populated upgrade sweep (3 tags): {stable}, v9.0.1, gh-v10.0.0rc1',
+        'Not run (4 historical RC tags outside the support window; 1 RC-only graphs not proved): '
+        f'{first}, gh-v9.0.0rc2, {second}, gh-v9.0.0rc11',
+    ]
 
 
 def test_documented_pretag_command_refuses_unselected_candidate(tmp_path):

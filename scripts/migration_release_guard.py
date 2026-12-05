@@ -22,9 +22,9 @@ reason, and nothing needs an old Python environment -- ``env.py`` reads
                                   or DECLARED_BODY_EDITS pins the body replacing it
     spent_body_edit               no declaration outlives the edit it was written for,
     _declarations()               so that list holds only unreleased edits
-    unrepairable_releases()       a database built by a released graph, carrying rows,
-                                  still comes out ready when the upgrade users run
-                                  upgrades it
+    unrepairable_releases()       each tag in the support window builds a populated
+                                  database that must reach the current head and pass
+                                  ordinary readiness after upgrade
     releases_with_state_but_no   every release that shipped SQLite state is accounted
     _graph()                      for in the historical graph inventory
     migration_safety_problems()   each post-latest-release revision has one finite, explicit
@@ -2340,7 +2340,7 @@ def _evaluate_release_upgrade(tag: str) -> tuple[str, list[str], dict[str, str]]
 
 
 def unrepairable_releases(workers: int | None = None) -> tuple[dict[str, list[str]], dict[str, str]]:
-    """``({tag: reasons}, refused)`` for every release today's graph runs over real rows.
+    """``({tag: reasons}, refused)`` for populated upgrades from the support window.
 
     A limit in the seeding is one of the reasons, not a footnote beside them. The property is
     that a populated released database survives the upgrade, so anything the run left short is
@@ -2354,8 +2354,11 @@ def unrepairable_releases(workers: int | None = None) -> tuple[dict[str, list[st
     """
     worker_count = _resolve_upgrade_workers(workers)
     tags, historical = upgrade_window()
-    print('Populated upgrade sweep:', ', '.join(tags))
-    print('Not run (historical RCs outside the supported upgrade window):', ', '.join(historical) or '(none)')
+    graphs = _tree_ids_at([*tags, *historical], VERSIONS_PATH) if historical else {}
+    outside = {graphs[tag] for tag in historical} - {graphs[tag] for tag in tags} if historical else set()
+    print(f'Populated upgrade sweep ({len(tags)} tags):', ', '.join(tags))
+    print(f'Not run ({len(historical)} historical RC tags outside the support window; '
+          f'{len(outside)} RC-only graphs not proved):', ', '.join(historical) or '(none)')
     if (
         worker_count > 1
         and len(tags) > 1
