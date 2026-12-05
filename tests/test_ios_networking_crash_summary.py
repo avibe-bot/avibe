@@ -185,6 +185,45 @@ def test_poisoned_frames_symbols_and_image_names_never_reach_the_output(tmp_path
     assert crash.clean("x" * 1000) == "x" * 160
 
 
+def test_an_identity_split_by_a_stripped_character_is_still_dropped():
+    for value in (
+        "api.example.c#om", "api.example.c\u200bom", "10.0.0#.1", "user@#example.c#om",
+        "fe80::1ce:c01d:bee2:15a", "2001:db8:85a3::8a2e:370:7334", "::1",
+    ):
+        assert crash.clean(value) == "-", value
+    # A C++ scope is not an address.
+    assert crash.clean("WebKit::NetworkSession::start") == "WebKit::NetworkSession::start"
+    assert crash.clean("std::__1::basic_string") == "std::__1::basic_string"
+
+
+def test_a_long_field_is_dropped_before_any_regex_runs():
+    started = time.monotonic()
+    assert crash.clean("a." * 500000) == "-" and crash.clean("a" * 2000) == "-"
+    assert crash.clean("a" * crash.MAX_FIELD) == "a" * 160
+    assert time.monotonic() - started < 2
+
+
+def test_a_huge_number_is_not_parsed_and_a_symlink_or_fifo_is_never_opened(tmp_path):
+    started = time.monotonic()
+    write(tmp_path / "n", NAME, '{"procName": "%s", "exception": {"codes": %s}}' % (NETWORKING, "9" * 3000000))
+    lines = run_script(tmp_path / "n")
+    assert lines[0] == "[networking-crash] process com.apple.WebKit.Networking" and time.monotonic() - started < 10
+    links = tmp_path / "links"
+    links.mkdir()
+    (links / NAME).symlink_to("/dev/zero")
+    os.mkfifo(links / "WebKit.Networking-2026-12-05-120001.ips")
+    assert run_script(links) == ["[networking-crash] none"]
+    big = tmp_path / "big"
+    write(big, NAME, " " * (crash.MAX_REPORT_BYTES + 1))
+    assert run_script(big) == ["[networking-crash] unreadable"]
+
+
+def test_the_top_level_fallback_uses_the_process_prefix(tmp_path):
+    source = SCRIPT.read_text(encoding="utf-8")
+    assert 'print("[crash-report] unreadable")' not in source
+    assert "PROCESSES.get(sys.argv[1]" in source
+
+
 def test_hex_split_by_a_stripped_character_is_still_masked():
     assert crash.clean("dead\u200bbeefcafe1234") == "dead0x-"
     assert crash.clean("0x\u200b1234567890") == "0x0x-"

@@ -17,13 +17,15 @@ indicator, the faulting thread's first 12 frames as ``image+symbol``, and for th
 the thread count plus ``proxy_in_any_thread`` and ``avibe_in_any_thread`` (true/false: does any thread's
 first 12 frames mention a symbol containing ``proxy`` or an image whose name starts with ``Avibe``).
 Every line is cut to the charset ``[A-Za-z0-9_.:+<>$ -]`` and 160 characters, at most 30 lines. A field
-that carries a path, a ``key=value``, an e-mail, a host name or an IP address prints as ``-``, and any
+that carries a path, a ``key=value``, an e-mail, a host name (a fixed list of top-level domains), an IPv4
+or an IPv6 address, or is longer than ``MAX_FIELD`` characters, prints as ``-``, and any
 hex number of 5+ digits (an address, ASLR) prints as ``0x-``. No raw report text, no exception text.
 Nothing is uploaded and the exit status is always 0. ``CRASH_REPORT_DIR`` is for tests only.
 """
 import json
 import os
 import re
+import stat
 import sys
 import time
 from pathlib import Path
@@ -44,12 +46,16 @@ SENSITIVE = re.compile(
     r"|[A-Za-z0-9_.+-]+@[A-Za-z0-9-]+\.[A-Za-z]"
     r"|(?i:[A-Za-z0-9-]+\.(?:[A-Za-z0-9-]+\.)*(?:bot|com|net|org|io|ai|co|me|cloud|local|internal|lan|test|example|invalid|localhost)(?![A-Za-z0-9_-]|\.[A-Za-z0-9]))"
     r"|(?<![0-9])[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?![0-9])"
+    # IPv6: a token of only hex digits and colons with at least two colons and a digit (a C++ `a::b` has
+    # no digit and no letter beyond a-f outside it, and `WebKit::Foo` starts inside a word).
+    r"|(?<![A-Za-z0-9_:])(?=[0-9A-Fa-f:]*[0-9])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?![A-Za-z0-9_:])"
 )
 
 MAX_LINES = 30
 MAX_FRAMES = 12
 MAX_COUNT = 9999
-MAX_REPORT_BYTES = 64 * 1024 * 1024
+MAX_FIELD = 1024  # longer is dropped before any regex runs: bounds the time per field
+MAX_REPORT_BYTES = 16 * 1024 * 1024
 
 
 def mask(text):
@@ -59,11 +65,14 @@ def mask(text):
 def clean(value):
     text = str(value)
     # Anything that looks like a path or an identity is dropped whole (printed as "-"), not just stripped.
-    if "/" in text or "\\" in text or SENSITIVE.search(text):
+    if len(text) > MAX_FIELD or "/" in text or "\\" in text or SENSITIVE.search(text):
         return "-"
     # A long hex number is an address (ASLR) and never printed; masked before and after the strip so a
     # number split by a stripped character cannot slip through.
     text = UNSAFE.sub("", mask(text).replace(",", " "))
+    # Looked at again after the strip: a stripped character inside a host name cannot hide it.
+    if SENSITIVE.search(text):
+        return "-"
     return mask(text)[:160]
 
 
@@ -84,20 +93,29 @@ def report_names(root, process, now, window):
     if root.is_dir():
         for path in root.glob(pattern):
             try:
-                modified = path.stat().st_mtime
+                info = path.lstat()
             except OSError:
                 continue
+            # A regular file only: a symlink (to /dev/zero) or a FIFO is never opened.
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            modified = info.st_mtime
             if now - modified <= window and accepts(path.name):
                 found.append((modified, str(path)))
     found.sort(reverse=True)
     return [Path(path) for _, path in found]
 
 
+def _number(text):
+    # A huge integer literal is quadratic to parse; no field printed here needs one.
+    return 0 if len(text) > 18 else float(text) if any(c in text for c in ".eE") else int(text)
+
+
 def parse_body(text):
     try:
-        return json.loads(text.split("\n", 1)[1])
+        return json.loads(text.split("\n", 1)[1], parse_int=_number, parse_float=_number)
     except (IndexError, ValueError):
-        return json.loads(text)
+        return json.loads(text, parse_int=_number, parse_float=_number)
 
 
 def frame_parts(frame, images):
@@ -151,10 +169,11 @@ def report_lines(root, process, now, window):
         reports = report_names(root, process, now, window)
         if not reports:
             return ["none"]
-        newest = reports[0]
-        if newest.stat().st_size > MAX_REPORT_BYTES:
+        with open(reports[0], "rb") as handle:
+            raw = handle.read(MAX_REPORT_BYTES + 1)
+        if len(raw) > MAX_REPORT_BYTES:
             return ["unreadable"]
-        return summarize(parse_body(newest.read_text(encoding="utf-8", errors="replace")), process)
+        return summarize(parse_body(raw.decode("utf-8", errors="replace")), process)
     except Exception:
         return ["unreadable"]
 
@@ -179,6 +198,6 @@ if __name__ == "__main__":
     try:
         code = main(sys.argv)
     except Exception:
-        print("[crash-report] unreadable")
+        print(PROCESSES.get(sys.argv[1] if len(sys.argv) > 1 else PROCESS, "[crash-report] ") + "unreadable")
         code = 0
     raise SystemExit(code)
