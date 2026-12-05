@@ -239,3 +239,26 @@ it('carries a spoken first message’s metadata, and adds none to a typed one', 
   await act(async () => { await result.current.send('打一句'); });
   expect(JSON.parse(mocks.fetch.mock.calls[1][1].body)).toEqual({ text: '打一句' });
 });
+
+it.each([
+  ['assistant_disabled', "Local Qwen is turned off, so this session can't continue on it."],
+  ['assistant_removed', '这个会话用的助手已被移除，没法继续。可以新开一个会话，或换一个助手。'],
+  ['agent_assistant_unavailable', 'Reviewer 用的是 一个已被移除的助手，它已停用或被移除。请重新启用，或换一个 Agent。'],
+] as const)('surfaces HTTP 409 _coded_error_response %s visibly, keeps the draft editable, and does not auto-retry', async (code, message) => {
+  const { result } = mount();
+  await waitFor(() => expect(result.current.loaded).toBe(true));
+  mocks.fetch.mockResolvedValueOnce(
+    new Response(
+      JSON.stringify({ ok: false, code, message, error: { code, message } }),
+      { status: 409, headers: { 'Content-Type': 'application/json' } },
+    ),
+  );
+
+  await act(async () => {
+    expect(await result.current.send('保留我的草稿')).toBeNull();
+  });
+
+  expect(result.current.error).toBe(message);
+  expect(result.current.uncertainSessionId).toBeNull();
+  expect(mocks.fetch).toHaveBeenCalledTimes(1);
+});

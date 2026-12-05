@@ -2,6 +2,44 @@
 // contract stays unit-testable without mounting a provider (see ApiErrorParse.test.ts);
 // ``handleApiError`` is the only place that turns these answers into side effects.
 
+/** Machine error codes whose HTTP 409 ``_coded_error_response``
+ *  (``{ ok: false, code, message, error: { code, message } }``) already carries
+ *  a server-localized, user-ready rejection sentence selected from ``Accept-Language``.
+ *  Callers render ``message`` verbatim instead of feeding dynamic assistant names
+ *  through ``t('errors....')``. */
+export const CONFIGURED_ASSISTANT_SEND_ERROR_CODES: ReadonlySet<string> = new Set([
+  'assistant_disabled',
+  'assistant_removed',
+  'agent_assistant_unavailable',
+]);
+
+/** Extract a server-localized rejection ``{ code, message }`` for configured-assistant
+ *  send refusals emitted by ``_coded_error_response`` (``{ ok: false, code, message,
+ *  error: { code, message } }``), preserving both the machine code and the verbatim
+ *  localized sentence. */
+export const parseServerLocalizedRejection = (
+  data: unknown,
+): { code: string; message: string } | null => {
+  if (!data || typeof data !== 'object') return null;
+  const record = data as Record<string, unknown>;
+  const nestedError = record.error && typeof record.error === 'object'
+    ? (record.error as Record<string, unknown>)
+    : null;
+  const code = typeof nestedError?.code === 'string'
+    ? nestedError.code.trim()
+    : typeof record.code === 'string'
+      ? record.code.trim()
+      : '';
+  if (!code || !CONFIGURED_ASSISTANT_SEND_ERROR_CODES.has(code)) return null;
+  const rawMessage = typeof nestedError?.message === 'string'
+    ? nestedError.message
+    : typeof record.message === 'string'
+      ? record.message
+      : '';
+  const message = rawMessage.trim();
+  return message ? { code, message } : null;
+};
+
 /** Pick the machine code + human fallback out of an error response body.
  *
  *  Accepts the legacy ``error`` shape (a bare string, or ``{ code, message }``) AND the

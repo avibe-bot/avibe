@@ -16,7 +16,7 @@ import type { TFunction } from 'i18next';
 import clsx from 'clsx';
 
 import { useApi } from '../../context/ApiContext';
-import { selectApiErrorFields } from '../../context/apiErrorParse';
+import { parseServerLocalizedRejection, selectApiErrorFields } from '../../context/apiErrorParse';
 import { useToast } from '../../context/ToastContext';
 import { useWorkbenchInbox } from '../../context/WorkbenchInboxContext';
 import { WorkbenchProjectsContext } from '../../context/WorkbenchProjectsContext';
@@ -2789,20 +2789,25 @@ export const ChatPage: React.FC = () => {
           if (sessionId === sessionIdRef.current) {
             void syncTurnStateRef.current?.();
             setWorking(false);
-            // Routes answer either the flat ``{"error": "<sentence>"}`` or the shared
-            // CODED shape (``{"error": {code, message}, code, message}``) — the
-            // runtime-owned session's ``403 reserved_session`` is the latter, and
-            // ``String(body.error)`` renders that object as literal "[object Object]".
-            const parsed = body ? selectApiErrorFields(body, `HTTP ${response.status}`) : null;
-            setError(
-              parsed
-                ? parsed.code
-                  ? t(`errors.${parsed.code}`, { defaultValue: parsed.fallback })
-                  : parsed.fallback
-                : body?.detail
-                  ? String(body.detail)
-                  : `HTTP ${response.status}`,
-            );
+            // Routes answer either a server-localized ``_coded_error_response``
+            // (``{"error": {code, message}, code, message}``) or the flat
+            // ``{"error": "<sentence>"}`` shape — ``String(body.error)`` would
+            // render the nested object as literal "[object Object]".
+            const localized = parseServerLocalizedRejection(body);
+            if (localized) {
+              setError(localized.message);
+            } else {
+              const parsed = body ? selectApiErrorFields(body, `HTTP ${response.status}`) : null;
+              setError(
+                parsed
+                  ? parsed.code
+                    ? t(`errors.${parsed.code}`, { defaultValue: parsed.fallback })
+                    : parsed.fallback
+                  : body?.detail
+                    ? String(body.detail)
+                    : `HTTP ${response.status}`,
+              );
+            }
           }
           return false;
         }
@@ -3108,10 +3113,15 @@ export const ChatPage: React.FC = () => {
         api.convergeSessionArchived(sid);
       }
       if (!response.ok) {
-        const parsed = body ? selectApiErrorFields(body, t('chat.retryFailed')) : null;
-        setError(parsed?.code
-          ? t(`errors.${parsed.code}`, { defaultValue: parsed.fallback })
-          : parsed?.fallback ?? t('chat.retryFailed'));
+        const localized = parseServerLocalizedRejection(body);
+        if (localized) {
+          setError(localized.message);
+        } else {
+          const parsed = body ? selectApiErrorFields(body, t('chat.retryFailed')) : null;
+          setError(parsed?.code
+            ? t(`errors.${parsed.code}`, { defaultValue: parsed.fallback })
+            : parsed?.fallback ?? t('chat.retryFailed'));
+        }
         return false;
       }
       // The retry's input row joins the transcript like any other ingest, through
@@ -3229,10 +3239,14 @@ export const ChatPage: React.FC = () => {
     // state if no newer authoritative Turn event has arrived in the meantime.
     markWorking();
     const turnEpochAtSend = turnEpochRef.current;
-    const reconcileFailure = async (keepWorking = false) => {
+    const reconcileFailure = async (keepWorking = false, explicitMessage?: string | null) => {
       const refreshedQueue = await refreshQueue(isCurrentRequest);
       if (!isCurrentRequest()) return;
       if (!keepWorking && turnEpochAtSend === turnEpochRef.current) setWorking(false);
+      if (explicitMessage) {
+        setError(explicitMessage);
+        return;
+      }
       // HTTP refusals and transport failures have the same evidence boundary:
       // retry advice is safe only for this exact, still-unfenced Delivery.
       // A gone/fenced row or an unreadable/superseded snapshot is ambiguous.
@@ -3257,7 +3271,8 @@ export const ChatPage: React.FC = () => {
         // Response detail is a transport/controller diagnostic, not
         // user-facing copy. Reconcile even HTTP failures such as stale_head:
         // another tab may already have sent the clicked Delivery.
-        await reconcileFailure(res.code === 'stop_failed');
+        const localized = parseServerLocalizedRejection(res);
+        await reconcileFailure(res.code === 'stop_failed', localized?.message);
         return;
       } else if (res?.status === 'queued') {
         const deferredBot = botForSession(sid);
@@ -4044,7 +4059,7 @@ export const ChatPage: React.FC = () => {
           />
         )}
         {error && (
-          <div className="motion-appear mx-auto mt-3 w-full max-w-[1080px] rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink">
+          <div role="alert" className="motion-appear mx-auto mt-3 w-full max-w-[1080px] rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink">
             {error}
           </div>
         )}

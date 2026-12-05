@@ -568,6 +568,37 @@ describe('message terminal hint at the HTTP boundary', () => {
     await apiFetch('/api/settings', { method: 'POST', body: '{}' });
     expect(new Headers((fetch.mock.calls[1] as unknown as [string, RequestInit])[1].headers).has('X-Avibe-Input-Source')).toBe(false);
   });
+
+  it.each([
+    ['zh-CN', 'zh'],
+    ['en-US', 'en'],
+  ])('forwards active app language %s as Accept-Language %s on session send routes', async (stored, expected) => {
+    vi.stubGlobal('window', {
+      location: { pathname: '/chat/ses_a' },
+      localStorage: { getItem: (key: string) => (key === 'i18nextLng' ? stored : null) },
+    });
+    vi.stubGlobal('document', { cookie: 'vibe_csrf_token=test' });
+    const fetch = vi.fn(async () => Response.json({ ok: true }));
+    vi.stubGlobal('fetch', fetch);
+
+    await apiFetch('/api/sessions/ses_a/messages', { method: 'POST', body: '{}' });
+    await apiFetch('/api/sessions/ses_a/queue/msg_1/send-now', { method: 'POST' });
+    await apiFetch('/api/sessions', { method: 'POST', body: '{}' });
+    await apiFetch('/api/sessions/ses_a/messages', {
+      method: 'POST',
+      headers: { 'Accept-Language': 'en' },
+      body: '{}',
+    });
+    await apiFetch('/api/settings', { method: 'POST', body: '{}' });
+
+    const headerAt = (index: number) =>
+      new Headers((fetch.mock.calls[index] as unknown as [string, RequestInit])[1].headers).get('Accept-Language');
+    expect(headerAt(0)).toBe(expected);
+    expect(headerAt(1)).toBe(expected);
+    expect(headerAt(2)).toBe(expected);
+    expect(headerAt(3)).toBe('en');
+    expect(headerAt(4)).toBeNull();
+  });
 });
 
 describe('apiFetch single-flight in-flight GET de-duplication', () => {

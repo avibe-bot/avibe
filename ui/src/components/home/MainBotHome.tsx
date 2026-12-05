@@ -6,7 +6,7 @@ import { ChevronRight } from 'lucide-react';
 import { useBots } from '../../context/BotsContext';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useWorkbenchProjectsTree } from '../../context/WorkbenchProjectsContext';
-import { selectApiErrorFields } from '../../context/apiErrorParse';
+import { parseServerLocalizedRejection, selectApiErrorFields } from '../../context/apiErrorParse';
 import { apiFetch } from '../../lib/apiFetch';
 import { MAIN_BOT_SESSION_ID, botSessionPath } from '../../lib/bots';
 import { sortProjectsByRecent } from '../../lib/projectOrder';
@@ -107,12 +107,17 @@ export function MainBotHome() {
           setError(t('bots.conversation.sendStatusUnknown', { name }));
           return false;
         }
-        const parsed = body ? selectApiErrorFields(body, `HTTP ${response.status}`) : null;
-        setError(
-          parsed
-            ? parsed.code ? t(`errors.${parsed.code}`, { defaultValue: parsed.fallback }) : parsed.fallback
-            : `HTTP ${response.status}`,
-        );
+        const localized = parseServerLocalizedRejection(body);
+        if (localized) {
+          setError(localized.message);
+        } else {
+          const parsed = body ? selectApiErrorFields(body, `HTTP ${response.status}`) : null;
+          setError(
+            parsed
+              ? parsed.code ? t(`errors.${parsed.code}`, { defaultValue: parsed.fallback }) : parsed.fallback
+              : `HTTP ${response.status}`,
+          );
+        }
         return false;
       }
       setSent(true);
@@ -165,7 +170,7 @@ export function MainBotHome() {
           )}
         />
         {error && (
-          <div className="rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink">
+          <div role="alert" className="rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink">
             {error}
             {uncertain && (
               <Link className="ml-2 underline underline-offset-2" to={MAIN_BOT_PATH}>
