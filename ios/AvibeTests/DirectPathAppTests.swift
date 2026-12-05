@@ -3914,6 +3914,34 @@ final class DirectPathAppTests: XCTestCase {
         XCTAssertEqual(app.runtimeOpenAttempt?.phase, .connecting)
     }
 
+    /// The store is taken only for the read: an attempt that has moved on
+    /// before the read starts never touches it.
+    @MainActor
+    func testTheAwaitingUserLineDoesNotReadTheStoreOfAnAttemptThatHasMovedOn() async throws {
+        let reporting = RecordingAwaitingUserReporting()
+        let app = try await makeApp(directTransport: nil, runtimeOpenTiming: RuntimeOpenManualTiming())
+        app.awaitingUserReporting = reporting
+        let runtime = try await select("instance-1", in: app)
+        let attemptID = try XCTUnwrap(app.runtimeOpenAttempt?.id)
+
+        // Both events in one turn: the read has not started when the open
+        // moves on.
+        app.handleRuntimeNavigation(
+            RuntimeNavigationEvent(stage: .finished, destination: .authentication),
+            attemptID: attemptID,
+            runtime: runtime
+        )
+        app.handleRuntimeNavigation(
+            RuntimeNavigationEvent(stage: .started, destination: .instance),
+            attemptID: attemptID,
+            runtime: runtime
+        )
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(reporting.readsStarted, 0)
+        XCTAssertEqual(reporting.lines, [])
+        XCTAssertEqual(app.runtimeOpenAttempt?.phase, .connecting)
+    }
+
     private func cookie(_ name: String, _ value: String, domain: String) throws -> HTTPCookie {
         try XCTUnwrap(HTTPCookie(properties: [
             .name: name, .value: value, .domain: domain, .path: "/",

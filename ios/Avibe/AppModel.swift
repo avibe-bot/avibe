@@ -2579,20 +2579,26 @@ final class AppModel: ObservableObject {
             (directPathController?.routeOwner.writeCount(store: store) ?? 0) - (baseline?.writes ?? 0)
         )
         let lateRoute = (directPathController?.lateRouteConfirmations ?? 0) - (baseline?.lateRoutes ?? 0) > 0
-        // A store that is no longer the account's is not opened again just
-        // to be read.
-        let dataStore = storeCurrent ? websiteDataStore.dataStore : nil
         let controlPlaneHost = controlPlane.baseURL.host
         let authenticationHosts = Set(
             NavigationPolicy.productionAuthenticationOrigins.map(\.host) + [controlPlaneHost].compactMap { $0 }
         )
         let reporting = awaitingUserReporting
         Task { @MainActor [weak self] in
-            let cookies: [HTTPCookie]
-            if let dataStore {
-                cookies = await reporting.cookies(in: dataStore)
-            } else {
-                cookies = []
+            // The account's store is taken only for the read and let go of
+            // after it: the task holds no reference to it before or after,
+            // so a sign-out's removal of the store is not kept waiting. A
+            // store that is no longer the account's is not read at all.
+            var cookies: [HTTPCookie] = []
+            if storeCurrent {
+                guard let self,
+                      self.runtimeOpenAttempt?.id == attemptID,
+                      self.runtimeOpenAttempt?.phase == .awaitingUser,
+                      self.websiteDataStore.identifier == store
+                else {
+                    return
+                }
+                cookies = await reporting.cookies(in: self.websiteDataStore.dataStore)
             }
             guard let self,
                   self.runtimeIdentity == attemptID,
