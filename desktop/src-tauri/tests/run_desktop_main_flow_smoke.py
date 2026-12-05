@@ -1,4 +1,4 @@
-"""Run desktop_main_flow_smoke (DSMOKE-001..004) against the real Avibe Runtime.
+"""Run desktop_main_flow_smoke (DSMOKE-001..005) against the real Avibe Runtime.
 
 Works on both hosted macOS (WKWebView) and hosted Windows (WebView2):
 - Assembles an ephemeral test-only copy of `desktop/` (reusing `CARGO_TARGET_DIR`)
@@ -11,8 +11,8 @@ Works on both hosted macOS (WKWebView) and hosted Windows (WebView2):
   external model CLI via `dsmoke_fake_claude` (a native executable on both
   macOS and Windows).
 - Enforces zero non-loopback network egress via `loopback_guard_site`.
-- Verifies all 8 named cases (DSMOKE-001..004 + -neg controls), zero egress
-  violations, and exit code 0.
+- Verifies every named case (DSMOKE-001..004 + -neg controls, and on macOS the
+  in-app Vault's DSMOKE-005 pair), zero egress violations, and exit code 0.
 """
 
 from __future__ import annotations
@@ -43,6 +43,18 @@ REQUIRED_CASE_IDS: tuple[str, ...] = (
     "DSMOKE-004-neg",
     "DSMOKE-004",
 )
+# macOS only: the in-app Vault's sandbox frame under the shell's navigation
+# rule. No other shell advertises the in-app Vault.
+MACOS_CASE_IDS: tuple[str, ...] = (
+    "DSMOKE-005",
+    "DSMOKE-005-neg",
+)
+
+
+def required_case_ids(*, is_macos: bool | None = None) -> tuple[str, ...]:
+    macos = (sys.platform == "darwin") if is_macos is None else is_macos
+    return REQUIRED_CASE_IDS + (MACOS_CASE_IDS if macos else ())
+
 
 _WINDOWS_SYSTEM_KEYS = (
     "PATH",
@@ -135,6 +147,7 @@ def verify_smoke_output(
     output: str,
     returncode: int,
     egress_violations: list[dict] | None = None,
+    required: tuple[str, ...] = REQUIRED_CASE_IDS,
 ) -> tuple[bool, list[str], dict[str, dict]]:
     results: dict[str, dict] = {}
     summary_all_ok: bool | None = None
@@ -149,7 +162,7 @@ def verify_smoke_output(
         if not isinstance(payload, dict):
             continue
         case_id = payload.get("id")
-        if isinstance(case_id, str) and case_id in REQUIRED_CASE_IDS:
+        if isinstance(case_id, str) and case_id in required:
             results[case_id] = payload
         elif payload.get("event") == "summary" and isinstance(payload.get("all_ok"), bool):
             summary_all_ok = payload["all_ok"]
@@ -157,7 +170,7 @@ def verify_smoke_output(
     errors: list[str] = []
     if returncode != 0:
         errors.append(f"process exited with code {returncode}")
-    for case_id in REQUIRED_CASE_IDS:
+    for case_id in required:
         record = results.get(case_id)
         if record is None:
             errors.append(f"missing required case result: {case_id}")
@@ -671,7 +684,7 @@ def main() -> int:
         output = args.log.read_text(encoding="utf-8", errors="replace")
         print(output, end="")
         egress_violations = read_egress_violations(runtime.egress_log)
-        passed, errors, _ = verify_smoke_output(output, returncode, egress_violations)
+        passed, errors, _ = verify_smoke_output(output, returncode, egress_violations, required=required_case_ids())
         if not passed:
             runtime_tail = runtime.dump_logs()
             if runtime_tail:

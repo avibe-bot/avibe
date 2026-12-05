@@ -971,7 +971,8 @@ fn recreated_windows_transfer_monitor_ownership_before_bootstrapping() {
 fn every_navigation_stays_on_the_shell_or_the_proved_runtime_listener() {
     let source = shipping_source("src/lib.rs");
     for required in [
-        ".on_navigation(|webview, url|",
+        ".on_navigation(shell_navigation)",
+        "fn shell_navigation(webview: &Webview, url: &Url) -> bool",
         "fn navigation_is_allowed",
         "origin.matches_url_origin(url)",
         "active_origin",
