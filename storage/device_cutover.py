@@ -748,7 +748,24 @@ class _MissingPairedStore(StoredDeviceDefect):
     """The paired receipt promises a live store, absent on first inspection."""
 
 
-def _live_pin(reg, record, old, *, main_sql=nullcontext):
+def _confirm_queue_contradiction(main, private, path, pin, expected):
+    """Start only. A serving refusal alone is not evidence for offering Clear."""
+    # require_incarnation already read this snapshot: a required table was absent,
+    # or the singleton was absent or different. SQLite read errors do not enter here.
+    version = private.execute('PRAGMA data_version').fetchone()
+    private.rollback()  # End our pinned read; observe intervening WAL commits too.
+    with closing(_connect(main, 'ro')) as current:
+        marker = current.execute("SELECT value_json FROM state_meta WHERE key='device_channel_queue_incarnation_v1'").fetchone()
+        _require(marker and json.loads(marker[0]) == expected)
+    _require(private.execute('PRAGMA data_version').fetchone() == version)
+    try:
+        _require(_released_file(path) == pin)
+    except StoredDeviceDefect:
+        raise CutoverNotReady('Private file changed during the queue identity check') from None
+    raise StoredDeviceDefect('Stored device queue identity does not match the paired registry')
+
+
+def _live_pin(reg, record, old, *, main_sql=nullcontext, diagnostic_main=None):
     """None for witnessed absence; otherwise pin this verified private snapshot for the caller."""
     path = old
     if record['file'] is None:
@@ -770,9 +787,13 @@ def _live_pin(reg, record, old, *, main_sql=nullcontext):
         if marker:
             from core.mobile_health_contract import MobileError
             from storage import device_request_store as queue
+            expected = None
             try:
-                queue.require_incarnation(db, queue.marker_identity(marker[0]))
+                expected = queue.marker_identity(marker[0])
+                queue.require_incarnation(db, expected)
             except MobileError:
+                if diagnostic_main is not None and expected is not None:
+                    _confirm_queue_contradiction(diagnostic_main, db, path, pin, expected)
                 raise CutoverNotReady('device queue incarnation not verified') from None
         _require(_released_file(path) == pin)
     return tuple(pin)
@@ -789,7 +810,7 @@ def completed_start_private_available(registry: sqlite3.Connection, *, cached=No
         db = _registry_transaction(registry)
         record = _completed_main(db)  # failures here must never become degraded success
         # Reads of this main must succeed independently of private availability.
-        _, old = _paired_paths(db, record)
+        main, old = _paired_paths(db, record)
         if _missing_entry(old.parent):
             return False
         _private_dir(old.parent)
@@ -830,7 +851,7 @@ def completed_start_private_available(registry: sqlite3.Connection, *, cached=No
             _require(before == fingerprint(first=False))
             verified.append(before)
         try:
-            _live_pin(db, record, old)
+            _live_pin(db, record, old, diagnostic_main=main)
         except _MissingPairedStore:
             # False is reserved for observed loss, never a failed proof read.
             return False
