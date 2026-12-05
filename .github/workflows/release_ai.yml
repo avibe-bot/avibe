@@ -627,21 +627,38 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          if [ -z "$OPENAI_API_KEY" ]; then
-            echo "Missing OPENAI_API_KEY secret" >&2
-            exit 1
-          fi
-
-          if ! command -v jq >/dev/null 2>&1; then
-            echo "jq is required but not installed on runner" >&2
-            exit 1
-          fi
-
           if [[ "$RANGE" == *".."* ]]; then
             COMPARE_PATH="${RANGE/../...}"
             COMPARE_URL="https://github.com/${REPO}/compare/${COMPARE_PATH}"
           else
             COMPARE_URL="https://github.com/${REPO}/commits/${TAG}"
+          fi
+
+          # Always pass full commits as primary source; PRs supplement context.
+          COMMITS=$(cat commits.txt 2>/dev/null || true)
+
+          write_fallback_notes() {
+            local reason="$1"
+            echo "::warning::${reason}; writing fallback release notes from commit subjects."
+            {
+              printf 'Fallback release notes: automated release notes could not be generated this time; changes included in this release are listed below.\n'
+              if [ -n "$COMMITS" ]; then
+                printf '\n%s\n' "$(LC_ALL=C sed 's/<!--/\&lt;!--/g' <<<"$COMMITS")"
+              else
+                printf '\nNo commits found in %s.\n' "$RANGE"
+              fi
+              printf '\nFull Changelog: %s\n' "$COMPARE_URL"
+            } > release.md
+          }
+
+          if [ -z "${OPENAI_API_KEY:-}" ]; then
+            write_fallback_notes "Missing OPENAI_API_KEY secret"
+            exit 0
+          fi
+
+          if ! command -v jq >/dev/null 2>&1; then
+            write_fallback_notes "jq is required for OpenAI release notes but not installed on runner"
+            exit 0
           fi
 
           # Best-effort PR enrichment: fetch PR title + labels + a short body
@@ -664,9 +681,6 @@ jobs:
               PRS_SUMMARY=$(cat prs_summary.txt)
             fi
           fi
-
-          # Always pass full commits as primary source; PRs supplement context.
-          COMMITS=$(cat commits.txt 2>/dev/null || true)
 
           cat > prompt.txt <<PROMPT
           You are writing the GitHub Release Notes (Markdown) for ${REPO} ${TAG}.
@@ -708,7 +722,7 @@ jobs:
           fi
           printf '\nCommits (%s):\n%s\n' "$COMMIT_COUNT" "$COMMITS" >> prompt.txt
 
-          jq -n \
+          if ! jq -n \
             --arg model "$OPENAI_MODEL" \
             --rawfile prompt prompt.txt \
             '{
@@ -717,8 +731,13 @@ jobs:
                 {role: "system", content: "You are a senior developer-relations writer for a developer tool. You read commit logs and PR intent, synthesize them into the few themes that matter to users, and write release notes developers actually want to read: lead with impact, be specific and concrete, never invent changes. When asked for Chinese, you write natural, idiomatic Chinese — never machine-translated."},
                 {role: "user", content: $prompt}
               ]
-            }' > request.json
+            }' > request.json; then
+            write_fallback_notes "Failed to build OpenAI release notes request"
+            exit 0
+          fi
 
+          rm -f response.json
+          CURL_EXIT=0
           HTTP_CODE=$(curl -sS -w '%{http_code}' \
             --connect-timeout 30 \
             --max-time 300 \
@@ -729,28 +748,50 @@ jobs:
             -H "Content-Type: application/json" \
             -d @request.json \
             -o response.json \
-            https://api.openai.com/v1/chat/completions)
+            https://api.openai.com/v1/chat/completions) || CURL_EXIT=$?
 
-          if [ "$HTTP_CODE" -ge 400 ]; then
+          if [ "$CURL_EXIT" -ne 0 ]; then
+            echo "OpenAI API curl failed with exit code $CURL_EXIT (HTTP ${HTTP_CODE:-unknown})" >&2
+            [ -s response.json ] && cat response.json >&2 || true
+            write_fallback_notes "OpenAI API request failed (exit $CURL_EXIT)"
+            exit 0
+          fi
+
+          if [ "$HTTP_CODE" != "200" ]; then
             echo "OpenAI API returned HTTP $HTTP_CODE" >&2
-            cat response.json >&2 || true
-            exit 1
+            [ -s response.json ] && cat response.json >&2 || true
+            write_fallback_notes "OpenAI API returned HTTP $HTTP_CODE"
+            exit 0
           fi
 
-          ERROR_MSG=$(jq -r '.error.message // empty' response.json)
-          if [ -n "$ERROR_MSG" ]; then
+          if [ ! -s response.json ] || ! jq -e -s 'length == 1 and (.[0] | type == "object")' response.json >/dev/null 2>&1; then
+            echo "OpenAI API returned malformed JSON" >&2
+            [ -s response.json ] && cat response.json >&2 || true
+            write_fallback_notes "OpenAI API returned malformed JSON"
+            exit 0
+          fi
+
+          if jq -e '.error != null and .error != false' response.json >/dev/null 2>&1; then
+            ERROR_MSG=$(jq -r 'if (.error | type) == "object" then (.error.message // .error.code // "unknown error") else (.error | tostring) end' response.json 2>/dev/null || echo "unknown error")
             echo "OpenAI API error: $ERROR_MSG" >&2
-            jq -r '.error' response.json >&2 || true
-            exit 1
+            jq -r '.error' response.json >&2 2>/dev/null || true
+            write_fallback_notes "OpenAI API returned an error"
+            exit 0
           fi
 
-          jq -r '.choices[0].message.content // empty' response.json > release.md
+          if ! jq -r '(.choices | if type == "array" then .[0] else null end | if type == "object" then .message else null end | if type == "object" then .content else null end) | if type == "string" then . else empty end' response.json > release.md 2>/dev/null; then
+            echo "Failed to parse OpenAI release notes response" >&2
+            [ -s response.json ] && cat response.json >&2 || true
+            write_fallback_notes "Failed to parse OpenAI response"
+            exit 0
+          fi
 
-          if [ ! -s release.md ]; then
+          if [ ! -s release.md ] || ! grep -q '[^[:space:]]' release.md; then
             echo "Release notes generation produced empty output" >&2
             echo "Response:" >&2
-            cat response.json >&2
-            exit 1
+            [ -s response.json ] && cat response.json >&2 || true
+            write_fallback_notes "OpenAI API produced empty release notes"
+            exit 0
           fi
 
           if ! grep -qF "$COMPARE_URL" release.md; then
