@@ -175,14 +175,27 @@ def test_missing_registry_and_unattributed_sidecar_start_as_off(monkeypatch, tmp
         monkeypatch.setattr(device_channel_release, 'SHIPS_V1', shipping)
         config = SimpleNamespace(platform='avibe')
         if shipping:
+            if suffix == 'dangling-link':
+                link = path.lstat()
+                assert not target.exists() and path.readlink() == target
+                ordinary = main.prepare_sqlite_state
+                created = []
+                def observe_target(config):
+                    result = ordinary(config)
+                    created.append(target.stat())  # After creation, before private admission.
+                    return result
+                monkeypatch.setattr(main, 'prepare_sqlite_state', observe_target)
             try:
                 with main._shipping_preparation() as prepare:
                     assert prepare(config).db_path == target
             finally:
                 runtime.release_service_instance_lock(verify_owner=True)
-            expected_state = 'waiting' if suffix == 'dangling-link' else 'ready'
-            assert prepare.device_storage.state == expected_state
-            assert bool(getattr(prepare, 'device_staged_generation', None)) is (expected_state == 'ready')
+            assert prepare.device_storage.state == 'ready'
+            assert getattr(prepare, 'device_staged_generation', None)
+            if suffix == 'dangling-link':
+                target_at_admission, = created
+                assert os.path.samestat(path.lstat(), link) and path.readlink() == target
+                assert os.path.samestat(path.stat(), target_at_admission) and path.samefile(target)
             expected_version = [('20261201_0107',)]
         else:
             assert main.prepare_sqlite_state(config).db_path == target
