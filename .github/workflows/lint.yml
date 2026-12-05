@@ -535,6 +535,9 @@ jobs:
           python -m pip install --disable-pip-version-check build
           python scripts/prepare_local_show_runtime_manifest.py
           python -m build
+          git rev-parse HEAD > dist/producer-commit.txt
+          git rev-parse 'HEAD^{tree}' > dist/producer-tree.txt
+          (cd dist && sha256sum *.whl > wheel.sha256)
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
@@ -547,6 +550,16 @@ jobs:
         with:
           name: vibe-wheel-linux
           path: dist/*.whl
+          if-no-files-found: error
+          retention-days: 1
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: vibe-wheel-linux-provenance
+          path: |
+            dist/producer-commit.txt
+            dist/producer-tree.txt
+            dist/wheel.sha256
           if-no-files-found: error
           retention-days: 1
 

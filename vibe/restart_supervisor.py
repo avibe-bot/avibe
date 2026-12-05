@@ -963,7 +963,7 @@ def _schedule_restart_locked(
                 stderr=subprocess.STDOUT,
                 close_fds=True,
                 cwd=get_safe_cwd(),
-                env=runtime.independent_process_env(env),
+                **runtime._owned_python_options(command, runtime.independent_process_env(env)),
                 **isolated_subprocess_kwargs(),
             )
     except OSError as exc:
