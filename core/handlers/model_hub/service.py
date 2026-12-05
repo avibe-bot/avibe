@@ -12636,10 +12636,11 @@ class ModelHubService:
                 raise _pin_unavailable(learned, source.id)
             if decision.action == "surface":
                 self.recovery.release(source.id, settlement_generation)
-                source_transition_persisted: bool | None = None
-                if outcome.stream_started and decision.reason is not None:
-                    source_transition_persisted = False
-                if outcome.stream_started and decision.reason is not None and not thread_attempt:
+                # A final replacement has no resend budget, but a real 429,
+                # credential refusal, etc. still settles the Source normally.
+                settle_source = (outcome.stream_started or exact_replay is not None) and decision.reason is not None
+                source_transition_persisted = False if settle_source else None
+                if settle_source and not thread_attempt:
                     _reason, source_transition_persisted = await self._settle_fallback_source(
                         source,
                         decision,
@@ -12915,6 +12916,7 @@ class ModelHubService:
                     turn_outcome=self._produce_attempt_terminal_outcome(
                         backend=resolved.backend, model_id=resolved.requested_model_id,
                         source_id=resolved.source_id, source_model_id=resolved.model_id,
+                        source_transition_persisted=False,  # no replacement was admitted
                         outcome=retry_outcome, decision=ResolutionDecision(
                             "surface", reason="unclassified_error", error_code="stream_interrupted",
                         ),

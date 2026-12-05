@@ -97,6 +97,28 @@ async def test_replacement_streams_live_and_cannot_replay_again(tmp_path, caplog
     ]
 
 
+@pytest.mark.parametrize("status,source_state", [(429, "cooldown"), (503, "cooldown"), (401, "needs_action")])
+async def test_replacement_refusal_settles_source_without_another_send(tmp_path, status, source_state):
+    """MH-RETRY-HTTP2-001: the resend budget is local; the replacement's health evidence is not."""
+    source = _source("src_exact001", "Primary")
+    service, clock, models = configured_service(tmp_path, sources=[source, _source("src_spare001", "Backup")])
+    calls = []
+
+    async def respond(request):
+        calls.append(await request.json())
+        if len(calls) == 1:
+            return web.Response(body=failure({"code": CODE}), content_type="text/event-stream")
+        return web.json_response({"error": {"message": "replacement refused"}}, status=status)
+
+    async with loopback_engine(tmp_path, service, respond):
+        async with gateway_client(service, "codex", models["codex"]) as (gateway, client, url, headers):
+            async with client.post(url, headers=headers, json={"model": "shared-model", "stream": True}) as response:
+                assert response.status == status
+            await gateway._drain_turn_requests("turn_lifecycle")
+    assert calls == [calls[0], calls[0]] and clock.delays == []
+    assert service.store.load().sources[0].state.status == source_state
+
+
 async def test_stop_before_replacement_admission(tmp_path, monkeypatch, caplog):
     """MH-RETRY-HTTP2-001: Stop revokes this request before a replacement can be sent."""
     service, clock, models = configured_service(tmp_path)

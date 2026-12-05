@@ -784,6 +784,7 @@ scenarios:
     test:
       - tests/test_model_hub_streamed_transport.py::test_transport_replay_scope
       - tests/test_model_hub_streamed_transport.py::test_replacement_streams_live_and_cannot_replay_again
+      - tests/test_model_hub_streamed_transport.py::test_replacement_refusal_settles_source_without_another_send
       - tests/test_model_hub_streamed_transport.py::test_stop_before_replacement_admission
   - id: MH-RETRY-OVERLOAD-001
     name: Exact Responses overload discards the first body and replays once with independent accounting
