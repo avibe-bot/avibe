@@ -48,11 +48,13 @@ class ModelHubRequest(dict[str, Any]):
         primary_origin: HopOrigin | None = None,
         pinned_hop: tuple[str, str | None] | None = None,
         pin_identity_claim: Callable[[str, bool], bool] | None = None,
+        buffer_responses: bool = False,
         source_probe: bool = False,
         speed: str | None = None,
         thread_calls: frozenset[tuple[str,str]] = frozenset(),
     ) -> None:
         super().__init__(payload)
+        self.buffer_responses = buffer_responses  # gateway owns the uncommitted first stream
         self.protocol = protocol
         self.headers = dict(headers or {})
         # Launch snapshot, not wire JSON. Every retry compares against this
@@ -80,7 +82,7 @@ class ModelHubRequest(dict[str, Any]):
             payload, protocol=self.protocol, headers=self.headers,
             primary_origin=self.primary_origin, pinned_hop=self.pinned_hop,
             pin_identity_claim=self.pin_identity_claim, speed=self.speed, thread_calls=self.thread_calls,
-            source_probe=self.source_probe,
+            buffer_responses=self.buffer_responses, source_probe=self.source_probe,
         )
 
 

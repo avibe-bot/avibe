@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import operator
 import threading
 import time
 import uuid
@@ -11541,14 +11542,14 @@ class ModelHubService:
         *,
         termination_origin: HandleTerminationOrigin,
         record_attempt: Callable[[RawCallOutcome, ResolutionDecision], None],
-        retry_buffered_overload: bool = False,
+        allow_buffered_replay: bool = False,
     ) -> HandleSettlement:
         """Settle every consumed hub handle before its terminal facts are exposed."""
 
         try:
             return await self._settle_handle_outcome(
                 resolved, outcome, termination_origin=termination_origin, record_attempt=record_attempt,
-                retry_buffered_overload=retry_buffered_overload,
+                allow_buffered_replay=allow_buffered_replay,
             )
         finally:
             if resolved is not None:
@@ -11561,9 +11562,9 @@ class ModelHubService:
         *,
         termination_origin: HandleTerminationOrigin,
         record_attempt: Callable[[RawCallOutcome, ResolutionDecision], None],
-        retry_buffered_overload: bool,
+        allow_buffered_replay: bool,
     ) -> HandleSettlement:
-        if resolved is not None and resolved.handle is not None and not retry_buffered_overload:
+        if resolved is not None and resolved.handle is not None and not allow_buffered_replay:
             await self._observe_handle_recovery(
                 resolved.source_id, resolved.settlement_generation, resolved.handle,
                 backend=resolved.backend, model_id=resolved.requested_model_id,
@@ -11594,18 +11595,22 @@ class ModelHubService:
             outcome,
             inventory_member=resolved.inventory_member,
         )
-        # Only the gateway can grant this after matching the exact overload
-        # in a fully buffered, uncommitted Responses body. Keep the upstream
-        # stream_started fact intact for usage and provenance.
+        # Only the gateway can grant replay of a fully buffered, uncommitted
+        # Responses body. Keep the upstream stream_started fact for accounting.
         retry_overload = (
-            retry_buffered_overload
+            allow_buffered_replay
             and outcome.kind is RawOutcomeKind.HTTP_ERROR and outcome.http_status == 200
             and outcome.stream_started
             and decision.action == "surface" and decision.reason == "server_error"
         )
-        if retry_overload:
+        transport_failure = outcome.responses_transport_failure
+        if transport_failure:
+            # Even a bodyless prelude retained as a stream cannot fall through:
+            # unless the buffer owner explicitly grants replay it is terminal.
+            decision = ResolutionDecision("surface", reason="unclassified_error", error_code="stream_interrupted")
+        if retry_overload or (transport_failure and allow_buffered_replay):
             decision = replace(decision, action="fallback", error_code=None)
-        elif retry_buffered_overload and resolved.handle is not None:
+        elif allow_buffered_replay and resolved.handle is not None:
             # Preserve ordinary first-output recovery evidence, but not for the
             # discarded overload: it must extend the existing failure streak,
             # not briefly announce recovery and reset its own backoff.
@@ -11636,12 +11641,12 @@ class ModelHubService:
                     decision=decision,
                 ),
             )
-        if decision.action != "surface" and not retry_overload:
+        if decision.action != "surface" and not (retry_overload or transport_failure):
             raise AssertionError("consumed streams cannot retry or fall through")
         source_transition_persisted: bool | None = None
         if decision.reason is not None:
             source_transition_persisted = False
-        if decision.reason is not None and not resolved.thread_attempt:
+        if decision.reason is not None and not resolved.thread_attempt and not transport_failure:
             config = self.store.load()
             source = next(
                 (item for item in config.sources if item.id == resolved.source_id),
@@ -11656,9 +11661,9 @@ class ModelHubService:
                     settlement_generation=resolved.settlement_generation,
                     outcome=outcome,
                 )
-        if retry_overload:
-            # An attempt failed, not the Turn. The resolver still owns its
-            # original recovery window, routing, and the eventual terminal.
+        if decision.action == "fallback":
+            # Both grants discard only the gateway's uncommitted body. Only
+            # overload participates in shared Source settlement/backoff above.
             return HandleSettlement(outcome=outcome, decision=decision, turn_outcome=None)
         return HandleSettlement(
             outcome=outcome,
@@ -11873,6 +11878,12 @@ class ModelHubService:
                     fast_body = fast_catalog.body_for(source, model_id, getattr(request, "protocol", None))
                     if fast_body is not None:
                         attempt_request = _with_body_fields(attempt_request, fast_body)
+                if recovery_request is not None and getattr(request, "buffer_responses", False):
+                    if recovery_request.resending:
+                        if not await asyncio.to_thread(operator.eq, attempt_request, recovery_request.buffered_body):
+                            raise _InvocationPlanChanged
+                    else:
+                        recovery_request.buffered_body = attempt_request
                 if self._engine_synced:
                     if recovery_request is not None and recovery_request.expired:
                         raise _RecoveryWindowClosed
@@ -12014,7 +12025,7 @@ class ModelHubService:
                 raise cancelled
 
         if (
-            cancelled is None
+            cancelled is None and not (recovery_request and recovery_request.resending)
             and _fast_tier_refused(outcome)
             and _asks_fast_tier(fast_catalog, source, model_id, request)
         ):
@@ -12219,6 +12230,7 @@ class ModelHubService:
         supply_channel: Literal["hub"] | None = None,
         attempt_observer: Optional[AttemptObserver] = None,
         recovery_request: RecoveryRequest | None = None,
+        exact_replay: ResolvedInvocation | None = None,
     ) -> ResolvedInvocation:
         if backend not in MODEL_HUB_BACKENDS:
             raise ModelHubError("mapping_target_unavailable")
@@ -12262,6 +12274,10 @@ class ModelHubService:
             )
         event_agent = cast(EventAgent, backend)
         candidate_hops = list(resolution.candidate_hops)
+        if exact_replay is not None and not any(
+            (hop.source_id, hop.model_id) == (exact_replay.source_id, exact_replay.model_id) for hop in candidate_hops
+        ):
+            raise _InvocationPlanChanged
         if pinned_hop is not None and all((hop.source_id, hop.model_id) != pinned_hop for hop in candidate_hops):
             # Cooling down, removed, or no longer this route's hop: refused
             # before anything is invoked, and never waited out.
@@ -12326,6 +12342,8 @@ class ModelHubService:
                     (
                         hop for hop in resolution.candidate_hops
                         if not hop.excluded_by(globally_blocked_source_ids, unsupported_hops)
+                        and (exact_replay is None or (hop.source_id, hop.model_id)
+                             == (exact_replay.source_id, exact_replay.model_id))
                         and (pinned_hop is None or (hop.source_id, hop.model_id) == pinned_hop)
                     ),
                     None,
@@ -12338,6 +12356,8 @@ class ModelHubService:
                 raise AssertionError("runnable hop must have an exact identity")
             verification_pending = source.verification_pending
             identity = identity_digest(source)
+            if exact_replay is not None and identity != exact_replay.source_identity:
+                raise _InvocationPlanChanged
             origin = (
                 HopOrigin(
                     source.vendor, source.protocol, target_model, source.id, identity,
@@ -12413,12 +12433,15 @@ class ModelHubService:
                     excluded_source_ids=globally_blocked_source_ids,
                     excluded_hops=unsupported_hops,
                     supply_channel=supply_channel,
+                    exact_retry=exact_replay is not None,
                     on_admitted=admitted,
                     recovery_request=recovery_request,
                     hosted=hosted,
                     fast_catalog=fast_catalog,
                 )
             except _InvocationUnsupported as skipped:
+                if exact_replay is not None:
+                    raise
                 if pinned_hop is not None:
                     # Normal routing would skip this hop; a pinned request cannot.
                     raise _pin_unavailable() from None
@@ -12430,6 +12453,8 @@ class ModelHubService:
                 )
                 continue
             except _InvocationPlanChanged:
+                if exact_replay is not None:
+                    raise
                 continue
             except _RecoveryWindowClosed:
                 window_closed = not non_retryable_failure
@@ -12478,6 +12503,9 @@ class ModelHubService:
                     attempt_observer=attempt_observer,
                 )
                 raise cancelled
+            if exact_replay is not None and decision.action in {"refresh", "fallback"}:
+                # A replacement that fails before its first byte is final too.
+                decision = replace(decision, action="surface", error_code=decision.error_code or "stream_interrupted")
             if decision.action == "refresh":
                 self.recovery.release(source.id, settlement_generation)
                 # The engine refreshes its credential internally; L2 retries the
@@ -12698,6 +12726,8 @@ class ModelHubService:
                 turn_outcome=ENGINE_DOWN_TURN_OUTCOME,
                 local_error_detail=format_os_errno(outcome.os_errno),
             )
+        if exact_replay is not None:
+            raise _InvocationPlanChanged
         if pinned_hop is not None:
             # The pinned hop left the route or its recovery window closed.
             raise _pin_unavailable()
@@ -12804,6 +12834,8 @@ class ModelHubService:
                     retry_outcome = await prepare_response(resolved) if prepare_response is not None else None
                     if retry_outcome is None:
                         return resolved
+                    if retry_outcome.responses_transport_failure:
+                        break
                     pending.start()
                     pending.reason = "server_error"
                     pending.last_upstream_failure = self._upstream_failure(
@@ -12872,6 +12904,22 @@ class ModelHubService:
                         # Preserve this request's admission-expiry cause even
                         # if an owner succeeded or configuration changed on wake.
                         raise self._recovery_exhausted(exc, pending.reason) from exc
+            # Outside the recovery walk: this one exact re-admission must never
+            # turn into a wait, failover, or third send if the replacement fails.
+            pending.resending = True
+            try:
+                return await self.resolve(**kwargs, recovery_request=pending, exact_replay=resolved)
+            except _InvocationPlanChanged:
+                raise ModelHubError(
+                    "stream_interrupted", status=502,
+                    turn_outcome=self._produce_attempt_terminal_outcome(
+                        backend=resolved.backend, model_id=resolved.requested_model_id,
+                        source_id=resolved.source_id, source_model_id=resolved.model_id,
+                        outcome=retry_outcome, decision=ResolutionDecision(
+                            "surface", reason="unclassified_error", error_code="stream_interrupted",
+                        ),
+                    ),
+                ) from None
         finally:
             pending.clear()
 

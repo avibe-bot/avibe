@@ -531,6 +531,9 @@ class ProtocolObservation:
     error_message: str | None = field(default=None, repr=False)
     # Search tools whose own completed hosted item this response carried (§3.2).
     hosted_tools: frozenset[str] = frozenset()
+    hosted_activity: bool = False
+    # Closed wire hint; unlike display diagnostics this never leaves the request.
+    responses_transport_failure: bool = False
     # The tier this frame or buffered response reports having served, if it names one.
     served_tier: ServedTier | None = None
 
@@ -1370,6 +1373,7 @@ class ProtocolFactProjector:
                 ),
                 sequence_number=sequence_number,
                 usage=usage,
+                responses_transport_failure=self._responses_transport_failure(event_name),
                 error_message=self._error_message(error_paths),
                 error_type_candidates=(
                     type_candidates
@@ -1386,6 +1390,7 @@ class ProtocolFactProjector:
                 served_tier=served_tier,
             )
         return ProtocolObservation(
+            hosted_activity=self._responses_hosted_activity(event_name),
             model_output_started=model_output_started,
             sequence_number=sequence_number,
             usage=usage,
@@ -1533,6 +1538,31 @@ class ProtocolFactProjector:
             if value not in candidates and len(candidates) < 8:
                 candidates.append(value)
         return tuple(candidates)
+
+    def _responses_hosted_activity(self, event: str | None) -> bool:
+        if self.protocol != "openai_responses":
+            return False
+        # Either discriminator can carry the progress event. Unknown output
+        # items are not evidence of a safe client-side call.
+        for kind in (event, self._scalars.get(("type",))):
+            if not isinstance(kind, str):
+                continue
+            if kind in ("response.output_item.added", "response.output_item.done"):
+                if self._scalars.get(("item", "type")) not in ("message", "reasoning", "function_call", "custom_tool_call"):
+                    return True
+            elif kind.startswith("response.") and ("_call." in kind or kind.startswith("response.mcp_")):
+                return True
+        return False
+
+    def _responses_transport_failure(self, event: str | None) -> bool:
+        if self.protocol != "openai_responses" or event != "error" or self._scalars.get(("type",)) != "error":
+            return False
+        # The relay's root code and the engine's nested code are the same wire
+        # fact. An elided or malformed second code must not hide a conflict.
+        paths = (("code",), ("error", "code"))
+        values = [self._scalars.get(p) for p in paths if p in self._scalars or p in self._nonempty
+                  or p in self._maps or p in self._arrays]
+        return bool(values) and all(value == "upstream_http2_stream_error" for value in values)
 
     def _error_message(self, error_paths: tuple[ErrorEnvelopePath, ...]) -> str | None:
         for error_path in error_paths:
@@ -1695,6 +1725,8 @@ class ProtocolSSEState:
     error_code_candidates: tuple[str, ...] = ()
     error_message: str | None = field(default=None, repr=False)
     hosted_tools: frozenset[str] = frozenset()
+    hosted_activity: bool = False
+    responses_transport_failure: bool = False
     # The tier the stream named: OpenAI repeats it on every Chat chunk and states
     # it on the completed Responses event alone; Anthropic reports it in usage.
     served_tier: ServedTier | None = None
@@ -1750,6 +1782,7 @@ class ProtocolSSEState:
             if self.protocol == "google" and self.terminal_outcome == "served" and observation.usage is not None:
                 self.usage = observation.usage if self.usage is None else self.usage.merge(observation.usage)
             return
+        self.hosted_activity |= observation.hosted_activity
         if observation.model_output_started:
             self.model_output_started = True
         if observation.hosted_tools:
@@ -1766,6 +1799,7 @@ class ProtocolSSEState:
             )
         if observation.outcome in {"served", "failed_terminal"}:
             self.terminal_outcome = observation.outcome
+            self.responses_transport_failure = observation.responses_transport_failure
         if observation.error_payload is not None:
             self.error_payload = observation.error_payload
             self.error_envelope_paths = observation.error_envelope_paths

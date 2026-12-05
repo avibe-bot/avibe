@@ -348,6 +348,8 @@ class RawCallOutcome:
     engine_release: str | None = None
     # Display-only structured upstream error.code; never an input to routing or retry.
     upstream_policy_code: str | None = None
+    # Only the exact, typed Responses SSE failure can supply this per-attempt fact.
+    responses_transport_failure: bool = False
     probe_text: ProbeText | None = field(default=None, repr=False)
 
 

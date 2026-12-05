@@ -658,6 +658,7 @@ class EngineClient:
         stream the measured Source table leaves unbounded; ``None`` leaves it so.
         """
 
+        buffer_responses = getattr(request, "buffer_responses", False)
         request_protocol = request_protocol or source.protocol
         body = dict(request)
         routed_model = f"{source.prefix}/{model_id}"
@@ -1020,7 +1021,11 @@ class EngineClient:
             if prelude_outcome is not None:
                 response.close()
                 await session.close()
-                if prelude_outcome.kind == RawOutcomeKind.SUCCESS:
+                if prelude_outcome.kind == RawOutcomeKind.SUCCESS or (
+                    buffer_responses and prelude_outcome.responses_transport_failure
+                ):
+                    # Preserve this exact pre-output error for the same gateway spool,
+                    # final-error delivery and attempt settlement as a later terminal.
                     handle = buffered_prelude_handle(prelude, prelude_outcome, wire_state)
                     ownership_transferred = True
                     return handle
@@ -2179,13 +2184,16 @@ def _observed_stream_terminal_outcome(
     http_status: int,
 ) -> RawCallOutcome | None:
     observation = wire_state.terminal_observation()
-    return _reduce_protocol_observation(
+    outcome = _reduce_protocol_observation(
         observation,
         source=source,
         model_id=model_id,
         http_status=http_status,
         stream_started=wire_state.model_output_started,
     )
+    if outcome is not None and http_status == 200 and wire_state.responses_transport_failure:
+        return replace(outcome, responses_transport_failure=True)
+    return outcome
 
 
 def _reduce_protocol_observation(
