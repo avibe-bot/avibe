@@ -26,6 +26,7 @@ import psutil
 from tests.e2e.test_model_hub_service_acceptance import (
     _Service,
     _await,
+    _await_device_ready,
     _free_port,
 )
 from tests.fixtures.released_desktop_device_seed import (
@@ -381,6 +382,17 @@ def run_acceptance(
 
         service = DesktopBundledService(sandbox_home, avibe_home, port, bundle, backends_root)
         started_once = False
+
+        def _read_storage_state(version: dict[str, Any] | None) -> dict[str, Any]:
+            status, body = service.request("GET", "/api/devices", timeout=15)
+            if 200 <= status < 300 and isinstance(body, dict):
+                storage_info = body.get("device_storage")
+                if isinstance(storage_info, dict) and storage_info.get("state") in ("ready", "waiting", "unusable"):
+                    return storage_info
+                # Pre-#4903 bundles omit device_storage on /api/devices; fall back to the bundled probe.
+                return service.read_device_storage_state(version)
+            return {"state": f"http:{status}"}
+
         try:
             receipt_1 = service.start_desktop()
             started_once = True
@@ -390,19 +402,22 @@ def run_acceptance(
                 what="first Desktop-bundled service lock",
                 seconds=120,
             )
-            version_1 = service.ok("GET", "/api/version")
-            storage_1 = service.read_device_storage_state(version_1)
+            first_pid_at = time.monotonic()
+            version_1, storage_1, offset_1 = _await_device_ready(
+                service,
+                since=first_pid_at,
+                what="device_channel == 1 and device_storage == ready after first start",
+                read_storage=_read_storage_state,
+            )
+            assert version_1.get("device_channel") == 1 and storage_1.get("state") == "ready", (version_1, storage_1)
+            detail_1 = service.read_device_storage_state(version_1)["detail"]
             print(
                 f"After first start: receipt={receipt_1.get('outcome')}, pid={first_gen[0]}, "
                 f"version={version_1.get('current')}, device_channel={version_1.get('device_channel')}, "
-                f"device_storage={storage_1['state']}, detail={json.dumps(storage_1['detail'], sort_keys=True)}",
+                f"device_storage={storage_1['state']}, first_device_channel_1=+{offset_1:.3f}s, "
+                f"detail={json.dumps(detail_1, sort_keys=True)}",
                 flush=True,
             )
-            if version_1.get("device_channel") != 1:
-                raise AssertionError(
-                    f"After first start expected device_channel==1, got {version_1.get('device_channel')!r}; "
-                    f"device_storage={storage_1['state']} detail={json.dumps(storage_1['detail'], sort_keys=True)}"
-                )
 
             # One restart using the Desktop shell's own stop + start commands.
             service.stop_desktop(check=True)
@@ -416,19 +431,22 @@ def run_acceptance(
                 return current if current and current[0] != first_gen[0] and current != first_gen else None
 
             second_gen = _await(_restarted, what="a new service PID after restart", seconds=120)
-            version_2 = service.ok("GET", "/api/version")
-            storage_2 = service.read_device_storage_state(version_2)
+            second_pid_at = time.monotonic()
+            version_2, storage_2, offset_2 = _await_device_ready(
+                service,
+                since=second_pid_at,
+                what="device_channel == 1 and device_storage == ready after restart",
+                read_storage=_read_storage_state,
+            )
+            assert version_2.get("device_channel") == 1 and storage_2.get("state") == "ready", (version_2, storage_2)
+            detail_2 = service.read_device_storage_state(version_2)["detail"]
             print(
                 f"After restart: receipt={receipt_2.get('outcome')}, pid={second_gen[0]} (was {first_gen[0]}), "
                 f"version={version_2.get('current')}, device_channel={version_2.get('device_channel')}, "
-                f"device_storage={storage_2['state']}, detail={json.dumps(storage_2['detail'], sort_keys=True)}",
+                f"device_storage={storage_2['state']}, first_device_channel_1=+{offset_2:.3f}s, "
+                f"detail={json.dumps(detail_2, sort_keys=True)}",
                 flush=True,
             )
-            if version_2.get("device_channel") != 1:
-                raise AssertionError(
-                    f"After restart expected device_channel==1, got {version_2.get('device_channel')!r}; "
-                    f"device_storage={storage_2['state']} detail={json.dumps(storage_2['detail'], sort_keys=True)}"
-                )
 
             verify_post_move_summary(avibe_home, before_summary)
         except BaseException:

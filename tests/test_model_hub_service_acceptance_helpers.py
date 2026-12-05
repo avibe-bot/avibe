@@ -149,3 +149,98 @@ def test_an_inherited_manifest_url_never_selects_the_engine_the_acceptance_check
 def _write(path: Path, text: str) -> Path:
     path.write_text(text, encoding="utf-8")
     return path
+
+
+def test_await_device_ready_waits_for_consistent_ready_pair_and_reports_first_channel_one(monkeypatch):
+    clock = [100.0]
+
+    def monotonic():
+        return clock[0]
+
+    def sleep(dt: float):
+        clock[0] += dt
+
+    monkeypatch.setattr(acceptance.time, "monotonic", monotonic)
+    monkeypatch.setattr(acceptance.time, "sleep", sleep)
+
+    responses = iter(
+        [
+            OSError("connecting"),
+            (503, {"ok": False}),
+            (200, {"device_storage": {"state": "waiting"}}),
+            (200, {"device_channel": 0}),
+            (200, {"device_storage": {"state": "ready"}}),
+            (200, {"device_channel": 1}),
+            (200, {"device_storage": {"state": "waiting"}}),
+            (200, {"device_channel": 1}),
+            (200, {"device_storage": {"state": "ready"}}),
+        ]
+    )
+
+    class FakeService:
+        def request(self, method: str, path: str, timeout: float = 60):
+            assert method == "GET" and path in {"/api/version", "/api/devices"}
+            item = next(responses)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+    version, storage, first_offset = acceptance._await_device_ready(
+        FakeService(),
+        since=100.0,
+        what="device ready",
+        seconds=10.0,
+        interval=0.5,
+    )
+    assert version == {"device_channel": 1}
+    assert storage == {"state": "ready"}
+    # Poll 0 (+0.0s OSError), Poll 1 (+0.5s http:503), Poll 2 (+1.0s ch=0/ready),
+    # Poll 3 (+1.5s ch=1/waiting -> first_channel_one), Poll 4 (+2.0s ch=1/ready).
+    assert first_offset == pytest.approx(1.5)
+
+
+def test_await_device_ready_prints_all_samples_with_offsets_on_timeout(monkeypatch, capsys):
+    clock = [50.0]
+
+    def monotonic():
+        return clock[0]
+
+    def sleep(dt: float):
+        clock[0] += dt
+
+    monkeypatch.setattr(acceptance.time, "monotonic", monotonic)
+    monkeypatch.setattr(acceptance.time, "sleep", sleep)
+
+    calls = 0
+
+    class FakeService:
+        def request(self, method: str, path: str, timeout: float = 60):
+            nonlocal calls
+            calls += 1
+            if path == "/api/version":
+                return (200, {"device_channel": 0})
+            return (200, {"device_storage": {"state": "waiting" if calls <= 2 else "ready"}})
+
+    with pytest.raises(AssertionError) as exc_info:
+        acceptance._await_device_ready(
+            FakeService(),
+            since=50.0,
+            what="device ready after restart",
+            seconds=1.2,
+            interval=0.5,
+        )
+
+    out = capsys.readouterr().out
+    assert "device-answer-sample +0.000s device_channel=0 device_storage='waiting'" in out
+    assert "device-answer-sample +0.500s device_channel=0 device_storage='ready'" in out
+    assert "device-answer-sample +1.000s device_channel=0 device_storage='ready'" in out
+    message = str(exc_info.value)
+    assert "+0.000s(device_channel=0, device_storage='waiting')" in message
+    assert "+1.000s(device_channel=0, device_storage='ready')" in message
+
+
+def test_device_answer_deadline_matches_product_budget_plus_page_read_timeouts():
+    from vibe import device_cutover_handoff
+
+    # 10.0s start-time budget + 5.0s ticket() (2.0s + 1.0s + 2.0s) + 2.0s /api/devices health_identity().
+    assert acceptance._DEVICE_ANSWER_DEADLINE_SECONDS == pytest.approx(device_cutover_handoff._BUDGET + 7.0)
