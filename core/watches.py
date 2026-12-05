@@ -3343,7 +3343,7 @@ async def _stop_job(target: Mapping[str, Any], reason: str, *, skip_exited: bool
         logger.warning("Job %s has no usable job directory; it cannot be stopped", job_id, exc_info=True)
         return False
     try:
-        if skip_exited and host.recorded_exit_code(job_id) is not None:
+        if skip_exited and host.exited_without_group(job_id):
             return True
         await host.kill(job_id, reason=reason)
     except KeyError:

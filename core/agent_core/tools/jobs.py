@@ -656,8 +656,23 @@ class LocalJobHost:
             await asyncio.sleep(0.002)
         return None
 
+    def exited_without_group(self, job_id: str) -> bool:
+        """Can full stop skip a Watch slot no live process named?
+
+        A POSIX child can outlive the shell and wrapper. Older markers do not
+        advertise a slot, but the Watch still names it. Probe its recorded PGID
+        with signal 0: existence calls for verification, never for a signal.
+        On Windows the job object cannot outlive its wrapper.
+        """
+        if self._exit_code(job_id) is None:
+            return False
+        if _WINDOWS:
+            return True
+        identity = self._identity(job_id)
+        return identity is None or not _group_exists(identity.pid)
+
     def status(self, job_id: str) -> JobStatus:
-        exit_code = self.recorded_exit_code(job_id)
+        exit_code = self._exit_code(job_id)
         if exit_code is not None:
             return JobStatus("exited", exit_code)
         if self._decision(job_id) != _GO:
@@ -665,7 +680,7 @@ class LocalJobHost:
         if self._alive(job_id) or self._orphaned_group_runs(job_id):
             return JobStatus("running")
         # The wrapper writes `exit` before it exits, so look once more.
-        exit_code = self.recorded_exit_code(job_id)
+        exit_code = self._exit_code(job_id)
         return JobStatus("exited", exit_code) if exit_code is not None else JobStatus("gone")
 
     async def wait(self, job_id: str, *, deadline_s: Optional[float]) -> JobStatus:
@@ -1028,8 +1043,7 @@ class LocalJobHost:
 
     # --- internals --------------------------------------------------------
 
-    def recorded_exit_code(self, job_id: str) -> Optional[int]:
-        """The wrapper's published terminal state, without probing any process."""
+    def _exit_code(self, job_id: str) -> Optional[int]:
         text = _read_text(self._path(job_id, "exit"))
         if text is None:
             return None

@@ -34,6 +34,7 @@ from core import watches as watches_module
 from core.agent_core.tools.base import CallInstance
 from core.agent_core.tools.jobs import LocalJobHost
 from core.agent_core.tools.shell import Shell
+from core.process_isolation import PROCESS_IDENTITY_ENV, fingerprint_process_marker, new_process_identity_marker
 from core.scheduled_tasks import TaskExecutionStore
 from core.watches import (
     JobWatchUpdateRefused,
@@ -954,6 +955,49 @@ def test_vibe_stop_ends_draining_children_without_opening_history(tmp_path: Path
         assert _gone(child)
         assert host.stop_reason(job_id) == ("watch_removed" if removed_watch else "vibe_stop")
     finally:
+        asyncio.run(host.kill(job_id))
+
+
+@pytest.mark.parametrize(
+    ("removed", "matching"), [(False, True), (True, True), (False, False)], ids=["enabled", "removed", "unverified"]
+)
+def test_vibe_stop_finds_legacy_orphan_through_its_watch(tmp_path: Path, removed: bool, matching: bool) -> None:
+    store = ManagedWatchStore()
+    # Recreate the released form: a child inherits only a random marker, not
+    # the job address. Redirecting its output lets the wrapper exit normally.
+    marker = new_process_identity_marker()
+    script = (
+        "import os, subprocess, sys; "
+        "proc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
+        f"env={{**os.environ, {PROCESS_IDENTITY_ENV!r}: {marker!r}}}, "
+        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); print(proc.pid)"
+    )
+    host = LocalJobHost(
+        _jobs_dir(tmp_path), shell=Shell(sys.executable), on_hand_over=partial(hand_over_job, store=store)
+    )
+    job_id = asyncio.run(_start_job(host, tmp_path, script))
+    assert asyncio.run(host.wait(job_id, deadline_s=5)).state == "exited"
+    child = int(Path(host.output_path(job_id)).read_text())
+    meta = host.meta(job_id)
+    leader = meta["process"]["pid"]
+    record = Path(host.job_dir(job_id), "meta.json")
+    meta["process"]["worker_fingerprint"] = fingerprint_process_marker(marker if matching else new_process_identity_marker())
+    record.write_text(json.dumps(meta))
+    try:
+        asyncio.run(_until(lambda: not psutil.pid_exists(leader), "wrapper was not reaped"))
+        assert os.getpgid(child) == leader and not _gone(child)
+        watch_id = asyncio.run(host.hand_over(job_id))
+        if removed:
+            _end_by_remove(store, watch_id)
+        stop_all_jobs(store, jobs_dir=Path(_jobs_dir(tmp_path)))
+        assert _gone(child) == matching  # a positive PGID probe alone must not authorize a signal
+        reason = "watch_removed" if removed else "vibe_stop"
+        assert host.stop_reason(job_id) == (reason if matching else None)
+        assert _released(watch_id) == removed
+    finally:
+        if not matching:
+            meta["process"]["worker_fingerprint"] = fingerprint_process_marker(marker)
+            record.write_text(json.dumps(meta))
         asyncio.run(host.kill(job_id))
 
 
