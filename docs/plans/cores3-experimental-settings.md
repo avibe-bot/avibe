@@ -76,9 +76,18 @@ poll `/activate`.** Firmware work is therefore a hard dependency of this design,
 the plugin lane also flagged that `ShowActivationCode` reaches `Alert`, which logs its message —
 the firmware must desensitize that log before a code ever travels through it.
 
-The page states this as a precondition in its own row rather than discovering it as a failure:
-the board needs firmware that can show a pairing code, and the build we currently pin cannot.
-No surface may suggest a board on the pinned build can collect a code today.
+The guide's first step therefore states the requirement in something the owner can check on the
+board itself — firmware that puts six digits on its own screen once online — and stops there.
+
+**It deliberately offers no "flash a newer one" link, and that is a launch gate, not a gap.**
+`packaging/avibe-device/README.md` covers installing the plugin and the old MAC pairing; it names
+no compatible firmware, version, or flashing procedure. A step that tells an owner to flash and
+then points at a document that cannot tell them how is worse than no step: it walks them into a
+dead end and invites them to flash any newer build and expect it to work. So before this ships,
+two things must exist: a published firmware that supports this activation path, identified in
+terms an owner can recognise, and real flashing instructions — and only then does step 1 get its
+link. Developer-side framing ("the build we currently pin") stays out of product copy entirely.
+No surface may suggest a board on today's pinned build can collect a code.
 
 ## What master already owns, and what this design needs
 
@@ -182,7 +191,7 @@ a different concept), expose raw IPC to the browser, or teach the UI to read the
 | `desktop-pair`, `phone-pair` | installed, unpaired, listener on | The six digits and Bind, first and above everything. An owner who can already see digits on the board finishes here without reading anything else. |
 | `desktop-pair-guide`, `phone-pair-guide` | same, guide expanded | Everything that happens on the board, collapsed by default behind "没看到数字？". Four steps: firmware, join the board's hotspot and put it on Wi-Fi *there*, set the OTA address under its Advanced options (copyable, wrapped, never truncated), and then wait — being on Wi-Fi is not the same as having a code. |
 | `desktop-pair-error` | same, wrong or expired code | The entered digits stay visible, the message says the code is wrong or expired and that the board's current screen is what counts, and the error sits in an always-present slot so Bind never moves out from under a finger. |
-| `desktop-running`, `phone-running` | paired, listener on | Device name + MAC on their own row with **no badge**, carrying the sentence that separates bound from connected. A separate "connection point on this computer" row holds On/Off. Stop leads; Unpair sits at the far right. |
+| `desktop-running`, `phone-running` | paired, listener on | Device name + MAC on their own row with **no badge**, carrying the sentence that separates bound from connected. A separate "connection point on this computer" row holds On/Off. Stop leads; Unpair sits at the far right. Because the board collects its credential on its *own* next check, the one unobservable state gets the one action that resolves it — restart the board, it fetches on every boot — so Stop and Unpair are not the only things left to press. |
 | `desktop-stopped` | paired, listener off | Same panel with the picker enabled and Turn on in place of Stop. |
 
 Other errors are deliberately not frames: each failing call surfaces through the app's existing
@@ -235,7 +244,16 @@ enforce Owner admission independently of the UI.
   credential is never revived.
 - No surface claims to know the board's own state, and no success copy says voice conversation
   works. The only status shown is this computer's connection point, labelled as such.
-- The firmware precondition is reachable before the owner starts, not discovered as a failure.
+- The firmware precondition is reachable before the owner starts, not discovered as a failure, and
+  it promises no step this product cannot deliver: no flashing link until a published compatible
+  firmware and real flashing instructions exist to link to.
+- No product copy is written from the development side. "The build we pin" and similar are not
+  facts an owner can act on.
+- Turning the connection point on permits a board to *ask for a code* and nothing else. No copy
+  blurs that with being able to talk.
+- The paired state offers an action for the one thing it cannot observe — restart the board, it
+  fetches its credential on every boot — rather than only naming what is invisible. No fake online
+  badge, and no return to confirmation polling.
 - Avibe never asks for a Wi-Fi network or password, and nothing above the code box stands between
   an owner who already has digits and the Bind button — including the who-answers picker.
 - Who-answers is disabled while running and the reason is visible.
@@ -262,5 +280,8 @@ enforce Owner admission independently of the UI.
   design-kit guard cases (25 passed). These cover existing routes, not the proposed one.
 - Rendered 48 captures (12 frames × 2 locales × 2 themes) with no unfixtured API paths and no
   console errors; inspected them at full size in both themes. `typecheck:design` and `lint` passed.
+  The two guide frames are sized taller than the viewports they represent on purpose: an expanded
+  guide that ran past the capture could not be visually verified, and an independent review was
+  right to refuse to accept its last two steps on source reading alone.
   A static frame cannot certify interaction or server admission — those are implementation
   acceptance.

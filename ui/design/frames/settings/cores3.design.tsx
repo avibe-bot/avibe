@@ -73,14 +73,15 @@ const designFrames = frames([
   list('desktop-list', '桌面 · 实验性列表', DESKTOP),
   page('desktop-pair-off', '桌面 · 还没开启接入（配对的第一步）', { kind: 'unpaired', accepting: false }, DESKTOP),
   page('desktop-pair', '桌面 · 配对（已看到码，直接输）', { kind: 'unpaired', accepting: true }, DESKTOP),
-  page('desktop-pair-guide', '桌面 · 没看到码时展开的流程引导', { kind: 'unpaired', accepting: true, guideOpen: true }, DESKTOP),
+  // Taller on purpose: an expanded guide that runs past the capture cannot be visually verified.
+  page('desktop-pair-guide', '桌面 · 没看到码时展开的流程引导', { kind: 'unpaired', accepting: true, guideOpen: true }, { ...DESKTOP, height: 1100 }),
   page('desktop-pair-error', '桌面 · 配对（码不对或已过期）', { kind: 'unpaired', accepting: true, wrongCode: true }, DESKTOP),
   page('desktop-running', '桌面 · 已配对并运行', { kind: 'paired', running: true }, DESKTOP),
   page('desktop-stopped', '桌面 · 已配对、已停止', { kind: 'paired', running: false }, DESKTOP),
   page('desktop-not-installed', '桌面 · 还没装语音硬件支持', { kind: 'not-installed' }, DESKTOP),
   list('phone-list', '手机 · 实验性列表', IPHONE_17_PRO),
   page('phone-pair', '手机 · 配对（已看到码）', { kind: 'unpaired', accepting: true }, IPHONE_17_PRO),
-  page('phone-pair-guide', '手机 · 展开的流程引导（站在板子旁边时看的就是这屏）', { kind: 'unpaired', accepting: true, guideOpen: true }, IPHONE_17_PRO),
+  page('phone-pair-guide', '手机 · 展开的流程引导（站在板子旁边时看的就是这屏）', { kind: 'unpaired', accepting: true, guideOpen: true }, { ...IPHONE_17_PRO, height: 1500 }),
   page('phone-running', '手机 · 已配对并运行', { kind: 'paired', running: true }, IPHONE_17_PRO),
 ]);
 

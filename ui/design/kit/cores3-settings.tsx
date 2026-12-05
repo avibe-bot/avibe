@@ -69,8 +69,8 @@ function PairPanel({ accepting, wrongCode, guideOpen }: { accepting: boolean; wr
             'Once the board is online it shows six digits on its screen. Type them here and it is bound.',
           )
           : d(
-            '这个 Avibe 默认什么都不接。先开启接入，板子才连得上来拿配对用的数字。',
-            'This Avibe accepts nothing by default. Turn on its connection point first, so a board can reach it and get its digits.',
+            '默认不接受任何语音设备。先开启接入，板子才来得了。',
+            'Voice devices are not accepted by default. Turn on this computer’s connection point so a board can reach it.',
           )}
         descriptionFullWidth
       >
@@ -100,8 +100,13 @@ function PairPanel({ accepting, wrongCode, guideOpen }: { accepting: boolean; wr
           </div>
         ) : (
           <div className="flex flex-col gap-3 px-5 py-4">
+            {/* Two different things, and the copy must not blur them: a board may ask for a code,
+                and a board may talk. Turning this on allows only the first. */}
             <p className="text-xs leading-relaxed text-muted">
-              {d('开启之后，这台电脑会在家里的网络上等板子来拿数字。还没有设备能连上来。', 'Once on, this computer waits on your home network for a board to come for its digits. Nothing can connect yet.')}
+              {d(
+                '开启之后，板子可以来要一个配对码。在你把码输进来之前，它还不能用来说话。',
+                'Once on, a board can come and ask for a pairing code. Until you enter that code here, it still can’t be used to talk.',
+              )}
             </p>
             <Button variant="brand" className="min-h-11 w-fit">{d('开启接入', 'Turn on')}</Button>
           </div>
@@ -122,7 +127,7 @@ function PairPanel({ accepting, wrongCode, guideOpen }: { accepting: boolean; wr
         {accepting && (
           <div className="flex flex-wrap items-center gap-3 px-5 py-4">
             <p className="text-xs leading-relaxed text-muted">
-              {d('这台电脑的接入已开启，正在等板子连上来。', 'This computer’s connection point is on, waiting for a board.')}
+              {d('接入已开启，板子可以来要配对码了。', 'The connection point is on; a board can come for a pairing code.')}
             </p>
             <Button variant="secondary" className="ml-auto min-h-11">{d('停止接入', 'Turn off')}</Button>
           </div>
@@ -149,17 +154,15 @@ function BoardGuide({ open }: { open?: boolean }) {
         {d('屏幕上没看到数字？', 'No digits on the screen?')}
       </summary>
       <div className="mt-4 flex flex-col gap-4">
+        {/* States the requirement in something the owner can check on the board itself, and stops
+            there. No "flash a newer one" link until a published firmware and real flashing steps
+            exist to link to — a promised next step with no destination is worse than none. */}
         <div className={step}>
           <span className={num}>1</span>
-          <span>
-            {d(
-              '板子的固件要能显示配对数字。我们现在固定的那版 CoreS3 固件还不支持，得先刷新的。',
-              'The board’s firmware has to be able to show a pairing code. The CoreS3 build we currently pin cannot, so flash a newer one first.',
-            )}{' '}
-            <a className="font-medium text-mint-ink underline underline-offset-2" href={GUIDE} target="_blank" rel="noreferrer">
-              {d('怎么刷', 'How to flash')}
-            </a>
-          </span>
+          <span>{d(
+            '板子的固件要支持配对码——就是联网后屏幕上自己显示六位数字的那种。设备出厂带的固件不一定支持。',
+            'The board needs firmware that supports pairing codes — the kind that puts six digits on its own screen once it is online. The firmware a board ships with may not.',
+          )}</span>
         </div>
         <div className={step}>
           <span className={num}>2</span>
@@ -249,12 +252,19 @@ function DevicePanel({ running }: { running: boolean }) {
           <Button variant="destructive-soft" className="min-h-11 ml-auto">{d('取消配对', 'Unpair')}</Button>
         </div>
       </SettingsPanel>
-      <p className="text-[11px] leading-relaxed text-muted">
-        {d(
+      {/* Binding is not the last step for the board: it collects its credential on its own next
+          check. So the one state the owner can't see gets the one action that resolves it,
+          instead of leaving Stop and Unpair as the only things left to press. */}
+      <div className="flex flex-col gap-1 text-[11px] leading-relaxed text-muted">
+        <p>{d(
+          '板子没反应？把它重启一次——每次开机联网，它都会到这台电脑来取一次凭据。',
+          'Board not responding? Restart it — every time it boots and gets online it comes to this computer for its credential.',
+        )}</p>
+        <p>{d(
           '设备上的对话和 Avibe 里的聊天分开，也不能执行任务。',
           'Device conversations stay separate from your Avibe chats and can’t run tasks.',
-        )}
-      </p>
+        )}</p>
+      </div>
     </>
   );
 }
