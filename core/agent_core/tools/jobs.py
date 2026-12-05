@@ -273,6 +273,49 @@ class PrunePass:
     stop: str = "error"
 
 
+def live_job_candidates(directories: set[str]) -> set[str]:
+    """Address job slots from the live process table, never from the jobs archive.
+
+    These are lookup hints, not permission to signal. The caller still needs the
+    job's decision and recorded process identity. Inspect each group leader once;
+    only a POSIX group with no readable leader needs the inherited marker.
+    """
+    groups: dict[int, list[int]] = {}
+    for pid in psutil.pids():
+        try:
+            group = pid if _WINDOWS else os.getpgid(pid)
+        except OSError:
+            continue
+        groups.setdefault(group, []).append(pid)
+
+    found: set[str] = set()
+
+    def consider(path: str) -> None:
+        directory, job_id = os.path.split(path)
+        if directory in directories and _JOB_ID.fullmatch(job_id):
+            found.add(path)
+
+    for leader, members in groups.items():
+        try:
+            argv = psutil.Process(leader).cmdline() if leader in members else []
+        except (OSError, psutil.Error):
+            argv = []
+        if argv:
+            for arg, path in zip(argv, argv[1:]):
+                if arg == "avibe-job":
+                    consider(path)
+        elif not _WINDOWS:
+            for pid in members:
+                try:
+                    marker = psutil.Process(pid).environ().get(PROCESS_IDENTITY_ENV, "")
+                    _, sep, address = marker.partition(":")
+                    if sep:
+                        consider(os.fsdecode(bytes.fromhex(address)))
+                except (OSError, psutil.Error, ValueError):
+                    continue
+    return found
+
+
 class LocalJobHost:
     """Job handles under ``jobs_dir`` (``<state>/agent_core/jobs``).
 
@@ -529,7 +572,12 @@ class LocalJobHost:
             raise JobStartError("This tool call already has a job directory.") from exc
         self._write_meta(job_id, meta)
 
+        # A POSIX child may outlive its wrapper. Keep its slot address with the
+        # random marker so even a fresh host can find that group without a scan
+        # of history. Hex keeps the fingerprint input ASCII for every OS path.
         marker = new_process_identity_marker()
+        if not _WINDOWS:
+            marker += ":" + os.fsencode(job_dir).hex()
         child_env = dict(env)
         child_env[PROCESS_IDENTITY_ENV] = marker
         if self._shell.powershell:
@@ -609,7 +657,7 @@ class LocalJobHost:
         return None
 
     def status(self, job_id: str) -> JobStatus:
-        exit_code = self._exit_code(job_id)
+        exit_code = self.recorded_exit_code(job_id)
         if exit_code is not None:
             return JobStatus("exited", exit_code)
         if self._decision(job_id) != _GO:
@@ -617,7 +665,7 @@ class LocalJobHost:
         if self._alive(job_id) or self._orphaned_group_runs(job_id):
             return JobStatus("running")
         # The wrapper writes `exit` before it exits, so look once more.
-        exit_code = self._exit_code(job_id)
+        exit_code = self.recorded_exit_code(job_id)
         return JobStatus("exited", exit_code) if exit_code is not None else JobStatus("gone")
 
     async def wait(self, job_id: str, *, deadline_s: Optional[float]) -> JobStatus:
@@ -980,7 +1028,8 @@ class LocalJobHost:
 
     # --- internals --------------------------------------------------------
 
-    def _exit_code(self, job_id: str) -> Optional[int]:
+    def recorded_exit_code(self, job_id: str) -> Optional[int]:
+        """The wrapper's published terminal state, without probing any process."""
         text = _read_text(self._path(job_id, "exit"))
         if text is None:
             return None
