@@ -122,6 +122,12 @@ def crash_names(directory: Path, now: float, window_seconds: int) -> list[tuple[
     return [(name, modified) for modified, name in found[:MAX_CRASH_NAMES]]
 
 
+def log_last_argument(window_seconds: int) -> str:
+    """`--last` value covering the whole job window: whole minutes, at least 1 and at most 24 hours."""
+    minutes = -(-max(window_seconds, 0) // 60)
+    return f"{min(max(minutes, 1), 1440)}m"
+
+
 def _run(command: list[str]) -> str:
     done = subprocess.run(command, capture_output=True, text=True, timeout=90, check=True)
     return done.stdout
@@ -145,7 +151,7 @@ def main() -> int:
             raise ValueError
         log = _run(
             [
-                "xcrun", "simctl", "spawn", simulator, "log", "show", "--last", "10m", "--style", "compact",
+                "xcrun", "simctl", "spawn", simulator, "log", "show", "--last", log_last_argument(window), "--style", "compact",
                 "--predicate", f'subsystem == "{APP_SUBSYSTEM}"',
             ]
         )

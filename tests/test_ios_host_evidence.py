@@ -191,3 +191,13 @@ def test_both_workflows_run_the_shared_script_only_after_a_failed_test_step():
         assert "uses" not in step and "upload-artifact" not in serialized
         assert "EVIDENCE_WINDOW_SECONDS" in step["run"]
         assert "set -x" not in step["run"]
+
+
+def test_the_unified_log_query_covers_the_whole_job_window():
+    # Whole minutes from the same window the crash-report names use, so a failure after 20 minutes
+    # still reaches the startup lines; bounded to 1 minute .. 24 hours.
+    assert host_evidence.log_last_argument(1320) == "22m"
+    assert host_evidence.log_last_argument(1321) == "23m"
+    assert host_evidence.log_last_argument(0) == "1m"
+    assert host_evidence.log_last_argument(10**9) == "1440m"
+    assert re.fullmatch(r"\d{1,4}m", host_evidence.log_last_argument(3600))
