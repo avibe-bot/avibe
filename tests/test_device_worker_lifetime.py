@@ -1,5 +1,6 @@
 """A dead preparing service must not leave optional work holding the next start's lock."""
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -33,7 +34,10 @@ from vibe import device_cutover_handoff as h
 from contextlib import contextmanager
 point, mark = %r, %r
 def pause(*args, **kwargs):
-    Path(mark).write_text(str(os.getpid()) + ' ' + sys.argv[1], encoding='ascii')
+    target = Path(mark)
+    partial = target.with_name(f'{target.name}.{os.getpid()}.partial')
+    partial.write_text(f'{os.getpid()} {sys.argv[1]}' + chr(10), encoding='ascii')
+    os.replace(partial, target)
     time.sleep(60)
 if point == 'inspect': space.move_has_space = pause
 elif point == 'verify': cut.verify_sealed_source = pause
@@ -65,6 +69,38 @@ finally:
 '''
 
 
+def _read_mark(path: Path) -> tuple[int, float] | None:
+    try:
+        text = path.read_text(encoding='ascii')
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not text.endswith('\n') or '\n' in text[:-1]:
+        return None
+    parts = text[:-1].split()
+    if len(parts) != 2:
+        return None
+    try:
+        pid = int(parts[0])
+        deadline = float(parts[1])
+    except ValueError:
+        return None
+    if pid <= 0 or not math.isfinite(deadline):
+        return None
+    return pid, deadline
+
+
+@pytest.mark.no_sqlite_template
+def test_mark_reader_accepts_only_whole_records(tmp_path):
+    mark = tmp_path / 'inside'
+    assert _read_mark(mark) is None
+    for incomplete in ('', '123', '123 45.5', '123\n', '0 45.5\n', '-1 45.5\n',
+                       'abc 45.5\n', '123 nan\n', '123 inf\n', '123 45.5 extra\n', '123\n45.5\n'):
+        mark.write_text(incomplete, encoding='ascii')
+        assert _read_mark(mark) is None
+    mark.write_text('123 45.5\n', encoding='ascii')
+    assert _read_mark(mark) == (123, 45.5)
+
+
 @pytest.mark.no_sqlite_template
 @pytest.mark.parametrize('point', ['inspect', 'verify', 'metadata', 'stage'])
 def test_parent_death_releases_optional_lock_for_next_service(tmp_path, monkeypatch, released_device_data, point):
@@ -87,11 +123,15 @@ def test_parent_death_releases_optional_lock_for_next_service(tmp_path, monkeypa
         child = None
         try:
             limit = time.monotonic() + 20
-            while not mark.exists() and parent.poll() is None and time.monotonic() < limit:
+            while True:
+                record = _read_mark(mark)
+                if record is not None or parent.poll() is not None or time.monotonic() >= limit:
+                    break
                 time.sleep(.02)
-            assert mark.is_file(), 'worker did not reach the selected operation'
-            pid, deadline = mark.read_text().split()
-            child = psutil.Process(int(pid))
+            assert record is not None, 'worker did not reach the selected operation'
+            assert not list(tmp_path.glob(f'{mark.name}.*.partial'))
+            pid, deadline = record
+            child = psutil.Process(pid)
             assert child.ppid() == parent.pid
             with pytest.raises(MigrationLockTimeout):
                 with MigrationFileLock(migration_lock_path_for(registry), timeout_seconds=0):
@@ -104,7 +144,7 @@ def test_parent_death_releases_optional_lock_for_next_service(tmp_path, monkeypa
                 assert images[private] == original
             parent.kill()
             parent.wait(timeout=3)
-            child.wait(timeout=min(3, max(0, float(deadline) - time.monotonic())))
+            child.wait(timeout=min(3, max(0, deadline - time.monotonic())))
             assert {p: p.read_bytes() for p in private.parent.rglob('*.sqlite3') if p.is_file()} == images
             # Prove the next service can perform ordinary preparation itself, not just that the PID exited.
             result = subprocess.run([*args, '', ''], env=env, cwd=tmp_path, capture_output=True, text=True, timeout=15)
