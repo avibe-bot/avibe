@@ -41,7 +41,7 @@ def held(tree, home, role, *extra):
 
 
 @pytest.mark.parametrize('release', RELEASES)
-def test_released_callers_across_the_two_seals(tmp_path, release):
+def test_released_callers_across_the_two_seals(tmp_path, release, monkeypatch):
     home = tmp_path / 'isolated-home'
     home.mkdir(mode=0o700)
     tree = tmp_path / 'released'
@@ -66,7 +66,7 @@ def test_released_callers_across_the_two_seals(tmp_path, release):
         assert (home/'queue.sqlite3').exists() == (role == 'sender-commit')
     disposition = 'state,callback_state,waiter_id,waiter_until,ended_at'
     from vibe import runtime
-    with held(tree,home,'waiter') as (parked, wake), ExitStack() as cli, ExitStack() as handoff:
+    with held(tree,home,'waiter') as (parked, wake), ExitStack() as cli:
         parked('waiting')
         with closing(sqlite3.connect(private_path)) as db:
             waiting, = db.execute(f'SELECT {disposition} FROM requests WHERE waiter_id IS NOT NULL').fetchall()
@@ -76,22 +76,35 @@ def test_released_callers_across_the_two_seals(tmp_path, release):
             at('budgeted')
             token = runtime.process_start_token(ui.pid)
             assert token
-            waiting_for, proceed = handoff.enter_context(held(ROOT,home,'main-after-ui',str(ui.pid),token))
-            waiting_for('waiting-for-exit')
-            from storage.lock import MigrationFileLock, MigrationLockTimeout
-            # Independent process, real disposable-home gate; not a self-reported flag.
-            with pytest.raises(MigrationLockTimeout):
-                with MigrationFileLock(home/'instance/runtime/ui-start.lock',timeout_seconds=0):
-                    pytest.fail('candidate left UI admission open')
-            main_start = runtime.process_start_token(waiting_for.pid)
-            assert main_start
+            # A real candidate start while the tagged UI still owns its listener.
+            # Constrain only enumeration to fixture PIDs, not the move or its result.
+            import os
+            import main
+            from config.v2_config import V2Config
+            from vibe import device_cutover_handoff, device_cutover_processes
+            with monkeypatch.context() as candidate, ExitStack() as lifetime:
+                candidate.setenv('AVIBE_HOME', str(home / 'instance'))
+                candidate.setattr(device_cutover_processes.psutil, 'pids', lambda: [os.getpid(), ui.pid])
+                # This fixture runs the tagged ASGI handler from released_cutover.py,
+                # not a published UI executable. Supply the independently observed
+                # identity; discovery still verifies that exact old process is alive.
+                candidate.setattr(device_cutover_handoff, 'previous_service', lambda: {
+                    device_cutover_processes.Generation(ui.pid, token, 'ui')})
+                lifetime.callback(runtime.release_service_instance_lock)
+                with main._shipping_preparation() as prepare:
+                    prepare(V2Config.load())
+                assert prepare.device_storage.state == 'waiting' and not getattr(prepare, 'device_staged_generation', None)
+                runtime.mark_service_instance_started()
+                assert runtime.service_instance_started(os.getpid())
+                service('open-gate')  # independent, nonblocking acquisition while the service is READY
             with closing(sqlite3.connect(home/'instance/state/vibe.sqlite')) as db:
-                assert db.execute('SELECT count(*) FROM system_schedule_attempts').fetchone() == (1,)
-                assert db.execute("SELECT value_json FROM state_meta WHERE key='compatibility_epoch'").fetchone() == ('3',)
-                assert not db.execute("SELECT 1 FROM state_meta WHERE key='device.storage.cut.v1'").fetchone()
-                attempts = db.execute('SELECT * FROM system_schedule_attempts').fetchall()
+                assert db.execute('SELECT count(*) FROM device_sealed_system_schedule_attempts').fetchone() == (1,)
+                assert db.execute("SELECT value_json FROM state_meta WHERE key='compatibility_epoch'").fetchone() == ('4',)
+                receipt, = db.execute("SELECT value_json FROM state_meta WHERE key='device.storage.cut.v1'").fetchone()
+                assert json.loads(receipt)['phase'] == 'uninspected'
+                attempts = db.execute('SELECT * FROM device_sealed_system_schedule_attempts').fetchall()
                 sessions = db.execute('SELECT * FROM remote_device_sessions ORDER BY session_id').fetchall()
-                operations = db.execute('SELECT * FROM system_schedule_operations').fetchall()
+                operations = db.execute('SELECT * FROM device_sealed_system_schedule_operations').fetchall()
             with closing(sqlite3.connect(private_path)) as db:
                 frozen = db.execute('SELECT day,item,received_at FROM health_days ORDER BY day').fetchall()
                 budgets = db.execute('SELECT * FROM push_attempts').fetchall()
@@ -99,13 +112,11 @@ def test_released_callers_across_the_two_seals(tmp_path, release):
             assert frozen[:1] == original and len(frozen) == 2 and frozen[1][2] == ack21['received_at']
             assert len(budgets) == 1
             finish_ui('admitted-ui')
-        # held() waited for this exact child. The SAME candidate, still holding
-        # admission, completes discovery and commits main, then dies before private.
-        proceed('waiting-for-exit')
-        handoff.close()
+        # held() waited for the exact old listener. A fresh process completes
+        # the private side; the released CLI still spans both committed seals.
         resume('budgeted')
         at('private')
-        service('private',str(ui.pid),token,str(waiting_for.pid),main_start)  # fresh reconciliation
+        service('private',str(ui.pid),token)
         service('resolve')
         resume('private')
         wake('waiting')
