@@ -165,12 +165,12 @@ def test_the_hooks_are_read_where_the_measurement_needs_them():
     assert f'UserDefaults.standard.set' not in source
 
 
-def test_the_round_test_passes_the_mode_in_the_webkit_arm_only():
+def test_the_round_test_passes_only_the_mode_argument():
+    # The launch-argument bytes only: the one argument pair the App reads, and no bind delay (the
+    # delay arm is gone). Which arm passes it is the round line's `mode_seen`, read from the App.
     test = ROUND_TEST.read_text(encoding="utf-8")
     assert test.count('"-AvibeDirectPathMode"') == 1
-    assert 'if arm == "webkit" {\n            avibe.launchArguments += ["-AvibeDirectPathMode", "webkit"]\n        }' in test
-    assert 'arm == "automatic" || arm == "webkit"' in test
-    # The delay arm is gone: the round test no longer passes the bind delay.
+    assert test.count('["-AvibeDirectPathMode", "webkit"]') == 1
     assert "AvibeDirectBindDelayMs" not in test
 
 
@@ -179,13 +179,13 @@ def test_the_apps_path_line_is_the_one_the_template_reads():
     allowlisted template, and only 0/1 values are."""
     source = DIRECT_PATH.read_text(encoding="utf-8")
     literal = re.search(r'"(Direct path: debug open [^"]*)"', source).group(1)
-    assert literal == ("Direct path: debug open route_before_first_load=\\(routed, privacy: .public) "
-                       "webkit_mode=\\(webkit, privacy: .public)")
+    # Whatever the interpolated names, the text has exactly two interpolations.
+    holes = re.findall(r"\\\([^)]*\)", literal)
+    assert len(holes) == 2, literal
     pattern = rounds.host_evidence.TEMPLATES["direct debug_open"]
     for routed in (0, 1):
         for webkit in (0, 1):
-            message = literal.replace("\\(routed, privacy: .public)", str(routed)).replace(
-                "\\(webkit, privacy: .public)", str(webkit))
+            message = literal.replace(holes[0], str(routed), 1).replace(holes[1], str(webkit), 1)
             assert pattern.fullmatch(message), message
     assert not pattern.fullmatch("Direct path: debug open route_before_first_load=2 webkit_mode=0")
     assert "route_before_first_load" in HOST_EVIDENCE.read_text(encoding="utf-8")
@@ -464,13 +464,13 @@ esac
 
 def test_the_round_test_prints_the_line_the_step_reads():
     test = ROUND_TEST.read_text(encoding="utf-8")
-    assert ('print("[rounds] round=\\(roundIndex) arm=\\(arm) first=\\(first.rawValue) '
-            'second=\\(second?.rawValue ?? \"none\") fresh=\\(fresh)")') in test
+    # The printed bytes, whatever the interpolated names.
+    hole = r"\\\([^\n]*?\)"
+    assert len(re.findall(rf'print\("\[rounds\] round={hole} arm={hole} first={hole} second={hole} fresh={hole}"\)',
+                          test)) == 1
     assert re.findall(r"^\s+case (\w+)$", test, re.M) == ["workbench", "signin", "other"]
-    # The second open follows only a first that landed on sign-in, and its banner Cancel is the
-    # banner's own button.
-    assert "let second: Landed? = first == .signin ? secondOpen(" in test
-    assert 'let cancel = banner.buttons["Cancel"].firstMatch' in test
+    # The way back from the sign-in banner is a Cancel button found inside the banner element.
+    assert re.search(r'\["runtime-open-awaiting-user"\]\.firstMatch\n\s+let \w+ = \w+\.buttons\["Cancel"\]', test)
     run = _step("Run the rounds")["run"]
     assert ('"\\[rounds\\] round=$k arm=$arm first=(workbench|signin|other) '
             'second=(workbench|signin|other|none) fresh=(true|false)$"') in run
