@@ -668,18 +668,22 @@ class RealGateUITestCase: XCTestCase {
     ) -> [String: Any] {
         let stageStart = Date()
         let webView = app.webViews.firstMatch
+        var openIterations = 0
 
         // Every exit goes through here so the screen evidence line is printed whether Stage 3
-        // passes or fails; only the real gate asks for it. A screenshot (`03-after-open`) is
-        // taken on failure only: a successful open prints the line and attaches nothing.
+        // passes or fails. Only the real gate (`captureEvidence`) asks for it on a pass and may
+        // take a screenshot (`03-after-open`, on failure only); a failure prints the line for
+        // every caller (the recordings too), never with a screenshot unless the gate asked.
+        // The last line says how many open-wait iterations the host allowed and how long it took.
         func finish(_ failure: String?, _ extra: [String: Any] = [:]) -> [String: Any] {
-            if captureEvidence {
+            if captureEvidence || failure != nil {
                 reportScreenEvidence(
                     in: app,
                     screenshotName: GateEvidence.afterOpenShot,
-                    allowWorkbenchShot: failure != nil
+                    allowWorkbenchShot: captureEvidence && failure != nil
                 )
             }
+            print("[real-gate] stage3 iterations=\(openIterations) elapsed=\(Int(Date().timeIntervalSince(stageStart)))")
             var result: [String: Any] = ["elapsedSeconds": roundElapsed(since: stageStart)]
             if let failure {
                 XCTFail(failure)
@@ -740,12 +744,17 @@ class RealGateUITestCase: XCTestCase {
 
         // Wait for the Main Bot workbench. Passing needs its composer: "not on the list, nothing
         // loading, a WebView exists" also holds on avibe.bot's consent page.
-        let openDeadline = min(deadline, Date().addingTimeInterval(90))
-        var stableLoadedTicks = 0
+        // The open wait is bounded by `GateEvidence.openBudgetSeconds` (a bound for the host).
+        let openDeadline = min(deadline, Date().addingTimeInterval(GateEvidence.openBudgetSeconds))
+        // The workbench counts as open once it has been observed continuously for
+        // `GateEvidence.stableWorkbenchSeconds` by wall clock, however many iterations that takes.
+        var stableSince: Date?
+        var stableObservations = 0
         var consentTappedAt: Date?
         var leftConsentAfterTap = false
         var awaitingUserSince: Date?
         while Date() < openDeadline {
+            openIterations += 1
             _ = dismissSystemAlertsIfPresent()
 
             // Fail fast on explicit native/instance-open failures.
@@ -762,7 +771,8 @@ class RealGateUITestCase: XCTestCase {
             // A person taps Continue, so the gate does too: once per run, and only when the
             // page names the gate's instance (host compared in code, never printed).
             if screen == .consent {
-                stableLoadedTicks = 0
+                stableSince = nil
+                stableObservations = 0
                 awaitingUserSince = nil
                 if let tappedAt = consentTappedAt {
                     // Still there after the tap, or back again: Continue did not get through.
@@ -804,18 +814,23 @@ class RealGateUITestCase: XCTestCase {
                 || app.descendants(matching: .any)["runtime-skeleton"].firstMatch.exists
 
             if screen == .workbench && !loadingOverlay && app.state == .runningForeground {
-                stableLoadedTicks += 1
-                if stableLoadedTicks >= 4 {
+                let observedAt = Date()
+                let since = stableSince ?? observedAt
+                stableSince = since
+                stableObservations += 1
+                if stableObservations >= GateEvidence.minStableObservations
+                    && observedAt.timeIntervalSince(since) >= GateEvidence.stableWorkbenchSeconds {
                     return finish(nil, ["host": host, "consentTapped": consentTappedAt != nil])
                 }
             } else {
-                stableLoadedTicks = 0
+                stableSince = nil
+                stableObservations = 0
             }
 
             Thread.sleep(forTimeInterval: 0.6)
         }
 
-        return finish("Stage 3 (open-instance): timed out after 90s waiting for '\(host)' runtime page to finish loading")
+        return finish("Stage 3 (open-instance): timed out after \(Int(GateEvidence.openBudgetSeconds))s waiting for '\(host)' runtime page to finish loading")
     }
 
     // MARK: - Screen classification and evidence
@@ -847,6 +862,15 @@ class RealGateUITestCase: XCTestCase {
         /// Agent message quotes the consent text.
         static let classificationOrder = ["workbench", "error", "consent", "instance-list", "sign-in"]
         static let consentSettleSeconds: TimeInterval = 8
+        /// Budget of Stage 3's open wait only (not the catalog wait, not any other stage). It is a
+        /// bound for the host, not for the product: on a slow host one iteration of the loop can take
+        /// 20 s (every XCUITest query 0.5 to 5 s), and the old 90 s allowed about four of them.
+        static let openBudgetSeconds: TimeInterval = 180
+        /// How long the workbench must have been observed continuously (every observation in
+        /// between true; a flicker resets) before the open counts as done, with at least
+        /// `minStableObservations` observations.
+        static let stableWorkbenchSeconds: TimeInterval = 3
+        static let minStableObservations = 2
         static let awaitingUserSeconds: TimeInterval = 15
     }
 
