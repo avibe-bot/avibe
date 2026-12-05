@@ -1049,7 +1049,8 @@ def test_restartless_auto_update_blocks_same_version_retry_and_notifies(monkeypa
     assert checker.state.blocked_auto_update_reason == "restart_not_scheduled"
 
 
-def test_install_failure_auto_update_remains_retryable(monkeypatch, tmp_path, sqlite_schema_db_factory):
+@pytest.mark.parametrize("next_offer", ["3.0.5", "3.0.3.post1"])
+def test_auto_update_backs_off_across_reload_and_pauses_only_this_release(monkeypatch, tmp_path, sqlite_schema_db_factory, next_offer):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     sqlite_schema_db_factory(tmp_path / "state" / "vibe.sqlite")
     SettingsStore.reset_instance()
@@ -1072,19 +1073,44 @@ def test_install_failure_auto_update_remains_retryable(monkeypatch, tmp_path, sq
     monkeypatch.setattr("vibe.runtime.get_service_main_path", lambda: Path("/pkg/service_main.py"))
     monkeypatch.setattr(update_checker, "get_running_vibe_path", lambda: "/tmp/vibe")
     attempts = []
+    now = [1700000000]
+    monkeypatch.setattr(update_checker.time, "time", lambda: now[0])
 
     async def fake_perform_update(target_version, **kwargs):
-        attempts.append((target_version, kwargs))
-        return {"ok": False, "restarting": False, "message": "network down"}
+        attempts.append(target_version)
+        return {"ok": False, "install_failure": "insufficient_free_space", "required_bytes": 1024,
+                "available_bytes": 12, "path": "/volume", "cache_hint_eligible": True}
 
     monkeypatch.setattr(checker, "_perform_update", fake_perform_update)
-
+    for delay in (7200, 14400):
+        asyncio.run(checker._do_check())
+        checker.state = update_checker.UpdateState.load()
+        status = checker.state.package_status("3.0.3")
+        assert status["state"] == "blocked_by_free_space" and status["available_bytes"] == 12
+        assert status["next_attempt_at"] == now[0] + delay
+        now[0] += delay - 1
+        asyncio.run(checker._do_check())
+        now[0] += 1
     asyncio.run(checker._do_check())
+    now[0] += 365 * 86400
     asyncio.run(checker._do_check())
+    assert attempts == ["3.0.4"] * 3
+    assert update_checker.UpdateState.load().package_status("3.0.3") == {
+        "state": "paused", "count": 3, "reason": "insufficient_free_space", "target_version": "3.0.4",
+        "required_bytes": 1024, "available_bytes": 12, "next_attempt_at": None, "path": "/volume", "cache_hint_eligible": True,
+    }
+    assert checker.state.package_status("3.0.4") == {"state": "ok"}
+    # A channel change can offer a target below the paused one but above current.
+    monkeypatch.setattr(update_checker, "_fetch_pypi_version_sync", lambda: {"has_update": True, "latest": next_offer, "current": "3.0.3"})
+    asyncio.run(checker._do_check())
+    assert attempts[-1] == next_offer and checker.state.package_failure.count == 1
 
-    assert attempts == [("3.0.4", {}), ("3.0.4", {})]
-    assert checker.state.blocked_auto_update_version is None
-    assert checker.state.blocked_auto_update_reason is None
+
+def test_legacy_low_space_failure_keeps_pause_without_cache_hint():
+    record = {"target_version": "2.0", "count": 3, "reason": "insufficient_free_space", "next_attempt_at": None}
+    for fields in ({}, {"cache_hint_eligible": "true"}):
+        status = update_checker.PackageFailure.parse({**record, **fields}).status()
+        assert status["state"] == "paused" and status["cache_hint_eligible"] is False
 
 
 def test_update_check_error_preserves_blocked_auto_update(monkeypatch, tmp_path, sqlite_schema_db_factory):

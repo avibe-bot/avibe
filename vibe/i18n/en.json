@@ -20,6 +20,10 @@
     "enableOnDevice": "No phone that can receive this has Alarms and reminders turned on. Ask the user to turn it on in Devices before proposing another."
   },
   "storage": {
+    "update": {
+      "insufficientSpaceUnchanged": "Not enough free disk space, so the update didn't start; nothing was changed. Free at least {need} on the disk that holds {path}, then retry.",
+      "cliCacheHint": "Old package files may be taking the space: uv cache prune frees them."
+    },
     "startup": {
       "insufficientSpace": "Not enough free disk space, so Avibe didn't start. Free at least {need} on the disk that holds {path}, then retry.",
       "insufficientSpaceUnchanged": "Not enough free disk space, so Avibe didn't start; nothing was changed. Free at least {need} on the disk that holds {path}, then retry."

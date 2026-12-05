@@ -16688,9 +16688,20 @@ def cmd_stop(*, expect_runtime_id: str | None = None):
 
 def cmd_status():
     from core import device_channel_release
-    from vibe.upgrade import blocked_upgrade_for_cli
+    from core.update_checker import UpdateState
+    from vibe.upgrade import blocked_upgrade_for_cli, last_package_space_check, package_space_detail
 
     payload = json.loads(_render_status())
+    payload.update(last_package_space_check())
+    status = UpdateState.load().package_status(__version__)
+    if status["state"] != "ok":
+        payload["auto_update_status"] = status
+        if status["reason"] == "insufficient_free_space" and status.get("path") and all(
+            isinstance(status.get(k), int) for k in ("required_bytes", "available_bytes")
+        ):
+            status["message"] = package_space_detail(status["required_bytes"], status["available_bytes"], status["path"])
+            if status.get("cache_hint_eligible") is True:
+                status["hint"] = i18n_t("storage.update.cliCacheHint", "en")
     if blocked := blocked_upgrade_for_cli(__version__):
         payload["upgrade_result"] = blocked
     if device_channel_release.SHIPS_V1:
@@ -18660,6 +18671,8 @@ def cmd_upgrade():
     from vibe.restart_supervisor import schedule_restart
     from vibe.upgrade import (
         UPGRADE_INSTALL_TIMEOUT_SECONDS,
+        UpgradeSpaceError,
+        package_space_detail,
         _candidate_python,
         activate_upgrade_candidate,
         activation_block_reason,
@@ -18755,7 +18768,7 @@ def cmd_upgrade():
             if (hold := update_hold()) is not None:
                 _emit_upgrade_advisory(format_cli_hold_message(hold))
                 return 2
-            record_install_locked(info.get("latest"))
+            plan = record_install_locked(info.get("latest"), plan, safe_cwd)
             result = execute_upgrade_plan(
                 plan,
                 run=subprocess.run,
@@ -18868,6 +18881,11 @@ def cmd_upgrade():
             print(f"\033[31mUpdate failed:\033[0m\n{result.stderr}")
             print(upgrade_download_help(plan.method))
             return 1
+    except UpgradeSpaceError as exc:
+        print(package_space_detail(exc.required_bytes, exc.available_bytes, exc.path))
+        if exc.cache_hint_eligible:
+            print(i18n_t("storage.update.cliCacheHint", "en"))
+        return 1
     except Exception as e:
         if plan.activation is not None:
             activation_committed = activation_committed or plan.activation.committed

@@ -14,6 +14,9 @@ import pytest
 
 from vibe import api, cli, release_dependencies, restart_supervisor, upgrade
 
+pytestmark = pytest.mark.usefixtures("package_install_disk_capacity")
+
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
