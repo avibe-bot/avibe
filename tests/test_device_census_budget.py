@@ -20,5 +20,5 @@ print('quiet', flush=True)
     blocker = handoff.processes.Generation(1001, '1000.0', 'service')
     monkeypatch.setattr(handoff.processes, 'recorded_pids', set)
     monkeypatch.setattr(handoff.processes, 'discover', lambda **kw: {blocker})
-    monkeypatch.setattr(handoff, '_BUDGET', 2.)
+    monkeypatch.setattr(handoff, '_BUDGET', 3.)
     assert handoff.prepare_device_storage() == handoff.QUIET

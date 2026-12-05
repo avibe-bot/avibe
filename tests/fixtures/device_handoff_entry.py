@@ -48,22 +48,13 @@ def earlier_page(root: Path):
 @contextmanager
 def owned_page(*args, **kwargs):
     """Reap this exact child even when it imports the wrong module or ignores EOF."""
+    from tests.fixtures.device_test_helpers import reap_child
+
     proc = subprocess.Popen(*args, **kwargs)
     try:
         yield proc
     finally:
-        try:
-            if proc.poll() is None:
-                proc.terminate()
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=3)
-        finally:
-            for stream in (proc.stdin, proc.stdout, proc.stderr):
-                if stream is not None:
-                    stream.close()
+        reap_child(proc, close_stdin=False)
 
 
 def runtime_overlay(root: Path) -> Path:

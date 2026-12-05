@@ -14,6 +14,7 @@ from config import paths
 from config.v2_config import V2Config
 from core import device_channel_release
 from storage import device_cutover as cut
+from tests.fixtures.device_test_helpers import reap_child
 from tests.test_device_legacy_cut import released_home
 from tests.test_instance_address import LOCAL, NEW, OLD, address, binding, run  # noqa: F401
 from tests.ui_server_test_helpers import csrf_headers
@@ -49,16 +50,7 @@ def _spawn_earlier_ui(root: Path, home: Path, tmp_path: Path) -> subprocess.Pope
 
 
 def _stop_child(proc: subprocess.Popen[str]) -> None:
-    if proc.stdin is not None and not proc.stdin.closed:
-        proc.stdin.close()
-    if proc.poll() is None:
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
-    if proc.stdout is not None and not proc.stdout.closed:
-        proc.stdout.close()
+    reap_child(proc)
 
 
 @pytest.mark.no_sqlite_template

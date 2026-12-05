@@ -11,12 +11,14 @@ import os
 from pathlib import Path
 import struct
 import socket
+import time
 import wave
 
 import aiohttp
 from aiohttp import web
 import pytest
 
+from tests.fixtures.device_test_helpers import ASYNC_WAIT_TIMEOUT_SECONDS, CHILD_READY_TIMEOUT_SECONDS
 from tests.test_device_voice import short_device_dir  # noqa: F401
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="The optional device scope uses POSIX state locks")
@@ -167,7 +169,8 @@ async def test_scope_cuts_off_host_and_device_effects_at_async_boundaries(tmp_pa
     stopped = asyncio.Event()
     serving = asyncio.create_task(serve(pairing, bind="127.0.0.1", port=port, inactivity=20,
                                         threshold=600, stopped=stopped))
-    for _ in range(200):
+    deadline = time.monotonic() + CHILD_READY_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
         try:
             reader, writer = await asyncio.open_connection("127.0.0.1", port)
             writer.close()
@@ -228,7 +231,7 @@ async def test_scope_cuts_off_host_and_device_effects_at_async_boundaries(tmp_pa
     try:
         async with aiohttp.ClientSession() as client:
             client_task = asyncio.create_task(device(client))
-            await asyncio.wait_for((client_ready if boundary in {"hello_wake", "playback"} else reached).wait(), 5)
+            await asyncio.wait_for((client_ready if boundary in {"hello_wake", "playback"} else reached).wait(), ASYNC_WAIT_TIMEOUT_SECONDS)
             command = "revoke" if transition == "revoke" else "stop" if transition == "stop_enable" else "disable"
             assert await asyncio.to_thread(main, ["--state-dir", str(pairing.root), command]) == 0
             if transition == "stop_enable":
@@ -240,12 +243,12 @@ async def test_scope_cuts_off_host_and_device_effects_at_async_boundaries(tmp_pa
             continue_client.set()
             if boundary == "handshake_before_101":
                 with pytest.raises((aiohttp.WSServerHandshakeError, aiohttp.ClientConnectionError)):
-                    await asyncio.wait_for(client_task, 5)
+                    await asyncio.wait_for(client_task, ASYNC_WAIT_TIMEOUT_SECONDS)
             else:
                 with contextlib.suppress(aiohttp.ClientConnectionError):
-                    await asyncio.wait_for(client_task, 5)
+                    await asyncio.wait_for(client_task, ASYNC_WAIT_TIMEOUT_SECONDS)
             if any(op == "host:open" for op, _ in effects):
-                await asyncio.wait_for(closed.wait(), 2)
+                await asyncio.wait_for(closed.wait(), ASYNC_WAIT_TIMEOUT_SECONDS)
             assert effects[cut:] == [], effects
             assert all(gen == generation_at_start for op, gen in effects), effects
             assert sum(op == "host:close" for op, _ in effects) <= 1

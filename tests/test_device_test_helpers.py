@@ -1,0 +1,183 @@
+"""Contract checks for shared device test timing, R6 budget-exhaustion, reaping, and lock diagnostics."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+
+import pytest
+
+from tests.fixtures.device_test_helpers import (
+    BUDGET_EXHAUSTION_TOLERANCE_SECONDS,
+    RUNNER_SCHEDULING_MARGIN_SECONDS,
+    BoundaryMeasurement,
+    format_private_lock_diagnostics,
+    is_sqlite_locked_error,
+    measure_device_boundary,
+    reap_child,
+    start_until_ready,
+)
+from vibe import device_cutover_handoff as handoff
+from vibe.device_storage_state import READY, WAITING
+
+
+def test_reap_child_handles_eof_sigterm_and_sigkill():
+    eof_proc = subprocess.Popen(
+        [sys.executable, "-c", "import sys; print('up', flush=True); sys.stdin.readline()"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert eof_proc.stdout is not None and eof_proc.stdout.readline().strip() == "up"
+    assert reap_child(eof_proc, grace=2.0, kill_wait=5.0) == 0
+    assert eof_proc.poll() == 0
+    assert eof_proc.stdin is not None and eof_proc.stdin.closed
+    assert eof_proc.stdout.closed
+
+    stubborn = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "print('armed', flush=True); time.sleep(60)",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert stubborn.stdout is not None and stubborn.stdout.readline().strip() == "armed"
+    code = reap_child(stubborn, close_stdin=False, grace=0.2, kill_wait=5.0)
+    assert code is not None and stubborn.poll() is not None
+    assert stubborn.stdin is not None and stubborn.stdin.closed
+    assert stubborn.stdout.closed
+
+
+def test_measure_device_boundary_separates_boundary_from_outer_and_reaps_worker(monkeypatch):
+    def fake_boundary(*, previous=(), missing_main=False):
+        child = handoff.subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+
+        def delayed_reap():
+            time.sleep(0.15)
+            child.kill()
+            child.wait()
+
+        threading.Thread(target=delayed_reap, daemon=True, name="device-storage-start").start()
+        return WAITING
+
+    monkeypatch.setattr(handoff, "prepare_device_storage", fake_boundary)
+    with measure_device_boundary(label="unit-check", record=False) as timing:
+        time.sleep(0.05)
+        result = handoff.prepare_device_storage()
+        assert result == WAITING
+    assert timing.state == WAITING
+    assert timing.boundary_elapsed is not None
+    assert timing.whole_elapsed is not None
+    assert timing.whole_elapsed > timing.boundary_elapsed
+    assert len(timing.worker_pids) == 1
+    assert timing.reaped_after_return is True
+    assert not any(t.name == "device-storage-start" and t.is_alive() for t in threading.enumerate())
+
+
+def test_format_private_lock_diagnostics_identifies_holder(tmp_path: Path):
+    db_path = tmp_path / "mobile.sqlite3"
+    with sqlite3.connect(db_path) as db:
+        db.execute("CREATE TABLE probe(id INTEGER PRIMARY KEY)")
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sqlite3, sys; db = sqlite3.connect(sys.argv[1], isolation_level=None); "
+            "db.execute('BEGIN EXCLUSIVE'); print('locked', flush=True); sys.stdin.readline(); db.close()",
+            str(db_path),
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout is not None and holder.stdout.readline().strip() == "locked"
+        with pytest.raises(sqlite3.OperationalError) as exc_info:
+            with sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=0) as reader:
+                reader.execute("PRAGMA user_version").fetchone()
+        assert is_sqlite_locked_error(exc_info.value)
+        diag = format_private_lock_diagnostics(db_path, worker_pids=[holder.pid])
+        assert f"pid={holder.pid}" in diag
+        assert str(db_path.name) in diag
+    finally:
+        reap_child(holder)
+
+
+def test_boundary_measurement_uses_product_budget_plus_scheduling_margin(capsys):
+    with measure_device_boundary() as timing:
+        timing.boundary_elapsed = handoff._BUDGET + 0.4
+        timing.whole_elapsed = handoff._BUDGET + 5.0
+        timing.state = READY
+    timing.assert_within_budget(context="overshoot-within-margin")
+    assert "DEVICE_BOUNDARY_OVERSHOOT" in capsys.readouterr().out
+    timing.boundary_elapsed = handoff._BUDGET + RUNNER_SCHEDULING_MARGIN_SECONDS
+    with pytest.raises(AssertionError, match="device boundary took"):
+        timing.assert_within_budget()
+    assert timing.budget == handoff._BUDGET and os.getpid() > 0
+
+
+def test_r6_start_until_ready_retries_only_budget_exhaustion(tmp_path: Path):
+    calls: list[int] = []
+    waited_callbacks: list[int] = []
+
+    def run_budget_exhausted_then_ready(attempt: int):
+        calls.append(attempt)
+        if attempt == 1:
+            return (
+                "first",
+                BoundaryMeasurement(
+                    budget=handoff._BUDGET,
+                    boundary_elapsed=handoff._BUDGET - 0.1,
+                    whole_elapsed=handoff._BUDGET + 2.0,
+                    state=WAITING,
+                ),
+            )
+        return (
+            "second",
+            BoundaryMeasurement(
+                budget=handoff._BUDGET,
+                boundary_elapsed=1.2,
+                whole_elapsed=2.0,
+                state=READY,
+            ),
+        )
+
+    result, timing = start_until_ready(
+        run_budget_exhausted_then_ready,
+        label="r6-exhausted",
+        on_budget_exhausted=lambda _r, _t, a: waited_callbacks.append(a),
+    )
+    assert result == "second" and timing.state_name == "ready"
+    assert calls == [1, 2] and waited_callbacks == [1]
+
+    # Early WAITING (before budget) fails at once with zero retry.
+    early_calls: list[int] = []
+
+    def run_early_waiting(attempt: int):
+        early_calls.append(attempt)
+        return (
+            "early",
+            BoundaryMeasurement(
+                budget=handoff._BUDGET,
+                boundary_elapsed=handoff._BUDGET - BUDGET_EXHAUSTION_TOLERANCE_SECONDS - 1.0,
+                whole_elapsed=2.0,
+                state=WAITING,
+            ),
+        )
+
+    with pytest.raises(AssertionError, match="not budget-exhausted"):
+        start_until_ready(run_early_waiting, label="r6-early", private_path=tmp_path / "mobile.sqlite3")
+    assert early_calls == [1]

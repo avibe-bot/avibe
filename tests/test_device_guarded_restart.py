@@ -17,6 +17,12 @@ from storage import device_empty_move
 from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
 from tests.fixtures.device_handoff_entry import prior_install
 from tests.fixtures.device_serving_origin import serving_prepared_origin
+from tests.fixtures.device_test_helpers import (
+    CHILD_READY_TIMEOUT_SECONDS,
+    measure_device_boundary,
+    reap_child,
+    start_until_ready,
+)
 from tests.test_device_legacy_cut import released_home
 from vibe import cli, device_cutover_handoff as handoff, restart_supervisor as supervisor, runtime
 
@@ -61,10 +67,10 @@ def test_restart_reaches_ready_when_an_old_worker_becomes_unidentifiable_after_s
                 return True, {}, 0, None, True, 0
             def start(**_):
                 events.append('start')
-                before = time.monotonic()
-                with main._shipping_preparation() as prepare:
-                    prepare(config)
-                assert time.monotonic() - before <= 10
+                with measure_device_boundary(label='guarded_restart:after-stop') as timing:
+                    with main._shipping_preparation() as prepare:
+                        prepare(config)
+                timing.assert_within_budget(context='guarded_restart:after-stop')
                 assert prepare.device_storage.state == 'waiting'
                 assert not getattr(prepare, 'device_staged_generation', None)
                 runtime.mark_service_instance_started()
@@ -81,7 +87,7 @@ def test_restart_reaches_ready_when_an_old_worker_becomes_unidentifiable_after_s
                 assert db.execute('SELECT operation_id FROM device_sealed_system_schedule_operations').fetchall() == [('guarded-alarm',)]
             assert worker.poll() is None
         finally:
-            worker.stdin.close()
+            reap_child(worker)
             if runtime.current_process_owns_service_instance():
                 runtime.release_service_instance_lock()
 
@@ -131,10 +137,10 @@ def test_restart_with_visible_unknown_keeps_service_scope_and_reaches_ready(tmp_
                                 calls.append(('stop', stop_ui)) or (True, {}, 0, None, True, 0))
             def start(*, start_ui, **kw):
                 calls.append(('start', start_ui))
-                before = time.monotonic()
-                with main._shipping_preparation() as prepare:
-                    prepare(config)
-                assert time.monotonic() - before < 10
+                with measure_device_boundary(label=f'guarded_restart:unknown-alarm-{alarm}') as timing:
+                    with main._shipping_preparation() as prepare:
+                        prepare(config)
+                timing.assert_within_budget(context=f'guarded_restart:unknown-alarm-{alarm}')
                 assert prepare.device_storage.state == 'waiting'
                 assert prepare.device_storage.quiet is (not alarm)
                 assert not getattr(prepare, 'device_staged_generation', None)
@@ -170,7 +176,7 @@ def test_restart_with_visible_unknown_keeps_service_scope_and_reaches_ready(tmp_
                 )
                 assert status['device_storage'] == {'state': 'waiting', 'message': expected_msg}
         finally:
-            child.stdin.close()
+            reap_child(child)
             if runtime.current_process_owns_service_instance():
                 runtime.release_service_instance_lock()
 
@@ -206,10 +212,10 @@ def test_seeded_service_start_with_unknown_process_keeps_released_health(tmp_pat
             with pytest.raises(handoff.processes.CoverageUnknown) as unknown:
                 handoff.processes.discover(retained=set(), recorded=set())
             assert (unknown.value.blocker.pid, unknown.value.blocker.reason) == (child.pid, 'entry_unresolved')
-            started = time.monotonic()
-            with main._shipping_preparation() as prepare:
-                prepare(V2Config.load())
-            assert time.monotonic() - started < 10
+            with measure_device_boundary(label='guarded_restart:direct-unresolved') as timing:
+                with main._shipping_preparation() as prepare:
+                    prepare(V2Config.load())
+            timing.assert_within_budget(context='guarded_restart:direct-unresolved')
             assert prepare.device_storage.state == 'waiting' and prepare.device_storage.quiet is False
             assert not getattr(prepare, 'device_staged_generation', None)
             runtime.mark_service_instance_started()
@@ -223,7 +229,7 @@ def test_seeded_service_start_with_unknown_process_keeps_released_health(tmp_pat
                 assert db.execute("SELECT 1 FROM state_meta WHERE key='device.storage.unusable.v1'").fetchone() is None
             assert health_files() == before and child.poll() is None
         finally:
-            child.stdin.close()
+            reap_child(child)
             if runtime.current_process_owns_service_instance():
                 runtime.release_service_instance_lock()
 
@@ -345,7 +351,7 @@ main.main()
                 [sys.executable, '-IB', str(actor), str(seed.parents[1] / 'release')], cwd=tree,
                 env=dict(phone_env(tmp_path), AVIBE_HOME=str(home), VIBE_DISABLE_STDOUT_LOGGING='1'),
                 stdout=subprocess.PIPE, text=True))
-            resources.callback(lambda: old.terminate() if old.poll() is None else None)
+            resources.callback(reap_child, old, close_stdin=False)
             assert old.stdout.readline().strip() == 'tagged service ready'
             assert runtime.resolve_service_owner_pid() == old.pid
         extra = None
@@ -358,7 +364,7 @@ main.main()
             env['AVIBE_HOME'] = str(tmp_path / 'other-instance')
             extra = resources.enter_context(subprocess.Popen([sys.executable, '-B', str(other)], cwd=tree, env=env,
                                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True))
-            resources.callback(extra.stdin.close)
+            resources.callback(reap_child, extra)
             assert extra.stdout.readline().strip() == 'ready'
         monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()] +
                             [p.pid for p in (old, extra) if p is not None and p.poll() is None])
@@ -381,7 +387,7 @@ main.main()
                     stopped = ordinary_stop(stop_ui=stop_ui, **kw)
                     if not attempt:
                         assert stopped[4]
-                        exit_code = old.wait(timeout=5)
+                        exit_code = old.wait(timeout=CHILD_READY_TIMEOUT_SECONDS)
                         assert os.name == 'nt' or exit_code == 0
                     return stopped
                 launch.setattr(supervisor, '_stop_runtime_for_restart', stop)
@@ -395,10 +401,27 @@ main.main()
                     return start_info.capture(os.getpid(), reused=False)
                 def service_ready(pid, *args, **kw):
                     if not prepared:
-                        started = time.monotonic()
-                        with service._shipping_preparation() as prepare:
-                            prepare(config)
-                        assert time.monotonic() - started < 10
+                        if expected == 1:
+                            def _run_ready(n: int):
+                                if runtime.current_process_owns_service_instance():
+                                    runtime.release_service_instance_lock()
+                                with measure_device_boundary(label=f'guarded_restart[{entry}]:ready[{n}]') as t:
+                                    with service._shipping_preparation() as p:
+                                        p(config)
+                                return p, t
+
+                            prepare, _ = start_until_ready(
+                                _run_ready,
+                                label=f'guarded_restart[{entry}]:ready',
+                                registry=paths.get_sqlite_state_path(),
+                                private_path=paths.get_sqlite_state_path().parent / 'mobile' / 'mobile.sqlite3',
+                                on_budget_exhausted=lambda _p, _t, _n: runtime.release_service_instance_lock(),
+                            )
+                        else:
+                            with measure_device_boundary(label=f'guarded_restart[{entry}]:waiting') as timing:
+                                with service._shipping_preparation() as prepare:
+                                    prepare(config)
+                            timing.assert_within_budget(context=f'guarded_restart[{entry}]:waiting')
                         prepared.append(prepare)
                         lifetime.callback(runtime.release_service_instance_lock)
                         runtime.mark_service_instance_started()

@@ -10,8 +10,13 @@ import psutil
 import pytest
 
 from config import paths
+from tests.fixtures.device_test_helpers import reap_child
 from tests.test_device_storage_situation_04_interrupted_move import _init_precut_home
-from tests.test_device_storage_situation_05_moved_home_bad_device_side import _cold_start, _phase_record
+from tests.test_device_storage_situation_05_moved_home_bad_device_side import (
+    _cold_start,
+    _cold_start_until_ready,
+    _phase_record,
+)
 from vibe import device_cutover_handoff as handoff, device_cutover_processes as inventory, runtime
 
 
@@ -57,13 +62,12 @@ def test_current_installed_page_permits_first_move(tmp_path, monkeypatch, releas
             # Keep birth observation native and independent of the modeled image/cwd.
             token = runtime.process_start_token
             monkeypatch.setattr(runtime,'process_start_token',lambda pid: birth if pid==child.pid and child.poll() is None else token(pid))
-            prep, _ = _cold_start(cfg)
+            prep, _ = _cold_start_until_ready(cfg, label=f'page_admission[{layout}]', reg=registry)
             assert reached and prep.device_storage.state == 'ready' and _phase_record(registry)['phase'] == 'paired'
         finally:
             if runtime.current_process_owns_service_instance():
                 runtime.release_service_instance_lock()
-            child.stdin.close()
-            child.wait(timeout=5)
+            reap_child(child)
 
 
 @pytest.mark.parametrize('changed', ['birth','build','home','capability'])
@@ -110,8 +114,9 @@ def test_never_published_page_returns_quiet_with_time_to_spare(tmp_path, monkeyp
 
     monkeypatch.setattr(inventory, 'discover', pending)
     try:
-        prep, elapsed = _cold_start(cfg)
-        assert scans and elapsed < handoff._BUDGET - .25
+        prep, timing = _cold_start(cfg, label='page_admission[never-published]', record=False)
+        assert scans
+        timing.assert_within_budget(context='page_admission[never-published]')
         assert prep.device_storage.state == 'waiting' and prep.device_storage.quiet
         assert _phase_record(registry)['phase'] == 'uninspected'
         assert not private.exists()
@@ -138,12 +143,11 @@ def test_unrelated_shadow_does_not_hold_the_private_move(tmp_path, monkeypatch, 
         try:
             assert child.stdout.readline().strip() == 'unrelated'
             monkeypatch.setattr(psutil, 'pids', lambda: [os.getpid(), child.pid])
-            prep, _ = _cold_start(cfg)
+            prep, _ = _cold_start_until_ready(cfg, label='page_admission[unrelated-shadow]', reg=registry)
             assert prep.device_storage.state == 'ready'
             assert _phase_record(registry)['phase'] == 'paired'
             assert child.poll() is None
         finally:
             if runtime.current_process_owns_service_instance():
                 runtime.release_service_instance_lock()
-            child.stdin.close()
-            child.wait(timeout=5)
+            reap_child(child)

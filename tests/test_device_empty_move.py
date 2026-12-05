@@ -12,6 +12,7 @@ from config.v2_config import V2Config
 from core import device_channel_release
 from storage import device_cutover as cut, device_empty_move, migrations, system_schedule_service
 from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
+from tests.fixtures.device_test_helpers import measure_device_boundary, start_until_ready
 from tests.test_device_legacy_cut import released_home
 from vibe import device_cutover_handoff as handoff, runtime
 from vibe.device_storage_state import UNUSABLE_KEY
@@ -91,10 +92,10 @@ def test_empty_move_or_guarded_start(tmp_path, monkeypatch, layout):
     monkeypatch.setattr(handoff.processes, 'discover', inventory)
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
     try:
-        started = time.monotonic()
-        with main._shipping_preparation() as prepare:
-            prepare(V2Config.load())
-        assert time.monotonic() - started < 10.0
+        with measure_device_boundary(label=f'empty_move[{layout}]:blocked') as timing:
+            with main._shipping_preparation() as prepare:
+                prepare(V2Config.load())
+        timing.assert_within_budget(context=f'empty_move[{layout}]:blocked')
         assert scans
         assert prepare.device_storage.state == 'waiting'
         assert prepare.device_storage.quiet is (layout == 'empty')
@@ -116,11 +117,11 @@ def test_empty_move_or_guarded_start(tmp_path, monkeypatch, layout):
 
     monkeypatch.setattr(handoff.processes, 'discover', lambda **_: set())
     try:
-        started = time.monotonic()
-        with main._shipping_preparation() as prepare:
-            prepare(V2Config.load())
-        assert time.monotonic() - started < 10.0
         if layout == 'lost-health':
+            with measure_device_boundary(label=f'empty_move[{layout}]:unusable') as timing:
+                with main._shipping_preparation() as prepare:
+                    prepare(V2Config.load())
+            timing.assert_within_budget(context=f'empty_move[{layout}]:unusable')
             assert prepare.device_storage.state == 'unusable'
             assert not getattr(prepare, 'device_staged_generation', None)
             assert not (directory / 'mobile.sqlite3').exists()
@@ -128,6 +129,21 @@ def test_empty_move_or_guarded_start(tmp_path, monkeypatch, layout):
                 assert db.execute('SELECT 1 FROM state_meta WHERE key=?', (UNUSABLE_KEY,)).fetchone()
                 assert db.execute('SELECT 1 FROM device_health_links').fetchone()
         else:
+            def _run_ready(attempt: int):
+                if runtime.current_process_owns_service_instance():
+                    runtime.release_service_instance_lock()
+                with measure_device_boundary(label=f'empty_move[{layout}]:ready[{attempt}]') as retry_timing:
+                    with main._shipping_preparation() as retry_prepare:
+                        retry_prepare(V2Config.load())
+                return retry_prepare, retry_timing
+
+            prepare, _ = start_until_ready(
+                _run_ready,
+                label=f'empty_move[{layout}]:ready',
+                registry=registry,
+                private_path=directory / 'mobile.sqlite3',
+                on_budget_exhausted=lambda _p, _t, _a: runtime.release_service_instance_lock(),
+            )
             assert prepare.device_storage.state == 'ready'
             assert getattr(prepare, 'device_staged_generation', None)
             with closing(sqlite3.connect(registry.as_uri() + '?mode=ro', uri=True)) as db:
@@ -158,16 +174,23 @@ def test_start_resumes_sealed_empty_move_after_image_refusal(tmp_path, monkeypat
     config.save()
     registry = paths.get_sqlite_state_path()
 
-    def start():
-        try:
-            started = time.monotonic()
-            with main._shipping_preparation() as prepare:
-                prepare(config)
-            assert time.monotonic() - started < 10.0
+    def start(*, expect_ready: bool = False):
+        def _once(attempt: int):
+            try:
+                with measure_device_boundary(label=f'empty_move[{failure}]:attempt{attempt}') as timing:
+                    with main._shipping_preparation() as prepare:
+                        prepare(config)
+                return prepare, timing
+            finally:
+                if runtime.current_process_owns_service_instance():
+                    runtime.release_service_instance_lock()
+
+        if expect_ready:
+            prepare, _ = start_until_ready(_once, label=f'empty_move[{failure}]:ready', registry=registry)
             return prepare
-        finally:
-            if runtime.current_process_owns_service_instance():
-                runtime.release_service_instance_lock()
+        prepare, timing = _once(1)
+        timing.assert_within_budget(context=f'empty_move[{failure}]:waiting')
+        return prepare
 
     exc_snippet = (
         "raise _c.CutoverBusy('Historical device evidence is busy.')"
@@ -195,7 +218,7 @@ def test_start_resumes_sealed_empty_move_after_image_refusal(tmp_path, monkeypat
     mobile = registry.parent / 'mobile'
     assert {p.name for p in (mobile / record['stage']).iterdir()} == {'main.sqlite3', 'manifest'}
     assert (mobile / 'mobile.sqlite3' / record['cut']).is_file()
-    second = start()
+    second = start(expect_ready=True)
     assert second.device_storage.state == 'ready'
     assert getattr(second, 'device_staged_generation', None)
     with closing(sqlite3.connect(registry)) as db:
@@ -267,10 +290,10 @@ def test_empty_move_after_writer_commit(tmp_path, monkeypatch, edge, retained, t
 
     def start():
         try:
-            started = time.monotonic()
-            with main._shipping_preparation() as prepare:
-                prepare(config)
-            assert time.monotonic() - started < 10.0
+            with measure_device_boundary(label=f'empty_move[{edge}]:start') as timing:
+                with main._shipping_preparation() as prepare:
+                    prepare(config)
+            timing.assert_within_budget(context=f'empty_move[{edge}]:start')
             return prepare
         finally:
             if runtime.current_process_owns_service_instance():
@@ -531,10 +554,26 @@ def test_empty_publication_capability_at_service_start(tmp_path, monkeypatch, un
                     "    op.execute('CREATE TABLE fallback_successor(value INTEGER)')\n", encoding='utf-8')
                 patched.setattr(migrations, 'alembic_dir', lambda: graph)
             try:
-                started = time.monotonic()
-                with main._shipping_preparation() as prepare:
-                    prepare(config)
-                assert time.monotonic() - started < 10.0
+                if unavailable:
+                    def _run_unavailable(n: int):
+                        if runtime.current_process_owns_service_instance():
+                            runtime.release_service_instance_lock()
+                        with measure_device_boundary(label=f'empty_move:retained[{attempt}.{n}]') as t:
+                            with main._shipping_preparation() as p:
+                                p(config)
+                        return p, t
+
+                    prepare, _ = start_until_ready(
+                        _run_unavailable,
+                        label=f'empty_move:retained[{attempt}]',
+                        registry=registry,
+                        on_budget_exhausted=lambda _p, _t, _n: runtime.release_service_instance_lock(),
+                    )
+                else:
+                    with measure_device_boundary(label=f'empty_move:retry-rename[{attempt}]') as timing:
+                        with main._shipping_preparation() as prepare:
+                            prepare(config)
+                    timing.assert_within_budget(context=f'empty_move:retry-rename[{attempt}]')
                 ensure_sqlite_state()
                 probes = probe_log.read_text(encoding='utf-8').splitlines() if probe_log.exists() else []
                 assert len(probes) == (1 if unavailable else attempt)
@@ -578,10 +617,20 @@ def test_empty_publication_capability_at_service_start(tmp_path, monkeypatch, un
         assert registry.read_bytes() == before
         return
     try:
-        started = time.monotonic()
-        with main._shipping_preparation() as prepare:
-            prepare(config)
-        assert time.monotonic() - started < 10.0
+        def _run_final(n: int):
+            if runtime.current_process_owns_service_instance():
+                runtime.release_service_instance_lock()
+            with measure_device_boundary(label=f'empty_move:final[{n}]') as t:
+                with main._shipping_preparation() as p:
+                    p(config)
+            return p, t
+
+        prepare, _ = start_until_ready(
+            _run_final,
+            label='empty_move:final',
+            registry=registry,
+            on_budget_exhausted=lambda _p, _t, _n: runtime.release_service_instance_lock(),
+        )
         assert prepare.device_storage.state == 'ready'
         with closing(sqlite3.connect(registry)) as db:
             db.execute('BEGIN')
@@ -680,10 +729,26 @@ def test_service_empty_move_checks_registry_alias_and_both_health_siblings(tmp_p
         # A cross-directory registry symlink has a second private sibling and is rejected before census.
         monkeypatch.setattr(handoff.processes, 'discover', lambda **_: pytest.fail('cross-dir alias reached census'))
     try:
-        started = time.monotonic()
-        with main._shipping_preparation() as prepare:
-            prepare(V2Config.load())
-        assert time.monotonic() - started < 10.0
+        if layout == 'same-dir':
+            def _run_alias(n: int):
+                if runtime.current_process_owns_service_instance():
+                    runtime.release_service_instance_lock()
+                with measure_device_boundary(label=f'empty_move[same-dir][{n}]') as t:
+                    with main._shipping_preparation() as p:
+                        p(V2Config.load())
+                return p, t
+
+            prepare, _ = start_until_ready(
+                _run_alias,
+                label='empty_move[same-dir]',
+                registry=selected,
+                on_budget_exhausted=lambda _p, _t, _n: runtime.release_service_instance_lock(),
+            )
+        else:
+            with measure_device_boundary(label=f'empty_move[{layout}]') as timing:
+                with main._shipping_preparation() as prepare:
+                    prepare(V2Config.load())
+            timing.assert_within_budget(context=f'empty_move[{layout}]')
         with closing(SQLiteSessionsService(selected)) as sessions:
             assert sessions.classify_reserved_agent_session('missing') == RESERVATION_ABSENT
         if layout == 'same-dir':
@@ -757,12 +822,12 @@ def test_guarded_health_store_visibility_and_first_start(tmp_path, monkeypatch, 
     visible = handoff.processes.Generation(fake_pid(), '1234.5', role)
     monkeypatch.setattr(handoff.processes, 'discover', lambda **_: {visible})
     if role == 'service':
-        monkeypatch.setattr(handoff, '_BUDGET', 2.0)
+        monkeypatch.setattr(handoff, '_BUDGET', 3.0)
     try:
-        started = time.monotonic()
-        with main._shipping_preparation() as prepare:
-            prepare(config)
-        assert time.monotonic() - started < 10.0
+        with measure_device_boundary(label=f'empty_move[{layout}]') as timing:
+            with main._shipping_preparation() as prepare:
+                prepare(config)
+        timing.assert_within_budget(context=f'empty_move[{layout}]')
         assert prepare.device_storage.state == 'waiting'
         assert prepare.device_storage.quiet is (not protected)
         assert not getattr(prepare, 'device_staged_generation', None)

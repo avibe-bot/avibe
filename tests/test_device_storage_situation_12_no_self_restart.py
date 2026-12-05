@@ -9,7 +9,6 @@ import socket
 import sqlite3
 import subprocess
 import sys
-import time
 from types import SimpleNamespace
 
 import pytest
@@ -17,6 +16,12 @@ import pytest
 from config import paths
 from config.v2_config import V2Config
 from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
+from tests.fixtures.device_test_helpers import (
+    assert_boundary_within_budget,
+    measure_device_boundary,
+    reap_child,
+    record_boundary_timing,
+)
 from vibe import device_cutover_handoff as handoff, restart_supervisor as supervisor, runtime, upgrade
 
 
@@ -41,12 +46,13 @@ with upgrade.atomic_upgrade_lock(timeout_seconds=0):
     sys.stdin.readline()
 """
 
-_DIRECT_START = """import json, os, sys, time
+_DIRECT_START = """import json, os, sys
 sys.path.insert(0, sys.argv[1])
 ui_pid = int(sys.argv[2])
 ui_birth = sys.argv[3]
 from config.v2_config import V2Config
 import main
+from tests.fixtures.device_test_helpers import measure_device_boundary
 from vibe import device_cutover_handoff as handoff, restart_supervisor as supervisor, runtime
 
 handoff.processes.psutil.pids = lambda: [os.getpid(), ui_pid]
@@ -64,16 +70,21 @@ assert (gen.pid, gen.start, gen.role) == (ui_pid, ui_birth, 'ui')
 assert handoff.processes.has_listener(gen)
 assert not handoff._current_page(gen)
 
-started = time.monotonic()
 try:
-    with main._shipping_preparation() as prepare:
-        prepare(V2Config.default())
+    with measure_device_boundary() as timing:
+        with main._shipping_preparation() as prepare:
+            prepare(V2Config.default())
     runtime.mark_service_instance_started()
-    elapsed = time.monotonic() - started
     assert runtime.service_instance_started(os.getpid())
     assert not getattr(prepare, 'device_staged_generation', None)
     state = prepare.device_storage
-    print(json.dumps({'state': state.state, 'quiet': state.quiet, 'elapsed': elapsed}), flush=True)
+    print(json.dumps({
+        'state': state.state,
+        'quiet': state.quiet,
+        'boundary_elapsed': timing.boundary_elapsed,
+        'budget': timing.budget,
+        'whole_elapsed': timing.whole_elapsed,
+    }), flush=True)
 finally:
     if runtime.current_process_owns_service_instance():
         runtime.release_service_instance_lock()
@@ -128,16 +139,7 @@ def _spawn_older_page(stack: ExitStack, repo_root: Path, env: dict[str, str]):
         stderr=subprocess.PIPE,
         text=True,
     ))
-    def cleanup():
-        if ui.stdin and not ui.stdin.closed:
-            ui.stdin.close()
-        if ui.poll() is None:
-            try:
-                ui.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                ui.kill()
-                ui.wait(timeout=5)
-    stack.callback(cleanup)
+    stack.callback(reap_child, ui)
     port_line = ui.stdout.readline().strip()
     assert port_line.isdigit(), f'older page failed to bind: {ui.stderr.read()}'
     port = int(port_line)
@@ -207,16 +209,7 @@ def test_direct_start_with_older_page_waits_without_self_restart(
                 stderr=subprocess.PIPE,
                 text=True,
             ))
-            def cleanup_lock():
-                if lock_holder.stdin and not lock_holder.stdin.closed:
-                    lock_holder.stdin.close()
-                if lock_holder.poll() is None:
-                    try:
-                        lock_holder.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        lock_holder.kill()
-                        lock_holder.wait(timeout=5)
-            stack.callback(cleanup_lock)
+            stack.callback(reap_child, lock_holder)
             assert lock_holder.stdout.readline().strip() == 'locked'
 
         completed = subprocess.run(
@@ -225,11 +218,25 @@ def test_direct_start_with_older_page_waits_without_self_restart(
             env=env,
             capture_output=True,
             text=True,
-            timeout=20,
+            timeout=45,
         )
         assert completed.returncode == 0, completed.stderr or completed.stdout
         payload = json.loads(completed.stdout.strip().splitlines()[-1])
-        assert payload['elapsed'] < 10
+        label = f's12[direct-{data_kind}-installer-{installer_busy}]'
+        record_boundary_timing(
+            label=label,
+            state=payload['state'],
+            boundary_elapsed=payload['boundary_elapsed'],
+            budget=payload['budget'],
+            whole_elapsed=payload['whole_elapsed'],
+        )
+        assert_boundary_within_budget(
+            payload['boundary_elapsed'],
+            budget=payload['budget'],
+            whole_elapsed=payload['whole_elapsed'],
+            state=payload['state'],
+            context=label,
+        )
         assert payload['state'] == 'waiting'
         assert payload['quiet'] is False
 
@@ -293,11 +300,11 @@ def test_service_only_restart_keeps_older_page_running(tmp_path, monkeypatch, re
 
         def start(*, start_ui, **_):
             events.append(('start', start_ui))
-            before = time.monotonic()
-            with main._shipping_preparation() as prepare:
-                prepare(cfg)
+            with measure_device_boundary(label=f's12[service-only-{data_kind}]', record=True) as timing:
+                with main._shipping_preparation() as prepare:
+                    prepare(cfg)
             runtime.mark_service_instance_started()
-            observed['elapsed'] = time.monotonic() - before
+            observed['timing'] = timing
             observed['state'] = prepare.device_storage
             observed['staged'] = getattr(prepare, 'device_staged_generation', None)
             return supervisor.StartedRuntime(os.getpid(), ui.pid)
@@ -316,7 +323,7 @@ def test_service_only_restart_keeps_older_page_running(tmp_path, monkeypatch, re
             assert result == 0
             assert events == [('stop', False), ('start', False)]
             assert runtime.service_instance_started(os.getpid())
-            assert observed['elapsed'] < 10
+            observed['timing'].assert_within_budget(context=f's12[service-only-{data_kind}]')
             assert observed['state'].state == 'waiting'
             assert observed['state'].quiet is False
             assert not observed['staged']

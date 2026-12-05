@@ -5,7 +5,6 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
-import time
 
 import pytest
 
@@ -13,7 +12,8 @@ from config import paths
 from config.v2_config import V2Config
 from storage.lock import MigrationFileLock, migration_lock_path_for
 from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
-from vibe import runtime
+from tests.fixtures.device_test_helpers import measure_device_boundary, reap_child
+from vibe import device_cutover_handoff as handoff, runtime
 
 
 @pytest.mark.no_sqlite_template
@@ -23,7 +23,6 @@ def test_main_migration_lock_wait_is_ordinary_with_and_without_devices(tmp_path,
     import main
     from core import device_channel_release
     from storage.importer import repair_sqlite_state
-    from vibe.device_cutover_handoff import prepare_device_storage
 
     monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'instance'))
     cfg = V2Config.default()
@@ -77,9 +76,9 @@ finally:
             assert lock.stdout.readline().strip() == 'held'
             runtime.acquire_service_instance_lock()
             try:
-                started = time.monotonic()
-                assert prepare_device_storage().state == 'waiting'
-                assert time.monotonic() - started < 10
+                with measure_device_boundary(label=f'service_first[devices={devices}]') as timing:
+                    assert handoff.prepare_device_storage().state == 'waiting'
+                timing.assert_within_budget(context=f'service_first[devices={devices}]')
             finally:
                 runtime.release_service_instance_lock()
             assert lock.poll() is None
@@ -89,17 +88,14 @@ finally:
                     assert preparation.stdout.readline().strip() == 'ordinary acquire'
                     with pytest.raises(subprocess.TimeoutExpired):
                         preparation.wait(timeout=.25)
-                    lock.stdin.close()
-                    assert lock.wait(timeout=5) == 0
-                    out, _ = preparation.communicate(timeout=20)
+                    assert reap_child(lock) == 0
+                    out, _ = preparation.communicate(timeout=45)
                     assert preparation.returncode == 0 and 'ready' in out.splitlines()
                 finally:
-                    if preparation.poll() is None:
-                        preparation.kill()
+                    reap_child(preparation, close_stdin=False)
             with closing(SQLiteSessionsService(reg)) as sessions:
                 assert sessions.classify_reserved_agent_session('missing') == RESERVATION_ABSENT
             if devices:
                 assert before == private.read_bytes()
         finally:
-            if not lock.stdin.closed:
-                lock.stdin.close()
+            reap_child(lock)

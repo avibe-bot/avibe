@@ -13,6 +13,7 @@ import pytest
 
 from config import paths
 from tests.fixtures.device_handoff_entry import after_fixture_birth, fixture_birth, prior_install, settle_launch_files
+from tests.fixtures.device_test_helpers import reap_child
 from vibe import device_cutover_processes as inventory
 from vibe import runtime
 
@@ -72,7 +73,7 @@ def test_unrecorded_process_of_aliased_home_remains_until_os_exit(tmp_path, monk
                 [sys.executable, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 cwd=tmp_path, env={**env, 'HOME': str(tmp_path), 'AVIBE_HOME': str(directory)}, text=True,
             ))
-            stack.callback(proc.stdin.close)
+            stack.callback(reap_child, proc)
             assert proc.stdout.readline().strip() == 'ready'
             return proc
 
@@ -203,8 +204,7 @@ def test_desktop_slot_swap_never_excludes_first_unrecorded_released_entry(tmp_pa
                     assert {(g.pid, g.role) for g in live} == {(child.pid, 'ui' if shape == 'ui' else 'service')}
                 assert child.poll() is None
         finally:
-            child.stdin.close()
-            child.wait(timeout=5)
+            reap_child(child)
 
 
 def test_neutral_interpreter_alias_runs_checkout_entry(tmp_path, monkeypatch):
@@ -236,8 +236,7 @@ def test_neutral_interpreter_alias_runs_checkout_entry(tmp_path, monkeypatch):
             monkeypatch.setattr(sys, '_base_executable', str(original))
             assert {(g.pid, g.role) for g in inventory.discover(retained=set(), recorded=set())} == {(child.pid, 'service')}
         finally:
-            child.stdin.close()
-            child.wait(timeout=5)
+            reap_child(child)
 
 
 @pytest.mark.parametrize('matching', [True, False], ids=['configured-base', 'unrelated-base'])
@@ -511,7 +510,7 @@ def test_two_live_homes_after_directory_churn(tmp_path, monkeypatch, defaults, l
             argv = [sys.executable, str(service)] if index == 0 else runtime.ui_server_argv(sys.executable, '127.0.0.1', 1)
             child = stack.enter_context(subprocess.Popen(argv, cwd=tree, env=env, stdin=subprocess.PIPE,
                                                         stdout=subprocess.PIPE, text=True))
-            stack.callback(child.stdin.close)
+            stack.callback(reap_child, child)
             assert child.stdout.readline().strip() == 'ready'
             processes.append(psutil.Process(child.pid))
         user = os.path.normcase(psutil.Process().username())
