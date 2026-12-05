@@ -12,6 +12,9 @@ import pytest
 from vibe import release_dependencies as release
 from vibe.upgrade import UpgradePlan, execute_upgrade_plan
 
+pytestmark = pytest.mark.usefixtures("package_install_disk_capacity")
+
+
 ROOT = Path(__file__).resolve().parents[1]
 PINS = "example==1.2.3 \\\n    --hash=sha256:" + "a" * 64 + "\n"
 
@@ -189,7 +192,7 @@ def test_space_refusal_precedes_python_and_release_download(tmp_path, monkeypatc
     from vibe import upgrade
 
     monkeypatch.setattr(upgrade.tempfile, "tempdir", str(tmp_path))
-    monkeypatch.setattr(upgrade.shutil, "disk_usage", lambda _path: SimpleNamespace(free=1))
+    monkeypatch.setattr(upgrade, "disk_usage", lambda _path: SimpleNamespace(free=1))
     monkeypatch.setattr(release, "prepare_release", lambda *_: pytest.fail("wheel download before free-space check"))
     plan = UpgradePlan(["uv", "tool", "install", "avibe-os"], {}, "uv", release_spec_index=3,
                        python_upgrade_command=["uv", "python", "install"],

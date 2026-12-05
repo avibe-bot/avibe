@@ -18,6 +18,7 @@ import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from shutil import disk_usage
 from uuid import uuid4
 
 from packaging.utils import canonicalize_name
@@ -202,7 +203,7 @@ def _check_package_space(plan: UpgradePlan) -> None:
         dev = path.stat().st_dev
         volumes[dev] = (path, volumes.get(dev, (path, 0))[1] + 768 * 1024**2)
     for path, required in volumes.values():
-        available = shutil.disk_usage(path).free
+        available = disk_usage(path).free
         if available < required:
             raise UpgradeSpaceError(required, available)
 

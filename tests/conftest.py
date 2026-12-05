@@ -208,6 +208,14 @@ _TEST_PROCESSES = pytest.StashKey[process_reaper.TestProcesses]()
 
 
 @pytest.fixture
+def package_install_disk_capacity(monkeypatch):
+    """Package-install tests model a machine, not the test host's free space."""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr("vibe.upgrade.disk_usage", lambda _: SimpleNamespace(free=8 * 1024**3))
+
+
+@pytest.fixture
 def in_process_cli_control(monkeypatch):
     """Keep existing CLI behavior tests on the real warm handler, replacing only IPC.
 

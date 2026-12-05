@@ -483,7 +483,7 @@ class UpdateChecker:
                 return
 
             failure = self.state.package_failure
-            if failure and (has_newer_version(version_info.get("latest") or "", failure.target_version)
+            if failure and ((version_info.get("has_update") and version_info.get("latest") != failure.target_version)
                             or self._running_version_satisfies_target(version_info["current"], failure.target_version)):
                 self.state.package_failure = None
                 self.state.save()
@@ -567,7 +567,7 @@ class UpdateChecker:
                     logger.info("Within notification grace period, deferring auto-update")
                 else:
                     failure = self.state.package_failure
-                    if failure and not has_newer_version(latest, failure.target_version) and (
+                    if failure and failure.target_version == latest and (
                         failure.next_attempt_at is None or time.time() < failure.next_attempt_at
                     ):
                         return

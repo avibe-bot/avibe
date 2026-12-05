@@ -49,6 +49,9 @@ from vibe.upgrade import (
 )
 
 
+pytestmark = pytest.mark.usefixtures("package_install_disk_capacity")
+
+
 @pytest.fixture(autouse=True)
 def _tree_is_not_an_installed_distribution(monkeypatch):
     """Every test here describes a machine, not the machine running the tests.

@@ -1049,7 +1049,8 @@ def test_restartless_auto_update_blocks_same_version_retry_and_notifies(monkeypa
     assert checker.state.blocked_auto_update_reason == "restart_not_scheduled"
 
 
-def test_auto_update_backs_off_across_reload_and_pauses_only_this_release(monkeypatch, tmp_path, sqlite_schema_db_factory):
+@pytest.mark.parametrize("next_offer", ["3.0.5", "3.0.3.post1"])
+def test_auto_update_backs_off_across_reload_and_pauses_only_this_release(monkeypatch, tmp_path, sqlite_schema_db_factory, next_offer):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     sqlite_schema_db_factory(tmp_path / "state" / "vibe.sqlite")
     SettingsStore.reset_instance()
@@ -1098,9 +1099,10 @@ def test_auto_update_backs_off_across_reload_and_pauses_only_this_release(monkey
         "required_bytes": 1024, "available_bytes": 12, "next_attempt_at": None,
     }
     assert checker.state.package_status("3.0.4") == {"state": "ok"}
-    monkeypatch.setattr(update_checker, "_fetch_pypi_version_sync", lambda: {"has_update": True, "latest": "3.0.5", "current": "3.0.3"})
+    # A channel change can offer a target below the paused one but above current.
+    monkeypatch.setattr(update_checker, "_fetch_pypi_version_sync", lambda: {"has_update": True, "latest": next_offer, "current": "3.0.3"})
     asyncio.run(checker._do_check())
-    assert attempts[-1] == "3.0.5" and checker.state.package_failure.count == 1
+    assert attempts[-1] == next_offer and checker.state.package_failure.count == 1
 
 
 def test_update_check_error_preserves_blocked_auto_update(monkeypatch, tmp_path, sqlite_schema_db_factory):
