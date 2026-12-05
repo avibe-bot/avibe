@@ -69,8 +69,10 @@ final class RealInstanceGateUITests: RealGateUITestCase {
         summary["openInstance"] = openResult
 
         // Between Stage 3 and the loop: give the first link a fixed window, then at most one
-        // reactivation, as a person returning to the App would do. Two closed-alphabet log lines.
-        reactivateOnceIfNoSign(in: avibe, deadline: globalDeadline)
+        // reactivation, as a person returning to the App would do. Closed-alphabet log lines.
+        let linkedFirst = reactivateOnceIfNoSign(in: avibe, deadline: globalDeadline)
+        // Then, if returning to the App did not link either, one cold relaunch with the session kept.
+        coldRelaunchOnceIfNoSign(in: avibe, linkedAlready: linkedFirst, deadline: globalDeadline)
 
         // Stage 4 & 5: Bounded foreground gate loop for Alarm leg + Health leg.
         let gateResult = XCTContext.runActivity(named: "04-05-foreground-gate-loop") { _ in
@@ -83,28 +85,67 @@ final class RealInstanceGateUITests: RealGateUITestCase {
 extension RealInstanceGateUITests {
     /// How long the first leg's sign may take before the one reactivation.
     static let linkWaitSeconds: TimeInterval = 60
+    /// How long the sign may take after that reactivation before the one cold relaunch.
+    static let postReactivationWaitSeconds: TimeInterval = 60
+    /// How long the cold-relaunched App may take to show the workbench again.
+    static let workbenchWaitSeconds: TimeInterval = 90
 
-    /// Waits up to `linkWaitSeconds` for the alarm confirmation card or the Health consent, prints
-    /// `linkedBeforeReactivation`, and, only when no sign appeared, presses Home, returns to the
-    /// App once and prints `reactivated`. Never repeats: it runs once per test, outside any loop.
-    /// The lines carry booleans only, nothing read from the screen.
-    func reactivateOnceIfNoSign(in app: XCUIApplication, deadline: Date) {
-        let waitEnd = min(deadline, Date().addingTimeInterval(Self.linkWaitSeconds))
+    /// Polls (no-wait `exists` checks only) until the alarm confirmation card or the Health consent
+    /// shows, or `seconds` (bounded by `deadline`) pass. Returns whether a sign appeared.
+    func waitForFirstSign(in app: XCUIApplication, seconds: TimeInterval, deadline: Date) -> Bool {
+        let waitEnd = min(deadline, Date().addingTimeInterval(seconds))
         var linked = isAlarmOverlayVisible(in: app) || isHealthConsentVisible(in: app)
         while !linked && Date() < waitEnd {
             Thread.sleep(forTimeInterval: 0.5)
             linked = isAlarmOverlayVisible(in: app) || isHealthConsentVisible(in: app)
         }
+        return linked
+    }
+
+    /// Waits up to `linkWaitSeconds` for the first sign, prints `linkedBeforeReactivation`, and,
+    /// only when no sign appeared, presses Home, returns to the App once and prints `reactivated`.
+    /// Never repeats: it runs once per test, outside any loop. The lines carry booleans only,
+    /// nothing read from the screen. Returns whether the link showed before any reactivation.
+    @discardableResult
+    func reactivateOnceIfNoSign(in app: XCUIApplication, deadline: Date) -> Bool {
+        let linked = waitForFirstSign(in: app, seconds: Self.linkWaitSeconds, deadline: deadline)
         print("[real-gate] linkedBeforeReactivation=\(linked)")
         guard !linked else {
             print("[real-gate] reactivated=false")
-            return
+            return true
         }
         XCUIDevice.shared.press(.home)
         Thread.sleep(forTimeInterval: 2)
         app.activate()
         _ = app.wait(for: .runningForeground, timeout: 30)
         print("[real-gate] reactivated=true")
+        return false
+    }
+
+    /// After the reactivation step: waits up to `postReactivationWaitSeconds` for the first sign
+    /// (skipped when it already showed) and prints `linkedAfterReactivation` (true also when the
+    /// link showed before any reactivation, so every run has all four lines). Only when no sign
+    /// appeared: ONE cold relaunch with the signed-in state kept (terminate, `activate()` starts
+    /// the process again, no `launch()`), a wait for the workbench, one evidence line without a
+    /// screenshot, and `coldRelaunched=true`. Straight-line code: never repeats.
+    func coldRelaunchOnceIfNoSign(in app: XCUIApplication, linkedAlready: Bool, deadline: Date) {
+        let linked = linkedAlready
+            || waitForFirstSign(in: app, seconds: Self.postReactivationWaitSeconds, deadline: deadline)
+        print("[real-gate] linkedAfterReactivation=\(linked)")
+        guard !linked else {
+            print("[real-gate] coldRelaunched=false")
+            return
+        }
+        app.terminate()
+        Thread.sleep(forTimeInterval: 2)
+        app.activate()
+        _ = app.wait(for: .runningForeground, timeout: 30)
+        let workbenchEnd = min(deadline, Date().addingTimeInterval(Self.workbenchWaitSeconds))
+        while classifyGateScreen(in: app) != .workbench && Date() < workbenchEnd {
+            Thread.sleep(forTimeInterval: 1)
+        }
+        reportScreenEvidence(in: app, screenshotName: GateEvidence.timeoutShot, allowWorkbenchShot: false)
+        print("[real-gate] coldRelaunched=true")
     }
 }
 

@@ -572,3 +572,45 @@ def test_reactivation_probe_waits_60_seconds_and_reactivates_at_most_once():
     assert not re.search(r"^\s*(while|for|repeat)\b", "\n".join(lines[press - 1 : true_print + 1]), re.M)
     # The `false` outcome returns before the Home press.
     assert "return" in "\n".join(lines[false_print : press])
+
+
+LINKED_AFTER_LINE = re.compile(r"^\[real-gate\] linkedAfterReactivation=(true|false)$")
+COLD_RELAUNCHED_LINE = re.compile(r"^\[real-gate\] coldRelaunched=(true|false)$")
+
+
+def test_cold_relaunch_log_lines_are_closed_alphabet():
+    text = GATE_TEST.read_text(encoding="utf-8")
+    after = _printed_lines(text, "[real-gate] linkedAfterReactivation=")
+    assert len(after) == 1, after
+    assert re.fullmatch(r"\[real-gate\] linkedAfterReactivation=\\\(\w+\)", after[0]), after
+    for value in ("true", "false"):
+        assert LINKED_AFTER_LINE.match(re.sub(r"\\\(\w+\)", value, after[0]))
+
+    cold = _printed_lines(text, "[real-gate] coldRelaunched=")
+    assert sorted(cold) == ["[real-gate] coldRelaunched=false", "[real-gate] coldRelaunched=true"]
+    assert all(COLD_RELAUNCHED_LINE.match(line) for line in cold)
+    assert len(re.findall(r"\[real-gate\] linkedAfterReactivation=", text)) == 1
+    assert len(re.findall(r"\[real-gate\] coldRelaunched=", text)) == 2
+
+
+def test_cold_relaunch_waits_and_happens_at_most_once_without_resetting_state():
+    text = GATE_TEST.read_text(encoding="utf-8")
+    # Two 60 s sign waits (before and after the reactivation) and one 90 s workbench wait.
+    assert len(re.findall(r"TimeInterval\s*=\s*60\b", text)) == 2
+    assert len(re.findall(r"TimeInterval\s*=\s*90\b", text)) == 1
+
+    # One terminate in the whole file apart from the end-of-test cleanup, and no relaunch with launch().
+    assert text.count("app.terminate()") == 1
+    assert text.count("avibe.launch()") == 1
+    assert text.count(".launch()") == 1
+
+    lines = text.splitlines()
+    false_print = next(n for n, line in enumerate(lines) if '"[real-gate] coldRelaunched=false"' in line)
+    terminate = next(n for n, line in enumerate(lines) if line.strip() == "app.terminate()")
+    activate = next(n for n, line in enumerate(lines) if n > terminate and line.strip() == "app.activate()")
+    true_print = next(n for n, line in enumerate(lines) if '"[real-gate] coldRelaunched=true"' in line)
+    assert false_print < terminate < activate < true_print
+    # The `false` outcome returns before the terminate; no loop construct sits between the terminate
+    # and the activate (the only wait loop is the workbench wait that follows it).
+    assert "return" in "\n".join(lines[false_print:terminate])
+    assert not re.search(r"^\s*(while|for|repeat)\b", "\n".join(lines[terminate : activate + 1]), re.M)
