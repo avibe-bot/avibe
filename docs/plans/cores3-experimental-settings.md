@@ -64,6 +64,11 @@ Two further constraints the UI inherits from the plugin:
 - The provision file is the only place the plaintext credential exists: the host creates it
   owner-private (mode 0600, under the host's own state directory), passes its path to `pair` and
   `serve`, and **deletes it once the window closes**. It is never served, logged, or returned.
+- A board that still holds an old credential cannot be re-paired by this window alone. The OTA
+  handler rejects a present-but-wrong `Authorization` outright and deliberately never falls back
+  to provisioning, so a previously paired board must have its saved credential cleared on the
+  board before it is restarted — otherwise Unpair → Pair just times out. The waiting state says
+  so, and the implementation's Unpair confirmation should repeat it.
 
 The page fetches on mount and polls only while a provisioning window is open; it stops polling
 when the window closes or the board appears, and then shows the paired-and-running panel. Do

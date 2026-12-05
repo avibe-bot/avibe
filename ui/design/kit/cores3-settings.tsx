@@ -102,6 +102,7 @@ function PairingPanel({ secondsLeft }: { secondsLeft: number }) {
   const d = useDraft();
   const clock = `${Math.floor(secondsLeft / 60)}:${String(secondsLeft % 60).padStart(2, '0')}`;
   return (
+    <>
     <SettingsPanel
       title={d('等板子来取凭据', 'Waiting for the board')}
       description={d(
@@ -123,6 +124,14 @@ function PairingPanel({ secondsLeft }: { secondsLeft: number }) {
         <Button variant="secondary" className="min-h-11 ml-auto">{d('取消', 'Cancel')}</Button>
       </div>
     </SettingsPanel>
+    {/* The board sends any token it still holds, and a wrong one never falls back to this window. */}
+    <p className="text-[11px] leading-relaxed text-muted">
+      {d(
+        '这块板子以前配过的话，先在板子上清掉旧凭据再开机——它会带着旧的来，那样取不到新的。',
+        'If this board was paired before, clear its saved credential on the board first — it keeps presenting the old one, and this window cannot replace it.',
+      )}
+    </p>
+    </>
   );
 }
 
