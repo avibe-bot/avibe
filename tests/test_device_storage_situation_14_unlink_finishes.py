@@ -5,6 +5,7 @@ from contextlib import closing
 import ipaddress
 import json
 import os
+import shutil
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -71,6 +72,36 @@ def _run_real_start(config: V2Config) -> tuple[str, str | None, float]:
 
 
 @pytest.mark.no_sqlite_template
+def test_new_registry_does_not_adopt_health_written_afterwards(tmp_path, monkeypatch, released_device_data):
+    """Paragraph j: a later released writer is not evidence this registry owned its store."""
+    from storage.importer import repair_sqlite_state
+
+    home = tmp_path / 'instance'
+    monkeypatch.setenv('AVIBE_HOME', str(home))
+    monkeypatch.setattr(device_cutover_processes.psutil, 'pids', lambda: [os.getpid()])
+    config = _config()
+    config.save()
+    registry = paths.get_sqlite_state_path()
+    assert registry.resolve().is_relative_to(tmp_path.resolve())
+    repair_sqlite_state(primary_platform=config.platform, include_counts=False)
+    with closing(sqlite3.connect(registry.as_uri() + '?mode=ro', uri=True)) as db:
+        assert db.execute("SELECT value_json FROM state_meta WHERE key='device.storage.new-registry.v1'").fetchone()
+    released_device_data(kind='health')
+    private = registry.parent / 'mobile' / 'mobile.sqlite3'
+    assert _seed_former_health_day(private)
+    before = private.read_bytes()
+    try:
+        state, generation, elapsed = _run_real_start(config)
+        assert elapsed < 10 and state == 'unusable' and not generation
+        assert private.read_bytes() == before
+        with closing(SQLiteSessionsService(registry)) as sessions:
+            assert sessions.classify_reserved_agent_session('missing') == RESERVATION_ABSENT
+    finally:
+        if runtime.current_process_owns_service_instance():
+            runtime.release_service_instance_lock()
+
+
+@pytest.mark.no_sqlite_template
 @pytest.mark.parametrize(
     'variant',
     [
@@ -84,7 +115,7 @@ def _run_real_start(config: V2Config) -> tuple[str, str | None, float]:
     ],
 )
 def test_unlink_finishes_unblocks_pairing_and_starts_ready_without_serving_old_store(
-    tmp_path, monkeypatch, released_device_data, variant
+    tmp_path, monkeypatch, tagged_device_seed, variant
 ):
     """Paragraph i / S31: unlink puts unopenable or unpurgeable Health data out of use, unblocks pairing, and next start is ready."""
     home = tmp_path / 'instance'
@@ -92,6 +123,9 @@ def test_unlink_finishes_unblocks_pairing_and_starts_ready_without_serving_old_s
     registry = paths.get_sqlite_state_path()
     assert registry.resolve().is_relative_to(tmp_path.resolve())
 
+    # Copy the released writer's complete paired home, not just its Health file.
+    # This preserves the order of a real upgrade: main, phone link, acknowledged day.
+    shutil.copytree(tagged_device_seed('pair'), home, dirs_exist_ok=True)
     cfg = _config()
     cfg.remote_access = RemoteAccessConfig()
     cfg.save()
@@ -125,10 +159,10 @@ def test_unlink_finishes_unblocks_pairing_and_starts_ready_without_serving_old_s
     cfg.save()
     local.ensure_installation_id()
 
-    released_device_data(kind='health')
     mobile_dir = registry.parent / 'mobile'
     private_path = mobile_dir / 'mobile.sqlite3'
-    former_device = _seed_former_health_day(private_path)
+    with closing(sqlite3.connect(private_path.as_uri() + '?mode=ro', uri=True)) as db:
+        former_device, = db.execute('SELECT device_id FROM health_days').fetchone()
     assert former_device
 
     locker = None
