@@ -135,12 +135,14 @@ jobs:
           merge-multiple: true
           path: wheel-dist
       - name: Verify Windows Desktop package and source tree
+        id: verify
         if: steps.select.outputs.package_run != ''
         env:
           GH_TOKEN: ${{ github.token }}
           PACKAGE_COMMIT: ${{ steps.select.outputs.package_commit }}
           REQUESTED_COMMIT: ${{ steps.select.outputs.commit }}
           OVERLAY_WHEEL: ${{ steps.select.outputs.overlay }}
+          WHEEL_SOURCE: ${{ steps.select.outputs.wheel_source }}
         run: python scripts/windows_desktop_bundle_proof.py verify
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
         if: steps.select.outputs.package_run != ''
@@ -148,9 +150,8 @@ jobs:
         if: steps.select.outputs.package_run != ''
         shell: pwsh
         env:
-          PACKAGE_COMMIT: ${{ steps.select.outputs.package_commit }}
-          REQUESTED_COMMIT: ${{ steps.select.outputs.commit }}
           OVERLAY_WHEEL: ${{ steps.select.outputs.overlay }}
+          PROOF_BANNER: ${{ steps.verify.outputs.banner }}
         run: |
           $installers = @(Get-ChildItem -File desktop-pkg\Avibe_*_x86_64-pc-windows-msvc.exe)
           if ($installers.Count -ne 1) { throw 'Expected exactly one verified Desktop installer' }
@@ -172,10 +173,8 @@ jobs:
             $sitePackages = Join-Path $runtimeRoot 'python\Lib\site-packages'
             Get-ChildItem -LiteralPath $sitePackages -Recurse -Force -Directory -Filter '__pycache__' | Remove-Item -Recurse -Force
             Get-ChildItem -LiteralPath $sitePackages -Recurse -Force -File -Filter '*.pyc' | Remove-Item -Force
-            Write-Host "bundle of master $($env:PACKAGE_COMMIT) + wheel of $($env:REQUESTED_COMMIT)"
-          } else {
-            Write-Host "bundle of master $($env:PACKAGE_COMMIT), unmodified"
           }
+          Write-Host $env:PROOF_BANNER
           $seedPython = (Get-Command python -CommandType Application | Select-Object -First 1).Source
           $backendsRoot = Join-Path $appData 'backends'
           uv run --isolated --no-project --with pytest --with psutil python -m tests.e2e.windows_desktop_bundle_device_ready --runtime-root $runtimeRoot --backends-root $backendsRoot --seed-python $seedPython

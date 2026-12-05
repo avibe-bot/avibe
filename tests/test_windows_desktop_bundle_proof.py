@@ -36,6 +36,7 @@ def _write_desktop_package(
     *,
     version: str,
     source_sha: str,
+    tag: str | None = None,
     installer_bytes: bytes = b"MZ-installer-bytes",
     tamper_installer: bool = False,
 ) -> dict[str, Path]:
@@ -68,11 +69,12 @@ def _write_desktop_package(
         ),
         encoding="utf-8",
     )
+    resolved_tag = (f"gh-v{version.replace('-rc.', 'rc')}" if "-rc." in version else "") if tag is None else tag
     source.write_text(
         json.dumps(
             {
                 "schema_version": 5,
-                "tag": f"gh-v{version.replace('-rc.', 'rc')}" if "-rc." in version else "",
+                "tag": resolved_tag,
                 "source_sha": source_sha,
                 "version": version,
                 "target": "x86_64-pc-windows-msvc",
@@ -95,11 +97,20 @@ def _write_desktop_package(
     return {"installer": installer, "manifest": manifest, "source": source, "signature": signature, "sums": sums}
 
 
-def _write_lint_wheel(directory: Path, *, producer_commit: str, tree_sha: str, wheel_bytes: bytes = b"PK\x03\x04wheel") -> None:
+def _write_lint_wheel(
+    directory: Path,
+    *,
+    producer_commit: str,
+    tree_sha: str,
+    wheel_bytes: bytes = b"PK\x03\x04wheel",
+    tamper_digest: bool = False,
+) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     wheel = directory / "avibe_os-3.2.12-py3-none-any.whl"
     wheel.write_bytes(wheel_bytes)
     digest = hashlib.sha256(wheel_bytes).hexdigest()
+    if tamper_digest:
+        digest = "0" * 64
     (directory / "producer-commit.txt").write_text(producer_commit + "\n", encoding="utf-8")
     (directory / "producer-tree.txt").write_text(tree_sha + "\n", encoding="utf-8")
     (directory / "wheel.sha256").write_text(f"{digest}  {wheel.name}\n", encoding="utf-8")
@@ -108,15 +119,16 @@ def _write_lint_wheel(directory: Path, *, producer_commit: str, tree_sha: str, w
 def test_select_matches_release_package_by_exact_tree_and_refuses_substitution():
     repo = "avibe-bot/avibe"
     rc_commit = "1" * 40
-    other_commit = "2" * 40
+    master_commit = "2" * 40
     same_tree_commit = "3" * 40
     rc_tree = "a" * 40
-    other_tree = "b" * 40
+    master_tree = "b" * 40
 
     api = FakeGitHubApi(
         {
             ("actions/workflows/desktop-package.yml", ()): {"id": 10},
             ("actions/workflows/desktop-release.yml", ()): {"id": 20},
+            ("actions/workflows/lint.yml", ()): {"id": 30},
             ("actions/workflows/10/runs", (("branch", "master"), ("per_page", "15"), ("status", "completed"))): {
                 "workflow_runs": []
             },
@@ -165,32 +177,92 @@ def test_select_matches_release_package_by_exact_tree_and_refuses_substitution()
             ("git/tags/" + "8" * 40, ()): {"object": {"type": "commit", "sha": rc_commit}},
             (f"git/commits/{rc_commit}", ()): {"sha": rc_commit, "tree": {"sha": rc_tree}},
             (f"git/commits/{same_tree_commit}", ()): {"sha": same_tree_commit, "tree": {"sha": rc_tree}},
-            (f"git/commits/{other_commit}", ()): {"sha": other_commit, "tree": {"sha": other_tree}},
-            ("commits", (("per_page", "100"), ("sha", "master"))): [{"sha": other_commit}, {"sha": rc_commit}],
+            (f"git/commits/{master_commit}", ()): {"sha": master_commit, "tree": {"sha": master_tree}},
+            ("commits", (("per_page", "20"), ("sha", "master"))): [{"sha": master_commit}, {"sha": rc_commit}],
+            (
+                "actions/workflows/30/runs",
+                (("branch", "master"), ("event", "push"), ("head_sha", master_commit), ("per_page", "100"), ("status", "completed")),
+            ): {
+                "workflow_runs": [
+                    {
+                        "id": 910,
+                        "workflow_id": 30,
+                        "run_attempt": 1,
+                        "status": "completed",
+                        "event": "push",
+                        "head_branch": "master",
+                        "head_sha": master_commit,
+                        "head_repository": {"full_name": repo},
+                    }
+                ]
+            },
+            ("actions/runs/910/attempts/1/jobs", (("per_page", "100"),)): {
+                "jobs": [
+                    {
+                        "name": "build-linux-artifacts",
+                        "conclusion": "success",
+                        "started_at": "2026-12-05T06:47:00Z",
+                        "completed_at": "2026-12-05T06:50:00Z",
+                    }
+                ]
+            },
+            ("actions/runs/910/artifacts", (("name", "vibe-wheel-linux"), ("per_page", "100"))): {
+                "artifacts": [
+                    {
+                        "id": 7001,
+                        "name": "vibe-wheel-linux",
+                        "expired": False,
+                        "created_at": "2026-12-05T06:49:00Z",
+                    }
+                ]
+            },
+            ("actions/runs/910/artifacts", (("name", "vibe-wheel-linux-provenance"), ("per_page", "100"))): {
+                "artifacts": [
+                    {
+                        "id": 7002,
+                        "name": "vibe-wheel-linux-provenance",
+                        "expired": False,
+                        "created_at": "2026-12-05T06:49:01Z",
+                    }
+                ]
+            },
         }
     )
 
     exact = proof.select(api, repo, same_tree_commit, overlay=False)
     assert exact == {
         "package_commit": rc_commit,
+        "package_tag": "gh-v3.2.12rc1",
         "package_run": "900",
         "package_artifact": "5001",
         "package_name": "avibe-desktop-3.2.12-rc.1-x86_64-pc-windows-msvc",
         "commit": same_tree_commit,
         "wheel_run": "",
         "wheel_artifact": "",
+        "wheel_source": "",
         "overlay": "false",
     }
 
-    # Dispatch for another tree never substitutes the RC package.
-    assert proof.select(api, repo, other_commit, overlay=False) is None
+    # Dispatch without overlay never substitutes another tree.
+    assert proof.select(api, repo, master_commit, overlay=False) is None
 
-    # Schedule selects the newest master commit that has a retained package.
+    # Nightly schedule overlays master's newest lint wheel onto the newest released Desktop package.
     scheduled = proof.select(api, repo, "", overlay=False)
-    assert scheduled is not None and scheduled["package_commit"] == rc_commit and scheduled["commit"] == rc_commit
+    assert scheduled == {
+        "package_commit": rc_commit,
+        "package_tag": "gh-v3.2.12rc1",
+        "package_run": "900",
+        "package_artifact": "5001",
+        "package_name": "avibe-desktop-3.2.12-rc.1-x86_64-pc-windows-msvc",
+        "commit": master_commit,
+        "wheel_run": "910",
+        "wheel_artifact": "7001,7002",
+        "wheel_source": "master",
+        "overlay": "true",
+    }
 
 
-def test_select_overlay_pairs_master_package_with_requested_commit_wheel():
+def test_select_overlay_pairs_newest_package_with_requested_commit_wheel():
     repo = "avibe-bot/avibe"
     master_pkg = "1" * 40
     pr_head = "4" * 40
@@ -238,7 +310,6 @@ def test_select_overlay_pairs_master_package_with_requested_commit_wheel():
                     }
                 ]
             },
-            ("commits", (("per_page", "100"), ("sha", "master"))): [{"sha": master_pkg}],
             ("actions/workflows/30/runs", (("head_sha", pr_head), ("per_page", "100"), ("status", "completed"))): {
                 "workflow_runs": [
                     {
@@ -289,45 +360,136 @@ def test_select_overlay_pairs_master_package_with_requested_commit_wheel():
     selected = proof.select(api, repo, pr_head, overlay=True)
     assert selected == {
         "package_commit": master_pkg,
+        "package_tag": "",
         "package_run": "700",
         "package_artifact": "4001",
         "package_name": "avibe-desktop-0.0.0-x86_64-pc-windows-msvc",
         "commit": pr_head,
         "wheel_run": "800",
         "wheel_artifact": "6001,6002",
+        "wheel_source": "requested",
         "overlay": "true",
     }
 
 
-def test_verify_accepts_unmodified_and_overlay_and_rejects_tamper(tmp_path):
-    pkg_commit = "1" * 40
-    pr_commit = "2" * 40
-    pkg_tree = "a" * 40
-    pr_tree = "b" * 40
+def test_verify_truthful_labels_and_unmodified_vs_overlay(tmp_path):
+    rc_commit = "1" * 40
+    master_commit = "2" * 40
+    pr_head = "3" * 40
+    merge_base = "4" * 40
+    merge_commit = "5" * 40
+    rc_tree = "a" * 40
+    master_tree = "b" * 40
+    pr_tree = "c" * 40
+    merge_tree = "d" * 40
+
     api = FakeGitHubApi(
         {
-            (f"git/commits/{pkg_commit}", ()): {"sha": pkg_commit, "tree": {"sha": pkg_tree}},
-            (f"git/commits/{pr_commit}", ()): {"sha": pr_commit, "tree": {"sha": pr_tree}},
+            (f"git/commits/{rc_commit}", ()): {"sha": rc_commit, "tree": {"sha": rc_tree}},
+            (f"git/commits/{master_commit}", ()): {"sha": master_commit, "tree": {"sha": master_tree}},
+            (f"git/commits/{pr_head}", ()): {"sha": pr_head, "tree": {"sha": pr_tree}},
+            (f"git/commits/{merge_commit}", ()): {
+                "sha": merge_commit,
+                "tree": {"sha": merge_tree},
+                "parents": [{"sha": merge_base}, {"sha": pr_head}],
+            },
         }
     )
 
-    pkg_dir = tmp_path / "pkg"
-    _write_desktop_package(pkg_dir, version="3.2.12-rc.1", source_sha=pkg_commit)
-    unmodified = proof.verify(api, pkg_commit, pkg_commit, pkg_dir, overlay=False)
-    assert unmodified["banner"] == f"bundle of master {pkg_commit}, unmodified"
+    # Release tag package names the tag truthfully (never "master").
+    rc_dir = tmp_path / "rc-pkg"
+    _write_desktop_package(rc_dir, version="3.2.12-rc.1", source_sha=rc_commit)
+    unmodified = proof.verify(api, rc_commit, rc_commit, rc_dir, overlay=False)
+    assert unmodified["banner"] == f"bundle of gh-v3.2.12rc1 {rc_commit}, unmodified"
 
-    wheel_dir = tmp_path / "wheel"
-    _write_lint_wheel(wheel_dir, producer_commit=pr_commit, tree_sha=pr_tree)
-    overlaid = proof.verify(api, pkg_commit, pr_commit, pkg_dir, overlay=True, wheel_dir=wheel_dir)
-    assert overlaid["banner"] == f"bundle of master {pkg_commit} + wheel of {pr_commit}"
+    # Non-tag manual master package names "master".
+    master_pkg_dir = tmp_path / "master-pkg"
+    _write_desktop_package(master_pkg_dir, version="0.0.0", source_sha=master_commit, tag="")
+    unmodified_master = proof.verify(api, master_commit, master_commit, master_pkg_dir, overlay=False)
+    assert unmodified_master["banner"] == f"bundle of master {master_commit}, unmodified"
 
+    # Nightly overlay with master's identical-tree wheel.
+    master_wheel_dir = tmp_path / "master-wheel"
+    _write_lint_wheel(master_wheel_dir, producer_commit=master_commit, tree_sha=master_tree)
+    nightly = proof.verify(
+        api, rc_commit, master_commit, rc_dir, overlay=True, wheel_dir=master_wheel_dir, wheel_source="master"
+    )
+    assert nightly["banner"] == f"bundle of gh-v3.2.12rc1 {rc_commit} + wheel of master {master_commit}"
+
+    # Overlay with a two-parent PR merge commit names both parents plainly.
+    pr_wheel_dir = tmp_path / "pr-wheel"
+    _write_lint_wheel(pr_wheel_dir, producer_commit=merge_commit, tree_sha=merge_tree)
+    pr_overlay = proof.verify(api, rc_commit, pr_head, rc_dir, overlay=True, wheel_dir=pr_wheel_dir)
+    assert pr_overlay["banner"] == (
+        f"bundle of gh-v3.2.12rc1 {rc_commit} + wheel of merge of {pr_head} onto {merge_base}"
+    )
+
+    # Unmodified mode refuses mismatched tree (even for a merge commit).
     with pytest.raises(RuntimeError, match="same source tree"):
-        proof.verify(api, pkg_commit, pr_commit, pkg_dir, overlay=False)
+        proof.verify(api, rc_commit, pr_head, rc_dir, overlay=False)
 
+    # Tampered Desktop installer is refused.
     bad_dir = tmp_path / "tampered"
-    _write_desktop_package(bad_dir, version="3.2.12-rc.1", source_sha=pkg_commit, tamper_installer=True)
+    _write_desktop_package(bad_dir, version="3.2.12-rc.1", source_sha=rc_commit, tamper_installer=True)
     with pytest.raises(RuntimeError, match="digest mismatch"):
-        proof.verify(api, pkg_commit, pkg_commit, bad_dir, overlay=False)
+        proof.verify(api, rc_commit, rc_commit, bad_dir, overlay=False)
+
+
+@pytest.mark.parametrize(
+    ("case", "parents", "recorded_tree", "tamper_digest", "error_pattern"),
+    [
+        (
+            "wrong_second_parent",
+            [{"sha": "4" * 40}, {"sha": "9" * 40}],
+            "d" * 40,
+            False,
+            "second parent",
+        ),
+        (
+            "three_parents",
+            [{"sha": "4" * 40}, {"sha": "3" * 40}, {"sha": "8" * 40}],
+            "d" * 40,
+            False,
+            "two-parent merge",
+        ),
+        (
+            "tree_mismatch",
+            [{"sha": "4" * 40}, {"sha": "3" * 40}],
+            "e" * 40,
+            False,
+            "does not match producer-tree.txt",
+        ),
+        (
+            "digest_mismatch",
+            [{"sha": "4" * 40}, {"sha": "3" * 40}],
+            "d" * 40,
+            True,
+            "producer digest",
+        ),
+    ],
+)
+def test_overlay_wheel_refusals(tmp_path, case, parents, recorded_tree, tamper_digest, error_pattern):
+    rc_commit = "1" * 40
+    pr_head = "3" * 40
+    producer = "5" * 40
+    api = FakeGitHubApi(
+        {
+            (f"git/commits/{rc_commit}", ()): {"sha": rc_commit, "tree": {"sha": "a" * 40}},
+            (f"git/commits/{pr_head}", ()): {"sha": pr_head, "tree": {"sha": "c" * 40}},
+            (f"git/commits/{producer}", ()): {
+                "sha": producer,
+                "tree": {"sha": "d" * 40},
+                "parents": parents,
+            },
+        }
+    )
+    rc_dir = tmp_path / f"pkg-{case}"
+    _write_desktop_package(rc_dir, version="3.2.12-rc.1", source_sha=rc_commit)
+    wheel_dir = tmp_path / f"wheel-{case}"
+    _write_lint_wheel(wheel_dir, producer_commit=producer, tree_sha=recorded_tree, tamper_digest=tamper_digest)
+
+    with pytest.raises(RuntimeError, match=error_pattern):
+        proof.verify(api, rc_commit, pr_head, rc_dir, overlay=True, wheel_dir=wheel_dir)
 
 
 def test_schedule_missing_package_ends_not_run_with_success(tmp_path, monkeypatch, capsys):
