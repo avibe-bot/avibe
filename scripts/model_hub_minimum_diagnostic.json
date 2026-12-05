@@ -1,0 +1,30 @@
+{
+  "date": "2026-12-05",
+  "reviewed_head": "acee0481d44a9b496f4eb90dff7a34afe2c2c164",
+  "log": "https://github.com/avibe-bot/avibe/actions/runs/47456638718/job/145471640208",
+  "step": "Compare only four loopback cases (not qualification)",
+  "role": "minimum",
+  "wheel_version": "3.2.8",
+  "wheel_sha256": "71f37919f62ad76d4355ce6f226d288811a278a0b83250a9b7f9e0f3cb199d66",
+  "baseline_manifest_sha256": "59e96d32b9b14e70cc9c950ba05e8a33610acab349e277c094f1d0d2e6ec66d6",
+  "candidate_manifest_sha256": "2857ec1b4ea09deeaf91c098f97abb70901e2d0cc3b2ad4e4deb5b732e14cb43",
+  "negative_controls_rejected": ["changed_listing", "dropped_content", "absent_vs_null"],
+  "cases": {
+    "tests/e2e/test_model_hub_engine_contract.py::test_antigravity_source_refresh_right_after_engine_start": {
+      "message": "AssertionError: engine never reached: entitlement narrowing applied", "line": 62,
+      "equal": ["refresh_at_start", "narrowing_state", "listing_membership", "trace_structure"]
+    },
+    "tests/e2e/test_model_hub_google_chat.py::test_chat_google_text_finish_reason_and_usage[MAX_TOKENS-length-length-True]": {
+      "message": "KeyError: 'content'", "line": 179,
+      "equal": ["stream_order", "content", "finish", "usage", "trace_structure"]
+    },
+    "tests/e2e/test_model_hub_google_chat.py::test_chat_google_text_finish_reason_and_usage[SAFETY-content_filter-content_filter-True]": {
+      "message": "KeyError: 'content'", "line": 179,
+      "equal": ["stream_order", "content", "finish", "usage", "trace_structure"]
+    },
+    "tests/e2e/test_model_hub_google_chat.py::test_chat_google_text_finish_reason_and_usage[STOP-stop-stop-True]": {
+      "message": "KeyError: 'content'", "line": 179,
+      "equal": ["stream_order", "content", "finish", "usage", "trace_structure"]
+    }
+  }
+}
