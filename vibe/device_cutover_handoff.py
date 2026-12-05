@@ -22,6 +22,7 @@ from config import paths
 from storage import device_cutover_admission as admission
 from storage.lock import MigrationFileLock, MigrationLockTimeout, migration_lock_path_for
 from vibe import device_cutover_processes as processes, runtime
+from vibe.device_start_trace import trace
 from vibe.device_storage_state import (
     BASELINE_KEY, DeviceStorageState, QUIET, READY, RESTAGE_KEY, UNUSABLE, UNUSABLE_KEY, WAITING,
 )
@@ -56,13 +57,17 @@ def _drained(previous, deadline):
     while time.monotonic() < deadline:
         try:
             live = processes.discover(retained=live, recorded=processes.recorded_pids())
-        except processes.CoverageUnknown:
+        except processes.CoverageUnknown as exc:
+            trace('census', decision='wait', reason=exc.blocker.reason if exc.blocker else 'unknown')
             return False
         if not any(not _current_page(g) for g in live):
+            trace('census', decision='clear')
             return True
         if any(g.role == 'ui' and not _current_page(g) for g in live):
+            trace('census', decision='wait', reason='respawning_ui')
             return False
         time.sleep(min(.1, max(0, deadline - time.monotonic())))
+    trace('census', decision='wait', reason='timeout')
     return False
 
 
@@ -84,7 +89,9 @@ def prepare_device_storage(*, previous=(), missing_main=False) -> DeviceStorageS
     def attempt():
         process = None
         try:
+            trace('service-start')
             if not runtime.current_process_owns_service_instance():
+                trace('service-end', exit_kind='no-owner')
                 return
             root = str(Path(__file__).resolve().parents[1])
             code = ('import sys;sys.path.insert(0,sys.argv.pop(1));'
@@ -95,6 +102,7 @@ def prepare_device_storage(*, previous=(), missing_main=False) -> DeviceStorageS
                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                        text=True, encoding='ascii')
             child.append(process)
+            trace('spawn')
             if cancelled.is_set():
                 return
             reply = process.stdout.readline(32).strip()
@@ -112,8 +120,11 @@ def prepare_device_storage(*, previous=(), missing_main=False) -> DeviceStorageS
             code = process.wait(timeout=max(0, deadline - time.monotonic()))
             if not code and not cancelled.is_set():
                 result[0] = {'ready': READY, 'quiet': QUIET, 'unusable': UNUSABLE}.get(reply, WAITING)
+                trace('service-end', exit_kind=result[0].state)
+            else:
+                trace('service-end', exit_kind='child-error')
         except Exception:
-            pass
+            trace('service-end', exit_kind='unexpected')
         finally:
             if process is not None:
                 try:
@@ -132,6 +143,7 @@ def prepare_device_storage(*, previous=(), missing_main=False) -> DeviceStorageS
         cancelled.set()
         if child and child[0].poll() is None:
             child[0].kill()  # Only the exact child we spawned. The helper thread reaps it.
+        trace('service-end', reason='timeout', exit_kind='timeout')
     except Exception:
         cancelled.set()
     return WAITING
@@ -197,12 +209,20 @@ def _meta(binding, deadline, key, value):
 def _parent(deadline):
     pid = os.getppid()
     record = runtime.read_service_instance_lock_record() or {}
-    if (time.monotonic() >= deadline or record.get('pid') != pid or not record.get('start_token')
-            or record['start_token'] != runtime.process_start_token(pid)
-            or record.get('phase') not in (runtime.SERVICE_PHASE_STARTING, runtime.SERVICE_PHASE_MIGRATING)
-            or runtime.service_instance_lock_available() != (False, pid)):
-        raise admission.CutoverBusy('No starting service owns this move')
-    return pid, record['start_token']
+    if time.monotonic() >= deadline:
+        failed = 'parent-deadline'
+    elif record.get('pid') != pid:
+        failed = 'parent-pid'
+    elif not record.get('start_token') or record['start_token'] != runtime.process_start_token(pid):
+        failed = 'parent-token'
+    elif record.get('phase') not in (runtime.SERVICE_PHASE_STARTING, runtime.SERVICE_PHASE_MIGRATING):
+        failed = 'parent-phase'
+    elif runtime.service_instance_lock_available() != (False, pid):
+        failed = 'parent-lock'
+    else:
+        return pid, record['start_token']
+    trace(failed)
+    raise admission.CutoverBusy('No starting service owns this move')
 
 
 def _attempt(main, deadline, missing_main, script_location=None, *, binding=None):
@@ -213,6 +233,7 @@ def _attempt(main, deadline, missing_main, script_location=None, *, binding=None
     from storage.device_legacy_attach import stage_paired_start
     from storage.device_move_space import move_has_space
 
+    trace('parent-check')
     parent = _parent(deadline)
     if binding is None:
         binding = admission.RegistryBinding(main)
@@ -222,13 +243,16 @@ def _attempt(main, deadline, missing_main, script_location=None, *, binding=None
     except DetachUnavailable:
         # Do not write a diagnostic into another home's physical registry.
         return UNUSABLE
+    trace('registry-lock')
     with MigrationFileLock(migration_lock_path_for(main), timeout_seconds=0):
+        trace('inspect')
         with closing(sqlite3.connect(main.as_uri() + '?mode=ro', uri=True, timeout=0)) as db:
             db.execute('BEGIN')
             if db.execute('SELECT 1 FROM state_meta WHERE key IN (?,?,?) LIMIT 1',
                           (UNUSABLE_KEY, INTENT, CLEANUP_ONLY)).fetchone():
                 return UNUSABLE
             if reset_in_progress():
+                trace('inspect', exit_kind='reset')
                 return WAITING
             restage = db.execute('SELECT 1 FROM state_meta WHERE key=?', (RESTAGE_KEY,)).fetchone()
             new_registry = db.execute("SELECT 1 FROM state_meta WHERE key='device.storage.new-registry.v1'").fetchone()
@@ -246,11 +270,14 @@ def _attempt(main, deadline, missing_main, script_location=None, *, binding=None
             if phase == 'paired' and not cut.completed_start_private_available(db, cached=cached, verified=verified):
                 raise admission.CutoverNotReady('Private generation unavailable')
         if phase != 'paired':
+            trace('space')
             if not move_has_space(main, main.parent / 'mobile'):
+                trace('space', exit_kind='low-space')
                 return WAITING if empty.has_device_data(main) else QUIET
             print('census', flush=True)
             if sys.stdin.readline(16) != 'clear\n':
                 return WAITING if empty.has_device_data(main) else QUIET
+            trace('move')
             with _move_scope(main, parent, deadline, binding=binding) as guard:
                 if new_registry:
                     guard.require_live()
@@ -260,6 +287,7 @@ def _attempt(main, deadline, missing_main, script_location=None, *, binding=None
                         db.execute("DELETE FROM state_meta WHERE key='device.storage.new-registry.v1'")
                 if not (record.get('empty_move') and empty.resume_empty(main, script_location=script_location)):
                     cut.verify_sealed_source(guard=guard)
+            trace('verify')
             with closing(sqlite3.connect(main.as_uri() + '?mode=ro', uri=True, timeout=0)) as db:
                 db.execute('BEGIN')
                 if not cut.completed_start_private_available(db, verified=verified):
@@ -267,6 +295,7 @@ def _attempt(main, deadline, missing_main, script_location=None, *, binding=None
         if verified and verified[0] != cached:
             _meta(binding, deadline, BASELINE_KEY, verified[0])
         try:
+            trace('stage')
             stage_paired_start(proof=verified[0] if verified else None)
         except sqlite3.OperationalError as exc:
             # SQLITE_ERROR includes programmer errors as well as schema damage.
@@ -287,14 +316,17 @@ def _worker():
     result = WAITING
     binding = None
     try:
+        trace('worker-bind')
         deadline = float(sys.argv[1])
         binding = admission.RegistryBinding(main)
         result = _attempt(main, deadline, sys.argv[2] == '1', sys.argv[3], binding=binding)
-    except (admission.CutoverBusy, MigrationLockTimeout, OSError):
-        pass
+    except (admission.CutoverBusy, MigrationLockTimeout, OSError) as exc:
+        trace('worker-end', exit_kind='busy' if isinstance(exc, admission.CutoverBusy) else
+              'lock' if isinstance(exc, MigrationLockTimeout) else 'filesystem')
     except (admission.CutoverNotReady, InvalidLegacyData, ValueError, KeyError, TypeError, sqlite3.DatabaseError) as exc:
         # Contention and I/O are not format diagnoses. Unexpected programming
         # errors are retryable; don't bind this home permanently to a bug.
+        trace('worker-end', exit_kind='sqlite' if isinstance(exc, sqlite3.Error) else 'invalid')
         if not isinstance(exc, sqlite3.Error) or admission.sqlite_corruption(exc):
             result = UNUSABLE
             try:
@@ -303,5 +335,6 @@ def _worker():
             except Exception:
                 pass
     except Exception:
-        pass
+        trace('worker-end', exit_kind='unexpected')
+    trace('worker-end', exit_kind='quiet' if result.quiet else result.state)
     print('quiet' if result.quiet else result.state, flush=True)

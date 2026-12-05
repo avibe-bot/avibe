@@ -705,6 +705,11 @@ def test_published_3211_home_starts_restarts_and_answers_after_upgrade(tmp_path,
                 print(f'install-observation install error={reason}; python -m vibe --version result={version}', flush=True)
             raise
         service.seed_packaged_archive()
+        # Pre-provision a private sink in this isolated test home before the candidate runs.
+        from vibe.device_start_trace import FILE, SWITCH
+        trace_file = service.avibe_home / 'runtime' / FILE
+        trace_file.touch(mode=0o600, exist_ok=False)
+        service.env[SWITCH] = '1'
         service.vibe('start', '--no-open-browser')
         service.wait_ready()
         def running_generation():
@@ -716,6 +721,7 @@ def test_published_3211_home_starts_restarts_and_answers_after_upgrade(tmp_path,
             return None
 
         previous = _await(running_generation, what='the upgraded service lock', seconds=120)
+        trace_file.write_bytes(b'')  # Only the restart is under observation below.
         service.vibe('restart')
 
         def restarted():
@@ -725,7 +731,8 @@ def test_published_3211_home_starts_restarts_and_answers_after_upgrade(tmp_path,
         _await(restarted, what='a new service PID after restart', seconds=120)
         service.wait_ready()
         assert service.ok('GET', '/api/version')['device_channel'] == 1, (
-            f"after restart: device_storage={service.ok('GET', '/api/devices').get('device_storage', {}).get('state')}; census reason not exposed"
+            f"after restart: device_storage={service.ok('GET', '/api/devices').get('device_storage', {}).get('state')}; "
+            f"trace={trace_file.read_text(encoding='ascii').splitlines()}"
         )
         registry = service.avibe_home / 'state' / 'vibe.sqlite'
         with contextlib.closing(sqlite3.connect(registry.as_uri() + '?mode=ro', uri=True)) as db:
