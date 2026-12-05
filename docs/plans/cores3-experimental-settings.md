@@ -34,14 +34,22 @@ request ever holds it.
 | Call | Behavior |
 | --- | --- |
 | `GET /` | `{installed, host_candidates[], bots[], pairing: null \| {mac, bot_id, ota_url}, listener: 'running' \| 'stopped', provisioning: null \| {expires_at}}`. `installed: false` is a normal 200 — the plugin is optional, so a missing plugin is a state, not an error. |
-| `POST /pair` `{mac, host, port, bot_id}` | Writes the disabled pairing and opens exactly one time-boxed provisioning window (120 s, within the plugin's ≤300 s bound). Returns `expires_at`. Never called on page load. |
-| `DELETE /provisioning` | Closes the window early (the Cancel button). |
-| `POST /listener` `{action: 'start' \| 'stop'}` | `serve` / stop. |
+| `POST /pair` `{mac, host, port, bot_id}` | Writes the pairing, **enables it**, and starts the listener with exactly one provisioning window (`serve(provision_file=…, provision_seconds=120)` — 120 s is the plugin's own default). Returns `expires_at`. Never called on page load. |
+| `DELETE /provisioning` | Closes the window early (the Cancel button). The listener keeps running. |
+| `POST /listener` `{action: 'start' \| 'stop'}` | `serve` without a provisioning file / stop. |
 | `POST /target` `{bot_id}` | Only while stopped; 409 otherwise. The UI disables the picker while running, so 409 is a race guard, not a user path. |
 | `DELETE /pairing` | Revoke. Confirm destructively in the UI. |
 
+Pairing enables in the same press on purpose: `serve()` raises `device_disabled` unless the
+pairing is enabled, and `ProvisionWindow` hands out nothing because `pairing.accepts()` requires
+it too — a disabled pairing can never deliver the credential, so an intermediate Start press
+would be a dead end rather than a safeguard. Enablement is therefore not its own control
+anywhere in this UI: Pair enables, Unpair (`revoke`) disables, and Start/Stop act on the
+listener alone. The window is the thing that is time-boxed, and only an explicit press opens it.
+
 The page fetches on mount and polls only while a provisioning window is open; it stops polling
-when the window closes or the board appears. Do not poll in any other state.
+when the window closes or the board appears, and then shows the paired-and-running panel. Do
+not poll in any other state.
 
 Do not add a generic `config` field for this, repurpose `/api/devices` (signed-in device
 channels, a different concept), expose raw IPC to the browser, or teach the UI to read the

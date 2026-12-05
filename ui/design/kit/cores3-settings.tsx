@@ -64,13 +64,13 @@ function PairPanel() {
     >
       <SettingsRow
         title={d('设备 MAC 地址', 'Device MAC address')}
-        control={<CompactField className="w-full md:w-[220px]" defaultValue={DEVICE.id} aria-label={d('设备 MAC 地址', 'Device MAC address')} />}
+        control={<CompactField className="w-full md:w-[190px]" defaultValue={DEVICE.id} aria-label={d('设备 MAC 地址', 'Device MAC address')} />}
       />
       <SettingsRow
         title={d('这台电脑的地址', 'This computer’s address')}
         description={d('板子通过局域网连到这里。', 'The board reaches this computer over your network.')}
         control={(
-          <CompactSelect className="w-full md:w-[220px]" defaultValue="lan" aria-label={d('这台电脑的地址', 'This computer’s address')}>
+          <CompactSelect className="w-full md:w-[190px]" defaultValue="lan" aria-label={d('这台电脑的地址', 'This computer’s address')}>
             <option value="lan">{`${HOST}:${PORT}`}</option>
           </CompactSelect>
         )}
@@ -79,7 +79,7 @@ function PairPanel() {
         title={d('由谁来回答', 'Who answers')}
         description={d('设备用这个伙伴的名字和模型说话。', 'The device speaks with this partner’s name and model.')}
         control={(
-          <CompactSelect className="w-full md:w-[220px]" defaultValue="main" aria-label={d('由谁来回答', 'Who answers')}>
+          <CompactSelect className="w-full md:w-[190px]" defaultValue="main" aria-label={d('由谁来回答', 'Who answers')}>
             <option value="main">Vibey</option>
           </CompactSelect>
         )}
@@ -146,7 +146,7 @@ function DevicePanel({ running }: { running: boolean }) {
             : d('设备用这个伙伴的名字和模型说话。', 'The device speaks with this partner’s name and model.')}
           control={(
             <CompactSelect
-              className="w-full md:w-[180px]"
+              className="w-full md:w-[190px]"
               defaultValue="main"
               disabled={running}
               aria-label={d('由谁来回答', 'Who answers')}
