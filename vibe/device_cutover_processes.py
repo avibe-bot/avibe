@@ -447,7 +447,16 @@ def _import_role(proc, argv, switches, leaf, role, image):
     python = Path(argv[0])
     if image is not None and python.is_absolute() and 'S' not in switches:
         prefix = _target_path(proc, str(python.parent.parent))
-        if (prefix/'pyvenv.cfg').is_file() and _target_path(proc, str(python)).samefile(image[0]):
+        interpreter = _target_path(proc, str(python))
+        cfg = prefix/'pyvenv.cfg'
+        same_environment = cfg.is_file() and interpreter.samefile(image[0])
+        if (not same_environment and cfg.is_file() and os.name == 'nt'
+                and python.parent.name.casefold() == 'scripts'
+                and python.name.casefold() in {'python.exe', 'pythonw.exe'} and interpreter.is_file()):
+            # A Windows redirector is a separate file. Only its configured base
+            # image (not any Python with the same basename) can supply this root.
+            same_environment = runtime._windows_venv_base(interpreter).samefile(image[0])
+        if same_environment:
             sites = [prefix/'Lib/site-packages'] if os.name == 'nt' else list(prefix.glob('lib/python*/site-packages'))
             if len(sites) == 1:
                 # Already in the process's filesystem context.

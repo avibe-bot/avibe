@@ -18765,11 +18765,13 @@ def cmd_upgrade():
                 timeout=UPGRADE_INSTALL_TIMEOUT_SECONDS,
             )
             if result.returncode == 0 and plan.activation is not None:
+                verified_for_deferred_launch = False
                 try:
                     if os.name == "nt" and launcher_is_current_process(plan.activation.launcher):
                         candidate_result = verify_upgrade_candidate(plan.activation)
                         if not candidate_result.ok:
                             raise RuntimeError(candidate_result.detail)
+                        verified_for_deferred_launch = True
                         deferred_process = defer_upgrade_activation(
                             plan.activation,
                             parent_pid=os.getpid(),
@@ -18788,6 +18790,10 @@ def cmd_upgrade():
                         activation_committed = True
                 except Exception as exc:  # noqa: BLE001
                     activation_committed = activation_committed or plan.activation.committed
+                    if not activation_committed and verified_for_deferred_launch:
+                        # The candidate passed verification. Let the ordinary upgrade failure
+                        # path discard it and report the helper launch error.
+                        raise
                     if not activation_committed:
                         discard_atomic_uv_install_generation(plan.activation.candidate_launcher)
                         print(f"\033[31mUpdate candidate failed integrity verification: {exc}\033[0m")
