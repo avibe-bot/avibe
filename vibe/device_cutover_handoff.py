@@ -207,7 +207,8 @@ def _attempt(main, deadline, missing_main, script_location=None):
             if reset_in_progress():
                 return WAITING
             restage = db.execute('SELECT 1 FROM state_meta WHERE key=?', (RESTAGE_KEY,)).fetchone()
-            if missing_main and not empty.both_siblings_absent(main):
+            new_registry = db.execute("SELECT 1 FROM state_meta WHERE key='device.storage.new-registry.v1'").fetchone()
+            if (missing_main or new_registry) and not empty.both_siblings_absent(main):
                 raise admission.CutoverNotReady('No registry for existing private storage')
             record = cut._phase(db)
             phase = record['phase']
@@ -229,6 +230,12 @@ def _attempt(main, deadline, missing_main, script_location=None):
             if sys.stdin.readline(16) != 'clear\n':
                 return WAITING if empty.has_device_data(main) else QUIET
             with _move_scope(main, parent, deadline) as guard:
+                if new_registry:
+                    guard.require_live()
+                    if not empty.both_siblings_absent(main):
+                        raise admission.CutoverNotReady('No registry for existing private storage')
+                    with closing(sqlite3.connect(main.as_uri() + '?mode=rw', uri=True, timeout=0)) as db, db:
+                        db.execute("DELETE FROM state_meta WHERE key='device.storage.new-registry.v1'")
                 if not (record.get('empty_move') and empty.resume_empty(main, script_location=script_location)):
                     cut.verify_sealed_source(guard=guard)
         try:

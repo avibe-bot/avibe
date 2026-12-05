@@ -156,6 +156,13 @@ def run_migrations_online() -> None:
                 yield step
 
         def validate_epoch_schema(*, ctx, step, heads, run_args):
+            # Keep the origin with the new main, even if the optional worker is
+            # interrupted or a command initializes the registry before the service.
+            if (step.is_upgrade and config.attributes.get('new_device_registry')
+                    and connection.exec_driver_sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='state_meta'").first()):
+                connection.exec_driver_sql("INSERT OR IGNORE INTO state_meta(key,value_json,updated_at) "
+                                           "VALUES('device.storage.new-registry.v1','true',CURRENT_TIMESTAMP)")
+                config.attributes.pop('new_device_registry')
             if not step.is_upgrade or not heads.intersection(modern):
                 return
             from storage.compatibility import read_compatibility_epoch, require_supported_compatibility_epoch

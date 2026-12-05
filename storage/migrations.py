@@ -709,6 +709,8 @@ def preflight_database(
     move_empty = cfg.attributes.get('move_empty') is True
     cut = device_boundary(script) if binding is not None else None
     if not db_path.exists() or db_path.stat().st_size == 0:
+        if cut is not None:
+            cfg.attributes['new_device_registry'] = True
         selected = target(script, revision, db_path, moving=move_empty)
         if cut is not None and selected == cut.revision:
             return MigrationPreflight(effective_revision=cut.down_revision, move_after_parent=True)
@@ -728,6 +730,8 @@ def preflight_database(
         with closing(connection) as conn:
             conn.execute("BEGIN")
             tables = _table_names(conn)
+            if cut is not None and not tables.intersection(INITIAL_TABLES | {'alembic_version'}):
+                cfg.attributes['new_device_registry'] = True
             current_revisions = (
                 {str(row[0]) for row in conn.execute("select version_num from alembic_version")}
                 if "alembic_version" in tables else set()
