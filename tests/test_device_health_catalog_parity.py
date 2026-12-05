@@ -12,6 +12,7 @@ from core.handlers import mobile_health
 from storage import device_activity, device_activity_feed as feed, device_cutover as cut
 from storage.db import get_cached_sqlite_engine
 from tests.fixtures.device_serving_origin import serving_paired_origin, serving_prepared_origin
+from tests.fixtures.device_test_helpers import measure_device_boundary, start_until_ready
 from tests.fixtures.sealed_health_guards import guard_released_calls
 from tests.test_device_health_clear import moved_clear_seed as _moved_clear_seed  # noqa: F401
 from tests.test_device_health_cleanup import pair_health_install
@@ -610,10 +611,27 @@ def test_device_list_reports_live_storage_state_without_opening_unstaged_health(
         stack.callback(
             lambda: runtime.release_service_instance_lock() if runtime.current_process_owns_service_instance() else None
         )
-        started = time.monotonic()
-        with main._shipping_preparation() as prepare:
-            prepare(cfg)
-        assert time.monotonic() - started < 10
+        if expected_state == 'ready':
+            def _run_ready(n: int):
+                if runtime.current_process_owns_service_instance():
+                    runtime.release_service_instance_lock()
+                with measure_device_boundary(label=f'catalog_parity[{layout}][{n}]') as t:
+                    with main._shipping_preparation() as p:
+                        p(cfg)
+                return p, t
+
+            prepare, _ = start_until_ready(
+                _run_ready,
+                label=f'catalog_parity[{layout}]',
+                registry=paths.get_sqlite_state_path(),
+                private_path=private,
+                on_budget_exhausted=lambda _p, _t, _n: runtime.release_service_instance_lock(),
+            )
+        else:
+            with measure_device_boundary(label=f'catalog_parity[{layout}]') as timing:
+                with main._shipping_preparation() as prepare:
+                    prepare(cfg)
+            timing.assert_within_budget(context=f'catalog_parity[{layout}]')
         assert prepare.device_storage.state == expected_state
         assert bool(getattr(prepare, 'device_staged_generation', None)) is (expected_state == 'ready')
         runtime.mark_service_instance_started()

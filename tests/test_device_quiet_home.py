@@ -10,7 +10,6 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-import time
 
 import httpx
 import pytest
@@ -20,6 +19,7 @@ from config.v2_config import V2Config
 from core import device_channel_release
 from tests.fixtures.device_handoff_entry import earlier_page, owned_page
 from tests.fixtures.device_serving_origin import serving_paired_origin, serving_prepared_origin
+from tests.fixtures.device_test_helpers import measure_device_boundary
 from tests.test_instance_address import LOCAL, address  # noqa: F401
 from tests.ui_server_test_helpers import csrf_headers
 from vibe import api, cli, cli_device_channel, device_cutover_handoff as handoff, internal_client, runtime, ui_server
@@ -250,11 +250,11 @@ def test_real_waiting_home_distinguishes_quiet_empty_file_from_populated_phone(
         stack.callback(
             lambda: runtime.release_service_instance_lock() if runtime.current_process_owns_service_instance() else None
         )
-        started = time.monotonic()
-        with main._shipping_preparation() as prepare:
-            prepare(cfg)
+        with measure_device_boundary(label=f'quiet_home[{phase}]') as timing:
+            with main._shipping_preparation() as prepare:
+                prepare(cfg)
         runtime.mark_service_instance_started()
-        assert time.monotonic() - started < 10
+        timing.assert_within_budget(context=f'quiet_home[{phase}]')
         assert runtime.service_instance_started(os.getpid())
         assert private.read_bytes() == before_bytes
 

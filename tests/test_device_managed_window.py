@@ -9,6 +9,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.fixtures.device_test_helpers import ASYNC_WAIT_TIMEOUT_SECONDS, CHILD_READY_TIMEOUT_SECONDS
+
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="The plugin uses owner-private POSIX state")
 MAC = "02:00:00:00:00:01"
 HOST = "127.0.0.1"
@@ -156,12 +158,12 @@ async def test_managed_serve_owns_endpoint_and_exits_on_unused_cancellation(stor
                     await asyncio.sleep(0.01)
                 return status
 
-            status = await asyncio.wait_for(wait_ready(), 5)
+            status = await asyncio.wait_for(wait_ready(), CHILD_READY_TIMEOUT_SECONDS)
             async with aiohttp.ClientSession() as client:
                 async with client.post(f"http://{status['host']}:{status['port']}/device/ota") as reply:
                     assert reply.status == 403
             attempt.close_attempt(pairing, status["attempt_id"])
-            await asyncio.wait_for(asyncio.shield(worker), 3)
+            await asyncio.wait_for(asyncio.shield(worker), ASYNC_WAIT_TIMEOUT_SECONDS)
             assert not pairing.status()["running"] and not pairing.status()["paired"]
         finally:
             stopped.set()

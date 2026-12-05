@@ -1543,6 +1543,9 @@ def pytest_terminal_summary(terminalreporter) -> None:
         terminalreporter.section("network access past loopback was refused outside any test", red=True)
         for message in refused:
             terminalreporter.line(message, red=True)
+    helpers = sys.modules.get("tests.fixtures.device_test_helpers")
+    if helpers is not None:
+        helpers.emit_recorded_timings(terminalreporter.write_line)
 
 
 @pytest.hookimpl(trylast=True)

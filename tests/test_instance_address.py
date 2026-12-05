@@ -687,8 +687,9 @@ def test_address_change_does_not_wait_for_unservable_local_enrollment(address_ph
         with closing(sqlite3.connect(store.path, timeout=0)) as locker:
             locker.execute('BEGIN IMMEDIATE')
             try:
-                state, generation, elapsed = _run_real_start(V2Config.load())
-                assert state == 'waiting' and generation is None and elapsed < 10
+                state, generation, timing = _run_real_start(V2Config.load(), label='instance_address:locked-pending')
+                assert state == 'waiting' and generation is None
+                timing.assert_within_budget(context='instance_address:locked-pending')
                 with get_cached_sqlite_engine().connect() as reg:
                     assert device_health_address.pending(reg) is not None
                     assert not reg.exec_driver_sql('SELECT 1 FROM state_meta WHERE key=?',
@@ -725,8 +726,9 @@ def test_waiting_predecessor_finishes_local_rename_without_opening_health(tmp_pa
     with monkeypatch.context() as blocked:
         blocked.setattr(handoff, '_drained', lambda previous, deadline: False)
         try:
-            state, generation, elapsed = _run_real_start(V2Config.load())
-            assert state == 'waiting' and generation is None and elapsed < 10
+            state, generation, timing = _run_real_start(V2Config.load(), label='instance_address:waiting-predecessor')
+            assert state == 'waiting' and generation is None
+            timing.assert_within_budget(context='instance_address:waiting-predecessor')
         finally:
             if runtime.current_process_owns_service_instance():
                 runtime.release_service_instance_lock()
@@ -1792,8 +1794,9 @@ def test_paired_address_cutoff_survives_permanent_private_loss_until_authorized_
     assert instance_address._journal(binding()) is None
     monkeypatch.setattr(device_cutover_processes.psutil, 'pids', lambda: [os.getpid()])
     try:
-        state, generation, _ = _run_real_start(V2Config.load())
+        state, generation, timing = _run_real_start(V2Config.load(), label='instance_address:permanent-loss')
         assert state == 'unusable' and not generation
+        timing.assert_within_budget(context='instance_address:permanent-loss')
         with get_cached_sqlite_engine().connect() as reg:
             assert device_health_address.pending(reg) and recheck_state(UNUSABLE, reg) == UNUSABLE
         monkeypatch.setattr(internal_client, 'health_identity_sync', lambda: {'device_storage': state})

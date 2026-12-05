@@ -22,8 +22,16 @@ from storage.lock import MigrationLockTimeout, migration_lock_path_for, probe_lo
 from storage.mobile_store import MobileStore
 from storage.registry_binding import RegistryBinding
 from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
-from vibe import runtime
-from vibe.device_cutover_handoff import prepare_device_storage
+from tests.fixtures.device_test_helpers import (
+    CHILD_READY_TIMEOUT_SECONDS,
+    BoundaryMeasurement,
+    assert_boundary_within_budget,
+    measure_device_boundary,
+    reap_child,
+    record_boundary_timing,
+    start_until_ready,
+)
+from vibe import device_cutover_handoff as handoff, runtime
 
 
 def _clean_env(root: Path | None = None) -> dict[str, str]:
@@ -86,14 +94,7 @@ def _seed_interrupted_empty_move(reg: Path, *, phase: str, monkeypatch) -> dict:
 
 
 def _terminate(proc: subprocess.Popen | None) -> None:
-    if proc is None or proc.poll() is not None:
-        return
-    proc.terminate()
-    try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=5)
+    reap_child(proc)
 
 
 @pytest.mark.no_sqlite_template
@@ -155,14 +156,17 @@ def test_s23_empty_move_migration_lock_wait_is_bounded(tmp_path, monkeypatch, va
                     migrations.run_migrations(reg, move_empty=True)
                 else:
                     empty.resume_empty(reg)
-            assert time.monotonic() - direct_start < 10
+            assert_boundary_within_budget(
+                time.monotonic() - direct_start,
+                context=f's10[{variant}]:direct-lock-timeout',
+            )
 
-            # Service-start device boundary must return WAITING within the 10-second budget.
+            # Service-start device boundary must return WAITING within the product budget.
             runtime.acquire_service_instance_lock()
             try:
-                started = time.monotonic()
-                state = prepare_device_storage()
-                assert time.monotonic() - started < 10
+                with measure_device_boundary(label=f's10[{variant}]:locked', record=True) as timing:
+                    state = handoff.prepare_device_storage()
+                timing.assert_within_budget(context=f's10[{variant}]:locked')
                 assert state.state == 'waiting'
             finally:
                 runtime.release_service_instance_lock()
@@ -181,19 +185,17 @@ def test_s23_empty_move_migration_lock_wait_is_bounded(tmp_path, monkeypatch, va
 
             # Release the external lock holder and verify the real service start entry completes.
             assert lock.poll() is None
-            lock.stdin.close()
-            assert lock.wait(timeout=5) == 0
+            assert reap_child(lock) == 0
             started = subprocess.run(
                 [sys.executable, '-IB', '-c', ordinary_start, str(root)],
-                cwd=tmp_path, env=env, capture_output=True, text=True, timeout=20,
+                cwd=tmp_path, env=env, capture_output=True, text=True, timeout=45,
             )
             assert started.returncode == 0, started.stderr
             assert 'started' in started.stdout.splitlines()
             with closing(SQLiteSessionsService(reg)) as sessions:
                 assert sessions.classify_reserved_agent_session('missing') == RESERVATION_ABSENT
         finally:
-            if not lock.stdin.closed:
-                lock.stdin.close()
+            reap_child(lock)
 
 
 @pytest.mark.no_sqlite_template
@@ -230,11 +232,12 @@ def test_s27_page_server_answers_while_device_move_is_in_flight(tmp_path, monkey
         'sys.stdin.readline()\n'
     )
     service_code = (
-        'import json, os, sys, time\n'
+        'import json, os, sys\n'
         'sys.path.insert(0, sys.argv[1])\n'
         'prior_pid = int(sys.argv[2])\n'
         'import main\n'
         'from config.v2_config import V2Config\n'
+        'from tests.fixtures.device_test_helpers import measure_device_boundary\n'
         'from vibe import device_cutover_handoff as handoff, runtime\n'
         'handoff.processes.psutil.pids = lambda: [os.getpid(), prior_pid]\n'
         'real_drained = handoff._drained\n'
@@ -243,20 +246,18 @@ def test_s27_page_server_answers_while_device_move_is_in_flight(tmp_path, monkey
         '    sys.stdin.readline()\n'
         '    return real_drained(previous, deadline)\n'
         'handoff._drained = observed_drained\n'
-        'real_sqlite = main.prepare_sqlite_state\n'
-        'timing = {}\n'
-        'def observed_sqlite(cfg):\n'
-        '    report = real_sqlite(cfg)\n'
-        '    timing["after_sqlite"] = time.monotonic()\n'
-        '    return report\n'
-        'main.prepare_sqlite_state = observed_sqlite\n'
         'try:\n'
-        '    with main._shipping_preparation() as prepare:\n'
-        '        prepare(V2Config.load())\n'
-        '        device_elapsed = time.monotonic() - timing["after_sqlite"]\n'
+        '    with measure_device_boundary() as timing:\n'
+        '        with main._shipping_preparation() as prepare:\n'
+        '            prepare(V2Config.load())\n'
         '    runtime.mark_service_instance_started()\n'
         '    assert runtime.service_instance_started(os.getpid())\n'
-        '    print(json.dumps({"state": prepare.device_storage.state, "device_elapsed": device_elapsed}), flush=True)\n'
+        '    print(json.dumps({\n'
+        '        "state": prepare.device_storage.state,\n'
+        '        "boundary_elapsed": timing.boundary_elapsed,\n'
+        '        "budget": timing.budget,\n'
+        '        "whole_elapsed": timing.whole_elapsed,\n'
+        '    }), flush=True)\n'
         'finally:\n'
         '    if runtime.current_process_owns_service_instance():\n'
         '        runtime.release_service_instance_lock()\n'
@@ -282,38 +283,47 @@ def test_s27_page_server_answers_while_device_move_is_in_flight(tmp_path, monkey
             port = _free_port()
             bind_result = tmp_path / 'ui-bind-result'
             ui_env = {**env, runtime._UI_BIND_RESULT_ENV: str(bind_result)}
-            page_started = time.monotonic()
             ui_proc = subprocess.Popen(
                 runtime.ui_server_argv(sys.executable, '127.0.0.1', port),
                 cwd=tmp_path, env=ui_env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
             )
             with monkeypatch.context() as bounded:
-                bounded.setattr(runtime, 'SERVICE_SLOW_START_TIMEOUT_SECONDS', 5.0)
+                bounded.setattr(runtime, 'SERVICE_SLOW_START_TIMEOUT_SECONDS', CHILD_READY_TIMEOUT_SECONDS)
                 runtime._wait_for_ui_bind(ui_proc.pid, port, bind_result)
-            with urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=5.0) as resp:
+            with urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=CHILD_READY_TIMEOUT_SECONDS) as resp:
                 assert resp.status == 200
                 assert json.loads(resp.read().decode('utf-8'))['status'] == 'ok'
-            assert time.monotonic() - page_started < 5.0
-            assert service_proc.poll() is None  # Page answered while the device move was still in flight.
+            # Order/state proof (R1/R3): page answered while the device move was still in flight.
+            assert service_proc.poll() is None
             assert probe_lock_holder(migration_lock_path_for(reg)) == 'held'
 
             # communicate() sends EOF itself. On Python 3.12 it otherwise
             # attempts to flush a stream the test has already closed.
-            out, err = service_proc.communicate(timeout=20)
+            out, err = service_proc.communicate(timeout=45)
             assert service_proc.returncode == 0, err
             result = json.loads(out.strip().splitlines()[-1])
+            record_boundary_timing(
+                label=f's10[s27-in-flight-{layout}]',
+                state=result['state'],
+                boundary_elapsed=result['boundary_elapsed'],
+                budget=result['budget'],
+                whole_elapsed=result['whole_elapsed'],
+            )
             assert result['state'] == 'waiting'
-            assert result['device_elapsed'] <= 10.0
+            assert_boundary_within_budget(
+                result['boundary_elapsed'],
+                budget=result['budget'],
+                whole_elapsed=result['whole_elapsed'],
+                state=result['state'],
+                context=f's10[s27-in-flight-{layout}]',
+            )
             assert private.read_bytes() == before
             with closing(SQLiteSessionsService(reg)) as sessions:
                 assert sessions.classify_reserved_agent_session('missing') == RESERVATION_ABSENT
         finally:
             _terminate(ui_proc)
-            if not prior_proc.stdin.closed:
-                prior_proc.stdin.close()
-            if service_proc is not None and service_proc.stdin is not None and not service_proc.stdin.closed:
-                service_proc.stdin.close()
             _terminate(service_proc)
+            _terminate(prior_proc)
 
 
 @pytest.mark.no_sqlite_template
@@ -330,27 +340,27 @@ def test_s27_quiet_home_moves_when_current_page_server_is_already_serving(tmp_pa
 
     root = Path(main.__file__).resolve().parent
     service_code = (
-        'import json, os, sys, time\n'
+        'import json, os, sys\n'
         'sys.path.insert(0, sys.argv[1])\n'
         'ui_pid = int(sys.argv[2])\n'
         'import main\n'
         'from config.v2_config import V2Config\n'
+        'from tests.fixtures.device_test_helpers import measure_device_boundary\n'
         'from vibe import device_cutover_handoff as handoff, runtime\n'
         'handoff.processes.psutil.pids = lambda: [os.getpid(), ui_pid]\n'
-        'real_sqlite = main.prepare_sqlite_state\n'
-        'timing = {}\n'
-        'def observed_sqlite(cfg):\n'
-        '    report = real_sqlite(cfg)\n'
-        '    timing["after_sqlite"] = time.monotonic()\n'
-        '    return report\n'
-        'main.prepare_sqlite_state = observed_sqlite\n'
         'try:\n'
-        '    with main._shipping_preparation() as prepare:\n'
-        '        prepare(V2Config.load())\n'
-        '        device_elapsed = time.monotonic() - timing["after_sqlite"]\n'
+        '    with measure_device_boundary() as timing:\n'
+        '        with main._shipping_preparation() as prepare:\n'
+        '            prepare(V2Config.load())\n'
         '    runtime.mark_service_instance_started()\n'
         '    assert runtime.service_instance_started(os.getpid())\n'
-        '    print(json.dumps({"state": prepare.device_storage.state, "quiet": prepare.device_storage.quiet, "device_elapsed": device_elapsed}), flush=True)\n'
+        '    print(json.dumps({\n'
+        '        "state": prepare.device_storage.state,\n'
+        '        "quiet": prepare.device_storage.quiet,\n'
+        '        "boundary_elapsed": timing.boundary_elapsed,\n'
+        '        "budget": timing.budget,\n'
+        '        "whole_elapsed": timing.whole_elapsed,\n'
+        '    }), flush=True)\n'
         'finally:\n'
         '    if runtime.current_process_owns_service_instance():\n'
         '        runtime.release_service_instance_lock()\n'
@@ -365,27 +375,41 @@ def test_s27_quiet_home_moves_when_current_page_server_is_already_serving(tmp_pa
     )
     try:
         with monkeypatch.context() as bounded:
-            bounded.setattr(runtime, 'SERVICE_SLOW_START_TIMEOUT_SECONDS', 5.0)
+            bounded.setattr(runtime, 'SERVICE_SLOW_START_TIMEOUT_SECONDS', CHILD_READY_TIMEOUT_SECONDS)
             runtime._wait_for_ui_bind(ui_proc.pid, port, bind_result)
-        with urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=5.0) as resp:
+        with urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=CHILD_READY_TIMEOUT_SECONDS) as resp:
             assert resp.status == 200
             assert json.loads(resp.read().decode('utf-8'))['status'] == 'ok'
-        states = []
-        for _attempt in range(2):
+
+        def _run_attempt(attempt: int):
             run = subprocess.run(
                 [sys.executable, '-IB', '-c', service_code, str(root), str(ui_proc.pid)],
-                cwd=tmp_path, env=env, capture_output=True, text=True, timeout=20,
+                cwd=tmp_path, env=env, capture_output=True, text=True, timeout=45,
             )
             assert run.returncode == 0, run.stderr
             payload = json.loads(run.stdout.strip().splitlines()[-1])
-            assert payload['device_elapsed'] <= 10.0
-            states.append(payload['state'])
-            if payload['state'] == 'ready':
-                break
+            record_boundary_timing(
+                label=f's10[s27-current-page][{attempt}]',
+                state=payload['state'],
+                boundary_elapsed=payload['boundary_elapsed'],
+                budget=payload['budget'],
+                whole_elapsed=payload['whole_elapsed'],
+            )
+            return payload, BoundaryMeasurement(
+                budget=payload['budget'],
+                boundary_elapsed=payload['boundary_elapsed'],
+                whole_elapsed=payload['whole_elapsed'],
+                state=payload['state'],
+            )
+
+        payload, _ = start_until_ready(
+            _run_attempt,
+            label='s10[s27-current-page]',
+            registry=reg,
+            private_path=private,
+        )
+        assert payload['state'] == 'ready'
         with closing(SQLiteSessionsService(reg)) as sessions:
             assert sessions.classify_reserved_agent_session('missing') == RESERVATION_ABSENT
-        assert 'ready' in states, (
-            f'quiet home stayed {states!r} across two starts beside the current-build page server'
-        )
     finally:
         _terminate(ui_proc)

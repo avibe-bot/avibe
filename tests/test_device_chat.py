@@ -12,6 +12,7 @@ from aiohttp import web
 from core.handlers.device_chat import DeviceChat, POLICY
 from core.control_requests import new_request
 from core.handlers.cli_requests import handle_control_request
+from tests.fixtures.device_test_helpers import ASYNC_WAIT_TIMEOUT_SECONDS
 from tests.test_device_voice import controller  # noqa: F401
 
 
@@ -207,10 +208,10 @@ async def test_actual_ipc_disconnect_cancels_model_and_cannot_resume(controller,
              "headers": [(b"content-type", b"application/json")], "server": ("localhost", 80), "client": ("localhost", 123)}
     task = asyncio.create_task(create_app(controller)(scope, receive, send))
     try:
-        await asyncio.wait_for(started.wait(), 2)
+        await asyncio.wait_for(started.wait(), ASYNC_WAIT_TIMEOUT_SECONDS)
         disconnected.set()
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(task, 2)
+            await asyncio.wait_for(task, ASYNC_WAIT_TIMEOUT_SECONDS)
         assert cancelled.is_set() and controller.device_chat.active.task is None
         assert controller.device_chat.history(conversation_id)["turns"][0]["status"] == "refused"
         with pytest.raises(ValueError):

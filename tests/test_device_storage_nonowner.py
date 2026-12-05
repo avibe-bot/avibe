@@ -9,6 +9,7 @@ import time
 
 import pytest
 
+from tests.fixtures.device_test_helpers import CHILD_READY_TIMEOUT_SECONDS, reap_child
 from tests.test_device_health_release_compat import phone_env, source
 
 
@@ -58,7 +59,7 @@ cli.main()
     with subprocess.Popen([sys.executable, '-IB', '-c', old_program, str(tree)], cwd=home, env=env,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as old:
         try:
-            deadline = time.monotonic() + 25
+            deadline = time.monotonic() + CHILD_READY_TIMEOUT_SECONDS
             while not ready.exists():
                 assert old.poll() is None and time.monotonic() < deadline, 'released service did not reach READY'
                 time.sleep(.05)
@@ -81,6 +82,4 @@ cli.main()
             out, _ = old.communicate('lookup\n', timeout=15)
             assert old.returncode == 0 and 'cold lookup answered' in out
         finally:
-            if old.poll() is None:
-                old.kill()
-                old.wait(timeout=5)
+            reap_child(old)

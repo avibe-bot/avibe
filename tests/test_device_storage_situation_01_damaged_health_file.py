@@ -14,6 +14,7 @@ from config.v2_config import V2Config
 from core import device_channel_release
 from storage.importer import repair_sqlite_state
 from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
+from tests.fixtures.device_test_helpers import measure_device_boundary
 from vibe import device_cutover_processes, runtime
 
 
@@ -305,11 +306,10 @@ def test_damaged_or_unknown_health_file_before_cut_starts_service_unusable(
 
         # First real start as service-lock owner.
         try:
-            started = time.monotonic()
-            with main._shipping_preparation() as prepare:
-                prepare(cfg)
-            elapsed = time.monotonic() - started
-            assert elapsed < 10
+            with measure_device_boundary(label=f's01[{variant}]:start1', record=True) as timing:
+                with main._shipping_preparation() as prepare:
+                    prepare(cfg)
+            timing.assert_within_budget(context=f's01[{variant}]:start1')
             assert prepare.device_storage.state == 'unusable'
             assert not getattr(prepare, 'device_staged_generation', None)
             runtime.mark_service_instance_started()
@@ -328,11 +328,10 @@ def test_damaged_or_unknown_health_file_before_cut_starts_service_unusable(
 
         monkeypatch.setattr(device_cutover_processes, 'discover', fail_if_move_retried)
         try:
-            started_again = time.monotonic()
-            with main._shipping_preparation() as second:
-                second(cfg)
-            elapsed_again = time.monotonic() - started_again
-            assert elapsed_again < 10
+            with measure_device_boundary(label=f's01[{variant}]:start2', record=True) as timing_again:
+                with main._shipping_preparation() as second:
+                    second(cfg)
+            timing_again.assert_within_budget(context=f's01[{variant}]:start2')
             assert second.device_storage.state == 'unusable'
             assert not getattr(second, 'device_staged_generation', None)
             runtime.mark_service_instance_started()

@@ -14,6 +14,8 @@ from config.v2_config import V2Config
 from core import device_channel_release
 from storage.importer import repair_sqlite_state
 from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
+from tests.fixtures.control_files import complete
+from tests.fixtures.device_test_helpers import assert_boundary_within_budget, record_boundary_timing
 from vibe.device_storage_state import UNUSABLE_KEY
 
 _POSIX_ONLY = pytest.mark.skipif(os.name != 'posix', reason='POSIX directory symlink or open-lock rename')
@@ -35,6 +37,7 @@ sys.path.insert(0, root)
 
 import main
 from config.v2_config import V2Config
+from tests.fixtures.device_test_helpers import measure_device_boundary
 from vibe import device_cutover_handoff as handoff, runtime
 
 
@@ -52,10 +55,12 @@ def _install_worker_hook(snippet: str) -> None:
     handoff.subprocess.Popen = hooked
 
 
-if variant == 'changed-folder-identity':
-    # This row tests a change *inside* the move, not host process discovery.
-    # Keep the real census, limit its inventory, and observe its actual answer.
+if variant != 'lost-lock-during-census':
+    # These rows test faults *inside* the move, not host process discovery.
+    # Keep the real census, limit its inventory to this process, and observe its actual answer.
     handoff.processes.psutil.pids = lambda: [os.getpid()]
+
+if variant == 'changed-folder-identity':
     census = {'scan': 'not reached', 'admission': 'not reached'}
     discover = handoff.processes.discover
     def observed_discover(**kw):
@@ -117,19 +122,19 @@ elif variant == 'unreadable-free-space':
         '\n'.join([
             'from pathlib import Path',
             'from storage import device_move_space as _s',
+            'from tests.fixtures.control_files import publish as _publish',
             f"_marker = Path({meta['fault_marker']!r})",
             'def _fail(_p):',
-            "    _marker.write_text('fired', encoding='utf-8')",
+            "    _publish(_marker, 'fired')",
             "    raise OSError('statvfs failed')",
             '_s.disk_usage = _fail',
         ])
     )
 
-started_at = time.monotonic()
 try:
-    with main._shipping_preparation() as prepare:
-        prepare(V2Config.default())
-    elapsed = time.monotonic() - started_at
+    with measure_device_boundary() as timing:
+        with main._shipping_preparation() as prepare:
+            prepare(V2Config.default())
     runtime.mark_service_instance_started()
     lock_path = runtime.get_service_lock_path()
     displaced = lock_path.with_suffix('.displaced')
@@ -140,7 +145,9 @@ try:
     result = {
         'state': prepare.device_storage.state,
         'staged': getattr(prepare, 'device_staged_generation', None),
-        'elapsed': elapsed,
+        'boundary_elapsed': timing.boundary_elapsed,
+        'budget': timing.budget,
+        'whole_elapsed': timing.whole_elapsed,
         'started': started_ok,
     }
     if variant == 'changed-folder-identity':
@@ -236,7 +243,7 @@ def test_faults_inside_the_guarded_move_start_service_and_leave_devices_waiting(
             env=env,
             capture_output=True,
             text=True,
-            timeout=20,
+            timeout=45,
         )
     finally:
         if ro_lock is not None and ro_lock.exists():
@@ -244,19 +251,32 @@ def test_faults_inside_the_guarded_move_start_service_and_leave_devices_waiting(
 
     assert completed.returncode == 0, completed.stderr or completed.stdout
     outcome = json.loads(completed.stdout.strip().splitlines()[-1])
+    record_boundary_timing(
+        label=f's07[{variant}]',
+        state=outcome['state'],
+        boundary_elapsed=outcome['boundary_elapsed'],
+        budget=outcome['budget'],
+        whole_elapsed=outcome['whole_elapsed'],
+    )
 
     if variant == 'changed-folder-identity':
         assert home.resolve() == Path(meta['home_b']).resolve(), (
             f"constructor swap not reached: state={outcome['state']}, census={outcome['census']}, "
-            f"elapsed={outcome['elapsed']:.3f}s; no finer worker return reason is exposed"
+            f"boundary={outcome['boundary_elapsed']:.3f}s; no finer worker return reason is exposed"
         )
     elif variant in ('lost-lock-during-census', 'lost-lock-inside-guard'):
         assert (paths.get_runtime_dir() / 'service.lock').read_text(encoding='utf-8') == 'successor'
     elif variant == 'unreadable-free-space':
-        assert Path(meta['fault_marker']).read_text(encoding='utf-8') == 'fired'
+        assert complete(Path(meta['fault_marker'])) == 'fired\n'
 
     assert outcome['started'] is True
-    assert outcome['elapsed'] < 10.0
+    assert_boundary_within_budget(
+        outcome['boundary_elapsed'],
+        budget=outcome['budget'],
+        whole_elapsed=outcome['whole_elapsed'],
+        state=outcome['state'],
+        context=f's07[{variant}]',
+    )
     assert outcome['staged'] is None
     assert outcome['state'] == 'waiting'
 

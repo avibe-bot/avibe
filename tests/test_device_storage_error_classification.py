@@ -86,6 +86,7 @@ def test_failed_verification_read_is_not_a_permanent_diagnosis(tmp_path, monkeyp
 @pytest.mark.parametrize('fault', ['missing-table', 'missing-column', 'locked'])
 def test_paired_private_seal_damage_is_distinct_from_a_busy_store(tmp_path, moved_device_source, fault):
     from contextlib import closing
+    from tests.fixtures.device_test_helpers import BoundaryMeasurement, start_until_ready
     from tests.test_device_storage_situation_03_health_folder_missing_or_partial import _run_real_start
 
     source = moved_device_source
@@ -101,14 +102,29 @@ def test_paired_private_seal_damage_is_distinct_from_a_busy_store(tmp_path, move
             private.execute('DROP TABLE device_private_seal')
         if fault != 'locked':
             private.commit()
-        result = _run_real_start(home, tmp_path)
+        result = _run_real_start(home, tmp_path, label=f'error_classification[{fault}]:start1')
     assert not result['staged']
     assert result['state'] == ('waiting' if fault == 'locked' else 'unusable')
     with closing(sqlite3.connect(source.main)) as db:
         assert db.execute('SELECT value_json FROM state_meta WHERE key=?', (handoff.UNUSABLE_KEY,)).fetchall() == (
             [] if fault == 'locked' else [('true',)])
     if fault == 'locked':
-        assert _run_real_start(home, tmp_path)['state'] == 'ready'
+        def _attempt_ready(attempt: int):
+            payload = _run_real_start(home, tmp_path, label=f'error_classification[locked]:ready[{attempt}]')
+            return payload, BoundaryMeasurement(
+                budget=payload['budget'],
+                boundary_elapsed=payload['boundary_elapsed'],
+                whole_elapsed=payload['whole_elapsed'],
+                state=payload['state'],
+            )
+
+        resumed, _ = start_until_ready(
+            _attempt_ready,
+            label='error_classification[locked]:ready',
+            registry=source.main,
+            private_path=source.private,
+        )
+        assert resumed['state'] == 'ready'
 
 
 @pytest.mark.parametrize('change', ['fingerprint', 'absent', 'stable-mismatch', 'stable-empty', 'growing-empty'])

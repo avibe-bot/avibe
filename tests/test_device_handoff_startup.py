@@ -16,6 +16,7 @@ from config import paths
 from core import device_channel_release
 from storage import device_cutover_admission as admission
 from tests.fixtures.device_handoff_entry import fixture_birth, prior_install, runtime_overlay, settle_launch_files
+from tests.fixtures.device_test_helpers import measure_device_boundary, reap_child
 from vibe import device_cutover_handoff as handoff, runtime
 from vibe.device_storage_state import UNUSABLE_KEY
 
@@ -550,8 +551,7 @@ def test_published_child_can_register_while_deferred_service_prepares_and_runs(m
             assert not list(report.db_path.parent.glob('mobile/baseline-*'))
         finally:
             runtime.release_service_instance_lock()
-            child.stdin.close()
-            child.wait(timeout=5)
+            reap_child(child)
 
 
 @pytest.mark.parametrize('source', [False, True], ids=['installed', 'source-only'])
@@ -608,19 +608,18 @@ def test_unpublished_ui_never_turns_timeout_into_permission(monkeypatch, role, s
     monkeypatch.setattr(handoff.processes, 'has_listener', lambda _: serving)
     monkeypatch.setattr(supervisor, 'schedule_restart', lambda **kw: restarts.append(kw))
     try:
-        started = time.monotonic()
-        with main._shipping_preparation() as prepare:
-            prepare(config)
-            elapsed = time.monotonic() - started
-            with runtime.ui_start_exclusion(timeout_seconds=0), pytest.raises(admission.CutoverNotReady):
-                handoff.current_guard()
+        with measure_device_boundary(label=f'handoff_startup[{role}-serving-{serving}]') as timing:
+            with main._shipping_preparation() as prepare:
+                prepare(config)
+                with runtime.ui_start_exclusion(timeout_seconds=0), pytest.raises(admission.CutoverNotReady):
+                    handoff.current_guard()
         assert prepare.device_storage.state == 'waiting'
         assert not getattr(prepare, 'device_staged_generation', None)
         assert not restarts
         assert private.read_bytes() == before_health
         assert not list(private.parent.glob('baseline-*'))
         if role == 'service':
-            assert elapsed >= 0.2
+            assert timing.boundary_elapsed is not None and timing.boundary_elapsed >= 0.2
     finally:
         runtime.release_service_instance_lock()
     # Never infer permission from a dead or non-owning service.

@@ -18,6 +18,7 @@ from core.services import settings
 from storage.db import dispose_cached_sqlite_engines, get_cached_sqlite_engine
 from storage.models import (device_health_owner_checks as checks, remote_account_pairings as pairings,
                             remote_account_refs as refs, remote_account_revocations as jobs)
+from tests.fixtures.device_test_helpers import ASYNC_WAIT_TIMEOUT_SECONDS
 from tests.test_device_account_signout import A, B, paired  # noqa: F401 (fixture)
 from vibe import account_session_revoke, account_signout_worker as worker
 
@@ -40,7 +41,7 @@ async def serving():
             loop.call_soon_threadsafe(queue.put_nowait, None)
 
     async def swept():
-        await asyncio.wait_for(asyncio.gather(account.get(), health.get()), 5)
+        await asyncio.wait_for(asyncio.gather(account.get(), health.get()), ASYNC_WAIT_TIMEOUT_SECONDS)
 
     event.listen(Engine, 'before_cursor_execute', identify)
     event.listen(Engine, 'checkin', finished)
@@ -121,9 +122,9 @@ async def test_signout_starts_without_waiting_for_fallback(paired, monkeypatch, 
             if not already_committed:
                 await asyncio.to_thread(stop, target)
             await sent.wait()
-        await asyncio.wait_for(start(), 1)
+        await asyncio.wait_for(start(), ASYNC_WAIT_TIMEOUT_SECONDS)
         # Let the network result settle before the hermetic DB goes away.
-        await asyncio.wait_for(_until(lambda: _scalar(select(jobs.c.status)) == 'accepted'), 1)
+        await asyncio.wait_for(_until(lambda: _scalar(select(jobs.c.status)) == 'accepted'), ASYNC_WAIT_TIMEOUT_SECONDS)
 
 
 def _scalar(query):
@@ -157,7 +158,7 @@ async def test_pairing_published_outside_ui_retires_old_state(paired, monkeypatc
     async with serving():
         if not cold:
             await asyncio.to_thread(rebind)
-        await asyncio.wait_for(_until(lambda: _scalar(select(jobs.c.digest)) is None), 1)
+        await asyncio.wait_for(_until(lambda: _scalar(select(jobs.c.digest)) is None), ASYNC_WAIT_TIMEOUT_SECONDS)
         assert _scalar(select(refs.c.sid)) is None and _scalar(select(pairings.c.epoch)) is None
         assert read()[0]['account_results'][0]['reason'] == 'binding_changed'
 
@@ -224,7 +225,7 @@ async def test_signout_authority_reads_current_bytes_despite_warm_revision(paire
         return result
     monkeypatch.setattr(worker, 'run_once', observed)
     async with serving():
-        await asyncio.wait_for(done.wait(), 3)
+        await asyncio.wait_for(done.wait(), ASYNC_WAIT_TIMEOUT_SECONDS)
         sent.assert_not_called()
         if after_claim:
             assert _scalar(select(jobs.c.attempts)) == 1
@@ -350,7 +351,7 @@ async def test_fence_is_forgotten_at_its_deadline_without_a_fallback_or_hint(pai
     monkeypatch.setattr(worker.time, 'time', lambda: clock[0] + time.monotonic() - start)
     async with serving():
         assert _scalar(select(jobs.c.digest)) is not None
-        await asyncio.wait_for(_until(lambda: _scalar(select(jobs.c.digest)) is None), 2)
+        await asyncio.wait_for(_until(lambda: _scalar(select(jobs.c.digest)) is None), ASYNC_WAIT_TIMEOUT_SECONDS)
         assert enroll('again', A)
 
 
@@ -383,4 +384,4 @@ async def test_maintenance_without_any_local_hint(paired, monkeypatch):
             'owner_email,linked_at,next_at,expires_at) VALUES (?,?,?,?,?,?,?,?,0,0)", ("test",)*8); c.commit()',
             str(paths.get_sqlite_state_path())], check=True, timeout=10)
         await asyncio.wait_for(_until(lambda: _scalar(select(checks.c.mobile_id)) is None
-                                      and _scalar(select(refs.c.sid)) is None), 1)
+                                      and _scalar(select(refs.c.sid)) is None), ASYNC_WAIT_TIMEOUT_SECONDS)
