@@ -295,8 +295,7 @@ def _worker():
     except (admission.CutoverNotReady, InvalidLegacyData, ValueError, KeyError, TypeError, sqlite3.DatabaseError) as exc:
         # Contention and I/O are not format diagnoses. Unexpected programming
         # errors are retryable; don't bind this home permanently to a bug.
-        code = getattr(exc, 'sqlite_errorcode', 0) & 0xff
-        if not isinstance(exc, sqlite3.Error) or code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+        if not isinstance(exc, sqlite3.Error) or admission.sqlite_corruption(exc):
             result = UNUSABLE
             try:
                 if binding is not None:
