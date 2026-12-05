@@ -123,6 +123,16 @@
 //!   shows in a child web view of the same native window after the user
 //!   switches instance. The account screen is not an opener: its requests for
 //!   a window go to wry as before, and its page gets no marker.
+//! - **The sandbox frame.** Before any window, the Workbench verifies the
+//!   pinned release and loads it in a hidden frame of its own document. wry
+//!   hands the shell's navigation rule every navigation, frames included, as a
+//!   bare URL, and that rule keeps a Workbench on its own origin, so it would
+//!   cancel the frame. The shell's navigation policy
+//!   (`macos_new_context`) therefore asks [`allows_sandbox_frame`] first: in
+//!   a Workbench this support is installed on, a navigation of a frame that
+//!   is not the main frame, to the sandbox origin exactly, and not a
+//!   download, loads. Anything else, the sandbox as a top-level page
+//!   included, is still decided by the shell's rule.
 //!
 //! Three of these rest on WebKit methods outside its public API: the
 //! presentation update (`_doAfterNextPresentationUpdate:`), destroying the page
@@ -275,6 +285,43 @@ fn classify(url: Option<&Url>, origin: &Origin) -> Request {
 
 fn is_blank(url: &Url) -> bool {
     url.as_str() == "about:blank"
+}
+
+/// Whether a navigation in a Workbench loads the sandbox as a frame of its
+/// document. `main_frame` is WebKit's `targetFrame.isMainFrame`, `None` for a
+/// request for a new window. Only a frame below the main one, never the page
+/// itself, and never a download.
+fn frame_may_load(origin: &Origin, url: Option<&Url>, main_frame: Option<bool>, download: bool) -> bool {
+    main_frame == Some(false) && !download && url.is_some_and(|url| origin.holds(url))
+}
+
+/// [`frame_may_load`] for a navigation in `webview`, which must be a Workbench
+/// this support is installed on: nowhere else does a page load the sandbox
+/// frame, and only there is the origin known. The WebView probe compiles this
+/// file without the shell's navigation policy, which is the only caller.
+#[allow(dead_code)]
+pub(crate) fn allows_sandbox_frame(
+    webview: &WKWebView,
+    url: Option<&Url>,
+    main_frame: Option<bool>,
+    download: bool,
+) -> bool {
+    let key = std::ptr::from_ref(webview) as usize;
+    STATE.with(|state| {
+        // A navigation decided while the registry is in use is left to the
+        // shell's rule, which refuses it.
+        let Ok(state) = state.try_borrow() else {
+            return false;
+        };
+        let Some(policy) = state.policy.as_ref() else {
+            return false;
+        };
+        let opener = state
+            .openers
+            .iter()
+            .any(|opener| opener.key == key && opener.webview.load().is_some_and(|live| std::ptr::eq(&*live, webview)));
+        opener && frame_may_load(&policy.origin, url, main_frame, download)
+    })
 }
 
 /// Whether a child may start a navigation. `committed` is whether it has shown
@@ -2045,6 +2092,63 @@ mod tests {
             assert!(!sandbox.holds(&url(raw)), "{raw}");
         }
         assert_eq!(sandbox.title(), "sandbox.avibe.bot");
+    }
+
+    #[test]
+    fn the_sandbox_loads_only_as_a_frame_below_the_workbench_page() {
+        let sandbox = Origin::sandbox();
+        let pinned = url("https://sandbox.avibe.bot/v/31abc4f6/index.html");
+        // The Workbench's hidden frame of the pinned release, and a frame
+        // nested in it.
+        assert!(frame_may_load(&sandbox, Some(&pinned), Some(false), false));
+        assert!(frame_may_load(
+            &sandbox,
+            Some(&url("https://sandbox.avibe.bot/")),
+            Some(false),
+            false
+        ));
+        // The same origin, written as WebKit may hand it over.
+        assert!(frame_may_load(
+            &sandbox,
+            Some(&url("https://sandbox.avibe.bot:443/v/x/")),
+            Some(false),
+            false
+        ));
+        assert!(frame_may_load(
+            &sandbox,
+            Some(&url("https://SANDBOX.AVIBE.BOT/v/x/")),
+            Some(false),
+            false
+        ));
+
+        // Never the page itself, a new window, or a download: those stay with
+        // the shell's rule, which keeps a Workbench on its own origin.
+        assert!(!frame_may_load(&sandbox, Some(&pinned), Some(true), false));
+        assert!(!frame_may_load(&sandbox, Some(&pinned), None, false));
+        assert!(!frame_may_load(&sandbox, Some(&pinned), Some(false), true));
+        assert!(!frame_may_load(&sandbox, None, Some(false), false));
+
+        // Nothing that only looks like it, as a frame either.
+        for raw in [
+            "http://sandbox.avibe.bot/v/x/index.html",
+            "https://sandbox.avibe.bot:8443/v/x/index.html",
+            "https://sandbox.avibe.bot./v/x/index.html",
+            "https://sandbox.avibe.bot.evil/v/x/index.html",
+            "https://sandbox.avibe.bot.evil.example/",
+            "https://sandbox-avibe.bot/v/x/index.html",
+            "https://evil.sandbox.avibe.bot/",
+            "https://avibe.bot/",
+            "https://user@sandbox.avibe.bot/",
+            "https://user:secret@sandbox.avibe.bot/",
+            "https://sandbox.avibe.bot@evil.example/",
+            "wss://sandbox.avibe.bot/",
+            "blob:https://sandbox.avibe.bot/7f1c",
+            "about:blank",
+            "about:srcdoc",
+            "http://127.0.0.1:5123/vaults",
+        ] {
+            assert!(!frame_may_load(&sandbox, Some(&url(raw)), Some(false), false), "{raw}");
+        }
     }
 
     #[test]
