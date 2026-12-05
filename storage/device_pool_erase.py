@@ -102,7 +102,12 @@ def _repair_sealed_schedule(reg):
         raise DetachUnavailable('Cannot establish the sealed registry revision')
     if read_compatibility_epoch(reg.connection.driver_connection) != declared_compatibility_epoch(graph, stamps):
         raise DetachUnavailable('Cannot establish the sealed registry epoch')
-    objects = dict(reg.exec_driver_sql('SELECT name,type FROM sqlite_schema').all())
+    schema = reg.exec_driver_sql('SELECT name,type,rootpage FROM main.sqlite_master').all()
+    objects = {name: kind for name, kind, _ in schema}
+    # Virtual tables have no root b-tree. An ordinary b-tree under a virtual
+    # table's name plus '_' may be its shadow; never rebuild one. This also
+    # works on SQLite releases without PRAGMA table_list.
+    virtual = {name.casefold() for name, kind, page in schema if kind == 'table' and not page}
     # These are the only two tables owned in full by this erase. Rebuild
     # from the schema that the next start actually consumes: a table existing
     # by name proves nothing about its columns, keys, defaults or indexes.
@@ -114,12 +119,12 @@ def _repair_sealed_schedule(reg):
             raise DetachUnavailable('Ambiguous schedule namespace')
         kind = objects.get(sealed)
         if kind == 'table':
-            plain = reg.exec_driver_sql("SELECT type FROM pragma_table_list WHERE schema='main' AND name=?",
-                                        (sealed,)).scalar()
+            folded = sealed.casefold()
+            plain = folded not in virtual and not any(folded.startswith(v + '_') for v in virtual)
             referenced = reg.exec_driver_sql('SELECT 1 FROM sqlite_schema AS s, pragma_foreign_key_list(s.name) AS f '
                                              'WHERE s.type=\'table\' AND f."table"=? COLLATE NOCASE LIMIT 1',
                                              (sealed,)).first()
-            if plain != 'table' or referenced:
+            if not plain or referenced:
                 raise DetachUnavailable('Cannot replace a shared or virtual schedule object')
             reg.exec_driver_sql(f'DROP TABLE {sealed}')
         elif kind == 'view':

@@ -35,7 +35,7 @@ def test_failed_verification_read_is_not_a_permanent_diagnosis(tmp_path, monkeyp
     from config import paths
 
     monkeypatch.setattr(paths, 'get_sqlite_state_path', lambda: path)
-    def attempt(*args, binding):
+    def attempt(*args, binding, census):
         assert binding.path == path
         if reader == 'worker':
             fault()
@@ -51,7 +51,7 @@ def test_failed_verification_read_is_not_a_permanent_diagnosis(tmp_path, monkeyp
     monkeypatch.setattr(handoff, '_parent', lambda deadline: None)
     monkeypatch.setattr(handoff, '_meta', lambda binding, deadline, key, value: writes.append((key, value)))
     monkeypatch.setattr(sys, 'argv', ['worker', '1', '0', 'graph'])
-    handoff._worker()
+    handoff._worker_result(1, lambda: pytest.fail('unexpected census'))
     damaged = kind in ('corrupt', 'uncoded-corrupt', 'uncoded-notadb')
     assert capsys.readouterr().out.strip() == ('unusable' if damaged else 'waiting')
     assert writes == ([(handoff.UNUSABLE_KEY, True)] if damaged else [])

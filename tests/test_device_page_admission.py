@@ -1,0 +1,127 @@
+"""Current-page admission: model install layout; use a real birth, publisher and storage move."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+from types import SimpleNamespace
+
+import psutil
+import pytest
+
+from config import paths
+from tests.test_device_storage_situation_04_interrupted_move import _init_precut_home
+from tests.test_device_storage_situation_05_moved_home_bad_device_side import _cold_start, _phase_record
+from vibe import device_cutover_handoff as handoff, device_cutover_processes as inventory, runtime
+
+
+@pytest.mark.no_sqlite_template
+@pytest.mark.parametrize('layout', ['base-posix', 'base-win', 'desktop-mac', 'desktop-win'])
+def test_current_installed_page_permits_first_move(tmp_path, monkeypatch, released_device_data, layout):
+    cfg, registry, _ = _init_precut_home(tmp_path, monkeypatch, released_device_data)
+    prefix = tmp_path / ('slot/python' if layout.startswith('desktop') else 'base')
+    windows = layout.endswith('win')
+    binary = prefix / ('python.exe' if windows else 'bin/python3')
+    binary.parent.mkdir(parents=True)
+    binary.touch()
+    pkg = prefix / ('Lib/site-packages/vibe' if windows else 'lib/python3.12/site-packages/vibe')
+    pkg.mkdir(parents=True)
+    assert not (prefix/'pyvenv.cfg').exists()
+    root = Path(handoff.__file__).resolve().parents[1]
+    code = ('import sys;sys.path.insert(0,sys.argv[1]);from vibe.device_cutover_handoff import publish_page_entry;'
+            'publish_page_entry();print("published",flush=True);sys.stdin.readline()')
+    env = {k: os.environ[k] for k in ('PATH','SYSTEMROOT','TMPDIR','AVIBE_HOME') if k in os.environ}
+    env.update(HOME=str(tmp_path), USERPROFILE=str(tmp_path))
+    with subprocess.Popen([sys.executable,'-IB','-c',code,str(root)],cwd=pkg,env=env,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,text=True) as child:
+        try:
+            assert child.stdout.readline().strip() == 'published'
+            observed = psutil.Process(child.pid)
+            birth = runtime.process_start_token(child.pid)
+            assert handoff._current_page(inventory.Generation(child.pid,birth,'ui'))
+            argv = runtime.ui_server_argv(str(binary),'127.0.0.1',5123)
+            # Only launcher/OS observations are modeled; the real child published its own live birth.
+            proc = SimpleNamespace(pid=child.pid,cmdline=lambda:argv,cwd=lambda:str(pkg),environ=lambda:env,
+                                   create_time=observed.create_time,status=observed.status,username=observed.username,
+                                   uids=lambda: SimpleNamespace(real=os.getuid(), effective=os.getuid()))
+            assert inventory._role(proc,argv,image=(binary,binary.name)) == 'unknown'
+            process = psutil.Process
+            reached = []
+            def observe(pid=None):
+                if pid == child.pid:
+                    reached.append(pid)
+                    return proc
+                return process(pid)
+            monkeypatch.setattr(psutil,'Process',observe)
+            monkeypatch.setattr(psutil,'pids',lambda:[os.getpid(),child.pid])
+            # Keep birth observation native and independent of the modeled image/cwd.
+            token = runtime.process_start_token
+            monkeypatch.setattr(runtime,'process_start_token',lambda pid: birth if pid==child.pid and child.poll() is None else token(pid))
+            prep, _ = _cold_start(cfg)
+            assert reached and prep.device_storage.state == 'ready' and _phase_record(registry)['phase'] == 'paired'
+        finally:
+            if runtime.current_process_owns_service_instance():
+                runtime.release_service_instance_lock()
+            child.stdin.close()
+            child.wait(timeout=5)
+
+
+@pytest.mark.parametrize('changed', ['birth','build','home','capability'])
+def test_stale_or_incompatible_publication_cannot_vouch_for_page(tmp_path,monkeypatch,changed):
+    monkeypatch.setenv('AVIBE_HOME',str(tmp_path/'instance'))
+    paths.ensure_data_dirs()
+    pid=os.getpid()
+    birth=runtime.process_start_token(pid)
+    page=inventory.Generation(pid,birth,'ui')
+    handoff.publish_page_entry()
+    assert handoff._current_page(page)
+    path=paths.get_runtime_dir()/'device-page.json'
+    record=runtime.read_json(path)
+    record[changed]={'birth':'1.0','build':['other',{}],'home':[0,0],'capability':'other'}[changed]
+    runtime.write_json(path,record)
+    assert not handoff._current_page(page)
+
+
+@pytest.mark.parametrize('publishes',[False,True])
+def test_publication_race_uses_remaining_budget(monkeypatch,publishes):
+    page=inventory.Generation(12345,'1234.5','ui')
+    start=time.monotonic(); deadline=start+.35
+    # Published after the ordinary predecessor drain's half-budget has already elapsed.
+    monkeypatch.setattr(handoff,'_current_page',lambda g: publishes and g==page and time.monotonic()>=start+.22)
+    monkeypatch.setattr(inventory.Generation,'exited',lambda g:False)
+    def scan(*,current_page,**kw):
+        if current_page(page):
+            return set()
+        raise inventory.PagePublicationPending(page)
+    monkeypatch.setattr(inventory,'discover',scan)
+    assert handoff._drained((),deadline) is publishes
+    assert time.monotonic() >= (start+.22 if publishes else deadline)
+
+
+@pytest.mark.no_sqlite_template
+def test_unrelated_shadow_does_not_hold_the_private_move(tmp_path, monkeypatch, released_device_data):
+    """The actual import and argv match the page spelling, but the child is not an Avibe page."""
+    cfg, registry, _ = _init_precut_home(tmp_path, monkeypatch, released_device_data)
+    other = tmp_path / 'other-program'
+    pkg = other / 'vibe'
+    pkg.mkdir(parents=True)
+    (pkg / '__init__.py').touch()
+    (pkg / 'ui_server.py').write_text(
+        'def run_ui_server(*args):\n import sys\n print("unrelated", flush=True)\n sys.stdin.readline()\n'
+    )
+    env = {k: os.environ[k] for k in ('PATH', 'SYSTEMROOT', 'TMPDIR') if k in os.environ}
+    env.update(HOME=str(other), USERPROFILE=str(other))
+    argv = runtime.ui_server_argv(sys.executable, '127.0.0.1', 5123)
+    with subprocess.Popen(argv, cwd=other, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
+        try:
+            assert child.stdout.readline().strip() == 'unrelated'
+            monkeypatch.setattr(psutil, 'pids', lambda: [os.getpid(), child.pid])
+            prep, _ = _cold_start(cfg)
+            assert prep.device_storage.state == 'ready'
+            assert _phase_record(registry)['phase'] == 'paired'
+            assert child.poll() is None
+        finally:
+            if runtime.current_process_owns_service_instance():
+                runtime.release_service_instance_lock()
+            child.stdin.close()
+            child.wait(timeout=5)
