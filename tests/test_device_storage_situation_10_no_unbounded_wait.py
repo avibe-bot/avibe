@@ -297,7 +297,8 @@ def test_s27_page_server_answers_while_device_move_is_in_flight(tmp_path, monkey
             assert service_proc.poll() is None  # Page answered while the device move was still in flight.
             assert probe_lock_holder(migration_lock_path_for(reg)) == 'held'
 
-            service_proc.stdin.close()
+            # communicate() sends EOF itself. On Python 3.12 it otherwise
+            # attempts to flush a stream the test has already closed.
             out, err = service_proc.communicate(timeout=20)
             assert service_proc.returncode == 0, err
             result = json.loads(out.strip().splitlines()[-1])
