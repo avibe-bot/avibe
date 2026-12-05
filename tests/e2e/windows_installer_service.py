@@ -143,16 +143,25 @@ def identities(service):
 def stopped(service, recorded):
     # Windows can retain the parent PID after exit. Observe the ancestry while
     # the service is alive; never attach this snapshot to a reused child PID.
-    before = {}
-    for identity, proc in owned(service).items():
+    page_pid, page_born = recorded['ui']
+    page = psutil.Process(page_pid)
+    assert page.create_time() == page_born
+    # Collect descendants independently of AVIBE_HOME; a child can sanitize its environment.
+    tracked = {}
+    for proc in page.children(recursive=True):
         try:
-            before[identity] = lineage(proc, service.avibe_home)
-        except (psutil.AccessDenied, psutil.NoSuchProcess):
+            chain = lineage(proc, service.avibe_home)
+            assert any((a['pid'], a['birth']) == recorded['ui'] for a in chain), 'Unverified page ancestry'
+            tracked[(proc.pid, proc.create_time())] = (proc, chain)
+        except psutil.NoSuchProcess:
             continue
+    assert page.is_running()
+    before = {key: chain for key, (_, chain) in tracked.items()}
     service.vibe('stop')
     time.sleep(30)
-    print('Survivors of the home after stop (not this change\'s contract):', flush=True)
-    for (pid, born), proc in sorted(owned(service).items()):
+    live = {key: proc for key, (proc, _) in tracked.items() if proc.is_running()}
+    print('Processes remaining after stop (masked lineage):', flush=True)
+    for (pid, born), proc in sorted((owned(service) | live).items()):
         if (pid, born) in recorded.values():
             continue  # Assert these independently of environ() below.
         try:
@@ -163,6 +172,8 @@ def stopped(service, recorded):
         except psutil.NoSuchProcess:
             continue
         print(json.dumps(row, ensure_ascii=True), flush=True)
+    assert not live, f'Recorded page descendants still alive: {sorted(live)}'
+    print('Survivors: none (recorded page descendants)', flush=True)
     for role, (pid, born) in recorded.items():
         try:
             still_same = psutil.Process(pid).create_time() == born

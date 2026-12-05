@@ -1939,6 +1939,40 @@ def _runtime_stop_target(pid: int, role: str, record: _RuntimePidRecord | None) 
     return process
 
 
+def _windows_page_children(page: psutil.Process) -> list[psutil.Process]:
+    """Snapshot verified parent edges while the recorded page generation is alive."""
+    protected = {os.getpid(), _read_pid_file(paths.get_runtime_pid_path()), service_lock_holder_pid()}
+    if page.pid in protected:
+        raise psutil.AccessDenied(page.pid)
+    pending = [page]
+    seen = {page.pid}
+    selected = []
+    while pending:
+        parent = pending.pop()
+        try:
+            born = parent.create_time()
+            children = parent.children()
+        except psutil.NoSuchProcess:
+            continue
+        for child in children:
+            if child.pid in protected or child.pid in seen:
+                continue  # Do not descend through the service or the caller.
+            try:
+                if not (child.create_time() > born and child.ppid() == parent.pid
+                        and child.is_running() and parent.is_running()):
+                    continue
+                # Console hosts can be shared. Let Windows retire them when the
+                # last client exits; never terminate one on its parent's behalf.
+                if child.name().casefold() == 'conhost.exe':
+                    continue
+            except psutil.NoSuchProcess:
+                continue
+            seen.add(child.pid)
+            pending.append(child)
+            selected.append(child)
+    return selected
+
+
 def _stop_runtime_pid(
     pid: int, role: str, record: _RuntimePidRecord | None, *, timeout: float = 5,
     shutdown_reason: str = "stop_pid", runtime_ids: frozenset[str] = frozenset(),
@@ -1946,7 +1980,14 @@ def _stop_runtime_pid(
     try:
         process = _runtime_stop_target(pid, role, record)
         refuse_foreign_desktop_process(pid, role, runtime_ids)
+        children = (_windows_page_children(process)
+                    if sys.platform == 'win32' and role == 'ui' and record and record.start_token is not None else ())
         stopped = stop_pid(pid, timeout=timeout, process=process, shutdown_reason=shutdown_reason)
+        if stopped:
+            for child in children:
+                # The native terminator rechecks this PID+birth after opening its handle.
+                if child.is_running() and not _terminate_process_windows(child.pid, timeout=timeout, process=child):
+                    stopped = False
     except psutil.NoSuchProcess:
         stopped = True  # The intended execution is already gone.
     except (psutil.Error, OSError):

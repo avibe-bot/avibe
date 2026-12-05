@@ -6,6 +6,8 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -79,6 +81,51 @@ def test_interrupted_publication_keeps_the_visible_record_verifiable(home, monke
         runtime._record_service_pid_reservation(456)
     record = runtime._RuntimePidRecord.read(path)
     assert (record.pid, record.start_token) == (123, "birth-123")
+
+
+@pytest.mark.parametrize('mode', ['windows', 'gone', 'service', 'posix', 'unknown-birth'])
+def test_page_stop_only_ends_snapshotted_windows_descendants(home, monkeypatch, mode):
+    # A service branch, the caller, and the console host must not be signalled.
+    # Simulate PID reuse and a new arrival precisely at the parent-stop boundary.
+    events = []
+    births = {}
+    def proc(pid, born, ppid, name='python.exe'):
+        births[pid] = born
+        return SimpleNamespace(pid=pid, create_time=lambda: born, ppid=lambda: ppid,
+                               name=lambda: name, is_running=lambda: births.get(pid) == born,
+                               children=Mock(return_value=[]))
+    root = proc(10, 10, 1)
+    node, cmd, recycled = proc(11, 11, 10), proc(12, 12, 11), proc(13, 13, 10)
+    older, caller, console = proc(14, 9, 10), proc(15, 15, 10), proc(16, 16, 10, 'conhost.exe')
+    service = proc(17, 17, 10)
+    service.children.return_value = [proc(18, 18, 17)]
+    root.children.side_effect = lambda: (events.append('snapshot') or [node, recycled, older, caller, console, service])
+    node.children.return_value = [cmd]
+    target = Mock(return_value=root, side_effect=runtime.psutil.NoSuchProcess(10) if mode == 'gone' else None)
+    monkeypatch.setattr(runtime, '_runtime_stop_target', target)
+    monkeypatch.setattr(runtime, 'sys', SimpleNamespace(platform='darwin' if mode == 'posix' else 'win32'))
+    monkeypatch.setattr(runtime, 'os', SimpleNamespace(getpid=lambda: caller.pid))
+    monkeypatch.setattr(runtime, 'service_lock_holder_pid', lambda: service.pid)
+    monkeypatch.setattr(runtime, '_read_pid_file', lambda _: service.pid)
+    monkeypatch.setattr(runtime, 'refuse_foreign_desktop_process', lambda *_: None)
+    def stop_root(pid, *, process, **kwargs):
+        assert process is root
+        events.append('stop')
+        births[recycled.pid] += 100
+        node.children.return_value = [proc(19, 19, 11)]
+        return True
+    monkeypatch.setattr(runtime, 'stop_pid', stop_root)
+    def end(pid, *, process, timeout):
+        assert process is {node.pid: node, cmd.pid: cmd}[pid]
+        events.append(pid)
+        return True
+    monkeypatch.setattr(runtime, '_terminate_process_windows', end)
+    record = SimpleNamespace(start_token=None if mode == 'unknown-birth' else '10', forget=Mock())
+    assert runtime._stop_runtime_pid(root.pid, 'service' if mode == 'service' else 'ui', record)
+    expected = ['snapshot', 'stop', 11, 12] if mode == 'windows' else [] if mode == 'gone' else ['stop']
+    assert events == expected
+    service.children.assert_not_called()
+    record.forget.assert_called_once()
 
 
 @pytest.mark.parametrize("role", ["service", "ui"])
