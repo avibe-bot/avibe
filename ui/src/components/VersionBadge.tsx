@@ -155,6 +155,16 @@ export const VersionBadge: React.FC<{
       }
       await api.mutateConfig([setConfigField(['update', 'auto_update'], enabled)]);
       setAutoUpdate(enabled);
+      setVersionInfo((previous) => previous && {
+        ...previous,
+        auto_update: enabled,
+        ...(enabled ? {} : { auto_update_status: { state: 'ok' } }),
+      });
+      setCheckedOffer((previous) => previous && {
+        ...previous,
+        auto_update: enabled,
+        ...(enabled ? {} : { auto_update_status: { state: 'ok' } }),
+      });
     } catch (e) {
       console.error('Failed to save auto-update setting:', e);
     } finally {

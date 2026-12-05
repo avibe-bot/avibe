@@ -221,6 +221,7 @@ class UpdateState:
     backend_releases_seen: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
     package_failure: PackageFailure | None = None
+    _persisted_package_failure: PackageFailure | None = field(default=None, repr=False, compare=False)
 
     def package_status(self, running_version: str) -> dict:
         failure = self.package_failure
@@ -228,15 +229,32 @@ class UpdateState:
             return failure.status()
         return {"state": "ok"}
 
+    def _sync_cleared_package_failure(self) -> None:
+        """Respect an external clear of the last persisted package_failure."""
+        if self.package_failure is None or self.package_failure != self._persisted_package_failure:
+            return
+        path = self._get_path()
+        if not path.exists():
+            return
+        try:
+            data = json.loads(read_snapshot(path, encoding="utf-8"))
+        except Exception:
+            return
+        if isinstance(data, dict) and data.get("package_failure") is None:
+            self.package_failure = None
+            self._persisted_package_failure = None
+
     @classmethod
     def load(cls) -> "UpdateState":
         path = cls._get_path()
         if not path.exists():
             return cls()
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(read_snapshot(path, encoding="utf-8"))
+            package_failure = PackageFailure.parse(data.get("package_failure"))
             return cls(
-                package_failure=PackageFailure.parse(data.get("package_failure")),
+                package_failure=package_failure,
+                _persisted_package_failure=package_failure,
                 notified_version=data.get("notified_version"),
                 notified_at=data.get("notified_at"),
                 last_check_at=data.get("last_check_at"),
@@ -255,6 +273,7 @@ class UpdateState:
     def save(self) -> None:
         """Persist update state; a failure here must never break the caller."""
         try:
+            self._sync_cleared_package_failure()
             path = self._get_path()
             data = {
                 "package_failure": vars(self.package_failure) if self.package_failure else None,
@@ -270,12 +289,34 @@ class UpdateState:
                 "backend_releases_seen": self.backend_releases_seen,
             }
             write_atomic(path, json.dumps(data, indent=2))
+            self._persisted_package_failure = self.package_failure
         except Exception as e:
             logger.warning(f"Failed to save update state: {e}")
 
     @staticmethod
     def _get_path() -> Path:
         return paths.get_state_dir() / "update_state.json"
+
+
+def clear_package_failure() -> bool:
+    """Clear any persisted automatic-update package failure/backoff state."""
+    path = UpdateState._get_path()
+    if not path.exists():
+        return False
+    try:
+        data = json.loads(read_snapshot(path, encoding="utf-8"))
+    except Exception as e:
+        logger.warning(f"Failed to read update state while clearing package failure: {e}")
+        return False
+    if not isinstance(data, dict) or data.get("package_failure") is None:
+        return False
+    data["package_failure"] = None
+    try:
+        write_atomic(path, json.dumps(data, indent=2))
+    except Exception as e:
+        logger.warning(f"Failed to clear package failure in update state: {e}")
+        return False
+    return True
 
 
 class UpdateChecker:

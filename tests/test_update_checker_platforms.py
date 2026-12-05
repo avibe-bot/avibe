@@ -1113,6 +1113,114 @@ def test_legacy_low_space_failure_keeps_pause_without_cache_hint():
         assert status["state"] == "paused" and status["cache_hint_eligible"] is False
 
 
+def test_toggling_auto_update_off_clears_package_failure_and_restarts_fresh(
+    monkeypatch, tmp_path, sqlite_schema_db_factory
+):
+    from config.v2_config import V2Config
+    from vibe import api
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    sqlite_schema_db_factory(tmp_path / "state" / "vibe.sqlite")
+    SettingsStore.reset_instance()
+
+    cfg = V2Config.default()
+    cfg.update.auto_update = True
+    cfg.update.check_interval_minutes = 1
+    cfg.update.notify_admins = False
+    cfg.save()
+
+    checker = UpdateChecker(
+        _StubController(SettingsStore.get_instance()),
+        UpdateConfig(check_interval_minutes=1, notify_admins=False, auto_update=True),
+    )
+    checker.state.last_activity_at = 1699996400.0
+    checker.state.notified_version = "3.0.4"
+    checker.state.notified_at = "2023-11-14T21:00:00Z"
+    checker.state.backend_auto_update_attempts = {"codex": {"version": "0.1.0", "count": 2}}
+    checker.state.backend_releases_seen = {"codex": {"version": "0.1.0", "at": 1699990000.0}}
+    checker.state.save()
+
+    offer = {"current": "3.0.3", "latest": "3.0.4", "has_update": True, "error": None}
+    monkeypatch.setattr(update_checker, "_fetch_pypi_version_sync", lambda: dict(offer))
+    monkeypatch.setattr(
+        update_checker,
+        "_fetch_update_notification_policy_sync",
+        lambda version: {"version": version, "policy": "default", "error": None},
+    )
+    monkeypatch.setattr(checker, "_is_idle", lambda: True)
+    monkeypatch.setattr("vibe.runtime.get_service_main_path", lambda: Path("/pkg/service_main.py"))
+    monkeypatch.setattr(update_checker, "get_running_vibe_path", lambda: "/tmp/vibe")
+
+    now = [1700000000]
+    monkeypatch.setattr(update_checker.time, "time", lambda: now[0])
+    attempts: list[str] = []
+    next_result: dict = {"ok": False, "install_failure": "install_failed"}
+
+    async def fake_perform_update(target_version, **kwargs):
+        attempts.append(target_version)
+        return dict(next_result)
+
+    monkeypatch.setattr(checker, "_perform_update", fake_perform_update)
+
+    # Drive automatic updates to paused (3 failures).
+    for delay in (7200, 14400):
+        asyncio.run(checker._do_check())
+        now[0] += delay
+    asyncio.run(checker._do_check())
+    assert attempts == ["3.0.4"] * 3
+    paused_before = update_checker.UpdateState.load().package_status("3.0.3")
+    assert paused_before["state"] == "paused" and paused_before["count"] == 3 and paused_before["next_attempt_at"] is None
+
+    # An unrelated settings save while auto_update stays ON must not clear the stored failure.
+    api.save_config({"language": "zh"})
+    assert update_checker.UpdateState.load().package_status("3.0.3") == paused_before
+
+    # Turning auto_update ON -> OFF clears package_failure while leaving all other update state intact.
+    api.save_config({"update": {"auto_update": False}})
+    loaded_after_off = update_checker.UpdateState.load()
+    assert loaded_after_off.package_failure is None
+    assert loaded_after_off.package_status("3.0.3") == {"state": "ok"}
+    assert loaded_after_off.notified_version == "3.0.4"
+    assert loaded_after_off.notified_at == "2023-11-14T21:00:00Z"
+    assert loaded_after_off.backend_auto_update_attempts == {"codex": {"version": "0.1.0", "count": 2}}
+    assert loaded_after_off.backend_releases_seen == {"codex": {"version": "0.1.0", "at": 1699990000.0}}
+
+    # Activity recorded by the live UpdateChecker process must not resurrect the cleared failure.
+    checker.record_activity()
+    assert checker.state.package_failure is None
+    assert update_checker.UpdateState.load().package_failure is None
+
+    # Turning auto_update OFF -> ON keeps it cleared and lets automatic updates start fresh at count 1.
+    api.save_config({"update": {"auto_update": True}})
+    assert update_checker.UpdateState.load().package_failure is None
+    asyncio.run(checker._do_check())
+    assert attempts == ["3.0.4"] * 4
+    restarted = update_checker.UpdateState.load().package_status("3.0.3")
+    assert restarted["state"] == "retrying" and restarted["count"] == 1 and restarted["next_attempt_at"] == now[0] + 7200
+
+    # Turning auto_update ON -> OFF also clears in-progress backoff (count < 3, non-null next_attempt_at).
+    api.save_config({"update": {"auto_update": False}})
+    assert update_checker.UpdateState.load().package_failure is None
+
+    # Saving while auto_update remains OFF (off -> off) does not touch package_failure.
+    synthetic_failure = update_checker.PackageFailure("3.0.4", 2, "install_failed", now[0] + 14400)
+    checker.state.package_failure = synthetic_failure
+    checker.state.save()
+    api.save_config({"update": {"auto_update": False}})
+    assert update_checker.UpdateState.load().package_failure == synthetic_failure
+
+    # Explicit update and newer offer still behave as in #4911.
+    api.save_config({"update": {"auto_update": True}})
+    offer["latest"] = "3.0.5"
+    asyncio.run(checker._do_check())
+    assert attempts[-1] == "3.0.5" and update_checker.UpdateState.load().package_failure.count == 1
+    monkeypatch.setattr("vibe.api.do_upgrade", lambda auto_restart=True, target_version=None: {"ok": True, "message": "ok", "restarting": True})
+    monkeypatch.setattr(checker, "_perform_update", update_checker.UpdateChecker._perform_update.__get__(checker, UpdateChecker))
+    explicit_result = asyncio.run(checker._perform_update("3.0.5"))
+    assert explicit_result["ok"] is True
+    assert update_checker.UpdateState.load().package_failure is None
+
+
 def test_update_check_error_preserves_blocked_auto_update(monkeypatch, tmp_path, sqlite_schema_db_factory):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     sqlite_schema_db_factory(tmp_path / "state" / "vibe.sqlite")

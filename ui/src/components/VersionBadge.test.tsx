@@ -1786,4 +1786,41 @@ describe('Windows pip self-update block contract', () => {
     expect(await screen.findByText(i18n.t('update.failure.install.title'))).toBeTruthy();
     expect(screen.getByRole('button', { name: i18n.t('update.action.retry') })).toBeTruthy();
   });
+
+  it('hides the paused automatic-update note when toggled off and keeps it cleared when toggled back on', async () => {
+    api.getVersion.mockResolvedValueOnce({
+      current: '3.2.12',
+      latest: '3.2.13',
+      has_update: true,
+      error: null,
+      prereleases: false,
+      auto_update: true,
+      host_actions: ['check', 'prereleases', 'auto_update', 'install'],
+      build: { kind: 'package' },
+      install: null,
+      auto_update_status: {
+        state: 'paused',
+        target_version: '3.2.13',
+        count: 3,
+        reason: 'install_failed',
+        next_attempt_at: null,
+      },
+    });
+    api.getConfig.mockResolvedValueOnce({ update: { auto_update: true, prereleases: false } });
+    render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+
+    fireEvent.click(await screen.findByTitle('v3.2.12'));
+    expect(await screen.findByText(i18n.t('update.status.autoUpdatePaused'))).toBeTruthy();
+
+    const toggle = screen.getByRole('switch', { name: i18n.t('update.setting.autoUpdate') });
+    fireEvent.click(toggle);
+    await vi.waitFor(() => expect(screen.queryByText(i18n.t('update.status.autoUpdatePaused'))).toBeNull());
+    expect(screen.getByText(i18n.t('update.status.available'))).toBeTruthy();
+
+    // Turning auto-update back on in the same open panel keeps the cleared pause hidden.
+    fireEvent.click(screen.getByRole('switch', { name: i18n.t('update.setting.autoUpdate') }));
+    await vi.waitFor(() => expect(screen.getByRole('switch', { name: i18n.t('update.setting.autoUpdate') }).getAttribute('aria-checked')).toBe('true'));
+    expect(screen.queryByText(i18n.t('update.status.autoUpdatePaused'))).toBeNull();
+    expect(screen.getByText(i18n.t('update.status.available'))).toBeTruthy();
+  });
 });

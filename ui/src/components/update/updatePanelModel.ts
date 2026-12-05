@@ -310,8 +310,10 @@ export function modelFromRuntime(info: VersionInfo, {
         : null),
   );
   const autoUpdateStatus = info.auto_update_status;
+  const autoUpdateEnabled = autoUpdate ?? info.auto_update;
   const autoUpdatePaused = Boolean(
-    info.has_update
+    autoUpdateEnabled === true
+    && info.has_update
     && latest
     && autoUpdateStatus?.state === 'paused'
     && (!autoUpdateStatus.target_version?.trim()

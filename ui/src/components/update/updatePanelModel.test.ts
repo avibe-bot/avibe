@@ -219,7 +219,7 @@ describe("a standalone Runtime's own report of an install", () => {
     expect(selfUpdateBlockFromUpgradeResult({ ok: false, code: 'no_update', message: 'Already up to date.' })).toBeNull();
   });
 
-  it('maps auto_update_status paused for the offered version and clears it for other states, versions, or active flows', () => {
+  it('maps auto_update_status paused only while auto-update is on, and clears it for other states, versions, or active flows', () => {
     const paused = {
       state: 'paused' as const,
       target_version: '3.2.8-rc.4',
@@ -231,9 +231,21 @@ describe("a standalone Runtime's own report of an install", () => {
       path: '/var/lib/avibe',
       cache_hint_eligible: true,
     };
+    const idleOn = { ...idle, autoUpdate: true };
     // Matches the offered version across PEP 440 / SemVer normalization and exposes no space fields on the status.
-    expect(modelFromRuntime({ ...runtime(null), auto_update_status: paused }, idle).status)
+    expect(modelFromRuntime({ ...runtime(null), auto_update_status: paused }, idleOn).status)
       .toEqual({ kind: 'auto-update-paused', version: '3.2.8rc4' });
+
+    // Toggle OFF hides paused even if the snapshot still reports paused and auto_update: true.
+    expect(modelFromRuntime({ ...runtime(null), auto_update: true, auto_update_status: paused }, { ...idle, autoUpdate: false }).status)
+      .toEqual({ kind: 'available', version: '3.2.8rc4' });
+    // Non-manager view (autoUpdate: null) follows the snapshot's auto_update flag and hides when false or absent.
+    expect(modelFromRuntime({ ...runtime(null), auto_update: true, auto_update_status: paused }, idle).status)
+      .toEqual({ kind: 'auto-update-paused', version: '3.2.8rc4' });
+    expect(modelFromRuntime({ ...runtime(null), auto_update: false, auto_update_status: paused }, idle).status)
+      .toEqual({ kind: 'available', version: '3.2.8rc4' });
+    expect(modelFromRuntime({ ...runtime(null), auto_update_status: paused }, idle).status)
+      .toEqual({ kind: 'available', version: '3.2.8rc4' });
 
     // Non-paused states and missing status stay on the ordinary available offer.
     for (const auto_update_status of [
@@ -243,26 +255,26 @@ describe("a standalone Runtime's own report of an install", () => {
       { state: 'retrying' as const, target_version: '3.2.8rc4', count: 1, reason: 'install_failed', next_attempt_at: 1800000000 },
       { state: 'blocked_by_free_space' as const, target_version: '3.2.8rc4', count: 2, reason: 'insufficient_free_space', next_attempt_at: 1800000000, required_bytes: 1000, available_bytes: 100, path: '/tmp' },
     ]) {
-      expect(modelFromRuntime({ ...runtime(null), auto_update_status }, idle).status)
+      expect(modelFromRuntime({ ...runtime(null), auto_update_status }, idleOn).status)
         .toEqual({ kind: 'available', version: '3.2.8rc4' });
     }
 
     // A newer offered release clears the paused state even before the background checker rewrites state.
-    expect(modelFromRuntime({ ...runtime(null), latest: '3.2.9', auto_update_status: paused }, idle).status)
+    expect(modelFromRuntime({ ...runtime(null), latest: '3.2.9', auto_update_status: paused }, idleOn).status)
       .toEqual({ kind: 'available', version: '3.2.9' });
 
     // Already up to date hides paused.
     expect(modelFromRuntime(
       { current: '3.2.8rc4', latest: '3.2.8rc4', has_update: false, error: null, install: null, auto_update_status: paused },
-      idle,
+      idleOn,
     ).status).toEqual({ kind: 'current', awaitingStable: false });
 
     // Active installs, checks, and higher-priority outcomes supersede paused.
-    expect(modelFromRuntime({ ...runtime(null), auto_update_status: paused }, { ...idle, installing: true }).status)
+    expect(modelFromRuntime({ ...runtime(null), auto_update_status: paused }, { ...idleOn, installing: true }).status)
       .toEqual({ kind: 'installing' });
-    expect(modelFromRuntime({ ...runtime(null), auto_update_status: paused }, { ...idle, checking: true }).status)
+    expect(modelFromRuntime({ ...runtime(null), auto_update_status: paused }, { ...idleOn, checking: true }).status)
       .toEqual({ kind: 'checking' });
-    expect(modelFromRuntime({ ...runtime(null), auto_update_status: paused }, { ...idle, result: { ok: false, target: '3.2.8rc4' } }).status)
+    expect(modelFromRuntime({ ...runtime(null), auto_update_status: paused }, { ...idleOn, result: { ok: false, target: '3.2.8rc4' } }).status)
       .toEqual({ kind: 'update-failed', reason: 'install', retry: true });
   });
 });
