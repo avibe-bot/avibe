@@ -316,6 +316,7 @@ def test_restore_revokes_all_prior_expiry_and_preserves_displaced_writes(restore
 
 @pytest.mark.parametrize(('side', 'reason'), [
     ('incoming', 'unknown-revision'), ('incoming', 'partial-cut-evidence'), ('live', 'partial-cut-evidence'),
+    ('incoming', 'receipt-only'), ('live', 'receipt-only'),
 ])
 def test_restore_phase_refusal_holds_expiry_without_promoting(restore_state_dir, side, reason):
     from contextlib import closing
@@ -327,6 +328,10 @@ def test_restore_phase_refusal_holds_expiry_without_promoting(restore_state_dir,
     with closing(sqlite3.connect(db if side == "live" else source)) as conn:
         if reason == "unknown-revision":
             conn.execute("UPDATE alembic_version SET version_num='unknown'")
+        elif reason == 'receipt-only':
+            from storage.device_cutover import PHASE_KEY
+            conn.execute('CREATE TABLE state_meta(key TEXT PRIMARY KEY, value_json TEXT)')
+            conn.execute('INSERT INTO state_meta VALUES (?, ?)', (PHASE_KEY, '{}'))
         else:
             conn.execute("CREATE TABLE device_sealed_system_schedule_attempts (id INTEGER)")
         conn.commit()

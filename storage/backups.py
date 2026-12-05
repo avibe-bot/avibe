@@ -1694,12 +1694,26 @@ def _check_restore_boundaries(staged: Path, registry: Path) -> None:
     staged_refusal = ("This backup cannot be restored: Avibe cannot confirm that it is a database from before "
                       "its device update. No database was replaced. Keep the backup and choose one made before "
                       "that update.")
+    def has_cut_evidence(db):
+        tables = {row[0] for row in db.execute('SELECT name FROM sqlite_schema')}
+        return (any(PREFIX + t in tables for t in MAIN_TABLES) or
+                ('alembic_version' in tables and any(row[0] in _descendants(graph, boundary)
+                    for row in db.execute('SELECT version_num FROM alembic_version'))) or
+                ('state_meta' in tables and db.execute('SELECT 1 FROM state_meta WHERE key=?', (PHASE_KEY,)).fetchone()) or
+                (read_compatibility_epoch(db) or 0) >= epoch)
+
+    # Ordinary open preflight admits incomplete device storage. A restore must
+    # independently establish that the image being installed predates the cut.
     try:
         decision = preflight_database(staged, cfg=cfg, read_only=True)
-    except IncompatibleDatabaseRevisionError as exc:
+        if epoch is not None:
+            with closing(sqlite3.connect(staged.as_uri() + '?mode=ro', uri=True)) as db:
+                db.execute('BEGIN')
+                if has_cut_evidence(db):
+                    raise IncompatibleDatabaseRevisionError(staged_refusal)
+    except (IncompatibleDatabaseRevisionError, sqlite3.DatabaseError, CompatibilityEpochError) as exc:
         raise IncompatibleDatabaseRevisionError(staged_refusal) from exc
     # The first backup of a pre-Alembic home can predate both protocols.
-    # Preflight already rejected sealed names or a cut receipt on that snapshot.
     unstamped = not decision.stored_revisions and decision.compatibility_epoch is None
     single_stamp = len(decision.stored_revisions) == 1 and '' not in decision.stored_revisions
     if (decision.compatible_open or not (unstamped or single_stamp)
@@ -1715,12 +1729,7 @@ def _check_restore_boundaries(staged: Path, registry: Path) -> None:
     try:
         with closing(sqlite3.connect(registry.as_uri() + '?mode=ro', uri=True)) as db:
             db.execute('BEGIN')
-            tables = {row[0] for row in db.execute('SELECT name FROM sqlite_schema')}
-            if (any(PREFIX + t in tables for t in MAIN_TABLES) or ('alembic_version' in tables and any(
-                row[0] in _descendants(graph, boundary) for row in db.execute('SELECT version_num FROM alembic_version')
-            )) or ('state_meta' in tables and db.execute('SELECT 1 FROM state_meta WHERE key=?', (PHASE_KEY,)).fetchone())):
-                raise IncompatibleDatabaseRevisionError(refusal)
-            if (read_compatibility_epoch(db) or 0) >= epoch:
+            if has_cut_evidence(db):
                 raise IncompatibleDatabaseRevisionError(refusal)
     except (sqlite3.DatabaseError, CompatibilityEpochError):
         pass  # An unreadable main alone is not affirmative cut evidence.
