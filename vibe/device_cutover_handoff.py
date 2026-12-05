@@ -152,8 +152,9 @@ def alembic_guard(url):
 
 
 @contextmanager
-def _move_scope(main, parent, deadline):
-    binding = admission.RegistryBinding(main)
+def _move_scope(main, parent, deadline, *, binding=None):
+    if binding is None:
+        binding = admission.RegistryBinding(main)
     holder = (os.getpid(), threading.current_thread())
     guard = admission.CutoverAdmissionGuard(parent, deadline, holder, admission._location(), binding)
     token = admission._completed_handoff.set(guard)
@@ -166,8 +167,24 @@ def _move_scope(main, parent, deadline):
             db.close()
 
 
-def _meta(main, key, value):
-    with closing(sqlite3.connect(main.as_uri() + '?mode=rw', uri=True, timeout=0)) as db, db:
+@contextmanager
+def _marker_writer(binding, deadline):
+    """Change metadata only on the registry selected for this worker's attempt."""
+    from storage.device_detach import owned_parent
+
+    with MigrationFileLock(migration_lock_path_for(binding.path), timeout_seconds=0):
+        _parent(deadline)
+        owned_parent(paths.get_state_dir(), binding.original)
+        with closing(binding.open_writer(sqlite3.connect, timeout=0)) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            binding.check()
+            yield db
+            binding.check()
+            _parent(deadline)
+
+
+def _meta(binding, deadline, key, value):
+    with _marker_writer(binding, deadline) as db:
         db.execute("INSERT INTO state_meta(key,value_json,updated_at) VALUES(?,?,CURRENT_TIMESTAMP) "
                    "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
                    (key, json.dumps(value, separators=(',', ':'))))
@@ -184,7 +201,7 @@ def _parent(deadline):
     return pid, record['start_token']
 
 
-def _attempt(main, deadline, missing_main, script_location=None):
+def _attempt(main, deadline, missing_main, script_location=None, *, binding=None):
     from storage import device_cutover as cut, device_empty_move as empty
     from storage.device_detach import DetachUnavailable, owned_parent
     from storage.device_pool_erase import CLEANUP_ONLY, INTENT
@@ -193,6 +210,9 @@ def _attempt(main, deadline, missing_main, script_location=None):
     from storage.device_move_space import move_has_space
 
     parent = _parent(deadline)
+    if binding is None:
+        binding = admission.RegistryBinding(main)
+    binding.check()
     try:
         owned_parent(paths.get_state_dir(), main)
     except DetachUnavailable:
@@ -227,12 +247,12 @@ def _attempt(main, deadline, missing_main, script_location=None):
             print('census', flush=True)
             if sys.stdin.readline(16) != 'clear\n':
                 return WAITING if empty.has_device_data(main) else QUIET
-            with _move_scope(main, parent, deadline) as guard:
+            with _move_scope(main, parent, deadline, binding=binding) as guard:
                 if new_registry:
                     guard.require_live()
                     if not empty.both_siblings_absent(main):
                         raise admission.CutoverNotReady('No registry for existing private storage')
-                    with closing(sqlite3.connect(main.as_uri() + '?mode=rw', uri=True, timeout=0)) as db, db:
+                    with _marker_writer(binding, deadline) as db:
                         db.execute("DELETE FROM state_meta WHERE key='device.storage.new-registry.v1'")
                 if not (record.get('empty_move') and empty.resume_empty(main, script_location=script_location)):
                     cut.verify_sealed_source(guard=guard)
@@ -241,7 +261,7 @@ def _attempt(main, deadline, missing_main, script_location=None):
                 if not cut.completed_start_private_available(db, verified=verified):
                     raise admission.CutoverNotReady('Private generation unavailable')
         if verified and verified[0] != cached:
-            _meta(main, BASELINE_KEY, verified[0])
+            _meta(binding, deadline, BASELINE_KEY, verified[0])
         try:
             stage_paired_start(proof=verified[0] if verified else None)
         except sqlite3.OperationalError as exc:
@@ -251,7 +271,7 @@ def _attempt(main, deadline, missing_main, script_location=None):
                 raise admission.CutoverNotReady('Stored device schema is incomplete') from exc
             raise
         if restage:
-            with closing(sqlite3.connect(main.as_uri() + '?mode=rw', uri=True, timeout=0)) as reg, reg:
+            with _marker_writer(binding, deadline) as reg:
                 reg.execute('DELETE FROM state_meta WHERE key=?', (RESTAGE_KEY,))
     return READY
 
@@ -261,9 +281,11 @@ def _worker():
 
     main = paths.get_sqlite_state_path().absolute()
     result = WAITING
+    binding = None
     try:
         deadline = float(sys.argv[1])
-        result = _attempt(main, deadline, sys.argv[2] == '1', sys.argv[3])
+        binding = admission.RegistryBinding(main)
+        result = _attempt(main, deadline, sys.argv[2] == '1', sys.argv[3], binding=binding)
     except (admission.CutoverBusy, MigrationLockTimeout, OSError):
         pass
     except (admission.CutoverNotReady, InvalidLegacyData, ValueError, KeyError, TypeError, sqlite3.DatabaseError) as exc:
@@ -273,8 +295,8 @@ def _worker():
         if not isinstance(exc, sqlite3.Error) or code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
             result = UNUSABLE
             try:
-                _parent(deadline)
-                _meta(main, UNUSABLE_KEY, True)
+                if binding is not None:
+                    _meta(binding, deadline, UNUSABLE_KEY, True)
             except Exception:
                 pass
     except Exception:
