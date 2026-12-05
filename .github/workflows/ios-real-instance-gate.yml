@@ -483,15 +483,19 @@ jobs:
           PROCESS = "AvibeHealthSeedHelper"
           UNSAFE = re.compile(r"[^A-Za-z0-9_.:+<>$ -]")
 
+          ADDRESS = re.compile(r"0[xX][0-9a-fA-F]{5,}")
+
           def clean(value):
               text = str(value)
-              # Anything that looks like a path is dropped whole, not just stripped of its slashes.
+              # Anything that looks like a path is dropped whole (printed as "-"), not just stripped of its slashes.
               if "/" in text or "\\" in text:
-                  return "?"
+                  return "-"
+              # A long hex number is an address (ASLR) and never printed.
+              text = ADDRESS.sub("0x-", text)
               return UNSAFE.sub("", text.replace(",", " "))[:160]
 
           def out(line):
-              print("[crash-report] " + UNSAFE.sub("", line)[:160])
+              print("[crash-report] " + UNSAFE.sub("", ADDRESS.sub("0x-", line))[:160])
 
           root = Path(os.environ.get("CRASH_REPORT_DIR") or Path.home() / "Library/Logs/DiagnosticReports")
           try:
@@ -500,17 +504,22 @@ jobs:
               window = 3600
           now = time.time()
           reports = []
-          if root.is_dir():
-              for path in root.glob(PROCESS + "*.ips"):
-                  try:
-                      if now - path.stat().st_mtime <= window:
-                          reports.append(path)
-                  except OSError:
-                      continue
+          try:
+              if root.is_dir():
+                  for path in root.glob(PROCESS + "*.ips"):
+                      try:
+                          modified = path.stat().st_mtime
+                      except OSError:
+                          continue
+                      if now - modified <= window:
+                          reports.append((modified, str(path)))
+          except OSError:
+              out("unreadable")
+              raise SystemExit(0)
           if not reports:
               out("none")
               raise SystemExit(0)
-          newest = max(reports, key=lambda path: path.stat().st_mtime)
+          newest = Path(max(reports)[1])
 
           try:
               text = newest.read_text(encoding="utf-8", errors="replace")
@@ -524,9 +533,9 @@ jobs:
               exception = body.get("exception") or {}
               termination = body.get("termination") or {}
               out("process " + PROCESS)
-              out("exception type=%s signal=%s" % (clean(exception.get("type", "?")), clean(exception.get("signal", "?"))))
-              out("exception codes=%s" % clean(exception.get("codes", "?")))
-              out("termination namespace=%s indicator=%s" % (clean(termination.get("namespace", "?")), clean(termination.get("indicator", "?"))))
+              out("exception type: %s signal: %s" % (clean(exception.get("type", "-")), clean(exception.get("signal", "-"))))
+              out("exception codes: %s" % clean(exception.get("codes", "-")))
+              out("termination namespace: %s indicator: %s" % (clean(termination.get("namespace", "-")), clean(termination.get("indicator", "-"))))
               threads = body.get("threads") or []
               images = body.get("usedImages") or []
               index = body.get("faultingThread")
@@ -535,8 +544,8 @@ jobs:
               frames = (threads[index].get("frames") or []) if index is not None else []
               for number, frame in enumerate(frames[:12]):
                   image_index = frame.get("imageIndex")
-                  image = images[image_index].get("name", "?") if isinstance(image_index, int) and 0 <= image_index < len(images) else "?"
-                  out("frame %d %s+%s" % (number, clean(image), clean(frame.get("symbol", "?"))))
+                  image = images[image_index].get("name", "-") if isinstance(image_index, int) and 0 <= image_index < len(images) else "-"
+                  out("frame %d %s+%s" % (number, clean(image), clean(frame.get("symbol", "-"))))
           except SystemExit:
               raise
           except Exception:

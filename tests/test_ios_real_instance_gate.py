@@ -687,7 +687,7 @@ def test_crash_report_step_prints_only_the_closed_charset(tmp_path):
         "procName": "AvibeHealthSeedHelper",
         "procPath": "/Users/runner/secret-name/Library/Developer/CoreSimulator/AvibeHealthSeedHelper",
         "userID": 501,
-        "exception": {"type": "EXC_BAD_ACCESS", "signal": "SIGSEGV", "codes": "0x0000000000000001, 0x0000000000000000"},
+        "exception": {"type": "EXC_BAD_ACCESS", "signal": "SIGSEGV", "codes": "0x1, 0x00007ff8a1b2c3d4"},
         "termination": {"namespace": "SIGNAL", "indicator": "Segmentation fault: 11", "reasons": ["/Users/runner/x"]},
         "faultingThread": 1,
         "usedImages": [
@@ -712,7 +712,10 @@ def test_crash_report_step_prints_only_the_closed_charset(tmp_path):
     joined = "\n".join(lines)
     for forbidden in ("/", "secret-name", "runner", "4096", "501", "[", "]", ","):
         assert forbidden not in joined.replace("[crash-report]", ""), forbidden
-    assert "EXC_BAD_ACCESS" in joined and "SIGSEGV" in joined
+    assert "exception type: EXC_BAD_ACCESS signal: SIGSEGV" in joined
+    # A faulting address (ASLR) in the codes or a symbol is never printed: no long hex number at all.
+    assert not re.search(r"(?i)0x[0-9a-f]{5,}", joined) and not re.search(r"(?i)\b[0-9a-f]{8,}\b", joined)
+    assert re.search(r"exception codes: 0x1\s+0x-", joined)
 
 
 def test_crash_report_step_says_none_or_unreadable_without_raw_text(tmp_path):
