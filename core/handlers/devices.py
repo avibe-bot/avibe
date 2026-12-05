@@ -142,7 +142,7 @@ def require_ready_storage(ctx, command):
                 schedule._session(reg, ctx.session_id, ctx.authority, edit=True)
             if command in {'health', 'request'}:
                 health._session(reg, ctx)
-            instance, binding, _ = _scope(V2Config.load(persist_migrations=False))
+            instance, binding, _ = _scope(V2Config.load())
             if registry.device_registry.binding_retired(reg, binding) or (
                     ctx.authority.is_remote and ctx.authority.instance_id != instance):
                 return

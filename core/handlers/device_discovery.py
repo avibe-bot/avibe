@@ -88,7 +88,10 @@ def list_devices(ctx):
     from vibe.device_storage_state import current_state
     storage = current_state()
     if storage.state != 'ready':
-        return {'devices': [_host()], 'device_storage': {**storage.localized('en'), 'quiet': storage.quiet}}
+        answer = storage.localized('en')
+        if storage.quiet:
+            answer['quiet'] = True
+        return {'devices': [_host()], 'device_storage': answer}
     if active:
         with service._release(ctx=ctx, registry_only=True) as (db, _, owner, now, _):
             from storage import device_health_source as sources
