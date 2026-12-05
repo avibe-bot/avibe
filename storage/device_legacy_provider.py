@@ -12,11 +12,30 @@ def serving_resolver(opener=None):
     return opener
 
 
+def serving_layout(registry):
+    """Optional device evidence on an already-admitted main transaction, not main availability."""
+    from storage.device_cutover import CutoverNotReady, _registry_transaction, verified_predecessor
+    from vibe.device_storage_state import RESTAGE_KEY, UNUSABLE_KEY
+    from storage.device_pool_erase import CLEANUP_ONLY, INTENT
+
+    db = _registry_transaction(registry)
+    if db.execute('SELECT 1 FROM state_meta WHERE key IN (?,?,?,?) LIMIT 1',
+                  (RESTAGE_KEY, UNUSABLE_KEY, INTENT, CLEANUP_ONLY)).fetchone():
+        return 'unavailable'
+    try:
+        return 'predecessor' if verified_predecessor(registry) else 'paired'
+    except CutoverNotReady:
+        return 'unavailable'
+
+
 def _serving_source(registry):
-    from storage.device_cutover import open_paired_source, verified_predecessor
-    if verified_predecessor(registry):
+    from storage.device_cutover import CutoverNotReady, open_paired_source
+    if serving_layout(registry) != 'paired':
         raise MobileError('device_channel_not_ready', 503)
-    return open_paired_source(registry)
+    try:
+        return open_paired_source(registry)
+    except CutoverNotReady:
+        raise MobileError('device_channel_not_ready', 503) from None
 
 
 def predecessor_health_absent(registry):

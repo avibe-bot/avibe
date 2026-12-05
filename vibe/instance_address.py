@@ -1103,7 +1103,8 @@ def _health_connected() -> bool | None:
         import sqlite3
         from core.mobile_health_contract import MobileError
         from storage.db import get_cached_sqlite_engine
-        from storage.device_cutover import CutoverNotReady, verified_predecessor
+        from storage.device_cutover import CutoverNotReady
+        from storage.device_legacy_provider import serving_layout
         from storage.models import device_health_links as links
         from sqlalchemy import select
         from vibe.remote_access import device_binding
@@ -1111,12 +1112,14 @@ def _health_connected() -> bool | None:
         binding = device_binding(_load_config())
         with get_cached_sqlite_engine().connect() as reg:
             reg.exec_driver_sql('BEGIN')
-            deferred = verified_predecessor(reg)
+            layout = serving_layout(reg)
             if reg.scalar(select(links.c.mobile_id).where(links.c.binding == binding,
                           links.c.linked_at.is_not(None), links.c.code_hash.is_(None),
                           links.c.cleanup_pending.is_(None)).limit(1)) is not None:
                 return True
-            if deferred:
+            if layout == 'unavailable':
+                return None  # Main sign-in evidence above is still usable; private history is unknown.
+            if layout == 'predecessor':
                 from storage.device_legacy_provider import predecessor_health_absent
                 return False if predecessor_health_absent(reg) else None
             try:
@@ -2038,11 +2041,10 @@ def _health_store() -> Any:
     opener = serving_resolver()
     if opener is not None:
         from storage.db import get_cached_sqlite_engine
-        from storage.device_cutover import verified_predecessor
-        from storage.device_legacy_provider import predecessor_health_absent
+        from storage.device_legacy_provider import predecessor_health_absent, serving_layout
         with get_cached_sqlite_engine().connect() as reg:
             reg.exec_driver_sql('BEGIN')
-            if verified_predecessor(reg) and predecessor_health_absent(reg):
+            if serving_layout(reg) == 'predecessor' and predecessor_health_absent(reg):
                 return None  # No enrollment to revoke; otherwise preserve the journal on refusal.
             return opener(reg).existing_store()
     if not mobile_store_path().exists():

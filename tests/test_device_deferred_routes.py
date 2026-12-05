@@ -1,6 +1,11 @@
-"""Serving on the actual last released registry while the service defers its move."""
-import sqlite3
+"""Serving while device storage is unstaged: non-device routes respond, private storage stays closed."""
+from contextlib import closing
+import json
+import os
 from pathlib import Path
+import sqlite3
+import subprocess
+import sys
 from urllib.parse import unquote
 
 import pytest
@@ -8,10 +13,52 @@ import pytest
 from config import paths
 from config.v2_config import V2Config
 from core import device_channel_release
+from storage import device_cutover as cut
 from tests.test_device_legacy_cut import released_home
-from tests.test_instance_address import LOCAL, NEW, address, binding, run  # noqa: F401
+from tests.test_instance_address import LOCAL, NEW, OLD, address, binding, run  # noqa: F401
 from tests.ui_server_test_helpers import csrf_headers
-from vibe import binding_reset, device_cutover_handoff as handoff, device_update_hold, remote_access, runtime, ui_server
+from vibe import binding_admission, binding_reset, device_cutover_handoff as handoff, remote_access, runtime, ui_server
+
+_PRIOR_UI_SCRIPT = """from vibe.ui_server import run_ui_server
+import sys
+print('ready', flush=True)
+sys.stdin.readline()
+sys.exit(0)
+run_ui_server('127.0.0.1', 0)
+"""
+
+
+def _spawn_earlier_ui(root: Path, home: Path, tmp_path: Path) -> subprocess.Popen[str]:
+    env = {key: os.environ[key] for key in ('HOME', 'PATH', 'SYSTEMROOT', 'TMPDIR') if key in os.environ}
+    env['AVIBE_HOME'] = str(home)
+    env['PYTHONPATH'] = str(root)
+    proc = subprocess.Popen(
+        [sys.executable, '-B', '-c', _PRIOR_UI_SCRIPT],
+        cwd=tmp_path,
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout.readline().strip() == 'ready'
+    except BaseException:
+        _stop_child(proc)
+        raise
+    return proc
+
+
+def _stop_child(proc: subprocess.Popen[str]) -> None:
+    if proc.stdin is not None and not proc.stdin.closed:
+        proc.stdin.close()
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+    if proc.stdout is not None and not proc.stdout.closed:
+        proc.stdout.close()
 
 
 @pytest.mark.no_sqlite_template
@@ -19,8 +66,7 @@ from vibe import binding_reset, device_cutover_handoff as handoff, device_update
                                              ('pair', 'unbind'), ('no-file', 'both')])
 def test_deferred_routes(tmp_path, monkeypatch, request, phase, action):
     import main
-    from tests.fake_pid_helpers import fake_pid
-    from vibe import binding_unbind, direct_certificates, instance_address
+    from vibe import api, binding_unbind, direct_certificates, instance_address
     from core.mobile_health_contract import MobileError
     from tests.fixtures.device_fresh_paired import started_pair
 
@@ -32,6 +78,7 @@ def test_deferred_routes(tmp_path, monkeypatch, request, phase, action):
     cfg = V2Config.load()
     cfg.remote_access.vibe_cloud.backend_url = 'https://avibe.bot'
     cfg.save()
+    monkeypatch.setattr(api, 'get_latest_version_info', lambda *a, **kw: {'latest': None, 'has_update': False})
     monkeypatch.setattr(ui_server, '_desktop_computer_use_supported', lambda: False)
     monkeypatch.setattr(remote_access, 'stop', lambda *_: {'ok': True})
     monkeypatch.setattr(remote_access, '_stop_direct_lifecycle_before_pairing_discard', lambda *_: None)
@@ -42,22 +89,28 @@ def test_deferred_routes(tmp_path, monkeypatch, request, phase, action):
     expected = {'pair': (True, True), 'pending-connect': (None, True), 'no-file': (False, False)}[phase]
     assert (instance_address._health_connected(), instance_address._health_held()) == expected
     assert device_channel_release.SHIPS_V1
-    visible = handoff.processes.Generation(fake_pid(), '1234.5', 'service')
-    with monkeypatch.context() as census:
-        census.setattr(handoff.processes, 'discover', lambda **_: {visible})
-        census.setattr(handoff, '_role_pids', lambda: {'ui': None, 'service': None})
-        census.setattr(handoff, '_DRAIN_SECONDS', 0)
+    if phase != 'no-file':
+        root = Path(main.__file__).resolve().parent
+        contender = _spawn_earlier_ui(root, paths.get_vibe_remote_dir(), tmp_path)
         try:
-            if phase != 'no-file':
+            with monkeypatch.context() as census:
+                census.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid(), contender.pid])
                 with main._shipping_preparation() as prepare:
                     prepare(cfg)
+            assert prepare.device_storage.state == 'waiting'
+            assert not getattr(prepare, 'device_staged_generation', None)
         finally:
+            _stop_child(contender)
             if runtime.current_process_owns_service_instance():
                 runtime.release_service_instance_lock()
     with monkeypatch.context() as serving:
-        assert handoff.cut_state() == 'predecessor'
-        assert bool(device_update_hold.update_hold()) == (phase == 'pair')
-        assert handoff._status_path().exists() == (phase == 'pair')
+        with closing(sqlite3.connect(registry.as_uri() + '?mode=ro', uri=True)) as db:
+            db.execute('BEGIN')
+            if phase == 'no-file':
+                assert cut.verified_predecessor(db)
+            else:
+                row = db.execute('SELECT value_json FROM state_meta WHERE key=?', (cut.PHASE_KEY,)).fetchone()
+                assert row and json.loads(row[0])['phase'] == 'uninspected'
         attempted = []
         connect = sqlite3.connect
 
@@ -79,10 +132,15 @@ def test_deferred_routes(tmp_path, monkeypatch, request, phase, action):
             assert res.status_code == status, (path, res.status_code, res.text[:300])
             return res.get_json()
 
+        version = call('/api/version')
+        assert version['device_channel'] == 0 and 'update_hold' not in version
+        call('/api/session')
+        call('/api/settings')
         info = call('/api/instance-address')
         assert (info['health']['connected'], info['health']['held']) == expected
         catalog = call('/api/devices')
         assert any(row['id'] == 'host' for row in catalog['mine'])
+        assert catalog['device_storage']['state'] == 'waiting'
         call('/api/devices/activity')
         from vibe import ui_device_channel_routes as routes
         for path in (routes.REDEEM_PATH, routes.CLAIM_PATH, routes.DAYS_PATH):
@@ -96,16 +154,23 @@ def test_deferred_routes(tmp_path, monkeypatch, request, phase, action):
         from storage.db import get_cached_sqlite_engine
         import time
         device_health_registry.maintain(get_cached_sqlite_engine(), int(time.time()))
-        # Commit a real sign-out instead of treating a successful empty response as evidence.
+        # Owner/member roles, real sign-out, and stale SID rejection on the live unstaged home.
         from tests.test_instance_address import sign_in
         from storage.models import remote_device_sessions as sessions
         from sqlalchemy import select
-        _, sid = sign_in()
+        member_cookie, _ = sign_in('member', 'member')
+        member = ui_server.app.test_client()
+        member.set_cookie(remote_access.SESSION_COOKIE_NAME, member_cookie, domain=OLD)
+        assert member.get('/api/instance-address', base_url=f'https://{OLD}').status_code == 403
+        owner_cookie, sid = sign_in()
         with get_cached_sqlite_engine().connect() as reg:
             target = reg.scalar(select(sessions.c.device_id).where(sessions.c.session_id == sid))
         assert target and call(f'/api/devices/{target}/sign-out', body={})['revoked_sessions'] >= 1
         with get_cached_sqlite_engine().connect() as reg:
             assert reg.scalar(select(sessions.c.session_id).where(sessions.c.session_id == sid)) is None
+        stale = ui_server.app.test_client()
+        stale.set_cookie(remote_access.SESSION_COOKIE_NAME, owner_cookie, domain=OLD)
+        assert stale.get('/api/instance-address', base_url=f'https://{OLD}').status_code == 401
         if action != 'unbind':
             preview = call('/api/instance-address/preview', body={'prefix': 'new'})
             assert preview['health_connected'] is expected[0]
@@ -124,22 +189,22 @@ def test_deferred_routes(tmp_path, monkeypatch, request, phase, action):
             preview = call('/api/remote-access/unbind/preview', body={})
             assert call('/api/remote-access/unbind/commit', 202, {'confirmation_id': preview['confirmation_id']})['state'] == 'unbinding'
             assert binding_reset._read()['phase'] == 'cloud'
-            if action == 'both':
-                assert binding_reset.resume()['state'] == 'unpaired'
-            else:
-                with pytest.raises(MobileError, match='device_channel_not_ready'):
-                    binding_reset.resume()
-                assert binding_reset._read()['phase'] == 'health'
+            assert binding_reset.resume()['state'] == 'unpaired'
+            assert not binding_admission.reset_in_progress()
+            if phase == 'pair':
+                assert not os.path.lexists(private)
         assert not attempted
     if phase != 'no-file':
-        from contextlib import closing
         with started_pair(monkeypatch, V2Config.load(), test_root=tmp_path) as source:
             if action == 'rename':
                 assert instance_address._journal(binding())['health_cutoff'] == debt['health_cutoff']
                 run()
                 assert instance_address._journal(binding()) is None
+                with closing(source.existing_store().open_reader(5)) as db:
+                    assert not db.execute('SELECT 1 FROM devices WHERE revoked_at IS NULL').fetchone()
+                    assert bool(db.execute('SELECT 1 FROM health_days').fetchone()) == (phase == 'pair')
             else:
-                assert binding_reset.resume()['state'] == 'unpaired'
-            with closing(source.existing_store().open_reader(5)) as db:
-                assert not db.execute('SELECT 1 FROM devices WHERE revoked_at IS NULL').fetchone()
-                assert bool(db.execute('SELECT 1 FROM health_days').fetchone()) == (phase == 'pair' and action == 'rename')
+                assert source.private is None and source.existing_store() is None
+                with closing(source.mobile_store(create=True).open_reader(5)) as db:
+                    assert not db.execute('SELECT 1 FROM devices WHERE revoked_at IS NULL').fetchone()
+                    assert not db.execute('SELECT 1 FROM health_days').fetchone()

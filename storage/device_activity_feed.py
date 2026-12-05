@@ -70,21 +70,21 @@ def list_page(conn, viewer, context, instance, owner_email, *, limit, raw_cursor
     merged = []
     unavailable = False
     deferred = False
+    schedule_available = True
     if paired_activity:
-        from storage.device_cutover import CutoverNotReady, open_paired_source, verified_predecessor
-        # Refusal of the registry itself is never an optional Health failure.
-        try:
-            deferred = verified_predecessor(conn)
-        except CutoverNotReady:
-            raise DeviceError('registry_unavailable', 503) from None
+        from storage.device_cutover import CutoverNotReady, open_paired_source
+        from storage.device_legacy_provider import serving_layout
         from storage.device_health_source import transfer_pending
-        if deferred and health_only:
+        layout = serving_layout(conn)
+        deferred = layout == 'predecessor'
+        schedule_available = layout != 'unavailable'
+        if layout != 'paired' and health_only:
             raise DeviceError('device_channel_not_ready', 503)
         if deferred:
             from storage.device_legacy_provider import predecessor_health_absent
             unavailable = not predecessor_health_absent(conn)
         else:
-            unavailable = transfer_pending(conn)
+            unavailable = not schedule_available or transfer_pending(conn)
         if not deferred and not unavailable:
             try:
                 source = open_paired_source(conn)
@@ -155,14 +155,15 @@ def list_page(conn, viewer, context, instance, owner_email, *, limit, raw_cursor
             stmt = stmt.where(schedule_links.c.registry_subject == subject)
         if device:
             stmt = stmt.where(schedule_links.c.registry_device == device)
-        for r in page(
+        schedule_rows = page(
             stmt,
             ops.c.created_at,
             schedule_links.c.registry_activity_id,
             "s",
             1000,
             lambda t: instant(t / 1e6).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
-        ):
+        ) if schedule_available else ()
+        for r in schedule_rows:
             extra = {}
             own = subject is not None and r["registry_subject"] == subject
             if not subject and owner_email:
