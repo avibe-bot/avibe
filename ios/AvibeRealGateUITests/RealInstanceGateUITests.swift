@@ -68,11 +68,43 @@ final class RealInstanceGateUITests: RealGateUITestCase {
         }
         summary["openInstance"] = openResult
 
+        // Between Stage 3 and the loop: give the first link a fixed window, then at most one
+        // reactivation, as a person returning to the App would do. Two closed-alphabet log lines.
+        reactivateOnceIfNoSign(in: avibe, deadline: globalDeadline)
+
         // Stage 4 & 5: Bounded foreground gate loop for Alarm leg + Health leg.
         let gateResult = XCTContext.runActivity(named: "04-05-foreground-gate-loop") { _ in
             runForegroundGateLoop(in: avibe, deadline: globalDeadline, timeoutMinutes: config.timeoutMinutes)
         }
         summary["foregroundGate"] = gateResult
+    }
+}
+
+extension RealInstanceGateUITests {
+    /// How long the first leg's sign may take before the one reactivation.
+    static let linkWaitSeconds: TimeInterval = 60
+
+    /// Waits up to `linkWaitSeconds` for the alarm confirmation card or the Health consent, prints
+    /// `linkedBeforeReactivation`, and, only when no sign appeared, presses Home, returns to the
+    /// App once and prints `reactivated`. Never repeats: it runs once per test, outside any loop.
+    /// The lines carry booleans only, nothing read from the screen.
+    func reactivateOnceIfNoSign(in app: XCUIApplication, deadline: Date) {
+        let waitEnd = min(deadline, Date().addingTimeInterval(Self.linkWaitSeconds))
+        var linked = isAlarmOverlayVisible(in: app) || isHealthConsentVisible(in: app)
+        while !linked && Date() < waitEnd {
+            Thread.sleep(forTimeInterval: 0.5)
+            linked = isAlarmOverlayVisible(in: app) || isHealthConsentVisible(in: app)
+        }
+        print("[real-gate] linkedBeforeReactivation=\(linked)")
+        guard !linked else {
+            print("[real-gate] reactivated=false")
+            return
+        }
+        XCUIDevice.shared.press(.home)
+        Thread.sleep(forTimeInterval: 2)
+        app.activate()
+        _ = app.wait(for: .runningForeground, timeout: 30)
+        print("[real-gate] reactivated=true")
     }
 }
 
@@ -831,7 +863,7 @@ class RealGateUITestCase: XCTestCase {
             }
 
             // Leg B: Avibe Health consent sheet (`health.allow`) -> iOS 27 Health sheet -> upload dwell.
-            if app.buttons["health.allow"].firstMatch.exists {
+            if isHealthConsentVisible(in: app) {
                 let event = handleHealthConnect(in: app, index: healthEvents.count + 1, deadline: deadline)
                 healthEvents.append(event)
                 if (event["ok"] as? Bool) == true {
@@ -899,9 +931,13 @@ class RealGateUITestCase: XCTestCase {
 
     // MARK: - Alarm Leg
 
-    private func isAlarmOverlayVisible(in app: XCUIApplication) -> Bool {
+    func isAlarmOverlayVisible(in app: XCUIApplication) -> Bool {
         app.buttons["system-schedule-confirm"].firstMatch.exists
             || app.descendants(matching: .any)["system-schedule-confirmation"].firstMatch.exists
+    }
+
+    func isHealthConsentVisible(in app: XCUIApplication) -> Bool {
+        app.buttons["health.allow"].firstMatch.exists
     }
 
     private func handleAlarmConfirmation(
