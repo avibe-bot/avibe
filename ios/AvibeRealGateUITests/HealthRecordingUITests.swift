@@ -121,6 +121,10 @@ final class HealthRecordedFlowUITests: RealGateUITestCase {
         static let navigation: TimeInterval = 45
         static let devicesRow: TimeInterval = 60
         static let clearResult: TimeInterval = 30
+        /// How long to look for a hittable "Send" button after typing, and again after the one
+        /// keyboard-dismiss recovery.
+        static let sendButton: TimeInterval = 10
+        static let sendRecovery: TimeInterval = 5
     }
 
     /// Short deliberate pauses so a person can follow the video.
@@ -316,14 +320,65 @@ final class HealthRecordedFlowUITests: RealGateUITestCase {
         field.typeText(text)
         pause(Pause.step)
         // chat.compose.send: "Send".
-        let sendButton = webView.buttons["Send"].firstMatch
-        guard sendButton.waitForExistence(timeout: 10), sendButton.isHittable else {
+        var sendButton = hittableSendButton(in: webView, within: Bound.sendButton)
+        var recovery = "none"
+        if sendButton == nil {
             logSendFailureState(in: webView)
+            logSendMatches(in: webView)
+            // One bounded recovery: hide the keyboard with its own "Hide keyboard" key, which only
+            // exists on some layouts and sends nothing; no tap elsewhere, no Return (it can send).
+            let hide = recordedApp.keyboards.buttons["Hide keyboard"].firstMatch
+            if hide.exists && hide.isHittable {
+                hide.tap()
+                recovery = "tried"
+                sendButton = hittableSendButton(in: webView, within: Bound.sendRecovery)
+            }
+        }
+        print("[health-recording] sendRecovery=\(recovery)")
+        guard let sendButton else {
+            if recovery == "tried" {
+                logSendMatches(in: webView)
+            }
             XCTFail("Phase B (\(what)): the 'Send' button was not hittable")
             return
         }
         sendButton.tap()
         pause(Pause.step)
+    }
+
+    /// Every button labelled "Send" is checked, not just the first match (a page can hold more
+    /// than one, and the first can be off screen or covered); polls every 0.5 s for up to `seconds`
+    /// and returns the first hittable one.
+    private func hittableSendButton(in webView: XCUIElement, within seconds: TimeInterval) -> XCUIElement? {
+        let end = Date().addingTimeInterval(seconds)
+        repeat {
+            _ = dismissSystemAlertsIfPresent()
+            if let hit = sendMatches(in: webView).first(where: { $0.isHittable }) {
+                return hit
+            }
+            Thread.sleep(forTimeInterval: 0.5)
+        } while Date() < end
+        return nil
+    }
+
+    private func sendMatches(in webView: XCUIElement) -> [XCUIElement] {
+        webView.buttons.matching(NSPredicate(format: "label == %@", "Send")).allElementsBoundByIndex
+    }
+
+    /// Closed alphabet: integers and booleans only, no screen text. The first four matches.
+    private func logSendMatches(in webView: XCUIElement) {
+        let matches = sendMatches(in: webView)
+        let composerHittable = composer(in: webView)?.isHittable ?? false
+        print(
+            "[health-recording] send diagnostics: sendMatches=\(matches.count) " +
+            "keyboardExists=\(recordedApp.keyboards.firstMatch.exists) composerHittable=\(composerHittable)"
+        )
+        for (index, match) in matches.prefix(4).enumerated() {
+            print(
+                "[health-recording] send match \(index + 1): exists=\(match.exists) " +
+                "hittable=\(match.isHittable) enabled=\(match.isEnabled)"
+            )
+        }
     }
 
     /// The Agent posts the Health request card; its button opens the App's consent sheet.
