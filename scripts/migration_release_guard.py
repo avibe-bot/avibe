@@ -47,25 +47,32 @@ thing it must not do is read like the stronger one.
 
 A release here is any installable tag, ``gh-vX.Y.ZrcN`` prereleases included, because a
 database in the field can have been built by one. The first three properties are metadata
-only; the fourth builds a database per *distinct shipped graph*, which is what makes that
-wider window affordable -- many tags ship byte-identical migrations.
+only; the fourth builds a database per distinct migration tree, and per distinct tagged
+writer wherever service preparation, rather than the graph alone, builds the database.
 
 Run it directly, or through the ``migration-release-guard`` workflow, which is the job
 that supplies the full tag history this needs. Before publishing a migration tag, check
 its committed candidate against existing releases first, then check the proposed tag in
 an independent local clone (never a linked worktree, which shares tag refs). From a
-full-history candidate checkout with its test dependencies installed:
+clean, full-history candidate checkout with only published release refs and test dependencies installed:
 
-    python -m scripts.migration_release_guard --skip-upgrade
-    PY=$(python -c 'import sys; print(sys.executable)')
-    SHA=$(git rev-parse HEAD); scratch=$(mktemp -d)
-    git clone --quiet --shared . "$scratch/candidate"
-    (cd "$scratch/candidate" && git checkout --quiet --detach "$SHA" &&
-     git tag "$CANDIDATE_TAG" HEAD &&
+    (set -eu
+     git fetch --tags origin
+     PY=$(python -c 'import sys; print(sys.executable)')
+     SHA=$(git rev-parse HEAD); scratch=$(mktemp -d)
+     git clone --quiet --shared . "$scratch/candidate"
+     cd "$scratch/candidate"
+     git checkout --quiet --detach "$SHA"
+     "$PY" -m scripts.migration_release_guard --skip-upgrade
+     git tag "$CANDIDATE_TAG" HEAD
+     latest=$("$PY" -c 'from scripts.migration_release_guard import latest_released_tag; print(latest_released_tag())')
+     if [ "$latest" != "$CANDIDATE_TAG" ]; then
+       echo "$CANDIDATE_TAG is not the selected latest release ($latest)" >&2; exit 1
+     fi
      "$PY" -m pytest -q tests/test_migration_release_guard.py)
 
-Set CANDIDATE_TAG to the intended next release name; nothing is pushed. The latest-tag
-row exercises that tag's writer even when its versions tree duplicates an older one.
+Set CANDIDATE_TAG to the intended next release name; nothing is pushed. The populated
+upgrade property covers each distinct shipped writer, including the candidate's.
 """
 
 from __future__ import annotations
@@ -319,8 +326,8 @@ def _tree_ids_at(tags: Sequence[str], path: str) -> dict[str, str | None]:
 def versions_tree(tag: str) -> str | None:
     """The git object id of ``tag``'s versions directory, or ``None`` if it shipped none.
 
-    Identity of a shipped graph, straight from git: two tags with the same object id
-    shipped byte-identical migrations and therefore put the same database in the field.
+    Two tags with the same object id shipped byte-identical migrations. Service preparation
+    may nevertheless build different databases from those migrations.
     """
     return tree_at(tag, VERSIONS_PATH)
 
@@ -390,19 +397,25 @@ def latest_released_tag() -> str:
     return released_tags()[-1]
 
 
-def released_graphs() -> list[str]:
-    """One tag per distinct shipped graph, oldest first: the first release that shipped it.
+# Keep the service writer's fingerprint and the tagged entry's import tree in lockstep.
+_RELEASED_PACKAGES = ('config', 'core', 'modules', 'storage', 'vibe')
+_SERVICE_INPUTS = (*_RELEASED_PACKAGES, 'main.py')
 
-    The unit is a graph, not a tag. What puts a database in the field is a versions
-    directory, so the many prerelease tags that ship a byte-identical one all put the same
-    database there and building it once is building it for all of them. That is what makes
-    covering every installable tag affordable: one batched ``git cat-file`` check instead
-    of one database per tag, with no release left unexercised.
-    """
-    graphs: dict[str, str] = {}
-    for tag, tree_oid in _released_version_trees():
-        graphs.setdefault(tree_oid, tag)
-    return sorted(graphs.values(), key=version_key)
+
+def released_graphs() -> list[str]:
+    """First release for each distinct shipped writer, oldest first."""
+    releases = _released_version_trees()
+    uses_service: dict[str, bool] = {}
+    for tag, graph in releases:
+        if graph not in uses_service:
+            uses_service[graph] = _released_entry(released_sources(tag)) == 'service preparation'
+    service_tags = [tag for tag, graph in releases if uses_service[graph]]
+    inputs = [_tree_ids_at(service_tags, path) for path in _SERVICE_INPUTS]
+    first = {}
+    for tag, graph in releases:
+        key = (graph, *(objects[tag] for objects in inputs)) if uses_service[graph] else (graph,)
+        first.setdefault(key, tag)
+    return list(first.values())
 
 
 def _read_git_blobs(oids: Sequence[str]) -> dict[str, str]:
@@ -2074,9 +2087,7 @@ def _released_entry(sources):
 
 def _released_tree(tag: str, tree: Path, *, versions: Path | None = None, service=False) -> None:
     tree.mkdir()
-    files = ['config', 'core', 'modules', 'storage', 'vibe']
-    if service:
-        files.append('main.py')
+    files = list(_SERVICE_INPUTS if service else _RELEASED_PACKAGES)
     if versions is not None:
         files.append(f':(exclude){VERSIONS_PATH}')
     archive = subprocess.run(['git', 'archive', tag, *files], cwd=REPO_ROOT, capture_output=True, check=True).stdout
