@@ -562,17 +562,22 @@ def test_archive_during_prepare_prevents_release(paired_flow):
 
 @pytest.fixture
 def existing_private_flow(tmp_path, monkeypatch, request, tagged_device_seed):
+    import shutil
+    from config import paths
     from config.v2_config import V2Config
     from storage.mobile_store import mobile_store_path
-    from tests.fixtures.device_moved_home import copy_released_empty_file
     from tests.fixtures.device_fresh_paired import started_pair
 
-    # These cases move a real original file, not the witnessed-absence sentinel.
+    # These cases move a real original released home (main and private file),
+    # not the witnessed-absence sentinel.
+    seed = tagged_device_seed('empty-file')
     home = tmp_path / 'existing-private'
-    home.mkdir(mode=0o700)
+    shutil.copytree(seed, home)
     monkeypatch.setenv('AVIBE_HOME', str(home))
+    registry = paths.get_sqlite_state_path()
+    assert registry.is_relative_to(home) and not registry.samefile(seed / 'state/vibe.sqlite')
     original = mobile_store_path()
-    copy_released_empty_file(tagged_device_seed, original, tmp_path)
+    assert original.is_file() and not original.samefile(seed / 'state/mobile/mobile.sqlite3')
     with started_pair(monkeypatch, V2Config.default(), test_root=tmp_path) as source:
         assert source.existing_store().path == original and original.is_file()
     return _started_flow(monkeypatch, request), original

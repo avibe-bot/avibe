@@ -29,13 +29,13 @@ def serving_layout(registry):
 
 
 def _serving_source(registry):
-    from storage.device_cutover import CutoverNotReady, open_paired_source
+    from storage.device_cutover import open_paired_source
     if serving_layout(registry) != 'paired':
         raise MobileError('device_channel_not_ready', 503)
-    try:
+    with serving_errors():
+        # Main pairing is proven. Failure to open its private store is not
+        # the unstaged-channel condition returned above.
         return open_paired_source(registry)
-    except CutoverNotReady:
-        raise MobileError('device_channel_not_ready', 503) from None
 
 
 def predecessor_health_absent(registry):
