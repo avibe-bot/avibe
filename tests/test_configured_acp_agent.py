@@ -139,6 +139,43 @@ async def test_remote_caller_is_session_stable_and_new_authority_reopens(tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_pending_receipt_refuses_turn_before_spawn_and_preserves_retry_reason(tmp_path, monkeypatch):
+    from core.native_dispatch_phase import prewrite_failure_evidence, set_dispatch_phase
+    from core.process_isolation import fingerprint_process_marker, new_process_identity_marker
+    from modules.agents.acp.child_owner import ConfiguredChildOwner, for_controller
+
+    agent, ctl, _ = adapter(tmp_path)
+    owner = for_controller(ctl)
+    previous = ConfiguredChildOwner(owner.root)
+    receipt = previous.prepare(BACKEND, fingerprint_process_marker(new_process_identity_marker()))
+    request = make_request(workdir=tmp_path, message="do not dispatch")
+    set_dispatch_phase(request.context, "prewrite")
+    spawns = []
+
+    async def unexpected_spawn(*args, **kwargs):
+        spawns.append(True)
+        raise AssertionError("pending receipt must prevent exec")
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncio, "create_subprocess_exec", unexpected_spawn)
+            await agent.handle_message(request)
+        result, = ctl.events("result")
+        assert result[2]["terminal_error"] == "assistant_recovery_pending"
+        assert prewrite_failure_evidence(request.context) == {
+            "reason": "assistant_recovery_pending", "requires_explicit_retry": True,
+        }
+        assert not spawns and receipt.path.exists()
+        owner.sweep()
+        assert not receipt.path.exists()
+        ctl.emitted.clear()
+        await agent.handle_message(make_request(workdir=tmp_path, message="say:recovered"))
+        assert [(kind, text) for kind, text, _ in ctl.emitted] == [("result", "recovered")]
+    finally:
+        await agent.shutdown_runtime()
+
+
+@pytest.mark.asyncio
 async def test_only_noncontinuable_native_receives_bounded_same_session_history(tmp_path, monkeypatch):
     from config.paths import get_vibe_remote_dir
     from tests.test_session_backend_handoff import _seed_session
