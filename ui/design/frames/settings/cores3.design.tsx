@@ -29,20 +29,23 @@ const fixtures = settingsFixtures({
   },
 });
 
-const routes = (state: VoiceboxState) => () => (
-  <Routes>
-    <Route path="/settings" element={<SettingsLayout />}>
-      <Route path={EXPERIMENTAL_PATH} element={(
-        // Extend the shipped card visually; the real page inserts the row inside its list.
-        <div className="[&_div:has(>[data-experiment=bot-replies])]:rounded-b-none [&_div:has(>[data-experiment=bot-replies])]:border-b-0 [&_div:has(>[data-experiment=bot-replies])]:shadow-none">
-          <SettingsExperimentalPage />
-          <VoiceboxExperimentRow />
-        </div>
-      )} />
-      <Route path={VOICEBOX_PATH} element={<VoiceboxSettingsPage state={state} />} />
-    </Route>
-  </Routes>
-);
+const routes = (state: VoiceboxState) => {
+  const VoiceboxFrame = () => (
+    <Routes>
+      <Route path="/settings" element={<SettingsLayout />}>
+        <Route path={EXPERIMENTAL_PATH} element={(
+          // Extend the shipped card visually; the real page inserts the row inside its list.
+          <div className="[&_div:has(>[data-experiment=bot-replies])]:rounded-b-none [&_div:has(>[data-experiment=bot-replies])]:border-b-0 [&_div:has(>[data-experiment=bot-replies])]:shadow-none">
+            <SettingsExperimentalPage />
+            <VoiceboxExperimentRow />
+          </div>
+        )} />
+        <Route path={VOICEBOX_PATH} element={<VoiceboxSettingsPage state={state} />} />
+      </Route>
+    </Routes>
+  );
+  return VoiceboxFrame;
+};
 
 const DESKTOP = { width: 1440, height: 760 };
 
@@ -66,7 +69,7 @@ const list = (name: string, title: string, size: typeof DESKTOP | typeof IPHONE_
   route: EXPERIMENTAL_PATH,
 });
 
-export default frames([
+const designFrames = frames([
   list('desktop-list', '桌面 · 实验性列表', DESKTOP),
   page('desktop-pair', '桌面 · 配对设备（已装插件，未配对）', { kind: 'unpaired' }, DESKTOP),
   page('desktop-waiting', '桌面 · 配对窗口开着，等板子连上来', { kind: 'pairing', secondsLeft: 108 }, DESKTOP),
@@ -78,3 +81,5 @@ export default frames([
   page('phone-waiting', '手机 · 配对窗口开着', { kind: 'pairing', secondsLeft: 108 }, IPHONE_17_PRO),
   page('phone-running', '手机 · 已配对并运行', { kind: 'paired', running: true }, IPHONE_17_PRO),
 ]);
+
+export default designFrames;
