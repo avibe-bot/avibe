@@ -41,12 +41,6 @@ export type UpdateInstallInProgress = {
   started_at: string;
 };
 
-export type UpdateHold = {
-  reason: string;
-  pid?: number;
-  label?: string;
-};
-
 export type SelfUpdateBlock = {
   code: string;
   message: string;
@@ -65,21 +59,16 @@ export type AutoUpdateStatus = {
   path?: string | null;
   cache_hint_eligible?: boolean;
 };
-
 export type UpgradeOutcomeState =
   | 'installed_restart_pending'
   | 'installed_restart_blocked'
   | 'installed_and_running'
-  | 'install_failed'
-  | 'update_held_by_cutover';
+  | 'install_failed';
 
 export type UpgradeOutcome = {
   state: UpgradeOutcomeState;
   installed_version: string | null;
   running_version: string | null;
-  reason?: string;
-  pid?: number;
-  label?: string;
 };
 
 /** What `/api/version` reports (vibe/api.py `get_version_info`). */
@@ -104,8 +93,6 @@ export type UpdateSnapshot = {
   install?: UpdateInstallInProgress | null;
   /** Optional standalone upgrade outcome from `/api/version` or `/api/upgrade`. Absent from older servers. */
   upgrade_result?: UpgradeOutcome | null;
-  /** Active cutover hold preventing later installs on this home. Absent on ordinary builds and when clear. */
-  update_hold?: UpdateHold | null;
   /** Why this installation cannot update itself in place (for example, Windows pip install). Absent when allowed. */
   self_update_block?: SelfUpdateBlock | null;
   /** Standalone unattended automatic-update status from `core/update_checker.py` (`UpdateState.package_status`). */

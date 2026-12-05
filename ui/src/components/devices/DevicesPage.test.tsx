@@ -1,5 +1,8 @@
 /** @vitest-environment jsdom */
 
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { StrictMode } from 'react';
 import { MemoryRouter, Route, RouterProvider, Routes, createMemoryRouter, useLocation } from 'react-router-dom';
@@ -9,6 +12,8 @@ import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationCon
 import { DENIED_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 import i18n from '../../i18n';
 import { DevicesApiError, LostAnswer, devicesApi, type ClaimForm } from './api';
+// Copied from tests/fixtures/device_storage/answers.json (merged in #4903).
+import deviceStorageAnswers from './__fixtures__/device_storage_answers.json';
 import { awayOnClaim, readClaimMarker, writeClaimMarker } from './claimFlow';
 import { DevicesPage } from './DevicesPage';
 import { DevicesPageView } from './DevicesPageView';
@@ -36,7 +41,7 @@ const iphone: Device = {
 const chrome: Device = { id: 'chrome', group: 'mine', kind: 'browser', name: 'Chrome', account, client: { kind: 'browser' }, functions: [] };
 const sara: Device = { ...chrome, id: 'sara', group: 'others', name: 'Sara Chrome', account: 'sara@example.test', person: 'sara@example.test', functions: [{ kind: 'notifications', on: true, canChange: false }] };
 
-const snapshot = (devices: Device[], extra: Partial<DevicesSnapshot> = {}): DevicesSnapshot => ({ devices, unlinkedHealth: [], signedOut: [], bulk: null, ...extra });
+const snapshot = (devices: Device[], extra: Partial<DevicesSnapshot> = {}): DevicesSnapshot => ({ devices, unlinkedHealth: [], signedOut: [], bulk: null, deviceClearAction: 'health', ...extra });
 const paired = { ok: true, enabled: true, paired: true, running: true, public_url: `https://${host}` };
 const unpaired = { ok: true, enabled: false, paired: false, running: false };
 
@@ -1247,7 +1252,7 @@ describe('DevicesPageView · health update required line', () => {
     flagged.unmount();
 
     // Clear link still follows healthHistory untouched.
-    const withHistory = render(<DevicesPageView reach={on} devices={parsePhone({ legacy_health_awaiting_adoption: true })} detail="phone" healthHistory />);
+    const withHistory = render(<DevicesPageView reach={on} devices={parsePhone({ legacy_health_awaiting_adoption: true })} detail="phone" healthHistory deviceClearAction="health" />);
     expect(within(screen.getByRole('dialog')).getByText(said(updateLine))).toBeTruthy();
     expect(within(screen.getByRole('dialog')).getByRole('button', { name: clearLabel })).toBeTruthy();
     withHistory.unmount();
@@ -1378,5 +1383,252 @@ describe('DevicesPageView · device_channel_wait line', () => {
     expect(screen.getByText(expected)).toBeTruthy();
     expect(direct.container.textContent).not.toContain(rawLabel);
     direct.unmount();
+  });
+});
+
+describe('DevicesPage · device_storage states from backend fixture', () => {
+  it('keeps the copied fixture byte-identical to tests/fixtures/device_storage/answers.json', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const uiCopy = readFileSync(resolve(here, '__fixtures__/device_storage_answers.json'), 'utf8');
+    const backendFixture = readFileSync(resolve(here, '../../../../tests/fixtures/device_storage/answers.json'), 'utf8');
+    expect(uiCopy).toBe(backendFixture);
+  });
+
+  it.each(['zh', 'en'] as const)('renders ready, waiting, unusable (with separate Clear device data), and reset_pending (%s)', async (lang) => {
+    await i18n.changeLanguage(lang);
+    const storageClearLabel = i18n.t('devices.storage.clearAction');
+    const healthClearLabel = i18n.t('devices.health.clearAction');
+
+    // 1. ready: ordinary page, no storage notice, no whole-device Clear button; existing Health-only clear stays untouched.
+    const readySnap = devicesFromWire({
+      ...deviceStorageAnswers.ready.devices_page[lang],
+      health_history: true,
+    });
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue(readySnap);
+    let view = mount();
+    await screen.findByText('Fixture host');
+    expect(screen.queryByRole('button', { name: storageClearLabel })).toBeNull();
+    expect(screen.getByRole('button', { name: healthClearLabel })).toBeTruthy();
+    expect(screen.queryByText(said(deviceStorageAnswers.waiting.devices_page[lang].device_storage.next))).toBeNull();
+    expect(screen.queryByText(said(deviceStorageAnswers.unusable.devices_page[lang].device_storage.next))).toBeNull();
+    view.unmount();
+
+    // 2. waiting: shows the localized sentence; hides both Clear device data and Health-only Clear.
+    const waitingSnap = devicesFromWire({
+      ...deviceStorageAnswers.waiting.devices_page[lang],
+      health_history: true,
+    });
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue(waitingSnap);
+    view = mount();
+    expect(await screen.findByText(said(deviceStorageAnswers.waiting.devices_page[lang].device_storage.next))).toBeTruthy();
+    expect(screen.queryByRole('button', { name: storageClearLabel })).toBeNull();
+    expect(screen.queryByRole('button', { name: healthClearLabel })).toBeNull();
+    view.unmount();
+
+    // 3. unusable (with next): shows the localized sentence with Clear device data beside it (hides Health-only Clear);
+    //    confirmation uses its own whole-device copy, calls POST /api/devices/storage/clear (never /health/clear),
+    //    and reloads into the backend's waiting ("restart once") state with no Clear action until the next start.
+    toasts.show.mockClear();
+    let cleared = false;
+    vi.spyOn(devicesApi, 'devices').mockImplementation(async () => (
+      cleared
+        ? devicesFromWire(deviceStorageAnswers.waiting.devices_page[lang])
+        : devicesFromWire({ ...deviceStorageAnswers.unusable.devices_page[lang], health_history: true })
+    ));
+    const clearStorage = vi.spyOn(devicesApi, 'clearStorage').mockImplementation(async () => { cleared = true; });
+    const clearHealth = vi.spyOn(devicesApi, 'clearHealth').mockResolvedValue(undefined);
+    view = mount();
+    expect(await screen.findByText(said(deviceStorageAnswers.unusable.devices_page[lang].device_storage.next))).toBeTruthy();
+    expect(screen.queryByRole('button', { name: healthClearLabel })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: storageClearLabel }));
+    expect(clearStorage).not.toHaveBeenCalled();
+    expect(screen.getByText(said(i18n.t('devices.confirm.storageClearTitle')))).toBeTruthy();
+    expect(screen.getByText(said(i18n.t('devices.confirm.storageClearBody')))).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: i18n.t('devices.confirm.storageClearAction') }));
+    await waitFor(() => expect(clearStorage).toHaveBeenCalledTimes(1));
+    expect(clearHealth).not.toHaveBeenCalled();
+    await waitFor(() => expect(toasts.show).toHaveBeenCalledExactlyOnceWith(i18n.t('devices.storage.clearedToast'), 'success'));
+    expect(await screen.findByText(said(deviceStorageAnswers.waiting.devices_page[lang].device_storage.next))).toBeTruthy();
+    expect(screen.queryByRole('button', { name: storageClearLabel })).toBeNull();
+    expect(screen.queryByRole('button', { name: healthClearLabel })).toBeNull();
+    view.unmount();
+
+    // 4. reset_pending (unusable without next, device_clear_action: null): neither Clear action is shown; keeps unbinding notice intact.
+    const resetSnap = devicesFromWire({
+      ...deviceStorageAnswers.reset_pending.devices_page[lang],
+      health_history: true,
+      unbind: { state: 'unbinding' },
+    });
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue(resetSnap);
+    view = mount();
+    expect(await screen.findByText(i18n.t('devices.unbind.unbinding'))).toBeTruthy();
+    expect(screen.queryByText(said(deviceStorageAnswers.unusable.devices_page[lang].device_storage.next))).toBeNull();
+    expect(screen.queryByRole('button', { name: storageClearLabel })).toBeNull();
+    expect(screen.queryByRole('button', { name: healthClearLabel })).toBeNull();
+    view.unmount();
+
+    // 5. unusable with next when device_clear_action is null OR absent: shows the notice with no Clear control of either kind.
+    for (const clearActionField of [{ device_clear_action: null }, {}]) {
+      const { device_clear_action: _omitted, ...withoutClearAction } = deviceStorageAnswers.unusable.devices_page[lang];
+      const noActionSnap = devicesFromWire({
+        ...withoutClearAction,
+        health_history: true,
+        ...clearActionField,
+      });
+      vi.spyOn(devicesApi, 'devices').mockResolvedValue(noActionSnap);
+      view = mount();
+      expect(await screen.findByText(said(deviceStorageAnswers.unusable.devices_page[lang].device_storage.next))).toBeTruthy();
+      expect(screen.queryByRole('button', { name: storageClearLabel })).toBeNull();
+      expect(screen.queryByRole('button', { name: healthClearLabel })).toBeNull();
+      view.unmount();
+    }
+  });
+
+  it('drops the unusable sentence immediately after a successful Clear, even if the follow-up read rejects or is slow', async () => {
+    await i18n.changeLanguage('en');
+    const unusableSnap = devicesFromWire(deviceStorageAnswers.unusable.devices_page.en);
+    const waitingSnap = devicesFromWire(deviceStorageAnswers.waiting.devices_page.en);
+
+    // (a) Follow-up read rejects: toast shows and no "Clear it" unusable sentence remains on screen.
+    toasts.show.mockClear();
+    vi.spyOn(devicesApi, 'devices')
+      .mockResolvedValueOnce(unusableSnap)
+      .mockRejectedValueOnce(new LostAnswer());
+    vi.spyOn(devicesApi, 'clearStorage').mockResolvedValueOnce(undefined);
+    let view = mount();
+    fireEvent.click(await screen.findByRole('button', { name: 'Clear device data' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+    await waitFor(() => expect(toasts.show).toHaveBeenCalledWith('Cleared device data', 'success'));
+    expect(screen.queryByText(said(deviceStorageAnswers.unusable.devices_page.en.device_storage.next))).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Clear device data' })).toBeNull();
+    view.unmount();
+
+    // (b) Slow follow-up read: no unusable sentence between the toast and the real server answer.
+    toasts.show.mockClear();
+    let resolveFollowUp: ((snap: typeof waitingSnap) => void) | undefined;
+    const followUp = new Promise<typeof waitingSnap>((resolve) => { resolveFollowUp = resolve; });
+    vi.spyOn(devicesApi, 'devices')
+      .mockResolvedValueOnce(unusableSnap)
+      .mockReturnValueOnce(followUp);
+    vi.spyOn(devicesApi, 'clearStorage').mockResolvedValueOnce(undefined);
+    view = mount();
+    fireEvent.click(await screen.findByRole('button', { name: 'Clear device data' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+    await waitFor(() => expect(toasts.show).toHaveBeenCalledWith('Cleared device data', 'success'));
+    expect(screen.queryByText(said(deviceStorageAnswers.unusable.devices_page.en.device_storage.next))).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Clear device data' })).toBeNull();
+
+    await act(async () => { resolveFollowUp?.(waitingSnap); });
+    expect(await screen.findByText(said(deviceStorageAnswers.waiting.devices_page.en.device_storage.next))).toBeTruthy();
+    view.unmount();
+  });
+
+  it('dismisses an open Clear confirmation if a refresh withdraws its action (storage and Health)', async () => {
+    await i18n.changeLanguage('en');
+    const unusableSnap = devicesFromWire(deviceStorageAnswers.unusable.devices_page.en);
+    const resetSnap = devicesFromWire(deviceStorageAnswers.reset_pending.devices_page.en);
+    const waitingSnap = devicesFromWire(deviceStorageAnswers.waiting.devices_page.en);
+
+    // Storage Clear confirmation dismissed by reset_pending and by waiting.
+    for (const nextSnap of [resetSnap, waitingSnap]) {
+      const clearStorage = vi.spyOn(devicesApi, 'clearStorage').mockResolvedValue(undefined);
+      vi.spyOn(devicesApi, 'devices')
+        .mockResolvedValueOnce(unusableSnap)
+        .mockResolvedValue(nextSnap);
+      const view = mount();
+      fireEvent.click(await screen.findByRole('button', { name: 'Clear device data' }));
+      expect(await screen.findByRole('dialog')).toBeTruthy();
+      expect(screen.getByText(said('This deletes your phone links, Health data, alarms and reminders on this Avibe. Sign-ins and notifications are not affected. This cannot be undone.'))).toBeTruthy();
+
+      fireEvent(document, new Event('visibilitychange'));
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      expect(clearStorage).not.toHaveBeenCalled();
+      view.unmount();
+    }
+
+    // Health Clear confirmation dismissed by an unusable read.
+    const clearHealth = vi.spyOn(devicesApi, 'clearHealth').mockResolvedValue(undefined);
+    vi.spyOn(devicesApi, 'devices')
+      .mockResolvedValueOnce(snapshot([macbook], { healthHistory: true, deviceClearAction: 'health' }))
+      .mockResolvedValue(unusableSnap);
+    const view = mount();
+    fireEvent.click(await screen.findByRole('button', { name: 'Clear Health data' }));
+    expect(await screen.findByRole('dialog')).toBeTruthy();
+
+    fireEvent(document, new Event('visibilitychange'));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(clearHealth).not.toHaveBeenCalled();
+    view.unmount();
+  });
+
+  it('offers only Another computer in Add a device while device storage is waiting, unusable, or reset_pending', async () => {
+    await i18n.changeLanguage('en');
+    vi.spyOn(devicesApi, 'status').mockResolvedValue(paired);
+    for (const key of ['waiting', 'unusable', 'reset_pending'] as const) {
+      const snap = devicesFromWire(deviceStorageAnswers[key].devices_page.en);
+      vi.spyOn(devicesApi, 'devices').mockResolvedValue(snap);
+      const view = mount();
+      expect(await screen.findByRole('button', { name: 'Downloads' })).toBeTruthy();
+      expect(screen.queryByTestId('add-device-code')).toBeNull();
+      expect(screen.queryByRole('radio', { name: 'iPhone' })).toBeNull();
+      expect(screen.queryByRole('radio', { name: 'Android phone' })).toBeNull();
+      view.unmount();
+    }
+
+    // With a linked phone present in unusable state, the header "+ Add" opens the computer-only dialog.
+    const unusableWithPhone = {
+      ...devicesFromWire(deviceStorageAnswers.unusable.devices_page.en),
+      devices: [macbook, iphone],
+    };
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue(unusableWithPhone);
+    const view = mount();
+    fireEvent.click(await screen.findByRole('button', { name: 'Add a device' }));
+    expect(await screen.findByRole('button', { name: 'Downloads' })).toBeTruthy();
+    expect(screen.queryByTestId('add-device-code')).toBeNull();
+    expect(screen.queryByRole('radio', { name: 'iPhone' })).toBeNull();
+    expect(screen.queryByRole('radio', { name: 'Android phone' })).toBeNull();
+    view.unmount();
+  });
+
+  it('sends the selected UI language to /api/devices and re-fetches when the language changes', async () => {
+    await i18n.changeLanguage('zh');
+    const devicesSpy = vi.spyOn(devicesApi, 'devices').mockImplementation(async (lang) =>
+      devicesFromWire(deviceStorageAnswers.waiting.devices_page[lang?.startsWith('en') ? 'en' : 'zh']),
+    );
+    const view = mount();
+    expect(await screen.findByText(said(deviceStorageAnswers.waiting.devices_page.zh.device_storage.next))).toBeTruthy();
+    expect(devicesSpy).toHaveBeenCalledWith('zh');
+
+    await i18n.changeLanguage('en');
+    expect(await screen.findByText(said(deviceStorageAnswers.waiting.devices_page.en.device_storage.next))).toBeTruthy();
+    expect(devicesSpy).toHaveBeenCalledWith('en');
+    view.unmount();
+  });
+
+  it.each(['zh', 'en'] as const)('shows the approved clear-failed line (%s) and reloads the current state', async (lang) => {
+    toasts.show.mockClear();
+    await i18n.changeLanguage(lang);
+    const unusableSnap = devicesFromWire(deviceStorageAnswers.unusable.devices_page[lang]);
+    const devicesSpy = vi.spyOn(devicesApi, 'devices').mockResolvedValue(unusableSnap);
+    vi.spyOn(devicesApi, 'clearStorage').mockRejectedValueOnce(
+      new DevicesApiError(503, 'private_storage_unavailable', { error: 'private_storage_unavailable' }),
+    );
+    const view = mount();
+
+    const clearBtnLabel = lang === 'zh' ? '清空设备数据' : 'Clear device data';
+    const confirmBtnLabel = lang === 'zh' ? '清空' : 'Clear';
+    const expectedError = lang === 'zh'
+      ? '没能清空设备数据。请稍后再试。'
+      : "Couldn't clear the device data. Try again in a moment.";
+
+    fireEvent.click(await screen.findByRole('button', { name: clearBtnLabel }));
+    fireEvent.click(screen.getByRole('button', { name: confirmBtnLabel }));
+
+    expect(await screen.findByText(said(expectedError))).toBeTruthy();
+    expect(toasts.show).not.toHaveBeenCalled();
+    expect(devicesSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText(said(deviceStorageAnswers.unusable.devices_page[lang].device_storage.next))).toBeTruthy();
+    expect(screen.getByRole('button', { name: clearBtnLabel })).toBeTruthy();
+    view.unmount();
   });
 });

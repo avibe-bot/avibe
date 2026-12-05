@@ -8216,12 +8216,6 @@
       "restartingHost": "The computer running Avibe is restarting it. Reconnecting automatically…",
       "restartBlocked": "The new version is installed, but Avibe couldn't restart by itself. Restart Avibe to finish the update.",
       "autoUpdatePaused": "Automatic update didn't succeed and is paused. Press Update to try again.",
-      "cutoverHoldNamedTitle": "Quit the program below, or restart the computer running Avibe, then update again.",
-      "cutoverHoldNamedDetail": "The update was not installed: the last update hasn't finished, and Avibe is waiting for that program to exit. Automatic updates try again by themselves.",
-      "cutoverHoldMono": "{{label}} (PID {{pid}})",
-      "cutoverHoldTitle": "Restart Avibe; if it is still the same, restart the computer running it, then update again.",
-      "cutoverHoldDetail": "The update was not installed: the last update hasn't finished. Automatic updates try again by themselves.",
-      "cutoverHoldRestartComputerTitle": "Restart the computer running Avibe, then update again.",
       "verifying": "Confirming the new version…",
       "updated": "Update installed",
       "updatedTo": "Updated to {{version}}",
@@ -8506,6 +8500,10 @@
       "clearAction": "Clear Health data",
       "clearedToast": "Cleared Health data"
     },
+    "storage": {
+      "clearAction": "Clear device data",
+      "clearedToast": "Cleared device data"
+    },
     "detail": {
       "connection": "Connection",
       "lastActive": "Last active",
@@ -8566,6 +8564,9 @@
       "healthClearTitle": "Clear Health data?",
       "healthClearBody": "All Health data on this Avibe is deleted and Health is disconnected on every phone. This cannot be undone.",
       "healthClearAction": "Clear",
+      "storageClearTitle": "Clear device data?",
+      "storageClearBody": "This deletes your phone links, Health data, alarms and reminders on this Avibe. Sign-ins and notifications are not affected. This cannot be undone.",
+      "storageClearAction": "Clear",
       "removeOthersTitle": "Sign out all other devices?",
       "removeOthersBody": "Every device but this one, {{count}} in all, is signed out of {{account}}.",
       "removeOthersAction": "Sign out all",
@@ -8841,6 +8842,7 @@
     "problem": {
       "functionNeedsDevice": "Turn this on on that device first.",
       "failed": "That did not go through. Try again.",
+      "storageClearFailed": "Couldn't clear the device data. Try again in a moment.",
       "gone": "That device is no longer in the list.",
       "lost": "No answer came back, so it is not known whether it went through. What is shown below was read again.",
       "offFromAfar": "No answer came back, which is what turning it off looks like from here: once remote access is off, this device cannot be answered. To use it again, turn it back on at the computer running Avibe.",

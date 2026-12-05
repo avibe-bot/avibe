@@ -57,7 +57,7 @@ const TONE_CLASS: Record<Tone, string> = {
   neutral: 'border-edge bg-muted/30 text-muted shadow-elevation-0',
 };
 
-type Copy = { tone: Tone; title: string; detail?: string; mono?: string; spin?: boolean; offer?: boolean; plain?: boolean };
+type Copy = { tone: Tone; title: string; detail?: string; spin?: boolean; offer?: boolean; plain?: boolean };
 
 /** One of the two things a two-section panel updates, and the other one's name. */
 type Named = { kind: 'instance' | 'app'; name: string; other: string };
@@ -115,29 +115,6 @@ function useStatusCopy(status: UpdatePanelStatus | null, subject: UpdateSubject,
       return { tone: 'info', spin: true, title: t(host ? 'update.status.restartingHost' : 'update.status.restarting') };
     case 'restart-blocked':
       return { tone: 'warning', title: t('update.status.restartBlocked') };
-    case 'cutover-hold': {
-      const restartComputer = status.reason === 'record_conflict' || status.reason === 'partial_cut_record_conflict';
-      if (restartComputer) {
-        return {
-          tone: 'warning',
-          title: t('update.status.cutoverHoldRestartComputerTitle'),
-          detail: t('update.status.cutoverHoldDetail'),
-        };
-      }
-      if (status.label && status.pid) {
-        return {
-          tone: 'warning',
-          title: t('update.status.cutoverHoldNamedTitle'),
-          detail: t('update.status.cutoverHoldNamedDetail'),
-          mono: t('update.status.cutoverHoldMono', { label: status.label, pid: status.pid }),
-        };
-      }
-      return {
-        tone: 'warning',
-        title: t('update.status.cutoverHoldTitle'),
-        detail: t('update.status.cutoverHoldDetail'),
-      };
-    }
     case 'self-update-blocked':
       // ui/design: update/panel/windows-pip-self-update
       return { tone: 'neutral', title: status.message, plain: true };
@@ -265,7 +242,7 @@ function StatusNote({ status, copy }: { status: UpdatePanelStatus | null; copy: 
 
   return (
     <>
-      {copy && <div role={status?.kind === 'check-failed' || status?.kind === 'update-failed' || status?.kind === 'restart-blocked' || status?.kind === 'cutover-hold' ? 'alert' : 'status'} className={cn('flex items-start gap-2 rounded-md border px-3 py-2 text-sm', TONE_CLASS[copy.tone], status?.kind === 'auto-update-paused' && '[[data-theme="light"]_&]:border-border [[data-theme="light"]_&]:bg-wash [[data-theme="light"]_&]:shadow-none [@media(prefers-color-scheme:light)]:[:root:not([data-theme="dark"])_&]:border-border [@media(prefers-color-scheme:light)]:[:root:not([data-theme="dark"])_&]:bg-wash [@media(prefers-color-scheme:light)]:[:root:not([data-theme="dark"])_&]:shadow-none')}>
+      {copy && <div role={status?.kind === 'check-failed' || status?.kind === 'update-failed' || status?.kind === 'restart-blocked' ? 'alert' : 'status'} className={cn('flex items-start gap-2 rounded-md border px-3 py-2 text-sm', TONE_CLASS[copy.tone], status?.kind === 'auto-update-paused' && '[[data-theme="light"]_&]:border-border [[data-theme="light"]_&]:bg-wash [[data-theme="light"]_&]:shadow-none [@media(prefers-color-scheme:light)]:[:root:not([data-theme="dark"])_&]:border-border [@media(prefers-color-scheme:light)]:[:root:not([data-theme="dark"])_&]:bg-wash [@media(prefers-color-scheme:light)]:[:root:not([data-theme="dark"])_&]:shadow-none')}>
         {copy.spin ? <RefreshCw size={16} className="mt-0.5 shrink-0 animate-spin" />
           : copy.offer ? <ArrowUpCircle size={16} className="mt-0.5 shrink-0" />
           : copy.tone === 'success' ? <Check size={16} className="mt-0.5 shrink-0" />
@@ -277,7 +254,6 @@ function StatusNote({ status, copy }: { status: UpdatePanelStatus | null; copy: 
             {copy.plain ? renderPlainText(copy.title) : copy.title}
           </p>
           {copy.detail && <p className="text-xs opacity-90">{copy.detail}</p>}
-          {copy.mono && <p className="break-all font-mono text-xs opacity-90">{copy.mono}</p>}
         </div>
       </div>}
       {status?.kind === 'downloading' && status.progress !== null && (

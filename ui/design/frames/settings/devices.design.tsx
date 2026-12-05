@@ -10,7 +10,9 @@ import { DESIGN_NOW } from '../../shell/clock';
 import { frames, type FrameSpec } from '../../frame';
 import { DevicesPageView, type DevicesPageViewProps } from '@/components/devices/DevicesPageView';
 import type { Device, DeviceActivity, DeviceFunction, Reach } from '@/components/devices/types';
-import { tunnelFromStatus } from '@/components/devices/wire';
+import { devicesFromWire, tunnelFromStatus } from '@/components/devices/wire';
+// Copied from tests/fixtures/device_storage/answers.json (merged in #4903).
+import deviceStorageAnswers from '@/components/devices/__fixtures__/device_storage_answers.json';
 import type { RemoteAccessStatus } from '@/context/ApiContext';
 import en from '@/i18n/en.json';
 import { MovedPage, SignInNotFinishedPage } from '../../kit/devices-pages';
@@ -388,9 +390,9 @@ const designFrames = frames([
       [macbook(), iphoneUpdateRequired, macMini, safari, chrome].map((each) => (each.id === self ? { ...each, self: true } : each));
     return [
       frame('health-update-required', '设备详情 · 旧版 App 手机：健康行副文案换为更新提示（纯次要文字，无徽章/红字/按钮）', TALL,
-        { reach: on, devices: withUpdateRequired('host'), activity, detail: 'iphone', healthHistory: true }),
+        { reach: on, devices: withUpdateRequired('host'), activity, detail: 'iphone', healthHistory: true, deviceClearAction: 'health' }),
       frame('health-update-required-phone', '设备详情 · 旧版 App 手机 · 390 宽', { width: 390, height: 900 },
-        { ...remote, devices: withUpdateRequired('safari'), activity, detail: 'iphone', healthHistory: true }),
+        { ...remote, devices: withUpdateRequired('safari'), activity, detail: 'iphone', healthHistory: true, deviceClearAction: 'health' }),
     ];
   })(),
   frame('detail-browser', '设备详情 · 浏览器：退出不需要确认，和所有设备一样', at(860),
@@ -446,28 +448,28 @@ const designFrames = frames([
     const clearedToast = { fixtures: fixtures({ toasts: [{ key: 'devices.health.clearedToast', type: 'success' }] }) };
     return [
       frame('health-clear-detail', '设备详情 · 健康已连接：开关下安静的「清空健康数据」', TALL,
-        { reach: on, devices: all('host'), activity, detail: 'iphone', healthHistory: true }),
+        { reach: on, devices: all('host'), activity, detail: 'iphone', healthHistory: true, deviceClearAction: 'health' }),
       frame('health-clear-detail-phone', '设备详情 · 健康已连接 · 390 宽', { width: 390, height: 900 },
-        { ...remote, devices: all('safari'), activity, detail: 'iphone', healthHistory: true }),
+        { ...remote, devices: all('safari'), activity, detail: 'iphone', healthHistory: true, deviceClearAction: 'health' }),
       frame('health-clear-confirm', '清空健康数据 · 确认弹窗：一句平实说明，取消和清空', at(860),
-        { reach: on, devices: all('host'), activity, detail: 'iphone', confirm: 'health-clear', healthHistory: true }),
+        { reach: on, devices: all('host'), activity, detail: 'iphone', confirm: 'health-clear', healthHistory: true, deviceClearAction: 'health' }),
       frame('health-clear-confirm-phone', '清空健康数据 · 确认弹窗 · 390 宽', { width: 390, height: 820 },
-        { ...remote, devices: all('safari'), activity, detail: 'iphone', confirm: 'health-clear', healthHistory: true }),
+        { ...remote, devices: all('safari'), activity, detail: 'iphone', confirm: 'health-clear', healthHistory: true, deviceClearAction: 'health' }),
       frame('health-clear-after', '清空健康数据后：健康回到无数据未连接状态，带平实提示条', TALL,
-        { reach: on, devices: devicesWithoutHealth, activity, detail: 'iphone', healthHistory: false }, clearedToast),
+        { reach: on, devices: devicesWithoutHealth, activity, detail: 'iphone', healthHistory: false, deviceClearAction: 'health' }, clearedToast),
       frame('health-clear-after-phone', '清空健康数据后 · 390 宽', { width: 390, height: 900 },
-        { ...remote, devices: devicesWithoutHealth.map((each) => ({ ...each, self: each.id === 'safari' || undefined })), activity, detail: 'iphone', healthHistory: false }, clearedToast),
+        { ...remote, devices: devicesWithoutHealth.map((each) => ({ ...each, self: each.id === 'safari' || undefined })), activity, detail: 'iphone', healthHistory: false, deviceClearAction: 'health' }, clearedToast),
       frame('health-clear-no-phone', '没有手机连接健康但仍有健康历史：设备列表下安静的一行', TALL,
-        { reach: on, devices: devicesWithoutHealth, activity, bulk: 'all_remote', healthHistory: true }),
+        { reach: on, devices: devicesWithoutHealth, activity, bulk: 'all_remote', healthHistory: true, deviceClearAction: 'health' }),
       frame('health-clear-no-phone-phone', '没有手机连接健康但仍有健康历史 · 390 宽', PHONE_390,
-        { reach: on, devices: devicesWithoutHealth, activity, bulk: 'all_remote', healthHistory: true }),
+        { reach: on, devices: devicesWithoutHealth, activity, bulk: 'all_remote', healthHistory: true, deviceClearAction: 'health' }),
       frame('health-clear-unlinked', '已有未关联健康配对：UnlinkedHealthPanel 页脚的「清空健康数据」', at(1200),
-        { reach: on, devices: devicesWithoutHealth, activity, bulk: 'all_remote', healthHistory: true, unlinkedHealth: [
+        { reach: on, devices: devicesWithoutHealth, activity, bulk: 'all_remote', healthHistory: true, deviceClearAction: 'health', unlinkedHealth: [
           { id: 'p1', device: 'iPhone 13 mini', data: ['steps', 'sleep'], lastSeenAt: ago(9 * DAY) },
           { id: 'p2', device: '', data: [], lastSeenAt: undefined },
         ] }),
       frame('health-clear-unlinked-phone', '已有未关联健康配对 · 390 宽', { width: 390, height: 1450 },
-        { reach: on, devices: devicesWithoutHealth, activity, bulk: 'all_remote', healthHistory: true, unlinkedHealth: [
+        { reach: on, devices: devicesWithoutHealth, activity, bulk: 'all_remote', healthHistory: true, deviceClearAction: 'health', unlinkedHealth: [
           { id: 'p1', device: 'iPhone 13 mini', data: ['steps', 'sleep'], lastSeenAt: ago(9 * DAY) },
           { id: 'p2', device: '', data: [], lastSeenAt: undefined },
         ] }),
@@ -495,6 +497,112 @@ const designFrames = frames([
     { reach: { ...on, host: 'sam-app.avibe.bot' }, devices: all('host'), activity, unrecognizedChange: { hostname: 'sam-app.avibe.bot' }, rebindOffered: false }),
   frame('outside-change-rebind', '地址在别处被改了 · 实例有重新绑定：原来那句，加「去重新绑定」', at(1100),
     { reach: { ...on, host: 'sam-app.avibe.bot' }, devices: all('host'), activity, unrecognizedChange: { hostname: 'sam-app.avibe.bot' }, rebindOffered: true }),
+
+  // 7b. Service-first device storage states (all four states: ready, waiting, unusable with Clear, reset_pending + Clear confirm):
+  // zh phone width first, then full en/zh + desktop/phone + light/dark set.
+  ...(['zh', 'en'] as const).flatMap((lang) => {
+    const suffix = lang === 'zh' ? '' : '-en';
+    const extra = {
+      themes: ['light', 'dark'] as ('light' | 'dark')[],
+      fixtures: fixtures(lang === 'en' ? { copy: copyFor(en) } : {}),
+    };
+    const hostOnly = [macbook({ self: true, name: lang === 'en' ? "Max's MacBook Pro" : 'Max 的 MacBook Pro' })];
+    const hostWithPhone = [...hostOnly, iphone()];
+    const readySnap = devicesFromWire(deviceStorageAnswers.ready.devices_page[lang]);
+    const waitingSnap = devicesFromWire(deviceStorageAnswers.waiting.devices_page[lang]);
+    const unusableSnap = devicesFromWire(deviceStorageAnswers.unusable.devices_page[lang]);
+    const resetSnap = devicesFromWire(deviceStorageAnswers.reset_pending.devices_page[lang]);
+    const lightOnly = {
+      themes: ['light'] as ('light' | 'dark')[],
+      fixtures: fixtures(lang === 'en' ? { copy: copyFor(en) } : {}),
+    };
+    return [
+      frame(
+        `storage-ready-phone${suffix}`,
+        `设备数据就绪 · 手机宽度 · ${lang}`,
+        { width: 390, height: 1020 },
+        { reach: on, devices: hostOnly, deviceStorage: readySnap.deviceStorage, deviceClearAction: readySnap.deviceClearAction },
+        extra,
+      ),
+      frame(
+        `storage-waiting-phone${suffix}`,
+        `设备数据等待重启恢复 · 手机宽度 · ${lang}`,
+        { width: 390, height: 980 },
+        { reach: on, devices: hostOnly, deviceStorage: waitingSnap.deviceStorage, deviceClearAction: waitingSnap.deviceClearAction },
+        extra,
+      ),
+      frame(
+        `storage-unusable-phone${suffix}`,
+        `设备数据不可用（带清空操作） · 手机宽度 · ${lang}`,
+        { width: 390, height: 1040 },
+        { reach: on, devices: hostOnly, deviceStorage: unusableSnap.deviceStorage, deviceClearAction: unusableSnap.deviceClearAction },
+        extra,
+      ),
+      frame(
+        `storage-unusable-linked-phone${suffix}`,
+        `设备数据不可用（仍列有已连接手机） · 手机宽度 · ${lang}`,
+        { width: 390, height: 840 },
+        { reach: on, devices: hostWithPhone, deviceStorage: unusableSnap.deviceStorage, deviceClearAction: unusableSnap.deviceClearAction },
+        lightOnly,
+      ),
+      frame(
+        `storage-clear-failed-phone${suffix}`,
+        `清空设备数据失败提示 · 手机宽度 · ${lang}`,
+        { width: 390, height: 1180 },
+        { reach: on, devices: hostOnly, problem: 'storageClearFailed', deviceStorage: unusableSnap.deviceStorage, deviceClearAction: unusableSnap.deviceClearAction },
+        lightOnly,
+      ),
+      frame(
+        `storage-reset-pending-phone${suffix}`,
+        `重置待完成（仅按契约返回，无清空操作） · 手机宽度 · ${lang}`,
+        { width: 390, height: 900 },
+        { reach: on, devices: hostOnly, deviceStorage: resetSnap.deviceStorage, deviceClearAction: resetSnap.deviceClearAction },
+        extra,
+      ),
+      frame(
+        `storage-clear-confirm-phone${suffix}`,
+        `清空设备数据 · 确认弹窗 · 手机宽度 · ${lang}`,
+        { width: 390, height: 820 },
+        { reach: on, devices: hostOnly, deviceStorage: unusableSnap.deviceStorage, deviceClearAction: unusableSnap.deviceClearAction, confirm: 'storage-clear' },
+        extra,
+      ),
+      frame(
+        `storage-ready${suffix}`,
+        `设备数据就绪 · 桌面 · ${lang}`,
+        at(820),
+        { reach: on, devices: hostOnly, deviceStorage: readySnap.deviceStorage, deviceClearAction: readySnap.deviceClearAction },
+        extra,
+      ),
+      frame(
+        `storage-waiting${suffix}`,
+        `设备数据等待重启恢复 · 桌面 · ${lang}`,
+        at(740),
+        { reach: on, devices: hostOnly, deviceStorage: waitingSnap.deviceStorage, deviceClearAction: waitingSnap.deviceClearAction },
+        extra,
+      ),
+      frame(
+        `storage-unusable${suffix}`,
+        `设备数据不可用（带清空操作） · 桌面 · ${lang}`,
+        at(760),
+        { reach: on, devices: hostOnly, deviceStorage: unusableSnap.deviceStorage, deviceClearAction: unusableSnap.deviceClearAction },
+        extra,
+      ),
+      frame(
+        `storage-reset-pending${suffix}`,
+        `重置待完成（仅按契约返回，无清空操作） · 桌面 · ${lang}`,
+        at(700),
+        { reach: on, devices: hostOnly, deviceStorage: resetSnap.deviceStorage, deviceClearAction: resetSnap.deviceClearAction },
+        extra,
+      ),
+      frame(
+        `storage-clear-confirm${suffix}`,
+        `清空设备数据 · 确认弹窗 · 桌面 · ${lang}`,
+        at(780),
+        { reach: on, devices: hostOnly, deviceStorage: unusableSnap.deviceStorage, deviceClearAction: unusableSnap.deviceClearAction, confirm: 'storage-clear' },
+        extra,
+      ),
+    ];
+  }),
 
   // 8. Adding a device.
   frame('empty', '刚开启，只有主机：「添加设备」直接摆在列表里（iPhone）', at(760), { reach: on, devices: onlyHost }),

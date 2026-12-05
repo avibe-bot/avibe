@@ -6,8 +6,8 @@
 import type { RemoteAccessSettings, RemoteAccessStatus } from '@/context/ApiContext';
 import { getTunnelQualityDisplayState, getTunnelRequestPathDisplayState } from '@/lib/tunnelQuality';
 import type {
-  AddressState, ClaimProblem, ConnectionState, Device, DeviceActivity, DeviceChannelWait, DeviceFunction, DeviceKind,
-  DirectState, HealthData, ProxyAccess, RebindRefusal, RebindState, RelayState, RenameDevice, RenameRefusal, RetiredName,
+  AddressState, ClaimProblem, ConnectionState, Device, DeviceActivity, DeviceChannelWait, DeviceClearAction, DeviceFunction, DeviceKind,
+  DeviceStorageState, DirectState, HealthData, ProxyAccess, RebindRefusal, RebindState, RelayState, RenameDevice, RenameRefusal, RetiredName,
   SignedOutDevice, SwitchSetting, TunnelChange, TunnelSetting, TunnelStatus, UnlinkedHealth,
 } from './types';
 
@@ -154,6 +154,27 @@ function deviceChannelWaitFromWire(raw: unknown): DeviceChannelWait | undefined 
   return { pid, label: sanitizeDeviceChannelWaitLabel(rawLabel), since };
 }
 
+function deviceStorageFromWire(raw: unknown): DeviceStorageState | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const storage = record(raw);
+  const state = storage.state;
+  if (state !== 'ready' && state !== 'waiting' && state !== 'unusable') return undefined;
+  if (state === 'ready') return { state: 'ready' };
+  const next = typeof storage.next === 'string' && storage.next.trim().length > 0
+    ? storage.next.trim()
+    : undefined;
+  return next ? { state, next } : { state };
+}
+
+function deviceClearActionFromWire(raw: unknown): DeviceClearAction | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const action = record(raw);
+  if (action.method !== 'POST') return null;
+  if (action.path === '/api/devices/health/clear') return 'health';
+  if (action.path === '/api/devices/storage/clear') return 'storage';
+  return null;
+}
+
 export type DevicesSnapshot = {
   devices: Device[];
   unlinkedHealth: UnlinkedHealth[];
@@ -169,6 +190,11 @@ export type DevicesSnapshot = {
   deviceChannelWait?: DeviceChannelWait;
   /** True only on a quiet home left unmoved at its start (`device_channel_restart`): one restart links a phone. */
   deviceChannelRestart?: true;
+  /** Optional device-storage readiness (`device_storage` of `GET /api/devices`). */
+  deviceStorage?: DeviceStorageState;
+  /** Which Clear control the instance authorizes (`device_clear_action` of `GET /api/devices`).
+   *  `null` (including when absent on the wire) means no Clear control of either kind. */
+  deviceClearAction: DeviceClearAction | null;
 };
 
 /** `unbinding`: running, continues by itself. `unbound`: done. `notUnbound`: avibe.bot refused it,
@@ -206,6 +232,7 @@ export function devicesFromWire(raw: unknown): DevicesSnapshot {
     .flatMap((group) => list(body[group]).map((each) => deviceFromWire(each, group)))
     .filter((each): each is Device => each !== null);
   const deviceChannelWait = deviceChannelWaitFromWire(body.device_channel_wait);
+  const deviceStorage = deviceStorageFromWire(body.device_storage);
   return {
     devices,
     unlinkedHealth: list(body.unlinked_health).flatMap((each) => {
@@ -220,6 +247,8 @@ export function devicesFromWire(raw: unknown): DevicesSnapshot {
     unbind: unbindFromWire(body.unbind),
     ...(deviceChannelWait ? { deviceChannelWait } : {}),
     ...(body.device_channel_restart === true ? { deviceChannelRestart: true as const } : {}),
+    ...(deviceStorage ? { deviceStorage } : {}),
+    deviceClearAction: deviceClearActionFromWire(body.device_clear_action),
   };
 }
 

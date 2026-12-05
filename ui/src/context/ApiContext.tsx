@@ -2381,7 +2381,6 @@ export type DesktopRemoteUpdateErrorCode =
   | 'not_desktop_managed'
   | 'no_update_available'
   | 'update_in_progress'
-  | 'update_held_by_cutover'
   | 'desktop_shell_unavailable'
   | 'confirmation_required';
 
@@ -2392,7 +2391,6 @@ export type DesktopRemoteUpdateResult =
       ok: false;
       error: Exclude<DesktopRemoteUpdateErrorCode, 'confirmation_required'>;
       message?: string;
-      update_hold?: UpdateSnapshot['update_hold'];
       upgrade_result?: UpdateSnapshot['upgrade_result'];
     };
 
@@ -5389,7 +5387,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         { handleError: false },
       );
       if (!res.ok && !['not_desktop_managed', 'no_update_available', 'update_in_progress',
-        'update_held_by_cutover', 'desktop_shell_unavailable', 'confirmation_required'].includes(payloadJson?.error)) {
+        'desktop_shell_unavailable', 'confirmation_required'].includes(payloadJson?.error)) {
         throw new ApiError('Desktop update request failed', res.status, payloadJson?.error ?? null);
       }
       return payloadJson as DesktopRemoteUpdateResult;

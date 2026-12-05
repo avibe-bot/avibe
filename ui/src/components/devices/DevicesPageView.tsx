@@ -32,7 +32,7 @@ import {
   newestFirst, othersSignedIn, remoteDevices,
 } from './rules';
 import type {
-  AddKind, Device, DeviceActivity, DeviceChannelWait, DeviceFunction, DevicesConfirm, FunctionKind, OptimizeState, ProxyAccess, Reach,
+  AddKind, Device, DeviceActivity, DeviceChannelWait, DeviceClearAction, DeviceFunction, DevicesConfirm, DeviceStorageState, FunctionKind, OptimizeState, ProxyAccess, Reach,
   UnlinkedHealth,
 } from './types';
 
@@ -66,6 +66,7 @@ export type DevicesPageActions = {
   onSignOutOthers?: () => void;
   onDisconnectHealth?: (id: string) => void;
   onClearHealth?: () => void;
+  onClearStorage?: () => void;
   onConfirm?: () => void;
   onCancelConfirm?: () => void;
   onDismissNotice?: () => void;
@@ -122,13 +123,17 @@ export type DevicesPageViewProps = DevicesPageActions & {
   /** Something this page asked for did not happen, or its answer never arrived. `offFromAfar`:
    *  remote access was turned off from this remote device and no answer came back, which is what
    *  turning it off does. */
-  problem?: 'functionNeedsDevice' | 'failed' | 'gone' | 'lost' | 'offFromAfar' | 'closedFromAfar' | 'restrictedFromAfar';
+  problem?: 'functionNeedsDevice' | 'failed' | 'storageClearFailed' | 'gone' | 'lost' | 'offFromAfar' | 'closedFromAfar' | 'restrictedFromAfar';
   /** The Owner only: origins an operator's declared reverse proxy lets in without a sign-in. */
   proxyAccess?: ProxyAccess;
   /** Present only while device features have waited >60 s on another program (`device_channel_wait`). */
   deviceChannelWait?: DeviceChannelWait;
   /** A quiet home left unmoved at its start: one line above the add-a-device steps says to restart once. */
   deviceChannelRestart?: boolean;
+  /** Optional device-storage state (`device_storage` of `GET /api/devices`). */
+  deviceStorage?: DeviceStorageState;
+  /** Clear control authorized by the instance (`device_clear_action` of `GET /api/devices`). */
+  deviceClearAction?: DeviceClearAction | null;
   /** The device whose detail is open. */
   detail?: string;
   /** A way out was pressed and something would be lost: the confirmation. */
@@ -146,6 +151,7 @@ const noop = () => undefined;
 const problemKeys = {
   functionNeedsDevice: 'devices.problem.functionNeedsDevice',
   failed: 'devices.problem.failed',
+  storageClearFailed: 'devices.problem.storageClearFailed',
   gone: 'devices.problem.gone',
   lost: 'devices.problem.lost',
   offFromAfar: 'devices.problem.offFromAfar',
@@ -527,10 +533,11 @@ function DeviceDetail({ device, account, member, healthHistory, actions }: {
  * not in the App Store; there is no Android app, so an Android phone uses the web page from its
  * home screen; Avibe Desktop is downloaded from avibe.bot for Mac and Windows. One code at a time.
  */
-function AddDevice({ kind, host, account, inline = false, restart = false, actions }: {
-  kind: AddKind; host: string; account?: string; inline?: boolean; restart?: boolean; actions: DevicesPageActions;
+function AddDevice({ kind, host, account, inline = false, restart = false, computerOnly = false, actions }: {
+  kind: AddKind; host: string; account?: string; inline?: boolean; restart?: boolean; computerOnly?: boolean; actions: DevicesPageActions;
 }) {
   const { t } = useTranslation();
+  const effectiveKind: AddKind = computerOnly ? 'computer' : kind;
   const signIn = (withAccount: TranslationKey, plain: TranslationKey) => (account ? t(withAccount, { account }) : t(plain));
   const steps: Record<AddKind, string[]> = {
     iphone: [t('devices.add.iphoneScan'), signIn('devices.add.iphoneSignIn', 'devices.add.iphoneSignInPlain'), t('devices.add.appears')],
@@ -542,25 +549,27 @@ function AddDevice({ kind, host, account, inline = false, restart = false, actio
     android: t('devices.add.androidNote'),
     computer: t('devices.add.computerNote'),
   };
-  const code = kind === 'iphone' ? TESTFLIGHT_INVITE_URL : instanceUrl(host);
+  const code = effectiveKind === 'iphone' ? TESTFLIGHT_INVITE_URL : instanceUrl(host);
   const body = (
     <div className={inline ? 'px-5 pb-5 pt-1' : ''}>
-      <SegmentedRadio
-        ariaLabel={t('devices.add.which')}
-        className="w-fit max-w-full"
-        value={kind}
-        onChange={actions.onAddKindChange ?? noop}
-        options={[
-          { id: 'iphone', label: t('devices.add.iphone') },
-          { id: 'android', label: t('devices.add.android') },
-          { id: 'computer', label: t('devices.add.computer') },
-        ]}
-      />
+      {!computerOnly && (
+        <SegmentedRadio
+          ariaLabel={t('devices.add.which')}
+          className="w-fit max-w-full"
+          value={effectiveKind}
+          onChange={actions.onAddKindChange ?? noop}
+          options={[
+            { id: 'iphone', label: t('devices.add.iphone') },
+            { id: 'android', label: t('devices.add.android') },
+            { id: 'computer', label: t('devices.add.computer') },
+          ]}
+        />
+      )}
       {/* ui/design: settings/devices/empty-restart. A precondition, so first, above the code: only a quiet home left
           unmoved at its start. */}
-      {restart && kind === 'iphone' && <p className="mt-4 text-[13px] font-medium leading-relaxed text-foreground">{t('errors.restart_to_link_phone')}</p>}
-      <div className="mt-4 flex flex-col gap-5 md:flex-row md:items-start">
-        {kind === 'computer' ? (
+      {restart && effectiveKind === 'iphone' && <p className="mt-4 text-[13px] font-medium leading-relaxed text-foreground">{t('errors.restart_to_link_phone')}</p>}
+      <div className={`${computerOnly ? 'mt-2' : 'mt-4'} flex flex-col gap-5 md:flex-row md:items-start`}>
+        {effectiveKind === 'computer' ? (
           <div className="flex shrink-0 flex-col gap-2 md:w-[132px]">
             <Button variant="secondary" size="sm" onClick={actions.onOpenDownloads}><Download />{t('devices.add.downloads')}</Button>
             <span className="text-center font-mono text-[10px] text-muted">{t('devices.add.downloadsFrom')}</span>
@@ -580,9 +589,9 @@ function AddDevice({ kind, host, account, inline = false, restart = false, actio
         )}
         <div className="min-w-0 flex-1">
           <ol className="flex list-decimal flex-col gap-1.5 pl-4 text-[13px] leading-relaxed text-foreground">
-            {steps[kind].map((step) => <li key={step}>{step}</li>)}
+            {steps[effectiveKind].map((step) => <li key={step}>{step}</li>)}
           </ol>
-          <p className="mt-2.5 text-[11px] leading-relaxed text-muted"><KeptTail text={note[kind]} /></p>
+          <p className="mt-2.5 text-[11px] leading-relaxed text-muted"><KeptTail text={note[effectiveKind]} /></p>
         </div>
       </div>
     </div>
@@ -635,7 +644,7 @@ function UnlinkedHealthPanel({ items, canClear = false, onDisconnect, onClearHea
 
 export function DevicesPageView({
   reach, devices, list, activity = [], moreActivity, viewer = 'owner', operate = false, optimize, viewerAccount, bulk = null, unlinkedHealth = [],
-  healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, deviceChannelRestart = false, detail, confirm, busy, view = 'page', add, ...actions
+  healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, deviceChannelRestart = false, deviceStorage, deviceClearAction, detail, confirm, busy, view = 'page', add, ...actions
 }: DevicesPageViewProps) {
   const { t, i18n } = useTranslation();
   // The notice about an address changed elsewhere sends the owner to binding again (and then
@@ -703,6 +712,18 @@ export function DevicesPageView({
     ? t('devices.confirm.turnOffBodyFrom', { from: t('devices.confirm.turnOffFrom', { device: selfName }), locked: lockedText, kept })
     : t('devices.confirm.turnOffBodyPlain', { locked: lockedText, kept });
   const unlinkedOpen = typeof confirm === 'object' ? unlinkedHealth.find((each) => each.id === confirm.unlinkedHealth) : undefined;
+  // Choose the Clear control ONLY from `device_clear_action` (absent/null = no Clear control of either kind).
+  const allowHealthClear = deviceClearAction === 'health';
+  const allowStorageClear = deviceClearAction === 'storage';
+  const visibleHealthHistory = allowHealthClear ? healthHistory : undefined;
+  // While device storage is not ready (`waiting` or `unusable`, including `reset_pending`), phones
+  // cannot link, so Add a device offers only Another computer (browser sign-in is unaffected).
+  const computerOnlyAdd = deviceStorage?.state === 'waiting' || deviceStorage?.state === 'unusable';
+  // A confirmation never outlives the action the instance currently offers.
+  const activeConfirm = (confirm === 'storage-clear' && !allowStorageClear)
+    || (confirm === 'health-clear' && !allowHealthClear)
+    ? undefined
+    : confirm;
   const confirmProps = { busy, onConfirm: actions.onConfirm, onCancel: actions.onCancelConfirm };
   let bulkRow: ReactNode = null;
   if (bulk === 'other_sessions' && signedIn.length > 1) {
@@ -772,6 +793,25 @@ export function DevicesPageView({
           <KeptTail text={t(problemKeys[problem])} />
         </Notice>
       )}
+      {deviceStorage?.state === 'waiting' && deviceStorage.next && (
+        /* ui/design: settings/devices/storage-waiting-phone */
+        <Notice tone="plain">
+          <KeptTail text={deviceStorage.next} />
+        </Notice>
+      )}
+      {deviceStorage?.state === 'unusable' && deviceStorage.next && (
+        /* ui/design: settings/devices/storage-unusable-phone */
+        <Notice
+          tone="warning"
+          action={allowStorageClear ? (
+            <Button variant="destructive-soft" size="sm" disabled={busy} onClick={actions.onClearStorage}>
+              {t('devices.storage.clearAction')}
+            </Button>
+          ) : undefined}
+        >
+          <KeptTail text={deviceStorage.next} />
+        </Notice>
+      )}
 
       {/* ui/design: settings/devices/device-channel-wait-zh */}
       <SettingsPanel
@@ -828,7 +868,7 @@ export function DevicesPageView({
         {on && onlyHost && (
           <div className={mine.length > 0 ? 'border-t border-border' : undefined}>
             <div className="px-5 pb-2 pt-4 text-[13px] font-semibold text-foreground">{t('devices.list.add')}</div>
-            <AddDevice inline kind={add ?? 'iphone'} host={reach.host} account={account} restart={deviceChannelRestart} actions={actions} />
+            <AddDevice inline kind={computerOnlyAdd ? 'computer' : (add ?? 'iphone')} computerOnly={computerOnlyAdd} host={reach.host} account={account} restart={deviceChannelRestart} actions={actions} />
           </div>
         )}
         {/* Who else can get in, where the card asks about devices nobody recognises. Plain: the
@@ -863,13 +903,13 @@ export function DevicesPageView({
       {unlinkedHealth.length > 0 && (
         <UnlinkedHealthPanel
           items={unlinkedHealth}
-          canClear={healthHistory !== undefined}
+          canClear={visibleHealthHistory !== undefined}
           onDisconnect={actions.onDisconnectHealth}
-          onClearHealth={healthHistory !== undefined ? actions.onClearHealth : undefined}
+          onClearHealth={visibleHealthHistory !== undefined ? actions.onClearHealth : undefined}
         />
       )}
 
-      {healthHistory === true && unlinkedHealth.length === 0 && !devices.some((each) => each.functions.some((fn) => fn.kind === 'health' && fn.on)) && (
+      {visibleHealthHistory === true && unlinkedHealth.length === 0 && !devices.some((each) => each.functions.some((fn) => fn.kind === 'health' && fn.on)) && (
         <SettingsPanel>
           <div className="flex flex-col gap-2 px-5 py-3 md:flex-row md:items-center md:gap-3.5">
             <div className="flex min-w-0 flex-1 items-center gap-3.5">
@@ -900,21 +940,24 @@ export function DevicesPageView({
         </SettingsPanel>
       )}
 
-      {add && on && !onlyHost && <AddDevice kind={add} host={reach.host} account={account} restart={deviceChannelRestart} actions={actions} />}
-      {opened && !confirm && <DeviceDetail device={opened} account={account} member={!owner} healthHistory={healthHistory} actions={actions} />}
-      {(opened && confirm === 'health-off' || unlinkedOpen) && (
+      {add && on && !onlyHost && <AddDevice kind={computerOnlyAdd ? 'computer' : add} computerOnly={computerOnlyAdd} host={reach.host} account={account} restart={deviceChannelRestart} actions={actions} />}
+      {opened && !activeConfirm && <DeviceDetail device={opened} account={account} member={!owner} healthHistory={visibleHealthHistory} actions={actions} />}
+      {(opened && activeConfirm === 'health-off' || unlinkedOpen) && (
         <Confirm title={t('devices.confirm.healthOffTitle')} body={t('devices.confirm.healthOffBody')} action={t('devices.confirm.healthOffAction')} {...confirmProps} />
       )}
-      {confirm === 'health-clear' && (
+      {activeConfirm === 'health-clear' && allowHealthClear && (
         <Confirm title={t('devices.confirm.healthClearTitle')} body={t('devices.confirm.healthClearBody')} action={t('devices.confirm.healthClearAction')} {...confirmProps} />
       )}
-      {confirm === 'turn-off' && (
+      {activeConfirm === 'storage-clear' && allowStorageClear && (
+        <Confirm title={t('devices.confirm.storageClearTitle')} body={t('devices.confirm.storageClearBody')} action={t('devices.confirm.storageClearAction')} {...confirmProps} />
+      )}
+      {activeConfirm === 'turn-off' && (
         <Confirm title={t('devices.confirm.turnOffTitle')} body={turnOffBody} action={t('devices.confirm.turnOffAction')} {...confirmProps} />
       )}
-      {confirm === 'this-computer-only' && (
+      {activeConfirm === 'this-computer-only' && (
         <Confirm title={t('devices.networkOpen.confirmTitle')} body={t('devices.networkOpen.confirmBody')} action={t('devices.networkOpen.action')} {...confirmProps} />
       )}
-      {confirm === 'remove-others' && (
+      {activeConfirm === 'remove-others' && (
         <Confirm
           title={t('devices.confirm.removeOthersTitle')}
           body={account
@@ -924,7 +967,7 @@ export function DevicesPageView({
           {...confirmProps}
         />
       )}
-      {confirm === 'remove-all-remote' && (
+      {activeConfirm === 'remove-all-remote' && (
         <Confirm
           title={t('devices.confirm.removeAllRemoteTitle')}
           body={t('devices.confirm.removeAllRemoteBody')}

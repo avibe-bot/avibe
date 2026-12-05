@@ -37,12 +37,19 @@ export class LostAnswer extends Error {
   }
 }
 
-async function call<T = Record<string, unknown>>(path: string, init: { method?: string; body?: unknown } = {}): Promise<{ status: number; body: T }> {
+async function call<T = Record<string, unknown>>(
+  path: string,
+  init: { method?: string; body?: unknown; headers?: Record<string, string> } = {},
+): Promise<{ status: number; body: T }> {
+  const headers: Record<string, string> = {
+    ...(init.headers ?? {}),
+    ...(init.body === undefined ? {} : { 'Content-Type': 'application/json' }),
+  };
   let response: Response;
   try {
     response = await apiFetch(path, {
       method: init.method ?? 'GET',
-      headers: init.body === undefined ? undefined : { 'Content-Type': 'application/json' },
+      headers: Object.keys(headers).length > 0 ? headers : undefined,
       body: init.body === undefined ? undefined : JSON.stringify(init.body),
       cache: 'no-store',
     });
@@ -72,7 +79,8 @@ async function call<T = Record<string, unknown>>(path: string, init: { method?: 
   return { status: response.status, body: body as T };
 }
 
-const get = async <T = Record<string, unknown>>(path: string) => (await call<T>(path)).body;
+const get = async <T = Record<string, unknown>>(path: string, headers?: Record<string, string>) =>
+  (await call<T>(path, { headers })).body;
 const post = async <T = Record<string, unknown>>(path: string, body: unknown = {}) => (await call<T>(path, { method: 'POST', body })).body;
 
 export type SignOutAnswer = { signedOut: SignedOutDevice[]; healthCleanupPending: boolean };
@@ -133,7 +141,8 @@ export const devicesApi = {
   start: () => post<RemoteAccessStatus>('/api/remote-access/start'),
   stop: () => post<RemoteAccessStatus>('/api/remote-access/stop'),
 
-  devices: async (): Promise<DevicesSnapshot> => devicesFromWire(await get('/api/devices')),
+  devices: async (language?: string): Promise<DevicesSnapshot> =>
+    devicesFromWire(await get('/api/devices', language ? { 'Accept-Language': language } : undefined)),
   /** One page of the activity, newest first; `nextCursor` asks for the page of older entries. */
   activity: async (nameOf: (id: string | undefined) => string | null, cursor?: string, limit = 50): Promise<{ items: DeviceActivity[]; nextCursor: string | null }> => {
     const body = await get(`/api/devices/activity?limit=${limit}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
@@ -154,6 +163,7 @@ export const devicesApi = {
   revokeHealth: async (id: string) => { await post(`/api/devices/${encodeURIComponent(id)}/health/revoke`); },
   revokeUnlinkedHealth: async (id: string) => { await post(`/api/devices/unlinked-health/${encodeURIComponent(id)}/revoke`); },
   clearHealth: async () => { await post('/api/devices/health/clear'); },
+  clearStorage: async () => { await post('/api/devices/storage/clear'); },
 
   startClaim: async (locale: string) => claimForm(await post('/api/remote-access/claims', { locale })),
   claim: async (id: string) => claimState(await get(`/api/remote-access/claims/${encodeURIComponent(id)}`)),

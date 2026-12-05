@@ -8216,12 +8216,6 @@
       "restartingHost": "运行 Avibe 的电脑正在重新启动 Avibe，稍后会自动重新连接…",
       "restartBlocked": "新版本已安装，但没能自动重启。请重启 Avibe 完成更新。",
       "autoUpdatePaused": "自动更新没有成功，已暂停。可以点「更新」再试一次。",
-      "cutoverHoldNamedTitle": "请退出下面这个程序，或者重启运行 Avibe 的电脑，然后再更新。",
-      "cutoverHoldNamedDetail": "更新没有安装：上一次更新还没有完成，Avibe 在等这个程序退出。自动更新会自己重试。",
-      "cutoverHoldMono": "{{label}} (PID {{pid}})",
-      "cutoverHoldTitle": "请重启 Avibe；还是这样的话，重启运行它的电脑，然后再更新。",
-      "cutoverHoldDetail": "更新没有安装：上一次更新还没有完成。自动更新会自己重试。",
-      "cutoverHoldRestartComputerTitle": "请重启运行 Avibe 的电脑，然后再更新。",
       "verifying": "正在确认新版本…",
       "updated": "更新已安装",
       "updatedTo": "已更新到 {{version}}",
@@ -8506,6 +8500,10 @@
       "clearAction": "清空健康数据",
       "clearedToast": "已清空健康数据"
     },
+    "storage": {
+      "clearAction": "清空设备数据",
+      "clearedToast": "已清空设备数据"
+    },
     "detail": {
       "connection": "连接",
       "lastActive": "最近活跃",
@@ -8566,6 +8564,9 @@
       "healthClearTitle": "清空健康数据？",
       "healthClearBody": "这台 Avibe 上的健康数据会全部删除，所有手机也会断开健康连接。删除后不能恢复。",
       "healthClearAction": "清空",
+      "storageClearTitle": "清空设备数据？",
+      "storageClearBody": "会删除这个 Avibe 上的手机连接、健康数据、闹钟和提醒。登录和通知不受影响。删除后不能恢复。",
+      "storageClearAction": "清空",
       "removeOthersTitle": "退出其他所有设备？",
       "removeOthersBody": "除了这台设备，其他 {{count}} 台都会退出 {{account}}。",
       "removeOthersAction": "全部退出",
@@ -8841,6 +8842,7 @@
     "problem": {
       "functionNeedsDevice": "要先在那台设备上打开这一项。",
       "failed": "没有完成，请再试一次。",
+      "storageClearFailed": "没能清空设备数据。请稍后再试。",
       "gone": "这台设备已经不在列表里了。",
       "lost": "没有收到结果，不确定有没有完成。下面是重新读取到的状态。",
       "offFromAfar": "没有收到回答，这正是关闭成功时的样子：远程访问一关，这台设备就收不到回答了。要再用，回到运行 Avibe 的电脑上重新开启。",

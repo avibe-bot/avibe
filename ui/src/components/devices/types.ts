@@ -140,8 +140,9 @@ export type Reach =
 export type AddKind = 'iphone' | 'android' | 'computer';
 /** `health-off`: turn the open device's Health off.
  *  `health-clear`: disconnect Health on every phone and delete all Health history on this Avibe.
+ *  `storage-clear`: delete all device data on this Avibe and disconnect linked phones (unusable storage only).
  *  `remove-all-remote`: at the computer itself, every remote device. */
-export type DevicesConfirm = 'health-off' | 'health-clear' | 'turn-off' | 'remove-others' | 'remove-all-remote' | 'this-computer-only' | { unlinkedHealth: string };
+export type DevicesConfirm = 'health-off' | 'health-clear' | 'storage-clear' | 'turn-off' | 'remove-others' | 'remove-all-remote' | 'this-computer-only' | { unlinkedHealth: string };
 
 /** Addresses an operator's own reverse proxy serves, whose visitors this Avibe lets in without
  *  signing in (`unauthenticated_proxy_access` of `/api/devices`, the Owner only). `range`: the
@@ -151,6 +152,21 @@ export type ProxyAccess = { origins: string[]; peerScope: 'single_address' | 'ra
 /** Optional notice (`device_channel_wait` of `GET /api/devices`): present only while device
  *  features have waited more than a minute on another program before finishing an update. */
 export type DeviceChannelWait = { pid: number; label: string; since: string };
+
+/** Optional device-storage state (`device_storage` of `GET /api/devices`).
+ *  `ready`: ordinary page.
+ *  `waiting`: non-ready storage waiting on a restart; `next` carries the localized sentence (no action).
+ *  `unusable`: device data cannot be used; when `next` is present, show it with Clear; when `next` is
+ *  absent (e.g. an unlink/reset is already in progress), show no clear sentence and no Clear action. */
+export type DeviceStorageState =
+  | { state: 'ready' }
+  | { state: 'waiting'; next?: string }
+  | { state: 'unusable'; next?: string };
+
+/** Which Clear control the instance authorizes (`device_clear_action` of `GET /api/devices`).
+ *  `'health'`: POST /api/devices/health/clear (existing Health-only action).
+ *  `'storage'`: POST /api/devices/storage/clear (whole-device clear in the unusable notice). */
+export type DeviceClearAction = 'health' | 'storage';
 
 /** The instance's direct state (`GET /api/devices/connection`). */
 export type DirectState = 'ready' | 'off' | 'awaiting-permission' | 'denied' | 'awaiting-certificate' | 'not-running' | 'unknown';
