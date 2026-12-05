@@ -452,21 +452,21 @@ AvibeTests	DirectMeasureTests	testTheWholeMeasurementsBoundEndsALegWhateverItsRe
 AvibeTests	DirectPathAppTests	testACachedPageStaysCoveredUntilItsInstanceAnswers	NIGHTLY	7.1	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testAChangedStoredSelectionDuringTheOpenReturnsToTheList	NIGHTLY	8.2	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testAChangedStoredSelectionStillRefusesTheRegistrationWhileAProviderUpdateIsInFlight	NIGHTLY	16.2	open/recovery flow the owner meets in an RC
-AvibeTests	DirectPathAppTests	testAClaimedAlarmIsConfirmedNativelyAndSettledOverItsLink	NIGHTLY	7.8	device channel (switch off, not shipped)
+AvibeTests	DirectPathAppTests	testAClaimedAlarmIsConfirmedNativelyAndSettledOverItsLink	GATING	7.8	restored to gate (#4795): device link main flow: an alarm the instance asks for is created only after the person confirms it, and is settled over the current link
 AvibeTests	DirectPathAppTests	testAColdStartOpensTheLastInstanceBeforeTheAccountIsChecked	GATING	63.2	cold start opens the last instance
 AvibeTests	DirectPathAppTests	testAColdStartPastTheConfirmationsLifetimeAsksAvibeBotBeforeOpening	GATING	37.7	session lifetime: asks before opening
 AvibeTests	DirectPathAppTests	testADifferentInstanceOpenedMeanwhileRefusesTheLateRegistrationWhileAProviderUpdateIsInFlight	NIGHTLY	28.1	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testADropOverASignInPageReopensOnlyWhenTheInstanceIsBack	NIGHTLY	30.3	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testADropUnderDirectOnlyReopensTheInstanceOnceAndKeepsTheChoice	NIGHTLY	27.5	direct-path behaviour/timing
-AvibeTests	DirectPathAppTests	testAFailedOpenNeverLocksTheUserOutAndRetryTriesEveryWayIn	NIGHTLY	7.0	Opus read (B): functional or boundary that does not ship; live-document tests return to gating in the device-channel switch PR
+AvibeTests	DirectPathAppTests	testAFailedOpenNeverLocksTheUserOutAndRetryTriesEveryWayIn	GATING	7.0	restored to gate (#4795): never locked out of an instance by a connection choice: a failed open under direct-only goes back to automatic and opens again, and each Retry on the failure screen tries another way in (the listener, then WebKit's own path)
 AvibeTests	DirectPathAppTests	testAHandOverActsOnlyWhileTheHostsPathIsUsableAndOnlyForTheSoleDocument	NIGHTLY	6.0	other functional flow
 AvibeTests	DirectPathAppTests	testAHeldFirstLoadIsMadeOnceByTheReturnAndNeverForAReplacedRuntime	NIGHTLY	7.2	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testAHeldOpenIsEndedByANewerOpenOrASignOut	NIGHTLY	12.9	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testAHeldOpenReleasedDuringANonKeepingOperationReturnsToTheList	NIGHTLY	11.0	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testAHeldOpenSettlesAcrossThePushUpdateOnTheReturnToTheForeground	NIGHTLY	10.1	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testAKeptRetryIsDroppedWhenAnotherInstanceIsOpened	NIGHTLY	17.6	direct-path behaviour/timing
-AvibeTests	DirectPathAppTests	testALapseDuringAClaimedConfirmationSettlesNothing	NIGHTLY	23.6	device channel (switch off, not shipped)
-AvibeTests	DirectPathAppTests	testALateClaimedCancelLeavesAPendingConfirmationUp	NIGHTLY	7.9	device channel (switch off, not shipped)
+AvibeTests	DirectPathAppTests	testALapseDuringAClaimedConfirmationSettlesNothing	GATING	23.6	restored to gate (#4795): account fence: while the account owes a second factor, link use is suspended: a confirmation creates and settles nothing, and the same claim is asked again after sign-in
+AvibeTests	DirectPathAppTests	testALateClaimedCancelLeavesAPendingConfirmationUp	NIGHTLY	7.9	App-level repeat of the RC unit test SystemScheduleTests.testALateClaimedCancelLeavesAnOutstandingCreateAlone: a late cancel answers expired and the open confirmation stays up; the decision is pinned in the RC set
 AvibeTests	DirectPathAppTests	testALateControllerForAnOlderAttemptOfTheSameRuntimeLeavesTheRetryAlone	NIGHTLY	5.5	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testALateControllerForAnOlderRuntimeLeavesTheNewerSelectionAlone	NIGHTLY	6.0	other functional flow
 AvibeTests	DirectPathAppTests	testALaunchOpensAnInstanceListedOfflineOnlyForItsCachedPage	NIGHTLY	51.5	open/recovery flow the owner meets in an RC
@@ -474,7 +474,7 @@ AvibeTests	DirectPathAppTests	testAMarkedCachedPageShowsUncoveredAndKeepsItsCont
 AvibeTests	DirectPathAppTests	testANewSignInDuringTheOpenReturnsToTheList	GATING	10.6	sign-in during open
 AvibeTests	DirectPathAppTests	testAReplacementAnswerCountsTheDirectRelayOnTheIrohTransportsPathOnce	DELETE	7.8	counts a path under host timing (bind 2.8 s > 2 s wait failed it on CI); the count is covered by DirectIrohTransportTests
 AvibeTests	DirectPathAppTests	testARestoredInstanceOpensAcrossThePushUpdateItStartsWithATransport	NIGHTLY	12.9	other functional flow
-AvibeTests	DirectPathAppTests	testARestoredInstanceOpensAcrossThePushUpdateItStartsWithoutATransport	NIGHTLY	11.2	Opus read (B): functional or boundary that does not ship; live-document tests return to gating in the device-channel switch PR
+AvibeTests	DirectPathAppTests	testARestoredInstanceOpensAcrossThePushUpdateItStartsWithoutATransport	NIGHTLY	11.2	restore race: the open stands while a push update runs; the cold-start restore main path is in the RC set (testColdStartRestoresLastInstanceWithNotificationsOn); the tapped-open sibling is NIGHTLY too
 AvibeTests	DirectPathAppTests	testARetryPressedWhileThePortIsSomeoneElsesIsMadeByItselfWhenThePortIsFree	NIGHTLY	17.4	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testAReturnThatCannotBindItsPortKeepsThePageSaysSoAfterTheWaitAndRecoversByItself	NIGHTLY	8.2	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testARevertOverASignInPageLeavesThePage	NIGHTLY	5.7	open/recovery flow the owner meets in an RC
@@ -483,8 +483,8 @@ AvibeTests	DirectPathAppTests	testARuntimeAbandonedAtRegistrationEndsItsDirectSe
 AvibeTests	DirectPathAppTests	testASignOutDuringTheOpenReturnsToTheList	GATING	10.1	sign-out during open
 AvibeTests	DirectPathAppTests	testASignOutStillRefusesTheRegistrationWhileAProviderUpdateIsInFlight	NIGHTLY	11.9	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testAStatusWithNothingCurrentToAnswerForIsAnErrorNotATunnel	NIGHTLY	1.3	direct-path behaviour/timing
-AvibeTests	DirectPathAppTests	testATapOnARemovalClaimsItsOwnRequestOnly	NIGHTLY	7.7	device channel (switch off, not shipped)
-AvibeTests	DirectPathAppTests	testATapSupersededByANewerOpenClaimsNothingLate	NIGHTLY	7.4	device channel (switch off, not shipped)
+AvibeTests	DirectPathAppTests	testATapOnARemovalClaimsItsOwnRequestOnly	NIGHTLY	7.7	notification-tap routing the person sees: a removal tap claims its own request with no wait and no second question; the removal decision is pinned in the RC set
+AvibeTests	DirectPathAppTests	testATapSupersededByANewerOpenClaimsNothingLate	NIGHTLY	7.4	notification-tap ordering the person sees: a tap superseded by a newer open claims nothing late; no boundary
 AvibeTests	DirectPathAppTests	testATappedInstanceOpensAcrossThePushUpdateItStartsWithATransport	NIGHTLY	13.6	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testATappedInstanceOpensAcrossThePushUpdateItStartsWithoutATransport	NIGHTLY	11.8	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testATransportChangeIsDeliveredOnlyToInstanceDocumentsOfALiveRuntime	NIGHTLY	2.3	direct-path behaviour/timing
@@ -496,7 +496,7 @@ AvibeTests	DirectPathAppTests	testAnAccountChangeDuringTheOpenReturnsToTheList	G
 AvibeTests	DirectPathAppTests	testAnAccountSwitchStillRefusesTheRegistrationWhileAProviderUpdateIsInFlight	NIGHTLY	22.6	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testAnAccountsCachedPagesGoWithASignOut	GATING	10.4	data does not cross sign-out
 AvibeTests	DirectPathAppTests	testAnAddressTheAccountNoLongerListsLosesWhatTheAppKeptForIt	GATING	12.4	cross-instance data
-AvibeTests	DirectPathAppTests	testAnAlarmSetOverOneLinkIsCancelledOverTheNext	NIGHTLY	7.9	device channel (switch off, not shipped)
+AvibeTests	DirectPathAppTests	testAnAlarmSetOverOneLinkIsCancelledOverTheNext	GATING	7.9	restored to gate (#4795): account fence: the alarm ledger belongs to the account, so a re-link (new bearer and epoch) can still cancel it, over the new link only
 AvibeTests	DirectPathAppTests	testAnAppAlivePastTheConfirmationsLifetimeClosesItsPageAndAsksFirst	GATING	51.6	session lifetime: asks before opening
 AvibeTests	DirectPathAppTests	testAnAppRequestInTheBackgroundReopensFailoverForTheCurrentStoreOnly	NIGHTLY	5.9	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testAnAutomaticLoadThatMeetsAHeldGateIsMadeOnceWhenTheGateOpens	NIGHTLY	2.9	open/recovery flow the owner meets in an RC
@@ -514,7 +514,7 @@ AvibeTests	DirectPathAppTests	testBundledColdFaultShowsLocalRecordsAndRetryRecov
 AvibeTests	DirectPathAppTests	testCancelAfterSystemWriteReportsCleanupFailureIndependently	NIGHTLY	6.7	alarm/reminder flow
 AvibeTests	DirectPathAppTests	testCancelDoesNotAdoptDocumentAuthorityAfterCleanupSuspension	NIGHTLY	6.2	alarm/reminder flow
 AvibeTests	DirectPathAppTests	testChoosingDirectOnlyKeepsItAndOpensTheInstanceAgain	NIGHTLY	4.9	direct-path behaviour/timing
-AvibeTests	DirectPathAppTests	testClaimedCreateKeepsDeviceResultAfterDeadlineCrosses	NIGHTLY	6.1	device channel (switch off, not shipped)
+AvibeTests	DirectPathAppTests	testClaimedCreateKeepsDeviceResultAfterDeadlineCrosses	NIGHTLY	6.1	page-bridge create (no claim) whose OS result arrives past the deadline still answers scheduled; the person sees the alarm; the deadline decisions are pinned in the RC set
 AvibeTests	DirectPathAppTests	testColdBootstrapFailurePreservesScheduleOwnerAndManagedRecord	NIGHTLY	5.1	alarm/reminder flow
 AvibeTests	DirectPathAppTests	testColdStartRestoresLastInstanceWhenItsProviderUpdateIsInFlightAtRegistration	NIGHTLY	11.6	other functional flow
 AvibeTests	DirectPathAppTests	testColdStartRestoresLastInstanceWithNotificationsOn	GATING	14.4	cold start restore
@@ -536,10 +536,10 @@ AvibeTests	DirectPathAppTests	testFailureInstancePickerCoversTheSelectedRuntimeW
 AvibeTests	DirectPathAppTests	testGoogleRedirectPausesTheRealAttemptPastItsOriginalDeadline	NIGHTLY	7.8	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testInstanceSwitchEndsPendingScheduleWithoutCallingTheSystem	NIGHTLY	6.4	alarm/reminder flow
 AvibeTests	DirectPathAppTests	testLatePermissionReturnCannotCreateForAReplacedRuntime	NIGHTLY	6.3	alarm/reminder flow
-AvibeTests	DirectPathAppTests	testLegacyDocumentFinishEndsTheAutomaticBudgetWithoutClaimingReady	NIGHTLY	4.9	device channel (switch off, not shipped)
-AvibeTests	DirectPathAppTests	testLogoutDuringClaimedCreateDetachesThenCleansUpLateOSSuccessLocally	NIGHTLY	11.0	device channel (switch off, not shipped)
+AvibeTests	DirectPathAppTests	testLegacyDocumentFinishEndsTheAutomaticBudgetWithoutClaimingReady	NIGHTLY	4.9	open-flow timing the person sees: a finished legacy document ends the automatic budget without claiming ready; no boundary
+AvibeTests	DirectPathAppTests	testLogoutDuringClaimedCreateDetachesThenCleansUpLateOSSuccessLocally	GATING	11.0	restored to gate (#4795): sign-out fence: a sign-out during a create detaches its record, and the late OS success is cancelled locally and answered stale_context
 AvibeTests	DirectPathAppTests	testNamedInstanceEntryKeepsOneSheetAndReadsTheCurrentCatalogName	NIGHTLY	29.6	open/recovery flow the owner meets in an RC
-AvibeTests	DirectPathAppTests	testNativeCleanupRetriesOnLaunchForegroundAndBridgeClaims	NIGHTLY	6.4	device channel (switch off, not shipped)
+AvibeTests	DirectPathAppTests	testNativeCleanupRetriesOnLaunchForegroundAndBridgeClaims	GATING	6.4	restored to gate (#4795): sign-out/withdraw fence: cleanup of a removed alarm is retried at launch, foreground and bridge claim, and never removes a retained alarm
 AvibeTests	DirectPathAppTests	testPendingScheduleRetryUsesOperationIntentInsteadOfRequestID	GATING	5.9	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	DirectPathAppTests	testPolicyCancellationFailsOnlyAnUnfinishedDocument	NIGHTLY	4.6	alarm/reminder flow
 AvibeTests	DirectPathAppTests	testPolicyHandoffEndsAutomaticTimingWithoutHandingOffAnEmptyDocument	NIGHTLY	4.5	open/recovery flow the owner meets in an RC
@@ -572,7 +572,7 @@ AvibeTests	DirectPathAppTests	testTheBackgroundCountsTheDirectRelayOnTheIrohTran
 AvibeTests	DirectPathAppTests	testTheDirectOnlyAndMeasureSurface	NIGHTLY	2.0	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testTheDirectPreferenceSurfaceTakesOnlyKnownModes	NIGHTLY	1.9	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testTheEventScriptDispatchesOnlyInADocumentOfItsOrigin	NIGHTLY	2.0	open/recovery flow the owner meets in an RC
-AvibeTests	DirectPathAppTests	testTheInstanceListKeepsAPendingClaimedConfirmation	NIGHTLY	7.3	device channel (switch off, not shipped)
+AvibeTests	DirectPathAppTests	testTheInstanceListKeepsAPendingClaimedConfirmation	NIGHTLY	7.3	screen behaviour the person sees: leaving for the instance list keeps an open confirmation; no boundary
 AvibeTests	DirectPathAppTests	testTheIrohTransportBehindTheSeamWorksForTheControllersTarget	NIGHTLY	19.4	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testTheListenersRecoveryCoversOnlyARoutedRuntimeAndFailsNoOtherOpen	NIGHTLY	17.1	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testTheOverlayFollowsTheOpenAlone	NIGHTLY	0.0	open/recovery flow the owner meets in an RC
@@ -590,8 +590,8 @@ AvibeTests	DirectPathAppTests	testUnlinkedAnswersChangeNothingForAutomatic	NIGHT
 AvibeTests	DirectPathAppTests	testWebContentRestartResumesOnlyAStoppedAuthenticationRemainder	NIGHTLY	5.7	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testWebViewControllerReportsInstancePageLoadsByReasonAndForegroundState	NIGHTLY	1.1	other functional flow
 AvibeTests	DirectPathAppTests	testWithATransportTheRouteIsWrittenBeforeTheFirstLoadAndTheStatusReachesThePage	NIGHTLY	13.4	direct-path behaviour/timing
-AvibeTests	DirectPathAppTests	testWithTheChannelOffNothingIsClaimed	NIGHTLY	14.1	device channel (switch off, not shipped)
-AvibeTests	DirectPathAppTests	testWithTheChannelOnTheOldBridgeNeedsAVerifiedLegacyDocument	NIGHTLY	12.6	device channel (switch off, not shipped)
+AvibeTests	DirectPathAppTests	testWithTheChannelOffNothingIsClaimed	NIGHTLY	14.1	checks the injected-off switch (nothing is claimed), which no shipped build takes; the same test also runs the channel-on half (a claim is made); the claimed-alarm flow itself is pinned by testAClaimedAlarmIsConfirmedNativelyAndSettledOverItsLink in the RC set
+AvibeTests	DirectPathAppTests	testWithTheChannelOnTheOldBridgeNeedsAVerifiedLegacyDocument	GATING	12.6	restored to gate (#4795): device-link admission: with the channel on, the old bridge refuses a marked binding and a document that was never verified
 AvibeTests	DirectPathAppTests	testWithoutATransportHasNoDirectCapabilityNoListenerAndNoRouteWrite	NIGHTLY	13.5	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testWithoutATransportNoRendezvousWebViewIsHandedOut	NIGHTLY	7.5	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testWithoutATransportNothingIsGated	NIGHTLY	6.4	direct-path behaviour/timing
@@ -957,28 +957,28 @@ AvibeTests	HealthSyncTests	testUnreturnedConsentDismissalFailsWithoutClaimingUse
 AvibeTests	HealthSyncTests	testUploadsCarryTheirGrantAndOnlyAMatchingAckClearsThem	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testWhileTheReleaseSwitchIsOffAnOfferChangesNothing	NIGHTLY	0.2	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testWithoutAUsablePageApprovalNothingIsSentAndNoDeviceStays	NIGHTLY	0.0	Health flow the owner walks in an RC
-AvibeTests	InstanceSessionCopyTests	testAClientTakesTheSessionOfASignInMadeSinceItWasCopied	NIGHTLY	9.0	Opus read (B): functional or boundary that does not ship; live-document tests return to gating in the device-channel switch PR
+AvibeTests	InstanceSessionCopyTests	testAClientTakesTheSessionOfASignInMadeSinceItWasCopied	NIGHTLY	9.0	voice-capture client takes a later sign-in on its next request (401 retry); functional and visible as a sign-in prompt; the cookie-scope boundary is in the class defaults
 AvibeTests	InstanceSessionCopyTests	testAnAnswerThatDoesNotComeInTimeIsNoAnswer	GATING	0.1	class default
 AvibeTests	InstanceSessionCopyTests	testOnlyTheInstancesOwnSessionCookieForThatHostIsTheSession	GATING	0.0	class default
 AvibeTests	InstanceSessionCopyTests	testTheClientAsksFromAStoreOfItsOwnAndCopiesTheSessionOnceMoreOnA401	GATING	11.9	class default
 AvibeTests	InstanceSessionCopyTests	testTheSessionAloneIsCopiedAndTheAccountsStoreKeepsWhatItHad	GATING	0.1	the copy boundary through recording stores, no WebKit
 AvibeTests	InstanceSessionCopyTests	testWebKitsStoresCarryTheSessionAsTheInstanceSetIt	NIGHTLY	11.4	WebKit cookie round trip of the gated copy; CI simulator cookie IPC stalls for minutes
-AvibeTests	MobileAuthTransportIntegrationTests	testAnOperationTellsTheDirectPathBeforeAnythingReachesTheControlPlane	NIGHTLY	6.7	Opus read (B): functional or boundary that does not ship; live-document tests return to gating in the device-channel switch PR
+AvibeTests	MobileAuthTransportIntegrationTests	testAnOperationTellsTheDirectPathBeforeAnythingReachesTheControlPlane	NIGHTLY	6.7	order of the direct-path hook (DirectAppRequests.begin): the path is told before the first byte of an App-initiated control-plane request, so a background request gets route fail-over; a miss costs only that fail-over, no account, credential or data boundary, so it stays NIGHTLY
 AvibeTests	MobileAuthTransportIntegrationTests	testCallbackTokensDoNotFollowACrossOriginRedirect	GATING	5.8	class default
 AvibeTests	MobileAuthTransportIntegrationTests	testCookieHandoffRotationDeletionAndMutationOrigin	GATING	6.0	class default
 AvibeTests	MobileAuthTransportIntegrationTests	testDelayedOldStoreResponseCannotRestoreCookiesAfterRotation	GATING	1.2	class default
 AvibeTests	MobileAuthTransportIntegrationTests	testFailureMappingIsStageAccurateForEveryOperation	GATING	0.1	class default
 AvibeTests	MobileAuthTransportIntegrationTests	testHangingLogoutStillRotatesTheLocalStore	GATING	7.2	class default
-AvibeTests	MobileAuthTransportIntegrationTests	testHangingReadinessLoadTimesOut	NIGHTLY	3.1	Opus read (B): functional or boundary that does not ship; live-document tests return to gating in the device-channel switch PR
-AvibeTests	MobileAuthTransportIntegrationTests	testHangingSessionReadTimesOut	NIGHTLY	6.1	Opus read (B): functional or boundary that does not ship; live-document tests return to gating in the device-channel switch PR
-AvibeTests	MobileAuthTransportIntegrationTests	testMalformedSessionPayloadMapsToNetwork	NIGHTLY	5.8	Opus read (B): functional or boundary that does not ship; live-document tests return to gating in the device-channel switch PR
-AvibeTests	MobileAuthTransportIntegrationTests	testOTPRequestAsksForTheAppsCodeOnlyEmail	NIGHTLY	5.8	Opus read (B): functional or boundary that does not ship; live-document tests return to gating in the device-channel switch PR
+AvibeTests	MobileAuthTransportIntegrationTests	testHangingReadinessLoadTimesOut	NIGHTLY	3.1	timeout mapping: a readiness load with no answer ends as a network error; visible error, no boundary
+AvibeTests	MobileAuthTransportIntegrationTests	testHangingSessionReadTimesOut	NIGHTLY	6.1	timeout mapping: a session read with no answer ends as a network error; visible error, no boundary
+AvibeTests	MobileAuthTransportIntegrationTests	testMalformedSessionPayloadMapsToNetwork	NIGHTLY	5.8	error mapping: a malformed session payload ends as a network error; visible error, no boundary
+AvibeTests	MobileAuthTransportIntegrationTests	testOTPRequestAsksForTheAppsCodeOnlyEmail	NIGHTLY	5.8	contract of the sign-in code request: redirect_to selects the code-only email; a wrong value shows on the first sign-in, so it is not an RC boundary
 AvibeTests	MobileAuthTransportIntegrationTests	testPasskeySignInScriptsKeepTheBindingAndTheSessionInThisStore	GATING	5.1	class default
 AvibeTests	MobileAuthTransportIntegrationTests	testPasswordDoesNotFollowACrossOriginGrantRedirect	GATING	5.6	class default
 AvibeTests	MobileAuthTransportIntegrationTests	testPasswordSignInFailuresMapByStageWithoutEchoingThePassword	GATING	6.2	class default
 AvibeTests	MobileAuthTransportIntegrationTests	testPasswordSignInSendsThePasswordOnlyInTheGrantAndPassesOnTheSecondFactor	GATING	6.4	class default
 AvibeTests	MobileAuthTransportIntegrationTests	testProviderStartAndExchangesPostTheAgreedJSONAndReadTheSessionInThisStore	GATING	6.5	class default
-AvibeTests	MobileAuthTransportIntegrationTests	testPushManagementPreservesInt64ResponseTokensAcrossTransport	NIGHTLY	6.0	Opus read (B): functional or boundary that does not ship; live-document tests return to gating in the device-channel switch PR
+AvibeTests	MobileAuthTransportIntegrationTests	testPushManagementPreservesInt64ResponseTokensAcrossTransport	NIGHTLY	6.0	JSON number fidelity of push-management answers (provider generation as Int64); push registration detail, no boundary
 AvibeTests	MobileAuthTransportIntegrationTests	testReadinessRejectsCrossOriginRedirect	GATING	1.1	class default
 AvibeTests	MobileAuthTransportIntegrationTests	testSecondFactorIsReadAndPassedInsideTheAccountStore	GATING	5.8	class default
 AvibeTests	MobileAuthTransportIntegrationTests	testTheTransportsWebViewIsNoOtherDocumentOfAnInstance	GATING	0.0	class default
@@ -1013,7 +1013,7 @@ AvibeTests	MobileOnboardingTests	testAnOlderCleanupDoesNotSuppressANewerAccounts
 AvibeTests	MobileOnboardingTests	testAnOpenProviderAttemptHoldsTheCoordinatorAndItsLateResultLeavesTheNewerStore	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testAnOwedSecondFactorKeepsPushOnlyForTheSameAccount	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testAnUpdateLaunchThatOwesTheSecondFactorKeepsNotifications	NIGHTLY	0.7	sheet layout / scrolling / gesture
-AvibeTests	MobileOnboardingTests	testAppDismissIsStrictAndReturnsNullFromTheSheet	NIGHTLY	10.0	Opus read (B): functional or boundary that does not ship; live-document tests return to gating in the device-channel switch PR
+AvibeTests	MobileOnboardingTests	testAppDismissIsStrictAndReturnsNullFromTheSheet	NIGHTLY	10.0	sheet dismissal behaviour the person sees; no boundary
 AvibeTests	MobileOnboardingTests	testAppleSignInSendsTheHashedServerNonceAndPostsTheTokenAndCode	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testAppleSignInThatDoesNotSignInRotatesTheStoreAndNeverExchanges	GATING	0.2	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testAuthenticatedAccountWaitsWhenScheduleOwnerCommitFails	GATING	0.0	sign-in / account / store-removal boundary
@@ -1246,14 +1246,14 @@ AvibeTests	NativePushCoordinatorTests	testSubscriptionUsesConcreteReplacementIDs
 AvibeTests	NativePushCoordinatorTests	testTheDeviceIdentifierIsDerivedFromThisInstallationOnly	GATING	0.0	class default
 AvibeTests	NativePushCoordinatorTests	testTokenCallbackDuringProviderPatchStillRegisters	GATING	0.1	class default
 AvibeTests	NativePushCoordinatorTests	testTokenCallbackQueuedAheadOfReconciliationStillRegisters	GATING	0.1	class default
-AvibeTests	NativePushCoordinatorTests	testTokenWaitTimeoutAndCancellationCanFinishOnlyOnce	NIGHTLY	5.1	Opus read (B): functional or boundary that does not ship; live-document tests return to gating in the device-channel switch PR
+AvibeTests	NativePushCoordinatorTests	testTokenWaitTimeoutAndCancellationCanFinishOnlyOnce	NIGHTLY	5.1	push registration: a token wait finishes once on timeout or cancel; functional, no boundary
 AvibeTests	NativePushCoordinatorTests	testUnsubscribeRetriesThePersistedConcretePendingRevoke	GATING	0.0	class default
 AvibeTests	NativePushCoordinatorTests	testUnsubscribeRetryingAPendingRevokeKeepsItsReason	GATING	0.0	class default
 AvibeTests	NativePushCoordinatorTests	testUnsubscribeScopesTheRecordToAccountAndInstanceOrigin	GATING	0.0	class default
 AvibeTests	NavigationPolicyTests	testACachedPageEnforcesTheCSPItWasServedWith	NIGHTLY	2.6	navigation/appearance flow
 AvibeTests	NavigationPolicyTests	testADepartedAddressIsRemovedOnlyAfterTwoAnswersADayApart	GATING	0.1	main path / document-trust boundary
-AvibeTests	NavigationPolicyTests	testALiveDocumentCountsOnlyOnPositiveEvidence	NIGHTLY	19.4	Opus read (B): functional or boundary that does not ship; live-document tests return to gating in the device-channel switch PR
-AvibeTests	NavigationPolicyTests	testALiveLoadKeepsItsPageOnlyWhenItsSecurityHeadersMatch	NIGHTLY	13.6	Opus read (B): functional or boundary that does not ship; live-document tests return to gating in the device-channel switch PR
+AvibeTests	NavigationPolicyTests	testALiveDocumentCountsOnlyOnPositiveEvidence	GATING	19.4	restored to gate (#4795): device-link admission: a document is live only on positive evidence (200 for a Workbench URL, no redirect, no service worker)
+AvibeTests	NavigationPolicyTests	testALiveLoadKeepsItsPageOnlyWhenItsSecurityHeadersMatch	NIGHTLY	13.6	page-cache family stays NIGHTLY as a whole: a live load keeps its page only when its security headers match; cached-page behaviour, not the device-link admission
 AvibeTests	NavigationPolicyTests	testAMarkedCachedPageWaitsOutAnUnreachableInstance	NIGHTLY	7.6	navigation/appearance flow
 AvibeTests	NavigationPolicyTests	testAMarkedCachedPageWithoutAReplayedShellLoadsLive	NIGHTLY	6.9	navigation/appearance flow
 AvibeTests	NavigationPolicyTests	testANewRuntimeForgetsThePreviousPagesColorScheme	NIGHTLY	6.4	navigation/appearance flow
@@ -1304,7 +1304,7 @@ AvibeTests	NavigationPolicyTests	testNativeExternalURLRequiresAnAbsoluteSupporte
 AvibeTests	NavigationPolicyTests	testNavigatorShareIsAvailableInTheSimulatorWebView	NIGHTLY	0.9	navigation/appearance flow
 AvibeTests	NavigationPolicyTests	testNewWindowsKeepBrowserInternalURLsAndRouteClosedListExceptions	NIGHTLY	0.0	navigation/appearance flow
 AvibeTests	NavigationPolicyTests	testNewWindowsUseChildWebViewsForEveryWebOrigin	NIGHTLY	0.0	navigation/appearance flow
-AvibeTests	NavigationPolicyTests	testOnlyALiveOrPositivelyMatchedDocumentCountsAsLive	NIGHTLY	14.7	Opus read (B): functional or boundary that does not ship; live-document tests return to gating in the device-channel switch PR
+AvibeTests	NavigationPolicyTests	testOnlyALiveOrPositivelyMatchedDocumentCountsAsLive	GATING	14.7	restored to gate (#4795): device-link admission: only a live commit, or a cached page the instance served again with the same bytes, counts as live
 AvibeTests	NavigationPolicyTests	testOnlyTheDepartedAddressesStorageIsRemoved	GATING	14.3	main path / document-trust boundary
 AvibeTests	NavigationPolicyTests	testOtherWebOriginsOpenExternallyAndApplicationSchemesLeaveWebKit	NIGHTLY	0.0	navigation/appearance flow
 AvibeTests	NavigationPolicyTests	testOuterScrollLockWorksPerWebViewAndResetsOnItsCommit	NIGHTLY	0.0	navigation/appearance flow

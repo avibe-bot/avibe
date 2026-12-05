@@ -6,7 +6,7 @@ run-name: ${{ inputs.drill == true && format('ios-gate drill {0}', inputs.source
 # Runs ONLY on explicit `workflow_dispatch` from `refs/heads/master` against an
 # exact 40-character `source_sha` that is verified on `master` BEFORE any Mac
 # runner checks out candidate code:
-# - Runs the checked-in Slice A RC candidate set (284 exact IDs, growing as
+# - Runs the checked-in Slice A RC candidate set (314 exact IDs, growing as
 #   dormant shipping flags enable + any unreviewed active methods) across 4
 #   parallel simulator shards (`gate-shard (0..3)`).
 # - Inside each shard, every cleanly failed test method is immediately re-run
