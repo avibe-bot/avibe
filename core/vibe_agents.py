@@ -584,7 +584,17 @@ def resolve_effective_default_agent(connection, *, enabled_only: bool = True) ->
     raw_name = connection.execute(
         select(state_meta.c.value_json).where(state_meta.c.key == DEFAULT_AGENT_META_KEY).limit(1)
     ).scalar_one_or_none()
+    from storage.configured_assistants import configured_id
+
     configured_name = _json_loads(raw_name, None)
+    if configured_id(configured_name):
+        # This explicit choice may separate a local provider from a remote one.
+        # Never silently substitute the implicit default when the choice is unavailable.
+        row = connection.execute(select(agents).where(agents.c.id == configured_name)).mappings().first()
+        if row is None or row["archived_at"] is not None:
+            raise AgentUnavailableError("assistant_not_found", agent_name=configured_name, reason="missing")
+        agent = VibeAgentStore._from_row(row)
+        return VibeAgentStore._require_reference_agent(agent) if enabled_only else agent
     candidates = [configured_name, DEFAULT_AGENT_NAME]
     seen: set[str] = set()
     for candidate in candidates:

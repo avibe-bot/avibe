@@ -2000,7 +2000,7 @@ class Controller:
                 return self.vibe_agent_store.require("default")
             return None
         except Exception as exc:
-            if required or configured_id(agent_id) or configured_id(agent_name):
+            if required or configured_id(agent_id) or configured_id(agent_name) or configured_id(getattr(exc, "agent_name", None)):
                 raise
             logger.warning(
                 "Scope references Vibe Agent '%s' but it cannot be resolved: %s",

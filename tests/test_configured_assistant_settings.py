@@ -40,9 +40,14 @@ def test_save_requires_matching_trial_and_removal_preserves_routing_identity(tmp
     refused = client.post(BASE, headers=headers, json={**saved, "command": "not-the-tested-command"})
     assert refused.status_code == 409 and refused.get_json()["error"] == "trial_expired" and applied == []
     assert client.get(BASE).get_json() == {"ok": True, "assistants": []}
+    invalid = client.post(BASE, headers=headers, json={**saved, "name": "  "})
+    assert invalid.status_code == 400 and applied == []  # a rolled-back attempt is not a save
     created = client.post(BASE, headers=headers, json=saved)
     assert created.status_code == 200
     row = created.get_json()["assistant"]
+    replay = client.post(BASE, headers=headers, json=saved)
+    assert replay.status_code == 409 and replay.get_json()["error"] == "trial_expired"
+    assert client.get(BASE).get_json()["assistants"] == [row] and applied == [row["id"]]
     key = row["id"]
     assert row["enabled"] and row["capabilities"]["offers_models"] is has_menu
     from vibe.api import agent_model_options, remove_vibe_agent, update_vibe_agent

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -32,18 +33,26 @@ def apply_settings(method: str, backend: str | None, payload: dict, actor: tuple
             raise SettingsError("invalid_enabled", 400)
         if ("command" in payload) != ("trial_id" in payload):
             raise SettingsError("trial_required", 409)
-    checked = None
+    claim = nullcontext(None)
     if "command" in payload:
         try:
             argv = command_arguments(payload["command"])
         except ValueError as exc:
             raise SettingsError("invalid_command", 400) from exc
         token = payload.get("trial_id")
-        verified = receipts.verify(token, actor, argv) if isinstance(token, str) else None
-        if verified is None:
-            # Do not reveal whether a presented receipt belonged to a different actor or argv.
+        if not isinstance(token, str):
             raise SettingsError("trial_expired", 409)
-        checked = registry.CheckedCommand(payload["command"], verified.can_resume, json.loads(verified.models_json))
+        claim = receipts.claim(token, actor, argv)
+    with claim as verified:
+        checked = None
+        if "command" in payload:
+            if verified is None:
+                raise SettingsError("trial_expired", 409)
+            checked = registry.CheckedCommand(payload["command"], verified.can_resume, json.loads(verified.models_json))
+        return _persist_settings(method, backend, payload, checked)
+
+
+def _persist_settings(method, backend, payload, checked):
     try:
         ensure_sqlite_state()
         engine = get_cached_sqlite_engine()
@@ -67,6 +76,8 @@ def apply_settings(method: str, backend: str | None, payload: dict, actor: tuple
         raise
     except ValueError as exc:
         key = str(exc)
+        if key == "agent_no_default_replacement":
+            raise SettingsError(key, 409) from exc
         if key in {"invalid_name", "invalid_enabled", "invalid_request", "invalid_model_menu"}:
             raise SettingsError(key, 400) from exc
         raise SettingsError("assistant_state_unavailable", 503) from exc

@@ -9,6 +9,7 @@ import shlex
 import threading
 import time
 from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 from modules.agents.acp.trial import TrialResult
@@ -77,7 +78,21 @@ class TrialReceipts:
                 self._rows.popitem(last=False)
         return token
 
-    def verify(self, token: str, actor: tuple[str | None, ...], argv: tuple[str, ...]) -> VerifiedTrial | None:
+    @contextmanager
+    def claim(self, token: str, actor: tuple[str | None, ...], argv: tuple[str, ...]):
+        # Remove before yielding so two concurrent saves cannot pass the same trial.
         with self._lock:
             row = self._rows.get(token)
-            return row if row and row.expires > time.monotonic() and row.actor == actor and row.argv == argv else None
+            if row and row.expires > time.monotonic() and row.actor == actor and row.argv == argv:
+                self._rows.pop(token)
+            else:
+                row = None
+        try:
+            yield row
+        except ValueError as exc:
+            # Restore only a definite caller-side refusal after rollback. Never
+            # reissue authority after uncertain storage or runtime outcomes.
+            with self._lock:
+                if row and getattr(exc, "status", 500) < 500 and row.expires > time.monotonic() and len(self._rows) < 128:
+                    self._rows[token] = row
+            raise
