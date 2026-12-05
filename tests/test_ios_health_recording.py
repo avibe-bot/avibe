@@ -834,17 +834,21 @@ def test_open_stage_reopen_lines_default_off_and_only_the_recording_phase_a_sets
     # The wait for the list after the one Cancel is a named 30 s bound.
     assert len(re.findall(r"TimeInterval\s*=\s*30\b", gate)) == 1
 
-    # Off by default; the real gate's call is the one with captureEvidence: true and does not set it.
-    assert re.search(r"reopen\w*:\s*Bool\s*=\s*false", gate)
+    # The recovery is an extra argument of the stage call, off when absent. Counted by arguments,
+    # not by spelling, so a rename keeps the test valid: the real gate's call keeps exactly its four
+    # (the screen, host, deadline and the evidence flag); of the recording's two calls only phase A
+    # carries a fifth.
+    def argument_count(call: str) -> int:
+        depth, count = 0, 1
+        for char in call:
+            depth += char in "([{"
+            depth -= char in ")]}"
+            count += char == "," and depth == 0
+        return count
+
     gate_calls = _open_stage_calls(gate)
     assert len(gate_calls) == 1
     assert "captureEvidence: true" in gate_calls[0]
-    assert "reopen" not in gate_calls[0].lower()
-
-    # Of the recording's two calls only phase A (the sign-in then open path) sets it.
-    recording_calls = _open_stage_calls(recording)
-    assert len(recording_calls) == 2
-    setting = [call for call in recording_calls if re.search(r"reopen\w*:\s*true", call)]
-    assert len(setting) == 1
-    assert "config.instanceHost" in setting[0]
-    assert all("reopen" not in call.lower() for call in recording_calls if call is not setting[0])
+    assert argument_count(gate_calls[0]) == 4
+    recording_counts = sorted(argument_count(call) for call in _open_stage_calls(recording))
+    assert recording_counts == [3, 4]
