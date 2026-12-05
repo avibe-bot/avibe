@@ -425,6 +425,24 @@ jobs:
 
           exit "$status"
 
+      - name: Print the Health seed helper crash report summary
+        if: ${{ always() && !cancelled() }}
+        run: |
+          set -euo pipefail
+          # A closed summary of the helper's crash report written during this job
+          # (ios/scripts/helper_crash_report.py): charset [A-Za-z0-9_.:+<>$ -], 160 characters,
+          # no paths, no addresses, no raw report text. Nothing is uploaded.
+          now="$(date +%s)"
+          export EVIDENCE_WINDOW_SECONDS="$(( now - ${JOB_START_EPOCH:-$((now - 3600))} + 60 ))"
+          # Taken from the workflow's own revision, not from the App source checkout, so a run
+          # dispatched against an older source_sha still gets it.
+          script="$RUNNER_TEMP/helper_crash_report.py"
+          if git show "$GITHUB_SHA:ios/scripts/helper_crash_report.py" > "$script" 2>/dev/null; then
+            /usr/bin/python3 "$script"
+          else
+            echo "[crash-report] script unavailable"
+          fi
+
       - name: "Phase B: record the Health flow"
         id: recorded-flow
         timeout-minutes: 25

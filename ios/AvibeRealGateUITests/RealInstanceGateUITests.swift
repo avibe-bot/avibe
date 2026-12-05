@@ -236,30 +236,45 @@ class RealGateUITestCase: XCTestCase {
     static let seedAuthorizationTimeoutError =
         "Domain=com.apple.healthkit Code=100 \"Authorization session timed out\""
 
-    /// Runs Stage 1. With `allowRetry` (the real gate) the attempt runs at most twice: a second
-    /// attempt follows only a first attempt that ended with the HealthKit authorization timeout or a
-    /// helper crash. The first attempt alone is wrapped in `XCTExpectFailure` (non-strict, matching
-    /// only an issue that names the helper's bundle id and "crashed"); the second runs unwrapped, so
-    /// a second flake, or any other failure, fails the gate as before.
+    /// Runs Stage 1. With `allowRetry` (the real gate and the Health recording's phase A) the attempt
+    /// runs at most twice: a second attempt follows only a first attempt that ended with the HealthKit
+    /// authorization timeout or a helper crash. The first attempt alone is wrapped in `XCTExpectFailure`
+    /// (non-strict, matching only an issue that names the helper's bundle id and either "crashed" or
+    /// "Failed to terminate"); the second runs unwrapped, so a second flake, or any other failure, fails
+    /// the run as before.
     func runHealthSeedStage(deadline: Date, allowRetry: Bool = false) -> [String: Any] {
         var attempts = 1
         var attempt: HealthSeedAttempt
+        func printAttempts() {
+            guard allowRetry else { return }
+            if attempts == 2 {
+                print("[real-gate] seed attempts=2")
+            } else {
+                print("[real-gate] seed attempts=1")
+            }
+        }
         if allowRetry {
             let options = XCTExpectedFailure.Options()
             options.isStrict = false
-            let helperID = seedHelperBundleID
-            options.issueMatcher = { issue in
-                issue.compactDescription.contains(helperID) && issue.compactDescription.contains("crashed")
-            }
+            options.issueMatcher = seedHelperIssueMatcher(includingCrash: true)
             // An expected failure may still stop a test that does not continue after failures.
             let continuing = continueAfterFailure
             continueAfterFailure = true
             attempt = XCTExpectFailure("health seed first attempt", options: options) {
-                attemptHealthSeed(deadline: deadline)
+                attemptHealthSeed(deadline: deadline, insideExpectedFailure: true)
             }
             continueAfterFailure = continuing
         } else {
             attempt = attemptHealthSeed(deadline: deadline)
+        }
+
+        // An attempt ends with the helper terminated. A helper that is still running (hung, so the
+        // terminate that was allowed to fail did not end it) must not go on into a second attempt or
+        // past Stage 1, whatever the attempt reported.
+        if seedHelperIsRunning() {
+            printAttempts()
+            XCTFail(Self.seedHelperStillRunningFailure)
+            return attempt.result
         }
 
         if allowRetry, attempt.failure != nil, let reason = attempt.retryReason {
@@ -272,23 +287,64 @@ class RealGateUITestCase: XCTestCase {
             attempts = 2
             attempt = attemptHealthSeed(deadline: deadline, replaceExisting: true)
         }
-        if allowRetry {
-            if attempts == 2 {
-                print("[real-gate] seed attempts=2")
-            } else {
-                print("[real-gate] seed attempts=1")
-            }
-        }
+        printAttempts()
 
         if let failure = attempt.failure {
             XCTFail(failure)
         }
+        if seedHelperIsRunning() {
+            XCTFail(Self.seedHelperStillRunningFailure)
+        }
         return attempt.result
+    }
+
+    /// Fixed text of the failure for a seed helper that is still running after its terminate.
+    static let seedHelperStillRunningFailure = "Stage 1 (health-seed): the seed helper is still running after terminate"
+
+    private func seedHelperIsRunning() -> Bool {
+        XCUIApplication(bundleIdentifier: seedHelperBundleID).state != .notRunning
+    }
+
+    /// Issues about the seed helper's own process: XCTest's "<bundle id> crashed" (first attempt only)
+    /// and "Failed to terminate <bundle id>" (a helper that is already gone). Nothing else matches:
+    /// both texts must name the helper's bundle id, so another app's crash or our own failures pass.
+    private func seedHelperIssueMatcher(includingCrash: Bool) -> (XCTIssue) -> Bool {
+        let helperID = seedHelperBundleID
+        return { issue in
+            let text = issue.compactDescription
+            guard text.contains(helperID) else { return false }
+            return text.contains("Failed to terminate \(helperID)") || (includingCrash && text.contains("crashed"))
+        }
+    }
+
+    /// A helper that is already gone (crashed, or ended by the system after it finished) must not turn
+    /// into a new failure: nothing is done when it is not running, and a terminate that still fails
+    /// because the process vanished in between is an expected failure, for that one text only. Inside
+    /// the first attempt's own expected failure the plain call is used (no nesting).
+    private func terminateSeedHelper(_ helper: XCUIApplication, insideExpectedFailure: Bool) {
+        guard helper.state != .notRunning else { return }
+        if insideExpectedFailure {
+            helper.terminate()
+            return
+        }
+        let options = XCTExpectedFailure.Options()
+        options.isStrict = false
+        options.issueMatcher = seedHelperIssueMatcher(includingCrash: false)
+        let continuing = continueAfterFailure
+        continueAfterFailure = true
+        XCTExpectFailure("seed helper already gone", options: options) {
+            helper.terminate()
+        }
+        continueAfterFailure = continuing
     }
 
     /// `replaceExisting` (the retry only) makes the helper delete its own earlier samples first, so a
     /// crash that came after HealthKit committed the day cannot leave two writes behind.
-    func attemptHealthSeed(deadline: Date, replaceExisting: Bool = false) -> HealthSeedAttempt {
+    func attemptHealthSeed(
+        deadline: Date,
+        replaceExisting: Bool = false,
+        insideExpectedFailure: Bool = false
+    ) -> HealthSeedAttempt {
         let stageStart = Date()
         let helper = XCUIApplication(bundleIdentifier: seedHelperBundleID)
         helper.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
@@ -297,7 +353,7 @@ class RealGateUITestCase: XCTestCase {
         }
         helper.launch()
         // Nothing may be left running before a second attempt; a crashed helper is already gone.
-        defer { helper.terminate() }
+        defer { terminateSeedHelper(helper, insideExpectedFailure: insideExpectedFailure) }
 
         // The helper never exits by itself, so "not running" before it reports `done` is a crash.
         func crashed() -> Bool { helper.state == .notRunning }
