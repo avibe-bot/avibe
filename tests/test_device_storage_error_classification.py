@@ -24,7 +24,11 @@ def test_failed_verification_read_is_not_a_permanent_diagnosis(tmp_path, monkeyp
     def fault(*args):
         raise error
 
-    def attempt(*args):
+    from config import paths
+
+    monkeypatch.setattr(paths, 'get_sqlite_state_path', lambda: path)
+    def attempt(*args, binding):
+        assert binding.path == path
         if reader == 'completed-store':
             with cut._not_ready():
                 fault()
@@ -35,7 +39,7 @@ def test_failed_verification_read_is_not_a_permanent_diagnosis(tmp_path, monkeyp
     monkeypatch.setattr(image, '_sha256', fault)
     monkeypatch.setattr(handoff, '_attempt', attempt)
     monkeypatch.setattr(handoff, '_parent', lambda deadline: None)
-    monkeypatch.setattr(handoff, '_meta', lambda main, key, value: writes.append((key, value)))
+    monkeypatch.setattr(handoff, '_meta', lambda binding, deadline, key, value: writes.append((key, value)))
     monkeypatch.setattr(sys, 'argv', ['worker', '1', '0', 'graph'])
     handoff._worker()
     assert capsys.readouterr().out.strip() == ('unusable' if kind == 'corrupt' else 'waiting')

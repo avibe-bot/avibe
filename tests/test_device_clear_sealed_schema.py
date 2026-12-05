@@ -33,7 +33,25 @@ def test_clear_damaged_sealed_schedule_restages_after_restart(tmp_path, monkeypa
             reply = client.post('/api/devices/storage/clear', json={}, headers={'Origin': origin, 'X-Vibe-CSRF-Token': token})
             assert reply.status_code == 200, reply.text
             assert reply.json() == {'ok': True, 'purged': True}
+            assert client.get('/api/devices').json()['device_storage']['state'] == 'waiting'
         runtime.release_service_instance_lock()
+        if damage == 'missing':
+            # A second, independent failure after erase is not the old answer.
+            # Without the new diagnosis this POST would wrongly return 409.
+            private.parent.mkdir(exist_ok=True)
+            private.write_bytes(b'new private file is not a database')
+            failed, _ = _cold_start(cfg)
+            assert failed.device_storage.state == 'unusable'
+            runtime.mark_service_instance_started()
+            with serving_prepared_origin(monkeypatch, failed) as (origin, _), httpx.Client(base_url=origin, trust_env=False) as client:
+                page = client.get('/api/devices').json()
+                assert page['device_storage']['state'] == 'unusable'
+                action = page['device_clear_action']
+                assert action == {'method': 'POST', 'path': '/api/devices/storage/clear'}
+                token = client.get('/api/csrf-token').json()['csrf_token']
+                reply = client.post(action['path'], json={}, headers={'Origin': origin, 'X-Vibe-CSRF-Token': token})
+                assert reply.status_code == 200 and not private.exists()
+            runtime.release_service_instance_lock()
         restarted, _ = _cold_start(cfg)
         assert restarted.device_storage.state == 'ready'
         assert restarted.device_staged_generation

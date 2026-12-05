@@ -25,7 +25,7 @@ from vibe.personal_claim_client import ClaimError
 
 
 @pytest.mark.no_sqlite_template
-@pytest.mark.parametrize('populated', [False, True], ids=['witnessed-empty','original-linked-phone'])
+@pytest.mark.parametrize('populated', [False, True, 'damaged'], ids=['witnessed-empty','original-linked-phone','missing-sealed-schedule'])
 def test_hosted_unbind_on_started_home(install, tmp_path, monkeypatch, populated, tagged_device_seed):
     if populated:
         home = tmp_path / 'unbind-instance'
@@ -56,6 +56,9 @@ def test_hosted_unbind_on_started_home(install, tmp_path, monkeypatch, populated
                 assert db.execute('SELECT count(*) FROM health_days').fetchone()[0] > 0
         else:
             assert initial.existing_store() is None
+        if populated == 'damaged':
+            with closing(sqlite3.connect(paths.get_sqlite_state_path())) as db, db:
+                db.execute(f'DROP TABLE {cut.PREFIX}{cut.MAIN_TABLES[0]}')
         snapshot = binding_reset.unbind_snapshot()
         assert binding_reset.accept_unbind(snapshot)['state'] == 'unbinding'
         operation = binding_reset._read()['operation']

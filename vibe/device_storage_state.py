@@ -49,7 +49,12 @@ def _observed(health):
         try:
             with closing(sqlite3.connect(paths.get_sqlite_state_path().absolute().as_uri() + '?mode=ro',
                                          uri=True, timeout=0)) as db:
-                if db.execute('SELECT 1 FROM state_meta WHERE key=?', (RESTAGE_KEY,)).fetchone():
+                # Erasure clears the unusable diagnosis and sets restage in
+                # the same transaction. A *later* start may prove new damage;
+                # honor that diagnosis only with the matching live answer.
+                keys = {key for key, in db.execute('SELECT key FROM state_meta WHERE key IN (?,?)',
+                                                   (RESTAGE_KEY, UNUSABLE_KEY))}
+                if RESTAGE_KEY in keys and not (state == UNUSABLE and UNUSABLE_KEY in keys):
                     return WAITING
         except (OSError, sqlite3.Error):
             return WAITING

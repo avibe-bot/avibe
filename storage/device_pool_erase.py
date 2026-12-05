@@ -127,7 +127,11 @@ def _fence(reg, item, *, clear=False):
     if Detachment.from_record(_get(reg, INTENT)) != item:
         raise DetachUnavailable('Device erase decision changed')
     parent = _parent(reg)
-    if clear:
+    # A reset can also run on a real predecessor. Never create the sealed
+    # namespace there. For post-cut/partial layouts the repair independently
+    # proves the exact revision and epoch before touching a schedule object.
+    from storage.device_migration_target import check_connection_cut
+    if clear or check_connection_cut(reg.connection.driver_connection, paths.get_sqlite_state_path()):
         _repair_sealed_schedule(reg)
     item.detach(parent)
     present = set(reg.exec_driver_sql("SELECT name FROM sqlite_schema WHERE type='table'").scalars())
