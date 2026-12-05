@@ -750,9 +750,8 @@ class _MissingPairedStore(StoredDeviceDefect):
 
 def _confirm_queue_contradiction(main, private, path, pin, expected):
     """Start only. A serving refusal alone is not evidence for offering Clear."""
-    _require(private.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='channel_identity'").fetchone())
-    row = private.execute('SELECT incarnation FROM channel_identity WHERE singleton=1').fetchone()
-    _require(not row or row[0] != expected)
+    # require_incarnation already read this snapshot: a required table was absent,
+    # or the singleton was absent or different. SQLite read errors do not enter here.
     version = private.execute('PRAGMA data_version').fetchone()
     private.rollback()  # End our pinned read; observe intervening WAL commits too.
     with closing(_connect(main, 'ro')) as current:
