@@ -44,7 +44,7 @@ the table).
 | --- | --- |
 | `GET /` | `pairing.status()` → `{enabled, paired, bot, device_id, name, running}`, plus the host's own window state, host candidates and Bot list. `status()` carries no token or digest; keep it that way. `installed: false` is a normal 200 — the plugin is optional, so a missing plugin is a state, not an error. |
 | `POST /pair` `{mac, host, port, bot_id}` | `pair(device_id, name, provision_file, websocket_url, bot)` → `enable(True)` → `serve(provision_file=…, provision_seconds=120)`. One press, because every shorter sequence is a dead end (below). `pair()` refuses a second board with `revoke_existing_device_first`, which matches the UI: one device, Unpair before pairing another. |
-| `DELETE /provisioning` (Cancel) | Ends **this uncollected attempt only**. `revoke()` is permitted solely when the plugin's own record shows the credential was not collected; absent that record the host closes the countdown, keeps the pairing, and leaves removal to an explicit Unpair. The running listener's control socket accepts only `stop`, `disable` and `revoke`, so there is no "close the window but keep serving" command — which is why the collected case has no safe cancel at all on today's plugin. |
+| `DELETE /provisioning` (Cancel) | Ends **this unauthenticated attempt only**. `revoke()` is permitted solely when the plugin's own record shows the board never authenticated with the new credential; absent that record the host closes the countdown, keeps the pairing, and leaves removal to an explicit Unpair. The running listener's control socket accepts only `stop`, `disable` and `revoke`, so there is no "close the window but keep serving" command — which is why the collected case has no safe cancel at all on today's plugin. |
 | `POST /listener` `{action: 'start'}` | `enable(True)` → `serve()` with no provision file. |
 | `POST /listener` `{action: 'stop'}` | The lifecycle `stop` command: it terminates the listener **and** sets `enabled=False`, bumping `generation` so live connections stop being accepted. |
 | `POST /target` `{bot_id}` | `set_bot(bot)`, which claims the lifecycle lock and raises `stop_device_before_target_change` while the listener runs — the disabled picker is the UI half of that rule, 409 is the race guard. |
@@ -82,27 +82,34 @@ listener holds its lock; `ProvisionWindow.response()` and the OTA handler notify
 window's two outcomes — the board arrived, or nothing came — are indistinguishable from outside
 the listener, and the page cannot honestly end the waiting state on either.
 
-**This needs a small plugin change, not a host workaround:** the listener must record delivery
-(a `provisioned_at` stamp written when the OTA window hands the document out is enough) and
-`status()` must surface it. With it, `GET /` carries `provisioned_at`, the waiting state ends on
-it, and an expiry or cancel that the record shows was never collected is a real failure the host
-can `revoke()`.
+**This needs a plugin change, not a host workaround — and the obvious version of it is not
+enough.** A stamp written where the credential is *sent* proves only that the host emitted it: it
+says nothing about whether the board received it, persisted it, or can use it. The signal that
+ends the waiting state has to be the board proving possession, so the listener must record the
+**first successful authentication of the current generation** (a `/device/ws` connection
+authenticated by the new credential is the strongest form; an authenticated OTA re-check is the
+weaker one) and `status()` must surface that. A send-side stamp, if it exists at all, means
+"sent", and no part of this design may read it as success.
 
 **The invariant, either way: no automatic path may revoke a binding that was or may have been
 collected.** Cancel and expiry end one uncollected attempt, never a working device — only the
 owner's own confirmed Unpair removes a collected one — and a board
-can be collecting its credential at the very moment the owner presses Cancel. Collection is
-proven only by the plugin's record — never by the countdown reaching zero, by `paired`, or by any
-other elapsed-time guess in the UI.
+can be collecting its credential at the very moment the owner presses Cancel. Possession is
+proven only by the board authenticating with the new credential — never by the countdown reaching
+zero, by `paired`, by a send-side stamp, or by any other elapsed-time guess in the UI. An attempt
+whose outcome is unknown is unknown, not failed.
 
-Until the stamp exists the host therefore infers neither outcome. On expiry or cancel with no
-signal it stops the countdown, keeps the pairing, and tells the owner nothing connected, leaving
-Unpair as the explicit way to clear it (which also unblocks the next `pair()`, since `pair()`
-refuses while a device is recorded). That is a worse experience than the one this design draws,
-and it is the reason the plugin change belongs in the same implementation.
+Until that signal exists the host infers neither outcome, and the copy must not pretend
+otherwise. **"Nothing connected" is a claim the page is not entitled to make** when the only
+thing that happened is that a timer ran out. The honest line is "配对窗口已结束，连接状态未确认" /
+"Pairing window closed — connection not confirmed", with the pairing left intact, no automatic
+revoke, and the owner free to retry or unpair. Nothing about a failed or ambiguous attempt may
+touch a pairing that existed before it. That is a worse experience than the one this design
+draws, and it is the reason the plugin change belongs in the same implementation.
 
 The page fetches on mount and polls only while a provisioning window is open; it stops polling
-when the window closes or `provisioned_at` appears, and then shows the paired-and-running panel.
+when the window closes or the authentication signal appears, and then shows the
+paired-and-running panel.
 Do not poll in any other state.
 
 Do not add a generic `config` field for this, repurpose `/api/devices` (signed-in device
@@ -123,10 +130,11 @@ plugin's state files.
 Error states are deliberately not frames: each failing call surfaces through the app's existing
 toast/inline-error pattern, which implementation already owns. Expiry is the one that needs a
 decision rather than a message, and it depends on the signal gap above: when the plugin's record
-shows nothing was collected, the host revokes that attempt and the page returns to `desktop-pair`
-with an inline notice; with no such record, the page stops the countdown, says nothing connected,
-and leaves the pairing for the owner to retry or unpair. It must never sit on a dead countdown,
-and it must never revoke on a guess.
+shows the board never authenticated, the host revokes that attempt and the page returns to
+`desktop-pair` with an inline notice; with no such record, the page stops the countdown and says
+the window closed with the connection unconfirmed, leaving the pairing for the owner to retry or
+unpair. It must never sit on a dead countdown, never revoke on a guess, and never report a
+failure it cannot observe.
 
 ## Design constraints held
 
