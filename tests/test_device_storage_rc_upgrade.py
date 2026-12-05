@@ -79,6 +79,11 @@ runtime.release_service_instance_lock()
     tree = source(stage, tmp_path/'prior', product_only=True) if stage.startswith(('v','gh-')) else rc1_code
     old = subprocess.run([sys.executable, '-IB', '-c', code, str(tree), stage], cwd=home, env=env, timeout=45)
     assert old.returncode == (71 if stage == 'intermediate' else 0)
+    def assert_historical_origin():
+        with closing(sqlite3.connect(reg.as_uri() + '?mode=ro', uri=True)) as db:
+            assert db.execute("SELECT 1 FROM state_meta WHERE key='device.storage.new-registry.v1'").fetchone() is None
+
+    assert_historical_origin()
     with closing(sqlite3.connect(reg.as_uri()+'?mode=ro', uri=True)) as db:
         stamp = db.execute('SELECT version_num FROM alembic_version').fetchone()[0]
         receipt = db.execute("SELECT value_json FROM state_meta WHERE key='device.storage.cut.v1'").fetchone()
@@ -89,6 +94,14 @@ runtime.release_service_instance_lock()
         if stage == 'waiting':
             assert json.loads((instance/'runtime/device-handoff.json').read_text())['reason'] == 'coverage_unknown'
     monkeypatch.setattr(device_cutover_processes.psutil, 'pids', lambda: [os.getpid()])
+    ordinary_prepare = service.prepare_sqlite_state
+    def check_ordinary_upgrade(config):
+        result = ordinary_prepare(config)
+        # Check before the optional worker: it can consume a newborn marker,
+        # so a post-start assertion alone would not detect misclassification.
+        assert_historical_origin()
+        return result
+    monkeypatch.setattr(service, 'prepare_sqlite_state', check_ordinary_upgrade)
     try:
         with service._shipping_preparation() as prepare:
             prepare(V2Config.load())
