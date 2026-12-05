@@ -527,3 +527,48 @@ def test_workflow_artifact_allowlist_is_unchanged_apart_from_the_two_evidence_sh
     ]
     assert 'suffix not in (".png", ".json", ".txt")' in raw
     assert 'att.get("isAssociatedWithFailure")' in raw
+
+
+LINKED_LINE = re.compile(r"^\[real-gate\] linkedBeforeReactivation=(true|false)$")
+REACTIVATED_LINE = re.compile(r"^\[real-gate\] reactivated=(true|false)$")
+
+
+def _printed_lines(text: str, prefix: str) -> list[str]:
+    """Every `print("<prefix>...")` string literal in the Swift file, `\\(x)` interpolations shown as `true`/`false`."""
+    return re.findall(r'print\("(' + re.escape(prefix) + r'[^"\n]*)"\)', text)
+
+
+def test_reactivation_probe_log_lines_are_closed_alphabet():
+    text = GATE_TEST.read_text(encoding="utf-8")
+    linked = _printed_lines(text, "[real-gate] linkedBeforeReactivation=")
+    assert len(linked) == 1, linked
+    # The one interpolation is a boolean value; nothing else may follow the prefix.
+    assert re.fullmatch(r"\[real-gate\] linkedBeforeReactivation=\\\(\w+\)", linked[0]), linked
+    for value in ("true", "false"):
+        assert LINKED_LINE.match(re.sub(r"\\\(\w+\)", value, linked[0]))
+
+    # `reactivated` is printed as two fixed literals, one per outcome, and never anything else.
+    reactivated = _printed_lines(text, "[real-gate] reactivated=")
+    assert sorted(reactivated) == ["[real-gate] reactivated=false", "[real-gate] reactivated=true"]
+    assert all(REACTIVATED_LINE.match(line) for line in reactivated)
+
+    # No other `[real-gate] linked...`/`reactivated...` spelling, and no screen text on the lines.
+    assert len(re.findall(r"\[real-gate\] linkedBeforeReactivation=", text)) == 1
+    assert len(re.findall(r"\[real-gate\] reactivated=", text)) == 2
+
+
+def test_reactivation_probe_waits_60_seconds_and_reactivates_at_most_once():
+    text = GATE_TEST.read_text(encoding="utf-8")
+    assert re.search(r"TimeInterval\s*=\s*60\b", text)
+
+    # One Home press and one `activate()` pair for the probe: the probe sits outside any loop.
+    assert text.count("XCUIDevice.shared.press(.home)") == 1
+    lines = text.splitlines()
+    press = next(n for n, line in enumerate(lines) if "XCUIDevice.shared.press(.home)" in line)
+    true_print = next(n for n, line in enumerate(lines) if '"[real-gate] reactivated=true"' in line)
+    false_print = next(n for n, line in enumerate(lines) if '"[real-gate] reactivated=false"' in line)
+    assert false_print < press < true_print
+    # The Home press and the `reactivated=true` line share one straight run of statements with no loop.
+    assert not re.search(r"^\s*(while|for|repeat)\b", "\n".join(lines[press - 1 : true_print + 1]), re.M)
+    # The `false` outcome returns before the Home press.
+    assert "return" in "\n".join(lines[false_print : press])
