@@ -802,6 +802,65 @@ def test_send_diagnostics_lines_and_bounds_are_the_public_contract():
     assert '"tried"' in text and '"none"' in text
 
 
+SEND_PROBE_LINE = re.compile(
+    r"^\[health-recording\] send probe: sendMatches=\d+ hittable=(true|false) "
+    r"intersectsKeyboard=(true|false) insideViewport=(true|false) "
+    r"sendFrame=-?\d+(;-?\d+){3} keyboardFrame=-?\d+(;-?\d+){3} viewportFrame=-?\d+(;-?\d+){3}$"
+)
+SEND_TAP_LINE = re.compile(r"^\[health-recording\] sendTap=coordinate$")
+PUBLIC_FAILURE = re.compile(r"^Phase [AB] \([a-z0-9 -]{1,40}\): [A-Za-z0-9 ',.()/;=?-]{1,160}$")
+
+
+def test_send_probe_and_coordinate_tap_lines_are_the_public_contract():
+    text = RECORDING_TEST.read_text(encoding="utf-8")
+    template = _print_template(text, "[health-recording] send probe: ")
+    # Three frames, each filled by one interpolation: the frame text helper (no comma) is the only one.
+    frames = ["10;-20;30;40", "0;0;0;0", "0;600;390;300"]
+    probe = _fill(template, ["1", "false", "false", "true", *frames])
+    assert SEND_PROBE_LINE.match(probe), probe
+    tap = "[health-recording] sendTap=coordinate"
+    assert SEND_TAP_LINE.match(tap), tap
+    assert '"[health-recording] sendTap=coordinate"' in text
+    # Both survive the public log filter's alphabet (a comma in a frame would be stripped).
+    for line in (probe, tap):
+        assert PUBLIC_LINE_ALPHABET.match(line), line
+    assert 'joined(separator: ";")' in text and 'joined(separator: ",")' not in text
+
+
+def test_send_stop_constants_match_the_public_failure_filter():
+    text = RECORDING_TEST.read_text(encoding="utf-8")
+    for what in ("connect request", "sleep and steps question"):
+        for tail in ("the Send button is covered by the keyboard", "the Send button is outside the visible viewport"):
+            assert f"\\(what)): {tail}\"" in text
+            assert PUBLIC_FAILURE.match(f"Phase B ({what}): {tail}"), tail
+
+
+def test_the_workflow_keeps_the_probe_and_tap_lines_in_the_public_phase_b_log(tmp_path):
+    probe = (
+        "[health-recording] send probe: sendMatches=1 hittable=false intersectsKeyboard=false insideViewport=true "
+        "sendFrame=340;700;44;44 keyboardFrame=0;520;390;324 viewportFrame=0;0;390;844"
+    )
+    covered = probe.replace("intersectsKeyboard=false", "intersectsKeyboard=true")
+    log = tmp_path / "phase-b.log"
+    log.write_text(
+        f"{probe}\n[health-recording] sendTap=coordinate\n{covered}\n"
+        "[health-recording] send probe: sendFrame=1,2,3,4\n"
+        + _xcodebuild_log("HealthRecordedFlowUITests", "testRecordedHealthFlow"),
+        encoding="utf-8",
+    )
+    failure_dir = tmp_path / "failure"
+    failure_dir.mkdir()
+    result = subprocess.run(
+        [sys.executable, "-", str(log), str(tmp_path / "report.json"), str(failure_dir), "0"],
+        input=_python(PHASE_B), capture_output=True, text=True,
+    )
+    lines = result.stdout.splitlines()
+    assert probe in lines and covered in lines
+    assert "[health-recording] sendTap=coordinate" in lines
+    # A line with a comma is not in the alphabet and is dropped, never half printed.
+    assert not any("sendFrame=1,2" in line for line in lines)
+
+
 REOPEN_LINE = re.compile(r"^\[real-gate\] stage3 reopen=(true|false)$")
 
 

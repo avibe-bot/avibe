@@ -323,6 +323,8 @@ final class HealthRecordedFlowUITests: RealGateUITestCase {
         pause(Pause.step)
         // chat.compose.send: "Send".
         var sendButton = hittableSendButton(in: webView, within: Bound.sendButton)
+        // The keyboard is up: say where Send is, hittable or not, before anything else changes.
+        var probe = probeSend(in: webView, hittable: sendButton)
         var recovery = "none"
         if sendButton == nil {
             logSendFailureState(in: webView)
@@ -334,18 +336,83 @@ final class HealthRecordedFlowUITests: RealGateUITestCase {
                 hide.tap()
                 recovery = "tried"
                 sendButton = hittableSendButton(in: webView, within: Bound.sendRecovery)
+                // The page can lay out again without the keyboard: the decision uses the latest frames.
+                probe = probeSend(in: webView, hittable: sendButton)
             }
         }
         print("[health-recording] sendRecovery=\(recovery)")
-        guard let sendButton else {
-            if recovery == "tried" {
-                logSendMatches(in: webView)
-            }
+        if let sendButton {
+            sendButton.tap()
+            pause(Pause.step)
+            return
+        }
+        if recovery == "tried" {
+            logSendMatches(in: webView)
+        }
+        // Not hittable. XCUITest often says so of a control that is tappable inside a web view, so
+        // the frames decide: a coordinate tap only when Send is clear of the keyboard and inside the
+        // web view; a covered or off-screen Send stops the run and is not tapped blindly.
+        guard probe.sendMatches > 0 else {
             XCTFail("Phase B (\(what)): the 'Send' button was not hittable")
             return
         }
-        sendButton.tap()
+        if probe.intersectsKeyboard {
+            XCTFail("Phase B (\(what)): the Send button is covered by the keyboard")
+            return
+        }
+        guard probe.insideViewport else {
+            XCTFail("Phase B (\(what)): the Send button is outside the visible viewport")
+            return
+        }
+        // Element frames are in the screen's point space; the App's coordinate (0, 0) is its own
+        // top-left corner, so the App's origin is subtracted.
+        let origin = recordedApp.frame.origin
+        recordedApp.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
+            .withOffset(CGVector(dx: probe.sendFrame.midX - origin.x, dy: probe.sendFrame.midY - origin.y))
+            .tap()
+        print("[health-recording] sendTap=coordinate")
         pause(Pause.step)
+    }
+
+    private struct SendProbe {
+        var sendMatches: Int
+        var hittable: Bool
+        var intersectsKeyboard: Bool
+        var insideViewport: Bool
+        var sendFrame: CGRect
+    }
+
+    /// Frames as `x;y;w;h` whole points: the public log filter has no comma.
+    private func frameText(_ frame: CGRect) -> String {
+        [frame.minX, frame.minY, frame.width, frame.height]
+            .map { String($0.isFinite ? Int($0.rounded()) : 0) }
+            .joined(separator: ";")
+    }
+
+    /// Closed alphabet: booleans and integers only. Uses the hittable match, else the first one.
+    private func probeSend(in webView: XCUIElement, hittable: XCUIElement?) -> SendProbe {
+        let matches = sendMatches(in: webView)
+        let chosen = hittable ?? matches.first
+        let sendFrame = chosen?.frame ?? .zero
+        let keyboard = recordedApp.keyboards.firstMatch
+        let keyboardFrame = keyboard.exists ? keyboard.frame : .zero
+        let viewportFrame = webView.frame
+        let intersectsKeyboard = keyboard.exists && sendFrame.intersects(keyboardFrame)
+        let insideViewport = !sendFrame.isEmpty && viewportFrame.contains(sendFrame)
+        let result = SendProbe(
+            sendMatches: matches.count,
+            hittable: hittable != nil,
+            intersectsKeyboard: intersectsKeyboard,
+            insideViewport: insideViewport,
+            sendFrame: sendFrame
+        )
+        print(
+            "[health-recording] send probe: sendMatches=\(result.sendMatches) hittable=\(result.hittable) " +
+            "intersectsKeyboard=\(result.intersectsKeyboard) insideViewport=\(result.insideViewport) " +
+            "sendFrame=\(frameText(sendFrame)) keyboardFrame=\(frameText(keyboardFrame)) " +
+            "viewportFrame=\(frameText(viewportFrame))"
+        )
+        return result
     }
 
     /// Every button labelled "Send" is checked, not just the first match (a page can hold more
