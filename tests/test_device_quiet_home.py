@@ -172,7 +172,7 @@ def test_consumers_distinguish_quiet_waiting_generic_waiting_unusable_and_no_res
 
     serve(monkeypatch, QUIET_HEALTH)
     listed, status, version, catalog_en, catalog_zh, link = surfaces()
-    assert listed['next'] == cli_device_channel.RESTART_TO_LINK_NEXT == QUIET_SENTENCES['en']
+    assert listed['next'] == cli_device_channel.RESTART_TO_LINK_NEXT
     assert 'restart_to_link' not in listed and 'device_storage' not in listed
     assert status['device_storage'] == {'state': 'waiting', 'message': QUIET_SENTENCES['en']}
     assert version['device_channel'] == 0 and version['hint'] == QUIET_SENTENCES
@@ -183,14 +183,14 @@ def test_consumers_distinguish_quiet_waiting_generic_waiting_unusable_and_no_res
         'ok': False, 'code': 'device_channel_not_ready', 'device_channel': 0, 'hint': QUIET_SENTENCES,
     }
 
-    for identity, expected_state, expected_sentences in (
-        (WAITING_HEALTH, 'waiting', WAITING_SENTENCES),
-        (UNUSABLE_HEALTH, 'unusable', UNUSABLE_SENTENCES),
-        (None, 'waiting', WAITING_SENTENCES),
+    for identity, expected_state, expected_sentences, expected_cli_next in (
+        (WAITING_HEALTH, 'waiting', WAITING_SENTENCES, cli_device_channel.DEVICE_STORAGE_WAITING_NEXT),
+        (UNUSABLE_HEALTH, 'unusable', UNUSABLE_SENTENCES, cli_device_channel.DEVICE_STORAGE_UNUSABLE_NEXT),
+        (None, 'waiting', WAITING_SENTENCES, cli_device_channel.DEVICE_STORAGE_WAITING_NEXT),
     ):
         serve(monkeypatch, identity)
         listed, status, version, catalog_en, catalog_zh, link = surfaces()
-        assert listed['next'] == expected_sentences['en']
+        assert listed['next'] == expected_cli_next
         assert 'restart_to_link' not in listed and 'device_storage' not in listed
         assert status['device_storage'] == {'state': expected_state, 'message': expected_sentences['en']}
         assert version['device_channel'] == 0 and 'hint' not in version
@@ -287,7 +287,9 @@ def test_real_waiting_home_distinguishes_quiet_empty_file_from_populated_phone(
             assert link.status_code == 503 and link.json() == expected_link
 
         listed = vibe_device('vibe device list')
-        assert listed['next'] == expected['en']
+        assert listed['next'] == (
+            cli_device_channel.RESTART_TO_LINK_NEXT if is_quiet else cli_device_channel.DEVICE_STORAGE_WAITING_NEXT
+        )
         status = status_json(monkeypatch, capsys)
         assert status['device_storage'] == {'state': 'waiting', 'message': expected['en']}
 

@@ -287,8 +287,22 @@ def test_health_status_before_first_link_says_how_to_link_a_phone(monkeypatch, c
                                          "diagnostic": {"code": "no_linked_device"}})
     code, body, _ = run(monkeypatch, capsys, "vibe device health status", service)
     assert code == 0 and body["next"] == (
-        "No iPhone is linked to this Avibe yet, so there is no Health status to check. To link one, the user "
-        "installs the Avibe App, signs in, and opens this instance in it. Then run this command again.")
+        "No iPhone is linked to this Avibe yet, so there is no Health status to check. Tell the user to install "
+        "the Avibe App, sign in, and open this instance in it; run this command again only after they say they have.")
+
+
+def test_device_storage_waiting_and_unusable_use_exact_cli_texts():
+    for capability in (None, *cli_device.CAPABILITIES):
+        assert cli_device.next_for_error(capability, "device_storage_waiting", {}) == (
+            "Restart Avibe once and the phone features come back. Tell the user this; do not restart Avibe yourself."
+        )
+        assert cli_device.next_for_error(capability, "device_storage_waiting", {"reason": "quiet"}) == (
+            "Restart Avibe once, then a phone can be linked. Tell the user this; do not restart Avibe yourself."
+        )
+        assert cli_device.next_for_error(capability, "device_storage_unusable", {}) == (
+            "The device data on this Avibe can't be used. The user clears it in Settings > Devices, then links the "
+            "phone again."
+        )
 
 
 def test_a_cancel_that_reused_a_removal_does_not_promise_this_session_the_callback(monkeypatch, capsys):
@@ -445,7 +459,9 @@ def test_device_list_on_a_quiet_unmoved_home_says_restart_once_instead_of_the_no
     host = {"id": "dev_host", "name": "MacBook", "kind": "mac", "host": True, "reach": "live", "capabilities": {}}
     _code, body, _ = run(monkeypatch, capsys, "vibe device list",
                          FakeService(list_devices={"devices": [host], "restart_to_link": True}))
-    assert body["next"] == "Restart Avibe once, then you can link a phone." == cli_device.RESTART_TO_LINK_NEXT
+    assert body["next"] == (
+        "Restart Avibe once, then a phone can be linked. Tell the user this; do not restart Avibe yourself."
+    ) == cli_device.RESTART_TO_LINK_NEXT
     assert "restart_to_link" not in body and body["devices"][0]["id"] == "dev_host"
     _code, body, _ = run(monkeypatch, capsys, "vibe device list", FakeService(list_devices={"devices": [host]}))
     assert body["next"] == cli_device.NO_PHONE_NEXT

@@ -32,8 +32,8 @@ class _ListService:
     ("state", "expected_next"),
     [
         ("ready", cli_device_channel.NO_PHONE_NEXT),
-        ("waiting", "Restart Avibe once and the phone features come back."),
-        ("unusable", "The device data on this Avibe can't be used. Clear it, then link your phone again."),
+        ("waiting", cli_device_channel.DEVICE_STORAGE_WAITING_NEXT),
+        ("unusable", cli_device_channel.DEVICE_STORAGE_UNUSABLE_NEXT),
     ],
 )
 def test_device_list_renders_each_storage_state_from_fixture(
