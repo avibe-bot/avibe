@@ -265,7 +265,12 @@ class DesktopBundledService(_Service):
 
         _await(_gone, what=f"service PID {previous_pid} exit and lock release", seconds=seconds)
 
-    def read_device_storage_state(self, version_payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    def read_device_storage_state(
+        self,
+        version_payload: dict[str, Any] | None = None,
+        *,
+        timeout: float = 30.0,
+    ) -> dict[str, Any]:
         """Read the instance's reported device storage state (ready, waiting, unusable) without secrets."""
         device_channel = version_payload.get("device_channel") if isinstance(version_payload, dict) else None
         state: str | None = None
@@ -273,7 +278,7 @@ class DesktopBundledService(_Service):
 
         # 1. Preferred HTTP surface on #4903+: GET /api/devices returns device_storage.state.
         try:
-            code, body = self.request("GET", "/api/devices", timeout=5)
+            code, body = self.request("GET", "/api/devices", timeout=min(5.0, timeout))
             if code == 200 and isinstance(body, dict):
                 storage_info = body.get("device_storage")
                 if isinstance(storage_info, dict) and storage_info.get("state") in ("ready", "waiting", "unusable"):
@@ -306,16 +311,19 @@ class DesktopBundledService(_Service):
             "    pass\n"
             "print(json.dumps(out, sort_keys=True))\n"
         )
-        probe = subprocess.run(
-            [str(self.bundle["python"]), "-I", "-B", "-c", probe_code],
-            env=self.env,
-            cwd=self.home,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-        if probe.returncode == 0:
+        try:
+            probe = subprocess.run(
+                [str(self.bundle["python"]), "-I", "-B", "-c", probe_code],
+                env=self.env,
+                cwd=self.home,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            probe = None
+        if probe is not None and probe.returncode == 0:
             try:
                 parsed = json.loads(probe.stdout.strip() or "{}")
                 if isinstance(parsed, dict):
@@ -390,19 +398,19 @@ def run_acceptance(
                 if isinstance(storage_info, dict) and storage_info.get("state") in ("ready", "waiting", "unusable"):
                     return storage_info
                 # Pre-#4903 bundles omit device_storage on /api/devices; fall back to the bundled probe.
-                return service.read_device_storage_state(version)
+                return service.read_device_storage_state(version, timeout=timeout)
             return {"state": f"http:{status}"}
 
         try:
             receipt_1 = service.start_desktop()
             started_once = True
-            service.wait_ready()
             first_gen = _await(
                 service.running_generation,
                 what="first Desktop-bundled service lock",
                 seconds=120,
             )
             first_pid_at = time.monotonic()
+            service.wait_ready()
             version_1, storage_1, offset_1 = _await_device_ready(
                 service,
                 since=first_pid_at,
@@ -424,7 +432,6 @@ def run_acceptance(
             service.wait_stopped(first_gen[0], seconds=60)
 
             receipt_2 = service.start_desktop()
-            service.wait_ready()
 
             def _restarted() -> tuple[int, str] | None:
                 current = service.running_generation()
@@ -432,6 +439,7 @@ def run_acceptance(
 
             second_gen = _await(_restarted, what="a new service PID after restart", seconds=120)
             second_pid_at = time.monotonic()
+            service.wait_ready()
             version_2, storage_2, offset_2 = _await_device_ready(
                 service,
                 since=second_pid_at,
