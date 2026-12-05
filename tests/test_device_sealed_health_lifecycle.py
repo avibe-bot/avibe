@@ -1,6 +1,7 @@
 """Cutover lifecycle controls run on disposable roots, behind both real seals."""
 from contextlib import closing
 import json
+import os
 import shutil
 import sqlite3
 import time
@@ -8,18 +9,19 @@ from datetime import datetime, timezone
 
 import pytest
 
-from config.v2_config import V2Config
+from config import paths
+from config.v2_config import V2Config, config_file_lock
 from tests.fixtures.device_fresh_paired import started_pair
-from tests.fixtures.device_moved_home import copy_released_empty_file
+from tests.fixtures.device_serving_origin import serving_paired_origin
 from core.handlers import device_schedule_recovery as recovery
 from storage import device_cutover as cut, device_health_owner_checks, device_health_registry as registry
 from storage.db import get_cached_sqlite_engine
 from storage.mobile_store import mobile_store_path
 from tests.fixtures.sealed_health_guards import guard_released_calls
-from tests.test_binding_reset import pairing_host, reset_host  # noqa: F401
+from tests.test_binding_reset import pairing_host, released_paired_reset_base  # noqa: F401
 from tests.test_device_health_cleanup import pair_health_install
 from tests.test_instance_device_registry import ORIGIN, client, install, login, mock_device_access, sign_out  # noqa: F401
-from vibe import binding_reset, ui_server
+from vibe import binding_admission as gate, binding_reset, desktop_local_instance as local, ui_server
 
 
 def add_neighbor(db, mid, instance, ended):
@@ -36,26 +38,39 @@ def state(store):
                 dict(db.execute('SELECT device_id,item FROM health_days')))
 
 
-def test_sealed_reset_erases_live_and_ended_only_in_authorized_root(reset_host, tagged_device_seed, monkeypatch):
-    record, workspace, calls = reset_host
+@pytest.mark.no_sqlite_template
+def test_sealed_reset_erases_live_and_ended_only_in_authorized_root(released_paired_reset_base, monkeypatch):
+    cfg, workspace, calls = released_paired_reset_base
     path = mobile_store_path()
-    copy_released_empty_file(tagged_device_seed, path, workspace.parent)
     with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True)) as db, db:
         add_neighbor(db,'live','inst_A',False)
         add_neighbor(db,'ended','inst_old',True)
-    with started_pair(monkeypatch, V2Config.load(), test_root=workspace.parent) as source:
+    with started_pair(monkeypatch, cfg, test_root=workspace.parent) as source:
         assert source.private == path
-        assert set(state(source.mobile_store())[1]) == {'live', 'ended'}
-        guard_released_calls(monkeypatch,root_erase=True)
-        assert binding_reset._read()['operation'] == record['operation']
-        assert binding_reset.resume(open_source=cut.open_paired_source) == {'state':'unpaired'}
-        store = source.mobile_store()
-        ended, days = state(store)
-        assert all(ended.values()) and not days
-        with store.transaction(read_only=True) as db:
-            assert list(map(tuple,db.execute('SELECT DISTINCT device_seq FROM devices'))) == [(0,)]
-            assert db.execute("SELECT count(*) FROM accesses WHERE operation='health.revoke' AND caller='binding-reset'").fetchone()[0] == 1
-        assert workspace.read_text() == 'keep' and len(calls) == 1
+        before_devices, before_days = state(source.mobile_store())
+        assert before_devices['live'] is None and before_devices['ended'] is not None
+        assert set(before_days) == {'live', 'ended'}
+    with gate.admitted('reset'), config_file_lock():
+        record = binding_reset._seal(cfg)
+    guard_released_calls(monkeypatch, root_erase=True)
+    assert binding_reset._read()['operation'] == record['operation']
+    assert binding_reset.resume(open_source=cut.open_paired_source) == {'state': 'unpaired'}
+    assert not os.path.lexists(path) and not os.path.lexists(path.parent)
+    assert not list(path.parent.parent.glob('.device-retired-*'))
+    with pytest.raises(cut.CutoverNotReady):
+        source.mobile_store()
+    with get_cached_sqlite_engine().connect() as reg:
+        reg.exec_driver_sql('BEGIN')
+        with pytest.raises(cut.CutoverNotReady):
+            cut.open_paired_source(reg)
+    with started_pair(monkeypatch, V2Config.load(), test_root=workspace.parent) as next_source:
+        assert next_source.private is None and next_source.existing_store() is None
+        assert path.is_dir() and not path.is_file()
+        ended, days = state(next_source.mobile_store(create=True))
+        assert ended == {} and days == {}
+    assert not gate.reset_in_progress()
+    assert local._installation_id() is None and not V2Config.load().remote_access.vibe_cloud.instance_id
+    assert workspace.read_text() == 'keep' and len(calls) == 1
 
 
 @pytest.mark.parametrize('action', ['withdraw','signed','deferred'])
@@ -75,7 +90,11 @@ def test_signed_catalog_and_exact_cleanup_keep_neighbors(tmp_path, tagged_device
         assert db.execute("SELECT count(*) FROM accesses WHERE operation='health.read' AND device_id=?", (mid,)).fetchone()[0] == 1
         add_neighbor(db,'other-instance','other',False)
         add_neighbor(db,'ended',install.remote_access.vibe_cloud.instance_id,True)
-    with started_pair(monkeypatch, install, test_root=tmp_path) as source:
+    with serving_paired_origin(monkeypatch, install):
+        with closing(sqlite3.connect(paths.get_sqlite_state_path().as_uri() + '?mode=ro', uri=True)) as reg:
+            reg.execute('BEGIN')
+            cut.require_completed_main(reg)
+            source = cut.open_paired_source(reg)
         assert source.private == path
         store = source.mobile_store()
         admin = client(login(install,'owner','owner'))

@@ -11,12 +11,26 @@ from core import device_channel_release
 from core.handlers import mobile_health
 from storage import device_activity, device_activity_feed as feed, device_cutover as cut
 from storage.db import get_cached_sqlite_engine
+from tests.fixtures.device_serving_origin import serving_paired_origin, serving_prepared_origin
 from tests.fixtures.sealed_health_guards import guard_released_calls
-from tests.test_device_health_clear import moved_clear_seed  # noqa: F401
+from tests.test_device_health_clear import moved_clear_seed as _moved_clear_seed  # noqa: F401
 from tests.test_device_health_cleanup import pair_health_install
 from tests.test_instance_device_registry import install, client, ORIGIN  # noqa: F401
 from tests.ui_server_test_helpers import csrf_headers
 from vibe import ui_server
+
+
+@pytest.fixture
+def moved_clear_seed(install, monkeypatch, _moved_clear_seed):
+    from contextlib import ExitStack
+
+    with ExitStack() as stack:
+        def prepare(phase='clear-enrollment'):
+            store, cookie, target = _moved_clear_seed(phase)
+            stack.enter_context(serving_paired_origin(monkeypatch, install))
+            return store, cookie, target
+
+        yield prepare
 
 
 def assert_route_calls(route, local, calls):
@@ -398,11 +412,14 @@ def test_real_start_preserves_displayed_health_details(install, monkeypatch, lin
     (path, original_stat), = original
     assert source.private == path
     assert (path.stat().st_dev, path.stat().st_ino) == (original_stat.st_dev, original_stat.st_ino)
-    remember_owner(install)
-    guard_released_calls(monkeypatch)
-    grants, asked = grant_rows(), issuer_calls(monkeypatch)
-    assert details(listing(client(observed['cookie']))) == before
-    assert asked == [] and grant_rows() == grants
+    with serving_paired_origin(monkeypatch, install):
+        assert (path.stat().st_dev, path.stat().st_ino) == (original_stat.st_dev, original_stat.st_ino)
+        remember_owner(install)
+        with monkeypatch.context() as proof:
+            guard_released_calls(proof)
+            grants, asked = grant_rows(), issuer_calls(monkeypatch)
+            assert details(listing(client(observed['cookie']))) == before
+            assert asked == [] and grant_rows() == grants
 
 
 @pytest.mark.no_sqlite_template
@@ -479,44 +496,108 @@ def test_first_observation_must_match_retained_health_enrollment(install, monkey
 
 
 @pytest.mark.no_sqlite_template
-@pytest.mark.parametrize('layout', ['named-hold', 'paired', 'empty'])
-def test_signed_device_list_wait_uses_the_named_hold_observation(install, tmp_path, monkeypatch, layout, released_device_data):
+@pytest.mark.parametrize('layout', ['waiting', 'unusable', 'paired', 'empty'])
+def test_device_list_reports_live_storage_state_without_opening_unstaged_health(
+    tmp_path, monkeypatch, layout, released_device_data
+):
+    from contextlib import ExitStack
+    import main
     import os
-    from datetime import datetime
-    from tests.fixtures.device_fresh_paired import started_pair
+    from config import paths
+    from storage import mobile_store
+    from storage.importer import repair_sqlite_state
+    from storage.lock import MigrationFileLock
     from tests.test_instance_device_registry import listing, login
-    from vibe import device_cutover_handoff as handoff, runtime
+    from tests.test_remote_access_vibe_cloud import _config
+    from vibe import device_cutover_processes, runtime
 
-    pair_health_install(install, monkeypatch)
-    signed = client(login(install, 'owner', 'owner'))
-    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
-    if layout == 'named-hold':
-        released_device_data()
-    elif layout == 'paired':
-        with started_pair(monkeypatch, install, test_root=tmp_path):
-            pass
-    pid = os.getpid()
-    if layout != 'empty':
-        observed = handoff.processes.Generation(pid, runtime.process_start_token(pid), 'service', 'python main.py')
-        handoff._status('waiting_for_previous_service', observed)
-        stamp = handoff.local_status()['recorded_at']
-    reads = []
-    original = handoff.local_status
-    def local_status():
-        reads.append(True)
-        return original()
-    monkeypatch.setattr(handoff, 'local_status', local_status)
-    response = listing(signed)
-    assert reads == [True]
-    if layout == 'named-hold':
-        wait = response['device_channel_wait']
-        assert wait['pid'] == pid and wait['label'] == 'python main.py'
-        assert abs(datetime.fromisoformat(wait['since']).timestamp() - stamp) < 1e-6
-    else:
-        assert 'device_channel_wait' not in response
-    reads.clear()
-    assert 'device_channel_wait' not in listing(ui_server.app.test_client(), 'http://127.0.0.1:5123')
-    assert not reads
+    instance = tmp_path / 'instance'
+    monkeypatch.setenv('AVIBE_HOME', str(instance))
+    monkeypatch.delenv('AVIBE_SESSION_ID', raising=False)
+    monkeypatch.setattr(device_cutover_processes.psutil, 'pids', lambda: [os.getpid()])
+
+    cfg = _config()
+    cfg.save()
+    with monkeypatch.context() as released:
+        released.setattr(device_channel_release, 'SHIPS_V1', False)
+        repair_sqlite_state(include_counts=False)
+        pair_health_install(cfg, monkeypatch)
+        if layout in ('waiting', 'unusable', 'paired'):
+            released_device_data()
+
+    private = paths.get_mobile_sqlite_path()
+    assert private.resolve().is_relative_to(tmp_path.resolve())
+    if layout == 'unusable':
+        private.write_bytes(b'not a Health database')
+    before_private = private.read_bytes() if layout in ('waiting', 'unusable') else None
+
+    assert device_channel_release.SHIPS_V1
+    expected_state = 'ready' if layout in ('paired', 'empty') else layout
+    with ExitStack() as stack:
+        if layout == 'waiting':
+            stack.enter_context(MigrationFileLock(private.with_suffix('.migration.lock'), timeout_seconds=0))
+        stack.callback(
+            lambda: runtime.release_service_instance_lock() if runtime.current_process_owns_service_instance() else None
+        )
+        started = time.monotonic()
+        with main._shipping_preparation() as prepare:
+            prepare(cfg)
+        assert time.monotonic() - started < 10
+        assert prepare.device_storage.state == expected_state
+        assert bool(getattr(prepare, 'device_staged_generation', None)) is (expected_state == 'ready')
+        runtime.mark_service_instance_started()
+        stack.enter_context(serving_prepared_origin(monkeypatch, prepare))
+
+        signed_owner = client(login(cfg, 'owner', 'owner'))
+        signed_viewer = client(login(cfg, 'viewer', 'viewer'))
+        local = ui_server.app.test_client()
+
+        with monkeypatch.context() as guard:
+            if expected_state != 'ready':
+                def forbidden(*args, **kwargs):
+                    pytest.fail('unstaged device list opened Health storage')
+
+                guard.setattr(mobile_store, 'MobileStore', forbidden)
+                guard.setattr(mobile_store, 'has_health_history', forbidden)
+                guard.setattr(cut.SealedMobileStore, 'open_reader', forbidden)
+                guard.setattr(cut.SealedMobileStore, 'transaction', forbidden)
+                guard.setattr(cut, 'open_paired_source', forbidden)
+
+            for actor, origin, can_clear_storage in (
+                (signed_owner, ORIGIN, True),
+                (signed_viewer, ORIGIN, False),
+                (local, 'http://127.0.0.1:5123', True),
+            ):
+                response = listing(actor, origin)
+                assert response['mine']
+                assert 'device_channel_wait' not in response
+                assert response['device_storage'] == prepare.device_storage.localized('en')
+                if expected_state == 'waiting':
+                    assert response['device_storage'] == {
+                        'state': 'waiting',
+                        'next': 'Restart Avibe once and the phone features come back.',
+                    }
+                    assert response['device_clear_action'] is None
+                    assert response['health_history'] is None and response['unlinked_health'] == []
+                elif expected_state == 'unusable':
+                    assert response['device_storage'] == {
+                        'state': 'unusable',
+                        'next': "The device data on this Avibe can't be used. Clear it, then link your phone again.",
+                    }
+                    expected_clear = (
+                        {'method': 'POST', 'path': '/api/devices/storage/clear'} if can_clear_storage else None
+                    )
+                    assert response['device_clear_action'] == expected_clear
+                    assert response['health_history'] is None and response['unlinked_health'] == []
+                else:
+                    assert response['device_storage'] == {'state': 'ready'}
+                    assert response['device_clear_action'] == {'method': 'POST', 'path': '/api/devices/health/clear'}
+                    assert response['health_history'] is False
+
+    if before_private is not None:
+        assert private.read_bytes() == before_private
+    if layout == 'empty':
+        assert private.is_dir() and not private.with_name('device-v1.sqlite3').exists()
 
 
 @pytest.mark.no_sqlite_template
