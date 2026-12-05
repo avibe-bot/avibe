@@ -1,122 +1,168 @@
 # Voice hardware under Experimental settings
 
-Status: proposed. Owner placement decision: 2026-12-04. Owner direction change: 2026-12-05 —
-the page pairs the device; it is not a link to a setup guide. Audited master: `fa4d1f063`
-(includes #4221 and the `vibe device voicebox ...` CLI rename in #4604).
+Status: proposed. Owner placement decision: 2026-12-04. Owner direction changes: 2026-12-05 —
+the page pairs the device rather than linking to a guide, and it pairs it the way Miao does,
+with a code the board shows, not a MAC address the owner has to look up. Audited master:
+`fa4d1f063` (includes #4221 and the `vibe device voicebox ...` CLI rename in #4604).
 
 ## Outcome
 
 An instance owner finds voice hardware once, in **Settings → Experimental → 语音硬件设备 /
-Voice hardware**, and pairs a board there: enter its MAC address, pick which computer address
-it connects to and which Bot answers, press Pair, point the board at the OTA address while a
-short window is open, then start, stop, retarget, or unpair it from the same page. Opening or
-leaving the page changes nothing: every transition is an explicit press.
+Voice hardware**, turns on this computer's connection point, copies the OTA address into the
+board's own Wi-Fi setup page, reads six digits off the board's screen, types them here, and is
+paired. After that the same page starts, stops, retargets, or unpairs the device.
+
+The owner never looks up a MAC address, never races a countdown, and never confirms afterwards
+that the board "got it": the board identifies itself in its own request, and only the board that
+is currently displaying the code can supply it.
+
+Opening or leaving the page changes nothing. Every transition is an explicit press, and by
+default this computer accepts nothing.
 
 The experiment row only navigates — no switch, no status badge — because the state that
-matters (paired / running) is not a single boolean and belongs on the page.
+matters is not a single boolean and belongs on the page.
+
+## How a board reaches this instance
+
+This is the part that has to be true before any of the UI means anything, so it is stated with
+its evidence. Unless noted, line references are `xiaozhi-esp32` at `bb9122ab` in the local
+checkout, which is **not** the build we pin (see the blocker below).
+
+1. **The board is told where to look, in its own setup page.** `Ota::GetCheckVersionUrl()`
+   (`main/ota.cc:46`) reads `ota_url` out of the `wifi` NVS namespace that the board's Wi-Fi
+   configuration portal writes, falling back to the compile-time `CONFIG_OTA_URL`. So the first
+   step is: join the board's own hotspot, open its setup page, paste this instance's OTA address.
+   Nothing on this computer can initiate that, which is exactly why the page's job is to hand
+   over a correct, copyable address and say where it goes.
+2. **The board names itself.** `Ota::SetupHttp()` (`main/ota.cc:56`) sends `Device-Id` (the
+   board's MAC), `Client-Id`, and `Activation-Version`. The host learns the identity it used to
+   ask the owner for. This is what retires the MAC field.
+3. **The host answers with a code instead of a credential.** The firmware parses
+   `activation: {message, code, challenge, timeout_ms}` (`main/ota.cc:122`).
+   `Application::ShowActivationCode` (`main/application.cc:713`) renders **only `message`** on
+   the screen and plays one bundled OGG per character of `code`. So the digits are visible only
+   if the host also writes them into `message` — which is what Miao does — and the per-digit
+   speech exists in this checkout. The design copy does not promise the speech, because the build
+   we pin cannot reach this path at all.
+4. **The board waits for the owner, by polling.** `Ota::Activate()` (`main/ota.cc:459`) POSTs to
+   `<ota_url>/activate` and treats `202` as "not yet, retry" and `200` as activated;
+   `Application::CheckNewVersion` (`main/application.cc:499`) shows the code and then polls about
+   ten times before re-running the whole version check. A code is therefore naturally short-lived
+   and re-issued, which is why the page says the digits change and that the screen is what counts.
+   `Activate()` requires a `challenge`, so the host must send `code` and `challenge` together.
+   On a board with no serial number burned into eFuse the HMAC payload degrades to `{}`
+   (`main/ota.cc:421`): identity then rests on the `Device-Id` of the request plus the code only
+   that board was shown, and the contract below must not claim more.
+5. **Only then does the credential move.** After a successful activation the loop re-runs
+   `CheckVersion()`, and `Ota::ParseResponse` persists every field of a `websocket` object into
+   NVS (`main/ota.cc:167`); `WebsocketProtocol::OpenAudioChannel` sends it back as
+   `Authorization: Bearer <token>` (`main/protocols/websocket_protocol.cc:97`). The credential is
+   handed out **after** the owner approves, over the same LAN request the board initiated.
+
+### Blocker: the pinned firmware cannot do this (plugin lane, 2026-12-05)
+
+The CoreS3 build we pin, `254792acd3`, compiles `CONFIG_AVACHAN_TERMINAL`, whose
+`main/ota.cc:193–229` rejects the `activation` section outright; only Miao's upstream branch reads
+`activation.message/code/challenge`. **A board on the pinned build will neither display a code nor
+poll `/activate`.** Firmware work is therefore a hard dependency of this design, not a detail, and
+the plugin lane also flagged that `ShowActivationCode` reaches `Alert`, which logs its message —
+the firmware must desensitize that log before a code ever travels through it.
+
+The page states this as a precondition in its own row rather than discovering it as a failure:
+the board needs firmware that can show a pairing code, and the build we currently pin cannot.
+No surface may suggest a board on the pinned build can collect a code today.
 
 ## What master already owns, and what this design needs
 
 `avibe-device` is an optional wheel installed on the host; its whole lifecycle is CLI-only
 (`vibe device voicebox pair | enable | serve | stop | target | revoke | status | doctor`),
-reachable over an owner-only Unix IPC. **There is no CoreS3 Web API on master.** The earlier
-proposal avoided that gap by shipping a guide link; the owner rejected that reading. So this
-design names the missing surface as an explicit dependency rather than drawing controls over
-nothing.
+reachable over an owner-only Unix IPC. **There is no voice-hardware Web API on master**, and the
+plugin's current pairing model is the opposite of this one: `pair()` is given a device id up
+front, and a board collects its credential from an open `ProvisionWindow`. This design names both
+gaps explicitly rather than drawing controls over nothing.
 
-### Required host API (new work, Owner-only, server-enforced), plus one plugin change
+### Required plugin changes
 
-The page needs a new host API, and one thing the plugin does not expose at all: whether a board
-ever came back with it. The API is specified first; the attempt lifecycle agreed with the plugin
-lane is at the end of this section.
+1. **Accept an unknown board.** The listener must be able to run with no pairing at all, in an
+   explicitly enabled "accepting a new device" mode. On master `serve()` raises `device_disabled`
+   without an enabled pairing and `ProvisionWindow.accepts()` requires one, so there is no state
+   in which an unbound board can be answered. The UI's first step depends on this mode existing
+   and on it being **off by default**.
+2. **Answer an unknown board with a code, never with a credential.** In that mode `POST
+   /device/ota` from an unrecognized `Device-Id` returns `{"activation": {code, message,
+   challenge, timeout_ms}}` with **no `websocket` section**, where `message` contains the digits
+   so the screen shows them. Each request mints or re-serves the pending code for that
+   `Device-Id`; the code is single-use and time-bounded, and rotation is expected rather than
+   prevented.
+3. **Serve `POST /device/ota/activate`.** `202` while the code is unredeemed, `200` once the
+   owner has redeemed that device's code. Only after that does a `/device/ota` check from that
+   `Device-Id` return the `websocket` section carrying its credential.
+4. **Redeem from the host:** `(code, bot) -> binding | wrong_or_expired`. The binding is created
+   against the `Device-Id` the code was minted for — never one supplied by the browser — with the
+   chosen Bot set at creation, which also sidesteps `stop_device_before_target_change`.
+5. **Conditional revoke** against a non-reusable binding id, as previously agreed.
 
-Base `/api/settings/experimental/voicebox`. Classify it in `http_authorization_policy` — the
-UI gate is not the gate. Responses must never carry the device credential, its digest, or any
-Bearer: the board collects its own credential over the LAN during provisioning, and no browser
-request ever holds it.
+Two rules the plugin lane settled on 2026-12-05 that the UI inherits:
 
-Each call maps to an exact plugin sequence. The mapping below was written against
-`pairing.py`, `lifecycle.py`, `provision.py`, `server.py` and `cli.py`, not against the CLI's
-help text, because the plugin's `enabled` flag is not what its name suggests (see the note after
-the table).
+- **No fallback ever grants access on a stale or wrong credential.** A board presenting one is
+  offered the new-pairing path only; it must file a fresh request, and the old credential can
+  never be revived.
+- **An existing binding is never overwritten.** One device at a time: Unpair first. This matches
+  `pair()`'s own `revoke_existing_device_first`.
+
+### Required host API (new work, Owner-only, server-enforced)
+
+Base `/api/settings/experimental/voicebox`. Classify it in `http_authorization_policy` — the UI
+gate is not the gate. **No response may carry the device credential, its digest, or a Bearer**,
+and none may carry the six-digit code either: the code exists so that only someone looking at the
+board can supply it, and a browser that could read it would destroy the whole proof.
 
 | Call | Plugin sequence |
 | --- | --- |
-| `GET /` | `pairing.status()` → `{enabled, paired, bot, device_id, name, running}`, the plugin's attempt record (`attempt_id`, `deadline`, open/closed, `confirmed_at`), plus host candidates and the Bot list. The window's deadline and closing belong to the plugin, not to the page's clock. `status()` carries no token or digest; keep it that way. `installed: false` is a normal 200 — the plugin is optional, so a missing plugin is a state, not an error. |
-| `POST /pair` `{mac, host, port, bot_id}` | `pair(device_id, name, provision_file, websocket_url, bot)` → `enable(True)` → `serve(provision_file=…, provision_seconds=120)`. One press, because every shorter sequence is a dead end (below). `pair()` refuses a second board with `revoke_existing_device_first`, which matches the UI: one device, Unpair before pairing another. |
-| `DELETE /provisioning` (Cancel) | An atomic conditional close on **this `attempt_id`**. The plugin clears an incomplete pairing only while no credential could have been emitted yet; once emission is possible it closes the window and keeps the binding, confirmed or not. An unconfirmed attempt is never grounds to revoke. |
-| `POST /listener` `{action: 'start'}` | `enable(True)` → `serve()` with no provision file. |
-| `POST /listener` `{action: 'stop'}` | The lifecycle `stop` command: it terminates the listener **and** sets `enabled=False`, bumping `generation` so live connections stop being accepted. |
-| `POST /target` `{bot_id}` | `set_bot(bot)`, which claims the lifecycle lock and raises `stop_device_before_target_change` while the listener runs — the disabled picker is the UI half of that rule, 409 is the race guard. |
-| `DELETE /pairing` (Unpair) | `revoke()`: clears the device and bumps `generation`. Confirm destructively in the UI. |
+| `GET /` | `pairing.status()` → `{installed, running, paired, device_id, name, bot}` plus the Bot list. `installed: false` is a normal 200 — the plugin is optional, so a missing plugin is a state, not an error. No token, digest, or code. |
+| `POST /listener {action: 'start'}` | `enable(True)` → `serve()`. Unpaired, this is the page's 「开启接入」; paired, it is 「开启」. One listener, one concept, two labels. |
+| `POST /listener {action: 'stop'}` | The lifecycle `stop`: it terminates the listener **and** sets `enabled=False`, bumping `generation` so live connections stop being accepted. |
+| `POST /bind {code, bot_id}` | Redeem (3 above). Success returns the new binding; a wrong or expired code returns a typed error the page renders in place, not a toast. The browser never names the device. |
+| `POST /target {bot_id}` | `set_bot(bot)`, which raises `stop_device_before_target_change` while the listener runs — the disabled picker is the UI half of that rule, 409 is the race guard. |
+| `DELETE /pairing` | A **conditional** revoke against the non-reusable binding id the owner saw in the confirmation. If the binding changed in between, return conflict and refresh rather than revoking something else. Where the plugin cannot revoke conditionally, Unpair is **disabled with its reason** — never an unconditional `revoke()` fallback. |
 
-**`enabled` is a plugin-internal gate, not a user-facing preference, and the UI must never
-surface it.** `serve()` raises `device_disabled` on a disabled pairing and `ProvisionWindow`
-hands out nothing because `accepts()` requires `enabled` too, so a freshly paired board — which
-`pair()` always writes disabled — can never collect its credential without an enable in the same
-press. Symmetrically, `stop` disables, so Start must enable before serving. What the owner sees
-is one Start/Stop control; what the host runs underneath is enable+serve and stop. Stopping does
-not invalidate the board: the digest survives and `serve()` re-reads the current generation, so
-Start brings the same board back with no re-pairing.
+`enabled` is a plugin-internal gate, not a user-facing preference, and the UI must never surface
+it: what the owner sees is one Start/Stop control; what the host runs underneath is enable+serve
+and stop. Stopping does not invalidate the board — the digest survives and `serve()` re-reads the
+current generation, so Start brings the same board back with no re-pairing.
 
-Three further constraints the UI inherits from the plugin:
+Two constraints the UI inherits from the plugin unchanged: `host_candidates` may offer only
+**private IPv4** addresses (`websocket_address()` rejects anything else and requires the exact
+path `/device/ws`), so the OTA address the page shows is `http://<same host>:<same port>/device/ota`;
+and the credential is still never served, logged, or returned on any host surface.
 
-- `host_candidates` may offer only **private IPv4** addresses. `websocket_address()` rejects
-  anything else, requires the `ws` scheme and the exact path `/device/ws`, and `ProvisionWindow`
-  refuses a provision URL whose address and port are not the listener's own. The OTA address the
-  page shows is `http://<same host>:<same port>/device/ota`.
-- The provision file is the only place the plaintext credential exists, and **the plugin creates
-  it, not the host**: `pair()` refuses an existing destination with `provision_file_exists`, then
-  stages and hard-links the file itself so the credential is never written to a path another
-  process could have opened first. The host's job is the private parent directory (0700, under
-  its own state directory), a destination path that does not exist, and **deleting the file once
-  the window closes**. It is never served, logged, or returned.
-- A board that still holds an old credential cannot be re-paired by this window alone. The OTA
-  handler rejects a present-but-wrong `Authorization` outright and deliberately never falls back
-  to provisioning, so a previously paired board must have its saved credential cleared on the
-  board before it is restarted — otherwise Unpair → Pair just times out. The waiting state says
-  so, and the implementation's Unpair confirmation should repeat it.
+**The page does not poll.** Binding happens when the owner submits the code, synchronously. There
+is no window to watch and no attempt to wait on, which is the main thing this model removes.
 
-### The attempt lifecycle, as agreed with the plugin lane (2026-12-05)
+### What a redeemed code does and does not prove
 
-Nothing on master tells the host whether a board ever got its credential: `status()` reports
-`paired` the moment `pair()` writes the record and `running` while the listener holds its lock,
-and neither `ProvisionWindow.response()` nor the OTA handler notifies anyone. The plugin lane
-owns closing that gap; this is the shape we settled on, and the page is drawn to it.
+A successful redemption proves the owner completed a binding against the board that was showing
+that code. It does **not** prove the board has collected its new credential — that happens on the
+board's next OTA check, which it drives — and it proves nothing at all about whether the board is
+online or whether voice conversation works. The page therefore keeps three facts apart and never
+collapses them:
 
-- **An attempt has its own `attempt_id`.** `generation` is a revocation fence, not an attempt
-  identity, so every decision about an attempt carries the `attempt_id` it was made for and can
-  never land on a later one.
-- **`confirmed` means the board came back.** It is recorded only when that device completes a
-  valid WebSocket handshake, or an authenticated OTA re-check, with the new credential inside the
-  existing trust boundary. It does not prove physical board identity and does not prove the board
-  persisted anything. A stamp written where the credential is *sent* means "sent" and nothing
-  more; no part of this design may read it as success.
-- **Cancel is an atomic conditional close on that `attempt_id`.** An incomplete pairing may be
-  cleared only while no credential could have been emitted yet. Once emission is possible, the
-  window closes and the binding stays — confirmed or not.
-- **Unconfirmed is not failed.** An attempt that may have emitted a credential without a
-  handshake keeps its binding and reports "配对窗口已结束，连接状态未确认" / "Pairing window
-  closed — connection not confirmed". Revoking on the absence of a handshake is forbidden, and
-  nothing about an attempt may infer anything about, or touch, a pairing that preceded it.
-- **The deadline and the close belong to the plugin,** not to the page's clock. If the listener
-  process dies the window is simply gone: it is not restored and its timer is not restarted.
-- **Only the owner's confirmed Unpair removes a confirmed device.** No automatic path may.
+- **Bound** — a record this computer holds. Shown as the device row, with no badge.
+- **This computer's connection point** — observable, and the only status the page states. On/Off.
+- **The board itself** — not observable here, and the page says so rather than guessing.
 
-One firmware fact that changes the copy, not the contract: on the pinned firmware
-(`254792acd3`), `WebsocketProtocol::Start()` does not connect on its own. After the first OTA
-fetch the board confirms immediately only if it is woken inside the window; otherwise confirmation
-waits for a later restart with an authenticated OTA re-check. So the waiting state tells the owner
-to restart **and wake it once** — "restart it" alone would promise a confirmation that does not
-come.
+No success copy anywhere may read as "you can talk to it now".
 
-The page fetches on mount and polls only while a provisioning window is open; it stops polling
-when the attempt closes or `confirmed_at` appears, and then shows the paired-and-running panel.
-Do not poll in any other state.
+### Scope: this instance only (PM, 2026-12-05)
 
-Do not add a generic `config` field for this, repurpose `/api/devices` (signed-in device
-channels, a different concept), expose raw IPC to the browser, or teach the UI to read the
-plugin's state files.
+The Web surface manages **this instance's own private pairing directory and nothing else**. It
+never probes the machine for other pairings and never imports one made earlier through the CLI.
+So the empty state is "this Avibe has no paired device", not "this machine has none". Machine-scoped
+wording stays only where it is literally true: where the plugin installs, which address the board
+reaches, and whether this computer is accepting connections.
+
+Do not add a generic `config` field for this, repurpose `/api/devices` (signed-in device channels,
+a different concept), expose raw IPC to the browser, or teach the UI to read the plugin's state files.
 
 ## States and frames
 
@@ -124,59 +170,61 @@ plugin's state files.
 | --- | --- | --- |
 | `settings/cores3/desktop-list`, `phone-list` | — | One row appended to the existing Experimental list: title 语音硬件设备 / Voice hardware, summary 用支持语音对话的硬件设备和AI伙伴聊天 (owner's wording), chevron, no control. |
 | `desktop-not-installed` | `installed: false` | The only state where a guide is the honest next step. The guide leads; a secondary "Installed — check again" re-reads status so an owner who installed in another tab never has to reach for a terminal, and the CLI line drops to a diagnostic. No pairing form. |
-| `desktop-pair`, `phone-pair` | installed, unpaired | MAC field, this computer's address (from `host_candidates`), who answers (from `bots`), the board-preparation row, one Pair button. Preparation belongs **here**, not in the countdown: a board paired before must have its old credential cleared, and two minutes is no time to go looking for how. The row links to the plugin guide rather than inventing firmware menu paths. |
-| `desktop-waiting`, `phone-waiting` | attempt open | The OTA address with a copy button, the remaining time, and Cancel. The board steps live here, where they are actionable, and they say restart **and wake it once** — the pinned firmware does not connect on its own. Cancel ends this attempt; whether the pairing goes with it is the plugin's conditional close, not the page's guess. |
-| `desktop-unconfirmed`, `desktop-unconfirmed-off`, `phone-unconfirmed` | attempt closed, binding kept, not confirmed | The resting place the contract requires, and the one state that must not look like failure. It says the pairing is kept, that the board confirms itself whenever it connects, and gives the real next move — which depends on this computer's connection point, shown here with its own row. Listening: Check again. Stopped (the listener exited after the credential may have gone out): Turn on, because waking the board cannot help while nothing is listening. Recovery must never require discarding a credential the board may already hold, so Unpair stays the far-right alternative, not the only way forward. |
-| `desktop-running` | paired, listener on | Device name + MAC on their own row with **no status badge** — the plugin can only see its own listener, never the board. A separate "connection point on this computer" row carries On/Off, the OTA address is named as such, and a muted line says the board's own state is not visible here. Stop leads; Unpair sits at the far right. |
+| `desktop-pair-off` | installed, unpaired, listener off | The default, and the first step. The firmware precondition and the OTA address are already here — the owner needs the address *before* leaving for the board's hotspot — and the one action is Turn on. The code block is absent rather than dead: nothing can reach this computer yet, and the copy says so. |
+| `desktop-pair`, `phone-pair` | installed, unpaired, listener on | Firmware row, OTA address with copy, who answers, then the six digits and Bind. The address and the digits are the whole protocol as the owner experiences it. |
+| `desktop-pair-error` | same, wrong or expired code | The entered digits stay visible, the message says the code is wrong or expired and that the board's current screen is what counts, and the error sits in an always-present slot so Bind never moves out from under a finger. |
+| `desktop-running`, `phone-running` | paired, listener on | Device name + MAC on their own row with **no badge**, carrying the sentence that separates bound from connected. A separate "connection point on this computer" row holds On/Off. Stop leads; Unpair sits at the far right. |
 | `desktop-stopped` | paired, listener off | Same panel with the picker enabled and Turn on in place of Stop. |
 
-Error states are deliberately not frames: each failing call surfaces through the app's existing
-toast/inline-error pattern, which implementation already owns. A closed attempt is the exception,
-because it is a state rather than a message: if the plugin cleared the pairing — which it may do
-only while nothing could have been emitted — the page returns to `desktop-pair` with an inline
-notice; otherwise the binding stays and the page says the window closed with the connection
-unconfirmed, offering retry or unpair. It must never sit on a dead countdown, never revoke on a
-guess, and never report a failure it cannot observe.
+Other errors are deliberately not frames: each failing call surfaces through the app's existing
+toast/inline-error pattern, which implementation already owns. The wrong-code case is the
+exception because it is part of the main flow, not an exceptional one.
 
 ## Design constraints held
 
-- Shipped primitives only: `SettingsLayout`, `SettingsPageShell`, `SettingsPanel`,
-  `SettingsRow`, `CompactField`, `CompactSelect`, `Button`, `Badge`, `CopyButton`. No new
-  tokens, assets, or dependencies.
+- Shipped primitives only: `SettingsLayout`, `SettingsPageShell`, `SettingsPanel`, `SettingsRow`,
+  `CompactSelect`, `Button`, `Badge`, `CopyButton`. No new tokens, assets, or dependencies.
 - Single column at both sizes; the phone header already carries the back action, so the
   in-content back link is desktop-only.
 - Kit copy is draft copy. Move it into `ui/src/i18n/en.json` and `zh.json` on implementation.
 - The kit joins the proposal row to the shipped Experimental card for preview only;
   implementation inserts the row inside the real list.
+- The six cells are drawn as a static representation of a code input. A frame cannot certify
+  focus movement, paste-six-digits, or screen-reader announcement — those are implementation
+  acceptance, and the implementation should use one real input per digit with autocomplete
+  `one-time-code`.
 
 ## Authorization
 
-Show the row and admit `/settings/experimental/voicebox` only for the instance Owner. The
-current Experimental navigation gates on `can_manage_instance`, which also admits Members: use
-the settled `instanceRole` from `useInstanceAuthorization` for this row and route, and leave the
-parent route's existing behavior alone. A direct URL must enforce the same restriction, and the
-HTTP surface above must enforce Owner admission independently of the UI.
+Show the row and admit `/settings/experimental/voicebox` only for the instance Owner. The current
+Experimental navigation gates on `can_manage_instance`, which also admits Members: use the settled
+`instanceRole` from `useInstanceAuthorization` for this row and route, and leave the parent route's
+existing behavior alone. A direct URL must enforce the same restriction, and the HTTP surface must
+enforce Owner admission independently of the UI.
 
 ## Acceptance
 
-- Entering and leaving the page performs no device I/O. Pair, Cancel, Start, Stop, Target and
-  Unpair each happen only on an explicit press.
-- The provisioning window is visible, counts down, and can be cancelled; nothing opens it
-  implicitly.
-- No response or log surface carries the device credential.
-- No automatic path revokes a confirmed binding, and none revokes an unconfirmed one either. Test
-  it: let a board confirm, then press Cancel and let an attempt expire — the device must survive
-  both. Then run an attempt no board answers and check that the page says the connection is
-  unconfirmed rather than claiming nothing connected.
-- The waiting state tells the owner to restart the board **and wake it once**. A board that is
-  only restarted will not confirm on the pinned firmware.
-- No surface claims to know the board's own state. The only status shown is this computer's
-  connection point, and it is labelled as such.
-- Unpair is confirmed, and the confirmation carries the recovery cost in both locales:
-  「取消配对会立刻断开这台板子。想再配回来，要先在板子上清掉旧凭据。」 /
-  "Unpairing disconnects this board immediately. To pair it again you must first clear its saved
-  credential on the board." Actions: 「取消配对」 / "Unpair" and 「保留配对」 / "Keep it". Reuse the
-  shipped confirmation dialog; this needs no new component and no frame.
+- Entering and leaving the page performs no device I/O, and a fresh install accepts nothing until
+  the owner presses Turn on.
+- No response, log, or UI surface carries the device credential **or the six-digit code**.
+- The browser never supplies a device identity. Redeeming a code binds the `Device-Id` the code
+  was minted for; a request naming any other device is rejected.
+- A wrong or expired code fails in place, leaves the digits visible, and changes nothing about an
+  existing or pending binding. Repeated wrong codes are rate-limited server-side.
+- An existing binding is never overwritten and never revoked by any automatic path: Unpair is the
+  only removal, it is confirmed, and the confirmation carries the recovery cost in both locales:
+  「取消配对会立刻断开这台板子。」 / "Unpairing disconnects this board immediately." Actions:
+  「取消配对」 / "Unpair" and 「保留配对」 / "Keep it". Reuse the shipped confirmation dialog; this
+  needs no new component and no frame. The dialog is bound to the binding id it was opened for,
+  and that id is what the conditional revoke checks. If the plugin in use cannot revoke
+  conditionally, Unpair renders disabled with
+  「当前版本的语音硬件插件还不能安全解除配对，升级后再试。」 /
+  "The installed voice hardware plugin cannot unpair safely yet; upgrade it and try again."
+- A board holding a stale or wrong credential is never granted access by a fallback, and its old
+  credential is never revived.
+- No surface claims to know the board's own state, and no success copy says voice conversation
+  works. The only status shown is this computer's connection point, labelled as such.
+- The firmware precondition is visible before the owner starts, not discovered as a failure.
 - Who-answers is disabled while running and the reason is visible.
 - Both locales, both themes, keyboard and pointer paths, touch targets, no horizontal overflow.
 - Design delivery only: no app/runtime implementation, no real device, no daily config change,
@@ -184,6 +232,15 @@ HTTP surface above must enforce Owner admission independently of the UI.
 
 ## Verification
 
+- Read the firmware paths above in the local `xiaozhi-esp32` checkout at `bb9122ab` and quoted
+  them by line. The pinned CoreS3 build `254792acd3` is **not** present in that checkout, so every
+  claim about it comes from the plugin lane's reading and is marked as such — including the one
+  that matters most, that it rejects activation.
+- Read `pairing.py`, `lifecycle.py`, `provision.py`, `server.py` and `cli.py` to establish what the
+  plugin does today, which is how the five required changes above are stated as changes rather
+  than as assumptions. Notably, the firmware sends no `Authorization` on its OTA check at all, so
+  the handler's authenticated branch is unreachable for this client and the bootstrap branch is
+  the only live one.
 - Ran the real `vibe device voicebox` dispatcher against a temporary home and plugin state:
   missing-plugin and unpaired results, pairing starts disabled, enabling does not run the
   listener, repeated status reads preserve the record and return no token or digest. The probe
@@ -191,6 +248,6 @@ HTTP surface above must enforce Owner admission independently of the UI.
 - Ran the existing Experimental HTTP authorization cases (5 passed) and the Experimental UI and
   design-kit guard cases (25 passed). These cover existing routes, not the proposed one.
 - Rendered 40 captures (10 frames × 2 locales × 2 themes) with no unfixtured API paths and no
-  console errors; inspected them at full size in both themes. `typecheck:design` passed.
-  A static frame cannot certify interaction, polling, or server admission — those are
-  implementation acceptance.
+  console errors; inspected them at full size in both themes. `typecheck:design` and `lint` passed.
+  A static frame cannot certify interaction or server admission — those are implementation
+  acceptance.

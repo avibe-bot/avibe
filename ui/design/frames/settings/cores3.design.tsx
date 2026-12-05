@@ -65,23 +65,20 @@ const page = (
 });
 
 const list = (name: string, title: string, size: typeof DESKTOP | typeof IPHONE_17_PRO): FrameSpec => ({
-  ...page(name, title, { kind: 'unpaired' }, size),
+  ...page(name, title, { kind: 'unpaired', accepting: false }, size),
   route: EXPERIMENTAL_PATH,
 });
 
 const designFrames = frames([
   list('desktop-list', '桌面 · 实验性列表', DESKTOP),
-  page('desktop-pair', '桌面 · 配对设备（已装插件，未配对）', { kind: 'unpaired' }, DESKTOP),
-  page('desktop-waiting', '桌面 · 配对窗口开着，等板子连上来', { kind: 'pairing', secondsLeft: 108 }, DESKTOP),
-  page('desktop-unconfirmed', '桌面 · 窗口结束、连接未确认（接入还开着）', { kind: 'unconfirmed', listening: true }, DESKTOP),
-  page('desktop-unconfirmed-off', '桌面 · 窗口结束、未确认且接入已停', { kind: 'unconfirmed', listening: false }, DESKTOP),
+  page('desktop-pair-off', '桌面 · 还没开启接入（配对的第一步）', { kind: 'unpaired', accepting: false }, DESKTOP),
+  page('desktop-pair', '桌面 · 配对（输入板子屏幕上的六位数字）', { kind: 'unpaired', accepting: true }, DESKTOP),
+  page('desktop-pair-error', '桌面 · 配对（码不对或已过期）', { kind: 'unpaired', accepting: true, wrongCode: true }, DESKTOP),
   page('desktop-running', '桌面 · 已配对并运行', { kind: 'paired', running: true }, DESKTOP),
   page('desktop-stopped', '桌面 · 已配对、已停止', { kind: 'paired', running: false }, DESKTOP),
   page('desktop-not-installed', '桌面 · 还没装语音硬件支持', { kind: 'not-installed' }, DESKTOP),
   list('phone-list', '手机 · 实验性列表', IPHONE_17_PRO),
-  page('phone-pair', '手机 · 配对设备', { kind: 'unpaired' }, IPHONE_17_PRO),
-  page('phone-waiting', '手机 · 配对窗口开着', { kind: 'pairing', secondsLeft: 108 }, IPHONE_17_PRO),
-  page('phone-unconfirmed', '手机 · 窗口结束、未确认且接入已停', { kind: 'unconfirmed', listening: false }, IPHONE_17_PRO),
+  page('phone-pair', '手机 · 配对', { kind: 'unpaired', accepting: true }, IPHONE_17_PRO),
   page('phone-running', '手机 · 已配对并运行', { kind: 'paired', running: true }, IPHONE_17_PRO),
 ]);
 
