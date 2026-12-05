@@ -614,3 +614,156 @@ def test_cold_relaunch_waits_and_happens_at_most_once_without_resetting_state():
     assert "return" in relaunch[: relaunch.index(".terminate()")]
     between = relaunch[relaunch.index(".terminate()") : relaunch.index(".activate()")]
     assert not re.search(r"^\s*(while|for|repeat)\b", between, re.M)
+
+
+SEED_RETRY_LINE = re.compile(r"^\[real-gate\] seed retry=(timeout|crash)$")
+SEED_ATTEMPTS_LINE = re.compile(r"^\[real-gate\] seed attempts=(1|2)$")
+CRASH_STEP_NAME = "Print the Health seed helper crash report summary"
+CRASH_LINE_CHARSET = re.compile(r"^\[crash-report\] [A-Za-z0-9_.:+<>$ -]{1,160}$")
+
+
+def test_seed_retry_log_lines_are_closed_alphabet():
+    text = GATE_TEST.read_text(encoding="utf-8")
+    retry = _printed_lines(text, "[real-gate] seed retry=")
+    assert sorted(retry) == ["[real-gate] seed retry=crash", "[real-gate] seed retry=timeout"]
+    assert all(SEED_RETRY_LINE.match(line) for line in retry)
+    attempts = _printed_lines(text, "[real-gate] seed attempts=")
+    assert sorted(attempts) == ["[real-gate] seed attempts=1", "[real-gate] seed attempts=2"]
+    assert all(SEED_ATTEMPTS_LINE.match(line) for line in attempts)
+    # No interpolation and no other spelling of either line.
+    assert len(re.findall(r"\[real-gate\] seed retry=", text)) == 2
+    assert len(re.findall(r"\[real-gate\] seed attempts=", text)) == 2
+
+
+def test_seed_retry_error_text_is_the_closed_healthkit_contract():
+    """Only the public byte contracts are source-pinned: the closed HealthKit error text the retry
+    matches (domain, code and text together), and the helper launch flag the retry passes.
+
+    The retry decision itself (one retry, which failures are retryable, the crash wrapper) has no
+    seam a Python test can run; the Mac gate dispatch is what exercises it.
+    """
+    gate = GATE_TEST.read_text(encoding="utf-8")
+    assert r'"Domain=com.apple.healthkit Code=100 \"Authorization session timed out\""' in gate
+    helper = SEED_HELPER.read_text(encoding="utf-8")
+    assert '"-SeedReplaceExisting", "YES"' in gate
+    assert '"SeedReplaceExisting"' in helper
+
+
+def _crash_step_script() -> str:
+    _, wf = _load_workflow()
+    steps = wf["jobs"]["gate"]["steps"]
+    index = next(i for i, step in enumerate(steps) if step.get("name") == CRASH_STEP_NAME)
+    run = steps[index]["run"]
+    # After the test step and before the artifact upload; it always runs, uploads nothing, holds no secret.
+    names = [step.get("name") for step in steps]
+    assert names.index("Run RealInstanceGateUITests") < index < names.index("Upload non-sensitive gate evidence")
+    assert "always()" in steps[index]["if"] and "cancelled()" in steps[index]["if"]
+    assert "secrets." not in yaml.safe_dump(steps[index])
+    assert not any(name in yaml.safe_dump(steps[index]) for name in SECRET_NAMES)
+    assert "upload-artifact" not in yaml.safe_dump(steps[index]) and "uses" not in steps[index]
+    body = run.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+    # The charset and the cut are the public contract of what reaches the log.
+    assert 'UNSAFE = re.compile(r"[^A-Za-z0-9_.:+<>$ -]")' in body
+    assert "[:160]" in body
+    return body
+
+
+def _run_crash_step(tmp_path, report_text: str | None):
+    body = _crash_step_script()
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    if report_text is not None:
+        (reports / "AvibeHealthSeedHelper-2026-12-05-120000.ips").write_text(report_text, encoding="utf-8")
+    env = {"CRASH_REPORT_DIR": str(reports), "GATE_SECONDS": "300", "PATH": "/usr/bin:/bin"}
+    done = subprocess.run([sys.executable, "-c", body], env=env, capture_output=True, text=True, check=True)
+    return done.stdout.splitlines()
+
+
+def test_crash_report_step_prints_only_the_closed_charset(tmp_path):
+    import json
+
+    header = {"app_name": "AvibeHealthSeedHelper", "slice_uuid": "11111111-2222-3333-4444-555555555555"}
+    body = {
+        "procName": "AvibeHealthSeedHelper",
+        "procPath": "/Users/runner/secret-name/Library/Developer/CoreSimulator/AvibeHealthSeedHelper",
+        "userID": 501,
+        "exception": {"type": "EXC_BAD_ACCESS", "signal": "SIGSEGV", "codes": "0x1, 0x00007ff8a1b2c3d4"},
+        "termination": {"namespace": "SIGNAL", "indicator": "Segmentation fault: 11", "reasons": ["/Users/runner/x"]},
+        "faultingThread": 1,
+        "usedImages": [
+            {"name": "AvibeHealthSeedHelper", "path": "/Users/runner/secret-name/App"},
+            {"name": "HealthKit", "path": "/System/Library/HealthKit"},
+        ],
+        "threads": [
+            {"frames": []},
+            {
+                "triggered": True,
+                "frames": [
+                    {"imageIndex": i % 2, "symbol": f"-[HKHealthStore frame{i}:] /Users/runner/secret-name/x.swift", "imageOffset": 4096}
+                    for i in range(20)
+                ],
+            },
+        ],
+    }
+    lines = _run_crash_step(tmp_path, json.dumps(header) + "\n" + json.dumps(body))
+    assert lines and all(CRASH_LINE_CHARSET.match(line) for line in lines), lines
+    frames = [line for line in lines if line.startswith("[crash-report] frame ")]
+    assert len(frames) == 12
+    joined = "\n".join(lines)
+    for forbidden in ("/", "secret-name", "runner", "4096", "501", "[", "]", ","):
+        assert forbidden not in joined.replace("[crash-report]", ""), forbidden
+    assert "exception type: EXC_BAD_ACCESS signal: SIGSEGV" in joined
+    # A faulting address (ASLR) in the codes or a symbol is never printed: no long hex number at all.
+    assert not re.search(r"(?i)0x[0-9a-f]{5,}", joined) and not re.search(r"(?i)\b[0-9a-f]{8,}\b", joined)
+    assert re.search(r"exception codes: 0x1\s+0x-", joined)
+
+
+def test_crash_report_step_says_none_or_unreadable_without_raw_text(tmp_path):
+    assert _run_crash_step(_mk(tmp_path, "a"), None) == ["[crash-report] none"]
+    lines = _run_crash_step(_mk(tmp_path, "b"), "not json at all /Users/runner/secret")
+    assert lines == ["[crash-report] unreadable"]
+    other = '{"x":1}\n{"procName": "SomethingElse"}'
+    assert _run_crash_step(_mk(tmp_path, "c"), other) == ["[crash-report] other process"]
+
+
+def _mk(tmp_path, name):
+    path = tmp_path / name
+    path.mkdir()
+    return path
+
+
+STAGE3_LINE = re.compile(r"^\[real-gate\] stage3 iterations=\d+ elapsed=\d+$")
+
+
+def _fill_interpolations(template: str, values: list[str]) -> str:
+    """Replace each Swift `\\(...)` interpolation (parentheses may nest) with the next value."""
+    out, i, remaining = [], 0, iter(values)
+    while i < len(template):
+        if template.startswith("\\(", i):
+            depth, j = 0, i + 1
+            while True:
+                depth += template[j] == "("
+                depth -= template[j] == ")"
+                if depth == 0:
+                    break
+                j += 1
+            out.append(next(remaining))
+            i = j + 1
+        else:
+            out.append(template[i])
+            i += 1
+    return "".join(out)
+
+
+def test_stage3_line_is_integers_only_and_the_open_wait_constants_are_pinned():
+    text = GATE_TEST.read_text(encoding="utf-8")
+    lines = _printed_lines(text, "[real-gate] stage3 iterations=")
+    assert len(lines) == 1, lines
+    # Two interpolations, one per integer; nothing read from the screen can reach the line.
+    assert len(re.findall(r"\\\(", lines[0])) == 2
+    assert STAGE3_LINE.match(_fill_interpolations(lines[0], ["7", "181"])), lines[0]
+    assert len(re.findall(r"\[real-gate\] stage3 iterations=", text)) == 1
+
+    # Open budget 180 s (was 90 s), workbench observed continuously for 3 s; public values as literals.
+    assert len(re.findall(r"TimeInterval\s*=\s*180\b", text)) == 1
+    assert len(re.findall(r"TimeInterval\s*=\s*3\b", text)) == 1

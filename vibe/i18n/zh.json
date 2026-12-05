@@ -22,6 +22,10 @@
     "enableOnDevice": "能接收这条的手机都关着「闹钟与提醒」。先请用户在「设备」中打开，再发新的闹钟或提醒。"
   },
   "storage": {
+    "update": {
+      "insufficientSpaceUnchanged": "磁盘空间不够，更新没有开始，数据没有改动。请在 {path} 所在的磁盘上腾出至少 {need}，然后重试。",
+      "cliCacheHint": "旧的软件包文件可能占着空间：运行 uv cache prune 可以释放。"
+    },
     "startup": {
       "insufficientSpace": "磁盘空间不够，Avibe 没有启动。请在 {path} 所在的磁盘上腾出至少 {need}，然后重试。",
       "insufficientSpaceUnchanged": "磁盘空间不够，Avibe 没有启动，数据没有改动。请在 {path} 所在的磁盘上腾出至少 {need}，然后重试。"

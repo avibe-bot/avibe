@@ -9,6 +9,7 @@
     },
     "install": null,
     "prereleases": false,
+    "auto_update_status": {"state": "ok"},
     "auto_update": true,
     "host_actions": [
       "check",

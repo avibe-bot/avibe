@@ -20,7 +20,7 @@ from ios.scripts import method_gate as gate
 from ios.scripts.method_gate_plan import DATA, Policy, RC_BUCKETS, TARGETS, rows
 
 ROOT = Path(__file__).resolve().parents[1]
-RC_SET_SHA256 = '76566f34322bd1d86a46489f671a34c70cd9aad7deabb1a39a32599b4493842c'
+RC_SET_SHA256 = 'ed611df8d4a61680972343214d627666a933fa0b2cd933d4e994f22512236e74'
 DORMANT_SET_SHA256 = '1cb3c78d7c4538a40482e8f70520e54de4610ad6bcbf819afae5a992314e274d'
 APP, UI = TARGETS
 A = APP + '/SharedTests/testPrimary'
@@ -97,16 +97,16 @@ def test_rc_candidate_set_cross_verifies_partition_and_fails_closed_on_drift(tmp
     p = Policy.load()
     gating = {m for m, c in p.categories.items() if c == 'GATING'}
     assert set(p.rc_buckets) == gating
-    assert len(gating) == 630
+    assert len(gating) == 639
     assert p.rc_methods <= gating
-    assert len(p.rc_methods) == 305
+    assert len(p.rc_methods) == 314
     assert p.rc_set_sha256() == RC_SET_SHA256
     assert p.dormant_set_sha256() == DORMANT_SET_SHA256
     # No unread BOUNDARY_PRESUMED rows remain after Slice A review.
     assert 'BOUNDARY_PRESUMED' not in p.rc_buckets.values()
     assert Counter(p.rc_buckets.values())['MAIN_PATH'] == 8
 
-    # Equal-count swap (40 BOUNDARY_CONFIRMED <-> 40 RETAIN_NOT_AUTOMATIC) keeps count 305 but changes rc_set_sha256.
+    # Equal-count swap (40 BOUNDARY_CONFIRMED <-> 40 RETAIN_NOT_AUTOMATIC) keeps count 314 but changes rc_set_sha256.
     swapped_dir = tmp_path / 'equal-count-swap'
     swapped_dir.mkdir()
     for name in ('reviewed-tests.tsv', 'test-owners.tsv', 'rc-candidate-set.tsv', 'dormant-feature-rc.tsv'):
@@ -126,7 +126,7 @@ def test_rc_candidate_set_cross_verifies_partition_and_fails_closed_on_drift(tmp
     assert demoted == 40 and promoted == 40
     (swapped_dir / 'rc-candidate-set.tsv').write_text('\n'.join(swapped_out) + '\n', encoding='utf-8')
     swapped_policy = Policy.load(swapped_dir)
-    assert len(swapped_policy.rc_methods) == len(p.rc_methods) == 305
+    assert len(swapped_policy.rc_methods) == len(p.rc_methods) == 314
     assert swapped_policy.rc_set_sha256() != RC_SET_SHA256
 
     # Drift checks: missing row, renamed row, extra row, or bad bucket fail closed.
@@ -158,7 +158,7 @@ def current_catalog(policy):
 def test_rc_selects_exact_manifest_ids_and_accounts_for_non_rc_without_running_deleting_or_faking():
     p = Policy.load()
     compiled = current_catalog(p)
-    assert Counter(p.categories.values()) == {'GATING': 630, 'NIGHTLY': 1001}
+    assert Counter(p.categories.values()) == {'GATING': 639, 'NIGHTLY': 992}
     owners = {k: {m for m, (kind, _) in p.owners.items() if kind == k} for k in ('fixture', 'external', 'retired')}
 
     # RC mode runs the exact RC manifest set across 4 shards, with 0 Node fixture consumers.
@@ -284,11 +284,11 @@ def test_shipping_flags_require_dormant_rc_methods(tmp_path):
     with pytest.raises(ValueError, match=missing_one):
         p_v1p.verify_dormant_shipping_flags(box_v1_partial, selected_rc=sel_v1p)
 
-    # 4. shipsV1 = true with all 18 promoted (the repository's own state) -> passes at 305 methods.
+    # 4. shipsV1 = true with all 18 promoted (the repository's own state) -> passes at 314 methods.
     box_v1_ok = make_sandbox('v1-ok', ships_v1='true')
     p_v1ok = Policy.load(box_v1_ok / 'ios/ci')
     sel_v1ok = set(sum(p_v1ok.select(current_catalog(p_v1ok), [], 'workflow_dispatch', 'rc')['shards'], []))
-    assert len(sel_v1ok) == len(p.rc_methods) == 305
+    assert len(sel_v1ok) == len(p.rc_methods) == 314
     assert p_v1ok.verify_dormant_shipping_flags(box_v1_ok, selected_rc=sel_v1ok) == {
         'shipsV1': True, 'shipsLockScreenProgress': False,
     }

@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/ios-health-recording.yml"
 PBXPROJ = ROOT / "ios/Avibe.xcodeproj/project.pbxproj"
 RECORDING_TEST = ROOT / "ios/AvibeRealGateUITests/HealthRecordingUITests.swift"
+GATE_TEST = ROOT / "ios/AvibeRealGateUITests/RealInstanceGateUITests.swift"
 
 SECRET_NAMES = ("AVIBE_CI_PAIRING_EMAIL", "AVIBE_CI_PAIRING_PASSWORD")
 PHASE_A = "Phase A: seed, sign in, and open the instance (not recorded)"
@@ -529,6 +530,9 @@ def test_failure_summary_keeps_only_safe_constant_messages(tmp_path):
         # A failure line with an extra colon (e.g. dynamic alert text) must be discarded.
         "/repo/HealthRecordingUITests.swift:337: error: -[AvibeRealGateUITests.HealthRecordedFlowUITests testRecordedHealthFlow] : failed - Phase B (sync): Avibe showed a Health alert: You slept 7 hours\n"
         "[health-recording] send failure state: composerFound=true composerHittable=false keyboardExists=false sendExists=false sendHittable=false\n"
+        "[health-recording] send diagnostics: sendMatches=2 keyboardExists=true composerHittable=true\n"
+        "[health-recording] send match 1: exists=true hittable=false enabled=true\n"
+        "[health-recording] sendRecovery=none\n"
         + _xcodebuild_log("HealthRecordedFlowUITests", "testRecordedHealthFlow", executed=1, failures=1, passed=False),
         encoding="utf-8",
     )
@@ -545,6 +549,13 @@ def test_failure_summary_keeps_only_safe_constant_messages(tmp_path):
     for expected_msg in (const_composer, const_send, const_sign_in, const_sync, const_clear):
         assert f"[health-recording] failure: {expected_msg}" in result_b.stdout
     assert "[health-recording] send failure state: composerFound=true composerHittable=false keyboardExists=false sendExists=false sendHittable=false" in result_b.stdout
+    # The send diagnostics are closed-alphabet lines the public filter keeps.
+    for kept in (
+        "[health-recording] send diagnostics: sendMatches=2 keyboardExists=true composerHittable=true",
+        "[health-recording] send match 1: exists=true hittable=false enabled=true",
+        "[health-recording] sendRecovery=none",
+    ):
+        assert kept in result_b.stdout
     summary = json.loads((failure_dir / "summary.json").read_text(encoding="utf-8"))
     assert summary["failures"] == [const_composer, const_send, const_sign_in, const_sync, const_clear]
     assert summary["failedStages"] == ["clear", "connect request", "devices", "open-runtime", "step 2", "sync"]
@@ -727,3 +738,117 @@ def test_recording_test_takes_no_screenshots_and_is_only_in_the_gate_target():
     gate_sources = sources.split("/* Real Gate UI Tests Sources */ = {", 1)[1].split("};", 1)[0]
     assert "HealthRecordingUITests.swift in Sources" in gate_sources
     assert sources.count("HealthRecordingUITests.swift in Sources") == 1
+
+
+SEND_DIAGNOSTICS_LINE = re.compile(
+    r"^\[health-recording\] send diagnostics: sendMatches=\d+ keyboardExists=(true|false) composerHittable=(true|false)$"
+)
+SEND_MATCH_LINE = re.compile(
+    r"^\[health-recording\] send match \d+: exists=(true|false) hittable=(true|false) enabled=(true|false)$"
+)
+SEND_RECOVERY_LINE = re.compile(r"^\[health-recording\] sendRecovery=(tried|none)$")
+PUBLIC_LINE_ALPHABET = re.compile(r"^\[health-recording\] [A-Za-z0-9 :;=_.()-]+$")
+
+
+def _print_template(text: str, prefix: str) -> str:
+    """The text a `print(...)` call emits, found by the literal prefix of its first string literal.
+
+    Adjacent string literals are joined and each Swift interpolation is left as `\\(...)`.
+    """
+    start = text.rindex("print(", 0, text.index(f'"{prefix}'))
+    depth, end = 0, start
+    for end in range(text.index("(", start), len(text)):
+        depth += text[end] == "("
+        depth -= text[end] == ")"
+        if depth == 0:
+            break
+    return "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', text[start : end + 1]))
+
+
+def _fill(template: str, values: list[str]) -> str:
+    out, i, remaining = [], 0, iter(values)
+    while i < len(template):
+        if template.startswith("\\(", i):
+            depth, j = 0, i + 1
+            while True:
+                depth += template[j] == "("
+                depth -= template[j] == ")"
+                if depth == 0:
+                    break
+                j += 1
+            out.append(next(remaining))
+            i = j + 1
+        else:
+            out.append(template[i])
+            i += 1
+    return "".join(out)
+
+
+def test_send_diagnostics_lines_and_bounds_are_the_public_contract():
+    text = RECORDING_TEST.read_text(encoding="utf-8")
+    diagnostics = _fill(_print_template(text, "[health-recording] send diagnostics: "), ["3", "true", "false"])
+    match = _fill(_print_template(text, "[health-recording] send match "), ["1", "true", "false", "true"])
+    recovery = _fill(_print_template(text, "[health-recording] sendRecovery="), ["tried"])
+    assert SEND_DIAGNOSTICS_LINE.match(diagnostics), diagnostics
+    assert SEND_MATCH_LINE.match(match), match
+    assert SEND_RECOVERY_LINE.match(recovery), recovery
+    # Every new line survives the public log filter's alphabet: no screen text can be in it.
+    for line in (diagnostics, match, recovery):
+        assert PUBLIC_LINE_ALPHABET.match(line), line
+    # The two bounds, as literals: 10 s to find a hittable Send, 5 s after the one recovery.
+    assert len(re.findall(r"TimeInterval\s*=\s*10\b", text)) == 1
+    assert len(re.findall(r"TimeInterval\s*=\s*5\b", text)) == 1
+    # The recovery line says `tried` or `none` and nothing else.
+    assert '"tried"' in text and '"none"' in text
+
+
+REOPEN_LINE = re.compile(r"^\[real-gate\] stage3 reopen=(true|false)$")
+
+
+def _open_stage_calls(text: str) -> list[str]:
+    """The argument text of every call of the open-instance stage (its own declaration is skipped)."""
+    calls = []
+    for match in re.finditer(r"runOpenInstanceStage\(", text):
+        if text[: match.start()].rstrip().endswith("func"):
+            continue
+        depth, end = 0, match.end() - 1
+        for end in range(match.end() - 1, len(text)):
+            depth += text[end] == "("
+            depth -= text[end] == ")"
+            if depth == 0:
+                break
+        calls.append(text[match.end() : end])
+    return calls
+
+
+def test_open_stage_reopen_lines_default_off_and_only_the_recording_phase_a_sets_it():
+    gate = GATE_TEST.read_text(encoding="utf-8")
+    recording = RECORDING_TEST.read_text(encoding="utf-8")
+
+    # The two exact lines, as literals, once each.
+    for value in ("true", "false"):
+        literal = f"[real-gate] stage3 reopen={value}"
+        assert gate.count(f'"{literal}"') == 1
+        assert REOPEN_LINE.match(literal)
+    assert len(re.findall(r"\[real-gate\] stage3 reopen=", gate)) == 2
+    # The wait for the list after the one Cancel is a named 30 s bound.
+    assert len(re.findall(r"TimeInterval\s*=\s*30\b", gate)) == 1
+
+    # The recovery is an extra argument of the stage call, off when absent. Counted by arguments,
+    # not by spelling, so a rename keeps the test valid: the real gate's call keeps exactly its four
+    # (the screen, host, deadline and the evidence flag); of the recording's two calls only phase A
+    # carries a fifth.
+    def argument_count(call: str) -> int:
+        depth, count = 0, 1
+        for char in call:
+            depth += char in "([{"
+            depth -= char in ")]}"
+            count += char == "," and depth == 0
+        return count
+
+    gate_calls = _open_stage_calls(gate)
+    assert len(gate_calls) == 1
+    assert "captureEvidence: true" in gate_calls[0]
+    assert argument_count(gate_calls[0]) == 4
+    recording_counts = sorted(argument_count(call) for call in _open_stage_calls(recording))
+    assert recording_counts == [3, 4]
