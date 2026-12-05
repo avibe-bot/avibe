@@ -8,6 +8,7 @@ from contextlib import contextmanager
 import json
 from pathlib import Path
 import secrets
+import stat
 
 from config import paths
 from storage import device_cutover as cut
@@ -65,11 +66,24 @@ def begin(reg, *, reset=False):
     if not reset and _get(reg, CLEANUP_ONLY) is not None:
         return None  # Never recapture a live name during a cleanup-only replay.
     record = _get(reg, INTENT)
+    item = Detachment.capture(parent) if record is None else Detachment.from_record(record)
+    if not reset and item.entry_id is not None:
+        # Clear promises to erase an owned directory, not merely unlink an alias.
+        # Unlink/reset instead fences the old name without following it.
+        if not stat.S_ISDIR(item.entry_id[2]):
+            raise DetachUnavailable('Device storage is not an owned directory')
+        # A directory junction is not necessarily a POSIX-style symlink. Inspect
+        # the entry itself; after an interrupted rename the live name is absent.
+        try:
+            info = (parent / 'mobile').lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if getattr(info, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0):
+                raise DetachUnavailable('Device storage is not an owned directory')
     if record is None:
-        item = Detachment.capture(parent)
         _set(reg, INTENT, item.to_record())
-        return item
-    return Detachment.from_record(record)
+    return item
 
 
 def _fence(reg, item):
@@ -154,10 +168,11 @@ def reset_pool(record):
         raise DetachUnavailable('No admitted reset')
     with exclude_move():
         with settings_writer() as reg:
-            if _get(reg, LAST_RESET) == record['operation']:
-                return
-            item = begin(reg, reset=True)
-        fence(item, reset=record['operation'])
+            already_fenced = _get(reg, LAST_RESET) == record['operation']
+            if not already_fenced:
+                item = begin(reg, reset=True)
+        if not already_fenced:
+            fence(item, reset=record['operation'])
     try:
         cleanup()
     except OSError:

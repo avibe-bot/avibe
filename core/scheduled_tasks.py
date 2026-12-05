@@ -5224,6 +5224,7 @@ class ScheduledTaskService:
                     continue  # A newer commit arrived during the read.
                 if device_channel_release.SHIPS_V1:
                     await self._reconcile_device_channel()
+                    await self._retry_retired_device_cleanup()
                     if isinstance(getattr(self.controller, 'device_staged_generation', None), str):
                         await self._retry_device_notices()
                 for wanted, job_id, seconds in (
@@ -5287,6 +5288,20 @@ class ScheduledTaskService:
         else:
             self.scheduler.add_job(self._device_channel_wake, 'date', run_date=datetime.fromtimestamp(due, timezone.utc),
                                    id=_DEVICE_CHANNEL_WAKE, replace_existing=True, misfire_grace_time=None)
+
+    async def _retry_retired_device_cleanup(self) -> None:
+        from storage.device_pool_erase import cleanup
+
+        now = time.monotonic()
+        if now < getattr(self, '_retired_device_retry_after', 0):
+            return
+        self._retired_device_retry_after = now + 60
+        try:
+            await self._run_runtime_sync(cleanup)
+        except Exception:
+            # A committed receipt survives restarts. Never let an erasure failure
+            # disable unrelated dispatch or open the current generation's store.
+            logger.warning('retired device storage cleanup unavailable')
 
     async def _retry_device_notices(self) -> None:
         from storage.device_legacy_notice import retry_pending
