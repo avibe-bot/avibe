@@ -37,9 +37,13 @@ def witness(source, role):
     return source.evidence(role)
 
 
+class InvalidLegacyData(MobileError):
+    """The stored device generation violates its carry-over contract."""
+
+
 def require(condition):
     if not condition:
-        raise MobileError('private_storage_unavailable', 503)
+        raise InvalidLegacyData('private_storage_unavailable', 503)
 
 
 @dataclass(frozen=True)

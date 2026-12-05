@@ -229,7 +229,14 @@ def _attempt(main, deadline, missing_main):
             with _move_scope(main, parent, deadline) as guard:
                 if not (record.get('empty_move') and empty.resume_empty(main)):
                     cut.verify_sealed_source(guard=guard)
-        stage_paired_start()
+        try:
+            stage_paired_start()
+        except sqlite3.OperationalError as exc:
+            # SQLITE_ERROR includes programmer errors as well as schema damage.
+            # Only a missing part of the stored schema establishes a bad home.
+            if str(exc).startswith(('no such table:', 'no such column:', 'table has no column named ')):
+                raise admission.CutoverNotReady('Stored device schema is incomplete') from exc
+            raise
         if restage:
             with closing(sqlite3.connect(main.as_uri() + '?mode=rw', uri=True, timeout=0)) as reg, reg:
                 reg.execute('DELETE FROM state_meta WHERE key=?', (RESTAGE_KEY,))
@@ -237,6 +244,8 @@ def _attempt(main, deadline, missing_main):
 
 
 def _worker():
+    from storage.device_legacy_cut import InvalidLegacyData
+
     main = paths.get_sqlite_state_path().absolute()
     result = WAITING
     try:
@@ -244,7 +253,7 @@ def _worker():
         result = _attempt(main, deadline, sys.argv[2] == '1')
     except (admission.CutoverBusy, MigrationLockTimeout, OSError):
         pass
-    except (admission.CutoverNotReady, ValueError, KeyError, TypeError, sqlite3.DatabaseError) as exc:
+    except (admission.CutoverNotReady, InvalidLegacyData, ValueError, KeyError, TypeError, sqlite3.DatabaseError) as exc:
         # Contention and I/O are not format diagnoses. Unexpected programming
         # errors are retryable; don't bind this home permanently to a bug.
         code = getattr(exc, 'sqlite_errorcode', 0) & 0xff

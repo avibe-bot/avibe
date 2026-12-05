@@ -118,6 +118,12 @@ def _main_names(db):
 
 @contextmanager
 def _constructor(path):
+    try:
+        mode = path.parent.lstat().st_mode
+    except FileNotFoundError:
+        pass
+    else:
+        _input(stat.S_ISDIR(mode))  # Never follow or repair a substituted entry.
     ensure_private_directory(path.parent)
     lock = path.with_suffix('.migration.lock')
     if os.path.lexists(lock):
@@ -408,6 +414,10 @@ class SealedSource:
         new = old.with_name('device-v1.sqlite3')
         with _not_ready():
             _private_dir(old.parent)
+            # A completed lazy publication is already witnessed. Read it as an
+            # existing store; only a creator/recoverer needs the constructor lock.
+            if _absent(old, self.cut, install=False) is not None:
+                return SealedMobileStore(new, self.cut, self.file_identity or _check_file(new, private=True), source=self)
             with _constructor(old):
                 witness = _absent(old, self.cut, install=False)
                 if witness is None:
