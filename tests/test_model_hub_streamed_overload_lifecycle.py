@@ -23,8 +23,8 @@ from tests.test_model_hub_retry_lifecycle import configured_service, gateway_cli
 from tests.test_model_hub_streamed_overload import OVERLOAD, output, ending, event
 
 
-@pytest.mark.parametrize("pinned", [False, True])
-def test_vibey_overload_uses_backup_without_leaking_origin_or_pinned_content(tmp_path, pinned):
+@pytest.mark.parametrize("pinned,transport", [(False, False), (True, False), (True, True)])
+def test_vibey_overload_uses_backup_without_leaking_origin_or_pinned_content(tmp_path, pinned, transport):
     """MH-RETRY-OVERLOAD-001: real Vibey caller, fallback headers and pin handback."""
     async def run():
         primary = _source("src_primary01", "Primary")
@@ -33,8 +33,11 @@ def test_vibey_overload_uses_backup_without_leaking_origin_or_pinned_content(tmp
         clock = Clock()
         service.now, service.recovery = clock.now, clock.policy()
         calls = []
-        first = output("discarded") + ending(error="server_error")
-        final = output("backup") + ending()
+        first = output("discarded") + (
+            event({"type": "error", "error": {"code": "upstream_http2_stream_error"}})
+            if transport else ending(error="server_error")
+        )
+        final = output("winner") + ending()
 
         async def respond(request):
             calls.append(await request.json())
@@ -55,19 +58,21 @@ def test_vibey_overload_uses_backup_without_leaking_origin_or_pinned_content(tmp
                         f"{base}/v1/responses", headers=headers,
                         json={"model": "shared-model", "stream": True, "input": "fixture prompt"},
                     ) as response:
-                        if pinned:
+                        if pinned and not transport:
                             assert response.status == 409
                             assert (await response.json())["error"]["code"] == "pin_unavailable"
                             assert SERVED_HOP_HEADER not in response.headers
                         else:
                             assert response.status == 200 and await response.read() == final
-                            assert json.loads(response.headers[SERVED_HOP_HEADER])["source"] == backup.id
+                            assert json.loads(response.headers[SERVED_HOP_HEADER])["source"] == (primary.id if transport else backup.id)
                 await gateway._drain_turn_requests("turn_vibey")
-                assert len(calls) == (1 if pinned else 2)
+                assert len(calls) == (1 if pinned and not transport else 2)
                 assert clock.delays == []  # A ready backup is not the cooling primary.
                 assert adapter._active_transports == 0
-                assert _usage_of(service, primary.id)["requests"] == 1
-                if pinned:
+                assert _usage_of(service, primary.id)["requests"] == (2 if transport else 1)
+                if transport:
+                    assert calls[0] == calls[1]
+                elif pinned:
                     assert gateway.correlation.terminal_projection("turn_vibey", backend="vibey") is None
                 else:
                     assert _usage_of(service, backup.id)["requests"] == 1
