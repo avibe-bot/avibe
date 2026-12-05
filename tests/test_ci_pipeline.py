@@ -2327,6 +2327,31 @@ def test_desktop_shell_runs_main_flow_smoke_on_both_platforms_and_fails_closed(t
     macos_passed, _, _ = runner.verify_smoke_output("\n".join(macos_lines), 0, required=macos_required)
     assert macos_passed
 
+    # A failed DSMOKE-005 names one cause in one line, so an outage of the
+    # production sandbox origin is not read as the shell bug the case guards.
+    messages = runner.load_vault_messages(ROOT)
+    pinned = "https://sandbox.avibe.bot/v/31abc4f6/index.html"
+    refused = {"label": "main", "url": pinned}
+    cases = [
+        ({"sandbox_navigations_refused": [refused], "origin_probe": {"url": pinned, "status": 200}}, "frame refused by the shell"),
+        # The shell's refusal decides even while the origin is also down.
+        ({"sandbox_navigations_refused": [refused], "origin_probe": {"url": pinned, "error": "dns"}}, "frame refused by the shell"),
+        ({"sandbox_navigations_refused": [], "origin_probe": {"url": pinned, "error": "connect timed out"}}, "origin unreachable"),
+        ({"origin_probe": {"url": pinned, "status": 503}}, "origin unreachable"),
+        ({"panel_error": messages["sandbox_unreachable"], "origin_probe": {"url": pinned, "status": 200}}, "origin unreachable"),
+        ({"origin_probe": {"url": pinned, "status": 404}}, "pin not yet promoted"),
+        ({"panel_error": messages["sandbox_integrity_failed"], "origin_probe": {"url": pinned, "status": 200}}, "pin not yet promoted"),
+        ({"panel_error": messages["sandbox_build_mismatch"], "origin_probe": {"url": pinned, "status": 200}}, "pin not yet promoted"),
+        ({"panel_error": "The verified Vault sandbox did not start.", "origin_probe": {"url": pinned, "status": 200}}, "unclassified"),
+    ]
+    for detail, cause in cases:
+        line = runner.vault_failure_cause(detail, messages)
+        assert line.startswith(cause) and "\n" not in line, (detail, line)
+    failed = [json.dumps({"id": cid, "ok": cid != "DSMOKE-005", "detail": cases[0][0]}) for cid in macos_required]
+    failed.append(json.dumps({"event": "summary", "all_ok": False}))
+    _, failed_errors, _ = runner.verify_smoke_output("\n".join(failed), 1, required=macos_required, vault_messages=messages)
+    assert "case DSMOKE-005 failed: frame refused by the shell: its navigation rule cancelled " + pinned in failed_errors
+
     egress_passed, egress_errors, _ = runner.verify_smoke_output(
         "\n".join(lines), 0, egress_violations=[{"host": "example.com"}]
     )

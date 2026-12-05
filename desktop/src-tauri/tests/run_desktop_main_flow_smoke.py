@@ -51,6 +51,47 @@ MACOS_CASE_IDS: tuple[str, ...] = (
 )
 
 
+# The Workbench's own wording for each way loading the pinned sandbox can fail,
+# by catalog key (ui/src/i18n/en.json, `errors`).
+_UNREACHABLE_KEYS = ("sandbox_unreachable", "sandbox_offline")
+_UNPROMOTED_KEYS = ("sandbox_integrity_failed", "sandbox_build_mismatch")
+
+
+def load_vault_messages(repo_root: Path) -> dict[str, str]:
+    catalog = json.loads((repo_root / "ui/src/i18n/en.json").read_text(encoding="utf-8"))
+    return {key: catalog["errors"][key] for key in _UNREACHABLE_KEYS + _UNPROMOTED_KEYS}
+
+
+def vault_failure_cause(detail: dict, messages: dict[str, str]) -> str:
+    """One line saying which of three things a failed DSMOKE-005 is.
+
+    DSMOKE-005 reads the production sandbox origin, so an outage there or a pin
+    the origin does not serve yet must not read as the shell bug it guards.
+    The shell refusing the frame is decided first: it is the only cause the
+    case was written for, and the shell's own refusal list proves it.
+    """
+    refused = [item.get("url") for item in detail.get("sandbox_navigations_refused") or [] if isinstance(item, dict)]
+    if refused:
+        return f"frame refused by the shell: its navigation rule cancelled {refused[0]}"
+    panel = detail.get("panel_error") or ""
+    probe = detail.get("origin_probe") or {}
+    status = probe.get("status")
+    target = probe.get("url") or "https://sandbox.avibe.bot"
+    if probe.get("error") and probe.get("url"):
+        return f"origin unreachable: {target} did not answer ({probe['error']})"
+    if isinstance(status, int) and status >= 500:
+        return f"origin unreachable: {target} answered HTTP {status}"
+    if any(messages[key] in panel for key in _UNREACHABLE_KEYS):
+        return f"origin unreachable: the Workbench could not download the pinned release (probe: {probe})"
+    if isinstance(status, int) and status != 200:
+        return f"pin not yet promoted: {target} answered HTTP {status}, so the UI pin is ahead of what vault-sandbox serves"
+    if any(messages[key] in panel for key in _UNPROMOTED_KEYS):
+        return f"pin not yet promoted: the served release does not match the UI pin (missing file or hash mismatch; probe: {probe})"
+    return (
+        f"unclassified: the shell refused nothing and the origin answered {status}; panel: {panel or 'no error shown'}"
+    )
+
+
 def required_case_ids(*, is_macos: bool | None = None) -> tuple[str, ...]:
     macos = (sys.platform == "darwin") if is_macos is None else is_macos
     return REQUIRED_CASE_IDS + (MACOS_CASE_IDS if macos else ())
@@ -148,6 +189,7 @@ def verify_smoke_output(
     returncode: int,
     egress_violations: list[dict] | None = None,
     required: tuple[str, ...] = REQUIRED_CASE_IDS,
+    vault_messages: dict[str, str] | None = None,
 ) -> tuple[bool, list[str], dict[str, dict]]:
     results: dict[str, dict] = {}
     summary_all_ok: bool | None = None
@@ -175,7 +217,10 @@ def verify_smoke_output(
         if record is None:
             errors.append(f"missing required case result: {case_id}")
         elif record.get("ok") is not True:
-            errors.append(f"case {case_id} failed: {record.get('detail')}")
+            detail = record.get("detail")
+            if case_id == "DSMOKE-005" and vault_messages is not None and isinstance(detail, dict):
+                errors.append(f"case DSMOKE-005 failed: {vault_failure_cause(detail, vault_messages)}")
+            errors.append(f"case {case_id} failed: {detail}")
     if summary_all_ok is not True:
         errors.append(f"missing or non-true summary event (all_ok={summary_all_ok!r})")
     if egress_violations:
@@ -684,7 +729,13 @@ def main() -> int:
         output = args.log.read_text(encoding="utf-8", errors="replace")
         print(output, end="")
         egress_violations = read_egress_violations(runtime.egress_log)
-        passed, errors, _ = verify_smoke_output(output, returncode, egress_violations, required=required_case_ids())
+        passed, errors, _ = verify_smoke_output(
+            output,
+            returncode,
+            egress_violations,
+            required=required_case_ids(),
+            vault_messages=load_vault_messages(args.repo_root),
+        )
         if not passed:
             runtime_tail = runtime.dump_logs()
             if runtime_tail:

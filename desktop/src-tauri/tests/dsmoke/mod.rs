@@ -18,6 +18,8 @@
 //! production read is DSMOKE-005's (macOS only): the Workbench fetches the
 //! public pinned Vault sandbox release from `https://sandbox.avibe.bot`, as it
 //! does for every user, without credentials and without creating a passkey.
+//! The case also asks that origin for the release's frame document once,
+//! itself, so a failure says whether the origin answered.
 //!
 //! Each check prints one JSON line with its named ID (`DSMOKE-001`..`DSMOKE-005`
 //! and `-neg` negative controls). Exit code is 0 iff every check passes: 8 on
@@ -2083,6 +2085,48 @@ async fn install_vault_support(view: &Webview) -> Result<(), String> {
         .map_err(|_| "Vault support install channel dropped".to_owned())
 }
 
+/// Asks the production origin for the pinned release's frame document
+/// directly, outside the WebView, so a failed DSMOKE-005 says whether the
+/// origin answered. The pinned path is read from the Workbench's own
+/// `frame-src`, which the Runtime derives from the same pin as the UI.
+#[cfg(target_os = "macos")]
+async fn probe_pinned_release(local_url: &Url) -> Value {
+    let client = match reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .build()
+    {
+        Ok(client) => client,
+        Err(err) => return json!({ "error": format!("probe client: {err}") }),
+    };
+    let vaults = match local_url.join("/vaults") {
+        Ok(url) => url,
+        Err(err) => return json!({ "error": format!("Vaults URL: {err}") }),
+    };
+    let policy = match client.get(vaults).send().await {
+        Ok(response) => response
+            .headers()
+            .get("content-security-policy")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned),
+        Err(err) => return json!({ "error": format!("local Vaults page: {err}") }),
+    };
+    let Some(source) = policy.as_deref().and_then(|policy| {
+        policy
+            .split(|c: char| c == ';' || c.is_whitespace())
+            .find(|token| token.starts_with(SANDBOX_ORIGIN) && token.ends_with('/'))
+            .map(str::to_owned)
+    }) else {
+        return json!({ "error": "the Workbench's frame-src names no pinned sandbox release" });
+    };
+    let url = format!("{source}index.html");
+    match client.get(&url).send().await {
+        Ok(response) => json!({ "url": url, "status": response.status().as_u16() }),
+        Err(err) => json!({ "url": url, "error": err.to_string() }),
+    }
+}
+
 /// DSMOKE-005 and DSMOKE-005-neg: the in-app Vault on macOS, under the shell's
 /// own navigation rule.
 ///
@@ -2106,6 +2150,10 @@ async fn vault_sandbox_cases(
 
     // DSMOKE-005: the protected panel on the local Workbench's Vaults page
     // comes ready, its sandbox frame loaded under the shell's rule.
+    // What a failure is read by: the panel's own error and the sandbox
+    // navigations the shell refused. The runner names the cause from these.
+    let mut panel_error = Value::Null;
+    let mut refused: Vec<Value> = Vec::new();
     let c005: Result<Value, String> = async {
         let deadline = Instant::now() + Duration::from_secs(15);
         let view = loop {
@@ -2154,7 +2202,6 @@ async fn vault_sandbox_cases(
             answered(v) || v["error"].is_string()
         })
         .await;
-        let mut refused = Vec::new();
         while let Ok((label, url)) = blocked_rx.try_recv() {
             if url.starts_with(SANDBOX_ORIGIN) {
                 pinned_url.get_or_insert_with(|| url.clone());
@@ -2162,6 +2209,7 @@ async fn vault_sandbox_cases(
             }
         }
         let dom = dom.map_err(|err| format!("{err}; sandbox navigations refused: {refused:?}"))?;
+        panel_error = dom["error"].clone();
         if let Some(frame) = dom["frame"].as_str() {
             pinned_url.get_or_insert_with(|| frame.to_owned());
         }
@@ -2183,11 +2231,25 @@ async fn vault_sandbox_cases(
         }))
     }
     .await;
+    // Run on success too, so every green run shows the probe reads the pin.
+    let origin_probe = probe_pinned_release(local_url).await;
     match c005 {
-        Ok(detail) => emit_case("DSMOKE-005", true, detail),
+        Ok(mut detail) => {
+            detail["origin_probe"] = origin_probe;
+            emit_case("DSMOKE-005", true, detail)
+        }
         Err(err) => {
             all_ok = false;
-            emit_case("DSMOKE-005", false, json!({ "error": err }));
+            emit_case(
+                "DSMOKE-005",
+                false,
+                json!({
+                    "error": err,
+                    "panel_error": panel_error,
+                    "sandbox_navigations_refused": refused,
+                    "origin_probe": origin_probe,
+                }),
+            );
         }
     }
 
