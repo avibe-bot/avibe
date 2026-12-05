@@ -65,9 +65,12 @@ Three further constraints the UI inherits from the plugin:
   anything else, requires the `ws` scheme and the exact path `/device/ws`, and `ProvisionWindow`
   refuses a provision URL whose address and port are not the listener's own. The OTA address the
   page shows is `http://<same host>:<same port>/device/ota`.
-- The provision file is the only place the plaintext credential exists: the host creates it
-  owner-private (mode 0600, under the host's own state directory), passes its path to `pair` and
-  `serve`, and **deletes it once the window closes**. It is never served, logged, or returned.
+- The provision file is the only place the plaintext credential exists, and **the plugin creates
+  it, not the host**: `pair()` refuses an existing destination with `provision_file_exists`, then
+  stages and hard-links the file itself so the credential is never written to a path another
+  process could have opened first. The host's job is the private parent directory (0700, under
+  its own state directory), a destination path that does not exist, and **deleting the file once
+  the window closes**. It is never served, logged, or returned.
 - A board that still holds an old credential cannot be re-paired by this window alone. The OTA
   handler rejects a present-but-wrong `Authorization` outright and deliberately never falls back
   to provisioning, so a previously paired board must have its saved credential cleared on the
