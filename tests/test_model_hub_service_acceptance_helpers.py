@@ -244,3 +244,55 @@ def test_device_answer_deadline_matches_product_budget_plus_page_read_timeouts()
 
     # 10.0s start-time budget + 5.0s ticket() (2.0s + 1.0s + 2.0s) + 2.0s /api/devices health_identity().
     assert acceptance._DEVICE_ANSWER_DEADLINE_SECONDS == pytest.approx(device_cutover_handoff._BUDGET + 7.0)
+
+
+def test_await_device_ready_rejects_pair_completed_after_since_deadline(monkeypatch):
+    clock = [100.0]
+    seen_timeouts: list[tuple[str, float]] = []
+
+    monkeypatch.setattr(acceptance.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(acceptance.time, "sleep", lambda dt: clock.__setitem__(0, clock[0] + dt))
+
+    class SlowReadyService:
+        def request(self, method: str, path: str, timeout: float = 60):
+            seen_timeouts.append((path, timeout))
+            if path == "/api/version":
+                clock[0] += 10.0
+                return (200, {"device_channel": 1})
+            clock[0] += 14.0
+            return (200, {"device_storage": {"state": "ready"}})
+
+    with pytest.raises(AssertionError, match="within 17.0s of since"):
+        acceptance._await_device_ready(
+            SlowReadyService(),
+            since=100.0,
+            what="device ready after restart",
+            seconds=17.0,
+            interval=0.5,
+        )
+    assert seen_timeouts == [("/api/version", 15.0), ("/api/devices", 7.0)]
+
+
+def test_await_device_ready_rejects_immediate_ready_after_pre_wait_past_deadline(monkeypatch):
+    clock = [140.0]
+
+    monkeypatch.setattr(acceptance.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(acceptance.time, "sleep", lambda dt: clock.__setitem__(0, clock[0] + dt))
+
+    called = False
+
+    class ReadyService:
+        def request(self, method: str, path: str, timeout: float = 60):
+            nonlocal called
+            called = True
+            return (200, {"device_channel": 1, "device_storage": {"state": "ready"}})
+
+    with pytest.raises(AssertionError, match=r"elapsed=\+40\.000s"):
+        acceptance._await_device_ready(
+            ReadyService(),
+            since=100.0,
+            what="device ready after restart",
+            seconds=17.0,
+            interval=0.5,
+        )
+    assert not called

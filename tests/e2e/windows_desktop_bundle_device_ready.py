@@ -383,8 +383,8 @@ def run_acceptance(
         service = DesktopBundledService(sandbox_home, avibe_home, port, bundle, backends_root)
         started_once = False
 
-        def _read_storage_state(version: dict[str, Any] | None) -> dict[str, Any]:
-            status, body = service.request("GET", "/api/devices", timeout=15)
+        def _read_storage_state(version: dict[str, Any] | None, timeout: float = 15.0) -> dict[str, Any]:
+            status, body = service.request("GET", "/api/devices", timeout=timeout)
             if 200 <= status < 300 and isinstance(body, dict):
                 storage_info = body.get("device_storage")
                 if isinstance(storage_info, dict) and storage_info.get("state") in ("ready", "waiting", "unusable"):
