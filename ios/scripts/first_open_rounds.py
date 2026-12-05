@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+"""Plan and report the rounds of ``ios-first-open-rounds.yml``, in a closed alphabet.
+
+The workflow measures where the first open of the instance lands after a fresh sign-in, with the
+direct path's first bind held back on purpose (arm ``delay``) and without (arm ``plain``). This one
+script is everything that workflow prints about the rounds:
+
+* ``plan --rounds N`` writes the order of the rounds, one ``<k> <arm>`` line each: for k in 1..N,
+  ``delay`` then ``plain``, so any drift over the job hits both arms alike. N is 1..12.
+* ``report --records FILE --names DIR`` reads the records the rounds step wrote (``<seq> <k> <arm>
+  <landed> <fresh> <stage> <start> <end> <ok>`` per line, every field matched whole; any other line
+  is only counted) and the lists of WebKit Networking crash report names the rounds step took before
+  and after each round (``before-<seq>.txt``, ``after-<seq>.txt``; never printed), and prints,
+  prefixed ``[rounds] ``:
+
+  - one line per round: where it landed, whether the App's unified log in the round's window has
+    the late-route line (only through ``host_evidence.py``'s allowlisted templates; its ``ms``), the
+    crash reports that are new after the round (modern names counted as ``networking_crash_new``,
+    any other name only as ``legacy_new``) with each one's modification time as integer seconds
+    after the round's start, and the round's window as integer epoch seconds;
+  - one ``shape`` line per round: how many App log lines in the window contain the words ``first
+    bind was confirmed`` and how many of them matched the template; for the first ``delay`` round,
+    the STRUCTURAL SIGNATURE of each such line (letters as ``A<n>``, digits as ``N<n>``, only
+    ``[ .:;()+-]`` kept), so the real shape of ``log show --style compact`` is known without its text;
+  - one ``shape job`` line with the same two counts over the whole job (``--last``), so a per-round
+    window that missed its lines shows;
+  - one summary line per arm, the crash reports written in the job but in no round's window, and
+    a count of record lines that did not match.
+
+Nothing else is printed: no log text, cookie, URL, host, address, path, token or crash report name
+(only modern-shaped names are even recognised, by ``host_evidence.CRASH_NAME``; other names are
+counted). Every line passes one final filter (``PUBLIC_UNSAFE``, 240 characters). The script never
+fails its job and never prints an exception text. Nothing is uploaded.
+
+Environment for ``report``: ``SIMULATOR_ID``, ``JOB_START_EPOCH``; ``CRASH_REPORT_DIR`` is for
+tests only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+from typing import Callable
+
+PREFIX = "[rounds] "
+ARMS = ("delay", "plain")
+MAX_ROUNDS = 12
+LANDED = ("workbench", "signin", "other", "none")
+# The final filter every printed line passes, after the prefix: letters, digits and `_=;:.()+ -`.
+PUBLIC_UNSAFE = re.compile(r"[^A-Za-z0-9_=;:.()+ -]")
+LINE_LIMIT = 240
+SIGNATURE_LIMIT = 200
+MAX_SIGNATURES = 5
+KEYWORD = "first bind was confirmed"
+# A crash report written just after a round ended (ReportCrash takes a moment) still belongs to it.
+CRASH_GRACE_SECONDS = 15
+STAGES = ("none", "config", "sign-in", "open-instance", "other")
+RECORD = re.compile(
+    r"(?P<seq>[0-9]{1,2}) (?P<k>[0-9]{1,2}) (?P<arm>delay|plain) (?P<landed>workbench|signin|other|none) "
+    r"(?P<fresh>true|false|none) (?P<stage>none|config|sign-in|open-instance|other) "
+    r"(?P<start>[0-9]{9,11}) (?P<end>[0-9]{9,11}) (?P<ok>[01])"
+)
+
+_HERE = Path(__file__).resolve().parent
+_SPEC = importlib.util.spec_from_file_location("host_evidence", _HERE / "host_evidence.py")
+assert _SPEC and _SPEC.loader
+host_evidence = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(host_evidence)
+
+
+def out(line: str) -> None:
+    print(PREFIX + PUBLIC_UNSAFE.sub("", line)[:LINE_LIMIT], flush=True)
+
+
+def round_order(rounds: int) -> list[tuple[int, str]]:
+    """(k, arm) for k in 1..rounds, delay then plain within each k."""
+    if not isinstance(rounds, int) or isinstance(rounds, bool) or not 1 <= rounds <= MAX_ROUNDS:
+        raise ValueError(f"rounds must be an integer 1..{MAX_ROUNDS}")
+    return [(k, arm) for k in range(1, rounds + 1) for arm in ARMS]
+
+
+def signature(line: str) -> str:
+    """The structure of a line: ASCII letter runs as `A<n>`, ASCII digit runs as `N<n>`, the
+    characters ` .:;()+-` kept, everything else dropped."""
+    parts: list[str] = []
+    for match in re.finditer(r"[A-Za-z]+|[0-9]+|.", line, re.S):
+        token = match.group(0)
+        if token[0] in "0123456789":
+            parts.append(f"N{len(token)}")
+        elif "A" <= token[0] <= "Z" or "a" <= token[0] <= "z":
+            parts.append(f"A{len(token)}")
+        elif token in " .:;()+-":
+            parts.append(token)
+    return "".join(parts)[:SIGNATURE_LIMIT]
+
+
+class Record:
+    def __init__(self, seq: int, k: int, arm: str, landed: str, fresh: str, stage: str, start: int, end: int,
+                 ok: bool) -> None:
+        self.seq, self.k, self.arm, self.landed, self.fresh, self.stage = seq, k, arm, landed, fresh, stage
+        self.start, self.end, self.ok = start, end, ok
+
+
+def parse_records(text: str) -> tuple[list[Record], int]:
+    """The records that match whole, and how many lines did not."""
+    records: list[Record] = []
+    bad = 0
+    for raw in text.splitlines():
+        if not raw.strip():
+            continue
+        match = RECORD.fullmatch(raw)
+        if (
+            not match
+            or not 1 <= int(match["k"]) <= MAX_ROUNDS
+            or not 1 <= int(match["seq"]) <= 2 * MAX_ROUNDS
+            or int(match["end"]) < int(match["start"])
+        ):
+            bad += 1
+            continue
+        records.append(Record(
+            int(match["seq"]), int(match["k"]), match["arm"], match["landed"], match["fresh"], match["stage"],
+            int(match["start"]), int(match["end"]), match["ok"] == "1",
+        ))
+    return records[: 2 * MAX_ROUNDS], min(bad, 999)
+
+
+class LogFindings:
+    def __init__(self, late: bool | None, ms: int | None, keyword_lines: int, template_matches: int,
+                 signatures: list[str]) -> None:
+        self.late, self.ms = late, ms
+        self.keyword_lines, self.template_matches, self.signatures = keyword_lines, template_matches, signatures
+
+
+def analyze_log(text: str) -> LogFindings:
+    """Late route (through the allowlisted templates only), keyword and template counts, signatures."""
+    keyword = [line for line in text.splitlines() if KEYWORD in line]
+    late = [line for line in host_evidence.template_lines(text) if line.startswith("direct late_route")]
+    ms = None
+    if late:
+        found = re.fullmatch(r"direct late_route ms=([0-9]{1,9})", late[0])
+        ms = int(found.group(1)) if found else None
+    return LogFindings(bool(late), ms, min(len(keyword), 999), min(len(late), 999),
+                       [signature(line) for line in keyword[:MAX_SIGNATURES]])
+
+
+def crash_reports(directory: Path, since: float, until: float) -> list[int]:
+    """Modification times (integer epoch seconds) of the WebKit Networking crash reports written in
+    [since, until]: modern names and any other name alike; no name is returned."""
+    times: list[int] = []
+    if directory.is_dir():
+        for path in directory.glob("*WebKit.Networking*"):
+            try:
+                modified = path.stat().st_mtime
+            except OSError:
+                continue
+            if since <= modified <= until:
+                times.append(int(modified))
+    return sorted(times)
+
+
+def _names(path: Path) -> set[str]:
+    """Base names from a `find -print` list; a line that is not a plain name under the directory is
+    kept by its last component only, and empty lines are dropped."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return set()
+    return {line.rsplit("/", 1)[-1] for line in text.splitlines() if line.strip()}
+
+
+class NewReports:
+    def __init__(self, modern: int, legacy: int, offsets: list[int] | None) -> None:
+        self.modern, self.legacy, self.offsets = modern, legacy, offsets
+
+
+def new_reports(names_dir: Path, seq: int, crash_dir: Path, start: int) -> NewReports | None:
+    """The Networking crash reports present after round `seq` and not before it: modern names
+    (`host_evidence.CRASH_NAME`, matched whole) and others counted apart, and each one's
+    modification time as integer seconds after `start` (sorted). `None` when a list is missing."""
+    before_path, after_path = names_dir / f"before-{seq}.txt", names_dir / f"after-{seq}.txt"
+    if not before_path.is_file() or not after_path.is_file():
+        return None
+    new = _names(after_path) - _names(before_path)
+    modern = sum(1 for name in new if host_evidence.CRASH_NAME.fullmatch(name))
+    offsets: list[int] = []
+    for name in new:
+        if not name or name in (".", ".."):
+            continue
+        try:
+            offsets.append(int((crash_dir / name).stat().st_mtime) - start)
+        except OSError:
+            continue
+    return NewReports(min(modern, 999), min(len(new) - modern, 999), sorted(offsets))
+
+
+def _local(epoch: int) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(epoch))
+
+
+def _run(command: list[str]) -> str:
+    return subprocess.run(command, capture_output=True, text=True, timeout=90, check=True).stdout
+
+
+def round_log(simulator: str, start: int, end: int, run: Callable[[list[str]], str] = _run) -> str:
+    """The App subsystem's unified log between the round's start and end (2 s either side)."""
+    if not re.fullmatch(r"[0-9A-Fa-f-]{36}", simulator):
+        raise ValueError
+    return run([
+        "xcrun", "simctl", "spawn", simulator, "log", "show", "--style", "compact",
+        "--start", _local(start - 2), "--end", _local(end + 2),
+        "--predicate", f'subsystem == "{host_evidence.APP_SUBSYSTEM}"',
+    ])
+
+
+def job_log(simulator: str, job_start: int, now: int, run: Callable[[list[str]], str] = _run) -> str:
+    """The App subsystem's unified log over the whole job, by `--last` (no wall-clock conversion), to
+    cross-check the per-round windows."""
+    if not re.fullmatch(r"[0-9A-Fa-f-]{36}", simulator):
+        raise ValueError
+    return run([
+        "xcrun", "simctl", "spawn", simulator, "log", "show", "--style", "compact",
+        "--last", host_evidence.log_last_argument(max(now - job_start, 0) + 60),
+        "--predicate", f'subsystem == "{host_evidence.APP_SUBSYSTEM}"',
+    ])
+
+
+def _bool(value: bool | None) -> str:
+    return "unknown" if value is None else str(value).lower()
+
+
+def report(records: list[Record], bad: int, simulator: str, crash_dir: Path, names_dir: Path, job_start: int,
+           now: int, run: Callable[[list[str]], str] = _run) -> None:
+    if not records:
+        out("no rounds recorded")
+    windows: list[tuple[int, int]] = []
+    totals = {arm: {"n": 0, "workbench": 0, "signin": 0, "other": 0, "no_result": 0, "late_route": 0,
+                    "networking_crash": 0} for arm in ARMS}
+    signatures_printed = False
+    # One `log show` that times out means a wedged simulator: no further call is made, so the
+    # report cannot run for (rounds + 1) x the per-call limit.
+    log_wedged = False
+    for record in records:
+        windows.append((record.start, record.end + CRASH_GRACE_SECONDS))
+        findings: LogFindings | None = None
+        if not log_wedged:
+            try:
+                findings = analyze_log(round_log(simulator, record.start, record.end, run))
+            except subprocess.TimeoutExpired:
+                log_wedged = True
+            except Exception:  # noqa: BLE001 - never print an exception text
+                findings = None
+        try:
+            crashes = new_reports(names_dir, record.seq, crash_dir, record.start)
+        except Exception:  # noqa: BLE001
+            crashes = None
+        late = findings.late if findings else None
+        ms = str(findings.ms) if findings and findings.ms is not None else "none"
+        if crashes is None:
+            crash_text = "networking_crash_new=unknown legacy_new=unknown crash_offsets=unknown"
+        else:
+            offsets = ";".join(str(n) for n in crashes.offsets[:10]) or "none"
+            crash_text = (f"networking_crash_new={crashes.modern} legacy_new={crashes.legacy} "
+                          f"crash_offsets={offsets}")
+        out(
+            f"round={record.k} arm={record.arm} landed={record.landed} late_route={_bool(late)} ms={ms} "
+            f"{crash_text} fresh={record.fresh} test={'passed' if record.ok else 'failed'} "
+            f"stage={record.stage} start={record.start} end={record.end}"
+        )
+        if findings is None:
+            out(f"shape round={record.k} arm={record.arm} unified log unavailable")
+        else:
+            out(f"shape round={record.k} arm={record.arm} keyword_lines={findings.keyword_lines} "
+                f"template_matches={findings.template_matches}")
+            if record.arm == "delay" and not signatures_printed:
+                signatures_printed = True
+                for number, shape in enumerate(findings.signatures, 1):
+                    out(f"shape round={record.k} line={number} signature={shape}")
+        total = totals[record.arm]
+        if record.landed == "none":
+            total["no_result"] += 1
+        else:
+            total["n"] += 1
+            total[record.landed] += 1
+        total["late_route"] += 1 if late else 0
+        total["networking_crash"] += 1 if crashes and (crashes.modern or crashes.legacy) else 0
+    try:
+        if log_wedged:
+            raise ValueError
+        whole = analyze_log(job_log(simulator, job_start, now, run))
+        out(f"shape job keyword_lines={whole.keyword_lines} template_matches={whole.template_matches}")
+    except Exception:  # noqa: BLE001
+        out("shape job unified log unavailable")
+    for arm in ARMS:
+        t = totals[arm]
+        out(f"arm={arm} n={t['n']} signin={t['signin']} workbench={t['workbench']} other={t['other']} "
+            f"late_route={t['late_route']} networking_crash={t['networking_crash']} no_result={t['no_result']}")
+    try:
+        outside = [t for t in crash_reports(crash_dir, job_start, now)
+                   if not any(lo <= t <= hi for lo, hi in windows)]
+        out(f"crash_outside_rounds={len(outside)}")
+    except Exception:  # noqa: BLE001
+        out("crash_outside_rounds=unknown")
+    if bad:
+        out(f"unmatched record lines={bad}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(add_help=False)
+    sub = parser.add_subparsers(dest="command")
+    plan = sub.add_parser("plan", add_help=False)
+    plan.add_argument("--rounds", required=True)
+    rep = sub.add_parser("report", add_help=False)
+    rep.add_argument("--records", required=True)
+    rep.add_argument("--names", required=True)
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit:
+        out("usage: plan --rounds N | report --records FILE --names DIR")
+        return 2
+    if args.command == "plan":
+        # The only command that may fail: an out-of-range input stops the run before anything else.
+        if not re.fullmatch(r"[0-9]{1,2}", args.rounds or "") or not 1 <= int(args.rounds) <= MAX_ROUNDS:
+            out(f"rounds must be an integer 1..{MAX_ROUNDS}")
+            return 2
+        for k, arm in round_order(int(args.rounds)):
+            print(f"{k} {arm}")
+        return 0
+    if args.command == "report":
+        try:
+            text = Path(args.records).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        try:
+            records, bad = parse_records(text)
+            now = int(time.time())
+            try:
+                job_start = int(os.environ.get("JOB_START_EPOCH", ""))
+            except ValueError:
+                job_start = now - 3 * 3600
+            crash_dir = Path(os.environ.get("CRASH_REPORT_DIR") or Path.home() / "Library/Logs/DiagnosticReports")
+            report(records, bad, os.environ.get("SIMULATOR_ID", ""), crash_dir, Path(args.names), job_start, now)
+        except Exception:  # noqa: BLE001 - never print an exception text
+            out("report unavailable")
+        return 0
+    out("usage: plan --rounds N | report --records FILE --names DIR")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

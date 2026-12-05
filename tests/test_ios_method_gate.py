@@ -1423,7 +1423,7 @@ def test_rc_in_shard_immediate_1x_retry_single_and_multi_method_and_no_rerun_of_
     ('crash-restart', 'crashed or timed out and was restarted'),
     ('driver-error', 'independent xcodebuild/driver error'),
     ('retry-skipped', 'not allowed'),
-    ('missing-reason', 'missing structured xcresult first-failure reason'),
+    ('missing-reason', 'first_failure_reason=missing target=AvibeSheetFixtureTests method=SharedTests.testPrimary'),
     ('duplicate-digest', 'duplicate in-shard retry report digest'),
 ])
 def test_rc_in_shard_retry_fails_closed_on_faults(toy, fault, expected_match):
@@ -1770,6 +1770,132 @@ def test_rc_drill_two_attempt_end_to_end_and_marker_isolation(tmp_path, monkeypa
     seen_env_markers.clear()
     gate.collect(rc_dir, retry_shard)
     assert seen_env_markers == [None]
+
+
+def _assertion_fail_log(method: str, assertions: int) -> str:
+    """A clean first-pass log for one method with ``assertions`` attributed XCTAssertEqual failures."""
+    target, cls, meth = method.split('/')
+    lines = [f"Test Case '-[{target}.{cls} {meth}]' started."]
+    lines += [
+        f'/Users/runner/work/avibe/avibe/ios/{target}/{cls}.swift:{300 + n}: error: '
+        f'-[{target}.{cls} {meth}] : XCTAssertEqual failed: ("{n}") is not equal to ("0")'
+        for n in range(assertions)
+    ]
+    lines += [
+        f"Test Case '-[{target}.{cls} {meth}]' failed (1.051 seconds).",
+        "Test Suite 'Selected tests' failed at 2026-12-05 14:36:22.000.",
+        '** TEST EXECUTE FAILED **',
+    ]
+    return '\n'.join(lines) + '\n'
+
+
+_NAMED_REFUSAL_LINE = re.compile(
+    r'(first_failure_reason=(missing|extraction_failed) target=\w+ method=\w+\.\w+ failed_assertions=\d+'
+    r'|omitted_methods=\d+)(; (first_failure_reason=(missing|extraction_failed) target=\w+ method=\w+\.\w+ '
+    r'failed_assertions=\d+|omitted_methods=\d+))*'
+)
+
+
+def test_rc_shard_with_several_failed_assertions_and_no_structured_reason_ends_red_with_a_named_reason(
+    toy, monkeypatch, capsys,
+):
+    """The rc2 shard-3 shape: six XCTAssertEqual failures, an xcresult timing export without the case."""
+    worker, _ = _stage_collect_shard_0(toy, monkeypatch, log_text='')
+    calls: list[list[str]] = []
+
+    def failing_run_methods(root, t, row, methods, result, log, temp):
+        calls.append(list(methods))
+        result.mkdir()
+        _target, cls, meth = A.split('/')
+        write(result / 'simulated-tree', {'testNodes': [{'nodeType': 'Unit test bundle', 'name': t, 'children': [
+            {'nodeType': 'Test Case', 'nodeIdentifier': f'{cls}/{meth}()', 'result': 'Failed'}]}]})
+        log.write_text(_assertion_fail_log(A, 6), encoding='utf-8')
+        return subprocess.CompletedProcess([], 65)
+
+    monkeypatch.setattr(gate.transport, 'run_methods', failing_run_methods)
+    # What the exporter wrote for rc2 shard 3: a valid document with no failed case (its first failure
+    # time preceded the test's logged start, so the exporter dropped the case).
+    monkeypatch.setattr(
+        gate, 'extract_xcresult_case_timings',
+        lambda result, t: {'schema_version': 1, 'clock': 'utc_wall_clock', 'target': t, 'failed_cases': {}},
+    )
+    with pytest.raises(SystemExit) as exit_info:
+        gate.collect(worker, 0)
+    out = capsys.readouterr().out
+    assert exit_info.value.code == 1
+    assert 'Traceback' not in out and 'ValueError' not in out
+    assert (
+        f'::error title=iOS gate shard failed - no retry::Shard 0 attempt 2: first_failure_reason=missing '
+        f'target={APP} method=SharedTests.testPrimary failed_assertions=6'
+    ) in out
+    # Not retryable: the failed method ran once, and the evidence is on disk for the upload step.
+    assert calls == [[A]]
+    evidence = worker / 'gate-evidence/0'
+    assert {p.name for p in evidence.iterdir()} == {
+        'receipt.json', f'{APP}.json', f'{APP}.log', f'{APP}-timing.json',
+    }
+    receipt = json.loads((evidence / 'receipt.json').read_bytes())
+    assert receipt['executions'][APP]['exit'] == 65 and 'retries' not in receipt['executions'][APP]
+
+
+def test_a_retry_plan_refuses_only_for_missing_reasons_and_names_a_failed_extraction(tmp_path):
+    m1, m2 = f'{APP}/PlanSuite/testHasReason', f'{APP}/PlanSuite/testNoReason'
+    report = {'testNodes': [{'nodeType': 'Unit test bundle', 'name': APP, 'children': [
+        {'nodeType': 'Test Case', 'nodeIdentifier': 'PlanSuite/testHasReason()', 'result': 'Failed'},
+        {'nodeType': 'Test Case', 'nodeIdentifier': 'PlanSuite/testNoReason()', 'result': 'Failed'},
+    ]}]}
+    log_path = tmp_path / 'first.log'
+    log_path.write_text(_clean_fail_log([
+        (m1, 'Failed', 'XCTAssertTrue failed'), (m2, 'Failed', 'XCTAssertEqual failed: ("1") is not equal to ("2")'),
+    ]), encoding='utf-8')
+    timing = _timing_doc_for_method(m1, first_failure_message='XCTAssertTrue failed')
+    # Every failed method has a reason: the plan is unchanged by the explicit classification.
+    both = {**timing, 'failed_cases': {
+        **timing['failed_cases'],
+        m2: _timing_doc_for_method(m2, first_failure_message='XCTAssertEqual failed')['failed_cases'][m2],
+    }}
+    failed, case_timings = gate._extract_first_pass_retry_plan(report, log_path, both, APP, [m1, m2])
+    assert failed == sorted([m1, m2]) and set(case_timings) == {m1, m2}
+    # One method without a reason: no plan at all (neither method is retried), and only that method is named.
+    with pytest.raises(gate.MissingFirstFailureReason) as refusal:
+        gate._extract_first_pass_retry_plan(report, log_path, timing, APP, [m1, m2])
+    assert str(refusal.value) == (
+        f'first_failure_reason=missing target={APP} method=PlanSuite.testNoReason failed_assertions=1'
+    )
+    # A timing export that itself failed is named as such; its free text is never printed.
+    failed_export = {
+        'schema_version': 1, 'clock': 'utc_wall_clock', 'target': APP, 'failed_cases': {},
+        'extraction_error': 'boom\n::error::injected ::set-output name=x::y',
+    }
+    with pytest.raises(gate.MissingFirstFailureReason) as refusal:
+        gate._extract_first_pass_retry_plan(report, log_path, failed_export, APP, [m1, m2])
+    line = str(refusal.value)
+    assert _NAMED_REFUSAL_LINE.fullmatch(line)
+    assert line.count('first_failure_reason=extraction_failed') == 2
+    assert 'boom' not in line and 'injected' not in line
+
+
+def test_the_named_refusal_stays_in_its_closed_alphabet_for_odd_inputs():
+    odd = [
+        ('Avibe Tests\n::error::x', 'Bad Class/with space'),
+        (f'{APP}/Suite/test;rm -rf', 7),
+        (f'{APP}/Suite/{"a" * 500}', 10 ** 12),
+        ('///', -3),
+        (f'{APP}/Suite/testOk', True),
+    ]
+    refusal = gate.MissingFirstFailureReason(
+        'Avibe\x1b[31mTests\n::error::pwn', gate.FIRST_FAILURE_REASON_MISSING,
+        [(method, count) for method, count in odd] + [(f'{APP}/S/t{n}', n) for n in range(10)],
+    )
+    line = refusal.named_line()
+    assert '\n' not in line and '\x1b' not in line and '::' not in line
+    assert _NAMED_REFUSAL_LINE.fullmatch(line)
+    assert line.count('first_failure_reason=') == gate.NAMED_REFUSAL_MAX_METHODS
+    assert line.endswith('omitted_methods=10')
+    assert 'target=unknown' in line and 'method=unknown.unknown' in line
+    assert f'failed_assertions={gate.NAMED_REFUSAL_MAX_COUNT}' in line
+    with pytest.raises(ValueError):
+        gate.MissingFirstFailureReason(APP, 'a free-form reason', [(f'{APP}/S/t', 1)])
 
 
 def test_optional_pr_mode_never_admits_stall_retry(toy, monkeypatch):
