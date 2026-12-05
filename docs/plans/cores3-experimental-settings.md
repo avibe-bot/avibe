@@ -24,7 +24,11 @@ proposal avoided that gap by shipping a guide link; the owner rejected that read
 design names the missing surface as an explicit dependency rather than drawing controls over
 nothing.
 
-### Required host API (new work, Owner-only, server-enforced)
+### Required host API (new work, Owner-only, server-enforced), plus one plugin change
+
+The page needs a new host API, and one thing the plugin does not expose at all: whether a board
+ever collected its credential. The API is specified first; the plugin gap and what it costs to
+leave open are at the end of this section.
 
 Base `/api/settings/experimental/voicebox`. Classify it in `http_authorization_policy` — the
 UI gate is not the gate. Responses must never carry the device credential, its digest, or any
@@ -55,7 +59,7 @@ is one Start/Stop control; what the host runs underneath is enable+serve and sto
 not invalidate the board: the digest survives and `serve()` re-reads the current generation, so
 Start brings the same board back with no re-pairing.
 
-Two further constraints the UI inherits from the plugin:
+Three further constraints the UI inherits from the plugin:
 
 - `host_candidates` may offer only **private IPv4** addresses. `websocket_address()` rejects
   anything else, requires the `ws` scheme and the exact path `/device/ws`, and `ProvisionWindow`
@@ -70,9 +74,29 @@ Two further constraints the UI inherits from the plugin:
   board before it is restarted — otherwise Unpair → Pair just times out. The waiting state says
   so, and the implementation's Unpair confirmation should repeat it.
 
+### The one gap the host API cannot close by itself
+
+Nothing on master tells the host that a board actually collected its credential.
+`Pairing.status()` reports `paired` the moment `pair()` writes the record and `running` while the
+listener holds its lock; `ProvisionWindow.response()` and the OTA handler notify no one. So the
+window's two outcomes — the board arrived, or nothing came — are indistinguishable from outside
+the listener, and the page cannot honestly end the waiting state on either.
+
+**This needs a small plugin change, not a host workaround:** the listener must record delivery
+(a `provisioned_at` stamp written when the OTA window hands the document out is enough) and
+`status()` must surface it. With it, `GET /` carries `provisioned_at`, the waiting state ends on
+it, and expiry without it is a real failure the host can `revoke()`.
+
+Until that exists, the host must not infer either outcome. `paired` would succeed instantly and
+expiry-triggered revocation could destroy a board that had just been provisioned, which is worse
+than doing nothing. The fallback that is safe on today's plugin: when the window expires with no
+signal, leave the pairing alone, stop the countdown, and tell the owner nothing connected,
+offering Pair again (which revokes first) or Unpair. That is a worse experience than the one this
+design draws, and it is the reason the plugin change belongs in the same implementation.
+
 The page fetches on mount and polls only while a provisioning window is open; it stops polling
-when the window closes or the board appears, and then shows the paired-and-running panel. Do
-not poll in any other state.
+when the window closes or `provisioned_at` appears, and then shows the paired-and-running panel.
+Do not poll in any other state.
 
 Do not add a generic `config` field for this, repurpose `/api/devices` (signed-in device
 channels, a different concept), expose raw IPC to the browser, or teach the UI to read the
@@ -90,10 +114,12 @@ plugin's state files.
 | `desktop-stopped` | paired, stopped | Same panel with the picker enabled and Turn on in place of Stop. |
 
 Error states are deliberately not frames: each failing call surfaces through the app's existing
-toast/inline-error pattern, which implementation already owns. One of them is not merely a
-message, though: when the window expires with no board, the host must `revoke()` for the same
-reason Cancel does — the pairing can never be used and would block the next `pair()` — and the
-page returns to `desktop-pair` with an inline notice rather than sitting on a dead countdown.
+toast/inline-error pattern, which implementation already owns. Expiry is the one that needs a
+decision rather than a message, and it depends on the signal gap above: with `provisioned_at`,
+the host revokes an empty window for the same reason Cancel does and the page returns to
+`desktop-pair` with an inline notice; without it, the page stops the countdown, says nothing
+connected, and leaves the pairing for the owner to retry or unpair. It must never sit on a dead
+countdown, and it must never revoke on a guess.
 
 ## Design constraints held
 
