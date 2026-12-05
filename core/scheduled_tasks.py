@@ -5224,7 +5224,8 @@ class ScheduledTaskService:
                     continue  # A newer commit arrived during the read.
                 if device_channel_release.SHIPS_V1:
                     await self._reconcile_device_channel()
-                    await self._retry_device_notices()
+                    if isinstance(getattr(self.controller, 'device_staged_generation', None), str):
+                        await self._retry_device_notices()
                 for wanted, job_id, seconds in (
                     # Delivery follows commits; these sweeps only recover what no commit announces
                     # (time-based expiry, a crashed waiter, a lost hint) and run cleanup/eligibility.

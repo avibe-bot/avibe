@@ -75,8 +75,7 @@ def stage_paired_start(*, proof=None):
     prepare(source, engine, int(time.time()))
     # Staging records debt only. Delivery and receipt reconciliation can retry
     # independently, and must never start the released callback producer.
-    if device_legacy_notice.stage(source):
-        device_legacy_notice.request_retry(source)
+    device_legacy_notice.stage(source)
     if signature is not None:
         with engine.begin() as reg:
             reg.exec_driver_sql('BEGIN IMMEDIATE')
