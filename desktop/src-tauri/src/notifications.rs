@@ -242,6 +242,7 @@ impl Notifications {
         &self.state_directory
     }
 
+    #[cfg(target_os = "macos")]
     fn decision_log(&self) -> &NotificationDecisionLog {
         &self.decision_log
     }
