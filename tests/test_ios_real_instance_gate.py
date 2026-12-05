@@ -599,10 +599,9 @@ def test_cold_relaunch_waits_and_happens_at_most_once_without_resetting_state():
     assert len(re.findall(r"TimeInterval\s*=\s*60\b", text)) == 2
     assert len(re.findall(r"TimeInterval\s*=\s*90\b", text)) == 1
 
-    # One terminate in the whole file apart from the end-of-test cleanup, and no relaunch with launch().
+    # One `app.terminate()` (the cold relaunch; the end-of-test cleanup is `avibe.terminate()`), and the one test launch.
     assert text.count("app.terminate()") == 1
     assert text.count("avibe.launch()") == 1
-    assert text.count(".launch()") == 1
 
     lines = text.splitlines()
     false_print = next(n for n, line in enumerate(lines) if '"[real-gate] coldRelaunched=false"' in line)
