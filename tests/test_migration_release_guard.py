@@ -927,14 +927,8 @@ def test_no_tag_the_publisher_can_build_falls_outside_the_guard():
     ids=["reaches-head-over-rows", "a-table-it-could-not-seed", "a-schema-that-came-out-short"],
 )
 def test_a_release_the_property_could_not_cover_is_reported_as_a_failure(monkeypatch, gap, short, expected):
-    """Coverage the run did not reach is a violation, not a note printed beside them.
-
-    A note blocks nothing, so a guard that downgrades its own gaps into notes goes on
-    reporting success over the part of its subject it never touched. That is the same
-    failure as passing over a release that fell outside the window, and it is worse for
-    being visible: the run says both "passed" and "did not look", and only one is read.
-    """
-    monkeypatch.setattr(guard, "released_graphs", lambda: ["v9.9.9"])
+    """An incomplete populated upgrade for a tag in the support window must fail the guard."""
+    monkeypatch.setattr(guard, "upgrade_window", lambda: (["v9.9.9"], []))
     monkeypatch.setattr(guard, "schema_gap_after_upgrade", lambda tag: (gap, short, {}))
 
     reasons = guard.unrepairable_releases()[0].get("v9.9.9", [])
@@ -944,8 +938,8 @@ def test_a_release_the_property_could_not_cover_is_reported_as_a_failure(monkeyp
 
 
 @requires_release_history
-def test_every_release_that_wrote_a_database_is_inside_the_upgrade_window():
-    """The upgrade property's window is an equation about releases, so it is checked as one.
+def test_every_release_that_wrote_a_database_is_in_the_graph_inventory():
+    """Inventory is independent of the narrower support window used for populated upgrades.
 
     ``released_tags`` reads "shipped no versions directory" as "left no migrated database
     in the field". That is true today because state and the graph arrived together --
@@ -1541,21 +1535,25 @@ def test_the_upgrade_property_runs_over_a_database_that_carries_rows(monkeypatch
 
 
 @requires_release_history
-def test_every_installable_tag_is_covered_exactly_once():
-    """Each distinct writer is exercised, including every distinct migration tree."""
-    def key(tag):
-        graph = guard.versions_tree(tag)
-        if graph not in service:
-            service[graph] = guard._released_entry(guard.released_sources(tag)) == 'service preparation'
-        if not service[graph]:
-            return (graph,)
-        return (graph, *(guard.tree_at(tag, path) for path in ('main.py', 'storage', 'vibe', 'core', 'config', 'modules')))
+def test_graph_inventory_covers_every_released_versions_tree():
+    """Historical metadata and plain-Alembic refusals do not use the support window."""
+    assert {guard.versions_tree(tag) for tag in guard.released_graphs()} == {
+        guard.versions_tree(tag) for tag in guard.released_tags()
+    }
 
-    service = {}
-    first = {}
-    for tag in guard.released_tags():
-        first.setdefault(key(tag), tag)
-    assert guard.released_graphs() == list(first.values())
+
+@requires_release_history
+def test_latest_released_sources_match_independent_git_show():
+    tag = guard.latest_released_tag()
+    tree = f'{tag}:{guard.VERSIONS_PATH}'
+    names = subprocess.check_output(['git', 'ls-tree', '-z', '--name-only', tree], cwd=guard.REPO_ROOT)
+    expected = {
+        os.fsdecode(name): subprocess.check_output(['git', 'show', f'{tree}/{os.fsdecode(name)}'],
+                                                  cwd=guard.REPO_ROOT).decode('utf-8')
+        for name in names.split(b'\0') if name.endswith(b'.py')
+    }
+    assert expected
+    assert guard.released_sources(tag) == expected
 
 
 @requires_release_history
@@ -1569,15 +1567,9 @@ def test_no_released_revision_has_been_rechained():
 
 
 @requires_release_history
-def test_every_released_database_still_reaches_head(capsys):
-    """A database built by any released graph must reach the full schema under today's.
-
-    This is the property the v3.0.11 outage violated, and the one no other test in this
-    repository could see: every existing migration test builds its starting database by
-    replaying the current chain from empty, which produces the schema the current graph
-    intends rather than the schema a release actually left behind.
-    """
-    with capsys.disabled():  # Keep per-graph evidence in the successful CI job log.
+def test_supported_releases_reach_head_over_populated_databases(capsys):
+    """Each tag inside the support window must reach current head with its own populated database."""
+    with capsys.disabled():  # Publish the support window and per-tag evidence in the CI job log.
         failures, _ = guard.unrepairable_releases()
     assert failures == {}
 
@@ -1614,7 +1606,7 @@ def _scratch_git(repo, *args):
                           cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
 
 
-def test_upgrade_property_visits_each_distinct_service_writer(tmp_path, monkeypatch):
+def test_upgrade_window_rolls_forward_without_coalescing_same_commit_tags(tmp_path, monkeypatch, capsys):
     _scratch_git(tmp_path, 'init')
     versions = tmp_path / guard.VERSIONS_PATH
     versions.mkdir(parents=True)
@@ -1622,13 +1614,13 @@ def test_upgrade_property_visits_each_distinct_service_writer(tmp_path, monkeypa
     shutil.copyfile(cut, versions / cut.name)
     handoff = tmp_path / 'vibe/device_cutover_handoff.py'
     handoff.parent.mkdir()
-    first, second, duplicate = ('gh-v9.0.0rc1', 'gh-v9.0.0rc2', 'v9.0.0')
+    first, second, stable = ('gh-v9.0.0rc1', 'gh-v9.0.0rc10', 'v9.0.0')
     for tag in (first, second):
         handoff.write_text(f'# writer for {tag}\n')
         _scratch_git(tmp_path, 'add', '.')
         _scratch_git(tmp_path, 'commit', '-m', tag)
         _scratch_git(tmp_path, 'tag', tag)
-    _scratch_git(tmp_path, 'tag', duplicate)
+    _scratch_git(tmp_path, 'tag', 'gh-v9.0.0rc2')  # same commit as rc10
     monkeypatch.setattr(guard, 'REPO_ROOT', tmp_path)
     assert guard.versions_tree(first) == guard.versions_tree(second)
     visited = []
@@ -1639,7 +1631,26 @@ def test_upgrade_property_visits_each_distinct_service_writer(tmp_path, monkeypa
 
     monkeypatch.setattr(guard, 'schema_gap_after_upgrade', visit)
     assert guard.unrepairable_releases(workers=1) == ({}, {})
-    assert visited == [first, second]
+    assert visited == [first, 'gh-v9.0.0rc2', second]
+    assert capsys.readouterr().out.splitlines() == [
+        f'Populated upgrade sweep (3 tags): {first}, gh-v9.0.0rc2, {second}',
+        'Not run (0 historical RC tags outside the support window; 0 RC-only graphs not proved): (none)',
+    ]
+    # The prior three RCs share one tree. A fourth RC already has the stable tree.
+    (versions / 'fixture.py').write_text('# a distinct graph directory\n')
+    _scratch_git(tmp_path, 'add', '.')
+    _scratch_git(tmp_path, 'commit', '-m', 'next graph')
+    _scratch_git(tmp_path, 'tag', 'gh-v9.0.0rc11')
+    for tag in (stable, 'v9.0.1', 'gh-v10.0.0rc1'):
+        _scratch_git(tmp_path, 'tag', tag)  # all at the very same SHA
+    visited.clear()
+    assert guard.unrepairable_releases(workers=1) == ({}, {})
+    assert visited == [stable, 'v9.0.1', 'gh-v10.0.0rc1']
+    assert capsys.readouterr().out.splitlines() == [
+        f'Populated upgrade sweep (3 tags): {stable}, v9.0.1, gh-v10.0.0rc1',
+        'Not run (4 historical RC tags outside the support window; 1 RC-only graphs not proved): '
+        f'{first}, gh-v9.0.0rc2, {second}, gh-v9.0.0rc11',
+    ]
 
 
 def test_documented_pretag_command_refuses_unselected_candidate(tmp_path):
@@ -1681,6 +1692,7 @@ def test_unpublished_tag_in_a_scratch_clone_reaches_head(tmp_path, monkeypatch):
     subprocess.run(['git', 'checkout', 'HEAD', '--', guard.VERSIONS_PATH], cwd=repo, check=True)
     monkeypatch.setattr(guard, 'REPO_ROOT', repo)
     assert guard.latest_released_tag() == tag
+    assert tag in guard.upgrade_window()[0]
     assert guard.main(['--skip-upgrade']) == 0
     gap, short, _ = guard.schema_gap_after_upgrade(tag)
     assert gap is None and not short

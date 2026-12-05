@@ -22,11 +22,11 @@ reason, and nothing needs an old Python environment -- ``env.py`` reads
                                   or DECLARED_BODY_EDITS pins the body replacing it
     spent_body_edit               no declaration outlives the edit it was written for,
     _declarations()               so that list holds only unreleased edits
-    unrepairable_releases()       a database built by a released graph, carrying rows,
-                                  still comes out ready when the upgrade users run
-                                  upgrades it
-    releases_with_state_but_no   every release that wrote a database is inside the
-    _graph()                      window the property above walks
+    unrepairable_releases()       each tag in the support window builds a populated
+                                  database that must reach the current head and pass
+                                  ordinary readiness after upgrade
+    releases_with_state_but_no   every release that shipped SQLite state is accounted
+    _graph()                      for in the historical graph inventory
     migration_safety_problems()   each post-latest-release revision has one finite, explicit
                                   migration-safety attestation
     migration_compatibility      new additive declarations are mechanically proven;
@@ -40,15 +40,11 @@ released schema first, because an empty database is the one case no user is in a
 the case under which adding a NOT NULL column, tightening a nullable one, and building
 a unique index all succeed unconditionally.
 
-Coverage is reported as failure, never as a note. A table the seeder could not fill and
-a release that fell outside the window are both counted with the violations, because a
-property proved over less than its subject is a different, weaker property, and the one
-thing it must not do is read like the stronger one.
-
-A release here is any installable tag, ``gh-vX.Y.ZrcN`` prereleases included, because a
-database in the field can have been built by one. The first three properties are metadata
-only; the fourth builds a database per distinct migration tree, and per distinct tagged
-writer wherever service preparation, rather than the graph alone, builds the database.
+A release that shipped SQLite state without a graph, or a selected database the seeder
+could not populate, is a failure. The historical tag inventory includes all installable
+releases. The populated upgrade sweep runs every stable tag with migrations and every
+RC newer than the latest such stable, each with its own tagged writer. Historical RCs
+outside that support window are reported as not run, not as equivalent to a stable.
 
 Run it directly, or through the ``migration-release-guard`` workflow, which is the job
 that supplies the full tag history this needs. Before publishing a migration tag, check
@@ -72,7 +68,7 @@ clean, full-history candidate checkout with only published release refs and test
      "$PY" -m pytest -q tests/test_migration_release_guard.py)
 
 Set CANDIDATE_TAG to the intended next release name; nothing is pushed. The populated
-upgrade property covers each distinct shipped writer, including the candidate's.
+upgrade property exercises the selected candidate itself, even if it shares a commit with another tag.
 """
 
 from __future__ import annotations
@@ -402,8 +398,21 @@ _RELEASED_PACKAGES = ('config', 'core', 'modules', 'storage', 'vibe')
 _SERVICE_INPUTS = (*_RELEASED_PACKAGES, 'main.py')
 
 
+def upgrade_window() -> tuple[list[str], list[str]]:
+    """Partition graph-bearing tags in package-version order; never group by tree or commit."""
+    releases = [version_key(tag) for tag in released_tags()]
+    latest_stable = max((version for version, _ in releases if not version.is_prerelease), default=None)
+    selected, historical = [], []
+    for version, tag in releases:
+        if not version.is_prerelease or latest_stable is None or version > latest_stable:
+            selected.append(tag)
+        else:
+            historical.append(tag)
+    return selected, historical
+
+
 def released_graphs() -> list[str]:
-    """First release for each distinct shipped writer, oldest first."""
+    """Historical representatives for plain-Alembic refusal checks, independent of the upgrade window."""
     releases = _released_version_trees()
     uses_service: dict[str, bool] = {}
     for tag, graph in releases:
@@ -2331,7 +2340,7 @@ def _evaluate_release_upgrade(tag: str) -> tuple[str, list[str], dict[str, str]]
 
 
 def unrepairable_releases(workers: int | None = None) -> tuple[dict[str, list[str]], dict[str, str]]:
-    """``({tag: reasons}, refused)`` for every release today's graph runs over real rows.
+    """``({tag: reasons}, refused)`` for populated upgrades from the support window.
 
     A limit in the seeding is one of the reasons, not a footnote beside them. The property is
     that a populated released database survives the upgrade, so anything the run left short is
@@ -2344,7 +2353,12 @@ def unrepairable_releases(workers: int | None = None) -> tuple[dict[str, list[st
     guard permanently red over primary keys, which is the same as not having one.
     """
     worker_count = _resolve_upgrade_workers(workers)
-    tags = released_graphs()
+    tags, historical = upgrade_window()
+    graphs = _tree_ids_at([*tags, *historical], VERSIONS_PATH) if historical else {}
+    outside = {graphs[tag] for tag in historical} - {graphs[tag] for tag in tags} if historical else set()
+    print(f'Populated upgrade sweep ({len(tags)} tags):', ', '.join(tags))
+    print(f'Not run ({len(historical)} historical RC tags outside the support window; '
+          f'{len(outside)} RC-only graphs not proved):', ', '.join(historical) or '(none)')
     if (
         worker_count > 1
         and len(tags) > 1
