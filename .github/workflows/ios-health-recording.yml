@@ -262,6 +262,7 @@ jobs:
           xcrun simctl install "$SIMULATOR_ID" "$PRODUCTS/AvibeHealthSeedHelper.app"
 
       - name: "Phase A: seed, sign in, and open the instance (not recorded)"
+        id: phase-a
         timeout-minutes: 25
         env:
           TEST_RUNNER_GATE_EMAIL: ${{ secrets.AVIBE_CI_PAIRING_EMAIL }}
@@ -384,6 +385,21 @@ jobs:
           ran_names = " ".join(f"{cls}.{meth}" for cls, meth in started_tests) if started_tests else "none"
           print(f"[health-recording] phase A tests: executed={executed_count} started={ran_names}")
 
+          failure_prefix = re.compile(
+              r"error: -\[AvibeRealGateUITests\.HealthRecordingSetupUITests testRecordingSetup\] : failed - (.*)$"
+          )
+          failure_allow = re.compile(r"^Phase A \([a-z0-9 -]{1,40}\): [A-Za-z0-9 ',.()/;=?-]{1,160}$")
+          failures = []
+          for line in raw_text.splitlines():
+              m = failure_prefix.search(line)
+              if not m:
+                  continue
+              msg = m.group(1).strip()
+              if "@" not in msg and failure_allow.fullmatch(msg) and msg not in failures:
+                  failures.append(msg)
+          for msg in failures[:20]:
+              print(f"[health-recording] failure: {msg}")
+
           ran_ok = (
               started_tests == [expected]
               and passed_tests == [expected]
@@ -408,6 +424,24 @@ jobs:
           fi
 
           exit "$status"
+
+      - name: Print the Health seed helper crash report summary
+        if: ${{ always() && !cancelled() }}
+        run: |
+          set -euo pipefail
+          # A closed summary of the helper's crash report written during this job
+          # (ios/scripts/helper_crash_report.py): charset [A-Za-z0-9_.:+<>$ -], 160 characters,
+          # no paths, no addresses, no raw report text. Nothing is uploaded.
+          now="$(date +%s)"
+          export EVIDENCE_WINDOW_SECONDS="$(( now - ${JOB_START_EPOCH:-$((now - 3600))} + 60 ))"
+          # Taken from the workflow's own revision, not from the App source checkout, so a run
+          # dispatched against an older source_sha still gets it.
+          script="$RUNNER_TEMP/helper_crash_report.py"
+          if git show "$GITHUB_SHA:ios/scripts/helper_crash_report.py" > "$script" 2>/dev/null; then
+            /usr/bin/python3 "$script"
+          else
+            echo "[crash-report] script unavailable"
+          fi
 
       - name: "Phase B: record the Health flow"
         id: recorded-flow
@@ -543,7 +577,23 @@ jobs:
           if status == 0:
               report_path.write_text(json.dumps(report), encoding="utf-8")
 
-          # A whitelist summary: step names, seconds, ok flags, and the failing stage codes.
+          # A whitelist summary: step names, seconds, ok flags, failing stage codes, and our own constant failure lines.
+          failure_prefix = re.compile(
+              r"error: -\[AvibeRealGateUITests\.HealthRecordedFlowUITests testRecordedHealthFlow\] : failed - (.*)$"
+          )
+          failure_allow = re.compile(r"^Phase B \([a-z0-9 -]{1,40}\): [A-Za-z0-9 ',.()/;=?-]{1,160}$")
+          failures = []
+          for line in text.splitlines():
+              m = failure_prefix.search(line)
+              if not m:
+                  continue
+              msg = m.group(1).strip()
+              if "@" not in msg and failure_allow.fullmatch(msg) and msg not in failures:
+                  failures.append(msg)
+          failures = failures[:20]
+          for msg in failures:
+              print(f"[health-recording] failure: {msg}")
+
           steps = []
           for step in report.get("steps", []):
               name = step.get("step")
@@ -556,7 +606,8 @@ jobs:
                   })
           summary = {
               "exitCode": status,
-              "failedStages": sorted(set(re.findall(r"Phase B \(([a-z-]{1,40})\)", text))),
+              "failedStages": sorted(set(re.findall(r"Phase B \(([a-z0-9 -]{1,40})\)", text))),
+              "failures": failures,
               "steps": steps,
           }
           print(json.dumps(summary, sort_keys=True))
@@ -574,6 +625,23 @@ jobs:
           fi
 
           exit "$status"
+
+      - name: Print closed-alphabet host evidence after a failed run
+        if: ${{ always() && !cancelled() && (steps.phase-a.outcome == 'failure' || steps.recorded-flow.outcome == 'failure') }}
+        run: |
+          set -euo pipefail
+          # Runtime version, allowlisted App log templates and Networking crash report names only
+          # (ios/scripts/host_evidence.py); no secret, nothing uploaded, never fails the job.
+          now="$(date +%s)"
+          export EVIDENCE_WINDOW_SECONDS="$(( now - ${JOB_START_EPOCH:-$((now - 3600))} + 60 ))"
+          # Taken from the workflow's own revision, not from the App source checkout, so a run
+          # dispatched against an older source_sha still gets it.
+          script="$RUNNER_TEMP/host_evidence.py"
+          if git show "$GITHUB_SHA:ios/scripts/host_evidence.py" > "$script" 2>/dev/null; then
+            /usr/bin/python3 "$script"
+          else
+            echo "[host-evidence] script unavailable"
+          fi
 
       - name: Verify the recording and plan its masks
         run: |

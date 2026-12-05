@@ -70,7 +70,9 @@ describe('Desktop Bot shortcuts', () => {
     expect(isReservedActionShortcut('voiceInput', chord({ code: 'Digit0' }))).toBe(false);
   });
 
-  it.each([true, false])('reveals after 500ms and clears on release, interruption and focus loss (Apple=%s)', (apple) => {
+  // Protect the user-observable 150ms boundary on both platforms, not just the
+  // eventual visible state: the old 500ms timer must fail this assertion.
+  it.each([true, false])('reveals at 150ms and clears on release, interruption and focus loss (Apple=%s)', (apple) => {
     vi.useFakeTimers();
     const reveal = vi.fn();
     const blocked = vi.fn(() => false);
@@ -79,25 +81,28 @@ describe('Desktop Bot shortcuts', () => {
     const down = (extra = {}) => window.dispatchEvent(new KeyboardEvent('keydown', { ...modifier, ...extra }));
     const up = () => window.dispatchEvent(new KeyboardEvent('keyup', { code: modifier.code }));
     down();
-    vi.advanceTimersByTime(499);
+    vi.advanceTimersByTime(149);
     expect(reveal).not.toHaveBeenCalled();
     vi.advanceTimersByTime(1);
     expect(reveal).toHaveBeenLastCalledWith(true);
     up();
     expect(reveal).toHaveBeenLastCalledWith(false);
-    down();
-    vi.advanceTimersByTime(200);
-    down({ code: 'KeyA' });
-    vi.advanceTimersByTime(500);
-    expect(reveal).toHaveBeenLastCalledWith(false);
-    up();
-    down();
-    window.dispatchEvent(new Event('blur'));
-    vi.advanceTimersByTime(500);
-    expect(reveal).toHaveBeenLastCalledWith(false);
+    // Each interruption cancels both a pending reveal and already-shown badges.
+    for (const elapsed of [149, 150]) {
+      for (const cancel of [up, () => down({ code: 'KeyA' }), () => window.dispatchEvent(new Event('blur'))]) {
+        down();
+        vi.advanceTimersByTime(elapsed);
+        cancel();
+        expect(reveal).toHaveBeenLastCalledWith(false);
+        reveal.mockClear();
+        vi.advanceTimersByTime(150);
+        expect(reveal).not.toHaveBeenCalledWith(true);
+        up();
+      }
+    }
     down();
     blocked.mockReturnValue(true);
-    vi.advanceTimersByTime(500);
+    vi.advanceTimersByTime(150);
     expect(reveal).toHaveBeenLastCalledWith(false);
     unbind();
     reveal.mockClear();

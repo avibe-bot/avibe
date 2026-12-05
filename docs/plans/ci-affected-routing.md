@@ -76,8 +76,9 @@ physically separated workflows: `.github/workflows/ios-gate.yml` (RC-only,
 proving the checked-in Slice A RC candidate set — currently 284 IDs with pinned
 `rc_set_sha256` — required by release, TestFlight, and direct-transport gates
 alongside non-iOS `master-full-backstop`) and `.github/workflows/ios-optional-pr.yml`
-(manual iOS-lead PR checks that never certify RCs). Scheduled `Nightly browser regression`
-(`.github/workflows/model-hub-ui-regression.yml`, `37 19 * * *` UTC) runs hosted
+(manual iOS-lead PR checks that never certify RCs). `Nightly browser regression`
+(`.github/workflows/model-hub-ui-regression.yml`, `workflow_dispatch`-only with
+optional `nightly_slot` Beijing `YYYY-MM-DD` input; no GitHub `schedule` cron) runs hosted
 Linux browser suites only, serialized across three stages with at most 2 concurrent
 Linux runners. See [iOS method gate](ios-method-gate.md). Desktop remains required
 on affected PRs.

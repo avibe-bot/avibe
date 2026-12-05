@@ -14,6 +14,7 @@ from storage import device_catalog, device_health_registry as registry, mobile_s
 from storage.db import get_cached_sqlite_engine
 from storage.mobile_store import MobileStore, mobile_store_path
 from storage.models import remote_access_authorizations, remote_device_sessions
+from tests.fixtures.device_serving_origin import serving_paired_origin
 from tests.test_device_health_cleanup import code_for, pair_health_install, phone, swept
 from tests.test_instance_device_registry import ORIGIN, client, install, listing, login, mock_device_access, sign_out  # noqa: F401
 from tests.test_mobile_health import upload_payload
@@ -130,36 +131,38 @@ def test_current_instance_user_can_erase_but_gains_no_other_device_rights(instal
     published = []
     monkeypatch.setattr(device_health_transaction, 'changed', lambda: published.append(True))
     swept(store)
-    monkeypatch.setattr(mobile_health, 'live_owner', forbidden)  # The list never asks who owns the instance.
-    grants = grant_rows()
-    data = listing(browser)
-    assert calls == [] and grant_rows() == grants
-    assert data['health_history'] is owner
-    rows = data['mine'] + data['others'] + data['unattributed']
-    assert any(f['kind'] == 'health' for r in rows for f in r['functions']) is owner
-    assert not data['unlinked_health']
-    if role != 'owner':
-        assert all(r['account']['subject'] == subject for r in rows) and rows
-        assert not data['others'] and not data['unattributed'] and 'unbind' not in data
-        assert sign_out(browser, target + '/health/revoke').status_code == 403
-    response = clear(browser)  # Even the owner's POST does not ask who owns it.
-    assert response.status_code == 200 and response.get_json() == {'ok': True, 'purged': True}
-    assert response.headers['Cache-Control'] == 'no-store' and published == [True]
-    assert counts(store) == (0, 0, 0, 0, 0, 1)
-    assert calls == [{'sub': subject, 'email': subject + '@test.invalid'}]  # the clear's own proof
+    with serving_paired_origin(monkeypatch, install):
+        monkeypatch.setattr(mobile_health, 'live_owner', forbidden)  # The list never asks who owns the instance.
+        grants = grant_rows()
+        data = listing(browser)
+        assert calls == [] and grant_rows() == grants
+        assert data['health_history'] is owner
+        rows = data['mine'] + data['others'] + data['unattributed']
+        assert any(f['kind'] == 'health' for r in rows for f in r['functions']) is owner
+        assert not data['unlinked_health']
+        if role != 'owner':
+            assert all(r['account']['subject'] == subject for r in rows) and rows
+            assert not data['others'] and not data['unattributed'] and 'unbind' not in data
+            assert sign_out(browser, target + '/health/revoke').status_code == 403
+        response = clear(browser)  # Even the owner's POST does not ask who owns it.
+        assert response.status_code == 200 and response.get_json() == {'ok': True, 'purged': True}
+        assert response.headers['Cache-Control'] == 'no-store' and published == [True]
+        assert counts(store) == (0, 0, 0, 0, 0, 1)
+        assert calls == [{'sub': subject, 'email': subject + '@test.invalid'}]  # the clear's own proof
 
 
 def test_targeted_revoke_keeps_history_and_old_owner_is_not_an_erasure_fence(install, monkeypatch, moved_clear_seed):
     store, cookie, target = moved_clear_seed()
     swept(store)  # Establish the original owner before asking for targeted withdrawal.
-    owner = client(cookie)
-    assert sign_out(owner, target + '/health/revoke').status_code == 200
-    assert counts(store)[0] == 0 and counts(store)[1] > 0
-    assert listing(owner)['health_history'] is True
-    successor = client(login(install, 'successor', 'member'))
-    mock_device_access(monkeypatch, {'successor': ('member', 'email')})
-    assert clear(successor).status_code == 200
-    assert listing(successor)['health_history'] is False
+    with serving_paired_origin(monkeypatch, install):
+        owner = client(cookie)
+        assert sign_out(owner, target + '/health/revoke').status_code == 200
+        assert counts(store)[0] == 0 and counts(store)[1] > 0
+        assert listing(owner)['health_history'] is True
+        successor = client(login(install, 'successor', 'member'))
+        mock_device_access(monkeypatch, {'successor': ('member', 'email')})
+        assert clear(successor).status_code == 200
+        assert listing(successor)['health_history'] is False
 
 
 def test_absent_store_reports_false_and_is_not_created(install, monkeypatch, tmp_path):
@@ -169,6 +172,7 @@ def test_absent_store_reports_false_and_is_not_created(install, monkeypatch, tmp
     assert not mobile_store_path().exists()
     with started_pair(monkeypatch, install, test_root=tmp_path) as source:
         assert source.private is None and source.existing_store() is None
+    with serving_paired_origin(monkeypatch, install):
         assert listing(browser)['health_history'] is False
         assert clear(browser).get_json() == {'ok': True, 'purged': True}
         assert source.existing_store() is None
@@ -180,20 +184,21 @@ def test_loopback_remains_usable_offline(install, monkeypatch, moved_clear_seed,
     from vibe import permissions
 
     store, _, _ = moved_clear_seed()
-    monkeypatch.setattr(remote_access, '_device_json_request', forbidden)
-    def offline(*_):
-        raise permissions.PermissionsError('offline')
-    monkeypatch.setattr(permissions, 'get_current_permissions', offline)
-    if observed:
-        remember_owner(install)
-    browser = ui_server.app.test_client()
-    assert counts(store)[1] > 0
-    grants = grant_rows()
-    assert listing(browser, LOCAL_ORIGIN)['health_history'] is observed
-    assert grant_rows() == grants
-    assert clear(browser, LOCAL_ORIGIN).status_code == 200
-    assert listing(browser, LOCAL_ORIGIN)['health_history'] is False
-    assert counts(store) == (0, 0, 0, 0, 0, 1)
+    with serving_paired_origin(monkeypatch, install):
+        monkeypatch.setattr(remote_access, '_device_json_request', forbidden)
+        def offline(*_):
+            raise permissions.PermissionsError('offline')
+        monkeypatch.setattr(permissions, 'get_current_permissions', offline)
+        if observed:
+            remember_owner(install)
+        browser = ui_server.app.test_client()
+        assert counts(store)[1] > 0
+        grants = grant_rows()
+        assert listing(browser, LOCAL_ORIGIN)['health_history'] is observed
+        assert grant_rows() == grants
+        assert clear(browser, LOCAL_ORIGIN).status_code == 200
+        assert listing(browser, LOCAL_ORIGIN)['health_history'] is False
+        assert counts(store) == (0, 0, 0, 0, 0, 1)
 
 
 @pytest.mark.parametrize('read', ['/api/devices', '/api/devices/activity'])
@@ -206,25 +211,26 @@ def test_a_devices_read_asks_the_issuer_nothing_and_writes_no_grant(install, mon
     store, cookie, _ = moved_clear_seed()
     swept(store)
     remember_owner(install)
-    browser = {'owner': lambda: client(cookie), 'member': lambda: client(login(install, 'member', 'member')),
-               'this-computer': ui_server.app.test_client}[who]()
-    origin = LOCAL_ORIGIN if who == 'this-computer' else ORIGIN
-    grants, asked = grant_rows(), issuer_calls(monkeypatch)
+    with serving_paired_origin(monkeypatch, install):
+        browser = {'owner': lambda: client(cookie), 'member': lambda: client(login(install, 'member', 'member')),
+                   'this-computer': ui_server.app.test_client}[who]()
+        origin = LOCAL_ORIGIN if who == 'this-computer' else ORIGIN
+        grants, asked = grant_rows(), issuer_calls(monkeypatch)
 
-    response = browser.get(read, base_url=origin)
-    assert response.status_code == 200, response.get_json()
-    assert asked == [] and grant_rows() == grants
-    if read == '/api/devices':
-        data = response.get_json()
-        rows = data['mine'] + data['others'] + data['unattributed']
-        assert data['health_history'] is (who != 'member')
-        # The owner still sees the Health link on the phone it belongs to; nobody else does.
-        assert any(f['kind'] == 'health' for r in rows for f in r['functions']) is (who != 'member')
-        if who == 'member':
-            clear_access = mock_device_access(monkeypatch, {'member': ('member', 'email')})
-            assert clear(browser).status_code == 200
-            assert clear_access == [{'sub': 'member', 'email': 'member@test.invalid'}]
-            assert counts(store) == (0, 0, 0, 0, 0, 1)
+        response = browser.get(read, base_url=origin)
+        assert response.status_code == 200, response.get_json()
+        assert asked == [] and grant_rows() == grants
+        if read == '/api/devices':
+            data = response.get_json()
+            rows = data['mine'] + data['others'] + data['unattributed']
+            assert data['health_history'] is (who != 'member')
+            # The owner still sees the Health link on the phone it belongs to; nobody else does.
+            assert any(f['kind'] == 'health' for r in rows for f in r['functions']) is (who != 'member')
+            if who == 'member':
+                clear_access = mock_device_access(monkeypatch, {'member': ('member', 'email')})
+                assert clear(browser).status_code == 200
+                assert clear_access == [{'sub': 'member', 'email': 'member@test.invalid'}]
+                assert counts(store) == (0, 0, 0, 0, 0, 1)
 
 
 @pytest.mark.parametrize('told', ['a moment ago', 'ten minutes ago', 'never'])
@@ -548,11 +554,12 @@ def test_registry_writer_is_excluded_during_revoke_but_not_cloud_or_notification
     def notify():
         begin_signout()
         ordering.append('unlocked notification')
-    monkeypatch.setattr(remote_access, '_device_json_request', issuer)
-    monkeypatch.setattr(MobileStore, 'revoke_locked', revoke)
-    monkeypatch.setattr(device_health_transaction, 'changed', notify)
-    assert clear(client(cookie)).status_code == 200
-    assert ordering == ['unlocked proof', 'guarded revoke', 'unlocked notification'] and not counts(store)[1]
+    with serving_paired_origin(monkeypatch, install):
+        monkeypatch.setattr(remote_access, '_device_json_request', issuer)
+        monkeypatch.setattr(MobileStore, 'revoke_locked', revoke)
+        monkeypatch.setattr(device_health_transaction, 'changed', notify)
+        assert clear(client(cookie)).status_code == 200
+        assert ordering == ['unlocked proof', 'guarded revoke', 'unlocked notification'] and not counts(store)[1]
 
 
 @pytest.mark.parametrize('via', ['loopback', 'remote-member'])

@@ -2382,8 +2382,13 @@ def _stop_process(pid_path):
 
 def _render_status():
     from vibe import runtime
+    from core import device_channel_release
+    from vibe.device_storage_state import current_state
 
-    return runtime.render_status()
+    payload = json.loads(runtime.render_status())
+    if device_channel_release.SHIPS_V1:
+        payload['device_storage'] = current_state().localized('en')
+    return json.dumps(payload)
 
 
 def _default_timezone_name() -> str:
@@ -16122,12 +16127,6 @@ def cmd_start(
     # the service and then waits for it to take the lock, and a Ctrl-C in that
     # wait left a live, reserved service that no rollback had been asked about.
     try:
-        from vibe import device_cutover_handoff
-        # Decide before spawn: the service may already be holding the registry
-        # writer by the time start_service returns. This never authorizes a stop.
-        # Keep the lazy import and preflight check outside the startup budget so
-        # startup_deadline begins immediately before start_service.
-        order_ui = device_cutover_handoff.pending_file_move_before_ui()
         service_kwargs = {
             "wait_for_ready": False,
             "start_info": service_start,
@@ -16142,11 +16141,6 @@ def cmd_start(
         service_pid = runtime.start_service(**service_kwargs)
         started_service_pid = service_start.pid or service_pid
         service_reused = service_start.reused
-        if order_ui and not service_reused:
-            remaining = None if startup_deadline is None else max(0.0, startup_deadline - time.monotonic())
-            ready_pid = device_cutover_handoff.service_ready_before_ui(service_pid, timeout=remaining)
-            runtime.claim_ready_service(ready_pid, started_pid=service_pid)
-            service_pid = ready_pid
         if not service_reused:
             from vibe.restart_supervisor import OUTSIDE_DESKTOP_SESSION_WARNING, outside_desktop_session
 
@@ -16297,28 +16291,12 @@ def cmd_start(
         # leaves evidence; either way the start has failed. Under a desktop
         # Runtime id only the processes this start created are stopped, so one
         # another Runtime started meanwhile is left running.
-        handoff_refusal = None
         refused_service_pid = service_start.pid or started_service_pid
-        if (
-            device_channel_release.SHIPS_V1
-            and (launch := service_start.launch) is not None
-            and launch.pid == refused_service_pid
-            and not startup_committed
-            and isinstance(exc, RuntimeError)
-            and not isinstance(exc, (runtime.DesktopRuntimeClaimRefused, runtime.ServiceAlreadyRunningError))
-        ):
-            try:
-                from vibe.device_start_messages import refused_start_result
-
-                handoff_refusal = refused_start_result(pid=launch.pid, writer_start=launch.writer_start, since=launch.since)
-            except Exception:
-                logger.debug("Could not inspect device startup refusal", exc_info=True)
-                handoff_refusal = None
         if not startup_committed:
             runtime.roll_back_start(service_start, ui_start)
         failure = (
             runtime.service_start_failure(since=invoked_at)
-            if not startup_committed and (desktop_receipt or handoff_refusal is not None)
+            if not startup_committed and desktop_receipt
             else None
         )
         if (
@@ -16337,15 +16315,6 @@ def cmd_start(
                 elif failure is not None:
                     # Older hosts get a reason they understand.
                     emit_receipt("failed", failure["receipt_reason"])
-                elif handoff_refusal is not None and desktop_receipt_version >= 2:
-                    emit_receipt(
-                        "failed",
-                        handoff_refusal.reason,
-                        schema_version=2,
-                        pid=handoff_refusal.pid,
-                        label=handoff_refusal.label,
-                        path=handoff_refusal.path,
-                    )
                 elif isinstance(exc, RuntimeError):
                     emit_receipt("failed", "runtime_not_ready")
                 else:
@@ -16372,10 +16341,6 @@ def cmd_start(
             return 1
         if not startup_committed and failure and failure.get("startup_refusal"):
             print(failure["detail"], file=sys.stderr)
-            return 1
-        if handoff_refusal is not None and failure is None:
-            runtime.write_status("error", handoff_refusal.message, refused_service_pid, ui_start.pid)
-            print(handoff_refusal.message, file=sys.stderr)
             return 1
         raise
     if service_ready and not desktop_receipt:
@@ -16686,21 +16651,36 @@ def cmd_stop(*, expect_runtime_id: str | None = None):
     return 0
 
 
-def cmd_status():
-    from core import device_channel_release
-    from vibe.upgrade import blocked_upgrade_for_cli
+def _present_status_device_storage(payload: dict) -> dict:
+    """Show non-ready device storage as a local status message; omit it when ready."""
+    storage = payload.get("device_storage")
+    if not isinstance(storage, dict):
+        return payload
+    shown = {key: value for key, value in payload.items() if key != "device_storage"}
+    state = storage.get("state")
+    message = storage.get("next")
+    if state in {"waiting", "unusable"} and isinstance(message, str) and message.strip():
+        shown["device_storage"] = {"state": state, "message": message.strip()}
+    return shown
 
-    payload = json.loads(_render_status())
+
+def cmd_status():
+    from core.update_checker import UpdateState
+    from vibe.upgrade import blocked_upgrade_for_cli, last_package_space_check, package_space_detail
+
+    payload = _present_status_device_storage(json.loads(_render_status()))
+    payload.update(last_package_space_check())
+    status = UpdateState.load().package_status(__version__)
+    if status["state"] != "ok":
+        payload["auto_update_status"] = status
+        if status["reason"] == "insufficient_free_space" and status.get("path") and all(
+            isinstance(status.get(k), int) for k in ("required_bytes", "available_bytes")
+        ):
+            status["message"] = package_space_detail(status["required_bytes"], status["available_bytes"], status["path"])
+            if status.get("cache_hint_eligible") is True:
+                status["hint"] = i18n_t("storage.update.cliCacheHint", "en")
     if blocked := blocked_upgrade_for_cli(__version__):
         payload["upgrade_result"] = blocked
-    if device_channel_release.SHIPS_V1:
-        from vibe.device_cutover_handoff import local_status
-        from vibe.device_start_messages import format_handoff_message
-
-        if (handoff := local_status()) is not None:
-            if (message := format_handoff_message(handoff)) is not None:
-                handoff = {**handoff, "message": message}
-            payload['device_upgrade'] = handoff
     _print_cli_payload("service_status", **payload)
     return 0
 
@@ -18597,7 +18577,7 @@ def _report_desktop_update_check(*, json_output: bool) -> int:
 
 def cmd_check_update(args=None):
     """Check for available updates."""
-    from vibe.upgrade import is_desktop_managed_runtime
+    from vibe.upgrade import is_desktop_managed_runtime, self_update_block
 
     if is_desktop_managed_runtime():
         return _report_desktop_update_check(json_output=getattr(args, "json", False))
@@ -18612,6 +18592,8 @@ def cmd_check_update(args=None):
                 )
             )
             return 1
+        if info["has_update"] and (block := self_update_block(language="en")):
+            info = {**info, "self_update_block": block}
         _print_cli_payload("update_check", **info, desktop_managed=False)
         return 0
     print(f"Current version: {__version__}")
@@ -18625,7 +18607,10 @@ def cmd_check_update(args=None):
 
     if info["has_update"]:
         print(f"\033[32mNew version available: {info['latest']}\033[0m")
-        print(f"\nRun '\033[1mvibe upgrade\033[0m' to update.")
+        if block := self_update_block(language="en"):
+            print(f"\n{block['message']}")
+        else:
+            print(f"\nRun '\033[1mvibe upgrade\033[0m' to update.")
     else:
         print("\033[32mYou are using the latest version.\033[0m")
 
@@ -18655,6 +18640,8 @@ def cmd_upgrade():
     from vibe.restart_supervisor import schedule_restart
     from vibe.upgrade import (
         UPGRADE_INSTALL_TIMEOUT_SECONDS,
+        UpgradeSpaceError,
+        package_space_detail,
         _candidate_python,
         activate_upgrade_candidate,
         activation_block_reason,
@@ -18671,6 +18658,7 @@ def cmd_upgrade():
         record_install_blocked_locked,
         record_install_locked,
         restart_is_pending,
+        self_update_block,
         should_skip_show_runtime_prepare,
         upgrade_download_help,
         verify_upgrade_candidate,
@@ -18680,10 +18668,8 @@ def cmd_upgrade():
     if is_desktop_managed_runtime():
         print("This Runtime is managed by the Avibe desktop app. Update the app to update Avibe.")
         return 0
-    from vibe.device_update_hold import format_cli_hold_message, update_hold
-
-    if (hold := update_hold()) is not None:
-        _emit_upgrade_advisory(format_cli_hold_message(hold))
+    if block := self_update_block(language="en"):
+        _emit_upgrade_advisory(block["message"])
         return 2
     if blocked := blocked_upgrade_for_cli(__version__):
         if blocked.get("startup_refusal"):
@@ -18743,10 +18729,7 @@ def cmd_upgrade():
             if plan.activation is not None and activation_block_reason(plan.activation) == "superseded":
                 print("\033[31mUpdate was superseded by another activation; retry the update.\033[0m")
                 return 1
-            if (hold := update_hold()) is not None:
-                _emit_upgrade_advisory(format_cli_hold_message(hold))
-                return 2
-            record_install_locked(info.get("latest"))
+            plan = record_install_locked(info.get("latest"), plan, safe_cwd)
             result = execute_upgrade_plan(
                 plan,
                 run=subprocess.run,
@@ -18756,11 +18739,13 @@ def cmd_upgrade():
                 timeout=UPGRADE_INSTALL_TIMEOUT_SECONDS,
             )
             if result.returncode == 0 and plan.activation is not None:
+                verified_for_deferred_launch = False
                 try:
                     if os.name == "nt" and launcher_is_current_process(plan.activation.launcher):
                         candidate_result = verify_upgrade_candidate(plan.activation)
                         if not candidate_result.ok:
                             raise RuntimeError(candidate_result.detail)
+                        verified_for_deferred_launch = True
                         deferred_process = defer_upgrade_activation(
                             plan.activation,
                             parent_pid=os.getpid(),
@@ -18779,6 +18764,10 @@ def cmd_upgrade():
                         activation_committed = True
                 except Exception as exc:  # noqa: BLE001
                     activation_committed = activation_committed or plan.activation.committed
+                    if not activation_committed and verified_for_deferred_launch:
+                        # The candidate passed verification. Let the ordinary upgrade failure
+                        # path discard it and report the helper launch error.
+                        raise
                     if not activation_committed:
                         discard_atomic_uv_install_generation(plan.activation.candidate_launcher)
                         print(f"\033[31mUpdate candidate failed integrity verification: {exc}\033[0m")
@@ -18853,6 +18842,11 @@ def cmd_upgrade():
             print(f"\033[31mUpdate failed:\033[0m\n{result.stderr}")
             print(upgrade_download_help(plan.method))
             return 1
+    except UpgradeSpaceError as exc:
+        print(package_space_detail(exc.required_bytes, exc.available_bytes, exc.path))
+        if exc.cache_hint_eligible:
+            print(i18n_t("storage.update.cliCacheHint", "en"))
+        return 1
     except Exception as e:
         if plan.activation is not None:
             activation_committed = activation_committed or plan.activation.committed

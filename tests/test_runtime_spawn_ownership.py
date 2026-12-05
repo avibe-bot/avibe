@@ -25,6 +25,30 @@ from vibe import runtime
 MARKER = "avibe-spawn-ownership-probe"
 
 
+@pytest.mark.parametrize('foreign', [False, True])
+@pytest.mark.parametrize('name', ['python.exe', 'pythonw.exe'])
+def test_owned_venv_python_uses_real_image_and_keeps_selected_generation(monkeypatch, tmp_path, foreign, name):
+    python = tmp_path / 'venv' / 'Scripts' / name
+    python.parent.mkdir(parents=True)
+    python.touch()
+    base = tmp_path / '基础 Python' / name
+    base.parent.mkdir()
+    base.touch()
+    (python.parent.parent / 'pyvenv.cfg').write_text(f'home = {base.parent}\n', encoding='utf-8')
+    monkeypatch.setattr(runtime, 'sys', SimpleNamespace(platform='win32', executable=str(tmp_path / 'other' if foreign else python), _base_executable=str(base)))
+    env = {'AVIBE_HOME': 'isolated'}
+    argv = [str(python), '-c', 'pass']
+    assert runtime._owned_python_options(argv, env) == {'executable': str(base), 'env': {**env, '__PYVENV_LAUNCHER__': str(python)}}
+    assert argv[0] == str(python) and env == {'AVIBE_HOME': 'isolated'}
+    assert runtime._owned_python_options([str(base), '-c', 'pass'], env) == {'env': env}
+    base.unlink()
+    with pytest.raises(OSError):
+        runtime._owned_python_options(argv, env)
+    base.mkdir()
+    with pytest.raises(OSError):
+        runtime._owned_python_options(argv, env)
+
+
 def test_background_spawn_and_all_its_helpers_are_windowless_without_desktop_markers(monkeypatch, tmp_path):
     """The owning spawn boundary applies its policy to the entire child tree."""
     monkeypatch.setattr(process_isolation, "os", SimpleNamespace(name="nt", environ={}))
@@ -32,19 +56,28 @@ def test_background_spawn_and_all_its_helpers_are_windowless_without_desktop_mar
     monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
     monkeypatch.setattr(runtime.paths, "get_runtime_dir", lambda: tmp_path / "runtime")
     monkeypatch.setattr(runtime, "get_working_dir", lambda: tmp_path)
+    python = tmp_path / 'tool' / 'Scripts' / 'python.exe'
+    base = tmp_path / 'machine' / 'python.exe'
+    for path in (python, base):
+        path.parent.mkdir(parents=True)
+        path.touch()
+    (python.parent.parent / 'pyvenv.cfg').write_text(f'home = {base.parent}\n', encoding='utf-8')
+    monkeypatch.setattr(runtime, 'sys', SimpleNamespace(platform='win32', executable=str(python), _base_executable=str(base)))
     spawned = []
 
     def popen(args, **kwargs):
         child = SimpleNamespace(stdin=io.BytesIO())
-        spawned.append((child, kwargs))
+        spawned.append((child, args, kwargs))
         return child
 
     monkeypatch.setattr(runtime.subprocess, "Popen", popen)
-    child = runtime._spawn_owned_process(["fixture-runtime"], "stdout.log", "stderr.log", {})
+    child = runtime._spawn_owned_process([str(python), '-m', 'fixture'], "stdout.log", "stderr.log", {})
 
-    assert len(spawned) > 1, "exercise both the owned child and its helpers"
+    assert len(spawned) == 3, 'two log sinks and the owned worker'
     assert child is spawned[-1][0]
-    for _, kwargs in spawned:
+    for _, argv, kwargs in spawned:
+        assert argv[0] == kwargs['env']['__PYVENV_LAUNCHER__'] == str(python)
+        assert kwargs['executable'] == str(base)
         assert kwargs["creationflags"] & subprocess.CREATE_NO_WINDOW
         assert kwargs["creationflags"] & subprocess.CREATE_NEW_PROCESS_GROUP
 

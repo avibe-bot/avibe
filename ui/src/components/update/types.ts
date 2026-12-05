@@ -41,6 +41,24 @@ export type UpdateInstallInProgress = {
   started_at: string;
 };
 
+export type SelfUpdateBlock = {
+  code: string;
+  message: string;
+};
+
+export type AutoUpdateStatusState = 'ok' | 'retrying' | 'blocked_by_free_space' | 'paused';
+
+export type AutoUpdateStatus = {
+  state: AutoUpdateStatusState;
+  target_version?: string;
+  count?: number;
+  reason?: string;
+  next_attempt_at?: number | null;
+  required_bytes?: number | null;
+  available_bytes?: number | null;
+  path?: string | null;
+  cache_hint_eligible?: boolean;
+};
 export type UpgradeOutcomeState =
   | 'installed_restart_pending'
   | 'installed_restart_blocked'
@@ -75,6 +93,10 @@ export type UpdateSnapshot = {
   install?: UpdateInstallInProgress | null;
   /** Optional standalone upgrade outcome from `/api/version` or `/api/upgrade`. Absent from older servers. */
   upgrade_result?: UpgradeOutcome | null;
+  /** Why this installation cannot update itself in place (for example, Windows pip install). Absent when allowed. */
+  self_update_block?: SelfUpdateBlock | null;
+  /** Standalone unattended automatic-update status from `core/update_checker.py` (`UpdateState.package_status`). */
+  auto_update_status?: AutoUpdateStatus | null;
   remote_install_allowed?: boolean;
   remote_request?: DesktopRemoteUpdateRequest | null;
   build?: {

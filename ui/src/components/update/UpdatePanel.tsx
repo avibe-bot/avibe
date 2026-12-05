@@ -9,7 +9,7 @@
 // separately, so the panel has a section for each (`UpdateSubjectsPanel`): the
 // instance under its own name, then this computer's desktop app. No version is
 // shown without saying whose it is. ui/design: update/instance-and-app
-import { useState, type ReactNode } from 'react';
+import { Fragment, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AlertCircle, ArrowUpCircle, Check, ChevronDown, Download, ExternalLink, Info, RefreshCw, TriangleAlert, WifiOff, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
@@ -57,7 +57,11 @@ const TONE_CLASS: Record<Tone, string> = {
   neutral: 'border-edge bg-muted/30 text-muted shadow-elevation-0',
 };
 
+<<<<<<< HEAD
 type Copy = { tone: Tone; title: string; detail?: string; spin?: boolean; offer?: boolean };
+=======
+type Copy = { tone: Tone; title: string; detail?: string; mono?: string; spin?: boolean; offer?: boolean; plain?: boolean };
+>>>>>>> origin/master
 
 /** One of the two things a two-section panel updates, and the other one's name. */
 type Named = { kind: 'instance' | 'app'; name: string; other: string };
@@ -84,6 +88,9 @@ function useStatusCopy(status: UpdatePanelStatus | null, subject: UpdateSubject,
           : named ? t('update.status.availableAppDetail', { name: named.other })
             : subject === 'runtime' ? undefined : t('update.status.availableDetail'),
       };
+    case 'auto-update-paused':
+      // ui/design: update/panel/auto-update-paused
+      return { tone: 'neutral', title: t('update.status.autoUpdatePaused'), plain: true };
     case 'not-checked':
       return { tone: 'neutral', title: t('update.status.notChecked') };
     case 'unknown':
@@ -112,6 +119,9 @@ function useStatusCopy(status: UpdatePanelStatus | null, subject: UpdateSubject,
       return { tone: 'info', spin: true, title: t(host ? 'update.status.restartingHost' : 'update.status.restarting') };
     case 'restart-blocked':
       return { tone: 'warning', title: t('update.status.restartBlocked') };
+    case 'self-update-blocked':
+      // ui/design: update/panel/windows-pip-self-update
+      return { tone: 'neutral', title: status.message, plain: true };
     case 'verifying':
       return { tone: 'info', spin: true, title: t('update.status.verifying') };
     case 'updated':
@@ -168,8 +178,13 @@ function Offered({ model }: { model: UpdatePanelModel }) {
   const { t } = useTranslation();
   const offered = model.latest;
   if (!offered) return null;
+  const labelKey = model.latestIsStable
+    ? 'update.row.latestStable'
+    : model.latestIsBlocked
+      ? 'update.row.latest'
+      : 'update.row.offered';
   return (
-    <Row label={t(model.latestIsStable ? 'update.row.latestStable' : 'update.row.offered')}>
+    <Row label={t(labelKey)}>
       {isPrereleaseVersion(offered) && (
         <span className={badgeVariants({ variant: 'info' })}>{t('dashboard.prereleaseBadge')}</span>
       )}
@@ -198,10 +213,44 @@ function CheckedAt({ model }: { model: UpdatePanelModel }) {
   );
 }
 
+const ASCII_URL_SPLIT = /(https?:\/\/[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]+)/g;
+const TRAILING_URL_PUNCTUATION = /[.,;)]+$/;
+
 function StatusNote({ status, copy }: { status: UpdatePanelStatus | null; copy: Copy | null }) {
+  const renderPlainText = (text: string): ReactNode => text.split(ASCII_URL_SPLIT).map((part, index) => {
+    if (index % 2 === 0) return part;
+    const trailingMatch = TRAILING_URL_PUNCTUATION.exec(part);
+    const candidate = trailingMatch ? part.slice(0, -trailingMatch[0].length) : part;
+    const trailing = trailingMatch ? trailingMatch[0] : '';
+    let trusted = false;
+    try {
+      trusted = new URL(candidate).origin === 'https://avibe.bot';
+    } catch {
+      // Invalid URL stays plain text.
+    }
+    if (!trusted) return part;
+    return (
+      <Fragment key={`${index}-${candidate}`}>
+        <a
+          href={candidate}
+          target="_blank"
+          rel="noreferrer"
+          className="inline-block max-w-full break-all font-medium text-foreground underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          {candidate}
+        </a>
+        {trailing}
+      </Fragment>
+    );
+  });
+
   return (
     <>
+<<<<<<< HEAD
       {copy && <div role={status?.kind === 'check-failed' || status?.kind === 'update-failed' || status?.kind === 'restart-blocked' ? 'alert' : 'status'} className={cn('flex items-start gap-2 rounded-md border px-3 py-2 text-sm', TONE_CLASS[copy.tone])}>
+=======
+      {copy && <div role={status?.kind === 'check-failed' || status?.kind === 'update-failed' || status?.kind === 'restart-blocked' || status?.kind === 'cutover-hold' ? 'alert' : 'status'} className={cn('flex items-start gap-2 rounded-md border px-3 py-2 text-sm', TONE_CLASS[copy.tone], status?.kind === 'auto-update-paused' && '[[data-theme="light"]_&]:border-border [[data-theme="light"]_&]:bg-wash [[data-theme="light"]_&]:shadow-none [@media(prefers-color-scheme:light)]:[:root:not([data-theme="dark"])_&]:border-border [@media(prefers-color-scheme:light)]:[:root:not([data-theme="dark"])_&]:bg-wash [@media(prefers-color-scheme:light)]:[:root:not([data-theme="dark"])_&]:shadow-none')}>
+>>>>>>> origin/master
         {copy.spin ? <RefreshCw size={16} className="mt-0.5 shrink-0 animate-spin" />
           : copy.offer ? <ArrowUpCircle size={16} className="mt-0.5 shrink-0" />
           : copy.tone === 'success' ? <Check size={16} className="mt-0.5 shrink-0" />
@@ -209,7 +258,9 @@ function StatusNote({ status, copy }: { status: UpdatePanelStatus | null; copy: 
               : copy.tone === 'neutral' ? <Info size={16} className="mt-0.5 shrink-0" />
                 : <AlertCircle size={16} className="mt-0.5 shrink-0" />}
         <div className="min-w-0 space-y-0.5">
-          <p className="font-medium">{copy.title}</p>
+          <p className={copy.plain ? 'select-text break-words font-normal leading-5 text-foreground' : 'font-medium'}>
+            {copy.plain ? renderPlainText(copy.title) : copy.title}
+          </p>
           {copy.detail && <p className="text-xs opacity-90">{copy.detail}</p>}
         </div>
       </div>}
@@ -290,6 +341,14 @@ function Header({ title, check, checking, checkLabel, close }: {
   );
 }
 
+function effectiveStatus(model: UpdatePanelModel | null): UpdatePanelStatus | null {
+  const status = model?.status ?? null;
+  if (status?.kind === 'auto-update-paused' && model?.autoUpdate?.enabled === false) {
+    return { kind: 'available', version: status.version };
+  }
+  return status;
+}
+
 export function UpdatePanel({ model, actions, extra, title }: {
   model: UpdatePanelModel;
   actions: UpdatePanelActions;
@@ -298,7 +357,8 @@ export function UpdatePanel({ model, actions, extra, title }: {
   title?: string;
 }) {
   const { t } = useTranslation();
-  const { status, subject } = model;
+  const { subject } = model;
+  const status = effectiveStatus(model);
   const copy = useStatusCopy(status, subject);
   // A desktop app too old to take these from here gets one line; its container offers only what it accepts.
   const legacy = Boolean(model.legacyHost);
@@ -311,7 +371,7 @@ export function UpdatePanel({ model, actions, extra, title }: {
     ? actions.restart
       ? { label: t('common.restart'), run: actions.restart.run, disabled: actions.restart.disabled, icon: <RefreshCw /> }
       : null
-    : status?.kind === 'available' && actions.update
+    : (status?.kind === 'available' || status?.kind === 'auto-update-paused') && actions.update
       ? { label: t('update.action.update'), run: actions.update.run, disabled: actions.update.disabled, icon: <Download /> }
     : status?.kind === 'update-failed' && status.retry && actions.update
       ? { label: t('update.action.retry'), run: actions.update.run, disabled: actions.update.disabled, icon: <RefreshCw /> }
@@ -394,7 +454,7 @@ function SubjectSection({ named, section, first }: { named: Named; section: Upda
   const [open, setOpen] = useState(false);
   const { model, actions } = section;
   const check = actions.check;
-  const status = model?.status ?? null;
+  const status = effectiveStatus(model);
   const copy = useStatusCopy(status, model?.subject ?? 'runtime', named);
   // Two buttons in one panel each say what they update.
   const updateLabel = named.kind === 'instance' ? t('update.action.updateNamed', { name: named.name }) : t('update.action.updateApp');
@@ -402,7 +462,7 @@ function SubjectSection({ named, section, first }: { named: Named; section: Upda
     ? actions.restart
       ? { label: t('common.restart'), run: actions.restart.run, disabled: actions.restart.disabled, icon: <RefreshCw /> }
       : null
-    : status?.kind === 'available' && actions.update
+    : (status?.kind === 'available' || status?.kind === 'auto-update-paused') && actions.update
       ? { label: updateLabel, run: actions.update.run, disabled: actions.update.disabled, icon: <Download /> }
     : status?.kind === 'update-failed' && status.retry && actions.update
       ? { label: t('update.action.retry'), run: actions.update.run, disabled: actions.update.disabled, icon: <RefreshCw /> }

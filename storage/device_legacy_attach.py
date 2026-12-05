@@ -36,7 +36,28 @@ def _record(reg, key, value, now):
     require(_get(reg, key) == value)
 
 
-def stage_paired_start():
+def _stage_signature(reg, source, proof):
+    """Bind completed carry-over to its proof, destination and main receipts."""
+    import os
+    if proof is None or os.name == 'nt':
+        return None  # Never reuse a witness without a trustworthy change clock.
+    dest = source.private or source.main.parent / 'mobile' / 'device-v1.sqlite3'
+    files = []
+    for suffix in ('', '-wal', '-journal'):
+        try:
+            st = dest.with_name(dest.name + suffix).lstat()
+        except FileNotFoundError:
+            files.append(None)
+        else:
+            files.append([st.st_dev, st.st_ino, st.st_mode, st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns])
+    digest = hashlib.sha256()
+    for key, value in reg.exec_driver_sql("SELECT key,value_json FROM state_meta WHERE key GLOB 'device.legacy.schedule.v1:*' "
+                                          "OR key='device_channel_queue_incarnation_v1' ORDER BY key"):
+        digest.update(json.dumps([key, value], separators=(',', ':')).encode())
+    return [source.cut, proof, files, digest.hexdigest()]
+
+
+def stage_paired_start(*, proof=None):
     """Replay durable schedule dispositions and notice debt before controller startup."""
     import time
     from storage import device_legacy_notice
@@ -47,11 +68,20 @@ def stage_paired_start():
     with engine.connect() as reg:
         reg.exec_driver_sql('BEGIN')
         source = open_paired_source(reg)
+        key = 'device.legacy.stage-complete.v1'
+        signature = _stage_signature(reg, source, proof)
+        if signature is not None and _get(reg, key) == signature:
+            return
     prepare(source, engine, int(time.time()))
     # Staging records debt only. Delivery and receipt reconciliation can retry
     # independently, and must never start the released callback producer.
-    if device_legacy_notice.stage(source):
-        device_legacy_notice.request_retry(source)
+    device_legacy_notice.stage(source)
+    if signature is not None:
+        with engine.begin() as reg:
+            reg.exec_driver_sql('BEGIN IMMEDIATE')
+            signature = _stage_signature(reg, source, proof)
+            reg.exec_driver_sql('INSERT OR REPLACE INTO state_meta(key,value_json,updated_at) VALUES(?,?,CURRENT_TIMESTAMP)',
+                                (key, json.dumps(signature, separators=(',', ':'))))
 
 
 def prepare(source: SealedSource, engine, now):

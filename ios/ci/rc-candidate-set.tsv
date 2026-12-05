@@ -128,24 +128,31 @@ AvibeTests	DirectConnectListenerTests	testTheOwnershipCheckIsAnsweredWithEverySl
 AvibeTests	DirectConnectListenerTests	testTheRequestHeadIsAcceptedOnlyWhenCompleteAndWithinItsLimit	RETAIN_NOT_AUTOMATIC	0.0	Parser unit: completeness and limit.
 AvibeTests	DirectConnectListenerTests	testUncommittedWorkEndsWhenTheListenerLeavesServingAndCommittedRelaysStay	RETAIN_NOT_AUTOMATIC	0.2	Uncommitted work ends, relays stay; functional.
 AvibeTests	DirectConnectListenerTests	testWorkAdmittedBeforeAFailureIsNotPlannedAfterIt	RETAIN_NOT_AUTOMATIC	0.1	No plan after failure; functional.
+AvibeTests	DirectPathAppTests	testAClaimedAlarmIsConfirmedNativelyAndSettledOverItsLink	BOUNDARY_CONFIRMED	7.8	device link main flow: an alarm the instance asks for is created only after the person confirms it, and is settled over the current link
 AvibeTests	DirectPathAppTests	testAColdStartOpensTheLastInstanceBeforeTheAccountIsChecked	MAIN_PATH	63.2	read
 AvibeTests	DirectPathAppTests	testAColdStartPastTheConfirmationsLifetimeAsksAvibeBotBeforeOpening	BOUNDARY_CONFIRMED	37.7	session lifetime: asks before opening
+AvibeTests	DirectPathAppTests	testAFailedOpenNeverLocksTheUserOutAndRetryTriesEveryWayIn	BOUNDARY_CONFIRMED	7.0	never locked out of an instance by a connection choice: a failed open under direct-only goes back to automatic and opens again, and each Retry on the failure screen tries another way in (the listener, then WebKit's own path)
+AvibeTests	DirectPathAppTests	testALapseDuringAClaimedConfirmationSettlesNothing	BOUNDARY_CONFIRMED	23.6	account fence: while the account owes a second factor, link use is suspended: a confirmation creates and settles nothing, and the same claim is asked again after sign-in
 AvibeTests	DirectPathAppTests	testANewSignInDuringTheOpenReturnsToTheList	BOUNDARY_CONFIRMED	10.6	sign-in during open
 AvibeTests	DirectPathAppTests	testASignOutDuringTheOpenReturnsToTheList	BOUNDARY_CONFIRMED	10.1	sign-out during open
 AvibeTests	DirectPathAppTests	testActualAccountAndSheetSignoutFinishWhileScheduleWriteFails	BOUNDARY_CONFIRMED	49.9	sign-out completes (50 s)
 AvibeTests	DirectPathAppTests	testAnAccountChangeDuringTheOpenReturnsToTheList	BOUNDARY_CONFIRMED	12.2	account change during open
 AvibeTests	DirectPathAppTests	testAnAccountsCachedPagesGoWithASignOut	BOUNDARY_CONFIRMED	10.4	data does not cross sign-out
 AvibeTests	DirectPathAppTests	testAnAddressTheAccountNoLongerListsLosesWhatTheAppKeptForIt	BOUNDARY_CONFIRMED	12.4	cross-instance data
+AvibeTests	DirectPathAppTests	testAnAlarmSetOverOneLinkIsCancelledOverTheNext	BOUNDARY_CONFIRMED	7.9	account fence: the alarm ledger belongs to the account, so a re-link (new bearer and epoch) can still cancel it, over the new link only
 AvibeTests	DirectPathAppTests	testAnAppAlivePastTheConfirmationsLifetimeClosesItsPageAndAsksFirst	BOUNDARY_CONFIRMED	51.6	session lifetime: asks before opening
 AvibeTests	DirectPathAppTests	testColdStartRestoresLastInstanceWithNotificationsOn	MAIN_PATH	14.4	read
 AvibeTests	DirectPathAppTests	testCompletedDeletionWithFailedReadbackAndDetachCannotAuthorizeCachedAccount	BOUNDARY_CONFIRMED	24.0	deleted account cannot authorise cache
 AvibeTests	DirectPathAppTests	testCrossOperationCommitFailureCannotSwallowCapturedOrBridgeCancelControl	BOUNDARY_CONFIRMED	11.3	nothing scheduled twice / cancel control
 AvibeTests	DirectPathAppTests	testDetachReopenRequiresRealAuthenticationAcrossEveryRestartOutcome	BOUNDARY_CONFIRMED	127.9	sign-in really requires authentication (128 s: fix the test, do not move it)
+AvibeTests	DirectPathAppTests	testLogoutDuringClaimedCreateDetachesThenCleansUpLateOSSuccessLocally	BOUNDARY_CONFIRMED	11.0	sign-out fence: a sign-out during a create detaches its record, and the late OS success is cancelled locally and answered stale_context
+AvibeTests	DirectPathAppTests	testNativeCleanupRetriesOnLaunchForegroundAndBridgeClaims	BOUNDARY_CONFIRMED	6.4	sign-out/withdraw fence: cleanup of a removed alarm is retried at launch, foreground and bridge claim, and never removes a retained alarm
 AvibeTests	DirectPathAppTests	testPendingScheduleRetryUsesOperationIntentInsteadOfRequestID	BOUNDARY_CONFIRMED	5.9	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	DirectPathAppTests	testPrimaryNavigationAwayRevokesPendingScheduleAuthority	BOUNDARY_CONFIRMED	8.3	native authority revoked on navigation
 AvibeTests	DirectPathAppTests	testProvisionalNavigationRevokesScheduleAuthorityBeforeURLChanges	BOUNDARY_CONFIRMED	6.6	native authority revoked on navigation
 AvibeTests	DirectPathAppTests	testSameOriginPopupCannotUsePrimaryRuntimeScheduleAuthority	BOUNDARY_CONFIRMED	3.1	page cannot use native functions it was not granted
 AvibeTests	DirectPathAppTests	testSameOriginReturnDoesNotReviveARequestRevokedAtProvisionalStart	BOUNDARY_CONFIRMED	65.1	revoked request stays revoked (65 s)
+AvibeTests	DirectPathAppTests	testWithTheChannelOnTheOldBridgeNeedsAVerifiedLegacyDocument	BOUNDARY_CONFIRMED	12.6	device-link admission: with the channel on, the old bridge refuses a marked binding and a document that was never verified
 AvibeTests	DirectRendezvousFetcherTests	testAPageCannotAnswerInTheInstancesPlaceOrMoveTheRequest	RETAIN_NOT_AUTOMATIC	3.0	Page script (including a Show Page on the instance origin) cannot forge the dial instructions. A forged offer would steer the direct transport to a page-chosen endpoint, but it would still carry only TLS for the instance name, which WebKit validates; no session or credential is exposed. Defence in depth; reconsider if the owner counts page-steered native dialling as a native function not granted.
 AvibeTests	DirectRendezvousFetcherTests	testAServiceWorkerThatControlsTheDocumentAtAnyMomentIsRefused	RETAIN_NOT_AUTOMATIC	1.3	Same forgery guard against a service worker, with a stand-in worker (none can exist today, next test). Same reasoning: no credential loss.
 AvibeTests	DirectRendezvousFetcherTests	testNothingIsAskedBeforeTheInstancesDocumentAndItsCookieAreThere	RETAIN_NOT_AUTOMATIC	1.2	Readiness ordering (no document, no CSRF cookie -> pageNotReady). Functional.
@@ -247,6 +254,7 @@ AvibeTests	MobileAuthTransportIntegrationTests	testProviderStartAndExchangesPost
 AvibeTests	MobileAuthTransportIntegrationTests	testReadinessRejectsCrossOriginRedirect	BOUNDARY_CONFIRMED	1.1	Loss: a redirected readiness load would leave the hidden auth WebView on another origin, where the sign-in scripts (email, OTP, password) would then run and post. Guards MobileAuthTransport navigation policy sameOrigin (Avibe/MobileAuthTransport.swift:841-877).
 AvibeTests	MobileAuthTransportIntegrationTests	testSecondFactorIsReadAndPassedInsideTheAccountStore	RETAIN_NOT_AUTOMATIC	5.8	2FA wire on the real transport (TOTP, recovery, passkey JSON, proved cookie in the same store). Server enforces the second factor; the client cannot make a signed-in snapshot without the session read, so no bypass. Visible when signing in with 2FA.
 AvibeTests	MobileAuthTransportIntegrationTests	testTheTransportsWebViewIsNoOtherDocumentOfAnInstance	RETAIN_NOT_AUTOMATIC	0.0	Functional direction only: the hidden auth WebView must not count as another instance document, else direct hand-overs are refused (fallback to public; slower). No boundary asserted.
+AvibeTests	MobileAuthTransportIntegrationTests	testVerifyOTPReportsAccountCreatedOnlyWhenUserTimestampsIndicateANewAccount	RETAIN_NOT_AUTOMATIC	6.0	OTP verify accountCreated timestamp window on real transport. Functional hint for empty-list copy; no credential or session boundary.
 AvibeTests	MobileOnboardingTests	testABackgroundSweepRemovesNothingOnceANewerTransitionRecordsARetainedView	BOUNDARY_CONFIRMED	3.5	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testAFailedSessionCheckKeepsTheAccountItsDataAndPush	BOUNDARY_CONFIRMED	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testALateCleanupKeepsTheNewerAccountsPushRecord	BOUNDARY_CONFIRMED	0.1	sign-in / account / store-removal boundary
@@ -279,6 +287,7 @@ AvibeTests	MobileOnboardingTests	testAuthenticatedAccountWaitsWhenScheduleOwnerC
 AvibeTests	MobileOnboardingTests	testAvibePagesStayOnTheControlPlaneAndOnlyDeletionFinishesAtDone	BOUNDARY_CONFIRMED	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testBridgeRequestDescriptionsNameParametersWithoutValues	BOUNDARY_CONFIRMED	0.1	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	MobileOnboardingTests	testBundledOriginAndResourcePathStayClosed	BOUNDARY_CONFIRMED	0.0	Opus read: boundary (see opus-classification-read.md (A))
+AvibeTests	MobileOnboardingTests	testBundledPageReceivesNewAccountHintAfterEmailCodeSignIn	RETAIN_NOT_AUTOMATIC	2.5	Bundled bridge relays new_account hint for email-code sign-in. Functional empty-state hint; coordinator generation lifecycle held by BOUNDARY_CONFIRMED coordinator test.
 AvibeTests	MobileOnboardingTests	testBundledPageSendsACompletedAuthenticatorCodeThroughTheBridge	MAIN_PATH	2.7	read
 AvibeTests	MobileOnboardingTests	testBundledPageSignsInWithThePasswordThroughTheBridge	MAIN_PATH	3.1	read
 AvibeTests	MobileOnboardingTests	testColdLaunchSecondFactorKeepsTheSelectionForTheSameAccount	BOUNDARY_CONFIRMED	0.1	sign-in / account / store-removal boundary
@@ -287,6 +296,7 @@ AvibeTests	MobileOnboardingTests	testColdStartDifferentAccountDetachesThePersist
 AvibeTests	MobileOnboardingTests	testColdStartStaleSelectionUsesAuthenticatedAccountOwnerFence	BOUNDARY_CONFIRMED	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testDetachFailureStillCompletesLogoutAfterImmediateRevocation	BOUNDARY_CONFIRMED	0.1	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	MobileOnboardingTests	testEachAccountPushRevokeNamesItsReason	BOUNDARY_CONFIRMED	0.1	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testEmailCodeSignInSetsNewAccountHintOnlyForNewAccountsAndRetiresOnTransitions	BOUNDARY_CONFIRMED	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testEnableNotificationsAfterSignOutAndSignInInSameSessionSucceeds	BOUNDARY_CONFIRMED	0.9	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testExplicitLogoutDetachesEvenWithoutSnapshotOrSelection	BOUNDARY_CONFIRMED	0.0	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	MobileOnboardingTests	testExternalURLAllowlistAddsOnlyTheAccountSecurityAndDownloadPages	BOUNDARY_CONFIRMED	0.2	sign-in / account / store-removal boundary
@@ -396,12 +406,14 @@ AvibeTests	NativePushCoordinatorTests	testUnsubscribeRetriesThePersistedConcrete
 AvibeTests	NativePushCoordinatorTests	testUnsubscribeRetryingAPendingRevokeKeepsItsReason	RETAIN_NOT_AUTOMATIC	0.0	Reason bookkeeping on unsubscribe retry.
 AvibeTests	NativePushCoordinatorTests	testUnsubscribeScopesTheRecordToAccountAndInstanceOrigin	BOUNDARY_CONFIRMED	0.0	Turning notifications off on one instance revokes only that instance/account's registration, not another account's or instance's.
 AvibeTests	NavigationPolicyTests	testADepartedAddressIsRemovedOnlyAfterTwoAnswersADayApart	BOUNDARY_CONFIRMED	0.1	main path / document-trust boundary
+AvibeTests	NavigationPolicyTests	testALiveDocumentCountsOnlyOnPositiveEvidence	BOUNDARY_CONFIRMED	19.4	device-link admission: a document is live only on positive evidence (200 for a Workbench URL, no redirect, no service worker)
 AvibeTests	NavigationPolicyTests	testAccountCoversTheRuntimeUntilASwitchOrLogoutReleasesIt	BOUNDARY_CONFIRMED	31.2	main path / document-trust boundary
 AvibeTests	NavigationPolicyTests	testAuthenticationOriginsStayInWebViewWithoutBroadSubdomainMatching	BOUNDARY_CONFIRMED	0.0	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	NavigationPolicyTests	testColdLaunchPushTapWaitsForAccountBootstrap	MAIN_PATH	5.9	read
 AvibeTests	NavigationPolicyTests	testConfiguredOriginRequiresHTTPSAndCanonicalizesToOrigin	BOUNDARY_CONFIRMED	0.0	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	NavigationPolicyTests	testNativeBridgeIsDiscoverableOnlyInTheInstanceMainFrame	BOUNDARY_CONFIRMED	3.7	main path / document-trust boundary
 AvibeTests	NavigationPolicyTests	testNativeBridgePolicyRequiresTheInstanceMainFrame	BOUNDARY_CONFIRMED	0.0	Opus read: boundary (see opus-classification-read.md (A))
+AvibeTests	NavigationPolicyTests	testOnlyALiveOrPositivelyMatchedDocumentCountsAsLive	BOUNDARY_CONFIRMED	14.7	device-link admission: only a live commit, or a cached page the instance served again with the same bytes, counts as live
 AvibeTests	NavigationPolicyTests	testOnlyTheDepartedAddressesStorageIsRemoved	BOUNDARY_CONFIRMED	14.3	main path / document-trust boundary
 AvibeTests	NotificationCenterQueueTests	testAValueWaitsForEveryEarlierCall	RETAIN_NOT_AUTOMATIC	0.1	Functional check that NotificationCenterQueue.value runs off the main thread after earlier queued calls.
 AvibeTests	NotificationCenterQueueTests	testTheTestHostStartsNothingLive	BOUNDARY_CONFIRMED	0.0	Opus review: only check that the shipped App starts App Lock/Health sync at launch (AvibeApp.swift:31-33,117); regression = App Lock user opens unlocked

@@ -49,8 +49,8 @@ Require **both**:
    preserving prior-attempt failure history; historical schema-v1 `#4817` proofs
    remain strictly checked under exact-attempt v1 rules), and
    independently recomputing `rc_set_sha256` from GitHub's
-   `ios/ci/rc-candidate-set.tsv` at exact `source_sha` (284 exact IDs under
-   Slice A, plus any dormant methods restored when
+   `ios/ci/rc-candidate-set.tsv` at exact `source_sha` (314 exact IDs, including
+   the 18 `shipsV1` dormant methods now in the set, plus any dormant methods restored when
    `DeviceChannelRelease.shipsV1` or `TurnActivityCoordinator.shipsLockScreenProgress`
    turns on, all ending `Passed` with zero skips, duplicates, or missing
    methods). On RC tags (`gh-vX.Y.ZrcN`) and TestFlight builds, any candidate

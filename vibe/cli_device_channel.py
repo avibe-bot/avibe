@@ -1250,9 +1250,20 @@ def present_devices(body: dict) -> dict:
             if text:
                 texts.append(text)
         devices.append({**device, "next": " ".join(texts)} if texts else device)
-    shown = {key: value for key, value in body.items() if key != "restart_to_link"}
+    shown = {key: value for key, value in body.items() if key not in {"restart_to_link", "device_storage"}}
     shown["devices"] = devices
-    if body.get("restart_to_link"):
+    storage = body.get("device_storage")
+    storage_next = (
+        storage.get("next").strip()
+        if isinstance(storage, dict)
+        and storage.get("state") in {"waiting", "unusable"}
+        and isinstance(storage.get("next"), str)
+        and storage.get("next").strip()
+        else None
+    )
+    if storage_next:
+        shown["next"] = storage_next
+    elif body.get("restart_to_link"):
         shown["next"] = RESTART_TO_LINK_NEXT
     elif not any(device.get("kind") == "iphone" for device in devices):
         shown["next"] = NO_PHONE_NEXT

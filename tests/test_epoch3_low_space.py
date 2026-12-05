@@ -185,10 +185,10 @@ def released_3210_home(tmp_path, monkeypatch, request):
 
 
 @pytest.mark.parametrize('released_3210_home', ['v3.2.9', 'v3.2.10'], indirect=True)
-def test_low_space_released_home_defers_at_declared_parent(released_3210_home, monkeypatch, request):
+def test_low_space_released_home_reaches_cut_after_required_parent_backup(released_3210_home, monkeypatch, request):
     import main
     from storage.device_migration_target import device_boundary
-    from vibe import device_cutover_handoff as handoff, runtime
+    from vibe import runtime
 
     path = released_3210_home
     boundary = device_boundary(ScriptDirectory.from_config(migrations.alembic_config(path)))
@@ -233,23 +233,22 @@ def test_low_space_released_home_defers_at_declared_parent(released_3210_home, m
     monkeypatch.setattr(migrations, 'create_sqlite_migration_backup', lambda *a, **k: pytest.fail('unexpected snapshot'))
     runtime.acquire_service_instance_lock()
     try:
-        handoff.PreCutDeferred('installer_busy').before_preparation()
         assert main.prepare_sqlite_state(SimpleNamespace(platform='avibe')).db_path == path
     finally:
         runtime.release_service_instance_lock()
     with closing(sqlite3.connect(path)) as db:
-        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(boundary.down_revision,)]
-        assert migrations.read_compatibility_epoch(db) == 3
+        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(boundary.revision,)]
+        assert migrations.read_compatibility_epoch(db) == 4
+        assert json.loads(db.execute("SELECT value_json FROM state_meta WHERE key='device.storage.cut.v1'").fetchone()[0])['phase'] == 'uninspected'
     assert not list((path.parent / 'mobile').glob('baseline-*'))
 
 
-def test_copy_required_guarded_cut_refuses_low_space(released_3210_home, tmp_path, monkeypatch):
-    """Inherited single-break fixture; the shipping revision still needs switched-head proof."""
-    import os
+def test_copy_required_ordinary_upgrade_refuses_low_space(released_3210_home, monkeypatch):
+    """A required pre-cut copy still gates ordinary DDL, including a live WAL."""
     import subprocess
     import sys
-    from tests.fixtures.device_handoff_graph import cut_graph
-    from vibe import device_cutover_handoff as handoff, runtime
+    from storage.device_migration_target import device_boundary
+    from vibe import runtime
 
     path = released_3210_home
     # A read-only WAL probe may create empty sidecars. Instead of ignoring a
@@ -267,14 +266,14 @@ os._exit(0)
     assert Path(str(path) + '-wal').stat().st_size > 32
     before = protected_bytes(path)
     capacity(monkeypatch, 1)
-    monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
     monkeypatch.setattr(migrations.command, 'upgrade', lambda *a, **k: pytest.fail('low space admitted DDL'))
-    with cut_graph(tmp_path / 'cut') as revision:
-        try:
-            with pytest.raises(migration_space.InsufficientMigrationSpaceError), handoff.storage_start():
-                migrations.run_migrations(path, revision=revision)
-        finally:
-            runtime.release_service_instance_lock()
+    boundary = device_boundary(ScriptDirectory.from_config(migrations.alembic_config(path)))
+    runtime.acquire_service_instance_lock()
+    try:
+        with runtime.service_database_preparation(), pytest.raises(migration_space.InsufficientMigrationSpaceError):
+            migrations.run_migrations(path, revision=boundary.down_revision)
+    finally:
+        runtime.release_service_instance_lock()
     assert protected_bytes(path) == before
     assert not list((path.parent / 'mobile').glob('baseline-*'))
 

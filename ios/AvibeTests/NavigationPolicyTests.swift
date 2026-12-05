@@ -5238,11 +5238,107 @@ extension NavigationPolicyTests {
         }
     }
 
+    /// The way to a live document (#4510): the start and every redirect's
+    /// target on the instance's own origin or avibe.bot's sign-in, one hop
+    /// per redirect plus the start. The first open after a fresh sign-in
+    /// comes through the instance's sign-in handshake and counts; a sign-in
+    /// provider, any other site (another instance on avibe.bot included),
+    /// the instance's other address or plain http, or a way not fully seen
+    /// does not.
+    func testANavigationCountsTowardALiveDocumentOnlyThroughTheInstanceAndItsSignIn() throws {
+        let policy = NavigationPolicy(instanceOrigins: [instance])
+        func url(_ string: String) throws -> URL { try XCTUnwrap(URL(string: string)) }
+        let home = try url("https://alice-app.avibe.bot/")
+        let login = try url("https://alice-app.avibe.bot/auth/login?next=%2F")
+        let callback = try url("https://alice-app.avibe.bot/auth/callback?code=c&state=s")
+        let authorize = try url("https://avibe.bot/oauth/authorize?client_id=alice")
+        let consent = try url("https://avibe.bot/oauth/consent?id=1")
+        let rows: [(name: String, hops: [URL]?, redirects: Int, live: Bool)] = [
+            ("no redirect", [home], 0, true),
+            ("redirected within the instance", [login, home], 1, true),
+            ("the sign-in handshake", [login, authorize, consent, callback, home], 4, true),
+            ("avibe.bot's auth domains", [login, try url("https://auth.avibe.bot/auth/v1/callback"), callback, home], 3, true),
+            ("through a sign-in provider", [login, authorize, try url("https://accounts.google.com/o/oauth2/auth"), callback, home], 4, false),
+            ("through another site", [login, try url("https://example.com/r"), home], 2, false),
+            ("through another instance on avibe.bot", [login, try url("https://evil.avibe.bot/"), home], 2, false),
+            ("through the instance over http", [try url("http://alice-app.avibe.bot/"), home], 1, false),
+            ("through a browser page", [try url("about:blank"), home], 1, false),
+            ("the instance's previous address", [try url("https://alice-old.avibe.bot/auth/login"), home], 1, false),
+            ("a hop missing", [login, home], 2, false),
+            ("a hop too many", [login, callback, home], 1, false),
+            ("the way not known", nil, 0, false),
+        ]
+        for row in rows {
+            XCTAssertEqual(
+                WebViewController.isTrustedNavigationPath(row.hops, redirects: row.redirects, of: instance, policy: policy),
+                row.live, row.name
+            )
+        }
+    }
+
+    /// The first open after a fresh sign-in, end to end: the instance sends
+    /// the WebView to avibe.bot's sign-in, which sends it back to the
+    /// instance's callback, which redirects to the Workbench. That document
+    /// is live (#4510: the link is made at this open).
+    @MainActor
+    func testTheDocumentAfterTheSignInHandshakeIsLive() async throws {
+        let page = "<!doctype html><title>workbench</title>"
+        // avibe.bot's authorize: straight back to the instance's callback.
+        let account = try LocalHTTPServer { request in
+            guard request.path == "/oauth/authorize",
+                  let back = request.queryItems.first(where: { $0.name == "redirect_uri" })?.value
+            else {
+                return .status(404)
+            }
+            return LocalHTTPResponse(status: 302, headers: [("Location", back + "?code=c&state=s")], body: Data())
+        }
+        let accountURL = try await account.start()
+        defer { account.stop() }
+        let accountOrigin = try XCTUnwrap(WebOrigin(url: accountURL, requiresHTTPS: false))
+        let server = try LocalHTTPServer { request in
+            switch request.path {
+            case "/auth/login":
+                let back = request.headers["host"].map { "http://\($0)/auth/callback" } ?? ""
+                var authorize = URLComponents(url: accountURL, resolvingAgainstBaseURL: false)
+                authorize?.path = "/oauth/authorize"
+                authorize?.queryItems = [URLQueryItem(name: "redirect_uri", value: back)]
+                return LocalHTTPResponse(
+                    status: 302, headers: [("Location", authorize?.url?.absoluteString ?? "/")], body: Data()
+                )
+            case "/auth/callback": return LocalHTTPResponse(status: 302, headers: [("Location", "/")], body: Data())
+            case "/": return .html(page, headers: [("X-Avibe-Workbench", "1")])
+            default: return .status(404)
+            }
+        }
+        let baseURL = try await server.start()
+        defer { server.stop() }
+        let origin = try XCTUnwrap(WebOrigin(url: baseURL, requiresHTTPS: false))
+        var events: [RuntimeNavigationEvent] = []
+        let controller = WebViewController(
+            instanceOrigin: origin,
+            websiteDataStore: .nonPersistent(),
+            navigationPolicy: NavigationPolicy(instanceOrigins: [origin], authenticationOrigins: [accountOrigin]),
+            runtimeNavigationChanged: { events.append($0) },
+            startURL: { origin.url.appendingPathComponent("auth/login") },
+            didStartLoading: {},
+            didFinishLoading: {},
+            didFailLoading: {}
+        )
+        let window = host(controller)
+        defer { window.isHidden = true }
+        try await waitUntil { events.contains { $0.stage == .finished || $0.stage == .failed } }
+        XCTAssertEqual(account.requests.served().map(\.path), ["/oauth/authorize"])
+        XCTAssertEqual(
+            server.requests.served().map(\.path).filter { $0 != "/favicon.ico" }, ["/auth/login", "/auth/callback", "/"]
+        )
+        try await waitUntil { controller.hasLivePrimaryDocument }
+    }
+
     /// A live document counts for the device link only on positive evidence
-    /// (#4510): a main-frame 200 for a Workbench URL of the instance, no
-    /// redirect, and no service worker controlling it. A wrong status, a
-    /// redirect, a Show page, an unreachable instance or a worker's answer
-    /// each leave it not live.
+    /// (#4510): a main-frame 200 for a Workbench URL of the instance, reached
+    /// through the instance (or its sign-in) alone, and no service worker
+    /// controlling it. A wrong status, a Show page, an unreachable instance
+    /// or a worker's answer each leave it not live.
     @MainActor
     func testALiveDocumentCountsOnlyOnPositiveEvidence() async throws {
         let page = "<!doctype html><title>workbench</title>"
@@ -5258,7 +5354,7 @@ extension NavigationPolicyTests {
             ("200 without the Workbench mark", "/notice", false),
             ("404", "/missing", false),
             ("500", "/broken", false),
-            ("redirected", "/moved", false),
+            ("redirected within the instance", "/moved", true),
             ("a Show page", "/show/ses1/", false),
             ("unreachable", "/", false),
             ("answered by a service worker", "/", false),

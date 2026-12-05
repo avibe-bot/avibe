@@ -88,7 +88,7 @@ enum DownloadDisposition: Equatable {
 }
 
 struct NavigationPolicy {
-    private static let productionAuthenticationOrigins: Set<WebOrigin> = [
+    static let productionAuthenticationOrigins: Set<WebOrigin> = [
         WebOrigin.parseConfigured("https://avibe.bot"),
         WebOrigin.parseConfigured("https://mctppyrqmrjotgkrwdse.supabase.co"),
         // Supabase custom domain for the same project. It serves Auth on our

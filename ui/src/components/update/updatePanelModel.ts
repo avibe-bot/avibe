@@ -4,7 +4,7 @@
 // this one model, so the same computer reads the same on every surface.
 import type { DesktopUpdateState } from '../../lib/desktopShell';
 import type { UpdateSnapshot as VersionInfo, UpgradeOutcome } from './types';
-import { isPrereleaseVersion, normalizeVersion, releasePrecedes, remoteRequestSettled } from './versions';
+import { activeSelfUpdateBlock, isPrereleaseVersion, normalizeVersion, releasePrecedes, remoteRequestSettled } from './versions';
 
 export { remoteRequestSettled };
 
@@ -19,6 +19,7 @@ export type UpdatePanelStatus =
   | { kind: 'checking' }
   | { kind: 'current'; awaitingStable?: boolean }
   | { kind: 'available'; version: string }
+  | { kind: 'auto-update-paused'; version: string }
   | { kind: 'not-checked' }
   /** A desktop-managed host whose desktop app has published no result: the only time the neutral line is true. */
   | { kind: 'unknown' }
@@ -32,6 +33,7 @@ export type UpdatePanelStatus =
   | { kind: 'installing' }
   | { kind: 'restarting' }
   | { kind: 'restart-blocked' }
+  | { kind: 'self-update-blocked'; code: string; message: string }
   | { kind: 'verifying' }
   | { kind: 'updated'; version: string | null; restarting?: boolean }
   | { kind: 'update-failed'; reason?: UpdateFailure; retry?: boolean };
@@ -42,6 +44,8 @@ export type UpdatePanelModel = {
   /** The newer version this computer can install, or the latest stable while running a newer pre-release. */
   latest: string | null;
   latestIsStable?: boolean;
+  /** The newer version cannot be installed in place (`status.kind === 'self-update-blocked'`). */
+  latestIsBlocked?: boolean;
   prereleases: { enabled: boolean } | null;
   autoUpdate?: { enabled: boolean } | null;
   /** A desktop-managed host whose desktop app is too old to take a check or a setting from here. */
@@ -271,6 +275,22 @@ export function modelFromRuntime(info: VersionInfo, {
   const outcome = serverOutcome?.state === 'installed_and_running'
     ? serverOutcome
     : (localBlockedSuperseded ? null : localOutcome) ?? serverOutcome;
+  const activeBlock = activeSelfUpdateBlock(info);
+  // The self-update block replaces the Update button when an offer is on screen; up-to-date and
+  // failed-check states keep their ordinary status instead of showing the block note.
+  const blockStatus: UpdatePanelStatus | null = activeBlock && info.has_update && latest
+    ? { kind: 'self-update-blocked', code: activeBlock.code, message: activeBlock.message }
+    : null;
+  const autoUpdateStatus = info.auto_update_status;
+  const autoUpdateEnabled = autoUpdate ?? info.auto_update;
+  const autoUpdatePaused = Boolean(
+    autoUpdateEnabled === true
+    && info.has_update
+    && latest
+    && autoUpdateStatus?.state === 'paused'
+    && (!autoUpdateStatus.target_version?.trim()
+      || normalizeVersion(autoUpdateStatus.target_version) === latest),
+  );
   const status: UpdatePanelStatus = restarting
     ? outcome?.state === 'installed_restart_blocked'
       ? { kind: 'restarting' }
@@ -278,20 +298,23 @@ export function modelFromRuntime(info: VersionInfo, {
     : installing ? { kind: 'installing' }
       : reported?.phase === 'restarting' ? { kind: 'updated', version: reportedTarget, restarting: true }
       : reported ? { kind: 'installing' }
+      : blockStatus && !checking ? blockStatus
       : outcome?.state === 'installed_restart_blocked' ? { kind: 'restart-blocked' }
       : outcome?.state === 'install_failed' || (activeResult && !activeResult.ok) ? { kind: 'update-failed', reason: 'install', retry: true }
         : activeResult?.ok ? { kind: 'updated', version: activeResult.target ? normalizeVersion(activeResult.target) : null }
           : checking ? { kind: 'checking' }
-            : info.has_update && latest ? { kind: 'available', version: latest }
-              : info.error ? { kind: 'check-failed' }
-                : { kind: 'current', awaitingStable: stable };
+            : autoUpdatePaused && latest ? { kind: 'auto-update-paused', version: latest }
+              : info.has_update && latest ? { kind: 'available', version: latest }
+                : info.error ? { kind: 'check-failed' }
+                  : { kind: 'current', awaitingStable: stable };
   return {
     subject: 'runtime',
     current: info.current,
     latest: status.kind !== 'updated' && (info.has_update || stable) ? latest : null,
     latestIsStable: stable,
+    latestIsBlocked: status.kind === 'self-update-blocked',
     prereleases: prereleases === null ? null : { enabled: prereleases },
-    autoUpdate: autoUpdate === null ? null : { enabled: autoUpdate },
+    autoUpdate: activeBlock || autoUpdate === null ? null : { enabled: autoUpdate },
     checkedAt,
     status,
   };

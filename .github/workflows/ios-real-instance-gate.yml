@@ -257,6 +257,7 @@ jobs:
           xcrun simctl install "$SIMULATOR_ID" "$PRODUCTS/AvibeHealthSeedHelper.app"
 
       - name: Run RealInstanceGateUITests
+        id: run-gate
         timeout-minutes: 35
         env:
           TEST_RUNNER_GATE_EMAIL: ${{ secrets.AVIBE_CI_PAIRING_EMAIL }}
@@ -421,10 +422,15 @@ jobs:
                   sys.stdout.write("\n")
 
           # Copy ONLY explicit, non-failure, native-sheet/helper/summary
-          # attachments; omit runtime-page screenshots, sign-in/instance-list
-          # screens, automatic XCTest failure screenshots, and `.xcresult`.
+          # attachments, plus the two screen-evidence shots (03-after-open,
+          # 04-timeout) the test itself takes only on the consent page or a
+          # message-free workbench; omit other runtime-page screenshots,
+          # sign-in/instance-list screens, automatic XCTest failure
+          # screenshots, and `.xcresult`.
           allowed_prefixes = (
               "01-health-seed",
+              "03-after-open",
+              "04-timeout",
               "05-health-consent",
               "06-health-sheet",
               "real-instance-gate-summary",
@@ -460,6 +466,39 @@ jobs:
           PY
 
           exit "$status"
+
+      - name: Print the Health seed helper crash report summary
+        if: ${{ always() && !cancelled() }}
+        run: |
+          set -euo pipefail
+          # A closed summary of the helper's crash report written during the gate run
+          # (ios/scripts/helper_crash_report.py): charset [A-Za-z0-9_.:+<>$ -], 160 characters,
+          # no paths, no addresses, no raw report text. Nothing is uploaded.
+          export EVIDENCE_WINDOW_SECONDS="$(( ${GATE_SECONDS:-3600} + 120 ))"
+          # Taken from the workflow's own revision, not from the App source checkout, so a run
+          # dispatched against an older source_sha still gets it.
+          script="$RUNNER_TEMP/helper_crash_report.py"
+          if git show "$GITHUB_SHA:ios/scripts/helper_crash_report.py" > "$script" 2>/dev/null; then
+            /usr/bin/python3 "$script"
+          else
+            echo "[crash-report] script unavailable"
+          fi
+
+      - name: Print closed-alphabet host evidence after a failed run
+        if: ${{ always() && !cancelled() && steps.run-gate.outcome == 'failure' }}
+        run: |
+          set -euo pipefail
+          # Runtime version, allowlisted App log templates and Networking crash report names only
+          # (ios/scripts/host_evidence.py); no secret, nothing uploaded, never fails the job.
+          export EVIDENCE_WINDOW_SECONDS="$(( ${GATE_SECONDS:-3600} + 120 ))"
+          # Taken from the workflow's own revision, not from the App source checkout, so a run
+          # dispatched against an older source_sha still gets it.
+          script="$RUNNER_TEMP/host_evidence.py"
+          if git show "$GITHUB_SHA:ios/scripts/host_evidence.py" > "$script" 2>/dev/null; then
+            /usr/bin/python3 "$script"
+          else
+            echo "[host-evidence] script unavailable"
+          fi
 
       - name: Record gate timing summary
         if: ${{ always() && !cancelled() }}

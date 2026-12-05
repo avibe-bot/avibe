@@ -758,7 +758,7 @@ private final class FixtureMobileAuthTransport: MobileAuthTransporting {
     func verifyOTP(
         email: String,
         code: String
-    ) async throws -> MobileSessionDiscovery {
+    ) async throws -> MobileOTPVerificationDiscovery {
         throw MobileAccountError.invalidRequest
     }
 

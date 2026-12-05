@@ -18,18 +18,21 @@ def invocation():
     return devices.invocation()
 
 
-def test_never_paired_instance_does_not_advertise_history_or_return_days(fresh_paired_home):
+def test_never_paired_instance_does_not_advertise_history_or_return_days(fresh_paired_home, monkeypatch):
+    from tests.fixtures.device_serving_origin import serving_paired_origin
     from tests.test_instance_device_registry import listing
     from vibe import ui_server
 
     config = V2Config.default()
     assert not config.remote_access.vibe_cloud.is_runtime_paired()
     config.save()
-    page = listing(ui_server.app.test_client(), 'http://127.0.0.1:5123')
-    assert page['health_history'] is False
-    with pytest.raises(MobileError, match='instance_not_eligible') as refused:
-        devices.health_read(invocation(), ['steps'], period='today')
-    assert refused.value.status == 403
+    with serving_paired_origin(monkeypatch, config):
+        page = listing(ui_server.app.test_client(), 'http://127.0.0.1:5123')
+        assert page['device_storage']['state'] == 'ready'
+        assert page['health_history'] is False
+        with pytest.raises(MobileError, match='instance_not_eligible') as refused:
+            devices.health_read(invocation(), ['steps'], period='today')
+        assert refused.value.status == 403
 
 
 def values(store):
@@ -511,18 +514,17 @@ def test_three_a18_reads_make_no_issuer_requests_on_started_pair(started_phones,
 @pytest.mark.parametrize('closer', ['native', 'service', 'read'])
 def test_endorsement_pins_the_producer_even_with_a_different_valid_witness(started_phones, monkeypatch, closer):
     from storage import mobile_read_proof as proof
-    from vibe import runtime
     from storage import device_link_read_proof as links_proof
+    from tests.fixtures.device_serving_origin import serving_paired_origin
     from tests.test_device_health_clear import issuer_calls, grant_rows
     from tests.test_instance_device_registry import listing
     from core.handlers import device_schedule_recovery as recovery
     env = started_phones
     ctx = env.ctx
     witness, _ = env.add('schedule-witness')
-    runtime.acquire_service_instance_lock()
     def endorse():
         return links_proof.coordinated_refresh(None, periodic=False, open_source=ctx.open_source)
-    try:
+    with serving_paired_origin(monkeypatch, V2Config.load()):
         assert proof.prepare_schedule_proof()
         producer, browser = env.add('health-producer')
         first = connect(producer,ctx,['steps'])
@@ -542,7 +544,9 @@ def test_endorsement_pins_the_producer_even_with_a_different_valid_witness(start
                     assert identity == grant.identity
                     return grant.id, grant.revision, grant.identity, applied
         def listed():
-            row, = [r for r in listing(browser)['mine'] if r['id'] == producer.device]
+            page = listing(browser)
+            assert page['device_storage']['state'] == 'ready'
+            row, = [r for r in page['mine'] if r['id'] == producer.device]
             return next(f for f in row['functions'] if f['kind'] == 'health')
         assert proof.local_result(lambda store, admission: store.status(proof=admission), open_source=ctx.open_source)['connected']
         assert listed()['data'] == ['steps']
@@ -574,8 +578,6 @@ def test_endorsement_pins_the_producer_even_with_a_different_valid_witness(start
         assert endorse()
         assert proof._slot()['witness'] == [witness.device,witness.epoch]
         assert proof._slot()['health']['channel_grant'] == ['owner',producer.device,producer.epoch,second,2]
-    finally:
-        runtime.release_service_instance_lock()
 
 
 @pytest.mark.parametrize('damage', ['missing-receipt', 'changed-receipt', 'foreign-file'])
@@ -762,51 +764,54 @@ def test_repaired_instance_fresh_consent_does_not_reimport_former_days(request, 
     install.save()
     assert reconcile_instance_binding(instance_id='inst_repaired', instance_kind='personal',
                                       previous_instance_id=previous)['ready']
-    repaired, browser = signed_phones(install).add('after-repair')
+    from tests.fixtures.device_serving_origin import serving_paired_origin
+    with serving_paired_origin(monkeypatch, install):
+        repaired, browser = signed_phones(install).add('after-repair')
 
-    def check_routes(connected):
-        from tests.test_instance_device_registry import ORIGIN
-        from vibe import ui_server
-        for reader, origin in ((browser, ORIGIN), (ui_server.app.test_client(), 'http://127.0.0.1:5123')):
-            def get(path):
-                return reader.get('/api/devices' + path, base_url=origin)
-            listed = get('')
-            assert listed.status_code == 200, listed.text
-            page = listed.get_json()
-            assert page['health_history'] is connected and not page['unlinked_health']
-            activity = get('/activity')
-            assert activity.status_code == 200, activity.text
-            assert all(r.get('device_id') != old.device for r in activity.get_json()['items'] if r['kind'] == 'healthRead')
-            detail = get(f'/{old.device}/health')
-            assert (detail.status_code, detail.get_json()) == (404, {'error': 'device_not_found'})
-            audit = get(f'/{old.device}/health/reads')
-            assert audit.status_code == 200 and not audit.get_json()['items'], audit.text
-            if connected:
-                current = get(f'/{repaired.device}/health')
-                assert current.status_code == 200 and current.get_json()['function']['data'] == ['steps'], current.text
-    if changed_secret:
-        with pytest.raises(MobileError, match='not_connected'):
-            day()
-        assert devices.health_status(ctx) == {'read_allowed':True,'connected':False,'metrics':{}}
-        check_routes(False)
-    connect(repaired, ctx, ['steps'])
-    with store.transaction(read_only=True) as db:
-        row = db.execute('SELECT revoked_at FROM devices WHERE instance_id=?', (previous,)).fetchone()
-        assert row is not None and (row[0] is None) == changed_secret
-    if changed_secret:
-        check_routes(True)
-    assert devices.health_status(ctx)['device']['id'] == repaired.device
-    unseen = day()
-    assert (unseen['day'], unseen['availability'], unseen['value']) == (yesterday, 'not_synced', None)
-    assert set(prior) <= set(values(store))
-    if changed_secret:
+        def check_routes(connected):
+            from tests.test_instance_device_registry import ORIGIN
+            from vibe import ui_server
+            for reader, origin in ((browser, ORIGIN), (ui_server.app.test_client(), 'http://127.0.0.1:5123')):
+                def get(path):
+                    return reader.get('/api/devices' + path, base_url=origin)
+                listed = get('')
+                assert listed.status_code == 200, listed.text
+                page = listed.get_json()
+                assert page['device_storage']['state'] == 'ready'
+                assert page['health_history'] is connected and not page['unlinked_health']
+                activity = get('/activity')
+                assert activity.status_code == 200, activity.text
+                assert all(r.get('device_id') != old.device for r in activity.get_json()['items'] if r['kind'] == 'healthRead')
+                detail = get(f'/{old.device}/health')
+                assert (detail.status_code, detail.get_json()) == (404, {'error': 'device_not_found'})
+                audit = get(f'/{old.device}/health/reads')
+                assert audit.status_code == 200 and not audit.get_json()['items'], audit.text
+                if connected:
+                    current = get(f'/{repaired.device}/health')
+                    assert current.status_code == 200 and current.get_json()['function']['data'] == ['steps'], current.text
+        if changed_secret:
+            with pytest.raises(MobileError, match='not_connected'):
+                day()
+            assert devices.health_status(ctx) == {'read_allowed':True,'connected':False,'metrics':{}}
+            check_routes(False)
+        connect(repaired, ctx, ['steps'])
         with store.transaction(read_only=True) as db:
-            assert db.execute('SELECT 1 FROM devices WHERE instance_id=? AND revoked_at IS NULL', (previous,)).fetchone()
-            assert db.execute("SELECT 1 FROM accesses WHERE operation='health.read' AND from_day=?", (yesterday,)).fetchone()
-        assert devices.erase_health(ctx) == {'purged':True}
-        assert not values(store)
-        with store.transaction(read_only=True) as db:
-            assert not db.execute('SELECT 1 FROM devices WHERE revoked_at IS NULL').fetchone()
+            row = db.execute('SELECT revoked_at FROM devices WHERE instance_id=?', (previous,)).fetchone()
+            assert row is not None and (row[0] is None) == changed_secret
+        if changed_secret:
+            check_routes(True)
+        assert devices.health_status(ctx)['device']['id'] == repaired.device
+        unseen = day()
+        assert (unseen['day'], unseen['availability'], unseen['value']) == (yesterday, 'not_synced', None)
+        assert set(prior) <= set(values(store))
+        if changed_secret:
+            with store.transaction(read_only=True) as db:
+                assert db.execute('SELECT 1 FROM devices WHERE instance_id=? AND revoked_at IS NULL', (previous,)).fetchone()
+                assert db.execute("SELECT 1 FROM accesses WHERE operation='health.read' AND from_day=?", (yesterday,)).fetchone()
+            assert devices.erase_health(ctx) == {'purged':True}
+            assert not values(store)
+            with store.transaction(read_only=True) as db:
+                assert not db.execute('SELECT 1 FROM devices WHERE revoked_at IS NULL').fetchone()
 
 
 @pytest.mark.parametrize('prior',['adoptable','unactivated'])

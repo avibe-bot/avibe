@@ -14,7 +14,7 @@ from .pairing import Pairing
 
 
 async def serve(pairing, *, bind, port, inactivity, threshold, stopped=None,
-                provision_file=None, provision_seconds=120):
+                provision_file=None, provision_seconds=120, managed_pair=None):
     """One scope owns listeners and sockets; stopping preserves pairing."""
     from aiohttp import web
     from .server import create_app
@@ -43,6 +43,11 @@ async def serve(pairing, *, bind, port, inactivity, threshold, stopped=None,
     provision = None
     loop = asyncio.get_running_loop()
     try:
+        if managed_pair is not None:
+            from .attempt import ManagedWindow
+
+            device_id, bot = managed_pair
+            provision = ManagedWindow(pairing, device_id=device_id, bot=bot, bind=bind, port=port)
         snapshot = pairing.read()
         if not snapshot.get("enabled"):
             raise ValueError("device_disabled")
@@ -92,7 +97,11 @@ async def serve(pairing, *, bind, port, inactivity, threshold, stopped=None,
                                access_log=None, shutdown_timeout=5)
         await runner.setup()
         await web.TCPSite(runner, bind, port).start()
+        if managed_pair is not None:
+            provision.ready()
         while pairing.active(generation) and not stopped.is_set() and not command.done():
+            if managed_pair is not None:
+                provision.tick()
             try:
                 await asyncio.wait_for(stopped.wait(), 0.25)
             except asyncio.TimeoutError:
@@ -145,6 +154,13 @@ def main(argv=None) -> int:
     serve_parser.add_argument("--vad-threshold", type=int, default=600)
     serve_parser.add_argument("--provision-file", type=Path)
     serve_parser.add_argument("--provision-seconds", type=int, default=120)
+    managed = commands.add_parser("pair-window", help="Pair one new board and serve with a two-minute claim window")
+    managed.add_argument("--device-id", required=True)
+    managed.add_argument("--bot", required=True)
+    managed.add_argument("--bind", required=True)
+    managed.add_argument("--port", required=True, type=int)
+    commands.add_parser("window-status")
+    commands.add_parser("close-window").add_argument("--attempt-id", required=True)
     args = parser.parse_args(argv)
     pairing = Pairing(args.state_dir)
     try:
@@ -193,10 +209,24 @@ def main(argv=None) -> int:
                     checks.update(code=error.code, hint=TARGET_HINT)
             print(json.dumps(checks))
             return 0 if checks.get("target_available") else 1
-        elif args.command == "serve":
+        elif args.command in {"window-status", "close-window"}:
+            from .attempt import API_VERSION, attempt_status, close_attempt
+
+            if args.command == "close-window":
+                close_attempt(pairing, args.attempt_id)
+            print(json.dumps({"version": API_VERSION, "attempt": attempt_status(pairing)}))
+            return 0
+        elif args.command in {"serve", "pair-window"}:
             address = ipaddress.ip_address(args.bind)
             if address.version != 4 or not (address.is_loopback or address.is_private) or address.is_unspecified:
                 raise ValueError("explicit_lan_address_required")
+            if args.command == "pair-window":
+                from .codec import Codec
+
+                Codec()
+                asyncio.run(serve(pairing, bind=args.bind, port=args.port, inactivity=20, threshold=600,
+                                  managed_pair=(args.device_id, args.bot)))
+                return 0
             if not 0 < args.inactivity <= 25 or not 1 <= args.vad_threshold <= 32767:
                 raise ValueError("invalid_capture_options")
             if not pairing.status()["enabled"]:

@@ -3328,7 +3328,7 @@ def _job_host(target: Mapping[str, Any]):
     return LocalJobHost(os.path.dirname(state_dir))
 
 
-async def _stop_job(target: Mapping[str, Any], reason: str) -> bool:
+async def _stop_job(target: Mapping[str, Any], reason: str, *, skip_exited: bool = False) -> bool:
     """Kill ``target``'s process tree through its job host with ``reason``.
 
     ``True`` only with proof that nothing of the job runs: its record is gone, or the
@@ -3343,6 +3343,8 @@ async def _stop_job(target: Mapping[str, Any], reason: str) -> bool:
         logger.warning("Job %s has no usable job directory; it cannot be stopped", job_id, exc_info=True)
         return False
     try:
+        if skip_exited and host.exited_without_group(job_id):
+            return True
         await host.kill(job_id, reason=reason)
     except KeyError:
         return True  # the record is gone
@@ -3594,8 +3596,8 @@ def stop_all_jobs(store: Optional[ManagedWatchStore] = None, *, jobs_dir: Option
     Watch-owned jobs go first, each stopped with the reason that applies: an enabled
     Watch stays enabled, and the next start re-attaches, finds the job stopped by
     ``vibe stop``, and reports that once; jobs of Watches that no longer own them are
-    settled as the service would. Then every job still running in the jobs directory
-    is killed the same way, a foreground ``bash`` call's included. Restarts and
+    settled as the service would. Then jobs addressed by live wrappers or orphan
+    groups are stopped, a foreground ``bash`` call's included. Restarts and
     upgrades never come here, so their jobs keep running.
 
     ``store`` defaults to the state database's, when there is one. The Watch half and
@@ -3617,39 +3619,31 @@ def stop_all_jobs(store: Optional[ManagedWatchStore] = None, *, jobs_dir: Option
         if os.path.isabs(state_dir):
             directories.add(os.path.realpath(os.path.dirname(os.path.normpath(state_dir))))
 
+    from core.agent_core.tools.jobs import live_job_candidates
+
     async def _stop_all() -> None:
+        try:
+            candidates = live_job_candidates(directories)
+        except Exception:
+            logger.warning("vibe stop could not discover live jobs; still checking job Watches", exc_info=True)
+            candidates = None
         for row in rows:
             try:
                 owned = _job_still_owned(row)
                 reason = JOB_STOP_VIBE_STOP if owned else _unowned_job_stop_reason(row)
-                if await _stop_job(row["target"], reason) and not owned:
+                target = row["target"]
+                # An exit records the shell's result. A live wrapper may still
+                # drain background children; stop its group with the Watch's reason.
+                skip_exited = candidates is not None and os.path.realpath(target["state_dir"]) not in candidates
+                if await _stop_job(target, reason, skip_exited=skip_exited) and not owned:
                     store.release_job_watch(row["id"], released_at=_utc_now_iso())
             except Exception:
                 logger.warning("vibe stop could not settle job Watch %s", row["id"], exc_info=True)
-        for directory in sorted(directories):
-            await _kill_every_job(directory, JOB_STOP_VIBE_STOP)
+        for state_dir in sorted(candidates or ()):
+            target = {"job_id": os.path.basename(state_dir), "state_dir": state_dir}
+            await _stop_job(target, JOB_STOP_VIBE_STOP)
 
     asyncio.run(_stop_all())
-
-
-async def _kill_every_job(jobs_dir: str, reason: str) -> None:
-    """Kill, through the job host, every job under ``jobs_dir`` that still runs; ended jobs are left as they are."""
-
-    from core.agent_core.tools.jobs import LocalJobHost
-
-    host = LocalJobHost(jobs_dir)
-    try:
-        names = sorted(os.listdir(jobs_dir))
-    except OSError:
-        return
-    for name in names:
-        try:
-            host.job_dir(name)  # the host's own job-id rule
-            await host.kill(name, reason=reason)
-        except KeyError:
-            continue  # not a job, or no record left
-        except Exception:
-            logger.warning("Could not stop job %s at vibe stop", name, exc_info=True)
 
 
 def _failure_hook_body(watch: ManagedWatch, *, exit_code: int, error_text: str) -> str:

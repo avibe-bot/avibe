@@ -12,6 +12,9 @@ import pytest
 from vibe import release_dependencies as release
 from vibe.upgrade import UpgradePlan, execute_upgrade_plan
 
+pytestmark = pytest.mark.usefixtures("package_install_disk_capacity")
+
+
 ROOT = Path(__file__).resolve().parents[1]
 PINS = "example==1.2.3 \\\n    --hash=sha256:" + "a" * 64 + "\n"
 
@@ -152,6 +155,23 @@ def test_upgrade_passes_target_constraints_and_keeps_files_until_install_exits(t
     assert execute_upgrade_plan(plan, run=run).returncode == 0
     assert calls[0][-2] == "--constraints"
     assert not Path(calls[0][-1]).exists()
+
+
+def test_space_refusal_precedes_python_and_release_download(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from vibe import upgrade
+
+    monkeypatch.setattr(upgrade.tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(upgrade, "disk_usage", lambda _path: SimpleNamespace(free=1))
+    monkeypatch.setattr(release, "prepare_release", lambda *_: pytest.fail("wheel download before free-space check"))
+    plan = UpgradePlan(["uv", "tool", "install", "avibe-os"], {}, "uv", release_spec_index=3,
+                       python_upgrade_command=["uv", "python", "install"],
+                       activation=upgrade.AtomicActivation(tmp_path / "existing", tmp_path / "new/bin/vibe"))
+    with pytest.raises(upgrade.UpgradeSpaceError) as caught:
+        execute_upgrade_plan(plan, run=lambda *_, **__: pytest.fail("installer ran"))
+    assert caught.value.required_bytes == 1792 * 1024**2 and caught.value.available_bytes == 1
+    assert caught.value.path == str(tmp_path)
+    assert not list(tmp_path.iterdir())
 
 
 def test_pip_constraints_do_not_accidentally_enable_partial_hash_mode(tmp_path):

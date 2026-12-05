@@ -447,7 +447,16 @@ def _import_role(proc, argv, switches, leaf, role, image):
     python = Path(argv[0])
     if image is not None and python.is_absolute() and 'S' not in switches:
         prefix = _target_path(proc, str(python.parent.parent))
-        if (prefix/'pyvenv.cfg').is_file() and _target_path(proc, str(python)).samefile(image[0]):
+        interpreter = _target_path(proc, str(python))
+        cfg = prefix/'pyvenv.cfg'
+        same_environment = cfg.is_file() and interpreter.samefile(image[0])
+        if (not same_environment and cfg.is_file() and os.name == 'nt'
+                and python.parent.name.casefold() == 'scripts'
+                and python.name.casefold() in {'python.exe', 'pythonw.exe'} and interpreter.is_file()):
+            # A Windows redirector is a separate file. Only its configured base
+            # image (not any Python with the same basename) can supply this root.
+            same_environment = runtime._windows_venv_base(interpreter).samefile(image[0])
+        if same_environment:
             sites = [prefix/'Lib/site-packages'] if os.name == 'nt' else list(prefix.glob('lib/python*/site-packages'))
             if len(sites) == 1:
                 # Already in the process's filesystem context.
@@ -538,7 +547,7 @@ def _role(proc: psutil.Process, argv: list[str], tokens=None, *, image=None) -> 
     return 'unknown'
 
 
-def _observe(pid: int, recorded: set[int], home: os.stat_result, user: str, *, retry: bool = True, stop_witness=None) -> Generation | None:
+def _observe(pid: int, recorded: set[int], home: os.stat_result, user: str, *, retry: bool = True, stop_witness=None, current_page=None) -> Generation | None:
     label, start = 'process command unreadable', None
     def unknown(reason):
         return CoverageUnknown(Blocker(pid, start if valid_birth(start) else None, label, reason) if pid > 0 else None)
@@ -564,6 +573,9 @@ def _observe(pid: int, recorded: set[int], home: os.stat_result, user: str, *, r
             raise unknown('argv_unavailable')
         if not start or _read(proc.cmdline) != argv:
             raise unknown('identity_unverified')
+        page_shape = any(label == 'page server' for label, _ in tokens)
+        if current_page is not None and page_shape and current_page(Generation(pid, start, 'ui')):
+            return None  # Live birth, build, capability and physical home, independent of import roots.
         image = _native_image(proc)
         history_role = None
         try:
@@ -584,13 +596,18 @@ def _observe(pid: int, recorded: set[int], home: os.stat_result, user: str, *, r
         launch = role in ('service', 'ui') and matches and _interpreter_image(image)
         if runtime.process_start_token(pid) != start:
             if retry:
-                return _observe(pid, recorded, home, user, retry=False, stop_witness=stop_witness)
+                return _observe(pid, recorded, home, user, retry=False, stop_witness=stop_witness, current_page=current_page)
             raise unknown('identity_unverified')
         if role == 'different_script' or matches is False:
             if pid in recorded:
                 raise unknown('record_conflict')
             return None
         if role not in ('service', 'ui'):
+            if current_page is not None and matches is None and pid not in recorded and not history_role and all(
+                    key == 'page server' or key.startswith('module ') for key, _ in tokens):
+                return None  # Import spelling alone neither identifies Avibe nor places it in this home.
+            if current_page is not None and page_shape and matches:
+                raise PagePublicationPending(Generation(pid, start, 'ui'))
             raise unknown('entry_unresolved' if tokens[0][0] in _SCRIPTS else 'origin_unresolved')
         if not matches:
             raise unknown('home_unplaced')
@@ -682,7 +699,15 @@ def recorded_pids() -> set[int]:
     return {pid for pid in values if type(pid) is int and pid > 0 and pid != os.getpid()}
 
 
-def discover(*, retained: set[Generation], recorded: set[int], stop_witness=None) -> set[Generation]:
+class PagePublicationPending(CoverageUnknown):
+    """A page-shaped entry in this home has not demonstrated its capability yet."""
+
+    def __init__(self, generation):
+        super().__init__(generation.blocker('origin_unresolved'))
+        self.generation = generation
+
+
+def discover(*, retained: set[Generation], recorded: set[int], stop_witness=None, current_page=None) -> set[Generation]:
     """A missing record or scan entry never releases a retained generation."""
     try:
         home = paths.get_vibe_remote_dir().stat()
@@ -695,7 +720,7 @@ def discover(*, retained: set[Generation], recorded: set[int], stop_witness=None
         # Stop selection intentionally does a separate *fresh* observation.
         witnessed = {g.pid for g in live}
         for pid in (pids | recorded | {g.pid for g in retained}) - witnessed - {os.getpid()}:
-            generation = _observe(pid, recorded, home, user, stop_witness=stop_witness)
+            generation = _observe(pid, recorded, home, user, stop_witness=stop_witness, current_page=current_page)
             if generation is not None:
                 live.add(generation)
         return live

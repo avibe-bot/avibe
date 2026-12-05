@@ -112,7 +112,14 @@ def run_migrations_online() -> None:
             # Alembic commit its work and version stamp together. Released
             # pre-bridge revisions retain their original transaction behavior.
             for step in migration_fn(heads, migration_context):
-                if getattr(getattr(step, "revision", None), "revision", None) in modern:
+                revision = getattr(step, 'revision', None)
+                if (config.attributes.get('new_device_registry') and getattr(step, 'is_upgrade', False)
+                        and revision is not None and revision.down_revision is None):
+                    # The empty alembic_version table may already be durable. First
+                    # application DDL, first stamp and the origin marker below must
+                    # commit together, or a crash could make orphan Health adoptable.
+                    connection.exec_driver_sql('BEGIN IMMEDIATE')
+                elif getattr(revision, 'revision', None) in modern:
                     raw = connection.connection.driver_connection
                     if raw.in_transaction:
                         raise RuntimeError("new migration unexpectedly entered with an open SQLite transaction")
@@ -156,6 +163,13 @@ def run_migrations_online() -> None:
                 yield step
 
         def validate_epoch_schema(*, ctx, step, heads, run_args):
+            # Keep the origin with the new main, even if the optional worker is
+            # interrupted or a command initializes the registry before the service.
+            if (step.is_upgrade and config.attributes.get('new_device_registry')
+                    and connection.exec_driver_sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='state_meta'").first()):
+                connection.exec_driver_sql("INSERT OR IGNORE INTO state_meta(key,value_json,updated_at) "
+                                           "VALUES('device.storage.new-registry.v1','true',strftime('%Y-%m-%dT%H:%M:%fZ','now'))")
+                config.attributes.pop('new_device_registry')
             if not step.is_upgrade or not heads.intersection(modern):
                 return
             from storage.compatibility import read_compatibility_epoch, require_supported_compatibility_epoch

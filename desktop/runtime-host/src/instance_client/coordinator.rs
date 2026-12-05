@@ -123,13 +123,21 @@ struct Inner {
 /// An ordinary transaction publishes a working copy, so it excludes both descriptor
 /// publication and claim transitions. A descriptor poll publishes only local display
 /// fields: it is not a competing writer of the account, claim or credential slot.
+/// So only `account` (held by every ordinary transaction, never by the poll) or
+/// a claim transition refuses a person's action; a poll in flight is waited out.
 struct Operations {
+    account: tokio::sync::Mutex<()>,
     descriptor: tokio::sync::Mutex<()>,
     claim: tokio::sync::Mutex<()>,
     view: Arc<dyn ClientView>,
 }
+type OperationLocks<'a> = (
+    tokio::sync::MutexGuard<'a, ()>,
+    tokio::sync::MutexGuard<'a, ()>,
+    tokio::sync::MutexGuard<'a, ()>,
+);
 struct OperationGuard<'a> {
-    locks: Option<(tokio::sync::MutexGuard<'a, ()>, tokio::sync::MutexGuard<'a, ()>)>,
+    locks: Option<OperationLocks<'a>>,
     view: &'a dyn ClientView,
 }
 impl Drop for OperationGuard<'_> {
@@ -141,13 +149,33 @@ impl Drop for OperationGuard<'_> {
 impl Operations {
     async fn lock(&self) -> OperationGuard<'_> {
         OperationGuard {
-            locks: Some((self.descriptor.lock().await, self.claim.lock().await)),
+            locks: Some((
+                self.account.lock().await,
+                self.descriptor.lock().await,
+                self.claim.lock().await,
+            )),
             view: self.view.as_ref(),
         }
     }
+    /// A person's action: refused at once by a competing transaction or claim
+    /// transition, but it waits for a descriptor poll's loopback read to end.
+    async fn admit(&self) -> Result<OperationGuard<'_>, tokio::sync::TryLockError> {
+        let account = self.account.try_lock()?;
+        let descriptor = self.descriptor.lock().await;
+        Ok(OperationGuard {
+            locks: Some((account, descriptor, self.claim.try_lock()?)),
+            view: self.view.as_ref(),
+        })
+    }
+    /// Tests hold the gate as an ordinary transaction does.
+    #[cfg(test)]
     fn try_lock(&self) -> Result<OperationGuard<'_>, tokio::sync::TryLockError> {
         Ok(OperationGuard {
-            locks: Some((self.descriptor.try_lock()?, self.claim.try_lock()?)),
+            locks: Some((
+                self.account.try_lock()?,
+                self.descriptor.try_lock()?,
+                self.claim.try_lock()?,
+            )),
             view: self.view.as_ref(),
         })
     }
@@ -234,6 +262,7 @@ impl Coordinator {
             action_generation,
             descriptor_refresh: tokio::sync::Mutex::new(()),
             operation: Operations {
+                account: Default::default(),
                 descriptor: Default::default(),
                 claim: Default::default(),
                 view: view.clone(),
@@ -368,7 +397,7 @@ impl Coordinator {
             if self.signing_out.load(Ordering::SeqCst) {
                 return Err(ClientError::new("busy"));
             }
-            let Ok(_operation) = self.operation.try_lock() else {
+            let Ok(_operation) = self.operation.admit().await else {
                 return Err(ClientError::new("busy"));
             };
             if let Some(error) = self.credential_io.lock().await.cleanup_error.clone() {
@@ -660,7 +689,7 @@ impl Coordinator {
             // The person finished in the browser: wait for short work rather than refuse.
             self.operation.lock().await
         } else {
-            let Ok(operation) = self.operation.try_lock() else {
+            let Ok(operation) = self.operation.admit().await else {
                 return self.reply(request.request_id, Err(ClientError::new("busy")));
             };
             operation
@@ -786,7 +815,6 @@ impl Coordinator {
                 .unwrap_or_else(|| ClientError::new("stale_generation"));
             self.recover_commit(&epoch, owner, &error).await;
         }
-        self.view.changed(&self.state());
         let reply = self.reply(
             request.request_id,
             match (result, persistence) {
@@ -796,6 +824,10 @@ impl Coordinator {
                 (_, Err(error)) => Err(error),
             },
         );
+        // The page offers its next step (the code field after RequestOtp) on
+        // this change, so the gate is free before the change is published.
+        drop(_operation);
+        self.view.changed(&self.state());
         if let Some((attempt, _)) = &mut provider {
             attempt.complete(&reply);
         }

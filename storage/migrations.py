@@ -25,6 +25,7 @@ from alembic.util import CommandError
 from config import paths
 from storage.backups import (
     BackupCopySpaceUnavailableError,
+    DirectBackupEdge,
     begin_sqlite_backup_migration,
     complete_sqlite_backup_migration,
     create_sqlite_migration_backup,
@@ -144,6 +145,7 @@ class MigrationPreflight:
     backup_omitted: bool = False
     imports_complete: bool = False
     move_after_parent: bool = False
+    direct_backup_edge: DirectBackupEdge | None = None
 
 
 PRE_CUT_HEAD_TABLES = INITIAL_TABLES | {
@@ -209,9 +211,10 @@ PRE_CUT_HEAD_TABLES = INITIAL_TABLES | {
     "resource_access_policies",
     "resource_access_groups",
 }
-HEAD_TABLES = (PRE_CUT_HEAD_TABLES - {"system_schedule_operations", "system_schedule_attempts"}) | {
+SEALED_SCHEDULE_TABLES = {
     "device_sealed_system_schedule_operations", "device_sealed_system_schedule_attempts",
 }
+HEAD_TABLES = (PRE_CUT_HEAD_TABLES - {"system_schedule_operations", "system_schedule_attempts"}) | SEALED_SCHEDULE_TABLES
 PRE_SHOW_SESSION_EVENTS_HEAD_TABLES = INITIAL_TABLES | {
     "run_definitions",
     "agent_runs",
@@ -499,7 +502,9 @@ def run_migrations(
     binding = _migration_binding(original, cfg)
     target_db = binding.path if binding is not None else resolve_sqlite_path(original)
     guard_source_checkout_default_state_migration(target_db)
-    with MigrationFileLock(migration_lock_path_for(target_db), timeout_seconds=None):
+    # The optional empty move must yield to ordinary database work. Ordinary
+    # repair retains the unbounded lock it owns for migration and validation.
+    with MigrationFileLock(migration_lock_path_for(target_db), timeout_seconds=0 if move_empty else None):
         with _MIGRATION_LOCK:
             return _run_migrations_locked(
                 target_db,
@@ -593,9 +598,23 @@ def _run_migrations_locked(
     if prune_backups_after_upgrade and not decision.skip_snapshot and not decision.backup_omitted:
         prune_state_backups(target_db.parent / "backups", json_retention=None)
     if decision.move_after_parent:
-        # Re-read the committed parent before the separate no-copy edge.
-        return _run_migrations_locked(target_db, revision=revision, cfg=cfg,
-                                      prune_backups_after_upgrade=prune_backups_after_upgrade)
+        # Both operations run under the caller's one registry lock. Only this
+        # frame has the attempt returned when the pre-cut copy was created.
+        final = _run_migrations_locked(target_db, revision=revision, cfg=cfg,
+                                       prune_backups_after_upgrade=prune_backups_after_upgrade)
+        if backup_attempt is not None and final.backup_omitted and binding is not None:
+            from storage.device_migration_target import device_boundary
+            from vibe.runtime import service_preparation_owns
+
+            cut = device_boundary(_script_directory(cfg))
+            if (cut is not None and decision.effective_revision == cut.down_revision
+                    and final.stored_revisions == {cut.down_revision} and final.effective_revision == cut.revision
+                    and service_preparation_owns(target_db)):
+                binding.check()
+                info = target_db.stat()
+                return replace(final, direct_backup_edge=DirectBackupEdge(
+                    backup_attempt, cut.down_revision, cut.revision, (info.st_dev, info.st_ino)))
+        return final
     return decision
 
 
@@ -707,6 +726,8 @@ def preflight_database(
     move_empty = cfg.attributes.get('move_empty') is True
     cut = device_boundary(script) if binding is not None else None
     if not db_path.exists() or db_path.stat().st_size == 0:
+        if cut is not None:
+            cfg.attributes['new_device_registry'] = True
         selected = target(script, revision, db_path, moving=move_empty)
         if cut is not None and selected == cut.revision:
             return MigrationPreflight(effective_revision=cut.down_revision, move_after_parent=True)
@@ -730,20 +751,25 @@ def preflight_database(
                 {str(row[0]) for row in conn.execute("select version_num from alembic_version")}
                 if "alembic_version" in tables else set()
             )
+            # Alembic may have committed the empty version table before the first
+            # migration. The table itself does not identify a former owner.
+            if cut is not None and not current_revisions:
+                cfg.attributes['new_device_registry'] = True
             epoch = read_compatibility_epoch(conn)
             effective_revision = target(script, revision, db_path, db=conn, epoch=epoch, tables=tables,
                                         stamps=current_revisions, moving=move_empty)
             move_after_parent = False
             if cut is not None and effective_revision == cut.revision and current_revisions != {cut.revision}:
                 if current_revisions == {cut.down_revision}:
-                    backup_omitted = True  # target() admitted this guarded or explicit empty move.
+                    backup_omitted = True  # The one-way edge never takes a main-database copy.
+                    move_after_parent = {item.revision for item in script.get_revisions(revision)} != {cut.revision}
                 else:
                     effective_revision, move_after_parent = cut.down_revision, True
             target_revisions = {item.revision for item in script.get_revisions(effective_revision)}
             if cut is not None and epoch is not None and current_revisions != target_revisions:
                 from storage.device_migration_target import cut_epoch
                 if epoch >= cut_epoch(cut):
-                    # target() already verified the pair before admitting a successor.
+                    # The committed main stamp owns migration selection; no Health opener here.
                     backup_omitted = True
             installed_revisions = {item.revision for item in script.walk_revisions()}
             unknown = current_revisions - installed_revisions
@@ -881,9 +907,13 @@ def _compatible_schema_problem(conn: sqlite3.Connection, *, script: ScriptDirect
     for table in metadata.tables.values():
         name = table.name
         if cut and name in MAIN_TABLES:
-            if name in tables:
-                return f'cut registry contains released table {name}'
             name = PREFIX + name
+        if table.name in MAIN_TABLES:
+            # The version/epoch fence still applies. A damaged optional
+            # namespace is diagnosed by the move; no general query uses it.
+            from core.device_channel_release import SHIPS_V1
+            if SHIPS_V1:
+                continue
         if name not in tables:
             return f"compatible schema is missing table {name}"
         columns = {row[1]: row for row in conn.execute(f'PRAGMA table_info("{name}")')}
@@ -923,7 +953,7 @@ def background_tables_ready(db_path: Path | None = None) -> bool:
         raise
     with closing(sqlite3.connect(f"{target_db.as_uri()}?mode=ro", uri=True)) as conn:
         tables = _table_names(conn)
-        return _head_schema_ready(conn, tables)
+        return _head_schema_ready(conn, tables, background_only=True)
 
 
 def initialize_background_tables(db_path: Path | None = None) -> None:
@@ -1169,10 +1199,15 @@ def _expected_head_tables(conn: sqlite3.Connection) -> set[str]:
     return HEAD_TABLES if _uses_sealed_schedule_schema(conn) else PRE_CUT_HEAD_TABLES
 
 
-def _head_schema_ready(conn: sqlite3.Connection, tables: set[str]) -> bool:
+def _head_schema_ready(conn: sqlite3.Connection, tables: set[str], *, background_only: bool = False) -> bool:
     expected = _expected_head_tables(conn)
-    if expected is HEAD_TABLES and (PRE_CUT_HEAD_TABLES - HEAD_TABLES) & tables:
-        return False
+    if expected is HEAD_TABLES:
+        if (PRE_CUT_HEAD_TABLES - HEAD_TABLES) & tables:
+            return False
+        if background_only:
+            # The sealed schedule tables belong to the device boundary. Ordinary
+            # post-cut initialization neither creates nor repairs them.
+            expected = expected - SEALED_SCHEDULE_TABLES
     if not expected.issubset(tables):
         return False
     required = HEAD_REQUIRED_COLUMNS | HEAD_ONLY_REQUIRED_COLUMNS

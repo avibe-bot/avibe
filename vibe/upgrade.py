@@ -16,8 +16,9 @@ import time
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+from shutil import disk_usage
 from uuid import uuid4
 
 from packaging.utils import canonicalize_name
@@ -125,6 +126,47 @@ class UpgradePlan:
     preflight_error: str | None = None
     python_upgrade_command: list[str] | None = None
     release_spec_index: int | None = None
+    pip_destination_probed: bool = False
+    pip_destination: Path | None = None
+
+
+WINDOWS_DESKTOP_DOWNLOAD_URLS = {
+    "en": "https://avibe.bot/#download",
+    "zh": "https://avibe.bot/?lang=zh#download",
+}
+WINDOWS_PIP_INSTALL = "windows_pip_install"
+
+
+def windows_pip_self_update_blocked() -> bool:
+    if os.name != "nt" or is_desktop_managed_runtime():
+        return False
+    from vibe.build_identity import get_build_identity
+    from vibe.runtime import get_service_main_path
+
+    # Source deployments may be marked by metadata; a checkout run directly
+    # has a main.py entry instead of the packaged service_main.py.
+    if get_build_identity().kind != "package" or get_service_main_path().name == "main.py":
+        return False
+    # A tool environment without its uv binary also falls back to in-place pip.
+    return not (is_uv_tool_install(sys.executable) and find_uv_binary())
+
+
+def self_update_block(*, language: str | None = None) -> dict[str, str] | None:
+    if not windows_pip_self_update_blocked():
+        return None
+    from config.v2_config import V2Config
+    from vibe.i18n import normalize_language, t
+
+    if language is None:
+        try:
+            language = V2Config.load().language
+        except Exception:
+            # An unreadable config must not prevent the refusal.
+            language = "en"
+    language = normalize_language(language)
+    return {"code": WINDOWS_PIP_INSTALL, "message": t(
+        "update.windowsPipInstall", language, downloadUrl=WINDOWS_DESKTOP_DOWNLOAD_URLS.get(language, WINDOWS_DESKTOP_DOWNLOAD_URLS["en"]),
+    )}
 
 
 def upgrade_download_help(method: str, language: str = "en") -> str:
@@ -144,6 +186,104 @@ def upgrade_download_help(method: str, language: str = "en") -> str:
     )
 
 
+def package_space_detail(required: int, available: int, path: str, language: str = "en") -> str:
+    from vibe.i18n import t
+
+    # Same rounded-up deficit and location as the released startup refusal;
+    # the update, not the running service, was prevented from starting.
+    tenths = (required - available + 99_999_999) // 100_000_000
+    return t("storage.update.insufficientSpaceUnchanged", language, need=f"{tenths // 10}.{tenths % 10} GB", path=path)
+
+
+class UpgradeSpaceError(OSError):
+    def __init__(self, required: int, available: int, path: Path, *, cache_hint_eligible: bool):
+        self.cache_hint_eligible = cache_hint_eligible
+        self.path = str(path)
+        self.required_bytes = required
+        self.available_bytes = available
+        super().__init__(errno.ENOSPC, f"Upgrade requires {required} bytes free; {available} available")
+
+
+def _uv_cache_path(plan: UpgradePlan, cwd: str | None) -> Path:
+    # Ask the same executable with the install's environment/config: a shared
+    # cache can be on a different disk. `uv cache dir` prints a path only.
+    path = subprocess.check_output([plan.command[0], "cache", "dir"], env=plan.env, cwd=cwd,
+                                   text=True, timeout=10).strip()
+    if not path or not Path(path).is_absolute():
+        raise ValueError("Cannot determine the uv cache disk")
+    return Path(path)
+
+
+def _pip_destination(plan: UpgradePlan, cwd: str | None) -> Path | None:
+    if os.name != "posix" or plan.command[1:4] != ["-m", "pip", "install"]:
+        return None
+    try:
+        result = subprocess.run(
+            [plan.command[0], "-B", str(Path(__file__).with_name("_pip_install_space.py")), *plan.command[4:]],
+            cwd=cwd, env=plan.env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=3, check=True,
+        )
+        raw = json.loads(result.stdout)
+        if isinstance(raw, str) and Path(raw).is_absolute():
+            # Resolve symlinks before walking to an existing parent. Never
+            # mistake an inaccessible directory for one that does not exist.
+            path = Path(os.path.realpath(raw, strict=False))
+            while True:
+                try:
+                    return path if stat.S_ISDIR(path.stat().st_mode) else None
+                except FileNotFoundError:
+                    if path == path.parent:
+                        return None
+                    path = path.parent
+    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
+        pass
+    return None
+
+
+def _check_package_space(plan: UpgradePlan, cwd: str | None) -> None:
+    from vibe.release_dependencies import MAX_WHEEL_BYTES
+
+    # Unpacked wheels and candidate each needed ~600 MiB on ARM. A copy may
+    # require both allocations on one volume; the release wheel lives in temp.
+    scratch = Path(tempfile.gettempdir())
+    if plan.method == "pip":
+        destination = plan.pip_destination if plan.pip_destination_probed else _pip_destination(plan, cwd)
+        if destination is None:
+            return  # Unknown destination: retain the released admission behavior.
+        # Pip staging/cache policies vary. Only refuse on the proven candidate
+        # volume; never charge an assumed extraction cache to another disk.
+        try:
+            available = disk_usage(destination).free
+        except OSError:
+            return  # A mount may have disappeared since the probe.
+        required = 768 * 1024**2
+        if available < required:
+            raise UpgradeSpaceError(required, available, destination, cache_hint_eligible=False)
+        return
+    destination = plan.activation.candidate_launcher.parent if plan.activation else Path(sys.prefix)
+    cache = _uv_cache_path(plan, cwd) if plan.method == "uv" else scratch
+    volumes: dict[int, tuple[Path, int]] = {}
+    uv_cache_device = None
+    for path, budget, is_uv_cache in (
+        (scratch, MAX_WHEEL_BYTES, False), (cache, 768 * 1024**2, plan.method == "uv"),
+        (destination, 768 * 1024**2, False),
+    ):
+        while not path.exists() and path != path.parent:
+            path = path.parent
+        dev = path.stat().st_dev
+        if is_uv_cache:
+            uv_cache_device = dev
+        volumes[dev] = (path, volumes.get(dev, (path, 0))[1] + budget)
+    for dev, (path, required) in volumes.items():
+        available = disk_usage(path).free
+        if available < required:
+            raise UpgradeSpaceError(required, available, path, cache_hint_eligible=dev == uv_cache_device)
+
+
+def installer_no_space(output: str) -> bool:
+    return bool(re.search(r"\b(?:ENOSPC|no space left on device|os error 28)\b", output, re.I))
+
+
 def execute_upgrade_plan(
     plan: UpgradePlan,
     *,
@@ -159,6 +299,7 @@ def execute_upgrade_plan(
 
     if plan.preflight_error:
         raise ValueError(plan.preflight_error)
+    _check_package_space(plan, run_kwargs.get("cwd"))
     preflight = preflight_upgrade_plan(plan, run=run, **run_kwargs)
     if preflight is not None:
         if preflight.returncode != 0:
@@ -338,6 +479,8 @@ def _install_details(raw: object) -> dict | None:
     details = {"target": target, "started_at": started}
     if isinstance(raw.get("running_version"), str):
         details["running_version"] = raw["running_version"]
+    if raw.get("space_check") == "skipped_unknown_pip_destination":
+        details["space_check"] = raw["space_check"]
     return details
 
 
@@ -353,13 +496,25 @@ def _publish_install_locked(details: dict) -> None:
         logger.warning("Could not publish install progress", exc_info=True)
 
 
-def record_install_locked(target: str | None) -> None:
+def record_install_locked(target: str | None, plan: UpgradePlan, cwd: str) -> UpgradePlan:
     from vibe import __version__
 
-    _publish_install_locked({"target": target, "running_version": __version__,
-                             "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+    details = {"target": target, "running_version": __version__,
+               "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    if plan.method == "pip":
+        destination = _pip_destination(plan, cwd)
+        plan = replace(plan, pip_destination_probed=True, pip_destination=destination)
+        if destination is None:
+            details["space_check"] = "skipped_unknown_pip_destination"
+    _publish_install_locked(details)
     # An older restart no longer describes this attempt, even if this install fails.
     _save_install_handoff(_restart_handoff_path())
+    return plan
+
+
+def last_package_space_check() -> dict:
+    details = _install_details(_status_record(_restart_handoff_path())) or {}
+    return {"space_check": details["space_check"]} if "space_check" in details else {}
 
 
 def _active_install() -> dict | None:
@@ -728,14 +883,14 @@ def defer_upgrade_activation(
             stdin=subprocess.DEVNULL,
             stdout=log,
             stderr=subprocess.STDOUT,
-            start_new_session=True,
+            **runtime_mod.isolated_subprocess_kwargs(console=False),
             close_fds=True,
             cwd=get_safe_cwd(),
             # Activation is Avibe's own work: it runs after this process exits,
             # under the installation's authority, not the caller's. Keep the
             # interpreter isolation this spawn already needs and drop the caller
             # hop on top of it, rather than changing what probes inherit.
-            env=environment_without_caller_context(isolated_probe_environment()),
+            **runtime_mod._owned_python_options(command, environment_without_caller_context(isolated_probe_environment())),
         )
     # The parent still owns the install lock and is alive. Publish the helper's
     # PID before releasing that lock, including the interval where the helper

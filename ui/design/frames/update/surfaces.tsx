@@ -4,13 +4,14 @@ import { useTranslation } from 'react-i18next';
 
 import type { VersionInfo } from '@/context/ApiContext';
 import type { DesktopUpdateState } from '@/lib/desktopShell';
-import { UpdatePanel, type UpdatePanelActions } from '@/components/update/UpdatePanel';
+import { UpdatePanel, UpdateSubjectsPanel, type UpdatePanelActions } from '@/components/update/UpdatePanel';
 import {
   modelFromDesktopRelay,
   modelFromDesktopState,
   modelFromRuntime,
   type UpdatePanelModel,
 } from '@/components/update/updatePanelModel';
+import { instanceSection } from '@/desktop/instanceUpdateModel';
 
 import { useDraft } from '../../kit/draft';
 
@@ -29,7 +30,9 @@ const quiet = { requesting: false, error: null, timedOut: false, disconnected: f
 // A desktop app too old to take them gets no check and no setting changes; it still installs.
 const actionsFor = (model: UpdatePanelModel): UpdatePanelActions => ({
   ...(model.legacyHost ? {} : { check: { run: () => {} }, setPrereleases: () => {}, setAutoUpdate: () => {} }),
-  ...(model.status?.kind === 'available' || (model.status?.kind === 'update-failed' && model.status.retry)
+  ...(model.status?.kind === 'available'
+    || model.status?.kind === 'auto-update-paused'
+    || (model.status?.kind === 'update-failed' && model.status.retry)
     ? { update: { run: () => {} } } : {}),
   close: () => {},
 });
@@ -157,6 +160,160 @@ export function RestartBlockedFrame({
       <Popover>
         <UpdatePanel model={model} actions={actions} />
       </Popover>
+    </div>
+  );
+}
+
+/** Locale key populated via frame `fixtures.copy` for the backend-supplied Windows pip block message. */
+export const SELF_UPDATE_BLOCK_COPY_KEY = 'design.update.windowsPipSelfUpdateMessage';
+
+/** Standalone Runtime blocked from self-updating (for example, Windows pip install): tappable download link, no Update button, auto-update hidden. */
+export function SelfUpdateBlockedFrame({
+  info,
+  checkedAt,
+  phone = false,
+}: {
+  info: VersionInfo;
+  checkedAt: string;
+  phone?: boolean;
+}) {
+  const { t } = useTranslation();
+  const block = info.self_update_block;
+  const localizedInfo: VersionInfo = block
+    ? { ...info, self_update_block: { ...block, message: t(SELF_UPDATE_BLOCK_COPY_KEY, block.message) } }
+    : info;
+  const model = modelFromRuntime(localizedInfo, {
+    checking: false,
+    installing: false,
+    restarting: false,
+    result: null,
+    prereleases: localizedInfo.prereleases ?? false,
+    autoUpdate: localizedInfo.auto_update ?? true,
+    checkedAt,
+  });
+  const actions: UpdatePanelActions = {
+    check: { run: () => {} },
+    setPrereleases: () => {},
+    close: () => {},
+  };
+  if (phone) {
+    return (
+      <div className="relative h-full bg-background">
+        <div className="absolute inset-0 bg-foreground/10" aria-hidden="true" />
+        <div className="absolute inset-x-3 top-[calc(4.5rem+env(safe-area-inset-top))] overflow-hidden rounded-xl border border-edge bg-popover shadow-elevation-2">
+          <UpdatePanel model={model} actions={actions} />
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="flex h-full items-start justify-center bg-background p-6 text-foreground">
+      <Popover>
+        <UpdatePanel model={model} actions={actions} />
+      </Popover>
+    </div>
+  );
+}
+
+/** Standalone Runtime whose unattended automatic update paused after repeated failures: quiet neutral note with Update button. */
+export function AutoUpdatePausedFrame({
+  info,
+  checkedAt,
+  phone = false,
+}: {
+  info: VersionInfo;
+  checkedAt: string;
+  phone?: boolean;
+}) {
+  const model = modelFromRuntime(info, {
+    checking: false,
+    installing: false,
+    restarting: false,
+    result: null,
+    prereleases: info.prereleases ?? false,
+    autoUpdate: info.auto_update ?? true,
+    checkedAt,
+  });
+  const actions: UpdatePanelActions = {
+    check: { run: () => {} },
+    update: { run: () => {} },
+    setPrereleases: () => {},
+    setAutoUpdate: () => {},
+    close: () => {},
+  };
+  if (phone) {
+    return (
+      <div className="relative h-full bg-background">
+        <div className="absolute inset-0 bg-foreground/10" aria-hidden="true" />
+        <div className="absolute inset-x-3 top-[calc(4.5rem+env(safe-area-inset-top))] overflow-hidden rounded-xl border border-edge bg-popover shadow-elevation-2">
+          <UpdatePanel model={model} actions={actions} />
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="flex h-full items-start justify-center bg-background p-6 text-foreground">
+      <Popover>
+        <UpdatePanel model={model} actions={actions} />
+      </Popover>
+    </div>
+  );
+}
+
+/** Desktop two-subject panel showing a remote standalone Windows pip instance beside this computer's desktop app. */
+export function RemoteSelfUpdateBlockedSubjectsFrame({
+  lang,
+  instanceName,
+  info,
+  appModel,
+  checkedAt,
+}: {
+  lang: 'zh' | 'en';
+  instanceName: string;
+  info: VersionInfo;
+  appModel: UpdatePanelModel;
+  checkedAt: string;
+}) {
+  const { t } = useTranslation();
+  const block = info.self_update_block;
+  const snapshot: VersionInfo = block
+    ? { ...info, self_update_block: { ...block, message: t(SELF_UPDATE_BLOCK_COPY_KEY, block.message) } }
+    : info;
+  const remote = instanceSection({
+    instance_id: instanceName,
+    status: 'ready',
+    can_manage: true,
+    request: null,
+    fetched_at: checkedAt,
+    snapshot,
+  }, Date.parse('2026-11-01T08:00:00Z'));
+  return (
+    <div lang={lang} className="flex h-full items-start justify-center bg-background p-8 text-foreground">
+      <div className="w-80 overflow-hidden rounded-xl border border-edge bg-popover shadow-elevation-2">
+        <UpdateSubjectsPanel
+          instanceName={instanceName}
+          instance={{
+            model: remote.model,
+            actions: {
+              check: remote.canCheck ? { run: () => {} } : undefined,
+              update: remote.canUpdate ? { run: () => {} } : undefined,
+              setPrereleases: remote.canSet.prereleases ? () => {} : undefined,
+              setAutoUpdate: remote.canSet.autoUpdate ? () => {} : undefined,
+            },
+          }}
+          app={{
+            model: appModel,
+            actions: {
+              check: { run: () => {} },
+              update: { run: () => {} },
+              setPrereleases: () => {},
+              setAutoUpdate: () => {},
+            },
+          }}
+          check={{ run: () => {} }}
+          close={() => {}}
+        />
+      </div>
     </div>
   );
 }

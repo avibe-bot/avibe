@@ -429,7 +429,7 @@
       "offlineBody": "Start Avibe on that computer and connect it to the internet. Then refresh the list or choose another online instance."
     },
     "empty": {
-      "newAccount": "Already have an Avibe account? This one was just created; sign out and sign in the way you did before.",
+      "newAccount": "Used Avibe before? This is a new account, so it has no instances yet. Sign in the way you did before to see them.",
       "newAccountSignOut": "Sign out",
       "title": "Bring your work along.",
       "subtitle": "Run on your computer. Connect from your phone.",
@@ -8188,6 +8188,7 @@
     "row": {
       "current": "Current version",
       "offered": "Update to",
+      "latest": "Latest version",
       "latestStable": "Latest stable",
       "checkedAt": "Last checked",
       "package": "Package version"
@@ -8214,6 +8215,7 @@
       "restarting": "Restarting Avibe…",
       "restartingHost": "The computer running Avibe is restarting it. Reconnecting automatically…",
       "restartBlocked": "The new version is installed, but Avibe couldn't restart by itself. Restart Avibe to finish the update.",
+      "autoUpdatePaused": "Automatic update didn't succeed and is paused. Press Update to try again.",
       "verifying": "Confirming the new version…",
       "updated": "Update installed",
       "updatedTo": "Updated to {{version}}",

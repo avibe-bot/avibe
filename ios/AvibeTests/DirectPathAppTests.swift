@@ -3800,6 +3800,154 @@ final class DirectPathAppTests: XCTestCase {
         XCTAssertEqual(app.runtimeOpenAttempt?.phase, .connecting)
     }
 
+    // MARK: The line at the switch to awaiting the user
+
+    /// The switch logs one line of closed fields. The store holds the
+    /// sign-in cookies under poisoned values, and a cookie of the same names
+    /// on another domain, and neither a value, a domain nor a URL reaches
+    /// what is emitted. The phase after the switch is the same as without it.
+    @MainActor
+    func testTheSwitchToAwaitingTheUserLogsOneLineOfClosedFieldsAndNoValues() async throws {
+        let reporting = RecordingAwaitingUserReporting()
+        let app = try await makeApp(directTransport: nil, runtimeOpenTiming: RuntimeOpenManualTiming())
+        app.awaitingUserReporting = reporting
+        let host = try XCTUnwrap(app.mobileSessionCoordinator.controlPlaneURL.host)
+        let secret = "SECRET-" + String(repeating: "s3cr3t", count: 200)
+        let tokenURL = "https://instance-one.example/cb?access_token=TOKEN-IN-A-URL"
+        reporting.cookies = [
+            try cookie("avibe_session", secret, domain: host),
+            try cookie("avibe_session", secret + "-elsewhere", domain: "other.example"),
+            try cookie("sb-x-auth-token", secret + "-other", domain: "other.example"),
+            try cookie("sb-x-auth-token.0", secret + "-auth", domain: ".auth.avibe.bot"),
+            try cookie("unrelated", tokenURL, domain: host),
+        ]
+        let runtime = try await select("instance-1", in: app)
+        let attemptID = try XCTUnwrap(app.runtimeOpenAttempt?.id)
+
+        app.handleRuntimeNavigation(
+            RuntimeNavigationEvent(stage: .finished, destination: .authentication),
+            attemptID: attemptID,
+            runtime: runtime
+        )
+        // The switch itself does not wait for the cookie read.
+        XCTAssertEqual(app.runtimeOpenAttempt?.phase, .awaitingUser)
+        try await eventually { reporting.lines.count == 1 }
+
+        XCTAssertEqual(
+            reporting.lines.map(\.text),
+            [
+                "Runtime open: awaiting the user: store_current=true b_has_avibe_session=true "
+                    + "b_has_sb_auth=true route_writes_during_open=0 late_route=false"
+            ]
+        )
+        for line in reporting.lines {
+            for poison in [secret, "s3cr3t", "TOKEN-IN-A-URL", "other.example", "instance-one", "https://"] {
+                XCTAssertFalse(line.text.contains(poison), poison)
+            }
+        }
+        // A second finish at the same page is no new switch.
+        app.handleRuntimeNavigation(
+            RuntimeNavigationEvent(stage: .finished, destination: .authentication),
+            attemptID: attemptID,
+            runtime: runtime
+        )
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(reporting.lines.count, 1)
+        XCTAssertEqual(app.runtimeOpenAttempt?.phase, .awaitingUser)
+        XCTAssertNil(app.runtimeOpenAttempt?.deadline)
+    }
+
+    /// Cookies of the same names on other domains are not the sign-in
+    /// cookies: both booleans stay false.
+    @MainActor
+    func testTheAwaitingUserLineIsFalseForCookiesOnOtherDomains() async throws {
+        let reporting = RecordingAwaitingUserReporting()
+        let app = try await makeApp(directTransport: nil, runtimeOpenTiming: RuntimeOpenManualTiming())
+        app.awaitingUserReporting = reporting
+        reporting.cookies = [
+            try cookie("avibe_session", "VALUE-ONE", domain: "other.example"),
+            try cookie("sb-x-auth-token", "VALUE-TWO", domain: "other.example"),
+            try cookie("sb-x-other", "VALUE-THREE", domain: app.mobileSessionCoordinator.controlPlaneURL.host ?? ""),
+        ]
+        let runtime = try await select("instance-1", in: app)
+        app.handleRuntimeNavigation(
+            RuntimeNavigationEvent(stage: .finished, destination: .authentication),
+            attemptID: try XCTUnwrap(app.runtimeOpenAttempt?.id),
+            runtime: runtime
+        )
+        try await eventually { reporting.lines.count == 1 }
+        XCTAssertEqual(
+            reporting.lines.first?.text,
+            "Runtime open: awaiting the user: store_current=true b_has_avibe_session=false "
+                + "b_has_sb_auth=false route_writes_during_open=0 late_route=false"
+        )
+    }
+
+    /// An attempt that is no longer current when the cookie read returns
+    /// leaves no line.
+    @MainActor
+    func testTheAwaitingUserLineIsDroppedWhenTheAttemptHasMovedOn() async throws {
+        let reporting = RecordingAwaitingUserReporting()
+        reporting.holdsReads = true
+        let app = try await makeApp(directTransport: nil, runtimeOpenTiming: RuntimeOpenManualTiming())
+        app.awaitingUserReporting = reporting
+        let runtime = try await select("instance-1", in: app)
+        let attemptID = try XCTUnwrap(app.runtimeOpenAttempt?.id)
+
+        app.handleRuntimeNavigation(
+            RuntimeNavigationEvent(stage: .finished, destination: .authentication),
+            attemptID: attemptID,
+            runtime: runtime
+        )
+        XCTAssertEqual(app.runtimeOpenAttempt?.phase, .awaitingUser)
+        try await eventually { reporting.readsStarted == 1 }
+        // The person signed in: the open moves on before the read returns.
+        app.handleRuntimeNavigation(
+            RuntimeNavigationEvent(stage: .started, destination: .instance),
+            attemptID: attemptID,
+            runtime: runtime
+        )
+        XCTAssertEqual(app.runtimeOpenAttempt?.phase, .connecting)
+        reporting.releaseReads()
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(reporting.lines, [])
+        XCTAssertEqual(app.runtimeOpenAttempt?.phase, .connecting)
+    }
+
+    /// The store is taken only for the read: an attempt that has moved on
+    /// before the read starts never touches it.
+    @MainActor
+    func testTheAwaitingUserLineDoesNotReadTheStoreOfAnAttemptThatHasMovedOn() async throws {
+        let reporting = RecordingAwaitingUserReporting()
+        let app = try await makeApp(directTransport: nil, runtimeOpenTiming: RuntimeOpenManualTiming())
+        app.awaitingUserReporting = reporting
+        let runtime = try await select("instance-1", in: app)
+        let attemptID = try XCTUnwrap(app.runtimeOpenAttempt?.id)
+
+        // Both events in one turn: the read has not started when the open
+        // moves on.
+        app.handleRuntimeNavigation(
+            RuntimeNavigationEvent(stage: .finished, destination: .authentication),
+            attemptID: attemptID,
+            runtime: runtime
+        )
+        app.handleRuntimeNavigation(
+            RuntimeNavigationEvent(stage: .started, destination: .instance),
+            attemptID: attemptID,
+            runtime: runtime
+        )
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(reporting.readsStarted, 0)
+        XCTAssertEqual(reporting.lines, [])
+        XCTAssertEqual(app.runtimeOpenAttempt?.phase, .connecting)
+    }
+
+    private func cookie(_ name: String, _ value: String, domain: String) throws -> HTTPCookie {
+        try XCTUnwrap(HTTPCookie(properties: [
+            .name: name, .value: value, .domain: domain, .path: "/",
+        ]))
+    }
+
     @MainActor
     func testRuntimeOpenAuthDocumentPausesAndResumesOnlyTheRemainingBudget() async throws {
         let timing = RuntimeOpenManualTiming()
@@ -10170,4 +10318,34 @@ private final class RootViewStandIn {
 @MainActor
 private final class StandInNetworkPath: NetworkPathReading {
     var isSatisfied = true
+}
+
+/// Stands in for the App's logger and WebKit's cookie store: it answers the
+/// cookies it is given, optionally only once released, and records the lines.
+@MainActor
+final class RecordingAwaitingUserReporting: AwaitingUserReporting {
+    var cookies: [HTTPCookie] = []
+    var holdsReads = false
+    private(set) var readsStarted = 0
+    private(set) var lines: [AwaitingUserLine] = []
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    func cookies(in store: WKWebsiteDataStore) async -> [HTTPCookie] {
+        readsStarted += 1
+        if holdsReads {
+            await withCheckedContinuation { waiting.append($0) }
+        }
+        return cookies
+    }
+
+    func emit(_ line: AwaitingUserLine) {
+        lines.append(line)
+    }
+
+    func releaseReads() {
+        holdsReads = false
+        let held = waiting
+        waiting = []
+        held.forEach { $0.resume() }
+    }
 }

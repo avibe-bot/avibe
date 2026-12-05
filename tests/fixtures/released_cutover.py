@@ -72,9 +72,12 @@ def main(tree, home, role):
     runtime.process_create_time = lambda *_: 1
     runtime.get_process_command = lambda *_: 'test-child'
     mobile_store.publish_mobile_schedule_changed = lambda: None
-    guarded = {'recover-upload','v1-upgrade','main','private','empty','constructor-busy','main-after-ui'}
+    if role == 'open-gate':
+        from storage.lock import MigrationFileLock
+        with MigrationFileLock(paths.get_runtime_dir() / 'ui-start.lock', timeout_seconds=0):
+            return
+    guarded = {'recover-upload','v1-upgrade','main','private','empty','constructor-busy'}
     if role in guarded or role.startswith('pair-copy-'):
-        from storage import device_cutover as cut
         from tests.fixtures.cutover_admission import admitted
         if role in ('v1-upgrade','pair-copy-prepare'):
             from storage.importer import ensure_sqlite_state
@@ -82,22 +85,8 @@ def main(tree, home, role):
         from storage.device_cutover_admission import CutoverUILease
         with CutoverUILease() as gate:
             predecessors = [(int(pid), start) for pid,start in zip(sys.argv[4::2],sys.argv[5::2],strict=True)]
-            if role == 'main-after-ui':
-                assert predecessors
-                from unittest.mock import patch
-                import pytest
-                with (patch.object(cut,'_connect',side_effect=AssertionError('opened before exit')),
-                      patch.object(cut,'_constructor',side_effect=AssertionError('entered before exit'))):
-                    with pytest.raises(cut.CutoverNotReady, match='predecessor has not exited'):
-                        with admitted(gate, predecessors):
-                            raise AssertionError('still-live UI admitted')
-                    with pytest.raises(cut.CutoverNotReady):
-                        cut.seal_schedule(None, guard=None)
-                    with pytest.raises(cut.CutoverNotReady):
-                        cut.verify_sealed_source(guard=None)
-                checkpoint('waiting-for-exit')
             with admitted(gate, predecessors) as guard:
-                return exercise(home, 'main' if role == 'main-after-ui' else role, guard)
+                return exercise(home, role, guard)
     if role == 'listener':
         runtime.register_ui_start()
     return exercise(home, role)

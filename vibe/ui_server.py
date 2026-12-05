@@ -4390,12 +4390,6 @@ async def desktop_capabilities():
 async def desktop_update_idle():
     """A fresh local-controller observation, never a cached install grant."""
     from vibe import internal_client
-    from vibe.device_update_hold import update_hold_async
-
-    if (hold := await update_hold_async()) is not None:
-        result = jsonify({"idle_seconds": 0, "update_hold": hold})
-        result.headers["Cache-Control"] = "no-store"
-        return result
 
     try:
         payload = await internal_client.desktop_update_idle()
@@ -8714,9 +8708,17 @@ async def _run_update_control(action: str, enabled: bool | None = None):
 
             await asyncio.to_thread(update_config_fields, lambda config: setattr(config.update, "prereleases", enabled))
         elif action == "auto_update":
-            from config.v2_config import update_config_fields
+            from config.v2_config import config_write_transaction
+            from core.update_checker import clear_package_failure
 
-            await asyncio.to_thread(update_config_fields, lambda config: setattr(config.update, "auto_update", enabled))
+            def _save_auto_update() -> None:
+                with config_write_transaction() as config:
+                    was_enabled = bool(config.update.auto_update)
+                    config.update.auto_update = enabled
+                if was_enabled and not enabled:
+                    clear_package_failure()
+
+            await asyncio.to_thread(_save_auto_update)
         # A check, or a channel switch that rechecks, is the user's own: it also
         # finds a silent release, which unprompted version reads leave out.
         snapshot = await asyncio.to_thread(api.get_version_info, explicit=action != "auto_update")
@@ -8797,27 +8799,7 @@ async def desktop_update_request():
     if not is_desktop_managed_runtime():
         return jsonify({"ok": False, "error": "not_desktop_managed"}), 409
 
-    from vibe import __version__
-    from vibe.device_update_hold import hold_upgrade_result, skip_version_hold_read, update_hold_async
-
-    if (hold := await update_hold_async()) is not None:
-        return (
-            jsonify(
-                {
-                    "ok": False,
-                    "error": "update_held_by_cutover",
-                    "update_hold": hold,
-                    "upgrade_result": hold_upgrade_result(hold, __version__),
-                }
-            ),
-            409,
-        )
-
-    def _read_version_without_duplicate_hold() -> dict:
-        with skip_version_hold_read():
-            return api.get_version_info()
-
-    version = await asyncio.to_thread(_read_version_without_duplicate_hold)
+    version = await asyncio.to_thread(api.get_version_info)
     if (
         version.get("managed_by") != "desktop"
         or version.get("has_update") is not True
@@ -10331,6 +10313,8 @@ def _paired_device_catalog(viewer, *, write=False, require_health=False):
     from storage.device_cutover import CutoverNotReady, open_paired_source
     from storage.device_functions import DeviceError
     from core.handlers.devices import _preflight_read
+    from vibe.device_storage_state import current_state, recheck_state
+    sampled = current_state()
     try:
         with _device_health_access(viewer) as (context, reg, identity):
             allowed = bool(viewer[2] and context.is_instance_owner)
@@ -10362,6 +10346,8 @@ def _paired_device_catalog(viewer, *, write=False, require_health=False):
                 health = identity if allowed and identity and identity.get('owner_subject') else {}
                 from storage.device_health_source import require_transfer_settled
                 require_transfer_settled(conn)
+                if recheck_state(sampled, conn).state != 'ready':
+                    raise DeviceError('device_channel_not_ready', 503)
                 yield conn, scoped_viewer, health, open_paired_source(conn), scope
     except SQLAlchemyError:
         raise DeviceError('device_access_forbidden',403) from None
@@ -10554,13 +10540,20 @@ async def device_list():
             'account': None, 'system_version': None, 'signed_in_at': None, 'last_active_at': None,
             'push_only': False, 'current_path': None, 'current': bool(viewer and not viewer[3]), 'capabilities': {'push_enabled': False}}
     host['functions'] = []
+    storage_state = None
+    storage_fields = {}
+    if device_channel_release.SHIPS_V1:
+        from vibe.device_storage_state import current_state_async
+        storage_state = await current_state_async()
+        storage_fields['device_storage'] = storage_state.localized(_request_ui_language())
+        storage_fields['device_clear_action'] = None  # An advertised route is not a grant.
     if viewer is None:
         host.update(await asyncio.to_thread(_host_network_fields, ui_network_access.active_listeners(_server)))
         config = _load_remote_access_config()
         if config and binding_state(config) is BindingState.UNBOUND and _is_setup_host_request(config):
             context = _request_authorization_context()
             fields = await asyncio.to_thread(_device_owner_fields) if context and context.is_instance_owner else {}
-            return jsonify({'mine': [host], 'others': [], 'unattributed': [], 'bulk_action': None, 'recent_sign_outs': [], **fields})
+            return jsonify({'mine': [host], 'others': [], 'unattributed': [], 'bulk_action': None, 'recent_sign_outs': [], **fields, **storage_fields})
         return jsonify({'error': 'device_access_forbidden'}), 403
     binding, subject, _, caller = viewer
     from storage.db import get_cached_sqlite_engine
@@ -10609,6 +10602,8 @@ async def device_list():
 
         with get_cached_sqlite_engine().connect() as conn:
             conn.exec_driver_sql('BEGIN')
+            if storage_state is not None and storage_state.state != 'ready':
+                return *snapshot(conn, {}, paired_store=None), fields
             if device_channel_release.SHIPS_V1 and fields:
                 return paired_catalog(conn, identity)
             try:
@@ -10635,17 +10630,72 @@ async def device_list():
             effective = 'unavailable'
         host['functions'] = [{'kind':'computerUse','fixed':True,'can_change':False,'on':status.enabled,'status':effective}]
     fields = await asyncio.to_thread(_device_owner_fields) if owner else {}
-    if caller and device_channel_release.SHIPS_V1:
-        from vibe.device_update_hold import update_hold
-        hold = await asyncio.to_thread(update_hold, include_since=True)
-        if hold and all(key in hold for key in ('pid', 'label', 'since')):
-            fields = {**fields, 'device_channel_wait': {key: hold[key] for key in ('pid', 'label', 'since')}}
-    if owner and device_channel_release.SHIPS_V1 and 'device_channel_wait' not in fields:
-        # A quiet home left unmoved at its start: the add-a-device steps say to restart once (device_quiet_home).
-        from vibe.device_quiet_home import quiet_unmoved_home
-        if await asyncio.to_thread(quiet_unmoved_home):
-            fields = {**fields, 'device_channel_restart': True}
-    return jsonify({**groups, **fields, **health_fields, 'unlinked_health':unlinked, 'recent_sign_outs':history, 'bulk_action': ('other_sessions' if caller else 'all_remote') if binding else None})
+    if storage_state is not None and 'health_history' in health_fields:
+        from vibe.binding_admission import reset_in_progress
+        context = _request_authorization_context()
+        if not reset_in_progress() and context:
+            if storage_state.state == 'ready':
+                storage_fields['device_clear_action'] = {'method': 'POST', 'path': '/api/devices/health/clear'}
+            elif (storage_state.state == 'unusable' and 'next' in storage_fields['device_storage']
+                  and context.has_role('editor')):
+                storage_fields['device_clear_action'] = {'method': 'POST', 'path': '/api/devices/storage/clear'}
+    return jsonify({**groups, **fields, **storage_fields, **health_fields, 'unlinked_health':unlinked, 'recent_sign_outs':history, 'bulk_action': ('other_sessions' if caller else 'all_remote') if binding else None})
+
+
+@app.post('/api/devices/storage/clear', include_in_schema=False)
+async def device_storage_clear(starlette_request: FastAPIRequest):
+    async def handler():
+        from contextlib import ExitStack, nullcontext
+        import sqlite3
+        from sqlalchemy.exc import SQLAlchemyError
+        from core.mobile_health_authority import admitted_health_command
+        from core.mobile_health_contract import MobileError
+        from storage import device_pool_erase as pool
+        from storage.device_channel_registry import settings_writer
+        from storage.device_functions import DeviceError
+        from storage.lock import MigrationLockTimeout
+        from vibe import binding_admission as binding
+        from vibe.device_storage_state import current_state, recheck_state
+
+        viewer = _device_viewer()
+        original = _request_authorization_context()
+
+        def clear():
+            if not device_channel_release.SHIPS_V1 or not original or not original.has_role('editor'):
+                raise DeviceError('device_access_forbidden', 403)
+            sampled = current_state()
+            with binding.admitted('pairing'), ExitStack() as operation:
+                with _device_health_access(viewer, clearing=True) as (live, reg, _), admitted_health_command(live):
+                    if not live.has_role('editor'):
+                        raise DeviceError('device_access_forbidden', 403)
+                    if sampled.state != 'unusable':
+                        raise DeviceError('device_storage_not_unusable', 409)
+                    # Nonblocking, shared with the ordinary service's optional move. Keep it
+                    # through completion; a concurrent start may not stage a retiring root.
+                    operation.enter_context(pool.exclude_move())
+                    with (settings_writer() if reg is None else nullcontext(reg)) as writer:
+                        if recheck_state(sampled, writer).state != 'unusable':
+                            raise DeviceError('device_storage_not_unusable', 409)
+                        item = pool.begin(writer)
+                # Consent to erase this exact entry is durable, not a lookup of a path later.
+                pool.fence(item)
+                operation.close()  # The retired entry no longer needs the migration lock.
+                pool.cleanup(clear=True)
+            return {'ok': True, 'purged': True}
+
+        try:
+            result = await asyncio.to_thread(clear)
+        except (DeviceError, MobileError) as exc:
+            return jsonify({'error': exc.code}), exc.status
+        except (binding.OperationBusy, SQLAlchemyError):
+            return jsonify({'error': 'device_access_forbidden'}), 403
+        except (OSError, sqlite3.Error, MigrationLockTimeout):
+            return jsonify({'error': 'private_storage_unavailable'}), 503
+        response = jsonify(result)
+        response.headers['Cache-Control'] = 'no-store'
+        return response
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
 
 
 @app.post('/api/devices/health/clear', include_in_schema=False)
@@ -10667,9 +10717,15 @@ async def device_health_clear(starlette_request: FastAPIRequest):
                 from storage.device_channel_registry import settings_writer
                 from core.handlers.device_health_transaction import changed
                 from storage.device_cutover import open_paired_source
+                from vibe.device_storage_state import current_state, recheck_state
+                sampled = current_state()
                 def begin(reg):
+                    if recheck_state(sampled, reg).state != 'ready':
+                        raise MobileError('private_storage_unavailable', 503)
                     return retire.begin_erase(reg,caller='devices',source=retire.paired(reg,open_paired_source))
                 with _device_health_access(viewer, clearing=True) as (context, reg, _), admitted_health_command(context):
+                    if sampled.state != 'ready':
+                        raise MobileError('private_storage_unavailable', 503)
                     if reg is None:
                         with settings_writer() as reg:
                             intent = begin(reg)
@@ -11889,12 +11945,11 @@ async def upgrade():
     target = payload.get("target_version")
     if "target_version" in payload and not (isinstance(target, str) and _RELEASE_VERSION.fullmatch(target)):
         return jsonify({"ok": False, "error": "invalid_request"}), 422
+    # No interruption confirmation or device-hold hint can make this install safe.
+    if refusal := await asyncio.to_thread(api.self_update_refusal):
+        return jsonify(refusal)
     # Missing preserves the released endpoint: old Workbenches continue without
     # acquiring a new confirmation contract.
-    from vibe.device_update_hold import hold_upgrade_response, update_hold_async
-
-    if (hold := await update_hold_async()) is not None:
-        return jsonify(await asyncio.to_thread(hold_upgrade_response, hold))
     if confirm_interrupt is False:
         interruptions = await count_upgrade_interruptions()
         if interruptions.requires_confirmation:
@@ -22899,6 +22954,8 @@ def run_ui_server(host: str, port: int) -> None:
     # Direct/container entry and reload must pass the same admission boundary
     # as start_ui, before config reconciliation or any serving/background work.
     runtime.register_ui_start()
+    from vibe.device_cutover_handoff import publish_page_entry
+    publish_page_entry()
     # A page that embeds many frames opens hundreds of files at once.
     from vibe.process_limits import raise_open_file_limit
 

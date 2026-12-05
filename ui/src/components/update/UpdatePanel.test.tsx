@@ -10,6 +10,9 @@ import en from '../../i18n/en.json';
 import zh from '../../i18n/zh.json';
 import { UpdatePanel, UpdateSubjectsPanel, type UpdateSubjectSection } from './UpdatePanel';
 import { modelFromDesktopState, modelFromRuntime } from './updatePanelModel';
+import type { UpdateSnapshot } from './types';
+// Copied from tests/fixtures/windows_pip_self_update.json on backend PR #4894.
+import windowsPipFixture from './__fixtures__/windows_pip_self_update.json';
 
 const i18n = createInstance();
 await i18n.init({ lng: 'en', resources: { en: { translation: en }, zh: { translation: zh } } });
@@ -192,4 +195,220 @@ it('shows approved restart-blocked copy with a single Restart button in en and z
   </I18nextProvider>);
   expect(screen.getByText(en.update.failure.install.title)).toBeTruthy();
   expect(screen.getByRole('button', { name: en.update.action.retry })).toBeTruthy();
+});
+it('renders self_update_block with Latest version label, hidden auto-update row, kept pre-release row, and origin-checked tappable link', async () => {
+  const snapshot = windowsPipFixture.snapshot as UpdateSnapshot;
+  const update = vi.fn();
+  const restart = vi.fn();
+
+  render(<I18nextProvider i18n={i18n}>
+    <UpdatePanel
+      model={modelFromRuntime(snapshot, { ...idle, prereleases: false, autoUpdate: true })}
+      actions={{ update: { run: update }, restart: { run: restart }, check: { run: () => {} }, setPrereleases: () => {}, setAutoUpdate: () => {} }}
+    />
+  </I18nextProvider>);
+  const note = screen.getByRole('status');
+  const noteParagraph = note.querySelector('p')!;
+  expect(noteParagraph.textContent).toBe(snapshot.self_update_block!.message);
+  expect(noteParagraph.className).toContain('select-text');
+  const enLink = within(note).getByRole('link', { name: 'https://avibe.bot/#download' });
+  expect(enLink.getAttribute('href')).toBe('https://avibe.bot/#download');
+  expect(enLink.getAttribute('target')).toBe('_blank');
+  expect(enLink.getAttribute('rel')).toBe('noreferrer');
+  expect(enLink.className).toContain('break-all');
+  expect(within(note).getAllByRole('link')).toHaveLength(1);
+  // Row label is "Latest version" (not "Update to"), with release notes link preserved; auto-update hidden, pre-release kept.
+  expect(screen.getByText(en.update.row.latest)).toBeTruthy();
+  expect(screen.queryByText(en.update.row.offered)).toBeNull();
+  expect(screen.getByText('3.2.12')).toBeTruthy();
+  expect(screen.getByRole('link', { name: /3\.2\.13/ })).toBeTruthy();
+  expect(screen.getByText(en.update.setting.prereleases)).toBeTruthy();
+  expect(screen.queryByText(en.update.setting.autoUpdate)).toBeNull();
+  expect(screen.queryByRole('button', { name: en.update.action.update })).toBeNull();
+  expect(screen.queryByRole('button', { name: en.update.action.retry })).toBeNull();
+  expect(screen.queryByRole('button', { name: en.common.restart })).toBeNull();
+  cleanup();
+
+  // Remote standalone Windows pip instance in the two-subject desktop panel: Latest version, tappable link, no Update button.
+  const { alex, thisApp } = mount(
+    { model: modelFromRuntime(snapshot, { ...idle, prereleases: false, autoUpdate: true }), actions: { update: { run: update } } },
+    { model: app('available'), actions: { update: { run: () => {} } } },
+  );
+  expect(alex.getByText(en.update.row.latest)).toBeTruthy();
+  expect(alex.getByRole('link', { name: 'https://avibe.bot/#download' }).getAttribute('href')).toBe('https://avibe.bot/#download');
+  expect(alex.queryByRole('button', { name: /Update/ })).toBeNull();
+  expect(thisApp.getByRole('button', { name: 'Update this app' })).toBeTruthy();
+  cleanup();
+
+  // Foreign origin, http downgrade, trailing ASCII punctuation, and URL-less messages.
+  const renderBlockMessage = (message: string) => {
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel
+        model={modelFromRuntime({ ...snapshot, self_update_block: { code: 'windows_pip_install', message } }, idle)}
+        actions={{ update: { run: update } }}
+      />
+    </I18nextProvider>);
+    return screen.getByRole('status');
+  };
+
+  const foreignNote = renderBlockMessage('Download from https://evil.example/download or http://avibe.bot/#download.');
+  expect(foreignNote.querySelector('p')?.textContent).toBe('Download from https://evil.example/download or http://avibe.bot/#download.');
+  expect(within(foreignNote).queryAllByRole('link')).toHaveLength(0);
+  cleanup();
+
+  const plainNote = renderBlockMessage('This installation cannot update itself in place.');
+  expect(plainNote.querySelector('p')?.textContent).toBe('This installation cannot update itself in place.');
+  expect(within(plainNote).queryAllByRole('link')).toHaveLength(0);
+  cleanup();
+
+  const punctuatedNote = renderBlockMessage('Use the desktop app (https://avibe.bot/#download).');
+  expect(punctuatedNote.querySelector('p')?.textContent).toBe('Use the desktop app (https://avibe.bot/#download).');
+  expect(within(punctuatedNote).getByRole('link', { name: 'https://avibe.bot/#download' }).getAttribute('href')).toBe('https://avibe.bot/#download');
+  cleanup();
+
+  // Chinese localized message: Chinese text stays outside the anchor, CJK punctuation not swallowed, row label is 最新版本.
+  const zhMessage = '这个 Avibe 是用 pip 安装的，在 Windows 上无法自己更新。在 Windows 上请使用 Avibe 桌面端：https://avibe.bot/?lang=zh#download';
+  await i18n.changeLanguage('zh');
+  try {
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel
+        model={modelFromRuntime({
+          ...snapshot,
+          self_update_block: { code: 'windows_pip_install', message: zhMessage },
+        }, { ...idle, prereleases: false, autoUpdate: true })}
+        actions={{ update: { run: update }, setPrereleases: () => {}, setAutoUpdate: () => {} }}
+      />
+    </I18nextProvider>);
+    const zhNote = screen.getByRole('status');
+    expect(zhNote.querySelector('p')?.textContent).toBe(zhMessage);
+    const zhLink = within(zhNote).getByRole('link', { name: 'https://avibe.bot/?lang=zh#download' });
+    expect(zhLink.getAttribute('href')).toBe('https://avibe.bot/?lang=zh#download');
+    expect(zhLink.textContent).toBe('https://avibe.bot/?lang=zh#download');
+    expect(screen.getByText(zh.update.row.latest)).toBeTruthy();
+    expect(screen.queryByText(zh.update.row.offered)).toBeNull();
+    expect(screen.getByText(zh.update.setting.prereleases)).toBeTruthy();
+    expect(screen.queryByText(zh.update.setting.autoUpdate)).toBeNull();
+    expect(screen.queryByRole('button', { name: zh.update.action.update })).toBeNull();
+    cleanup();
+
+    const zhCjkPunct = renderBlockMessage(`${zhMessage}。`);
+    expect(zhCjkPunct.querySelector('p')?.textContent).toBe(`${zhMessage}。`);
+    expect(within(zhCjkPunct).getByRole('link', { name: 'https://avibe.bot/?lang=zh#download' }).getAttribute('href')).toBe('https://avibe.bot/?lang=zh#download');
+  } finally {
+    await i18n.changeLanguage('en');
+    cleanup();
+  }
+});
+
+it('shows the single paused auto-update sentence in en and zh with the Update button, and hides it when not paused', async () => {
+  const paused = {
+    state: 'paused' as const,
+    target_version: '3.2.8rc4',
+    count: 3,
+    reason: 'insufficient_free_space',
+    next_attempt_at: null,
+    required_bytes: 1024 * 1024 * 1024,
+    available_bytes: 128 * 1024 * 1024,
+    path: '/var/lib/avibe',
+    cache_hint_eligible: true,
+  };
+  const update = vi.fn();
+  const actions = { update: { run: update }, check: { run: () => {} }, setPrereleases: () => {}, setAutoUpdate: () => {} };
+
+  // Paused in en: verbatim sentence in neutral quiet style, Update button unchanged, no space-related text.
+  render(<I18nextProvider i18n={i18n}>
+    <UpdatePanel model={instance({ auto_update_status: paused }, { autoUpdate: true })} actions={actions} />
+  </I18nextProvider>);
+  const enNote = screen.getByRole('status');
+  expect(enNote.textContent).toBe("Automatic update didn't succeed and is paused. Press Update to try again.");
+  expect(enNote.className).toContain('border-edge');
+  expect(enNote.className).not.toContain('border-gold');
+  expect(enNote.querySelector('p')?.className).toContain('font-normal');
+  expect(screen.queryByText(en.update.status.available)).toBeNull();
+  expect(document.body.textContent).not.toMatch(/space|disk|GiB|MiB|\/var\/lib\/avibe/i);
+  fireEvent.click(screen.getByRole('button', { name: en.update.action.update }));
+  expect(update).toHaveBeenCalledOnce();
+  cleanup();
+
+  // Paused in zh: verbatim sentence and 更新 button.
+  await i18n.changeLanguage('zh');
+  try {
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel model={instance({ auto_update_status: paused }, { autoUpdate: true })} actions={actions} />
+    </I18nextProvider>);
+    const zhNote = screen.getByRole('status');
+    expect(zhNote.textContent).toBe('自动更新没有成功，已暂停。可以点「更新」再试一次。');
+    expect(screen.queryByText(zh.update.status.available)).toBeNull();
+    expect(screen.getByRole('button', { name: zh.update.action.update })).toBeTruthy();
+  } finally {
+    await i18n.changeLanguage('en');
+    cleanup();
+  }
+
+  // Hidden when status is ok, retrying, blocked_by_free_space, absent, or a newer release is offered.
+  for (const extra of [
+    {},
+    { auto_update_status: { state: 'ok' as const } },
+    { auto_update_status: { state: 'retrying' as const, target_version: '3.2.8rc4', count: 1, reason: 'install_failed', next_attempt_at: 1800000000 } },
+    { auto_update_status: { state: 'blocked_by_free_space' as const, target_version: '3.2.8rc4', count: 2, reason: 'insufficient_free_space', next_attempt_at: 1800000000, required_bytes: 1000, available_bytes: 100, path: '/tmp' } },
+    { latest: '3.2.9', auto_update_status: paused },
+  ]) {
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel model={instance(extra, { autoUpdate: true })} actions={actions} />
+    </I18nextProvider>);
+    expect(screen.queryByText("Automatic update didn't succeed and is paused. Press Update to try again.")).toBeNull();
+    expect(screen.getByText(en.update.status.available)).toBeTruthy();
+    expect(screen.getByRole('button', { name: en.update.action.update })).toBeTruthy();
+    cleanup();
+  }
+
+  // Hidden when "Update automatically" is OFF, even if status is paused (both via modelFromRuntime and direct model).
+  render(<I18nextProvider i18n={i18n}>
+    <UpdatePanel model={instance({ auto_update: true, auto_update_status: paused }, { autoUpdate: false })} actions={actions} />
+  </I18nextProvider>);
+  expect(screen.queryByText("Automatic update didn't succeed and is paused. Press Update to try again.")).toBeNull();
+  expect(screen.getByText(en.update.status.available)).toBeTruthy();
+  expect(screen.getByRole('button', { name: en.update.action.update })).toBeTruthy();
+  cleanup();
+
+  render(<I18nextProvider i18n={i18n}>
+    <UpdatePanel
+      model={{
+        ...instance({ auto_update_status: paused }, { autoUpdate: false }),
+        status: { kind: 'auto-update-paused', version: '3.2.8rc4' },
+      }}
+      actions={actions}
+    />
+  </I18nextProvider>);
+  expect(screen.queryByText("Automatic update didn't succeed and is paused. Press Update to try again.")).toBeNull();
+  expect(screen.getByText(en.update.status.available)).toBeTruthy();
+  expect(screen.getByRole('button', { name: en.update.action.update })).toBeTruthy();
+  cleanup();
+
+  // Hidden when up to date.
+  render(<I18nextProvider i18n={i18n}>
+    <UpdatePanel model={instance({ current: '3.2.8rc4', has_update: false, auto_update_status: paused }, { autoUpdate: true })} actions={actions} />
+  </I18nextProvider>);
+  expect(screen.queryByText("Automatic update didn't succeed and is paused. Press Update to try again.")).toBeNull();
+  expect(screen.getByText(en.update.status.current)).toBeTruthy();
+  cleanup();
+
+  // Two-subject desktop panel shows the paused sentence only while auto-update is ON and hides it when OFF.
+  const updateInstance = vi.fn();
+  const { alex } = mount(
+    { model: instance({ auto_update_status: paused }, { autoUpdate: true }), actions: { update: { run: updateInstance } } },
+    { model: app('current'), actions: {} },
+  );
+  expect(alex.getByRole('status').textContent).toBe("Automatic update didn't succeed and is paused. Press Update to try again.");
+  fireEvent.click(alex.getByRole('button', { name: 'Update alex' }));
+  expect(updateInstance).toHaveBeenCalledOnce();
+  cleanup();
+
+  const offSubjects = mount(
+    { model: instance({ auto_update: true, auto_update_status: paused }, { autoUpdate: false }), actions: { update: { run: updateInstance } } },
+    { model: app('current'), actions: {} },
+  );
+  expect(offSubjects.alex.queryByText("Automatic update didn't succeed and is paused. Press Update to try again.")).toBeNull();
+  expect(offSubjects.alex.getByText(en.update.status.available)).toBeTruthy();
+  expect(offSubjects.alex.getByRole('button', { name: 'Update alex' })).toBeTruthy();
 });

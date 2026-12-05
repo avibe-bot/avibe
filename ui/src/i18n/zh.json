@@ -429,7 +429,7 @@
       "offlineBody": "在这台电脑上启动 Avibe 并连接网络，然后刷新列表，或选择其他在线实例。"
     },
     "empty": {
-      "newAccount": "已经有 Avibe 账号？这是刚新建的账号，请退出后用原来的方式登录。",
+      "newAccount": "之前用过 Avibe？这是一个新账号，所以还没有实例。换回原来的登录方式，就能看到你的实例。",
       "newAccountSignOut": "退出登录",
       "title": "让电脑与手机相连。",
       "subtitle": "在电脑上运行，从手机上连接",
@@ -8188,6 +8188,7 @@
     "row": {
       "current": "当前版本",
       "offered": "可更新到",
+      "latest": "最新版本",
       "latestStable": "最新正式版",
       "checkedAt": "上次检查",
       "package": "包版本"
@@ -8214,6 +8215,7 @@
       "restarting": "正在重新启动 Avibe…",
       "restartingHost": "运行 Avibe 的电脑正在重新启动 Avibe，稍后会自动重新连接…",
       "restartBlocked": "新版本已安装，但没能自动重启。请重启 Avibe 完成更新。",
+      "autoUpdatePaused": "自动更新没有成功，已暂停。可以点「更新」再试一次。",
       "verifying": "正在确认新版本…",
       "updated": "更新已安装",
       "updatedTo": "已更新到 {{version}}",

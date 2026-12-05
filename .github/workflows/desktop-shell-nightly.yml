@@ -1,4 +1,4 @@
-name: Nightly desktop shell clippy
+name: Nightly desktop shell and Windows install-command start
 
 # Daily full-target Clippy (including all examples and fixtures) for the desktop
 # shell on both macOS and Windows. Scheduled at 21:19 UTC (05:19 Beijing time),
@@ -11,6 +11,20 @@ on:
   schedule:
     - cron: "19 21 * * *"
   workflow_dispatch:
+    inputs:
+      install_commit:
+        description: 'Test Windows install-command start at this full commit SHA (leave blank for Clippy only)'
+        required: false
+        type: string
+      desktop_bundle_commit:
+        description: 'Test Windows Desktop bundled runtime device-ready at this full commit SHA'
+        required: false
+        type: string
+      desktop_bundle_overlay:
+        description: 'Overlay verified lint wheel for desktop_bundle_commit onto newest released Desktop package'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -26,7 +40,147 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
+  windows-install-command-start:
+    name: Windows install-command start
+    if: github.event_name == 'schedule' || inputs.install_commit != ''
+    runs-on: windows-latest
+    timeout-minutes: 35
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Select completed lint producer for Windows install-command start
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_COMMIT: ${{ inputs.install_commit }}
+        run: python scripts/windows_install_wheel_proof.py select
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        if: steps.select.outputs.run != ''
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.select.outputs.run }}
+          artifact-ids: ${{ steps.select.outputs.artifact }}
+          merge-multiple: true
+          path: dist
+      - name: Verify Windows install-command wheel and source tree
+        if: steps.select.outputs.run != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_COMMIT: ${{ steps.select.outputs.commit }}
+        run: python scripts/windows_install_wheel_proof.py verify
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        if: steps.select.outputs.run != ''
+        with:
+          ref: ${{ steps.select.outputs.commit }}
+          persist-credentials: false
+          path: source
+      - name: Install the verified wheel and exercise Windows install-command start
+        if: steps.select.outputs.run != ''
+        shell: pwsh
+        working-directory: source
+        run: |
+          $wheels = @(Get-ChildItem ..\dist\*.whl)
+          if ($wheels.Count -ne 1) { throw 'Expected exactly one verified lint wheel' }
+          $env:AVIBE_INSTALL_PACKAGE_SPEC = $wheels[0].FullName
+          & .\install.ps1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+          $launcher = (Get-Command vibe -CommandType Application | Select-Object -First 1).Source
+          $pythons = @(Get-Item "$env:USERPROFILE\.avibe\runtime\install-generations\*\uv\tools\avibe-os\Scripts\python.exe")
+          if ($pythons.Count -ne 1) { throw 'Expected exactly one installed environment' }
+          $managedDir = (uv python dir).Trim()
+          if ($LASTEXITCODE -or -not $managedDir) { throw 'Could not determine the uv-managed Python directory' }
+          uv run --isolated --no-project --with pytest --with psutil python -m tests.e2e.windows_installer_service --launcher $launcher --python $pythons[0].FullName --wheel $wheels[0].FullName --managed-dir $managedDir
+          exit $LASTEXITCODE
+  windows-desktop-bundle-device-ready:
+    name: Windows Desktop bundle device-ready
+    if: github.event_name == 'schedule' || inputs.desktop_bundle_commit != ''
+    runs-on: windows-latest
+    timeout-minutes: 35
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Select Windows Desktop package for device-ready proof
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_COMMIT: ${{ inputs.desktop_bundle_commit }}
+          OVERLAY_WHEEL: ${{ inputs.desktop_bundle_overlay }}
+        run: python scripts/windows_desktop_bundle_proof.py select
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        if: steps.select.outputs.package_run != ''
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.select.outputs.package_run }}
+          artifact-ids: ${{ steps.select.outputs.package_artifact }}
+          merge-multiple: true
+          path: desktop-pkg
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        if: steps.select.outputs.wheel_run != ''
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.select.outputs.wheel_run }}
+          artifact-ids: ${{ steps.select.outputs.wheel_artifact }}
+          merge-multiple: true
+          path: wheel-dist
+      - name: Verify Windows Desktop package and source tree
+        id: verify
+        if: steps.select.outputs.package_run != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_COMMIT: ${{ steps.select.outputs.package_commit }}
+          REQUESTED_COMMIT: ${{ steps.select.outputs.commit }}
+          OVERLAY_WHEEL: ${{ steps.select.outputs.overlay }}
+          WHEEL_SOURCE: ${{ steps.select.outputs.wheel_source }}
+        run: python scripts/windows_desktop_bundle_proof.py verify
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+        if: steps.select.outputs.package_run != ''
+      - name: Install Desktop package silently and exercise bundled runtime on seeded device home
+        if: steps.select.outputs.package_run != ''
+        shell: pwsh
+        env:
+          OVERLAY_WHEEL: ${{ steps.select.outputs.overlay }}
+          PROOF_BANNER: ${{ steps.verify.outputs.banner }}
+        run: |
+          $installers = @(Get-ChildItem -File desktop-pkg\Avibe_*_x86_64-pc-windows-msvc.exe)
+          if ($installers.Count -ne 1) { throw 'Expected exactly one verified Desktop installer' }
+          $manifests = @(Get-ChildItem -File desktop-pkg\Avibe_*_x86_64-pc-windows-msvc.runtime-manifest.json)
+          if ($manifests.Count -ne 1) { throw 'Expected exactly one verified runtime manifest' }
+          $manifest = Get-Content -Raw -LiteralPath $manifests[0].FullName | ConvertFrom-Json
+          $installDir = Join-Path $env:RUNNER_TEMP 'avibe-desktop-install'
+          $proc = Start-Process -FilePath $installers[0].FullName -ArgumentList @('/S', "/D=$installDir") -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "NSIS silent install exited $($proc.ExitCode)" }
+          $appData = Join-Path $env:LOCALAPPDATA 'bot.avibe.desktop'
+          $runtimeRoot = Join-Path $appData (Join-Path 'runtime' (Join-Path $manifest.runtime_version $manifest.archive_sha256.Substring(0, 16)))
+          $bundledPython = Join-Path $runtimeRoot 'python\python.exe'
+          if (-not (Test-Path -LiteralPath $bundledPython)) { throw "Bundled Python not found after silent install: $bundledPython" }
+          if ($env:OVERLAY_WHEEL -eq 'true') {
+            $wheels = @(Get-ChildItem -File wheel-dist\*.whl)
+            if ($wheels.Count -ne 1) { throw 'Expected exactly one verified overlay wheel' }
+            uv pip install --python $bundledPython --no-deps --reinstall --no-cache $wheels[0].FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $sitePackages = Join-Path $runtimeRoot 'python\Lib\site-packages'
+            Get-ChildItem -LiteralPath $sitePackages -Recurse -Force -Directory -Filter '__pycache__' | Remove-Item -Recurse -Force
+            Get-ChildItem -LiteralPath $sitePackages -Recurse -Force -File -Filter '*.pyc' | Remove-Item -Force
+          }
+          Write-Host $env:PROOF_BANNER
+          $seedPython = (Get-Command python -CommandType Application | Select-Object -First 1).Source
+          $backendsRoot = Join-Path $appData 'backends'
+          uv run --isolated --no-project --with pytest --with psutil python -m tests.e2e.windows_desktop_bundle_device_ready --runtime-root $runtimeRoot --backends-root $backendsRoot --seed-python $seedPython
+          exit $LASTEXITCODE
   clippy:
+    if: github.event_name == 'schedule' || (!inputs.install_commit && !inputs.desktop_bundle_commit)
     name: clippy (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30

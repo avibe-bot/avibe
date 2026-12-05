@@ -20,7 +20,7 @@ from ios.scripts import method_gate as gate
 from ios.scripts.method_gate_plan import DATA, Policy, RC_BUCKETS, TARGETS, rows
 
 ROOT = Path(__file__).resolve().parents[1]
-RC_SET_SHA256 = '7b71c84a05d5da13387054292b3ad54556851ee1abd5039f9ad1651574698fd7'
+RC_SET_SHA256 = 'ed611df8d4a61680972343214d627666a933fa0b2cd933d4e994f22512236e74'
 DORMANT_SET_SHA256 = '1cb3c78d7c4538a40482e8f70520e54de4610ad6bcbf819afae5a992314e274d'
 APP, UI = TARGETS
 A = APP + '/SharedTests/testPrimary'
@@ -97,16 +97,16 @@ def test_rc_candidate_set_cross_verifies_partition_and_fails_closed_on_drift(tmp
     p = Policy.load()
     gating = {m for m, c in p.categories.items() if c == 'GATING'}
     assert set(p.rc_buckets) == gating
-    assert len(gating) == 627
+    assert len(gating) == 639
     assert p.rc_methods <= gating
-    assert len(p.rc_methods) == 304
+    assert len(p.rc_methods) == 314
     assert p.rc_set_sha256() == RC_SET_SHA256
     assert p.dormant_set_sha256() == DORMANT_SET_SHA256
     # No unread BOUNDARY_PRESUMED rows remain after Slice A review.
     assert 'BOUNDARY_PRESUMED' not in p.rc_buckets.values()
     assert Counter(p.rc_buckets.values())['MAIN_PATH'] == 8
 
-    # Equal-count swap (40 BOUNDARY_CONFIRMED <-> 40 RETAIN_NOT_AUTOMATIC) keeps count 304 but changes rc_set_sha256.
+    # Equal-count swap (40 BOUNDARY_CONFIRMED <-> 40 RETAIN_NOT_AUTOMATIC) keeps count 314 but changes rc_set_sha256.
     swapped_dir = tmp_path / 'equal-count-swap'
     swapped_dir.mkdir()
     for name in ('reviewed-tests.tsv', 'test-owners.tsv', 'rc-candidate-set.tsv', 'dormant-feature-rc.tsv'):
@@ -126,7 +126,7 @@ def test_rc_candidate_set_cross_verifies_partition_and_fails_closed_on_drift(tmp
     assert demoted == 40 and promoted == 40
     (swapped_dir / 'rc-candidate-set.tsv').write_text('\n'.join(swapped_out) + '\n', encoding='utf-8')
     swapped_policy = Policy.load(swapped_dir)
-    assert len(swapped_policy.rc_methods) == len(p.rc_methods) == 304
+    assert len(swapped_policy.rc_methods) == len(p.rc_methods) == 314
     assert swapped_policy.rc_set_sha256() != RC_SET_SHA256
 
     # Drift checks: missing row, renamed row, extra row, or bad bucket fail closed.
@@ -158,7 +158,7 @@ def current_catalog(policy):
 def test_rc_selects_exact_manifest_ids_and_accounts_for_non_rc_without_running_deleting_or_faking():
     p = Policy.load()
     compiled = current_catalog(p)
-    assert Counter(p.categories.values()) == {'GATING': 627, 'NIGHTLY': 1001}
+    assert Counter(p.categories.values()) == {'GATING': 639, 'NIGHTLY': 992}
     owners = {k: {m for m, (kind, _) in p.owners.items() if kind == k} for k in ('fixture', 'external', 'retired')}
 
     # RC mode runs the exact RC manifest set across 4 shards, with 0 Node fixture consumers.
@@ -284,11 +284,11 @@ def test_shipping_flags_require_dormant_rc_methods(tmp_path):
     with pytest.raises(ValueError, match=missing_one):
         p_v1p.verify_dormant_shipping_flags(box_v1_partial, selected_rc=sel_v1p)
 
-    # 4. shipsV1 = true with all 18 promoted (the repository's own state) -> passes at 304 methods.
+    # 4. shipsV1 = true with all 18 promoted (the repository's own state) -> passes at 314 methods.
     box_v1_ok = make_sandbox('v1-ok', ships_v1='true')
     p_v1ok = Policy.load(box_v1_ok / 'ios/ci')
     sel_v1ok = set(sum(p_v1ok.select(current_catalog(p_v1ok), [], 'workflow_dispatch', 'rc')['shards'], []))
-    assert len(sel_v1ok) == len(p.rc_methods) == 304
+    assert len(sel_v1ok) == len(p.rc_methods) == 314
     assert p_v1ok.verify_dormant_shipping_flags(box_v1_ok, selected_rc=sel_v1ok) == {
         'shipsV1': True, 'shipsLockScreenProgress': False,
     }
@@ -894,8 +894,26 @@ def test_nightly_browser_regression_is_linux_only_serialized_with_max_two_runner
     workflow = yaml.safe_load((ROOT / '.github/workflows/model-hub-ui-regression.yml').read_text(encoding='utf-8'))
     assert workflow['name'] == 'Nightly browser regression'
     triggers = workflow.get(True) or workflow.get('on')
-    assert set(triggers) == {'schedule', 'workflow_dispatch'}
-    assert triggers['schedule'] == [{'cron': '37 19 * * *'}]
+    assert set(triggers) == {'workflow_dispatch'}
+    assert 'schedule' not in triggers
+
+    dispatch = triggers['workflow_dispatch'] or {}
+    inputs = dispatch.get('inputs') or {}
+    assert set(inputs) == {'nightly_slot'}
+    nightly_slot = inputs['nightly_slot']
+    assert nightly_slot['type'] == 'string'
+    assert nightly_slot['required'] is False
+    assert nightly_slot['default'] == ''
+
+    run_name = workflow.get('run-name', '')
+    assert run_name.startswith('${{') and run_name.endswith('}}')
+    assert "inputs.nightly_slot != ''" in run_name
+    assert "format('Nightly browser {0}', inputs.nightly_slot)" in run_name
+    assert '||' in run_name
+    fallback = run_name.split('||', 1)[1]
+    assert 'manual' in fallback.lower()
+    assert 'Nightly browser {0}' not in fallback
+
     assert workflow['permissions'] == {'contents': 'read'}
     assert workflow['concurrency'] == {'group': 'nightly-browser-regression', 'cancel-in-progress': False}
 
@@ -904,9 +922,11 @@ def test_nightly_browser_regression_is_linux_only_serialized_with_max_two_runner
     for name, job in jobs.items():
         assert job['runs-on'] == 'ubuntu-latest', name
         assert 'uses' not in job, name
+        assert 'schedule' not in str(job.get('if', '')), name
         assert isinstance(job.get('timeout-minutes'), int) and 0 < job['timeout-minutes'] <= 60, name
         test_steps = [s for s in job['steps'] if 'run' in s]
         assert test_steps and all(isinstance(s.get('timeout-minutes'), int) and s['timeout-minutes'] > 0 for s in test_steps), name
+        assert all('schedule' not in str(s.get('if', '')) for s in job['steps']), name
 
     # Hard 3-stage needs serialization: model-hub-ui -> pet-mini (<=2) -> browser-nightly (<=2).
     assert 'needs' not in jobs['model-hub-ui']

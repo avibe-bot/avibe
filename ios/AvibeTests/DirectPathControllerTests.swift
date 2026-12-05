@@ -259,6 +259,27 @@ final class DirectPathControllerTests: XCTestCase {
         XCTAssertEqual(data.proxyConfigurations.first?.allowFailover, true)
     }
 
+    /// The count the open's log line reads: one per write onto a store, none
+    /// for a repeated policy, and kept apart by store.
+    @MainActor
+    func testTheRouteOwnerCountsItsWritesByStore() {
+        let owner = DirectRouteOwner()
+        let store = UUID()
+        let other = UUID()
+        let data = WKWebsiteDataStore.nonPersistent()
+        XCTAssertEqual(owner.writeCount(store: store), 0)
+        XCTAssertTrue(owner.add(one, store: store, dataStore: data, port: 40_000))
+        XCTAssertTrue(owner.add(one, store: store, dataStore: data, port: 40_000))
+        XCTAssertEqual(owner.writeCount(store: store), 1)
+        XCTAssertTrue(owner.add(two, store: store, dataStore: data, port: 40_000))
+        XCTAssertTrue(owner.rewrite(one, store: store, dataStore: data, port: 40_000, allowsFailover: false))
+        XCTAssertTrue(owner.rewrite(one, store: store, dataStore: data, port: 40_000, allowsFailover: false))
+        XCTAssertEqual(owner.writeCount(store: store), 3)
+        XCTAssertTrue(owner.remove(two, store: store, dataStore: data))
+        XCTAssertEqual(owner.writeCount(store: store), 4)
+        XCTAssertEqual(owner.writeCount(store: other), 0)
+    }
+
     // MARK: Probation
 
     /// A path that died soon after it was taken into use is not used again
@@ -3413,7 +3434,7 @@ private final class StandInAccountTransport: MobileAuthTransporting {
     func verifyOTP(
         email: String,
         code: String
-    ) async throws -> MobileSessionDiscovery {
+    ) async throws -> MobileOTPVerificationDiscovery {
         throw MobileAccountError.network
     }
 

@@ -1,19 +1,9 @@
-"""The container entry script starts the service first when a device storage move is pending.
+"""The container entry script starts the service and UI server concurrently without a device wait.
 
-The script is run as it ships, with a stand-in `python` that records every call and answers the two device
-start questions from the environment. What is checked is what the script itself forces, not the Python behind
-it (tests/test_docker_start.py) and not a real container (the container job in CI).
-
-Two background children (the service and the waiter, or the service and the page server) are scheduled by the
-kernel, so the order of the lines they append to one log is not the script's order and is never asserted. What
-the script does force, and what is asserted:
-- a synchronous call (the decision) finishes before anything it precedes in the script is launched, so its log
-  line comes before theirs;
-- the script continues past `wait "$WAITER"` only after the waiter has exited, and the waiter logged before it
-  exited, so the waiter's line comes before the page server's;
-- the waiter is launched with the PID of the service the script already started and saved, whatever the
-  scheduler does: the stand-in service records its own PID, and that PID is the waiter's argument and the
-  content of the runtime folder's vibe.pid.
+The script is run as it ships, with a stand-in `python` that records every call. What is checked is
+what the script itself forces: concurrent launch of `main.py` and `run_ui_server` (never calling a
+removed device-start waiter), recorded child PIDs, UI bind address, and ordinary service-exit
+propagation with cleanup.
 """
 import os
 import shutil
@@ -24,19 +14,18 @@ from pathlib import Path
 
 import pytest
 
+from tests.fixtures.control_files import complete
+
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "docker-entrypoint.sh"
 
 FAKE_PYTHON = """#!/bin/bash
 echo "$*" >> "$FAKE_LOG"
 case "$*" in
-    *"vibe.docker_start decide"*) echo "${FAKE_ORDER:-0}" ;;
-    *"vibe.docker_start wait"*)
-        sleep "${FAKE_WAIT_SLEEP:-0}"
-        # The waiter of a service that is gone reports only once the service really is: no race with its exit.
-        if [ -n "$FAKE_WAIT_FOR_SERVICE_EXIT" ]; then while kill -0 "$4" 2>/dev/null; do sleep 0.02; done; fi
-        exit "${FAKE_WAIT_EXIT:-0}" ;;
     *get_runtime_dir*) echo "$FAKE_RUNTIME" ;;
-    "main.py") echo "$$" > "$FAKE_LOG.service-pid"; exec sleep "${FAKE_SERVICE_SLEEP:-30}" ;;
+    "main.py")
+        echo "$$" > "$FAKE_LOG.service-pid.partial" && mv "$FAKE_LOG.service-pid.partial" "$FAKE_LOG.service-pid"
+        if [ -n "$FAKE_SERVICE_EXIT" ]; then exit "$FAKE_SERVICE_EXIT"; fi
+        exec sleep "${FAKE_SERVICE_SLEEP:-30}" ;;
     *run_ui_server*) exec sleep 30 ;;
 esac
 exit 0
@@ -77,15 +66,15 @@ class Entry:
     def service_pid(self):
         """The PID the stand-in service recorded for itself, once it has run."""
         path = Path(f"{self.log}.service-pid")
-        self.until_true(path.exists)
-        return path.read_text().strip()
+        self.until_true(lambda: complete(path) is not None)  # never "exists": the file is created before it is filled
+        content = complete(path)
+        return content.strip() if content else ""
 
     def saved_pid(self):
         return (self.runtime / "vibe.pid").read_text().strip()
 
-    def wait_argument(self):
-        (call,) = [call for call in self.calls() if "vibe.docker_start wait" in call]
-        return call.split()[-1]
+    def saved_ui_pid(self):
+        return (self.runtime / "vibe-ui.pid").read_text().strip()
 
     def close(self):
         # Its trap would carry on supervising the stand-in's sleepers; and the sleepers outlive a script that left.
@@ -103,71 +92,40 @@ def run_until(tmp_path, needle, **env):
         entry.until(needle)
         service = entry.service_pid()
         saved = entry.saved_pid()
+        ui_pid = entry.saved_ui_pid()
     finally:
         code = entry.close()
-    return entry, service, saved, code
+    return entry, service, saved, ui_pid, code
 
 
 def index(calls, needle):
     return next(i for i, call in enumerate(calls) if needle in call)
 
 
-def test_a_pending_move_starts_the_service_and_waits_for_it_before_the_ui_server(tmp_path):
-    entry, service, saved, _ = run_until(tmp_path, "run_ui_server", FAKE_ORDER="1")
+def test_full_mode_starts_service_and_ui_concurrently_with_recorded_pids(tmp_path):
+    entry, service, saved, ui_pid, _ = run_until(tmp_path, "run_ui_server", VIBE_UI_PORT="6123")
     calls = entry.calls()
-    # Forced: the decision is synchronous, before the service is launched.
-    assert index(calls, "vibe.docker_start decide") < min(index(calls, "main.py"), index(calls, "vibe.docker_start wait"))
-    # Forced: the script goes on only after the waiter has exited, and it logged before it exited.
-    assert index(calls, "vibe.docker_start wait") < index(calls, "run_ui_server")
-    # Forced: the waiter is launched with the PID of the service the script had already started and saved.
-    assert service and entry.wait_argument() == service == saved
-
-
-def test_no_pending_move_starts_the_ui_server_without_waiting(tmp_path):
-    entry, service, saved, _ = run_until(tmp_path, "run_ui_server", FAKE_ORDER="0")
-    calls = entry.calls()
-    assert not any("vibe.docker_start wait" in call for call in calls)
-    # Forced: the decision is synchronous, before the service and the page server are launched. The service and
-    # the page server are both background children: their log order is the scheduler's, not asserted.
-    assert index(calls, "vibe.docker_start decide") < min(index(calls, "main.py"), index(calls, "run_ui_server"))
-    # What the script saved is the service it started.
+    assert not any("docker_start" in call for call in calls)
+    # Forced: runtime dir resolution completes before either background child is launched.
+    # The service and page server are concurrent background children, so their log order is not asserted.
+    assert index(calls, "get_runtime_dir") < min(index(calls, "main.py"), index(calls, "run_ui_server"))
+    assert any("run_ui_server('0.0.0.0', 6123)" in call for call in calls)
+    # What the script saved is the service it started, and the UI child PID is recorded too.
     assert service and saved == service
+    assert ui_pid.isdigit() and int(ui_pid) > 0
 
 
-def test_a_slow_service_does_not_keep_the_ui_server_down(tmp_path):
-    """The wait failing while the service is still alive is slowness, not death: the container comes up."""
-    entry, service, saved, _ = run_until(tmp_path, "run_ui_server", FAKE_ORDER="1", FAKE_WAIT_EXIT="1")
-    assert any("run_ui_server" in call for call in entry.calls())  # the script launched it, so it logs
-    assert service and saved == service
-
-
-def test_a_service_that_is_gone_stops_the_container_before_the_ui_server(tmp_path):
-    entry = Entry(tmp_path, FAKE_ORDER="1", FAKE_WAIT_EXIT="1", FAKE_SERVICE_SLEEP="0", FAKE_WAIT_FOR_SERVICE_EXIT="1")
+def test_an_exited_service_stops_the_container_with_its_exit_code(tmp_path):
+    entry = Entry(tmp_path, FAKE_SERVICE_EXIT="7")
     try:
         code = entry.process.wait(timeout=15)  # the script leaves by itself; nothing is signalled or killed
+        service = entry.service_pid()
+        saved = entry.saved_pid()
     finally:
         entry.close()
-    assert code == 1
-    assert not any("run_ui_server" in call for call in entry.calls())  # never launched, so it cannot log
-
-
-def test_a_stop_signal_during_the_wait_is_handled_at_once(tmp_path):
-    entry = Entry(tmp_path, FAKE_ORDER="1", FAKE_WAIT_SLEEP="30")
-    try:
-        entry.until("vibe.docker_start wait")
-        started = time.monotonic()
-        # A signal that arrives before the script has entered `wait "$WAITER"` is only trapped (the cleanup
-        # runs and the script goes on), so it is sent again until the script has left; the one that lands in
-        # the wait ends it at once.
-        while entry.process.poll() is None and time.monotonic() - started < 10:
-            entry.process.send_signal(signal.SIGTERM)
-            try:
-                entry.process.wait(timeout=0.2)
-            except subprocess.TimeoutExpired:
-                pass
-        elapsed = time.monotonic() - started
-    finally:
-        entry.close()
-    assert elapsed < 3, elapsed  # not after the 30 s wait
-    assert any("runtime.stop_service()" in call for call in entry.calls())  # its cleanup ran
-    assert not any("run_ui_server" in call for call in entry.calls())
+    assert code == 7
+    assert service and saved == service
+    calls = entry.calls()
+    assert not any("docker_start" in call for call in calls)
+    assert any("runtime.stop_service()" in call for call in calls)
+    assert any("runtime.stop_ui()" in call for call in calls)

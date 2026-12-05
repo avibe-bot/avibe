@@ -35,6 +35,7 @@ from config import paths
 from config.v2_config import (
     CONFIG_LOCK,
     MODEL_HUB_BACKENDS,
+    UpdateConfig,
     V2Config,
     config_file_lock,
     AGENT_CREDENTIAL_SECTIONS,
@@ -107,14 +108,19 @@ from vibe.upgrade import (
     install_snapshot,
     upgrade_result,
     record_install_blocked_locked,
+    last_package_space_check,
     record_install_locked,
     build_upgrade_plan,
     defer_upgrade_activation,
     discard_atomic_uv_install_generation,
+    UpgradeSpaceError,
+    installer_no_space,
+    package_space_detail,
     execute_upgrade_plan,
     format_deferred_activation_log,
     get_latest_version_info,
     prerelease_updates_enabled,
+    self_update_block,
     get_running_vibe_path,
     exact_release_spec,
     has_newer_version,
@@ -1374,8 +1380,15 @@ def save_config(
                     _save_discord_guild_scope_update(*existing_update, store=store, user_context=context)
         from storage.web_push_cutover import publishing
 
+        previous_auto_update = (
+            bool(base_config.update.auto_update) if base_config is not None else UpdateConfig().auto_update
+        )
         with publishing(base_config, config):
             config.save()
+        if previous_auto_update and not config.update.auto_update:
+            from core.update_checker import clear_package_failure
+
+            clear_package_failure()
         if not remote_access.complete_pairing_revocation(pairing_revocation_operation_id):
             logger.error(
                 "Pairing revocation committed but its pending record could not be retired; "
@@ -8050,6 +8063,10 @@ def get_version_info(*, explicit: bool = False) -> dict:
     if managed_by:
         result["managed_by"] = managed_by
     else:
+        from core.update_checker import UpdateState
+
+        result.update(last_package_space_check())
+        result["auto_update_status"] = UpdateState.load().package_status(__version__)
         result["install"], outcome = install_snapshot(__version__)
         if outcome:
             result["upgrade_result"] = outcome
@@ -8062,12 +8079,17 @@ def get_version_info(*, explicit: bool = False) -> dict:
         result["auto_update"] = auto_update
         result["host_actions"] = ["check", "prereleases", "auto_update"]
         if build.kind == "package":
-            result["host_actions"].append("install")
-    from vibe.device_update_hold import should_skip_version_hold_read, update_hold
-
-    if not should_skip_version_hold_read() and (hold := update_hold()) is not None:
-        result["update_hold"] = hold
+            if block := self_update_block():
+                result["self_update_block"] = block
+            else:
+                result["host_actions"].append("install")
     return result
+
+
+def self_update_refusal() -> dict | None:
+    if block := self_update_block():
+        return {**block, "ok": False, "output": None, "activation_notice": None, "restarting": False}
+    return None
 
 
 def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> dict:
@@ -8102,10 +8124,8 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
             "restarting": False,
             "code": "desktop_managed_runtime",
         }
-    from vibe.device_update_hold import hold_upgrade_response, update_hold
-
-    if (hold := update_hold()) is not None:
-        return hold_upgrade_response(hold, running_version=__version__)
+    if refusal := self_update_refusal():
+        return refusal
 
     current_vibe_path = get_running_vibe_path()
     source_build = get_build_identity().kind == "source"
@@ -8207,6 +8227,7 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
             if restart_is_pending():
                 return {
                     "ok": False,
+                    "code": "restart_pending",
                     "message": "Upgrade already has a restart in progress",
                     "output": "Wait for the pending restart to finish before starting another upgrade.",
                     "activation_notice": None,
@@ -8215,14 +8236,13 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
             if plan.activation is not None and activation_block_reason(plan.activation) == "superseded":
                 return {
                     "ok": False,
+                    "code": "activation_superseded",
                     "message": "Upgrade was superseded by another activation",
                     "output": "The active Avibe generation changed while waiting for the upgrade lock; retry the upgrade.",
                     "activation_notice": None,
                     "restarting": False,
                 }
-            if (hold := update_hold()) is not None:
-                return hold_upgrade_response(hold, running_version=__version__)
-            record_install_locked(version_info.get("latest"))
+            plan = record_install_locked(version_info.get("latest"), plan, safe_cwd)
             result = execute_upgrade_plan(
                 plan,
                 run=subprocess.run,
@@ -8237,11 +8257,13 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
                 cwd=safe_cwd,
             )
             if result.returncode == 0 and plan.activation is not None:
+                verified_for_deferred_launch = False
                 try:
                     if os.name == "nt" and launcher_is_current_process(plan.activation.launcher):
                         candidate_result = verify_upgrade_candidate(plan.activation)
                         if not candidate_result.ok:
                             raise RuntimeError(candidate_result.detail)
+                        verified_for_deferred_launch = True
                         deferred_process = defer_upgrade_activation(
                             plan.activation,
                             parent_pid=os.getpid(),
@@ -8260,6 +8282,10 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
                         activation_committed = True
                 except Exception as exc:  # noqa: BLE001
                     activation_committed = activation_committed or plan.activation.committed
+                    if not activation_committed and verified_for_deferred_launch:
+                        # The candidate passed verification. Let the ordinary upgrade failure
+                        # path discard it and report the helper launch error.
+                        raise
                     if not activation_committed:
                         discard_atomic_uv_install_generation(plan.activation.candidate_launcher)
                         return {
@@ -8380,6 +8406,7 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
             return {
                 "ok": False,
                 "upgrade_result": failed_result,
+                "install_failure": _package_failure_code(result.stderr, result.stdout),
                 "message": "Upgrade failed",
                 "output": _append_upgrade_output(
                     result.stderr or result.stdout,
@@ -8388,6 +8415,18 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
                 "activation_notice": None,
                 "restarting": False,
             }
+    except UpgradeSpaceError as exc:
+        # The pre-download guard returned before any candidate or wheel existed.
+        return {
+            "ok": False, "upgrade_result": failed_result, "install_failure": "insufficient_free_space",
+            "required_bytes": exc.required_bytes, "available_bytes": exc.available_bytes, "path": exc.path,
+            "cache_hint_eligible": exc.cache_hint_eligible,
+            "message": package_space_detail(exc.required_bytes, exc.available_bytes, exc.path, _configured_backend_language()),
+            "output": None, "activation_notice": None, "restarting": False,
+        }
+    except MigrationLockTimeout:
+        return {"ok": False, "code": "install_locked", "message": "Upgrade already in progress",
+                "output": None, "activation_notice": None, "restarting": False}
     except subprocess.TimeoutExpired:
         if plan.activation is not None:
             activation_committed = activation_committed or plan.activation.committed
@@ -8396,6 +8435,7 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
         return {
             "ok": False,
             "upgrade_result": failed_result,
+            "install_failure": "timeout",
             "message": "Upgrade timed out",
             "output": upgrade_download_help(plan.method, _configured_backend_language()),
             "activation_notice": None,
@@ -8418,11 +8458,25 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
         return {
             "ok": False,
             "upgrade_result": failed_result,
+            "install_failure": _package_failure_code(str(e)),
             "message": str(e),
             "output": upgrade_download_help(plan.method, _configured_backend_language()),
             "activation_notice": None,
             "restarting": restarting,
         }
+
+
+def _package_failure_code(*streams: str | None) -> str:
+    # Only summarize diagnostics attributable to this invocation. Do not copy
+    # raw installer output (including private index URLs) to persisted state.
+    text = "\n".join(s for s in streams if s)
+    if installer_no_space(text):
+        return "enospc"
+    if re.search(r"permission denied|\bEACCES\b", text, re.I):
+        return "permission_denied"
+    if re.search(r"connection (?:refused|reset)|temporary failure in name resolution|network is unreachable", text, re.I):
+        return "network_unreachable"
+    return "install_failed"
 
 
 def _append_upgrade_output(output: str | None, runtime_output: str | None) -> str | None:
@@ -10262,6 +10316,7 @@ def _install_failure_result(
         "code": code,
         "hint": _install_failure_hint(code, params, language),
         "hint_params": params,
+        **({"install_failure": "enospc"} if installer_no_space(output) else {}),
         **details,
         "output": truncate_output(output) or None,
     }
@@ -10338,6 +10393,7 @@ def _run_install_command(
             installed_path = health["path"] if health is not None else selected
             if health is not None and health["status"] != "ok":
                 return {
+                    **({"install_failure": "enospc"} if installer_no_space(raw_output) else {}),
                     "ok": False,
                     "code": "cli_readback_failed",
                     "message": backend_t("cliHealth.installReadbackFailed", _configured_backend_language()),
