@@ -62,8 +62,12 @@ def _inode(path, *, directory=False):
 
 
 def _location():
+    main = paths.get_sqlite_state_path()
+    resolved = main.resolve(strict=True)
+    if not main.parent.samefile(resolved.parent):
+        _reject()
     return (_inode(paths.get_vibe_remote_dir(), directory=True), _inode(paths.get_runtime_dir(), directory=True),
-            _inode(runtime.get_service_lock_path()), _inode(paths.get_sqlite_state_path()))
+            _inode(runtime.get_service_lock_path()), _inode(resolved))
 
 
 class CutoverUILease:

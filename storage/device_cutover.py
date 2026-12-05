@@ -818,8 +818,8 @@ def open_paired_source(registry: sqlite3.Connection | Connection) -> SealedSourc
 def verify_sealed_source(*, guard: CutoverAdmissionGuard) -> SealedSource:
     """Finish or recover the seals before S1b. No lookup by PID or stale phase alone."""
     CutoverAdmissionGuard.require_live(guard)
-    main, path = paths.get_sqlite_state_path(), _legacy_path()
-    _check_file(main)
+    main, path = guard._registry.path, _legacy_path()
+    _require(tuple(_check_file(main)) == guard._registry.identity)
     with MigrationFileLock(migration_lock_path_for(main), timeout_seconds=0), closing(guard._open_registry(isolation_level=None)) as db:
         guard.require_live()
         db.execute('BEGIN IMMEDIATE')
