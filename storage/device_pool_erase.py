@@ -86,10 +86,50 @@ def begin(reg, *, reset=False):
     return item
 
 
-def _fence(reg, item):
+def _repair_sealed_schedule(reg):
+    """Restore missing sealed objects only at a known post-cut revision, under the writer."""
+    from sqlalchemy import MetaData
+    from sqlalchemy.schema import CreateTable
+    from storage.compatibility import read_compatibility_epoch
+    from storage.device_migration_target import _descendants, device_boundary
+    from storage.migrations import _script_directory, alembic_config, declared_compatibility_epoch
+    from storage.models import metadata
+
+    graph = _script_directory(alembic_config(paths.get_sqlite_state_path()))
+    boundary = device_boundary(graph)
+    stamps = set(reg.exec_driver_sql('SELECT version_num FROM alembic_version').scalars())
+    if boundary is None or len(stamps) != 1 or not stamps.issubset(_descendants(graph, boundary)):
+        raise DetachUnavailable('Cannot establish the sealed registry revision')
+    if read_compatibility_epoch(reg.connection.driver_connection) != declared_compatibility_epoch(graph, stamps):
+        raise DetachUnavailable('Cannot establish the sealed registry epoch')
+    objects = dict(reg.exec_driver_sql('SELECT name,type FROM sqlite_schema').all())
+    for name in cut.MAIN_TABLES:
+        sealed = cut.PREFIX + name
+        if name in objects:
+            raise DetachUnavailable('Ambiguous schedule namespace')
+        kind = objects.get(sealed)
+        if kind == 'table':
+            continue
+        if kind == 'view':
+            reg.exec_driver_sql(f'DROP VIEW {sealed}')  # Never modify what the view selected.
+        elif kind is not None:
+            raise DetachUnavailable('Unrecognized sealed schedule object')
+        definition = metadata.tables[name].to_metadata(MetaData(), name=sealed)
+        reg.execute(CreateTable(definition))
+        for index in sorted(definition.indexes, key=lambda i: i.name):
+            # A retained unrelated object may own the old global index name.
+            # Its index is not ours to drop or rename.
+            if index.name not in objects:
+                index.create(reg)
+
+
+def _fence(reg, item, *, clear=False):
     if Detachment.from_record(_get(reg, INTENT)) != item:
         raise DetachUnavailable('Device erase decision changed')
-    item.detach(_parent(reg))
+    parent = _parent(reg)
+    if clear:
+        _repair_sealed_schedule(reg)
+    item.detach(parent)
     present = set(reg.exec_driver_sql("SELECT name FROM sqlite_schema WHERE type='table'").scalars())
     for table in _DEVICE_TABLES:
         if table in present:
@@ -124,7 +164,7 @@ def fence(item, *, reset=None):
             if reset is not None or _get(reg, CLEANUP_ONLY) is None:
                 raise DetachUnavailable('No committed device cleanup')
             return
-        _fence(reg, item)
+        _fence(reg, item, clear=reset is None)
         if reset is not None:
             _set(reg, LAST_RESET, reset)
             _remove(reg, UNUSABLE_KEY)
