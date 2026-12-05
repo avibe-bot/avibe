@@ -73,14 +73,15 @@ const designFrames = frames([
   list('desktop-list', '桌面 · 实验性列表', DESKTOP),
   page('desktop-pair', '桌面 · 配对设备（已装插件，未配对）', { kind: 'unpaired' }, DESKTOP),
   page('desktop-waiting', '桌面 · 配对窗口开着，等板子连上来', { kind: 'pairing', secondsLeft: 108 }, DESKTOP),
-  page('desktop-unconfirmed', '桌面 · 窗口结束、连接未确认', { kind: 'unconfirmed' }, DESKTOP),
+  page('desktop-unconfirmed', '桌面 · 窗口结束、连接未确认（接入还开着）', { kind: 'unconfirmed', listening: true }, DESKTOP),
+  page('desktop-unconfirmed-off', '桌面 · 窗口结束、未确认且接入已停', { kind: 'unconfirmed', listening: false }, DESKTOP),
   page('desktop-running', '桌面 · 已配对并运行', { kind: 'paired', running: true }, DESKTOP),
   page('desktop-stopped', '桌面 · 已配对、已停止', { kind: 'paired', running: false }, DESKTOP),
   page('desktop-not-installed', '桌面 · 还没装语音硬件支持', { kind: 'not-installed' }, DESKTOP),
   list('phone-list', '手机 · 实验性列表', IPHONE_17_PRO),
   page('phone-pair', '手机 · 配对设备', { kind: 'unpaired' }, IPHONE_17_PRO),
   page('phone-waiting', '手机 · 配对窗口开着', { kind: 'pairing', secondsLeft: 108 }, IPHONE_17_PRO),
-  page('phone-unconfirmed', '手机 · 窗口结束、连接未确认', { kind: 'unconfirmed' }, IPHONE_17_PRO),
+  page('phone-unconfirmed', '手机 · 窗口结束、未确认且接入已停', { kind: 'unconfirmed', listening: false }, IPHONE_17_PRO),
   page('phone-running', '手机 · 已配对并运行', { kind: 'paired', running: true }, IPHONE_17_PRO),
 ]);
 

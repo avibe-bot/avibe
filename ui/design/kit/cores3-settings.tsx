@@ -21,7 +21,7 @@ export type VoiceboxState =
   | { kind: 'not-installed' }
   | { kind: 'unpaired' }
   | { kind: 'pairing'; secondsLeft: number }
-  | { kind: 'unconfirmed' }
+  | { kind: 'unconfirmed'; listening: boolean }
   | { kind: 'paired'; running: boolean };
 
 const OTA_URL = `http://${HOST}:${PORT}/device/ota`;
@@ -154,25 +154,39 @@ function PairingPanel({ secondsLeft }: { secondsLeft: number }) {
  * The window closed and no board authenticated. Nothing here claims failure: the credential may
  * already be on the board, so the pairing stays and the owner is given the two real next moves.
  */
-function UnconfirmedPanel() {
+function UnconfirmedPanel({ listening }: { listening: boolean }) {
   const d = useDraft();
   return (
     <>
       <SettingsPanel
         title={d('配对窗口已结束，还没确认连接', 'Pairing window closed — connection not confirmed')}
-        description={d(
-          '配对记录留着了。板子只要用新凭据连上来就会自己确认——去唤醒它一次，再回来检查。',
-          'The pairing is kept. The board confirms itself as soon as it connects with the new credential — wake it once, then check again.',
-        )}
+        description={listening
+          ? d(
+            '配对记录留着了。板子只要用新凭据连上来就会自己确认——去唤醒它一次，再回来检查。',
+            'The pairing is kept. The board confirms itself as soon as it connects with the new credential — wake it once, then check again.',
+          )
+          : d(
+            '配对记录留着了，但这台电脑的接入已经停了，板子现在连不上来。先开启，再去唤醒板子。',
+            'The pairing is kept, but this computer stopped accepting connections, so the board cannot reach it. Turn it on first, then wake the board.',
+          )}
         descriptionFullWidth
       >
+        <SettingsRow
+          title={d('这台电脑的接入', 'Connection point on this computer')}
+          control={listening
+            ? <Badge variant="success">{d('已开启', 'On')}</Badge>
+            : <Badge variant="secondary">{d('已停止', 'Off')}</Badge>}
+        />
         <SettingsRow
           title={d('OTA 地址', 'OTA address')}
           meta={OTA_URL}
           control={<CopyButton value={OTA_URL} label={null} className="min-h-11 min-w-11" aria-label={d('复制 OTA 地址', 'Copy OTA address')} />}
         />
+        {/* Recovery must never require throwing away a credential the board may already hold. */}
         <div className="flex flex-wrap items-center gap-3 px-5 py-4">
-          <Button variant="brand" className="min-h-11">{d('重新检查', 'Check again')}</Button>
+          {listening
+            ? <Button variant="brand" className="min-h-11">{d('重新检查', 'Check again')}</Button>
+            : <Button variant="brand" className="min-h-11">{d('开启', 'Turn on')}</Button>}
           <Button variant="destructive-soft" className="min-h-11 ml-auto">{d('取消配对重来', 'Unpair and start over')}</Button>
         </div>
       </SettingsPanel>
@@ -301,7 +315,7 @@ export function VoiceboxSettingsPage({ state }: { state: VoiceboxState }) {
         {state.kind === 'not-installed' && <InstallPanel />}
         {state.kind === 'unpaired' && <PairPanel />}
         {state.kind === 'pairing' && <PairingPanel secondsLeft={state.secondsLeft} />}
-        {state.kind === 'unconfirmed' && <UnconfirmedPanel />}
+        {state.kind === 'unconfirmed' && <UnconfirmedPanel listening={state.listening} />}
         {state.kind === 'paired' && <DevicePanel running={state.running} />}
       </SettingsPageShell>
     </div>
