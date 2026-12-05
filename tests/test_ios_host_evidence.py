@@ -1,0 +1,193 @@
+"""The closed-alphabet host evidence printed after a failed iOS real-instance run.
+
+`ios/scripts/host_evidence.py` is the one place the public-log filter lives; the gate and the Health
+recording workflows only call it, from a step that runs when their test step failed.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+import yaml
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "ios/scripts/host_evidence.py"
+GATE_WORKFLOW = ROOT / ".github/workflows/ios-real-instance-gate.yml"
+RECORDING_WORKFLOW = ROOT / ".github/workflows/ios-health-recording.yml"
+
+SPEC = importlib.util.spec_from_file_location("host_evidence", SCRIPT)
+assert SPEC and SPEC.loader
+host_evidence = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(host_evidence)
+
+LATE = (
+    "2026-12-05 08:00:01.123 Df Avibe[4321:1f2e] [bot.avibe.ios:DirectPath] "
+    "Direct path: the first bind was confirmed after the first load, {ms} ms after it started"
+)
+BYPASS = (
+    "2026-12-05 08:00:02.000 Df Avibe[4321:1f2e] [bot.avibe.ios:DirectPath] "
+    "Direct path: a host the listener could not carry loads by WebKit's own path"
+)
+POISON = [
+    "2026-12-05 08:00:03.000 Df Avibe[4321:1f2e] [bot.avibe.ios:DirectPath] cookie avibe_session=abc123 set for the host",
+    "2026-12-05 08:00:03.100 Df Avibe[4321:1f2e] [bot.avibe.ios:Web] GET https://health-demo-app.avibe.bot/oauth/authorize?token=s3cr3t&code=zzz",
+    "2026-12-05 08:00:03.200 Df Avibe[4321:1f2e] [bot.avibe.ios:Auth] signed in as owner@example.com",
+    "2026-12-05 08:00:03.300 Df Avibe[4321:1f2e] [bot.avibe.ios:Auth] opened /Users/runner/Library/Developer/CoreSimulator/Devices/x",
+    "2026-12-05 08:00:03.400 Df Avibe[4321:1f2e] [bot.avibe.ios:Net] fault address 0x00007ff8a1b2c3d4 deadbeefcafebabe1234",
+    "2026-12-05 08:00:03.500 Df Avibe[4321:1f2e] [bot.avibe.ios:Net] Authorization: Bearer eyJhbGciOi.abc.def",
+    "2026-12-05 08:00:03.600 Df Avibe[4321:1f2e] [bot.avibe.ios:DirectPath] Direct path: listener failure: secret reason health-demo-app.avibe.bot; step late, code 5",
+    # A template's text with anything appended or prepended is not the template.
+    LATE.format(ms=7) + " avibe_session=abc",
+    LATE.format(ms=8).replace("Direct path:", "Direct path: owner@example.com Direct path:"),
+    # The right text from another subsystem, and the right text with no prefix at all.
+    LATE.format(ms=9).replace("bot.avibe.ios", "com.apple.WebKit"),
+    "Direct path: the first bind was confirmed after the first load, 10 ms after it started",
+    "not a log line avibe_session=abc",
+]
+POISON_TOKENS = (
+    "avibe_session", "abc123", "s3cr3t", "token", "oauth", "owner@", "example.com", "/Users", "runner",
+    "0x00007ff8", "deadbeef", "Authorization", "Bearer", "eyJ", "health-demo-app", "avibe.bot", "secret",
+)
+
+
+def test_only_allowlisted_templates_reach_the_output_and_only_as_names_and_integers():
+    log = "\n".join([POISON[0], LATE.format(ms=123), POISON[1], BYPASS, *POISON[2:], LATE.format(ms=45)])
+    lines = host_evidence.template_lines(log)
+    assert lines == ["direct late_route ms=123", "direct host_bypassed", "direct late_route ms=45"]
+    joined = "\n".join(lines)
+    for token in POISON_TOKENS:
+        assert token not in joined, token
+    for line in lines:
+        assert re.fullmatch(r"direct (late_route ms=\d{1,9}|host_bypassed)", line), line
+
+
+def test_an_unknown_line_prints_nothing_and_poison_alone_prints_nothing():
+    assert host_evidence.template_lines("") == []
+    assert host_evidence.template_lines("\n".join(POISON)) == []
+    # A message that only resembles a template, an overlong integer, a missing integer.
+    near = [
+        LATE.format(ms=1234567890),
+        LATE.format(ms="x"),
+        LATE.format(ms=""),
+        LATE.format(ms=5).replace("first load", "second load"),
+    ]
+    assert host_evidence.template_lines("\n".join(near)) == []
+
+
+def test_output_is_bounded():
+    lines = host_evidence.template_lines("\n".join(LATE.format(ms=n) for n in range(100)))
+    assert len(lines) == host_evidence.MAX_LOG_LINES
+
+
+def test_runtime_version_uses_a_closed_charset_and_length():
+    runtimes = json.dumps(
+        {
+            "runtimes": [
+                {"identifier": "other", "name": "tvOS 99", "version": "99", "buildversion": "X"},
+                {
+                    "identifier": host_evidence.RUNTIME_IDENTIFIER,
+                    "name": "iOS 27.2 /Users/runner;owner@example.com",
+                    "version": "27.2",
+                    "buildversion": "24C101\n" + "A" * 200,
+                },
+            ]
+        }
+    )
+    version = host_evidence.runtime_version(runtimes)
+    assert version is not None
+    assert re.fullmatch(r"[A-Za-z0-9_. ()-]{1,60}", version), version
+    assert "@" not in version and "/" not in version and ";" not in version
+    plain = host_evidence.runtime_version(
+        json.dumps(
+            {"runtimes": [{"identifier": host_evidence.RUNTIME_IDENTIFIER, "name": "iOS 27.2", "version": "27.2", "buildversion": "24C101"}]}
+        )
+    )
+    assert plain == "iOS 27.2 (27.2 24C101)"
+    assert host_evidence.runtime_version(json.dumps({"runtimes": []})) is None
+
+
+def test_crash_report_names_are_names_and_mtimes_only(tmp_path):
+    reports = tmp_path / "DiagnosticReports"
+    reports.mkdir()
+    now = 1_800_000_000
+    recent = reports / ("com.apple.WebKit.Networking-2026-12-05-120000_runner owner@example.com;rm.ips")
+    recent.write_text("Process: com.apple.WebKit.Networking\nPath: /Users/runner/secret\n", encoding="utf-8")
+    old = reports / "com.apple.WebKit.Networking-old.ips"
+    old.write_text("old", encoding="utf-8")
+    long_name = reports / ("com.apple.WebKit.Networking-" + "x" * 200 + ".ips")
+    long_name.write_text("long", encoding="utf-8")
+    unrelated = reports / "Avibe-2026.ips"
+    unrelated.write_text("not networking", encoding="utf-8")
+    for path in (recent, long_name):
+        os.utime(path, (now - 30, now - 30))
+    os.utime(old, (now - 10_000, now - 10_000))
+    os.utime(unrelated, (now - 30, now - 30))
+
+    found = host_evidence.crash_names(reports, now, 600)
+    assert len(found) == 2
+    for name, modified in found:
+        assert re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", name), name
+        assert modified == now - 30
+    joined = "\n".join(name for name, _ in found)
+    for token in ("@", "/", ";", " ", "old", "Avibe", "secret"):
+        assert token not in joined
+    assert host_evidence.crash_names(tmp_path / "missing", now, 600) == []
+
+
+def _run_script(tmp_path: Path, **env: str) -> subprocess.CompletedProcess[str]:
+    empty = tmp_path / "empty-bin"
+    empty.mkdir(exist_ok=True)
+    # No `xcrun` on PATH, so the simulator log and runtime listing cannot be read.
+    base = {"PATH": str(empty), "HOME": str(tmp_path)}
+    return subprocess.run([sys.executable, str(SCRIPT)], env={**base, **env}, capture_output=True, text=True)
+
+
+def test_unavailable_log_or_runtime_prints_fixed_lines_and_never_fails(tmp_path):
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    done = _run_script(tmp_path, SIMULATOR_ID="not-a-udid", CRASH_REPORT_DIR=str(reports), EVIDENCE_WINDOW_SECONDS="600")
+    assert done.returncode == 0
+    assert done.stderr == ""
+    assert done.stdout.splitlines() == [
+        "[host-evidence] simulator runtime: unavailable",
+        "[host-evidence] unified log: unavailable",
+        "[host-evidence] networking crash reports: none",
+    ]
+    # A bad window value does not fail it either, and nothing but the fixed lines is printed.
+    again = _run_script(tmp_path, SIMULATOR_ID="", CRASH_REPORT_DIR=str(reports), EVIDENCE_WINDOW_SECONDS="soon")
+    assert again.returncode == 0 and again.stderr == ""
+    assert all(line.startswith("[host-evidence] ") for line in again.stdout.splitlines())
+
+
+def _steps(path: Path) -> list[dict]:
+    jobs = yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"]
+    assert len(jobs) == 1
+    return next(iter(jobs.values()))["steps"]
+
+
+def test_both_workflows_run_the_shared_script_only_after_a_failed_test_step():
+    for path, test_step_ids in (
+        (GATE_WORKFLOW, ("run-gate",)),
+        (RECORDING_WORKFLOW, ("phase-a", "recorded-flow")),
+    ):
+        steps = _steps(path)
+        ids = {step.get("id"): index for index, step in enumerate(steps) if step.get("id")}
+        index = next(i for i, step in enumerate(steps) if "ios/scripts/host_evidence.py" in step.get("run", ""))
+        step = steps[index]
+        for test_id in test_step_ids:
+            assert test_id in ids and ids[test_id] < index
+            assert f"steps.{test_id}.outcome == 'failure'" in step["if"]
+        assert "always()" in step["if"] and "!cancelled()" in step["if"]
+        # No secret, no upload, no artifact; it runs the repository script by path and nothing else.
+        serialized = yaml.safe_dump(step)
+        assert "secrets." not in serialized and "AVIBE_CI_PAIRING" not in serialized
+        assert "uses" not in step and "upload-artifact" not in serialized
+        assert "EVIDENCE_WINDOW_SECONDS" in step["run"]
+        assert "set -x" not in step["run"]

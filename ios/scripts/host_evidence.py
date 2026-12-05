@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""Print closed-alphabet host evidence to the public log after a failed iOS real-instance run.
+
+Used by an always-run step of ``ios-real-instance-gate.yml`` and ``ios-health-recording.yml`` that
+runs only when the test step failed. Everything printed is prefixed ``[host-evidence] `` and is built
+from a fixed vocabulary:
+
+* the simulator runtime's product name and version (charset ``[A-Za-z0-9_. ()-]``, 60 characters);
+* App unified-log lines, ONLY through an allowlist of exact message templates (``TEMPLATES``): a line
+  is kept when, after the timestamp/process prefix is stripped, its whole message equals one template
+  with integer placeholders. Only the template name and the captured integers are printed, never the
+  line itself;
+* the NAMES and modification times of the host's WebKit Networking crash reports in the job window
+  (name charset ``[A-Za-z0-9_.-]``, 80 characters; no contents).
+
+The script never fails its job and never prints an exception text: any error prints an
+``unavailable`` line. Nothing is uploaded.
+
+Environment: ``SIMULATOR_ID`` (the workflow's simulator), ``EVIDENCE_WINDOW_SECONDS`` (crash-report
+window), ``CRASH_REPORT_DIR`` (tests only).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+PREFIX = "[host-evidence] "
+APP_SUBSYSTEM = "bot.avibe.ios"
+RUNTIME_IDENTIFIER = "com.apple.CoreSimulator.SimRuntime.iOS-27-2"
+
+VERSION_UNSAFE = re.compile(r"[^A-Za-z0-9_. ()-]")
+NAME_UNSAFE = re.compile(r"[^A-Za-z0-9_.-]")
+VERSION_LIMIT = 60
+NAME_LIMIT = 80
+MAX_LOG_LINES = 20
+MAX_CRASH_NAMES = 5
+
+# The exact messages of the App's `Logger` calls that carry only fixed text and integers.
+# name -> (regex that must match the WHOLE message, App source it comes from)
+#   direct late_route:    DirectPathController.swift `addLateRoute`, notice
+#                         "Direct path: the first bind was confirmed after the first load, <ms> ms after it started"
+#   direct host_bypassed: DirectPathController.swift `bypassListener`, notice
+#                         "Direct path: a host the listener could not carry loads by WebKit's own path"
+# Not added (their text can carry free text): `Direct path: listener failure: <reason>; ...`, the
+# `Direct connection:` and `Direct relays closed` lines, and every other logger call.
+TEMPLATES: dict[str, re.Pattern[str]] = {
+    "direct late_route": re.compile(
+        r"Direct path: the first bind was confirmed after the first load, (?P<ms>\d{1,9}) ms after it started"
+    ),
+    "direct host_bypassed": re.compile(
+        r"Direct path: a host the listener could not carry loads by WebKit.s own path"
+    ),
+}
+
+# `log show --style compact`: "<date> <time>[<zone>] <type> <process>[<pid>:<tid>] [<subsystem>:<category>] <message>".
+# The subsystem group is required and must be the App's: a line from anything else prints nothing.
+LINE = re.compile(
+    r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+(?:[+-]\d{4})? +\S+ +[^\[\]\s]+\[\d+:[0-9a-fA-F]+\] "
+    r"\[(?P<subsystem>[A-Za-z0-9_.-]+):[A-Za-z0-9_.-]+\] (?P<message>.*)$"
+)
+
+
+def out(line: str) -> None:
+    print(PREFIX + line, flush=True)
+
+
+def clean_version(value: object) -> str:
+    return VERSION_UNSAFE.sub("", str(value))[:VERSION_LIMIT]
+
+
+def clean_name(value: object) -> str:
+    return NAME_UNSAFE.sub("", str(value))[:NAME_LIMIT]
+
+
+def runtime_version(runtimes_json: str, identifier: str = RUNTIME_IDENTIFIER) -> str | None:
+    """`<name> (<version> <build>)` of the pinned runtime from `simctl list runtimes --json`, cleaned."""
+    for runtime in json.loads(runtimes_json).get("runtimes", []):
+        if runtime.get("identifier") == identifier:
+            name = clean_version(runtime.get("name", ""))
+            detail = clean_version(f"{runtime.get('version', '')} {runtime.get('buildversion', '')}".strip())
+            return clean_version(f"{name} ({detail})")
+    return None
+
+
+def template_lines(log_text: str) -> list[str]:
+    """The allowlisted App log lines as `<template name> [ms=<n>]`; nothing else is ever returned."""
+    kept: list[str] = []
+    for raw in log_text.splitlines():
+        match = LINE.match(raw)
+        if not match or match.group("subsystem") != APP_SUBSYSTEM:
+            continue
+        message = match.group("message").rstrip()
+        for name, pattern in TEMPLATES.items():
+            found = pattern.fullmatch(message)
+            if found:
+                numbers = {key: int(value) for key, value in found.groupdict().items()}
+                kept.append(" ".join([name] + [f"{key}={value}" for key, value in numbers.items()]))
+                break
+        if len(kept) >= MAX_LOG_LINES:
+            break
+    return kept
+
+
+def crash_names(directory: Path, now: float, window_seconds: int) -> list[tuple[str, int]]:
+    """(name, mtime) of WebKit Networking crash reports modified inside the window, newest first."""
+    found: list[tuple[int, str]] = []
+    if directory.is_dir():
+        for path in directory.glob("*WebKit.Networking*"):
+            try:
+                modified = path.stat().st_mtime
+            except OSError:
+                continue
+            if now - modified <= window_seconds:
+                found.append((int(modified), clean_name(path.name)))
+    found.sort(reverse=True)
+    return [(name, modified) for modified, name in found[:MAX_CRASH_NAMES]]
+
+
+def _run(command: list[str]) -> str:
+    done = subprocess.run(command, capture_output=True, text=True, timeout=90, check=True)
+    return done.stdout
+
+
+def main() -> int:
+    try:
+        window = int(os.environ.get("EVIDENCE_WINDOW_SECONDS", "")) if os.environ.get("EVIDENCE_WINDOW_SECONDS") else 3600
+    except ValueError:
+        window = 3600
+    simulator = os.environ.get("SIMULATOR_ID", "")
+
+    try:
+        version = runtime_version(_run(["xcrun", "simctl", "list", "runtimes", "--json"]))
+        out(f"simulator runtime {version}" if version else "simulator runtime: unavailable")
+    except Exception:  # noqa: BLE001 - never print an exception text
+        out("simulator runtime: unavailable")
+
+    try:
+        if not re.fullmatch(r"[0-9A-Fa-f-]{36}", simulator):
+            raise ValueError
+        log = _run(
+            [
+                "xcrun", "simctl", "spawn", simulator, "log", "show", "--last", "10m", "--style", "compact",
+                "--predicate", f'subsystem == "{APP_SUBSYSTEM}"',
+            ]
+        )
+        lines = template_lines(log)
+        if lines:
+            for line in lines:
+                out(line)
+        else:
+            out("unified log: no allowlisted line")
+    except Exception:  # noqa: BLE001 - never print an exception text
+        out("unified log: unavailable")
+
+    try:
+        root = Path(os.environ.get("CRASH_REPORT_DIR") or Path.home() / "Library/Logs/DiagnosticReports")
+        names = crash_names(root, time.time(), window)
+        if names:
+            for name, modified in names:
+                out(f"networking crash report name={name} mtime={modified}")
+        else:
+            out("networking crash reports: none")
+    except Exception:  # noqa: BLE001 - never print an exception text
+        out("networking crash reports: unavailable")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
