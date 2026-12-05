@@ -47,6 +47,8 @@ MAX_CRASH_NAMES = 5
 #                         "Direct path: the first bind was confirmed after the first load, <ms> ms after it started"
 #   direct host_bypassed: DirectPathController.swift `bypassListener`, notice
 #                         "Direct path: a host the listener could not carry loads by WebKit's own path"
+#   direct debug_open:    DirectPathController.swift `prepareRoute`, notice, DEBUG builds only
+#                         "Direct path: debug open route_before_first_load=<0|1> webkit_mode=<0|1>"
 # Not added (their text can carry free text): `Direct path: listener failure: <reason>; ...`, the
 # `Direct connection:` and `Direct relays closed` lines, and every other logger call.
 TEMPLATES: dict[str, re.Pattern[str]] = {
@@ -55,6 +57,10 @@ TEMPLATES: dict[str, re.Pattern[str]] = {
     ),
     "direct host_bypassed": re.compile(
         r"Direct path: a host the listener could not carry loads by WebKit.s own path"
+    ),
+    "direct debug_open": re.compile(
+        r"Direct path: debug open route_before_first_load=(?P<route_before_first_load>[01]) "
+        r"webkit_mode=(?P<webkit_mode>[01])"
     ),
 }
 
