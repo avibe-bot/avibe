@@ -598,6 +598,19 @@ jobs:
 
       - uses: ./.github/actions/device-test-seed
 
+      - name: Fetch pinned writers for device upgrade tests
+        shell: bash
+        run: |
+          # This shard's shallow checkout has no release names. The 0106 RC
+          # and final release share a commit; keep both names for their cases.
+          rc1=refs/tags/gh-v3.2.12rc1
+          rc7=refs/tags/gh-v3.2.11rc7
+          release=refs/tags/v3.2.11
+          git fetch --no-tags --depth=1 origin "$rc1:$rc1" "$rc7:$rc7" "$release:$release"
+          test "$(git rev-parse --verify "$rc1^{commit}")" = 9fa6a36faa4aa14722533ab80045738b3ccbad82
+          test "$(git rev-parse --verify "$rc7^{commit}")" = c9bc6cdb239cc749e1056611124225b243289bbf
+          test "$(git rev-parse --verify "$release^{commit}")" = c9bc6cdb239cc749e1056611124225b243289bbf
+
       - name: Fetch a release from before SQLite migrations
         shell: bash
         run: |

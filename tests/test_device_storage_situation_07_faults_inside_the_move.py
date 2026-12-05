@@ -53,6 +53,27 @@ def _install_worker_hook(snippet: str) -> None:
 
 
 if variant == 'changed-folder-identity':
+    # This row tests a change *inside* the move, not host process discovery.
+    # Keep the real census, limit its inventory, and observe its actual answer.
+    handoff.processes.psutil.pids = lambda: [os.getpid()]
+    census = {'scan': 'not reached', 'admission': 'not reached'}
+    discover = handoff.processes.discover
+    def observed_discover(**kw):
+        try:
+            live = discover(**kw)
+        except handoff.processes.CoverageUnknown as exc:
+            census['scan'] = exc.blocker.fields() if exc.blocker else 'coverage unknown (no blocker supplied)'
+            raise
+        census['scan'] = sorted((g.role, g.pid) for g in live)
+        return live
+    handoff.processes.discover = observed_discover
+    drained = handoff._drained
+    def observed_drain(previous, deadline):
+        census['admission'] = 'entered'
+        allowed = drained(previous, deadline)
+        census['admission'] = 'clear' if allowed else 'wait'
+        return allowed
+    handoff._drained = observed_drain
     _install_worker_hook(
         '\n'.join([
             'import os',
@@ -122,6 +143,8 @@ try:
         'elapsed': elapsed,
         'started': started_ok,
     }
+    if variant == 'changed-folder-identity':
+        result['census'] = census
 finally:
     runtime.release_service_instance_lock(verify_owner=True)
 
@@ -223,7 +246,10 @@ def test_faults_inside_the_guarded_move_start_service_and_leave_devices_waiting(
     outcome = json.loads(completed.stdout.strip().splitlines()[-1])
 
     if variant == 'changed-folder-identity':
-        assert home.resolve() == Path(meta['home_b']).resolve()
+        assert home.resolve() == Path(meta['home_b']).resolve(), (
+            f"constructor swap not reached: state={outcome['state']}, census={outcome['census']}, "
+            f"elapsed={outcome['elapsed']:.3f}s; no finer worker return reason is exposed"
+        )
     elif variant in ('lost-lock-during-census', 'lost-lock-inside-guard'):
         assert (paths.get_runtime_dir() / 'service.lock').read_text(encoding='utf-8') == 'successor'
     elif variant == 'unreadable-free-space':
