@@ -8,9 +8,17 @@ with a code the board shows, not a MAC address the owner has to look up. Audited
 ## Outcome
 
 An instance owner finds voice hardware once, in **Settings → Experimental → 语音硬件设备 /
-Voice hardware**, turns on this computer's connection point, copies the OTA address into the
-board's own Wi-Fi setup page, reads six digits off the board's screen, types them here, and is
-paired. After that the same page starts, stops, retargets, or unpairs the device.
+Voice hardware**, turns on this computer's connection point, reads six digits off the board's
+screen, types them here, and is paired. After that the same page starts, stops, retargets, or
+unpairs the device.
+
+**The two halves are split on purpose (owner, 2026-12-05).** Avibe's page owns the code and the
+binding. Getting the board onto Wi-Fi happens on the board: you join its hotspot from a phone and
+use its own setup page. Avibe never shows a Wi-Fi form, never takes a network password, and does
+not copy Miao's WeChat, Bluetooth, or QR paths. All it offers for that half is a collapsible
+guide — because the board still has to be pointed at this instance by hand, under its Advanced
+options, that guide carries this instance's real, copyable LAN OTA address and accurate steps.
+Someone who already has digits on the screen never opens it.
 
 The owner never looks up a MAC address, never races a countdown, and never confirms afterwards
 that the board "got it": the board identifies itself in its own request, and only the board that
@@ -170,8 +178,9 @@ a different concept), expose raw IPC to the browser, or teach the UI to read the
 | --- | --- | --- |
 | `settings/cores3/desktop-list`, `phone-list` | — | One row appended to the existing Experimental list: title 语音硬件设备 / Voice hardware, summary 用支持语音对话的硬件设备和AI伙伴聊天 (owner's wording), chevron, no control. |
 | `desktop-not-installed` | `installed: false` | The only state where a guide is the honest next step. The guide leads; a secondary "Installed — check again" re-reads status so an owner who installed in another tab never has to reach for a terminal, and the CLI line drops to a diagnostic. No pairing form. |
-| `desktop-pair-off` | installed, unpaired, listener off | The default, and the first step. The firmware precondition and the OTA address are already here — the owner needs the address *before* leaving for the board's hotspot — and the one action is Turn on. The code block is absent rather than dead: nothing can reach this computer yet, and the copy says so. |
-| `desktop-pair`, `phone-pair` | installed, unpaired, listener on | Firmware row, OTA address with copy, who answers, then the six digits and Bind. The address and the digits are the whole protocol as the owner experiences it. |
+| `desktop-pair-off` | installed, unpaired, listener off | The default, and the first step: nothing is accepted until the owner presses Turn on, and the copy says so rather than showing a code box that cannot fill. |
+| `desktop-pair`, `phone-pair` | installed, unpaired, listener on | The six digits and Bind, first and above everything. An owner who can already see digits on the board finishes here without reading anything else. |
+| `desktop-pair-guide`, `phone-pair-guide` | same, guide expanded | Everything that happens on the board, collapsed by default behind "没看到数字？". Four steps: firmware, join the board's hotspot and put it on Wi-Fi *there*, set the OTA address under its Advanced options (copyable, wrapped, never truncated), and then wait — being on Wi-Fi is not the same as having a code. |
 | `desktop-pair-error` | same, wrong or expired code | The entered digits stay visible, the message says the code is wrong or expired and that the board's current screen is what counts, and the error sits in an always-present slot so Bind never moves out from under a finger. |
 | `desktop-running`, `phone-running` | paired, listener on | Device name + MAC on their own row with **no badge**, carrying the sentence that separates bound from connected. A separate "connection point on this computer" row holds On/Off. Stop leads; Unpair sits at the far right. |
 | `desktop-stopped` | paired, listener off | Same panel with the picker enabled and Turn on in place of Stop. |
@@ -224,7 +233,9 @@ enforce Owner admission independently of the UI.
   credential is never revived.
 - No surface claims to know the board's own state, and no success copy says voice conversation
   works. The only status shown is this computer's connection point, labelled as such.
-- The firmware precondition is visible before the owner starts, not discovered as a failure.
+- The firmware precondition is reachable before the owner starts, not discovered as a failure.
+- Avibe never asks for a Wi-Fi network or password, and nothing above the code box stands between
+  an owner who already has digits and the Bind button — including the who-answers picker.
 - Who-answers is disabled while running and the reason is visible.
 - Both locales, both themes, keyboard and pointer paths, touch targets, no horizontal overflow.
 - Design delivery only: no app/runtime implementation, no real device, no daily config change,
@@ -247,7 +258,7 @@ enforce Owner admission independently of the UI.
   never started a listener or reached a board.
 - Ran the existing Experimental HTTP authorization cases (5 passed) and the Experimental UI and
   design-kit guard cases (25 passed). These cover existing routes, not the proposed one.
-- Rendered 40 captures (10 frames × 2 locales × 2 themes) with no unfixtured API paths and no
+- Rendered 48 captures (12 frames × 2 locales × 2 themes) with no unfixtured API paths and no
   console errors; inspected them at full size in both themes. `typecheck:design` and `lint` passed.
   A static frame cannot certify interaction or server admission — those are implementation
   acceptance.

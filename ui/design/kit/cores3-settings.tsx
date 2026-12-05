@@ -1,4 +1,4 @@
-import { ArrowLeft, BookOpen, ChevronRight, Cpu } from 'lucide-react';
+import { ArrowLeft, BookOpen, ChevronDown, ChevronRight, Cpu } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 
@@ -19,7 +19,7 @@ const PORT = 8765;
 /** What the page draws. A real page reads the same shape from the host, which owns the plugin. */
 export type VoiceboxState =
   | { kind: 'not-installed' }
-  | { kind: 'unpaired'; accepting: boolean; wrongCode?: boolean }
+  | { kind: 'unpaired'; accepting: boolean; wrongCode?: boolean; guideOpen?: boolean }
   | { kind: 'paired'; running: boolean };
 
 const OTA_URL = `http://${HOST}:${PORT}/device/ota`;
@@ -56,7 +56,7 @@ export function VoiceboxExperimentRow() {
  * It can only reach us while this computer's connection point is on — the same switch the paired
  * panel carries — so an owner who has not turned it on is told that instead of a dead code box.
  */
-function PairPanel({ accepting, wrongCode }: { accepting: boolean; wrongCode?: boolean }) {
+function PairPanel({ accepting, wrongCode, guideOpen }: { accepting: boolean; wrongCode?: boolean; guideOpen?: boolean }) {
   const d = useDraft();
   const digits = wrongCode ? ['3', '9', '1', '2', '0', '7'] : ['3', '9', '1', '', '', ''];
   return (
@@ -65,47 +65,19 @@ function PairPanel({ accepting, wrongCode }: { accepting: boolean; wrongCode?: b
         title={d('配对设备', 'Pair a device')}
         description={accepting
           ? d(
-            '这个 Avibe 还没配过设备。在板子自己的 Wi-Fi 设置页里，把 OTA 地址填成下面这个；它联网之后，屏幕上就会出现六位数字。',
-            'This Avibe has no paired device yet. In the board’s own Wi-Fi setup page, point its OTA address at the one below; once it is online, six digits appear on its screen.',
+            '板子联网之后，屏幕上会显示六位数字，输进来就绑上了。',
+            'Once the board is online it shows six digits on its screen. Type them here and it is bound.',
           )
           : d(
-            '这个 Avibe 还没配过设备。先开启这台电脑的接入，板子联网后才拿得到配对用的六位数字。',
-            'This Avibe has no paired device yet. Turn on this computer’s connection point first — only then can a board reach it and get its six digits.',
+            '这个 Avibe 默认什么都不接。先开启接入，板子才连得上来拿配对用的数字。',
+            'This Avibe accepts nothing by default. Turn on its connection point first, so a board can reach it and get its digits.',
           )}
         descriptionFullWidth
       >
-        {/* The precondition, not a footnote: the pinned CoreS3 build rejects activation outright,
-            so a board on it never shows a code and the page must not imply otherwise. */}
-        <SettingsRow
-          title={d('板子上的固件', 'Firmware on the board')}
-          description={d(
-            '要能显示配对数字的固件。我们现在固定的那版 CoreS3 固件还不支持，得先刷新的。',
-            'It needs firmware that can show a pairing code. The CoreS3 build we currently pin does not, so flash a newer one first.',
-          )}
-          control={(
-            <Button asChild variant="text" className="min-h-11">
-              <a href={GUIDE} target="_blank" rel="noreferrer">{d('怎么刷', 'How to flash')}</a>
-            </Button>
-          )}
-        />
-        <SettingsRow
-          title={d('OTA 地址', 'OTA address')}
-          description={d('连上板子自己的热点，在它的设置页里填这个地址。', 'Join the board’s own hotspot and set this address in its setup page.')}
-          meta={OTA_URL}
-          control={<CopyButton value={OTA_URL} label={null} className="min-h-11 min-w-11" aria-label={d('复制 OTA 地址', 'Copy OTA address')} />}
-        />
-        <SettingsRow
-          title={d('由谁来回答', 'Who answers')}
-          description={d('设备用这个伙伴的名字和模型说话。', 'The device speaks with this partner’s name and model.')}
-          control={(
-            <CompactSelect className="w-full md:w-[190px]" defaultValue="main" aria-label={d('由谁来回答', 'Who answers')}>
-              <option value="main">Vibey</option>
-            </CompactSelect>
-          )}
-        />
+        {/* The code box comes first and nothing is allowed above it: an owner who already has
+            digits on the screen should be able to finish without reading anything. */}
         {accepting ? (
           <div className="flex flex-col gap-3 px-5 py-4">
-            <p className="text-sm font-medium text-foreground">{d('输入屏幕上的六位数字', 'Enter the six digits on its screen')}</p>
             <div className="flex gap-2" role="group" aria-label={d('六位激活码', 'Six-digit code')}>
               {digits.map((digit, index) => (
                 <span
@@ -134,16 +106,82 @@ function PairPanel({ accepting, wrongCode }: { accepting: boolean; wrongCode?: b
             <Button variant="brand" className="min-h-11 w-fit">{d('开启接入', 'Turn on')}</Button>
           </div>
         )}
+        {/* Below the code box on purpose: choosing a partner must never stand between an owner
+            and the digits they are already looking at. */}
+        <SettingsRow
+          title={d('由谁来回答', 'Who answers')}
+          description={d('设备用这个伙伴的名字和模型说话。', 'The device speaks with this partner’s name and model.')}
+          control={(
+            <CompactSelect className="w-full md:w-[190px]" defaultValue="main" aria-label={d('由谁来回答', 'Who answers')}>
+              <option value="main">Vibey</option>
+            </CompactSelect>
+          )}
+        />
       </SettingsPanel>
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] leading-relaxed text-muted">
-        <span>{accepting
-          ? d('屏幕上没有数字？先确认它开机、连上了 Wi-Fi，OTA 地址填的是上面这个。', 'No digits on screen? Check that it is powered on, joined your Wi-Fi, and points at the OTA address above.')
-          : d('OTA 地址要在板子自己的热点里填，先复制好再去连它。', 'The OTA address goes into the board’s own hotspot page, so copy it before you join that hotspot.')}</span>
-        <a className="font-medium text-mint-ink underline underline-offset-2" href={GUIDE} target="_blank" rel="noreferrer">
-          {d('板子怎么操作', 'Board steps')}
-        </a>
-      </div>
+      <BoardGuide open={guideOpen} />
     </>
+  );
+}
+
+/**
+ * Collapsed by default: an owner who can already see digits never opens it. Everything that
+ * happens on the board lives in here, including the OTA address — the board is configured in its
+ * own setup page, over its own hotspot, and Avibe never asks for a Wi-Fi name or password.
+ */
+function BoardGuide({ open }: { open?: boolean }) {
+  const d = useDraft();
+  const step = 'flex gap-3 text-xs leading-relaxed text-muted';
+  const num = 'grid size-5 shrink-0 place-items-center rounded-full bg-field text-[11px] font-semibold text-foreground';
+  return (
+    <details className="group rounded-lg border border-border bg-surface px-5 py-4" open={open}>
+      <summary className="flex cursor-pointer list-none items-center gap-1.5 text-sm font-medium text-mint-ink">
+        <ChevronDown aria-hidden className="size-4 transition-transform group-open:rotate-180" />
+        {d('屏幕上没看到数字？', 'No digits on the screen?')}
+      </summary>
+      <div className="mt-4 flex flex-col gap-4">
+        <div className={step}>
+          <span className={num}>1</span>
+          <span>
+            {d(
+              '板子的固件要能显示配对数字。我们现在固定的那版 CoreS3 固件还不支持，得先刷新的。',
+              'The board’s firmware has to be able to show a pairing code. The CoreS3 build we currently pin cannot, so flash a newer one first.',
+            )}{' '}
+            <a className="font-medium text-mint-ink underline underline-offset-2" href={GUIDE} target="_blank" rel="noreferrer">
+              {d('怎么刷', 'How to flash')}
+            </a>
+          </span>
+        </div>
+        <div className={step}>
+          <span className={num}>2</span>
+          <span>{d(
+            '用手机连上板子自己的热点，在它弹出的页面里把板子接进你家的 Wi-Fi。这一步在板子上做，Avibe 不经手你的 Wi-Fi 密码。',
+            'Join the board’s own hotspot from your phone and connect it to your home Wi-Fi on the page it opens. That happens on the board; Avibe never handles your Wi-Fi password.',
+          )}</span>
+        </div>
+        <div className="flex flex-col gap-2">
+          <div className={step}>
+            <span className={num}>3</span>
+            <span>{d(
+              '还在那个页面里，打开「高级选项」，把 OTA 地址改成这台电脑的地址：',
+              'Still on that page, open Advanced options and set the OTA address to this computer’s:',
+            )}</span>
+          </div>
+          <div className="ml-8 flex items-center gap-2">
+            {/* Wraps rather than truncates: on a phone this is the one string the owner has to
+                get exactly right on another device, so it is never allowed to end in an ellipsis. */}
+            <code className="min-w-0 flex-1 break-all rounded-md border border-edge bg-field px-3 py-2 font-mono text-xs text-foreground">{OTA_URL}</code>
+            <CopyButton value={OTA_URL} label={null} className="min-h-11 min-w-11" aria-label={d('复制 OTA 地址', 'Copy OTA address')} />
+          </div>
+        </div>
+        <div className={step}>
+          <span className={num}>4</span>
+          <span>{d(
+            '板子联网之后再过一会儿，屏幕上才会出现六位数字——联上网不等于马上有码。等久了没出现，就重启一次板子再看。',
+            'The six digits appear a little after the board gets online — being on Wi-Fi does not mean a code is there yet. If it stays blank, restart the board and look again.',
+          )}</span>
+        </div>
+      </div>
+    </details>
   );
 }
 
@@ -269,7 +307,9 @@ export function VoiceboxSettingsPage({ state }: { state: VoiceboxState }) {
         )}
       >
         {state.kind === 'not-installed' && <InstallPanel />}
-        {state.kind === 'unpaired' && <PairPanel accepting={state.accepting} wrongCode={state.wrongCode} />}
+        {state.kind === 'unpaired' && (
+          <PairPanel accepting={state.accepting} wrongCode={state.wrongCode} guideOpen={state.guideOpen} />
+        )}
         {state.kind === 'paired' && <DevicePanel running={state.running} />}
       </SettingsPageShell>
     </div>
