@@ -192,9 +192,9 @@ struct Admitted {
 impl Coordinator {
     /// Only the committed instance, with its own session, under the caller's
     /// current generation, and never while a selection is under way.
-    fn admit_instance(&self, generation: u64) -> Result<Admitted, ClientError> {
+    async fn admit_instance(&self, generation: u64) -> Result<Admitted, ClientError> {
         let epoch = Epoch::new(self.generation.clone(), generation);
-        let _admission = self.operation.try_lock().map_err(|_| ClientError::new("busy"))?;
+        let _admission = self.operation.admit().await.map_err(|_| ClientError::new("busy"))?;
         let inner = self.inner.lock().expect("client state");
         epoch.check()?;
         if generation != inner.state.generation {
@@ -263,7 +263,7 @@ impl Coordinator {
     }
 
     pub(super) async fn instance_action(&self, generation: u64, action: ClientAction) -> Result<(), ClientError> {
-        let admitted = self.admit_instance(generation)?;
+        let admitted = self.admit_instance(generation).await?;
         match action {
             ClientAction::InstanceUpdateRefresh {} => self.refresh_instance(&admitted).await,
             action => self.send_instance(&admitted, action).await,

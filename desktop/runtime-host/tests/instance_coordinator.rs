@@ -178,7 +178,10 @@ struct View {
     /// The instance's view cannot be shown, after the one before it was
     /// already retired: the opening fails past the point of going back.
     open_failure: AtomicBool,
+    /// What the page does on a change, as it runs; `true` once it has acted.
+    on_changed: Mutex<Option<ChangeHandler>>,
 }
+type ChangeHandler = Box<dyn FnMut(&ClientState) -> bool + Send>;
 #[async_trait]
 impl ClientView for View {
     async fn settle_retired(&self) -> Result<(), ClientError> {
@@ -209,6 +212,12 @@ impl ClientView for View {
     }
     fn changed(&self, state: &ClientState) {
         self.states.lock().unwrap().push(state.clone());
+        let handler = self.on_changed.lock().unwrap().take();
+        if let Some(mut handler) = handler {
+            if !handler(state) {
+                *self.on_changed.lock().unwrap() = Some(handler);
+            }
+        }
     }
     fn invalidate(&self, _: u64) {
         let held = self.invalidation.lock().unwrap().take();
@@ -758,6 +767,171 @@ async fn update_actions_cannot_overtake_an_account_operation_and_escape_fences_c
     assert!(epoch.check().is_ok());
     assert!(action(&f.client, ClientAction::Cancel).await.ok);
     assert_eq!(epoch.check().unwrap_err().code, "stale_generation");
+}
+
+fn local_runtime(f: &Fixture) {
+    f.client.local_origin(Some(
+        avibe_runtime_host::LoopbackOrigin::parse("http://127.0.0.1:1984").unwrap(),
+    ));
+}
+async fn settle_spawned() {
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+}
+
+// DSMOKE-002: the shell's runtime monitor reads this computer's descriptor every
+// 2 s, holding the descriptor gate across the loopback read. A person's code, or
+// a new code request, that lands in that read waits for it: a `busy` refusal
+// reads as a network error on the page, which also clears the typed code.
+#[tokio::test]
+async fn a_descriptor_poll_in_flight_never_refuses_a_persons_sign_in_step() {
+    for step in ["verify", "request"] {
+        let f = fixture(vec![]);
+        local_runtime(&f);
+        let [config, otp, start, bound] = <[_; 4]>::try_from(first_factor()).ok().unwrap();
+        let request = || ClientAction::RequestOtp {
+            email: signed_in()["account"]["email"].as_str().unwrap().into(),
+        };
+        let verify = || ClientAction::VerifyOtp { code: "123456".into() };
+        let (before, during) = if step == "request" {
+            (vec![], vec![config, otp])
+        } else {
+            (
+                vec![config, otp],
+                vec![start, bound, ("/api/mobile/session", account_session())],
+            )
+        };
+        if !before.is_empty() {
+            f.http.replies.lock().unwrap().extend(before);
+            assert!(action(&f.client, request()).await.ok);
+        }
+        let (release, waiting) = oneshot::channel();
+        let entered = Arc::new(Notify::new());
+        {
+            let mut replies = f.http.replies.lock().unwrap();
+            replies.push_back(("/api/desktop/local-instance", Reply::Held(waiting, entered.clone())));
+            replies.extend(during);
+        }
+        let client = f.client.clone();
+        let poll = tokio::spawn(async move { client.refresh_local().await });
+        entered.notified().await;
+        let client = f.client.clone();
+        let input = if step == "request" { request() } else { verify() };
+        let pending = tokio::spawn(async move { action(&client, input).await });
+        settle_spawned().await;
+        if pending.is_finished() {
+            let error = pending.await.unwrap().error.map(|error| error.code);
+            panic!("{step} answered {error:?} while the descriptor read was in flight");
+        }
+        // The waiting step still owns the account: a competing one is refused.
+        assert_eq!(action(&f.client, verify()).await.error.unwrap().code, "busy");
+        assert_eq!(action(&f.client, request()).await.error.unwrap().code, "busy");
+        release.send(response(200, local_proof(), None)).ok().unwrap();
+        poll.await.unwrap();
+        let reply = pending.await.unwrap();
+        assert!(reply.ok, "{step}: {:?}", reply.error.map(|error| error.code));
+        let expected = if step == "request" {
+            AccountStatus::Verifying
+        } else {
+            AccountStatus::SignedIn
+        };
+        assert_eq!(f.client.state().account.status, expected);
+        assert_eq!(f.client.state().local.instance_id.as_deref(), Some("local-id"));
+        assert!(f.http.replies.lock().unwrap().is_empty());
+    }
+}
+
+// Two of a person's own account steps still exclude each other at once.
+#[tokio::test]
+async fn competing_account_steps_are_still_refused_busy() {
+    let (release, waiting) = oneshot::channel();
+    let entered = Arc::new(Notify::new());
+    let f = fixture(vec![
+        ("/api/config/auth", Reply::Held(waiting, entered.clone())),
+        ("/auth/v1/otp", ok(json!({}))),
+    ]);
+    local_runtime(&f);
+    let client = f.client.clone();
+    let pending = tokio::spawn(async move {
+        action(
+            &client,
+            ClientAction::RequestOtp {
+                email: "user@example.test".into(),
+            },
+        )
+        .await
+    });
+    entered.notified().await;
+    for competing in [
+        ClientAction::VerifyOtp { code: "123456".into() },
+        ClientAction::RequestOtp {
+            email: "other@example.test".into(),
+        },
+    ] {
+        assert_eq!(action(&f.client, competing).await.error.unwrap().code, "busy");
+    }
+    release
+        .send(response(
+            200,
+            json!({"supabase_url":"https://fixture.supabase.test","supabase_anon_key":"public-fixture"}),
+            None,
+        ))
+        .ok()
+        .unwrap();
+    assert!(pending.await.unwrap().ok);
+    assert_eq!(f.client.state().account.status, AccountStatus::Verifying);
+}
+
+type Step = std::pin::Pin<Box<dyn std::future::Future<Output = ClientReply> + Send>>;
+enum Immediate {
+    Answered(Box<ClientReply>),
+    Running(Step),
+}
+
+// DSMOKE-002: the page offers the code field on the change that shows
+// `verifying`. By then the request's gate is free, so a code sent straight
+// from that change is taken, not refused `busy`.
+#[tokio::test]
+async fn the_code_step_is_published_only_once_its_gate_is_free() {
+    let f = fixture(first_factor());
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(("/api/mobile/session", account_session()));
+    let immediate = Arc::new(Mutex::new(None));
+    let (client, sent) = (f.client.clone(), immediate.clone());
+    *f.view.on_changed.lock().unwrap() = Some(Box::new(move |state: &ClientState| {
+        if state.account.status != AccountStatus::Verifying {
+            return false;
+        }
+        let client = client.clone();
+        let mut step: Step =
+            Box::pin(async move { action(&client, ClientAction::VerifyOtp { code: "123456".into() }).await });
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        *sent.lock().unwrap() = Some(match std::future::Future::poll(step.as_mut(), &mut cx) {
+            std::task::Poll::Ready(reply) => Immediate::Answered(Box::new(reply)),
+            std::task::Poll::Pending => Immediate::Running(step),
+        });
+        true
+    }));
+    let requested = action(
+        &f.client,
+        ClientAction::RequestOtp {
+            email: signed_in()["account"]["email"].as_str().unwrap().into(),
+        },
+    )
+    .await;
+    assert!(requested.ok);
+    assert_eq!(requested.state.account.status, AccountStatus::Verifying);
+    let taken = immediate.lock().unwrap().take();
+    let reply = match taken.expect("verifying was published") {
+        Immediate::Answered(reply) => *reply,
+        Immediate::Running(step) => step.await,
+    };
+    assert!(reply.ok, "{:?}", reply.error.map(|error| error.code));
+    assert_eq!(f.client.state().account.status, AccountStatus::SignedIn);
 }
 
 fn code_start() -> (&'static str, Reply) {
