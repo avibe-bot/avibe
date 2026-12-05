@@ -1221,6 +1221,91 @@ def test_toggling_auto_update_off_clears_package_failure_and_restarts_fresh(
     assert update_checker.UpdateState.load().package_failure is None
 
 
+def test_clear_package_failure_serializes_with_concurrent_state_saves(
+    monkeypatch, tmp_path, sqlite_schema_db_factory
+):
+    import threading
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    sqlite_schema_db_factory(tmp_path / "state" / "vibe.sqlite")
+    SettingsStore.reset_instance()
+
+    paused = update_checker.PackageFailure("3.0.4", 3, "install_failed", None)
+    update_checker.UpdateState(package_failure=paused, notified_version="3.0.4").save()
+
+    # Case 1: clear_package_failure holds the lock while record_activity() overlaps.
+    checker = UpdateChecker(_StubController(SettingsStore.get_instance()), UpdateConfig(auto_update=True))
+    assert checker.state.package_failure == paused
+
+    entered_clear_write = threading.Event()
+    allow_clear_write = threading.Event()
+    real_write_atomic = update_checker.write_atomic
+
+    def pausing_clear_write(path, data, **kwargs):
+        if '"package_failure": null' in data and not entered_clear_write.is_set():
+            entered_clear_write.set()
+            assert allow_clear_write.wait(timeout=5.0)
+        return real_write_atomic(path, data, **kwargs)
+
+    monkeypatch.setattr(update_checker, "write_atomic", pausing_clear_write)
+    clear_results: list[bool] = []
+    clear_thread = threading.Thread(target=lambda: clear_results.append(update_checker.clear_package_failure()))
+    clear_thread.start()
+    assert entered_clear_write.wait(timeout=5.0)
+
+    # Non-blocking record_activity returns without waiting or clobbering the clear in flight.
+    checker.record_activity()
+    allow_clear_write.set()
+    clear_thread.join(timeout=5.0)
+    assert clear_results == [True]
+    assert update_checker.UpdateState.load().package_failure is None
+
+    # A subsequent save observes the cleared disk state and drops the stale in-memory failure.
+    checker.record_activity()
+    assert checker.state.package_failure is None
+    assert update_checker.UpdateState.load().package_failure is None
+
+    # Case 2: blocking UpdateState.save() holds the lock while clear_package_failure() overlaps.
+    update_checker.UpdateState(package_failure=paused, notified_version="3.0.4").save()
+    checker2 = UpdateChecker(_StubController(SettingsStore.get_instance()), UpdateConfig(auto_update=True))
+    entered_save_write = threading.Event()
+    allow_save_write = threading.Event()
+
+    def pausing_save_write(path, data, **kwargs):
+        if '"count": 3' in data and not entered_save_write.is_set():
+            entered_save_write.set()
+            assert allow_save_write.wait(timeout=5.0)
+        return real_write_atomic(path, data, **kwargs)
+
+    monkeypatch.setattr(update_checker, "write_atomic", pausing_save_write)
+    save_thread = threading.Thread(target=checker2.state.save)
+    save_thread.start()
+    assert entered_save_write.wait(timeout=5.0)
+
+    clear_done = threading.Event()
+    clear2_results: list[bool] = []
+
+    def run_clear():
+        clear2_results.append(update_checker.clear_package_failure())
+        clear_done.set()
+
+    clear2_thread = threading.Thread(target=run_clear)
+    clear2_thread.start()
+    # clear_package_failure must wait behind the lock held by save(), never run before save publishes.
+    assert not clear_done.wait(timeout=0.15)
+    allow_save_write.set()
+    save_thread.join(timeout=5.0)
+    clear2_thread.join(timeout=5.0)
+    assert clear2_results == [True]
+    assert update_checker.UpdateState.load().package_failure is None
+
+    # Subsequent controller save sees the cleared disk state instead of resurrecting the pause.
+    monkeypatch.setattr(update_checker, "write_atomic", real_write_atomic)
+    checker2.state.save()
+    assert checker2.state.package_failure is None
+    assert update_checker.UpdateState.load().package_failure is None
+
+
 def test_update_check_error_preserves_blocked_auto_update(monkeypatch, tmp_path, sqlite_schema_db_factory):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     sqlite_schema_db_factory(tmp_path / "state" / "vibe.sqlite")
