@@ -21,6 +21,10 @@ class CutoverNotReady(RuntimeError):
     """No serving, projection or downgrade without complete evidence."""
 
 
+class StoredDeviceDefect(CutoverNotReady):
+    """A positive diagnosis about persisted device data, not a failed attempt to read it."""
+
+
 class CutoverBusy(CutoverNotReady):
     """Verification was not completed because another writer holds storage."""
 

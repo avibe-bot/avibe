@@ -2056,8 +2056,15 @@ def _revoke_health(cutoff: Any) -> None:
     """End the Health pairings made before ``cutoff`` with the existing revoke; their synced history stays."""
 
     before = datetime.fromisoformat(cutoff) if isinstance(cutoff, str) and cutoff else None
+    if before is None:
+        return
+    from core import device_channel_release
+    if device_channel_release.SHIPS_V1:
+        from storage.device_health_address import defer_if_unpaired
+        if defer_if_unpaired(cutoff):
+            return
     store = _health_store()
-    if store is None or before is None:
+    if store is None:
         return
     with store.transaction() as conn:
         rows = conn.execute("SELECT id, created_at FROM devices WHERE revoked_at IS NULL").fetchall()

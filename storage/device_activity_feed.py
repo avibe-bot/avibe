@@ -74,7 +74,7 @@ def list_page(conn, viewer, context, instance, owner_email, *, limit, raw_cursor
     if paired_activity:
         from storage.device_cutover import CutoverNotReady, open_paired_source
         from storage.device_legacy_provider import serving_layout
-        from storage.device_health_source import transfer_pending
+        from storage.device_health_source import health_serving_pending
         layout = serving_layout(conn)
         deferred = layout == 'predecessor'
         schedule_available = layout != 'unavailable'
@@ -84,7 +84,7 @@ def list_page(conn, viewer, context, instance, owner_email, *, limit, raw_cursor
             from storage.device_legacy_provider import predecessor_health_absent
             unavailable = not predecessor_health_absent(conn)
         else:
-            unavailable = not schedule_available or transfer_pending(conn)
+            unavailable = not schedule_available or health_serving_pending(conn)
         if not deferred and not unavailable:
             try:
                 source = open_paired_source(conn)

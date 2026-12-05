@@ -134,10 +134,11 @@ def prepare_device_storage(*, previous=(), missing_main=False) -> DeviceStorageS
                 return
             reply = process.stdout.readline(32).strip()
             if reply == 'census':
-                # Draining is opportunistic. Reserve half the remaining budget
-                # for the worker to finish the move or classify and return the
-                # wait; a long-lived predecessor must not consume that time.
-                clear = _drained(previous, deadline)
+                # A late page may publish after ordinary retirement stops waiting.
+                # End its wait before the hard deadline so the worker can classify
+                # a refusal (including quiet WAITING), reply, and exit.
+                remaining = max(0., deadline - time.monotonic())
+                clear = _drained(previous, deadline - min(1., remaining / 2))
                 if cancelled.is_set():
                     return
                 process.stdin.write('clear\n' if clear else 'wait\n')
@@ -155,8 +156,11 @@ def prepare_device_storage(*, previous=(), missing_main=False) -> DeviceStorageS
                         process.kill()
                     process.wait()
                 finally:
-                    process.stdin.close()
-                    process.stdout.close()
+                    for pipe in (process.stdin, process.stdout):
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass  # The worker may already be gone; close its other pipe too.
             done.set()
 
     try:
@@ -267,7 +271,7 @@ def _attempt(main, deadline, missing_main, script_location=None, *, binding=None
             restage = db.execute('SELECT 1 FROM state_meta WHERE key=?', (RESTAGE_KEY,)).fetchone()
             new_registry = db.execute("SELECT 1 FROM state_meta WHERE key='device.storage.new-registry.v1'").fetchone()
             if (missing_main or new_registry) and not empty.both_siblings_absent(main):
-                raise admission.CutoverNotReady('No registry for existing private storage')
+                raise admission.StoredDeviceDefect('No registry for existing private storage')
             record = cut._phase(db)
             phase = record['phase']
             cached = db.execute('SELECT CASE WHEN length(value_json)<2048 THEN value_json END '
@@ -278,7 +282,9 @@ def _attempt(main, deadline, missing_main, script_location=None, *, binding=None
                 cached = None
             verified = []
             if phase == 'paired' and not cut.completed_start_private_available(db, cached=cached, verified=verified):
-                raise admission.CutoverNotReady('Private generation unavailable')
+                # A previously paired receipt names a component already absent
+                # on first inspection. Races or failed reads raise instead.
+                raise admission.StoredDeviceDefect('Stored pairing is missing its private generation')
         if phase != 'paired':
             if not move_has_space(main, main.parent / 'mobile'):
                 return WAITING if empty.has_device_data(main) else QUIET
@@ -289,7 +295,7 @@ def _attempt(main, deadline, missing_main, script_location=None, *, binding=None
                 if new_registry:
                     guard.require_live()
                     if not empty.both_siblings_absent(main):
-                        raise admission.CutoverNotReady('No registry for existing private storage')
+                        raise admission.StoredDeviceDefect('No registry for existing private storage')
                     with _marker_writer(binding, deadline) as db:
                         db.execute("DELETE FROM state_meta WHERE key='device.storage.new-registry.v1'")
                 if not (record.get('empty_move') and empty.resume_empty(main, script_location=script_location)):
@@ -298,6 +304,14 @@ def _attempt(main, deadline, missing_main, script_location=None, *, binding=None
                 db.execute('BEGIN')
                 if not cut.completed_start_private_available(db, verified=verified):
                     raise admission.CutoverNotReady('Private generation unavailable')
+        from storage import device_health_address
+        try:
+            with _marker_writer(binding, deadline) as reg:
+                device_health_address.settle(reg)
+        except Exception:
+            # The cutoff belongs to the unfinished rename cleanup, not a diagnosis
+            # of the phone. A later admitted start retries the same cutoff.
+            return WAITING
         if verified and verified[0] != cached:
             _meta(binding, deadline, BASELINE_KEY, verified[0])
         try:
@@ -306,7 +320,7 @@ def _attempt(main, deadline, missing_main, script_location=None, *, binding=None
             # SQLITE_ERROR includes programmer errors as well as schema damage.
             # Only a missing part of the stored schema establishes a bad home.
             if str(exc).startswith(('no such table:', 'no such column:', 'table has no column named ')):
-                raise admission.CutoverNotReady('Stored device schema is incomplete') from exc
+                raise admission.StoredDeviceDefect('Stored device schema is incomplete') from exc
             raise
         if restage:
             with _marker_writer(binding, deadline) as reg:
@@ -356,9 +370,8 @@ def _worker_result(deadline, census):
         result = _attempt(main, deadline, sys.argv[2] == '1', sys.argv[3], binding=binding, census=census)
     except (admission.CutoverBusy, MigrationLockTimeout, OSError):
         pass
-    except (admission.CutoverNotReady, InvalidLegacyData, ValueError, KeyError, TypeError, sqlite3.DatabaseError) as exc:
-        # Contention and I/O are not format diagnoses. Unexpected programming
-        # errors are retryable; don't bind this home permanently to a bug.
+    except (admission.StoredDeviceDefect, InvalidLegacyData, sqlite3.DatabaseError) as exc:
+        # Only a positively diagnosed storage defect can justify offering Clear.
         if not isinstance(exc, sqlite3.Error) or admission.sqlite_corruption(exc):
             result = UNUSABLE
             try:

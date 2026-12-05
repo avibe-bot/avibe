@@ -10305,6 +10305,8 @@ def _paired_device_catalog(viewer, *, write=False, require_health=False):
     from storage.device_cutover import CutoverNotReady, open_paired_source
     from storage.device_functions import DeviceError
     from core.handlers.devices import _preflight_read
+    from vibe.device_storage_state import current_state, recheck_state
+    sampled = current_state()
     try:
         with _device_health_access(viewer) as (context, reg, identity):
             allowed = bool(viewer[2] and context.is_instance_owner)
@@ -10336,8 +10338,7 @@ def _paired_device_catalog(viewer, *, write=False, require_health=False):
                 health = identity if allowed and identity and identity.get('owner_subject') else {}
                 from storage.device_health_source import require_transfer_settled
                 require_transfer_settled(conn)
-                from vibe.device_storage_state import current_state
-                if current_state().state != 'ready':
+                if recheck_state(sampled, conn).state != 'ready':
                     raise DeviceError('device_channel_not_ready', 503)
                 yield conn, scoped_viewer, health, open_paired_source(conn), scope
     except SQLAlchemyError:
@@ -10646,7 +10647,7 @@ async def device_storage_clear(starlette_request: FastAPIRequest):
         from storage.device_functions import DeviceError
         from storage.lock import MigrationLockTimeout
         from vibe import binding_admission as binding
-        from vibe.device_storage_state import current_state
+        from vibe.device_storage_state import current_state, recheck_state
 
         viewer = _device_viewer()
         original = _request_authorization_context()
@@ -10654,16 +10655,19 @@ async def device_storage_clear(starlette_request: FastAPIRequest):
         def clear():
             if not device_channel_release.SHIPS_V1 or not original or not original.has_role('editor'):
                 raise DeviceError('device_access_forbidden', 403)
+            sampled = current_state()
             with binding.admitted('pairing'), ExitStack() as operation:
                 with _device_health_access(viewer, clearing=True) as (live, reg, _), admitted_health_command(live):
                     if not live.has_role('editor'):
                         raise DeviceError('device_access_forbidden', 403)
-                    if current_state().state != 'unusable':
+                    if sampled.state != 'unusable':
                         raise DeviceError('device_storage_not_unusable', 409)
                     # Nonblocking, shared with the ordinary service's optional move. Keep it
                     # through completion; a concurrent start may not stage a retiring root.
                     operation.enter_context(pool.exclude_move())
                     with (settings_writer() if reg is None else nullcontext(reg)) as writer:
+                        if recheck_state(sampled, writer).state != 'unusable':
+                            raise DeviceError('device_storage_not_unusable', 409)
                         item = pool.begin(writer)
                 # Consent to erase this exact entry is durable, not a lookup of a path later.
                 pool.fence(item)
@@ -10705,11 +10709,14 @@ async def device_health_clear(starlette_request: FastAPIRequest):
                 from storage.device_channel_registry import settings_writer
                 from core.handlers.device_health_transaction import changed
                 from storage.device_cutover import open_paired_source
+                from vibe.device_storage_state import current_state, recheck_state
+                sampled = current_state()
                 def begin(reg):
+                    if recheck_state(sampled, reg).state != 'ready':
+                        raise MobileError('private_storage_unavailable', 503)
                     return retire.begin_erase(reg,caller='devices',source=retire.paired(reg,open_paired_source))
                 with _device_health_access(viewer, clearing=True) as (context, reg, _), admitted_health_command(context):
-                    from vibe.device_storage_state import current_state
-                    if current_state().state != 'ready':
+                    if sampled.state != 'ready':
                         raise MobileError('private_storage_unavailable', 503)
                     if reg is None:
                         with settings_writer() as reg:

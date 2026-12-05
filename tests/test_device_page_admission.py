@@ -99,6 +99,28 @@ def test_publication_race_uses_remaining_budget(monkeypatch,publishes):
 
 
 @pytest.mark.no_sqlite_template
+def test_never_published_page_returns_quiet_with_time_to_spare(tmp_path, monkeypatch, released_device_data):
+    cfg, registry, private = _init_precut_home(tmp_path, monkeypatch, released_device_data, with_health=False)
+    page = inventory.Generation(os.getpid(), runtime.process_start_token(os.getpid()), 'ui')
+    scans = []
+
+    def pending(**_):
+        scans.append(page)
+        raise inventory.PagePublicationPending(page)
+
+    monkeypatch.setattr(inventory, 'discover', pending)
+    try:
+        prep, elapsed = _cold_start(cfg)
+        assert scans and elapsed < handoff._BUDGET - .25
+        assert prep.device_storage.state == 'waiting' and prep.device_storage.quiet
+        assert _phase_record(registry)['phase'] == 'uninspected'
+        assert not private.exists()
+    finally:
+        if runtime.current_process_owns_service_instance():
+            runtime.release_service_instance_lock()
+
+
+@pytest.mark.no_sqlite_template
 def test_unrelated_shadow_does_not_hold_the_private_move(tmp_path, monkeypatch, released_device_data):
     """The actual import and argv match the page spelling, but the child is not an Avibe page."""
     cfg, registry, _ = _init_precut_home(tmp_path, monkeypatch, released_device_data)

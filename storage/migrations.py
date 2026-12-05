@@ -25,6 +25,7 @@ from alembic.util import CommandError
 from config import paths
 from storage.backups import (
     BackupCopySpaceUnavailableError,
+    DirectBackupEdge,
     begin_sqlite_backup_migration,
     complete_sqlite_backup_migration,
     create_sqlite_migration_backup,
@@ -144,6 +145,7 @@ class MigrationPreflight:
     backup_omitted: bool = False
     imports_complete: bool = False
     move_after_parent: bool = False
+    direct_backup_edge: DirectBackupEdge | None = None
 
 
 PRE_CUT_HEAD_TABLES = INITIAL_TABLES | {
@@ -209,9 +211,10 @@ PRE_CUT_HEAD_TABLES = INITIAL_TABLES | {
     "resource_access_policies",
     "resource_access_groups",
 }
-HEAD_TABLES = (PRE_CUT_HEAD_TABLES - {"system_schedule_operations", "system_schedule_attempts"}) | {
+SEALED_SCHEDULE_TABLES = {
     "device_sealed_system_schedule_operations", "device_sealed_system_schedule_attempts",
 }
+HEAD_TABLES = (PRE_CUT_HEAD_TABLES - {"system_schedule_operations", "system_schedule_attempts"}) | SEALED_SCHEDULE_TABLES
 PRE_SHOW_SESSION_EVENTS_HEAD_TABLES = INITIAL_TABLES | {
     "run_definitions",
     "agent_runs",
@@ -595,9 +598,23 @@ def _run_migrations_locked(
     if prune_backups_after_upgrade and not decision.skip_snapshot and not decision.backup_omitted:
         prune_state_backups(target_db.parent / "backups", json_retention=None)
     if decision.move_after_parent:
-        # Re-read the committed parent before the separate no-copy edge.
-        return _run_migrations_locked(target_db, revision=revision, cfg=cfg,
-                                      prune_backups_after_upgrade=prune_backups_after_upgrade)
+        # Both operations run under the caller's one registry lock. Only this
+        # frame has the attempt returned when the pre-cut copy was created.
+        final = _run_migrations_locked(target_db, revision=revision, cfg=cfg,
+                                       prune_backups_after_upgrade=prune_backups_after_upgrade)
+        if backup_attempt is not None and final.backup_omitted and binding is not None:
+            from storage.device_migration_target import device_boundary
+            from vibe.runtime import service_preparation_owns
+
+            cut = device_boundary(_script_directory(cfg))
+            if (cut is not None and decision.effective_revision == cut.down_revision
+                    and final.stored_revisions == {cut.down_revision} and final.effective_revision == cut.revision
+                    and service_preparation_owns(target_db)):
+                binding.check()
+                info = target_db.stat()
+                return replace(final, direct_backup_edge=DirectBackupEdge(
+                    backup_attempt, cut.down_revision, cut.revision, (info.st_dev, info.st_ino)))
+        return final
     return decision
 
 
@@ -936,7 +953,7 @@ def background_tables_ready(db_path: Path | None = None) -> bool:
         raise
     with closing(sqlite3.connect(f"{target_db.as_uri()}?mode=ro", uri=True)) as conn:
         tables = _table_names(conn)
-        return _head_schema_ready(conn, tables)
+        return _head_schema_ready(conn, tables, background_only=True)
 
 
 def initialize_background_tables(db_path: Path | None = None) -> None:
@@ -1182,10 +1199,15 @@ def _expected_head_tables(conn: sqlite3.Connection) -> set[str]:
     return HEAD_TABLES if _uses_sealed_schedule_schema(conn) else PRE_CUT_HEAD_TABLES
 
 
-def _head_schema_ready(conn: sqlite3.Connection, tables: set[str]) -> bool:
+def _head_schema_ready(conn: sqlite3.Connection, tables: set[str], *, background_only: bool = False) -> bool:
     expected = _expected_head_tables(conn)
-    if expected is HEAD_TABLES and (PRE_CUT_HEAD_TABLES - HEAD_TABLES) & tables:
-        return False
+    if expected is HEAD_TABLES:
+        if (PRE_CUT_HEAD_TABLES - HEAD_TABLES) & tables:
+            return False
+        if background_only:
+            # The sealed schedule tables belong to the device boundary. Ordinary
+            # post-cut initialization neither creates nor repairs them.
+            expected = expected - SEALED_SCHEDULE_TABLES
     if not expected.issubset(tables):
         return False
     required = HEAD_REQUIRED_COLUMNS | HEAD_ONLY_REQUIRED_COLUMNS

@@ -79,6 +79,11 @@ def test_empty_move_or_guarded_start(tmp_path, monkeypatch, layout):
         assert db.execute('SELECT count(*) FROM system_schedule_operations').fetchone()[0] == int(layout == 'alarm')
         assert db.execute('SELECT 1 FROM remote_device_sessions').fetchone()
     visible = handoff.processes.Generation(700000, '1234.5', 'ui')
+    # Inventory models a persistent serving predecessor. Answer the listener
+    # question for that generation only; never resolve the invented PID on the host.
+    real_listener = handoff.processes.has_listener
+    monkeypatch.setattr(handoff.processes, 'has_listener',
+                        lambda generation: True if generation == visible else real_listener(generation))
     scans = []
     def inventory(**_):
         scans.append(visible)

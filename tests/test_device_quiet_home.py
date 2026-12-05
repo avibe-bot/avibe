@@ -18,7 +18,7 @@ import pytest
 from config import paths
 from config.v2_config import V2Config
 from core import device_channel_release
-from tests.fixtures.device_handoff_entry import prior_install
+from tests.fixtures.device_handoff_entry import earlier_page, owned_page
 from tests.fixtures.device_serving_origin import serving_paired_origin, serving_prepared_origin
 from tests.test_instance_address import LOCAL, address  # noqa: F401
 from tests.ui_server_test_helpers import csrf_headers
@@ -100,20 +100,13 @@ def status_json(monkeypatch, capsys) -> dict:
 
 def _spawn_earlier_page(stack: ExitStack, tmp_path: Path, home: Path):
     tree = tmp_path / 'prior-ui'
-    pkg = prior_install(tree)
-    (pkg / 'ui_server.py').write_text(
-        'import sys\n'
-        'def run_ui_server(*args):\n'
-        '    print("ready", flush=True)\n'
-        '    sys.stdin.readline()\n',
-        encoding='utf-8',
-    )
+    earlier_page(tree)
     scratch_home = tmp_path / 'home'
     scratch_home.mkdir(exist_ok=True)
     env = {key: os.environ[key] for key in ('PATH', 'SYSTEMROOT', 'TMPDIR') if key in os.environ}
     env.update(HOME=str(scratch_home), AVIBE_HOME=str(home), PYTHONPATH=str(tree), PYTHONUNBUFFERED='1')
     page = stack.enter_context(
-        subprocess.Popen(
+        owned_page(
             runtime.ui_server_argv(sys.executable, '127.0.0.1', 0),
             cwd=tree,
             env=env,
@@ -122,7 +115,6 @@ def _spawn_earlier_page(stack: ExitStack, tmp_path: Path, home: Path):
             text=True,
         )
     )
-    stack.callback(lambda: (page.stdin.close() if not page.stdin.closed else None, page.wait(timeout=5)))
     assert page.stdout.readline().strip() == 'ready'
     return page
 

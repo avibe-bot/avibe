@@ -775,6 +775,77 @@ def test_head_tables_is_what_a_fresh_install_has():
     assert guard.fresh_install_tables() == guard.HEAD_TABLES
 
 
+@pytest.mark.no_sqlite_template
+def test_unusable_0107_without_schedule_tables_upgrades_to_current_head(tmp_path, monkeypatch):
+    """Every successor must migrate ordinary data even if the cut could not seal schedules."""
+    from contextlib import closing
+    from config import paths
+    from vibe import runtime
+
+    home = tmp_path / 'instance'
+    monkeypatch.setenv('AVIBE_HOME', str(home))
+    db = paths.get_sqlite_state_path()
+    assert db.resolve() == (home / 'state/vibe.sqlite').resolve()
+    db.parent.mkdir(parents=True, exist_ok=True)
+    config = guard._alembic_config(db)
+    guard.command.upgrade(config, '20261201_0106')
+    assert background_tables_ready(db)  # Released names are required before the cut.
+    with closing(sqlite3.connect(db)) as reg, reg:
+        reg.execute('DROP TABLE system_schedule_attempts')
+        reg.execute('DROP TABLE system_schedule_operations')
+    assert not background_tables_ready(db)
+    runtime.acquire_service_instance_lock()
+    try:
+        with runtime.service_database_preparation():
+            guard.command.upgrade(config, guard.DEVICE_CUT_REVISION)
+    finally:
+        runtime.release_service_instance_lock()
+    assert guard.stamped_revision(db) == guard.DEVICE_CUT_REVISION
+    with closing(sqlite3.connect(db)) as reg:
+        assert reg.execute("SELECT value_json FROM state_meta WHERE key='device.storage.unusable.v1'").fetchone() == ('true',)
+        assert not reg.execute("SELECT 1 FROM sqlite_schema WHERE name IN "
+                               "('device_sealed_system_schedule_operations','device_sealed_system_schedule_attempts')").fetchone()
+    guard.prepare_fixture_head(db)
+    assert guard.stamped_revision(db) in guard.shipped_head_revisions(guard.working_tree_sources())
+    from storage import background
+
+    assert background_tables_ready(db), guard.describe_schema_gap(db)
+    monkeypatch.setattr(background, 'initialize_background_tables', lambda path: pytest.fail(f'unexpected initialization: {path}'))
+    when = '2026-12-05T09:00:00+00:00'
+    with closing(background.SQLiteBackgroundTaskStore(db)) as tasks:
+        assert tasks.upsert_scheduled_task_with_queued_run(
+            {'id': 'guard-task', 'created_at': when, 'schedule_type': 'once', 'run_at': when, 'message': 'ordinary task'},
+            expect=None, run_payload={'id': 'guard-run', 'task_id': 'guard-task', 'source_kind': 'scheduler',
+                                      'request_type': 'scheduled', 'created_at': when, 'status': 'queued'},
+        )
+        assert tasks.get_definition_record('scheduled', 'guard-task')['id'] == 'guard-task'
+        claimed = tasks.claim_pending_run('guard-run', started_at=when)
+        assert claimed['id'] == 'guard-run' and claimed['status'] == 'running'
+    with closing(sqlite3.connect(db)) as reg, reg:
+        assert reg.execute("SELECT value_json FROM state_meta WHERE key='device.storage.unusable.v1'").fetchone() == ('true',)
+        reg.execute('DROP TABLE run_definitions')
+    assert not background_tables_ready(db)  # An ordinary schema defect still fails closed.
+
+
+@pytest.mark.no_sqlite_template
+def test_background_store_initializes_missing_ordinary_schema(tmp_path, monkeypatch):
+    from contextlib import closing
+    from config import paths
+    from storage import background
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'instance'))
+    db = paths.get_sqlite_state_path()
+    db.parent.mkdir(parents=True, exist_ok=True)
+    # An ordinary forward migration (not an invented repair of a damaged epoch).
+    guard.command.upgrade(guard._alembic_config(db), '20260627_0025')
+    missing = guard.HEAD_TABLES - guard.table_names(db) - {'device_sealed_system_schedule_operations',
+                                                          'device_sealed_system_schedule_attempts'}
+    assert missing and not background_tables_ready(db)
+    with closing(background.SQLiteBackgroundTaskStore(db)):
+        assert missing <= guard.table_names(db)
+        assert background_tables_ready(db)
+
+
 def test_a_complete_set_of_tables_is_not_by_itself_a_complete_schema(tmp_path):
     """Readiness has to mean what production means by it, columns included.
 

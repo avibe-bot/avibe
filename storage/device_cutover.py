@@ -28,7 +28,7 @@ from storage.backup_maintenance import request_backup_pass
 from storage.backups import _fsync_directory, _fsync_file
 from storage.compatibility import advance_compatibility_epoch, read_compatibility_epoch
 from storage.device_cutover_admission import (
-    CutoverAdmissionGuard, CutoverBusy, CutoverNotReady, sqlite_contention, transient_storage_error,
+    CutoverAdmissionGuard, CutoverBusy, CutoverNotReady, StoredDeviceDefect, sqlite_contention, sqlite_corruption, transient_storage_error,
 )
 from storage.device_cutover_predecessor import released_shape
 from storage.device_verified_image import open_verified_image
@@ -55,6 +55,8 @@ def _not_ready():
     try:
         yield
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError) as exc:
+        if sqlite_corruption(exc):
+            raise StoredDeviceDefect('Corrupt device database') from exc
         if transient_storage_error(exc):
             raise CutoverBusy('Could not read device storage on this attempt.') from exc
         raise CutoverNotReady('device storage cut not verified') from None
@@ -82,9 +84,9 @@ def _names(db):
 
 def _check_file(path, *, private=False):
     info = path.lstat()
-    _require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+    _stored(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
     if private:
-        _require(is_private(path, info.st_mode))
+        _stored(is_private(path, info.st_mode))
     return [info.st_dev, info.st_ino]
 
 
@@ -92,18 +94,26 @@ def _connect(path, mode):
     return sqlite3.connect(path.as_uri() + '?mode=' + mode, uri=True, timeout=0, isolation_level=None)
 
 
+def _stored(ok):
+    if not ok:
+        raise StoredDeviceDefect('Invalid stored device format')
+
+
 def _phase(db):
     row = db.execute('SELECT CASE WHEN length(CAST(value_json AS BLOB)) <= 1024 THEN value_json END '
                      'FROM state_meta WHERE key=?', (PHASE_KEY,)).fetchone()
-    _require(row and isinstance(row[0], str))
-    record = json.loads(row[0])
-    _require(isinstance(record, dict) and isinstance(record.get('cut'), str)
-             and re.fullmatch('[a-f0-9]{32}', record['cut']))
+    _stored(row and isinstance(row[0], str))
+    try:
+        record = json.loads(row[0])
+    except (json.JSONDecodeError, RecursionError) as exc:
+        raise StoredDeviceDefect('Invalid stored cut receipt') from exc
+    _stored(isinstance(record, dict) and isinstance(record.get('cut'), str)
+            and re.fullmatch('[a-f0-9]{32}', record['cut']))
     if record.get('phase') == 'uninspected':
-        _require(set(record) == {'cut', 'phase'})
+        _stored(set(record) == {'cut', 'phase'})
     else:
-        _require('file' in record and (record['file'] is None or record['file'] is True)
-                 and record.get('phase') in ('main', 'sealed', 'paired'))
+        _stored('file' in record and (record['file'] is None or record['file'] is True)
+                and record.get('phase') in ('main', 'sealed', 'paired'))
     return record
 
 
@@ -115,13 +125,13 @@ def _record(db, record):
 
 def _main_names(db):
     objects = dict(db.execute('SELECT name,type FROM sqlite_schema'))
-    _require(all(t not in objects and objects.get(PREFIX + t) == 'table' for t in MAIN_TABLES))
+    _stored(all(t not in objects and objects.get(PREFIX + t) == 'table' for t in MAIN_TABLES))
     # Identify a broken schedule schema before an evidence query fails with
     # a generic SQLite error. Extra columns from a known successor are fine.
     from storage.models import metadata
     for table in MAIN_TABLES:
         columns = {row[1] for row in db.execute(f'PRAGMA table_info({PREFIX}{table})')}
-        _require(set(metadata.tables[table].columns.keys()) <= columns)
+        _stored(set(metadata.tables[table].columns.keys()) <= columns)
 
 
 @contextmanager
@@ -131,7 +141,7 @@ def _constructor(path):
     except FileNotFoundError:
         pass
     else:
-        _input(stat.S_ISDIR(mode))  # Never follow or repair a substituted entry.
+        _stored(stat.S_ISDIR(mode))  # Never follow or repair a substituted entry.
     ensure_private_directory(path.parent)
     lock = path.with_suffix('.migration.lock')
     if os.path.lexists(lock):
@@ -154,7 +164,7 @@ def _released_file(path):
             _check_file(sidecar, private=True)
         except FileNotFoundError:
             continue
-        _input(identity is not None)
+        _stored(identity is not None)  # A sidecar exists without its database.
     return identity
 
 
@@ -174,16 +184,20 @@ def _private_input(path, registry, *, guard, expected=None, cut=None, sealed=Fal
     identity = _released_file(path)
     _input(expected is None or identity == expected)
     if identity is None or path.stat().st_size == 0:
-        _input(expected is None and not sealed and not _registered(registry)
-               and not any(os.path.lexists(p) for p in _sidecars(path)))
+        _require(expected is None)
+        _stored(not sealed and not _registered(registry)
+                and all(_missing_entry(p) for p in _sidecars(path)))
         yield None, None
         return
     def verify(db):
         if sealed or (cut and PRIVATE_SEAL in _names(db)):
             _check_private(db, cut)
         else:
-            _input(released_shape(db))
-        _input(_released_file(path) == identity)
+            supported = released_shape(db)
+            _require(_released_file(path) == identity)
+            _stored(supported)
+            return
+        _require(_released_file(path) == identity)
 
     guard.require_live()
     with closing(_connect(path, 'rw')) as db:
@@ -192,10 +206,8 @@ def _private_input(path, registry, *, guard, expected=None, cut=None, sealed=Fal
             db.execute('BEGIN EXCLUSIVE')
             verify(db)
         except sqlite3.DatabaseError as exc:
-            code = getattr(exc, 'sqlite_errorcode', None)
-            if ((code is not None and code & 0xff in (11, 26)) or
-                    str(exc) in ('database disk image is malformed', 'file is not a database')):
-                raise CutoverNotReady(_INPUT_ERROR) from None
+            if sqlite_corruption(exc):
+                raise StoredDeviceDefect(_INPUT_ERROR) from exc
             raise
         yield identity, db
 
@@ -241,10 +253,10 @@ def _registered(db):
 
 
 def _check_private(db, cut):
-    _require(db.execute('PRAGMA user_version').fetchone()[0] == ns.VERSION)
+    _stored(db.execute('PRAGMA user_version').fetchone()[0] == ns.VERSION)
     names = _names(db)
-    _require(ns.TABLES.keys().isdisjoint(names) and set(ns.TABLES.values()) <= names)
-    _require([tuple(row) for row in db.execute(f'SELECT cut FROM {PRIVATE_SEAL}')] == [(cut,)])
+    _stored(ns.TABLES.keys().isdisjoint(names) and set(ns.TABLES.values()) <= names)
+    _stored([tuple(row) for row in db.execute(f'SELECT cut FROM {PRIVATE_SEAL}')] == [(cut,)])
 
 
 def _seal_private(db, cut):
@@ -277,7 +289,7 @@ def _small(path, limit):
 
 def _private_dir(path):
     mode = path.lstat().st_mode
-    _require(stat.S_ISDIR(mode) and is_private(path, mode))
+    _stored(stat.S_ISDIR(mode) and is_private(path, mode))
 
 
 def _publication_fields(parent):
@@ -322,7 +334,7 @@ def _absent(path, cut, *, install=True, retained=False):
     _require(not any(os.path.lexists(p) for p in _sidecars(path)))
     raw = _small(path / cut, 128)
     if raw:
-        _require(raw == b'lazy')
+        _stored(raw == b'lazy')
         return True
     return None
 
@@ -502,7 +514,7 @@ def _stage_prefix(record):
 
 def _bound_stage(parent, record):
     name = record.get('stage')
-    _require(isinstance(name, str) and re.fullmatch(re.escape(_stage_prefix(record)) + '[a-zA-Z0-9_]+', name))
+    _stored(isinstance(name, str) and re.fullmatch(re.escape(_stage_prefix(record)) + '[a-zA-Z0-9_]+', name))
     return parent / name
 
 
@@ -531,7 +543,8 @@ def _publish_pair(main, private, path, record, db, check):
     from storage.mobile_store_file import rename_exclusive
 
     if published:
-        _require(not os.path.lexists(stage) and 'manifest' in record)
+        _stored('manifest' in record)
+        _require(not os.path.lexists(stage))
         _fsync_directory(path.parent)  # previous process may have died immediately after rename
         return  # Final promotion compares the anchor even in sealed phase.
     def publish():
@@ -578,11 +591,15 @@ def _publish_pair(main, private, path, record, db, check):
     publish()
 
 
-def _manifest(path, cut, present):
+def _manifest(path, cut, present, *, expected=None):
     from storage import device_evidence_slice as fmt
 
     _private_dir(path)
     raw = _small(path / 'manifest', fmt.LIMIT)
+    if expected is not None:
+        # Check the committed bytes before parsing: a malformed old manifest
+        # is a stored mismatch, not a general JSON or programming error.
+        _stored(hashlib.sha256(raw).hexdigest() == expected)
     with _not_ready():
         value, digest = fmt.manifest(raw, cut, present, sealed_epoch=_sealing_epochs(paths.get_sqlite_state_path())[1])
         for role in value['images']:
@@ -595,8 +612,7 @@ def _verify_pair(path, cut, present, *, expected_manifest=None):
     # the slices certify only the closed evidence domains.
     from storage import device_evidence_slice as fmt
 
-    value, digest = _manifest(path, cut, present)
-    _require(expected_manifest is None or expected_manifest == digest)
+    value, digest = _manifest(path, cut, present, expected=expected_manifest)
     images = value['images']
     _require({p.name for p in path.iterdir()} == {role+'.sqlite3' for role in images} | {'manifest'})
     with _not_ready():
@@ -648,8 +664,8 @@ def _completed_main(db, main=None):
     _main_names(db)
     for name in MAIN_TABLES:
         _require(db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (PREFIX + name,)).fetchone())
-    _require(isinstance(record.get('manifest'), str)
-             and re.fullmatch('[a-f0-9]{64}', record['manifest']))
+    _stored(isinstance(record.get('manifest'), str)
+            and re.fullmatch('[a-f0-9]{64}', record['manifest']))
     return record
 
 
@@ -658,8 +674,7 @@ def _baseline_contents(record, baseline, *, check_bytes):
     if check_bytes:
         _verify_pair(baseline, record['cut'], record['file'] is not None, expected_manifest=record['manifest'])
     else:
-        _, digest = _manifest(baseline, record['cut'], record['file'] is not None)
-        _require(record['manifest'] == digest)
+        _manifest(baseline, record['cut'], record['file'] is not None, expected=record['manifest'])
 
 
 def _missing_entry(path):
@@ -718,6 +733,10 @@ def _paired_paths(db, record):
     return main, old
 
 
+class _MissingPairedStore(StoredDeviceDefect):
+    """The paired receipt promises a live store, absent on first inspection."""
+
+
 def _live_pin(reg, record, old):
     """None for witnessed absence; otherwise pin this verified private snapshot for the caller."""
     path = old
@@ -728,7 +747,8 @@ def _live_pin(reg, record, old):
             _require(not any(os.path.lexists(p) for p in (path, *_sidecars(path))) and not _registered(reg))
             return None
     pin = _released_file(path)
-    _require(pin is not None)
+    if pin is None:
+        raise _MissingPairedStore('Stored pairing has no live file')
     with closing(_connect(path, 'ro')) as db:
         db.execute('BEGIN')
         _check_private(db, record['cut'])
@@ -762,41 +782,43 @@ def completed_start_private_available(registry: sqlite3.Connection, *, cached=No
         baseline = _baseline(old.parent, record)
         if _missing_entry(baseline):
             lazy = old.with_name('device-v1.sqlite3')
-            _require(all(_missing_entry(p) for p in (*_sidecars(old), lazy, *_sidecars(lazy))))
+            _stored(all(_missing_entry(p) for p in (*_sidecars(old), lazy, *_sidecars(lazy))))
             if not _missing_entry(old):
                 # A surviving sentinel can identify a lost late-created store;
                 # an original populated store or intact empty layout cannot.
-                _require(record['file'] is None and _absent(old, record['cut'], install=False) is not None)
+                _stored(record['file'] is None and _absent(old, record['cut'], install=False) is not None)
             return False
         # Cache immutable proof verification, never the live-file check. Include
         # directory membership/permissions and each file's physical change
         # identity. Windows without a trustworthy change clock simply rehashes.
-        def fingerprint():
-            if os.name == 'nt':
-                return None
+        def fingerprint(*, first):
+            # A missing member on first inspection contradicts the receipt.
+            # Different membership on recheck only tells us the image changed.
+            check_members = _stored if first else _require
             with os.scandir(baseline) as entries:
                 names = []
                 for entry in entries:
                     names.append(entry.name)
-                    _require(len(names) <= 3)
+                    check_members(len(names) <= 3)
             expected = ['main.sqlite3', 'manifest'] + (['private.sqlite3'] if record['file'] else [])
-            _require(sorted(names) == sorted(expected))
+            check_members(sorted(names) == sorted(expected))
+            if os.name == 'nt':
+                return None
             ids = []
             for path in (baseline, *(baseline / n for n in expected)):
                 st = path.lstat()
                 ids.append([st.st_dev, st.st_ino, st.st_nlink, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns])
             return [record['manifest'], ids]
 
-        before = fingerprint() if verified is not None else None
+        before = fingerprint(first=True) if verified is not None else None
         _baseline_contents(record, baseline, check_bytes=before is None or cached != before)
         if before is not None and verified is not None:
-            _require(before == fingerprint())
+            _require(before == fingerprint(first=False))
             verified.append(before)
         try:
             _live_pin(db, record, old)
-        except CutoverBusy:
-            raise
-        except (FileNotFoundError, CutoverNotReady):
+        except _MissingPairedStore:
+            # False is reserved for observed loss, never a failed proof read.
             return False
         return True
 
@@ -851,7 +873,11 @@ def verify_sealed_source(*, guard: CutoverAdmissionGuard) -> SealedSource:
                     guard.require_live()
                     db.commit()
                     db.execute('BEGIN IMMEDIATE')
-            present = os.path.lexists(path) and not stat.S_ISDIR(path.lstat().st_mode)
+            try:
+                mode = path.lstat().st_mode
+            except FileNotFoundError:
+                mode = None
+            present = mode is not None and not stat.S_ISDIR(mode)
             if present:
                 pin = _released_file(path)
                 if cut in guard._private_pins:
@@ -870,9 +896,14 @@ def verify_sealed_source(*, guard: CutoverAdmissionGuard) -> SealedSource:
                         _require(_released_file(path) == identity)
                         _commit_private(private, cut, guard)
             if not present:
-                _input(record['file'] is None)
+                # Disappearance after this worker sampled the file is a race. A
+                # prior committed receipt promising a file that was absent on
+                # first inspection is instead a defect in the stored layout.
+                if guard._private_pins.get(cut) is not None:
+                    raise CutoverBusy('Private entry changed during verification.')
+                _stored(record['file'] is None)
                 if record['phase'] == 'main':
-                    _input(not _registered(db))
+                    _stored(not _registered(db))
                 _require(record['phase'] == 'main' or os.path.lexists(path))
                 _require(not any(os.path.lexists(p) for p in _sidecars(path)))
                 guard.require_live()

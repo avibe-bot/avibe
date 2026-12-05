@@ -30,8 +30,11 @@ def serving_layout(registry):
 
 def _serving_source(registry):
     from storage.device_cutover import open_paired_source
+    from storage.device_health_address import pending as address_cutoff_pending
     if serving_layout(registry) != 'paired':
         raise MobileError('device_channel_not_ready', 503)
+    if address_cutoff_pending(registry):
+        raise MobileError('private_storage_unavailable', 503)
     with serving_errors():
         # Main pairing is proven. Failure to open its private store is not
         # the unstaged-channel condition returned above.

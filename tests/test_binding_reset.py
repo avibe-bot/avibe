@@ -332,6 +332,31 @@ def test_lifecycle_release_clears_only_a_pairing_suspension():
 
 
 @pytest.mark.no_sqlite_template
+def test_finished_unlink_discharges_deferred_local_address_cutoff(released_paired_reset_base, monkeypatch):
+    from contextlib import closing
+    import sqlite3
+    from config import paths
+    from storage import device_health_address, mobile_store
+    from tests.fixtures.device_fresh_paired import started_pair
+
+    cfg, workspace, _ = released_paired_reset_base
+    private = mobile_store.mobile_store_path()
+    assert private.is_file()
+    cutoff = '2026-12-05T09:00:00+00:00'
+    assert device_health_address.defer_if_unpaired(cutoff)
+    with closing(sqlite3.connect(paths.get_sqlite_state_path())) as reg:
+        assert device_health_address.pending(reg) is not None
+    with gate.admitted('reset'), config_file_lock():
+        reset._seal(cfg)
+    assert remote._drive_pending_pairing() == (True, 1)
+    assert not gate.reset_in_progress() and not private.exists()
+    with closing(sqlite3.connect(paths.get_sqlite_state_path())) as reg:
+        assert device_health_address.pending(reg) is None
+    with started_pair(monkeypatch, V2Config.load(), test_root=workspace.parent) as source:
+        assert source.existing_store() is None
+
+
+@pytest.mark.no_sqlite_template
 @pytest.mark.parametrize('retry_before_move', [True, False], ids=['pending-before-move', 'already-moved'])
 def test_worker_finishes_authorized_reset_including_private_health_store(released_paired_reset_base, monkeypatch, retry_before_move):
     import sqlite3

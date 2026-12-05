@@ -122,6 +122,48 @@ def test_move_adds_no_copy_and_successor_adds_none(tmp_path, monkeypatch, releas
 
 
 @pytest.mark.no_sqlite_template
+def test_large_health_store_waits_before_staging(tmp_path, monkeypatch, released_device_data):
+    import main as service
+
+    main = parent_home(tmp_path, monkeypatch)
+    released_device_data(main)
+    private = main.parent / 'mobile' / 'mobile.sqlite3'
+    before = private.stat().st_ino, private.read_bytes()
+    marker = tmp_path / 'space-checked'
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    _install_worker_hook(monkeypatch, '\n'.join([
+        'from pathlib import Path',
+        'from types import SimpleNamespace',
+        'from storage import device_move_space as _f',
+        '_f._health_bytes = lambda p: 2 * _f.MOVE_FLOOR',
+        'def _usage(p):',
+        f'    Path({str(marker)!r}).touch()',
+        '    return SimpleNamespace(free=_f.MOVE_FLOOR + 1)',
+        '_f.disk_usage = _usage',
+    ]))
+    try:
+        with service._shipping_preparation() as prepare:
+            prepare(V2Config.default())
+        assert marker.exists()
+        assert prepare.device_storage.state == 'waiting'
+        assert not getattr(prepare, 'device_staged_generation', None)
+        assert (private.stat().st_ino, private.read_bytes()) == before
+        with closing(sqlite3.connect(main)) as db:
+            receipt = cut._phase(db)
+            assert receipt['phase'] == 'uninspected' and 'stage' not in receipt
+            assert not list(main.parent.rglob('.pair-*'))
+            assert not list(main.parent.rglob('baseline-*'))
+            db.execute('CREATE TABLE ordinary_write_probe(id INTEGER)')
+            db.execute('INSERT INTO ordinary_write_probe VALUES (1)')
+            db.commit()
+        with closing(sqlite3.connect(main)) as db:
+            assert db.execute('SELECT id FROM ordinary_write_probe').fetchall() == [(1,)]
+    finally:
+        if runtime.current_process_owns_service_instance():
+            runtime.release_service_instance_lock()
+
+
+@pytest.mark.no_sqlite_template
 @pytest.mark.parametrize('with_phone', [False, True])
 @pytest.mark.parametrize('low_disk', ['main', 'health'])
 def test_below_floor_at_real_start(tmp_path, monkeypatch, released_device_data, with_phone, low_disk):

@@ -316,6 +316,77 @@ def test_removal_checks_caller_before_changing_paired_health(install, monkeypatc
 
 
 @pytest.mark.no_sqlite_template
+@pytest.mark.parametrize('route', ['catalog', 'storage/clear', 'health/clear'])
+def test_controller_probe_runs_without_config_or_registry_writer(install, monkeypatch, moved_clear_seed, route):
+    from contextlib import closing
+    from config import paths, v2_config
+    from tests.test_device_health_clear import remember_owner
+    from tests.test_instance_device_registry import sign_out
+    from vibe import internal_client
+
+    from tests.test_device_health_cleanup import swept
+    pair_health_install(install, monkeypatch)
+    store, cookie, target = moved_clear_seed()
+    swept(store)
+    remember_owner(install)
+    browser = client(cookie)
+    observed = []
+
+    def probe():
+        with closing(sqlite3.connect(paths.get_sqlite_state_path(), timeout=0)) as writer:
+            try:
+                writer.execute('BEGIN IMMEDIATE')
+            except sqlite3.OperationalError as exc:
+                if 'locked' not in str(exc):
+                    raise
+                writer_free = False
+            else:
+                writer.rollback()
+                writer_free = True
+        observed.append((v2_config.CONFIG_LOCK._is_owned(), writer_free))
+        return {'device_storage': 'ready', 'device_staged_generation': 'fixture'}
+
+    monkeypatch.setattr(internal_client, 'health_identity_sync', probe)
+    if route == 'catalog':
+        reply = browser.get(f'/api/devices/{target}/health', base_url=ORIGIN)
+    else:
+        reply = sign_out(browser, route)
+    assert observed and all(pair == (False, True) for pair in observed), observed
+    assert reply.status_code == (409 if route == 'storage/clear' else 200), reply.text
+
+
+@pytest.mark.no_sqlite_template
+@pytest.mark.parametrize(('route', 'status'), [('catalog', 503), ('storage/clear', 409), ('health/clear', 503)])
+def test_restage_between_controller_sample_and_local_transaction_refuses(install, monkeypatch, moved_clear_seed, route, status):
+    from contextlib import closing
+    from config import paths
+    from tests.test_device_health_cleanup import swept
+    from tests.test_device_health_clear import remember_owner
+    from tests.test_instance_device_registry import sign_out
+    from vibe import device_storage_state as state
+
+    pair_health_install(install, monkeypatch)
+    store, cookie, target = moved_clear_seed()
+    swept(store)
+    remember_owner(install)
+    browser = client(cookie)
+    samples = []
+    def stale_sample():
+        sampled = state.UNUSABLE if route == 'storage/clear' else state.READY
+        with closing(sqlite3.connect(paths.get_sqlite_state_path(), timeout=0)) as db, db:
+            db.execute('INSERT OR REPLACE INTO state_meta(key,value_json,updated_at) VALUES (?,?,CURRENT_TIMESTAMP)',
+                       (state.RESTAGE_KEY, 'true'))
+        samples.append(sampled)
+        return sampled
+    monkeypatch.setattr(state, 'current_state', stale_sample)
+    reply = browser.get(f'/api/devices/{target}/health', base_url=ORIGIN) if route == 'catalog' else sign_out(browser, route)
+    assert samples and reply.status_code == status, reply.text
+    assert store.path.is_file()
+    with store.transaction(read_only=True) as private:
+        assert private.execute('SELECT 1 FROM devices WHERE revoked_at IS NULL').fetchone()
+
+
+@pytest.mark.no_sqlite_template
 @pytest.mark.parametrize('proof', ['current', 'owner-changed', 'issuer-offline', 'foreign-store'])
 @pytest.mark.parametrize('actor', ['signed', 'loopback'])
 def test_detail_and_audits_bind_live_authority_to_started_pair(install, monkeypatch, proof, actor, moved_clear_seed):

@@ -19,7 +19,7 @@ import pytest
 from config import paths
 from config.v2_config import V2Config
 from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
-from tests.fixtures.device_handoff_entry import prior_install
+from tests.fixtures.device_handoff_entry import earlier_page, owned_page
 from vibe import cli, device_cutover_handoff as handoff, restart_supervisor as supervisor, runtime
 
 _DOCKER_ENTRYPOINT = Path(__file__).resolve().parents[1] / 'scripts' / 'docker-entrypoint.sh'
@@ -244,7 +244,7 @@ def test_quiet_home_with_running_page_server(tmp_path, monkeypatch, tagged_devic
             bind_result = tmp_path / 'ui-bind-result'
             env = _clean_env(tmp_path, home, root, **{runtime._UI_BIND_RESULT_ENV: str(bind_result)})
             page = resources.enter_context(
-                subprocess.Popen(
+                owned_page(
                     runtime.ui_server_argv(sys.executable, '127.0.0.1', port),
                     cwd=tmp_path,
                     env=env,
@@ -253,7 +253,6 @@ def test_quiet_home_with_running_page_server(tmp_path, monkeypatch, tagged_devic
                     text=True,
                 )
             )
-            resources.callback(lambda: (page.terminate() if page.poll() is None else None, page.wait(timeout=5)))
             runtime._wait_for_ui_bind(page.pid, port, bind_result)
             with httpx.Client(base_url=f'http://127.0.0.1:{port}', trust_env=False) as browser:
                 reply = browser.get('/health', timeout=10.0)
@@ -262,17 +261,10 @@ def test_quiet_home_with_running_page_server(tmp_path, monkeypatch, tagged_devic
             assert private.read_bytes() == before_private
         else:
             tree = tmp_path / 'prior-ui'
-            pkg = prior_install(tree)
-            (pkg / 'ui_server.py').write_text(
-                'import sys\n'
-                'def run_ui_server(*args):\n'
-                '    print("ready", flush=True)\n'
-                '    sys.stdin.readline()\n',
-                encoding='utf-8',
-            )
+            earlier_page(tree)
             env = _clean_env(tmp_path, home, tree)
             page = resources.enter_context(
-                subprocess.Popen(
+                owned_page(
                     runtime.ui_server_argv(sys.executable, '127.0.0.1', 0),
                     cwd=tree,
                     env=env,
@@ -281,7 +273,6 @@ def test_quiet_home_with_running_page_server(tmp_path, monkeypatch, tagged_devic
                     text=True,
                 )
             )
-            resources.callback(lambda: (page.stdin.close() if not page.stdin.closed else None, page.wait(timeout=5)))
             assert page.stdout.readline().strip() == 'ready'
 
         monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid(), page.pid])

@@ -13,7 +13,9 @@ from threading import Lock
 from typing import Iterator, Literal
 
 from core.private_fs import is_private
-from storage.device_cutover_admission import CutoverBusy, CutoverNotReady, transient_storage_error
+from storage.device_cutover_admission import (
+    CutoverBusy, CutoverNotReady, StoredDeviceDefect, sqlite_corruption, transient_storage_error,
+)
 
 _LIMIT = 32
 _verified: OrderedDict[tuple, None] = OrderedDict()
@@ -73,9 +75,10 @@ def open_verified_image(*, role: Literal['main', 'private'], expected_sha256: st
             with _lock:
                 check()
                 if key not in _verified:
-                    if _sha256(image) != expected_sha256:
-                        _refuse()
+                    digest = _sha256(image)
                     check()
+                    if digest != expected_sha256:
+                        raise StoredDeviceDefect('Historical device image does not match its sealed digest.')
                     _verified[key] = None
                     if len(_verified) > _LIMIT:
                         _verified.popitem(last=False)
@@ -86,6 +89,8 @@ def open_verified_image(*, role: Literal['main', 'private'], expected_sha256: st
             db.execute('SELECT rootpage FROM sqlite_schema LIMIT 1').fetchone()  # pin a physical read
             check()
         except (OSError, ValueError, sqlite3.Error) as exc:
+            if sqlite_corruption(exc):
+                raise StoredDeviceDefect('Historical device database is corrupt.') from exc
             if transient_storage_error(exc):
                 raise CutoverBusy('Historical device evidence could not be read on this attempt.') from exc
             raise CutoverNotReady('Historical device evidence could not be verified.') from exc

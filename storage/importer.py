@@ -29,6 +29,7 @@ from config.v2_sessions import (
 from config.v2_settings import SettingsState, load_settings_state_from_json
 from storage.backups import (
     BACKUP_MANIFEST_VERSION,
+    DirectBackupEdge,
     begin_sqlite_backup_validation,
     complete_sqlite_backup_validation,
     next_backup_sequence,
@@ -68,6 +69,7 @@ class MigrationImportReport:
     backup_path: Path | None = None
     counts: dict[str, int] = field(default_factory=dict)
     backup_attempt_id: str | None = None
+    direct_backup_edge: DirectBackupEdge | None = None
 
 
 _ensured_lock = threading.Lock()
@@ -85,7 +87,10 @@ def _registry_identity(path: Path) -> tuple[int, int] | None:
 def _remember_ensure(key, report):
     identity = _registry_identity(key[0])
     if identity is not None:
-        _ensured_targets[key] = (identity, report)
+        # The direct service edge belongs to this invocation, not the ensure
+        # cache shared by later callers (including a later lock acquisition).
+        cached = replace(report, direct_backup_edge=None) if report.direct_backup_edge is not None else report
+        _ensured_targets[key] = (identity, cached)
 
 
 def validated_sqlite_backup_attempt(db_path: Path) -> str | None:
@@ -310,7 +315,7 @@ def repair_sqlite_state(
             # proved there was no importer work on its preflight snapshot. An omitted epoch-3
             # copy may short-circuit ONLY with that independent completion proof.
             # Pending importer work below must still run exactly as before.
-            report = MigrationImportReport(db_path=target_db, imported=False)
+            report = MigrationImportReport(db_path=target_db, imported=False, direct_backup_edge=decision.direct_backup_edge)
             with _ensured_lock:
                 _remember_ensure(ensured_key, report)
             return report
@@ -387,6 +392,8 @@ def repair_sqlite_state(
             engine.dispose()
         if report is None:
             raise RuntimeError("SQLite state initialization completed without a report")
+        if decision.direct_backup_edge is not None:
+            report = replace(report, direct_backup_edge=decision.direct_backup_edge)
         if not decision.backup_omitted:
             try:
                 complete_sqlite_backup_validation(target_db, backup_attempt)

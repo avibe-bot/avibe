@@ -42,8 +42,16 @@ def transfer_pending(reg):
     return execute('SELECT value_json FROM state_meta WHERE key=?', (TRANSFER_ROOT,)).fetchone() is not None
 
 
+def health_serving_pending(reg):
+    """Health cannot be served until both independent obligations are settled."""
+    from storage.device_health_address import KEY as address_cutoff
+    execute = getattr(reg, 'exec_driver_sql', None) or reg.execute
+    return execute('SELECT 1 FROM state_meta WHERE key IN (?,?) LIMIT 1',
+                   (TRANSFER_ROOT, address_cutoff)).fetchone() is not None
+
+
 def require_transfer_settled(reg):
-    if transfer_pending(reg):
+    if health_serving_pending(reg):
         raise MobileError('private_storage_unavailable', 503)
 
 

@@ -38,6 +38,22 @@ class DeviceStorageState:
         return WAITING
 
 
+def recheck_state(state, reg):
+    """Narrow the sampled service answer using only the caller's registry snapshot."""
+    from storage.device_pool_erase import INTENT, CLEANUP_ONLY
+
+    if state.state == 'waiting':
+        return state
+    execute = getattr(reg, 'exec_driver_sql', None) or reg.execute
+    keys = {key for key, in execute('SELECT key FROM state_meta WHERE key IN (?,?,?,?)',
+                                    (RESTAGE_KEY, UNUSABLE_KEY, INTENT, CLEANUP_ONLY))}
+    if RESTAGE_KEY in keys and not (state == UNUSABLE and UNUSABLE_KEY in keys):
+        return WAITING
+    if state == READY and keys:
+        return WAITING
+    return state
+
+
 def _observed(health):
     """The controller's start-time answer cannot outlive an explicit pool erase."""
     from contextlib import closing
@@ -49,13 +65,7 @@ def _observed(health):
         try:
             with closing(sqlite3.connect(paths.get_sqlite_state_path().absolute().as_uri() + '?mode=ro',
                                          uri=True, timeout=0)) as db:
-                # Erasure clears the unusable diagnosis and sets restage in
-                # the same transaction. A *later* start may prove new damage;
-                # honor that diagnosis only with the matching live answer.
-                keys = {key for key, in db.execute('SELECT key FROM state_meta WHERE key IN (?,?)',
-                                                   (RESTAGE_KEY, UNUSABLE_KEY))}
-                if RESTAGE_KEY in keys and not (state == UNUSABLE and UNUSABLE_KEY in keys):
-                    return WAITING
+                return recheck_state(state, db)
         except (OSError, sqlite3.Error):
             return WAITING
     return state
