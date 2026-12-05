@@ -19,34 +19,7 @@ import XCTest
 ///      and iOS 27's `HealthPrivacyService` read sheet (Select All -> scroll -> Continue ->
 ///      "All Recorded Data and Future Data" -> Allow), then stays in foreground so the
 ///      page approval, consent POST, and upload of the seeded day finish cleanly.
-final class RealInstanceGateUITests: XCTestCase {
-    private let avibeBundleID = "bot.avibe.ios"
-    private let seedHelperBundleID = "bot.avibe.ios.health-seed-helper"
-    private let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-    private let healthPrivacy = XCUIApplication(bundleIdentifier: "com.apple.HealthPrivacyService")
-
-    /// Expected deterministic values written by `AvibeHealthSeedHelper`.
-    private let expectedSeededSteps = 4321.0
-    private let expectedSeededSleepMinutes = 420
-
-    /// Foreground dwell after the iOS Health sheet dismisses so page approval,
-    /// consent POST, manifest, recent-first Health upload, and claim settlement finish.
-    private let postHealthUploadDwellSeconds: TimeInterval = 45
-
-    private struct GateConfig {
-        let email: String
-        let password: String
-        let instanceURL: String
-        let instanceHost: String
-        let timeoutMinutes: Int
-    }
-
-    override func setUp() {
-        super.setUp()
-        continueAfterFailure = false
-        XCUIDevice.shared.orientation = .portrait
-    }
-
+final class RealInstanceGateUITests: RealGateUITestCase {
     func testRealInstanceGate() {
         let suiteStart = Date()
         let config = loadConfigOrFail()
@@ -91,9 +64,13 @@ final class RealInstanceGateUITests: XCTestCase {
 
         // Stage 3: Select and open the target instance (NO screenshots of instance list).
         let openResult = XCTContext.runActivity(named: "03-open-instance") { _ in
-            runOpenInstanceStage(in: avibe, host: config.instanceHost, deadline: globalDeadline)
+            runOpenInstanceStage(in: avibe, host: config.instanceHost, deadline: globalDeadline, captureEvidence: true)
         }
         summary["openInstance"] = openResult
+
+        // Between Stage 3 and the loop: give the first link a fixed window, then at most one
+        // reactivation, as a person returning to the App would do. Two closed-alphabet log lines.
+        reactivateOnceIfNoSign(in: avibe, deadline: globalDeadline)
 
         // Stage 4 & 5: Bounded foreground gate loop for Alarm leg + Health leg.
         let gateResult = XCTContext.runActivity(named: "04-05-foreground-gate-loop") { _ in
@@ -101,10 +78,74 @@ final class RealInstanceGateUITests: XCTestCase {
         }
         summary["foregroundGate"] = gateResult
     }
+}
+
+extension RealInstanceGateUITests {
+    /// How long the first leg's sign may take before the one reactivation.
+    static let linkWaitSeconds: TimeInterval = 60
+
+    /// Waits up to `linkWaitSeconds` for the alarm confirmation card or the Health consent, prints
+    /// `linkedBeforeReactivation`, and, only when no sign appeared, presses Home, returns to the
+    /// App once and prints `reactivated`. Never repeats: it runs once per test, outside any loop.
+    /// The lines carry booleans only, nothing read from the screen.
+    func reactivateOnceIfNoSign(in app: XCUIApplication, deadline: Date) {
+        let waitEnd = min(deadline, Date().addingTimeInterval(Self.linkWaitSeconds))
+        var linked = isAlarmOverlayVisible(in: app) || isHealthConsentVisible(in: app)
+        while !linked && Date() < waitEnd {
+            Thread.sleep(forTimeInterval: 0.5)
+            linked = isAlarmOverlayVisible(in: app) || isHealthConsentVisible(in: app)
+        }
+        print("[real-gate] linkedBeforeReactivation=\(linked)")
+        guard !linked else {
+            print("[real-gate] reactivated=false")
+            return
+        }
+        XCUIDevice.shared.press(.home)
+        Thread.sleep(forTimeInterval: 2)
+        app.activate()
+        _ = app.wait(for: .runningForeground, timeout: 30)
+        print("[real-gate] reactivated=true")
+    }
+}
+
+/// Shared stages and drivers for the `AvibeRealGateUITests` target (the real-instance gate,
+/// `HealthRecordingSetupUITests`, and `HealthRecordedFlowUITests`). It declares no test methods,
+/// so it runs nothing by itself.
+class RealGateUITestCase: XCTestCase {
+    let avibeBundleID = "bot.avibe.ios"
+    private let seedHelperBundleID = "bot.avibe.ios.health-seed-helper"
+    private let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+    let healthPrivacy = XCUIApplication(bundleIdentifier: "com.apple.HealthPrivacyService")
+
+    /// Expected deterministic values written by `AvibeHealthSeedHelper`.
+    private let expectedSeededSteps = 4321.0
+    private let expectedSeededSleepMinutes = 420
+
+    /// Foreground dwell after the iOS Health sheet dismisses so page approval,
+    /// consent POST, manifest, recent-first Health upload, and claim settlement finish.
+    private let postHealthUploadDwellSeconds: TimeInterval = 45
+
+    /// Whether `attachScreenshot` records anything; a subclass that must keep the
+    /// signed-in surfaces out of its result bundle turns it off.
+    var capturesScreenshots: Bool { true }
+
+    struct GateConfig {
+        let email: String
+        let password: String
+        let instanceURL: String
+        let instanceHost: String
+        let timeoutMinutes: Int
+    }
+
+    override func setUp() {
+        super.setUp()
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+    }
 
     // MARK: - Configuration
 
-    private func loadConfigOrFail() -> GateConfig {
+    func loadConfigOrFail(requireCredentials: Bool = true) -> GateConfig {
         let env = ProcessInfo.processInfo.environment
         let email = (env["GATE_EMAIL"] ?? env["TEST_RUNNER_GATE_EMAIL"] ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -114,10 +155,10 @@ final class RealInstanceGateUITests: XCTestCase {
         let rawTimeout = (env["GATE_TIMEOUT_MINUTES"] ?? env["TEST_RUNNER_GATE_TIMEOUT_MINUTES"] ?? "20")
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
-        if email.isEmpty {
+        if requireCredentials && email.isEmpty {
             XCTFail("Stage 0 (config): GATE_EMAIL environment variable is missing or empty")
         }
-        if password.isEmpty {
+        if requireCredentials && password.isEmpty {
             XCTFail("Stage 0 (config): GATE_PASSWORD environment variable is missing or empty")
         }
         guard let parsed = URL(string: instanceURL),
@@ -140,7 +181,7 @@ final class RealInstanceGateUITests: XCTestCase {
 
     // MARK: - Stage 1: Seed Health Day
 
-    private func runHealthSeedStage(deadline: Date) -> [String: Any] {
+    func runHealthSeedStage(deadline: Date) -> [String: Any] {
         let stageStart = Date()
         let helper = XCUIApplication(bundleIdentifier: seedHelperBundleID)
         helper.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
@@ -198,7 +239,7 @@ final class RealInstanceGateUITests: XCTestCase {
 
     // MARK: - Stage 2: Password Sign-In (Zero Screenshots / Zero AX Dumps)
 
-    private func runPasswordSignInStage(
+    func runPasswordSignInStage(
         in app: XCUIApplication,
         config: GateConfig,
         deadline: Date
@@ -279,6 +320,41 @@ final class RealInstanceGateUITests: XCTestCase {
         emailField.tap()
         Thread.sleep(forTimeInterval: 0.25)
         emailField.typeText(config.email)
+        Thread.sleep(forTimeInterval: 0.15)
+
+        // Verify email field readback (counts and booleans only; never log the value or element dump).
+        if let rawEmailValue = emailField.value as? String {
+            let placeholder = emailField.placeholderValue
+            let isPlaceholder = (placeholder != nil && !placeholder!.isEmpty && rawEmailValue == placeholder && rawEmailValue != config.email)
+            let isEmpty = rawEmailValue.isEmpty || isPlaceholder
+            let actualLength = isPlaceholder ? 0 : rawEmailValue.count
+            let expectedLength = config.email.count
+            let containsAt = !isPlaceholder && rawEmailValue.contains("@")
+            let equalsExpected = !isPlaceholder && (rawEmailValue == config.email)
+            print(
+                "[real-gate] email field after typing: "
+                    + "length=\(actualLength) expected=\(expectedLength) "
+                    + "contains_at=\(containsAt) equals_expected=\(equalsExpected) "
+                    + "is_empty=\(isEmpty) is_placeholder=\(isPlaceholder)"
+            )
+            if !equalsExpected {
+                XCTFail(
+                    "Stage 2 (sign-in): the email field did not hold the typed address "
+                        + "(length \(actualLength), expected \(expectedLength))"
+                )
+                return ["ok": false, "error": "email_field_mismatch", "elapsedSeconds": roundElapsed(since: stageStart)]
+            }
+        } else {
+            // XCUITest may return nil for WKWebView text field values; fall back to clearing and retyping once.
+            print(
+                "[real-gate] email field after typing: "
+                    + "readable=false expected=\(config.email.count)"
+            )
+            clearTextField(emailField, in: app, fallbackDeleteCount: max(config.email.count + 8, 32))
+            Thread.sleep(forTimeInterval: 0.2)
+            emailField.typeText(config.email)
+            print("[real-gate] email retyped")
+        }
 
         // Fill Password field — strictly require a SecureTextField so characters remain masked.
         let passwordField = webView.secureTextFields["Password"].firstMatch.exists
@@ -300,6 +376,27 @@ final class RealInstanceGateUITests: XCTestCase {
         passwordField.tap()
         Thread.sleep(forTimeInterval: 0.25)
         passwordField.typeText(config.password)
+        Thread.sleep(forTimeInterval: 0.15)
+
+        // Check password field non-emptiness and masked bullet length (booleans only; never log value or exact length).
+        let expectedPasswordLength = config.password.count
+        if let rawPasswordValue = passwordField.value as? String {
+            let placeholder = passwordField.placeholderValue
+            let isPlaceholder = (placeholder != nil && !placeholder!.isEmpty && rawPasswordValue == placeholder)
+            let isEmpty = rawPasswordValue.isEmpty || isPlaceholder
+            let maskChars: Set<Character> = ["\u{2022}", "\u{25CF}", "*"]
+            let isBulletMask = !isEmpty && rawPasswordValue.allSatisfy { maskChars.contains($0) }
+            let lengthMatches = isBulletMask && (rawPasswordValue.count == expectedPasswordLength)
+            print(
+                "[real-gate] password field after typing: "
+                    + "non_empty=\(!isEmpty) length_matches=\(lengthMatches)"
+            )
+        } else {
+            print(
+                "[real-gate] password field after typing: "
+                    + "readable=false non_empty=false length_matches=false"
+            )
+        }
 
         // Submit the sign-in form.
         let signInButton = webView.buttons["Sign in"].firstMatch
@@ -365,7 +462,7 @@ final class RealInstanceGateUITests: XCTestCase {
         return ["ok": false, "elapsedSeconds": roundElapsed(since: stageStart)]
     }
 
-    private func isOnInstancesOrEmptyScreen(in webView: XCUIElement) -> Bool {
+    func isOnInstancesOrEmptyScreen(in webView: XCUIElement) -> Bool {
         if webView.staticTexts["Where shall we begin?"].firstMatch.exists { return true }
         if webView.staticTexts["Bring your work along."].firstMatch.exists { return true }
         if webView.buttons["Refresh instances"].firstMatch.exists { return true }
@@ -392,15 +489,62 @@ final class RealInstanceGateUITests: XCTestCase {
         return nil
     }
 
+    private func clearTextField(
+        _ field: XCUIElement,
+        in app: XCUIApplication,
+        fallbackDeleteCount: Int
+    ) {
+        field.press(forDuration: 1.0)
+        let selectAllMenuItem = app.menuItems["Select All"].firstMatch
+        let selectAllButton = app.buttons["Select All"].firstMatch
+        if selectAllMenuItem.waitForExistence(timeout: 2) && selectAllMenuItem.isHittable {
+            selectAllMenuItem.tap()
+            field.typeText(XCUIKeyboardKey.delete.rawValue)
+        } else if selectAllButton.exists && selectAllButton.isHittable {
+            selectAllButton.tap()
+            field.typeText(XCUIKeyboardKey.delete.rawValue)
+        } else {
+            field.tap()
+            let deletes = String(
+                repeating: XCUIKeyboardKey.delete.rawValue,
+                count: max(fallbackDeleteCount, 1)
+            )
+            field.typeText(deletes)
+        }
+    }
+
     // MARK: - Stage 3: Open Target Instance
 
-    private func runOpenInstanceStage(
+    func runOpenInstanceStage(
         in app: XCUIApplication,
         host: String,
-        deadline: Date
+        deadline: Date,
+        captureEvidence: Bool = false
     ) -> [String: Any] {
         let stageStart = Date()
         let webView = app.webViews.firstMatch
+
+        // Every exit goes through here so the screen evidence line is printed whether Stage 3
+        // passes or fails; only the real gate asks for it. A screenshot (`03-after-open`) is
+        // taken on failure only: a successful open prints the line and attaches nothing.
+        func finish(_ failure: String?, _ extra: [String: Any] = [:]) -> [String: Any] {
+            if captureEvidence {
+                reportScreenEvidence(
+                    in: app,
+                    screenshotName: GateEvidence.afterOpenShot,
+                    allowWorkbenchShot: failure != nil
+                )
+            }
+            var result: [String: Any] = ["elapsedSeconds": roundElapsed(since: stageStart)]
+            if let failure {
+                XCTFail(failure)
+                result["ok"] = false
+            } else {
+                result["ok"] = true
+            }
+            result.merge(extra) { _, new in new }
+            return result
+        }
 
         // Poll (and refresh) up to 90s for the instance host to appear online in the catalog,
         // accommodating slight startup overlap with the instance-side account-add script.
@@ -446,51 +590,78 @@ final class RealInstanceGateUITests: XCTestCase {
             let reason = seenOffline
                 ? "target instance '\(host)' stayed Offline in the catalog"
                 : "target instance '\(host)' did not appear in the instance catalog within 90s"
-            XCTFail("Stage 3 (open-instance): \(reason)")
-            return ["ok": false, "seenOffline": seenOffline, "elapsedSeconds": roundElapsed(since: stageStart)]
+            return finish("Stage 3 (open-instance): \(reason)", ["seenOffline": seenOffline])
         }
 
-        // Wait for the runtime page to finish opening (instance list gone, loading overlays gone).
+        // Wait for the Main Bot workbench. Passing needs its composer: "not on the list, nothing
+        // loading, a WebView exists" also holds on avibe.bot's consent page.
         let openDeadline = min(deadline, Date().addingTimeInterval(90))
         var stableLoadedTicks = 0
+        var consentTappedAt: Date?
+        var leftConsentAfterTap = false
+        var awaitingUserSince: Date?
         while Date() < openDeadline {
             _ = dismissSystemAlertsIfPresent()
 
             // Fail fast on explicit native/instance-open failures.
             if app.descendants(matching: .any)["listener-recovery-failure"].firstMatch.exists {
-                XCTFail("Stage 3 (open-instance): native listener recovery failure screen appeared while opening '\(host)'")
-                return ["ok": false, "elapsedSeconds": roundElapsed(since: stageStart)]
+                return finish("Stage 3 (open-instance): native listener recovery failure screen appeared while opening '\(host)'")
             }
             if app.descendants(matching: .any)["runtime-open-timeout-notice"].firstMatch.exists {
-                XCTFail("Stage 3 (open-instance): runtime-open-timeout-notice appeared while opening '\(host)'")
-                return ["ok": false, "elapsedSeconds": roundElapsed(since: stageStart)]
-            }
-            if app.descendants(matching: .any)["runtime-open-awaiting-user"].firstMatch.exists {
-                XCTFail("Stage 3 (open-instance): instance OIDC requested interactive user sign-in (runtime-open-awaiting-user)")
-                return ["ok": false, "elapsedSeconds": roundElapsed(since: stageStart)]
-            }
-            let openFailed = webView.staticTexts.matching(
-                NSPredicate(format: "label CONTAINS %@", "Couldn’t open")
-            ).firstMatch
-            if openFailed.exists {
-                XCTFail("Stage 3 (open-instance): instance list reported '\(openFailed.label)'")
-                return ["ok": false, "elapsedSeconds": roundElapsed(since: stageStart)]
+                return finish("Stage 3 (open-instance): runtime-open-timeout-notice appeared while opening '\(host)'")
             }
 
-            let stillOnList = isOnInstancesOrEmptyScreen(in: webView)
+            let screen = classifyGateScreen(in: app)
+
+            // A member who is not the owner reaches avibe.bot's consent page for this instance.
+            // A person taps Continue, so the gate does too: once per run, and only when the
+            // page names the gate's instance (host compared in code, never printed).
+            if screen == .consent {
+                stableLoadedTicks = 0
+                awaitingUserSince = nil
+                if let tappedAt = consentTappedAt {
+                    // Still there after the tap, or back again: Continue did not get through.
+                    if leftConsentAfterTap || Date().timeIntervalSince(tappedAt) > GateEvidence.consentSettleSeconds {
+                        return finish(GateEvidence.consentNotPassed)
+                    }
+                } else {
+                    guard consentNames(host: host, in: webView) else {
+                        return finish(GateEvidence.consentNotPassed)
+                    }
+                    let continueButton = webView.buttons["Continue"].firstMatch
+                    if continueButton.exists && continueButton.isHittable {
+                        continueButton.tap()
+                        consentTappedAt = Date()
+                    }
+                }
+                Thread.sleep(forTimeInterval: 0.6)
+                continue
+            }
+            if consentTappedAt != nil { leftConsentAfterTap = true }
+
+            // Interactive sign-in requested by the App; give a page that is still arriving a moment.
+            if app.descendants(matching: .any)["runtime-open-awaiting-user"].firstMatch.exists {
+                let since = awaitingUserSince ?? Date()
+                awaitingUserSince = since
+                if Date().timeIntervalSince(since) > GateEvidence.awaitingUserSeconds {
+                    return finish("Stage 3 (open-instance): instance OIDC requested interactive user sign-in (runtime-open-awaiting-user)")
+                }
+            } else {
+                awaitingUserSince = nil
+            }
+            if screen == .error {
+                return finish("Stage 3 (open-instance): the app reported it could not open '\(host)'")
+            }
+
             let loadingOverlay = app.descendants(matching: .any)["runtime-open-progress"].firstMatch.exists
                 || app.descendants(matching: .any)["listener-recovery-progress"].firstMatch.exists
                 || app.descendants(matching: .any)["held-retry-progress"].firstMatch.exists
                 || app.descendants(matching: .any)["runtime-skeleton"].firstMatch.exists
 
-            if !stillOnList && !loadingOverlay && webView.exists && app.state == .runningForeground {
+            if screen == .workbench && !loadingOverlay && app.state == .runningForeground {
                 stableLoadedTicks += 1
                 if stableLoadedTicks >= 4 {
-                    return [
-                        "ok": true,
-                        "host": host,
-                        "elapsedSeconds": roundElapsed(since: stageStart),
-                    ]
+                    return finish(nil, ["host": host, "consentTapped": consentTappedAt != nil])
                 }
             } else {
                 stableLoadedTicks = 0
@@ -499,8 +670,121 @@ final class RealInstanceGateUITests: XCTestCase {
             Thread.sleep(forTimeInterval: 0.6)
         }
 
-        XCTFail("Stage 3 (open-instance): timed out after 90s waiting for '\(host)' runtime page to finish loading")
-        return ["ok": false, "elapsedSeconds": roundElapsed(since: stageStart)]
+        return finish("Stage 3 (open-instance): timed out after 90s waiting for '\(host)' runtime page to finish loading")
+    }
+
+    // MARK: - Screen classification and evidence
+
+    /// Closed alphabet for what the instance WebView shows; the raw values are what gets printed.
+    enum GateScreen: String {
+        case consent
+        case workbench
+        case instanceList = "instance-list"
+        case signIn = "sign-in"
+        case error
+        case unknown
+    }
+
+    enum GateEvidence {
+        static let afterOpenShot = "03-after-open"
+        static let timeoutShot = "04-timeout"
+        static let consentNotPassed = "Stage 3 (open-instance): consent page not passed"
+        /// avibe.bot's consent page: "<instance> isn't one of your instances. If you continue, ..."
+        /// (the apostrophe differs between renderings, so only the tail is matched).
+        static let consentMarker = "one of your instances"
+        /// The consent page prints the bare instance host in its own element; matched exactly
+        /// (`qa.avibe.bot.evil.com` or an Agent message that mentions the host must not count).
+        static let hostMatchFormat = "label ==[c] %@"
+        /// Screens that may be screenshotted. Never `consent` (it shows the signed-in account's
+        /// email), `sign-in`, `instance-list`, `unknown` or `error`.
+        static let screenshotScreens = ["workbench"]
+        /// First match wins: a screen with the Main Bot composer is the workbench even when an
+        /// Agent message quotes the consent text.
+        static let classificationOrder = ["workbench", "error", "consent", "instance-list", "sign-in"]
+        static let consentSettleSeconds: TimeInterval = 8
+        static let awaitingUserSeconds: TimeInterval = 15
+    }
+
+    /// The Main Bot composer, as the Health recording test reads it: placeholder "Message {{name}}…"
+    /// when idle, "{{name}} is on it — …" while a turn runs (the recording flows reopen a busy Bot).
+    private var gateComposerPredicate: NSPredicate {
+        NSPredicate(
+            format: "label BEGINSWITH %@ OR placeholderValue BEGINSWITH %@ OR label CONTAINS %@ OR placeholderValue CONTAINS %@",
+            "Message ", "Message ", " is on it", " is on it"
+        )
+    }
+
+    private func composerExists(in webView: XCUIElement) -> Bool {
+        webView.textViews.matching(gateComposerPredicate).firstMatch.exists
+            || webView.textFields.matching(gateComposerPredicate).firstMatch.exists
+    }
+
+    private func consentShown(in webView: XCUIElement) -> Bool {
+        webView.staticTexts.matching(
+            NSPredicate(format: "label CONTAINS[c] %@", GateEvidence.consentMarker)
+        ).firstMatch.exists
+    }
+
+    /// Whether an element on the consent page is exactly the gate's instance host.
+    private func consentNames(host: String, in webView: XCUIElement) -> Bool {
+        webView.descendants(matching: .any).matching(
+            NSPredicate(format: GateEvidence.hostMatchFormat, host)
+        ).firstMatch.exists
+    }
+
+    func classifyGateScreen(in app: XCUIApplication) -> GateScreen {
+        let webView = app.webViews.firstMatch
+        guard webView.exists else { return .unknown }
+        for name in GateEvidence.classificationOrder {
+            guard let candidate = GateScreen(rawValue: name) else { continue }
+            switch candidate {
+            case .workbench where composerExists(in: webView):
+                return .workbench
+            case .error where webView.staticTexts.matching(
+                NSPredicate(format: "label CONTAINS %@", "Couldn’t open")
+            ).firstMatch.exists:
+                return .error
+            case .consent where consentShown(in: webView):
+                return .consent
+            case .instanceList where isOnInstancesOrEmptyScreen(in: webView):
+                return .instanceList
+            case .signIn where webView.buttons["Continue with email"].firstMatch.exists
+                || webView.buttons["Sign in with password"].firstMatch.exists
+                || webView.secureTextFields.firstMatch.exists:
+                return .signIn
+            default:
+                continue
+            }
+        }
+        return .unknown
+    }
+
+    /// Prints ONE line of booleans, a closed class and counts (no label text, host or email), and
+    /// attaches ONE screenshot only for an allowed `workbench`. `consent` shows the signed-in
+    /// account's email, and `sign-in`, `unknown`, `error` and `instance-list` can too, so they
+    /// never get one, nor does a screen with a system alert over it.
+    func reportScreenEvidence(
+        in app: XCUIApplication,
+        screenshotName: String,
+        allowWorkbenchShot: Bool = true
+    ) {
+        let webView = app.webViews.firstMatch
+        let screen = classifyGateScreen(in: app)
+        let composerFound = webView.exists && composerExists(in: webView)
+        let consentIsShown = webView.exists && consentShown(in: webView)
+        let awaitingBanner = app.descendants(matching: .any)["runtime-open-awaiting-user"].firstMatch.exists
+        let alertShown = springboard.alerts.firstMatch.exists || app.alerts.firstMatch.exists
+        let buttons = webView.exists ? webView.buttons.count : 0
+        let statics = webView.exists ? webView.staticTexts.count : 0
+        print(
+            "[real-gate] screen=\(screen.rawValue) composerFound=\(composerFound) "
+                + "consentShown=\(consentIsShown) awaitingBanner=\(awaitingBanner) "
+                + "alertShown=\(alertShown) buttons=\(buttons) statics=\(statics)"
+        )
+        let shootable = GateEvidence.screenshotScreens.contains(screen.rawValue) && allowWorkbenchShot
+        if shootable && !alertShown {
+            attachScreenshot(named: screenshotName)
+        }
     }
 
     private func findInstanceRow(matchingHost host: String, in webView: XCUIElement) -> XCUIElement? {
@@ -514,7 +798,7 @@ final class RealInstanceGateUITests: XCTestCase {
 
     // MARK: - Stage 4 & 5: Bounded Foreground Gate Loop (Alarm + Health)
 
-    private func runForegroundGateLoop(
+    func runForegroundGateLoop(
         in app: XCUIApplication,
         deadline: Date,
         timeoutMinutes: Int
@@ -579,7 +863,7 @@ final class RealInstanceGateUITests: XCTestCase {
             }
 
             // Leg B: Avibe Health consent sheet (`health.allow`) -> iOS 27 Health sheet -> upload dwell.
-            if app.buttons["health.allow"].firstMatch.exists {
+            if isHealthConsentVisible(in: app) {
                 let event = handleHealthConnect(in: app, index: healthEvents.count + 1, deadline: deadline)
                 healthEvents.append(event)
                 if (event["ok"] as? Bool) == true {
@@ -623,6 +907,13 @@ final class RealInstanceGateUITests: XCTestCase {
             waitingFor = "Health consent sheet ('health.allow') did not arrive"
         }
 
+        // A workbench screenshot here is allowed only while neither leg ever started: once the
+        // instance drives the alarm or Health legs, the Bot's page can hold Agent content.
+        reportScreenEvidence(
+            in: app,
+            screenshotName: GateEvidence.timeoutShot,
+            allowWorkbenchShot: alarmEvents.isEmpty && healthEvents.isEmpty && !alarmLegDone && !healthLegDone
+        )
         XCTFail(
             "Stage 4/5 (foreground-gate): timed out after \(timeoutMinutes)m — "
                 + "alarmLegDone=\(alarmLegDone), healthLegDone=\(healthLegDone) (\(waitingFor))"
@@ -640,9 +931,13 @@ final class RealInstanceGateUITests: XCTestCase {
 
     // MARK: - Alarm Leg
 
-    private func isAlarmOverlayVisible(in app: XCUIApplication) -> Bool {
+    func isAlarmOverlayVisible(in app: XCUIApplication) -> Bool {
         app.buttons["system-schedule-confirm"].firstMatch.exists
             || app.descendants(matching: .any)["system-schedule-confirmation"].firstMatch.exists
+    }
+
+    func isHealthConsentVisible(in app: XCUIApplication) -> Bool {
+        app.buttons["health.allow"].firstMatch.exists
     }
 
     private func handleAlarmConfirmation(
@@ -694,7 +989,7 @@ final class RealInstanceGateUITests: XCTestCase {
 
     // MARK: - Health Leg
 
-    private func handleHealthConnect(
+    func handleHealthConnect(
         in app: XCUIApplication,
         index: Int,
         deadline: Date
@@ -779,7 +1074,7 @@ final class RealInstanceGateUITests: XCTestCase {
         ]
     }
 
-    private func inspectHealthAlert(in app: XCUIApplication) -> String? {
+    func inspectHealthAlert(in app: XCUIApplication) -> String? {
         let alert = app.alerts["Connect Apple Health"].firstMatch
         guard alert.exists else { return nil }
         var alertTexts: [String] = []
@@ -807,7 +1102,12 @@ final class RealInstanceGateUITests: XCTestCase {
 
     // MARK: - System Alert Handling (Notifications / Save Password)
 
-    private func dismissSystemAlertsIfPresent() -> String? {
+    /// Called on every polling tick (each alert check); the gate does nothing here, and a
+    /// recording subclass samples the screen.
+    func observeScreen() {}
+
+    func dismissSystemAlertsIfPresent() -> String? {
+        observeScreen()
         let alert = springboard.alerts.firstMatch
         guard alert.exists else { return nil }
         let title = alert.label
@@ -978,7 +1278,7 @@ final class RealInstanceGateUITests: XCTestCase {
         return nil
     }
 
-    private func hasHealthSheetIndicators(in app: XCUIApplication) -> Bool {
+    func hasHealthSheetIndicators(in app: XCUIApplication) -> Bool {
         let summary = snapshotControls(in: app)
         if summary.navBars.contains(where: { $0.contains("Health") }) { return true }
         if summary.buttonIdentifiers.contains(where: { $0.hasPrefix("UIA.Health.") }) { return true }
@@ -1172,11 +1472,12 @@ final class RealInstanceGateUITests: XCTestCase {
         return object
     }
 
-    private func roundElapsed(since start: Date) -> Double {
+    func roundElapsed(since start: Date) -> Double {
         (Date().timeIntervalSince(start) * 100).rounded() / 100
     }
 
     private func attachScreenshot(named name: String) {
+        guard capturesScreenshots else { return }
         let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         attachment.name = name
         attachment.lifetime = .keepAlways
@@ -1190,7 +1491,7 @@ final class RealInstanceGateUITests: XCTestCase {
         add(attachment)
     }
 
-    private func attachJSON(_ object: [String: Any], named name: String) {
+    func attachJSON(_ object: [String: Any], named name: String) {
         guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]) else {
             return
         }

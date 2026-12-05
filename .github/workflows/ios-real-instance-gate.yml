@@ -270,6 +270,65 @@ jobs:
             exit 1
           fi
 
+          # Shape-only credential check before xcodebuild: prints ONLY booleans and length classes, never values.
+          /usr/bin/python3 - <<'SHAPE_PY'
+          import os
+
+          def length_class(value: str) -> str:
+              n = len(value)
+              if n == 0:
+                  return "empty"
+              if n <= 5:
+                  return "1-5"
+              if n <= 253:
+                  return "6-253"
+              return "254+"
+
+          raw_email = os.environ.get("TEST_RUNNER_GATE_EMAIL", "")
+          email = raw_email.strip()
+          had_edge_whitespace = raw_email != email
+          password = os.environ.get("TEST_RUNNER_GATE_PASSWORD", "")
+
+          one_at = email.count("@") == 1
+          dot_after_at = one_at and "." in email.split("@", 1)[1]
+          has_whitespace_or_control = any(
+              ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in email
+          )
+          has_quote_or_angle = any(ch in "\"'<>`" for ch in email)
+          ascii_only = email.isascii()
+
+          pw_edge_ws = bool(password) and (password[0].isspace() or password[-1].isspace())
+
+          print(
+              f"email_shape: length_class={length_class(email)}, "
+              f"one_at={str(one_at).lower()}, "
+              f"dot_after_at={str(dot_after_at).lower()}, "
+              f"has_whitespace_or_control={str(has_whitespace_or_control).lower()}, "
+              f"had_edge_whitespace={str(had_edge_whitespace).lower()}, "
+              f"has_quote_or_angle={str(has_quote_or_angle).lower()}, "
+              f"ascii_only={str(ascii_only).lower()}"
+          )
+          print(
+              f"password_shape: length_class={length_class(password)}, "
+              f"has_leading_or_trailing_whitespace={str(pw_edge_ws).lower()}"
+          )
+
+          failures = []
+          if not one_at:
+              failures.append("one_at=false")
+          if not dot_after_at:
+              failures.append("dot_after_at=false")
+          if has_whitespace_or_control:
+              failures.append("has_whitespace_or_control=true")
+
+          if failures:
+              print(
+                  "::error::AVIBE_CI_PAIRING_EMAIL failed shape check: "
+                  + ", ".join(failures)
+              )
+              raise SystemExit(1)
+          SHAPE_PY
+
           raw_log="$RUNNER_TEMP/raw-gate.log"
           xcresult="$RUNNER_TEMP/RealInstanceGate.xcresult"
           raw_attach="$RUNNER_TEMP/raw-gate-attachments"
@@ -362,10 +421,15 @@ jobs:
                   sys.stdout.write("\n")
 
           # Copy ONLY explicit, non-failure, native-sheet/helper/summary
-          # attachments; omit runtime-page screenshots, sign-in/instance-list
-          # screens, automatic XCTest failure screenshots, and `.xcresult`.
+          # attachments, plus the two screen-evidence shots (03-after-open,
+          # 04-timeout) the test itself takes only on the consent page or a
+          # message-free workbench; omit other runtime-page screenshots,
+          # sign-in/instance-list screens, automatic XCTest failure
+          # screenshots, and `.xcresult`.
           allowed_prefixes = (
               "01-health-seed",
+              "03-after-open",
+              "04-timeout",
               "05-health-consent",
               "06-health-sheet",
               "real-instance-gate-summary",

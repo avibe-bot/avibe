@@ -66,6 +66,14 @@ final class AppLockMachineTests: XCTestCase {
     }
 
     func testReturnLocksExactlyAtTheThreshold() {
+        // Non-publishable rc-drill attempt-1 hook: method_gate strips this variable on every normal
+        // RC/PR run and on the immediate in-shard retry pass so normal runs never activate it.
+        if ProcessInfo.processInfo.environment["AVIBE_RC_DRILL_FAIL_ONCE"]
+            == "AppLockMachineTests.testReturnLocksExactlyAtTheThreshold"
+        {
+            XCTFail("rc-drill controlled first-pass failure")
+            return
+        }
         for policy in AppLockPolicy.allCases where policy != .off {
             let threshold = policy.threshold!
             for (away, expected) in [(threshold == 0 ? 0 : threshold - 1, threshold == 0), (threshold, true), (threshold + second, true)] {
@@ -385,9 +393,9 @@ final class AppLockControllerTests: XCTestCase {
                 appLock: lock
             )
         )
-        let loader = AppLockPageLoader()
+        let loader = FixtureDocumentLoadProbe()
         webView.navigationDelegate = loader
-        try await loader.load("<!doctype html><title>instance</title>", baseURL: instance.url, in: webView)
+        try await loader.loadHTML("<!doctype html><title>instance</title>", baseURL: instance.url, in: webView)
 
         let reading = Task { @MainActor in
             try await webView.callAsyncJavaScript(
@@ -420,37 +428,5 @@ final class AppLockControllerTests: XCTestCase {
         XCTAssertEqual(changed["ok"] as? Bool, true)
         XCTAssertEqual((changed["status"] as? [String: AnyHashable])?["policy"], "immediately")
         XCTAssertEqual(AppLockStore(defaults: defaults).load(), .immediately)
-    }
-}
-
-private final class AppLockPageLoader: NSObject, WKNavigationDelegate {
-    private var continuation: CheckedContinuation<Void, Error>?
-
-    @MainActor
-    func load(_ html: String, baseURL: URL, in webView: WKWebView) async throws {
-        let deadline = WebKitReadiness.pageLoadDeadline(page: webView) { [weak self] in
-            self?.continuation?.resume(throwing: $0)
-            self?.continuation = nil
-        }
-        defer { deadline.cancel() }
-        try await withCheckedThrowingContinuation { continuation in
-            self.continuation = continuation
-            webView.loadHTMLString(html, baseURL: baseURL)
-        }
-    }
-
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        continuation?.resume()
-        continuation = nil
-    }
-
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        continuation?.resume(throwing: error)
-        continuation = nil
-    }
-
-    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        continuation?.resume(throwing: error)
-        continuation = nil
     }
 }

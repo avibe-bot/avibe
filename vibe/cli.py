@@ -16122,6 +16122,12 @@ def cmd_start(
     # the service and then waits for it to take the lock, and a Ctrl-C in that
     # wait left a live, reserved service that no rollback had been asked about.
     try:
+        from vibe import device_cutover_handoff
+        # Decide before spawn: the service may already be holding the registry
+        # writer by the time start_service returns. This never authorizes a stop.
+        # Keep the lazy import and preflight check outside the startup budget so
+        # startup_deadline begins immediately before start_service.
+        order_ui = device_cutover_handoff.pending_file_move_before_ui()
         service_kwargs = {
             "wait_for_ready": False,
             "start_info": service_start,
@@ -16133,10 +16139,6 @@ def cmd_start(
                 runtime.SERVICE_SLOW_START_TIMEOUT_SECONDS
                 if desktop_ready_timeout is None else desktop_ready_timeout
             )
-        from vibe import device_cutover_handoff
-        # Decide before spawn: the service may already be holding the registry
-        # writer by the time start_service returns. This never authorizes a stop.
-        order_ui = device_cutover_handoff.pending_file_move_before_ui()
         service_pid = runtime.start_service(**service_kwargs)
         started_service_pid = service_start.pid or service_pid
         service_reused = service_start.reused
@@ -18595,7 +18597,7 @@ def _report_desktop_update_check(*, json_output: bool) -> int:
 
 def cmd_check_update(args=None):
     """Check for available updates."""
-    from vibe.upgrade import is_desktop_managed_runtime
+    from vibe.upgrade import is_desktop_managed_runtime, self_update_block
 
     if is_desktop_managed_runtime():
         return _report_desktop_update_check(json_output=getattr(args, "json", False))
@@ -18610,6 +18612,8 @@ def cmd_check_update(args=None):
                 )
             )
             return 1
+        if info["has_update"] and (block := self_update_block(language="en")):
+            info = {**info, "self_update_block": block}
         _print_cli_payload("update_check", **info, desktop_managed=False)
         return 0
     print(f"Current version: {__version__}")
@@ -18623,7 +18627,10 @@ def cmd_check_update(args=None):
 
     if info["has_update"]:
         print(f"\033[32mNew version available: {info['latest']}\033[0m")
-        print(f"\nRun '\033[1mvibe upgrade\033[0m' to update.")
+        if block := self_update_block(language="en"):
+            print(f"\n{block['message']}")
+        else:
+            print(f"\nRun '\033[1mvibe upgrade\033[0m' to update.")
     else:
         print("\033[32mYou are using the latest version.\033[0m")
 
@@ -18669,6 +18676,7 @@ def cmd_upgrade():
         record_install_blocked_locked,
         record_install_locked,
         restart_is_pending,
+        self_update_block,
         should_skip_show_runtime_prepare,
         upgrade_download_help,
         verify_upgrade_candidate,
@@ -18678,6 +18686,9 @@ def cmd_upgrade():
     if is_desktop_managed_runtime():
         print("This Runtime is managed by the Avibe desktop app. Update the app to update Avibe.")
         return 0
+    if block := self_update_block(language="en"):
+        _emit_upgrade_advisory(block["message"])
+        return 2
     from vibe.device_update_hold import format_cli_hold_message, update_hold
 
     if (hold := update_hold()) is not None:
@@ -18754,11 +18765,13 @@ def cmd_upgrade():
                 timeout=UPGRADE_INSTALL_TIMEOUT_SECONDS,
             )
             if result.returncode == 0 and plan.activation is not None:
+                verified_for_deferred_launch = False
                 try:
                     if os.name == "nt" and launcher_is_current_process(plan.activation.launcher):
                         candidate_result = verify_upgrade_candidate(plan.activation)
                         if not candidate_result.ok:
                             raise RuntimeError(candidate_result.detail)
+                        verified_for_deferred_launch = True
                         deferred_process = defer_upgrade_activation(
                             plan.activation,
                             parent_pid=os.getpid(),
@@ -18777,6 +18790,10 @@ def cmd_upgrade():
                         activation_committed = True
                 except Exception as exc:  # noqa: BLE001
                     activation_committed = activation_committed or plan.activation.committed
+                    if not activation_committed and verified_for_deferred_launch:
+                        # The candidate passed verification. Let the ordinary upgrade failure
+                        # path discard it and report the helper launch error.
+                        raise
                     if not activation_committed:
                         discard_atomic_uv_install_generation(plan.activation.candidate_launcher)
                         print(f"\033[31mUpdate candidate failed integrity verification: {exc}\033[0m")

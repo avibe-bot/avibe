@@ -246,3 +246,329 @@ def test_flip_and_verify_fail_unless_exactly_one_declaration(tmp_path):
         assert flip.returncode != 0, name
         assert "Expected exactly one shipsV1 declaration" in flip.stderr, name
         assert not after.startswith("0:"), name
+
+
+def _extract_shape_check_script() -> str:
+    run_script = _step_run("Run RealInstanceGateUITests")
+    match = re.search(r"<<'SHAPE_PY'\n(.*?)\nSHAPE_PY\n", run_script + "\n", re.S)
+    assert match, "Expected SHAPE_PY credential shape check in Run RealInstanceGateUITests"
+    return match.group(1)
+
+
+def _run_shape_check(email: str, password: str) -> subprocess.CompletedProcess:
+    script = _extract_shape_check_script()
+    return subprocess.run(
+        [sys.executable, "-"],
+        input=script,
+        env={
+            "TEST_RUNNER_GATE_EMAIL": email,
+            "TEST_RUNNER_GATE_PASSWORD": password,
+        },
+        capture_output=True,
+        text=True,
+    )
+
+
+ALLOWED_SECRET_SHELL_LINE = (
+    'if [ -z "${TEST_RUNNER_GATE_EMAIL:-}" ] || [ -z "${TEST_RUNNER_GATE_PASSWORD:-}" ]; then'
+)
+SECRET_ENV_NAMES = ("TEST_RUNNER_GATE_EMAIL", "TEST_RUNNER_GATE_PASSWORD")
+
+
+def _strip_quoted_python_heredocs(run_script: str) -> list[str]:
+    """Return shell lines outside the two single-quoted python heredocs (`SHAPE_PY`, `PY`)."""
+    shell_lines: list[str] = []
+    in_heredoc: str | None = None
+    for line in run_script.splitlines():
+        stripped = line.strip()
+        if in_heredoc is not None:
+            if stripped == in_heredoc:
+                in_heredoc = None
+            continue
+        shell_lines.append(line)
+        match = re.search(r"<<'(SHAPE_PY|PY)'\s*$", line)
+        if match:
+            in_heredoc = match.group(1)
+    assert in_heredoc is None, f"Unclosed heredoc: {in_heredoc}"
+    return shell_lines
+
+
+def _assert_secret_step_shell_lines_safe(run_script: str) -> None:
+    assert "${{" not in run_script
+    assert "set -x" not in run_script
+    assert "set -o xtrace" not in run_script
+
+    shell_lines = _strip_quoted_python_heredocs(run_script)
+    for line in shell_lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        # Reject unquoted heredocs (which expand shell variables).
+        heredoc = re.search(r"<<-?\s*([^\s]+)", stripped)
+        if heredoc:
+            delim = heredoc.group(1)
+            assert delim.startswith("'") and delim.endswith("'"), (
+                f"Unquoted heredoc in secret step: {stripped!r}"
+            )
+        # Reject environment dump commands.
+        assert not re.search(r"(^|[;&|]\s*)(printenv|env)(\s|$)", stripped), (
+            f"Environment dump forbidden in secret step: {stripped!r}"
+        )
+        # Outside the two quoted python heredocs, only the exact -z non-empty check may name secrets.
+        if any(name in stripped for name in SECRET_ENV_NAMES):
+            assert stripped == ALLOWED_SECRET_SHELL_LINE, (
+                f"Unexpected secret reference in shell line: {stripped!r}"
+            )
+
+
+def test_credential_shape_check_stays_secret_safe_and_diagnoses_inputs():
+    _, wf = _load_workflow()
+    steps = wf["jobs"]["gate"]["steps"]
+    secret_steps = [
+        step
+        for step in steps
+        if any(name in yaml.safe_dump(step) for name in SECRET_NAMES)
+        or "secrets." in yaml.safe_dump(step)
+    ]
+    assert [step["name"] for step in secret_steps] == ["Run RealInstanceGateUITests"]
+
+    run_script = secret_steps[0]["run"]
+    _assert_secret_step_shell_lines_safe(run_script)
+    assert run_script.index("SHAPE_PY") < run_script.index("/usr/bin/xcodebuild")
+
+    # Password readback in Swift must not log exact password length.
+    swift_text = GATE_TEST.read_text(encoding="utf-8")
+    assert "masked_length=" not in swift_text
+    assert "expected=\\(expectedPasswordLength)" not in swift_text
+
+    # Valid email + clean password: exits 0, logs booleans/length classes only.
+    sample_email = "gate-user@example.test"
+    sample_pw = "CorrectHorseBattery99!"
+    ok = _run_shape_check(sample_email, sample_pw)
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    assert (
+        "email_shape: length_class=6-253, one_at=true, dot_after_at=true, "
+        "has_whitespace_or_control=false, had_edge_whitespace=false, "
+        "has_quote_or_angle=false, ascii_only=true"
+    ) in ok.stdout
+    assert "password_shape: length_class=6-253, has_leading_or_trailing_whitespace=false" in ok.stdout
+    assert sample_email not in ok.stdout and sample_email not in ok.stderr
+    assert sample_pw not in ok.stdout and sample_pw not in ok.stderr
+
+    # Edge whitespace/newlines on email are trimmed by loadConfigOrFail, so they inform without failing.
+    email_edge_ws = _run_shape_check(f" {sample_email}\n", sample_pw)
+    assert email_edge_ws.returncode == 0, email_edge_ws.stdout + email_edge_ws.stderr
+    assert "has_whitespace_or_control=false" in email_edge_ws.stdout
+    assert "had_edge_whitespace=true" in email_edge_ws.stdout
+    assert sample_email not in email_edge_ws.stdout and sample_email not in email_edge_ws.stderr
+
+    # Password edge whitespace is flagged (password is not trimmed) without leaking the password.
+    pw_ws_val = "  edge-secret-pw  "
+    pw_ws = _run_shape_check(sample_email, pw_ws_val)
+    assert pw_ws.returncode == 0
+    assert "has_leading_or_trailing_whitespace=true" in pw_ws.stdout
+    assert "edge-secret-pw" not in pw_ws.stdout and "edge-secret-pw" not in pw_ws.stderr
+
+    # Malformed emails fail before xcodebuild with ::error:: naming only failed checks.
+    bad_cases = [
+        ("missing-at.example.test", ["one_at=false", "dot_after_at=false"]),
+        ("two@@example.test", ["one_at=false", "dot_after_at=false"]),
+        ("user@localhost", ["dot_after_at=false"]),
+        ("   \n", ["one_at=false", "dot_after_at=false"]),
+        ("user name@example.test", ["has_whitespace_or_control=true"]),
+        ("user\nname@example.test", ["has_whitespace_or_control=true"]),
+        ("user\x07@example.test", ["has_whitespace_or_control=true"]),
+    ]
+    for bad_email, expected_tokens in bad_cases:
+        res = _run_shape_check(bad_email, sample_pw)
+        assert res.returncode == 1, bad_email
+        assert "::error::" in res.stdout, bad_email
+        for token in expected_tokens:
+            assert token in res.stdout, (bad_email, token, res.stdout)
+        if bad_email.strip():
+            assert bad_email.strip() not in res.stdout and bad_email.strip() not in res.stderr
+        assert sample_pw not in res.stdout and sample_pw not in res.stderr
+
+
+def test_secret_step_guard_rejects_common_shell_leak_patterns():
+    leaky_snippets = [
+        'echo "TEST_RUNNER_GATE_EMAIL=$TEST_RUNNER_GATE_EMAIL" >> "$GITHUB_ENV"',
+        'echo "${TEST_RUNNER_GATE_EMAIL}"',
+        'echo "e=$TEST_RUNNER_GATE_EMAIL"',
+        'echo "pw=$TEST_RUNNER_GATE_PASSWORD" >> "$GITHUB_OUTPUT"',
+        "printenv",
+        "env | sort",
+        "cat <<EOF\n$TEST_RUNNER_GATE_EMAIL\nEOF",
+    ]
+    for snippet in leaky_snippets:
+        script = f"{ALLOWED_SECRET_SHELL_LINE}\n  exit 1\nfi\n{snippet}\n"
+        try:
+            _assert_secret_step_shell_lines_safe(script)
+        except AssertionError:
+            continue
+        raise AssertionError(f"Secret step guard failed to reject leaky snippet: {snippet!r}")
+
+
+EVIDENCE_LINE = re.compile(
+    r"^\[real-gate\] screen=(consent|workbench|instance-list|sign-in|error|unknown) "
+    r"composerFound=(true|false) consentShown=(true|false) awaitingBanner=(true|false) "
+    r"alertShown=(true|false) buttons=\d+ statics=\d+$"
+)
+
+
+def _swift_func_body(text: str, signature: str) -> str:
+    start = text.index(signature)
+    brace = text.index("{", start)
+    depth = 0
+    for i in range(brace, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : i + 1]
+    raise AssertionError(f"unbalanced braces after {signature}")
+
+
+def test_screen_evidence_log_line_and_screen_classes_are_the_public_contract():
+    """The log line is public (repo + downloadable artifact): closed alphabet and integers only.
+
+    Only the printed bytes are pinned, by position, so renaming a Swift identifier
+    cannot break it. The consent/Continue and screenshot control flow has no
+    seam a Python test can run; the Mac gate re-run is what exercises it.
+    """
+    text = GATE_TEST.read_text(encoding="utf-8")
+    # The one print() that emits the line, found by its literal prefix.
+    start = text.rindex("print(", 0, text.index('"[real-gate] screen='))
+    depth, end = 0, start
+    for end in range(text.index("(", start), len(text)):
+        depth += text[end] == "("
+        depth -= text[end] == ")"
+        if depth == 0:
+            break
+    printed = text[start : end + 1]
+    template = "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', printed))
+    # One interpolation per field, in order: class, four booleans, two integers.
+    values = iter(["instance-list", "true", "false", "false", "true", "12", "34"])
+    interpolations = re.findall(r"\\\([^)]*\)", template)
+    assert len(interpolations) == 7, interpolations
+    line = re.sub(r"\\\([^)]*\)", lambda _m: next(values), template)
+    assert EVIDENCE_LINE.match(line), line
+
+    # Nothing label- or config-derived may reach the log line.
+    assert not re.search(r"\.(label|value|placeholderValue)\b", printed)
+
+    # The emitted screen classes: the contiguous run of `case` lines that holds the
+    # "instance-list" raw value, read by emitted value (raw string, else case name).
+    lines = text.splitlines()
+    anchor = next(n for n, line in enumerate(lines) if re.search(r'case\s+\w+\s*=\s*"instance-list"', line))
+    first = anchor
+    while re.match(r"\s*case\s", lines[first - 1]):
+        first -= 1
+    last = anchor
+    while re.match(r"\s*case\s", lines[last + 1]):
+        last += 1
+    emitted = set()
+    for line in lines[first : last + 1]:
+        m = re.match(r'\s*case\s+(\w+)(?:\s*=\s*"([^"]+)")?\s*$', line)
+        assert m, line
+        emitted.add(m.group(2) or m.group(1))
+    assert emitted == {"consent", "workbench", "instance-list", "sign-in", "error", "unknown"}
+
+
+def test_screen_evidence_names_and_failure_constant_are_pinned():
+    text = GATE_TEST.read_text(encoding="utf-8")
+    # Public values only (attachment names, the failure line, the page text matched), as string literals.
+    for literal in (
+        "03-after-open",
+        "04-timeout",
+        "Stage 3 (open-instance): consent page not passed",
+        "one of your instances",
+    ):
+        assert f'"{literal}"' in text, literal
+
+
+def _swift_string_lists(text: str) -> list[list[str]]:
+    """Every `["a", "b", ...]` string-array literal in the Swift file, by value (no declaration names)."""
+    lists = re.findall(r'\[\s*"[^"\n]*"(?:\s*,\s*"[^"\n]*")*\s*\]', text)
+    return [re.findall(r'"([^"\n]*)"', item) for item in lists]
+
+
+def test_evidence_rules_survive_renames_screenshots_host_match_and_precedence():
+    text = GATE_TEST.read_text(encoding="utf-8")
+    lists = _swift_string_lists(text)
+
+    # Only the message-free workbench may be screenshotted: the consent page shows
+    # "Continue as <account email>", and sign-in / instance-list / unknown / error can too.
+    assert ["workbench"] in lists
+
+    # The consent host is matched exactly (case-insensitive), never as a substring, so
+    # `qa.avibe.bot.evil.com` or an Agent message mentioning the host cannot pass.
+    assert '"label ==[c] %@"' in text
+
+    # First match wins and the composer screen is the workbench before consent text counts.
+    orders = [item for item in lists if "workbench" in item and "consent" in item]
+    assert len(orders) == 1
+    assert orders[0].index("workbench") < orders[0].index("consent")
+    assert set(orders[0]) <= {"workbench", "error", "consent", "instance-list", "sign-in"}
+
+
+def test_workflow_artifact_allowlist_is_unchanged_apart_from_the_two_evidence_shots():
+    raw, _ = _load_workflow()
+    match = re.search(r"allowed_prefixes = \((.*?)\n\s*\)", raw, re.DOTALL)
+    assert match
+    assert re.findall(r'"([^"]+)"', match.group(1)) == [
+        "01-health-seed",
+        "03-after-open",
+        "04-timeout",
+        "05-health-consent",
+        "06-health-sheet",
+        "real-instance-gate-summary",
+    ]
+    assert 'suffix not in (".png", ".json", ".txt")' in raw
+    assert 'att.get("isAssociatedWithFailure")' in raw
+
+
+LINKED_LINE = re.compile(r"^\[real-gate\] linkedBeforeReactivation=(true|false)$")
+REACTIVATED_LINE = re.compile(r"^\[real-gate\] reactivated=(true|false)$")
+
+
+def _printed_lines(text: str, prefix: str) -> list[str]:
+    """Every `print("<prefix>...")` string literal in the Swift file, `\\(x)` interpolations shown as `true`/`false`."""
+    return re.findall(r'print\("(' + re.escape(prefix) + r'[^"\n]*)"\)', text)
+
+
+def test_reactivation_probe_log_lines_are_closed_alphabet():
+    text = GATE_TEST.read_text(encoding="utf-8")
+    linked = _printed_lines(text, "[real-gate] linkedBeforeReactivation=")
+    assert len(linked) == 1, linked
+    # The one interpolation is a boolean value; nothing else may follow the prefix.
+    assert re.fullmatch(r"\[real-gate\] linkedBeforeReactivation=\\\(\w+\)", linked[0]), linked
+    for value in ("true", "false"):
+        assert LINKED_LINE.match(re.sub(r"\\\(\w+\)", value, linked[0]))
+
+    # `reactivated` is printed as two fixed literals, one per outcome, and never anything else.
+    reactivated = _printed_lines(text, "[real-gate] reactivated=")
+    assert sorted(reactivated) == ["[real-gate] reactivated=false", "[real-gate] reactivated=true"]
+    assert all(REACTIVATED_LINE.match(line) for line in reactivated)
+
+    # No other `[real-gate] linked...`/`reactivated...` spelling, and no screen text on the lines.
+    assert len(re.findall(r"\[real-gate\] linkedBeforeReactivation=", text)) == 1
+    assert len(re.findall(r"\[real-gate\] reactivated=", text)) == 2
+
+
+def test_reactivation_probe_waits_60_seconds_and_reactivates_at_most_once():
+    text = GATE_TEST.read_text(encoding="utf-8")
+    assert re.search(r"TimeInterval\s*=\s*60\b", text)
+
+    # One Home press and one `activate()` pair for the probe: the probe sits outside any loop.
+    assert text.count("XCUIDevice.shared.press(.home)") == 1
+    lines = text.splitlines()
+    press = next(n for n, line in enumerate(lines) if "XCUIDevice.shared.press(.home)" in line)
+    true_print = next(n for n, line in enumerate(lines) if '"[real-gate] reactivated=true"' in line)
+    false_print = next(n for n, line in enumerate(lines) if '"[real-gate] reactivated=false"' in line)
+    assert false_print < press < true_print
+    # The Home press and the `reactivated=true` line share one straight run of statements with no loop.
+    assert not re.search(r"^\s*(while|for|repeat)\b", "\n".join(lines[press - 1 : true_print + 1]), re.M)
+    # The `false` outcome returns before the Home press.
+    assert "return" in "\n".join(lines[false_print : press])

@@ -50,6 +50,7 @@ jobs:
         run: |
           python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
           uv export --frozen --no-dev --no-emit-project --output-file fetch-requirements.txt
+          uv export --frozen --only-group dev --no-emit-project --no-header --no-annotate --offline --no-python-downloads --quiet --output-file dev-constraints.txt
           python -c "from pathlib import Path; p=Path('ui/dist'); p.mkdir(parents=True,exist_ok=True); (p/'index.html').touch()"
       # Every Python gets the same wheel and frozen dependencies, in its own
       # interpreter. Do not stop at the first failed version.
@@ -64,7 +65,7 @@ jobs:
               && "$python_bin" -c "import sys; print(sys.executable, sys.version)" \
               && uv pip install --system --python "$python_bin" --require-hashes --only-binary=:all: --no-binary claude-agent-sdk --no-binary http-ece -r fetch-requirements.txt \
               && uv pip install --system --python "$python_bin" --no-deps dist/*.whl \
-              && uv pip install --system --python "$python_bin" pytest pytest-asyncio jsonschema \
+              && uv pip install --system --python "$python_bin" -c fetch-requirements.txt -c dev-constraints.txt pytest pytest-asyncio jsonschema \
               && "$python_bin" -m pytest -q tests/test_model_hub_fetch_policy.py tests/test_model_hub_fetch_transport.py tests/test_model_hub_fetch_tls.py tests/test_model_hub_local_fetch.py tests/test_desktop_runtime_bundle_builder.py -k 'not packaged_cli_survives'
             then
               echo "::endgroup::"

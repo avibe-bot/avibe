@@ -10,6 +10,9 @@ import en from '../../i18n/en.json';
 import zh from '../../i18n/zh.json';
 import { UpdatePanel, UpdateSubjectsPanel, type UpdateSubjectSection } from './UpdatePanel';
 import { modelFromDesktopState, modelFromRuntime } from './updatePanelModel';
+import type { UpdateSnapshot } from './types';
+// Copied from tests/fixtures/windows_pip_self_update.json on backend PR #4894.
+import windowsPipFixture from './__fixtures__/windows_pip_self_update.json';
 
 const i18n = createInstance();
 await i18n.init({ lng: 'en', resources: { en: { translation: en }, zh: { translation: zh } } });
@@ -238,6 +241,110 @@ it('renders cutover-hold in en and zh for named process, unnamed, and record_con
     expect(zhAlert.textContent).toContain(zh.update.status.cutoverHoldNamedDetail);
     expect(zhAlert.textContent).toContain('python main.py (PID 4242)');
     expect(screen.queryByRole('button', { name: zh.update.action.update })).toBeNull();
+  } finally {
+    await i18n.changeLanguage('en');
+    cleanup();
+  }
+});
+
+it('renders self_update_block with Latest version label, hidden auto-update row, kept pre-release row, and origin-checked tappable link', async () => {
+  const snapshot = windowsPipFixture.snapshot as UpdateSnapshot;
+  const update = vi.fn();
+  const restart = vi.fn();
+
+  render(<I18nextProvider i18n={i18n}>
+    <UpdatePanel
+      model={modelFromRuntime(snapshot, { ...idle, prereleases: false, autoUpdate: true })}
+      actions={{ update: { run: update }, restart: { run: restart }, check: { run: () => {} }, setPrereleases: () => {}, setAutoUpdate: () => {} }}
+    />
+  </I18nextProvider>);
+  const note = screen.getByRole('status');
+  const noteParagraph = note.querySelector('p')!;
+  expect(noteParagraph.textContent).toBe(snapshot.self_update_block!.message);
+  expect(noteParagraph.className).toContain('select-text');
+  const enLink = within(note).getByRole('link', { name: 'https://avibe.bot/#download' });
+  expect(enLink.getAttribute('href')).toBe('https://avibe.bot/#download');
+  expect(enLink.getAttribute('target')).toBe('_blank');
+  expect(enLink.getAttribute('rel')).toBe('noreferrer');
+  expect(enLink.className).toContain('break-all');
+  expect(within(note).getAllByRole('link')).toHaveLength(1);
+  // Row label is "Latest version" (not "Update to"), with release notes link preserved; auto-update hidden, pre-release kept.
+  expect(screen.getByText(en.update.row.latest)).toBeTruthy();
+  expect(screen.queryByText(en.update.row.offered)).toBeNull();
+  expect(screen.getByText('3.2.12')).toBeTruthy();
+  expect(screen.getByRole('link', { name: /3\.2\.13/ })).toBeTruthy();
+  expect(screen.getByText(en.update.setting.prereleases)).toBeTruthy();
+  expect(screen.queryByText(en.update.setting.autoUpdate)).toBeNull();
+  expect(screen.queryByRole('button', { name: en.update.action.update })).toBeNull();
+  expect(screen.queryByRole('button', { name: en.update.action.retry })).toBeNull();
+  expect(screen.queryByRole('button', { name: en.common.restart })).toBeNull();
+  cleanup();
+
+  // Remote standalone Windows pip instance in the two-subject desktop panel: Latest version, tappable link, no Update button.
+  const { alex, thisApp } = mount(
+    { model: modelFromRuntime(snapshot, { ...idle, prereleases: false, autoUpdate: true }), actions: { update: { run: update } } },
+    { model: app('available'), actions: { update: { run: () => {} } } },
+  );
+  expect(alex.getByText(en.update.row.latest)).toBeTruthy();
+  expect(alex.getByRole('link', { name: 'https://avibe.bot/#download' }).getAttribute('href')).toBe('https://avibe.bot/#download');
+  expect(alex.queryByRole('button', { name: /Update/ })).toBeNull();
+  expect(thisApp.getByRole('button', { name: 'Update this app' })).toBeTruthy();
+  cleanup();
+
+  // Foreign origin, http downgrade, trailing ASCII punctuation, and URL-less messages.
+  const renderBlockMessage = (message: string) => {
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel
+        model={modelFromRuntime({ ...snapshot, self_update_block: { code: 'windows_pip_install', message } }, idle)}
+        actions={{ update: { run: update } }}
+      />
+    </I18nextProvider>);
+    return screen.getByRole('status');
+  };
+
+  const foreignNote = renderBlockMessage('Download from https://evil.example/download or http://avibe.bot/#download.');
+  expect(foreignNote.querySelector('p')?.textContent).toBe('Download from https://evil.example/download or http://avibe.bot/#download.');
+  expect(within(foreignNote).queryAllByRole('link')).toHaveLength(0);
+  cleanup();
+
+  const plainNote = renderBlockMessage('This installation cannot update itself in place.');
+  expect(plainNote.querySelector('p')?.textContent).toBe('This installation cannot update itself in place.');
+  expect(within(plainNote).queryAllByRole('link')).toHaveLength(0);
+  cleanup();
+
+  const punctuatedNote = renderBlockMessage('Use the desktop app (https://avibe.bot/#download).');
+  expect(punctuatedNote.querySelector('p')?.textContent).toBe('Use the desktop app (https://avibe.bot/#download).');
+  expect(within(punctuatedNote).getByRole('link', { name: 'https://avibe.bot/#download' }).getAttribute('href')).toBe('https://avibe.bot/#download');
+  cleanup();
+
+  // Chinese localized message: Chinese text stays outside the anchor, CJK punctuation not swallowed, row label is 最新版本.
+  const zhMessage = '这个 Avibe 是用 pip 安装的，在 Windows 上无法自己更新。在 Windows 上请使用 Avibe 桌面端：https://avibe.bot/?lang=zh#download';
+  await i18n.changeLanguage('zh');
+  try {
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel
+        model={modelFromRuntime({
+          ...snapshot,
+          self_update_block: { code: 'windows_pip_install', message: zhMessage },
+        }, { ...idle, prereleases: false, autoUpdate: true })}
+        actions={{ update: { run: update }, setPrereleases: () => {}, setAutoUpdate: () => {} }}
+      />
+    </I18nextProvider>);
+    const zhNote = screen.getByRole('status');
+    expect(zhNote.querySelector('p')?.textContent).toBe(zhMessage);
+    const zhLink = within(zhNote).getByRole('link', { name: 'https://avibe.bot/?lang=zh#download' });
+    expect(zhLink.getAttribute('href')).toBe('https://avibe.bot/?lang=zh#download');
+    expect(zhLink.textContent).toBe('https://avibe.bot/?lang=zh#download');
+    expect(screen.getByText(zh.update.row.latest)).toBeTruthy();
+    expect(screen.queryByText(zh.update.row.offered)).toBeNull();
+    expect(screen.getByText(zh.update.setting.prereleases)).toBeTruthy();
+    expect(screen.queryByText(zh.update.setting.autoUpdate)).toBeNull();
+    expect(screen.queryByRole('button', { name: zh.update.action.update })).toBeNull();
+    cleanup();
+
+    const zhCjkPunct = renderBlockMessage(`${zhMessage}。`);
+    expect(zhCjkPunct.querySelector('p')?.textContent).toBe(`${zhMessage}。`);
+    expect(within(zhCjkPunct).getByRole('link', { name: 'https://avibe.bot/?lang=zh#download' }).getAttribute('href')).toBe('https://avibe.bot/?lang=zh#download');
   } finally {
     await i18n.changeLanguage('en');
     cleanup();

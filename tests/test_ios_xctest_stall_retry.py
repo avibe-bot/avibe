@@ -261,17 +261,15 @@ def test_a_rerun_that_fails_again_fails_the_step(tmp_path: Path) -> None:
 
 
 def test_the_stall_evidence_is_uploaded_for_the_weekly_count() -> None:
-    # The trusted 4-shard ios-gate workflow runs zero per-shard retries; isolated
-    # single-method retry runs only via gate-stall-adjudicate -> gate-stall-retry
-    # after all 4 shards complete. Optional PR stays zero-retry, and lint.yml runs
-    # no iOS simulator jobs at all.
+    # The trusted 4-shard ios-gate workflow runs immediate isolated 1x retry inside
+    # gate-shard and cross-attempt server-verified adjudication in ios-gate-verdict
+    # (replacing #4817's separate gate-stall-adjudicate and gate-stall-retry jobs).
+    # Optional PR stays zero-retry, and lint.yml runs no iOS simulator jobs at all.
     ios_gate = yaml.safe_load((ROOT / ".github/workflows/ios-gate.yml").read_text(encoding="utf-8"))
     assert set(ios_gate["jobs"]) == {
         "prepare",
         "gate-build",
         "gate-shard",
-        "gate-stall-adjudicate",
-        "gate-stall-retry",
         "ios-gate-verdict",
     }
     assert "xctest_stall_retry" not in yaml.safe_dump(ios_gate["jobs"]["gate-shard"])

@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import shutil
@@ -449,6 +450,10 @@ def test_cli_refuses_non_master_push_events(monkeypatch, event, ref):
         mod.main(['lookup'])
     with pytest.raises(SystemExit):
         mod.main(['unpack'])
+    with pytest.raises(SystemExit):
+        mod.main(['cache-budget', '--prepack'])
+    with pytest.raises(SystemExit):
+        mod.main(['cache-budget', '--bytes', '100'])
 
 
 def _build_real_zip(tmp_path: Path, tar_bytes: bytes, *, zip_members: dict[str, bytes] | None = None, symlink_member: bool = False) -> tuple[Path, str, int]:
@@ -483,6 +488,7 @@ def test_real_producer_archive_through_artifact_zip_verify_and_stage(tmp_path, m
     (consumer / 'desktop').mkdir(parents=True)
     shutil.copyfile(ROOT / 'desktop/Cargo.lock', producer / 'desktop/Cargo.lock')
     shutil.copyfile(ROOT / 'scripts/desktop_debug_cache.py', producer / 'scripts/desktop_debug_cache.py')
+    shutil.copyfile(ROOT / 'scripts/ci_desktop_debug_artifact.py', producer / 'scripts/ci_desktop_debug_artifact.py')
 
     unit = '0123456789abcdef'
     build_unit = 'fedcba9876543210'
@@ -518,32 +524,58 @@ def test_real_producer_archive_through_artifact_zip_verify_and_stage(tmp_path, m
 
     # Simulate repository-headroom exhaustion on Actions cache: cache save is blocked,
     # artifact admission still succeeds and packs the real 9-crate bundle.
-    inventory = tmp_path / 'inventory.tsv'
-    inventory.write_text('refs/pull/1/merge\tother\t9500000000\n', encoding='utf-8')
+    inventory = tmp_path / 'inventory.json'
+    inventory.write_text(
+        json.dumps({'total_count': 1, 'actions_caches': [
+            {'id': 1, 'ref': 'refs/pull/1/merge', 'key': 'other', 'size_in_bytes': 9_500_000_000},
+        ]}),
+        encoding='utf-8',
+    )
+    fake_bin = tmp_path / 'fake-bin'
+    fake_bin.mkdir()
+    gh_shim = fake_bin / 'gh'
+    gh_shim.write_text(
+        f'#!{sys.executable}\n'
+        'import os, pathlib, sys\n'
+        'assert sys.argv[1] == "api"\n'
+        'body = pathlib.Path(os.environ["RUNNER_TEMP"], "inventory.json").read_text(encoding="utf-8")\n'
+        'sys.stdout.write("HTTP/2.0 200 OK\\nDate: Fri, 04 Dec 2026 12:00:00 GMT\\n\\n" + body)\n',
+        encoding='utf-8',
+    )
+    gh_shim.chmod(0o755)
     out_file = tmp_path / 'producer-output'
     summary = tmp_path / 'summary'
     env = {
         **os.environ,
         'COPYFILE_DISABLE': '1',
         'FIXTURE_PYTHON': sys.executable,
+        'PATH': f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
         'RUNNER_TEMP': str(tmp_path),
         'RUNNER_OS': 'macOS',
         'RUNNER_ARCH': 'ARM64',
         'GITHUB_REPOSITORY': REPO,
+        'GITHUB_EVENT_NAME': 'push',
+        'GITHUB_REF': 'refs/heads/master',
         'GITHUB_OUTPUT': str(out_file),
         'GITHUB_STEP_SUMMARY': str(summary),
         'ARTIFACT_NEEDED': 'true',
         'CHECK_ACTIONS_CACHE': 'true',
     }
     script = '''cargo() { [[ "$1" == metadata ]] && echo '{"packages":[]}'; }
-    gh() { test "$1" = api && cat "$RUNNER_TEMP/inventory.tsv"; }
     python() { "$FIXTURE_PYTHON" "$@"; }
     ''' + steps['cargo-size']['run']
     res = subprocess.run(['bash', '-c', script], cwd=producer / cwd, env=env, capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
     assert out_file.read_text(encoding='utf-8').splitlines() == ['artifact_fits=true']
 
-    # When a fresh verified artifact was already restored and staged, do not re-upload on every push.
+    produced_path = tmp_path / 'desktop-debug-deps.tar.gz'
+    if layout == 'legacy_hardlink':
+        with tarfile.open(produced_path, 'r:gz') as tar:
+            assert any(member.islnk() for member in tar.getmembers()), 'Expected tar to encode Cargo hardlink as LNKTYPE'
+    produced_tar = produced_path.read_bytes()
+
+    # When a fresh verified artifact was already restored and staged, pre-pack inventory
+    # proves zero headroom -> skips packing and does not re-upload on every push.
     out_reuse = tmp_path / 'producer-output-reuse'
     res_reuse = subprocess.run(
         ['bash', '-c', script],
@@ -554,13 +586,9 @@ def test_real_producer_archive_through_artifact_zip_verify_and_stage(tmp_path, m
     )
     assert res_reuse.returncode == 0, res_reuse.stderr
     assert not out_reuse.exists()
+    assert not produced_path.exists()
+    assert 'prepack_skip=true' in res_reuse.stdout
 
-    produced_path = tmp_path / 'desktop-debug-deps.tar.gz'
-    if layout == 'legacy_hardlink':
-        with tarfile.open(produced_path, 'r:gz') as tar:
-            assert any(member.islnk() for member in tar.getmembers()), 'Expected tar to encode Cargo hardlink as LNKTYPE'
-
-    produced_tar = produced_path.read_bytes()
     dl_dir, expected_digest, expected_size = _build_real_zip(tmp_path, produced_tar)
 
     staged_archive = tmp_path / 'verified/desktop-debug-deps.tar.gz'
@@ -705,3 +733,305 @@ def test_gh_api_json_forces_utf8_and_wraps_decode_errors(monkeypatch):
     monkeypatch.setattr(mod.subprocess, 'check_output', bad_utf8)
     with pytest.raises(mod.ApiError):
         mod.gh_api_json('repos/avibe-bot/avibe/actions/runs/1')
+
+
+def _cache_row(cid: int, size: int, *, ref: str = 'refs/pull/1/merge', key: str = 'other') -> dict:
+    return {'id': cid, 'ref': ref, 'key': key, 'size_in_bytes': size}
+
+
+def test_fetch_cache_inventory_paginates_and_rejects_duplicates_shifts_and_missing_data():
+    # Multi-page complete inventory succeeds and preserves deterministic sort query.
+    def two_pages(endpoint: str):
+        parsed = urlsplit(endpoint)
+        q = parse_qs(parsed.query)
+        assert q['per_page'] == [str(mod.CACHE_LIST_PER_PAGE)]
+        assert q['sort'] == ['created_at'] and q['direction'] == ['asc']
+        page = int(q['page'][0])
+        if page == 1:
+            return {'total_count': 2, 'actions_caches': [_cache_row(10, 100)]}, NOW
+        return {'total_count': 2, 'actions_caches': [_cache_row(11, 200)]}, NOW
+
+    rows = mod.fetch_cache_inventory(repo=REPO, api_get=two_pages)
+    assert [r['id'] for r in rows] == [10, 11]
+
+    # Empty repository inventory is valid.
+    assert mod.fetch_cache_inventory(repo=REPO, api_get=lambda _e: ({'total_count': 0, 'actions_caches': []}, NOW)) == []
+
+    bad_payloads = [
+        # Duplicate cache ID across pages.
+        lambda e: ({'total_count': 2, 'actions_caches': [_cache_row(10, 100)]}, NOW),
+        # Total count shifts between page 1 and page 2.
+        lambda e: ({'total_count': 2 if 'page=1' in e else 3, 'actions_caches': [_cache_row(1 if 'page=1' in e else 2, 100)]}, NOW),
+        # Truncated inventory (empty page before total_count reached).
+        lambda e: ({'total_count': 2, 'actions_caches': [_cache_row(1, 100)] if 'page=1' in e else []}, NOW),
+        # Missing total_count.
+        lambda e: ({'actions_caches': [_cache_row(1, 100)]}, NOW),
+        # Missing actions_caches.
+        lambda e: ({'total_count': 1}, NOW),
+        # Missing size_in_bytes.
+        lambda e: ({'total_count': 1, 'actions_caches': [{'id': 1, 'ref': 'refs/heads/master', 'key': 'k'}]}, NOW),
+        # Negative size_in_bytes.
+        lambda e: ({'total_count': 1, 'actions_caches': [_cache_row(1, -5)]}, NOW),
+        # Boolean size_in_bytes.
+        lambda e: ({'total_count': 1, 'actions_caches': [{'id': 1, 'ref': 'refs/heads/master', 'key': 'k', 'size_in_bytes': True}]}, NOW),
+        # Missing id.
+        lambda e: ({'total_count': 1, 'actions_caches': [{'ref': 'refs/heads/master', 'key': 'k', 'size_in_bytes': 1}]}, NOW),
+    ]
+    for api_fn in bad_payloads:
+        with pytest.raises(ValueError):
+            mod.fetch_cache_inventory(repo=REPO, api_get=api_fn)
+
+
+@pytest.mark.parametrize('host', sorted(mod.PEER_HOSTS))
+def test_evaluate_cache_budget_exact_boundaries_and_dd2c4f08_values(host):
+    peer = mod.PEER_HOSTS[host]
+    own_key = f'desktop-pr-debug-v1-{host}-{DIGEST_HEX}-1-1'
+    peer_key = f'desktop-pr-debug-v1-{peer}-{DIGEST_HEX}-1-1'
+
+    # Observed dd2c4f08 job 144892121914 numbers:
+    # 8,813,327,948 used + 399,950,662 peer reserve + 800,000,000 headroom = 10,013,278,610 > 10GB.
+    peer_bytes = 150_049_338
+    other_bytes = 8_813_327_948 - peer_bytes
+    dd2c_rows = [
+        _cache_row(1, peer_bytes, ref='refs/heads/master', key=peer_key),
+        _cache_row(2, other_bytes),
+    ]
+    dd2c = mod.evaluate_cache_budget(dd2c_rows, host=host, archive_bytes=0)
+    assert dd2c.used_bytes == 8_813_327_948
+    assert dd2c.sibling_reserve == 399_950_662
+    assert dd2c.reason == 'repository-headroom'
+    assert not dd2c.fits
+
+    # Exact repo boundary: used + reserve + headroom == 10,000,000,000.
+    # Zero added bytes still fits (pre-pack proceeds to final actual-size check); +1 byte does not.
+    exact_repo_rows = [_cache_row(1, mod.CACHE_REPO_LIMIT - mod.CACHE_HOST_LIMIT - mod.CACHE_HEADROOM)]
+    assert mod.evaluate_cache_budget(exact_repo_rows, host=host, archive_bytes=0).fits is True
+    assert mod.evaluate_cache_budget(exact_repo_rows, host=host, archive_bytes=1).reason == 'repository-headroom'
+
+    # One byte over repo boundary: even zero added bytes cannot fit.
+    over_repo_rows = [_cache_row(1, mod.CACHE_REPO_LIMIT - mod.CACHE_HOST_LIMIT - mod.CACHE_HEADROOM + 1)]
+    assert mod.evaluate_cache_budget(over_repo_rows, host=host, archive_bytes=0).reason == 'repository-headroom'
+
+    # Exact host boundary: own == 550,000,000 -> 0 bytes fits, +1 byte fails existing-host-entries.
+    exact_host_rows = [_cache_row(1, mod.CACHE_HOST_LIMIT, ref='refs/heads/master', key=own_key)]
+    assert mod.evaluate_cache_budget(exact_host_rows, host=host, archive_bytes=0).fits is True
+    assert mod.evaluate_cache_budget(exact_host_rows, host=host, archive_bytes=1).reason == 'existing-host-entries'
+
+    # One byte over host boundary: even 0 added bytes fails existing-host-entries.
+    over_host_rows = [_cache_row(1, mod.CACHE_HOST_LIMIT + 1, ref='refs/heads/master', key=own_key)]
+    assert mod.evaluate_cache_budget(over_host_rows, host=host, archive_bytes=0).reason == 'existing-host-entries'
+
+
+def _run_cargo_size_branch(
+    tmp_path: Path,
+    *,
+    runner_os: str,
+    runner_arch: str,
+    artifact_needed: bool,
+    check_actions_cache: bool,
+    inventory_responses: list[dict | str],
+) -> tuple[subprocess.CompletedProcess[str], dict]:
+    workflow = yaml.safe_load((ROOT / '.github/workflows/desktop-shell.yml').read_text(encoding='utf-8'))
+    job = workflow['jobs']['shell']
+    steps = {s['id']: s for s in job['steps'] if 'id' in s}
+    cwd = job['defaults']['run']['working-directory']
+
+    producer = tmp_path / 'master'
+    (producer / 'desktop').mkdir(parents=True)
+    (producer / 'scripts').mkdir()
+    shutil.copyfile(ROOT / 'desktop/Cargo.lock', producer / 'desktop/Cargo.lock')
+    shutil.copyfile(ROOT / 'scripts/desktop_debug_cache.py', producer / 'scripts/desktop_debug_cache.py')
+    shutil.copyfile(ROOT / 'scripts/ci_desktop_debug_artifact.py', producer / 'scripts/ci_desktop_debug_artifact.py')
+
+    unit = '0123456789abcdef'
+    profile = producer / 'desktop/target/debug'
+    for rel, content in {
+        f'build/syn/{unit}/fingerprint/lib-syn': b'c78d9beeaa991ab0',
+        f'build/syn/{unit}/out/libsyn-{unit}.rlib': b'!<arch>\nfixture',
+    }.items():
+        p = profile / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(content)
+
+    state_file = tmp_path / 'gh-state.json'
+    state_file.write_text(json.dumps({'responses': inventory_responses, 'calls': []}), encoding='utf-8')
+    cargo_log = tmp_path / 'cargo.log'
+    fake_bin = tmp_path / 'fake-bin'
+    fake_bin.mkdir()
+    gh_shim = fake_bin / 'gh'
+    gh_shim.write_text(
+        f'#!{sys.executable}\n'
+        'import json, os, pathlib, sys\n'
+        'state_path = pathlib.Path(os.environ["GH_STATE_FILE"])\n'
+        'state = json.loads(state_path.read_text(encoding="utf-8"))\n'
+        'idx = len(state["calls"])\n'
+        'state["calls"].append(sys.argv[1:])\n'
+        'state_path.write_text(json.dumps(state), encoding="utf-8")\n'
+        'resp = state["responses"][idx] if idx < len(state["responses"]) else state["responses"][-1]\n'
+        'if resp == "ERROR_502":\n'
+        '    sys.stderr.write("gh: Server Error (HTTP 502)\\n")\n'
+        '    sys.exit(1)\n'
+        'sys.stdout.write("HTTP/2.0 200 OK\\nDate: Fri, 04 Dec 2026 12:00:00 GMT\\n\\n" + json.dumps(resp))\n',
+        encoding='utf-8',
+    )
+    gh_shim.chmod(0o755)
+
+    out_file = tmp_path / 'output'
+    summary = tmp_path / 'summary'
+    env = {
+        **os.environ,
+        'COPYFILE_DISABLE': '1',
+        'FIXTURE_PYTHON': sys.executable,
+        'GH_STATE_FILE': str(state_file),
+        'CARGO_LOG': str(cargo_log),
+        'PATH': f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+        'RUNNER_TEMP': str(tmp_path),
+        'RUNNER_OS': runner_os,
+        'RUNNER_ARCH': runner_arch,
+        'GITHUB_REPOSITORY': REPO,
+        'GITHUB_EVENT_NAME': 'push',
+        'GITHUB_REF': 'refs/heads/master',
+        'GITHUB_OUTPUT': str(out_file),
+        'GITHUB_STEP_SUMMARY': str(summary),
+        'ARTIFACT_NEEDED': 'true' if artifact_needed else 'false',
+        'CHECK_ACTIONS_CACHE': 'true' if check_actions_cache else 'false',
+    }
+    script = '''cargo() { echo "$*" >> "$CARGO_LOG"; [[ "$1" == metadata ]] && echo '{"packages":[]}'; }
+    python() { "$FIXTURE_PYTHON" "$@"; }
+    ''' + steps['cargo-size']['run']
+    result = subprocess.run(['bash', '-c', script], cwd=producer / cwd, env=env, capture_output=True, text=True)
+    state = json.loads(state_file.read_text(encoding='utf-8'))
+    return result, {
+        'gh_calls': state['calls'],
+        'cargo_calls': cargo_log.read_text(encoding='utf-8').splitlines() if cargo_log.exists() else [],
+        'outputs': out_file.read_text(encoding='utf-8').splitlines() if out_file.exists() else [],
+        'summary': summary.read_text(encoding='utf-8') if summary.exists() else '',
+        'archive_exists': (tmp_path / 'desktop-debug-deps.tar.gz').exists(),
+    }
+
+
+@pytest.mark.parametrize('runner_os,runner_arch', [('Windows', 'X64'), ('macOS', 'ARM64')])
+def test_cargo_size_prepack_skips_archive_work_when_zero_headroom_on_both_hosts(tmp_path, runner_os, runner_arch):
+    host = f'{runner_os}-{runner_arch}'
+    peer = mod.PEER_HOSTS[host]
+    peer_key = f'desktop-pr-debug-v1-{peer}-{DIGEST_HEX}-1-1'
+    # Matches dd2c4f08 job 144892121914: 8,813,327,948 + 399,950,662 + 800,000,000 > 10GB.
+    inv = {
+        'total_count': 2,
+        'actions_caches': [
+            _cache_row(1, 150_049_338, ref='refs/heads/master', key=peer_key),
+            _cache_row(2, 8_813_327_948 - 150_049_338),
+        ],
+    }
+    res, obs = _run_cargo_size_branch(
+        tmp_path,
+        runner_os=runner_os,
+        runner_arch=runner_arch,
+        artifact_needed=False,
+        check_actions_cache=True,
+        inventory_responses=[inv],
+    )
+    assert res.returncode == 0, res.stderr
+    assert obs['cargo_calls'] == []
+    assert not obs['archive_exists']
+    assert len(obs['gh_calls']) == 1
+    assert obs['outputs'] == []
+    assert 'prepack_skip=true compressed_bytes=0' in obs['summary']
+    assert 'budget=repository-headroom' in obs['summary']
+
+
+@pytest.mark.parametrize('case', [
+    'exact_repo_boundary',
+    'exact_host_boundary',
+    'zero_host_headroom',
+    'room_possible_then_fits',
+    'room_possible_then_filled',
+    'missing_size',
+    'duplicate_id',
+    'api_502',
+    'cold_artifact_cache_full',
+    'cold_artifact_cache_error',
+    'cold_artifact_cache_skipped',
+])
+def test_cargo_size_prepack_and_fallback_branches(tmp_path, case):
+    own_key = f'desktop-pr-debug-v1-Windows-X64-{DIGEST_HEX}-1-1'
+    exact_repo_used = mod.CACHE_REPO_LIMIT - mod.CACHE_HOST_LIMIT - mod.CACHE_HEADROOM
+    room_inv = {'total_count': 1, 'actions_caches': [_cache_row(1, 1_000_000_000)]}
+    full_inv = {'total_count': 1, 'actions_caches': [_cache_row(1, exact_repo_used + 1)]}
+
+    artifact_needed = case.startswith('cold_artifact_')
+    check_actions_cache = case != 'cold_artifact_cache_skipped'
+    responses_map: dict[str, list[dict | str]] = {
+        'exact_repo_boundary': [{'total_count': 1, 'actions_caches': [_cache_row(1, exact_repo_used)]}] * 2,
+        'exact_host_boundary': [{'total_count': 1, 'actions_caches': [_cache_row(1, mod.CACHE_HOST_LIMIT, ref='refs/heads/master', key=own_key)]}] * 2,
+        'zero_host_headroom': [{'total_count': 1, 'actions_caches': [_cache_row(1, mod.CACHE_HOST_LIMIT + 1, ref='refs/heads/master', key=own_key)]}],
+        'room_possible_then_fits': [room_inv, room_inv],
+        'room_possible_then_filled': [room_inv, full_inv],
+        'missing_size': [{'total_count': 1, 'actions_caches': [{'id': 1, 'ref': 'refs/heads/master', 'key': 'k'}]}],
+        'duplicate_id': [{'total_count': 2, 'actions_caches': [_cache_row(1, 100), _cache_row(1, 100)]}],
+        'api_502': ['ERROR_502'],
+        'cold_artifact_cache_full': [full_inv],
+        'cold_artifact_cache_error': ['ERROR_502'],
+        'cold_artifact_cache_skipped': [full_inv],
+    }
+
+    res, obs = _run_cargo_size_branch(
+        tmp_path,
+        runner_os='Windows',
+        runner_arch='X64',
+        artifact_needed=artifact_needed,
+        check_actions_cache=check_actions_cache,
+        inventory_responses=responses_map[case],
+    )
+
+    if case == 'zero_host_headroom':
+        assert res.returncode == 0, res.stderr
+        assert obs['cargo_calls'] == []
+        assert not obs['archive_exists']
+        assert len(obs['gh_calls']) == 1
+        assert obs['outputs'] == []
+        assert 'budget=existing-host-entries' in obs['summary']
+    elif case in {'exact_repo_boundary', 'exact_host_boundary'}:
+        assert res.returncode == 0, res.stderr
+        assert len(obs['cargo_calls']) == 1
+        assert obs['archive_exists']
+        assert len(obs['gh_calls']) == 2  # Pre-pack check + final fresh actual-size check.
+        assert obs['outputs'] == []
+    elif case == 'room_possible_then_fits':
+        assert res.returncode == 0, res.stderr
+        assert len(obs['cargo_calls']) == 1
+        assert obs['archive_exists']
+        assert len(obs['gh_calls']) == 2
+        assert obs['outputs'] == ['fits=true']
+    elif case == 'room_possible_then_filled':
+        assert res.returncode == 0, res.stderr
+        assert len(obs['cargo_calls']) == 1
+        assert obs['archive_exists']
+        assert len(obs['gh_calls']) == 2
+        assert obs['outputs'] == []
+        assert 'budget=repository-headroom' in obs['summary']
+    elif case in {'missing_size', 'duplicate_id', 'api_502'}:
+        assert res.returncode != 0
+        assert obs['cargo_calls'] == []
+        assert not obs['archive_exists']
+        assert len(obs['gh_calls']) == 1  # No retries.
+        assert obs['outputs'] == []
+    elif case == 'cold_artifact_cache_full':
+        assert res.returncode == 0, res.stderr
+        assert len(obs['cargo_calls']) == 1
+        assert obs['archive_exists']
+        assert len(obs['gh_calls']) == 1  # No unnecessary pre-pack double lookup.
+        assert obs['outputs'] == ['artifact_fits=true']
+    elif case == 'cold_artifact_cache_error':
+        assert res.returncode != 0
+        assert len(obs['cargo_calls']) == 1
+        assert obs['archive_exists']
+        assert len(obs['gh_calls']) == 1
+        # Artifact admission was already emitted before the cache inventory failed.
+        assert obs['outputs'] == ['artifact_fits=true']
+    elif case == 'cold_artifact_cache_skipped':
+        assert res.returncode == 0, res.stderr
+        assert len(obs['cargo_calls']) == 1
+        assert obs['archive_exists']
+        assert obs['gh_calls'] == []
+        assert obs['outputs'] == ['artifact_fits=true']

@@ -3,6 +3,8 @@
 import { describe, expect, it } from 'vitest';
 import type { InstanceUpdateState } from './bridge';
 import { instanceSection } from './instanceUpdateModel';
+// Copied from tests/fixtures/windows_pip_self_update.json on backend PR #4894.
+import windowsPipFixture from '../components/update/__fixtures__/windows_pip_self_update.json';
 
 const AT = '2026-11-20T07:03:17Z';
 // A minute and a half after the action below was sent.
@@ -99,6 +101,57 @@ describe('a standalone instance', () => {
     const shown = instanceSection(state({ request: install('failed', false, { error_code: 'request_failed' }) }), NOW);
     expect(shown.model?.status).toEqual({ kind: 'update-failed', reason: 'install', retry: true });
     expect(shown.canUpdate).toBe(true);
+  });
+
+  it('blocks install and autoUpdate via self_update_block even when install is in host_actions, and keeps master takes behavior', () => {
+    const baseSnapshot = windowsPipFixture.snapshot as Snapshot;
+    const shown = instanceSection(state({ snapshot: baseSnapshot }), NOW);
+    expect(shown.model?.status).toEqual({
+      kind: 'self-update-blocked',
+      code: 'windows_pip_install',
+      message: windowsPipFixture.snapshot.self_update_block.message,
+    });
+    expect(shown.model?.latestIsBlocked).toBe(true);
+    expect(shown.model?.autoUpdate).toBeNull();
+    expect(shown.model?.prereleases).toEqual({ enabled: false });
+    expect(shown).toMatchObject({
+      canUpdate: false,
+      canCheck: true,
+      canSet: { prereleases: true, autoUpdate: false },
+    });
+
+    // Pins self_update_block itself even when host_actions explicitly includes 'install'.
+    const withInstallAction = instanceSection(state({
+      snapshot: { ...baseSnapshot, host_actions: ['check', 'prereleases', 'auto_update', 'install'] },
+    }), NOW);
+    expect(withInstallAction.canUpdate).toBe(false);
+    expect(withInstallAction.canSet).toEqual({ prereleases: true, autoUpdate: false });
+
+    // Up to date with self_update_block keeps current status and hides autoUpdate.
+    const upToDate = instanceSection(state({
+      snapshot: { ...baseSnapshot, has_update: false, latest: '3.2.12' },
+    }), NOW);
+    expect(upToDate.model?.status).toEqual({ kind: 'current', awaitingStable: false });
+    expect(upToDate.model?.autoUpdate).toBeNull();
+    expect(upToDate.canUpdate).toBe(false);
+
+    // Empty/blank self_update_block leaves the ordinary offer and switches untouched.
+    const blank = instanceSection(state({
+      snapshot: { ...baseSnapshot, self_update_block: { code: 'x', message: '   ' } },
+    }), NOW);
+    expect(blank.model?.status).toEqual({ kind: 'available', version: '3.2.13' });
+    expect(blank.canUpdate).toBe(true);
+    expect(blank.canSet).toEqual({ prereleases: true, autoUpdate: true });
+
+    // Standalone snapshot without self_update_block keeps master's takes behavior even if host_actions is partial.
+    const partialStandalone = instanceSection(state({
+      snapshot: { ...OLD, host_actions: ['check'] },
+    }), NOW);
+    expect(partialStandalone).toMatchObject({
+      canUpdate: true,
+      canCheck: true,
+      canSet: { prereleases: true, autoUpdate: true },
+    });
   });
 });
 

@@ -241,6 +241,12 @@ jobs:
       - name: Build bootstrap UI
         run: npm run build
 
+      # Build the shipped Workbench bundle (`ui/dist`) served by the real local
+      # Runtime during DSMOKE-001..004.
+      - name: Build Workbench UI
+        working-directory: ui
+        run: node node_modules/vite/bin/vite.js build
+
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
 
@@ -291,7 +297,13 @@ jobs:
                 --example show_window_probe \
                 --example composer_caret_probe \
                 --example verify_update \
-              && cargo build --locked --workspace
+                --example dsmoke_fake_claude \
+              && cargo build --locked --workspace \
+              && python src-tauri/tests/run_desktop_main_flow_smoke.py \
+                --build-only \
+                --repo-root "$GITHUB_WORKSPACE" \
+                --build-dir "$RUNNER_TEMP/dsmoke-build" \
+                --target-dir "$GITHUB_WORKSPACE/desktop/target"
           } || compile_status=$?
           wait "$probes"
           exit "$compile_status"
@@ -378,6 +390,38 @@ jobs:
           AVIBE_DESKTOP_READY_TIMEOUT_SECONDS: "1"
         run: cargo test --locked --workspace --all-features --lib cmd_start_receipt_timeout_override -- --ignored --nocapture
 
+      # Real Tauri + OS WebView (WKWebView on macOS, WebView2 on Windows)
+      # main-flow smoke covering DSMOKE-001..004 and negative controls against
+      # the real shipped Workbench (`ui/dist`) + Python Runtime and isolated
+      # loopback peers with disposable state and no installer execution.
+      - name: Verify desktop main-flow smoke (DSMOKE-001..004) in a real WebView
+        timeout-minutes: 10
+        shell: bash
+        env:
+          AVIBE_DSMOKE_REPO_ROOT: ${{ github.workspace }}
+          AVIBE_DSMOKE_RUNTIME_PYTHON: ${{ github.workspace }}/.venv/${{ runner.os == 'Windows' && 'Scripts/python.exe' || 'bin/python' }}
+        run: |
+          set -euo pipefail
+          cargo build --locked --workspace --all-features --example dsmoke_fake_claude
+          ext=""
+          if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
+          smoke_bin="target/debug/examples/dsmoke_runner$ext"
+          if [[ ! -f "$smoke_bin" ]]; then
+            python src-tauri/tests/run_desktop_main_flow_smoke.py \
+              --build-only \
+              --repo-root "$AVIBE_DSMOKE_REPO_ROOT" \
+              --build-dir "$RUNNER_TEMP/dsmoke-build" \
+              --target-dir "$AVIBE_DSMOKE_REPO_ROOT/desktop/target"
+          fi
+          python src-tauri/tests/run_desktop_main_flow_smoke.py \
+            "$smoke_bin" \
+            --fake-claude "target/debug/examples/dsmoke_fake_claude$ext" \
+            --fixtures runtime-host/tests/fixtures/updater \
+            --repo-root "$AVIBE_DSMOKE_REPO_ROOT" \
+            --runtime-python "$AVIBE_DSMOKE_RUNTIME_PYTHON" \
+            --timeout 180 \
+            --log "$RUNNER_TEMP/desktop-main-flow-smoke.log"
+
       - name: Verify Windows installer transaction with isolated native fixtures
         if: runner.os == 'Windows'
         shell: powershell
@@ -463,6 +507,18 @@ jobs:
           set -euo pipefail
           archive="$RUNNER_TEMP/desktop-debug-deps.tar.gz"
           rm -f "$archive"
+          if [[ "${ARTIFACT_NEEDED:-true}" != true && "${CHECK_ACTIONS_CACHE:-true}" != true ]]; then
+            exit 0
+          fi
+          if [[ "${ARTIFACT_NEEDED:-true}" != true && "${CHECK_ACTIONS_CACHE:-true}" == true ]]; then
+            rc=0
+            python -I ../scripts/ci_desktop_debug_artifact.py cache-budget --prepack || rc=$?
+            if [[ "$rc" -eq 0 ]]; then
+              exit 0
+            elif [[ "$rc" -ne 10 ]]; then
+              exit "$rc"
+            fi
+          fi
           # Remove every local crate, including path dependencies outside the
           # workspace membership. The reader builds its own code and fixtures.
           cargo metadata --locked --all-features --format-version 1 > "$RUNNER_TEMP/cargo-metadata.json"
@@ -491,35 +547,7 @@ jobs:
           if [[ "${CHECK_ACTIONS_CACHE:-true}" != true ]]; then
             exit 0
           fi
-          gh api --paginate -H 'Cache-Control: no-cache' "repos/$GITHUB_REPOSITORY/actions/caches?per_page=100" --jq '.actions_caches[] | [.ref,.key,.size_in_bytes] | @tsv' > "$RUNNER_TEMP/desktop-cache-inventory.tsv"
-          case "$RUNNER_OS-$RUNNER_ARCH" in
-            macOS-ARM64) peer=Windows-X64 ;;
-            Windows-X64) peer=macOS-ARM64 ;;
-            *) echo 'Unknown host; leaving cache cold.' >&2; exit 1 ;;
-          esac
-          read -r used own sibling < <(awk -F '\t' -v host="$RUNNER_OS-$RUNNER_ARCH" -v peer="$peer" '
-            { total += $3 }
-            $1 == "refs/heads/master" && $2 ~ ("^desktop-pr-debug-v1-" host "-[0-9a-f]{64}-[0-9]+-[0-9]+$") { own += $3 }
-            $1 == "refs/heads/master" && $2 ~ ("^desktop-pr-debug-v1-" peer "-[0-9a-f]{64}-[0-9]+-[0-9]+$") { sibling += $3 }
-            END { printf "%.0f %.0f %.0f\n", total, own, sibling }' "$RUNNER_TEMP/desktop-cache-inventory.tsv")
-          # Margin for two observed ~375 MB manifest writes. Not a global reservation.
-          host_limit=550000000
-          headroom=800000000
-          repo_limit=10000000000
-          reserve=$((host_limit - sibling)); (( reserve >= 0 )) || reserve=0
-          reasons=()
-          if (( bytes > host_limit )); then reasons+=(archive-over-host-limit)
-          elif (( own + bytes > host_limit )); then reasons+=(existing-host-entries)
-          fi
-          if (( used + bytes + reserve + headroom > repo_limit )); then reasons+=(repository-headroom); fi
-          reason=$(IFS=,; echo "${reasons[*]:-fits}")
-          printf 'Desktop Cargo %s/%s: compressed_bytes=%s own_bytes=%s sibling_bytes=%s used_bytes=%s sibling_reserve=%s headroom=%s host_limit=%s repo_limit=%s budget=%s\n' \
-            "$RUNNER_OS" "$RUNNER_ARCH" "$bytes" "$own" "$sibling" "$used" "$reserve" "$headroom" "$host_limit" "$repo_limit" "$reason" | tee -a "$GITHUB_STEP_SUMMARY"
-          if [[ "$reason" == fits ]]; then
-            echo 'fits=true' >> "$GITHUB_OUTPUT"
-          else
-            echo '::notice::Desktop debug cache not saved: exceeds the measured operating budget.'
-          fi
+          python -I ../scripts/ci_desktop_debug_artifact.py cache-budget --bytes "$bytes"
 
       - name: Upload trusted desktop debug dependency artifact
         id: cargo-artifact-save

@@ -94,6 +94,14 @@ def test_schedule_restart_spawns_supervisor_and_records_status(monkeypatch, tmp_
 def test_schedule_restart_can_use_candidate_python_without_launcher_lock(monkeypatch, tmp_path):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     paths.ensure_data_dirs()
+    python = tmp_path / 'generation' / 'Scripts' / 'python.exe'
+    base = tmp_path / '基础 Python' / 'python.exe'
+    for path in (python, base):
+        path.parent.mkdir(parents=True)
+        path.touch()
+    (python.parent.parent / 'pyvenv.cfg').write_text(f'home = {base.parent}\n', encoding='utf-8')
+    monkeypatch.setattr(runtime, 'sys', SimpleNamespace(platform='win32', executable='other'))
+    monkeypatch.setattr(restart_supervisor, 'isolated_subprocess_kwargs', lambda: {'creationflags': 0x200})
     calls = {}
 
     monkeypatch.setattr(restart_supervisor, "get_restart_environment", lambda vibe_path=None: {"PATH": "/bin"})
@@ -113,13 +121,16 @@ def test_schedule_restart_can_use_candidate_python_without_launcher_lock(monkeyp
 
     result = restart_supervisor.schedule_restart(
         vibe_path=str(tmp_path / "stable" / "vibe.exe"),
-        python_executable=str(tmp_path / "generation" / "python.exe"),
+        python_executable=str(python),
         trigger="upgrade",
     )
 
     assert result["state"] == "scheduled"
+    assert calls['kwargs']['executable'] == str(base)
+    assert calls['kwargs']['creationflags'] == 0x200
+    assert calls['kwargs']['env']['__PYVENV_LAUNCHER__'] == str(python)
     assert calls["command"][:4] == [
-        str(tmp_path / "generation" / "python.exe"),
+        str(python),
         "-c",
         "from vibe.cli import main; main()",
         "__restart-supervisor",
@@ -265,7 +276,8 @@ def test_entry_point_ignores_retired_scheduler_argv(monkeypatch, tmp_path, memor
     assert "rollback" not in capsys.readouterr().out
 
 
-def test_schedule_restart_marks_status_failed_when_spawn_fails(monkeypatch, tmp_path):
+@pytest.mark.parametrize('failure_site', ['Popen', 'base_lookup'])
+def test_schedule_restart_marks_status_failed_when_spawn_fails(monkeypatch, tmp_path, failure_site):
     # The "scheduled" status is seeded before spawning; if the spawn fails, no
     # child will overwrite it, so schedule_restart must mark it failed (otherwise
     # `vibe status` shows a permanently pending restart that never ran).
@@ -280,7 +292,10 @@ def test_schedule_restart_marks_status_failed_when_spawn_fails(monkeypatch, tmp_
     def boom(*args, **kwargs):
         raise OSError("no such executable")
 
-    monkeypatch.setattr(restart_supervisor.subprocess, "Popen", boom)
+    if failure_site == 'Popen':
+        monkeypatch.setattr(restart_supervisor.subprocess, 'Popen', boom)
+    else:
+        monkeypatch.setattr(runtime, '_owned_python_options', boom)
 
     with pytest.raises(OSError):
         restart_supervisor.schedule_restart(delay_seconds=0, vibe_path="/bin/vibe", trigger="agent")

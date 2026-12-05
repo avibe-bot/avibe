@@ -696,7 +696,8 @@
     "actionUpdateNow": "立即更新",
     "cutoverHoldNamed": "请退出下面这个程序，或者重启运行 Avibe 的电脑，然后再点一次“立即更新”。更新没有安装：上一次更新还没有完成，Avibe 在等这个程序退出。\n{label} (PID {pid})",
     "cutoverHold": "请重启 Avibe；还是这样的话，重启运行它的电脑，然后再点一次“立即更新”。更新没有安装：上一次更新还没有完成。",
-    "cutoverHoldRestartComputer": "请重启运行 Avibe 的电脑，然后再点一次“立即更新”。更新没有安装：上一次更新还没有完成。"
+    "cutoverHoldRestartComputer": "请重启运行 Avibe 的电脑，然后再点一次“立即更新”。更新没有安装：上一次更新还没有完成。",
+    "windowsPipInstall": "这个 Avibe 是用 pip 安装的，在 Windows 上无法自己更新。在 Windows 上请使用 Avibe 桌面端：{downloadUrl}"
   },
   "discord": {
     "settingsSubtitle": "调整消息可见性、@提及策略与语言。",

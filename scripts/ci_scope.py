@@ -175,12 +175,13 @@ def validate_plan(plan: object) -> dict:
 
 
 # Two-lane Linux unit shards per Python version:
-# - MASTER_FULL runs both 3.12 and 3.15 at 12 shards each (24 runners, 24 lanes/Python).
-# - PR runs the single release-default Python 3.12 at 15 shards (15 runners, 30 lanes),
-#   the minimum runner-minute shard count that keeps every shard under the 600s
-#   acquisition-to-completion budget across 10-run LOO replay and observed slow-host variance.
-MASTER_UNIT_SHARD_COUNT = 12
-PR_UNIT_SHARD_COUNT = 15
+# - MASTER_FULL runs both 3.12 and 3.15 at 16 shards each (32 runners, 32 lanes/Python).
+# - PR runs the single release-default Python 3.12 at 16 shards (16 runners, 32 lanes).
+# 16 shards is the smallest post-device shard count that keeps slowest hosted
+# execution under 600s with practical slow-host margin across held-out and LOO
+# replays of both Python 3.12 and 3.15 while reducing total runner-seconds.
+MASTER_UNIT_SHARD_COUNT = 16
+PR_UNIT_SHARD_COUNT = 16
 
 
 def unit_shards(portfolio: bool = False, *, mode: str | None = None) -> list[int]:

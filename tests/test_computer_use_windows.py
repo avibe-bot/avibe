@@ -191,6 +191,26 @@ def test_windows_rejects_macos_snapshot_before_opening_pipe(tmp_path, monkeypatc
     assert cu.effective_computer_use_status(state_path=state).reason == "snapshot_invalid"
 
 
+def test_windows_accepts_previous_released_windows_snapshot(tmp_path, monkeypatch, windows_state_reader):
+    from core import computer_windows
+
+    state = write_ready(tmp_path)
+    payload = json.loads(state.read_text())
+    released_digest = "20bfe2c6c205c22e35465706736704f5f8effbab88a1e79357646f556d9a5cad"
+    payload["tool_snapshot"]["sha256"] = released_digest
+    state.write_text(json.dumps(payload))
+    monkeypatch.setattr(cu, "os", types.SimpleNamespace(name="nt"))
+    monkeypatch.setattr(cu.platform_module, "machine", lambda: "AMD64")
+    monkeypatch.setattr(cu, "_windows_private_artifact_is_safe", lambda *a, **kw: True)
+    monkeypatch.setattr(cu, "_windows_lock_probe", lambda p: "held")
+    monkeypatch.setattr(computer_windows, "windows_ready_refusal", lambda *_: None)
+    status = cu.effective_computer_use_status(
+        state_path=state,
+        verifier=types.SimpleNamespace(verifies=lambda snap: snap.sha256 == released_digest),
+    )
+    assert (status.status, status.reason) == ("ready", None)
+
+
 # Native tests run only on Windows. CI must select these explicitly and assert
 # an exact count and zero skips, rather than treating a skipped suite as evidence.
 native = pytest.mark.skipif(os.name != "nt", reason="Windows Win32 integration")

@@ -581,8 +581,67 @@ describe('VaultApprovalCard protected access approval', () => {
   });
 
   it.each([
-    { approving: 'the remembered duration', remembered: 900, pick: null, duration: 900 },
-    { approving: 'a duration picked on the card', remembered: 300, pick: /^15 min$/, duration: 900 },
+    { language: 'en', labels: ['One-time', '5 min', '30 min', '1 hour'] },
+    { language: 'zh', labels: ['仅一次', '5 分钟', '30 分钟', '1 小时'] },
+  ] as const)('offers one-time, 5 min, 30 min and 1 hour in order in $language', async ({ language, labels }) => {
+    await i18n.changeLanguage(language);
+    render(card());
+    const radios = await screen.findAllByRole('radio');
+    expect(radios.map((radio) => radio.textContent)).toEqual(labels);
+    expect(radios.map((radio) => radio.getAttribute('aria-checked'))).toEqual(['false', 'true', 'false', 'false']);
+  });
+
+  it.each([
+    { label: /^One-time$/, duration: 'one-time' },
+    { label: /^5 min$/, duration: 300 },
+    { label: /^30 min$/, duration: 1800 },
+    { label: /^1 hour$/, duration: 3600 },
+  ])('issues the contexts for $duration when it is picked', async ({ label, duration }) => {
+    const remembered = duration === 300 ? 1800 : 300;
+    api.getVaultSettings.mockResolvedValue({ ok: true, settings: { last_grant_ttl: remembered } });
+    render(card());
+    // Let the remembered choice seed the card first, so the pick is a real change from it.
+    await vi.waitFor(() => expect(screen.getByRole('radio', { name: remembered === 300 ? '5 min' : '30 min' }).getAttribute('aria-checked')).toBe('true'));
+    fireEvent.click(await screen.findByRole('radio', { name: label }));
+    await vi.waitFor(() =>
+      expect(api.createVaultAgentBindingsBatch).toHaveBeenLastCalledWith({ request_id: 'vrq_access', grant_duration: duration }),
+    );
+  });
+
+  it.each([
+    { remembered: 900, checked: '5 min' },
+    { remembered: 1800, checked: '30 min' },
+    { remembered: 3600, checked: '1 hour' },
+    { remembered: 'one-time', checked: 'One-time' },
+  ])('seeds the card with $checked from a remembered $remembered', async ({ remembered, checked }) => {
+    const read = Promise.resolve({ ok: true, settings: { last_grant_ttl: remembered } });
+    api.getVaultSettings.mockReturnValue(read);
+    render(card());
+    // The remembered read has been consumed before the card is judged, so 5 min is not just the default.
+    await read;
+    await vi.waitFor(() => expect(screen.getByRole('radio', { name: checked }).getAttribute('aria-checked')).toBe('true'));
+    expect(screen.getAllByRole('radio').filter((radio) => radio.getAttribute('aria-checked') === 'true')).toHaveLength(1);
+  });
+
+  it('keeps a one-shot request locked on one-time', async () => {
+    const oneShot = {
+      ...protectedAccess,
+      card: { ...protectedAccess.card, grant_options: [{ ...protectedAccess.card.grant_options[0], one_shot: true }] },
+    } satisfies VaultRequest;
+    api.getVaultSettings.mockResolvedValue({ ok: true, settings: { last_grant_ttl: 3600 } });
+    render(
+      <I18nextProvider i18n={i18n}>
+        <VaultApprovalCard request={oneShot} onResolved={vi.fn()} onCancel={vi.fn()} />
+      </I18nextProvider>,
+    );
+    const radios = await screen.findAllByRole('radio');
+    expect(radios.map((radio) => radio.getAttribute('aria-checked'))).toEqual(['true', 'false', 'false', 'false']);
+    expect(radios.every((radio) => (radio as HTMLButtonElement).disabled)).toBe(true);
+  });
+
+  it.each([
+    { approving: 'the remembered duration', remembered: 3600, pick: null, duration: 3600 },
+    { approving: 'a duration picked on the card', remembered: 300, pick: /^30 min$/, duration: 1800 },
   ])('claims the contexts issued before the click for $approving', async ({ remembered, pick, duration }) => {
     api.getVaultSettings.mockResolvedValue({ ok: true, settings: { last_grant_ttl: remembered } });
     let release: (boxes: BlindBox[]) => void = () => undefined;
@@ -627,15 +686,15 @@ describe('VaultApprovalCard protected access approval', () => {
     expect(await screen.findByText(en.errors.sandbox_unreachable)).toBeTruthy();
     // Changed after the failure: Retry grants what the card shows now, not the first click's choice.
     vault.approveProtectedRelease.mockResolvedValueOnce([blindBox]);
-    fireEvent.click(await screen.findByRole('radio', { name: /^15 min$/ }));
+    fireEvent.click(await screen.findByRole('radio', { name: /^30 min$/ }));
     await vi.waitFor(() =>
-      expect(api.createVaultAgentBindingsBatch).toHaveBeenLastCalledWith({ request_id: 'vrq_access', grant_duration: 900 }),
+      expect(api.createVaultAgentBindingsBatch).toHaveBeenLastCalledWith({ request_id: 'vrq_access', grant_duration: 1800 }),
     );
     const retry = screen.getByRole('button', { name: en.vaults.requests.retry }) as HTMLButtonElement;
     await vi.waitFor(() => expect(retry.disabled).toBe(false));
     fireEvent.click(retry);
     await vi.waitFor(() => expect(api.fulfillVaultAccessRequest).toHaveBeenCalledOnce());
-    expect(api.fulfillVaultAccessRequest.mock.calls[0][1]).toMatchObject({ grant_duration: 900 });
+    expect(api.fulfillVaultAccessRequest.mock.calls[0][1]).toMatchObject({ grant_duration: 1800 });
   });
 
   it('shows a single custom field label in an access approval', () => {
@@ -676,7 +735,7 @@ describe('VaultApprovalCard protected access approval', () => {
     rerender(card());
     await vi.waitFor(() => expect(approveButton().disabled).toBe(false));
 
-    fireEvent.click(await screen.findByRole('radio', { name: /^15 min$/ }));
+    fireEvent.click(await screen.findByRole('radio', { name: /^30 min$/ }));
     await vi.waitFor(() => expect(approveButton().disabled).toBe(true));
     await vi.waitFor(() => expect(replies.length).toBe(1));
     replies.splice(0)[0]();
@@ -1102,5 +1161,64 @@ describe('Solana transaction-lifetime hint', () => {
     fireEvent.click(screen.getByRole('button', { name: en.vaults.approval[button] }));
     await vi.waitFor(() => expect(onResolved).toHaveBeenCalledWith({ kind, requestType: 'sign' }));
     expect(screen.queryByText(hint.en)).toBeNull();
+  });
+});
+
+// Contract: on narrow viewports (e.g. 360px phone in English), the session-scope label must stay on
+// one line and the action buttons must wrap onto a second row underneath it instead of squeezing
+// "This session only" / "Bound to this session" onto multiple lines, while preserving DOM focus
+// order (toggle -> Deny -> Approve) and the switch's accessible name.
+describe('VaultApprovalCard narrow-width footer layout', () => {
+  const standardAccess: VaultRequest = {
+    ...protectedAccess,
+    id: 'vrq_standard_access',
+    secret_name: 'OPENAI_API_KEY',
+    card: {
+      request_type: 'access',
+      protection: 'standard',
+      secret_names: ['OPENAI_API_KEY'],
+      protected_secret_names: [],
+      grant_options: [{ grant_id: 'grant_std', unlock_material: [] }],
+    },
+  };
+
+  it.each(['en', 'zh'] as const)('keeps the session toggle label single-line and allows footer wrapping in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    const copy = language === 'zh' ? zh : en;
+    render(
+      <I18nextProvider i18n={i18n}>
+        <VaultApprovalCard request={standardAccess} onResolved={vi.fn()} onCancel={vi.fn()} />
+      </I18nextProvider>,
+    );
+
+    const toggle = screen.getByRole('switch', { name: copy.vaults.approval.thisSessionOnly });
+    const label = toggle.closest('label');
+    const footer = label?.parentElement;
+    const deny = screen.getByRole('button', { name: copy.vaults.approval.deny });
+    const approve = screen.getByRole('button', { name: copy.vaults.approval.approve });
+
+    expect(label?.className).toContain('whitespace-nowrap');
+    expect(label?.className).toContain('shrink-0');
+    expect(footer?.className).toContain('flex-wrap');
+    // Preserve focus order: toggle -> Deny -> Approve.
+    expect(Boolean(toggle.compareDocumentPosition(deny) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(Boolean(deny.compareDocumentPosition(approve) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+  });
+
+  it('keeps the protected session-bound label single-line inside the wrapping footer', () => {
+    const protectedWithSession: VaultRequest = {
+      ...protectedAccess,
+      session: { id: 'ses_sync', title: 'Sync', label: null, platform: 'slack', scope_kind: 'channel', is_workbench: false },
+    };
+    render(
+      <I18nextProvider i18n={i18n}>
+        <VaultApprovalCard request={protectedWithSession} onResolved={vi.fn()} onCancel={vi.fn()} />
+      </I18nextProvider>,
+    );
+
+    const badge = screen.getByText(en.vaults.approval.sessionBound);
+    expect(badge.className).toContain('whitespace-nowrap');
+    expect(badge.className).toContain('shrink-0');
+    expect(badge.parentElement?.className).toContain('flex-wrap');
   });
 });

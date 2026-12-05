@@ -279,7 +279,7 @@ def test_platform_policy_sources_add_only_the_macos_menu_command() -> None:
         "8960af7f5151efdbf214ab154e47c5231b9683d2f9b9b5c9c6612df1f24e347b"
     )
     assert _SCRIPT["digest"](_SCRIPT["WINDOWS_TOOL_SNAPSHOT"]) == (
-        "20bfe2c6c205c22e35465706736704f5f8effbab88a1e79357646f556d9a5cad"
+        "73bfd2054d93bbc57e8ee3a6bb99d5ddda0e25cc08a1d0713c5902eb599e9d15"
     )
 
 

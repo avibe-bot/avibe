@@ -28,7 +28,7 @@ import { useInstanceAuthorization } from '../context/InstanceAuthorizationContex
 import type { PanelModels, UpdatePanelActions } from './update/UpdatePanel';
 import { lazyPage } from '../lib/lazyPage';
 import type { UpdatePanelModel } from './update/updatePanelModel';
-import { installRunning, keepCheckedOffer, normalizeVersion, remoteRequestSettled } from './update/versions';
+import { activeSelfUpdateBlock, installRunning, keepCheckedOffer, normalizeVersion, remoteRequestSettled, selfUpdateBlockFromUpgradeResult } from './update/versions';
 import { useAcceptedInstall } from './update/useAcceptedInstall';
 import {
   REFRESH_MIN_INTERVAL_MS,
@@ -207,6 +207,7 @@ export const VersionBadge: React.FC<{
       setRemoteDisconnected(false);
     }
     setUpgradeResult((previous) => {
+      if (activeSelfUpdateBlock(info)) return null;
       if (!previous || !('upgrade_result' in previous)) return previous;
       const local = previous.upgrade_result;
       if (local?.state !== 'installed_restart_blocked') return previous;
@@ -557,6 +558,20 @@ export const VersionBadge: React.FC<{
       try {
         // Exactly the version on screen: the Runtime refuses one that is not a newer published release.
         const result = await api.doUpgrade({ ...options, targetVersion: target });
+        const refusalBlock = !('error' in result)
+          ? selfUpdateBlockFromUpgradeResult(result, activeSelfUpdateBlock(versionInfo)?.code)
+          : null;
+        if (refusalBlock) {
+          setUpgradeResult(null);
+          setVersionInfo((previous) => previous && ({
+            ...previous,
+            self_update_block: refusalBlock,
+            ...(Array.isArray(previous.host_actions)
+              ? { host_actions: previous.host_actions.filter((action) => action !== 'install') }
+              : {}),
+          }));
+          return;
+        }
         setUpgradeResult(result);
         if (result.ok && result.restarting) {
           setRestarting(true);
@@ -653,9 +668,10 @@ export const VersionBadge: React.FC<{
   // A discovered offer is always visible in the unified panel. The saved
   // skip is still consumed by the unattended installer, but it no longer
   // hides the signed offer from the user-facing availability badge.
+  const activeBlock = activeSelfUpdateBlock(versionInfo);
   const hasUpdate = desktopActions
     ? desktopUpdateState?.phase === 'available'
-    : versionInfo?.has_update === true && !completedTargetStillReportedAvailable;
+    : versionInfo?.has_update === true && !completedTargetStillReportedAvailable && !activeBlock;
   const shellVersion = inDesktopShell ? window.__AVIBE_DESKTOP_VERSION__ : undefined;
   const runtimeVersion = versionInfo?.current;
   // A shell can serve a Runtime it did not start, such as one it adopted.
@@ -920,12 +936,14 @@ export const VersionBadge: React.FC<{
     // A standalone Runtime checks live and keeps both settings in its own config.
     panelActions.check = { run: refresh, disabled: checkDisabled };
     if (manager && !isSourceBuild) {
-      panelActions.update = { run: () => void handleUpgrade(), disabled: upgrading || followingInstall };
+      if (!activeBlock) {
+        panelActions.update = { run: () => void handleUpgrade(), disabled: upgrading || followingInstall };
+      }
       if (statusContext) {
         panelActions.restart = { run: () => void handleRestart(), disabled: restarting || upgrading || followingInstall };
       }
       if (prereleases !== null) panelActions.setPrereleases = (enabled) => void handlePrereleasesToggle(enabled);
-      if (autoUpdate !== null) panelActions.setAutoUpdate = (enabled) => void handleAutoUpdateToggle(enabled);
+      if (autoUpdate !== null && !activeBlock) panelActions.setAutoUpdate = (enabled) => void handleAutoUpdateToggle(enabled);
     }
   }
 

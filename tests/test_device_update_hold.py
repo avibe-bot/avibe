@@ -441,3 +441,13 @@ def test_ui_server_endpoints_idle_desktop_request_and_upgrade(monkeypatch: pytes
     assert upg["ok"] is False
     assert upg["code"] == "update_held_by_cutover"
     assert upg["upgrade_result"]["state"] == "update_held_by_cutover"
+
+    # The same hold cannot supersede a permanent installation refusal.
+    monkeypatch.setattr(upgrade, "windows_pip_self_update_blocked", lambda: True)
+    blocked = client.post(
+        "/api/upgrade", json={"target_version": "3.2.11", "confirm_interrupt": False},
+        headers=headers, base_url=base_url,
+    )
+    assert blocked.status_code == 200
+    assert blocked.get_json() == api.self_update_refusal()
+    assert blocked.get_json()["code"] == "windows_pip_install"

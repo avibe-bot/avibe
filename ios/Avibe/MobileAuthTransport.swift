@@ -115,7 +115,7 @@ final class MobileAuthTransport: NSObject, MobileAuthTransporting {
     func verifyOTP(
         email: String,
         code: String
-    ) async throws -> MobileSessionDiscovery {
+    ) async throws -> MobileOTPVerificationDiscovery {
         let response = try await evaluateJSON(
             Self.verifyOTPScript,
             operation: .verifyOTP,
@@ -127,7 +127,10 @@ final class MobileAuthTransport: NSObject, MobileAuthTransporting {
         guard response.boolean("ok") else {
             throw Self.mappedError(for: .verifyOTP, response: response)
         }
-        return try decodeDiscovery(response)
+        return MobileOTPVerificationDiscovery(
+            discovery: try decodeDiscovery(response),
+            accountCreated: response.boolean("accountCreated")
+        )
     }
 
     func signInWithPassword(
@@ -1108,10 +1111,32 @@ extension MobileAuthTransport: WKNavigationDelegate {
               "Verification did not return a session."
             );
           }
+          // Supabase stamps `created_at` when `/auth/v1/otp` creates the unconfirmed
+          // user, then stamps `email_confirmed_at` and `last_sign_in_at` together on
+          // the first `/auth/v1/verify`. Anchoring on `email_confirmed_at` (falling
+          // back to `created_at` only when absent) keeps the check independent of
+          // email-delivery and code-entry latency.
+          const rawAnchor = verified.user?.email_confirmed_at ?? verified.user?.created_at;
+          const anchorAt = typeof rawAnchor === "string"
+            ? Date.parse(rawAnchor)
+            : NaN;
+          const lastSignInAt = typeof verified.user?.last_sign_in_at === "string"
+            ? Date.parse(verified.user.last_sign_in_at)
+            : NaN;
+          const signInDeltaMs = lastSignInAt - anchorAt;
+          const accountCreated = Number.isFinite(anchorAt)
+            && Number.isFinite(lastSignInAt)
+            && signInDeltaMs >= -5000
+            && signInDeltaMs <= 60000;
 
         \(callbackBody(tokens: "verified"))
 
+          const discover = async () => {
         \(sessionDiscoveryBody)
+          };
+          const discovered = JSON.parse(await discover());
+          if (discovered.ok) discovered.accountCreated = accountCreated;
+          return JSON.stringify(discovered);
         """
     )
 

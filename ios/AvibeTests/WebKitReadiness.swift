@@ -100,7 +100,7 @@ enum WebKitReadiness {
     /// `about:blank`. Script evaluated before then waits for the process, so
     /// each check returns once there is one.
     ///
-    /// One wall-clock bound (`withinLaunch`) covers the whole wait, the
+    /// One wall-clock bound covers the whole wait, the
     /// evaluations and the pauses between them, and when it fires the wait
     /// fails at once. WebKit has left one evaluation unanswered for over
     /// 270 s on CI (47089214093), and the `Task.sleep` bound this replaced
@@ -114,41 +114,33 @@ enum WebKitReadiness {
         line: UInt = #line
     ) async throws {
         MainThreadWatchdog.start()
-        var poll: Task<Void, Never>?
-        defer { poll?.cancel() }
         do {
-            let _: Bool = try await withinLaunch(
+            let _: Bool = try await withFirstAnswer(
                 budget: budget,
-                onTimeout: WebKitSilent(
-                    message: "WebKit did not load the document within \(budget)."
-                ),
-                page: webView,
-                file: file,
-                line: line
-            ) { done in
-                poll = Task { @MainActor [weak webView] in
-                    while !Task.isCancelled {
-                        let loaded: Bool = await withCheckedContinuation { continuation in
-                            guard let webView else {
-                                continuation.resume(returning: false)
-                                return
-                            }
-                            webView.evaluateJavaScript(
-                                """
-                                document.readyState === "complete"
-                                  && location.href !== "about:blank"
-                                """
-                            ) { value, _ in
-                                continuation.resume(returning: (value as? Bool) ?? false)
+                onTimeout: WebKitSilent(message: "WebKit did not load the document within \(budget)."),
+                page: webView, file: file, line: line
+            ) { [weak webView] first in
+                // This page belongs to the App; do not replace its navigation delegate.
+                // Settle on WebKit's callback turn, not when a suspended Task next runs.
+                @MainActor func checkDocument() {
+                    guard first.continuation != nil, let webView else { return }
+                    webView.evaluateJavaScript(
+                        """
+                        document.readyState === "complete"
+                          && location.href !== "about:blank"
+                        """
+                    ) { value, _ in
+                        guard first.continuation != nil else { return }
+                        if value as? Bool == true {
+                            first.settle(true)
+                        } else {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(50)) {
+                                checkDocument()
                             }
                         }
-                        if loaded {
-                            done(true)
-                            return
-                        }
-                        try? await Task.sleep(for: .milliseconds(50))
                     }
                 }
+                checkDocument()
             }
         } catch {
             throw WebKitReadinessError.documentNotLoaded
@@ -328,6 +320,16 @@ enum WebKitReadiness {
         line: UInt = #line,
         _ ask: (@escaping @MainActor @Sendable (Value) -> Void) -> Void
     ) async throws -> Value {
+        try await withFirstAnswer(budget: budget, onTimeout: error, page: page, file: file, line: line) { first in
+            ask { first.settle($0) }
+        }
+    }
+
+    @MainActor
+    private static func withFirstAnswer<Value: Sendable>(
+        budget: Duration, onTimeout error: Error, page: WKWebView?, file: StaticString, line: UInt,
+        _ ask: (FirstAnswer<Value>) -> Void
+    ) async throws -> Value {
         ClockBeats.start()
         let started = ContinuousClock.now
         let first = FirstAnswer<Value>()
@@ -341,9 +343,7 @@ enum WebKitReadiness {
                 )
                 first.settle(nil)
             }
-            ask {
-                first.settle($0)
-            }
+            ask(first)
         }
         guard let value else {
             throw error
@@ -443,9 +443,8 @@ enum WebKitReadiness {
     /// wall-clock time (`WallClockBound`), the test records `PageLoadSilent`
     /// with what each clock last did and WebKit's view of `page`, and
     /// `expire` runs once with it, unless the returned bound was cancelled
-    /// first. A loader arms it before it awaits its continuation and cancels it
-    /// when the wait returns (`defer`), so a later load on the same loader is
-    /// never failed by an earlier one's deadline. `expire` resumes the
+    /// first. A loader cancels it on the matching callback before resuming the
+    /// continuation, not when the waiting task next runs. `expire` resumes the
     /// loader's continuation through the loader's own once-only path.
     @MainActor
     static func pageLoadDeadline(
@@ -465,6 +464,79 @@ enum WebKitReadiness {
             )
             expire(error)
         }
+    }
+}
+
+@MainActor
+/// Loads a fixture document and waits for that load. It answers only for the
+/// navigation it started: a WebView the App is still loading reports the
+/// App's own navigation too (cancelled by this load), which is not this
+/// load's result. A cancellation of this load's own navigation still fails.
+final class FixtureDocumentLoadProbe: NSObject, WKNavigationDelegate {
+    private enum LoadError: Error { case navigationNotCreated }
+
+    private var continuation: CheckedContinuation<Void, Error>?
+    private var navigation: WKNavigation?
+    private var deadline: WebKitReadiness.WallClockBound?
+
+    func loadHTML(
+        _ html: String,
+        baseURL: URL,
+        in webView: WKWebView,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        do {
+            try await withCheckedThrowingContinuation { continuation in
+                self.continuation = continuation
+                deadline = WebKitReadiness.pageLoadDeadline(page: webView) { [weak self] in
+                    self?.finish(with: .failure($0))
+                }
+                navigation = webView.loadHTMLString(html, baseURL: baseURL)
+                if navigation == nil {
+                    finish(with: .failure(LoadError.navigationNotCreated))
+                }
+            }
+        } catch {
+            throw recordThrown(
+                "The fixture document did not load", error, file: file, line: line
+            )
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation?) {
+        finish(navigation, with: .success(()))
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        didFail navigation: WKNavigation?,
+        withError error: Error
+    ) {
+        finish(navigation, with: .failure(error))
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        didFailProvisionalNavigation navigation: WKNavigation?,
+        withError error: Error
+    ) {
+        finish(navigation, with: .failure(error))
+    }
+
+    private func finish(_ navigation: WKNavigation?, with result: Result<Void, Error>) {
+        guard let navigation, navigation === self.navigation else { return }
+        finish(with: result)
+    }
+
+    private func finish(with result: Result<Void, Error>) {
+        guard let pending = continuation else { return }
+        // Settle on the delegate's turn, not when the resumed task next runs.
+        deadline?.cancel()
+        deadline = nil
+        continuation = nil
+        navigation = nil
+        pending.resume(with: result)
     }
 }
 

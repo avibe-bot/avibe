@@ -2321,9 +2321,9 @@ final class NativeHoldCaptureTests: XCTestCase {
                 )
             )
             if watched { capture.watch(webView) }
-            let loader = Loader()
+            let loader = FixtureDocumentLoadProbe()
             webView.navigationDelegate = loader
-            try await loader.load(html, baseURL: URL(string: base)!, in: webView)
+            try await loader.loadHTML(html, baseURL: URL(string: base)!, in: webView)
             let result = try await webView.callAsyncJavaScript(script, arguments: [:], in: nil, contentWorld: .page)
             XCTAssertEqual(result as? String, expected, base)
             // Only a surface that was taken makes the App follow a press.
@@ -2350,9 +2350,9 @@ final class NativeHoldCaptureTests: XCTestCase {
             )
         )
         capture.watch(webView)
-        let loader = Loader()
+        let loader = FixtureDocumentLoadProbe()
         webView.navigationDelegate = loader
-        try await loader.load(marked, baseURL: URL(string: "https://instance-one.example/chat")!, in: webView)
+        try await loader.loadHTML(marked, baseURL: URL(string: "https://instance-one.example/chat")!, in: webView)
         let result = try await webView.callAsyncJavaScript(
             """
             const code = (method, params) => window.avibeNative.call(method, params).then(
@@ -2413,9 +2413,9 @@ final class NativeHoldCaptureTests: XCTestCase {
                     voiceCapture: capture
                 )
             )
-            let loader = Loader()
+            let loader = FixtureDocumentLoadProbe()
             webView.navigationDelegate = loader
-            try await loader.load(html, baseURL: URL(string: base)!, in: webView)
+            try await loader.loadHTML(html, baseURL: URL(string: base)!, in: webView)
             let result = try await webView.callAsyncJavaScript(
                 """
                 if (!window.avibeNative) return "forbidden";
@@ -2450,9 +2450,9 @@ final class NativeHoldCaptureTests: XCTestCase {
                 voiceCapture: capture
             )
         )
-        let loader = Loader()
+        let loader = FixtureDocumentLoadProbe()
         webView.navigationDelegate = loader
-        try await loader.load(
+        try await loader.loadHTML(
             #"<!doctype html><meta name="avibe-voice-consent" content="1"><title>t</title>"#,
             baseURL: instance.url,
             in: webView
@@ -2640,37 +2640,5 @@ private final class FakeRestartableInput: NativeHoldRestartableInput {
     func restart() throws {
         if let failure { throw failure }
         restarts += 1
-    }
-}
-
-private final class Loader: NSObject, WKNavigationDelegate {
-    private var continuation: CheckedContinuation<Void, Error>?
-
-    @MainActor
-    func load(_ html: String, baseURL: URL, in webView: WKWebView) async throws {
-        let deadline = WebKitReadiness.pageLoadDeadline(page: webView) { [weak self] in
-            self?.continuation?.resume(throwing: $0)
-            self?.continuation = nil
-        }
-        defer { deadline.cancel() }
-        try await withCheckedThrowingContinuation { continuation in
-            self.continuation = continuation
-            webView.loadHTMLString(html, baseURL: baseURL)
-        }
-    }
-
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        continuation?.resume()
-        continuation = nil
-    }
-
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        continuation?.resume(throwing: error)
-        continuation = nil
-    }
-
-    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        continuation?.resume(throwing: error)
-        continuation = nil
     }
 }

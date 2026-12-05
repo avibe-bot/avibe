@@ -528,9 +528,9 @@ def test_backend_connection_native_route_preserves_management_roles(management_h
     [
         ("editor", {"strict_approvals": True}, 403),
         ("editor", {"unlock_window_seconds": 1800}, 403),
-        ("editor", {"last_grant_ttl": 900}, 200),
+        ("editor", {"last_grant_ttl": 1800}, 200),
         ("editor", {"last_grant_ttl": "one-time"}, 200),
-        ("editor", {"strict_approvals": True, "unlock_window_seconds": 1800, "last_grant_ttl": 900}, 403),
+        ("editor", {"strict_approvals": True, "unlock_window_seconds": 1800, "last_grant_ttl": 1800}, 403),
         ("member", {"strict_approvals": True}, 200),
         ("owner", {"strict_approvals": True}, 200),
     ],

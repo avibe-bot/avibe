@@ -207,11 +207,11 @@ def test_real_unit_matrix_evidence_count_matches_pr_and_master():
     from scripts.ci_scenario_evidence import matrix_size
 
     job = workflow()['jobs']['unit-test-shards']
-    assert matrix_size(job, mode='PR') == 15
-    assert matrix_size(job, mode='MASTER_FULL') == 24
+    assert matrix_size(job, mode='PR') == 16
+    assert matrix_size(job, mode='MASTER_FULL') == 32
 
 
-def test_master_unit_shards_route_12_per_python_and_rollups_reject_missing_or_duplicate_shards(tmp_path):
+def test_master_unit_shards_route_16_per_python_and_rollups_reject_missing_or_duplicate_shards(tmp_path):
     output = tmp_path / "output"
     env = {
         **os.environ,
@@ -231,34 +231,34 @@ def test_master_unit_shards_route_12_per_python_and_rollups_reject_missing_or_du
     assert routed["mode"] == "MASTER_FULL"
     assert routed["portfolio"] == "false"
     assert json.loads(routed["unit_python"]) == ["3.12", "3.15"]
-    assert json.loads(routed["unit_shards"]) == list(range(12))
-    assert json.loads(routed["unit_total"]) == [12]
+    assert json.loads(routed["unit_shards"]) == list(range(16))
+    assert json.loads(routed["unit_total"]) == [16]
 
     for gate in ("unit-tests", "master-full-backstop"):
         _, needs = fixture("MASTER_FULL", gate)
         kwargs = {"event_name": "push", "ref": "refs/heads/master"}
         assert check_gate(gate, needs, **kwargs) == []
 
-        # Missing shard (11 shards instead of 12)
+        # Missing shard (15 shards instead of 16)
         missing = copy.deepcopy(needs)
-        missing["changes"]["outputs"]["unit_shards"] = json.dumps(list(range(11)))
+        missing["changes"]["outputs"]["unit_shards"] = json.dumps(list(range(15)))
         assert any("missing shard" in problem for problem in check_gate(gate, missing, **kwargs))
 
-        # Duplicate shard (same count 12, shard 0 repeated and shard 11 omitted)
+        # Duplicate shard (same count 16, shard 0 repeated and shard 15 omitted)
         dup = copy.deepcopy(needs)
-        dup["changes"]["outputs"]["unit_shards"] = json.dumps([0, *range(11)])
+        dup["changes"]["outputs"]["unit_shards"] = json.dumps([0, *range(15)])
         problems = check_gate(gate, dup, **kwargs)
         assert any("duplicate shard" in problem for problem in problems)
         assert any("missing shard" in problem for problem in problems)
 
-        # Extra shard (13 shards)
+        # Extra shard (17 shards)
         extra = copy.deepcopy(needs)
-        extra["changes"]["outputs"]["unit_shards"] = json.dumps(list(range(13)))
+        extra["changes"]["outputs"]["unit_shards"] = json.dumps(list(range(17)))
         assert any("unexpected shard" in problem for problem in check_gate(gate, extra, **kwargs))
 
         # Mismatched unit_total
         bad_total = copy.deepcopy(needs)
-        bad_total["changes"]["outputs"]["unit_total"] = json.dumps([11])
+        bad_total["changes"]["outputs"]["unit_total"] = json.dumps([15])
         assert any("unit_total" in problem for problem in check_gate(gate, bad_total, **kwargs))
 
         # Dropped Python 3.15 on master
@@ -467,8 +467,8 @@ def test_real_scope_cli_routes_docs_and_non_ios_pr_checks_from_the_same_git_diff
     assert routed["portfolio"] == "true" and routed["sensitive"] == str(bool(extras)).lower()
     assert routed["docs_only"] == str(docs).lower()
     assert {k for k, v in json.loads(routed["dispatch_jobs"]).items() if v == "run"} == expected_dispatch
-    assert json.loads(routed["unit_shards"]) == list(range(15))
-    assert json.loads(routed["unit_total"]) == [15]
+    assert json.loads(routed["unit_shards"]) == list(range(16))
+    assert json.loads(routed["unit_total"]) == [16]
     assert json.loads(routed["unit_python"]) == ["3.12"]
     assert "advisory_ios" not in routed
     assert "ios_fast_native" not in routed
@@ -976,9 +976,9 @@ def test_portfolio_aggregate_rejects_missing_cancelled_skipped_or_red(gate):
         verify(gate, {k: v for k, v in needs.items() if k != min(jobs)})
     if gate == 'fast-gate':
         for key, bad_value in (
-            ('unit_shards', json.dumps(list(range(14)))),
-            ('unit_shards', json.dumps([0, *range(14)])),
-            ('unit_total', json.dumps([14])),
+            ('unit_shards', json.dumps(list(range(15)))),
+            ('unit_shards', json.dumps([0, *range(15)])),
+            ('unit_total', json.dumps([15])),
             ('unit_python', json.dumps(['3.15'])),
         ):
             mutated = copy.deepcopy(needs)

@@ -991,6 +991,12 @@ def test_deferred_upgrade_activation_uses_candidate_python(monkeypatch, tmp_path
     candidate_python.parent.mkdir(parents=True)
     candidate.write_text("candidate\n", encoding="utf-8")
     candidate_python.write_text("python\n", encoding="utf-8")
+    base = tmp_path / '基础 Python' / 'python.exe'
+    base.parent.mkdir()
+    base.touch()
+    (candidate_python.parent.parent / 'pyvenv.cfg').write_text(f'home = {base.parent}\n', encoding='utf-8')
+    monkeypatch.setattr(upgrade.runtime_mod, 'sys', SimpleNamespace(platform='win32', executable='other'))
+    monkeypatch.setattr(upgrade.runtime_mod, 'isolated_subprocess_kwargs', lambda *, console: {'creationflags': 0x8000200} if not console else {})
     activation = AtomicActivation(launcher, candidate, tmp_path / "generation")
     calls = {}
 
@@ -1023,7 +1029,9 @@ def test_deferred_upgrade_activation_uses_candidate_python(monkeypatch, tmp_path
     assert "--parent-pid" in calls["command"]
     assert "--restart" in calls["command"]
     assert "--prepare-show-runtime" in calls["command"]
-    assert calls["kwargs"]["env"] == {"PATH": "clean"}
+    assert calls["kwargs"]["env"] == {"PATH": "clean", '__PYVENV_LAUNCHER__': str(candidate_python)}
+    assert calls['kwargs']['executable'] == str(base)
+    assert calls['kwargs']['creationflags'] == 0x8000200
     assert process.activation_log_path.parent == tmp_path / "logs"
     assert (candidate.parent.parent / ".avibe-installing").read_text() == "456"
 
@@ -1441,7 +1449,8 @@ def test_windows_activation_notices_label_powershell_for_each_failure(
     assert "doctor repair stable-launchers" in notice
 
 
-def test_do_upgrade_surfaces_deferred_activation_log(monkeypatch, tmp_path):
+@pytest.mark.parametrize('lookup_fails', [False, True])
+def test_do_upgrade_surfaces_deferred_activation_log(monkeypatch, tmp_path, lookup_fails):
     # The package under test is older than every release these tests offer, whatever version this
     # checkout carries: a stable release build stamps its real version before these run.
     monkeypatch.setattr("vibe.__version__", PACKAGE_UNDER_TEST)
@@ -1484,7 +1493,15 @@ def test_do_upgrade_surfaces_deferred_activation_log(monkeypatch, tmp_path):
         lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 0, stdout="done", stderr=""),
     )
 
+    if lookup_fails:
+        def fail_lookup(*args, **kwargs):
+            raise OSError('base Python unavailable')
+        monkeypatch.setattr(api, 'defer_upgrade_activation', fail_lookup)
     result = api.do_upgrade(auto_restart=False)
+    if lookup_fails:
+        assert result['ok'] is False
+        assert result['message'] == 'base Python unavailable'
+        return
 
     assert result["ok"] is True
     assert str(log_path) in result["output"]
