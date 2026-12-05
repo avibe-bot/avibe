@@ -99,7 +99,11 @@ def prepare_device_storage(*, previous=(), missing_main=False) -> DeviceStorageS
                 return
             reply = process.stdout.readline(32).strip()
             if reply == 'census':
-                clear = _drained(previous, deadline - .1)
+                # Draining is opportunistic. Reserve half the remaining budget
+                # for the worker to finish the move or classify and return the
+                # wait; a long-lived predecessor must not consume that time.
+                now = time.monotonic()
+                clear = _drained(previous, now + max(0., deadline - now) / 2)
                 if cancelled.is_set():
                     return
                 process.stdin.write('clear\n' if clear else 'wait\n')
