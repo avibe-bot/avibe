@@ -997,6 +997,58 @@ def _find_drill_shards(plan: dict) -> tuple[int, int]:
     return retry_shard, fail_shard
 
 
+# A failed first-pass method without a usable structured first-failure reason is never retried and
+# never accepted: the shard ends red with one named line from this closed alphabet. Nothing from the
+# xcresult, the log or the timing document reaches that line except these constants, identifiers that
+# fullmatch `_NAMED_ID_RE`, and clamped integers.
+FIRST_FAILURE_REASON_MISSING = 'missing'
+FIRST_FAILURE_REASON_EXTRACTION_FAILED = 'extraction_failed'
+FIRST_FAILURE_REASONS = frozenset({FIRST_FAILURE_REASON_MISSING, FIRST_FAILURE_REASON_EXTRACTION_FAILED})
+_NAMED_ID_RE = re.compile(r'[A-Za-z0-9_]{1,128}')
+NAMED_REFUSAL_MAX_METHODS = 5
+NAMED_REFUSAL_MAX_COUNT = 9999
+
+
+def _named_id(value: object) -> str:
+    return value if isinstance(value, str) and _NAMED_ID_RE.fullmatch(value) else 'unknown'
+
+
+class MissingFirstFailureReason(ValueError):
+    """A failed first-pass method has no structured first-failure reason: not retryable, fail closed."""
+
+    def __init__(self, target: str, reason: str, methods: list[tuple[str, int]]):
+        if reason not in FIRST_FAILURE_REASONS:
+            raise ValueError('unknown first-failure reason code')
+        self.target = target
+        self.reason = reason
+        self.methods = methods
+        super().__init__(self.named_line())
+
+    def named_line(self) -> str:
+        parts = []
+        for method, assertions in self.methods[:NAMED_REFUSAL_MAX_METHODS]:
+            _target, cls, name = (method.split('/') + ['', '', ''])[:3]
+            count = min(max(assertions, 0), NAMED_REFUSAL_MAX_COUNT) if type(assertions) is int else 0
+            parts.append(
+                f'first_failure_reason={self.reason} target={_named_id(self.target)} '
+                f'method={_named_id(cls)}.{_named_id(name)} failed_assertions={count}'
+            )
+        omitted = len(self.methods) - NAMED_REFUSAL_MAX_METHODS
+        if omitted > 0:
+            parts.append(f'omitted_methods={min(omitted, NAMED_REFUSAL_MAX_COUNT)}')
+        return '; '.join(parts)
+
+
+def _count_failed_assertions(log_lines: list[str], method: str) -> int:
+    """Count the log's attributed ``error:`` lines for one ``Target/Class/method`` (the XCTAssert family)."""
+    count = 0
+    for line in log_lines:
+        error_of = _ERROR_OF.search(line)
+        if error_of and f"{error_of['target']}/{error_of['cls']}/{error_of['method']}" == method:
+            count += 1
+    return count
+
+
 def _extract_first_pass_retry_plan(
     report: dict,
     log_path: Path,
@@ -1004,15 +1056,27 @@ def _extract_first_pass_retry_plan(
     target: str,
     assigned_methods: list[str],
 ) -> tuple[list[str], dict]:
-    """Validate pass-1 failure cleanliness and return ``(failed_methods, case_timings)``."""
+    """Validate pass-1 failure cleanliness and return ``(failed_methods, case_timings)``.
+
+    A failed method without a structured first-failure reason is not retryable: this raises
+    ``MissingFirstFailureReason`` naming it (no retry plan exists for the target, so nothing is retried).
+    """
     failed_methods = _extract_first_pass_failed_methods(report, target, assigned_methods)
     log_lines = log_path.read_text(encoding='utf-8', errors='replace').splitlines()
     validate_first_pass_log_clean_failure(log_lines, target, failed_methods)
     case_timings = parse_timing_payload(timing_doc, expected_target=target)
+    missing = []
     for method in failed_methods:
         timing = case_timings.get(method)
         if timing is None or not timing.first_failure_message.strip():
-            raise ValueError(f'{target}: missing structured xcresult first-failure reason for {method}')
+            missing.append((method, _count_failed_assertions(log_lines, method)))
+    if missing:
+        extraction_failed = isinstance(timing_doc, dict) and 'extraction_error' in timing_doc
+        raise MissingFirstFailureReason(
+            target,
+            FIRST_FAILURE_REASON_EXTRACTION_FAILED if extraction_failed else FIRST_FAILURE_REASON_MISSING,
+            missing,
+        )
     return failed_methods, case_timings
 
 
@@ -1141,7 +1205,17 @@ def collect(temp, index):
             executions[target] = entry
 
     transport.save(exported / 'receipt.json', {**binding(plan, index), 'executions': executions})
-    retry_records, _outcomes = verify_worker(plan, index, exported)
+    try:
+        retry_records, _outcomes = verify_worker(plan, index, exported)
+    except MissingFirstFailureReason as refusal:
+        # Evidence is already written and uploaded by the workflow (`if: always()`); end red with a
+        # named verdict instead of a traceback. Same fail-closed result as a red method: exit 1.
+        print(
+            f'::error title=iOS gate shard failed - no retry::Shard {index} attempt {current_attempt}: '
+            f'{refusal.named_line()}',
+            flush=True,
+        )
+        raise SystemExit(1) from None
     if output := os.environ.get('GITHUB_OUTPUT'):
         with open(output, 'a', encoding='utf-8') as stream:
             had_retry = 'true' if retry_records else 'false'
