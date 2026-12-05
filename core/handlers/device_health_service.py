@@ -251,13 +251,25 @@ def _live_read(ctx, operation, expected, *, status, open_source):
 
 def _paired_status(ctx, expected, opener):
     """Read only the remembered owner and the producer selected in this main snapshot."""
+    from vibe.device_storage_state import READY, DeviceStorageState, recheck_state
+    from vibe.internal_client import health_identity_sync
     from storage.device_health_selection import APPROVED_WAITING_FOR_PHONE, Selection, local_source, unavailable
+    # Sampling the controller may block on IPC. It is not a grant to read Health.
+    sampled = DeviceStorageState.from_health(health_identity_sync())
     with config_file_lock(), devices._preflight_read() as reg:
         _session(reg, ctx)
         scope = devices._scope(V2Config.load())
         _check_scope(expected, scope)
         owner = retire.observed_owner(reg, scope)
-        if owner is None or proof._retired(reg, owner.binding):
+        if proof._retired(reg, scope[1]):
+            raise unavailable()
+        if owner is None:
+            if (sampled == READY and recheck_state(sampled, reg) == READY
+                    and not sources.health_serving_pending(reg)
+                    and reg.exec_driver_sql('SELECT 1 FROM device_channel_links '
+                                            'WHERE instance_id=? AND binding=? AND pairing_epoch=? LIMIT 1',
+                                            scope).first() is None):
+                return {'read_allowed': False, 'sync_state': 'unknown', 'diagnostic': {'code': 'no_linked_device'}}
             raise unavailable()
         now = time.time()
         src = sources.current(reg, owner, now)  # includes retirement and observation fences

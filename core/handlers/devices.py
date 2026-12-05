@@ -112,6 +112,49 @@ def invocation():
     return device_schedule.invocation(open_source=open_paired_source)
 
 
+def require_ready_storage(ctx, command):
+    """Report known storage unavailability only after proving this caller may learn it.
+
+    This is not an operation grant. If a floor or scope is uncertain, let the
+    original command return its own refusal (including its own envelope).
+    """
+    from core.handlers import device_health_service as health, device_schedule as schedule
+    from vibe.binding_admission import reset_in_progress
+    from vibe.device_storage_state import DeviceStorageState, recheck_state
+    from vibe.internal_client import health_identity_sync
+
+    if command not in {'health', 'alarm', 'reminder', 'request'} or reset_in_progress():
+        return
+    sample = health_identity_sync()  # IPC must precede both locks.
+    if not isinstance(sample, dict) or sample.get('device_storage') not in ('ready', 'waiting', 'unusable'):
+        return
+    state = DeviceStorageState.from_health(sample)
+    try:
+        if command != 'health':
+            schedule._caller(ctx)
+        # A request's actual operation is private. Disclose nothing here to a
+        # caller eligible for just one of its two possible policies.
+        admission = health.admitted(ctx) if command in {'health', 'request'} else nullcontext()
+        with config_file_lock(), admission, _preflight_read() as reg:
+            if reset_in_progress():
+                return
+            if command != 'health':
+                schedule._session(reg, ctx.session_id, ctx.authority, edit=True)
+            if command in {'health', 'request'}:
+                health._session(reg, ctx)
+            instance, binding, _ = _scope(V2Config.load())
+            if registry.device_registry.binding_retired(reg, binding) or (
+                    ctx.authority.is_remote and ctx.authority.instance_id != instance):
+                return
+            state = recheck_state(state, reg)
+    except MobileError:
+        return  # Preserve the command's own authority, session and scope failures.
+    if state.state == 'unusable':
+        raise MobileError('device_storage_unusable', 503)
+    if state.state == 'waiting':
+        raise MobileError('device_storage_waiting', 503, details={'reason': 'quiet'} if state.quiet else None)
+
+
 def create_request(ctx, operation, args, *, device=None, wait=0):
     _enabled()
     from core.handlers import device_schedule

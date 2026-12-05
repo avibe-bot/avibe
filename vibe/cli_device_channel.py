@@ -772,6 +772,21 @@ ERROR_NEXT = {
         "Health was approved and the phone has not answered yet. Tell the user to open the Avibe App on the "
         "iPhone once. Do not retry in a loop."
     ),
+    # A status diagnostic, not an error: ready home with no observed owner and no linked phone yet.
+    "no_linked_device": (
+        "No iPhone is linked to this Avibe yet, so there is no Health status to check. Tell the user to install "
+        "the Avibe App, sign in, and open this instance in it; run this command again only after they say they have."
+    ),
+    "device_storage_waiting": (
+        "Restart Avibe once and the phone features come back. Tell the user this; do not restart Avibe yourself."
+    ),
+    "device_storage_waiting:quiet": (
+        "Restart Avibe once, then a phone can be linked. Tell the user this; do not restart Avibe yourself."
+    ),
+    "device_storage_unusable": (
+        "The device data on this Avibe can't be used. The user clears it in Settings > Devices, then links the "
+        "phone again."
+    ),
     "health_read_changed": (
         "Run the same read again. If the user is waiting, say that Health history is still arriving on "
         "this instance; nothing failed."
@@ -831,8 +846,10 @@ CAPABILITY_STATE_NEXT = {
 #: A device that `vibe device list` marks update_required: the same plain words as every "App too old" text.
 UPDATE_REQUIRED_NEXT = "{device} needs the newer Avibe App; tell the user to update it."
 
-#: A quiet home left unmoved at its start (vibe/device_quiet_home.py): the one way forward.
-RESTART_TO_LINK_NEXT = "Restart Avibe once, then you can link a phone."
+#: Agent-facing device-storage texts shared across every `vibe device` command (the Devices page keeps its own copy).
+DEVICE_STORAGE_WAITING_NEXT = ERROR_NEXT["device_storage_waiting"]
+RESTART_TO_LINK_NEXT = ERROR_NEXT["device_storage_waiting:quiet"]
+DEVICE_STORAGE_UNUSABLE_NEXT = ERROR_NEXT["device_storage_unusable"]
 
 NO_PHONE_NEXT = (
     "No iPhone is linked. To add one, the user installs the Avibe App, signs in, and opens this instance in it."
@@ -896,6 +913,7 @@ def next_for_error(capability: Capability | None, code: str, fields: dict) -> st
     template = (
         (reason and own.get(f"{code}:{reason}"))
         or own.get(code)
+        or (reason and ERROR_NEXT.get(f"{code}:{reason}"))
         or ERROR_NEXT.get(code)
         or GENERIC_ERROR_NEXT
     )
@@ -1110,6 +1128,10 @@ def execute(args, write: Callable[[dict], None]) -> int:
     try:
         service = _service()
         ctx = service.invocation()
+        if args.device_command != "list" and (
+            "require_ready_storage" in vars(service) or hasattr(type(service), "require_ready_storage")
+        ):
+            service.require_ready_storage(ctx, args.device_command)
         # Health commands pass the Health gate in dispatch_health_cli, before parsing; the service
         # itself leaves Health out of `list` and refuses Health requests for a refused caller.
         observer = args.device_command == "request"  # may run in a Session other than the request's own
@@ -1253,16 +1275,14 @@ def present_devices(body: dict) -> dict:
     shown = {key: value for key, value in body.items() if key not in {"restart_to_link", "device_storage"}}
     shown["devices"] = devices
     storage = body.get("device_storage")
-    storage_next = (
-        storage.get("next").strip()
-        if isinstance(storage, dict)
-        and storage.get("state") in {"waiting", "unusable"}
-        and isinstance(storage.get("next"), str)
-        and storage.get("next").strip()
-        else None
+    storage_state = storage.get("state") if isinstance(storage, dict) else None
+    storage_has_next = (
+        isinstance(storage, dict) and isinstance(storage.get("next"), str) and bool(storage.get("next").strip())
     )
-    if storage_next:
-        shown["next"] = storage_next
+    if storage_state == "unusable" and storage_has_next:
+        shown["next"] = DEVICE_STORAGE_UNUSABLE_NEXT
+    elif storage_state == "waiting" and storage_has_next:
+        shown["next"] = RESTART_TO_LINK_NEXT if storage.get("quiet") else DEVICE_STORAGE_WAITING_NEXT
     elif body.get("restart_to_link"):
         shown["next"] = RESTART_TO_LINK_NEXT
     elif not any(device.get("kind") == "iphone" for device in devices):
