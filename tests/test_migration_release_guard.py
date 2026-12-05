@@ -927,13 +927,7 @@ def test_no_tag_the_publisher_can_build_falls_outside_the_guard():
     ids=["reaches-head-over-rows", "a-table-it-could-not-seed", "a-schema-that-came-out-short"],
 )
 def test_a_release_the_property_could_not_cover_is_reported_as_a_failure(monkeypatch, gap, short, expected):
-    """Coverage the run did not reach is a violation, not a note printed beside them.
-
-    A note blocks nothing, so a guard that downgrades its own gaps into notes goes on
-    reporting success over the part of its subject it never touched. That is the same
-    failure as passing over a release that fell outside the window, and it is worse for
-    being visible: the run says both "passed" and "did not look", and only one is read.
-    """
+    """An incomplete populated upgrade for a tag in the support window must fail the guard."""
     monkeypatch.setattr(guard, "upgrade_window", lambda: (["v9.9.9"], []))
     monkeypatch.setattr(guard, "schema_gap_after_upgrade", lambda tag: (gap, short, {}))
 
