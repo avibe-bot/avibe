@@ -533,10 +533,11 @@ function DeviceDetail({ device, account, member, healthHistory, actions }: {
  * not in the App Store; there is no Android app, so an Android phone uses the web page from its
  * home screen; Avibe Desktop is downloaded from avibe.bot for Mac and Windows. One code at a time.
  */
-function AddDevice({ kind, host, account, inline = false, restart = false, actions }: {
-  kind: AddKind; host: string; account?: string; inline?: boolean; restart?: boolean; actions: DevicesPageActions;
+function AddDevice({ kind, host, account, inline = false, restart = false, computerOnly = false, actions }: {
+  kind: AddKind; host: string; account?: string; inline?: boolean; restart?: boolean; computerOnly?: boolean; actions: DevicesPageActions;
 }) {
   const { t } = useTranslation();
+  const effectiveKind: AddKind = computerOnly ? 'computer' : kind;
   const signIn = (withAccount: TranslationKey, plain: TranslationKey) => (account ? t(withAccount, { account }) : t(plain));
   const steps: Record<AddKind, string[]> = {
     iphone: [t('devices.add.iphoneScan'), signIn('devices.add.iphoneSignIn', 'devices.add.iphoneSignInPlain'), t('devices.add.appears')],
@@ -548,25 +549,27 @@ function AddDevice({ kind, host, account, inline = false, restart = false, actio
     android: t('devices.add.androidNote'),
     computer: t('devices.add.computerNote'),
   };
-  const code = kind === 'iphone' ? TESTFLIGHT_INVITE_URL : instanceUrl(host);
+  const code = effectiveKind === 'iphone' ? TESTFLIGHT_INVITE_URL : instanceUrl(host);
   const body = (
     <div className={inline ? 'px-5 pb-5 pt-1' : ''}>
-      <SegmentedRadio
-        ariaLabel={t('devices.add.which')}
-        className="w-fit max-w-full"
-        value={kind}
-        onChange={actions.onAddKindChange ?? noop}
-        options={[
-          { id: 'iphone', label: t('devices.add.iphone') },
-          { id: 'android', label: t('devices.add.android') },
-          { id: 'computer', label: t('devices.add.computer') },
-        ]}
-      />
+      {!computerOnly && (
+        <SegmentedRadio
+          ariaLabel={t('devices.add.which')}
+          className="w-fit max-w-full"
+          value={effectiveKind}
+          onChange={actions.onAddKindChange ?? noop}
+          options={[
+            { id: 'iphone', label: t('devices.add.iphone') },
+            { id: 'android', label: t('devices.add.android') },
+            { id: 'computer', label: t('devices.add.computer') },
+          ]}
+        />
+      )}
       {/* ui/design: settings/devices/empty-restart. A precondition, so first, above the code: only a quiet home left
           unmoved at its start. */}
-      {restart && kind === 'iphone' && <p className="mt-4 text-[13px] font-medium leading-relaxed text-foreground">{t('errors.restart_to_link_phone')}</p>}
-      <div className="mt-4 flex flex-col gap-5 md:flex-row md:items-start">
-        {kind === 'computer' ? (
+      {restart && effectiveKind === 'iphone' && <p className="mt-4 text-[13px] font-medium leading-relaxed text-foreground">{t('errors.restart_to_link_phone')}</p>}
+      <div className={`${computerOnly ? 'mt-2' : 'mt-4'} flex flex-col gap-5 md:flex-row md:items-start`}>
+        {effectiveKind === 'computer' ? (
           <div className="flex shrink-0 flex-col gap-2 md:w-[132px]">
             <Button variant="secondary" size="sm" onClick={actions.onOpenDownloads}><Download />{t('devices.add.downloads')}</Button>
             <span className="text-center font-mono text-[10px] text-muted">{t('devices.add.downloadsFrom')}</span>
@@ -586,9 +589,9 @@ function AddDevice({ kind, host, account, inline = false, restart = false, actio
         )}
         <div className="min-w-0 flex-1">
           <ol className="flex list-decimal flex-col gap-1.5 pl-4 text-[13px] leading-relaxed text-foreground">
-            {steps[kind].map((step) => <li key={step}>{step}</li>)}
+            {steps[effectiveKind].map((step) => <li key={step}>{step}</li>)}
           </ol>
-          <p className="mt-2.5 text-[11px] leading-relaxed text-muted"><KeptTail text={note[kind]} /></p>
+          <p className="mt-2.5 text-[11px] leading-relaxed text-muted"><KeptTail text={note[effectiveKind]} /></p>
         </div>
       </div>
     </div>
@@ -713,6 +716,14 @@ export function DevicesPageView({
   const allowHealthClear = deviceClearAction === 'health';
   const allowStorageClear = deviceClearAction === 'storage';
   const visibleHealthHistory = allowHealthClear ? healthHistory : undefined;
+  // While device storage is not ready (`waiting` or `unusable`, including `reset_pending`), phones
+  // cannot link, so Add a device offers only Another computer (browser sign-in is unaffected).
+  const computerOnlyAdd = deviceStorage?.state === 'waiting' || deviceStorage?.state === 'unusable';
+  // A confirmation never outlives the action the instance currently offers.
+  const activeConfirm = (confirm === 'storage-clear' && !allowStorageClear)
+    || (confirm === 'health-clear' && !allowHealthClear)
+    ? undefined
+    : confirm;
   const confirmProps = { busy, onConfirm: actions.onConfirm, onCancel: actions.onCancelConfirm };
   let bulkRow: ReactNode = null;
   if (bulk === 'other_sessions' && signedIn.length > 1) {
@@ -857,7 +868,7 @@ export function DevicesPageView({
         {on && onlyHost && (
           <div className={mine.length > 0 ? 'border-t border-border' : undefined}>
             <div className="px-5 pb-2 pt-4 text-[13px] font-semibold text-foreground">{t('devices.list.add')}</div>
-            <AddDevice inline kind={add ?? 'iphone'} host={reach.host} account={account} restart={deviceChannelRestart} actions={actions} />
+            <AddDevice inline kind={computerOnlyAdd ? 'computer' : (add ?? 'iphone')} computerOnly={computerOnlyAdd} host={reach.host} account={account} restart={deviceChannelRestart} actions={actions} />
           </div>
         )}
         {/* Who else can get in, where the card asks about devices nobody recognises. Plain: the
@@ -929,24 +940,24 @@ export function DevicesPageView({
         </SettingsPanel>
       )}
 
-      {add && on && !onlyHost && <AddDevice kind={add} host={reach.host} account={account} restart={deviceChannelRestart} actions={actions} />}
-      {opened && !confirm && <DeviceDetail device={opened} account={account} member={!owner} healthHistory={visibleHealthHistory} actions={actions} />}
-      {(opened && confirm === 'health-off' || unlinkedOpen) && (
+      {add && on && !onlyHost && <AddDevice kind={computerOnlyAdd ? 'computer' : add} computerOnly={computerOnlyAdd} host={reach.host} account={account} restart={deviceChannelRestart} actions={actions} />}
+      {opened && !activeConfirm && <DeviceDetail device={opened} account={account} member={!owner} healthHistory={visibleHealthHistory} actions={actions} />}
+      {(opened && activeConfirm === 'health-off' || unlinkedOpen) && (
         <Confirm title={t('devices.confirm.healthOffTitle')} body={t('devices.confirm.healthOffBody')} action={t('devices.confirm.healthOffAction')} {...confirmProps} />
       )}
-      {confirm === 'health-clear' && (
+      {activeConfirm === 'health-clear' && allowHealthClear && (
         <Confirm title={t('devices.confirm.healthClearTitle')} body={t('devices.confirm.healthClearBody')} action={t('devices.confirm.healthClearAction')} {...confirmProps} />
       )}
-      {confirm === 'storage-clear' && (
+      {activeConfirm === 'storage-clear' && allowStorageClear && (
         <Confirm title={t('devices.confirm.storageClearTitle')} body={t('devices.confirm.storageClearBody')} action={t('devices.confirm.storageClearAction')} {...confirmProps} />
       )}
-      {confirm === 'turn-off' && (
+      {activeConfirm === 'turn-off' && (
         <Confirm title={t('devices.confirm.turnOffTitle')} body={turnOffBody} action={t('devices.confirm.turnOffAction')} {...confirmProps} />
       )}
-      {confirm === 'this-computer-only' && (
+      {activeConfirm === 'this-computer-only' && (
         <Confirm title={t('devices.networkOpen.confirmTitle')} body={t('devices.networkOpen.confirmBody')} action={t('devices.networkOpen.action')} {...confirmProps} />
       )}
-      {confirm === 'remove-others' && (
+      {activeConfirm === 'remove-others' && (
         <Confirm
           title={t('devices.confirm.removeOthersTitle')}
           body={account
@@ -956,7 +967,7 @@ export function DevicesPageView({
           {...confirmProps}
         />
       )}
-      {confirm === 'remove-all-remote' && (
+      {activeConfirm === 'remove-all-remote' && (
         <Confirm
           title={t('devices.confirm.removeAllRemoteTitle')}
           body={t('devices.confirm.removeAllRemoteBody')}

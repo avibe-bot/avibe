@@ -507,10 +507,15 @@ const designFrames = frames([
       fixtures: fixtures(lang === 'en' ? { copy: copyFor(en) } : {}),
     };
     const hostOnly = [macbook({ self: true, name: lang === 'en' ? "Max's MacBook Pro" : 'Max 的 MacBook Pro' })];
+    const hostWithPhone = [...hostOnly, iphone()];
     const readySnap = devicesFromWire(deviceStorageAnswers.ready.devices_page[lang]);
     const waitingSnap = devicesFromWire(deviceStorageAnswers.waiting.devices_page[lang]);
     const unusableSnap = devicesFromWire(deviceStorageAnswers.unusable.devices_page[lang]);
     const resetSnap = devicesFromWire(deviceStorageAnswers.reset_pending.devices_page[lang]);
+    const lightOnly = {
+      themes: ['light'] as ('light' | 'dark')[],
+      fixtures: fixtures(lang === 'en' ? { copy: copyFor(en) } : {}),
+    };
     return [
       frame(
         `storage-ready-phone${suffix}`,
@@ -522,22 +527,36 @@ const designFrames = frames([
       frame(
         `storage-waiting-phone${suffix}`,
         `设备数据等待重启恢复 · 手机宽度 · ${lang}`,
-        { width: 390, height: 1080 },
+        { width: 390, height: 980 },
         { reach: on, devices: hostOnly, deviceStorage: waitingSnap.deviceStorage, deviceClearAction: waitingSnap.deviceClearAction },
         extra,
       ),
       frame(
         `storage-unusable-phone${suffix}`,
         `设备数据不可用（带清空操作） · 手机宽度 · ${lang}`,
-        { width: 390, height: 1140 },
+        { width: 390, height: 1040 },
         { reach: on, devices: hostOnly, deviceStorage: unusableSnap.deviceStorage, deviceClearAction: unusableSnap.deviceClearAction },
         extra,
       ),
       frame(
+        `storage-unusable-linked-phone${suffix}`,
+        `设备数据不可用（仍列有已连接手机） · 手机宽度 · ${lang}`,
+        { width: 390, height: 840 },
+        { reach: on, devices: hostWithPhone, deviceStorage: unusableSnap.deviceStorage, deviceClearAction: unusableSnap.deviceClearAction },
+        lightOnly,
+      ),
+      frame(
+        `storage-clear-failed-phone${suffix}`,
+        `清空设备数据失败提示 · 手机宽度 · ${lang}`,
+        { width: 390, height: 1180 },
+        { reach: on, devices: hostOnly, problem: 'storageClearFailed', deviceStorage: unusableSnap.deviceStorage, deviceClearAction: unusableSnap.deviceClearAction },
+        lightOnly,
+      ),
+      frame(
         `storage-reset-pending-phone${suffix}`,
-        `解除绑定进行中（无清空操作） · 手机宽度 · ${lang}`,
-        { width: 390, height: 1020 },
-        { reach: on, devices: hostOnly, unbind: { state: 'unbinding' }, deviceStorage: resetSnap.deviceStorage, deviceClearAction: resetSnap.deviceClearAction },
+        `重置待完成（仅按契约返回，无清空操作） · 手机宽度 · ${lang}`,
+        { width: 390, height: 900 },
+        { reach: on, devices: hostOnly, deviceStorage: resetSnap.deviceStorage, deviceClearAction: resetSnap.deviceClearAction },
         extra,
       ),
       frame(
@@ -557,28 +576,28 @@ const designFrames = frames([
       frame(
         `storage-waiting${suffix}`,
         `设备数据等待重启恢复 · 桌面 · ${lang}`,
-        at(860),
+        at(740),
         { reach: on, devices: hostOnly, deviceStorage: waitingSnap.deviceStorage, deviceClearAction: waitingSnap.deviceClearAction },
         extra,
       ),
       frame(
         `storage-unusable${suffix}`,
         `设备数据不可用（带清空操作） · 桌面 · ${lang}`,
-        at(860),
+        at(760),
         { reach: on, devices: hostOnly, deviceStorage: unusableSnap.deviceStorage, deviceClearAction: unusableSnap.deviceClearAction },
         extra,
       ),
       frame(
         `storage-reset-pending${suffix}`,
-        `解除绑定进行中（无清空操作） · 桌面 · ${lang}`,
-        at(820),
-        { reach: on, devices: hostOnly, unbind: { state: 'unbinding' }, deviceStorage: resetSnap.deviceStorage, deviceClearAction: resetSnap.deviceClearAction },
+        `重置待完成（仅按契约返回，无清空操作） · 桌面 · ${lang}`,
+        at(700),
+        { reach: on, devices: hostOnly, deviceStorage: resetSnap.deviceStorage, deviceClearAction: resetSnap.deviceClearAction },
         extra,
       ),
       frame(
         `storage-clear-confirm${suffix}`,
         `清空设备数据 · 确认弹窗 · 桌面 · ${lang}`,
-        at(860),
+        at(780),
         { reach: on, devices: hostOnly, deviceStorage: unusableSnap.deviceStorage, deviceClearAction: unusableSnap.deviceClearAction, confirm: 'storage-clear' },
         extra,
       ),

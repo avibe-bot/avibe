@@ -108,4 +108,15 @@ describe('devicesApi', () => {
     fetched.mockResolvedValue(answer(503, { error: 'private_storage_unavailable' }));
     await expect(devicesApi.clearStorage()).rejects.toMatchObject({ status: 503, code: 'private_storage_unavailable' });
   });
+
+  it('sends Accept-Language when fetching /api/devices with a selected UI language', async () => {
+    fetched.mockResolvedValue(answer(200, { mine: [], others: [], unattributed: [] }));
+    await devicesApi.devices('zh');
+    expect(fetched.mock.calls[0][0]).toBe('/api/devices');
+    expect(fetched.mock.calls[0][1].headers).toEqual({ 'Accept-Language': 'zh' });
+
+    await devicesApi.devices();
+    expect(fetched.mock.calls[1][0]).toBe('/api/devices');
+    expect(fetched.mock.calls[1][1].headers).toBeUndefined();
+  });
 });

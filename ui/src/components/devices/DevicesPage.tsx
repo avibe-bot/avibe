@@ -117,17 +117,25 @@ export function DevicesPage() {
 
   const go = useCallback((to: string, replace = false) => navigate(to, { state: location.state, replace }), [location.state, navigate]);
 
+  const language = i18n.resolvedLanguage || i18n.language;
+
   /** Reads the page again. Says whether remote access's state could be read, and what it was. */
   const load = useCallback(async (): Promise<{ readable: boolean; status: RemoteAccessStatus | null }> => {
     const mine = ++readCount.current;
     const current = () => alive.current && mine === readCount.current;
-    const [devices, remote] = await Promise.allSettled([api.devices(), reads ? api.status() : Promise.resolve(null)]);
+    const [devices, remote] = await Promise.allSettled([api.devices(language), reads ? api.status() : Promise.resolve(null)]);
     const read = remote.status === 'fulfilled' && remote.value && typeof remote.value.paired === 'boolean' ? remote.value : null;
     const result = { readable: read !== null, status: read };
     if (!current()) return result;
     if (devices.status === 'fulfilled') {
       setSnapshot(devices.value);
       setListRead('known');
+      // Drop any open Clear confirmation whose action the instance no longer offers.
+      setConfirm((current) => {
+        if (current === 'storage-clear' && devices.value.deviceClearAction !== 'storage') return undefined;
+        if (current === 'health-clear' && devices.value.deviceClearAction !== 'health') return undefined;
+        return current;
+      });
     } else {
       // A list that could not be read is not an empty list; one read before stays as it was.
       setListRead((current) => (current === 'known' ? current : 'unknown'));
@@ -161,7 +169,7 @@ export function DevicesPage() {
       setUnrecognizedChange(address.value?.unrecognizedChange ? { hostname: address.value.unrecognizedChange.hostname } : undefined);
     }
     return result;
-  }, [owner, reads, t]);
+  }, [language, owner, reads, t]);
 
   const onEnd = useCallback((end: ClaimEnd) => {
     if (end.state === 'bound' || end.code === 'already_bound') {
@@ -444,6 +452,10 @@ export function DevicesPage() {
       return void act(async () => { await api.revokeHealth(opened.id); });
     }
     if (confirm === 'health-clear') {
+      if (snapshot.deviceClearAction !== 'health') {
+        setConfirm(undefined);
+        return undefined;
+      }
       return void act(async () => {
         await api.clearHealth();
         setSnapshot((current) => ({
@@ -459,18 +471,24 @@ export function DevicesPage() {
       });
     }
     if (confirm === 'storage-clear') {
+      if (snapshot.deviceClearAction !== 'storage') {
+        setConfirm(undefined);
+        return undefined;
+      }
       return void (async () => {
         setBusy(true);
         setProblem(undefined);
         try {
           await api.clearStorage();
           // After a successful whole-device Clear the backend transitions to `waiting` with
-          // `device_clear_action: null` until the next start; drop the Clear action immediately
-          // and let `load()` populate the server's updated `device_storage` state.
+          // `device_clear_action: null` until the next start; drop both the Clear action and the
+          // stale `unusable` storage notice immediately so no "Clear it" prompt lingers while
+          // `load()` fetches the real server state (or if that read fails).
           setSnapshot((current) => ({
             ...current,
             healthHistory: false,
             unlinkedHealth: [],
+            deviceStorage: undefined,
             deviceClearAction: null,
             devices: current.devices.map((each) => ({
               ...each,
@@ -614,7 +632,7 @@ export function DevicesPage() {
       onShowActivity={() => go(DEVICES_ACTIVITY_PATH)}
       moreActivity={nextCursor ? (loadingOlder ? 'loading' : 'available') : undefined}
       onMoreActivity={() => { void loadOlder(); }}
-      onAddDevice={() => setAdd('iphone')}
+      onAddDevice={() => setAdd(snapshot.deviceStorage?.state === 'waiting' || snapshot.deviceStorage?.state === 'unusable' ? 'computer' : 'iphone')}
       onAddKindChange={setAdd}
       onCloseAdd={() => setAdd(undefined)}
       onOpenDownloads={() => openLinkInNewContext(AVIBE_DOWNLOAD_URL, 'noopener,noreferrer')}

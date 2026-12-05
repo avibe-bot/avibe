@@ -8565,7 +8565,7 @@
       "healthClearBody": "这台 Avibe 上的健康数据会全部删除，所有手机也会断开健康连接。删除后不能恢复。",
       "healthClearAction": "清空",
       "storageClearTitle": "清空设备数据？",
-      "storageClearBody": "这个 Avibe 上的所有设备数据都会删除，已连接的手机也会断开，需要重新连接。删除后不能恢复。",
+      "storageClearBody": "会删除这个 Avibe 上的手机连接、健康数据、闹钟和提醒。登录和通知不受影响。删除后不能恢复。",
       "storageClearAction": "清空",
       "removeOthersTitle": "退出其他所有设备？",
       "removeOthersBody": "除了这台设备，其他 {{count}} 台都会退出 {{account}}。",
@@ -8842,7 +8842,7 @@
     "problem": {
       "functionNeedsDevice": "要先在那台设备上打开这一项。",
       "failed": "没有完成，请再试一次。",
-      "storageClearFailed": "设备数据没有清空，原有内容未作改动。请稍后再试。",
+      "storageClearFailed": "没能清空设备数据。请稍后再试。",
       "gone": "这台设备已经不在列表里了。",
       "lost": "没有收到结果，不确定有没有完成。下面是重新读取到的状态。",
       "offFromAfar": "没有收到回答，这正是关闭成功时的样子：远程访问一关，这台设备就收不到回答了。要再用，回到运行 Avibe 的电脑上重新开启。",

@@ -8565,7 +8565,7 @@
       "healthClearBody": "All Health data on this Avibe is deleted and Health is disconnected on every phone. This cannot be undone.",
       "healthClearAction": "Clear",
       "storageClearTitle": "Clear device data?",
-      "storageClearBody": "All device data on this Avibe will be deleted and linked phones will be disconnected. You will need to link them again. This cannot be undone.",
+      "storageClearBody": "This deletes your phone links, Health data, alarms and reminders on this Avibe. Sign-ins and notifications are not affected. This cannot be undone.",
       "storageClearAction": "Clear",
       "removeOthersTitle": "Sign out all other devices?",
       "removeOthersBody": "Every device but this one, {{count}} in all, is signed out of {{account}}.",
@@ -8842,7 +8842,7 @@
     "problem": {
       "functionNeedsDevice": "Turn this on on that device first.",
       "failed": "That did not go through. Try again.",
-      "storageClearFailed": "Device data wasn't cleared; nothing was changed. Try again later.",
+      "storageClearFailed": "Couldn't clear the device data. Try again in a moment.",
       "gone": "That device is no longer in the list.",
       "lost": "No answer came back, so it is not known whether it went through. What is shown below was read again.",
       "offFromAfar": "No answer came back, which is what turning it off looks like from here: once remote access is off, this device cannot be answered. To use it again, turn it back on at the computer running Avibe.",
