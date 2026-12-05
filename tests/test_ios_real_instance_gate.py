@@ -614,3 +614,123 @@ def test_cold_relaunch_waits_and_happens_at_most_once_without_resetting_state():
     assert "return" in relaunch[: relaunch.index(".terminate()")]
     between = relaunch[relaunch.index(".terminate()") : relaunch.index(".activate()")]
     assert not re.search(r"^\s*(while|for|repeat)\b", between, re.M)
+
+
+SEED_RETRY_LINE = re.compile(r"^\[real-gate\] seed retry=(timeout|crash)$")
+SEED_ATTEMPTS_LINE = re.compile(r"^\[real-gate\] seed attempts=(1|2)$")
+CRASH_STEP_NAME = "Print the Health seed helper crash report summary"
+CRASH_LINE_CHARSET = re.compile(r"^\[crash-report\] [A-Za-z0-9_.:+<>$ -]{1,160}$")
+
+
+def test_seed_retry_log_lines_are_closed_alphabet():
+    text = GATE_TEST.read_text(encoding="utf-8")
+    retry = _printed_lines(text, "[real-gate] seed retry=")
+    assert sorted(retry) == ["[real-gate] seed retry=crash", "[real-gate] seed retry=timeout"]
+    assert all(SEED_RETRY_LINE.match(line) for line in retry)
+    attempts = _printed_lines(text, "[real-gate] seed attempts=")
+    assert sorted(attempts) == ["[real-gate] seed attempts=1", "[real-gate] seed attempts=2"]
+    assert all(SEED_ATTEMPTS_LINE.match(line) for line in attempts)
+    # No interpolation and no other spelling of either line.
+    assert len(re.findall(r"\[real-gate\] seed retry=", text)) == 2
+    assert len(re.findall(r"\[real-gate\] seed attempts=", text)) == 2
+
+
+def test_seed_retry_matches_only_the_two_closed_failures_and_is_bounded_to_one():
+    text = GATE_TEST.read_text(encoding="utf-8")
+    # The HealthKit error is matched whole (domain, code and text), never a broader substring.
+    assert r'"Domain=com.apple.healthkit Code=100 \"Authorization session timed out\""' in text
+
+    # The expected-failure wrapper is non-strict and its matcher names the helper's bundle id and "crashed".
+    assert ".isStrict = false" in text
+    assert re.search(r'compactDescription\.contains\(\w+\)\s*&&\s*\w+\.compactDescription\.contains\("crashed"\)', text)
+    # Our own failures are decided outside the wrapped attempt: the attempt body holds no XCTFail/XCTAssert.
+    start = text.index('XCTExpectFailure("health seed first attempt"')
+    block = text[start : text.index("}", start)]
+    assert "XCTFail" not in block and "XCTAssert" not in block
+    attempt = text[text.index("func attemptHealthSeed") : text.index("// MARK: - Stage 2")]
+    assert "XCTFail" not in attempt and "XCTAssert" not in attempt
+
+    # One retry as far as a literal shows it: `attempts = 2` is set once and nothing sets it higher.
+    assert len(re.findall(r"\battempts = 2\b", text)) == 1
+    assert not re.search(r"\battempts\s*(\+=|=\s*[3-9])", text)
+    assert len(re.findall(r"TimeInterval:\s*3\)", text)) >= 1
+
+
+def _crash_step_script() -> str:
+    _, wf = _load_workflow()
+    steps = wf["jobs"]["gate"]["steps"]
+    index = next(i for i, step in enumerate(steps) if step.get("name") == CRASH_STEP_NAME)
+    run = steps[index]["run"]
+    # After the test step and before the artifact upload; it always runs, uploads nothing, holds no secret.
+    names = [step.get("name") for step in steps]
+    assert names.index("Run RealInstanceGateUITests") < index < names.index("Upload non-sensitive gate evidence")
+    assert "always()" in steps[index]["if"] and "cancelled()" in steps[index]["if"]
+    assert "secrets." not in yaml.safe_dump(steps[index])
+    assert not any(name in yaml.safe_dump(steps[index]) for name in SECRET_NAMES)
+    assert "upload-artifact" not in yaml.safe_dump(steps[index]) and "uses" not in steps[index]
+    body = run.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+    # The charset and the cut are the public contract of what reaches the log.
+    assert 'UNSAFE = re.compile(r"[^A-Za-z0-9_.:+<>$ -]")' in body
+    assert "[:160]" in body
+    return body
+
+
+def _run_crash_step(tmp_path, report_text: str | None):
+    body = _crash_step_script()
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    if report_text is not None:
+        (reports / "AvibeHealthSeedHelper-2026-12-05-120000.ips").write_text(report_text, encoding="utf-8")
+    env = {"CRASH_REPORT_DIR": str(reports), "GATE_SECONDS": "300", "PATH": "/usr/bin:/bin"}
+    done = subprocess.run([sys.executable, "-c", body], env=env, capture_output=True, text=True, check=True)
+    return done.stdout.splitlines()
+
+
+def test_crash_report_step_prints_only_the_closed_charset(tmp_path):
+    import json
+
+    header = {"app_name": "AvibeHealthSeedHelper", "slice_uuid": "11111111-2222-3333-4444-555555555555"}
+    body = {
+        "procName": "AvibeHealthSeedHelper",
+        "procPath": "/Users/runner/secret-name/Library/Developer/CoreSimulator/AvibeHealthSeedHelper",
+        "userID": 501,
+        "exception": {"type": "EXC_BAD_ACCESS", "signal": "SIGSEGV", "codes": "0x0000000000000001, 0x0000000000000000"},
+        "termination": {"namespace": "SIGNAL", "indicator": "Segmentation fault: 11", "reasons": ["/Users/runner/x"]},
+        "faultingThread": 1,
+        "usedImages": [
+            {"name": "AvibeHealthSeedHelper", "path": "/Users/runner/secret-name/App"},
+            {"name": "HealthKit", "path": "/System/Library/HealthKit"},
+        ],
+        "threads": [
+            {"frames": []},
+            {
+                "triggered": True,
+                "frames": [
+                    {"imageIndex": i % 2, "symbol": f"-[HKHealthStore frame{i}:] /Users/runner/secret-name/x.swift", "imageOffset": 4096}
+                    for i in range(20)
+                ],
+            },
+        ],
+    }
+    lines = _run_crash_step(tmp_path, json.dumps(header) + "\n" + json.dumps(body))
+    assert lines and all(CRASH_LINE_CHARSET.match(line) for line in lines), lines
+    frames = [line for line in lines if line.startswith("[crash-report] frame ")]
+    assert len(frames) == 12
+    joined = "\n".join(lines)
+    for forbidden in ("/", "secret-name", "runner", "4096", "501", "[", "]", ","):
+        assert forbidden not in joined.replace("[crash-report]", ""), forbidden
+    assert "EXC_BAD_ACCESS" in joined and "SIGSEGV" in joined
+
+
+def test_crash_report_step_says_none_or_unreadable_without_raw_text(tmp_path):
+    assert _run_crash_step(_mk(tmp_path, "a"), None) == ["[crash-report] none"]
+    lines = _run_crash_step(_mk(tmp_path, "b"), "not json at all /Users/runner/secret")
+    assert lines == ["[crash-report] unreadable"]
+    other = '{"x":1}\n{"procName": "SomethingElse"}'
+    assert _run_crash_step(_mk(tmp_path, "c"), other) == ["[crash-report] other process"]
+
+
+def _mk(tmp_path, name):
+    path = tmp_path / name
+    path.mkdir()
+    return path

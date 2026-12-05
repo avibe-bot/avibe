@@ -42,7 +42,7 @@ final class RealInstanceGateUITests: RealGateUITestCase {
 
         // Stage 1: Seed deterministic Health day (4321 steps, 420 min sleep for yesterday).
         let seedResult = XCTContext.runActivity(named: "01-health-seed") { _ in
-            runHealthSeedStage(deadline: globalDeadline)
+            runHealthSeedStage(deadline: globalDeadline, allowRetry: true)
         }
         summary["healthSeed"] = seedResult
 
@@ -222,18 +222,99 @@ class RealGateUITestCase: XCTestCase {
 
     // MARK: - Stage 1: Seed Health Day
 
-    func runHealthSeedStage(deadline: Date) -> [String: Any] {
+    /// What one seed attempt did. The attempt never calls `XCTFail`: the stage decides outside the
+    /// attempt, so an `XCTExpectFailure` around the attempt can only ever see the helper crash.
+    struct HealthSeedAttempt {
+        var result: [String: Any]
+        var failure: String?
+        /// `timeout` or `crash` when the failure is one of the two retryable host flakes, else nil.
+        var retryReason: String?
+    }
+
+    /// HealthKit's own text for an authorization session that ran out (`Code=100`); matched whole,
+    /// nothing broader retries.
+    static let seedAuthorizationTimeoutError =
+        "Domain=com.apple.healthkit Code=100 \"Authorization session timed out\""
+
+    /// Runs Stage 1. With `allowRetry` (the real gate) the attempt runs at most twice: a second
+    /// attempt follows only a first attempt that ended with the HealthKit authorization timeout or a
+    /// helper crash. The first attempt alone is wrapped in `XCTExpectFailure` (non-strict, matching
+    /// only an issue that names the helper's bundle id and "crashed"); the second runs unwrapped, so
+    /// a second flake, or any other failure, fails the gate as before.
+    func runHealthSeedStage(deadline: Date, allowRetry: Bool = false) -> [String: Any] {
+        var attempts = 1
+        var attempt: HealthSeedAttempt
+        if allowRetry {
+            let options = XCTExpectedFailure.Options()
+            options.isStrict = false
+            let helperID = seedHelperBundleID
+            options.issueMatcher = { issue in
+                issue.compactDescription.contains(helperID) && issue.compactDescription.contains("crashed")
+            }
+            // An expected failure may still stop a test that does not continue after failures.
+            let continuing = continueAfterFailure
+            continueAfterFailure = true
+            attempt = XCTExpectFailure("health seed first attempt", options: options) {
+                attemptHealthSeed(deadline: deadline)
+            }
+            continueAfterFailure = continuing
+        } else {
+            attempt = attemptHealthSeed(deadline: deadline)
+        }
+
+        if allowRetry, attempt.failure != nil, let reason = attempt.retryReason {
+            if reason == "timeout" {
+                print("[real-gate] seed retry=timeout")
+            } else {
+                print("[real-gate] seed retry=crash")
+            }
+            Thread.sleep(forTimeInterval: 3)
+            attempts = 2
+            attempt = attemptHealthSeed(deadline: deadline)
+        }
+        if allowRetry {
+            if attempts == 2 {
+                print("[real-gate] seed attempts=2")
+            } else {
+                print("[real-gate] seed attempts=1")
+            }
+        }
+
+        if let failure = attempt.failure {
+            XCTFail(failure)
+        }
+        return attempt.result
+    }
+
+    func attemptHealthSeed(deadline: Date) -> HealthSeedAttempt {
         let stageStart = Date()
         let helper = XCUIApplication(bundleIdentifier: seedHelperBundleID)
         helper.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         helper.launch()
+        // Nothing may be left running before a second attempt; a crashed helper is already gone.
         defer { helper.terminate() }
+
+        // The helper never exits by itself, so "not running" before it reports `done` is a crash.
+        func crashed() -> Bool { helper.state == .notRunning }
+        func crashedAttempt(_ failure: String, _ extra: [String: Any]) -> HealthSeedAttempt {
+            // Give the runner a moment to report the crash while this attempt is still wrapped.
+            Thread.sleep(forTimeInterval: 3)
+            var result: [String: Any] = ["ok": false, "elapsedSeconds": roundElapsed(since: stageStart)]
+            result.merge(extra) { _, new in new }
+            return HealthSeedAttempt(result: result, failure: failure, retryReason: "crash")
+        }
 
         let button = helper.buttons["seed-authorize-and-write"]
         guard button.waitForExistence(timeout: 20) else {
+            if crashed() {
+                return crashedAttempt("Stage 1 (health-seed): AvibeHealthSeedHelper crashed before its button appeared", [:])
+            }
             attachScreenshot(named: "01-health-seed-missing-button")
-            XCTFail("Stage 1 (health-seed): AvibeHealthSeedHelper button 'seed-authorize-and-write' did not appear")
-            return ["ok": false, "elapsedSeconds": roundElapsed(since: stageStart)]
+            return HealthSeedAttempt(
+                result: ["ok": false, "elapsedSeconds": roundElapsed(since: stageStart)],
+                failure: "Stage 1 (health-seed): AvibeHealthSeedHelper button 'seed-authorize-and-write' did not appear",
+                retryReason: nil
+            )
         }
         button.tap()
 
@@ -243,39 +324,57 @@ class RealGateUITestCase: XCTestCase {
             labelPrefix: "01-health-seed-sheet",
             captureTreeText: false,
             isDone: {
+                if helper.state == .notRunning { return true }
                 guard let status = self.readStatusJSON(from: statusNode) else { return false }
                 return (status["done"] as? Bool) == true
             },
             timeout: sheetTimeout
         )
 
+        if crashed() {
+            return crashedAttempt(
+                "Stage 1 (health-seed): AvibeHealthSeedHelper crashed before completing sample write",
+                ["sheetDrive": driveReport]
+            )
+        }
         attachScreenshot(named: "01-health-seed-result")
         guard let status = readStatusJSON(from: statusNode),
               (status["done"] as? Bool) == true else {
-            XCTFail("Stage 1 (health-seed): AvibeHealthSeedHelper timed out before completing sample write")
-            return ["ok": false, "sheetDrive": driveReport, "elapsedSeconds": roundElapsed(since: stageStart)]
+            return HealthSeedAttempt(
+                result: ["ok": false, "sheetDrive": driveReport, "elapsedSeconds": roundElapsed(since: stageStart)],
+                failure: "Stage 1 (health-seed): AvibeHealthSeedHelper timed out before completing sample write",
+                retryReason: nil
+            )
         }
         guard (status["ok"] as? Bool) == true else {
             let err = status["error"] as? String ?? "unknown error"
-            XCTFail("Stage 1 (health-seed): AvibeHealthSeedHelper failed: \(err)")
-            return ["ok": false, "status": status, "sheetDrive": driveReport, "elapsedSeconds": roundElapsed(since: stageStart)]
+            return HealthSeedAttempt(
+                result: ["ok": false, "status": status, "sheetDrive": driveReport, "elapsedSeconds": roundElapsed(since: stageStart)],
+                failure: "Stage 1 (health-seed): AvibeHealthSeedHelper failed: \(err)",
+                retryReason: err.contains(Self.seedAuthorizationTimeoutError) ? "timeout" : nil
+            )
         }
 
         let steps = (status["stepsWritten"] as? NSNumber)?.doubleValue ?? 0
         let sleepMinutes = (status["sleepMinutesWritten"] as? NSNumber)?.intValue ?? 0
+        var failure: String?
         if steps != expectedSeededSteps || sleepMinutes != expectedSeededSleepMinutes {
-            XCTFail("Stage 1 (health-seed): unexpected seeded values (steps=\(steps), sleepMinutes=\(sleepMinutes))")
+            failure = "Stage 1 (health-seed): unexpected seeded values (steps=\(steps), sleepMinutes=\(sleepMinutes))"
         }
 
-        return [
-            "ok": true,
-            "day": status["day"] as? String ?? "",
-            "timezone": status["timezone"] as? String ?? "",
-            "stepsWritten": steps,
-            "sleepMinutesWritten": sleepMinutes,
-            "sheetDrive": driveReport,
-            "elapsedSeconds": roundElapsed(since: stageStart),
-        ]
+        return HealthSeedAttempt(
+            result: [
+                "ok": true,
+                "day": status["day"] as? String ?? "",
+                "timezone": status["timezone"] as? String ?? "",
+                "stepsWritten": steps,
+                "sleepMinutesWritten": sleepMinutes,
+                "sheetDrive": driveReport,
+                "elapsedSeconds": roundElapsed(since: stageStart),
+            ],
+            failure: failure,
+            retryReason: nil
+        )
     }
 
     // MARK: - Stage 2: Password Sign-In (Zero Screenshots / Zero AX Dumps)
