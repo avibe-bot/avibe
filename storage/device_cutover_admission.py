@@ -36,7 +36,8 @@ def sqlite_contention(exc):
 
 
 def _reject():
-    raise CutoverNotReady('Device storage requires a live, exclusive restart handoff.')
+    # Admission describes this attempt, not the contents of a person's store.
+    raise CutoverBusy('Device storage requires a live, exclusive restart handoff.')
 
 
 def _inode(path, *, directory=False):
