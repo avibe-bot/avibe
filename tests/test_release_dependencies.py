@@ -154,6 +154,52 @@ def test_upgrade_passes_target_constraints_and_keeps_files_until_install_exits(t
     assert not Path(calls[0][-1]).exists()
 
 
+@pytest.mark.parametrize("exit_code", [0, 2])
+def test_package_cache_cleanup_owns_only_new_attempt(tmp_path, monkeypatch, exit_code):
+    from vibe import upgrade
+
+    scratch_root = tmp_path / "temp"
+    scratch_root.mkdir()
+    monkeypatch.setattr(upgrade.tempfile, "tempdir", str(scratch_root))
+    shared = tmp_path / "user-cache"
+    shared.mkdir()
+    sentinel = shared / "keep"
+    sentinel.write_text("other install")
+    plan = UpgradePlan(["uv", "tool", "install", str(wheel(tmp_path))],
+                       {"UV_CACHE_DIR": str(shared), "UV_LINK_MODE": "symlink"}, "uv", release_spec_index=3)
+    # A pure preflight never creates, enumerates or removes cache entries.
+    upgrade._check_package_space(plan)
+    assert not list(scratch_root.iterdir()) and sentinel.is_file()
+
+    def install(command, *, env):
+        private = Path(env["UV_CACHE_DIR"])
+        assert private.parent.parent == scratch_root and env["UV_LINK_MODE"] == "hardlink"
+        private.mkdir()
+        (private / "partial").write_bytes(b"only this attempt")
+        (private / "other-cache").symlink_to(shared, target_is_directory=True)
+        return subprocess.CompletedProcess(command, exit_code)
+
+    assert execute_upgrade_plan(plan, run=install).returncode == exit_code
+    assert not list(scratch_root.iterdir())
+    assert sentinel.read_text() == "other install"
+
+
+def test_space_refusal_precedes_python_and_release_download(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from vibe import upgrade
+
+    monkeypatch.setattr(upgrade.tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(upgrade.shutil, "disk_usage", lambda _path: SimpleNamespace(free=1))
+    monkeypatch.setattr(release, "prepare_release", lambda *_: pytest.fail("wheel download before free-space check"))
+    plan = UpgradePlan(["uv", "tool", "install", "avibe-os"], {}, "uv", release_spec_index=3,
+                       python_upgrade_command=["uv", "python", "install"],
+                       activation=upgrade.AtomicActivation(tmp_path / "existing", tmp_path / "new/bin/vibe"))
+    with pytest.raises(upgrade.UpgradeSpaceError) as caught:
+        execute_upgrade_plan(plan, run=lambda *_, **__: pytest.fail("installer ran"))
+    assert caught.value.required_bytes == 1536 * 1024**2 and caught.value.available_bytes == 1
+    assert not list(tmp_path.iterdir())
+
+
 def test_pip_constraints_do_not_accidentally_enable_partial_hash_mode(tmp_path):
     target = wheel(tmp_path)
 

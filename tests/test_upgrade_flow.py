@@ -292,7 +292,8 @@ def test_python_patch_upgrade_runs_first_and_never_blocks_the_staged_install(cap
     # The staged install runs after the patch upgrade so it can select it.
     assert [command for command, _ in calls] == [python_upgrade, plan.command]
     patch_kwargs, install_kwargs = calls[0][1], calls[1][1]
-    assert patch_kwargs["env"] == plan.env
+    assert patch_kwargs["env"] == install_kwargs["env"]
+    assert plan.env.items() <= patch_kwargs["env"].items()
     assert patch_kwargs["timeout"] == vibe_upgrade.PYTHON_PATCH_UPGRADE_TIMEOUT_SECONDS
     assert install_kwargs["timeout"] == vibe_upgrade.UPGRADE_INSTALL_TIMEOUT_SECONDS
     assert ("Keeping the installed Python patch" in caplog.text) is (outcome != "upgraded")
@@ -1207,7 +1208,9 @@ def test_doctor_resolves_hardlinked_atomic_generation(monkeypatch, tmp_path, too
 def test_do_upgrade_keeps_active_launcher_when_staged_install_fails(monkeypatch, tmp_path):
     launcher = tmp_path / "bin" / "vibe"
     old = tmp_path / "old" / "vibe"
-    candidate = tmp_path / "generation" / "bin" / "vibe"
+    root = tmp_path / "generations"
+    monkeypatch.setattr(vibe_upgrade, "atomic_uv_install_root", lambda: root)
+    candidate = root / "generation" / "bin" / "vibe"
     old.parent.mkdir(parents=True)
     candidate.parent.mkdir(parents=True)
     old.write_text("old\n", encoding="utf-8")
@@ -1227,11 +1230,13 @@ def test_do_upgrade_keeps_active_launcher_when_staged_install_fails(monkeypatch,
     monkeypatch.setattr(
         api.subprocess,
         "run",
-        lambda *args, **kwargs: subprocess.CompletedProcess(plan.command, 1, stdout="", stderr="interrupted"),
+        lambda *args, **kwargs: subprocess.CompletedProcess(plan.command, 1, stdout="", stderr="uv: No space left on device (os error 28)"),
     )
 
     result = api.do_upgrade(auto_restart=False)
 
+    assert result["install_failure"] == "enospc"
+    assert not candidate.parent.parent.exists()
     assert result["ok"] is False
     assert result["upgrade_result"] == {
         "state": "install_failed", "installed_version": None, "running_version": vibe.__version__,
@@ -1634,7 +1639,7 @@ def test_do_upgrade_uses_upgrade_plan_env_and_restarts(monkeypatch):
     assert calls["run_kwargs"]["capture_output"] is True
     assert calls["run_kwargs"]["text"] is True
     assert calls["run_kwargs"]["timeout"] == 1800
-    assert calls["run_kwargs"]["env"] == plan.env
+    assert plan.env.items() <= calls["run_kwargs"]["env"].items()
     # The offered release candidate installs from its own wheel, through the same plan.
     assert calls["plan_kwargs"]["target_version"] == "3.0.15rc1"
     assert calls["plan_kwargs"]["package_spec"] == rc_spec
@@ -1884,7 +1889,7 @@ def test_cmd_upgrade_uses_upgrade_plan_env(monkeypatch, capsys, refused):
     assert calls["cmd"] == plan.command
     assert calls["kwargs"]["capture_output"] is True
     assert calls["kwargs"]["text"] is True
-    assert calls["kwargs"]["env"] == plan.env
+    assert plan.env.items() <= calls["kwargs"]["env"].items()
     assert calls["plan_kwargs"]["target_version"] == "2.2.0"
     assert "cwd" in calls["kwargs"], "subprocess.run must specify cwd to avoid stale venv cwd"
     assert os.path.isabs(calls["kwargs"]["cwd"]), f"cwd must be absolute, got {calls['kwargs']['cwd']!r}"

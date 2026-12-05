@@ -315,6 +315,15 @@ def test_fresh_vendor_install_reads_only_the_script_destination(
         assert not target.exists()
 
 
+@pytest.mark.parametrize("diagnostic,reason", [("npm warn tar TAR_ENTRY_ERROR ENOSPC", "enospc"), ("optional dependency unavailable", None)])
+def test_unusable_cli_after_zero_exit_reports_only_this_installers_disk_error(tmp_path, monkeypatch, diagnostic, reason):
+    monkeypatch.setattr(api, "_configured_backend_language", lambda: "en")
+    result = api._run_install_command("codex", [sys.executable, "-c", "import sys; print(sys.argv[1], file=sys.stderr)", diagnostic],
+                                      str, env=fixture_env(tmp_path), expected_path=str(tmp_path / "missing"))
+    assert not result["ok"] and result["code"] == "cli_readback_failed"
+    assert result.get("install_failure") == reason
+
+
 def test_install_job_rejects_success_without_readback(monkeypatch):
     import time
 

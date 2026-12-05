@@ -373,6 +373,10 @@ def test_failed_candidate_is_discarded_but_selected_install_is_unchanged(
 
     root, launcher = installation
     selected = activate(root, launcher, "selected")
+    alias = root / "looks-like-failed"
+    alias.symlink_to(selected.parent.parent, target_is_directory=True)
+    assert not upgrade.discard_atomic_uv_install_generation(alias / "bin/vibe")
+    assert alias.is_symlink() and selected.is_file()
     failed = candidate(root, "failed")
     monkeypatch.setattr(upgrade, "verify_upgrade_candidate", lambda _: upgrade.IntegrityResult(False))
     assert cli._dispatch_installer_activation([

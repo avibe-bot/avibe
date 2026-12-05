@@ -168,6 +168,37 @@ def _backend_releases_seen(value: Any) -> Dict[str, Dict[str, Any]]:
     return seen
 
 
+@dataclass(frozen=True)
+class PackageFailure:
+    target_version: str
+    count: int
+    reason: str
+    next_attempt_at: int | None  # Unix UTC seconds; None after the last try.
+    required_bytes: int | None = None
+    available_bytes: int | None = None
+
+    @classmethod
+    def parse(cls, value: Any) -> Optional["PackageFailure"]:
+        if not isinstance(value, dict):
+            return None
+        try:
+            item = cls(**value)
+        except TypeError:
+            return None
+        if (not isinstance(item.target_version, str) or not isinstance(item.reason, str)
+                or type(item.count) is not int or not 1 <= item.count <= 3
+                or (item.count < 3 and type(item.next_attempt_at) is not int)
+                or (item.count == 3 and item.next_attempt_at is not None)
+                or any(x is not None and type(x) is not int for x in (item.required_bytes, item.available_bytes))):
+            return None
+        return item
+
+    def status(self) -> dict:
+        state = ("paused" if self.next_attempt_at is None else
+                 "blocked_by_free_space" if self.reason == "insufficient_free_space" else "retrying")
+        return {"state": state, **vars(self)}
+
+
 @dataclass
 class UpdateState:
     """Persistent state for update tracking."""
@@ -186,6 +217,14 @@ class UpdateState:
     # Backend name -> {"version", "at"}: when the backend's latest release was first seen.
     backend_releases_seen: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
+    package_failure: PackageFailure | None = None
+
+    def package_status(self, running_version: str) -> dict:
+        failure = self.package_failure
+        if failure and has_newer_version(failure.target_version, running_version):
+            return failure.status()
+        return {"state": "ok"}
+
     @classmethod
     def load(cls) -> "UpdateState":
         path = cls._get_path()
@@ -194,6 +233,7 @@ class UpdateState:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             return cls(
+                package_failure=PackageFailure.parse(data.get("package_failure")),
                 notified_version=data.get("notified_version"),
                 notified_at=data.get("notified_at"),
                 last_check_at=data.get("last_check_at"),
@@ -214,6 +254,7 @@ class UpdateState:
         try:
             path = self._get_path()
             data = {
+                "package_failure": vars(self.package_failure) if self.package_failure else None,
                 "notified_version": self.notified_version,
                 "notified_at": self.notified_at,
                 "last_check_at": self.last_check_at,
@@ -441,6 +482,11 @@ class UpdateChecker:
                 logger.warning(f"Failed to check for updates: {version_info['error']}")
                 return
 
+            failure = self.state.package_failure
+            if failure and (has_newer_version(version_info.get("latest") or "", failure.target_version)
+                            or self._running_version_satisfies_target(version_info["current"], failure.target_version)):
+                self.state.package_failure = None
+                self.state.save()
             self._clear_blocked_auto_update_if_resolved(
                 version_info.get("latest") if version_info.get("has_update") else None,
                 has_update=bool(version_info.get("has_update")),
@@ -520,14 +566,25 @@ class UpdateChecker:
                 if self._within_notification_grace_period(latest):
                     logger.info("Within notification grace period, deferring auto-update")
                 else:
+                    failure = self.state.package_failure
+                    if failure and not has_newer_version(latest, failure.target_version) and (
+                        failure.next_attempt_at is None or time.time() < failure.next_attempt_at
+                    ):
+                        return
                     logger.info("System is idle, performing auto-update...")
                     result = await self._perform_update(latest)
                     if not result.get("ok"):
-                        logger.warning(
-                            "Auto-update to %s failed and will be retried on a later check: %s",
-                            latest,
-                            result.get("message") or "unknown",
-                        )
+                        if result.get("code") in {"update_held_by_cutover", "restart_pending", "activation_superseded",
+                                                  "install_locked", "no_update", "update_check_failed", WINDOWS_PIP_INSTALL}:
+                            return
+                        count = failure.count + 1 if failure and failure.target_version == latest else 1
+                        reason = result.get("install_failure") or "install_failed"
+                        next_at = int(time.time()) + (2 ** count) * 3600 if count < 3 else None
+                        self.state.package_failure = PackageFailure(latest, count, reason, next_at,
+                                                                    result.get("required_bytes"), result.get("available_bytes"))
+                        self.state.save()
+                        logger.warning("Automatic update to %s failed (%d/3): %s; next automatic attempt: %s",
+                                       latest, count, reason, next_at)
                     elif not result.get("restarting"):
                         await self._send_post_update_failure_notification(
                             target_version=str(latest),
@@ -626,7 +683,7 @@ class UpdateChecker:
                 elif result.get("code") == "install_locked":
                     logger.info("Backend %s %s deferred: another install is running", backend, action)
                 elif not result.get("ok"):
-                    logger.warning("Backend %s %s failed: %s", backend, action, result.get("message"))
+                    logger.warning("Backend %s %s failed: %s", backend, action, result.get("install_failure") or result.get("message"))
                 elif (await asyncio.to_thread(api.get_backend_runtime, backend)).get("has_update"):
                     logger.info("Backend %s installer left it behind %s; retrying on a later check", backend, latest)
                 else:
@@ -1265,6 +1322,7 @@ class UpdateChecker:
             logger.warning("Upgrade already in progress, skipping")
             return {
                 "ok": False,
+                "code": "install_locked",
                 "message": "Upgrade already in progress",
                 "output": None,
                 "restarting": False,
@@ -1279,6 +1337,9 @@ class UpdateChecker:
             result = await asyncio.to_thread(do_upgrade, True, target_version=target_version)
 
             if result["ok"]:
+                if self.state.package_failure:
+                    self.state.package_failure = None
+                    self.state.save()
                 logger.info(f"Upgrade successful: {result['message']}")
                 if result.get("restarting"):
                     # Write marker only if restart is scheduled
@@ -1292,7 +1353,7 @@ class UpdateChecker:
                     logger.warning("Upgrade completed without restart; manual restart required")
                 return result
             else:
-                logger.error(f"Upgrade failed: {result['message']}")
+                logger.error("Upgrade failed: %s", result.get("install_failure") or result["message"])
                 if result.get("output"):
                     logger.error(f"Output: {result['output']}")
                 self._remove_update_marker()

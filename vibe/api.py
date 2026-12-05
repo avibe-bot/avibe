@@ -111,6 +111,8 @@ from vibe.upgrade import (
     build_upgrade_plan,
     defer_upgrade_activation,
     discard_atomic_uv_install_generation,
+    UpgradeSpaceError,
+    installer_no_space,
     execute_upgrade_plan,
     format_deferred_activation_log,
     get_latest_version_info,
@@ -8051,6 +8053,9 @@ def get_version_info(*, explicit: bool = False) -> dict:
     if managed_by:
         result["managed_by"] = managed_by
     else:
+        from core.update_checker import UpdateState
+
+        result["auto_update_status"] = UpdateState.load().package_status(__version__)
         result["install"], outcome = install_snapshot(__version__)
         if outcome:
             result["upgrade_result"] = outcome
@@ -8219,6 +8224,7 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
             if restart_is_pending():
                 return {
                     "ok": False,
+                    "code": "restart_pending",
                     "message": "Upgrade already has a restart in progress",
                     "output": "Wait for the pending restart to finish before starting another upgrade.",
                     "activation_notice": None,
@@ -8227,6 +8233,7 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
             if plan.activation is not None and activation_block_reason(plan.activation) == "superseded":
                 return {
                     "ok": False,
+                    "code": "activation_superseded",
                     "message": "Upgrade was superseded by another activation",
                     "output": "The active Avibe generation changed while waiting for the upgrade lock; retry the upgrade.",
                     "activation_notice": None,
@@ -8398,6 +8405,7 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
             return {
                 "ok": False,
                 "upgrade_result": failed_result,
+                "install_failure": _package_failure_code(result.stderr, result.stdout),
                 "message": "Upgrade failed",
                 "output": _append_upgrade_output(
                     result.stderr or result.stdout,
@@ -8406,6 +8414,9 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
                 "activation_notice": None,
                 "restarting": False,
             }
+    except MigrationLockTimeout:
+        return {"ok": False, "code": "install_locked", "message": "Upgrade already in progress",
+                "output": None, "activation_notice": None, "restarting": False}
     except subprocess.TimeoutExpired:
         if plan.activation is not None:
             activation_committed = activation_committed or plan.activation.committed
@@ -8414,6 +8425,7 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
         return {
             "ok": False,
             "upgrade_result": failed_result,
+            "install_failure": "timeout",
             "message": "Upgrade timed out",
             "output": upgrade_download_help(plan.method, _configured_backend_language()),
             "activation_notice": None,
@@ -8436,11 +8448,27 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
         return {
             "ok": False,
             "upgrade_result": failed_result,
+            **({"required_bytes": e.required_bytes, "available_bytes": e.available_bytes}
+               if isinstance(e, UpgradeSpaceError) else {}),
+            "install_failure": "insufficient_free_space" if isinstance(e, UpgradeSpaceError) else _package_failure_code(str(e)),
             "message": str(e),
             "output": upgrade_download_help(plan.method, _configured_backend_language()),
             "activation_notice": None,
             "restarting": restarting,
         }
+
+
+def _package_failure_code(*streams: str | None) -> str:
+    # Only summarize diagnostics attributable to this invocation. Do not copy
+    # raw installer output (including private index URLs) to persisted state.
+    text = "\n".join(s for s in streams if s)
+    if installer_no_space(text):
+        return "enospc"
+    if re.search(r"permission denied|\bEACCES\b", text, re.I):
+        return "permission_denied"
+    if re.search(r"connection (?:refused|reset)|temporary failure in name resolution|network is unreachable", text, re.I):
+        return "network_unreachable"
+    return "install_failed"
 
 
 def _append_upgrade_output(output: str | None, runtime_output: str | None) -> str | None:
@@ -10280,6 +10308,7 @@ def _install_failure_result(
         "code": code,
         "hint": _install_failure_hint(code, params, language),
         "hint_params": params,
+        **({"install_failure": "enospc"} if installer_no_space(output) else {}),
         **details,
         "output": truncate_output(output) or None,
     }
@@ -10356,6 +10385,7 @@ def _run_install_command(
             installed_path = health["path"] if health is not None else selected
             if health is not None and health["status"] != "ok":
                 return {
+                    **({"install_failure": "enospc"} if installer_no_space(raw_output) else {}),
                     "ok": False,
                     "code": "cli_readback_failed",
                     "message": backend_t("cliHealth.installReadbackFailed", _configured_backend_language()),

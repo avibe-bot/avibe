@@ -16,7 +16,7 @@ import time
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -183,6 +183,34 @@ def upgrade_download_help(method: str, language: str = "en") -> str:
     )
 
 
+class UpgradeSpaceError(OSError):
+    def __init__(self, required: int, available: int):
+        self.required_bytes = required
+        self.available_bytes = available
+        super().__init__(errno.ENOSPC, f"Upgrade requires {required} bytes free; {available} available")
+
+
+def _check_package_space(plan: UpgradePlan) -> None:
+    # The measured ARM release needed 606 MiB of unpack/cache and 573 MiB
+    # for the environment. Budget each at 768 MiB (linking may fall back to
+    # copying). On a shared volume both allocations must fit together.
+    destination = plan.activation.candidate_launcher.parent if plan.activation else Path(sys.prefix)
+    volumes: dict[int, tuple[Path, int]] = {}
+    for path in (Path(tempfile.gettempdir()), destination):
+        while not path.exists() and path != path.parent:
+            path = path.parent
+        dev = path.stat().st_dev
+        volumes[dev] = (path, volumes.get(dev, (path, 0))[1] + 768 * 1024**2)
+    for path, required in volumes.values():
+        available = shutil.disk_usage(path).free
+        if available < required:
+            raise UpgradeSpaceError(required, available)
+
+
+def installer_no_space(output: str) -> bool:
+    return bool(re.search(r"\b(?:ENOSPC|no space left on device|os error 28)\b", output, re.I))
+
+
 def execute_upgrade_plan(
     plan: UpgradePlan,
     *,
@@ -198,6 +226,23 @@ def execute_upgrade_plan(
 
     if plan.preflight_error:
         raise ValueError(plan.preflight_error)
+    _check_package_space(plan)
+    # Only this freshly allocated directory is ever removed. No enumeration,
+    # diff, or deletion in an inherited/shared cache. A symlink link-mode would
+    # leave a successful installation dependent on discarded cache files.
+    with tempfile.TemporaryDirectory(prefix="avibe-release-") as directory:
+        scratch = Path(directory)
+        env = dict(os.environ if plan.env is None else plan.env)
+        env.update(TMPDIR=directory, TMP=directory, TEMP=directory)
+        if plan.method == "uv":
+            env.update(UV_CACHE_DIR=str(scratch / "uv-cache"), UV_LINK_MODE="hardlink")
+        else:
+            env["PIP_NO_CACHE_DIR"] = "1"
+        return _install_in_scratch(replace(plan, env=env), scratch, run, run_kwargs)
+
+
+def _install_in_scratch(plan: UpgradePlan, scratch: Path, run: Callable[..., subprocess.CompletedProcess[str]],
+                        run_kwargs: dict[str, object]) -> subprocess.CompletedProcess[str]:
     preflight = preflight_upgrade_plan(plan, run=run, **run_kwargs)
     if preflight is not None:
         if preflight.returncode != 0:
@@ -216,27 +261,20 @@ def execute_upgrade_plan(
 
     # Resolve and inspect the target, never constrain a new version with this
     # running version's lock. Keep downloads alive until the installer exits.
-    with tempfile.TemporaryDirectory(prefix="avibe-release-") as scratch:
-        command = list(plan.command)
-        spec, constraints = prepare_release(command[plan.release_spec_index], Path(scratch))
-        command[plan.release_spec_index] = spec
-        if constraints is not None:
-            if plan.method == "pip":
-                # pip treats any --hash in a constraints file as enabling full
-                # hash-check mode, including the core wheel. This path promises
-                # exact versions, not a partially configured hash-only install.
-                version_constraints = Path(scratch) / "version-constraints.txt"
-                version_constraints.write_text(
-                    "\n".join(
-                        line.removesuffix("\\").rstrip()
-                        for line in constraints.read_text(encoding="utf-8").splitlines()
-                        if not line.lstrip().startswith("--hash=")
-                    ) + "\n",
-                    encoding="utf-8",
-                )
-                constraints = version_constraints
-            command.extend(["--constraints" if plan.method == "uv" else "--constraint", str(constraints)])
-        return run(command, env=plan.env, **run_kwargs)
+    command = list(plan.command)
+    spec, constraints = prepare_release(command[plan.release_spec_index], scratch)
+    command[plan.release_spec_index] = spec
+    if constraints is not None:
+        if plan.method == "pip":
+            # Constraints promise exact versions, not a partially hashed install.
+            version_constraints = scratch / "version-constraints.txt"
+            version_constraints.write_text(
+                "\n".join(line.removesuffix("\\").rstrip() for line in constraints.read_text(encoding="utf-8").splitlines()
+                          if not line.lstrip().startswith("--hash=")) + "\n", encoding="utf-8",
+            )
+            constraints = version_constraints
+        command.extend(["--constraints" if plan.method == "uv" else "--constraint", str(constraints)])
+    return run(command, env=plan.env, **run_kwargs)
 
 
 def _upgrade_python_patch(
@@ -1208,9 +1246,14 @@ def activation_block_reason(activation: AtomicActivation) -> str | None:
 def discard_atomic_uv_install_generation(path: Path | str) -> bool:
     """Remove one failed candidate generation without touching active installs."""
 
-    root = atomic_uv_install_root().expanduser().resolve()
-    generation = _generation_for_path(Path(path), root)
-    if generation is None or not generation.is_dir():
+    # Never resolve a candidate launcher or its generation to choose a deletion
+    # target. A partial install can contain links, including one to the live
+    # generation. Only the lexical <root>/<candidate>/bin/<launcher> owns it.
+    candidate = Path(path).expanduser().absolute()
+    root = atomic_uv_install_root().expanduser().absolute()
+    generation = candidate.parent.parent
+    if (candidate.parent.name != "bin" or generation.parent != root or generation.name in {".", ".."}
+            or generation.is_symlink() or root.is_symlink() or not generation.is_dir()):
         return False
     try:
         shutil.rmtree(generation)
