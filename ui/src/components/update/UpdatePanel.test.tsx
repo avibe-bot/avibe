@@ -350,3 +350,81 @@ it('renders self_update_block with Latest version label, hidden auto-update row,
     cleanup();
   }
 });
+
+it('shows the single paused auto-update sentence in en and zh with the Update button, and hides it when not paused', async () => {
+  const paused = {
+    state: 'paused' as const,
+    target_version: '3.2.8rc4',
+    count: 3,
+    reason: 'insufficient_free_space',
+    next_attempt_at: null,
+    required_bytes: 1024 * 1024 * 1024,
+    available_bytes: 128 * 1024 * 1024,
+    path: '/var/lib/avibe',
+    cache_hint_eligible: true,
+  };
+  const update = vi.fn();
+  const actions = { update: { run: update }, check: { run: () => {} }, setPrereleases: () => {}, setAutoUpdate: () => {} };
+
+  // Paused in en: verbatim sentence, Update button unchanged, no space-related text.
+  render(<I18nextProvider i18n={i18n}>
+    <UpdatePanel model={instance({ auto_update_status: paused }, { autoUpdate: true })} actions={actions} />
+  </I18nextProvider>);
+  const enAlert = screen.getByRole('alert');
+  expect(enAlert.textContent).toBe("Automatic update didn't succeed and is paused. Press Update to try again.");
+  expect(screen.queryByText(en.update.status.available)).toBeNull();
+  expect(document.body.textContent).not.toMatch(/space|disk|GiB|MiB|\/var\/lib\/avibe/i);
+  fireEvent.click(screen.getByRole('button', { name: en.update.action.update }));
+  expect(update).toHaveBeenCalledOnce();
+  cleanup();
+
+  // Paused in zh: verbatim sentence and 更新 button.
+  await i18n.changeLanguage('zh');
+  try {
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel model={instance({ auto_update_status: paused }, { autoUpdate: true })} actions={actions} />
+    </I18nextProvider>);
+    const zhAlert = screen.getByRole('alert');
+    expect(zhAlert.textContent).toBe('自动更新没有成功，已暂停。可以点「更新」再试一次。');
+    expect(screen.queryByText(zh.update.status.available)).toBeNull();
+    expect(screen.getByRole('button', { name: zh.update.action.update })).toBeTruthy();
+  } finally {
+    await i18n.changeLanguage('en');
+    cleanup();
+  }
+
+  // Hidden when status is ok, retrying, blocked_by_free_space, absent, or a newer release is offered.
+  for (const extra of [
+    {},
+    { auto_update_status: { state: 'ok' as const } },
+    { auto_update_status: { state: 'retrying' as const, target_version: '3.2.8rc4', count: 1, reason: 'install_failed', next_attempt_at: 1800000000 } },
+    { auto_update_status: { state: 'blocked_by_free_space' as const, target_version: '3.2.8rc4', count: 2, reason: 'insufficient_free_space', next_attempt_at: 1800000000, required_bytes: 1000, available_bytes: 100, path: '/tmp' } },
+    { latest: '3.2.9', auto_update_status: paused },
+  ]) {
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel model={instance(extra, { autoUpdate: true })} actions={actions} />
+    </I18nextProvider>);
+    expect(screen.queryByText("Automatic update didn't succeed and is paused. Press Update to try again.")).toBeNull();
+    expect(screen.getByText(en.update.status.available)).toBeTruthy();
+    expect(screen.getByRole('button', { name: en.update.action.update })).toBeTruthy();
+    cleanup();
+  }
+
+  // Hidden when up to date.
+  render(<I18nextProvider i18n={i18n}>
+    <UpdatePanel model={instance({ current: '3.2.8rc4', has_update: false, auto_update_status: paused }, { autoUpdate: true })} actions={actions} />
+  </I18nextProvider>);
+  expect(screen.queryByText("Automatic update didn't succeed and is paused. Press Update to try again.")).toBeNull();
+  expect(screen.getByText(en.update.status.current)).toBeTruthy();
+  cleanup();
+
+  // Two-subject desktop panel shows the paused sentence on the standalone instance and keeps its Update button.
+  const updateInstance = vi.fn();
+  const { alex } = mount(
+    { model: instance({ auto_update_status: paused }, { autoUpdate: true }), actions: { update: { run: updateInstance } } },
+    { model: app('current'), actions: {} },
+  );
+  expect(alex.getByRole('alert').textContent).toBe("Automatic update didn't succeed and is paused. Press Update to try again.");
+  fireEvent.click(alex.getByRole('button', { name: 'Update alex' }));
+  expect(updateInstance).toHaveBeenCalledOnce();
+});

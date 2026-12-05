@@ -30,7 +30,9 @@ const quiet = { requesting: false, error: null, timedOut: false, disconnected: f
 // A desktop app too old to take them gets no check and no setting changes; it still installs.
 const actionsFor = (model: UpdatePanelModel): UpdatePanelActions => ({
   ...(model.legacyHost ? {} : { check: { run: () => {} }, setPrereleases: () => {}, setAutoUpdate: () => {} }),
-  ...(model.status?.kind === 'available' || (model.status?.kind === 'update-failed' && model.status.retry)
+  ...(model.status?.kind === 'available'
+    || model.status?.kind === 'auto-update-paused'
+    || (model.status?.kind === 'update-failed' && model.status.retry)
     ? { update: { run: () => {} } } : {}),
   close: () => {},
 });
@@ -192,6 +194,51 @@ export function SelfUpdateBlockedFrame({
   const actions: UpdatePanelActions = {
     check: { run: () => {} },
     setPrereleases: () => {},
+    close: () => {},
+  };
+  if (phone) {
+    return (
+      <div className="relative h-full bg-background">
+        <div className="absolute inset-0 bg-foreground/10" aria-hidden="true" />
+        <div className="absolute inset-x-3 top-[calc(4.5rem+env(safe-area-inset-top))] overflow-hidden rounded-xl border border-edge bg-popover shadow-elevation-2">
+          <UpdatePanel model={model} actions={actions} />
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="flex h-full items-start justify-center bg-background p-6 text-foreground">
+      <Popover>
+        <UpdatePanel model={model} actions={actions} />
+      </Popover>
+    </div>
+  );
+}
+
+/** Standalone Runtime whose unattended automatic update paused after repeated failures: warning note with Update button. */
+export function AutoUpdatePausedFrame({
+  info,
+  checkedAt,
+  phone = false,
+}: {
+  info: VersionInfo;
+  checkedAt: string;
+  phone?: boolean;
+}) {
+  const model = modelFromRuntime(info, {
+    checking: false,
+    installing: false,
+    restarting: false,
+    result: null,
+    prereleases: info.prereleases ?? false,
+    autoUpdate: info.auto_update ?? true,
+    checkedAt,
+  });
+  const actions: UpdatePanelActions = {
+    check: { run: () => {} },
+    update: { run: () => {} },
+    setPrereleases: () => {},
+    setAutoUpdate: () => {},
     close: () => {},
   };
   if (phone) {
