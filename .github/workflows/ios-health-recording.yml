@@ -616,7 +616,14 @@ jobs:
           # (ios/scripts/host_evidence.py); no secret, nothing uploaded, never fails the job.
           now="$(date +%s)"
           export EVIDENCE_WINDOW_SECONDS="$(( now - ${JOB_START_EPOCH:-$((now - 3600))} + 60 ))"
-          /usr/bin/python3 ios/scripts/host_evidence.py
+          # Taken from the workflow's own revision, not from the App source checkout, so a run
+          # dispatched against an older source_sha still gets it.
+          script="$RUNNER_TEMP/host_evidence.py"
+          if git show "$GITHUB_SHA:ios/scripts/host_evidence.py" > "$script" 2>/dev/null; then
+            /usr/bin/python3 "$script"
+          else
+            echo "[host-evidence] script unavailable"
+          fi
 
       - name: Verify the recording and plan its masks
         run: |

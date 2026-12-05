@@ -190,6 +190,10 @@ def test_both_workflows_run_the_shared_script_only_after_a_failed_test_step():
         assert "secrets." not in serialized and "AVIBE_CI_PAIRING" not in serialized
         assert "uses" not in step and "upload-artifact" not in serialized
         assert "EVIDENCE_WINDOW_SECONDS" in step["run"]
+        # The script comes from the workflow's own revision, so an older source_sha still gets it,
+        # and a missing copy prints one fixed line instead of failing the step.
+        assert 'git show "$GITHUB_SHA:ios/scripts/host_evidence.py"' in step["run"]
+        assert "[host-evidence] script unavailable" in step["run"]
         assert "set -x" not in step["run"]
 
 

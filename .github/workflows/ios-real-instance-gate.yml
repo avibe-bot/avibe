@@ -560,7 +560,14 @@ jobs:
           # Runtime version, allowlisted App log templates and Networking crash report names only
           # (ios/scripts/host_evidence.py); no secret, nothing uploaded, never fails the job.
           export EVIDENCE_WINDOW_SECONDS="$(( ${GATE_SECONDS:-3600} + 120 ))"
-          /usr/bin/python3 ios/scripts/host_evidence.py
+          # Taken from the workflow's own revision, not from the App source checkout, so a run
+          # dispatched against an older source_sha still gets it.
+          script="$RUNNER_TEMP/host_evidence.py"
+          if git show "$GITHUB_SHA:ios/scripts/host_evidence.py" > "$script" 2>/dev/null; then
+            /usr/bin/python3 "$script"
+          else
+            echo "[host-evidence] script unavailable"
+          fi
 
       - name: Record gate timing summary
         if: ${{ always() && !cancelled() }}
