@@ -221,8 +221,6 @@ def _attempt(main, deadline, missing_main, script_location=None):
             verified = []
             if phase == 'paired' and not cut.completed_start_private_available(db, cached=cached, verified=verified):
                 raise admission.CutoverNotReady('Private generation unavailable')
-        if verified and verified[0] != cached:
-            _meta(main, BASELINE_KEY, verified[0])
         if phase != 'paired':
             if not move_has_space(main, main.parent / 'mobile'):
                 return WAITING if empty.has_device_data(main) else QUIET
@@ -238,8 +236,14 @@ def _attempt(main, deadline, missing_main, script_location=None):
                         db.execute("DELETE FROM state_meta WHERE key='device.storage.new-registry.v1'")
                 if not (record.get('empty_move') and empty.resume_empty(main, script_location=script_location)):
                     cut.verify_sealed_source(guard=guard)
+            with closing(sqlite3.connect(main.as_uri() + '?mode=ro', uri=True, timeout=0)) as db:
+                db.execute('BEGIN')
+                if not cut.completed_start_private_available(db, verified=verified):
+                    raise admission.CutoverNotReady('Private generation unavailable')
+        if verified and verified[0] != cached:
+            _meta(main, BASELINE_KEY, verified[0])
         try:
-            stage_paired_start()
+            stage_paired_start(proof=verified[0] if verified else None)
         except sqlite3.OperationalError as exc:
             # SQLITE_ERROR includes programmer errors as well as schema damage.
             # Only a missing part of the stored schema establishes a bad home.
