@@ -218,10 +218,18 @@ def test_a_huge_number_is_not_parsed_and_a_symlink_or_fifo_is_never_opened(tmp_p
     assert run_script(big) == ["[networking-crash] unreadable"]
 
 
-def test_the_top_level_fallback_uses_the_process_prefix(tmp_path):
-    source = SCRIPT.read_text(encoding="utf-8")
-    assert 'print("[crash-report] unreadable")' not in source
-    assert "PROCESSES.get(sys.argv[1]" in source
+def test_the_top_level_fallback_prints_the_process_prefix(monkeypatch, capsys):
+    def boom(argv):
+        raise RuntimeError("secret text /Users/runner avibe_session=abc")
+
+    monkeypatch.setattr(crash, "main", boom)
+    assert crash.run(["x", NETWORKING]) == 0
+    assert crash.run(["x", "AvibeHealthSeedHelper"]) == 0
+    assert crash.run(["x"]) == 0
+    assert crash.run(["x", "SomethingElse"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "[networking-crash] unreadable", "[crash-report] unreadable", "[crash-report] unreadable", "[crash-report] unreadable",
+    ]
 
 
 def test_hex_split_by_a_stripped_character_is_still_masked():

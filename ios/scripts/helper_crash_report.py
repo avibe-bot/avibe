@@ -194,10 +194,14 @@ def main(argv):
     return 0
 
 
-if __name__ == "__main__":
+def run(argv):
+    """``main`` that never raises: an escaped exception prints the process's own fixed ``unreadable`` line."""
     try:
-        code = main(sys.argv)
+        return main(argv)
     except Exception:
-        print(PROCESSES.get(sys.argv[1] if len(sys.argv) > 1 else PROCESS, "[crash-report] ") + "unreadable")
-        code = 0
-    raise SystemExit(code)
+        print(PROCESSES.get(argv[1] if len(argv) > 1 else PROCESS, "[crash-report] ") + "unreadable")
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(run(sys.argv))
