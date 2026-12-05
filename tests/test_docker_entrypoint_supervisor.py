@@ -73,13 +73,13 @@ if len(args) >= 2 and args[0] == "-c":
         time.sleep(30)
     elif "write_status" in code:
         line = " ".join(code.split())
+        state = re.search(r"write_status\\('([a-z]+)'", code)
+        if state:
+            publish(runtime / "status.json", json.dumps({"state": state.group(1)}))
         with (ctl / "status-calls.log").open("a", encoding="utf-8") as calls:
             calls.write(line + "\\n")
         if "'ui restarted after crash'" in line:
             publish(ctl / "ui-restarted-status", line)
-        state = re.search(r"write_status\\('([a-z]+)'", code)
-        if state:
-            publish(runtime / "status.json", json.dumps({"state": state.group(1)}))
         if "'running', 'started'" in code and os.environ.get("HOLD_START_UNTIL"):
             held_until(os.environ["HOLD_START_UNTIL"])
         if os.environ.get("FAIL_STATUS") and os.environ["FAIL_STATUS"] in code:
@@ -87,11 +87,11 @@ if len(args) >= 2 and args[0] == "-c":
 sys.exit(0)
 """
 
-# `sleep` is how the supervisor loop paces itself (one second per pass); the shim only records it.
+# `sleep` is how the supervisor loop paces itself (one second per pass); the shim records it once the sleep finishes.
 SLEEP_SHIM = """\
 #!/bin/bash
+"$REAL_SLEEP" "$@" || exit $?
 echo "$*" >> "$CTL/sleep.log"
-exec "$REAL_SLEEP" "$@"
 """
 
 # `tr` is the first thing a pass runs (it reads the pid file): armed, the next pass stops there, inside
@@ -502,6 +502,9 @@ class DockerEntrypointSupervisorTests(unittest.TestCase):
         stage.start()
         pid = stage.service_pid()
         stage.until("the supervisor started", lambda: "'running', 'started'" in stage.status_calls())
+        start_status = complete(stage.runtime / "status.json")
+        self.assertIsNotNone(start_status)
+        self.assertEqual(json.loads(start_status), {"state": "running"})
         # As the stop command leaves it: the status says stopped, then the service goes.
         publish(stage.runtime / "status.json", json.dumps({"state": "stopped"}))
         stage.release("service-may-exit")
