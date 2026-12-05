@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from aiohttp import WSMsgType, web
 
+from .attempt import confirm
 from .codec import Codec, Utterance
 from .host import Host
 from .pairing import Pairing
@@ -280,6 +281,7 @@ def create_app(pairing: Pairing, host=None, *, inactivity=20, threshold=600, set
             host, port = address[:2]
             authority = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
             payload = {"websocket": {"url": f"ws://{authority}/device/ws", "version": 2}}
+            confirm(pairing, device_id, authorization, generation)
         else:
             # A present but wrong/empty bearer must never fall back to bootstrap.
             payload = provision.response(device_id) if provision is not None else None
@@ -301,6 +303,8 @@ def create_app(pairing: Pairing, host=None, *, inactivity=20, threshold=600, set
         connections[ws] = scope  # Reserve before the first await.
         try:
             await scope.prepare(request)
+            if len(request.headers.getall("Authorization", [])) == 1:
+                confirm(pairing, device_id, authorization, generation)
             conversation = Conversation(ws, scope, inactivity=inactivity, threshold=threshold,
                                         settling=settling, device_id=device_id)
             tasks = [scope.spawn(conversation.receive()), scope.spawn(conversation.run()), scope.spawn(scope.watch())]

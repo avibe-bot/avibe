@@ -120,6 +120,14 @@ process, and confirms exit before changing state. The state directory and
 control socket are owner-only; keep the directory path short enough for the
 platform Unix socket limit (104 bytes on macOS).
 
+## Managed pairing window (optional capability v1)
+
+The original `pair`, `serve --provision-file`, and `status` commands are unchanged. For settings integrations, `window-status` reports `{version: 1, attempt: null | {...}}`. A wheel without this capability cannot be used to infer or cancel a window. A legacy pairing has no attempt metadata and no inferred connection status.
+
+`pair-window --device-id <MAC> --bot <handle> --bind <private-ipv4> --port <port>` is a **foreground listener**. Start it only after an explicit pairing request, in the chosen plugin state directory. It refuses an existing pairing. The plugin keeps the fresh bootstrap secret only in memory, opens a 120-second window when its own endpoint is listening, and does not widen the trusted-LAN device authorization rules. On the board, set the OTA address, restart and wake it once to confirm the connection. The plugin cannot erase an old token stored on a board.
+
+`window-status` exposes only the attempt ID, open flag, expiry (Unix seconds while open), confirmation time, and bound host/port. `close-window --attempt-id <observed-id>` closes only that window. Cancellation or timeout before any possible delivery discards the unused pairing; once delivery was possible the binding remains, including when the response was lost. An authenticated WebSocket upgrade or authenticated OTA recheck confirms use of the current credential, not possession of a particular physical board or durable device storage. Confirmation may arrive later. A closed window without confirmation means **connection not confirmed**, not pairing failure. A crashed listener never resumes its window; use an explicit conditional close to discard a demonstrably unoffered attempt, or an explicit Unpair (`revoke`) to remove a retained binding. After possible delivery the existing listener can continue to serve the paired device; ending the window is not a Stop or Unpair.
+
 ## Conversation target
 
 Pairing stores a Bot handle in the local device record. `pair --bot <handle>`
