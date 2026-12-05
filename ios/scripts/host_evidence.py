@@ -10,8 +10,10 @@ from a fixed vocabulary:
   is kept when, after the timestamp/process prefix is stripped, its whole message equals one template
   with integer placeholders. Only the template name and the captured integers are printed, never the
   line itself;
-* the NAMES and modification times of the host's WebKit Networking crash reports in the job window
-  (name charset ``[A-Za-z0-9_.-]``, 80 characters; no contents).
+* the NAMES and modification times of the host's WebKit Networking crash reports in the job window:
+  only a name that matches the modern ``[com.apple.]WebKit.Networking-YYYY-MM-DD-HHMMSS[-N].ips`` whole
+  (ASCII digits) is printed; any other name (an older ``.crash`` name can carry the host name) is only
+  counted as ``other names=<n>``. No contents.
 
 The script never fails its job and never prints an exception text: any error prints an
 ``unavailable`` line. Nothing is uploaded.
@@ -35,9 +37,7 @@ APP_SUBSYSTEM = "bot.avibe.ios"
 RUNTIME_IDENTIFIER = "com.apple.CoreSimulator.SimRuntime.iOS-27-2"
 
 VERSION_UNSAFE = re.compile(r"[^A-Za-z0-9_. ()-]")
-NAME_UNSAFE = re.compile(r"[^A-Za-z0-9_.-]")
 VERSION_LIMIT = 60
-NAME_LIMIT = 80
 MAX_LOG_LINES = 20
 MAX_CRASH_NAMES = 5
 
@@ -51,7 +51,7 @@ MAX_CRASH_NAMES = 5
 # `Direct connection:` and `Direct relays closed` lines, and every other logger call.
 TEMPLATES: dict[str, re.Pattern[str]] = {
     "direct late_route": re.compile(
-        r"Direct path: the first bind was confirmed after the first load, (?P<ms>\d{1,9}) ms after it started"
+        r"Direct path: the first bind was confirmed after the first load, (?P<ms>[0-9]{1,9}) ms after it started"
     ),
     "direct host_bypassed": re.compile(
         r"Direct path: a host the listener could not carry loads by WebKit.s own path"
@@ -61,7 +61,7 @@ TEMPLATES: dict[str, re.Pattern[str]] = {
 # `log show --style compact`: "<date> <time>[<zone>] <type> <process>[<pid>:<tid>] [<subsystem>:<category>] <message>".
 # The subsystem group is required and must be the App's: a line from anything else prints nothing.
 LINE = re.compile(
-    r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+(?:[+-]\d{4})? +\S+ +[^\[\]\s]+\[\d+:[0-9a-fA-F]+\] "
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]+(?:[+-][0-9]{4})? +\S+ +[^\[\]\s]+\[[0-9]+:[0-9a-fA-F]+\] "
     r"\[(?P<subsystem>[A-Za-z0-9_.-]+):[A-Za-z0-9_.-]+\] (?P<message>.*)$"
 )
 
@@ -72,10 +72,6 @@ def out(line: str) -> None:
 
 def clean_version(value: object) -> str:
     return VERSION_UNSAFE.sub("", str(value))[:VERSION_LIMIT]
-
-
-def clean_name(value: object) -> str:
-    return NAME_UNSAFE.sub("", str(value))[:NAME_LIMIT]
 
 
 def runtime_version(runtimes_json: str, identifier: str = RUNTIME_IDENTIFIER) -> str | None:
@@ -107,19 +103,30 @@ def template_lines(log_text: str) -> list[str]:
     return kept
 
 
-def crash_names(directory: Path, now: float, window_seconds: int) -> list[tuple[str, int]]:
-    """(name, mtime) of WebKit Networking crash reports modified inside the window, newest first."""
+# Only the modern report name `[com.apple.]WebKit.Networking-YYYY-MM-DD-HHMMSS[-N].ips` is ever printed,
+# matched whole with ASCII digits; any other name (an older `.crash` name that carries the host name, a
+# hostile name, another extension) is only counted, never printed.
+CRASH_NAME = re.compile(r"(?:com\.apple\.)?WebKit\.Networking-[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{6}(?:-[0-9]{1,6})?\.ips")
+
+
+def crash_names(directory: Path, now: float, window_seconds: int) -> tuple[list[tuple[str, int]], int]:
+    """(matching (name, mtime) newest first, count of other Networking files) inside the window."""
     found: list[tuple[int, str]] = []
+    other = 0
     if directory.is_dir():
         for path in directory.glob("*WebKit.Networking*"):
             try:
                 modified = path.stat().st_mtime
             except OSError:
                 continue
-            if now - modified <= window_seconds:
-                found.append((int(modified), clean_name(path.name)))
+            if now - modified > window_seconds:
+                continue
+            if CRASH_NAME.fullmatch(path.name):
+                found.append((int(modified), path.name))
+            else:
+                other += 1
     found.sort(reverse=True)
-    return [(name, modified) for modified, name in found[:MAX_CRASH_NAMES]]
+    return [(name, modified) for modified, name in found[:MAX_CRASH_NAMES]], min(other, 999)
 
 
 def log_last_argument(window_seconds: int) -> str:
@@ -166,11 +173,12 @@ def main() -> int:
 
     try:
         root = Path(os.environ.get("CRASH_REPORT_DIR") or Path.home() / "Library/Logs/DiagnosticReports")
-        names = crash_names(root, time.time(), window)
-        if names:
-            for name, modified in names:
-                out(f"networking crash report name={name} mtime={modified}")
-        else:
+        names, other = crash_names(root, time.time(), window)
+        for name, modified in names:
+            out(f"networking crash report name={name} mtime={modified}")
+        if other:
+            out(f"networking crash reports other names={other}")
+        if not names and not other:
             out("networking crash reports: none")
     except Exception:  # noqa: BLE001 - never print an exception text
         out("networking crash reports: unavailable")

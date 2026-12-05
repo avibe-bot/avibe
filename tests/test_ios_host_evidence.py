@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 import yaml
 
@@ -117,28 +118,97 @@ def test_crash_report_names_are_names_and_mtimes_only(tmp_path):
     reports = tmp_path / "DiagnosticReports"
     reports.mkdir()
     now = 1_800_000_000
-    recent = reports / ("com.apple.WebKit.Networking-2026-12-05-120000_runner owner@example.com;rm.ips")
-    recent.write_text("Process: com.apple.WebKit.Networking\nPath: /Users/runner/secret\n", encoding="utf-8")
-    old = reports / "com.apple.WebKit.Networking-old.ips"
-    old.write_text("old", encoding="utf-8")
-    long_name = reports / ("com.apple.WebKit.Networking-" + "x" * 200 + ".ips")
-    long_name.write_text("long", encoding="utf-8")
+    modern = reports / "com.apple.WebKit.Networking-2026-12-05-120000.ips"
+    modern_n = reports / "WebKit.Networking-2026-12-05-120001-2.ips"
+    # Names that carry a host name or other text: an older `.crash` name, hostile names, other extensions,
+    # Unicode digits, a longer suffix. None may be printed, whatever their words.
+    hostile = [
+        "com.apple.WebKit.Networking_2026-12-05-120000_runner-mac-mini-771.crash",
+        "com.apple.WebKit.Networking-2026-12-05-120000_runner owner@example.com;rm.ips",
+        "com.apple.WebKit.Networking-2026-12-05-120000.crash",
+        "com.apple.WebKit.Networking-2026-12-05-120000.ips.bak",
+        "com.apple.WebKit.Networking-\u0662\u0660\u0662\u0666-12-05-120000.ips",
+        "com.apple.WebKit.Networking-2026-12-05-120000-1234567.ips",
+        "com.apple.WebKit.Networking-old.ips",
+        "com.apple.WebKit.Networking-" + "x" * 200 + ".ips",
+        "x.com.apple.WebKit.Networking-2026-12-05-120000.ips",
+    ]
+    for path in (modern, modern_n):
+        path.write_text("Process: com.apple.WebKit.Networking\nPath: /Users/runner/secret\n", encoding="utf-8")
+        os.utime(path, (now - 30, now - 30))
+    for name in hostile:
+        path = reports / name
+        path.write_text("x", encoding="utf-8")
+        os.utime(path, (now - 30, now - 30))
+    stale = reports / "com.apple.WebKit.Networking-2026-12-04-010101.ips"
+    stale.write_text("old", encoding="utf-8")
+    os.utime(stale, (now - 10_000, now - 10_000))
     unrelated = reports / "Avibe-2026.ips"
     unrelated.write_text("not networking", encoding="utf-8")
-    for path in (recent, long_name):
-        os.utime(path, (now - 30, now - 30))
-    os.utime(old, (now - 10_000, now - 10_000))
     os.utime(unrelated, (now - 30, now - 30))
 
-    found = host_evidence.crash_names(reports, now, 600)
-    assert len(found) == 2
-    for name, modified in found:
-        assert re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", name), name
-        assert modified == now - 30
+    found, other = host_evidence.crash_names(reports, now, 600)
+    assert sorted(name for name, _ in found) == sorted([modern.name, modern_n.name])
+    assert all(modified == now - 30 for _, modified in found)
+    assert other == len(hostile)
     joined = "\n".join(name for name, _ in found)
-    for token in ("@", "/", ";", " ", "old", "Avibe", "secret"):
-        assert token not in joined
-    assert host_evidence.crash_names(tmp_path / "missing", now, 600) == []
+    # Words from the hostile names, and from a host name, are not in what would be printed.
+    for token in ("runner", "owner", "example", "mac-mini", "771", "rm", "old", "Avibe", "secret", "bak", "x"):
+        assert token not in joined.replace("WebKit.Networking", "").replace("com.apple.", ""), token
+    assert host_evidence.crash_names(tmp_path / "missing", now, 600) == ([], 0)
+
+
+def test_the_script_prints_only_matching_names_and_a_count_of_the_others(tmp_path):
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    now = time.time()
+    matching = reports / "com.apple.WebKit.Networking-2026-12-05-120000.ips"
+    legacy = reports / "com.apple.WebKit.Networking_2026-12-05-120000_runner-mac-mini-771.crash"
+    for path in (matching, legacy):
+        path.write_text("x", encoding="utf-8")
+        os.utime(path, (now - 5, now - 5))
+    done = _run_script(tmp_path, SIMULATOR_ID="", CRASH_REPORT_DIR=str(reports), EVIDENCE_WINDOW_SECONDS="600")
+    assert done.returncode == 0 and done.stderr == ""
+    lines = done.stdout.splitlines()
+    assert f"[host-evidence] networking crash report name={matching.name} mtime={int(now - 5)}" in lines
+    assert "[host-evidence] networking crash reports other names=1" in lines
+    for word in ("runner", "mac-mini", "771", ".crash"):
+        assert word not in done.stdout
+    # Only unmatched names: the count, and no "none" claim.
+    matching.unlink()
+    only_other = _run_script(tmp_path, SIMULATOR_ID="", CRASH_REPORT_DIR=str(reports), EVIDENCE_WINDOW_SECONDS="600")
+    assert "[host-evidence] networking crash reports other names=1" in only_other.stdout.splitlines()
+    assert "[host-evidence] networking crash reports: none" not in only_other.stdout.splitlines()
+
+
+def test_log_lines_with_control_characters_and_lookalikes_print_nothing_extra():
+    base = LATE.format(ms=5)
+    cases = {
+        "carriage return": base + "\r",
+        "trailing spaces": base + "   ",
+    }
+    for lines in (host_evidence.template_lines(text) for text in cases.values()):
+        # Trailing CR or spaces are whitespace around the same whole message: the template is printed.
+        assert lines == ["direct late_route ms=5"]
+    must_not_match = {
+        "ansi escape": base.replace("first load", "first \x1b[31mload"),
+        "ansi after": base + "\x1b[0m",
+        "unicode digits": LATE.format(ms="\u0661\u0662\u0663"),
+        "fullwidth digits": LATE.format(ms="\uff11\uff12"),
+        "non-breaking space": base.replace("ms after", "ms\u00a0after"),
+        "cyrillic lookalike": base.replace("Direct path", "D\u0456rect path"),
+        "zero width": base.replace("bind", "bi\u200bnd"),
+        "nul": base + "\x00",
+        "newline injection": base + "\nDirect path: injected avibe_session=abc",
+    }
+    for name, text in must_not_match.items():
+        lines = host_evidence.template_lines(text)
+        assert lines == [] or lines == ["direct late_route ms=5"], (name, lines)
+        assert all(re.fullmatch(r"direct (late_route ms=[0-9]{1,9}|host_bypassed)", line) for line in lines), name
+        assert "avibe_session" not in "".join(lines), name
+    # The digits of an integer are ASCII only: other scripts' digits are not a template.
+    assert host_evidence.template_lines(LATE.format(ms="\u0661\u0662\u0663")) == []
+    assert host_evidence.template_lines(LATE.format(ms="\uff11\uff12")) == []
 
 
 def _run_script(tmp_path: Path, **env: str) -> subprocess.CompletedProcess[str]:
