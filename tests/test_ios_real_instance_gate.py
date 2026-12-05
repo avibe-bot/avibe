@@ -599,17 +599,18 @@ def test_cold_relaunch_waits_and_happens_at_most_once_without_resetting_state():
     assert len(re.findall(r"TimeInterval\s*=\s*60\b", text)) == 2
     assert len(re.findall(r"TimeInterval\s*=\s*90\b", text)) == 1
 
-    # One `app.terminate()` (the cold relaunch; the end-of-test cleanup is `avibe.terminate()`), and the one test launch.
-    assert text.count("app.terminate()") == 1
-    assert text.count("avibe.launch()") == 1
-
+    # The relaunch sits between the two `coldRelaunched` literals, by position: one terminate, then an
+    # activate (the process starts again with its state), never a `launch(` call, and the `false`
+    # outcome returns before it. Only XCTest API names are matched, no Swift declaration names.
     lines = text.splitlines()
     false_print = next(n for n, line in enumerate(lines) if '"[real-gate] coldRelaunched=false"' in line)
-    terminate = next(n for n, line in enumerate(lines) if line.strip() == "app.terminate()")
-    activate = next(n for n, line in enumerate(lines) if n > terminate and line.strip() == "app.activate()")
     true_print = next(n for n, line in enumerate(lines) if '"[real-gate] coldRelaunched=true"' in line)
-    assert false_print < terminate < activate < true_print
-    # The `false` outcome returns before the terminate; no loop construct sits between the terminate
-    # and the activate (the only wait loop is the workbench wait that follows it).
-    assert "return" in "\n".join(lines[false_print:terminate])
-    assert not re.search(r"^\s*(while|for|repeat)\b", "\n".join(lines[terminate : activate + 1]), re.M)
+    assert false_print < true_print
+    relaunch = "\n".join(lines[false_print : true_print + 1])
+    assert len(re.findall(r"\.terminate\(\)", relaunch)) == 1
+    assert len(re.findall(r"\.activate\(\)", relaunch)) == 1
+    assert relaunch.index(".terminate()") < relaunch.index(".activate()")
+    assert ".launch(" not in relaunch
+    assert "return" in relaunch[: relaunch.index(".terminate()")]
+    between = relaunch[relaunch.index(".terminate()") : relaunch.index(".activate()")]
+    assert not re.search(r"^\s*(while|for|repeat)\b", between, re.M)
