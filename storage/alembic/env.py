@@ -112,7 +112,14 @@ def run_migrations_online() -> None:
             # Alembic commit its work and version stamp together. Released
             # pre-bridge revisions retain their original transaction behavior.
             for step in migration_fn(heads, migration_context):
-                if getattr(getattr(step, "revision", None), "revision", None) in modern:
+                revision = getattr(step, 'revision', None)
+                if (config.attributes.get('new_device_registry') and getattr(step, 'is_upgrade', False)
+                        and revision is not None and revision.down_revision is None):
+                    # The empty alembic_version table may already be durable. First
+                    # application DDL, first stamp and the origin marker below must
+                    # commit together, or a crash could make orphan Health adoptable.
+                    connection.exec_driver_sql('BEGIN IMMEDIATE')
+                elif getattr(revision, 'revision', None) in modern:
                     raw = connection.connection.driver_connection
                     if raw.in_transaction:
                         raise RuntimeError("new migration unexpectedly entered with an open SQLite transaction")

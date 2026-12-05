@@ -88,6 +88,9 @@ def target(script, requested, registry_path, *, db=None, epoch=None, tables=(), 
             raise CompatibilityEpochError('Device storage cannot be downgraded or restamped')
         return requested
     if device_channel_release.SHIPS_V1 and service_preparation_owns(registry_path):
-        return requested
+        # A symbolic head can include the one-way edge and later revisions.
+        # Name the edge so the backup planner splits the ordinary parent upgrade
+        # from the no-copy cut. The service still continues to the requested head.
+        return cut.revision if descendants.intersection(requested_revs) else requested
     # Preserve the ordinary old service when a newer CLI/page opens its home.
     return cut.down_revision if descendants.intersection(requested_revs) else requested

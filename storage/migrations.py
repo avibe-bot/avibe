@@ -730,19 +730,22 @@ def preflight_database(
         with closing(connection) as conn:
             conn.execute("BEGIN")
             tables = _table_names(conn)
-            if cut is not None and not tables.intersection(INITIAL_TABLES | {'alembic_version'}):
-                cfg.attributes['new_device_registry'] = True
             current_revisions = (
                 {str(row[0]) for row in conn.execute("select version_num from alembic_version")}
                 if "alembic_version" in tables else set()
             )
+            # Alembic may have committed the empty version table before the first
+            # migration. The table itself does not identify a former owner.
+            if cut is not None and not current_revisions:
+                cfg.attributes['new_device_registry'] = True
             epoch = read_compatibility_epoch(conn)
             effective_revision = target(script, revision, db_path, db=conn, epoch=epoch, tables=tables,
                                         stamps=current_revisions, moving=move_empty)
             move_after_parent = False
             if cut is not None and effective_revision == cut.revision and current_revisions != {cut.revision}:
                 if current_revisions == {cut.down_revision}:
-                    backup_omitted = True  # target() admitted this guarded or explicit empty move.
+                    backup_omitted = True  # The one-way edge never takes a main-database copy.
+                    move_after_parent = {item.revision for item in script.get_revisions(revision)} != {cut.revision}
                 else:
                     effective_revision, move_after_parent = cut.down_revision, True
             target_revisions = {item.revision for item in script.get_revisions(effective_revision)}
