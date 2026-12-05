@@ -151,6 +151,7 @@ final class SystemScheduleTests: XCTestCase {
     /// A late claimed cancel that finds a create still being confirmed
     /// leaves nothing a confirmed create could join: the create goes on.
     @MainActor
+    @available(iOS 26.0, *)
     func testALateClaimedCancelLeavesNoSlotForAConfirmedCreateToJoin() async throws {
         let (directory, store) = try makeStore()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -159,11 +160,12 @@ final class SystemScheduleTests: XCTestCase {
         let coordinator = SystemScheduleCoordinator(platform: platform, store: store, now: { self.now })
         let context = claimedContext(owner: owner)
         XCTAssertNil(coordinator.prepare(makeRequest(requestID: "create"), context: context))
-        let cancel = Task { @MainActor in
+        // Starts on this turn and runs to its first suspension before the next
+        // line: the cancel has been decided, whatever the scheduler does next.
+        let cancel = Task.immediate { @MainActor in
             await coordinator.cancel(self.makeCancelRequest(), context: context, deadline: self.now,
                 stillCurrent: { true })
         }
-        await Task.yield()
         // The person confirms now.
         let created = await coordinator.schedule(makeRequest(requestID: "create"), context: context,
             creationFence: { nil }, postWriteFence: { nil })
@@ -177,6 +179,7 @@ final class SystemScheduleTests: XCTestCase {
     /// before its driver runs: a create confirmed meanwhile joins a cancel
     /// that was admitted, and both answer `cancelled`.
     @MainActor
+    @available(iOS 26.0, *)
     func testAClaimedCancelIsDecidedWhenItsSlotIsInstalled() async throws {
         let (directory, store) = try makeStore()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -186,11 +189,12 @@ final class SystemScheduleTests: XCTestCase {
         let coordinator = SystemScheduleCoordinator(platform: platform, store: store, now: { clock })
         let context = claimedContext(owner: owner)
         XCTAssertNil(coordinator.prepare(makeRequest(requestID: "create"), context: context))
-        let cancel = Task { @MainActor in
+        // Starts on this turn and runs to its first suspension before the next
+        // line: its slot is installed before the clock moves.
+        let cancel = Task.immediate { @MainActor in
             await coordinator.cancel(self.makeCancelRequest(), context: context,
                 deadline: self.now.addingTimeInterval(1), stillCurrent: { true })
         }
-        await Task.yield()
         clock = now.addingTimeInterval(2)
         let created = await coordinator.schedule(makeRequest(requestID: "create"), context: context,
             creationFence: { nil }, postWriteFence: { nil })
@@ -337,6 +341,7 @@ final class SystemScheduleTests: XCTestCase {
     /// makes its decision durable at once, in time: the create then starts
     /// nothing.
     @MainActor
+    @available(iOS 26.0, *)
     func testAClaimedCancelFencesAQueuedCreateDurablyAtOnce() async throws {
         let (directory, store) = try makeStore()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -344,15 +349,20 @@ final class SystemScheduleTests: XCTestCase {
         let platform = SystemSchedulePlatformSpy()
         let coordinator = SystemScheduleCoordinator(platform: platform, store: store, now: { self.now })
         let context = claimedContext(owner: owner)
-        let create = Task { @MainActor in
+        // The create starts on this turn and runs to its first suspension: its
+        // slot is installed and its driver is queued, and nothing else on the
+        // main actor runs before the lines below reach their own suspension
+        // (the cancel's `await`). The driver therefore cannot have run, and
+        // cannot run before `onAdmitted`, whatever the scheduler does.
+        let create = Task.immediate { @MainActor in
             await coordinator.schedule(self.makeRequest(requestID: "create"), context: context,
                 creationFence: { nil }, postWriteFence: { nil })
         }
-        await Task.yield()
         XCTAssertEqual(store.record(operationID: "operation-1", instanceID: "instance-1", owner: owner)?.lifecycle,
                        .reserved, "the driver has not run")
         var fenced: StoredSystemSchedule.Lifecycle?
-        // Called from this task, before the queued driver gets a turn.
+        // Decided and admitted in this same turn: its first suspension is
+        // after `onAdmitted`.
         let cancelled = await coordinator.cancel(makeCancelRequest(), context: context,
             deadline: now.addingTimeInterval(10),
             onAdmitted: {

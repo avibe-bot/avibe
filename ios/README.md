@@ -1712,6 +1712,20 @@ for 1 day; phase B's log is never printed or uploaded. The instance must run
 3.2.12rc or later with the device channel on, be owned by the CI account,
 have Health not yet connected, and have a Main Bot with a working model.
 
+`.github/workflows/ios-first-open-rounds.yml` (same dispatch rules and
+environment; inputs `source_sha`, `instance_url`, `rounds` 1–12) measures where
+the first open of the instance lands after a fresh password sign-in. Each round
+reinstalls the Debug App, resets the simulator keychain, signs in and opens the
+instance once (`FirstOpenRoundUITests`); the `delay` arm launches the App with
+the DEBUG-only `-AvibeDirectBindDelayMs 3500`, which keeps the direct path's
+first bind unconfirmed past the 2 s first-load wait so the route is written
+late, and the `plain` arm passes nothing; the arms alternate. Only
+`ios/scripts/first_open_rounds.py` prints about the rounds, in a closed alphabet
+(where each round landed, the late-route log line, new WebKit Networking crash
+reports with integer time offsets, a per-arm summary); nothing is uploaded. The
+job also builds the Release App unsigned and fails if it contains the hook.
+Rounds take about 3 minutes each, two per `rounds`.
+
 Non-RC reviewed iOS methods remain accounted for in `ios/ci/reviewed-tests.tsv`,
 `ios/ci/rc-candidate-set.tsv`, and `ios/ci/test-owners.tsv` — they are not
 auto-run, deleted, or faked as passing.

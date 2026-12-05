@@ -2662,6 +2662,20 @@ final class DirectPathController {
                 nonce: listener.ownershipNonce,
                 within: rebindSeconds
             )
+            #if DEBUG
+            // Measurement only (`ios-first-open-rounds.yml`): the launch argument
+            // `-AvibeDirectBindDelayMs <n>` (1...20000) holds the process's first
+            // bind unconfirmed until n ms after it started, as a slow bind would, so
+            // a first load past the 2 s wait goes ahead on WebKit's own path and
+            // gets its route late. The 5 s foreground watchdog still fails a bind
+            // held past it.
+            if firstInProcess {
+                let delay = UserDefaults.standard.integer(forKey: "AvibeDirectBindDelayMs")
+                if (1...20_000).contains(delay), let started = await MainActor.run(body: { self?.firstBindStarted }) {
+                    try? await Task.sleep(until: started.advanced(by: .milliseconds(delay)), clock: .continuous)
+                }
+            }
+            #endif
             return await MainActor.run {
                 guard let self, self.listener === listener else {
                     return false

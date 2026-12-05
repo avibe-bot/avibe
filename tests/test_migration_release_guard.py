@@ -16,7 +16,12 @@ from __future__ import annotations
 import inspect
 import itertools
 import json
+import os
+import shutil
 import sqlite3
+import subprocess
+import sys
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -489,6 +494,9 @@ def test_the_real_graph_has_no_undeclared_edit_and_no_spent_declaration():
     divergence nobody wrote down, and a spent declaration is a written permission that
     outlived the edit it was written for.
     """
+    if guard._git('rev-parse', '--is-shallow-repository').strip() == 'true':
+        pytest.skip('pinned tags in a shallow checkout cannot establish the published baseline; '
+                    'the required full-history migration-release-guard lane checks both assertions')
     assert guard.edited_released_bodies() == []
     assert guard.spent_body_edit_declarations() == []
 
@@ -1534,16 +1542,20 @@ def test_the_upgrade_property_runs_over_a_database_that_carries_rows(monkeypatch
 
 @requires_release_history
 def test_every_installable_tag_is_covered_exactly_once():
-    """Coverage is per shipped graph: nothing skipped, nothing rebuilt.
+    """Each distinct writer is exercised, including every distinct migration tree."""
+    def key(tag):
+        graph = guard.versions_tree(tag)
+        if graph not in service:
+            service[graph] = guard._released_entry(guard.released_sources(tag)) == 'service preparation'
+        if not service[graph]:
+            return (graph,)
+        return (graph, *(guard.tree_at(tag, path) for path in ('main.py', 'storage', 'vibe', 'core', 'config', 'modules')))
 
-    The unit has to be the graph rather than the tag, because a graph is what put a
-    database in the field -- and because covering ~95 installable tags one database each
-    would cost minutes to prove what ~30 distinct directories already prove.
-    """
-    covered = guard.released_graphs()
-
-    assert {guard.versions_tree(tag) for tag in covered} == {guard.versions_tree(tag) for tag in guard.released_tags()}
-    assert len({guard.versions_tree(tag) for tag in covered}) == len(covered)
+    service = {}
+    first = {}
+    for tag in guard.released_tags():
+        first.setdefault(key(tag), tag)
+    assert guard.released_graphs() == list(first.values())
 
 
 @requires_release_history
@@ -1574,17 +1586,104 @@ def test_every_released_database_still_reaches_head(capsys):
 def test_post_cut_released_graph_refuses_plain_alembic(tmp_path):
     from storage.device_cutover_admission import CutoverNotReady
 
-    tag = RELEASE_HISTORY[-1]
-    versions = guard.extract_released_versions(tag, tmp_path / 'released')
-    # A shallow unit job can have only a pinned pre-cut tag. Still exercise
-    # admission there; the full-history job uses the post-cut released files.
-    if guard.DEVICE_CUT_REVISION not in guard.revision_graph(guard.released_sources(tag)):
-        versions = guard.REPO_ROOT / guard.VERSIONS_PATH
-    db = tmp_path / 'state/vibe.sqlite'
-    db.parent.mkdir()
-    with pytest.raises(CutoverNotReady, match='migration lock or service handoff'):
-        guard.command.upgrade(guard._alembic_config(db, versions), 'head')
-    assert guard.stamped_revision(db) == '20261201_0106'
+    def check_plain(versions, sources, db):
+        if guard._released_entry(sources) == 'service preparation':
+            error, reason = RuntimeError, 'Only the preparing service can advance its registry epoch'
+        else:
+            error, reason = CutoverNotReady, 'migration lock or service handoff'
+        with pytest.raises(error, match=reason):
+            guard.command.upgrade(guard._alembic_config(db, versions), 'head')
+        assert guard.stamped_revision(db) == '20261201_0106'
+
+    # Exercise each distinct shipped cut rather than replacing rc1's refusal
+    # when a newer tag appears. A shallow job still checks the checkout's cut.
+    checked = False
+    for tag in guard.released_graphs():
+        sources = guard.released_sources(tag)
+        if guard.DEVICE_CUT_REVISION not in guard.revision_graph(sources):
+            continue
+        versions = guard.extract_released_versions(tag, tmp_path / tag)
+        check_plain(versions, sources, tmp_path / tag / 'state.sqlite')
+        checked = True
+    if not checked:
+        check_plain(guard.REPO_ROOT / guard.VERSIONS_PATH, guard.working_tree_sources(), tmp_path / 'state.sqlite')
+
+
+def _scratch_git(repo, *args):
+    return subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid', *args],
+                          cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def test_upgrade_property_visits_each_distinct_service_writer(tmp_path, monkeypatch):
+    _scratch_git(tmp_path, 'init')
+    versions = tmp_path / guard.VERSIONS_PATH
+    versions.mkdir(parents=True)
+    cut = next((guard.REPO_ROOT / guard.VERSIONS_PATH).glob('*_0107_*.py'))
+    shutil.copyfile(cut, versions / cut.name)
+    handoff = tmp_path / 'vibe/device_cutover_handoff.py'
+    handoff.parent.mkdir()
+    first, second, duplicate = ('gh-v9.0.0rc1', 'gh-v9.0.0rc2', 'v9.0.0')
+    for tag in (first, second):
+        handoff.write_text(f'# writer for {tag}\n')
+        _scratch_git(tmp_path, 'add', '.')
+        _scratch_git(tmp_path, 'commit', '-m', tag)
+        _scratch_git(tmp_path, 'tag', tag)
+    _scratch_git(tmp_path, 'tag', duplicate)
+    monkeypatch.setattr(guard, 'REPO_ROOT', tmp_path)
+    assert guard.versions_tree(first) == guard.versions_tree(second)
+    visited = []
+
+    def visit(tag):
+        visited.append(tag)
+        return None, {}, {}
+
+    monkeypatch.setattr(guard, 'schema_gap_after_upgrade', visit)
+    assert guard.unrepairable_releases(workers=1) == ({}, {})
+    assert visited == [first, second]
+
+
+def test_documented_pretag_command_refuses_unselected_candidate(tmp_path):
+    # A published tag appears on a test-owned origin only AFTER the checkout.
+    # Use the real guard. A passing canary stands in for the nested pytest so
+    # running the wrong tag would actually return green, not recurse.
+    origin, checkout = tmp_path / 'origin', tmp_path / 'checkout'
+    guard._released_tree('HEAD', origin, service=True)
+    # Only tracked sources belong in the fixture; never copy a developer's
+    # untracked scripts or caches into a Git repository.
+    archive = subprocess.run(['git', 'archive', 'HEAD', 'scripts'], cwd=guard.REPO_ROOT,
+                             check=True, capture_output=True).stdout
+    subprocess.run(['tar', '-x', '-C', str(origin)], input=archive, check=True)
+    (origin / 'tests').mkdir()
+    (origin / 'tests/test_migration_release_guard.py').write_text('def test_canary(): pass\n')
+    _scratch_git(origin, 'init')
+    _scratch_git(origin, 'add', '.')
+    _scratch_git(origin, 'commit', '-m', 'fixture')
+    _scratch_git(origin, 'tag', 'v8.0.0')
+    _scratch_git(tmp_path, 'clone', '--quiet', str(origin), str(checkout))
+    _scratch_git(origin, 'tag', 'v9.0.0')
+    command = textwrap.dedent(guard.__doc__.split('dependencies installed:\n\n', 1)[1].split('\n\n', 1)[0])
+    for tag in ('gh-v8.1.0rc1', 'not-a-release'):
+        proc = subprocess.run(['sh', '-ec', command], cwd=checkout, text=True, capture_output=True,
+                              env={**os.environ, 'CANDIDATE_TAG': tag, 'TMPDIR': str(tmp_path),
+                                   'PATH': str(Path(sys.executable).parent) + os.pathsep + os.environ['PATH']})
+        assert proc.returncode != 0, proc.stdout
+        assert 'migration release guard passed (baseline v9.0.0)' in proc.stdout, proc.stderr
+        assert f'{tag} is not the selected latest release (v9.0.0)' in proc.stderr
+
+
+def test_unpublished_tag_in_a_scratch_clone_reaches_head(tmp_path, monkeypatch):
+    # Only the clone receives a tag. Exercise this commit's actual service even
+    # if its graph is byte-identical to a previously covered release.
+    repo = tmp_path / 'candidate'
+    subprocess.run(['git', 'clone', '--quiet', '--shared', '--no-checkout', str(guard.REPO_ROOT), str(repo)], check=True)
+    tag = 'gh-v999.0.0rc1'
+    subprocess.run(['git', 'tag', tag, 'HEAD'], cwd=repo, check=True)
+    subprocess.run(['git', 'checkout', 'HEAD', '--', guard.VERSIONS_PATH], cwd=repo, check=True)
+    monkeypatch.setattr(guard, 'REPO_ROOT', repo)
+    assert guard.latest_released_tag() == tag
+    assert guard.main(['--skip-upgrade']) == 0
+    gap, short, _ = guard.schema_gap_after_upgrade(tag)
+    assert gap is None and not short
 
 
 @requires_release_history
