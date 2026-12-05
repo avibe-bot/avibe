@@ -934,3 +934,12 @@ def test_recording_workflow_prints_the_helper_crash_report_summary_from_the_shar
     # Its charset and cut are the same public constants the real gate's step is tested against.
     script = CRASH_SCRIPT.read_text(encoding="utf-8")
     assert 'UNSAFE = re.compile(r"[^A-Za-z0-9_.:+<>$ -]")' in script and "[:160]" in script
+
+
+def test_a_seed_helper_still_running_after_terminate_fails_stage_1_with_a_fixed_text():
+    # The failure text is the public contract; the check itself (no second attempt, no pass over Stage 1
+    # while the helper lives) has no seam a Python test can run, so the Mac run exercises it.
+    gate = GATE_TEST.read_text(encoding="utf-8")
+    text = "Stage 1 (health-seed): the seed helper is still running after terminate"
+    assert gate.count(f'"{text}"') == 1
+    assert re.fullmatch(r"Stage 1 \(health-seed\): [A-Za-z ]+", text)
