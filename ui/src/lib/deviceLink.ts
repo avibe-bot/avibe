@@ -973,14 +973,20 @@ export function startDeviceLinkSession(options: DeviceLinkSessionOptions): () =>
       }
     };
 
+    // Pre-issue failures (version probe, idempotent self-report, shell challenge) stay on the
+    // 30 s slow tail while visible so a slow sign-in settles without leaving the App; failures at
+    // or after `issueLinkCode` stay bounded at the three quick back-offs because each issue is a
+    // write on the instance and a check against the account service.
     const scheduleFailureBackoff = (
       retryAfterMs: number | null,
       throttled: boolean,
+      allowAutoTimer: boolean,
+      tail: boolean,
     ) => {
       if (!fence.isCurrent()) return;
       const inTail = state.autoRetryCount >= BACKOFF_DELAYS_MS.length;
       const baseDelay = inTail
-        ? TAIL_RETRY_DELAY_MS
+        ? (tail ? TAIL_RETRY_DELAY_MS : BACKOFF_DELAYS_MS[BACKOFF_DELAYS_MS.length - 1])
         : BACKOFF_DELAYS_MS[state.autoRetryCount];
       const fallbackDelay = throttled ? Math.max(baseDelay, DEFAULT_THROTTLE_BACKOFF_MS) : baseDelay;
       const delayMs = retryAfterMs !== null && retryAfterMs > 0 ? retryAfterMs : fallbackDelay;
@@ -988,13 +994,16 @@ export function startDeviceLinkSession(options: DeviceLinkSessionOptions): () =>
       if (!probeStore.v1Pinned) {
         probeStore.retryNotBefore = Math.max(probeStore.retryNotBefore, state.retryNotBefore);
       }
-      if (!inTail) {
+      if (tail) {
+        if (!inTail) state.autoRetryCount += 1;
+        armRetryTimer(delayMs);
+      } else if (allowAutoTimer && !inTail) {
         state.autoRetryCount += 1;
+        armRetryTimer(delayMs);
       }
-      armRetryTimer(delayMs);
     };
 
-    const runV1LinkFlow = async (): Promise<void> => {
+    const runV1LinkFlow = async (allowAutoTimer: boolean): Promise<void> => {
       if (!fence.isCurrent()) return;
       if (!state.deviceReportedConfirmed) {
         const confirmed = await withDeadline(
@@ -1005,7 +1014,7 @@ export function startDeviceLinkSession(options: DeviceLinkSessionOptions): () =>
         if (!fence.isCurrent()) return;
         if (!confirmed) {
           state.consecutiveLinkChanged = 0;
-          scheduleFailureBackoff(null, false);
+          scheduleFailureBackoff(null, false, allowAutoTimer, true);
           return;
         }
         state.deviceReportedConfirmed = true;
@@ -1028,14 +1037,14 @@ export function startDeviceLinkSession(options: DeviceLinkSessionOptions): () =>
             state.terminal = permanent;
             return;
           }
-          scheduleFailureBackoff(null, false);
+          scheduleFailureBackoff(null, false, allowAutoTimer, true);
           return;
         }
         if (!fence.isCurrent()) return;
         const challengeAnswer = parseChallengeAnswer(rawChallenge);
         if (!challengeAnswer) {
           state.consecutiveLinkChanged = 0;
-          scheduleFailureBackoff(null, false);
+          scheduleFailureBackoff(null, false, allowAutoTimer, true);
           return;
         }
         if (challengeAnswer.state === 'linked') {
@@ -1047,7 +1056,7 @@ export function startDeviceLinkSession(options: DeviceLinkSessionOptions): () =>
         }
         if (challengeAnswer.state === 'unavailable') {
           state.consecutiveLinkChanged = 0;
-          scheduleFailureBackoff(null, false);
+          scheduleFailureBackoff(null, false, allowAutoTimer, true);
           return;
         }
 
@@ -1065,7 +1074,7 @@ export function startDeviceLinkSession(options: DeviceLinkSessionOptions): () =>
         }
         if (issueResult.kind !== 'code') {
           state.consecutiveLinkChanged = 0;
-          scheduleFailureBackoff(issueResult.retryAfterMs, issueResult.throttled);
+          scheduleFailureBackoff(issueResult.retryAfterMs, issueResult.throttled, allowAutoTimer, false);
           return;
         }
 
@@ -1088,14 +1097,14 @@ export function startDeviceLinkSession(options: DeviceLinkSessionOptions): () =>
             state.terminal = permanent;
             return;
           }
-          scheduleFailureBackoff(null, false);
+          scheduleFailureBackoff(null, false, allowAutoTimer, false);
           return;
         }
         if (!fence.isCurrent()) return;
         const redeemAnswer = parseRedeemAnswer(rawRedeem);
         if (!redeemAnswer) {
           state.consecutiveLinkChanged = 0;
-          scheduleFailureBackoff(null, false);
+          scheduleFailureBackoff(null, false, allowAutoTimer, false);
           return;
         }
         if (redeemAnswer.state === 'linked') {
@@ -1117,14 +1126,16 @@ export function startDeviceLinkSession(options: DeviceLinkSessionOptions): () =>
             continue;
           }
           // Second (or subsequent) consecutive link_changed: no immediate retry;
-          // end visibly as an ordinary failure under backoff.
-          scheduleFailureBackoff(redeemAnswer.retryAfterMs, false);
+          // end visibly as an ordinary failure under bounded backoff.
+          scheduleFailureBackoff(redeemAnswer.retryAfterMs, false, allowAutoTimer, false);
           return;
         }
         state.consecutiveLinkChanged = 0;
         scheduleFailureBackoff(
           redeemAnswer.state === 'failed' ? redeemAnswer.retryAfterMs : null,
           redeemAnswer.state === 'failed' && redeemAnswer.reason === 'throttled',
+          allowAutoTimer,
+          false,
         );
         return;
       }
@@ -1146,7 +1157,7 @@ export function startDeviceLinkSession(options: DeviceLinkSessionOptions): () =>
       }
       const remainingMs = state.retryNotBefore - Date.now();
       if (remainingMs > 0) {
-        if (state.autoRetryPending && retryTimer === null) {
+        if (!fromReactivation && state.autoRetryPending && retryTimer === null) {
           armRetryTimer(remainingMs);
         }
         return;
@@ -1157,6 +1168,7 @@ export function startDeviceLinkSession(options: DeviceLinkSessionOptions): () =>
       state.activeAttempt = token;
       clearRetryTimer();
       state.autoRetryPending = false;
+      const allowAutoTimer = !fromReactivation;
 
       try {
         if (!probeStore.v1Pinned) {
@@ -1175,7 +1187,7 @@ export function startDeviceLinkSession(options: DeviceLinkSessionOptions): () =>
           if (probe.kind === 'indeterminate') {
             // Through all three back-offs, on an answer that carried the sentence: say it once, in the notice bar.
             const exhausted = state.autoRetryCount >= BACKOFF_DELAYS_MS.length;
-            scheduleFailureBackoff(probe.retryAfterMs, false);
+            scheduleFailureBackoff(probe.retryAfterMs, false, allowAutoTimer, true);
             if (exhausted && probeStore.hintSeen) setRestartHint(probeStore, true);
             return;
           }
@@ -1185,7 +1197,7 @@ export function startDeviceLinkSession(options: DeviceLinkSessionOptions): () =>
         } else {
           ensureHealthApprovalInstalled();
         }
-        await runV1LinkFlow();
+        await runV1LinkFlow(allowAutoTimer);
       } finally {
         if (ownActiveAttempt === token) ownActiveAttempt = null;
         if (state.activeAttempt === token) state.activeAttempt = null;

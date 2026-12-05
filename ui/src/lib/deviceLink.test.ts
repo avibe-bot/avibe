@@ -1656,7 +1656,7 @@ describe('deviceLink (signed page half of device channel v1)', () => {
 
     it('honours Retry-After longer than the 30s tail interval', async () => {
       vi.useFakeTimers();
-      let issueCalls = 0;
+      let versionCalls = 0;
       const { call } = installIosBridge(async (method) => {
         if (method === 'device.describe') return described;
         if (method === 'device.linkChallenge') {
@@ -1666,16 +1666,16 @@ describe('deviceLink (signed page half of device channel v1)', () => {
         throw new Error(`unexpected ${method}`);
       });
       const request = vi.fn<DeviceLinkRequestFn>(async (url) => {
-        if (url === '/api/version') return jsonResponse({ current: '3.2.11', device_channel: 1 });
-        if (url === '/api/devices/self') return jsonResponse({ ok: true });
-        if (url === '/api/devices/self/link') {
-          issueCalls += 1;
-          if (issueCalls <= 3) return jsonResponse({ ok: false }, 503);
-          if (issueCalls === 4) {
+        if (url === '/api/version') {
+          versionCalls += 1;
+          if (versionCalls <= 3) return jsonResponse({ ok: false }, 503);
+          if (versionCalls === 4) {
             return jsonResponse({ ok: false, code: 'registry_unavailable' }, 503, { 'Retry-After': '90' });
           }
-          return jsonResponse({ code: CODE_1, expires_at: EXPIRES_AT });
+          return jsonResponse({ current: '3.2.11', device_channel: 1 });
         }
+        if (url === '/api/devices/self') return jsonResponse({ ok: true });
+        if (url === '/api/devices/self/link') return jsonResponse({ code: CODE_1, expires_at: EXPIRES_AT });
         throw new Error(`unexpected ${url}`);
       });
 
@@ -1686,18 +1686,126 @@ describe('deviceLink (signed page half of device channel v1)', () => {
       // Quick retries (2s, 5s, 15s) reach the 4th attempt, which returns Retry-After: 90 (> 30s tail).
       await vi.advanceTimersByTimeAsync(22_000);
       await flushMicrotasks();
-      expect(issueCalls).toBe(4);
+      expect(versionCalls).toBe(4);
 
       // Must not retry at 30s, 60s, or 89.999s.
       await vi.advanceTimersByTimeAsync(89_999);
       await flushMicrotasks();
-      expect(issueCalls).toBe(4);
+      expect(versionCalls).toBe(4);
 
       // Retries at 90s and links.
       await vi.advanceTimersByTimeAsync(1);
       await flushMicrotasks();
-      expect(issueCalls).toBe(5);
+      expect(versionCalls).toBe(5);
       expect(call).toHaveBeenCalledWith('device.linkRedeem', { attempt: ATTEMPT_1, code: CODE_1 });
+    });
+
+    it('keeps link-issue failures bounded to 3 quick retries (no tail over 10 minutes; reactivation gives one attempt)', async () => {
+      vi.useFakeTimers();
+      let issueCalls = 0;
+      installIosBridge(async (method) => {
+        if (method === 'device.describe') return described;
+        if (method === 'device.linkChallenge') {
+          return { state: 'challenge', attempt: ATTEMPT_1, challenge: CHALLENGE_1 };
+        }
+        throw new Error(`unexpected ${method}`);
+      });
+      const request = vi.fn<DeviceLinkRequestFn>(async (url) => {
+        if (url === '/api/version') return jsonResponse({ current: '3.2.11', device_channel: 1 });
+        if (url === '/api/devices/self') return jsonResponse({ ok: true });
+        if (url === '/api/devices/self/link') {
+          issueCalls += 1;
+          return jsonResponse({ ok: false, code: 'registry_unavailable' }, 503);
+        }
+        throw new Error(`unexpected ${url}`);
+      });
+
+      const stop = startDeviceLinkSession({ request, principal: 'remote:sub_1' });
+      cleanups.push(stop);
+      await flushMicrotasks();
+      expect(issueCalls).toBe(1);
+
+      // 3 quick retries (2s, 5s, 15s) -> 4 issue attempts total (+ 1 /api/version + 1 /api/devices/self = 6 requests).
+      await vi.advanceTimersByTimeAsync(22_000);
+      await flushMicrotasks();
+      expect(issueCalls).toBe(4);
+      expect(request).toHaveBeenCalledTimes(6);
+
+      // Visible for 10 minutes: no tail retries hit the instance.
+      await vi.advanceTimersByTimeAsync(600_000);
+      await flushMicrotasks();
+      expect(issueCalls).toBe(4);
+      expect(request).toHaveBeenCalledTimes(6);
+
+      // Reactivation gives one fresh attempt and arms no further automatic timers.
+      triggerPageReactivation();
+      await flushMicrotasks();
+      expect(issueCalls).toBe(5);
+      expect(request).toHaveBeenCalledTimes(7);
+
+      await vi.advanceTimersByTimeAsync(600_000);
+      await flushMicrotasks();
+      expect(issueCalls).toBe(5);
+      expect(request).toHaveBeenCalledTimes(7);
+    });
+
+    it('keeps post-issue redeem failures (busy rejection) bounded to 3 quick retries (no tail over 10 minutes; reactivation gives one attempt)', async () => {
+      vi.useFakeTimers();
+      let issueCalls = 0;
+      let redeemCalls = 0;
+      installIosBridge(async (method) => {
+        if (method === 'device.describe') return described;
+        if (method === 'device.linkChallenge') {
+          return { state: 'challenge', attempt: ATTEMPT_1, challenge: CHALLENGE_1 };
+        }
+        if (method === 'device.linkRedeem') {
+          redeemCalls += 1;
+          throw { code: 'busy', message: 'The same call is already running.' };
+        }
+        throw new Error(`unexpected ${method}`);
+      });
+      const request = vi.fn<DeviceLinkRequestFn>(async (url) => {
+        if (url === '/api/version') return jsonResponse({ current: '3.2.11', device_channel: 1 });
+        if (url === '/api/devices/self') return jsonResponse({ ok: true });
+        if (url === '/api/devices/self/link') {
+          issueCalls += 1;
+          return jsonResponse({ code: CODE_1, expires_at: EXPIRES_AT });
+        }
+        throw new Error(`unexpected ${url}`);
+      });
+
+      const stop = startDeviceLinkSession({ request, principal: 'remote:sub_1' });
+      cleanups.push(stop);
+      await flushMicrotasks();
+      expect(issueCalls).toBe(1);
+      expect(redeemCalls).toBe(1);
+
+      // 3 quick retries (2s, 5s, 15s) -> 4 issue + 4 redeem calls total (6 instance requests total).
+      await vi.advanceTimersByTimeAsync(22_000);
+      await flushMicrotasks();
+      expect(issueCalls).toBe(4);
+      expect(redeemCalls).toBe(4);
+      expect(request).toHaveBeenCalledTimes(6);
+
+      // Visible for 10 minutes: no tail retries issue another link code.
+      await vi.advanceTimersByTimeAsync(600_000);
+      await flushMicrotasks();
+      expect(issueCalls).toBe(4);
+      expect(redeemCalls).toBe(4);
+      expect(request).toHaveBeenCalledTimes(6);
+
+      // Reactivation gives one fresh attempt and arms no further automatic timers.
+      triggerPageReactivation();
+      await flushMicrotasks();
+      expect(issueCalls).toBe(5);
+      expect(redeemCalls).toBe(5);
+      expect(request).toHaveBeenCalledTimes(7);
+
+      await vi.advanceTimersByTimeAsync(600_000);
+      await flushMicrotasks();
+      expect(issueCalls).toBe(5);
+      expect(redeemCalls).toBe(5);
+      expect(request).toHaveBeenCalledTimes(7);
     });
 
     it('shows the restart hint exactly once at the fourth attempt and does not re-emit on tail retries', async () => {
