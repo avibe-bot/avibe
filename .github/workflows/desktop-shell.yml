@@ -393,8 +393,10 @@ jobs:
       # Real Tauri + OS WebView (WKWebView on macOS, WebView2 on Windows)
       # main-flow smoke covering DSMOKE-001..004 and negative controls against
       # the real shipped Workbench (`ui/dist`) + Python Runtime and isolated
-      # loopback peers with disposable state and no installer execution.
-      - name: Verify desktop main-flow smoke (DSMOKE-001..004) in a real WebView
+      # loopback peers with disposable state and no installer execution. On
+      # macOS, DSMOKE-005 brings the in-app Vault's protected panel ready under
+      # the shell's navigation rule, reading the public pinned sandbox release.
+      - name: Verify desktop main-flow smoke (DSMOKE-001..005) in a real WebView
         timeout-minutes: 10
         shell: bash
         env:
@@ -419,7 +421,7 @@ jobs:
             --fixtures runtime-host/tests/fixtures/updater \
             --repo-root "$AVIBE_DSMOKE_REPO_ROOT" \
             --runtime-python "$AVIBE_DSMOKE_RUNTIME_PYTHON" \
-            --timeout 180 \
+            --timeout 300 \
             --log "$RUNNER_TEMP/desktop-main-flow-smoke.log"
 
       - name: Verify Windows installer transaction with isolated native fixtures

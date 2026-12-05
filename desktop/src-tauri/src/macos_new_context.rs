@@ -15,7 +15,9 @@
 //! the system browser. It allows that request, so WebKit carries it to
 //! `on_new_window`, which opens the browser and never returns a webview.
 //! The current Workbench also handles attachment saves and static preview
-//! frames here, while WebKit still provides the originating and target frames.
+//! frames here, while WebKit still provides the originating and target frames,
+//! and loads the Vault sandbox's frame, which the shell's rule would cancel as
+//! a navigation off the Workbench origin (see `macos_vault_window`).
 //!
 //! The decision is made on WebKit's own navigation action, after the page has
 //! finished handling the click: page scripts, frames, and modifier keys cannot
@@ -97,21 +99,30 @@ unsafe extern "C-unwind" fn decide_policy(
     handler: &DecisionHandler,
 ) {
     // SAFETY: WebKit calls this on the main thread with a live action.
-    let (opens_new_context, should_download, url) = unsafe {
+    let (target_main_frame, should_download, url) = unsafe {
         let should_download = action.respondsToSelector(sel!(shouldPerformDownload)) && action.shouldPerformDownload();
         let url = action
             .request()
             .URL()
             .and_then(|url| url.absoluteString())
             .and_then(|url| Url::parse(&url.to_string()).ok());
-        (action.targetFrame().is_none(), should_download, url)
+        (
+            action.targetFrame().map(|frame| frame.isMainFrame()),
+            should_download,
+            url,
+        )
     };
+    let opens_new_context = target_main_frame.is_none();
     // Wry drops the initiating-frame identity before the generic navigation
     // callback. Reject presentation from embedded content at this native edge.
     if url.as_ref().is_some_and(|url| url.scheme() == "avibe")
         && unsafe { !action.sourceFrame().is_some_and(|frame| frame.isMainFrame()) }
     {
         handler.call((WKNavigationActionPolicy::Cancel,));
+        return;
+    }
+    if crate::macos_vault_window::allows_sandbox_frame(webview, url.as_ref(), target_main_frame, should_download) {
+        handler.call((WKNavigationActionPolicy::Allow,));
         return;
     }
     if let Some(url) = url

@@ -1553,6 +1553,56 @@ fn is_bootstrap_page_url(url: &Url) -> bool {
     page && authority && is_shell_ui_url(url) && url.query().is_none() && url.fragment().is_none()
 }
 
+/// The shell's navigation rule for every web view it builds: wry hands it
+/// each navigation as a bare URL, frames included, after the native
+/// policy (`macos_new_context` on macOS) has answered the cases only it can
+/// tell apart.
+fn shell_navigation(webview: &Webview, url: &Url) -> bool {
+    if let Some(allowed) = app_windows::navigation(webview, url) {
+        return allowed;
+    }
+    if webview.label() == pet::PET_WINDOW {
+        return pet::navigation_allowed(webview.app_handle(), url);
+    }
+    if webview.label() == update_popover::UPDATE_POPOVER {
+        return instance_client::bundle(webview.app_handle())
+            .is_some_and(|bundle| update_popover::navigation_allowed(url, &bundle));
+    }
+    if instance_client::enabled(webview.app_handle())
+        && instance_client::is_main_view(webview.app_handle(), webview.label())
+    {
+        if instance_client::presentation_request(webview.app_handle(), webview.label(), || webview.url().ok(), url) {
+            return false;
+        }
+        if let Some(allowed) = instance_client::navigation(webview.app_handle(), webview.label(), url) {
+            return allowed;
+        }
+    }
+    if instance_client::is_current_runtime(webview) && url.as_str() == updater::OPEN_URL {
+        let _ = open_desktop_updates(webview.app_handle());
+        return false;
+    }
+    if instance_client::is_current_runtime(webview) && url.as_str() == OPEN_UPDATES_FALLBACK_URL {
+        updater::check(webview.app_handle().clone(), true);
+        return false;
+    }
+    let active_origin = webview
+        .try_state::<Shell>()
+        .and_then(|shell| shell.active_origin.lock().ok().and_then(|active| active.clone()));
+    if app_windows::is_app_window(webview.label()) {
+        return app_windows::child_navigation(webview, url);
+    }
+    if navigation_is_allowed(url, active_origin.as_ref()) {
+        return true;
+    }
+    if instance_client::is_current_runtime(webview) && is_runtime_rebind_target(url) {
+        if let Some(origin) = active_origin {
+            rediscover_after_runtime_rebind(webview.app_handle().clone(), origin);
+        }
+    }
+    false
+}
+
 /// The bundled bootstrap may always navigate within its own origin. Once the
 /// Runtime is ready, unprivileged pages may route only below the exact listener
 /// that proved readiness; a settings rebind or hostile link cannot move the
@@ -3133,52 +3183,7 @@ pub fn run() {
                         main_document_finished(webview);
                     }
                 })
-                .on_navigation(|webview, url| {
-                    if let Some(allowed) = app_windows::navigation(webview, url) { return allowed; }
-                    if webview.label() == pet::PET_WINDOW {
-                        return pet::navigation_allowed(webview.app_handle(), url);
-                    }
-                    if webview.label() == update_popover::UPDATE_POPOVER {
-                        return instance_client::bundle(webview.app_handle())
-                            .is_some_and(|bundle| update_popover::navigation_allowed(url, &bundle));
-                    }
-                    if instance_client::enabled(webview.app_handle()) && instance_client::is_main_view(webview.app_handle(), webview.label()) {
-                        if instance_client::presentation_request(
-                            webview.app_handle(),
-                            webview.label(),
-                            || webview.url().ok(),
-                            url,
-                        ) {
-                            return false;
-                        }
-                        if let Some(allowed) = instance_client::navigation(webview.app_handle(), webview.label(), url) {
-                            return allowed;
-                        }
-                    }
-                    if instance_client::is_current_runtime(webview) && url.as_str() == updater::OPEN_URL {
-                        let _ = open_desktop_updates(webview.app_handle());
-                        return false;
-                    }
-                    if instance_client::is_current_runtime(webview) && url.as_str() == OPEN_UPDATES_FALLBACK_URL {
-                        updater::check(webview.app_handle().clone(), true);
-                        return false;
-                    }
-                    let active_origin = webview
-                        .try_state::<Shell>()
-                        .and_then(|shell| shell.active_origin.lock().ok().and_then(|active| active.clone()));
-                    if app_windows::is_app_window(webview.label()) {
-                        return app_windows::child_navigation(webview, url);
-                    }
-                    if navigation_is_allowed(url, active_origin.as_ref()) {
-                        return true;
-                    }
-                    if instance_client::is_current_runtime(webview) && is_runtime_rebind_target(url) {
-                        if let Some(origin) = active_origin {
-                            rediscover_after_runtime_rebind(webview.app_handle().clone(), origin);
-                        }
-                    }
-                    false
-                })
+                .on_navigation(shell_navigation)
                 .on_event(|app, event| {
                     if matches!(event, RunEvent::WindowEvent { .. }) { app_lock::sync_windows(app); }
                     if matches!(event, RunEvent::Ready) { app_lock::ready(app); }
@@ -4578,6 +4583,9 @@ mod tests {
             "http://127.0.0.1:5124/",
             "http://192.168.1.10:5123/",
             "https://avibe.bot/",
+            // The Vault sandbox loads only as a frame, which the native
+            // policy answers before this rule (`macos_vault_window`).
+            "https://sandbox.avibe.bot/v/31abc4f6/index.html",
         ] {
             assert!(
                 !navigation_is_allowed(&Url::parse(raw).expect("test URL"), Some(&origin)),

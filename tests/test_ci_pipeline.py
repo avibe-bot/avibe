@@ -2274,16 +2274,16 @@ def test_desktop_shell_runs_main_flow_smoke_on_both_platforms_and_fails_closed(t
     dsmoke_step = next(
         step
         for step in steps
-        if step.get("name") == "Verify desktop main-flow smoke (DSMOKE-001..004) in a real WebView"
+        if step.get("name") == "Verify desktop main-flow smoke (DSMOKE-001..005) in a real WebView"
     )
     assert not dsmoke_step.get("if")
     assert "run_desktop_main_flow_smoke.py" in (dsmoke_step.get("run") or "")
     step_names = [step.get("name") for step in steps]
     assert step_names.index("Build Workbench UI") < step_names.index(
-        "Verify desktop main-flow smoke (DSMOKE-001..004) in a real WebView"
+        "Verify desktop main-flow smoke (DSMOKE-001..005) in a real WebView"
     )
     assert step_names.index("Install startup fixture dependencies") < step_names.index(
-        "Verify desktop main-flow smoke (DSMOKE-001..004) in a real WebView"
+        "Verify desktop main-flow smoke (DSMOKE-001..005) in a real WebView"
     )
 
     runner_path = ROOT / "desktop/src-tauri/tests/run_desktop_main_flow_smoke.py"
@@ -2315,6 +2315,17 @@ def test_desktop_shell_runs_main_flow_smoke_on_both_platforms_and_fails_closed(t
 
     nonzero_passed, _, _ = runner.verify_smoke_output("\n".join(lines), 1)
     assert not nonzero_passed
+
+    # macOS also requires the in-app Vault pair; Windows advertises no in-app Vault.
+    macos_required = runner.required_case_ids(is_macos=True)
+    assert set(macos_required) - set(runner.REQUIRED_CASE_IDS) == {"DSMOKE-005", "DSMOKE-005-neg"}
+    assert runner.required_case_ids(is_macos=False) == runner.REQUIRED_CASE_IDS
+    vault_missing, vault_errors, _ = runner.verify_smoke_output("\n".join(lines), 0, required=macos_required)
+    assert not vault_missing and any("DSMOKE-005" in err for err in vault_errors)
+    macos_lines = [json.dumps({"id": cid, "ok": True, "detail": {}}) for cid in macos_required]
+    macos_lines.append(json.dumps({"event": "summary", "all_ok": True}))
+    macos_passed, _, _ = runner.verify_smoke_output("\n".join(macos_lines), 0, required=macos_required)
+    assert macos_passed
 
     egress_passed, egress_errors, _ = runner.verify_smoke_output(
         "\n".join(lines), 0, egress_violations=[{"host": "example.com"}]

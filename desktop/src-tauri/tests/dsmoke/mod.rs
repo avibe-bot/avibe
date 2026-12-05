@@ -1,28 +1,31 @@
-//! Cross-platform hosted desktop main-flow smoke (DSMOKE-001..004) in a real
+//! Cross-platform hosted desktop main-flow smoke (DSMOKE-001..005) in a real
 //! Tauri WebView (WKWebView on macOS, WebView2 on Windows).
 //!
 //! Mounted exclusively inside the ephemeral test-only assembly created by
 //! `run_desktop_main_flow_smoke.py` so it runs on the process main thread and
 //! drives the shipped `Shell`, `bootstrap_status`, `bootstrap_retry`,
-//! `spawn_bootstrap`, `open_workbench`, `navigation_is_allowed`,
+//! `spawn_bootstrap`, `open_workbench`, `shell_navigation`,
 //! `instance_client`, and `updater` internals directly without adding any
-//! test-only exports to production `desktop/src-tauri/src/`.
+//! test-only exports to production `desktop/src-tauri/src/`. Every navigation
+//! goes through the shell's own rule, `shell_navigation`.
 //!
-//! Runs completely hermetic against the real shipped Avibe Python Runtime
+//! Runs hermetic against the real shipped Avibe Python Runtime
 //! (`vibe.ui_server` serving built `ui/dist` + `main.py` Controller +
 //! `ClaudeAgent`) and local `127.0.0.1` loopback auth/updater fixtures, with
 //! disposable directories, nonpersistent WebView storage (`.incognito(true)`),
 //! in-memory credentials (no OS keychain), hidden window (no desktop focus
-//! theft), no clipboard access, no production network, and no update
-//! installation.
+//! theft), no clipboard access, and no update installation. The one
+//! production read is DSMOKE-005's (macOS only): the Workbench fetches the
+//! public pinned Vault sandbox release from `https://sandbox.avibe.bot`, as it
+//! does for every user, without credentials and without creating a passkey.
 //!
-//! Each check prints one JSON line with its named ID (`DSMOKE-001`..`DSMOKE-004`
-//! and `-neg` negative controls). Exit code is 0 iff all 8 checks pass.
+//! Each check prints one JSON line with its named ID (`DSMOKE-001`..`DSMOKE-005`
+//! and `-neg` negative controls). Exit code is 0 iff every check passes: 8 on
+//! Windows, 10 on macOS.
 
 use crate::{
     desktop_context,
     instance_client::{self, NativeClientConfig},
-    navigation_is_allowed,
     notifications::Notifications,
     spawn_bootstrap, updater, DeepLinks, Shell, ACTIVITY_IDLE, ACTIVITY_MONITOR,
 };
@@ -1837,6 +1840,13 @@ async fn run_all_cases(
         }
     }
 
+    // DSMOKE-005 and -neg (macOS) run while the local Workbench is the current
+    // view; the updater cases below put the account view in front of it.
+    #[cfg(target_os = "macos")]
+    if !vault_sandbox_cases(&app, &hub, &local_url, &mut load_rx).await {
+        all_ok = false;
+    }
+
     // -----------------------------------------------------------------------
     // DSMOKE-004-neg: Valid-JSON tampered manifest fails signature check
     // specifically, wrong target provenance fails Manifest::validate, HTTP 500
@@ -2034,6 +2044,201 @@ async fn run_all_cases(
     all_ok
 }
 
+/// The pinned Vault sandbox origin, written out here rather than taken from
+/// the shell, so the cases check the shell against the origin the Workbench
+/// really loads.
+#[cfg(target_os = "macos")]
+const SANDBOX_ORIGIN: &str = "https://sandbox.avibe.bot/";
+
+/// Installs the in-app Vault support on a Workbench web view as the signed
+/// shell does on macOS 26 for each one (`open_workbench`, `build_main_child`):
+/// the shell's native navigation policy, then the sandbox support with the
+/// shipping origin. The shell's own admission (`macos_vault_window::install`)
+/// also requires the sandbox's associated domain in the app's code signature,
+/// which a CI build does not carry, so the case enters one step below it, as
+/// the Vault window probe does.
+#[cfg(target_os = "macos")]
+async fn install_vault_support(view: &Webview) -> Result<(), String> {
+    crate::macos_new_context::install(view);
+    crate::macos_vault_window::install_with(
+        view,
+        crate::macos_vault_window::Policy {
+            origin: crate::macos_vault_window::Origin {
+                scheme: "https".to_owned(),
+                host: "sandbox.avibe.bot".to_owned(),
+                port: None,
+            },
+            reserve_deadline: Duration::from_secs(60),
+        },
+    );
+    // Both install on the main thread; wait until they have.
+    let (tx, rx) = oneshot::channel();
+    view.with_webview(move |_| {
+        let _ = tx.send(());
+    })
+    .map_err(|e| format!("with_webview failed: {e}"))?;
+    tokio::time::timeout(Duration::from_secs(10), rx)
+        .await
+        .map_err(|_| "timed out installing the Vault support".to_owned())?
+        .map_err(|_| "Vault support install channel dropped".to_owned())
+}
+
+/// DSMOKE-005 and DSMOKE-005-neg: the in-app Vault on macOS, under the shell's
+/// own navigation rule.
+///
+/// The Workbench loads the pinned sandbox release in a hidden frame and waits
+/// for it to announce itself before the protected panel leaves "Checking". The
+/// frame comes from the real pinned origin over the network: the shell decides
+/// on that exact URL, and the Workbench's own integrity check proves that the
+/// release it fetched is the pinned one. Nothing is set up, unlocked or
+/// signed, and no passkey is asked for: the panel stops at its setup offer.
+#[cfg(target_os = "macos")]
+async fn vault_sandbox_cases(
+    app: &AppHandle,
+    hub: &EventHub,
+    local_url: &Url,
+    load_rx: &mut broadcast::Receiver<(String, String)>,
+) -> bool {
+    let mut all_ok = true;
+    let local_origin = local_url.origin().ascii_serialization();
+    let mut blocked_rx = hub.blocked_navs.subscribe();
+    let mut pinned_url: Option<String> = None;
+
+    // DSMOKE-005: the protected panel on the local Workbench's Vaults page
+    // comes ready, its sandbox frame loaded under the shell's rule.
+    let c005: Result<Value, String> = async {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let view = loop {
+            if let Some(view) = instance_client::active_webview(app).filter(|v| instance_client::is_current_runtime(v))
+            {
+                break view;
+            }
+            if Instant::now() >= deadline {
+                return Err("no current Workbench web view".to_owned());
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        };
+        install_vault_support(&view).await?;
+        while load_rx.try_recv().is_ok() {}
+        let vaults = format!("{local_origin}/vaults?add=protected");
+        view.eval(&format!(
+            "window.location.href = {};",
+            serde_json::to_string(&vaults).expect("vaults url json")
+        ))
+        .map_err(|e| format!("navigate to Vaults: {e}"))?;
+        let vaults_prefix = format!("{local_origin}/vaults");
+        wait_for_pair(load_rx, Duration::from_secs(30), "Vaults page load", |label, url| {
+            label == view.label() && url.starts_with(&vaults_prefix)
+        })
+        .await?;
+        let started = Instant::now();
+        let script = format!(
+            "const text = document.body ? document.body.innerText : ''; \
+             const frame = document.querySelector('iframe[src^=\"{SANDBOX_ORIGIN}\"]'); \
+             const failed = text.indexOf(\"Couldn't reach your protected vault\"); \
+             return {{ \
+               href: location.href, \
+               shell_marker: window.__AVIBE_DESKTOP_SHELL__ === true, \
+               passkey_marker: window.__AVIBE_DESKTOP_VAULT_PASSKEY__ === true, \
+               checking: text.includes('Checking your protected vault'), \
+               ready: text.includes('Set up protected secrets') || text.includes('Unlock to continue'), \
+               error: failed >= 0 ? text.slice(failed, failed + 240) : null, \
+               frame: frame ? frame.src : null \
+             }};"
+        );
+        // The Workbench allows 60 s to fetch the release and 15 s for the frame.
+        // The panel offers setup on its first paint, before it starts
+        // checking; only with the frame in place has the check answered.
+        let answered = |v: &Value| v["ready"].as_bool() == Some(true) && v["frame"].is_string();
+        let dom = poll_js_until(app, hub, &script, Duration::from_secs(100), |v| {
+            answered(v) || v["error"].is_string()
+        })
+        .await;
+        let mut refused = Vec::new();
+        while let Ok((label, url)) = blocked_rx.try_recv() {
+            if url.starts_with(SANDBOX_ORIGIN) {
+                pinned_url.get_or_insert_with(|| url.clone());
+                refused.push(json!({ "label": label, "url": url }));
+            }
+        }
+        let dom = dom.map_err(|err| format!("{err}; sandbox navigations refused: {refused:?}"))?;
+        if let Some(frame) = dom["frame"].as_str() {
+            pinned_url.get_or_insert_with(|| frame.to_owned());
+        }
+        if dom["passkey_marker"].as_bool() != Some(true) {
+            return Err(format!(
+                "the Vault support marker is missing, so this is not the in-app path: {dom}"
+            ));
+        }
+        if !answered(&dom) || !refused.is_empty() {
+            return Err(format!(
+                "protected panel did not come ready: {dom}; sandbox navigations refused: {refused:?}"
+            ));
+        }
+        Ok(json!({
+            "view": view.label(),
+            "panel": dom,
+            "seconds_to_ready": started.elapsed().as_secs_f64(),
+            "sandbox_navigations_refused": refused,
+        }))
+    }
+    .await;
+    match c005 {
+        Ok(detail) => emit_case("DSMOKE-005", true, detail),
+        Err(err) => {
+            all_ok = false;
+            emit_case("DSMOKE-005", false, json!({ "error": err }));
+        }
+    }
+
+    // DSMOKE-005-neg: the same release as the Workbench's own page is refused
+    // by the shell's rule and never commits.
+    let c005_neg: Result<Value, String> = async {
+        let view = instance_client::active_webview(app)
+            .filter(|v| instance_client::is_current_runtime(v))
+            .ok_or("no current Workbench web view")?;
+        let target = pinned_url.clone().unwrap_or_else(|| SANDBOX_ORIGIN.to_owned());
+        while blocked_rx.try_recv().is_ok() {}
+        while load_rx.try_recv().is_ok() {}
+        view.eval(&format!(
+            "window.location.href = {};",
+            serde_json::to_string(&target).expect("sandbox url json")
+        ))
+        .map_err(|e| format!("navigate the Workbench to the sandbox: {e}"))?;
+        let (refused_label, refused_url) = wait_for_pair(
+            &mut blocked_rx,
+            Duration::from_secs(10),
+            "refused top-level sandbox navigation",
+            |label, url| label == view.label() && url.starts_with(SANDBOX_ORIGIN),
+        )
+        .await?;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        while let Ok((label, url)) = load_rx.try_recv() {
+            if label == view.label() && url.starts_with(SANDBOX_ORIGIN) {
+                return Err(format!("the sandbox committed as the Workbench's page: {url}"));
+            }
+        }
+        let after = eval_js(app, hub, "return { origin: location.origin };").await?;
+        if after["origin"].as_str() != Some(local_origin.as_str()) {
+            return Err(format!("the Workbench left its origin: {after}"));
+        }
+        Ok(json!({
+            "refused_label": refused_label,
+            "refused_url": refused_url,
+            "stayed_on": after["origin"],
+        }))
+    }
+    .await;
+    match c005_neg {
+        Ok(detail) => emit_case("DSMOKE-005-neg", true, detail),
+        Err(err) => {
+            all_ok = false;
+            emit_case("DSMOKE-005-neg", false, json!({ "error": err }));
+        }
+    }
+    all_ok
+}
+
 pub(crate) fn run() {
     let root = PathBuf::from(
         std::env::var_os("AVIBE_DSMOKE_ROOT").expect("AVIBE_DSMOKE_ROOT must point to a disposable temp root"),
@@ -2135,17 +2340,8 @@ pub(crate) fn run() {
                         }
                         return false;
                     }
-                    if instance_client::presentation_request(view.app_handle(), view.label(), || view.url().ok(), url) {
-                        return false;
-                    }
-                    let allowed =
-                        instance_client::navigation(view.app_handle(), view.label(), url).unwrap_or_else(|| {
-                            let active_origin = view
-                                .app_handle()
-                                .try_state::<Shell>()
-                                .and_then(|shell| shell.active_origin.lock().ok().and_then(|active| active.clone()));
-                            navigation_is_allowed(url, active_origin.as_ref())
-                        });
+                    // The shell's own navigation rule, as its plugin runs it.
+                    let allowed = super::shell_navigation(view, url);
                     if !allowed {
                         let _ = hub_nav
                             .blocked_navs
