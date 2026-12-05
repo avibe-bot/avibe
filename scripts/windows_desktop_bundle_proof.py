@@ -25,6 +25,7 @@ else:
 
 TARGET = "x86_64-pc-windows-msvc"
 RUN_LIMIT = 15
+NOT_RUN_NOTICE = "NOT RUN: no package for this tree — this job did NOT RUN and is not a pass."
 ARTIFACT_RE = re.compile(
     r"^avibe-desktop-(?P<version>\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-x86_64-pc-windows-msvc$"
 )
@@ -445,11 +446,10 @@ def main() -> None:
     if sys.argv[1:] == ["select"]:
         selection = select(api, repo, requested, overlay=overlay)
         if selection is None:
-            notice = "NOT RUN: no package for this tree"
-            print(notice, flush=True)
-            _append_summary(notice)
+            print(NOT_RUN_NOTICE, flush=True)
+            _append_summary(NOT_RUN_NOTICE)
             if requested or os.environ.get("GITHUB_EVENT_NAME") != "schedule":
-                raise RuntimeError(notice)
+                raise RuntimeError(NOT_RUN_NOTICE)
             return
         bundle = _bundle_label(selection["package_tag"], selection["package_commit"])
         if selection["overlay"] == "true":

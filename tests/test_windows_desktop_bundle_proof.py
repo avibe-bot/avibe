@@ -506,8 +506,12 @@ def test_schedule_missing_package_ends_not_run_with_success(tmp_path, monkeypatc
     monkeypatch.setattr(proof.sys, "argv", ["windows_desktop_bundle_proof.py", "select"])
 
     proof.main()
-    assert "NOT RUN: no package for this tree" in capsys.readouterr().out
-    assert "NOT RUN: no package for this tree" in summary.read_text(encoding="utf-8")
+    stdout_lines = capsys.readouterr().out.splitlines()
+    assert stdout_lines and stdout_lines[0] == proof.NOT_RUN_NOTICE
+    assert "NOT RUN: no package for this tree" in stdout_lines[0]
+    assert "did NOT RUN" in stdout_lines[0] and "not a pass" in stdout_lines[0]
+    summary_text = summary.read_text(encoding="utf-8")
+    assert proof.NOT_RUN_NOTICE in summary_text
     assert not output.exists()
 
 
@@ -672,7 +676,9 @@ def test_nightly_workflow_keeps_contract_and_pins_actions():
     triggers = doc.get(True) or doc.get("on")
     assert "pull_request" not in triggers
     assert "desktop_bundle_commit" in triggers["workflow_dispatch"]["inputs"]
-    assert "desktop_bundle_overlay" in triggers["workflow_dispatch"]["inputs"]
+    overlay_input = triggers["workflow_dispatch"]["inputs"]["desktop_bundle_overlay"]
+    assert "newest released Desktop package" in overlay_input["description"]
+    assert "newest master Desktop package" not in overlay_input["description"]
 
     job = doc["jobs"]["windows-desktop-bundle-device-ready"]
     assert job["runs-on"] == "windows-latest"
