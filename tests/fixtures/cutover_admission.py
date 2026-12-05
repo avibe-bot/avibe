@@ -1,7 +1,8 @@
 """Storage-only test issuer, restricted to a controlled synthetic home and child set."""
 from contextlib import contextmanager
 import os
-import threading
+import time
+from unittest.mock import patch
 
 import psutil
 from sqlalchemy import create_engine
@@ -26,19 +27,13 @@ def admitted(gate, predecessors=()):
                 raise admission.CutoverNotReady('fixture predecessor has not exited')
         except psutil.NoSuchProcess:
             pass
-    with runtime.borrow_service_instance_lock() as borrow:
-        guard = admission.CutoverAdmissionGuard(gate, generation, borrow,
-            (os.getpid(), threading.current_thread(), runtime.process_start_token(os.getpid())), admission._location(),
-            admission.RegistryBinding(paths.get_sqlite_state_path()))
-        token = admission._completed_handoff.set(guard)
-        try:
-            guard.require_live()
+    from vibe import device_cutover_handoff as handoff
+    # Storage tests run worker operations inline. Only the parent PID lookup
+    # is synthetic; the descriptor, phase, birth token and deadline are real.
+    with runtime.borrow_service_instance_lock(), patch.object(handoff.os, 'getppid', os.getpid):
+        deadline = time.monotonic() + 120
+        with handoff._move_scope(paths.get_sqlite_state_path(), handoff._parent(deadline), deadline) as guard:
             yield guard
-        finally:
-            admission._completed_handoff.reset(token)
-            # Never leave an outer migration transaction able to commit outside the scope.
-            for db in guard._registries:
-                db.close()
 
 
 @contextmanager

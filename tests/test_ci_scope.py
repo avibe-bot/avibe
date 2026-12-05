@@ -1673,7 +1673,7 @@ def test_windows_service_start_paths_dispatch_real_installed_service_acceptance_
     pure_service_start = (
         "main.py",
         "vibe/cli.py",
-        "vibe/device_update_hold.py",
+        "vibe/device_storage_state.py",
         "vibe/ui_device_channel_routes.py",
         "vibe/device_listener_readiness.py",
         "vibe/device_start_messages.py",

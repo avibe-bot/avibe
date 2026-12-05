@@ -14,7 +14,7 @@ def _candidate(reg, instance):
     c = links.links.c
     rows = reg.execute(select(links.links).where(c.instance_id != instance, c.revoked_at.is_(None),
                                                  c.grant_id.is_not(None)).limit(2)).mappings().all()
-    if len(rows) != 1 or sources.transfer_pending(reg):
+    if len(rows) != 1 or sources.health_serving_pending(reg):
         return None
     row, = rows
     former = retirement.observed_owner(reg, (row['instance_id'], row['binding'], row['pairing_epoch']))

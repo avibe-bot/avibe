@@ -18,6 +18,7 @@ import urllib.error
 import urllib.request
 import uuid
 from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -190,6 +191,7 @@ MAIN_PATH = get_service_main_path()
 _SERVICE_LOCK = threading.Lock()
 _SERVICE_INSTANCE_LOCK_HANDLE = None
 _SERVICE_INSTANCE_LOCK_OWNER_PID: int | None = None
+_DIRECT_BACKUP_AT_START = None  # (lifetime-lock handle, physical path, in-memory edge, first readiness)
 _PENDING_SQLITE_BACKUP_READINESS: tuple[Path, str, tuple[str, ...], datetime] | None = None
 _SERVICE_START_PROCESSES: dict[int, subprocess.Popen] = {}
 # /ready can spend up to two seconds in the Controller health probe.
@@ -571,6 +573,15 @@ def _write_service_instance_lock_record(lock_file, phase: str) -> None:
         logger.debug("Failed to fsync service instance lock", exc_info=True)
 
 
+_PREPARING_SERVICE_REGISTRY = ContextVar('preparing_service_registry', default=None)
+
+
+def service_preparation_owns(path: Path) -> bool:
+    """An offline opener or a running page cannot migrate under an older live service."""
+    prepared = _PREPARING_SERVICE_REGISTRY.get()
+    return prepared is not None and prepared == path.resolve() and current_process_owns_service_instance()
+
+
 @contextmanager
 def service_database_preparation():
     """Expose backup/migration/validation on the existing, process-owned record.
@@ -583,9 +594,11 @@ def service_database_preparation():
     owned = current_process_owns_service_instance()
     if owned:
         _write_service_instance_lock_record(_SERVICE_INSTANCE_LOCK_HANDLE, SERVICE_PHASE_MIGRATING)
+    token = _PREPARING_SERVICE_REGISTRY.set(paths.get_sqlite_state_path().resolve() if owned else None)
     try:
         yield
     finally:
+        _PREPARING_SERVICE_REGISTRY.reset(token)
         if owned and current_process_owns_service_instance():
             _write_service_instance_lock_record(_SERVICE_INSTANCE_LOCK_HANDLE, SERVICE_PHASE_STARTING)
 
@@ -650,11 +663,35 @@ def mark_service_instance_started() -> None:
         logger.warning("Could not confirm SQLite backup expiry readiness; retaining backups", exc_info=True)
 
 
+def remember_direct_backup_edge(path, edge):
+    global _DIRECT_BACKUP_AT_START
+    if service_preparation_owns(path) and _DIRECT_BACKUP_AT_START is None:
+        _DIRECT_BACKUP_AT_START = (_SERVICE_INSTANCE_LOCK_HANDLE, path.resolve(), edge, None)
+
+
 def confirm_pending_sqlite_backup_readiness() -> None:
     """Retry only this service's observed readiness, preserving its original clock."""
-    global _PENDING_SQLITE_BACKUP_READINESS
+    global _PENDING_SQLITE_BACKUP_READINESS, _DIRECT_BACKUP_AT_START
+    if not current_process_owns_service_instance() or not service_instance_started(os.getpid()):
+        return
+    if _DIRECT_BACKUP_AT_START is not None:
+        handle, path, edge, ready_at = _DIRECT_BACKUP_AT_START
+        from storage.lock import MigrationLockTimeout
+        # Consume the start's witness before inspecting disk. Only a busy lock,
+        # before any proof was read, permits retry at the original readiness time.
+        _DIRECT_BACKUP_AT_START = None
+        if handle is _SERVICE_INSTANCE_LOCK_HANDLE and path == paths.get_sqlite_state_path().resolve():
+            from storage.backups import confirm_direct_backup_readiness
+            ready_at = ready_at or datetime.now(timezone.utc)
+            try:
+                confirm_direct_backup_readiness(path, edge, ready_at)
+            except MigrationLockTimeout:
+                if handle is _SERVICE_INSTANCE_LOCK_HANDLE:
+                    _DIRECT_BACKUP_AT_START = (handle, path, edge, ready_at)
+                raise
+        return
     pending = _PENDING_SQLITE_BACKUP_READINESS
-    if pending is None or not current_process_owns_service_instance() or not service_instance_started(os.getpid()):
+    if pending is None:
         return
     from storage.backups import confirm_sqlite_backup_readiness
 
@@ -779,11 +816,13 @@ def service_borrow_is_live(token: object) -> bool:
 
 def release_service_instance_lock(*, verify_owner: bool = False) -> None:
     global _SERVICE_INSTANCE_LOCK_HANDLE, _SERVICE_INSTANCE_LOCK_OWNER_PID, _PENDING_SQLITE_BACKUP_READINESS
+    global _DIRECT_BACKUP_AT_START
     lock_file = _SERVICE_INSTANCE_LOCK_HANDLE
     # Test the very object this call would release. There is no mutable
     # borrow flag to race: ordinary handles are never promoted in place.
     if type(lock_file) is _BorrowedServiceHandle:
         raise RuntimeError('service lifetime lock is borrowed')
+    _DIRECT_BACKUP_AT_START = None
     _PENDING_SQLITE_BACKUP_READINESS = None
     if lock_file is None:
         return

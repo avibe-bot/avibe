@@ -1,5 +1,7 @@
 """Recognizable prior-install layout around inert service/UI test entries."""
+from contextlib import contextmanager
 from pathlib import Path
+import subprocess
 import time
 
 from vibe.device_cutover_processes import _PATH_BIRTH_MARGIN
@@ -24,10 +26,44 @@ def prior_install(root: Path) -> Path:
     source = Path(__file__).resolve().parents[2]
     pkg = root / 'vibe'
     pkg.mkdir(parents=True, exist_ok=True)
+    # A namespace part loses to the regular package from an editable install.
+    (pkg / '__init__.py').touch()
     (root / 'core').mkdir(exist_ok=True)
     for name in ('core/controller.py', 'vibe/runtime.py'):
         (root / name).symlink_to(source / name)
     return pkg
+
+
+def earlier_page(root: Path):
+    pkg = prior_install(root)
+    (pkg / 'ui_server.py').write_text(
+        'import sys, vibe\nfrom pathlib import Path\n'
+        f'assert Path(vibe.__file__).resolve().parent == Path({str(pkg.resolve())!r})\n'
+        'def run_ui_server(*args):\n'
+        '    print("ready", flush=True)\n'
+        '    sys.stdin.readline()\n', encoding='utf-8',
+    )
+
+
+@contextmanager
+def owned_page(*args, **kwargs):
+    """Reap this exact child even when it imports the wrong module or ignores EOF."""
+    proc = subprocess.Popen(*args, **kwargs)
+    try:
+        yield proc
+    finally:
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)
+        finally:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
 
 
 def runtime_overlay(root: Path) -> Path:

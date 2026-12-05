@@ -291,8 +291,6 @@ def test_clustered_isolated_module_resolves_in_observed_install(tmp_path, monkey
     (None, 'service', False), ('', 'ui', False), ('python3.12', 'service', True), ('PyPy3', 'ui', True),
 ])
 def test_role_needs_native_interpreter_evidence(tmp_path, monkeypatch, name, entry, accepted):
-    from vibe import device_cutover_handoff as handoff
-
     # Synthetic observations only. Neither an editor nor a page server is run or signalled.
     pid = os.getpid()
     home = tmp_path/paths.AVIBE_HOME_DIRNAME
@@ -323,18 +321,14 @@ def test_role_needs_native_interpreter_evidence(tmp_path, monkeypatch, name, ent
         monkeypatch.setattr(Path, 'stat', lambda p, *a, **kw: stat_path(image if p == obj else p, *a, **kw))
     monkeypatch.setattr(psutil, 'Process', lambda _: proc)
     monkeypatch.setattr(runtime, 'process_start_token', lambda _: '1234.5')
-    records = {'service': pid if entry == 'service' else None, 'ui': pid if entry == 'ui' else None}
-    monkeypatch.setattr(handoff, '_role_pids', lambda: records)
     if accepted:
         g = inventory._observe(pid, {pid}, home.stat(), 'user')
         assert (g.pid, g.role, g.start) == (pid, entry, '1234.5')
-        assert handoff._stop_refusal(records, {g}) is None
     else:
         with pytest.raises(inventory.CoverageUnknown) as refused:
             inventory._observe(pid, {pid}, home.stat(), 'user')
         label = 'process main.py' if entry == 'service' else 'process page server'
         assert refused.value.blocker == inventory.Blocker(pid, '1234.5', label, 'identity_unverified')
-        assert handoff._stop_refusal(records, set()) is not None
 
 
 def test_inaccessible_argv_is_unknown_without_a_name_exemption(monkeypatch, tmp_path):

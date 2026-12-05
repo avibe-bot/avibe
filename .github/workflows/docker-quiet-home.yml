@@ -17,7 +17,6 @@ on:
       - scripts/docker_quiet_home_evidence.sh
       - scripts/docker_supervisor_evidence.sh
       - tests/test_docker_entrypoint_supervisor.py
-      - vibe/docker_start.py
       - vibe/device_cutover_handoff.py
       - .github/workflows/docker-quiet-home.yml
   workflow_dispatch:

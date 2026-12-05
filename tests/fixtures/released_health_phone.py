@@ -308,31 +308,34 @@ def main(tree: Path, home: Path, phase: str):
         def audits(db):
             return [tuple(r) for r in db.execute("SELECT at,caller,session_id,metrics,from_day,to_day,device_id,grouping "
                 "FROM accesses WHERE operation='health.read' ORDER BY id")]
-        # Observe the released bytes without opening them through the candidate's retired writer.
-        import sqlite3
-        from contextlib import closing
-        with closing(sqlite3.connect(mobile_store.mobile_store_path().as_uri() + '?mode=ro', uri=True)) as db:
-            before = audits(db)
         if phase == 'legacy-read':
+            # Inspect the released bytes without invoking a private writer.
+            import sqlite3
+            from contextlib import closing
+            with closing(sqlite3.connect(mobile_store.mobile_store_path().as_uri() + '?mode=ro', uri=True)) as db:
+                before = audits(db)
             store = mobile_store.MobileStore(existing_only=True)
             from vibe import cli, cli_mobile
             result = cli_mobile.execute(cli.build_parser().parse_args(['mobile','health','read','--metric','steps',
                     '--from','2026-11-17','--to','2026-11-18','--max-age','1h']))
             assert result.pop('kind') == 'mobile_health'
         else:
-            from config.v2_config import V2Config
             from core.handlers import devices
-            from pytest import MonkeyPatch
+            from storage.device_cutover import open_paired_source
             from storage.device_legacy_health import prepared_health_index
-            from tests.fixtures.device_fresh_paired import started_pair
 
-            with MonkeyPatch.context() as patch, started_pair(patch, V2Config.load(), test_root=home) as source:
-                store = source.mobile_store()
-                assert store.active_device()['id'] == phone['device_id']
-                with prepared_health_index(source) as index, devices._live_transaction() as (reg, who, _, _):
-                    assert who.subject == owner['owner_subject']
-                    assert index(reg, who)
-                result = devices.health_read(devices.invocation(),['steps'],start='2026-11-17',end='2026-11-18',max_age=3600)
+            # Startup was performed by the test-owned service on this copy;
+            # this reader keeps its blanket subprocess and network refusals.
+            with devices._preflight_read() as reg:
+                source = open_paired_source(reg)
+            store = source.mobile_store()
+            with store.transaction(read_only=True) as db:
+                before = audits(db)
+            assert store.active_device()['id'] == phone['device_id']
+            with prepared_health_index(source) as index, devices._live_transaction() as (reg, who, _, _):
+                assert who.subject == owner['owner_subject']
+                assert index(reg, who)
+            result = devices.health_read(devices.invocation(),['steps'],start='2026-11-17',end='2026-11-18',max_age=3600)
         with store.transaction(read_only=True) as db:
             after = audits(db)
         assert after[:-1] == before and len(after) == len(before)+1

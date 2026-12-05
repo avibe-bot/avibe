@@ -1,4 +1,4 @@
-"""Select a migration target from the registry being opened, never from a UI flag."""
+"""Main-database migration selection. Device-only proofs belong to device openers."""
 from __future__ import annotations
 
 from functools import lru_cache
@@ -6,12 +6,13 @@ from pathlib import Path
 
 from storage.compatibility import CompatibilityEpochError
 
+
 @lru_cache(maxsize=4)
 def device_boundary(script):
     """Locate the migration by its stable role; Alembic owns the revision and parent IDs."""
     cuts = [rev for rev in script.walk_revisions() if getattr(rev.module, 'DEVICE_STORAGE_CUT', False) is True]
     if not cuts:
-        return None  # Historical graphs do not contain this boundary.
+        return None
     if len(cuts) != 1 or not isinstance(cuts[0].down_revision, str):
         raise CompatibilityEpochError('Device storage requires exactly one cut with a single parent')
     return cuts[0]
@@ -19,7 +20,6 @@ def device_boundary(script):
 
 @lru_cache(maxsize=4)
 def cut_epoch(cut) -> int:
-    """Use the boundary's literal source declaration, not a mutable module attribute."""
     from storage.migration_policy import declared_migration_epoch
 
     try:
@@ -37,7 +37,6 @@ def _descendants(script, cut):
 
 
 def live_guard(url):
-    """OFF has no issuer; the release switch alone never grants admission."""
     from core import device_channel_release
 
     if not device_channel_release.SHIPS_V1:
@@ -48,12 +47,12 @@ def live_guard(url):
 
 
 def check_connection_cut(db, path) -> bool:
-    """Recheck the device boundary on this physical handle, not the factory's inode memo.
+    """Check the reader epoch on the physical handle, not Health or its cut receipt.
 
-    The caller owns the transaction. This is not migration or capacity admission:
-    inspect only the revision, cut metadata and the relevant schema names.
+    A partial namespace must also keep legacy create_all callers from recreating
+    released table names. Finding a sealed name is not a grant to a device reader.
     """
-    from storage.compatibility import read_compatibility_epoch
+    from storage.compatibility import read_compatibility_epoch, require_supported_compatibility_epoch
     from storage.device_cutover import MAIN_TABLES, PREFIX
     from storage.migrations import IncompatibleDatabaseRevisionError, _script_directory, alembic_config
 
@@ -63,91 +62,35 @@ def check_connection_cut(db, path) -> bool:
     cut = device_boundary(graph)
     if cut is None:
         return False
-    names = ('alembic_version', 'state_meta', *MAIN_TABLES, *(PREFIX + t for t in MAIN_TABLES))
-    params = ','.join('?' for _ in names)
-    tables = {row[0] for row in db.execute(f'SELECT name FROM sqlite_schema WHERE name IN ({params})', names)}
-    stamps = ({row[0] for row in db.execute('SELECT version_num FROM alembic_version LIMIT 2')}
-              if 'alembic_version' in tables else set())
     try:
-        epoch = read_compatibility_epoch(db) if 'state_meta' in tables else None
-        sealed = epoch is not None and epoch >= cut_epoch(cut)
-        requested = 'head'
-        if sealed:
-            # A new connection asks to use its stored revision, not to advance
-            # to an installed successor (which would require private evidence).
-            if len(stamps) != 1:
-                raise CompatibilityEpochError('Unverified sealed registry revision')
-            if stamps.issubset(_descendants(graph, cut)):
-                requested = next(iter(stamps))
-        target(graph, requested, path, db=db, epoch=epoch, tables=tables, stamps=stamps)
-        return sealed
+        epoch = read_compatibility_epoch(db)
+        if epoch is not None:
+            require_supported_compatibility_epoch(epoch)
+            if epoch >= cut_epoch(cut):
+                return True
+        return any(db.execute('SELECT 1 FROM sqlite_schema WHERE name=?', (PREFIX + t,)).fetchone() for t in MAIN_TABLES)
     except CompatibilityEpochError as exc:
         raise IncompatibleDatabaseRevisionError(str(exc)) from exc
 
 
 def target(script, requested, registry_path, *, db=None, epoch=None, tables=(), stamps=(), moving=False):
-    """Caller owns the SQLite snapshot (None only for a fresh registry)."""
+    """Select only the one-way edge; ordinary compatibility and successor rules stay in preflight."""
+    from core import device_channel_release
+    from vibe.runtime import service_preparation_owns
+
     cut = device_boundary(script)
     if cut is None:
         return requested
     descendants = _descendants(script, cut)
-    from storage.device_cutover import MAIN_TABLES, PHASE_KEY, PREFIX, open_paired_source, require_completed_main
-
-    after = epoch is not None and epoch >= cut_epoch(cut)
-    sealed_names = {PREFIX + name for name in MAIN_TABLES}
-    receipt = (db is not None and 'state_meta' in tables and db.execute(
-        'SELECT 1 FROM state_meta WHERE key=?', (PHASE_KEY,),
-    ).fetchone() is not None)
-    # A config can supply a historical/test graph. Only the SQLite file
-    # actually being admitted can borrow the service's handoff.
-    from storage.db import sqlite_url
-
     requested_revs = {item.revision for item in script.get_revisions(requested)}
-    if after:
-        from storage.compatibility import require_supported_compatibility_epoch
-
-        require_supported_compatibility_epoch(epoch)
-        if not receipt or not sealed_names.issubset(tables) or set(MAIN_TABLES).intersection(tables):
-            raise CompatibilityEpochError('Device cut epoch, receipt and sealed schema disagree')
-        if not requested_revs.issubset(descendants):
+    if epoch is not None and epoch >= cut_epoch(cut):
+        if not device_channel_release.SHIPS_V1 or not requested_revs.issubset(descendants):
             raise CompatibilityEpochError('Device storage cannot be downgraded or restamped')
-        from storage.device_cutover import _phase
-        from storage.device_cutover_admission import CutoverNotReady
-
-        try:
-            if stamps == {cut.revision} and _phase(db)['phase'] in ('main', 'sealed'):
-                # Only unfinished work can borrow the live issuer. A completed
-                # main must stand on its own, including on a request thread
-                # that inherited a now-unusable handoff context.
-                if live_guard(sqlite_url(registry_path)) is not None:
-                    return cut.revision
-            require_completed_main(db, path=registry_path)
-            if not stamps.issubset(descendants):
-                # Completed-main proof admitted a single unknown compatible stamp. Never
-                # resolve that stamp with Alembic, open private data or advance it here.
-                if requested != 'head':
-                    raise CompatibilityEpochError('Device storage cannot be downgraded or restamped')
-                return requested
-            if stamps != requested_revs:
-                # A successor can need both stores. Main-only admission permits
-                # opening this revision, never advancing it on a lost store.
-                try:
-                    open_paired_source(db)
-                except CutoverNotReady:
-                    if requested != 'head' or len(stamps) != 1:
-                        raise
-                    return next(iter(stamps))
-        except (CutoverNotReady, OSError, ValueError) as error:
-            raise CompatibilityEpochError('Device storage requires a verified completed main or fresh recovery admission') from error
         return requested
-    if receipt or sealed_names.intersection(tables) or descendants.intersection(stamps):
-        raise CompatibilityEpochError('Pre-cut registry contains device cut evidence')
-    if descendants.intersection(requested_revs):
-        from core import device_channel_release
-        allowed = live_guard(sqlite_url(registry_path)) is not None
-        if not allowed and moving and device_channel_release.SHIPS_V1:
-            from storage.device_empty_move import candidate
-            installed = {r.revision for r in script.walk_revisions()}
-            allowed = set(stamps) <= installed and candidate(db, registry_path)
-        return cut.revision if allowed else cut.down_revision
-    return requested
+    if device_channel_release.SHIPS_V1 and service_preparation_owns(registry_path):
+        # A symbolic head can include the one-way edge and later revisions.
+        # Name the edge so the backup planner splits the ordinary parent upgrade
+        # from the no-copy cut. The service still continues to the requested head.
+        return cut.revision if descendants.intersection(requested_revs) else requested
+    # Preserve the ordinary old service when a newer CLI/page opens its home.
+    return cut.down_revision if descendants.intersection(requested_revs) else requested

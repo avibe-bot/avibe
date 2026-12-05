@@ -205,38 +205,12 @@ run_ui_server('0.0.0.0', ${VIBE_UI_PORT:-5123})
         # Start service + UI server under a lightweight supervisor loop
         RUNTIME_DIR="$(resolve_runtime_dir)"
         mkdir -p "$RUNTIME_DIR"
-        # Decide before the service starts, as `vibe start` does: a home whose device storage has a move pending
-        # is moved only when the service is ready before the UI server starts (vibe/docker_start.py). A failed
-        # decision falls back to the old order; its error is kept beside the runtime files.
-        UI_AFTER_SERVICE="$(python -m vibe.docker_start decide 2>>"$RUNTIME_DIR/docker-start.log" || echo 0)"
         echo "Starting service..."
         python main.py &
         SERVICE_PID=$!
 
         # Write PID for runtime tracking
         echo "$SERVICE_PID" > "$RUNTIME_DIR/vibe.pid"
-
-        if [ "$UI_AFTER_SERVICE" = "1" ]; then
-            echo "Waiting for the service to finish its device storage handoff before starting the UI server..." >&2
-            # In the background, so that a stop signal is handled at once (the `wait` builtin returns on one).
-            python -m vibe.docker_start wait "$SERVICE_PID" &
-            WAITER=$!
-            if wait "$WAITER"; then
-                :
-            else
-                WAIT_STATUS=$?
-                if [ "$WAIT_STATUS" -gt 128 ]; then
-                    exit "$WAIT_STATUS"
-                fi
-                if ! kill -0 "$SERVICE_PID" 2>/dev/null; then
-                    echo "Service stopped before it completed its device storage handoff, stopping container..." >&2
-                    write_runtime_status "stopped" "service stopped during its device storage handoff" "$SERVICE_PID" "None"
-                    exit 1
-                fi
-                # Slow, not dead: the UI server's admission lease already orders it behind a cut in progress.
-                echo "Service has not finished its device storage handoff yet; starting the UI server anyway." >&2
-            fi
-        fi
 
         start_ui_process "$RUNTIME_DIR"
 

@@ -555,14 +555,6 @@ class UpdateChecker:
             latest = version_info["latest"]
             current = version_info["current"]
             logger.info(f"Update available: {current} -> {latest}")
-            from vibe.device_update_hold import update_hold_async
-
-            if await update_hold_async() is not None:
-                logger.info(
-                    "Deferring update notification and auto-update for %s while device cutover is pending",
-                    latest,
-                )
-                return
             notify = self.config.notify_admins and self.state.notified_version != latest
             if not (notify or self.config.auto_update):
                 return
@@ -630,7 +622,7 @@ class UpdateChecker:
                     logger.info("System is idle, performing auto-update...")
                     result = await self._perform_update(latest)
                     if not result.get("ok"):
-                        if result.get("code") in {"update_held_by_cutover", "restart_pending", "activation_superseded",
+                        if result.get("code") in {"restart_pending", "activation_superseded",
                                                   "install_locked", "no_update", "update_check_failed", WINDOWS_PIP_INSTALL}:
                             return
                         self._reload_config()
@@ -1315,16 +1307,6 @@ class UpdateChecker:
                 text=self._t("update.alreadyInProgress"),
             )
             return
-        from vibe.device_update_hold import format_panel_hold_message, update_hold_async
-
-        if (hold := await update_hold_async()) is not None:
-            await im_client.edit_message(
-                context,
-                message_id,
-                text=format_panel_hold_message(hold, self._lang()),
-                keyboard=self._build_update_keyboard(target_version or ""),
-            )
-            return
 
         if not target_version:
             version_info = await self._get_version_info_async()
@@ -1350,14 +1332,6 @@ class UpdateChecker:
             platform=platform,
         )
         if not result.get("ok"):
-            if result.get("code") == "update_held_by_cutover" and isinstance(result.get("update_hold"), dict):
-                await im_client.edit_message(
-                    context,
-                    message_id,
-                    text=format_panel_hold_message(result["update_hold"], self._lang()),
-                    keyboard=self._build_update_keyboard(target_version or ""),
-                )
-                return
             # A button for a release that is already installed, or one that cannot be looked up.
             failure = {"no_update": "update.alreadyUpToDate", "update_check_failed": "update.checkFailed"}
             await im_client.edit_message(
@@ -1676,27 +1650,6 @@ class UpdateChecker:
             return False
 
 
-def _slack_hold_blocks(hold_text: str, lang: str, target_version: Optional[str] = None) -> list[dict[str, Any]]:
-    button: dict[str, Any] = {
-        "type": "button",
-        "text": {"type": "plain_text", "text": i18n_t("update.actionUpdateNow", lang), "emoji": True},
-        "style": "primary",
-        "action_id": UPDATE_BUTTON_ACTION_ID,
-    }
-    if target_version:
-        button["value"] = target_version
-    return [
-        {
-            "type": "section",
-            "text": {"type": "mrkdwn", "text": hold_text},
-        },
-        {
-            "type": "actions",
-            "elements": [button],
-        },
-    ]
-
-
 async def handle_update_button_click(controller: "Controller", payload: Dict[str, Any]) -> None:
     """Handle the 'Update Now' button click from Slack.
 
@@ -1725,23 +1678,6 @@ async def handle_update_button_click(controller: "Controller", payload: Dict[str
                         "text": {"type": "mrkdwn", "text": i18n_t("update.alreadyInProgressWarning", lang)},
                     }
                 ],
-            )
-        except Exception as e:
-            logger.error(f"Failed to update message: {e}")
-        return
-
-    from vibe.device_update_hold import format_panel_hold_message, update_hold_async
-
-    if (hold := await update_hold_async()) is not None:
-        hold_text = format_panel_hold_message(hold, lang)
-        actions = payload.get("actions") or []
-        target_version = actions[0].get("value") if actions and isinstance(actions[0], dict) else None
-        try:
-            await im_client.web_client.chat_update(
-                channel=channel_id,
-                ts=message_id,
-                text=hold_text,
-                blocks=_slack_hold_blocks(hold_text, lang, target_version),
             )
         except Exception as e:
             logger.error(f"Failed to update message: {e}")
@@ -1797,17 +1733,6 @@ async def _do_update_from_button(controller: "Controller", channel_id: str, mess
                 platform="slack",
             )
             if not result.get("ok"):
-                if result.get("code") == "update_held_by_cutover" and isinstance(result.get("update_hold"), dict):
-                    from vibe.device_update_hold import format_panel_hold_message
-
-                    hold_text = format_panel_hold_message(result["update_hold"], lang)
-                    await im_client.web_client.chat_update(
-                        channel=channel_id,
-                        ts=message_id,
-                        text=hold_text,
-                        blocks=_slack_hold_blocks(hold_text, lang, version_info.get("latest")),
-                    )
-                    return
                 # Update failed, show error
                 await im_client.web_client.chat_update(
                     channel=channel_id,

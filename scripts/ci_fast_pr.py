@@ -67,7 +67,7 @@ WINDOWS_SERVICE_START_PATHS = frozenset({
     'vibe/runtime.py',
     'vibe/restart_supervisor.py',
     'vibe/upgrade.py',
-    'vibe/device_update_hold.py',
+    'vibe/device_storage_state.py',
     'vibe/ui_server.py',
     'vibe/ui_device_channel_routes.py',
     # Remaining startup handoff helpers (complementing windows-device-start).

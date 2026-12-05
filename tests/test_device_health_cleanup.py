@@ -8,6 +8,7 @@ from sqlalchemy import select
 from storage import device_health_registry as registry
 from storage.db import get_cached_sqlite_engine
 from tests.fixtures.device_cleanup_home import moved_issuer, tagged_device_seed  # noqa: F401
+from tests.fixtures.device_serving_origin import serving_paired_origin
 from storage.models import device_health_links as links, remote_device_sessions as sessions
 from tests.test_instance_device_registry import ORIGIN, client, install, listing, login, mock_device_access, sign_out  # noqa: F401
 from tests.ui_server_test_helpers import csrf_headers
@@ -85,20 +86,21 @@ def moved_enrollment(install, monkeypatch, tagged_device_seed, prepare_moved_dev
 
 
 @pytest.mark.parametrize("bulk", [False, True])
-def test_expired_cookie_pair_survives_signout_and_stays_individually_removable(install, bulk, moved_enrollment):
+def test_expired_cookie_pair_survives_signout_and_stays_individually_removable(install, monkeypatch, bulk, moved_enrollment):
     store, _, target, sid, mid = moved_enrollment
     with get_cached_sqlite_engine().begin() as conn:
         conn.execute(
             sessions.update().where(sessions.c.session_id == sid).values(cookie_exp=int(time.time()) - 1)
         )
     swept(store)
-    owner = client(login(install, "owner", "owner"))
-    assert [p["pairing_id"] for p in listing(owner)["unlinked_health"]] == [mid]
-    response = sign_out(owner, "sign-out-others" if bulk else target + "/sign-out")
-    assert response.status_code in (200, 404)
-    assert [p["pairing_id"] for p in listing(owner)["unlinked_health"]] == [mid]
-    response = sign_out(owner, "unlinked-health/" + mid + "/revoke")
-    assert response.status_code == 200 and listing(owner)["unlinked_health"] == []
+    with serving_paired_origin(monkeypatch, install):
+        owner = client(login(install, "owner", "owner"))
+        assert [p["pairing_id"] for p in listing(owner)["unlinked_health"]] == [mid]
+        response = sign_out(owner, "sign-out-others" if bulk else target + "/sign-out")
+        assert response.status_code in (200, 404)
+        assert [p["pairing_id"] for p in listing(owner)["unlinked_health"]] == [mid]
+        response = sign_out(owner, "unlinked-health/" + mid + "/revoke")
+        assert response.status_code == 200 and listing(owner)["unlinked_health"] == []
 
 
 @pytest.mark.parametrize("bulk", [False, True])
@@ -207,21 +209,22 @@ def test_deferred_private_store_failure_expires_without_erasure(install, monkeyp
     from tests.test_device_health_clear import remember_owner
     store, _, target, _, mid = moved_enrollment
     remember_owner(install)
-    local, origin = ui_server.app.test_client(), 'http://127.0.0.1:5123'
-    assert sign_out(local, target + '/sign-out', origin).get_json()['health_cleanup_pending']
-    def unavailable(*args, **kwargs):
-        raise OSError('private_store_unavailable')
-    with monkeypatch.context() as m:
-        m.setattr(type(store), 'revoke_locked', unavailable)
-        with pytest.raises(OSError):
-            worker.run_once(lambda: install)
-    with get_cached_sqlite_engine().begin() as conn:
-        assert conn.scalar(select(checks.c.mobile_id)) == mid
-        conn.execute(checks.update().values(next_at=0, expires_at=0))
-    worker.run_once(lambda: install)
-    assert [p['pairing_id'] for p in listing(local, origin)['unlinked_health']] == [mid]
-    with get_cached_sqlite_engine().connect() as conn:
-        assert conn.scalar(select(checks.c.mobile_id)) is None
+    with serving_paired_origin(monkeypatch, install):
+        local, origin = ui_server.app.test_client(), 'http://127.0.0.1:5123'
+        assert sign_out(local, target + '/sign-out', origin).get_json()['health_cleanup_pending']
+        def unavailable(*args, **kwargs):
+            raise OSError('private_store_unavailable')
+        with monkeypatch.context() as m:
+            m.setattr(type(store), 'revoke_locked', unavailable)
+            with pytest.raises(OSError):
+                worker.run_once(lambda: install)
+        with get_cached_sqlite_engine().begin() as conn:
+            assert conn.scalar(select(checks.c.mobile_id)) == mid
+            conn.execute(checks.update().values(next_at=0, expires_at=0))
+        worker.run_once(lambda: install)
+        assert [p['pairing_id'] for p in listing(local, origin)['unlinked_health']] == [mid]
+        with get_cached_sqlite_engine().connect() as conn:
+            assert conn.scalar(select(checks.c.mobile_id)) is None
 
 
 def test_missing_private_store_is_not_replaced_by_empty_cleanup(install, moved_enrollment):

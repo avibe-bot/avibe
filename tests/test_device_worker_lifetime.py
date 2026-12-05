@@ -1,0 +1,120 @@
+"""A dead preparing service must not leave optional work holding the next start's lock."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+import psutil
+import pytest
+
+from config import paths
+from config.v2_config import V2Config
+from core import device_channel_release
+from storage.importer import repair_sqlite_state
+
+
+_START = '''
+import json, os, sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import main
+from config.v2_config import V2Config
+from vibe import device_cutover_handoff as h, runtime
+h.processes.psutil.pids = lambda: [os.getpid()]
+point, mark = sys.argv[2:4]
+if point:
+    snippet = """
+import os, sys, time
+from pathlib import Path
+from storage import device_cutover as cut, device_legacy_attach as stage, device_move_space as space
+from vibe import device_cutover_handoff as h
+from contextlib import contextmanager
+point, mark = %r, %r
+def pause(*args, **kwargs):
+    Path(mark).write_text(str(os.getpid()) + ' ' + sys.argv[1], encoding='ascii')
+    time.sleep(60)
+if point == 'inspect': space.move_has_space = pause
+elif point == 'verify': cut.verify_sealed_source = pause
+elif point == 'stage': stage.stage_paired_start = pause
+elif point == 'metadata':
+    original = h._marker_writer
+    @contextmanager
+    def writer(*args, **kwargs):
+        with original(*args, **kwargs) as db:
+            pause()
+            yield db
+    h._marker_writer = writer
+""" % (point, mark)
+    spawn = h.subprocess.Popen
+    def launch(argv, **kwargs):
+        argv = list(argv)
+        marker = 'from vibe.device_cutover_handoff import _worker;_worker()'
+        assert marker in argv[3]
+        argv[3] = argv[3].replace(marker, snippet + '\\n' + marker)
+        return spawn(argv, **kwargs)
+    h.subprocess.Popen = launch
+try:
+    with main._shipping_preparation() as prepare:
+        prepare(V2Config.default())
+    runtime.mark_service_instance_started()
+    print(json.dumps([runtime.service_instance_started(os.getpid()), prepare.device_storage.state]), flush=True)
+finally:
+    runtime.release_service_instance_lock(verify_owner=True)
+'''
+
+
+@pytest.mark.no_sqlite_template
+@pytest.mark.parametrize('point', ['inspect', 'verify', 'metadata', 'stage'])
+def test_parent_death_releases_optional_lock_for_next_service(tmp_path, monkeypatch, released_device_data, point):
+    home = tmp_path / 'instance'
+    monkeypatch.setenv('AVIBE_HOME', str(home))
+    with monkeypatch.context() as prior:
+        prior.setattr(device_channel_release, 'SHIPS_V1', False)
+        repair_sqlite_state(primary_platform=V2Config.default().platform, include_counts=False)
+    released_device_data()
+    registry = paths.get_sqlite_state_path()
+    private = registry.parent / 'mobile/mobile.sqlite3'
+    original = private.read_bytes()
+    from storage.lock import MigrationFileLock, MigrationLockTimeout, migration_lock_path_for
+    env = {k: os.environ[k] for k in ('PATH', 'SYSTEMROOT', 'TMPDIR', 'AVIBE_HOME') if k in os.environ}
+    env.update(HOME=str(tmp_path), USERPROFILE=str(tmp_path))
+    args = [sys.executable, '-IB', '-c', _START, str(Path(__file__).resolve().parents[1])]
+    mark = tmp_path / 'inside'
+    with subprocess.Popen([*args, point, str(mark)], env=env, cwd=tmp_path, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True) as parent:
+        child = None
+        try:
+            limit = time.monotonic() + 20
+            while not mark.exists() and parent.poll() is None and time.monotonic() < limit:
+                time.sleep(.02)
+            assert mark.is_file(), 'worker did not reach the selected operation'
+            pid, deadline = mark.read_text().split()
+            child = psutil.Process(int(pid))
+            assert child.ppid() == parent.pid
+            with pytest.raises(MigrationLockTimeout):
+                with MigrationFileLock(migration_lock_path_for(registry), timeout_seconds=0):
+                    pytest.fail('fault did not hold migration.lock')
+            # Sealing legitimately changes the physical SQLite image. Compare the exact
+            # private files immediately across owner death, before the next start can seal.
+            images = {p: p.read_bytes() for p in private.parent.rglob('*.sqlite3') if p.is_file()}
+            assert images
+            if point in ('inspect', 'verify'):
+                assert images[private] == original
+            parent.kill()
+            parent.wait(timeout=3)
+            child.wait(timeout=min(3, max(0, float(deadline) - time.monotonic())))
+            assert {p: p.read_bytes() for p in private.parent.rglob('*.sqlite3') if p.is_file()} == images
+            # Prove the next service can perform ordinary preparation itself, not just that the PID exited.
+            result = subprocess.run([*args, '', ''], env=env, cwd=tmp_path, capture_output=True, text=True, timeout=15)
+            assert result.returncode == 0, result.stderr
+            ready, state = json.loads(result.stdout.splitlines()[-1])
+            assert ready is True and state == 'ready'
+        finally:
+            if parent.poll() is None:
+                parent.kill()
+                parent.wait(timeout=3)
+            if child is not None and child.is_running() and child.status() != psutil.STATUS_ZOMBIE:
+                child.kill()
+                child.wait(timeout=3)

@@ -3,6 +3,8 @@
     "chatOnly": "我在这里可以陪你聊、提供建议。要实际办事，请到已登录的 Avibe 网页发送具体任务。",
     "pluginMissing": "此 Avibe 环境尚未安装可选的 avibe-device 插件。",
     "restartToLink": "重启一次 Avibe，就能连接手机了。",
+    "storageWaiting": "重启一次 Avibe，手机相关的功能就会恢复。",
+    "storageUnusable": "这个 Avibe 上的设备数据用不了了。清空后重新连接手机即可。",
     "expired": "设备语音请求已过期。",
     "localOnly": "设备语音需要通过本机宿主使用。",
     "invalidRequest": "设备语音请求无效。",
@@ -698,9 +700,6 @@
     "availableMarkdown": "🚀 Avibe 有可用更新\n\n从 {current} 更新到 {latestLink}",
     "availableText": "🚀 Avibe 有可用更新\n\n从 {current} 更新到 {latestLink}",
     "actionUpdateNow": "立即更新",
-    "cutoverHoldNamed": "请退出下面这个程序，或者重启运行 Avibe 的电脑，然后再点一次“立即更新”。更新没有安装：上一次更新还没有完成，Avibe 在等这个程序退出。\n{label} (PID {pid})",
-    "cutoverHold": "请重启 Avibe；还是这样的话，重启运行它的电脑，然后再点一次“立即更新”。更新没有安装：上一次更新还没有完成。",
-    "cutoverHoldRestartComputer": "请重启运行 Avibe 的电脑，然后再点一次“立即更新”。更新没有安装：上一次更新还没有完成。",
     "windowsPipInstall": "这个 Avibe 是用 pip 安装的，在 Windows 上无法自己更新。在 Windows 上请使用 Avibe 桌面端：{downloadUrl}"
   },
   "discord": {

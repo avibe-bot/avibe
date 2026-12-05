@@ -2083,7 +2083,7 @@ def test_migration_release_guard_lanes_cover_exact_suite_and_fail_closed(tmp_pat
         "tests/test_device_legacy_attachment.py",
         "tests/test_device_sealed_health_adopt.py",
         "tests/test_device_sealed_health_upgrade.py",
-        "tests/test_epoch3_low_space.py::test_low_space_released_home_defers_at_declared_parent[v3.2.9]",
+        "tests/test_epoch3_low_space.py::test_low_space_released_home_reaches_cut_after_required_parent_backup[v3.2.9]",
         "tests/test_device_guarded_restart.py::test_upgrade_job_stops_and_starts_without_a_device_census[v3.2.7]",
         "tests/test_mobile_health_history.py::test_actual_4509_store_roundtrip_when_release_source_is_available",
     }

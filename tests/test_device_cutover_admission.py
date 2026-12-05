@@ -8,12 +8,12 @@ import sqlite3
 import pytest
 
 from config import paths
-from storage import device_cutover as cut
+from storage import device_cutover as cut, device_cutover_admission as admission
 from storage.device_cutover_admission import CutoverUILease, _completed_handoff
-from storage.db import get_cached_sqlite_engine
+from storage.db import sqlite_url
 from storage.importer import ensure_sqlite_state
 from tests.fixtures.cutover_admission import admitted, registry, seal_main
-from vibe import runtime
+from vibe import device_cutover_handoff as handoff, runtime
 
 
 def forbid_io(monkeypatch):
@@ -75,21 +75,19 @@ def test_service_is_born_pinned_then_becomes_the_same_ordinary_acquisition(monke
 
 def test_process_thread_lease_and_registry_binding(monkeypatch, tmp_path):
     from sqlalchemy import create_engine
-    from vibe.device_cutover_handoff import InvalidCutoverState
 
     ensure_sqlite_state()
     wrong_path = tmp_path / 'another.sqlite'
     with ExitStack() as stack:
-        # Borrow an already-open independent registry: an application engine
-        # opened during handoff is refused even before seal_schedule is called.
+        # Borrow an already-open independent registry: a redirected migration URL
+        # or unbound connection is refused before touching either store.
         other = create_engine('sqlite://', creator=lambda: sqlite3.connect(wrong_path))
         stack.callback(other.dispose)
         wrong = stack.enter_context(other.begin())
         stack.callback(runtime.release_service_instance_lock)
         with CutoverUILease() as gate, admitted(gate) as guard:
-            with pytest.raises(InvalidCutoverState, match='not the instance registry'):
-                with get_cached_sqlite_engine(wrong_path).connect():
-                    pytest.fail('application opened another registry during handoff')
+            with pytest.raises(cut.CutoverNotReady, match='Unexpected device migration registry'):
+                handoff.alembic_guard(sqlite_url(wrong_path))
             wrong.exec_driver_sql('BEGIN IMMEDIATE')
             with monkeypatch.context() as m, pytest.raises(cut.CutoverNotReady):
                 forbid_io(m)
@@ -125,22 +123,37 @@ def test_process_thread_lease_and_registry_binding(monkeypatch, tmp_path):
                         os._exit(0)
                     os._exit(1)
                 assert os.waitpid(pid, 0) == (pid, 0)
-            path = paths.get_runtime_dir() / 'ui-start.lock'
-            if os.name != 'nt':  # Windows prevents renaming an open lock file.
-                moved = path.with_suffix('.old')
-                path.rename(moved)
-                path.touch(mode=0o600)
-                with monkeypatch.context() as m, pytest.raises(cut.CutoverNotReady):
-                    forbid_io(m)
-                    cut.verify_sealed_source(guard=guard)
-                path.unlink()
-                moved.rename(path)
-            guard.require_live()
+            # The page start gate is no longer a dependency of the move scope.
             gate.release()
-            gate.acquire()  # same thread, object, path and inode, **different** acquisition
+            guard.require_live()
+            gate.acquire()
+            # Replacing the physical service lock invalidates the guard before I/O.
+            lock_path = runtime.get_service_lock_path()
+            if os.name != 'nt':  # Windows prevents renaming an open lock file.
+                moved = lock_path.with_suffix('.old')
+                lock_path.rename(moved)
+                lock_path.touch(mode=0o600)
+                try:
+                    with monkeypatch.context() as m, pytest.raises(cut.CutoverNotReady):
+                        forbid_io(m)
+                        cut.verify_sealed_source(guard=guard)
+                finally:
+                    lock_path.unlink(missing_ok=True)
+                    moved.rename(lock_path)
+            # A replaced parent birth token, vanished owner, or expired deadline invalidates the guard.
             with monkeypatch.context() as m, pytest.raises(cut.CutoverNotReady):
+                m.setattr(runtime, 'process_start_token', lambda _pid: 'different-birth')
                 forbid_io(m)
                 cut.verify_sealed_source(guard=guard)
+            with monkeypatch.context() as m, pytest.raises(cut.CutoverNotReady):
+                m.setattr(runtime, 'service_instance_lock_available', lambda: (True, None))
+                forbid_io(m)
+                cut.verify_sealed_source(guard=guard)
+            with monkeypatch.context() as m, pytest.raises(cut.CutoverNotReady):
+                m.setattr(admission.time, 'monotonic', lambda: guard._deadline + 1.0)
+                forbid_io(m)
+                cut.verify_sealed_source(guard=guard)
+            guard.require_live()
         assert runtime.current_process_owns_service_instance()  # same handle, now ordinary
         runtime.release_service_instance_lock()
         with CutoverUILease() as fresh, admitted(fresh) as new:

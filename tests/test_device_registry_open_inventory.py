@@ -33,7 +33,7 @@ SITES = {
     ('storage/mobile_store.py', 'transaction', 'sqlite', "self.path.absolute().as_uri() + '?mode=rw'"),
     ('storage/backups.py', '_create_sqlite_migration_backup_locked', 'sqlite', 'temp_db'),
     ('storage/backups.py', '_restore_sqlite_backup_locked', 'sqlite', 'staged'),
-    ('vibe/device_cutover_handoff.py', '_publish_initial_registry', 'sqlite', 'staged'),
+    ('vibe/device_cutover_handoff.py', '_marker_writer', 'bound', 'sqlite3.connect'),
     ('storage/device_cutover.py', '_connect', 'sqlite', "path.as_uri() + '?mode=' + mode"),
     ('storage/device_cutover.py', '_private_input', 'cutover-rw', 'path'),
     ('storage/device_cutover.py', '_capture', 'cutover-rw', 'target'),

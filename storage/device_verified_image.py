@@ -13,7 +13,9 @@ from threading import Lock
 from typing import Iterator, Literal
 
 from core.private_fs import is_private
-from storage.device_cutover_admission import CutoverNotReady
+from storage.device_cutover_admission import (
+    CutoverBusy, CutoverNotReady, StoredDeviceDefect, sqlite_corruption, transient_storage_error,
+)
 
 _LIMIT = 32
 _verified: OrderedDict[tuple, None] = OrderedDict()
@@ -25,7 +27,7 @@ def _refuse():
 
 
 def _fingerprint(info):
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_size:
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         _refuse()
     # A Windows path stat and a descriptor stat need not use the same clock for ctime.
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, (0 if os.name == 'nt' else info.st_ctime_ns)
@@ -67,15 +69,16 @@ def open_verified_image(*, role: Literal['main', 'private'], expected_sha256: st
             def check():
                 if (changed is not None and change_time_ns(image.fileno()) != changed
                         or _fingerprint(os.fstat(image.fileno())) != identity or _fingerprint(path.lstat()) != identity):
-                    _refuse()
+                    raise CutoverBusy('Historical device evidence changed during verification.')
 
             key = role, expected_sha256, identity if changed is None else (*identity, changed)
             with _lock:
                 check()
                 if key not in _verified:
-                    if _sha256(image) != expected_sha256:
-                        _refuse()
+                    digest = _sha256(image)
                     check()
+                    if not info.st_size or digest != expected_sha256:
+                        raise StoredDeviceDefect('Historical device image does not match its sealed digest.')
                     _verified[key] = None
                     if len(_verified) > _LIMIT:
                         _verified.popitem(last=False)
@@ -86,5 +89,9 @@ def open_verified_image(*, role: Literal['main', 'private'], expected_sha256: st
             db.execute('SELECT rootpage FROM sqlite_schema LIMIT 1').fetchone()  # pin a physical read
             check()
         except (OSError, ValueError, sqlite3.Error) as exc:
+            if sqlite_corruption(exc):
+                raise StoredDeviceDefect('Historical device database is corrupt.') from exc
+            if transient_storage_error(exc):
+                raise CutoverBusy('Historical device evidence could not be read on this attempt.') from exc
             raise CutoverNotReady('Historical device evidence could not be verified.') from exc
         yield db

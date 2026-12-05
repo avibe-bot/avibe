@@ -852,7 +852,11 @@ class DeclaredBodyEdit:
     reason: str
 
 
-DECLARED_BODY_EDITS: tuple[DeclaredBodyEdit, ...] = ()
+DECLARED_BODY_EDITS: tuple[DeclaredBodyEdit, ...] = (
+    DeclaredBodyEdit('20261201_0107', '7dcb95b315a84ccc273028bbd525e97de5a8466cfec1404d65bc1c9a6dd6a158',
+                     'The owning service commits the main-only rename and epoch in ordinary preparation. '
+                     'Private Health data cannot veto startup; identity, parent and epoch are unchanged.'),
+)
 
 
 def _declared_body_edits() -> dict[str, DeclaredBodyEdit]:
@@ -2210,8 +2214,19 @@ def schema_gap_after_upgrade(tag: str) -> tuple[str | None, dict[str, str], dict
         elif needs_guard:
             if record['file'] != expected_file or record.get('empty_move'):
                 raise MigrationGuardError(f'{tag}: seeded device data did not take the verified guarded move')
-        elif record.get('empty_move') is not True or os.path.lexists(root / 'runtime/device-handoff.json'):
-            raise MigrationGuardError(f'{tag}: device-empty release did not complete the silent empty move')
+        else:
+            # 0107 no longer inspects files in the main transaction. The later
+            # service-owned move must prove absence on disk; a receipt flag
+            # from the old migration is neither required nor sufficient.
+            marker = private / record['cut']
+            baseline = private.parent / (record['stage'] if record.get('publication') == 'retained-baseline'
+                                         else 'baseline-' + record['cut'])
+            if (record['file'] is not None or not private.is_dir() or private.is_symlink()
+                    or not marker.is_file() or marker.is_symlink() or marker.read_bytes() != b''
+                    or set(p.name for p in baseline.iterdir()) != {'main.sqlite3', 'manifest'}
+                    or os.path.lexists(private.with_name('device-v1.sqlite3'))
+                    or os.path.lexists(root / 'runtime/device-handoff.json')):
+                raise MigrationGuardError(f'{tag}: device-empty release did not complete the silent empty move')
         gap = None if background_tables_ready(db_path) else describe_schema_gap(db_path)
         if post_cut:
             print(f'{tag}: tagged locked run_migrations(move_empty=True), stamp {stamp} -> {landed}; '

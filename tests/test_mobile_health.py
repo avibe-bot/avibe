@@ -342,7 +342,7 @@ def test_owner_syncs_on_any_instance_kind_or_sharing(channel_owner, kind, organi
 @pytest.mark.parametrize("failure", [
     "cached-projection", "permissions-unavailable", "missing-credentials", "no-owner", "other-instance",
 ])
-def test_unconfirmed_eligibility_pauses_without_revoking_or_purging(channel_owner, monkeypatch, failure):
+def test_unconfirmed_eligibility_pauses_without_revoking_or_purging(channel_owner, monkeypatch, failure, request):
     from tests.test_device_health_service import connect, values
     from vibe import runtime
 
@@ -365,8 +365,20 @@ def test_unconfirmed_eligibility_pauses_without_revoking_or_purging(channel_owne
         from storage import device_legacy_notice
         from unittest.mock import Mock
 
-        # Let the shipping scheduler install its actual periodic callback while the pairing is live.
-        scheduler = ScheduledTaskService(controller=SimpleNamespace())
+        import os
+        import main as service
+        from vibe import device_cutover_handoff as handoff
+
+        # Keep the actual start that staged this controller alive through both ticks.
+        assert not runtime.current_process_owns_service_instance()
+        request.addfinalizer(lambda: runtime.release_service_instance_lock() if runtime.current_process_owns_service_instance() else None)
+        with monkeypatch.context() as census:
+            census.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
+            with service._shipping_preparation() as prepare:
+                prepare(config)
+        assert prepare.device_storage.state == 'ready' and prepare.device_staged_generation
+        runtime.mark_service_instance_started()
+        scheduler = ScheduledTaskService(controller=SimpleNamespace(device_staged_generation=prepare.device_staged_generation))
         scheduler._mobile_dirty = True
         asyncio.run(scheduler._reconcile_mobile_jobs())
         sweep = scheduler.scheduler.get_job(_LINK_OWNER_JOB)
@@ -396,7 +408,8 @@ def test_unconfirmed_eligibility_pauses_without_revoking_or_purging(channel_owne
         with pytest.raises(MobileError, match=code) as refused:
             upload_days(phone, ctx, grant, upload_payload(seq=3, names=["steps"]))
         assert refused.value.status == status
-        runtime.acquire_service_instance_lock()
+        if failure != 'missing-credentials':
+            runtime.acquire_service_instance_lock()
         try:
             if failure == "missing-credentials":
                 # The ON scheduler runs a link-only sweep, not the bare private Health maintenance pass.
@@ -409,6 +422,10 @@ def test_unconfirmed_eligibility_pauses_without_revoking_or_purging(channel_owne
                 asyncio.run(scheduler._reconcile_mobile_jobs())
                 retry.assert_called_once_with()
                 assert scheduler.scheduler.get_job(_LINK_OWNER_JOB) is None
+                with devices._preflight_read() as reg:
+                    assert reg.exec_driver_sql("SELECT id FROM messages WHERE source='device_update'").first() is None
+                with store.transaction(read_only=True) as private:
+                    assert private.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='channel_legacy_notices'").fetchone() is None
             else:
                 assert mobile_health.maintenance_pass(None, check_eligibility=True, open_source=ctx.open_source) is False
         finally:

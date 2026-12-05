@@ -58,7 +58,13 @@ def test_unpaired_stable_upgrade_is_no_copy_and_first_pairing_still_migrates(sta
     from storage import migration_space, resource_access_service as resources
     from vibe.remote_access import _transition_instance_binding
 
+    from storage.device_migration_target import device_boundary
+    from vibe import runtime
+    import main as service
+
     path = stable_unpaired_home
+    graph = migrations._script_directory(migrations.alembic_config(path))
+    boundary = device_boundary(graph)
     before = path.read_bytes()
     # Observe the statements actually used by the read-only preflight; all
     # three legacy probes must SEARCH their index, even without ANALYZE stats.
@@ -80,14 +86,20 @@ def test_unpaired_stable_upgrade_is_no_copy_and_first_pairing_still_migrates(sta
         for table in ("run_definitions", "agent_runs", "message_deliveries"):
             query = next(sql for sql in statements if f"FROM {table} INDEXED BY" in sql)
             assert any(f"SEARCH {table} USING INDEX" in row[3] for row in conn.execute(f"EXPLAIN QUERY PLAN {query}"))
-        from tests.migration_helpers import latest_migration_revision
-        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (latest_migration_revision(),)
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (boundary.down_revision,)
         assert conn.execute("SELECT value_json FROM state_meta WHERE key=?", (resources.LEGACY_DEFERRED_CONTEXT_MIGRATION_KEY,)).fetchone() is None
     # Ordinary repair cannot cross the device boundary. Only an explicit service
     # preparation may move this still-unpaired home, also without a full copy.
     migrations.run_migrations(path, move_empty=True)
     with closing(connect(path)) as conn:
-        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (importer._installed_schema_revision(),)
+        assert conn.execute('SELECT version_num FROM alembic_version').fetchone() == (boundary.down_revision,)
+    runtime.acquire_service_instance_lock()
+    try:
+        service.prepare_sqlite_state(V2Config.load())
+    finally:
+        runtime.release_service_instance_lock()
+    with closing(connect(path)) as conn:
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (graph.get_current_head(),)
     assert not list((path.parent / "backups").glob("*/vibe.sqlite"))
 
     # A snapshot can be present at the first pairing after the upgrade. The

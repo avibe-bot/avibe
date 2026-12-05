@@ -298,13 +298,16 @@ def test_complete_registered_api_management_inventory():
     # + 1 Bot conversation reset (Editor floor, with the same Session ACL as message send).
     # + 2 Owner-only Experimental Bot replies setting methods.
     # + 8 native channel methods and 2 signed installation methods.
-    assert len(endpoints) == 416
+    # + 1 whole-device clear method (Editor; only an unusable device pool).
+    assert len(endpoints) == 417
     assert ("POST", "/api/sessions/{session_id}/reset") in endpoints
     trial = ("POST", "/api/settings/assistants/trial")
     assert trial in endpoints
     assert http_authorization_policy(*trial).minimum_role == "member"
     assert ("POST", "/api/devices/health/clear") in endpoints
     assert http_authorization_policy("POST", "/api/devices/health/clear").minimum_role == "viewer"
+    assert ("POST", "/api/devices/storage/clear") in endpoints
+    assert http_authorization_policy("POST", "/api/devices/storage/clear").minimum_role == "editor"
     assert ("GET", "/api/sessions/{session_id}/messages/find") in endpoints
     assert http_authorization_policy("GET", "/api/sessions/ses_1/messages/find").minimum_role == "viewer"
     for method in ("GET", "POST"):
@@ -393,6 +396,7 @@ def test_complete_registered_api_management_inventory():
         "POST /api/devices/self/health-approval": "viewer",
         "GET /api/devices/activity": "viewer",
         "POST /api/devices/health/clear": "viewer",
+        "POST /api/devices/storage/clear": "editor",
         "GET /api/devices/example/health": "viewer",
         "GET /api/devices/example/health/reads": "viewer",
         "PUT /api/devices/example/notifications": "viewer",
