@@ -724,7 +724,9 @@ def test_published_3211_home_starts_restarts_and_answers_after_upgrade(tmp_path,
 
         _await(restarted, what='a new service PID after restart', seconds=120)
         service.wait_ready()
-        assert service.ok('GET', '/api/version')['device_channel'] == 1
+        assert service.ok('GET', '/api/version')['device_channel'] == 1, (
+            f"after restart: device_storage={service.ok('GET', '/api/devices').get('device_storage', {}).get('state')}; census reason not exposed"
+        )
         registry = service.avibe_home / 'state' / 'vibe.sqlite'
         with contextlib.closing(sqlite3.connect(registry.as_uri() + '?mode=ro', uri=True)) as db:
             assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0107',)]
