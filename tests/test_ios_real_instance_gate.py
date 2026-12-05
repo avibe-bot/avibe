@@ -730,3 +730,40 @@ def _mk(tmp_path, name):
     path = tmp_path / name
     path.mkdir()
     return path
+
+
+STAGE3_LINE = re.compile(r"^\[real-gate\] stage3 iterations=\d+ elapsed=\d+$")
+
+
+def _fill_interpolations(template: str, values: list[str]) -> str:
+    """Replace each Swift `\\(...)` interpolation (parentheses may nest) with the next value."""
+    out, i, remaining = [], 0, iter(values)
+    while i < len(template):
+        if template.startswith("\\(", i):
+            depth, j = 0, i + 1
+            while True:
+                depth += template[j] == "("
+                depth -= template[j] == ")"
+                if depth == 0:
+                    break
+                j += 1
+            out.append(next(remaining))
+            i = j + 1
+        else:
+            out.append(template[i])
+            i += 1
+    return "".join(out)
+
+
+def test_stage3_line_is_integers_only_and_the_open_wait_constants_are_pinned():
+    text = GATE_TEST.read_text(encoding="utf-8")
+    lines = _printed_lines(text, "[real-gate] stage3 iterations=")
+    assert len(lines) == 1, lines
+    # Two interpolations, one per integer; nothing read from the screen can reach the line.
+    assert len(re.findall(r"\\\(", lines[0])) == 2
+    assert STAGE3_LINE.match(_fill_interpolations(lines[0], ["7", "181"])), lines[0]
+    assert len(re.findall(r"\[real-gate\] stage3 iterations=", text)) == 1
+
+    # Open budget 180 s (was 90 s), workbench observed continuously for 3 s; public values as literals.
+    assert len(re.findall(r"TimeInterval\s*=\s*180\b", text)) == 1
+    assert len(re.findall(r"TimeInterval\s*=\s*3\b", text)) == 1
