@@ -50,6 +50,7 @@ jobs:
   release-backstop:
     runs-on: ubuntu-latest
     outputs:
+      tag: ${{ steps.inputs.outputs.tag }}
       source_sha: ${{ steps.verify.outputs.source_sha }}
       run_id: ${{ steps.verify.outputs.run_id }}
       run_attempt: ${{ steps.verify.outputs.run_attempt }}
@@ -61,6 +62,34 @@ jobs:
       contents: read
       pull-requests: read
     steps:
+      - name: Validate release inputs
+        id: inputs
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          OPENAI_MODEL: ${{ github.event.inputs.model }}
+          MAX_COMMITS: ${{ github.event.inputs.max_commits }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$GITHUB_REF_NAME"
+          fi
+          if [[ ! "$TAG" =~ ^(gh-)?v[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+)?$ ]]; then
+            echo "::error::Refusing invalid release tag: must match ^(gh-)?v[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+)?$" >&2
+            exit 1
+          fi
+          if [ -n "$OPENAI_MODEL" ] && [[ ! "$OPENAI_MODEL" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Refusing invalid OpenAI model input: must match ^[A-Za-z0-9._-]+$" >&2
+            exit 1
+          fi
+          if [ -n "$MAX_COMMITS" ] && [[ ! "$MAX_COMMITS" =~ ^[0-9]+$ ]]; then
+            echo "::error::Refusing invalid max_commits input: must be digits only" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
       - name: Checkout release gate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -72,7 +101,7 @@ jobs:
         id: verify
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          RELEASE_TAG: ${{ steps.inputs.outputs.tag }}
           RELEASE_UNVERIFIED_JOB: ${{ github.event.inputs.unverified_job }}
           RELEASE_UNVERIFIED_REASON: ${{ github.event.inputs.unverified_reason }}
           RELEASE_UNVERIFIED_GO: ${{ github.event.inputs.unverified_go }}
@@ -357,11 +386,13 @@ jobs:
           merge-multiple: true
 
       - name: Generate Show Runtime manifest
+        env:
+          RELEASE_TAG: ${{ needs.release-backstop.outputs.tag }}
         run: |
           python scripts/generate_show_runtime_manifest.py \
             --archive-dir runtime-artifacts \
-            --tag "${{ github.event.inputs.tag || github.ref_name }}" \
-            --repo "${{ github.repository }}" \
+            --tag "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
             --runtime-ref-file 'runtime-artifacts/show-runtime-ref-*.txt' \
             --output vibe/show_runtime_manifest.json \
             --router-output vibe/show_router.tsx
@@ -374,7 +405,7 @@ jobs:
       - name: Pin package version to release tag
         shell: bash
         env:
-          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          RELEASE_TAG: ${{ needs.release-backstop.outputs.tag }}
         run: |
           PACKAGE_VERSION="$(python scripts/release_package_version.py "$RELEASE_TAG")"
           echo "SETUPTOOLS_SCM_PRETEND_VERSION=$PACKAGE_VERSION" >> "$GITHUB_ENV"
@@ -391,7 +422,7 @@ jobs:
       - name: Verify the published predecessor before building Python distributions
         uses: ./release-automation/.github/actions/sqlite-predecessor-contract
         with:
-          release-tag: ${{ github.event.inputs.tag || github.ref_name }}
+          release-tag: ${{ needs.release-backstop.outputs.tag }}
 
       - name: Verify release dependency constraints
         run: |
@@ -450,8 +481,9 @@ jobs:
 
       - name: Add Show Runtime release assets
         shell: bash
+        env:
+          TAG: ${{ needs.release-backstop.outputs.tag }}
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
           if [[ "$TAG" == gh-v* ]]; then
             cp runtime-artifacts/vibe-show-runtime-node-*.tgz dist/
             cp vibe/show_runtime_manifest.json dist/show-runtime-manifest.json
@@ -495,16 +527,19 @@ jobs:
 
       - name: Resolve tag
         id: tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
         shell: bash
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ github.event.inputs.tag }}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
           else
             TAG="${GITHUB_REF_NAME}"
           fi
 
-          if [ -z "$TAG" ]; then
-            echo "Tag is empty" >&2
+          if [[ ! "$TAG" =~ ^(gh-)?v[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+)?$ ]]; then
+            echo "::error::Refusing invalid release tag: must match ^(gh-)?v[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+)?$" >&2
             exit 1
           fi
 
@@ -512,9 +547,10 @@ jobs:
 
       - name: Classify release type
         id: release_type
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
         shell: bash
         run: |
-          TAG="${{ steps.tag.outputs.tag }}"
           PRERELEASE="false"
 
           if [[ "$TAG" == *-* ]]; then
@@ -527,10 +563,10 @@ jobs:
 
       - name: Compute previous tag
         id: prev
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
         shell: bash
         run: |
-          TAG="${{ steps.tag.outputs.tag }}"
-
           if [[ "$TAG" == gh-v* ]]; then
             if ! git rev-parse --verify "$TAG^{commit}" >/dev/null 2>&1; then
               echo "Current tag '$TAG' not found in git tags" >&2
@@ -566,15 +602,18 @@ jobs:
 
       - name: Collect commits
         id: commits
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          PREV: ${{ steps.prev.outputs.prev }}
+          MAX_COMMITS: ${{ github.event.inputs.max_commits }}
         shell: bash
         run: |
-          TAG="${{ steps.tag.outputs.tag }}"
-          PREV="${{ steps.prev.outputs.prev }}"
-
           # workflow_dispatch input is string, keep it robust.
-          MAX_COMMITS="${{ github.event.inputs.max_commits }}"
           if [ -z "$MAX_COMMITS" ]; then
             MAX_COMMITS="200"
+          elif [[ ! "$MAX_COMMITS" =~ ^[0-9]+$ ]]; then
+            echo "::error::Refusing invalid max_commits input: must be digits only" >&2
+            exit 1
           fi
 
           if [ -z "$PREV" ]; then
@@ -627,6 +666,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
+          if [[ ! "$TAG" =~ ^(gh-)?v[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+)?$ ]]; then
+            echo "::error::Refusing invalid release tag: must match ^(gh-)?v[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+)?$" >&2
+            exit 1
+          fi
+          if [[ ! "$OPENAI_MODEL" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Refusing invalid OpenAI model input: must match ^[A-Za-z0-9._-]+$" >&2
+            exit 1
+          fi
+
           if [[ "$RANGE" == *".."* ]]; then
             COMPARE_PATH="${RANGE/../...}"
             COMPARE_URL="https://github.com/${REPO}/compare/${COMPARE_PATH}"
@@ -637,8 +685,13 @@ jobs:
           # Always pass full commits as primary source; PRs supplement context.
           COMMITS=$(cat commits.txt 2>/dev/null || true)
 
-          write_fallback_notes() {
+          fallback_or_fail() {
             local reason="$1"
+            if [[ "$TAG" != gh-v* ]]; then
+              rm -f release.md
+              echo "::error::${reason}; refusing to publish fallback notes for non-RC tag ${TAG}." >&2
+              exit 1
+            fi
             echo "::warning::${reason}; writing fallback release notes from commit subjects."
             {
               printf 'Fallback release notes: automated release notes could not be generated this time; changes included in this release are listed below.\n'
@@ -649,16 +702,15 @@ jobs:
               fi
               printf '\nFull Changelog: %s\n' "$COMPARE_URL"
             } > release.md
+            exit 0
           }
 
           if [ -z "${OPENAI_API_KEY:-}" ]; then
-            write_fallback_notes "Missing OPENAI_API_KEY secret"
-            exit 0
+            fallback_or_fail "Missing OPENAI_API_KEY secret"
           fi
 
           if ! command -v jq >/dev/null 2>&1; then
-            write_fallback_notes "jq is required for OpenAI release notes but not installed on runner"
-            exit 0
+            fallback_or_fail "jq is required for OpenAI release notes but not installed on runner"
           fi
 
           # Best-effort PR enrichment: fetch PR title + labels + a short body
@@ -732,8 +784,7 @@ jobs:
                 {role: "user", content: $prompt}
               ]
             }' > request.json; then
-            write_fallback_notes "Failed to build OpenAI release notes request"
-            exit 0
+            fallback_or_fail "Failed to build OpenAI release notes request"
           fi
 
           rm -f response.json
@@ -751,47 +802,48 @@ jobs:
             https://api.openai.com/v1/chat/completions) || CURL_EXIT=$?
 
           if [ "$CURL_EXIT" -ne 0 ]; then
-            echo "OpenAI API curl failed with exit code $CURL_EXIT (HTTP ${HTTP_CODE:-unknown})" >&2
-            [ -s response.json ] && cat response.json >&2 || true
-            write_fallback_notes "OpenAI API request failed (exit $CURL_EXIT)"
-            exit 0
+            echo "OpenAI API request failed (curl exit $CURL_EXIT, HTTP ${HTTP_CODE:-unknown})" >&2
+            fallback_or_fail "OpenAI API request failed (curl exit $CURL_EXIT, HTTP ${HTTP_CODE:-unknown})"
           fi
 
           if [ "$HTTP_CODE" != "200" ]; then
-            echo "OpenAI API returned HTTP $HTTP_CODE" >&2
-            [ -s response.json ] && cat response.json >&2 || true
-            write_fallback_notes "OpenAI API returned HTTP $HTTP_CODE"
-            exit 0
+            ERROR_CODE=""
+            if [ -s response.json ]; then
+              ERROR_CODE=$(jq -r -s 'if length == 1 and (.[0] | type == "object") and ((.[0].error | type) == "object") and ((.[0].error.code | type) == "string") and (.[0].error.code | test("^[A-Za-z0-9._-]+$")) then .[0].error.code else empty end' response.json 2>/dev/null || true)
+            fi
+            if [ -n "$ERROR_CODE" ]; then
+              echo "OpenAI API returned HTTP $HTTP_CODE (code: $ERROR_CODE)" >&2
+              fallback_or_fail "OpenAI API returned HTTP $HTTP_CODE (code: $ERROR_CODE)"
+            else
+              echo "OpenAI API returned HTTP $HTTP_CODE" >&2
+              fallback_or_fail "OpenAI API returned HTTP $HTTP_CODE"
+            fi
           fi
 
           if [ ! -s response.json ] || ! jq -e -s 'length == 1 and (.[0] | type == "object")' response.json >/dev/null 2>&1; then
-            echo "OpenAI API returned malformed JSON" >&2
-            [ -s response.json ] && cat response.json >&2 || true
-            write_fallback_notes "OpenAI API returned malformed JSON"
-            exit 0
+            echo "OpenAI API returned HTTP $HTTP_CODE with malformed JSON" >&2
+            fallback_or_fail "OpenAI API returned HTTP $HTTP_CODE with malformed JSON"
           fi
 
           if jq -e '.error != null and .error != false' response.json >/dev/null 2>&1; then
-            ERROR_MSG=$(jq -r 'if (.error | type) == "object" then (.error.message // .error.code // "unknown error") else (.error | tostring) end' response.json 2>/dev/null || echo "unknown error")
-            echo "OpenAI API error: $ERROR_MSG" >&2
-            jq -r '.error' response.json >&2 2>/dev/null || true
-            write_fallback_notes "OpenAI API returned an error"
-            exit 0
+            ERROR_CODE=$(jq -r 'if ((.error | type) == "object") and ((.error.code | type) == "string") and (.error.code | test("^[A-Za-z0-9._-]+$")) then .error.code else empty end' response.json 2>/dev/null || true)
+            if [ -n "$ERROR_CODE" ]; then
+              echo "OpenAI API returned HTTP $HTTP_CODE error (code: $ERROR_CODE)" >&2
+              fallback_or_fail "OpenAI API returned HTTP $HTTP_CODE error (code: $ERROR_CODE)"
+            else
+              echo "OpenAI API returned HTTP $HTTP_CODE error" >&2
+              fallback_or_fail "OpenAI API returned HTTP $HTTP_CODE error"
+            fi
           fi
 
           if ! jq -r '(.choices | if type == "array" then .[0] else null end | if type == "object" then .message else null end | if type == "object" then .content else null end) | if type == "string" then . else empty end' response.json > release.md 2>/dev/null; then
-            echo "Failed to parse OpenAI release notes response" >&2
-            [ -s response.json ] && cat response.json >&2 || true
-            write_fallback_notes "Failed to parse OpenAI response"
-            exit 0
+            echo "Failed to parse OpenAI release notes response (HTTP $HTTP_CODE)" >&2
+            fallback_or_fail "Failed to parse OpenAI release notes response (HTTP $HTTP_CODE)"
           fi
 
           if [ ! -s release.md ] || ! grep -q '[^[:space:]]' release.md; then
-            echo "Release notes generation produced empty output" >&2
-            echo "Response:" >&2
-            [ -s response.json ] && cat response.json >&2 || true
-            write_fallback_notes "OpenAI API produced empty release notes"
-            exit 0
+            echo "Release notes generation produced empty output (HTTP $HTTP_CODE)" >&2
+            fallback_or_fail "OpenAI API produced empty release notes (HTTP $HTTP_CODE)"
           fi
 
           if ! grep -qF "$COMPARE_URL" release.md; then
@@ -943,10 +995,11 @@ jobs:
         if: startsWith(steps.tag.outputs.tag, 'gh-v')
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          PRERELEASE: ${{ steps.release_type.outputs.prerelease }}
         shell: bash
         run: |
           set -euo pipefail
-          TAG="${{ steps.tag.outputs.tag }}"
           python scripts/github_release.py update-notes \
             --repo "$GITHUB_REPOSITORY" \
             --tag "$TAG" \
@@ -998,15 +1051,15 @@ jobs:
           python scripts/github_release.py finalize \
             --repo "$GITHUB_REPOSITORY" \
             --tag "$TAG" \
-            --prerelease "${{ steps.release_type.outputs.prerelease }}" \
+            --prerelease "$PRERELEASE" \
             --latest false
       - name: Update official release notes
         if: ${{ !startsWith(steps.tag.outputs.tag, 'gh-v') }}
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
         shell: bash
         run: |
-          TAG="${{ steps.tag.outputs.tag }}"
           python scripts/github_release.py update-notes \
             --repo "$GITHUB_REPOSITORY" \
             --tag "$TAG" \

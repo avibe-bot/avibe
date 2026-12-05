@@ -635,8 +635,10 @@ def test_release_workflows_stage_then_finalize_once() -> None:
     )
     assert "finalize-github-release:" in publish
     assert "python scripts/github_release.py wait-notes" in publish
-    assert "--run-sha \"${{ needs.resolve-tag.outputs.workflow_sha }}\"" in publish
-    assert "--source-sha \"${{ needs.resolve-tag.outputs.source_sha }}\"" in publish
+    assert "WORKFLOW_SHA: ${{ needs.resolve-tag.outputs.workflow_sha }}" in publish
+    assert "SOURCE_SHA: ${{ needs.resolve-tag.outputs.source_sha }}" in publish
+    assert '--run-sha "$WORKFLOW_SHA"' in publish
+    assert '--source-sha "$SOURCE_SHA"' in publish
     assert "python scripts/github_release.py finalize" in publish
     avibe_publish = publish.split("  publish-avibe-os:", 1)[1].split(
         "  publish-vibe-remote:", 1

@@ -356,10 +356,10 @@ elif args[:2] == ["release", "download"]:
         path.write_text(fake)
         path.chmod(0o755)
     command = _step(_job("release_ai.yml", "release"), "Create GitHub-only Release")["run"]
-    command = command.replace("${{ steps.tag.outputs.tag }}", "gh-v1.0.0rc1").replace("${{ steps.release_type.outputs.prerelease }}", "true")
     result = subprocess.run(["bash", "-c", command], cwd=tmp_path,
                             env={**os.environ, "PATH": f"{binaries}:{os.environ['PATH']}",
-                                 "GITHUB_REPOSITORY": "fixture/repo", "SOURCE_SHA": "0" * 40},
+                                 "GITHUB_REPOSITORY": "fixture/repo", "SOURCE_SHA": "0" * 40,
+                                 "TAG": "gh-v1.0.0rc1", "PRERELEASE": "true"},
                             capture_output=True, text=True)
     calls = [json.loads(line) for line in log.read_text().splitlines()]
     uploads = [call for call in calls if call[1:3] == ["release", "upload"]]
@@ -381,7 +381,7 @@ def test_release_workflows_gate_predecessor_contract_before_python_packaging():
     action_path = ".github/actions/sqlite-predecessor-contract"
     expected_tags = {
         ("publish.yml", "build"): "${{ needs.resolve-tag.outputs.tag }}",
-        ("release_ai.yml", "build-assets"): "${{ github.event.inputs.tag || github.ref_name }}",
+        ("release_ai.yml", "build-assets"): "${{ needs.release-backstop.outputs.tag }}",
     }
     builders = set()
     for path in (ROOT / ".github/workflows").glob("*.y*ml"):
@@ -676,15 +676,15 @@ def test_upload_protects_all_existing_bytes_before_any_write(tmp_path, workflow_
     python.chmod(0o755)
     if workflow_name == "publish.yml":
         command = _step(_job(workflow_name, "build"), "Upload GitHub release assets")["run"]
-        command = command.replace("${{ needs.resolve-tag.outputs.tag }}", "v3.1.0")
+        step_env = {"TAG": "v3.1.0"}
     else:
         command = _step(_job(workflow_name, "release"), "Create GitHub-only Release")["run"]
-        command = command.replace("${{ steps.tag.outputs.tag }}", "gh-v3.1.0")
-        command = command.replace("${{ steps.release_type.outputs.prerelease }}", "true")
+        step_env = {"TAG": "gh-v3.1.0", "PRERELEASE": "true"}
     result = subprocess.run(
         ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", command],
         cwd=workspace, env={**os.environ, "PATH": f"{binaries}{os.pathsep}{os.environ['PATH']}",
-                            "TMPDIR": str(temporary), "GITHUB_REPOSITORY": "avibe-bot/avibe", "SOURCE_SHA": "a" * 40},
+                            "TMPDIR": str(temporary), "GITHUB_REPOSITORY": "avibe-bot/avibe",
+                            "SOURCE_SHA": "a" * 40, **step_env},
         capture_output=True, text=True, timeout=20,
     )
     success = state in {"empty", "identical", "partial", "retired-bridge"}
@@ -733,7 +733,7 @@ def test_certum_job_condition_covers_rc_and_stable_only(tag, event, ref, expecte
 def test_workflow_revision_admits_tag_capability_not_tag_selected_policy(tmp_path, tag, supported, expected):
     jobs = yaml.safe_load((ROOT / ".github/workflows/desktop-release.yml").read_text())["jobs"]
     gate, resolver = jobs["release-backstop"], jobs["resolve-desktop-release"]
-    assert gate["steps"][0]["with"]["ref"] == "${{ github.workflow_sha }}"
+    assert _step(gate, "Checkout release gate")["with"]["ref"] == "${{ github.workflow_sha }}"
     assert resolver["outputs"]["inner_signing"] == "${{ needs.release-backstop.outputs.inner_signing }}"
     output = tmp_path / "outputs"
     policy = next(step for step in gate["steps"] if step.get("id") == "policy")
@@ -1327,6 +1327,7 @@ def _run_generate_and_preserve_notes(
     curl_body=None,
     curl_exit_code=0,
     unverified_line="",
+    expect_generate_ok=True,
 ):
     _remote, workspace, env, tag, source, preserve_cmd = _notes_git_fixture(
         tmp_path, annotation=annotation, existing_body="", tag=tag,
@@ -1411,6 +1412,11 @@ def _run_generate_and_preserve_notes(
         text=True,
         timeout=15,
     )
+    calls = json.loads(curl_calls.read_text(encoding="utf-8")) if curl_calls.exists() else []
+    if not expect_generate_ok:
+        assert gen.returncode != 0, gen.stdout + gen.stderr
+        assert not (workspace / "release.md").exists()
+        return gen, None, None, source, calls
     assert gen.returncode == 0, gen.stdout + gen.stderr
     generated_text = (workspace / "release.md").read_text(encoding="utf-8")
 
@@ -1425,28 +1431,55 @@ def _run_generate_and_preserve_notes(
     )
     assert pres.returncode == 0, pres.stdout + pres.stderr
     final_text = (workspace / "release.md").read_text(encoding="utf-8")
-    calls = json.loads(curl_calls.read_text(encoding="utf-8")) if curl_calls.exists() else []
     return gen, generated_text, final_text, source, calls
 
 
 @pytest.mark.parametrize(
-    ("api_key", "http_code", "body", "exit_code", "expect_curl_called"),
+    ("api_key", "http_code", "body", "exit_code", "expect_curl_called", "expected_code"),
     [
-        ("", "200", None, 0, False),
-        ("test-invalid-key", "401", '{"error":{"code":"token_invalidated"}}', 0, True),
-        ("test-key", "429", '{"error":{"message":"rate limit exceeded"}}', 0, True),
-        ("test-key", "500", '{"error":{"message":"internal server error"}}', 0, True),
-        ("test-key", "000", None, 28, True),
-        ("test-key", "200", '{"error":{"code":"token_invalidated"}}', 0, True),
-        ("test-key", "200", '{"choices":[]}', 0, True),
-        ("test-key", "200", '{"choices":[{"message":{"content":""}}]}', 0, True),
-        ("test-key", "200", '{"choices":[{"message":{"content":"   \\n\\t  "}}]}', 0, True),
-        ("test-key", "200", '{"choices":[{"message":{"content":null}}]}', 0, True),
-        ("test-key", "200", '{"choices":[{"message":{"content":["non-string"]}}]}', 0, True),
-        ("test-key", "200", "{truncated-json", 0, True),
-        ("test-key", "200", "<html>502 Bad Gateway</html>", 0, True),
-        ("test-key", "200", "", 0, True),
-        ("test-key", "200", "[]", 0, True),
+        ("", "200", None, 0, False, None),
+        (
+            "test-invalid-key",
+            "401",
+            '{"error":{"code":"token_invalidated","message":"Incorrect API key provided: sk-proj-SECRET-TAIL-9999"}}',
+            0,
+            True,
+            "token_invalidated",
+        ),
+        (
+            "test-key",
+            "429",
+            '{"error":{"code":"rate_limit_exceeded","message":"rate limit exceeded sk-proj-SECRET-TAIL-9999"}}',
+            0,
+            True,
+            "rate_limit_exceeded",
+        ),
+        (
+            "test-key",
+            "500",
+            '{"error":{"message":"internal server error sk-proj-SECRET-TAIL-9999"}}',
+            0,
+            True,
+            None,
+        ),
+        ("test-key", "000", "partial-body-sk-proj-SECRET-TAIL-9999", 28, True, None),
+        (
+            "test-key",
+            "200",
+            '{"error":{"code":"token_invalidated","message":"sk-proj-SECRET-TAIL-9999"}}',
+            0,
+            True,
+            "token_invalidated",
+        ),
+        ("test-key", "200", '{"choices":[],"debug":"sk-proj-SECRET-TAIL-9999"}', 0, True, None),
+        ("test-key", "200", '{"choices":[{"message":{"content":""}}],"debug":"sk-proj-SECRET-TAIL-9999"}', 0, True, None),
+        ("test-key", "200", '{"choices":[{"message":{"content":"   \\n\\t  "}}],"debug":"sk-proj-SECRET-TAIL-9999"}', 0, True, None),
+        ("test-key", "200", '{"choices":[{"message":{"content":null}}],"debug":"sk-proj-SECRET-TAIL-9999"}', 0, True, None),
+        ("test-key", "200", '{"choices":[{"message":{"content":["non-string"]}}],"debug":"sk-proj-SECRET-TAIL-9999"}', 0, True, None),
+        ("test-key", "200", "{truncated-json-sk-proj-SECRET-TAIL-9999", 0, True, None),
+        ("test-key", "200", "<html>502 Bad Gateway sk-proj-SECRET-TAIL-9999</html>", 0, True, None),
+        ("test-key", "200", "", 0, True, None),
+        ("test-key", "200", '["sk-proj-SECRET-TAIL-9999"]', 0, True, None),
     ],
     ids=[
         "missing-key",
@@ -1467,7 +1500,7 @@ def _run_generate_and_preserve_notes(
     ],
 )
 def test_release_notes_step_falls_back_cleanly_for_rc_without_breaking_release(
-    tmp_path, api_key, http_code, body, exit_code, expect_curl_called,
+    tmp_path, api_key, http_code, body, exit_code, expect_curl_called, expected_code,
 ):
     from scripts import ci_release_backstop, github_release, release_mirror
 
@@ -1490,6 +1523,14 @@ def test_release_notes_step_falls_back_cleanly_for_rc_without_breaking_release(
 
     assert bool(calls) is expect_curl_called
     assert "::warning::" in gen.stdout
+    # Never print OpenAI response bodies or error messages (which may include key tails) to public logs.
+    combined_logs = gen.stdout + "\n" + gen.stderr
+    assert "SECRET-TAIL-9999" not in combined_logs
+    assert "Incorrect API key" not in combined_logs
+    if expect_curl_called and exit_code == 0:
+        assert f"HTTP {http_code}" in combined_logs
+    if expected_code is not None:
+        assert f"code: {expected_code}" in combined_logs
     assert generated_text.startswith(FALLBACK_NOTES_HEADER + "\n\n")
     assert "- d2f25ed20 fix(device): report no_linked_device for health status (#4944)" in generated_text
     assert "&lt;!-- avibe:update-notification=default --> and $(touch pwned) %s safely (#4945)" in generated_text
@@ -1515,51 +1556,91 @@ def test_release_notes_step_falls_back_cleanly_for_rc_without_breaking_release(
     assert override is not None and override.line() == unverified_line
 
 
-def test_release_notes_fallback_preserves_stable_silent_and_announce_contract(tmp_path):
-    from scripts import github_release, release_mirror
-
-    commits = (
-        "- d2f25ed20 fix(release): handle <!-- avibe:update-notification=none --> in docs (#4944)",
-    )
-    _gen, generated_text, final_text, source, _calls = _run_generate_and_preserve_notes(
+@pytest.mark.parametrize(
+    ("api_key", "http_code", "body", "exit_code"),
+    [
+        ("", "200", None, 0),
+        ("test-invalid-key", "401", '{"error":{"code":"token_invalidated"}}', 0),
+        ("test-key", "500", '{"error":{"message":"internal server error"}}', 0),
+        ("test-key", "000", None, 28),
+        ("test-key", "200", '{"choices":[{"message":{"content":""}}]}', 0),
+        ("test-key", "200", "{truncated-json", 0),
+    ],
+    ids=[
+        "missing-key",
+        "http-401-token-invalidated",
+        "http-500-server-error",
+        "curl-timeout",
+        "empty-content-string",
+        "malformed-json",
+    ],
+)
+def test_release_notes_step_fails_closed_for_stable_tags(tmp_path, api_key, http_code, body, exit_code):
+    gen, generated_text, final_text, _source, _calls = _run_generate_and_preserve_notes(
         tmp_path,
         tag="v3.2.12",
-        prev_tag="",
+        prev_tag="v3.2.11",
         annotation="Avibe v3.2.12",
-        commits=commits,
-        api_key="",
+        api_key=api_key,
+        curl_http_code=http_code,
+        curl_body=body,
+        curl_exit_code=exit_code,
+        expect_generate_ok=False,
     )
-
-    assert generated_text.startswith(FALLBACK_NOTES_HEADER + "\n\n")
-    assert "Full Changelog: https://github.com/avibe-bot/avibe/commits/v3.2.12" in generated_text
-    # Stable notes are not forced permanently silent by the fallback step; Stage 1/2
-    # keep the existing draft-silent -> desktop-readback -> announce lifecycle.
-    assert "<!-- avibe:update-notification=none -->" not in final_text
-    assert release_mirror.silent_release_notes(final_text) is False
-    assert github_release._ready_run_id(final_text, source) == 42
+    assert generated_text is None and final_text is None
+    assert "::error::" in gen.stderr
+    assert "v3.2.12" in gen.stderr
+    assert "::warning::" not in gen.stdout
 
 
-def test_release_notes_fallback_handles_empty_commit_range(tmp_path):
+@pytest.mark.parametrize(
+    ("prev_tag", "commits", "expected_body", "expected_url"),
+    [
+        (
+            "gh-v3.2.12rc2",
+            (),
+            "No commits found in gh-v3.2.12rc2..gh-v3.2.12rc3.",
+            "https://github.com/avibe-bot/avibe/compare/gh-v3.2.12rc2...gh-v3.2.12rc3",
+        ),
+        (
+            "",
+            ("- d2f25ed20 feat: initial rc commit (#4944)",),
+            "- d2f25ed20 feat: initial rc commit (#4944)",
+            "https://github.com/avibe-bot/avibe/commits/gh-v3.2.12rc3",
+        ),
+    ],
+    ids=["empty-commit-range", "first-tag-no-prev"],
+)
+def test_release_notes_fallback_handles_empty_range_and_first_rc_tag(
+    tmp_path, prev_tag, commits, expected_body, expected_url,
+):
     _gen, generated_text, final_text, source, _calls = _run_generate_and_preserve_notes(
         tmp_path,
         tag="gh-v3.2.12rc3",
-        prev_tag="gh-v3.2.12rc2",
-        commits=(),
+        prev_tag=prev_tag,
+        commits=commits,
         prs=(),
         api_key="",
     )
     assert generated_text.startswith(FALLBACK_NOTES_HEADER + "\n\n")
-    assert "No commits found in gh-v3.2.12rc2..gh-v3.2.12rc3." in generated_text
-    assert "Full Changelog: https://github.com/avibe-bot/avibe/compare/gh-v3.2.12rc2...gh-v3.2.12rc3" in generated_text
+    assert expected_body in generated_text
+    assert f"Full Changelog: {expected_url}" in generated_text
     assert final_text.startswith(SILENT_PAIR)
     assert f"<!-- avibe:release-notes=ready source={source} run=42 -->" in final_text
 
 
+@pytest.mark.parametrize(
+    ("tag", "prev_tag", "is_silent"),
+    [("gh-v3.2.12rc3", "gh-v3.2.12rc2", True), ("v3.2.12", "v3.2.11", False)],
+    ids=["rc", "stable"],
+)
 @pytest.mark.parametrize("includes_changelog", [False, True], ids=["append-changelog", "keep-existing-changelog"])
-def test_release_notes_ok_path_matches_previous_request_and_output_byte_for_byte(tmp_path, includes_changelog):
+def test_release_notes_ok_path_matches_previous_request_and_output_byte_for_byte(
+    tmp_path, tag, prev_tag, is_silent, includes_changelog,
+):
     from scripts import github_release, release_mirror
 
-    compare_url = "https://github.com/avibe-bot/avibe/compare/gh-v3.2.12rc2...gh-v3.2.12rc3"
+    compare_url = f"https://github.com/avibe-bot/avibe/compare/{prev_tag}...{tag}"
     ai_markdown = (
         "## Highlights\n\n- Fixed device health status before first phone link.\n\n"
         "---\n\n## 亮点\n\n- 修复首次绑定手机前的设备健康状态显示。"
@@ -1569,8 +1650,8 @@ def test_release_notes_ok_path_matches_previous_request_and_output_byte_for_byte
 
     gen, generated_text, final_text, source, calls = _run_generate_and_preserve_notes(
         tmp_path,
-        tag="gh-v3.2.12rc3",
-        prev_tag="gh-v3.2.12rc2",
+        tag=tag,
+        prev_tag=prev_tag,
         api_key="test-good-key",
         curl_http_code="200",
         curl_body=json.dumps({"choices": [{"message": {"content": ai_markdown}}]}),
@@ -1592,9 +1673,212 @@ def test_release_notes_ok_path_matches_previous_request_and_output_byte_for_byte
     if not includes_changelog:
         expected += f"\n\nFull Changelog: {compare_url}\n"
     assert generated_text == expected
-    assert final_text.startswith(SILENT_PAIR + expected)
+    expected_prefix = (SILENT_PAIR + expected) if is_silent else expected
+    assert final_text.startswith(expected_prefix)
     assert github_release._ready_run_id(final_text, source) == 42
-    assert release_mirror.silent_release_notes(final_text) is True
+    assert release_mirror.silent_release_notes(final_text) is is_silent
+
+
+@pytest.mark.parametrize("workflow_name", ["release_ai.yml", "desktop-release.yml", "publish.yml", "release-mirror.yml"])
+def test_release_workflows_never_interpolate_dispatch_inputs_or_tags_into_shell_run(workflow_name):
+    workflow = yaml.safe_load((ROOT / ".github/workflows" / workflow_name).read_text(encoding="utf-8"))
+    for job_name, job in workflow["jobs"].items():
+        for step in job.get("steps", []):
+            run = step.get("run")
+            if not run:
+                continue
+            for expr in re.findall(r"\$\{\{[^}]+\}\}", run):
+                assert "inputs." not in expr, f"{workflow_name}:{job_name}/{step.get('name')} interpolates {expr}"
+                assert "ref_name" not in expr, f"{workflow_name}:{job_name}/{step.get('name')} interpolates {expr}"
+                assert ".outputs.tag" not in expr, f"{workflow_name}:{job_name}/{step.get('name')} interpolates {expr}"
+
+
+@pytest.mark.parametrize(
+    ("workflow_name", "step_name"),
+    [
+        ("release_ai.yml", "Validate release inputs"),
+        ("publish.yml", "Validate release tag"),
+        ("desktop-release.yml", "Validate release inputs"),
+    ],
+)
+@pytest.mark.parametrize("tag", ["v3.2.12", "gh-v3.2.12rc3", "gh-v3.2.10rc4", "v3.0.13rc1"])
+def test_release_backstop_accepts_valid_release_tag_shapes(tmp_path, workflow_name, step_name, tag):
+    job = _job(workflow_name, "release-backstop")
+    assert job["steps"][0]["name"] == step_name
+    command = job["steps"][0]["run"]
+    output = tmp_path / "github-output"
+    env = {
+        **os.environ,
+        "GITHUB_OUTPUT": str(output),
+        "GITHUB_REF_NAME": "master",
+        "EVENT_NAME": "workflow_dispatch",
+        "INPUT_TAG": tag,
+        "RELEASE_TAG": tag,
+        "OPENAI_MODEL": "gpt-5.6-sol",
+        "MAX_COMMITS": "200",
+        "EXPECTED_SOURCE_SHA": "a" * 40,
+    }
+    result = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", command],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    if workflow_name != "desktop-release.yml":
+        assert f"tag={tag}" in output.read_text(encoding="utf-8").splitlines()
+
+
+@pytest.mark.parametrize(
+    ("workflow_name", "step_name"),
+    [
+        ("release_ai.yml", "Validate release inputs"),
+        ("publish.yml", "Validate release tag"),
+        ("desktop-release.yml", "Validate release inputs"),
+    ],
+)
+@pytest.mark.parametrize(
+    "bad_tag",
+    [
+        "",
+        "gh-v3.2.12rc3; touch pwned",
+        "$(touch pwned)",
+        "`touch pwned`",
+        "gh-v3.2.12rc3\nevil",
+        "v3.2.12-rc1",
+        "model-hub-engine-v1.0.0",
+        "gh-v3.2.12rc3 ",
+        "../heads/master",
+    ],
+    ids=[
+        "empty",
+        "semicolon-shell",
+        "command-subst",
+        "backtick-subst",
+        "newline-injection",
+        "hyphen-rc",
+        "non-release-tag",
+        "trailing-space",
+        "path-traversal",
+    ],
+)
+def test_release_backstop_refuses_malicious_tag_before_any_build(tmp_path, workflow_name, step_name, bad_tag):
+    job = _job(workflow_name, "release-backstop")
+    assert job["steps"][0]["name"] == step_name
+    command = job["steps"][0]["run"]
+    output = tmp_path / "github-output"
+    env = {
+        **os.environ,
+        "GITHUB_OUTPUT": str(output),
+        "GITHUB_REF_NAME": "master",
+        "EVENT_NAME": "workflow_dispatch",
+        "INPUT_TAG": bad_tag,
+        "RELEASE_TAG": bad_tag,
+        "OPENAI_MODEL": "gpt-5.6-sol",
+        "MAX_COMMITS": "200",
+        "EXPECTED_SOURCE_SHA": "",
+    }
+    result = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", command],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "::error::" in result.stderr
+    assert not (tmp_path / "pwned").exists()
+    assert not output.exists() or not output.read_text(encoding="utf-8").strip()
+
+
+@pytest.mark.parametrize(
+    ("overrides", "step_names"),
+    [
+        ({"OPENAI_MODEL": "gpt-5.6 $(touch pwned)"}, [("release-backstop", "Validate release inputs"), ("release", "Generate release notes (OpenAI)")]),
+        ({"OPENAI_MODEL": "   "}, [("release-backstop", "Validate release inputs"), ("release", "Generate release notes (OpenAI)")]),
+        ({"MAX_COMMITS": "200; touch pwned"}, [("release-backstop", "Validate release inputs"), ("release", "Collect commits")]),
+        ({"MAX_COMMITS": "-5"}, [("release-backstop", "Validate release inputs"), ("release", "Collect commits")]),
+    ],
+    ids=["bad-model-shell", "bad-model-spaces", "bad-max-commits-shell", "bad-max-commits-negative"],
+)
+def test_release_ai_refuses_invalid_model_and_max_commits_inputs(tmp_path, overrides, step_names):
+    for job_name, step_name in step_names:
+        command = _step(_job("release_ai.yml", job_name), step_name)["run"]
+        env = {
+            **os.environ,
+            "GITHUB_OUTPUT": str(tmp_path / "github-output"),
+            "GITHUB_REF_NAME": "master",
+            "EVENT_NAME": "workflow_dispatch",
+            "INPUT_TAG": "gh-v3.2.12rc3",
+            "TAG": "gh-v3.2.12rc3",
+            "PREV": "gh-v3.2.12rc2",
+            "RANGE": "gh-v3.2.12rc2..gh-v3.2.12rc3",
+            "COMMIT_COUNT": "1",
+            "PR_COUNT": "0",
+            "REPO": "avibe-bot/avibe",
+            "OPENAI_MODEL": "gpt-5.6-sol",
+            "MAX_COMMITS": "200",
+            **overrides,
+        }
+        result = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", command],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert result.returncode != 0, f"{job_name}/{step_name}: {result.stdout + result.stderr}"
+        assert "::error::" in result.stderr
+        assert not (tmp_path / "pwned").exists()
+
+
+def test_release_resolve_tag_steps_refuse_malicious_inputs(tmp_path):
+    for workflow_name, job_name in (("release_ai.yml", "release"), ("publish.yml", "resolve-tag")):
+        command = _step(_job(workflow_name, job_name), "Resolve tag")["run"]
+        command = command.replace("${{ github.event_name }}", "workflow_dispatch")
+        env = {
+            **os.environ,
+            "GITHUB_OUTPUT": str(tmp_path / "github-output"),
+            "GITHUB_REF_NAME": "master",
+            "EVENT_NAME": "workflow_dispatch",
+            "INPUT_TAG": "gh-v3.2.12rc3; touch pwned",
+            "SOURCE_SHA": "a" * 40,
+        }
+        result = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", command],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert result.returncode != 0, f"{workflow_name}: {result.stdout + result.stderr}"
+        assert "::error::" in result.stderr
+        assert not (tmp_path / "pwned").exists()
+
+
+def test_desktop_release_refuses_invalid_source_sha_input(tmp_path):
+    command = _step(_job("desktop-release.yml", "release-backstop"), "Validate release inputs")["run"]
+    env = {
+        **os.environ,
+        "RELEASE_TAG": "gh-v3.2.12rc3",
+        "EXPECTED_SOURCE_SHA": "$(touch pwned)",
+    }
+    result = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", command],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "::error::" in result.stderr
+    assert not (tmp_path / "pwned").exists()
 
 
 @pytest.fixture
