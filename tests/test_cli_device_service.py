@@ -127,3 +127,147 @@ def test_a_cancel_that_returns_an_existing_removal_says_so(flow, monkeypatch):  
         assert "reused" not in shown and shown["request"]["id"] == removal["id"]
         assert "The Session that made this request (not necessarily this one) is called back" in shown["request"]["next"]
         assert "If it was not this Session" in shown["request"]["next"]
+
+
+_DEVICE_UNAVAILABLE_NEXT = (
+    "No linked device can do this now (none linked, switched off in Settings > Devices, or not this kind). "
+    "Run `vibe device list` and tell the user what it shows; do not pick another device or a Task."
+)
+_NO_PHONE_NEXT = (
+    "No iPhone is linked. To add one, the user installs the Avibe App, signs in, and opens this instance in it."
+)
+_NO_LINKED_DEVICE_NEXT = (
+    "No iPhone is linked to this Avibe yet, so there is no Health status to check. To link one, the user "
+    "installs the Avibe App, signs in, and opens this instance in it. Then run this command again."
+)
+_NOT_CONNECTED_NEXT = "Health is not connected. Run `vibe device health connect`; the user approves on the iPhone."
+_NOTHING_TO_DISCONNECT_NEXT = "Health was not syncing from a phone, so nothing changed."
+_UNAVAILABLE_NEXT = (
+    "Avibe could not check its devices just now, so this command did nothing: nothing new was sent and "
+    "nothing changed. Try again in a minute; if it fails again, tell the user. It does not mean no device can do it."
+)
+
+
+def _enter_ready_unlinked_home(stack, home, monkeypatch, *, cloud_reachable: bool = True):
+    """Build a real READY paired home with no linked phone and no owner observation."""
+    from contextlib import closing
+    import sqlite3
+    from types import SimpleNamespace
+
+    from config import paths
+    from config.v2_config import V2Config
+    from core import device_channel_release
+    from core.handlers import mobile_health
+    from storage.db import dispose_cached_sqlite_engines
+    from storage.importer import reset_ensured_sqlite_state
+    from storage.remote_access_authorization_service import reconcile_instance_binding
+    from tests.fixtures.device_serving_origin import serving_paired_origin
+    from vibe import permissions
+    from vibe.device_storage_state import current_state
+
+    home.mkdir(mode=0o700)
+    monkeypatch.setenv("AVIBE_HOME", str(home))
+    monkeypatch.delenv("AVIBE_SESSION_ID", raising=False)
+    dispose_cached_sqlite_engines()
+    reset_ensured_sqlite_state()
+    monkeypatch.setattr(device_channel_release, "SHIPS_V1", True)
+    monkeypatch.setattr(cli_device, "_service", lambda: devices)
+
+    cfg = V2Config.default()
+    cloud = cfg.remote_access.vibe_cloud
+    cloud.enabled = True
+    cloud.backend_url = "https://fixture.invalid"
+    cloud.instance_id = "inst_unlinked_ready"
+    cloud.instance_secret = "fixture-runtime-credential"
+    cloud.instance_kind = "personal"
+    cfg.save()
+
+    cloud_calls = []
+
+    def fake_permissions(c):
+        cloud_calls.append(c.remote_access.vibe_cloud.instance_id)
+        if not cloud_reachable:
+            raise mobile_health.LiveOwnerUnavailable()
+        return SimpleNamespace(
+            source="live",
+            projection={
+                "instance": {"id": c.remote_access.vibe_cloud.instance_id},
+                "access": {"owner": {"user_id": "owner", "email": "owner@test.invalid"}},
+            },
+        )
+
+    monkeypatch.setattr(permissions, "_get_current_permissions", fake_permissions)
+    stack.enter_context(serving_paired_origin(monkeypatch, cfg))
+    assert reconcile_instance_binding(instance_id=cloud.instance_id, instance_kind=cloud.instance_kind)["ready"]
+    registry = paths.get_sqlite_state_path()
+    assert registry.resolve().is_relative_to(home.resolve())
+    with closing(sqlite3.connect(registry)) as db:
+        assert db.execute("SELECT count(*) FROM device_channel_links").fetchone()[0] == 0
+        assert db.execute("SELECT count(*) FROM device_channel_observations").fetchone()[0] == 0
+    assert current_state().state == "ready"
+    return registry, cloud_calls
+
+
+@pytest.mark.no_sqlite_template
+def test_device_commands_before_first_link_on_ready_home(tmp_path, monkeypatch):
+    """Every `vibe device` command on a real READY home with no link and no observation reports its exact code and next."""
+    from contextlib import ExitStack, closing
+    import sqlite3
+
+    dummy_id = "dreq_" + "0" * 32
+
+    with ExitStack() as stack:
+        registry, cloud_calls = _enter_ready_unlinked_home(stack, tmp_path / "local-cmds", monkeypatch)
+
+        listed = vibe_device("vibe device list")
+        assert listed["ok"] is True and listed["next"] == _NO_PHONE_NEXT
+
+        status = vibe_device("vibe device health status")
+        assert (status["ok"], status["read_allowed"], status["sync_state"], status["diagnostic"]) == (
+            True, False, "unknown", {"code": "no_linked_device"})
+        assert status["next"] == _NO_LINKED_DEVICE_NEXT
+
+        disconnected = vibe_device("vibe device health disconnect")
+        assert disconnected["ok"] is True and disconnected["disconnected"] is False
+        assert disconnected["next"] == _NOTHING_TO_DISCONNECT_NEXT
+
+        for cmd in (
+            "vibe device health connect --wait 0",
+            "vibe device alarm create --title 'Wake up' --at 2099-12-01T07:00 --wait 0",
+            "vibe device alarm list",
+            f"vibe device alarm cancel {dummy_id} --wait 0",
+            "vibe device reminder create --title 'Check' --at 2099-12-01T07:00 --wait 0",
+            "vibe device reminder list",
+            f"vibe device reminder cancel {dummy_id} --wait 0",
+            f"vibe device request show {dummy_id}",
+            f"vibe device request wait {dummy_id} --wait 0",
+            f"vibe device request cancel {dummy_id}",
+        ):
+            out = vibe_device(cmd)
+            assert (out["ok"], out["code"], out["next"]) == (False, "device_unavailable", _DEVICE_UNAVAILABLE_NEXT), cmd
+
+        assert cloud_calls == []
+        with closing(sqlite3.connect(registry)) as db:
+            assert db.execute("SELECT count(*) FROM device_channel_links").fetchone()[0] == 0
+            assert db.execute("SELECT count(*) FROM device_channel_observations").fetchone()[0] == 0
+
+        erased = vibe_device("vibe device health disconnect --erase")
+        assert erased["ok"] is True and erased["purged"] is True and "next" not in erased
+        assert cloud_calls == []
+
+    for label, cmd in (
+        ("read-default", "vibe device health read"),
+        ("read-window", "vibe device health read --metric steps --period last7d"),
+        ("read-refresh", "vibe device health read --metric steps --period today --refresh --wait 0"),
+    ):
+        with ExitStack() as stack:
+            _, cloud_calls = _enter_ready_unlinked_home(stack, tmp_path / f"reachable-{label}", monkeypatch, cloud_reachable=True)
+            out = vibe_device(cmd)
+            assert (out["ok"], out["code"], out["next"]) == (False, "not_connected", _NOT_CONNECTED_NEXT), cmd
+            assert len(cloud_calls) == 1
+
+    with ExitStack() as stack:
+        _, cloud_calls = _enter_ready_unlinked_home(stack, tmp_path / "unreachable-read", monkeypatch, cloud_reachable=False)
+        out = vibe_device("vibe device health read")
+        assert (out["ok"], out["code"], out["next"]) == (False, "instance_eligibility_unavailable", _UNAVAILABLE_NEXT)
+        assert len(cloud_calls) == 1

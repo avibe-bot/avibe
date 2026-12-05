@@ -282,6 +282,15 @@ def test_health_status_approved_but_waiting_for_the_phone_says_what_to_tell_the_
         "once. Do not retry in a loop.")
 
 
+def test_health_status_before_first_link_says_how_to_link_a_phone(monkeypatch, capsys):
+    service = FakeService(health_status={"read_allowed": False, "sync_state": "unknown",
+                                         "diagnostic": {"code": "no_linked_device"}})
+    code, body, _ = run(monkeypatch, capsys, "vibe device health status", service)
+    assert code == 0 and body["next"] == (
+        "No iPhone is linked to this Avibe yet, so there is no Health status to check. To link one, the user "
+        "installs the Avibe App, signs in, and opens this instance in it. Then run this command again.")
+
+
 def test_a_cancel_that_reused_a_removal_does_not_promise_this_session_the_callback(monkeypatch, capsys):
     removal = request(capability="alarm", operation="alarm.cancel", state="waiting_for_device", notified=False)
     observer = "The Session that made this request (not necessarily this one) is called back"
@@ -853,6 +862,8 @@ def test_item_lists_are_paged_like_every_other_list(monkeypatch, capsys):
     [
         ({"read_allowed": False, "sync_state": "unknown", "diagnostic": {"code": "instance_eligibility_unavailable"}},
          "Try again in a minute"),
+        ({"read_allowed": False, "sync_state": "unknown", "diagnostic": {"code": "no_linked_device"}},
+         "No iPhone is linked to this Avibe yet"),
         ({"read_allowed": False, "sync_state": "unknown", "diagnostic": {
             "code": "instance_eligibility_unavailable", "details": {"reason": "legacy_owner_unproven"}}},
          "Ask the user first"),

@@ -772,6 +772,11 @@ ERROR_NEXT = {
         "Health was approved and the phone has not answered yet. Tell the user to open the Avibe App on the "
         "iPhone once. Do not retry in a loop."
     ),
+    # A status diagnostic, not an error: ready home with no observed owner and no linked phone yet.
+    "no_linked_device": (
+        "No iPhone is linked to this Avibe yet, so there is no Health status to check. To link one, the user "
+        "installs the Avibe App, signs in, and opens this instance in it. Then run this command again."
+    ),
     "health_read_changed": (
         "Run the same read again. If the user is waiting, say that Health history is still arriving on "
         "this instance; nothing failed."
