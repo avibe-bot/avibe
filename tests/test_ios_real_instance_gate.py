@@ -635,25 +635,18 @@ def test_seed_retry_log_lines_are_closed_alphabet():
     assert len(re.findall(r"\[real-gate\] seed attempts=", text)) == 2
 
 
-def test_seed_retry_matches_only_the_two_closed_failures_and_is_bounded_to_one():
-    text = GATE_TEST.read_text(encoding="utf-8")
-    # The HealthKit error is matched whole (domain, code and text), never a broader substring.
-    assert r'"Domain=com.apple.healthkit Code=100 \"Authorization session timed out\""' in text
+def test_seed_retry_error_text_is_the_closed_healthkit_contract():
+    """Only the public byte contracts are source-pinned: the closed HealthKit error text the retry
+    matches (domain, code and text together), and the helper launch flag the retry passes.
 
-    # The expected-failure wrapper is non-strict and its matcher names the helper's bundle id and "crashed".
-    assert ".isStrict = false" in text
-    assert re.search(r'compactDescription\.contains\(\w+\)\s*&&\s*\w+\.compactDescription\.contains\("crashed"\)', text)
-    # Our own failures are decided outside the wrapped attempt: the attempt body holds no XCTFail/XCTAssert.
-    start = text.index('XCTExpectFailure("health seed first attempt"')
-    block = text[start : text.index("}", start)]
-    assert "XCTFail" not in block and "XCTAssert" not in block
-    attempt = text[text.index("func attemptHealthSeed") : text.index("// MARK: - Stage 2")]
-    assert "XCTFail" not in attempt and "XCTAssert" not in attempt
-
-    # One retry as far as a literal shows it: `attempts = 2` is set once and nothing sets it higher.
-    assert len(re.findall(r"\battempts = 2\b", text)) == 1
-    assert not re.search(r"\battempts\s*(\+=|=\s*[3-9])", text)
-    assert len(re.findall(r"TimeInterval:\s*3\)", text)) >= 1
+    The retry decision itself (one retry, which failures are retryable, the crash wrapper) has no
+    seam a Python test can run; the Mac gate dispatch is what exercises it.
+    """
+    gate = GATE_TEST.read_text(encoding="utf-8")
+    assert r'"Domain=com.apple.healthkit Code=100 \"Authorization session timed out\""' in gate
+    helper = SEED_HELPER.read_text(encoding="utf-8")
+    assert '"-SeedReplaceExisting", "YES"' in gate
+    assert '"SeedReplaceExisting"' in helper
 
 
 def _crash_step_script() -> str:

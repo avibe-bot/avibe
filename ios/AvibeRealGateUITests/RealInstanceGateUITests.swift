@@ -270,7 +270,7 @@ class RealGateUITestCase: XCTestCase {
             }
             Thread.sleep(forTimeInterval: 3)
             attempts = 2
-            attempt = attemptHealthSeed(deadline: deadline)
+            attempt = attemptHealthSeed(deadline: deadline, replaceExisting: true)
         }
         if allowRetry {
             if attempts == 2 {
@@ -286,10 +286,15 @@ class RealGateUITestCase: XCTestCase {
         return attempt.result
     }
 
-    func attemptHealthSeed(deadline: Date) -> HealthSeedAttempt {
+    /// `replaceExisting` (the retry only) makes the helper delete its own earlier samples first, so a
+    /// crash that came after HealthKit committed the day cannot leave two writes behind.
+    func attemptHealthSeed(deadline: Date, replaceExisting: Bool = false) -> HealthSeedAttempt {
         let stageStart = Date()
         let helper = XCUIApplication(bundleIdentifier: seedHelperBundleID)
         helper.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        if replaceExisting {
+            helper.launchArguments += ["-SeedReplaceExisting", "YES"]
+        }
         helper.launch()
         // Nothing may be left running before a second attempt; a crashed helper is already gone.
         defer { helper.terminate() }

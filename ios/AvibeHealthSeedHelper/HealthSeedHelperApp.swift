@@ -136,6 +136,25 @@ private final class HealthSeedRootViewController: UIViewController {
             return
         }
 
+        // A retry after a crash passes `-SeedReplaceExisting YES`: the crashed attempt may already have
+        // committed its samples, so this app's own step and sleep samples are removed first and the
+        // seeded day stays exactly one write (the cumulative reads would otherwise double it).
+        if UserDefaults.standard.bool(forKey: "SeedReplaceExisting") {
+            do {
+                try await Self.deleteOwnSamples(of: [stepType, sleepType], from: store)
+            } catch {
+                publish([
+                    "done": true,
+                    "ok": false,
+                    "stage": "replace",
+                    "healthDataAvailable": true,
+                    "elapsedMs": Int((ProcessInfo.processInfo.systemUptime - started) * 1000),
+                    "error": String(reflecting: error),
+                ])
+                return
+            }
+        }
+
         let authElapsedMs = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
         let stepAuth = Self.authName(store.authorizationStatus(for: stepType))
         let sleepAuth = Self.authName(store.authorizationStatus(for: sleepType))
@@ -202,6 +221,20 @@ private final class HealthSeedRootViewController: UIViewController {
                 "elapsedMs": totalElapsedMs,
                 "error": String(reflecting: error),
             ])
+        }
+    }
+
+    private static func deleteOwnSamples(of types: [HKSampleType], from store: HKHealthStore) async throws {
+        for type in types {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                store.deleteObjects(of: type, predicate: HKQuery.predicateForObjects(from: HKSource.default())) { _, _, error in
+                    if let error {
+                        continuation.resume(throwing: error)
+                    } else {
+                        continuation.resume(returning: ())
+                    }
+                }
+            }
         }
     }
 
