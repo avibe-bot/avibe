@@ -44,7 +44,7 @@ the table).
 | --- | --- |
 | `GET /` | `pairing.status()` → `{enabled, paired, bot, device_id, name, running}`, plus the host's own window state, host candidates and Bot list. `status()` carries no token or digest; keep it that way. `installed: false` is a normal 200 — the plugin is optional, so a missing plugin is a state, not an error. |
 | `POST /pair` `{mac, host, port, bot_id}` | `pair(device_id, name, provision_file, websocket_url, bot)` → `enable(True)` → `serve(provision_file=…, provision_seconds=120)`. One press, because every shorter sequence is a dead end (below). `pair()` refuses a second board with `revoke_existing_device_first`, which matches the UI: one device, Unpair before pairing another. |
-| `DELETE /provisioning` (Cancel) | `revoke()`. The running listener's control socket accepts only `stop`, `disable` and `revoke`, so there is no "close the window but keep serving" command — and a pairing whose credential was never collected cannot be used by any board, so keeping it would only block the next `pair()`. Cancel therefore returns to the pairing form with nothing left behind. |
+| `DELETE /provisioning` (Cancel) | Ends **this uncollected attempt only**. `revoke()` is permitted solely when the plugin's own record shows the credential was not collected; absent that record the host closes the countdown, keeps the pairing, and leaves removal to an explicit Unpair. The running listener's control socket accepts only `stop`, `disable` and `revoke`, so there is no "close the window but keep serving" command — which is why the collected case has no safe cancel at all on today's plugin. |
 | `POST /listener` `{action: 'start'}` | `enable(True)` → `serve()` with no provision file. |
 | `POST /listener` `{action: 'stop'}` | The lifecycle `stop` command: it terminates the listener **and** sets `enabled=False`, bumping `generation` so live connections stop being accepted. |
 | `POST /target` `{bot_id}` | `set_bot(bot)`, which claims the lifecycle lock and raises `stop_device_before_target_change` while the listener runs — the disabled picker is the UI half of that rule, 409 is the race guard. |
@@ -85,14 +85,21 @@ the listener, and the page cannot honestly end the waiting state on either.
 **This needs a small plugin change, not a host workaround:** the listener must record delivery
 (a `provisioned_at` stamp written when the OTA window hands the document out is enough) and
 `status()` must surface it. With it, `GET /` carries `provisioned_at`, the waiting state ends on
-it, and expiry without it is a real failure the host can `revoke()`.
+it, and an expiry or cancel that the record shows was never collected is a real failure the host
+can `revoke()`.
 
-Until that exists, the host must not infer either outcome. `paired` would succeed instantly and
-expiry-triggered revocation could destroy a board that had just been provisioned, which is worse
-than doing nothing. The fallback that is safe on today's plugin: when the window expires with no
-signal, leave the pairing alone, stop the countdown, and tell the owner nothing connected,
-offering Pair again (which revokes first) or Unpair. That is a worse experience than the one this
-design draws, and it is the reason the plugin change belongs in the same implementation.
+**The invariant, either way: no automatic path may revoke a binding that was or may have been
+collected.** Cancel and expiry end one uncollected attempt, never a working device — only the
+owner's own confirmed Unpair removes a collected one — and a board
+can be collecting its credential at the very moment the owner presses Cancel. Collection is
+proven only by the plugin's record — never by the countdown reaching zero, by `paired`, or by any
+other elapsed-time guess in the UI.
+
+Until the stamp exists the host therefore infers neither outcome. On expiry or cancel with no
+signal it stops the countdown, keeps the pairing, and tells the owner nothing connected, leaving
+Unpair as the explicit way to clear it (which also unblocks the next `pair()`, since `pair()`
+refuses while a device is recorded). That is a worse experience than the one this design draws,
+and it is the reason the plugin change belongs in the same implementation.
 
 The page fetches on mount and polls only while a provisioning window is open; it stops polling
 when the window closes or `provisioned_at` appears, and then shows the paired-and-running panel.
@@ -109,17 +116,17 @@ plugin's state files.
 | `settings/cores3/desktop-list`, `phone-list` | — | One row appended to the existing Experimental list: title 语音硬件设备 / Voice hardware, summary 用支持语音对话的硬件设备和AI伙伴聊天 (owner's wording), chevron, no control. |
 | `desktop-not-installed` | `installed: false` | The only state where a guide is the honest next step: install link plus `vibe device voicebox status`. No pairing form. |
 | `desktop-pair`, `phone-pair` | installed, unpaired | MAC field, this computer's address (from `host_candidates`), who answers (from `bots`), one Pair button. The note says pairing opens a two-minute window — it does not describe board steps yet. |
-| `desktop-waiting`, `phone-waiting` | provisioning window open | The OTA address with a copy button, the remaining time, and Cancel — which discards the pairing and returns to the form, because an uncollected credential is worth nothing and would only block the next pair. The board instructions live here, where they are actionable. |
+| `desktop-waiting`, `phone-waiting` | provisioning window open | The OTA address with a copy button, the remaining time, and Cancel — which ends this attempt and returns to the form when the plugin's record shows nothing was collected, and otherwise leaves the pairing for an explicit Unpair (see the invariant below). The board instructions live here, where they are actionable. |
 | `desktop-running` | paired, running | Device name + MAC + Running badge; who answers disabled with the reason; device address; Stop; Unpair pushed to the far right. |
 | `desktop-stopped` | paired, stopped | Same panel with the picker enabled and Turn on in place of Stop. |
 
 Error states are deliberately not frames: each failing call surfaces through the app's existing
 toast/inline-error pattern, which implementation already owns. Expiry is the one that needs a
-decision rather than a message, and it depends on the signal gap above: with `provisioned_at`,
-the host revokes an empty window for the same reason Cancel does and the page returns to
-`desktop-pair` with an inline notice; without it, the page stops the countdown, says nothing
-connected, and leaves the pairing for the owner to retry or unpair. It must never sit on a dead
-countdown, and it must never revoke on a guess.
+decision rather than a message, and it depends on the signal gap above: when the plugin's record
+shows nothing was collected, the host revokes that attempt and the page returns to `desktop-pair`
+with an inline notice; with no such record, the page stops the countdown, says nothing connected,
+and leaves the pairing for the owner to retry or unpair. It must never sit on a dead countdown,
+and it must never revoke on a guess.
 
 ## Design constraints held
 
@@ -147,6 +154,9 @@ HTTP surface above must enforce Owner admission independently of the UI.
 - The provisioning window is visible, counts down, and can be cancelled; nothing opens it
   implicitly.
 - No response or log surface carries the device credential.
+- No automatic path revokes a collected binding. Test it: let a board collect its credential, then
+  press Cancel and let a window expire — the device must survive both, and only a confirmed Unpair
+  removes it.
 - Who-answers is disabled while running and the reason is visible.
 - Both locales, both themes, keyboard and pointer paths, touch targets, no horizontal overflow.
 - Design delivery only: no app/runtime implementation, no real device, no daily config change,
