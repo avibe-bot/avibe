@@ -168,7 +168,7 @@ def run_migrations_online() -> None:
             if (step.is_upgrade and config.attributes.get('new_device_registry')
                     and connection.exec_driver_sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='state_meta'").first()):
                 connection.exec_driver_sql("INSERT OR IGNORE INTO state_meta(key,value_json,updated_at) "
-                                           "VALUES('device.storage.new-registry.v1','true',CURRENT_TIMESTAMP)")
+                                           "VALUES('device.storage.new-registry.v1','true',strftime('%Y-%m-%dT%H:%M:%fZ','now'))")
                 config.attributes.pop('new_device_registry')
             if not step.is_upgrade or not heads.intersection(modern):
                 return
