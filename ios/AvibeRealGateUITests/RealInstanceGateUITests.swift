@@ -664,11 +664,15 @@ class RealGateUITestCase: XCTestCase {
         in app: XCUIApplication,
         host: String,
         deadline: Date,
-        captureEvidence: Bool = false
+        captureEvidence: Bool = false,
+        reopenOnceOnSignIn: Bool = false
     ) -> [String: Any] {
         let stageStart = Date()
         let webView = app.webViews.firstMatch
         var openIterations = 0
+        // Only the Health recording's phase A sets `reopenOnceOnSignIn`; the real gate never does
+        // and keeps reporting the sign-in page as a failure.
+        var reopened = false
 
         // Every exit goes through here so the screen evidence line is printed whether Stage 3
         // passes or fails. Only the real gate (`captureEvidence`) asks for it on a pass and may
@@ -683,6 +687,9 @@ class RealGateUITestCase: XCTestCase {
                     allowWorkbenchShot: captureEvidence && failure != nil
                 )
             }
+            if reopenOnceOnSignIn && !reopened {
+                print("[real-gate] stage3 reopen=false")
+            }
             print("[real-gate] stage3 iterations=\(openIterations) elapsed=\(Int(Date().timeIntervalSince(stageStart)))")
             var result: [String: Any] = ["elapsedSeconds": roundElapsed(since: stageStart)]
             if let failure {
@@ -695,45 +702,47 @@ class RealGateUITestCase: XCTestCase {
             return result
         }
 
-        // Poll (and refresh) up to 90s for the instance host to appear online in the catalog,
-        // accommodating slight startup overlap with the instance-side account-add script.
-        let catalogDeadline = min(deadline, Date().addingTimeInterval(90))
-        var tappedInstance = false
-        var lastRefreshAt = Date.distantPast
+        // Poll (and refresh) up to `budget` for the instance host to appear online in the catalog,
+        // accommodating slight startup overlap with the instance-side account-add script, and tap
+        // its row once. Returns whether the row was tapped.
         var seenOffline = false
+        func tapInstanceRow(budget: TimeInterval) -> Bool {
+            let catalogDeadline = min(deadline, Date().addingTimeInterval(budget))
+            var lastRefreshAt = Date.distantPast
+            while Date() < catalogDeadline {
+                _ = dismissSystemAlertsIfPresent()
 
-        while Date() < catalogDeadline {
-            _ = dismissSystemAlertsIfPresent()
-
-            if let match = findInstanceRow(matchingHost: host, in: webView) {
-                let label = match.label
-                if label.localizedCaseInsensitiveContains("Offline ·") || label.localizedCaseInsensitiveContains("is offline") {
-                    seenOffline = true
-                } else {
-                    if !match.isHittable {
-                        webView.swipeUp(velocity: .slow)
-                        Thread.sleep(forTimeInterval: 0.3)
+                if let match = findInstanceRow(matchingHost: host, in: webView) {
+                    let label = match.label
+                    if label.localizedCaseInsensitiveContains("Offline ·") || label.localizedCaseInsensitiveContains("is offline") {
+                        seenOffline = true
+                    } else {
+                        if !match.isHittable {
+                            webView.swipeUp(velocity: .slow)
+                            Thread.sleep(forTimeInterval: 0.3)
+                        }
+                        match.tap()
+                        return true
                     }
-                    match.tap()
-                    tappedInstance = true
-                    break
                 }
-            }
 
-            if Date().timeIntervalSince(lastRefreshAt) >= 6 {
-                let refreshButton = webView.buttons["Refresh instances"].firstMatch
-                let pairedRefresh = webView.buttons["I have paired · Refresh"].firstMatch
-                if refreshButton.exists && refreshButton.isHittable {
-                    refreshButton.tap()
-                    lastRefreshAt = Date()
-                } else if pairedRefresh.exists && pairedRefresh.isHittable {
-                    pairedRefresh.tap()
-                    lastRefreshAt = Date()
+                if Date().timeIntervalSince(lastRefreshAt) >= 6 {
+                    let refreshButton = webView.buttons["Refresh instances"].firstMatch
+                    let pairedRefresh = webView.buttons["I have paired · Refresh"].firstMatch
+                    if refreshButton.exists && refreshButton.isHittable {
+                        refreshButton.tap()
+                        lastRefreshAt = Date()
+                    } else if pairedRefresh.exists && pairedRefresh.isHittable {
+                        pairedRefresh.tap()
+                        lastRefreshAt = Date()
+                    }
                 }
-            }
 
-            Thread.sleep(forTimeInterval: 0.6)
+                Thread.sleep(forTimeInterval: 0.6)
+            }
+            return false
         }
+        let tappedInstance = tapInstanceRow(budget: 90)
 
         guard tappedInstance else {
             let reason = seenOffline
@@ -745,7 +754,7 @@ class RealGateUITestCase: XCTestCase {
         // Wait for the Main Bot workbench. Passing needs its composer: "not on the list, nothing
         // loading, a WebView exists" also holds on avibe.bot's consent page.
         // The open wait is bounded by `GateEvidence.openBudgetSeconds` (a bound for the host).
-        let openDeadline = min(deadline, Date().addingTimeInterval(GateEvidence.openBudgetSeconds))
+        var openDeadline = min(deadline, Date().addingTimeInterval(GateEvidence.openBudgetSeconds))
         // The workbench counts as open once it has been observed continuously for
         // `GateEvidence.stableWorkbenchSeconds` by wall clock, however many iterations that takes.
         var stableSince: Date?
@@ -799,6 +808,24 @@ class RealGateUITestCase: XCTestCase {
                 let since = awaitingUserSince ?? Date()
                 awaitingUserSince = since
                 if Date().timeIntervalSince(since) > GateEvidence.awaitingUserSeconds {
+                    // The recording's phase A does what a person would: Cancel on the banner goes
+                    // back to the instance list, then the same row is tapped once more. Once only.
+                    if reopenOnceOnSignIn && !reopened {
+                        reopened = true
+                        print("[real-gate] stage3 reopen=true")
+                        let banner = app.descendants(matching: .any)["runtime-open-awaiting-user"].firstMatch
+                        let cancel = banner.buttons["Cancel"].firstMatch
+                        if cancel.exists && cancel.isHittable {
+                            cancel.tap()
+                            if tapInstanceRow(budget: GateEvidence.reopenListSeconds) {
+                                openDeadline = min(deadline, Date().addingTimeInterval(GateEvidence.openBudgetSeconds))
+                                awaitingUserSince = nil
+                                stableSince = nil
+                                stableObservations = 0
+                                continue
+                            }
+                        }
+                    }
                     return finish("Stage 3 (open-instance): instance OIDC requested interactive user sign-in (runtime-open-awaiting-user)")
                 }
             } else {
@@ -871,6 +898,9 @@ class RealGateUITestCase: XCTestCase {
         /// `minStableObservations` observations.
         static let stableWorkbenchSeconds: TimeInterval = 3
         static let minStableObservations = 2
+        /// After the recording's one Cancel on the sign-in banner: how long to wait for the instance
+        /// list and its row before the failure stands.
+        static let reopenListSeconds: TimeInterval = 30
         static let awaitingUserSeconds: TimeInterval = 15
     }
 

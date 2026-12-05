@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/ios-health-recording.yml"
 PBXPROJ = ROOT / "ios/Avibe.xcodeproj/project.pbxproj"
 RECORDING_TEST = ROOT / "ios/AvibeRealGateUITests/HealthRecordingUITests.swift"
+GATE_TEST = ROOT / "ios/AvibeRealGateUITests/RealInstanceGateUITests.swift"
 
 SECRET_NAMES = ("AVIBE_CI_PAIRING_EMAIL", "AVIBE_CI_PAIRING_PASSWORD")
 PHASE_A = "Phase A: seed, sign in, and open the instance (not recorded)"
@@ -799,3 +800,55 @@ def test_send_diagnostics_lines_and_bounds_are_the_public_contract():
     assert len(re.findall(r"TimeInterval\s*=\s*5\b", text)) == 1
     # The recovery line says `tried` or `none` and nothing else.
     assert '"tried"' in text and '"none"' in text
+
+
+REOPEN_LINE = re.compile(r"^\[real-gate\] stage3 reopen=(true|false)$")
+
+
+def _open_stage_calls(text: str) -> list[str]:
+    """The argument text of every call of the open-instance stage (its own declaration is skipped)."""
+    calls = []
+    for match in re.finditer(r"runOpenInstanceStage\(", text):
+        if text[: match.start()].rstrip().endswith("func"):
+            continue
+        depth, end = 0, match.end() - 1
+        for end in range(match.end() - 1, len(text)):
+            depth += text[end] == "("
+            depth -= text[end] == ")"
+            if depth == 0:
+                break
+        calls.append(text[match.end() : end])
+    return calls
+
+
+def test_open_stage_reopen_lines_default_off_and_only_the_recording_phase_a_sets_it():
+    gate = GATE_TEST.read_text(encoding="utf-8")
+    recording = RECORDING_TEST.read_text(encoding="utf-8")
+
+    # The two exact lines, as literals, once each.
+    for value in ("true", "false"):
+        literal = f"[real-gate] stage3 reopen={value}"
+        assert gate.count(f'"{literal}"') == 1
+        assert REOPEN_LINE.match(literal)
+    assert len(re.findall(r"\[real-gate\] stage3 reopen=", gate)) == 2
+    # The wait for the list after the one Cancel is a named 30 s bound.
+    assert len(re.findall(r"TimeInterval\s*=\s*30\b", gate)) == 1
+
+    # The recovery is an extra argument of the stage call, off when absent. Counted by arguments,
+    # not by spelling, so a rename keeps the test valid: the real gate's call keeps exactly its four
+    # (the screen, host, deadline and the evidence flag); of the recording's two calls only phase A
+    # carries a fifth.
+    def argument_count(call: str) -> int:
+        depth, count = 0, 1
+        for char in call:
+            depth += char in "([{"
+            depth -= char in ")]}"
+            count += char == "," and depth == 0
+        return count
+
+    gate_calls = _open_stage_calls(gate)
+    assert len(gate_calls) == 1
+    assert "captureEvidence: true" in gate_calls[0]
+    assert argument_count(gate_calls[0]) == 4
+    recording_counts = sorted(argument_count(call) for call in _open_stage_calls(recording))
+    assert recording_counts == [3, 4]

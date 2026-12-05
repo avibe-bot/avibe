@@ -75,7 +75,9 @@ final class HealthRecordingSetupUITests: RealGateUITestCase {
             }
         }
         step("open-instance") {
-            let result = runOpenInstanceStage(in: avibe, host: config.instanceHost, deadline: deadline)
+            let result = runOpenInstanceStage(
+                in: avibe, host: config.instanceHost, deadline: deadline, reopenOnceOnSignIn: true
+            )
             guard (result["ok"] as? Bool) == true else {
                 XCTFail("Phase A (setup): the target instance did not open")
                 return
