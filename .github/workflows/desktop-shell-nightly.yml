@@ -21,7 +21,7 @@ on:
         required: false
         type: string
       desktop_bundle_overlay:
-        description: 'Overlay verified lint wheel for desktop_bundle_commit onto newest master Desktop package'
+        description: 'Overlay verified lint wheel for desktop_bundle_commit onto newest released Desktop package'
         required: false
         default: false
         type: boolean
