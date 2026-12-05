@@ -18,12 +18,31 @@ jobs:
   release-backstop:
     runs-on: ubuntu-latest
     outputs:
+      tag: ${{ steps.inputs.outputs.tag }}
       source_sha: ${{ steps.verify.outputs.source_sha }}
       run_id: ${{ steps.verify.outputs.run_id }}
     permissions:
       actions: read
       contents: read
     steps:
+      - name: Validate release tag
+        id: inputs
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$GITHUB_REF_NAME"
+          fi
+          if [[ ! "$TAG" =~ ^(gh-)?v[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+)?$ ]]; then
+            echo "::error::Refusing invalid release tag: must match ^(gh-)?v[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+)?$" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
       - name: Checkout release gate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -35,7 +54,7 @@ jobs:
         id: verify
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          RELEASE_TAG: ${{ steps.inputs.outputs.tag }}
         run: python scripts/ci_release_backstop.py --repository "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG"
 
   resolve-tag:
@@ -53,16 +72,18 @@ jobs:
         id: tag
         env:
           GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          SOURCE_SHA: ${{ needs.release-backstop.outputs.source_sha }}
         shell: bash
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ github.event.inputs.tag }}"
+            TAG="$INPUT_TAG"
           else
             TAG="${GITHUB_REF_NAME}"
           fi
 
-          if [ -z "$TAG" ]; then
-            echo "Tag is empty" >&2
+          if [[ ! "$TAG" =~ ^(gh-)?v[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+)?$ ]]; then
+            echo "::error::Refusing invalid release tag: must match ^(gh-)?v[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+)?$" >&2
             exit 1
           fi
 
@@ -78,7 +99,6 @@ jobs:
             PRERELEASE="true"
           fi
 
-          SOURCE_SHA="${{ needs.release-backstop.outputs.source_sha }}"
           if [ -z "$SOURCE_SHA" ]; then
             echo "Backstop did not provide an exact source SHA" >&2
             exit 1
@@ -361,11 +381,13 @@ jobs:
           merge-multiple: true
 
       - name: Generate Show Runtime manifest
+        env:
+          RELEASE_TAG: ${{ needs.resolve-tag.outputs.tag }}
         run: |
           python scripts/generate_show_runtime_manifest.py \
             --archive-dir runtime-artifacts \
-            --tag "${{ needs.resolve-tag.outputs.tag }}" \
-            --repo "${{ github.repository }}" \
+            --tag "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
             --runtime-ref-file 'runtime-artifacts/show-runtime-ref-*.txt' \
             --output vibe/show_runtime_manifest.json \
             --router-output vibe/show_router.tsx
@@ -472,10 +494,12 @@ jobs:
 
       - name: Build 3.0 compatibility legacy PyPI shim
         # Artifact acceptance runs before adding the separately named legacy shim.
+        env:
+          TAG: ${{ needs.resolve-tag.outputs.tag }}
+          PUBLISH_LEGACY: ${{ needs.resolve-tag.outputs.publish_legacy }}
         shell: bash
         run: |
-          TAG="${{ needs.resolve-tag.outputs.tag }}"
-          if [ "${{ needs.resolve-tag.outputs.publish_legacy }}" = "true" ]; then
+          if [ "$PUBLISH_LEGACY" = "true" ]; then
             python scripts/prepare_legacy_pypi_shim.py --tag "$TAG"
             python -m build --outdir dist packaging/vibe-remote-shim
           else
@@ -510,10 +534,10 @@ jobs:
       - name: Upload GitHub release assets
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve-tag.outputs.tag }}
         shell: bash
         run: |
           set -euo pipefail
-          TAG="${{ needs.resolve-tag.outputs.tag }}"
           python release-automation/scripts/github_release.py ensure-draft \
             --repo "$GITHUB_REPOSITORY" \
             --tag "$TAG" \
@@ -664,32 +688,39 @@ jobs:
       - name: Wait for exact-source release notes
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.resolve-tag.outputs.tag }}
+          WORKFLOW_BRANCH: ${{ needs.resolve-tag.outputs.workflow_branch }}
+          WORKFLOW_SHA: ${{ needs.resolve-tag.outputs.workflow_sha }}
+          SOURCE_SHA: ${{ needs.resolve-tag.outputs.source_sha }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           python scripts/github_release.py wait-notes \
             --repo "$GITHUB_REPOSITORY" \
-            --tag "${{ needs.resolve-tag.outputs.tag }}" \
+            --tag "$RELEASE_TAG" \
             --workflow release_ai.yml \
-            --branch "${{ needs.resolve-tag.outputs.workflow_branch }}" \
-            --run-sha "${{ needs.resolve-tag.outputs.workflow_sha }}" \
-            --source-sha "${{ needs.resolve-tag.outputs.source_sha }}" \
-            --event "${{ github.event_name }}" \
+            --branch "$WORKFLOW_BRANCH" \
+            --run-sha "$WORKFLOW_SHA" \
+            --source-sha "$SOURCE_SHA" \
+            --event "$EVENT_NAME" \
             --timeout 3600 \
             --interval 15
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.resolve-tag.outputs.tag }}
+          PRERELEASE: ${{ needs.resolve-tag.outputs.prerelease }}
         shell: bash
         run: |
           LATEST_MODE="auto"
-          if [ "${{ needs.resolve-tag.outputs.prerelease }}" = "true" ]; then
+          if [ "$PRERELEASE" = "true" ]; then
             LATEST_MODE="false"
           fi
 
           python scripts/github_release.py finalize \
             --repo "$GITHUB_REPOSITORY" \
-            --tag "${{ needs.resolve-tag.outputs.tag }}" \
-            --prerelease "${{ needs.resolve-tag.outputs.prerelease }}" \
+            --tag "$RELEASE_TAG" \
+            --prerelease "$PRERELEASE" \
             --latest "$LATEST_MODE"
 
   dispatch-stable-desktop:
