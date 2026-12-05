@@ -53,7 +53,11 @@ def test_posix_pip_still_executes_the_same_install(monkeypatch, platform):
     plan = upgrade.build_upgrade_plan(python_executable='/env/python', package_spec=spec, base_env=env)
     run = Mock(return_value=subprocess.CompletedProcess([], 0))
     assert plan.method == 'pip' and upgrade.execute_upgrade_plan(plan, run=run).returncode == 0
-    run.assert_called_once_with(['/env/python', '-m', 'pip', 'install', '--upgrade', spec], env=env)
+    run.assert_called_once()
+    assert run.call_args.args == (['/env/python', '-m', 'pip', 'install', '--upgrade', spec],)
+    actual_env = run.call_args.kwargs['env']
+    assert actual_env['PATH'] == env['PATH'] and actual_env['PIP_NO_CACHE_DIR'] == '1'
+    assert not Path(actual_env['TMPDIR']).exists()
 
 
 def test_cli_returns_two_before_install(monkeypatch, tmp_path, capsys):
