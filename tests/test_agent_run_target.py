@@ -102,7 +102,18 @@ def test_new_im_thread_obeys_persisted_configured_default(tmp_path, state, reque
         agent_sessions.c.scope_id == scope
     )
     if state == "disabled":
+        # Startup, settings saves and Agent listing all reconcile the built-ins.
+        # Make sure this repair pass cannot turn a refusal into a provider switch.
+        store.ensure_builtin_default_agents(["claude", "opencode"])
         assert store.get_default_agent_name() == backend
+        from storage.model_selection_rename import _owner_lookup
+        from storage.source_filter_sessions import _settings_projection
+
+        with store.engine.connect() as conn:
+            query_for_settings, _ = _settings_projection(conn)
+            conn.execute(query_for_settings.limit(1)).all()
+            assert _owner_lookup(conn)({"agent_backend": "", "agent_name": None}) == backend
+        assert store.get_default_agent(for_projection=True).id == backend
         with pytest.raises(AgentUnavailableError) as refused:
             resolve_agent_run_target(ctx, controller=controller)
         assert refused.value.reason == "disabled" and refused.value.agent_name == backend

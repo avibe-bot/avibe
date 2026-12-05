@@ -2257,7 +2257,7 @@ def get_vibe_agents(
         )
         if normalized_backend:
             agents = [agent for agent in agents if agent.backend == normalized_backend]
-        default_agent = store.get_default_agent()
+        default_agent = store.get_default_agent(for_projection=True)
         if default_agent is not None:
             try:
                 default_agent = store.require_accessible(default_agent.name, user_context=user_context)
@@ -2372,7 +2372,7 @@ def get_vibe_agent(name: str, *, user_context: Any = None) -> dict:
     store = VibeAgentStore()
     try:
         agent = store.require_accessible(name, user_context=user_context)
-        default_agent = store.get_default_agent()
+        default_agent = store.get_default_agent(for_projection=True)
         if default_agent is not None:
             try:
                 default_agent = store.require_accessible(default_agent.name, user_context=user_context)

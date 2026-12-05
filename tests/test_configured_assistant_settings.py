@@ -68,8 +68,18 @@ def test_save_requires_matching_trial_and_removal_preserves_routing_identity(tmp
     assert bool(menu["models"]) is has_menu
     assert all("command" not in model for model in menu["models"])
     state = (tmp_path / "peer.json").read_bytes()
+    from core.vibe_agents import VibeAgentStore, instance_owner_context
+
+    store = VibeAgentStore()
+    try:
+        store.set_default_agent_name(key, user_context=instance_owner_context())
+    finally:
+        store.close()
     edited = client.patch(BASE + "/" + key, headers=headers, json={"name": "Renamed", "enabled": False})
     assert edited.get_json()["assistant"] == {**row, "name": "Renamed", "enabled": False}
+    for path in ("/api/agents?include_disabled=true", f"/api/agents/{key}"):
+        catalog = client.get(path)
+        assert catalog.status_code == 200 and catalog.get_json()["default_agent_name"] == key
     assert agent_model_options(key)["error"] == "assistant_not_found"
     assert client.get(catalog_path).status_code == 404
     assert client.delete(BASE + "/" + key, headers=headers).get_json() == {"ok": True}

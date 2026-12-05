@@ -578,7 +578,7 @@ def agent_reference_is_usable(
     return archived_at is not None and bool(archived_was_enabled)
 
 
-def resolve_effective_default_agent(connection, *, enabled_only: bool = True) -> VibeAgent | None:
+def resolve_effective_default_agent(connection, *, enabled_only: bool = True, for_projection: bool = False) -> VibeAgent | None:
     """Resolve the same instance-wide default used by runtime dispatch."""
 
     raw_name = connection.execute(
@@ -594,7 +594,7 @@ def resolve_effective_default_agent(connection, *, enabled_only: bool = True) ->
         if row is None or row["archived_at"] is not None:
             raise AgentUnavailableError("assistant_not_found", agent_name=configured_name, reason="missing")
         agent = VibeAgentStore._from_row(row)
-        return VibeAgentStore._require_reference_agent(agent) if enabled_only else agent
+        return VibeAgentStore._require_reference_agent(agent) if enabled_only and not for_projection else agent
     candidates = [configured_name, DEFAULT_AGENT_NAME]
     seen: set[str] = set()
     for candidate in candidates:
@@ -1917,6 +1917,8 @@ class VibeAgentStore:
             self.ensure_main_bot_agent()
         except ValueError as exc:
             logger.warning("Skipping the main Bot's Agent: %s", exc)
+        from storage.configured_assistants import configured_id
+
         default_name = self.get_default_agent_name()
         default_agent = self.get(default_name) if default_name else None
         enabled_ensured = [agent for agent in ensured if agent.enabled]
@@ -1924,6 +1926,10 @@ class VibeAgentStore:
         # recorded is kept; only one that can no longer be used is replaced, by the replacement rank.
         if default_name is None:
             chosen = _first_default(enabled_ensured)
+        elif default_agent is not None and configured_id(default_name) and default_agent.archived_at is None:
+            # Settings owns this choice even while disabled. Neither listing
+            # Agents nor starting the controller may rewrite it.
+            chosen = None
         elif default_agent is None or not default_agent.enabled:
             chosen = _implicit_default(enabled_ensured)
         else:
@@ -2062,9 +2068,9 @@ class VibeAgentStore:
             # instance-wide routing without widening the target Agent's ACL.
             self._write_default_agent_name(conn, agent.name, now=now)
 
-    def get_default_agent(self, *, enabled_only: bool = True) -> Optional[VibeAgent]:
+    def get_default_agent(self, *, enabled_only: bool = True, for_projection: bool = False) -> Optional[VibeAgent]:
         with self.engine.connect() as conn:
-            return resolve_effective_default_agent(conn, enabled_only=enabled_only)
+            return resolve_effective_default_agent(conn, enabled_only=enabled_only, for_projection=for_projection)
 
     @staticmethod
     def _from_row(row: Any) -> VibeAgent:
