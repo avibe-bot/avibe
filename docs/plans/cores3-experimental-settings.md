@@ -212,6 +212,17 @@ exception because it is part of the main flow, not an exceptional one.
   acceptance, and the implementation should use one real input per digit with autocomplete
   `one-time-code`.
 
+## Remaining decisions
+
+- **Whether the board's hotspot is protected, and where its password comes from, is undecided
+  (owner, 2026-12-05).** Provisioning is settled — join the board's own Wi-Fi hotspot from a phone
+  and pick the home network on the device's own page, with Avibe guiding only and the six-digit
+  bind remaining the main action, no WeChat and no Bluetooth. What is not settled is whether that
+  hotspot is open or carries a per-device password shown on the board's screen. Step 2 of the
+  guide therefore says to join the hotspot and claims nothing either way: it must not imply the
+  hotspot is open, and it must not invent a password step. Once that is decided the step gets one
+  sentence, and not before.
+
 ## Authorization
 
 Show the row and admit `/settings/experimental/voicebox` only for the instance Owner. The current
