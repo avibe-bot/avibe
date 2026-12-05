@@ -16,7 +16,7 @@ import time
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from shutil import disk_usage
 from uuid import uuid4
@@ -126,6 +126,8 @@ class UpgradePlan:
     preflight_error: str | None = None
     python_upgrade_command: list[str] | None = None
     release_spec_index: int | None = None
+    pip_destination_probed: bool = False
+    pip_destination: Path | None = None
 
 
 WINDOWS_DESKTOP_DOWNLOAD_URLS = {
@@ -212,12 +214,52 @@ def _uv_cache_path(plan: UpgradePlan, cwd: str | None) -> Path:
     return Path(path)
 
 
+def _pip_destination(plan: UpgradePlan, cwd: str | None) -> Path | None:
+    if os.name != "posix" or plan.command[1:4] != ["-m", "pip", "install"]:
+        return None
+    try:
+        result = subprocess.run(
+            [plan.command[0], "-B", str(Path(__file__).with_name("_pip_install_space.py")), *plan.command[4:]],
+            cwd=cwd, env=plan.env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=3, check=True,
+        )
+        raw = json.loads(result.stdout)
+        if isinstance(raw, str) and Path(raw).is_absolute():
+            # Resolve symlinks before walking to an existing parent. Never
+            # mistake an inaccessible directory for one that does not exist.
+            path = Path(os.path.realpath(raw, strict=False))
+            while True:
+                try:
+                    return path if stat.S_ISDIR(path.stat().st_mode) else None
+                except FileNotFoundError:
+                    if path == path.parent:
+                        return None
+                    path = path.parent
+    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
+        pass
+    return None
+
+
 def _check_package_space(plan: UpgradePlan, cwd: str | None) -> None:
     from vibe.release_dependencies import MAX_WHEEL_BYTES
 
     # Unpacked wheels and candidate each needed ~600 MiB on ARM. A copy may
     # require both allocations on one volume; the release wheel lives in temp.
     scratch = Path(tempfile.gettempdir())
+    if plan.method == "pip":
+        destination = plan.pip_destination if plan.pip_destination_probed else _pip_destination(plan, cwd)
+        if destination is None:
+            return  # Unknown destination: retain the released admission behavior.
+        # Pip staging/cache policies vary. Only refuse on the proven candidate
+        # volume; never charge an assumed extraction cache to another disk.
+        try:
+            available = disk_usage(destination).free
+        except OSError:
+            return  # A mount may have disappeared since the probe.
+        required = 768 * 1024**2
+        if available < required:
+            raise UpgradeSpaceError(required, available, destination, cache_hint_eligible=False)
+        return
     destination = plan.activation.candidate_launcher.parent if plan.activation else Path(sys.prefix)
     cache = _uv_cache_path(plan, cwd) if plan.method == "uv" else scratch
     volumes: dict[int, tuple[Path, int]] = {}
@@ -437,6 +479,8 @@ def _install_details(raw: object) -> dict | None:
     details = {"target": target, "started_at": started}
     if isinstance(raw.get("running_version"), str):
         details["running_version"] = raw["running_version"]
+    if raw.get("space_check") == "skipped_unknown_pip_destination":
+        details["space_check"] = raw["space_check"]
     return details
 
 
@@ -452,13 +496,25 @@ def _publish_install_locked(details: dict) -> None:
         logger.warning("Could not publish install progress", exc_info=True)
 
 
-def record_install_locked(target: str | None) -> None:
+def record_install_locked(target: str | None, plan: UpgradePlan, cwd: str) -> UpgradePlan:
     from vibe import __version__
 
-    _publish_install_locked({"target": target, "running_version": __version__,
-                             "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+    details = {"target": target, "running_version": __version__,
+               "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    if plan.method == "pip":
+        destination = _pip_destination(plan, cwd)
+        plan = replace(plan, pip_destination_probed=True, pip_destination=destination)
+        if destination is None:
+            details["space_check"] = "skipped_unknown_pip_destination"
+    _publish_install_locked(details)
     # An older restart no longer describes this attempt, even if this install fails.
     _save_install_handoff(_restart_handoff_path())
+    return plan
+
+
+def last_package_space_check() -> dict:
+    details = _install_details(_status_record(_restart_handoff_path())) or {}
+    return {"space_check": details["space_check"]} if "space_check" in details else {}
 
 
 def _active_install() -> dict | None:

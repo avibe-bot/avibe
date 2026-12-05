@@ -107,6 +107,7 @@ from vibe.upgrade import (
     install_snapshot,
     upgrade_result,
     record_install_blocked_locked,
+    last_package_space_check,
     record_install_locked,
     build_upgrade_plan,
     defer_upgrade_activation,
@@ -8056,6 +8057,7 @@ def get_version_info(*, explicit: bool = False) -> dict:
     else:
         from core.update_checker import UpdateState
 
+        result.update(last_package_space_check())
         result["auto_update_status"] = UpdateState.load().package_status(__version__)
         result["install"], outcome = install_snapshot(__version__)
         if outcome:
@@ -8242,7 +8244,7 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
                 }
             if (hold := update_hold()) is not None:
                 return hold_upgrade_response(hold, running_version=__version__)
-            record_install_locked(version_info.get("latest"))
+            plan = record_install_locked(version_info.get("latest"), plan, safe_cwd)
             result = execute_upgrade_plan(
                 plan,
                 run=subprocess.run,

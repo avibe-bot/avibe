@@ -16689,9 +16689,10 @@ def cmd_stop(*, expect_runtime_id: str | None = None):
 def cmd_status():
     from core import device_channel_release
     from core.update_checker import UpdateState
-    from vibe.upgrade import blocked_upgrade_for_cli, package_space_detail
+    from vibe.upgrade import blocked_upgrade_for_cli, last_package_space_check, package_space_detail
 
     payload = json.loads(_render_status())
+    payload.update(last_package_space_check())
     status = UpdateState.load().package_status(__version__)
     if status["state"] != "ok":
         payload["auto_update_status"] = status
@@ -18767,7 +18768,7 @@ def cmd_upgrade():
             if (hold := update_hold()) is not None:
                 _emit_upgrade_advisory(format_cli_hold_message(hold))
                 return 2
-            record_install_locked(info.get("latest"))
+            plan = record_install_locked(info.get("latest"), plan, safe_cwd)
             result = execute_upgrade_plan(
                 plan,
                 run=subprocess.run,
