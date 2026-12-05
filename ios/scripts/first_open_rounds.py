@@ -204,7 +204,7 @@ def _local(epoch: int) -> str:
 
 
 def _run(command: list[str]) -> str:
-    return subprocess.run(command, capture_output=True, text=True, timeout=120, check=True).stdout
+    return subprocess.run(command, capture_output=True, text=True, timeout=90, check=True).stdout
 
 
 def round_log(simulator: str, start: int, end: int, run: Callable[[list[str]], str] = _run) -> str:
@@ -242,12 +242,19 @@ def report(records: list[Record], bad: int, simulator: str, crash_dir: Path, nam
     totals = {arm: {"n": 0, "workbench": 0, "signin": 0, "other": 0, "no_result": 0, "late_route": 0,
                     "networking_crash": 0} for arm in ARMS}
     signatures_printed = False
+    # One `log show` that times out means a wedged simulator: no further call is made, so the
+    # report cannot run for (rounds + 1) x the per-call limit.
+    log_wedged = False
     for record in records:
         windows.append((record.start, record.end + CRASH_GRACE_SECONDS))
-        try:
-            findings: LogFindings | None = analyze_log(round_log(simulator, record.start, record.end, run))
-        except Exception:  # noqa: BLE001 - never print an exception text
-            findings = None
+        findings: LogFindings | None = None
+        if not log_wedged:
+            try:
+                findings = analyze_log(round_log(simulator, record.start, record.end, run))
+            except subprocess.TimeoutExpired:
+                log_wedged = True
+            except Exception:  # noqa: BLE001 - never print an exception text
+                findings = None
         try:
             crashes = new_reports(names_dir, record.seq, crash_dir, record.start)
         except Exception:  # noqa: BLE001
@@ -283,6 +290,8 @@ def report(records: list[Record], bad: int, simulator: str, crash_dir: Path, nam
         total["late_route"] += 1 if late else 0
         total["networking_crash"] += 1 if crashes and (crashes.modern or crashes.legacy) else 0
     try:
+        if log_wedged:
+            raise ValueError
         whole = analyze_log(job_log(simulator, job_start, now, run))
         out(f"shape job keyword_lines={whole.keyword_lines} template_matches={whole.template_matches}")
     except Exception:  # noqa: BLE001

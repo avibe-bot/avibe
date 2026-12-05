@@ -101,7 +101,8 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
 
     /// Where the first open landed within `outcomeSeconds`: the workbench (seen steadily for 3 s,
     /// nothing loading), avibe.bot's sign-in (the awaiting banner or the sign-in page, held for
-    /// `signInHoldSeconds`), or anything else (an error, a page that never settled). The consent
+    /// `signInHoldSeconds`), or anything else (an error, a page that never settled, an outcome
+    /// that showed too late to be held before the time ran out). The consent
     /// page of an instance the account does not own gets one Continue, as in the gate.
     private func waitForLanding(in app: XCUIApplication, host: String) -> Landed {
         let webView = app.webViews.firstMatch
@@ -110,7 +111,6 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
         var workbenchObservations = 0
         var signInSince: Date?
         var consentTapped = false
-        var last = Landed.other
         while Date() < end {
             _ = dismissSystemAlertsIfPresent()
             if app.descendants(matching: .any)["listener-recovery-failure"].firstMatch.exists
@@ -125,7 +125,6 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
                 workbenchSince = nil
                 workbenchObservations = 0
                 signInSince = nil
-                last = .other
                 if !consentTapped && consentNames(host: host, in: webView) {
                     let proceed = webView.buttons["Continue"].firstMatch
                     if proceed.exists && proceed.isHittable {
@@ -141,7 +140,6 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
             if awaiting || screen == .signIn {
                 let since = signInSince ?? Date()
                 signInSince = since
-                last = .signin
                 if Date().timeIntervalSince(since) >= Self.signInHoldSeconds {
                     return .signin
                 }
@@ -157,7 +155,6 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
                 let since = workbenchSince ?? Date()
                 workbenchSince = since
                 workbenchObservations += 1
-                last = .workbench
                 if workbenchObservations >= GateEvidence.minStableObservations
                     && Date().timeIntervalSince(since) >= GateEvidence.stableWorkbenchSeconds {
                     return .workbench
@@ -165,13 +162,10 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
             } else {
                 workbenchSince = nil
                 workbenchObservations = 0
-                if !(awaiting || screen == .signIn) {
-                    last = .other
-                }
             }
             Thread.sleep(forTimeInterval: 0.6)
         }
-        // Out of time: what the screen showed last, if it was one of the two outcomes.
-        return last
+        // Out of time before either outcome was held: neither counts.
+        return .other
     }
 }

@@ -22,7 +22,10 @@ run-name: ios-first-open-rounds ${{ inputs.source_sha }} rounds=${{ inputs.round
 # - Everything about the rounds is printed by one script, `ios/scripts/first_open_rounds.py`,
 #   taken from this workflow's own revision, in a closed alphabet: no log text, cookie, URL,
 #   host, address, path, token or crash report name. Nothing is uploaded.
-# - The Release configuration of the App is built too, unsigned, and must not contain the hook.
+# - The Release configuration of the App is built too (unsigned, before any secret), and must not
+#   contain the hook; the job stops there if it does.
+# - At the end the App is uninstalled and the simulator keychain reset, so the CI account does
+#   not stay signed in on the host.
 # The job fails only when it could not measure (build, sign-in, simulator), never for where a
 # round landed.
 on:
@@ -240,6 +243,44 @@ jobs:
             exit 1
           fi
 
+      - name: Build the Release App (unsigned) and prove it excludes the hook
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project ios/Avibe.xcodeproj \
+            -scheme Avibe \
+            -configuration Release \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+            -derivedDataPath "$RUNNER_TEMP/ReleaseDerivedData" \
+            ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build > "$RUNNER_TEMP/release-build.log" 2>&1 || {
+              tail -n 40 "$RUNNER_TEMP/release-build.log"
+              echo "::error::The unsigned Release simulator build failed"
+              exit 1
+            }
+          app="$RUNNER_TEMP/ReleaseDerivedData/Build/Products/Release-iphonesimulator/Avibe.app"
+          [ -f "$app/Avibe" ]
+          # Each search on its own, by exit status: 0 found, 1 not found, anything else is an error
+          # (an unreadable file must not read as "not found").
+          strings -a "$app/Avibe" > "$RUNNER_TEMP/release-strings.txt"
+          binary=0
+          grep -F -q "AvibeDirectBindDelayMs" "$RUNNER_TEMP/release-strings.txt" || binary=$?
+          bundle=0
+          grep -r -a -F -l "AvibeDirectBindDelayMs" "$app" > /dev/null || bundle=$?
+          rm -f "$RUNNER_TEMP/release-strings.txt"
+          if [ "$binary" = 1 ] && [ "$bundle" = 1 ]; then
+            echo "[rounds] release build excludes the hook=true"
+          elif [ "$binary" = 0 ] || [ "$bundle" = 0 ]; then
+            echo "[rounds] release build excludes the hook=false"
+            echo "::error::The Release App contains the DEBUG-only bind-delay hook"
+            exit 1
+          else
+            echo "::error::The Release App could not be searched for the hook"
+            exit 1
+          fi
+
       - name: Boot simulator
         run: |
           set -euo pipefail
@@ -357,6 +398,8 @@ jobs:
 
       - name: Report the rounds (closed alphabet)
         if: ${{ always() && !cancelled() && steps.rounds.outcome != 'skipped' }}
+        timeout-minutes: 15
+        continue-on-error: true
         run: |
           set -euo pipefail
           # ios/scripts/first_open_rounds.py from this workflow's revision; no secret, nothing
@@ -366,44 +409,19 @@ jobs:
             --names "$RUNNER_TEMP/first-open-rounds" \
             || echo "[rounds] report unavailable"
 
-      - name: Build the Release App (unsigned) and prove it excludes the hook
-        if: ${{ always() && !cancelled() && steps.debug-build.outcome == 'success' }}
-        run: |
-          set -euo pipefail
-          xcodebuild \
-            -project ios/Avibe.xcodeproj \
-            -scheme Avibe \
-            -configuration Release \
-            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
-            -derivedDataPath "$RUNNER_TEMP/ReleaseDerivedData" \
-            ONLY_ACTIVE_ARCH=YES \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            build > "$RUNNER_TEMP/release-build.log" 2>&1 || {
-              tail -n 40 "$RUNNER_TEMP/release-build.log"
-              echo "::error::The unsigned Release simulator build failed"
-              exit 1
-            }
-          app="$RUNNER_TEMP/ReleaseDerivedData/Build/Products/Release-iphonesimulator/Avibe.app"
-          [ -f "$app/Avibe" ]
-          # Do not use `grep -q` under `pipefail`: closing the pipe early sends SIGPIPE to `strings`.
-          in_binary="$(strings -a "$app/Avibe" | grep -c -F "AvibeDirectBindDelayMs" || true)"
-          in_bundle="$(grep -r -a -F -l "AvibeDirectBindDelayMs" "$app" | wc -l | tr -d ' ' || true)"
-          if [ "$in_binary" = 0 ] && [ "$in_bundle" = 0 ]; then
-            echo "[rounds] release build excludes the hook=true"
-          else
-            echo "[rounds] release build excludes the hook=false"
-            echo "::error::The Release App contains the DEBUG-only bind-delay hook"
-            exit 1
-          fi
-
-      - name: Remove round records, result bundles, and logs
+      - name: Remove round records, result bundles, logs, and the signed-in App
         if: ${{ always() }}
         run: |
+          if [ -n "${SIMULATOR_ID:-}" ]; then
+            xcrun simctl terminate "$SIMULATOR_ID" bot.avibe.ios >/dev/null 2>&1 || true
+            xcrun simctl uninstall "$SIMULATOR_ID" bot.avibe.ios >/dev/null 2>&1 || true
+            xcrun simctl keychain "$SIMULATOR_ID" reset >/dev/null 2>&1 || true
+          fi
           rm -rf \
             "$RUNNER_TEMP/first-open-rounds" \
             "$RUNNER_TEMP/FirstOpenRound.xcresult" \
             "$RUNNER_TEMP/raw-round.log" \
             "$RUNNER_TEMP/release-build.log" \
+            "$RUNNER_TEMP/release-strings.txt" \
             "$RUNNER_TEMP/RealGateDerivedData/Logs" \
             "$RUNNER_TEMP/ReleaseDerivedData/Logs"

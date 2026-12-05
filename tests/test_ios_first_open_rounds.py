@@ -312,6 +312,28 @@ def test_the_report_prints_closed_lines_only(tmp_path, capsys):
     assert "[rounds] unmatched record lines=1" in lines
 
 
+def test_a_wedged_unified_log_is_asked_once(tmp_path, capsys):
+    crash_dir, names_dir, start = _fixture(tmp_path)
+    records, bad = rounds.parse_records((names_dir / "records.txt").read_text(encoding="utf-8"))
+    calls = []
+
+    def hang(command: list[str]) -> str:
+        calls.append(command)
+        raise subprocess.TimeoutExpired(command, 90, output="avibe_session=abc")
+
+    rounds.report(records, bad, "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE", crash_dir, names_dir, start - 100, start + 2000,
+                  run=hang)
+    lines = capsys.readouterr().out.splitlines()
+    assert len(calls) == 1
+    assert [line for line in lines if "unified log unavailable" in line] == [
+        "[rounds] shape round=1 arm=delay unified log unavailable",
+        "[rounds] shape round=1 arm=plain unified log unavailable",
+        "[rounds] shape round=2 arm=delay unified log unavailable",
+        "[rounds] shape job unified log unavailable",
+    ]
+    assert "avibe_session" not in "\n".join(lines)
+
+
 def test_the_report_command_never_fails_and_prints_no_exception(tmp_path):
     empty = tmp_path / "bin"
     empty.mkdir()
@@ -445,6 +467,11 @@ def test_secrets_reach_only_the_rounds_step_and_nothing_is_uploaded():
         assert "xcresulttool" not in s.get("run", "")
     uses = {s["uses"].split("@", 1)[0] for s in steps if "uses" in s}
     assert uses == {"actions/checkout", "actions/setup-node"}
+    # The CI account does not stay signed in on the host.
+    cleanup = steps[-1]
+    assert cleanup["if"] == "${{ always() }}"
+    assert 'xcrun simctl uninstall "$SIMULATOR_ID" bot.avibe.ios' in cleanup["run"]
+    assert 'xcrun simctl keychain "$SIMULATOR_ID" reset' in cleanup["run"]
     assert _steps()[1]["with"]["persist-credentials"] is False
 
 
@@ -454,6 +481,7 @@ def test_the_report_runs_the_shared_script_from_the_workflow_revision():
     assert 'git show "$GITHUB_SHA:ios/scripts/host_evidence.py"' in plan
     report = _step("Report the rounds")
     assert report["if"] == "${{ always() && !cancelled() && steps.rounds.outcome != 'skipped' }}"
+    assert report["continue-on-error"] is True and 0 < report["timeout-minutes"] <= 15
     assert "env" not in report
     assert '"$ROUNDS_TOOLS/first_open_rounds.py" report' in report["run"]
     assert '|| echo "[rounds] report unavailable"' in report["run"]
@@ -466,13 +494,19 @@ def test_the_release_build_is_checked_for_the_hook():
     assert "-configuration Debug" in debug and "echo \"[rounds] debug build carries the hook=true\"" in debug
     step = _step("Build the Release App")
     run = step["run"]
-    assert step["if"] == "${{ always() && !cancelled() && steps.debug-build.outcome == 'success' }}"
+    # Built and checked before any secret is loaded, unconditionally: a hook in Release stops the run.
+    names = [s.get("name", "") for s in _steps()]
+    assert names.index(step["name"]) < names.index("Run the rounds")
+    assert "if" not in step and "continue-on-error" not in step
     for part in ("-scheme Avibe \\", "-configuration Release", "CODE_SIGNING_ALLOWED=NO",
-                 "Release-iphonesimulator/Avibe.app", 'strings -a "$app/Avibe" | grep -c -F "AvibeDirectBindDelayMs"',
-                 'grep -r -a -F -l "AvibeDirectBindDelayMs" "$app"',
+                 "Release-iphonesimulator/Avibe.app", 'strings -a "$app/Avibe" > "$RUNNER_TEMP/release-strings.txt"',
+                 'grep -F -q "AvibeDirectBindDelayMs" "$RUNNER_TEMP/release-strings.txt" || binary=$?',
+                 'grep -r -a -F -l "AvibeDirectBindDelayMs" "$app" > /dev/null || bundle=$?',
+                 'if [ "$binary" = 1 ] && [ "$bundle" = 1 ]; then',
                  'echo "[rounds] release build excludes the hook=true"',
                  'echo "[rounds] release build excludes the hook=false"'):
         assert part in run, part
+    assert "|| true" not in run.split("[ -f \"$app/Avibe\" ]", 1)[1]
     assert "secrets." not in yaml.safe_dump(step)
     # The rounds run the Debug build only.
     assert "-configuration Debug" in _step("Run the rounds")["run"]
