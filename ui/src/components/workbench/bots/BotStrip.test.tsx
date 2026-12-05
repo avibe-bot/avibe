@@ -187,7 +187,7 @@ describe('BotStrip', () => {
     Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { configurable: true, value: true });
     renderStrip(state({ bots: Array.from({ length: 10 }, (_, n) => bot(`bot${n}`, `Bot ${n}`)) }));
     fireEvent.keyDown(window, { code: 'MetaLeft', metaKey: true });
-    act(() => vi.advanceTimersByTime(499));
+    act(() => vi.advanceTimersByTime(149));
     expect(document.querySelectorAll('[data-bot-shortcut-number]')).toHaveLength(0);
     act(() => vi.advanceTimersByTime(1));
     expect(document.querySelectorAll('[data-bot-shortcut-number]')).toHaveLength(9);
