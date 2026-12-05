@@ -82,6 +82,35 @@ def test_failed_verification_read_is_not_a_permanent_diagnosis(tmp_path, monkeyp
     assert writes == ([(handoff.UNUSABLE_KEY, True)] if damaged else [])
 
 
+@pytest.mark.no_sqlite_template
+@pytest.mark.parametrize('fault', ['missing-table', 'missing-column', 'locked'])
+def test_paired_private_seal_damage_is_distinct_from_a_busy_store(tmp_path, moved_device_source, fault):
+    from contextlib import closing
+    from tests.test_device_storage_situation_03_health_folder_missing_or_partial import _run_real_start
+
+    source = moved_device_source
+    assert source.private is not None and source.private.is_relative_to(tmp_path)
+    home = source.main.parent.parent
+    with closing(sqlite3.connect(source.private)) as private:
+        assert private.execute('SELECT cut FROM device_private_seal').fetchall() == [(source.cut,)]
+        if fault == 'locked':
+            private.execute('BEGIN EXCLUSIVE')
+        elif fault == 'missing-column':
+            private.execute('ALTER TABLE device_private_seal RENAME COLUMN cut TO wrong_column')
+        else:
+            private.execute('DROP TABLE device_private_seal')
+        if fault != 'locked':
+            private.commit()
+        result = _run_real_start(home, tmp_path)
+    assert not result['staged']
+    assert result['state'] == ('waiting' if fault == 'locked' else 'unusable')
+    with closing(sqlite3.connect(source.main)) as db:
+        assert db.execute('SELECT value_json FROM state_meta WHERE key=?', (handoff.UNUSABLE_KEY,)).fetchall() == (
+            [] if fault == 'locked' else [('true',)])
+    if fault == 'locked':
+        assert _run_real_start(home, tmp_path)['state'] == 'ready'
+
+
 @pytest.mark.parametrize('change', ['fingerprint', 'absent', 'stable-mismatch'])
 def test_only_a_stable_digest_mismatch_marks_registry_unusable(tmp_path, monkeypatch, capsys, change):
     import os

@@ -182,31 +182,25 @@ def test_start_resumes_sealed_empty_move_after_image_refusal(tmp_path, monkeypat
             '_c.open_verified_image = _refuse',
         )
         first = start()
-    assert first.device_storage.state == ('waiting' if failure == 'busy' else 'unusable')
+    assert first.device_storage.state == 'waiting'
     assert not getattr(first, 'device_staged_generation', None)
     with closing(SQLiteSessionsService(registry)) as sessions:
         assert sessions.classify_reserved_agent_session('missing') == RESERVATION_ABSENT
     with closing(sqlite3.connect(registry)) as db:
         record = cut._phase(db)
         unusable = db.execute('SELECT 1 FROM state_meta WHERE key=?', (UNUSABLE_KEY,)).fetchone() is not None
-    assert unusable is (failure == 'not-ready')
+    assert not unusable
     assert record['phase'] == 'sealed' and record['file'] is None
     assert 'manifest' not in record and record['stage'].startswith('.pair-' + record['cut'] + '-')
     mobile = registry.parent / 'mobile'
     assert {p.name for p in (mobile / record['stage']).iterdir()} == {'main.sqlite3', 'manifest'}
     assert (mobile / 'mobile.sqlite3' / record['cut']).is_file()
     second = start()
-    if failure == 'busy':
-        assert second.device_storage.state == 'ready'
-        assert getattr(second, 'device_staged_generation', None)
-        with closing(sqlite3.connect(registry)) as db:
-            after = cut._phase(db)
-            assert after['phase'] == 'paired' and after['cut'] == record['cut']
-    else:
-        assert second.device_storage.state == 'unusable'
-        assert not getattr(second, 'device_staged_generation', None)
-        assert {p.name for p in (mobile / record['stage']).iterdir()} == {'main.sqlite3', 'manifest'}
-        assert (mobile / 'mobile.sqlite3' / record['cut']).is_file()
+    assert second.device_storage.state == 'ready'
+    assert getattr(second, 'device_staged_generation', None)
+    with closing(sqlite3.connect(registry)) as db:
+        after = cut._phase(db)
+        assert after['phase'] == 'paired' and after['cut'] == record['cut']
 
 
 @pytest.mark.no_sqlite_template
@@ -331,7 +325,8 @@ def test_empty_move_after_writer_commit(tmp_path, monkeypatch, edge, retained, t
         with closing(sqlite3.connect(registry)) as db:
             db.execute('BEGIN')
             assert cut._phase(db)['phase'] == 'paired'
-            assert not cut.completed_start_private_available(db)
+            with pytest.raises(cut.StoredDeviceDefect):
+                cut.completed_start_private_available(db)
             with pytest.raises(CutoverNotReady):
                 cut.open_paired_source(db)
         return

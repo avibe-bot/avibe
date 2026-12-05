@@ -94,9 +94,9 @@ def _connect(path, mode):
     return sqlite3.connect(path.as_uri() + '?mode=' + mode, uri=True, timeout=0, isolation_level=None)
 
 
-def _stored(ok):
+def _stored(ok, message='Invalid stored device format'):
     if not ok:
-        raise StoredDeviceDefect('Invalid stored device format')
+        raise StoredDeviceDefect(message)
 
 
 def _phase(db):
@@ -186,7 +186,7 @@ def _private_input(path, registry, *, guard, expected=None, cut=None, sealed=Fal
     if identity is None or path.stat().st_size == 0:
         _require(expected is None)
         _stored(not sealed and not _registered(registry)
-                and all(_missing_entry(p) for p in _sidecars(path)))
+                and all(_missing_entry(p) for p in _sidecars(path)), _INPUT_ERROR)
         yield None, None
         return
     def verify(db):
@@ -195,7 +195,7 @@ def _private_input(path, registry, *, guard, expected=None, cut=None, sealed=Fal
         else:
             supported = released_shape(db)
             _require(_released_file(path) == identity)
-            _stored(supported)
+            _stored(supported, _INPUT_ERROR)
             return
         _require(_released_file(path) == identity)
 
@@ -256,6 +256,7 @@ def _check_private(db, cut):
     _stored(db.execute('PRAGMA user_version').fetchone()[0] == ns.VERSION)
     names = _names(db)
     _stored(ns.TABLES.keys().isdisjoint(names) and set(ns.TABLES.values()) <= names)
+    _stored(PRIVATE_SEAL in names and any(row[1] == 'cut' for row in db.execute(f'PRAGMA table_info({PRIVATE_SEAL})')))
     _stored([tuple(row) for row in db.execute(f'SELECT cut FROM {PRIVATE_SEAL}')] == [(cut,)])
 
 
@@ -891,6 +892,7 @@ def verify_sealed_source(*, guard: CutoverAdmissionGuard) -> SealedSource:
                     if identity is None:
                         guard.require_live()
                         path.unlink()  # rechecked empty first open, not registered
+                        guard._private_pins[cut] = None  # This worker removed the pinned entry.
                         present = False
                     elif record['phase'] == 'main' and PRIVATE_SEAL not in _names(private):
                         _require(_released_file(path) == identity)

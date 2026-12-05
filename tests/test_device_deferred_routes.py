@@ -67,7 +67,7 @@ def _stop_child(proc: subprocess.Popen[str]) -> None:
 def test_deferred_routes(tmp_path, monkeypatch, request, phase, action):
     import main
     from vibe import api, binding_unbind, direct_certificates, instance_address
-    from core.mobile_health_contract import MobileError
+    from storage import device_health_address
     from tests.fixtures.device_fresh_paired import started_pair
 
     if phase == 'no-file':
@@ -179,11 +179,21 @@ def test_deferred_routes(tmp_path, monkeypatch, request, phase, action):
                 run()
                 assert instance_address._journal(binding()) is None
             else:
-                with pytest.raises(MobileError, match='device_channel_not_ready'):
-                    run()
-                debt = instance_address._journal(binding())
-                assert debt['health_cutoff'] and 'health' not in debt['steps']
-                assert call('/api/remote-access/unbind/preview', 409, {})['error'] == 'operation_in_progress'
+                # Observe the persisted journal before its Health step clears it.
+                cutoffs = []
+                revoke = instance_address._revoke_health
+
+                def observe(cutoff):
+                    cutoffs.append(instance_address._journal(binding())['health_cutoff'])
+                    return revoke(cutoff)
+
+                serving.setattr(instance_address, '_revoke_health', observe)
+                run()
+                assert instance_address._journal(binding()) is None
+                assert instance_address._load_state(binding().instance_id)['last_operation']['state'] == 'applied'
+                with get_cached_sqlite_engine().connect() as reg:
+                    assert cutoffs == [json.loads(device_health_address.pending(reg)[0])]
+                call('/api/remote-access/unbind/preview', 200, {})
             assert binding().active_host == NEW
         if action != 'rename':
             preview = call('/api/remote-access/unbind/preview', body={})
@@ -197,9 +207,8 @@ def test_deferred_routes(tmp_path, monkeypatch, request, phase, action):
     if phase != 'no-file':
         with started_pair(monkeypatch, V2Config.load(), test_root=tmp_path) as source:
             if action == 'rename':
-                assert instance_address._journal(binding())['health_cutoff'] == debt['health_cutoff']
-                run()
-                assert instance_address._journal(binding()) is None
+                with get_cached_sqlite_engine().connect() as reg:
+                    assert device_health_address.pending(reg) is None
                 with closing(source.existing_store().open_reader(5)) as db:
                     assert not db.execute('SELECT 1 FROM devices WHERE revoked_at IS NULL').fetchone()
                     assert bool(db.execute('SELECT 1 FROM health_days').fetchone()) == (phase == 'pair')
