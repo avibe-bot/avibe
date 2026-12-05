@@ -193,8 +193,8 @@ export type DevicesSnapshot = {
   /** Optional device-storage readiness (`device_storage` of `GET /api/devices`). */
   deviceStorage?: DeviceStorageState;
   /** Which Clear control the instance authorizes (`device_clear_action` of `GET /api/devices`).
-   *  `null` means no Clear control of either kind; omitted on older builds without the field. */
-  deviceClearAction?: DeviceClearAction | null;
+   *  `null` (including when absent on the wire) means no Clear control of either kind. */
+  deviceClearAction: DeviceClearAction | null;
 };
 
 /** `unbinding`: running, continues by itself. `unbound`: done. `notUnbound`: avibe.bot refused it,
@@ -248,7 +248,7 @@ export function devicesFromWire(raw: unknown): DevicesSnapshot {
     ...(deviceChannelWait ? { deviceChannelWait } : {}),
     ...(body.device_channel_restart === true ? { deviceChannelRestart: true as const } : {}),
     ...(deviceStorage ? { deviceStorage } : {}),
-    ...('device_clear_action' in body ? { deviceClearAction: deviceClearActionFromWire(body.device_clear_action) } : {}),
+    deviceClearAction: deviceClearActionFromWire(body.device_clear_action),
   };
 }
 

@@ -709,10 +709,8 @@ export function DevicesPageView({
     ? t('devices.confirm.turnOffBodyFrom', { from: t('devices.confirm.turnOffFrom', { device: selfName }), locked: lockedText, kept })
     : t('devices.confirm.turnOffBodyPlain', { locked: lockedText, kept });
   const unlinkedOpen = typeof confirm === 'object' ? unlinkedHealth.find((each) => each.id === confirm.unlinkedHealth) : undefined;
-  const unbinding = unbind?.state === 'unbinding';
-  // Choose the Clear control from `device_clear_action` only (null means no Clear of either kind);
-  // when omitted by an older build without the field, Health-only clear keeps its existing behavior.
-  const allowHealthClear = deviceClearAction === undefined ? !unbinding : deviceClearAction === 'health';
+  // Choose the Clear control ONLY from `device_clear_action` (absent/null = no Clear control of either kind).
+  const allowHealthClear = deviceClearAction === 'health';
   const allowStorageClear = deviceClearAction === 'storage';
   const visibleHealthHistory = allowHealthClear ? healthHistory : undefined;
   const confirmProps = { busy, onConfirm: actions.onConfirm, onCancel: actions.onCancelConfirm };

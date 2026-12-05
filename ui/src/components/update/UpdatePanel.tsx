@@ -57,11 +57,7 @@ const TONE_CLASS: Record<Tone, string> = {
   neutral: 'border-edge bg-muted/30 text-muted shadow-elevation-0',
 };
 
-<<<<<<< HEAD
-type Copy = { tone: Tone; title: string; detail?: string; spin?: boolean; offer?: boolean };
-=======
-type Copy = { tone: Tone; title: string; detail?: string; mono?: string; spin?: boolean; offer?: boolean; plain?: boolean };
->>>>>>> origin/master
+type Copy = { tone: Tone; title: string; detail?: string; spin?: boolean; offer?: boolean; plain?: boolean };
 
 /** One of the two things a two-section panel updates, and the other one's name. */
 type Named = { kind: 'instance' | 'app'; name: string; other: string };
@@ -246,11 +242,7 @@ function StatusNote({ status, copy }: { status: UpdatePanelStatus | null; copy: 
 
   return (
     <>
-<<<<<<< HEAD
-      {copy && <div role={status?.kind === 'check-failed' || status?.kind === 'update-failed' || status?.kind === 'restart-blocked' ? 'alert' : 'status'} className={cn('flex items-start gap-2 rounded-md border px-3 py-2 text-sm', TONE_CLASS[copy.tone])}>
-=======
-      {copy && <div role={status?.kind === 'check-failed' || status?.kind === 'update-failed' || status?.kind === 'restart-blocked' || status?.kind === 'cutover-hold' ? 'alert' : 'status'} className={cn('flex items-start gap-2 rounded-md border px-3 py-2 text-sm', TONE_CLASS[copy.tone], status?.kind === 'auto-update-paused' && '[[data-theme="light"]_&]:border-border [[data-theme="light"]_&]:bg-wash [[data-theme="light"]_&]:shadow-none [@media(prefers-color-scheme:light)]:[:root:not([data-theme="dark"])_&]:border-border [@media(prefers-color-scheme:light)]:[:root:not([data-theme="dark"])_&]:bg-wash [@media(prefers-color-scheme:light)]:[:root:not([data-theme="dark"])_&]:shadow-none')}>
->>>>>>> origin/master
+      {copy && <div role={status?.kind === 'check-failed' || status?.kind === 'update-failed' || status?.kind === 'restart-blocked' ? 'alert' : 'status'} className={cn('flex items-start gap-2 rounded-md border px-3 py-2 text-sm', TONE_CLASS[copy.tone], status?.kind === 'auto-update-paused' && '[[data-theme="light"]_&]:border-border [[data-theme="light"]_&]:bg-wash [[data-theme="light"]_&]:shadow-none [@media(prefers-color-scheme:light)]:[:root:not([data-theme="dark"])_&]:border-border [@media(prefers-color-scheme:light)]:[:root:not([data-theme="dark"])_&]:bg-wash [@media(prefers-color-scheme:light)]:[:root:not([data-theme="dark"])_&]:shadow-none')}>
         {copy.spin ? <RefreshCw size={16} className="mt-0.5 shrink-0 animate-spin" />
           : copy.offer ? <ArrowUpCircle size={16} className="mt-0.5 shrink-0" />
           : copy.tone === 'success' ? <Check size={16} className="mt-0.5 shrink-0" />

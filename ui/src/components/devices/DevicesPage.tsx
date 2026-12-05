@@ -34,7 +34,7 @@ const REFRESH_MS = 30_000;
 const FOLLOW_STEPS_MS = [2_000, 4_000, 8_000, 15_000];
 /** How long one thing is followed. After that the ordinary refresh is what reads. */
 const FOLLOW_FOR_MS = 120_000;
-const EMPTY: DevicesSnapshot = { devices: [], unlinkedHealth: [], signedOut: [], bulk: null };
+const EMPTY: DevicesSnapshot = { devices: [], unlinkedHealth: [], signedOut: [], bulk: null, deviceClearAction: null };
 
 const hostOf = (status: RemoteAccessStatus | null): string | null => {
   if (!status?.public_url) return null;
@@ -464,11 +464,14 @@ export function DevicesPage() {
         setProblem(undefined);
         try {
           await api.clearStorage();
+          // After a successful whole-device Clear the backend transitions to `waiting` with
+          // `device_clear_action: null` until the next start; drop the Clear action immediately
+          // and let `load()` populate the server's updated `device_storage` state.
           setSnapshot((current) => ({
             ...current,
             healthHistory: false,
             unlinkedHealth: [],
-            deviceStorage: { state: 'ready' },
+            deviceClearAction: null,
             devices: current.devices.map((each) => ({
               ...each,
               functions: each.functions.filter((fn) => fn.kind !== 'health'),

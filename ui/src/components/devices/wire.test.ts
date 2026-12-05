@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-// Copied from tests/fixtures/device_storage/answers.json at d741703ddfe00218677f908881e59a9ff77f91dc on fix/device-storage-service-first.
+// Copied from tests/fixtures/device_storage/answers.json (merged in #4903).
 import deviceStorageAnswers from './__fixtures__/device_storage_answers.json';
 
 import type { RemoteAccessStatus } from '@/context/ApiContext';
@@ -128,7 +128,7 @@ describe('devicesFromWire · what the instance says about its own network', () =
 
     const omitted = devicesFromWire({ mine: [] });
     expect(omitted).not.toHaveProperty('deviceStorage');
-    expect(omitted).not.toHaveProperty('deviceClearAction');
+    expect(omitted.deviceClearAction).toBeNull();
     for (const bad of [null, undefined, 'waiting', [], {}, { state: 'unknown' }]) {
       expect(devicesFromWire({ mine: [], device_storage: bad }).deviceStorage).toBeUndefined();
     }
@@ -206,7 +206,7 @@ describe('devicesFromWire', () => {
       ['odd', 'browser', 'browser', 'mine'],
       ['theirs', 'browser', 'browser', 'others'],
     ]);
-    expect(devicesFromWire(null)).toEqual({ devices: [], unlinkedHealth: [], signedOut: [], bulk: null });
+    expect(devicesFromWire(null)).toEqual({ devices: [], unlinkedHealth: [], signedOut: [], bulk: null, deviceClearAction: null });
   });
 
   it('lists unproven Health pairings apart, by their own id', () => {

@@ -1,5 +1,8 @@
 /** @vitest-environment jsdom */
 
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { StrictMode } from 'react';
 import { MemoryRouter, Route, RouterProvider, Routes, createMemoryRouter, useLocation } from 'react-router-dom';
@@ -9,7 +12,7 @@ import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationCon
 import { DENIED_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 import i18n from '../../i18n';
 import { DevicesApiError, LostAnswer, devicesApi, type ClaimForm } from './api';
-// Copied from tests/fixtures/device_storage/answers.json at d741703ddfe00218677f908881e59a9ff77f91dc on fix/device-storage-service-first.
+// Copied from tests/fixtures/device_storage/answers.json (merged in #4903).
 import deviceStorageAnswers from './__fixtures__/device_storage_answers.json';
 import { awayOnClaim, readClaimMarker, writeClaimMarker } from './claimFlow';
 import { DevicesPage } from './DevicesPage';
@@ -38,7 +41,7 @@ const iphone: Device = {
 const chrome: Device = { id: 'chrome', group: 'mine', kind: 'browser', name: 'Chrome', account, client: { kind: 'browser' }, functions: [] };
 const sara: Device = { ...chrome, id: 'sara', group: 'others', name: 'Sara Chrome', account: 'sara@example.test', person: 'sara@example.test', functions: [{ kind: 'notifications', on: true, canChange: false }] };
 
-const snapshot = (devices: Device[], extra: Partial<DevicesSnapshot> = {}): DevicesSnapshot => ({ devices, unlinkedHealth: [], signedOut: [], bulk: null, ...extra });
+const snapshot = (devices: Device[], extra: Partial<DevicesSnapshot> = {}): DevicesSnapshot => ({ devices, unlinkedHealth: [], signedOut: [], bulk: null, deviceClearAction: 'health', ...extra });
 const paired = { ok: true, enabled: true, paired: true, running: true, public_url: `https://${host}` };
 const unpaired = { ok: true, enabled: false, paired: false, running: false };
 
@@ -1249,7 +1252,7 @@ describe('DevicesPageView · health update required line', () => {
     flagged.unmount();
 
     // Clear link still follows healthHistory untouched.
-    const withHistory = render(<DevicesPageView reach={on} devices={parsePhone({ legacy_health_awaiting_adoption: true })} detail="phone" healthHistory />);
+    const withHistory = render(<DevicesPageView reach={on} devices={parsePhone({ legacy_health_awaiting_adoption: true })} detail="phone" healthHistory deviceClearAction="health" />);
     expect(within(screen.getByRole('dialog')).getByText(said(updateLine))).toBeTruthy();
     expect(within(screen.getByRole('dialog')).getByRole('button', { name: clearLabel })).toBeTruthy();
     withHistory.unmount();
@@ -1384,6 +1387,13 @@ describe('DevicesPageView · device_channel_wait line', () => {
 });
 
 describe('DevicesPage · device_storage states from backend fixture', () => {
+  it('keeps the copied fixture byte-identical to tests/fixtures/device_storage/answers.json', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const uiCopy = readFileSync(resolve(here, '__fixtures__/device_storage_answers.json'), 'utf8');
+    const backendFixture = readFileSync(resolve(here, '../../../../tests/fixtures/device_storage/answers.json'), 'utf8');
+    expect(uiCopy).toBe(backendFixture);
+  });
+
   it.each(['zh', 'en'] as const)('renders ready, waiting, unusable (with separate Clear device data), and reset_pending (%s)', async (lang) => {
     await i18n.changeLanguage(lang);
     const storageClearLabel = i18n.t('devices.storage.clearAction');
@@ -1416,12 +1426,13 @@ describe('DevicesPage · device_storage states from backend fixture', () => {
     view.unmount();
 
     // 3. unusable (with next): shows the localized sentence with Clear device data beside it (hides Health-only Clear);
-    //    confirmation uses its own whole-device copy and calls POST /api/devices/storage/clear (never /health/clear).
+    //    confirmation uses its own whole-device copy, calls POST /api/devices/storage/clear (never /health/clear),
+    //    and reloads into the backend's waiting ("restart once") state with no Clear action until the next start.
     toasts.show.mockClear();
     let cleared = false;
     vi.spyOn(devicesApi, 'devices').mockImplementation(async () => (
       cleared
-        ? devicesFromWire(deviceStorageAnswers.ready.devices_page[lang])
+        ? devicesFromWire(deviceStorageAnswers.waiting.devices_page[lang])
         : devicesFromWire({ ...deviceStorageAnswers.unusable.devices_page[lang], health_history: true })
     ));
     const clearStorage = vi.spyOn(devicesApi, 'clearStorage').mockImplementation(async () => { cleared = true; });
@@ -1437,7 +1448,9 @@ describe('DevicesPage · device_storage states from backend fixture', () => {
     await waitFor(() => expect(clearStorage).toHaveBeenCalledTimes(1));
     expect(clearHealth).not.toHaveBeenCalled();
     await waitFor(() => expect(toasts.show).toHaveBeenCalledExactlyOnceWith(i18n.t('devices.storage.clearedToast'), 'success'));
-    await waitFor(() => expect(screen.queryByRole('button', { name: storageClearLabel })).toBeNull());
+    expect(await screen.findByText(said(deviceStorageAnswers.waiting.devices_page[lang].device_storage.next))).toBeTruthy();
+    expect(screen.queryByRole('button', { name: storageClearLabel })).toBeNull();
+    expect(screen.queryByRole('button', { name: healthClearLabel })).toBeNull();
     view.unmount();
 
     // 4. reset_pending (unusable without next, device_clear_action: null): neither Clear action is shown; keeps unbinding notice intact.
@@ -1454,18 +1467,21 @@ describe('DevicesPage · device_storage states from backend fixture', () => {
     expect(screen.queryByRole('button', { name: healthClearLabel })).toBeNull();
     view.unmount();
 
-    // 5. unusable with next when device_clear_action is null (e.g. non-editor viewer): shows the notice with no Clear control of either kind.
-    const readOnlyUnusableSnap = devicesFromWire({
-      ...deviceStorageAnswers.unusable.devices_page[lang],
-      health_history: true,
-      device_clear_action: null,
-    });
-    vi.spyOn(devicesApi, 'devices').mockResolvedValue(readOnlyUnusableSnap);
-    view = mount();
-    expect(await screen.findByText(said(deviceStorageAnswers.unusable.devices_page[lang].device_storage.next))).toBeTruthy();
-    expect(screen.queryByRole('button', { name: storageClearLabel })).toBeNull();
-    expect(screen.queryByRole('button', { name: healthClearLabel })).toBeNull();
-    view.unmount();
+    // 5. unusable with next when device_clear_action is null OR absent: shows the notice with no Clear control of either kind.
+    for (const clearActionField of [{ device_clear_action: null }, {}]) {
+      const { device_clear_action: _omitted, ...withoutClearAction } = deviceStorageAnswers.unusable.devices_page[lang];
+      const noActionSnap = devicesFromWire({
+        ...withoutClearAction,
+        health_history: true,
+        ...clearActionField,
+      });
+      vi.spyOn(devicesApi, 'devices').mockResolvedValue(noActionSnap);
+      view = mount();
+      expect(await screen.findByText(said(deviceStorageAnswers.unusable.devices_page[lang].device_storage.next))).toBeTruthy();
+      expect(screen.queryByRole('button', { name: storageClearLabel })).toBeNull();
+      expect(screen.queryByRole('button', { name: healthClearLabel })).toBeNull();
+      view.unmount();
+    }
   });
 
   it('shows the plain clear-failed line when whole-device Clear fails with a backend error and changes nothing', async () => {
