@@ -19,6 +19,7 @@ export type UpdatePanelStatus =
   | { kind: 'checking' }
   | { kind: 'current'; awaitingStable?: boolean }
   | { kind: 'available'; version: string }
+  | { kind: 'auto-update-paused'; version: string }
   | { kind: 'not-checked' }
   /** A desktop-managed host whose desktop app has published no result: the only time the neutral line is true. */
   | { kind: 'unknown' }
@@ -308,6 +309,14 @@ export function modelFromRuntime(info: VersionInfo, {
         ? { reason: outcome.reason ?? 'waiting_for_admission', pid: outcome.pid, label: outcome.label }
         : null),
   );
+  const autoUpdateStatus = info.auto_update_status;
+  const autoUpdatePaused = Boolean(
+    info.has_update
+    && latest
+    && autoUpdateStatus?.state === 'paused'
+    && (!autoUpdateStatus.target_version?.trim()
+      || normalizeVersion(autoUpdateStatus.target_version) === latest),
+  );
   const status: UpdatePanelStatus = restarting
     ? outcome?.state === 'installed_restart_blocked'
       ? { kind: 'restarting' }
@@ -321,9 +330,10 @@ export function modelFromRuntime(info: VersionInfo, {
       : outcome?.state === 'install_failed' || (activeResult && !activeResult.ok) ? { kind: 'update-failed', reason: 'install', retry: true }
         : activeResult?.ok ? { kind: 'updated', version: activeResult.target ? normalizeVersion(activeResult.target) : null }
           : checking ? { kind: 'checking' }
-            : info.has_update && latest ? { kind: 'available', version: latest }
-              : info.error ? { kind: 'check-failed' }
-                : { kind: 'current', awaitingStable: stable });
+            : autoUpdatePaused && latest ? { kind: 'auto-update-paused', version: latest }
+              : info.has_update && latest ? { kind: 'available', version: latest }
+                : info.error ? { kind: 'check-failed' }
+                  : { kind: 'current', awaitingStable: stable });
   return {
     subject: 'runtime',
     current: info.current,

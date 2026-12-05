@@ -15,6 +15,7 @@ import { frames, type FrameSpec } from '../../frame';
 import { IPHONE_17_PRO } from '../../shell/fixtures';
 import { copyFor } from '../desktop/instances-fixtures';
 import {
+  AutoUpdatePausedFrame,
   Phone,
   RestartBlockedFrame,
   SELF_UPDATE_BLOCK_COPY_KEY,
@@ -248,6 +249,65 @@ const designFrames = frames([...states.flatMap((state): FrameSpec[] => [
           checkedAt={CHECKED_AT}
           phone
           info={windowsPipFixture.snapshot as VersionInfo}
+        />
+      ),
+    },
+  ];
+}), ...(['zh', 'en'] as const).flatMap((lang): FrameSpec[] => {
+  const suffix = lang === 'zh' ? '' : '-en';
+  const fixtures = { copy: copyFor(lang === 'en' ? en : zh) };
+  const pausedInfo: VersionInfo = {
+    current: '3.2.12',
+    latest: '3.2.13',
+    has_update: true,
+    error: null,
+    prereleases: false,
+    auto_update: true,
+    host_actions: ['check', 'prereleases', 'auto_update', 'install'],
+    build: { kind: 'package' },
+    install: null,
+    auto_update_status: {
+      state: 'paused',
+      target_version: '3.2.13',
+      count: 3,
+      reason: 'install_failed',
+      next_attempt_at: null,
+      required_bytes: null,
+      available_bytes: null,
+      path: null,
+      cache_hint_eligible: false,
+    },
+  };
+  return [
+    {
+      name: `auto-update-paused${suffix}`,
+      title: `更新面板 · 自动更新已暂停 · 桌面 · ${lang}`,
+      width: 384,
+      height: 500,
+      status: 'shipped',
+      themes: ['light', 'dark'],
+      fixtures,
+      render: () => (
+        <AutoUpdatePausedFrame
+          checkedAt={CHECKED_AT}
+          phone={false}
+          info={pausedInfo}
+        />
+      ),
+    },
+    {
+      name: `auto-update-paused-phone${suffix}`,
+      title: `更新面板 · 自动更新已暂停 · 手机 · ${lang}`,
+      width: IPHONE_17_PRO.width,
+      height: 800,
+      status: 'shipped',
+      themes: ['light', 'dark'],
+      fixtures,
+      render: () => (
+        <AutoUpdatePausedFrame
+          checkedAt={CHECKED_AT}
+          phone
+          info={pausedInfo}
         />
       ),
     },

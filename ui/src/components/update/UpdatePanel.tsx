@@ -84,6 +84,9 @@ function useStatusCopy(status: UpdatePanelStatus | null, subject: UpdateSubject,
           : named ? t('update.status.availableAppDetail', { name: named.other })
             : subject === 'runtime' ? undefined : t('update.status.availableDetail'),
       };
+    case 'auto-update-paused':
+      // ui/design: update/panel/auto-update-paused
+      return { tone: 'neutral', title: t('update.status.autoUpdatePaused'), plain: true };
     case 'not-checked':
       return { tone: 'neutral', title: t('update.status.notChecked') };
     case 'unknown':
@@ -262,7 +265,7 @@ function StatusNote({ status, copy }: { status: UpdatePanelStatus | null; copy: 
 
   return (
     <>
-      {copy && <div role={status?.kind === 'check-failed' || status?.kind === 'update-failed' || status?.kind === 'restart-blocked' || status?.kind === 'cutover-hold' ? 'alert' : 'status'} className={cn('flex items-start gap-2 rounded-md border px-3 py-2 text-sm', TONE_CLASS[copy.tone])}>
+      {copy && <div role={status?.kind === 'check-failed' || status?.kind === 'update-failed' || status?.kind === 'restart-blocked' || status?.kind === 'cutover-hold' ? 'alert' : 'status'} className={cn('flex items-start gap-2 rounded-md border px-3 py-2 text-sm', TONE_CLASS[copy.tone], status?.kind === 'auto-update-paused' && '[[data-theme="light"]_&]:border-border [[data-theme="light"]_&]:bg-wash [[data-theme="light"]_&]:shadow-none [@media(prefers-color-scheme:light)]:[:root:not([data-theme="dark"])_&]:border-border [@media(prefers-color-scheme:light)]:[:root:not([data-theme="dark"])_&]:bg-wash [@media(prefers-color-scheme:light)]:[:root:not([data-theme="dark"])_&]:shadow-none')}>
         {copy.spin ? <RefreshCw size={16} className="mt-0.5 shrink-0 animate-spin" />
           : copy.offer ? <ArrowUpCircle size={16} className="mt-0.5 shrink-0" />
           : copy.tone === 'success' ? <Check size={16} className="mt-0.5 shrink-0" />
@@ -375,7 +378,7 @@ export function UpdatePanel({ model, actions, extra, title }: {
     ? actions.restart
       ? { label: t('common.restart'), run: actions.restart.run, disabled: actions.restart.disabled, icon: <RefreshCw /> }
       : null
-    : status?.kind === 'available' && actions.update
+    : (status?.kind === 'available' || status?.kind === 'auto-update-paused') && actions.update
       ? { label: t('update.action.update'), run: actions.update.run, disabled: actions.update.disabled, icon: <Download /> }
     : status?.kind === 'update-failed' && status.retry && actions.update
       ? { label: t('update.action.retry'), run: actions.update.run, disabled: actions.update.disabled, icon: <RefreshCw /> }
@@ -466,7 +469,7 @@ function SubjectSection({ named, section, first }: { named: Named; section: Upda
     ? actions.restart
       ? { label: t('common.restart'), run: actions.restart.run, disabled: actions.restart.disabled, icon: <RefreshCw /> }
       : null
-    : status?.kind === 'available' && actions.update
+    : (status?.kind === 'available' || status?.kind === 'auto-update-paused') && actions.update
       ? { label: updateLabel, run: actions.update.run, disabled: actions.update.disabled, icon: <Download /> }
     : status?.kind === 'update-failed' && status.retry && actions.update
       ? { label: t('update.action.retry'), run: actions.update.run, disabled: actions.update.disabled, icon: <RefreshCw /> }
