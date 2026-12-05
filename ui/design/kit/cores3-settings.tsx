@@ -106,8 +106,8 @@ function PairingPanel({ secondsLeft }: { secondsLeft: number }) {
     <SettingsPanel
       title={d('等板子来取凭据', 'Waiting for the board')}
       description={d(
-        '在板子的 Wi-Fi 设置页把 OTA 地址填成下面这个，再让它重新开机。只有这段时间里连上来的板子能取到凭据。',
-        'Set the board’s OTA address to the one below and restart it. Only a board that connects during this window gets the credential.',
+        '在板子的 Wi-Fi 设置页把 OTA 地址填成下面这个，重新开机，再唤醒它一次——板子醒来连上来，这里才算确认。',
+        'Set the board’s OTA address to the one below, restart it, then wake it once — it connects when it wakes, and only then is this confirmed.',
       )}
       descriptionFullWidth
     >
