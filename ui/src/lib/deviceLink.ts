@@ -35,6 +35,7 @@ const APPROVAL_HTTP_TIMEOUT_MS = 15_000;
 const NATIVE_BRIDGE_TIMEOUT_MS = 30_000;
 
 const BACKOFF_DELAYS_MS = [2_000, 5_000, 15_000] as const;
+const TAIL_RETRY_DELAY_MS = 30_000;
 const DEFAULT_THROTTLE_BACKOFF_MS = 15_000;
 const MAX_RETRY_AFTER_SECONDS = 86_400;
 
@@ -76,7 +77,7 @@ type DocumentLinkState = {
   hasPrincipal: boolean;
   principal: string | null;
   /** Terminal outcome for this document + principal. */
-  terminal: 'linked' | 'link_exists' | null;
+  terminal: 'linked' | 'link_exists' | 'unsupported' | 'invalid_argument' | null;
   /** Whole-document consecutive link_changed count; resets only on non-link_changed outcomes. */
   consecutiveLinkChanged: number;
   /** Automatic foreground retry count for the current failure sequence. */
@@ -702,6 +703,14 @@ function parseRedeemAnswer(raw: unknown): RedeemAnswer | null {
   return null;
 }
 
+function nonRetryableNativeErrorCode(
+  error: unknown,
+): 'unsupported' | 'invalid_argument' | null {
+  if (!error || typeof error !== 'object') return null;
+  const { code } = error as { code?: unknown };
+  return code === 'unsupported' || code === 'invalid_argument' ? code : null;
+}
+
 type IssueCodeResult =
   | { kind: 'code'; code: string }
   | { kind: 'link_exists' }
@@ -964,20 +973,31 @@ export function startDeviceLinkSession(options: DeviceLinkSessionOptions): () =>
       }
     };
 
+    // Pre-issue failures (version probe, idempotent self-report, shell challenge) stay on the
+    // 30 s slow tail while visible so a slow sign-in settles without leaving the App; failures at
+    // or after `issueLinkCode` stay bounded at the three quick back-offs because each issue is a
+    // write on the instance and a check against the account service.
     const scheduleFailureBackoff = (
       retryAfterMs: number | null,
       throttled: boolean,
       allowAutoTimer: boolean,
+      tail: boolean,
     ) => {
       if (!fence.isCurrent()) return;
-      const baseDelay = BACKOFF_DELAYS_MS[Math.min(state.autoRetryCount, BACKOFF_DELAYS_MS.length - 1)];
+      const inTail = state.autoRetryCount >= BACKOFF_DELAYS_MS.length;
+      const baseDelay = inTail
+        ? (tail ? TAIL_RETRY_DELAY_MS : BACKOFF_DELAYS_MS[BACKOFF_DELAYS_MS.length - 1])
+        : BACKOFF_DELAYS_MS[state.autoRetryCount];
       const fallbackDelay = throttled ? Math.max(baseDelay, DEFAULT_THROTTLE_BACKOFF_MS) : baseDelay;
       const delayMs = retryAfterMs !== null && retryAfterMs > 0 ? retryAfterMs : fallbackDelay;
       state.retryNotBefore = Date.now() + delayMs;
       if (!probeStore.v1Pinned) {
         probeStore.retryNotBefore = Math.max(probeStore.retryNotBefore, state.retryNotBefore);
       }
-      if (allowAutoTimer && state.autoRetryCount < BACKOFF_DELAYS_MS.length) {
+      if (tail) {
+        if (!inTail) state.autoRetryCount += 1;
+        armRetryTimer(delayMs);
+      } else if (allowAutoTimer && !inTail) {
         state.autoRetryCount += 1;
         armRetryTimer(delayMs);
       }
@@ -994,7 +1014,7 @@ export function startDeviceLinkSession(options: DeviceLinkSessionOptions): () =>
         if (!fence.isCurrent()) return;
         if (!confirmed) {
           state.consecutiveLinkChanged = 0;
-          scheduleFailureBackoff(null, false, allowAutoTimer);
+          scheduleFailureBackoff(null, false, allowAutoTimer, true);
           return;
         }
         state.deviceReportedConfirmed = true;
@@ -1009,27 +1029,34 @@ export function startDeviceLinkSession(options: DeviceLinkSessionOptions): () =>
             fence.signal,
             () => nativeDeviceLinkChallenge(),
           );
-        } catch {
+        } catch (error) {
           if (!fence.isCurrent()) return;
           state.consecutiveLinkChanged = 0;
-          scheduleFailureBackoff(null, false, allowAutoTimer);
+          const permanent = nonRetryableNativeErrorCode(error);
+          if (permanent !== null) {
+            state.terminal = permanent;
+            return;
+          }
+          scheduleFailureBackoff(null, false, allowAutoTimer, true);
           return;
         }
         if (!fence.isCurrent()) return;
         const challengeAnswer = parseChallengeAnswer(rawChallenge);
         if (!challengeAnswer) {
           state.consecutiveLinkChanged = 0;
-          scheduleFailureBackoff(null, false, allowAutoTimer);
+          scheduleFailureBackoff(null, false, allowAutoTimer, true);
           return;
         }
         if (challengeAnswer.state === 'linked') {
           state.consecutiveLinkChanged = 0;
+          state.autoRetryCount = 0;
+          state.retryNotBefore = 0;
           state.terminal = 'linked';
           return;
         }
         if (challengeAnswer.state === 'unavailable') {
           state.consecutiveLinkChanged = 0;
-          scheduleFailureBackoff(null, false, allowAutoTimer);
+          scheduleFailureBackoff(null, false, allowAutoTimer, true);
           return;
         }
 
@@ -1047,7 +1074,7 @@ export function startDeviceLinkSession(options: DeviceLinkSessionOptions): () =>
         }
         if (issueResult.kind !== 'code') {
           state.consecutiveLinkChanged = 0;
-          scheduleFailureBackoff(issueResult.retryAfterMs, issueResult.throttled, allowAutoTimer);
+          scheduleFailureBackoff(issueResult.retryAfterMs, issueResult.throttled, allowAutoTimer, false);
           return;
         }
 
@@ -1062,21 +1089,28 @@ export function startDeviceLinkSession(options: DeviceLinkSessionOptions): () =>
               code: issueResult.code,
             }),
           );
-        } catch {
+        } catch (error) {
           if (!fence.isCurrent()) return;
           state.consecutiveLinkChanged = 0;
-          scheduleFailureBackoff(null, false, allowAutoTimer);
+          const permanent = nonRetryableNativeErrorCode(error);
+          if (permanent !== null) {
+            state.terminal = permanent;
+            return;
+          }
+          scheduleFailureBackoff(null, false, allowAutoTimer, false);
           return;
         }
         if (!fence.isCurrent()) return;
         const redeemAnswer = parseRedeemAnswer(rawRedeem);
         if (!redeemAnswer) {
           state.consecutiveLinkChanged = 0;
-          scheduleFailureBackoff(null, false, allowAutoTimer);
+          scheduleFailureBackoff(null, false, allowAutoTimer, false);
           return;
         }
         if (redeemAnswer.state === 'linked') {
           state.consecutiveLinkChanged = 0;
+          state.autoRetryCount = 0;
+          state.retryNotBefore = 0;
           state.terminal = 'linked';
           return;
         }
@@ -1093,7 +1127,7 @@ export function startDeviceLinkSession(options: DeviceLinkSessionOptions): () =>
           }
           // Second (or subsequent) consecutive link_changed: no immediate retry;
           // end visibly as an ordinary failure under bounded backoff.
-          scheduleFailureBackoff(redeemAnswer.retryAfterMs, false, allowAutoTimer);
+          scheduleFailureBackoff(redeemAnswer.retryAfterMs, false, allowAutoTimer, false);
           return;
         }
         state.consecutiveLinkChanged = 0;
@@ -1101,6 +1135,7 @@ export function startDeviceLinkSession(options: DeviceLinkSessionOptions): () =>
           redeemAnswer.state === 'failed' ? redeemAnswer.retryAfterMs : null,
           redeemAnswer.state === 'failed' && redeemAnswer.reason === 'throttled',
           allowAutoTimer,
+          false,
         );
         return;
       }
@@ -1152,7 +1187,7 @@ export function startDeviceLinkSession(options: DeviceLinkSessionOptions): () =>
           if (probe.kind === 'indeterminate') {
             // Through all three back-offs, on an answer that carried the sentence: say it once, in the notice bar.
             const exhausted = state.autoRetryCount >= BACKOFF_DELAYS_MS.length;
-            scheduleFailureBackoff(probe.retryAfterMs, false, allowAutoTimer);
+            scheduleFailureBackoff(probe.retryAfterMs, false, allowAutoTimer, true);
             if (exhausted && probeStore.hintSeen) setRestartHint(probeStore, true);
             return;
           }
