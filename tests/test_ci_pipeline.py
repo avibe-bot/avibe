@@ -1012,8 +1012,11 @@ def test_nightly_model_hub_regression_runs_only_suites_no_browser_lane_runs(tmp_
         (ROOT / ".github/workflows/model-hub-ui-regression.yml").read_text(encoding="utf-8")
     )
     triggers = nightly.get(True) or nightly.get("on") or {}
-    assert any(isinstance(item, dict) and item.get("cron") for item in triggers.get("schedule", []))
-    assert "workflow_dispatch" in triggers
+    assert set(triggers) == {"workflow_dispatch"}
+    nightly_slot = (triggers["workflow_dispatch"] or {}).get("inputs", {}).get("nightly_slot", {})
+    assert nightly_slot.get("type") == "string"
+    assert nightly_slot.get("required") is False
+    assert nightly_slot.get("default") == ""
 
     catalog_suites = set().union(*(
         _npm_suites(step.get("run", "")) for step in nightly["jobs"]["model-hub-ui"]["steps"]
@@ -1211,8 +1214,11 @@ def test_pet_mini_runs_full_engine_shard_matrix_on_nightly_only(tmp_path: Path) 
         (ROOT / ".github/workflows/model-hub-ui-regression.yml").read_text(encoding="utf-8")
     )
     triggers = nightly.get(True) or nightly.get("on") or {}
-    assert any(isinstance(item, dict) and item.get("cron") for item in triggers.get("schedule", []))
-    assert "workflow_dispatch" in triggers
+    assert set(triggers) == {"workflow_dispatch"}
+    nightly_slot = (triggers["workflow_dispatch"] or {}).get("inputs", {}).get("nightly_slot", {})
+    assert nightly_slot.get("type") == "string"
+    assert nightly_slot.get("required") is False
+    assert nightly_slot.get("default") == ""
 
     job = nightly["jobs"]["pet-mini"]
     assert job["runs-on"] == "ubuntu-latest"
