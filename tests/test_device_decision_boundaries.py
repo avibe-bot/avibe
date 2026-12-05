@@ -12,6 +12,7 @@ from core.mobile_health_contract import ChannelRegistryUnavailable, MobileError
 from storage import device_channel_registry as registry
 from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
 from tests.fixtures.device_serving_origin import serving_device_origin  # noqa: F401
+from tests.fixtures.device_test_helpers import ASYNC_WAIT_TIMEOUT_SECONDS
 from tests.test_device_channel_registry import engine as engine, issue, redeem, write
 from tests.test_device_channel_schedule_flow import create, paired_store, retained_result, started_flow as started_flow
 from tests.test_device_channel_service import enrollment as enrollment
@@ -217,13 +218,13 @@ def test_poll_signal_does_not_need_a_spare_executor_worker(monkeypatch, cancel, 
         ticket = await device_listener_ticket()
         assert ticket and ticket[2] == serving_device_origin
         task = asyncio.create_task(routes._attached_claim(Request(),poll,None,{},open_source=open_paired_source, ticket=ticket))
-        await asyncio.wait_for(started.wait(),2)
+        await asyncio.wait_for(started.wait(), ASYNC_WAIT_TIMEOUT_SECONDS)
         if cancel:
             task.cancel()
         try:
-            await asyncio.wait_for(notified.wait(),2)
+            await asyncio.wait_for(notified.wait(), ASYNC_WAIT_TIMEOUT_SECONDS)
         finally:
             release.set()
             await asyncio.gather(task,return_exceptions=True)
-        assert await asyncio.wait_for(observed, 2) is True
+        assert await asyncio.wait_for(observed, ASYNC_WAIT_TIMEOUT_SECONDS) is True
     asyncio.run(exercise())

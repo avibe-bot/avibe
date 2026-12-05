@@ -8,6 +8,7 @@ import sys
 
 import pytest
 
+from tests.fixtures.device_test_helpers import reap_child
 from tests.test_device_health_release_compat import ROOT, RELEASES, phone_env, run_phone, source
 
 PROBE = ROOT / 'tests/fixtures/released_cutover.py'
@@ -35,9 +36,7 @@ def held(tree, home, role, *extra):
             yield at, resume
             assert child.wait(timeout=90) == 0
         finally:
-            if child.poll() is None:
-                child.kill()  # only this fixture's exact child, no PID inspection
-            child.wait(timeout=10)
+            reap_child(child)  # only this fixture's exact child, no PID inspection
 
 
 @pytest.mark.parametrize('release', RELEASES)

@@ -13,12 +13,18 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 
 import aiohttp
 import pytest
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="The device plugin is a POSIX process")
-from tests.test_device_voice import short_device_dir  # noqa: F401
+from tests.fixtures.device_test_helpers import (  # noqa: E402
+    ASYNC_WAIT_TIMEOUT_SECONDS,
+    CHILD_READY_TIMEOUT_SECONDS,
+    reap_child,
+)
+from tests.test_device_voice import short_device_dir  # noqa: E401,E402
 
 PACKAGE = Path(__file__).parents[1] / "packaging" / "avibe-device"
 
@@ -60,7 +66,7 @@ p.enable(True) if sys.argv[2] == "enable" else p.revoke()
     child = subprocess.Popen([sys.executable, "-c", code, str(pairing.root), first], env=child_env(),
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
-        assert select.select([child.stdout], [], [], 5)[0], "child did not reach publication boundary"
+        assert select.select([child.stdout], [], [], CHILD_READY_TIMEOUT_SECONDS)[0], "child did not reach publication boundary"
         assert child.stdout.readline().strip() == "locked"
         entered = threading.Event()
 
@@ -74,7 +80,7 @@ p.enable(True) if sys.argv[2] == "enable" else p.revoke()
 
         with ThreadPoolExecutor() as pool:
             future = pool.submit(other_mutation)
-            assert entered.wait(2)
+            assert entered.wait(ASYNC_WAIT_TIMEOUT_SECONDS)
             try:
                 # A different process owns the read/check/write lock. Neither a
                 # mutator nor the auth reader may observe its intermediate state.
@@ -83,19 +89,14 @@ p.enable(True) if sys.argv[2] == "enable" else p.revoke()
             finally:
                 child.stdin.write("release\n")
                 child.stdin.flush()
-            assert future.result(timeout=5) == ("ok" if first == "enable" else "pair_device_first")
-        assert child.wait(timeout=5) == 0
+            assert future.result(timeout=ASYNC_WAIT_TIMEOUT_SECONDS) == ("ok" if first == "enable" else "pair_device_first")
+        assert child.wait(timeout=ASYNC_WAIT_TIMEOUT_SECONDS) == 0
         assert not pairing.accepts("board", "Bearer " + token)
         assert not pairing.status()["paired"]
         with pytest.raises(ValueError, match="pair_device_first"):
             pairing.enable(True)
     finally:
-        if child.poll() is None:
-            child.kill()
-        child.wait(timeout=5)
-        child.stdin.close()
-        child.stdout.close()
-        child.stderr.close()
+        reap_child(child)
 
 
 @pytest.mark.parametrize("failure", [
@@ -320,7 +321,8 @@ async def test_stop_enable_cannot_revive_paused_server_socket_or_provision_windo
     try:
         async with aiohttp.ClientSession() as client:
             url = f"http://127.0.0.1:{port}"
-            for _ in range(100):
+            deadline = time.monotonic() + CHILD_READY_TIMEOUT_SECONDS
+            while time.monotonic() < deadline:
                 try:
                     async with client.post(url + "/device/ota", headers={"Device-Id": "board"}) as response:
                         assert response.status == 200
@@ -335,7 +337,7 @@ async def test_stop_enable_cannot_revive_paused_server_socket_or_provision_windo
             }) as ws:
                 await ws.send_json({"type": "hello", "version": 2, "audio_params": AUDIO,
                                     "features": {"avibe_voice": 1}})
-                assert (await ws.receive_json(timeout=2))["type"] == "hello"
+                assert (await ws.receive_json(timeout=ASYNC_WAIT_TIMEOUT_SECONDS))["type"] == "hello"
                 if unresponsive:
                     child.send_signal(signal.SIGSTOP)
                 # Guarantee the old scope cannot poll between stop and enable.
@@ -346,8 +348,8 @@ async def test_stop_enable_cannot_revive_paused_server_socket_or_provision_windo
                 finally:
                     if unresponsive and child.poll() is None:
                         child.send_signal(signal.SIGCONT)
-                assert (await ws.receive(timeout=5)).type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}
-            await asyncio.to_thread(child.wait, 5)
+                assert (await ws.receive(timeout=ASYNC_WAIT_TIMEOUT_SECONDS)).type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}
+            await asyncio.to_thread(child.wait, ASYNC_WAIT_TIMEOUT_SECONDS)
             assert child.poll() is not None  # psutil may reap this owned child.
             assert not pairing.running()
             with pytest.raises(aiohttp.ClientConnectionError):
@@ -355,10 +357,7 @@ async def test_stop_enable_cannot_revive_paused_server_socket_or_provision_windo
             assert pairing.status()["paired"] and pairing.status()["enabled"]
             assert pairing.accepts("board", "Bearer " + token)  # Only a new explicit serve can use it.
     finally:
-        if child.poll() is None:
-            child.kill()
-        await asyncio.to_thread(child.wait, 5)
-        child.stderr.close()
+        await asyncio.to_thread(reap_child, child, close_stdin=False)
 
 
 def test_target_cli_preserves_credential_and_requires_stopped_listener(tmp_path, monkeypatch, capsys):

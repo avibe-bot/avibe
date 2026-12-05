@@ -2,7 +2,6 @@
 from contextlib import closing
 import os
 import sqlite3
-import time
 from types import SimpleNamespace
 
 import pytest
@@ -10,6 +9,7 @@ import pytest
 from config.v2_config import V2Config
 from core import device_channel_release
 from storage import migration_space
+from tests.fixtures.device_test_helpers import measure_device_boundary, start_until_ready
 from tests.test_device_move_storage import copies, parent_home
 from vibe import device_cutover_processes, runtime
 
@@ -30,11 +30,22 @@ def test_large_parent_without_room_for_a_copy_starts_without_a_new_backup(tmp_pa
     monkeypatch.setattr(device_cutover_processes.psutil, 'pids', lambda: [os.getpid()])
     before = copies(registry)
     try:
-        begin = time.monotonic()
-        with main._shipping_preparation() as prepare:
-            prepare(V2Config.default())
-        runtime.mark_service_instance_started()
-        assert runtime.service_instance_started(os.getpid()) and time.monotonic() - begin < 10
+        def _run_ready(n: int):
+            if runtime.current_process_owns_service_instance():
+                runtime.release_service_instance_lock()
+            with measure_device_boundary(label=f'no_copy_at_boundary[{n}]') as t:
+                with main._shipping_preparation() as p:
+                    p(V2Config.default())
+            runtime.mark_service_instance_started()
+            return p, t
+
+        start_until_ready(
+            _run_ready,
+            label='no_copy_at_boundary',
+            registry=registry,
+            on_budget_exhausted=lambda _p, _t, _n: runtime.release_service_instance_lock(),
+        )
+        assert runtime.service_instance_started(os.getpid())
         with closing(sqlite3.connect(registry)) as db:
             assert db.execute('SELECT version_num FROM alembic_version').fetchone() == ('20261201_0107',)
             assert db.execute('SELECT name FROM sqlite_schema WHERE type=\'table\' AND name IN (?,?) ORDER BY name',

@@ -188,8 +188,9 @@ def test_service_start_does_not_replace_a_released_ui_listener(tmp_path, monkeyp
             finally:
                 runtime.release_service_instance_lock()
         finally:
-            if old.poll() is None:
-                old.kill()
+            from tests.fixtures.device_test_helpers import reap_child
+
+            reap_child(old)
 
 
 def test_pre_adoption_live_read_matches_released_command(tmp_path, control, monkeypatch):

@@ -70,7 +70,7 @@ async def test_command_in_another_process_wakes_an_empty_scan(started_flow, tmp_
         asyncio.run_coroutine_threadsafe(received.wait(), loop).result(timeout=5)
         start = time.monotonic()
         real_wait(previous, attachment, timeout)
-        assert time.monotonic() - start < 2
+        assert time.monotonic() - start < service._POLL_FALLBACK_SECONDS
 
     from vibe import inbox_bridge
     publish = inbox_bridge.broker.publish

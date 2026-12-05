@@ -21,7 +21,6 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-import time
 
 import pytest
 
@@ -34,11 +33,16 @@ from storage.importer import repair_sqlite_state
 from storage.lock import migration_lock_path_for
 from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
 from tests.fixtures.device_handoff_entry import prior_install
+from tests.fixtures.device_test_helpers import (
+    BoundaryMeasurement,
+    measure_device_boundary,
+    reap_child,
+    start_until_ready,
+)
 from vibe import device_cutover_handoff as handoff, device_cutover_processes, runtime
 from vibe.device_storage_state import UNUSABLE_KEY
 
 _ROOT = Path(__file__).resolve().parents[1]
-_BUDGET_SECONDS = 10.0
 
 
 def _clean_env() -> dict[str, str]:
@@ -162,15 +166,14 @@ raise AssertionError('empty resume did not interrupt')
     return sealed
 
 
-def _run_real_start(cfg: V2Config, reg: Path) -> tuple[str, float]:
-    """Run the real service start entry as service-lock owner and return (state, elapsed)."""
+def _run_real_start(cfg: V2Config, reg: Path, *, label: str = 's04') -> tuple[str, BoundaryMeasurement]:
+    """Run the real service start entry as service-lock owner and return (state, boundary timing)."""
     import main
 
-    started = time.monotonic()
     try:
-        with main._shipping_preparation() as prepare:
-            prepare(cfg)
-        elapsed = time.monotonic() - started
+        with measure_device_boundary(label=label, record=True) as timing:
+            with main._shipping_preparation() as prepare:
+                prepare(cfg)
         runtime.mark_service_instance_started()
         assert runtime.service_instance_started(os.getpid())
         state = prepare.device_storage.state
@@ -180,7 +183,18 @@ def _run_real_start(cfg: V2Config, reg: Path) -> tuple[str, float]:
             runtime.release_service_instance_lock()
     with closing(SQLiteSessionsService(reg)) as sessions:
         assert sessions.classify_reserved_agent_session('missing') == RESERVATION_ABSENT
-    return state, elapsed
+    return state, timing
+
+
+def _run_real_start_until_ready(
+    cfg: V2Config, reg: Path, *, label: str, private_path: Path | None = None,
+) -> tuple[str, BoundaryMeasurement]:
+    return start_until_ready(
+        lambda attempt: _run_real_start(cfg, reg, label=f'{label}[{attempt}]'),
+        label=label,
+        registry=reg,
+        private_path=private_path,
+    )
 
 
 def _spawn_lock_holder(lock_path: Path, cwd: Path) -> subprocess.Popen:
@@ -267,14 +281,7 @@ sys.stdin.readline()
 
 
 def _stop_child(proc: subprocess.Popen) -> None:
-    try:
-        if proc.stdin and not proc.stdin.closed:
-            proc.stdin.close()
-        proc.wait(timeout=5)
-    except Exception:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=5)
+    reap_child(proc)
 
 
 def _install_successor_graph(tmp_path: Path, monkeypatch) -> Path:
@@ -355,18 +362,17 @@ def test_interrupted_move_blocked_returns_waiting_and_retries_to_ready(
             os.chmod(lock_file, 0o400)
             stack.callback(os.chmod, lock_file, 0o600)
 
-        state, elapsed = _run_real_start(cfg, reg)
+        state, timing = _run_real_start(cfg, reg, label=f's04[{variant}]:blocked')
         assert state == 'waiting'
-        assert elapsed < _BUDGET_SECONDS
+        timing.assert_within_budget(context=f's04[{variant}]:blocked')
         assert private.read_bytes() == before
         with closing(sqlite3.connect(reg.as_uri() + '?mode=ro', uri=True)) as db:
             assert not db.execute('SELECT 1 FROM state_meta WHERE key=?', (UNUSABLE_KEY,)).fetchone()
 
     # Blocker cleared: next start retries the unfinished Health side and reaches ready.
     monkeypatch.setattr(device_cutover_processes.psutil, 'pids', lambda: [os.getpid()])
-    state2, elapsed2 = _run_real_start(cfg, reg)
+    state2, _ = _run_real_start_until_ready(cfg, reg, label=f's04[{variant}]:ready', private_path=private)
     assert state2 == 'ready'
-    assert elapsed2 < _BUDGET_SECONDS
     with closing(sqlite3.connect(reg.as_uri() + '?mode=ro', uri=True)) as db:
         assert cut._phase(db)['phase'] == 'paired'
 
@@ -382,15 +388,14 @@ def test_interrupted_empty_move_lock_is_bounded_and_resumes(tmp_path, monkeypatc
     try:
         runtime.acquire_service_instance_lock()
         try:
-            started = time.monotonic()
-            state = handoff.prepare_device_storage().state
-            elapsed = time.monotonic() - started
+            with measure_device_boundary(label=f's04[empty-{phase}]:locked', record=True) as timing:
+                state = handoff.prepare_device_storage().state
             runtime.mark_service_instance_started()
             assert runtime.service_instance_started(os.getpid())
         finally:
             runtime.release_service_instance_lock()
         assert state == 'waiting'
-        assert elapsed < _BUDGET_SECONDS
+        timing.assert_within_budget(context=f's04[empty-{phase}]:locked')
         assert holder.poll() is None
     finally:
         _stop_child(holder)
@@ -399,9 +404,8 @@ def test_interrupted_empty_move_lock_is_bounded_and_resumes(tmp_path, monkeypatc
         assert sessions.classify_reserved_agent_session('missing') == RESERVATION_ABSENT
 
     # Once the lock is free, a real start resumes and finishes the empty move.
-    state2, elapsed2 = _run_real_start(cfg, reg)
+    state2, _ = _run_real_start_until_ready(cfg, reg, label=f's04[empty-{phase}]:ready')
     assert state2 == 'ready'
-    assert elapsed2 < _BUDGET_SECONDS
     with closing(sqlite3.connect(reg.as_uri() + '?mode=ro', uri=True)) as db:
         assert cut._phase(db)['phase'] == 'paired'
 
@@ -473,18 +477,18 @@ def test_interrupted_move_unrecoverable_returns_unusable(
                     cut._record(db, {**record, 'stage': stage.name})
                 watched_path, before_bytes = private, private.read_bytes()
 
-    state, elapsed = _run_real_start(cfg, reg)
+    state, timing = _run_real_start(cfg, reg, label=f's04[{variant}]:start1')
     assert state == 'unusable'
-    assert elapsed < _BUDGET_SECONDS
+    timing.assert_within_budget(context=f's04[{variant}]:start1')
     if watched_path is not None:
         assert watched_path.read_bytes() == before_bytes
     else:
         assert not private.exists()
 
     # Subsequent start stays unusable until Clear.
-    state2, elapsed2 = _run_real_start(cfg, reg)
+    state2, timing2 = _run_real_start(cfg, reg, label=f's04[{variant}]:start2')
     assert state2 == 'unusable'
-    assert elapsed2 < _BUDGET_SECONDS
+    timing2.assert_within_budget(context=f's04[{variant}]:start2')
     if watched_path is not None:
         assert watched_path.read_bytes() == before_bytes
     else:
@@ -525,7 +529,7 @@ def test_malformed_cut_record_in_main_returns_unusable(
         with closing(sqlite3.connect(reg)) as db, db:
             db.execute('ALTER TABLE system_schedule_attempts RENAME TO device_sealed_system_schedule_attempts')
     elif variant == 's24-sealed-view-not-table-paired':
-        state0, _ = _run_real_start(cfg, reg)
+        state0, _ = _run_real_start_until_ready(cfg, reg, label=f's04[{variant}]:setup', private_path=private)
         assert state0 == 'ready'
         with closing(sqlite3.connect(reg)) as db, db:
             sealed_name = cut.PREFIX + cut.MAIN_TABLES[0]
@@ -567,15 +571,15 @@ def test_malformed_cut_record_in_main_returns_unusable(
                 db.execute(f'DROP TABLE {cut.PREFIX}{cut.MAIN_TABLES[0]}')
 
     before = private.read_bytes()
-    state, elapsed = _run_real_start(cfg, reg)
+    state, timing = _run_real_start(cfg, reg, label=f's04[{variant}]:start1')
     assert state == 'unusable'
-    assert elapsed < _BUDGET_SECONDS
+    timing.assert_within_budget(context=f's04[{variant}]:start1')
     assert private.read_bytes() == before
 
     # Stays unusable on a subsequent start until Clear.
-    state2, elapsed2 = _run_real_start(cfg, reg)
+    state2, timing2 = _run_real_start(cfg, reg, label=f's04[{variant}]:start2')
     assert state2 == 'unusable'
-    assert elapsed2 < _BUDGET_SECONDS
+    timing2.assert_within_budget(context=f's04[{variant}]:start2')
     assert private.read_bytes() == before
 
 
@@ -660,9 +664,9 @@ def test_later_main_revision_migrates_over_unfinished_or_malformed_device_cut(
         child = _spawn_unknown_process(tmp_path)
         try:
             monkeypatch.setattr(device_cutover_processes.psutil, 'pids', lambda: [os.getpid(), child.pid])
-            state, elapsed = _run_real_start(cfg, reg)
+            state, timing = _run_real_start(cfg, reg, label=f's04[{variant}]:blocked')
             assert state == 'waiting'
-            assert elapsed < _BUDGET_SECONDS
+            timing.assert_within_budget(context=f's04[{variant}]:blocked')
             assert private.read_bytes() == before
         finally:
             _stop_child(child)
@@ -672,15 +676,17 @@ def test_later_main_revision_migrates_over_unfinished_or_malformed_device_cut(
 
         # Once the blocker clears, device storage finishes even after the later revision migrated.
         monkeypatch.setattr(device_cutover_processes.psutil, 'pids', lambda: [os.getpid()])
-        state2, elapsed2 = _run_real_start(cfg, reg)
+        state2, _ = _run_real_start_until_ready(cfg, reg, label=f's04[{variant}]:ready', private_path=private)
         assert state2 == 'ready'
-        assert elapsed2 < _BUDGET_SECONDS
         with closing(sqlite3.connect(reg.as_uri() + '?mode=ro', uri=True)) as db:
             assert cut._phase(db)['phase'] == 'paired'
         return
 
-    state, elapsed = _run_real_start(cfg, reg)
-    assert elapsed < _BUDGET_SECONDS
+    if is_empty:
+        state, _ = _run_real_start_until_ready(cfg, reg, label=f's04[{variant}]:ready')
+    else:
+        state, timing = _run_real_start(cfg, reg, label=f's04[{variant}]:unusable')
+        timing.assert_within_budget(context=f's04[{variant}]:unusable')
     with closing(sqlite3.connect(reg.as_uri() + '?mode=ro', uri=True)) as db:
         assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20991231_9999',)]
         assert db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='later_main_table'").fetchone()

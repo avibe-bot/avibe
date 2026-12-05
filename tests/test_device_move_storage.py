@@ -4,7 +4,6 @@ import json
 import os
 import shutil
 import sqlite3
-import time
 from types import SimpleNamespace
 
 import pytest
@@ -16,6 +15,7 @@ from storage import device_cutover as cut, device_move_space as floor, migration
 from storage.importer import ensure_sqlite_state
 from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
 from tests.fixtures.device_fresh_paired import started_pair
+from tests.fixtures.device_test_helpers import measure_device_boundary
 from tests.fixtures.guarded_device_home import released_device_data  # noqa: F401
 from vibe import device_cutover_handoff as handoff, runtime
 from vibe.device_storage_state import UNUSABLE_KEY
@@ -197,12 +197,11 @@ def test_below_floor_at_real_start(tmp_path, monkeypatch, released_device_data, 
             ]),
         )
         try:
-            started = time.monotonic()
-            with service._shipping_preparation() as prepare:
-                prepare(V2Config.default())
-            elapsed = time.monotonic() - started
+            with measure_device_boundary(label=f'move_storage[phone={with_phone}]') as timing:
+                with service._shipping_preparation() as prepare:
+                    prepare(V2Config.default())
             runtime.mark_service_instance_started()
-            assert elapsed < 10.0
+            timing.assert_within_budget(context=f'move_storage[phone={with_phone}]')
             assert runtime.service_instance_started(os.getpid())
             assert marker.read_text(encoding='utf-8') == 'checked'
             assert prepare.device_storage.state == 'waiting'

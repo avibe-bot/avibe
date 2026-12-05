@@ -262,11 +262,13 @@ def test_service_shares_one_schedule_refresh_and_rechecks_age_under_transaction(
 
     monkeypatch.setattr(Future, 'result', waiting)
     monkeypatch.setattr(permissions, 'get_current_permissions', lookup)
+    from tests.fixtures.device_test_helpers import ASYNC_WAIT_TIMEOUT_SECONDS
+
     with ThreadPoolExecutor(2) as pool:
         first = pool.submit(mobile_read_proof.prepare_schedule_proof)
-        assert started.wait(5)
+        assert started.wait(ASYNC_WAIT_TIMEOUT_SECONDS)
         second = pool.submit(mobile_read_proof.prepare_schedule_proof)
-        assert first.result(5) is success and second.result(5) is success
+        assert first.result(ASYNC_WAIT_TIMEOUT_SECONDS) is success and second.result(ASYNC_WAIT_TIMEOUT_SECONDS) is success
     assert len(calls) == 1
     if success:
         with config_file_lock(), get_cached_sqlite_engine().begin() as reg:

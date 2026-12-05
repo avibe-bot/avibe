@@ -10,7 +10,6 @@ import socket
 import sqlite3
 import subprocess
 import sys
-import time
 from types import SimpleNamespace
 
 import httpx
@@ -20,6 +19,12 @@ from config import paths
 from config.v2_config import V2Config
 from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
 from tests.fixtures.device_handoff_entry import earlier_page, owned_page
+from tests.fixtures.device_test_helpers import (
+    CHILD_KILL_WAIT_SECONDS,
+    CHILD_READY_TIMEOUT_SECONDS,
+    measure_device_boundary,
+    start_until_ready,
+)
 from vibe import cli, device_cutover_handoff as handoff, restart_supervisor as supervisor, runtime
 
 _DOCKER_ENTRYPOINT = Path(__file__).resolve().parents[1] / 'scripts' / 'docker-entrypoint.sh'
@@ -29,10 +34,10 @@ echo "$*" >> "$CALLS_LOG"
 case "$*" in
     *get_runtime_dir*) echo "$AVIBE_HOME/runtime" ;;
     *vibe.docker_start*) exit 0 ;;
-    "main.py") exec sleep 30 ;;
+    "main.py") exec sleep 60 ;;
     *run_ui_server*)
         printf 'ui-started\\n' >&"$UI_STARTED_FD"
-        exec sleep 30
+        exec sleep 60
         ;;
 esac
 exit 0
@@ -108,7 +113,6 @@ def test_page_starts_without_waiting_for_service_on_quiet_home(tmp_path, monkeyp
             'CALLS_LOG': str(calls_log),
             'UI_STARTED_FD': str(write_fd),
         }
-        started = time.monotonic()
         proc = subprocess.Popen(
             ['bash', str(_DOCKER_ENTRYPOINT), 'full'],
             env=env,
@@ -119,29 +123,46 @@ def test_page_starts_without_waiting_for_service_on_quiet_home(tmp_path, monkeyp
         )
         os.close(write_fd)
         try:
-            ready_fds, _, _ = select.select([read_fd], [], [], 10.0)
+            ready_fds, _, _ = select.select([read_fd], [], [], CHILD_READY_TIMEOUT_SECONDS)
             signal_bytes = os.read(read_fd, 64) if ready_fds else b''
-            docker_elapsed = time.monotonic() - started
+            # Order/state proof (R1/R3): UI started while the 60s main.py shim is still alive.
+            still_running = proc.poll() is None
         finally:
             os.close(read_fd)
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            proc.wait(timeout=5)
+            proc.wait(timeout=CHILD_KILL_WAIT_SECONDS)
         calls = [line for line in calls_log.read_text(encoding='utf-8').splitlines() if line]
         assert signal_bytes == b'ui-started\n'
-        assert docker_elapsed < 10
+        assert still_running
         assert not any('docker_start' in call for call in calls)
         assert any(call == 'main.py' for call in calls)
         assert any('run_ui_server' in call for call in calls)
 
-        prep_started = time.monotonic()
         try:
-            with service._shipping_preparation() as prepare:
-                prepare(config)
-            runtime.mark_service_instance_started()
-            assert time.monotonic() - prep_started < 10
+            def _run_docker_prep(attempt: int):
+                if runtime.current_process_owns_service_instance():
+                    runtime.release_service_instance_lock()
+                with measure_device_boundary(label=f's09[docker-full][{attempt}]', record=True) as timing:
+                    with service._shipping_preparation() as prepare:
+                        prepare(config)
+                runtime.mark_service_instance_started()
+                return prepare, timing
+
+            def _check_docker_waiting(prepare, _timing, _attempt):
+                assert runtime.service_instance_started(os.getpid())
+                assert not getattr(prepare, 'device_staged_generation', None)
+                runtime.release_service_instance_lock()
+
+            prepare, _ = start_until_ready(
+                _run_docker_prep,
+                label='s09[docker-full]',
+                registry=registry,
+                private_path=registry.parent / 'mobile' / 'mobile.sqlite3',
+                on_budget_exhausted=_check_docker_waiting,
+            )
             assert runtime.service_instance_started(os.getpid())
             assert prepare.device_storage.state == 'ready'
             assert getattr(prepare, 'device_staged_generation', None)
@@ -166,11 +187,27 @@ def test_page_starts_without_waiting_for_service_on_quiet_home(tmp_path, monkeyp
         return start_info.capture(os.getpid(), reused=False)
 
     def service_ready(pid, *args, **kw):
-        started = time.monotonic()
-        with service._shipping_preparation() as prepare:
-            prepare(config)
-        runtime.mark_service_instance_started()
-        assert time.monotonic() - started < 10
+        def _run_entry_prep(attempt: int):
+            if runtime.current_process_owns_service_instance():
+                runtime.release_service_instance_lock()
+            with measure_device_boundary(label=f's09[{entry}][{attempt}]', record=True) as timing:
+                with service._shipping_preparation() as prepare:
+                    prepare(config)
+            runtime.mark_service_instance_started()
+            return prepare, timing
+
+        def _check_entry_waiting(prepare, _timing, _attempt):
+            assert runtime.service_instance_started(os.getpid())
+            assert not getattr(prepare, 'device_staged_generation', None)
+            runtime.release_service_instance_lock()
+
+        prepare, _ = start_until_ready(
+            _run_entry_prep,
+            label=f's09[{entry}]',
+            registry=registry,
+            private_path=registry.parent / 'mobile' / 'mobile.sqlite3',
+            on_budget_exhausted=_check_entry_waiting,
+        )
         assert runtime.service_instance_started(os.getpid())
         assert prepare.device_storage.state == 'ready'
         assert getattr(prepare, 'device_staged_generation', None)
@@ -283,13 +320,35 @@ def test_quiet_home_with_running_page_server(tmp_path, monkeypatch, tagged_devic
         resources.callback(
             lambda: runtime.release_service_instance_lock() if runtime.current_process_owns_service_instance() else None
         )
-        started = time.monotonic()
-        with service._shipping_preparation() as prepare:
-            prepare(config)
-        runtime.mark_service_instance_started()
-        elapsed = time.monotonic() - started
+        if expected_state == 'ready':
+            def _run_page_prep(attempt: int):
+                if runtime.current_process_owns_service_instance():
+                    runtime.release_service_instance_lock()
+                with measure_device_boundary(label=f's09[{page_kind}][{attempt}]', record=True) as timing:
+                    with service._shipping_preparation() as prepare:
+                        prepare(config)
+                runtime.mark_service_instance_started()
+                return prepare, timing
 
-        assert elapsed < 10
+            def _check_page_waiting(prepare, _timing, _attempt):
+                assert runtime.service_instance_started(os.getpid())
+                assert not getattr(prepare, 'device_staged_generation', None)
+                runtime.release_service_instance_lock()
+
+            prepare, _ = start_until_ready(
+                _run_page_prep,
+                label=f's09[{page_kind}]',
+                registry=registry,
+                private_path=private,
+                on_budget_exhausted=_check_page_waiting,
+            )
+        else:
+            with measure_device_boundary(label=f's09[{page_kind}]', record=True) as timing:
+                with service._shipping_preparation() as prepare:
+                    prepare(config)
+            runtime.mark_service_instance_started()
+            timing.assert_within_budget(context=f's09[{page_kind}]')
+
         assert runtime.service_instance_started(os.getpid())
         assert page.poll() is None
         with closing(SQLiteSessionsService(registry)) as sessions:

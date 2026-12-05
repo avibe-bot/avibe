@@ -17,7 +17,11 @@ import time
 import httpx
 import psutil
 
+from tests.fixtures.control_files import complete, publish
+from tests.fixtures.device_test_helpers import reap_child, reap_psutil_process
 from tests.test_device_health_release_compat import ROOT, RELEASES, phone_env, run_phone, source
+
+_PQ_POLL_TIMEOUT_SECONDS = 40.0
 
 
 def isolated(host):
@@ -31,7 +35,7 @@ def isolated(host):
         raise RuntimeError('requires only loopback, no host control socket')
 
 
-def until(fn, label, timeout=40):
+def until(fn, label, timeout=_PQ_POLL_TIMEOUT_SECONDS):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         result = fn()
@@ -43,11 +47,7 @@ def until(fn, label, timeout=40):
 
 def owned_child(stack, argv, **kw):
     child = subprocess.Popen(argv, **kw)
-    def reap():
-        if child.poll() is None:
-            child.kill()
-        child.wait(timeout=10)
-    stack.callback(reap)
+    stack.callback(reap_child, child)
     return child
 
 
@@ -66,21 +66,23 @@ def candidate(home, work, fault):
         # Discovery belongs to the preparing service, not the private worker.
         # Do not let its fail-closed handling hide a missed injection or let an
         # unrelated WAITING satisfy the proof that *this* generation blocked it.
-        expected_role, target = (work/'earlier-generation').read_text().split()
+        raw_target = complete(work/'earlier-generation')
+        assert raw_target is not None, 'earlier-generation control file incomplete'
+        expected_role, target = raw_target.split()
         census = handoff.processes.discover
         def after_census(**kw):
             try:
                 observed = census(**kw)
             except handoff.processes.CoverageUnknown as exc:
                 blocker = exc.blocker.fields() if exc.blocker else None
-                (work/'census-error').write_text(f'coverage unknown: {blocker}')
+                publish(work/'census-error', f'coverage unknown: {blocker}')
                 raise
             if any(g.role == expected_role and g.pid == int(target) for g in observed):
                 (work/'observed-earlier').touch()
                 if fault == 'die-before-proof':
                     os._exit(72)  # Worker asked; no private-move authorization was sent.
             else:
-                (work/'census-error').write_text(f'{expected_role} {target} absent from real census')
+                publish(work/'census-error', f'{expected_role} {target} absent from real census')
             return observed
         handoff.processes.discover = after_census
     if fault == 'die-after-main':
@@ -96,8 +98,8 @@ def candidate(home, work, fault):
         with service._shipping_preparation() as prepare:
             prepare(V2Config.load())
         if fault in ('die-before-proof', 'waiting') and not (work/'observed-earlier').exists():
-            evidence = work/'census-error'
-            raise AssertionError((fault, evidence.read_text() if evidence.exists() else 'census not reached',
+            evidence = complete(work/'census-error')
+            raise AssertionError((fault, evidence.strip() if evidence is not None else 'census not reached',
                                   prepare.device_storage.state))
         assert fault in ('ready', 'waiting'), f'fault did not terminate the candidate: {fault}'
         expected = fault
@@ -182,7 +184,7 @@ else:
     with socket.socket() as sock:
         assert sock.connect_ex(('127.0.0.1',port)) != 0
     assert phase_epoch() == ('4',stamp) and not list(private.parent.glob('baseline-*'))
-    (retry/'earlier-generation').write_text(f'service {old.pid}')
+    publish(retry/'earlier-generation', f'service {old.pid}')
     fresh = start_candidate(stack, retry, 'waiting')
     until((retry/'waiting').exists, 'ordinary service started while released execution remains')
     assert old.poll() is None and fresh.poll() is None and private_bytes(private) == unchanged
@@ -271,7 +273,7 @@ def run_case(home, tree, root, crash, host, *, before_proof=False):
                 unchanged = private_bytes(private)
                 first_try = root/'before-proof'
                 first_try.mkdir()
-                (first_try/'earlier-generation').write_text(f'ui {p.pid}')
+                publish(first_try/'earlier-generation', f'ui {p.pid}')
                 assert start_candidate(stack, first_try, 'die-before-proof').wait(timeout=40) == 72
                 assert (first_try/'observed-earlier').is_file()
                 assert p.poll() is None and request_ready(client)
@@ -292,7 +294,7 @@ def run_case(home, tree, root, crash, host, *, before_proof=False):
         assert q.environ().get('PYTHONPATH') == str(tree) and 'run_ui_server' in q.cmdline()[2]
         with httpx.Client(base_url=f'http://127.0.0.1:{second}', trust_env=False, timeout=3) as client:
             until(lambda: request_ready(client), 'released Q serving')
-        q.terminate()  # only the verified child execution of this test's P
+        reap_psutil_process(q, allow_zombie=True)  # only the verified child execution of this test's P; P is held alive so Q may remain zombie until P finishes
         until(lambda: not q.is_running() or q.status() == psutil.STATUS_ZOMBIE, 'exact Q exit')
         for endpoint in (first,second):
             with socket.socket() as sock:
@@ -310,7 +312,7 @@ def run_case(home, tree, root, crash, host, *, before_proof=False):
             _main_only_retry(stack, work, holder, tree, home, released, first, private, phase_epoch, start_candidate)
         else:
             unchanged = private_bytes(private)
-            (work/'earlier-generation').write_text(f'ui {p.pid}')
+            publish(work/'earlier-generation', f'ui {p.pid}')
             c = start_candidate(stack, work, 'waiting')
             until((work/'waiting').exists, 'ordinary service started with unrecorded P still alive')
             assert c.poll() is None and p.poll() is None

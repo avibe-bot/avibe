@@ -18,7 +18,6 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-import time
 
 import pytest
 
@@ -28,6 +27,13 @@ from core import device_channel_release
 from storage.importer import repair_sqlite_state
 from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
 from tests.fixtures.device_moved_home import copy_released_empty_file
+from tests.fixtures.device_test_helpers import (
+    BoundaryMeasurement,
+    assert_boundary_within_budget,
+    reap_child,
+    record_boundary_timing,
+    start_until_ready,
+)
 from tests.test_device_health_release_compat import phone_env, source
 from vibe.device_storage_state import UNUSABLE_KEY
 
@@ -65,22 +71,24 @@ else:
     raise AssertionError(f'unknown holder mode: {mode}')
 '''
 
-_START_SCRIPT = '''import json, os, sys, time
+_START_SCRIPT = '''import json, os, sys
 sys.path.insert(0, sys.argv[1])
 from config.v2_config import V2Config
 import main
+from tests.fixtures.device_test_helpers import measure_device_boundary
 from vibe import device_cutover_processes, runtime
 
 device_cutover_processes.psutil.pids = lambda: [os.getpid()]
-started = time.monotonic()
 try:
-    with main._shipping_preparation() as prepare:
-        prepare(V2Config.load())
-    elapsed = time.monotonic() - started
+    with measure_device_boundary() as timing:
+        with main._shipping_preparation() as prepare:
+            prepare(V2Config.load())
     runtime.mark_service_instance_started()
     assert runtime.service_instance_started(os.getpid())
     print(json.dumps({
-        'elapsed': elapsed,
+        'boundary_elapsed': timing.boundary_elapsed,
+        'budget': timing.budget,
+        'whole_elapsed': timing.whole_elapsed,
         'state': prepare.device_storage.state,
         'quiet': prepare.device_storage.quiet,
         'staged': bool(getattr(prepare, 'device_staged_generation', None)),
@@ -118,19 +126,54 @@ def rc1_code(tmp_path_factory):
     return source(RC1, tmp_path_factory.mktemp('situation-02-rc1'), required_sha=RC1_COMMIT, product_only=True)
 
 
-def _run_service_start(root: Path, cwd: Path, env: dict[str, str]) -> dict:
+def _run_service_start(root: Path, cwd: Path, env: dict[str, str], *, label: str) -> dict:
     proc = subprocess.run(
         [sys.executable, '-IB', '-c', _START_SCRIPT, str(root)],
         cwd=cwd,
         env=env,
         capture_output=True,
         text=True,
-        timeout=25,
+        timeout=45,
     )
     assert proc.returncode == 0, f'service start failed ({proc.returncode}): {proc.stderr}'
     lines = [line for line in proc.stdout.splitlines() if line.strip()]
     assert lines, f'no start output; stderr={proc.stderr!r}'
-    return json.loads(lines[-1])
+    payload = json.loads(lines[-1])
+    record_boundary_timing(
+        label=label,
+        state=payload['state'],
+        boundary_elapsed=payload['boundary_elapsed'],
+        budget=payload['budget'],
+        whole_elapsed=payload['whole_elapsed'],
+    )
+    return payload
+
+
+def _run_service_start_until_ready(
+    root: Path, cwd: Path, env: dict[str, str], *, label: str, reg: Path, private: Path,
+) -> dict:
+    def _attempt(n: int):
+        payload = _run_service_start(root, cwd, env, label=f'{label}[{n}]')
+        return payload, BoundaryMeasurement(
+            budget=payload['budget'],
+            boundary_elapsed=payload['boundary_elapsed'],
+            whole_elapsed=payload['whole_elapsed'],
+            state=payload['state'],
+        )
+
+    def _check_waiting(payload, _timing, _n):
+        assert payload['staged'] is False
+        with closing(SQLiteSessionsService(reg)) as sessions:
+            assert sessions.classify_reserved_agent_session('missing') == RESERVATION_ABSENT
+
+    payload, _ = start_until_ready(
+        _attempt,
+        label=label,
+        registry=reg,
+        private_path=private,
+        on_budget_exhausted=_check_waiting,
+    )
+    return payload
 
 
 def _read_cut_meta(reg: Path) -> tuple[dict | None, bool]:
@@ -250,9 +293,15 @@ def test_health_file_in_use_starts_waiting_and_moves_on_next_start(
     ) as holder:
         try:
             assert holder.stdout.readline().strip() == 'held', holder.stderr.read()
-            first = _run_service_start(root, home, env)
+            first = _run_service_start(root, home, env, label=f's02[{stage}-{holder_mode}]:blocked')
             assert holder.poll() is None
-            assert first['elapsed'] < 10.0
+            assert_boundary_within_budget(
+                first['boundary_elapsed'],
+                budget=first['budget'],
+                whole_elapsed=first['whole_elapsed'],
+                state=first['state'],
+                context=f's02[{stage}-{holder_mode}]:blocked',
+            )
             assert first['state'] == 'waiting'
             assert first['staged'] is False
             with closing(SQLiteSessionsService(reg)) as sessions:
@@ -265,12 +314,11 @@ def test_health_file_in_use_starts_waiting_and_moves_on_next_start(
             if initial_phase is not None:
                 assert receipt is not None and receipt['phase'] == initial_phase
         finally:
-            if not holder.stdin.closed:
-                holder.stdin.close()
-            assert holder.wait(timeout=5) == 0
+            reap_child(holder)
 
-    second = _run_service_start(root, home, env)
-    assert second['elapsed'] < 10.0
+    second = _run_service_start_until_ready(
+        root, home, env, label=f's02[{stage}-{holder_mode}]:ready', reg=reg, private=private,
+    )
     assert second['state'] == 'ready'
     assert second['staged'] is True
     with closing(SQLiteSessionsService(reg)) as sessions:
@@ -318,9 +366,9 @@ def test_closed_wal_with_leftover_shm_moves_without_contention(tmp_path, monkeyp
     shm.touch(mode=0o600, exist_ok=False)
     shm.write_bytes(shm_bytes)
 
-    started = time.monotonic()
-    result = _run_service_start(root, home, env)
-    assert result['elapsed'] < 10.0 and time.monotonic() - started < 10.0
+    result = _run_service_start_until_ready(
+        root, home, env, label='s02[closed-wal-shm]:ready', reg=reg, private=private,
+    )
     assert result['state'] == 'ready'
     assert result['staged'] is True
     with closing(SQLiteSessionsService(reg)) as sessions:

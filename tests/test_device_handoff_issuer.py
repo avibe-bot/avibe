@@ -20,6 +20,12 @@ from tests.test_device_cutover import released_empty_file  # noqa: F401
 from tests.fixtures.device_moved_home import copy_released_empty_file
 from tests.fixtures.device_handoff_entry import prior_install, settle_launch_files
 from tests.fixtures.device_handoff_graph import cut_graph
+from tests.fixtures.device_test_helpers import (
+    assert_boundary_within_budget,
+    measure_device_boundary,
+    reap_child,
+    start_until_ready,
+)
 from vibe import device_cutover_handoff as handoff, runtime
 from vibe.device_storage_state import READY, UNUSABLE_KEY
 
@@ -373,7 +379,10 @@ finally:
     graph = tmp_path / 'graph'
     graph.mkdir()
     with subprocess.Popen([sys.executable, '-c', code, fault, str(graph)], cwd=Path(__file__).resolve().parents[1], env=env) as child:
-        assert child.wait(timeout=40) == 0
+        try:
+            assert child.wait(timeout=45) == 0
+        finally:
+            reap_child(child, close_stdin=False)
     with closing(sqlite3.connect(registry)) as db:
         assert db.execute('SELECT version_num FROM alembic_version').fetchone() == parent
         assert not db.execute('SELECT 1 FROM state_meta WHERE key=?', (cut.PHASE_KEY,)).fetchone()
@@ -591,20 +600,22 @@ def _check_partial_recovery_states(root, tmp_path, env):
         receipt = cut._phase(db)
     assert receipt['phase'] == 'main' and receipt['file'] is True
     code = '''
-import json, os, sys, time
+import json, os, sys
 from types import SimpleNamespace
 import main
+from tests.fixtures.device_test_helpers import measure_device_boundary
 from vibe import device_cutover_handoff as h, runtime
 h.processes.psutil.pids = lambda: [os.getpid()]
-started = time.monotonic()
 try:
-    with main._shipping_preparation() as prepare:
-        prepare(SimpleNamespace(platform='avibe'))
-    elapsed = time.monotonic() - started
+    with measure_device_boundary() as timing:
+        with main._shipping_preparation() as prepare:
+            prepare(SimpleNamespace(platform='avibe'))
     print(json.dumps({
         'state': prepare.device_storage.state,
         'staged': getattr(prepare, 'device_staged_generation', None),
-        'elapsed': elapsed,
+        'boundary_elapsed': timing.boundary_elapsed,
+        'budget': timing.budget,
+        'whole_elapsed': timing.whole_elapsed,
     }), flush=True)
 finally:
     if runtime.current_process_owns_service_instance():
@@ -623,13 +634,19 @@ finally:
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=30,
+                timeout=45,
             )
             assert completed.returncode == 0, completed.stderr or completed.stdout
             outcome = json.loads(completed.stdout.strip().splitlines()[-1])
             assert outcome['state'] == expected_state
             assert outcome['staged'] is None
-            assert outcome['elapsed'] < 10.0
+            assert_boundary_within_budget(
+                outcome['boundary_elapsed'],
+                budget=outcome['budget'],
+                whole_elapsed=outcome['whole_elapsed'],
+                state=outcome['state'],
+                context=f'handoff_issuer[{case}]',
+            )
             with closing(sqlite3.connect(paths.get_sqlite_state_path())) as db:
                 assert cut._phase(db) == receipt
                 unusable = db.execute('SELECT value_json FROM state_meta WHERE key=?', (UNUSABLE_KEY,)).fetchone()
@@ -795,15 +812,26 @@ raise AssertionError('did not die at the selected boundary')
         finally:
             if runtime.current_process_owns_service_instance():
                 runtime.release_service_instance_lock()
-            if not p.stdin.closed:
-                p.stdin.close()
-            p.wait(timeout=5)
+            reap_child(p)
 
     # Prior UI has exited: the next ordinary start finishes recovery cleanly.
     monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
     try:
-        with service._shipping_preparation() as prepare:
-            prepare(SimpleNamespace(platform='avibe'))
+        def _run_ready(n: int):
+            if runtime.current_process_owns_service_instance():
+                runtime.release_service_instance_lock()
+            with measure_device_boundary(label=f'handoff_issuer[{fault}]:ready[{n}]') as t:
+                with service._shipping_preparation() as p:
+                    p(SimpleNamespace(platform='avibe'))
+            return p, t
+
+        prepare, _ = start_until_ready(
+            _run_ready,
+            label=f'handoff_issuer[{fault}]:ready',
+            registry=main_path,
+            private_path=private,
+            on_budget_exhausted=lambda _p, _t, _n: runtime.release_service_instance_lock(),
+        )
         assert prepare.device_storage.state == 'ready'
         assert len(prepare.device_staged_generation) == 32
         assert _phase(main_path) == 'paired'

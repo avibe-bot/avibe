@@ -7,7 +7,6 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
-import time
 
 import pytest
 
@@ -16,6 +15,7 @@ from config.v2_config import V2Config
 from core import device_channel_release
 from storage.importer import repair_sqlite_state
 from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
+from tests.fixtures.device_test_helpers import measure_device_boundary
 from vibe import device_cutover_processes, runtime
 
 pytestmark = pytest.mark.no_sqlite_template
@@ -146,13 +146,12 @@ def test_missing_or_empty_main_with_health_store_starts_and_leaves_health_unusab
         raise AssertionError(f'unhandled variant: {variant}')
 
     try:
-        started = time.monotonic()
-        with main._shipping_preparation() as prepare:
-            prepare(cfg)
-        elapsed = time.monotonic() - started
+        with measure_device_boundary(label=f's06[{variant}]', record=True) as timing:
+            with main._shipping_preparation() as prepare:
+                prepare(cfg)
         runtime.mark_service_instance_started()
 
-        assert elapsed < 10.0
+        timing.assert_within_budget(context=f's06[{variant}]')
         assert runtime.service_instance_started(os.getpid())
         assert prepare.device_storage.state == 'unusable'
         assert not getattr(prepare, 'device_staged_generation', None)
@@ -205,13 +204,12 @@ def test_hot_journal_main_with_health_store_and_incomplete_coverage_recovers_and
     monkeypatch.setattr(device_cutover_processes, 'discover', unavailable)
 
     try:
-        started = time.monotonic()
-        with main._shipping_preparation() as prepare:
-            prepare(cfg)
-        elapsed = time.monotonic() - started
+        with measure_device_boundary(label='s06[hot-journal-waiting]', record=True) as timing:
+            with main._shipping_preparation() as prepare:
+                prepare(cfg)
         runtime.mark_service_instance_started()
 
-        assert elapsed < 10.0
+        timing.assert_within_budget(context='s06[hot-journal-waiting]')
         assert runtime.service_instance_started(os.getpid())
         assert prepare.device_storage.state == 'waiting'
         assert not getattr(prepare, 'device_staged_generation', None)

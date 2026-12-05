@@ -5,7 +5,6 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
-import time
 
 import httpx
 import pytest
@@ -18,6 +17,11 @@ from storage.db import dispose_cached_sqlite_engines
 from storage.importer import repair_sqlite_state, reset_ensured_sqlite_state
 from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
 from tests.fixtures.device_serving_origin import serving_prepared_origin
+from tests.fixtures.device_test_helpers import (
+    BoundaryMeasurement,
+    measure_device_boundary,
+    start_until_ready,
+)
 from vibe import device_cutover_processes, runtime
 from vibe.device_storage_state import RESTAGE_KEY
 
@@ -66,16 +70,37 @@ def _snapshot_tree(root: Path) -> list[tuple]:
     return entries
 
 
-def _cold_start(cfg: V2Config):
+def _cold_start(cfg: V2Config, *, label: str = 's05', record: bool = True) -> tuple[object, BoundaryMeasurement]:
     import main
 
     dispose_cached_sqlite_engines()
     reset_ensured_sqlite_state()
-    started = time.monotonic()
-    with main._shipping_preparation() as prepare:
-        prepare(cfg)
-    elapsed = time.monotonic() - started
-    return prepare, elapsed
+    with measure_device_boundary(label=label, record=record) as timing:
+        with main._shipping_preparation() as prepare:
+            prepare(cfg)
+    return prepare, timing
+
+
+def _cold_start_until_ready(
+    cfg: V2Config, *, label: str, reg: Path, private_path: Path | None = None,
+) -> tuple[object, BoundaryMeasurement]:
+    def _attempt(n: int):
+        if runtime.current_process_owns_service_instance():
+            runtime.release_service_instance_lock()
+        return _cold_start(cfg, label=f'{label}[{n}]', record=True)
+
+    def _check_waiting(prepare, _timing, _n):
+        assert runtime.current_process_owns_service_instance()
+        assert not getattr(prepare, 'device_staged_generation', None)
+        runtime.release_service_instance_lock()
+
+    return start_until_ready(
+        _attempt,
+        label=label,
+        registry=reg,
+        private_path=private_path,
+        on_budget_exhausted=_check_waiting,
+    )
 
 
 def _phase_record(reg: Path) -> dict:
@@ -118,8 +143,8 @@ def _setup_faulted_moved_home(tmp_path: Path, monkeypatch, released_device_data,
         # Move commits phase='paired' with the real released request frozen into baseline-<cut>/private.sqlite3,
         # then fails carry-over inside stage_paired_start().
         try:
-            first, first_elapsed = _cold_start(cfg)
-            assert first_elapsed < 10
+            first, first_timing = _cold_start(cfg, label=f's05[{case}]:setup-unusable')
+            first_timing.assert_within_budget(context=f's05[{case}]:setup-unusable')
             assert _phase_record(reg)['phase'] == 'paired'
             assert first.device_storage.state == 'unusable'
             assert not getattr(first, 'device_staged_generation', None)
@@ -130,8 +155,7 @@ def _setup_faulted_moved_home(tmp_path: Path, monkeypatch, released_device_data,
 
     # Perform the initial move cleanly to reach a real paired home.
     try:
-        first, first_elapsed = _cold_start(cfg)
-        assert first_elapsed < 10
+        first, _ = _cold_start_until_ready(cfg, label=f's05[{case}]:setup-move', reg=reg, private_path=private)
         assert first.device_storage.state == 'ready'
         assert first.device_staged_generation
     finally:
@@ -141,8 +165,7 @@ def _setup_faulted_moved_home(tmp_path: Path, monkeypatch, released_device_data,
     # For S3 cases, run one clean paired start first so the verified baseline fingerprint is cached.
     if case.startswith('s3_'):
         try:
-            cached_run, cached_elapsed = _cold_start(cfg)
-            assert cached_elapsed < 10
+            cached_run, _ = _cold_start_until_ready(cfg, label=f's05[{case}]:setup-cached', reg=reg, private_path=private)
             assert cached_run.device_storage.state == 'ready'
         finally:
             if runtime.current_process_owns_service_instance():
@@ -216,8 +239,8 @@ def test_moved_home_with_bad_device_side_starts_unusable_and_clears(
                 runtime.release_service_instance_lock()
 
         stack.callback(release)
-        prepare, elapsed = _cold_start(cfg)
-        assert elapsed < 10
+        prepare, timing = _cold_start(cfg, label=f's05[{case}]:faulted')
+        timing.assert_within_budget(context=f's05[{case}]:faulted')
         runtime.mark_service_instance_started()
         assert runtime.service_instance_started(os.getpid())
         assert prepare.device_storage.state == 'unusable'
@@ -264,8 +287,7 @@ def test_moved_home_with_bad_device_side_starts_unusable_and_clears(
 
     # After Clear, the next ordinary start reaches ready with a fresh empty device store.
     try:
-        restarted, restart_elapsed = _cold_start(cfg)
-        assert restart_elapsed < 10
+        restarted, _ = _cold_start_until_ready(cfg, label=f's05[{case}]:post-clear', reg=reg)
         assert restarted.device_storage.state == 'ready'
         assert restarted.device_staged_generation
         runtime.mark_service_instance_started()

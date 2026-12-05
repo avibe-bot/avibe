@@ -383,7 +383,9 @@ def test_disconnect_notifies_worker_before_it_can_lease(started_flow, monkeypatc
         while not disconnected.is_set():
             await asyncio.sleep(.001)
         with pytest.raises(MobileError, match='poll_detached'):
-            await asyncio.wait_for(task, 2)
+            from tests.fixtures.device_test_helpers import ASYNC_WAIT_TIMEOUT_SECONDS
+
+            await asyncio.wait_for(task, ASYNC_WAIT_TIMEOUT_SECONDS)
     asyncio.run(run())
     with paired_store().transaction(read_only=True) as db:
         assert db.execute('SELECT lease_token FROM channel_requests').fetchone()[0] is None

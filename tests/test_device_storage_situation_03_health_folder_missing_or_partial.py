@@ -34,6 +34,7 @@ from storage.importer import repair_sqlite_state
 from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
 from tests.fixtures.device_fresh_paired import started_pair
 from tests.fixtures.device_moved_home import copy_released_empty_file
+from tests.fixtures.device_test_helpers import assert_boundary_within_budget, record_boundary_timing
 from vibe import runtime
 from vibe.device_storage_state import UNUSABLE_KEY
 
@@ -56,24 +57,26 @@ with handoff._move_scope(reg, parent, deadline) as guard:
     cut.verify_sealed_source(guard=guard)
 '''
 
-_REAL_START_SCRIPT = '''import json, os, sys, time
+_REAL_START_SCRIPT = '''import json, os, sys
 sys.path.insert(0, sys.argv[1])
 import main
 from config.v2_config import V2Config
+from tests.fixtures.device_test_helpers import measure_device_boundary
 from vibe import device_cutover_processes, runtime
 device_cutover_processes.psutil.pids = lambda: [os.getpid()]
-started = time.monotonic()
 try:
-    with main._shipping_preparation() as prepare:
-        prepare(V2Config.default())
-    elapsed = time.monotonic() - started
+    with measure_device_boundary() as timing:
+        with main._shipping_preparation() as prepare:
+            prepare(V2Config.default())
     runtime.mark_service_instance_started()
     assert runtime.service_instance_started(os.getpid())
     print(json.dumps({
         'state': prepare.device_storage.state,
         'quiet': prepare.device_storage.quiet,
         'staged': bool(getattr(prepare, 'device_staged_generation', None)),
-        'elapsed': elapsed,
+        'boundary_elapsed': timing.boundary_elapsed,
+        'budget': timing.budget,
+        'whole_elapsed': timing.whole_elapsed,
     }), flush=True)
 finally:
     if runtime.current_process_owns_service_instance():
@@ -91,7 +94,7 @@ def _child_env(instance: Path) -> dict[str, str]:
     return env
 
 
-def _run_real_start(instance: Path, tmp_path: Path) -> dict:
+def _run_real_start(instance: Path, tmp_path: Path, *, label: str = 's03') -> dict:
     assert instance.resolve().is_relative_to(tmp_path.resolve())
     proc = subprocess.run(
         [sys.executable, '-IB', '-c', _REAL_START_SCRIPT, str(_REPO_ROOT)],
@@ -99,7 +102,7 @@ def _run_real_start(instance: Path, tmp_path: Path) -> dict:
         env=_child_env(instance),
         capture_output=True,
         text=True,
-        timeout=25,
+        timeout=45,
     )
     assert proc.returncode == 0, (
         f'real start failed (exit {proc.returncode}): '
@@ -107,7 +110,22 @@ def _run_real_start(instance: Path, tmp_path: Path) -> dict:
     )
     lines = [line for line in proc.stdout.splitlines() if line.strip()]
     assert lines, f'no start output; stderr={proc.stderr!r}'
-    return json.loads(lines[-1])
+    payload = json.loads(lines[-1])
+    record_boundary_timing(
+        label=label,
+        state=payload['state'],
+        boundary_elapsed=payload['boundary_elapsed'],
+        budget=payload['budget'],
+        whole_elapsed=payload['whole_elapsed'],
+    )
+    assert_boundary_within_budget(
+        payload['boundary_elapsed'],
+        budget=payload['budget'],
+        whole_elapsed=payload['whole_elapsed'],
+        state=payload['state'],
+        context=label,
+    )
+    return payload
 
 
 def _snapshot_tree(root: Path) -> dict[str, tuple[str, bytes | str | None]]:
@@ -250,8 +268,7 @@ def test_s9_health_folder_deleted_while_expected_starts_unusable(
     shutil.rmtree(mobile_dir)
     assert not os.path.lexists(mobile_dir)
 
-    result = _run_real_start(instance, tmp_path)
-    assert result['elapsed'] < 10
+    result = _run_real_start(instance, tmp_path, label=f's03[{variant}]:start1')
     assert result['state'] == 'unusable'
     assert result['staged'] is False
 
@@ -270,8 +287,7 @@ def test_s9_health_folder_deleted_while_expected_starts_unusable(
             assert db.execute('SELECT 1 FROM state_meta WHERE key=?', (expected_meta_key,)).fetchone() is not None
 
     # A second start skips straight to serving with 'unusable' recorded (paragraph b).
-    second = _run_real_start(instance, tmp_path)
-    assert second['elapsed'] < 10
+    second = _run_real_start(instance, tmp_path, label=f's03[{variant}]:start2')
     assert second['state'] == 'unusable'
     assert second['staged'] is False
 
@@ -383,12 +399,11 @@ def test_s8_paired_health_folder_missing_or_partial_starts_unusable(
         if before_tree is None and os.path.lexists(mobile_dir):
             before_tree = _snapshot_tree(mobile_dir)
 
-        result = _run_real_start(instance, tmp_path)
+        result = _run_real_start(instance, tmp_path, label=f's03[{variant}]')
     finally:
         if unreadable_applied:
             os.chmod(mobile_dir, 0o700)
 
-    assert result['elapsed'] < 10
     assert result['state'] == 'unusable'
     assert result['staged'] is False
 

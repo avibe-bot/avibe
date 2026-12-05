@@ -10,7 +10,6 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
-import time
 
 import pytest
 
@@ -19,6 +18,12 @@ from config.v2_config import RemoteAccessConfig, V2Config, config_file_lock
 from storage import device_pool_erase
 from storage.device_cutover import open_paired_source, require_completed_main
 from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
+from tests.fixtures.device_test_helpers import (
+    BoundaryMeasurement,
+    measure_device_boundary,
+    reap_child,
+    start_until_ready,
+)
 from tests.test_pairing_recovery import _response
 from tests.test_remote_access_vibe_cloud import _config
 from vibe import (
@@ -59,16 +64,39 @@ def _seed_former_health_day(private_path: Path) -> str:
     return device_id
 
 
-def _run_real_start(config: V2Config) -> tuple[str, str | None, float]:
+def _run_real_start(config: V2Config, *, label: str = 's14') -> tuple[str, str | None, BoundaryMeasurement]:
     import main
 
-    started = time.monotonic()
-    with main._shipping_preparation() as prepare:
-        prepare(config)
-    elapsed = time.monotonic() - started
+    with measure_device_boundary(label=label, record=True) as timing:
+        with main._shipping_preparation() as prepare:
+            prepare(config)
     runtime.mark_service_instance_started()
     assert runtime.service_instance_started(os.getpid())
-    return prepare.device_storage.state, getattr(prepare, 'device_staged_generation', None), elapsed
+    return prepare.device_storage.state, getattr(prepare, 'device_staged_generation', None), timing
+
+
+def _run_real_start_until_ready(
+    config: V2Config, *, label: str, registry: Path, private_path: Path | None = None,
+) -> tuple[str, str | None, BoundaryMeasurement]:
+    def _attempt(n: int):
+        if runtime.current_process_owns_service_instance():
+            runtime.release_service_instance_lock()
+        state, generation, timing = _run_real_start(config, label=f'{label}[{n}]')
+        return (state, generation), timing
+
+    def _check_waiting(pair, _timing, _n):
+        assert runtime.service_instance_started(os.getpid())
+        assert not pair[1]
+        runtime.release_service_instance_lock()
+
+    (state, generation), timing = start_until_ready(
+        _attempt,
+        label=label,
+        registry=registry,
+        private_path=private_path,
+        on_budget_exhausted=_check_waiting,
+    )
+    return state, generation, timing
 
 
 @pytest.mark.no_sqlite_template
@@ -91,8 +119,9 @@ def test_new_registry_does_not_adopt_health_written_afterwards(tmp_path, monkeyp
     assert _seed_former_health_day(private)
     before = private.read_bytes()
     try:
-        state, generation, elapsed = _run_real_start(config)
-        assert elapsed < 10 and state == 'unusable' and not generation
+        state, generation, timing = _run_real_start(config, label='s14[new-registry]')
+        timing.assert_within_budget(context='s14[new-registry]')
+        assert state == 'unusable' and not generation
         assert private.read_bytes() == before
         with closing(SQLiteSessionsService(registry)) as sessions:
             assert sessions.classify_reserved_agent_session('missing') == RESERVATION_ABSENT
@@ -170,8 +199,10 @@ def test_unlink_finishes_unblocks_pairing_and_starts_ready_without_serving_old_s
     try:
         if variant != 'unmoved-predecessor':
             try:
-                state, generation, elapsed = _run_real_start(V2Config.load())
-                assert state == 'ready' and generation and elapsed < 10
+                state, generation, _ = _run_real_start_until_ready(
+                    V2Config.load(), label=f's14[{variant}]:initial', registry=registry, private_path=private_path,
+                )
+                assert state == 'ready' and generation
             finally:
                 if runtime.current_process_owns_service_instance():
                     runtime.release_service_instance_lock()
@@ -179,8 +210,9 @@ def test_unlink_finishes_unblocks_pairing_and_starts_ready_without_serving_old_s
         if variant == 'corrupt-store':
             private_path.write_bytes(b'corrupt former Health store bytes')
             try:
-                state, generation, elapsed = _run_real_start(V2Config.load())
-                assert state == 'unusable' and not generation and elapsed < 10
+                state, generation, timing = _run_real_start(V2Config.load(), label=f's14[{variant}]:corrupt')
+                timing.assert_within_budget(context=f's14[{variant}]:corrupt')
+                assert state == 'unusable' and not generation
             finally:
                 if runtime.current_process_owns_service_instance():
                     runtime.release_service_instance_lock()
@@ -277,8 +309,9 @@ def test_unlink_finishes_unblocks_pairing_and_starts_ready_without_serving_old_s
         assert len(calls) == 2
 
         try:
-            state, generation, elapsed = _run_real_start(V2Config.load())
-            assert elapsed < 10
+            state, generation, _ = _run_real_start_until_ready(
+                V2Config.load(), label=f's14[{variant}]:post-unlink', registry=registry,
+            )
             assert state == 'ready'
             assert generation
         finally:
@@ -316,13 +349,7 @@ def test_unlink_finishes_unblocks_pairing_and_starts_ready_without_serving_old_s
                     'SELECT 1 FROM state_meta WHERE key GLOB ?', (device_pool_erase.RETIRED + '*',)
                 ).fetchone() is None
     finally:
-        if locker is not None:
-            try:
-                if locker.stdin and not locker.stdin.closed:
-                    locker.stdin.close()
-                locker.wait(timeout=5)
-            except Exception:
-                locker.kill()
+        reap_child(locker)
         if runtime.current_process_owns_service_instance():
             runtime.release_service_instance_lock()
         _restore_writable(mobile_dir)

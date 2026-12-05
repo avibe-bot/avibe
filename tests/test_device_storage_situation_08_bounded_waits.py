@@ -15,7 +15,6 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
-import time
 
 import pytest
 
@@ -25,6 +24,11 @@ from core import device_channel_release
 from storage.importer import repair_sqlite_state
 from storage.lock import migration_lock_path_for
 from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
+from tests.fixtures.device_test_helpers import (
+    measure_device_boundary,
+    reap_child,
+    start_until_ready,
+)
 from vibe import device_cutover_handoff as handoff, runtime
 
 
@@ -62,16 +66,7 @@ with MigrationFileLock(Path(sys.argv[2]), timeout_seconds=0):
 
 
 def _stop_child(proc: subprocess.Popen[str]) -> None:
-    if proc.stdin is not None and not proc.stdin.closed:
-        proc.stdin.close()
-    if proc.poll() is None:
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
-    if proc.stdout is not None and not proc.stdout.closed:
-        proc.stdout.close()
+    reap_child(proc)
 
 
 def _spawn_contender(variant: str, *, root: Path, home: Path, reg: Path, tmp_path: Path) -> subprocess.Popen[str]:
@@ -172,7 +167,6 @@ def test_bounded_waits_for_prior_process_and_locks(
             assert discovered == {handoff.processes.Generation(contender.pid, birth, 'ui')}
 
         real_prepare_sqlite = main.prepare_sqlite_state
-        device_started: list[float] = []
 
         def observe_sqlite_done(config):
             report = real_prepare_sqlite(config)
@@ -180,18 +174,40 @@ def test_bounded_waits_for_prior_process_and_locks(
                 contender.stdin.write('lock\n')
                 contender.stdin.flush()
                 assert contender.stdout.readline().strip() == 'held'
-            device_started.append(time.monotonic())
             return report
 
         monkeypatch.setattr(main, 'prepare_sqlite_state', observe_sqlite_done)
 
-        with main._shipping_preparation() as prepare:
-            prepare(cfg)
-            device_elapsed = time.monotonic() - device_started[0]
+        if expected_state == 'ready':
+            def _run_ready_attempt(attempt: int):
+                if runtime.current_process_owns_service_instance():
+                    runtime.release_service_instance_lock()
+                with measure_device_boundary(label=f's08[{variant}][{attempt}]', record=True) as timing:
+                    with main._shipping_preparation() as prepare:
+                        prepare(cfg)
+                runtime.mark_service_instance_started()
+                return prepare, timing
+
+            def _check_waiting(prepare, _timing, _attempt):
+                assert runtime.service_instance_started(os.getpid())
+                assert not getattr(prepare, 'device_staged_generation', None)
+                runtime.release_service_instance_lock()
+
+            prepare, _ = start_until_ready(
+                _run_ready_attempt,
+                label=f's08[{variant}]',
+                registry=reg,
+                private_path=private,
+                on_budget_exhausted=_check_waiting,
+            )
+        else:
+            with measure_device_boundary(label=f's08[{variant}]', record=True) as timing:
+                with main._shipping_preparation() as prepare:
+                    prepare(cfg)
             runtime.mark_service_instance_started()
+            timing.assert_within_budget(context=f's08[{variant}]')
 
         assert runtime.service_instance_started(os.getpid())
-        assert device_elapsed < 10.0, f'{variant} spent {device_elapsed:.3f}s in device storage'
         assert prepare.device_storage.state == expected_state
         assert not prepare.device_storage.quiet
         assert contender.poll() is None
