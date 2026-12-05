@@ -1078,7 +1078,8 @@ def test_auto_update_backs_off_across_reload_and_pauses_only_this_release(monkey
 
     async def fake_perform_update(target_version, **kwargs):
         attempts.append(target_version)
-        return {"ok": False, "install_failure": "insufficient_free_space", "required_bytes": 1024, "available_bytes": 12, "path": "/volume"}
+        return {"ok": False, "install_failure": "insufficient_free_space", "required_bytes": 1024,
+                "available_bytes": 12, "path": "/volume", "cache_hint_eligible": True}
 
     monkeypatch.setattr(checker, "_perform_update", fake_perform_update)
     for delay in (7200, 14400):
@@ -1096,13 +1097,20 @@ def test_auto_update_backs_off_across_reload_and_pauses_only_this_release(monkey
     assert attempts == ["3.0.4"] * 3
     assert update_checker.UpdateState.load().package_status("3.0.3") == {
         "state": "paused", "count": 3, "reason": "insufficient_free_space", "target_version": "3.0.4",
-        "required_bytes": 1024, "available_bytes": 12, "next_attempt_at": None, "path": "/volume",
+        "required_bytes": 1024, "available_bytes": 12, "next_attempt_at": None, "path": "/volume", "cache_hint_eligible": True,
     }
     assert checker.state.package_status("3.0.4") == {"state": "ok"}
     # A channel change can offer a target below the paused one but above current.
     monkeypatch.setattr(update_checker, "_fetch_pypi_version_sync", lambda: {"has_update": True, "latest": next_offer, "current": "3.0.3"})
     asyncio.run(checker._do_check())
     assert attempts[-1] == next_offer and checker.state.package_failure.count == 1
+
+
+def test_legacy_low_space_failure_keeps_pause_without_cache_hint():
+    record = {"target_version": "2.0", "count": 3, "reason": "insufficient_free_space", "next_attempt_at": None}
+    for fields in ({}, {"cache_hint_eligible": "true"}):
+        status = update_checker.PackageFailure.parse({**record, **fields}).status()
+        assert status["state"] == "paused" and status["cache_hint_eligible"] is False
 
 
 def test_update_check_error_preserves_blocked_auto_update(monkeypatch, tmp_path, sqlite_schema_db_factory):

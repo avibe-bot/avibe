@@ -177,13 +177,14 @@ class PackageFailure:
     required_bytes: int | None = None
     available_bytes: int | None = None
     path: str | None = None
+    cache_hint_eligible: bool = False
 
     @classmethod
     def parse(cls, value: Any) -> Optional["PackageFailure"]:
         if not isinstance(value, dict):
             return None
         try:
-            item = cls(**value)
+            item = cls(**{**value, "cache_hint_eligible": value.get("cache_hint_eligible") is True})
         except TypeError:
             return None
         if (not isinstance(item.target_version, str) or not isinstance(item.reason, str)
@@ -584,7 +585,7 @@ class UpdateChecker:
                         next_at = int(time.time()) + (2 ** count) * 3600 if count < 3 else None
                         self.state.package_failure = PackageFailure(latest, count, reason, next_at,
                                                                     result.get("required_bytes"), result.get("available_bytes"),
-                                                                    result.get("path"))
+                                                                    result.get("path"), cache_hint_eligible=result.get("cache_hint_eligible") is True)
                         self.state.save()
                         logger.warning("Automatic update to %s failed (%d/3): %s; next automatic attempt: %s",
                                        latest, count, reason, next_at)

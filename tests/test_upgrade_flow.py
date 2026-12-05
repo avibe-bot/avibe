@@ -1207,25 +1207,52 @@ def test_doctor_resolves_hardlinked_atomic_generation(monkeypatch, tmp_path, too
     assert site_packages in cli._uv_tool_site_packages_for_vibe(launcher)
 
 
-def test_low_space_cli_advice_is_local_to_upgrade_and_status(monkeypatch, tmp_path, capsys):
+@pytest.mark.parametrize("method,split_cache,low_cache,eligible", [
+    ("pip", False, False, False), ("uv", False, False, True),
+    ("uv", True, False, False), ("uv", True, True, True),
+])
+def test_low_space_cli_advice_is_local_to_upgrade_and_status(monkeypatch, tmp_path, capsys, method, split_cache, low_cache, eligible):
     from core.update_checker import PackageFailure, UpdateState
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     monkeypatch.setattr(cli, "__version__", "1.0")
     monkeypatch.setattr(cli, "get_latest_version", lambda: {"latest": "2.0", "has_update": True, "error": None})
-    monkeypatch.setattr(vibe_upgrade, "build_upgrade_plan", lambda **_: UpgradePlan(["python", "-m", "pip"], {}, "pip"))
-    monkeypatch.setattr(vibe_upgrade, "disk_usage", lambda _: SimpleNamespace(free=1))
+    plan = UpgradePlan([method, "install"], {}, method)
+    monkeypatch.setattr(vibe_upgrade, "build_upgrade_plan", lambda **_: plan)
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    monkeypatch.setattr(vibe_upgrade, "_uv_cache_path", lambda *_: cache)
+    monkeypatch.setattr(vibe_upgrade.tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(vibe_upgrade.sys, "prefix", str(tmp_path))
+    if split_cache:
+        original_stat = Path.stat
+
+        def stat_on_test_devices(path, *args, **kwargs):
+            result = original_stat(path, *args, **kwargs)
+            if path == cache:
+                fields = list(result)
+                fields[stat.ST_DEV] = result.st_dev + 1
+                return os.stat_result(fields)
+            return result
+
+        monkeypatch.setattr(Path, "stat", stat_on_test_devices)
+    monkeypatch.setattr(vibe_upgrade, "disk_usage", lambda path: SimpleNamespace(free=1 if (path == cache) == low_cache else 8 * 1024**3))
     monkeypatch.setattr(cli, "_runtime_process_was_running", lambda: False)
     assert cli.cmd_upgrade() == 1
     output = capsys.readouterr().out
     hint = "Old package files may be taking the space: uv cache prune frees them."
-    assert "the update didn't start; nothing was changed" in output and output.strip().endswith(hint)
-    state = UpdateState(package_failure=PackageFailure("2.0", 3, "insufficient_free_space", None, 200_000_000, 100_000_000, "/Data"))
+    assert "the update didn't start; nothing was changed" in output
+    assert (hint in output) is eligible
+    state = UpdateState(package_failure=PackageFailure("2.0", 3, "insufficient_free_space", None, 200_000_000, 100_000_000, "/Data", cache_hint_eligible=eligible))
     state.save()
     monkeypatch.setattr(cli, "_render_status", lambda: "{}")
     assert cli.cmd_status() == 0
     status = json.loads(capsys.readouterr().out)["auto_update_status"]
-    assert status["state"] == "paused" and status["hint"] == hint
+    assert status["state"] == "paused" and status["cache_hint_eligible"] is eligible
+    if eligible:
+        assert status["hint"] == hint
+    else:
+        assert "hint" not in status
     assert "Free at least 0.1 GB on the disk that holds /Data" in status["message"]
     assert "hint" not in UpdateState.load().package_status("1.0")  # Only the CLI recommends pruning.
 

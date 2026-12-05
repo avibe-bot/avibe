@@ -16699,7 +16699,8 @@ def cmd_status():
             isinstance(status.get(k), int) for k in ("required_bytes", "available_bytes")
         ):
             status["message"] = package_space_detail(status["required_bytes"], status["available_bytes"], status["path"])
-            status["hint"] = i18n_t("storage.update.cliCacheHint", "en")
+            if status.get("cache_hint_eligible") is True:
+                status["hint"] = i18n_t("storage.update.cliCacheHint", "en")
     if blocked := blocked_upgrade_for_cli(__version__):
         payload["upgrade_result"] = blocked
     if device_channel_release.SHIPS_V1:
@@ -18881,7 +18882,8 @@ def cmd_upgrade():
             return 1
     except UpgradeSpaceError as exc:
         print(package_space_detail(exc.required_bytes, exc.available_bytes, exc.path))
-        print(i18n_t("storage.update.cliCacheHint", "en"))
+        if exc.cache_hint_eligible:
+            print(i18n_t("storage.update.cliCacheHint", "en"))
         return 1
     except Exception as e:
         if plan.activation is not None:

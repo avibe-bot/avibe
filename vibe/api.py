@@ -8420,6 +8420,7 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
         return {
             "ok": False, "upgrade_result": failed_result, "install_failure": "insufficient_free_space",
             "required_bytes": exc.required_bytes, "available_bytes": exc.available_bytes, "path": exc.path,
+            "cache_hint_eligible": exc.cache_hint_eligible,
             "message": package_space_detail(exc.required_bytes, exc.available_bytes, exc.path, _configured_backend_language()),
             "output": None, "activation_notice": None, "restarting": False,
         }

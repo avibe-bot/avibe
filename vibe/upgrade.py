@@ -194,7 +194,8 @@ def package_space_detail(required: int, available: int, path: str, language: str
 
 
 class UpgradeSpaceError(OSError):
-    def __init__(self, required: int, available: int, path: Path):
+    def __init__(self, required: int, available: int, path: Path, *, cache_hint_eligible: bool):
+        self.cache_hint_eligible = cache_hint_eligible
         self.path = str(path)
         self.required_bytes = required
         self.available_bytes = available
@@ -220,15 +221,21 @@ def _check_package_space(plan: UpgradePlan, cwd: str | None) -> None:
     destination = plan.activation.candidate_launcher.parent if plan.activation else Path(sys.prefix)
     cache = _uv_cache_path(plan, cwd) if plan.method == "uv" else scratch
     volumes: dict[int, tuple[Path, int]] = {}
-    for path, budget in ((scratch, MAX_WHEEL_BYTES), (cache, 768 * 1024**2), (destination, 768 * 1024**2)):
+    uv_cache_device = None
+    for path, budget, is_uv_cache in (
+        (scratch, MAX_WHEEL_BYTES, False), (cache, 768 * 1024**2, plan.method == "uv"),
+        (destination, 768 * 1024**2, False),
+    ):
         while not path.exists() and path != path.parent:
             path = path.parent
         dev = path.stat().st_dev
+        if is_uv_cache:
+            uv_cache_device = dev
         volumes[dev] = (path, volumes.get(dev, (path, 0))[1] + budget)
-    for path, required in volumes.values():
+    for dev, (path, required) in volumes.items():
         available = disk_usage(path).free
         if available < required:
-            raise UpgradeSpaceError(required, available, path)
+            raise UpgradeSpaceError(required, available, path, cache_hint_eligible=dev == uv_cache_device)
 
 
 def installer_no_space(output: str) -> bool:
