@@ -17,6 +17,7 @@ import inspect
 import itertools
 import json
 import sqlite3
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -1574,17 +1575,42 @@ def test_every_released_database_still_reaches_head(capsys):
 def test_post_cut_released_graph_refuses_plain_alembic(tmp_path):
     from storage.device_cutover_admission import CutoverNotReady
 
-    tag = RELEASE_HISTORY[-1]
-    versions = guard.extract_released_versions(tag, tmp_path / 'released')
-    # A shallow unit job can have only a pinned pre-cut tag. Still exercise
-    # admission there; the full-history job uses the post-cut released files.
-    if guard.DEVICE_CUT_REVISION not in guard.revision_graph(guard.released_sources(tag)):
-        versions = guard.REPO_ROOT / guard.VERSIONS_PATH
-    db = tmp_path / 'state/vibe.sqlite'
-    db.parent.mkdir()
-    with pytest.raises(CutoverNotReady, match='migration lock or service handoff'):
-        guard.command.upgrade(guard._alembic_config(db, versions), 'head')
-    assert guard.stamped_revision(db) == '20261201_0106'
+    def check_plain(versions, sources, db):
+        if guard._released_entry(sources) == 'service preparation':
+            error, reason = RuntimeError, 'Only the preparing service can advance its registry epoch'
+        else:
+            error, reason = CutoverNotReady, 'migration lock or service handoff'
+        with pytest.raises(error, match=reason):
+            guard.command.upgrade(guard._alembic_config(db, versions), 'head')
+        assert guard.stamped_revision(db) == '20261201_0106'
+
+    # Exercise each distinct shipped cut rather than replacing rc1's refusal
+    # when a newer tag appears. A shallow job still checks the checkout's cut.
+    checked = False
+    for tag in guard.released_graphs():
+        sources = guard.released_sources(tag)
+        if guard.DEVICE_CUT_REVISION not in guard.revision_graph(sources):
+            continue
+        versions = guard.extract_released_versions(tag, tmp_path / tag)
+        check_plain(versions, sources, tmp_path / tag / 'state.sqlite')
+        checked = True
+    if not checked:
+        check_plain(guard.REPO_ROOT / guard.VERSIONS_PATH, guard.working_tree_sources(), tmp_path / 'state.sqlite')
+
+
+def test_unpublished_tag_in_a_scratch_clone_reaches_head(tmp_path, monkeypatch):
+    # Only the clone receives a tag. Exercise this commit's actual service even
+    # if its graph is byte-identical to a previously covered release.
+    repo = tmp_path / 'candidate'
+    subprocess.run(['git', 'clone', '--quiet', '--shared', '--no-checkout', str(guard.REPO_ROOT), str(repo)], check=True)
+    tag = 'gh-v999.0.0rc1'
+    subprocess.run(['git', 'tag', tag, 'HEAD'], cwd=repo, check=True)
+    subprocess.run(['git', 'checkout', 'HEAD', '--', guard.VERSIONS_PATH], cwd=repo, check=True)
+    monkeypatch.setattr(guard, 'REPO_ROOT', repo)
+    assert guard.latest_released_tag() == tag
+    assert guard.main(['--skip-upgrade']) == 0
+    gap, short, _ = guard.schema_gap_after_upgrade(tag)
+    assert gap is None and not short
 
 
 @requires_release_history

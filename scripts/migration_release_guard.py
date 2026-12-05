@@ -51,7 +51,21 @@ only; the fourth builds a database per *distinct shipped graph*, which is what m
 wider window affordable -- many tags ship byte-identical migrations.
 
 Run it directly, or through the ``migration-release-guard`` workflow, which is the job
-that supplies the full tag history this needs.
+that supplies the full tag history this needs. Before publishing a migration tag, check
+its committed candidate against existing releases first, then check the proposed tag in
+an independent local clone (never a linked worktree, which shares tag refs). From a
+full-history candidate checkout with its test dependencies installed:
+
+    python -m scripts.migration_release_guard --skip-upgrade
+    PY=$(python -c 'import sys; print(sys.executable)')
+    SHA=$(git rev-parse HEAD); scratch=$(mktemp -d)
+    git clone --quiet --shared . "$scratch/candidate"
+    (cd "$scratch/candidate" && git checkout --quiet --detach "$SHA" &&
+     git tag "$CANDIDATE_TAG" HEAD &&
+     "$PY" -m pytest -q tests/test_migration_release_guard.py)
+
+Set CANDIDATE_TAG to the intended next release name; nothing is pushed. The latest-tag
+row exercises that tag's writer even when its versions tree duplicates an older one.
 """
 
 from __future__ import annotations
@@ -852,11 +866,7 @@ class DeclaredBodyEdit:
     reason: str
 
 
-DECLARED_BODY_EDITS: tuple[DeclaredBodyEdit, ...] = (
-    DeclaredBodyEdit('20261201_0107', '7dcb95b315a84ccc273028bbd525e97de5a8466cfec1404d65bc1c9a6dd6a158',
-                     'The owning service commits the main-only rename and epoch in ordinary preparation. '
-                     'Private Health data cannot veto startup; identity, parent and epoch are unchanged.'),
-)
+DECLARED_BODY_EDITS: tuple[DeclaredBodyEdit, ...] = ()
 
 
 def _declared_body_edits() -> dict[str, DeclaredBodyEdit]:
@@ -2049,9 +2059,24 @@ def seed_representative_rows(db_path: Path, *, preserve: frozenset[str] = frozen
     return short, refused
 
 
-def _released_tree(tag: str, tree: Path, *, versions: Path | None = None) -> None:
+def _released_entry(sources):
+    cut = revision_graph(sources).get(DEVICE_CUT_REVISION)
+    if cut is None:
+        return 'Alembic'
+    imports = {(node.module, name.name) for node in ast.walk(ast.parse(sources[cut[0]]))
+               if isinstance(node, ast.ImportFrom) for name in node.names}
+    if ('vibe.runtime', 'service_preparation_owns') in imports:
+        return 'service preparation'
+    if ('storage.device_empty_move', 'seal_empty') in imports:
+        return 'locked run_migrations(move_empty=True)'
+    raise MigrationGuardError('Unrecognized released 0107 entry; cannot build its shipped database')
+
+
+def _released_tree(tag: str, tree: Path, *, versions: Path | None = None, service=False) -> None:
     tree.mkdir()
     files = ['config', 'core', 'modules', 'storage', 'vibe']
+    if service:
+        files.append('main.py')
     if versions is not None:
         files.append(f':(exclude){VERSIONS_PATH}')
     archive = subprocess.run(['git', 'archive', tag, *files], cwd=REPO_ROOT, capture_output=True, check=True).stdout
@@ -2066,6 +2091,19 @@ def _released_writer(tree, home, action, ids=()):
     subprocess.run([sys.executable, '-IB', str(Path(__file__).with_name('migration_release_health_fixture.py')),
                     str(tree), str(home), action], cwd=home, env=env,
                    input=json.dumps(ids), text=True, check=True, timeout=90)
+
+
+def _check_empty_move(tag, db_path, record):
+    private = db_path.parent / 'mobile' / 'mobile.sqlite3'
+    marker = private / record['cut']
+    baseline = private.parent / (record['stage'] if record.get('publication') == 'retained-baseline'
+                                 else 'baseline-' + record['cut'])
+    if (record['file'] is not None or not private.is_dir() or private.is_symlink()
+            or not marker.is_file() or marker.is_symlink() or marker.read_bytes() != b''
+            or set(p.name for p in baseline.iterdir()) != {'main.sqlite3', 'manifest'}
+            or os.path.lexists(private.with_name('device-v1.sqlite3'))
+            or os.path.lexists(db_path.parent.parent / 'runtime/device-handoff.json')):
+        raise MigrationGuardError(f'{tag}: device-empty release did not complete the silent empty move')
 
 
 def _paired_record(db_path):
@@ -2160,13 +2198,29 @@ def schema_gap_after_upgrade(tag: str) -> tuple[str | None, dict[str, str], dict
         # legitimately repair -- whose clean upgrade would be read as evidence.
         sources = released_sources(tag)
         shipped_heads = shipped_head_revisions(sources)
-        post_cut = DEVICE_CUT_REVISION in revision_graph(sources)
+        entry = _released_entry(sources)
+        post_cut = entry != 'Alembic'
         if post_cut:
             tree = root / 'writer'
-            _released_tree(tag, tree, versions=released)
+            _released_tree(tag, tree, versions=released, service=entry == 'service preparation')
             if {p.name: p.read_text(encoding='utf-8') for p in (tree / VERSIONS_PATH).glob('*.py')} != sources:
                 raise MigrationGuardError(f'{tag}: the extracted shipped graph differs from the release')
-            _released_writer(tree, root, 'build-paired')
+            if entry == 'service preparation':
+                # The same isolated preparation probe as the upgrade stage, but all
+                # product imports (including the optional worker) belong to this tag.
+                probe = Path(__file__).with_name('sqlite_predecessor_contract.py')
+                code = ('import sys,runpy;sys.path.insert(0,sys.argv.pop(1));sys.argv=sys.argv[1:];'
+                        'runpy.run_path(sys.argv[0],run_name="__main__")')
+                result = subprocess.run([sys.executable, '-IB', '-c', code, str(tree), str(probe), '--probe',
+                                         'prepare-head', '--home', str(root)], cwd=root, env=_probe_env(root),
+                                        capture_output=True, text=True, timeout=90)
+                if result.returncode:
+                    raise MigrationGuardError(f'{tag}: tagged service preparation failed: {result.stderr[-3000:]}')
+                imported = Path(json.loads(result.stdout.strip().splitlines()[-1])['storage'])
+                if not imported.samefile(tree / 'storage/__init__.py'):
+                    raise MigrationGuardError(f'{tag}: service prepared the fixture using a different storage module: {imported}')
+            else:
+                _released_writer(tree, root, 'build-paired')
         else:
             command.upgrade(_alembic_config(db_path, released), "head")
 
@@ -2179,7 +2233,9 @@ def schema_gap_after_upgrade(tag: str) -> tuple[str | None, dict[str, str], dict
 
         original = _paired_record(db_path) if post_cut else None
         if post_cut:
-            if original.get('empty_move') is not True or original['file'] is not None:
+            if entry == 'service preparation':
+                _check_empty_move(tag, db_path, original)
+            elif original.get('empty_move') is not True or original['file'] is not None:
                 raise MigrationGuardError(f'{tag}: expected a released paired empty move')
             # As for pre-cut releases, complete the tagged product's own initial
             # import before offering arbitrary rows, never on top of those rows.
@@ -2218,18 +2274,10 @@ def schema_gap_after_upgrade(tag: str) -> tuple[str | None, dict[str, str], dict
             # 0107 no longer inspects files in the main transaction. The later
             # service-owned move must prove absence on disk; a receipt flag
             # from the old migration is neither required nor sufficient.
-            marker = private / record['cut']
-            baseline = private.parent / (record['stage'] if record.get('publication') == 'retained-baseline'
-                                         else 'baseline-' + record['cut'])
-            if (record['file'] is not None or not private.is_dir() or private.is_symlink()
-                    or not marker.is_file() or marker.is_symlink() or marker.read_bytes() != b''
-                    or set(p.name for p in baseline.iterdir()) != {'main.sqlite3', 'manifest'}
-                    or os.path.lexists(private.with_name('device-v1.sqlite3'))
-                    or os.path.lexists(root / 'runtime/device-handoff.json')):
-                raise MigrationGuardError(f'{tag}: device-empty release did not complete the silent empty move')
+            _check_empty_move(tag, db_path, record)
         gap = None if background_tables_ready(db_path) else describe_schema_gap(db_path)
         if post_cut:
-            print(f'{tag}: tagged locked run_migrations(move_empty=True), stamp {stamp} -> {landed}; '
+            print(f'{tag}: tagged {entry}, stamp {stamp} -> {landed}; '
                   f'same paired receipt; no generic writes to {sorted(PAIRED_FIXTURE_TABLES)}; '
                   'no post-cut fixture originally moved with private data')
         else:
