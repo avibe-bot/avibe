@@ -221,6 +221,7 @@ class UpdateState:
     backend_releases_seen: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
     package_failure: PackageFailure | None = None
+    _persisted_package_failure: PackageFailure | None = field(default=None, repr=False, compare=False)
 
     def package_status(self, running_version: str) -> dict:
         failure = self.package_failure
@@ -228,15 +229,32 @@ class UpdateState:
             return failure.status()
         return {"state": "ok"}
 
+    def _sync_cleared_package_failure(self, path: Optional[Path] = None) -> None:
+        """Respect an external clear of the last persisted package_failure."""
+        if self.package_failure is None or self.package_failure != self._persisted_package_failure:
+            return
+        state_path = path or self._get_path()
+        if not state_path.exists():
+            return
+        try:
+            data = json.loads(read_snapshot(state_path, encoding="utf-8"))
+        except Exception:
+            return
+        if isinstance(data, dict) and data.get("package_failure") is None:
+            self.package_failure = None
+            self._persisted_package_failure = None
+
     @classmethod
     def load(cls) -> "UpdateState":
         path = cls._get_path()
         if not path.exists():
             return cls()
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(read_snapshot(path, encoding="utf-8"))
+            package_failure = PackageFailure.parse(data.get("package_failure"))
             return cls(
-                package_failure=PackageFailure.parse(data.get("package_failure")),
+                package_failure=package_failure,
+                _persisted_package_failure=package_failure,
                 notified_version=data.get("notified_version"),
                 notified_at=data.get("notified_at"),
                 last_check_at=data.get("last_check_at"),
@@ -252,30 +270,64 @@ class UpdateState:
             logger.warning(f"Failed to load update state: {e}")
             return cls()
 
-    def save(self) -> None:
+    def save(self, *, blocking: bool = True) -> None:
         """Persist update state; a failure here must never break the caller."""
+        from storage.lock import MigrationLockTimeout
+
         try:
             path = self._get_path()
-            data = {
-                "package_failure": vars(self.package_failure) if self.package_failure else None,
-                "notified_version": self.notified_version,
-                "notified_at": self.notified_at,
-                "last_check_at": self.last_check_at,
-                "last_activity_at": self.last_activity_at,
-                "blocked_auto_update_version": self.blocked_auto_update_version,
-                "blocked_auto_update_reason": self.blocked_auto_update_reason,
-                "blocked_auto_update_at": self.blocked_auto_update_at,
-                "blocked_auto_update_current_version": self.blocked_auto_update_current_version,
-                "backend_auto_update_attempts": self.backend_auto_update_attempts,
-                "backend_releases_seen": self.backend_releases_seen,
-            }
-            write_atomic(path, json.dumps(data, indent=2))
+            with _update_state_lock(path, timeout_seconds=5.0 if blocking else 0.0):
+                self._sync_cleared_package_failure(path)
+                data = {
+                    "package_failure": vars(self.package_failure) if self.package_failure else None,
+                    "notified_version": self.notified_version,
+                    "notified_at": self.notified_at,
+                    "last_check_at": self.last_check_at,
+                    "last_activity_at": self.last_activity_at,
+                    "blocked_auto_update_version": self.blocked_auto_update_version,
+                    "blocked_auto_update_reason": self.blocked_auto_update_reason,
+                    "blocked_auto_update_at": self.blocked_auto_update_at,
+                    "blocked_auto_update_current_version": self.blocked_auto_update_current_version,
+                    "backend_auto_update_attempts": self.backend_auto_update_attempts,
+                    "backend_releases_seen": self.backend_releases_seen,
+                }
+                write_atomic(path, json.dumps(data, indent=2))
+                self._persisted_package_failure = self.package_failure
+        except MigrationLockTimeout:
+            if blocking:
+                logger.warning("Timed out waiting to save update state")
         except Exception as e:
             logger.warning(f"Failed to save update state: {e}")
 
     @staticmethod
     def _get_path() -> Path:
         return paths.get_state_dir() / "update_state.json"
+
+
+def _update_state_lock(path: Path, *, timeout_seconds: float | None = 5.0):
+    from storage.lock import MigrationFileLock
+
+    return MigrationFileLock(path.with_name(f"{path.name}.lock"), timeout_seconds=timeout_seconds)
+
+
+def clear_package_failure() -> bool:
+    """Clear any persisted automatic-update package failure/backoff state."""
+    path = UpdateState._get_path()
+    if not path.exists():
+        return False
+    try:
+        with _update_state_lock(path, timeout_seconds=5.0):
+            if not path.exists():
+                return False
+            data = json.loads(read_snapshot(path, encoding="utf-8"))
+            if not isinstance(data, dict) or data.get("package_failure") is None:
+                return False
+            data["package_failure"] = None
+            write_atomic(path, json.dumps(data, indent=2))
+            return True
+    except Exception as e:
+        logger.warning(f"Failed to clear package failure in update state: {e}")
+        return False
 
 
 class UpdateChecker:
@@ -310,7 +362,7 @@ class UpdateChecker:
         # Initialize last_activity_at if not set (for idle detection baseline)
         if not self.state.last_activity_at:
             self.state.last_activity_at = time.time()
-            self.state.save()
+            self.state.save(blocking=False)
 
         self._running = True
         self._desktop_activity.start()
@@ -349,7 +401,7 @@ class UpdateChecker:
         """Record admitted user activity, including IM before a turn starts."""
         self._desktop_activity.record()
         self.state.last_activity_at = time.time()
-        self.state.save()  # save() has its own try/except, won't raise
+        self.state.save(blocking=False)  # Non-blocking on controller loop; won't raise or overwrite a concurrent clear
 
     def notify_transport_ready(self, _platform: str) -> None:
         """Wake a deferred check when an IM transport becomes available."""
@@ -479,7 +531,7 @@ class UpdateChecker:
             version_info = await asyncio.to_thread(_fetch_pypi_version_sync)
 
             self.state.last_check_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            self.state.save()
+            await asyncio.to_thread(self.state.save)
 
             if version_info.get("error"):
                 logger.warning(f"Failed to check for updates: {version_info['error']}")
@@ -489,8 +541,9 @@ class UpdateChecker:
             if failure and ((version_info.get("has_update") and version_info.get("latest") != failure.target_version)
                             or self._running_version_satisfies_target(version_info["current"], failure.target_version)):
                 self.state.package_failure = None
-                self.state.save()
-            self._clear_blocked_auto_update_if_resolved(
+                await asyncio.to_thread(self.state.save)
+            await asyncio.to_thread(
+                self._clear_blocked_auto_update_if_resolved,
                 version_info.get("latest") if version_info.get("has_update") else None,
                 has_update=bool(version_info.get("has_update")),
             )
@@ -550,7 +603,7 @@ class UpdateChecker:
                         "Update notification for %s was not delivered; skipping grace period",
                         latest,
                     )
-                self.state.save()
+                await asyncio.to_thread(self.state.save)
 
             # Auto-update flow — respect a grace period after successful notification
             # so the admin has time to read the notification before auto-update kicks in.
@@ -580,13 +633,16 @@ class UpdateChecker:
                         if result.get("code") in {"update_held_by_cutover", "restart_pending", "activation_superseded",
                                                   "install_locked", "no_update", "update_check_failed", WINDOWS_PIP_INSTALL}:
                             return
+                        self._reload_config()
+                        if not self.config.auto_update:
+                            return
                         count = failure.count + 1 if failure and failure.target_version == latest else 1
                         reason = result.get("install_failure") or "install_failed"
                         next_at = int(time.time()) + (2 ** count) * 3600 if count < 3 else None
                         self.state.package_failure = PackageFailure(latest, count, reason, next_at,
                                                                     result.get("required_bytes"), result.get("available_bytes"),
                                                                     result.get("path"), cache_hint_eligible=result.get("cache_hint_eligible") is True)
-                        self.state.save()
+                        await asyncio.to_thread(self.state.save)
                         logger.warning("Automatic update to %s failed (%d/3): %s; next automatic attempt: %s",
                                        latest, count, reason, next_at)
                     elif not result.get("restarting"):
@@ -594,7 +650,8 @@ class UpdateChecker:
                             target_version=str(latest),
                             running_version=str(current),
                         )
-                        self._block_auto_update(
+                        await asyncio.to_thread(
+                            self._block_auto_update,
                             latest,
                             "restart_not_scheduled",
                             current_version=current,
@@ -650,7 +707,7 @@ class UpdateChecker:
                     and latest
                 ):
                     continue
-                if not broken and not self._backend_release_settled(backend, latest):
+                if not broken and not await asyncio.to_thread(self._backend_release_settled, backend, latest):
                     continue
                 attempt = self.state.backend_auto_update_attempts.get(backend)
                 if attempt and attempt["version"] == latest and attempt["count"] >= BACKEND_AUTO_UPDATE_MAX_ATTEMPTS:
@@ -675,7 +732,7 @@ class UpdateChecker:
                     attempt = self.state.backend_auto_update_attempts.get(name)
                     count = attempt["count"] + 1 if attempt and attempt["version"] == release else 1
                     self.state.backend_auto_update_attempts[name] = {"version": release, "count": count}
-                    self.state.save()
+                    await asyncio.to_thread(self.state.save)
                     if previous and result.get("code") != "pinned_version_unsupported" and result.get("restore") != "restored":
                         result = {**result, "restore": await self._restore_backend(name, previous)}
                     return result
@@ -1343,7 +1400,7 @@ class UpdateChecker:
             if result["ok"]:
                 if self.state.package_failure:
                     self.state.package_failure = None
-                    self.state.save()
+                    await asyncio.to_thread(self.state.save)
                 logger.info(f"Upgrade successful: {result['message']}")
                 if result.get("restarting"):
                     # Write marker only if restart is scheduled

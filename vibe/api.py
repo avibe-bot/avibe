@@ -35,6 +35,7 @@ from config import paths
 from config.v2_config import (
     CONFIG_LOCK,
     MODEL_HUB_BACKENDS,
+    UpdateConfig,
     V2Config,
     config_file_lock,
     AGENT_CREDENTIAL_SECTIONS,
@@ -1379,8 +1380,15 @@ def save_config(
                     _save_discord_guild_scope_update(*existing_update, store=store, user_context=context)
         from storage.web_push_cutover import publishing
 
+        previous_auto_update = (
+            bool(base_config.update.auto_update) if base_config is not None else UpdateConfig().auto_update
+        )
         with publishing(base_config, config):
             config.save()
+        if previous_auto_update and not config.update.auto_update:
+            from core.update_checker import clear_package_failure
+
+            clear_package_failure()
         if not remote_access.complete_pairing_revocation(pairing_revocation_operation_id):
             logger.error(
                 "Pairing revocation committed but its pending record could not be retired; "

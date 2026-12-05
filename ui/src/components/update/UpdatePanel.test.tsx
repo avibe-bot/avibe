@@ -413,6 +413,29 @@ it('shows the single paused auto-update sentence in en and zh with the Update bu
     cleanup();
   }
 
+  // Hidden when "Update automatically" is OFF, even if status is paused (both via modelFromRuntime and direct model).
+  render(<I18nextProvider i18n={i18n}>
+    <UpdatePanel model={instance({ auto_update: true, auto_update_status: paused }, { autoUpdate: false })} actions={actions} />
+  </I18nextProvider>);
+  expect(screen.queryByText("Automatic update didn't succeed and is paused. Press Update to try again.")).toBeNull();
+  expect(screen.getByText(en.update.status.available)).toBeTruthy();
+  expect(screen.getByRole('button', { name: en.update.action.update })).toBeTruthy();
+  cleanup();
+
+  render(<I18nextProvider i18n={i18n}>
+    <UpdatePanel
+      model={{
+        ...instance({ auto_update_status: paused }, { autoUpdate: false }),
+        status: { kind: 'auto-update-paused', version: '3.2.8rc4' },
+      }}
+      actions={actions}
+    />
+  </I18nextProvider>);
+  expect(screen.queryByText("Automatic update didn't succeed and is paused. Press Update to try again.")).toBeNull();
+  expect(screen.getByText(en.update.status.available)).toBeTruthy();
+  expect(screen.getByRole('button', { name: en.update.action.update })).toBeTruthy();
+  cleanup();
+
   // Hidden when up to date.
   render(<I18nextProvider i18n={i18n}>
     <UpdatePanel model={instance({ current: '3.2.8rc4', has_update: false, auto_update_status: paused }, { autoUpdate: true })} actions={actions} />
@@ -421,7 +444,7 @@ it('shows the single paused auto-update sentence in en and zh with the Update bu
   expect(screen.getByText(en.update.status.current)).toBeTruthy();
   cleanup();
 
-  // Two-subject desktop panel shows the paused sentence on the standalone instance and keeps its Update button.
+  // Two-subject desktop panel shows the paused sentence only while auto-update is ON and hides it when OFF.
   const updateInstance = vi.fn();
   const { alex } = mount(
     { model: instance({ auto_update_status: paused }, { autoUpdate: true }), actions: { update: { run: updateInstance } } },
@@ -430,4 +453,13 @@ it('shows the single paused auto-update sentence in en and zh with the Update bu
   expect(alex.getByRole('status').textContent).toBe("Automatic update didn't succeed and is paused. Press Update to try again.");
   fireEvent.click(alex.getByRole('button', { name: 'Update alex' }));
   expect(updateInstance).toHaveBeenCalledOnce();
+  cleanup();
+
+  const offSubjects = mount(
+    { model: instance({ auto_update: true, auto_update_status: paused }, { autoUpdate: false }), actions: { update: { run: updateInstance } } },
+    { model: app('current'), actions: {} },
+  );
+  expect(offSubjects.alex.queryByText("Automatic update didn't succeed and is paused. Press Update to try again.")).toBeNull();
+  expect(offSubjects.alex.getByText(en.update.status.available)).toBeTruthy();
+  expect(offSubjects.alex.getByRole('button', { name: 'Update alex' })).toBeTruthy();
 });

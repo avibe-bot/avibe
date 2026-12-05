@@ -8714,9 +8714,17 @@ async def _run_update_control(action: str, enabled: bool | None = None):
 
             await asyncio.to_thread(update_config_fields, lambda config: setattr(config.update, "prereleases", enabled))
         elif action == "auto_update":
-            from config.v2_config import update_config_fields
+            from config.v2_config import config_write_transaction
+            from core.update_checker import clear_package_failure
 
-            await asyncio.to_thread(update_config_fields, lambda config: setattr(config.update, "auto_update", enabled))
+            def _save_auto_update() -> None:
+                with config_write_transaction() as config:
+                    was_enabled = bool(config.update.auto_update)
+                    config.update.auto_update = enabled
+                if was_enabled and not enabled:
+                    clear_package_failure()
+
+            await asyncio.to_thread(_save_auto_update)
         # A check, or a channel switch that rechecks, is the user's own: it also
         # finds a silent release, which unprompted version reads leave out.
         snapshot = await asyncio.to_thread(api.get_version_info, explicit=action != "auto_update")

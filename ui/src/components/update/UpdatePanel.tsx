@@ -357,6 +357,14 @@ function Header({ title, check, checking, checkLabel, close }: {
   );
 }
 
+function effectiveStatus(model: UpdatePanelModel | null): UpdatePanelStatus | null {
+  const status = model?.status ?? null;
+  if (status?.kind === 'auto-update-paused' && model?.autoUpdate?.enabled === false) {
+    return { kind: 'available', version: status.version };
+  }
+  return status;
+}
+
 export function UpdatePanel({ model, actions, extra, title }: {
   model: UpdatePanelModel;
   actions: UpdatePanelActions;
@@ -365,7 +373,8 @@ export function UpdatePanel({ model, actions, extra, title }: {
   title?: string;
 }) {
   const { t } = useTranslation();
-  const { status, subject } = model;
+  const { subject } = model;
+  const status = effectiveStatus(model);
   const copy = useStatusCopy(status, subject);
   // A desktop app too old to take these from here gets one line; its container offers only what it accepts.
   const legacy = Boolean(model.legacyHost);
@@ -461,7 +470,7 @@ function SubjectSection({ named, section, first }: { named: Named; section: Upda
   const [open, setOpen] = useState(false);
   const { model, actions } = section;
   const check = actions.check;
-  const status = model?.status ?? null;
+  const status = effectiveStatus(model);
   const copy = useStatusCopy(status, model?.subject ?? 'runtime', named);
   // Two buttons in one panel each say what they update.
   const updateLabel = named.kind === 'instance' ? t('update.action.updateNamed', { name: named.name }) : t('update.action.updateApp');
