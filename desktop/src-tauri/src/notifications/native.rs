@@ -5,8 +5,10 @@
 //! plugin path.
 use std::sync::{Arc, Mutex};
 
+#[cfg(target_os = "macos")]
+use avibe_runtime_host::notifications::NotificationObservation;
 use avibe_runtime_host::notifications::{
-    NotificationDecisionLog, NotificationObservation, NotificationReceipt, NotificationRegistry, NotificationSnapshot,
+    NotificationDecisionLog, NotificationReceipt, NotificationRegistry, NotificationSnapshot,
 };
 use tauri::AppHandle;
 use tauri_plugin_notification::NotificationExt;
