@@ -83,6 +83,7 @@ HARNESS_FILES = (
     "scripts/model_hub_engine_qualification.py",
     "scripts/model_hub_engine_qualification_origins.py",
     "scripts/model_hub_failure_signature.py",
+    "scripts/model_hub_minimum_diagnostic.json",
     "scripts/model_hub_engine_scenario_inventory.py",
     "scripts/model_hub_engine_release_guard.py",
     "scripts/model_hub_hosted_wire_gate.py",
@@ -507,10 +508,44 @@ def junit_summary(report: Path) -> dict[str, int]:
     return {"tests": len(cases), "failed": failed, "skipped": skipped}
 
 
+def _diagnosed_cases(identity):
+    """The reviewed record is source, never a workflow input or report supplied by a test."""
+    if not identity or identity[0] != 'minimum':
+        return {}
+    record = _read_json(Path(__file__).with_name('model_hub_minimum_diagnostic.json'))
+    fields = ('role', 'wheel_version', 'wheel_sha256', 'baseline_manifest_sha256', 'candidate_manifest_sha256')
+    if identity != tuple(record.get(k) for k in fields):
+        return {}
+    if not (re.fullmatch(r'https://github\.com/avibe-bot/avibe/actions/runs/[1-9]\d*/job/[1-9]\d*', record.get('log', ''))
+            and record.get('step') and re.fullmatch(r'[a-f0-9]{40}', record.get('reviewed_head', ''))
+            and re.fullmatch(r'\d{4}-\d{2}-\d{2}', record.get('date', ''))
+            and set(record.get('negative_controls_rejected', [])) == {'changed_listing', 'dropped_content', 'absent_vs_null'}):
+        return {}
+    return record['cases']
+
+
+def _original_symptom(cases, group, name, node):
+    if not cases or '/' in group:
+        return False
+    module = group.replace('.', '/') + '.py'
+    entry = cases.get(f'{module}::{name}')
+    if not entry or node.get('type') is not None or node.get('message') != entry['message']:
+        return False
+    kind = entry['message'].partition(':')[0]
+    measures = {'AssertionError': {'refresh_at_start', 'narrowing_state', 'listing_membership', 'trace_structure'},
+                'KeyError': {'stream_order', 'content', 'finish', 'usage', 'trace_structure'}}
+    lines = (node.text or '').rstrip().splitlines()
+    return (kind in measures and set(entry.get('equal', [])) == measures[kind] and bool(lines)
+            and lines[-1] == f"{module}:{entry['line']}: {kind}"
+            and [line.split(None, 1)[1] for line in lines if re.fullmatch(r'E\s+\S.*', line)] == [entry['message']])
+
+
 def compare_released_cases(baseline: Path, candidate: Path, *, diagnostics: Path | None = None,
-                           components: Path | None = None) -> dict[str, list[str]]:
+                           components: Path | None = None, identity: tuple[str, ...] = ()) -> dict[str, list[str]]:
     """Compare the complete case inventories; a missing test is not a fix."""
     component_rows = {}
+    listed = _diagnosed_cases(identity)
+    matched = {'baseline': set(), 'candidate': set()}
 
     def observations(report: Path, side: str) -> dict[str, tuple[str, ...]]:
         cases = {}
@@ -532,6 +567,8 @@ def compare_released_cases(baseline: Path, candidate: Path, *, diagnostics: Path
                     raise QualificationError('collection/setup/teardown error: ' + key)
                 if node.tag == 'failure':
                     cases[key] = ('failure', *failure_signature(node))
+                    if cases[key][1] == 'exact' and _original_symptom(listed, group, name, node):
+                        matched[side].add(key)
                     if components is not None:
                         component_rows.setdefault(digest(key), {})[side] = failure_components(node, group)
                 else:
@@ -553,7 +590,7 @@ def compare_released_cases(baseline: Path, candidate: Path, *, diagnostics: Path
         ], indent=2) + '\n', encoding='utf-8')
     if before.keys() != after.keys():
         raise QualificationError('different comparison case inventories')
-    ignored, fixed, regressions = [], [], []
+    ignored, fixed, regressions, diagnosed = [], [], [], []
     for name in sorted(before):
         if before[name] == after[name]:
             if after[name][0] == 'failure':
@@ -561,11 +598,14 @@ def compare_released_cases(baseline: Path, candidate: Path, *, diagnostics: Path
         elif after[name][0] == 'pass':
             if before[name][0] == 'failure':
                 fixed.append(name)
+        elif name in matched['baseline'] and name in matched['candidate']:
+            ignored.append(name)  # All accepted failures, as counted by evidence_problems.
+            diagnosed.append(name)
         else:
             regressions.append(name)
     if regressions:
         raise QualificationError('new or changed test outcome: ' + ', '.join(regressions))
-    return {'ignored': ignored, 'fixed': fixed}
+    return {'ignored': ignored, 'fixed': fixed, **({'diagnosed': diagnosed} if diagnosed else {})}
 
 
 # ----- evidence and untrusted rehearsal results ------------------------------
@@ -1261,6 +1301,10 @@ def _build_parser() -> argparse.ArgumentParser:
     for side in ("baseline", "candidate"):
         compare.add_argument(f"--{side}", type=Path, required=True)
         compare.add_argument(f"--{side}-exit", type=int, choices=(0, 1), required=True)
+    compare.add_argument('--role', choices=AVIBE_ROLES)
+    compare.add_argument('--released', type=Path)
+    compare.add_argument('--wheel', type=Path)
+    compare.add_argument('--candidate-manifest', type=Path)
     compare.add_argument("--components", type=Path)
     compare.add_argument("--diagnostics", type=Path)
     compare.add_argument("--output", type=Path, required=True)
@@ -1329,15 +1373,31 @@ def main(argv: list[str] | None = None) -> int:
             for report, code in ((args.baseline, args.baseline_exit), (args.candidate, args.candidate_exit)):
                 if code != int(junit_summary(report)['failed'] > 0):
                     raise QualificationError('pytest exit code disagrees with recorded test outcomes')
+            identity = ()
+            context = (args.role, args.released, args.wheel, args.candidate_manifest)
+            if any(context):
+                if not all(context):
+                    raise QualificationError('incomplete comparison identity')
+                released = _load_released(args.released)
+                if args.wheel.name != released.wheel_name or _sha256(args.wheel) != released.wheel_sha256:
+                    raise QualificationError('comparison wheel differs from release record')
+                identity = (args.role, released.version, released.wheel_sha256,
+                            _sha256(REPO_ROOT / 'vibe/model_hub_runtime/cliproxyapi_manifest.json'),
+                            _sha256(args.candidate_manifest))
             delta = compare_released_cases(args.baseline, args.candidate, diagnostics=args.diagnostics,
-                                           components=args.components)
+                                           components=args.components, identity=identity)
             args.output.write_text(json.dumps(delta, indent=2) + '\n', encoding='utf-8')
             summary = os.environ.get('GITHUB_STEP_SUMMARY')
             if summary:
                 from html import escape
                 with open(summary, 'a', encoding='utf-8') as out:
                     print('### Identical pinned-engine failures ignored', file=out)
-                    print('<pre>' + escape('\n'.join(delta['ignored']) or '(none)') + '</pre>', file=out)
+                    diagnosed = delta.get('diagnosed', [])
+                    exact = [name for name in delta['ignored'] if name not in diagnosed]
+                    print('<pre>' + escape('\n'.join(exact) or '(none)') + '</pre>', file=out)
+                    if diagnosed:
+                        print('### Different failure text accepted by reviewed diagnostic', file=out)
+                        print('<pre>' + escape('\n'.join(diagnosed)) + '</pre>', file=out)
             return 0
         if args.command == "local-manifest":
             write_local_manifest(args.manifest, args.asset_dir, args.platform, args.output)

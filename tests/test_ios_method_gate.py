@@ -894,8 +894,26 @@ def test_nightly_browser_regression_is_linux_only_serialized_with_max_two_runner
     workflow = yaml.safe_load((ROOT / '.github/workflows/model-hub-ui-regression.yml').read_text(encoding='utf-8'))
     assert workflow['name'] == 'Nightly browser regression'
     triggers = workflow.get(True) or workflow.get('on')
-    assert set(triggers) == {'schedule', 'workflow_dispatch'}
-    assert triggers['schedule'] == [{'cron': '37 19 * * *'}]
+    assert set(triggers) == {'workflow_dispatch'}
+    assert 'schedule' not in triggers
+
+    dispatch = triggers['workflow_dispatch'] or {}
+    inputs = dispatch.get('inputs') or {}
+    assert set(inputs) == {'nightly_slot'}
+    nightly_slot = inputs['nightly_slot']
+    assert nightly_slot['type'] == 'string'
+    assert nightly_slot['required'] is False
+    assert nightly_slot['default'] == ''
+
+    run_name = workflow.get('run-name', '')
+    assert run_name.startswith('${{') and run_name.endswith('}}')
+    assert "inputs.nightly_slot != ''" in run_name
+    assert "format('Nightly browser {0}', inputs.nightly_slot)" in run_name
+    assert '||' in run_name
+    fallback = run_name.split('||', 1)[1]
+    assert 'manual' in fallback.lower()
+    assert 'Nightly browser {0}' not in fallback
+
     assert workflow['permissions'] == {'contents': 'read'}
     assert workflow['concurrency'] == {'group': 'nightly-browser-regression', 'cancel-in-progress': False}
 
@@ -904,9 +922,11 @@ def test_nightly_browser_regression_is_linux_only_serialized_with_max_two_runner
     for name, job in jobs.items():
         assert job['runs-on'] == 'ubuntu-latest', name
         assert 'uses' not in job, name
+        assert 'schedule' not in str(job.get('if', '')), name
         assert isinstance(job.get('timeout-minutes'), int) and 0 < job['timeout-minutes'] <= 60, name
         test_steps = [s for s in job['steps'] if 'run' in s]
         assert test_steps and all(isinstance(s.get('timeout-minutes'), int) and s['timeout-minutes'] > 0 for s in test_steps), name
+        assert all('schedule' not in str(s.get('if', '')) for s in job['steps']), name
 
     # Hard 3-stage needs serialization: model-hub-ui -> pet-mini (<=2) -> browser-nightly (<=2).
     assert 'needs' not in jobs['model-hub-ui']

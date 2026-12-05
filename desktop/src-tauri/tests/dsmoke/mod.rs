@@ -344,6 +344,27 @@ async fn wait_for_pair(
     }
 }
 
+async fn wait_for_verify_otp_reply(
+    rx: &mut broadcast::Receiver<(String, Option<String>)>,
+    timeout: Duration,
+    label_desc: &str,
+) -> Result<Option<String>, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!("timed out waiting for VerifyOtp {label_desc} reply"));
+        }
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Ok((action, err))) if action == "VerifyOtp" => return Ok(err),
+            Ok(Ok(_)) => continue,
+            Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(e)) => return Err(format!("reply channel error: {e}")),
+            Err(_) => return Err(format!("timed out waiting for VerifyOtp {label_desc} reply")),
+        }
+    }
+}
+
 async fn poll_js_until(
     app: &AppHandle,
     hub: &EventHub,
@@ -1369,35 +1390,48 @@ async fn run_all_cases(
         if submitted_bad.as_bool() != Some(true) {
             return Err("failed to submit invalid verification code".to_owned());
         }
-        let bad_reply_err = {
-            let deadline = Instant::now() + Duration::from_secs(15);
-            loop {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err("timed out waiting for VerifyOtp invalid-code reply".to_owned());
-                }
-                match tokio::time::timeout(remaining, reply_rx.recv()).await {
-                    Ok(Ok((action, err))) if action == "VerifyOtp" => break err,
-                    Ok(Ok(_)) => continue,
-                    Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
-                    Ok(Err(e)) => return Err(format!("reply channel error: {e}")),
-                    Err(_) => return Err("timed out waiting for VerifyOtp invalid-code reply".to_owned()),
-                }
-            }
+        let bad_reply_err = wait_for_verify_otp_reply(&mut reply_rx, Duration::from_secs(15), "invalid-code").await?;
+        // Wait for the account UI to finish settling (alert rendered and input re-enabled)
+        // on any VerifyOtp error reply before returning, so an unexpected error such as
+        // `busy` does not leave the code input locked when DSMOKE-002 runs next.
+        let settled_alert = if bad_reply_err.is_some() {
+            let settle_timeout = if bad_reply_err.as_deref() == Some("invalid_or_expired") {
+                Duration::from_secs(15)
+            } else {
+                Duration::from_secs(5)
+            };
+            Some(
+                poll_js_until(
+                    &app,
+                    &hub,
+                    "const a = document.querySelector('#mobile-login-code-feedback [role=alert]'); \
+                     const i = document.querySelector('#mobile-login-code'); \
+                     return { \
+                       present: Boolean(i), \
+                       alert: a ? a.textContent : '', \
+                       enabled: Boolean(i && !i.disabled) \
+                     };",
+                    settle_timeout,
+                    |v| {
+                        if v["present"].as_bool() == Some(false) {
+                            return true;
+                        }
+                        !v["alert"].as_str().unwrap_or_default().trim().is_empty()
+                            && v["enabled"].as_bool() == Some(true)
+                    },
+                )
+                .await,
+            )
+        } else {
+            None
         };
         if bad_reply_err.as_deref() != Some("invalid_or_expired") {
             return Err(format!("expected invalid_or_expired for bad code, got {bad_reply_err:?}"));
         }
-        let alert_text = poll_js_until(
-            &app,
-            &hub,
-            "const a = document.querySelector('#mobile-login-code-feedback [role=alert]'); \
-             const i = document.querySelector('#mobile-login-code'); \
-             return { alert: a ? a.textContent : '', enabled: Boolean(i && !i.disabled) };",
-            Duration::from_secs(15),
-            |v| !v["alert"].as_str().unwrap_or_default().trim().is_empty() && v["enabled"].as_bool() == Some(true),
-        )
-        .await?;
+        let alert_text = settled_alert.expect("settled_alert polled for invalid_or_expired")?;
+        if alert_text["present"].as_bool() != Some(true) {
+            return Err(format!("code input disappeared after invalid code: {alert_text}"));
+        }
         if coordinator.state().account.status == AccountStatus::SignedIn {
             return Err("invalid code unexpectedly signed in".to_owned());
         }
@@ -1430,17 +1464,23 @@ async fn run_all_cases(
     // Coordinator completes sign-in and writes isolated in-memory credential.
     // -----------------------------------------------------------------------
     let c002: Result<Value, String> = async {
+        poll_js_until(
+            &app,
+            &hub,
+            "const i = document.querySelector('#mobile-login-code'); return Boolean(i && !i.disabled);",
+            Duration::from_secs(15),
+            |v| v.as_bool() == Some(true),
+        )
+        .await?;
         while load_rx.try_recv().is_ok() {}
+        while reply_rx.try_recv().is_ok() {}
         let submitted_good = eval_js(
             &app,
             &hub,
             &format!(
                 "const input = document.querySelector('#mobile-login-code'); \
-                 if (!input) return false; \
+                 if (!input || input.disabled) return false; \
                  const setVal = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; \
-                 setVal.call(input, ''); \
-                 input.dispatchEvent(new Event('input', {{ bubbles: true }})); \
-                 await new Promise((r) => setTimeout(r, 30)); \
                  setVal.call(input, {SMOKE_VALID_CODE:?}); \
                  input.dispatchEvent(new Event('input', {{ bubbles: true }})); \
                  return true;"
@@ -1449,6 +1489,13 @@ async fn run_all_cases(
         .await?;
         if submitted_good.as_bool() != Some(true) {
             return Err("failed to submit valid verification code".to_owned());
+        }
+        let good_reply_err = wait_for_verify_otp_reply(&mut reply_rx, Duration::from_secs(20), "valid-code").await?;
+        if let Some(err_code) = good_reply_err {
+            return Err(format!(
+                "VerifyOtp valid-code reply failed with error {err_code:?} (coordinator status: {:?})",
+                coordinator.state().account.status
+            ));
         }
         let deadline = Instant::now() + Duration::from_secs(20);
         while coordinator.state().account.status != AccountStatus::SignedIn {

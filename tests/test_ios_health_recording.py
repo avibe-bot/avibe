@@ -492,7 +492,7 @@ def test_phase_b_never_prints_or_uploads_its_log_and_writes_a_whitelist_summary(
     assert not report_path.exists()
     assert [p.name for p in failure_dir.iterdir()] == ["summary.json"]
     summary = json.loads((failure_dir / "summary.json").read_text(encoding="utf-8"))
-    assert summary == {"exitCode": 65, "failedStages": ["devices"], "steps": [
+    assert summary == {"exitCode": 65, "failedStages": ["devices"], "failures": [], "steps": [
         {"step": "01-open-runtime", "seconds": 4.2, "ok": True},
         {"step": "07-open-this-iphone", "seconds": None, "ok": False},
     ]}
@@ -506,6 +506,90 @@ def test_phase_b_never_prints_or_uploads_its_log_and_writes_a_whitelist_summary(
     assert "[health-recording] phase B tests: executed=1 started=AvibeRealGateUITests.HealthRecordedFlowUITests.testRecordedHealthFlow" in result.stdout
     assert list(failure_dir.iterdir()) == []
     assert json.loads(report_path.read_text(encoding="utf-8"))["samples"] == report["samples"]
+
+
+def test_failure_summary_keeps_only_safe_constant_messages(tmp_path):
+    email = "ci.owner@example.test"
+    const_composer = "Phase B (connect request): the Main Bot composer was not hittable within 60s"
+    const_send = "Phase B (step 2): the 'Send' button was not hittable"
+    const_sign_in = "Phase B (open-runtime): Avibe is not signed in; testRecordingSetup must run first"
+    const_sync = "Phase B (sync): neither a card status nor the end of the Bot's turn within 120s (sawBusy=false)"
+    const_clear = "Phase B (clear): the 'Clear Health data?' confirmation did not open"
+    phase_b_log = tmp_path / "phase-b-fail.log"
+    phase_b_log.write_text(
+        f"/repo/HealthRecordingUITests.swift:295: error: -[AvibeRealGateUITests.HealthRecordedFlowUITests testRecordedHealthFlow] : failed - {const_composer}\n"
+        f"/repo/HealthRecordingUITests.swift:305: error: -[AvibeRealGateUITests.HealthRecordedFlowUITests testRecordedHealthFlow] : failed - {const_send}\n"
+        f"/repo/HealthRecordingUITests.swift:236: error: -[AvibeRealGateUITests.HealthRecordedFlowUITests testRecordedHealthFlow] : failed - {const_sign_in}\n"
+        f"/repo/HealthRecordingUITests.swift:412: error: -[AvibeRealGateUITests.HealthRecordedFlowUITests testRecordedHealthFlow] : failed - {const_sync}\n"
+        f"/repo/HealthRecordingUITests.swift:518: error: -[AvibeRealGateUITests.HealthRecordedFlowUITests testRecordedHealthFlow] : failed - {const_clear}\n"
+        # XCTest element description with screen text must be discarded.
+        f"/repo/HealthRecordingUITests.swift:300: error: -[AvibeRealGateUITests.HealthRecordedFlowUITests testRecordedHealthFlow] : Failed to synthesize event: Neither element nor any descendant has keyboard focus. Event dispatch snapshot: TextView, label: '{email}', StaticText, label: 'You slept 7 hours'\n"
+        # A failure line containing '@' must be discarded even if prefixed with Phase B.
+        f"/repo/HealthRecordingUITests.swift:310: error: -[AvibeRealGateUITests.HealthRecordedFlowUITests testRecordedHealthFlow] : failed - Phase B (devices): account {email} not found\n"
+        # A failure line with an extra colon (e.g. dynamic alert text) must be discarded.
+        "/repo/HealthRecordingUITests.swift:337: error: -[AvibeRealGateUITests.HealthRecordedFlowUITests testRecordedHealthFlow] : failed - Phase B (sync): Avibe showed a Health alert: You slept 7 hours\n"
+        "[health-recording] send failure state: composerFound=true composerHittable=false keyboardExists=false sendExists=false sendHittable=false\n"
+        + _xcodebuild_log("HealthRecordedFlowUITests", "testRecordedHealthFlow", executed=1, failures=1, passed=False),
+        encoding="utf-8",
+    )
+    failure_dir = tmp_path / "phase-b-failure"
+    failure_dir.mkdir()
+    report_path = tmp_path / "phase-b-report.json"
+    result_b = subprocess.run(
+        [sys.executable, "-", str(phase_b_log), str(report_path), str(failure_dir), "65"],
+        input=_python(PHASE_B), capture_output=True, text=True,
+    )
+    assert result_b.returncode == 65
+    for leaked in (email, "slept", "synthesize", "keyboard focus", "Health alert"):
+        assert leaked not in result_b.stdout
+    for expected_msg in (const_composer, const_send, const_sign_in, const_sync, const_clear):
+        assert f"[health-recording] failure: {expected_msg}" in result_b.stdout
+    assert "[health-recording] send failure state: composerFound=true composerHittable=false keyboardExists=false sendExists=false sendHittable=false" in result_b.stdout
+    summary = json.loads((failure_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["failures"] == [const_composer, const_send, const_sign_in, const_sync, const_clear]
+    assert summary["failedStages"] == ["clear", "connect request", "devices", "open-runtime", "step 2", "sync"]
+    assert email not in json.dumps(summary) and "slept" not in json.dumps(summary)
+
+    # Bounded: more than 20 distinct constant failure lines are capped at 20.
+    many_log = tmp_path / "phase-b-many.log"
+    many_log.write_text(
+        "".join(
+            f"/repo/HealthRecordingUITests.swift:{i}: error: -[AvibeRealGateUITests.HealthRecordedFlowUITests testRecordedHealthFlow] : failed - Phase B (step {i}): failure number {i}\n"
+            for i in range(25)
+        )
+        + _xcodebuild_log("HealthRecordedFlowUITests", "testRecordedHealthFlow", executed=1, failures=1, passed=False),
+        encoding="utf-8",
+    )
+    many_dir = tmp_path / "phase-b-many-failure"
+    many_dir.mkdir()
+    result_many = subprocess.run(
+        [sys.executable, "-", str(many_log), str(tmp_path / "many-report.json"), str(many_dir), "65"],
+        input=_python(PHASE_B), capture_output=True, text=True,
+    )
+    assert result_many.returncode == 65
+    many_summary = json.loads((many_dir / "summary.json").read_text(encoding="utf-8"))
+    assert len(many_summary["failures"]) == 20
+    assert result_many.stdout.count("[health-recording] failure: ") == 20
+
+    const_a = "Phase A (setup 1): password sign-in did not finish"
+    phase_a_log = tmp_path / "phase-a-fail.log"
+    phase_a_log.write_text(
+        f"/repo/HealthRecordingUITests.swift:106: error: -[AvibeRealGateUITests.HealthRecordingSetupUITests testRecordingSetup] : failed - {const_a}\n"
+        f"/repo/HealthRecordingUITests.swift:107: error: -[AvibeRealGateUITests.HealthRecordingSetupUITests testRecordingSetup] : failed - Phase A (setup): leaked {email}\n"
+        "/repo/HealthRecordingUITests.swift:108: error: -[AvibeRealGateUITests.HealthRecordingSetupUITests testRecordingSetup] : Failed to synthesize event: TextField\n"
+        + _xcodebuild_log("HealthRecordingSetupUITests", "testRecordingSetup", executed=1, failures=1, passed=False),
+        encoding="utf-8",
+    )
+    hashes_a = tmp_path / "phase-a-hashes.json"
+    result_a = subprocess.run(
+        [sys.executable, "-", str(phase_a_log), str(hashes_a), "65"],
+        input=_python(PHASE_A), capture_output=True, text=True,
+        env={**os.environ, "TEST_RUNNER_GATE_EMAIL": email, "TEST_RUNNER_GATE_PASSWORD": "secret"},
+    )
+    assert result_a.returncode == 65
+    assert f"[health-recording] failure: {const_a}" in result_a.stdout
+    assert "[health-recording] failure: Phase A (setup): leaked" not in result_a.stdout
+    assert email not in result_a.stdout
 
 
 def test_zero_test_guard_fails_closed_for_both_phases(tmp_path):
@@ -625,6 +709,9 @@ def test_recording_test_takes_no_screenshots_and_is_only_in_the_gate_target():
     # Phase B samples the screen and reports where an "@" is, never what it says.
     assert 'screenSamples.append(["t": epoch(at), "rects": frames, "signOut": signOut])' in text
     assert "override func observeScreen()" in text
+    assert "[health-recording] send failure state: composerFound=\\(composerFound)" in text
+    assert 'XCTFail("Phase B (sync): Avibe showed a Health alert")' in text
+    assert "Avibe showed a Health alert:" not in text
     # The sign-out line counts when KeptTail splits it into "…of ci.bot", "@", "x.com …"; the
     # rule is proven at the start of every phase B run.
     assert 'labels.joined().contains("signed out of") && labels.contains { $0.contains("@") }' in text

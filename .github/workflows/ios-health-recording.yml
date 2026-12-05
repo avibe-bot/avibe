@@ -384,6 +384,21 @@ jobs:
           ran_names = " ".join(f"{cls}.{meth}" for cls, meth in started_tests) if started_tests else "none"
           print(f"[health-recording] phase A tests: executed={executed_count} started={ran_names}")
 
+          failure_prefix = re.compile(
+              r"error: -\[AvibeRealGateUITests\.HealthRecordingSetupUITests testRecordingSetup\] : failed - (.*)$"
+          )
+          failure_allow = re.compile(r"^Phase A \([a-z0-9 -]{1,40}\): [A-Za-z0-9 ',.()/;=?-]{1,160}$")
+          failures = []
+          for line in raw_text.splitlines():
+              m = failure_prefix.search(line)
+              if not m:
+                  continue
+              msg = m.group(1).strip()
+              if "@" not in msg and failure_allow.fullmatch(msg) and msg not in failures:
+                  failures.append(msg)
+          for msg in failures[:20]:
+              print(f"[health-recording] failure: {msg}")
+
           ran_ok = (
               started_tests == [expected]
               and passed_tests == [expected]
@@ -543,7 +558,23 @@ jobs:
           if status == 0:
               report_path.write_text(json.dumps(report), encoding="utf-8")
 
-          # A whitelist summary: step names, seconds, ok flags, and the failing stage codes.
+          # A whitelist summary: step names, seconds, ok flags, failing stage codes, and our own constant failure lines.
+          failure_prefix = re.compile(
+              r"error: -\[AvibeRealGateUITests\.HealthRecordedFlowUITests testRecordedHealthFlow\] : failed - (.*)$"
+          )
+          failure_allow = re.compile(r"^Phase B \([a-z0-9 -]{1,40}\): [A-Za-z0-9 ',.()/;=?-]{1,160}$")
+          failures = []
+          for line in text.splitlines():
+              m = failure_prefix.search(line)
+              if not m:
+                  continue
+              msg = m.group(1).strip()
+              if "@" not in msg and failure_allow.fullmatch(msg) and msg not in failures:
+                  failures.append(msg)
+          failures = failures[:20]
+          for msg in failures:
+              print(f"[health-recording] failure: {msg}")
+
           steps = []
           for step in report.get("steps", []):
               name = step.get("step")
@@ -556,7 +587,8 @@ jobs:
                   })
           summary = {
               "exitCode": status,
-              "failedStages": sorted(set(re.findall(r"Phase B \(([a-z-]{1,40})\)", text))),
+              "failedStages": sorted(set(re.findall(r"Phase B \(([a-z0-9 -]{1,40})\)", text))),
+              "failures": failures,
               "steps": steps,
           }
           print(json.dumps(summary, sort_keys=True))
