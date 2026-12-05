@@ -89,7 +89,9 @@ def prepare_device_storage(*, previous=(), missing_main=False) -> DeviceStorageS
             root = str(Path(__file__).resolve().parents[1])
             code = ('import sys;sys.path.insert(0,sys.argv.pop(1));'
                     'from vibe.device_cutover_handoff import _worker;_worker()')
-            process = subprocess.Popen([sys.executable, '-IB', '-c', code, root, str(deadline), str(int(missing_main))],
+            from storage.migrations import alembic_dir
+            process = subprocess.Popen([sys.executable, '-IB', '-c', code, root, str(deadline), str(int(missing_main)),
+                                        str(alembic_dir())],
                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                        text=True, encoding='ascii')
             child.append(process)
@@ -182,7 +184,7 @@ def _parent(deadline):
     return pid, record['start_token']
 
 
-def _attempt(main, deadline, missing_main):
+def _attempt(main, deadline, missing_main, script_location=None):
     from storage import device_cutover as cut, device_empty_move as empty
     from storage.device_detach import DetachUnavailable, owned_parent
     from storage.device_pool_erase import CLEANUP_ONLY, INTENT
@@ -227,7 +229,7 @@ def _attempt(main, deadline, missing_main):
             if sys.stdin.readline(16) != 'clear\n':
                 return WAITING if empty.has_device_data(main) else QUIET
             with _move_scope(main, parent, deadline) as guard:
-                if not (record.get('empty_move') and empty.resume_empty(main)):
+                if not (record.get('empty_move') and empty.resume_empty(main, script_location=script_location)):
                     cut.verify_sealed_source(guard=guard)
         try:
             stage_paired_start()
@@ -250,7 +252,7 @@ def _worker():
     result = WAITING
     try:
         deadline = float(sys.argv[1])
-        result = _attempt(main, deadline, sys.argv[2] == '1')
+        result = _attempt(main, deadline, sys.argv[2] == '1', sys.argv[3])
     except (admission.CutoverBusy, MigrationLockTimeout, OSError):
         pass
     except (admission.CutoverNotReady, InvalidLegacyData, ValueError, KeyError, TypeError, sqlite3.DatabaseError) as exc:

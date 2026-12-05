@@ -112,8 +112,8 @@ def _record(db, record):
 
 
 def _main_names(db):
-    names = _names(db)
-    _require(all(t not in names and PREFIX + t in names for t in MAIN_TABLES))
+    objects = dict(db.execute('SELECT name,type FROM sqlite_schema'))
+    _require(all(t not in objects and objects.get(PREFIX + t) == 'table' for t in MAIN_TABLES))
 
 
 @contextmanager

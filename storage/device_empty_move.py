@@ -165,14 +165,14 @@ def seal_empty(conn, cfg, revision, parent):
     cfg.attributes['empty_move_record'] = (record, revision, after)
 
 
-def resume_empty(registry):
+def resume_empty(registry, *, script_location=None):
     """Only finish a verified unfinished empty move under the ordinary migration lock."""
     from contextlib import closing
     from storage import device_cutover as cut
     from storage.compatibility import read_compatibility_epoch
-    from storage.device_migration_target import cut_epoch, device_boundary
+    from storage.device_migration_target import cut_epoch, device_boundary, _descendants
     from storage.lock import MigrationFileLock, migration_lock_path_for
-    from storage.migrations import _script_directory, alembic_config
+    from storage.migrations import _script_directory, alembic_config, declared_compatibility_epoch
     from storage.registry_binding import RegistryBinding
 
     binding = RegistryBinding(registry)
@@ -180,7 +180,12 @@ def resume_empty(registry):
         binding.check()
         if binding.identity is None:
             return False  # No main to finish under this lock; only guarded admission can proceed.
-        boundary = device_boundary(_script_directory(alembic_config(registry, binding=binding)))
+        from storage.migrations import set_literal_main_option
+        cfg = alembic_config(registry, binding=binding)
+        if script_location is not None:
+            set_literal_main_option(cfg, 'script_location', script_location)
+        graph = _script_directory(cfg)
+        boundary = device_boundary(graph)
         with closing(sqlite3.connect(binding.path.as_uri() + '?mode=ro', uri=True)) as db:
             db.execute('BEGIN')
             if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='state_meta' AND type='table'").fetchone() or not db.execute(
@@ -196,11 +201,13 @@ def resume_empty(registry):
             if not released_health_absent(binding.path) and not record.get('empty_move'):
                 if not old.is_dir() or cut._absent(old, record['cut'], install=False) is not None:
                     return False
-            cut._require(boundary is not None
-                         and db.execute('SELECT version_num FROM alembic_version').fetchall() == [(boundary.revision,)]
-                         and read_compatibility_epoch(db) == cut_epoch(boundary))
+            stamps = db.execute('SELECT version_num FROM alembic_version LIMIT 2').fetchall()
+            cut._require(boundary is not None and len(stamps) == 1 and stamps[0][0] in _descendants(graph, boundary))
+            revision = stamps[0][0]
+            epoch = declared_compatibility_epoch(graph, {revision})
+            cut._require(epoch >= cut_epoch(boundary) and read_compatibility_epoch(db) == epoch)
             cut._main_names(db)
-        finish_empty(binding, (record, boundary.revision, cut_epoch(boundary)))
+        finish_empty(binding, (record, revision, epoch))
         return True
 
 
