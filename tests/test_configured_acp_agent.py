@@ -169,8 +169,15 @@ async def test_pending_receipt_refuses_turn_before_spawn_and_preserves_retry_rea
         owner.sweep()
         assert not receipt.path.exists()
         ctl.emitted.clear()
-        await agent.handle_message(make_request(workdir=tmp_path, message="say:recovered"))
-        assert [(kind, text) for kind, text, _ in ctl.emitted] == [("result", "recovered")]
+        await agent.handle_message(make_request(workdir=tmp_path, message="recovery-check"))
+        # No peer started for the refused turn. The retry is the first native
+        # prompt, so its echo includes Avibe's initial instructions.
+        native, = sessions(tmp_path).values()
+        first, = native["history"]
+        assert first["prompt"].endswith("recovery-check")
+        kind, reply, options = ctl.emitted[0]
+        assert len(ctl.emitted) == 1 and kind == "result" and not options.get("is_error")
+        assert reply == f"echo:{first['prompt']}|model={native['model']}|mode={native['mode']}"
     finally:
         await agent.shutdown_runtime()
 
