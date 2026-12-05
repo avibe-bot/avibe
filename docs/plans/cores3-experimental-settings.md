@@ -123,11 +123,12 @@ plugin's state files.
 | Frame | State | What it must show |
 | --- | --- | --- |
 | `settings/cores3/desktop-list`, `phone-list` | — | One row appended to the existing Experimental list: title 语音硬件设备 / Voice hardware, summary 用支持语音对话的硬件设备和AI伙伴聊天 (owner's wording), chevron, no control. |
-| `desktop-not-installed` | `installed: false` | The only state where a guide is the honest next step: install link plus `vibe device voicebox status`. No pairing form. |
-| `desktop-pair`, `phone-pair` | installed, unpaired | MAC field, this computer's address (from `host_candidates`), who answers (from `bots`), one Pair button. The note says pairing opens a two-minute window — it does not describe board steps yet. |
+| `desktop-not-installed` | `installed: false` | The only state where a guide is the honest next step. The guide leads; a secondary "Installed — check again" re-reads status so an owner who installed in another tab never has to reach for a terminal, and the CLI line drops to a diagnostic. No pairing form. |
+| `desktop-pair`, `phone-pair` | installed, unpaired | MAC field, this computer's address (from `host_candidates`), who answers (from `bots`), the board-preparation row, one Pair button. Preparation belongs **here**, not in the countdown: a board paired before must have its old credential cleared, and two minutes is no time to go looking for how. The row links to the plugin guide rather than inventing firmware menu paths. |
 | `desktop-waiting`, `phone-waiting` | attempt open | The OTA address with a copy button, the remaining time, and Cancel. The board steps live here, where they are actionable, and they say restart **and wake it once** — the pinned firmware does not connect on its own. Cancel ends this attempt; whether the pairing goes with it is the plugin's conditional close, not the page's guess. |
-| `desktop-running` | paired, running | Device name + MAC + Running badge; who answers disabled with the reason; device address; Stop; Unpair pushed to the far right. |
-| `desktop-stopped` | paired, stopped | Same panel with the picker enabled and Turn on in place of Stop. |
+| `desktop-unconfirmed`, `phone-unconfirmed` | attempt closed, binding kept, not confirmed | The resting place the contract requires, and the one state that must not look like failure. It says the pairing is kept, that the board confirms itself whenever it connects, and gives the two real moves: Check again, or Unpair and start over. |
+| `desktop-running` | paired, listener on | Device name + MAC on their own row with **no status badge** — the plugin can only see its own listener, never the board. A separate "connection point on this computer" row carries On/Off, the OTA address is named as such, and a muted line says the board's own state is not visible here. Stop leads; Unpair sits at the far right. |
+| `desktop-stopped` | paired, listener off | Same panel with the picker enabled and Turn on in place of Stop. |
 
 Error states are deliberately not frames: each failing call surfaces through the app's existing
 toast/inline-error pattern, which implementation already owns. A closed attempt is the exception,
@@ -169,6 +170,13 @@ HTTP surface above must enforce Owner admission independently of the UI.
   unconfirmed rather than claiming nothing connected.
 - The waiting state tells the owner to restart the board **and wake it once**. A board that is
   only restarted will not confirm on the pinned firmware.
+- No surface claims to know the board's own state. The only status shown is this computer's
+  connection point, and it is labelled as such.
+- Unpair is confirmed, and the confirmation carries the recovery cost in both locales:
+  「取消配对会立刻断开这台板子。想再配回来，要先在板子上清掉旧凭据。」 /
+  "Unpairing disconnects this board immediately. To pair it again you must first clear its saved
+  credential on the board." Actions: 「取消配对」 / "Unpair" and 「保留配对」 / "Keep it". Reuse the
+  shipped confirmation dialog; this needs no new component and no frame.
 - Who-answers is disabled while running and the reason is visible.
 - Both locales, both themes, keyboard and pointer paths, touch targets, no horizontal overflow.
 - Design delivery only: no app/runtime implementation, no real device, no daily config change,
