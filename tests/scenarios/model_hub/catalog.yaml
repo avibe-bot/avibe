@@ -776,7 +776,7 @@ scenarios:
     kind: recovery
     layer: unit
     test: tests/test_model_hub_retry_policy.py::test_one_window_covers_all_fallback_passes_without_replaying_after_output
-  - id: MH-RETRY-TRANSPORT-001
+  - id: MH-RETRY-HTTP2-001
     name: A private Responses transport failure replays once immediately on the same eligible hop
     status: covered
     kind: recovery

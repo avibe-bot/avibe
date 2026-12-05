@@ -1,4 +1,4 @@
-"""MH-RETRY-TRANSPORT-001: only a still-private Responses attempt may be replaced."""
+"""Only a still-private Responses attempt may be replaced."""
 
 import asyncio
 
@@ -30,6 +30,7 @@ def failure(error):
     ({"code": CODE, "message": DETAIL}, event({"type": "response.output_item.added", "item": {"type": "web_search_call"}}), [], False),
 ])
 async def test_transport_replay_scope(tmp_path, first, prefix, tools, retry, caplog):
+    """MH-RETRY-HTTP2-001: only an exact machine signal on a safe attempt earns one replay."""
     sources = [_source("src_exact001", "First"), _source("src_spare001", "Backup")]
     service, clock, models = configured_service(tmp_path, sources=sources)
     calls = []
@@ -60,6 +61,7 @@ async def test_transport_replay_scope(tmp_path, first, prefix, tools, retry, cap
 
 
 async def test_replacement_streams_live_and_cannot_replay_again(tmp_path, caplog):
+    """MH-RETRY-HTTP2-001: committed replacement output and its terminal failure are final."""
     service, clock, models = configured_service(tmp_path)
     calls = 0
     release = asyncio.Event()
@@ -96,6 +98,7 @@ async def test_replacement_streams_live_and_cannot_replay_again(tmp_path, caplog
 
 
 async def test_stop_before_replacement_admission(tmp_path, monkeypatch, caplog):
+    """MH-RETRY-HTTP2-001: Stop revokes this request before a replacement can be sent."""
     service, clock, models = configured_service(tmp_path)
     preparing_resend = asyncio.Event()
     calls = 0
@@ -127,4 +130,3 @@ async def test_stop_before_replacement_admission(tmp_path, monkeypatch, caplog):
             assert adapter._active_transports == 0
     assert calls == 1 and clock.delays == []
     assert "resent=False resend_outcome=not_resent" in caplog.text
-
