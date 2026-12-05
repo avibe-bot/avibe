@@ -522,14 +522,21 @@ class SettingsHandler(BaseHandler):
         settings_key = self._get_settings_key(context)
         current_routing = self._get_settings_manager(context).get_channel_routing(settings_key)
 
-        from core.vibe_agents import is_selectable_agent
+        from core.vibe_agents import AgentUnavailableError, is_selectable_agent
+        from storage.configured_assistants import configured_id
 
         # The Agents the Web route picker lists, on a backend this runtime can run. A Bot's Agent is internal to
         # its Bot, so it is listed only for a scope that already runs it, which keeps it until changed.
         runnable = {backend for backend in self.controller.agent_service.agents if self._is_backend_enabled(backend)}
         store = self.controller.vibe_agent_store
         listed = await asyncio.to_thread(store.list_agents, include_disabled=False)
-        current = self.controller.resolve_vibe_agent_for_context(context, required=False)
+        try:
+            current = self.controller.resolve_vibe_agent_for_context(context, required=False)
+        except AgentUnavailableError as exc:
+            # This is a read-only replacement picker, not execution or a routing write.
+            if not configured_id(exc.agent_name) or exc.reason not in {"disabled", "missing"}:
+                raise
+            current = None
         current_id = current.id if current is not None else ""
         catalog_order = {backend: index for index, backend in enumerate(AGENT_BACKENDS)}
         agents = [
@@ -565,7 +572,14 @@ class SettingsHandler(BaseHandler):
             # Efforts are built for every model a form on this backend can show or inherit, listed or not.
             wanted = {model for model in (stored_model, *(a.model for a in agents if a.backend == backend)) if model}
             loader = self._route_menu_loaders.get(backend)
-            if loader is not None:
+            if configured_id(backend):
+                from vibe.api import agent_model_options
+
+                options = await asyncio.to_thread(agent_model_options, backend)
+                for row in options.get("models", []):
+                    menu.models.append(RouteOption(row["value"], row["label"]))
+                    menu.efforts[row["value"]] = [RouteOption(e, e) for e in row["reasoning_efforts"]]
+            elif loader is not None:
                 try:
                     await loader(self, context, menu, stored_model, wanted)
                 except Exception as e:
@@ -747,6 +761,11 @@ class SettingsHandler(BaseHandler):
     }
 
     def _is_backend_enabled(self, backend: str) -> bool:
+        from storage.configured_assistants import configured_id
+
+        if configured_id(backend):
+            # The caller intersects the registered adapter with enabled catalog Agents.
+            return backend in self.controller.agent_service.agents
         if is_builtin_backend(backend):
             return True
         backend_config = getattr(self.config, backend, None)

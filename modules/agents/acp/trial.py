@@ -11,6 +11,7 @@ from typing import Any, Literal
 
 from .client import ACP_AUTH_REQUIRED, DEFAULT_PROTOCOL_VERSION, AcpClient, AcpRpcError, AcpTransportError
 from .events import AcpMessageChunkUpdate, parse_session_update
+from .models import parse_model_catalog
 from .permissions import permission_response
 
 
@@ -39,35 +40,10 @@ class TrialResult:
     command_name: str | None = None
 
 
-def _offers_models(session: dict[str, Any]) -> bool:
-    def choices(options: Any) -> bool:
-        return isinstance(options, list) and any(
-            isinstance(item, dict) and (
-                isinstance(item.get("value"), str) and bool(item["value"].strip()) or
-                isinstance(item.get("options"), list) and any(
-                    isinstance(child, dict) and isinstance(child.get("value"), str) and child["value"].strip()
-                    for child in item["options"]
-                )
-            ) for item in options
-        )
-
-    options = session.get("configOptions")
-    if isinstance(options, list) and any(
-        isinstance(option, dict) and option.get("category") == "model" and option.get("type") == "select"
-        and isinstance(option.get("id"), str) and option["id"].strip() and choices(option.get("options"))
-        for option in options
-    ):
-        return True
-    models = session.get("models")
-    legacy = models.get("availableModels") if isinstance(models, dict) else None
-    return isinstance(legacy, list) and any(
-        isinstance(row, dict) and isinstance(row.get("modelId"), str) and row["modelId"].strip() for row in legacy
-    )
-
-
 async def try_command(
     argv: Sequence[str], *, cwd: str, env: Mapping[str, str], message: str, timeout: float = 30.0,
     progress: Callable[[TrialProgress], None] | None = None,
+    observe_menu: Callable[[list[dict[str, Any]]], None] | None = None,
 ) -> TrialResult:
     """Try one caller-supplied message in a fresh process, even for a capability-only card.
 
@@ -99,7 +75,10 @@ async def try_command(
         if not isinstance(sid, str) or not sid.strip():
             error = "session_failed"
             return
-        models = _offers_models(session)
+        menu = parse_model_catalog(session)
+        models = bool(menu)
+        if observe_menu:
+            observe_menu(menu)
         if progress:
             progress(TrialProgress(resume, models))
         chunks: list[str] = []

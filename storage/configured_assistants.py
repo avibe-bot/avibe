@@ -135,3 +135,18 @@ def remove(conn: Connection, backend: str) -> None:
     conn.execute(agents.update().where(c.backend == backend, c.archived_at.is_(None))
                  .values(enabled=0, archived_at=now, updated_at=now, metadata_json=archive))
     conn.execute(definitions.delete().where(definitions.c.id == backend))
+
+    # Only deletion rewrites an explicit default. Pick after archiving the whole
+    # backend so none of its variants can be the newly persisted default.
+    from core.vibe_agents import VibeAgentStore
+
+    default_name = VibeAgentStore._default_agent_name(conn)
+    if default_name:
+        retiring_default = conn.execute(select(agents).where(
+            c.backend == backend, c.name == default_name,
+        )).mappings().first()
+        if retiring_default is not None:
+            replacement = VibeAgentStore._archive_default_replacement(conn, VibeAgentStore._from_row(retiring_default))
+            if replacement is None:
+                raise ValueError("agent_no_default_replacement")  # roll back archive and removal together
+            VibeAgentStore._write_default_agent_name(conn, replacement.name, now=now)
