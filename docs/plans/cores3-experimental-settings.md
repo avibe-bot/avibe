@@ -31,21 +31,39 @@ UI gate is not the gate. Responses must never carry the device credential, its d
 Bearer: the board collects its own credential over the LAN during provisioning, and no browser
 request ever holds it.
 
-| Call | Behavior |
-| --- | --- |
-| `GET /` | `{installed, host_candidates[], bots[], pairing: null \| {mac, bot_id, ota_url}, listener: 'running' \| 'stopped', provisioning: null \| {expires_at}}`. `installed: false` is a normal 200 — the plugin is optional, so a missing plugin is a state, not an error. |
-| `POST /pair` `{mac, host, port, bot_id}` | Writes the pairing, **enables it**, and starts the listener with exactly one provisioning window (`serve(provision_file=…, provision_seconds=120)` — 120 s is the plugin's own default). Returns `expires_at`. Never called on page load. |
-| `DELETE /provisioning` | Closes the window early (the Cancel button). The listener keeps running. |
-| `POST /listener` `{action: 'start' \| 'stop'}` | `serve` without a provisioning file / stop. |
-| `POST /target` `{bot_id}` | Only while stopped; 409 otherwise. The UI disables the picker while running, so 409 is a race guard, not a user path. |
-| `DELETE /pairing` | Revoke. Confirm destructively in the UI. |
+Each call maps to an exact plugin sequence. The mapping below was written against
+`pairing.py`, `lifecycle.py`, `provision.py`, `server.py` and `cli.py`, not against the CLI's
+help text, because the plugin's `enabled` flag is not what its name suggests (see the note after
+the table).
 
-Pairing enables in the same press on purpose: `serve()` raises `device_disabled` unless the
-pairing is enabled, and `ProvisionWindow` hands out nothing because `pairing.accepts()` requires
-it too — a disabled pairing can never deliver the credential, so an intermediate Start press
-would be a dead end rather than a safeguard. Enablement is therefore not its own control
-anywhere in this UI: Pair enables, Unpair (`revoke`) disables, and Start/Stop act on the
-listener alone. The window is the thing that is time-boxed, and only an explicit press opens it.
+| Call | Plugin sequence |
+| --- | --- |
+| `GET /` | `pairing.status()` → `{enabled, paired, bot, device_id, name, running}`, plus the host's own window state, host candidates and Bot list. `status()` carries no token or digest; keep it that way. `installed: false` is a normal 200 — the plugin is optional, so a missing plugin is a state, not an error. |
+| `POST /pair` `{mac, host, port, bot_id}` | `pair(device_id, name, provision_file, websocket_url, bot)` → `enable(True)` → `serve(provision_file=…, provision_seconds=120)`. One press, because every shorter sequence is a dead end (below). `pair()` refuses a second board with `revoke_existing_device_first`, which matches the UI: one device, Unpair before pairing another. |
+| `DELETE /provisioning` (Cancel) | `revoke()`. The running listener's control socket accepts only `stop`, `disable` and `revoke`, so there is no "close the window but keep serving" command — and a pairing whose credential was never collected cannot be used by any board, so keeping it would only block the next `pair()`. Cancel therefore returns to the pairing form with nothing left behind. |
+| `POST /listener` `{action: 'start'}` | `enable(True)` → `serve()` with no provision file. |
+| `POST /listener` `{action: 'stop'}` | The lifecycle `stop` command: it terminates the listener **and** sets `enabled=False`, bumping `generation` so live connections stop being accepted. |
+| `POST /target` `{bot_id}` | `set_bot(bot)`, which claims the lifecycle lock and raises `stop_device_before_target_change` while the listener runs — the disabled picker is the UI half of that rule, 409 is the race guard. |
+| `DELETE /pairing` (Unpair) | `revoke()`: clears the device and bumps `generation`. Confirm destructively in the UI. |
+
+**`enabled` is a plugin-internal gate, not a user-facing preference, and the UI must never
+surface it.** `serve()` raises `device_disabled` on a disabled pairing and `ProvisionWindow`
+hands out nothing because `accepts()` requires `enabled` too, so a freshly paired board — which
+`pair()` always writes disabled — can never collect its credential without an enable in the same
+press. Symmetrically, `stop` disables, so Start must enable before serving. What the owner sees
+is one Start/Stop control; what the host runs underneath is enable+serve and stop. Stopping does
+not invalidate the board: the digest survives and `serve()` re-reads the current generation, so
+Start brings the same board back with no re-pairing.
+
+Two further constraints the UI inherits from the plugin:
+
+- `host_candidates` may offer only **private IPv4** addresses. `websocket_address()` rejects
+  anything else, requires the `ws` scheme and the exact path `/device/ws`, and `ProvisionWindow`
+  refuses a provision URL whose address and port are not the listener's own. The OTA address the
+  page shows is `http://<same host>:<same port>/device/ota`.
+- The provision file is the only place the plaintext credential exists: the host creates it
+  owner-private (mode 0600, under the host's own state directory), passes its path to `pair` and
+  `serve`, and **deletes it once the window closes**. It is never served, logged, or returned.
 
 The page fetches on mount and polls only while a provisioning window is open; it stops polling
 when the window closes or the board appears, and then shows the paired-and-running panel. Do
@@ -62,14 +80,15 @@ plugin's state files.
 | `settings/cores3/desktop-list`, `phone-list` | — | One row appended to the existing Experimental list: title 语音硬件设备 / Voice hardware, summary 用支持语音对话的硬件设备和AI伙伴聊天 (owner's wording), chevron, no control. |
 | `desktop-not-installed` | `installed: false` | The only state where a guide is the honest next step: install link plus `vibe device voicebox status`. No pairing form. |
 | `desktop-pair`, `phone-pair` | installed, unpaired | MAC field, this computer's address (from `host_candidates`), who answers (from `bots`), one Pair button. The note says pairing opens a two-minute window — it does not describe board steps yet. |
-| `desktop-waiting`, `phone-waiting` | provisioning window open | The OTA address with a copy button, the remaining time, and Cancel. The board instructions live here, where they are actionable. |
+| `desktop-waiting`, `phone-waiting` | provisioning window open | The OTA address with a copy button, the remaining time, and Cancel — which discards the pairing and returns to the form, because an uncollected credential is worth nothing and would only block the next pair. The board instructions live here, where they are actionable. |
 | `desktop-running` | paired, running | Device name + MAC + Running badge; who answers disabled with the reason; device address; Stop; Unpair pushed to the far right. |
 | `desktop-stopped` | paired, stopped | Same panel with the picker enabled and Turn on in place of Stop. |
 
 Error states are deliberately not frames: each failing call surfaces through the app's existing
-toast/inline-error pattern, which implementation already owns. The one error worth designing
-later is "the window closed and no board connected" — it should return to `desktop-pair` with
-an inline notice, not a dead end.
+toast/inline-error pattern, which implementation already owns. One of them is not merely a
+message, though: when the window expires with no board, the host must `revoke()` for the same
+reason Cancel does — the pairing can never be used and would block the next `pair()` — and the
+page returns to `desktop-pair` with an inline notice rather than sitting on a dead countdown.
 
 ## Design constraints held
 
