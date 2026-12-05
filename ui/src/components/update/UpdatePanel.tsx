@@ -86,7 +86,7 @@ function useStatusCopy(status: UpdatePanelStatus | null, subject: UpdateSubject,
       };
     case 'auto-update-paused':
       // ui/design: update/panel/auto-update-paused
-      return { tone: 'warning', title: t('update.status.autoUpdatePaused') };
+      return { tone: 'neutral', title: t('update.status.autoUpdatePaused'), plain: true };
     case 'not-checked':
       return { tone: 'neutral', title: t('update.status.notChecked') };
     case 'unknown':
@@ -265,7 +265,7 @@ function StatusNote({ status, copy }: { status: UpdatePanelStatus | null; copy: 
 
   return (
     <>
-      {copy && <div role={status?.kind === 'check-failed' || status?.kind === 'update-failed' || status?.kind === 'restart-blocked' || status?.kind === 'cutover-hold' || status?.kind === 'auto-update-paused' ? 'alert' : 'status'} className={cn('flex items-start gap-2 rounded-md border px-3 py-2 text-sm', TONE_CLASS[copy.tone])}>
+      {copy && <div role={status?.kind === 'check-failed' || status?.kind === 'update-failed' || status?.kind === 'restart-blocked' || status?.kind === 'cutover-hold' ? 'alert' : 'status'} className={cn('flex items-start gap-2 rounded-md border px-3 py-2 text-sm', TONE_CLASS[copy.tone])}>
         {copy.spin ? <RefreshCw size={16} className="mt-0.5 shrink-0 animate-spin" />
           : copy.offer ? <ArrowUpCircle size={16} className="mt-0.5 shrink-0" />
           : copy.tone === 'success' ? <Check size={16} className="mt-0.5 shrink-0" />

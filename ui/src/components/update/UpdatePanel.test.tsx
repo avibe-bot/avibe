@@ -366,12 +366,15 @@ it('shows the single paused auto-update sentence in en and zh with the Update bu
   const update = vi.fn();
   const actions = { update: { run: update }, check: { run: () => {} }, setPrereleases: () => {}, setAutoUpdate: () => {} };
 
-  // Paused in en: verbatim sentence, Update button unchanged, no space-related text.
+  // Paused in en: verbatim sentence in neutral quiet style, Update button unchanged, no space-related text.
   render(<I18nextProvider i18n={i18n}>
     <UpdatePanel model={instance({ auto_update_status: paused }, { autoUpdate: true })} actions={actions} />
   </I18nextProvider>);
-  const enAlert = screen.getByRole('alert');
-  expect(enAlert.textContent).toBe("Automatic update didn't succeed and is paused. Press Update to try again.");
+  const enNote = screen.getByRole('status');
+  expect(enNote.textContent).toBe("Automatic update didn't succeed and is paused. Press Update to try again.");
+  expect(enNote.className).toContain('border-edge');
+  expect(enNote.className).not.toContain('border-gold');
+  expect(enNote.querySelector('p')?.className).toContain('font-normal');
   expect(screen.queryByText(en.update.status.available)).toBeNull();
   expect(document.body.textContent).not.toMatch(/space|disk|GiB|MiB|\/var\/lib\/avibe/i);
   fireEvent.click(screen.getByRole('button', { name: en.update.action.update }));
@@ -384,8 +387,8 @@ it('shows the single paused auto-update sentence in en and zh with the Update bu
     render(<I18nextProvider i18n={i18n}>
       <UpdatePanel model={instance({ auto_update_status: paused }, { autoUpdate: true })} actions={actions} />
     </I18nextProvider>);
-    const zhAlert = screen.getByRole('alert');
-    expect(zhAlert.textContent).toBe('自动更新没有成功，已暂停。可以点「更新」再试一次。');
+    const zhNote = screen.getByRole('status');
+    expect(zhNote.textContent).toBe('自动更新没有成功，已暂停。可以点「更新」再试一次。');
     expect(screen.queryByText(zh.update.status.available)).toBeNull();
     expect(screen.getByRole('button', { name: zh.update.action.update })).toBeTruthy();
   } finally {
@@ -424,7 +427,7 @@ it('shows the single paused auto-update sentence in en and zh with the Update bu
     { model: instance({ auto_update_status: paused }, { autoUpdate: true }), actions: { update: { run: updateInstance } } },
     { model: app('current'), actions: {} },
   );
-  expect(alex.getByRole('alert').textContent).toBe("Automatic update didn't succeed and is paused. Press Update to try again.");
+  expect(alex.getByRole('status').textContent).toBe("Automatic update didn't succeed and is paused. Press Update to try again.");
   fireEvent.click(alex.getByRole('button', { name: 'Update alex' }));
   expect(updateInstance).toHaveBeenCalledOnce();
 });
