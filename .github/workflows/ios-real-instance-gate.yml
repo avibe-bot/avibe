@@ -257,6 +257,7 @@ jobs:
           xcrun simctl install "$SIMULATOR_ID" "$PRODUCTS/AvibeHealthSeedHelper.app"
 
       - name: Run RealInstanceGateUITests
+        id: run-gate
         timeout-minutes: 35
         env:
           TEST_RUNNER_GATE_EMAIL: ${{ secrets.AVIBE_CI_PAIRING_EMAIL }}
@@ -551,6 +552,22 @@ jobs:
           except Exception:
               out("unreadable")
           PY
+
+      - name: Print closed-alphabet host evidence after a failed run
+        if: ${{ always() && !cancelled() && steps.run-gate.outcome == 'failure' }}
+        run: |
+          set -euo pipefail
+          # Runtime version, allowlisted App log templates and Networking crash report names only
+          # (ios/scripts/host_evidence.py); no secret, nothing uploaded, never fails the job.
+          export EVIDENCE_WINDOW_SECONDS="$(( ${GATE_SECONDS:-3600} + 120 ))"
+          # Taken from the workflow's own revision, not from the App source checkout, so a run
+          # dispatched against an older source_sha still gets it.
+          script="$RUNNER_TEMP/host_evidence.py"
+          if git show "$GITHUB_SHA:ios/scripts/host_evidence.py" > "$script" 2>/dev/null; then
+            /usr/bin/python3 "$script"
+          else
+            echo "[host-evidence] script unavailable"
+          fi
 
       - name: Record gate timing summary
         if: ${{ always() && !cancelled() }}
