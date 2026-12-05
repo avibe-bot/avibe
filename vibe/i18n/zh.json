@@ -2,6 +2,7 @@
   "device": {
     "chatOnly": "我在这里可以陪你聊、提供建议。要实际办事，请到已登录的 Avibe 网页发送具体任务。",
     "pluginMissing": "此 Avibe 环境尚未安装可选的 avibe-device 插件。",
+    "restartToLink": "重启一次 Avibe，就能连接手机了。",
     "expired": "设备语音请求已过期。",
     "localOnly": "设备语音需要通过本机宿主使用。",
     "invalidRequest": "设备语音请求无效。",
@@ -12,7 +13,7 @@
     "device_target_not_bot": "设备指定的目标不是伙伴。",
     "device_target_backend": "设备指定的伙伴必须使用 Vibey 后端。",
     "device_target_model": "请为设备指定的伙伴选择模型。",
-    "targetHint": "请在 Avibe 启用使用 Vibey 后端的伙伴并选择模型，然后运行 vibe device stop、vibe device target --bot <handle> 和 vibe device doctor。"
+    "targetHint": "请在 Avibe 启用使用 Vibey 后端的伙伴并选择模型，然后运行 vibe device voicebox stop、vibe device voicebox target --bot <handle> 和 vibe device voicebox doctor。"
   },
   "systemSchedule": {
     "waitingForDevice": "正在等待设备返回结果。",
@@ -48,7 +49,8 @@
     "opencodeModelProviderRequired": "请在 Avibe 中选择带供应商的 OpenCode 模型，或配置它的 Model Hub 路由。",
     "sessionBackendBusy": "这个会话在当前后端上还有后台任务在运行，等它结束后再切换。",
     "sessionControllerUnavailable": "暂时连不上 Avibe 服务，请稍后再试。",
-    "sessionContinueAgentUnavailable": "{backend} 现在用不了，这个会话暂时没法切换过去。"
+    "sessionContinueAgentUnavailable": "{backend} 现在用不了，这个会话暂时没法切换过去。",
+    "assistantRecoveryPending": "这个助手暂时无法开始本轮。"
   },
   "status": {
     "backendUnresponsive": "后端无响应",
@@ -694,7 +696,8 @@
     "actionUpdateNow": "立即更新",
     "cutoverHoldNamed": "请退出下面这个程序，或者重启运行 Avibe 的电脑，然后再点一次“立即更新”。更新没有安装：上一次更新还没有完成，Avibe 在等这个程序退出。\n{label} (PID {pid})",
     "cutoverHold": "请重启 Avibe；还是这样的话，重启运行它的电脑，然后再点一次“立即更新”。更新没有安装：上一次更新还没有完成。",
-    "cutoverHoldRestartComputer": "请重启运行 Avibe 的电脑，然后再点一次“立即更新”。更新没有安装：上一次更新还没有完成。"
+    "cutoverHoldRestartComputer": "请重启运行 Avibe 的电脑，然后再点一次“立即更新”。更新没有安装：上一次更新还没有完成。",
+    "windowsPipInstall": "这个 Avibe 是用 pip 安装的，在 Windows 上无法自己更新。在 Windows 上请使用 Avibe 桌面端：{downloadUrl}"
   },
   "discord": {
     "settingsSubtitle": "调整消息可见性、@提及策略与语言。",
@@ -1035,6 +1038,9 @@
         "targetBusy": "请求的 Computer Use 目标正忙，请在当前操作完成后重试。",
         "appDialogUnresolved": "能看到这个弹窗，但无法确认操作只会作用于它。请手动处理后再继续。",
         "dockUnsupported": "电脑操作无法控制程序坞。若要移除图标，请手动将它拖出程序坞。",
+        "systemMenuUnsupported": "电脑操作无法通过 App 窗口使用这个系统菜单。请手动选择。",
+        "menuSourceUnproven": "无法确认这个菜单的来源和操作范围。请手动选择。",
+        "menuContextChanged": "菜单或当前窗口已改变。请重新查看目标窗口，再打开菜单。",
         "genericDriverError": "Computer Use driver 返回了错误。",
         "invalidDriverArguments": "Computer Use 参数无效。",
         "observeFirst": "发送输入前，请重新观察精确窗口。",

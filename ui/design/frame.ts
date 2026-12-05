@@ -45,6 +45,8 @@ export interface FrameSpec {
   /** A CSS selector the screenshot holds a pointer down on before capturing, for a pressed state
    *  (`:active`): after any `click` and `hover`, until the shot is taken. */
   press?: string;
+  /** Hold a command modifier through capture; `wait` allows its reveal timer to settle. */
+  keyHold?: 'Meta' | 'Control';
   /** The screenshot asks for reduced motion (`prefers-reduced-motion: reduce`), for a moment's reduced
    *  form; the canvas follows the system setting. */
   reducedMotion?: boolean;

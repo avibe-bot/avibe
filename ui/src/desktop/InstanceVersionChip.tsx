@@ -6,7 +6,7 @@ import { useTranslation } from 'react-i18next';
 import { RefreshCw } from 'lucide-react';
 import { VersionChip } from '../components/VersionChip';
 import { useFollowedVersion } from '../components/update/useFollowedVersion';
-import { normalizeVersion } from '../components/update/versions';
+import { activeSelfUpdateBlock, normalizeVersion } from '../components/update/versions';
 
 export function InstanceVersionChipView({ name, version, attention = false, updating = false, size = 'chip', onClick }: {
   name: string;
@@ -46,7 +46,7 @@ export function InstanceVersionChip({ name, appUpdate, size = 'chip', onPresent 
     <InstanceVersionChipView
       name={name}
       version={version}
-      attention={appUpdate || info?.has_update === true}
+      attention={appUpdate || (info?.has_update === true && !activeSelfUpdateBlock(info))}
       updating={updating}
       size={size}
       onClick={() => { watch(); onPresent(); }}

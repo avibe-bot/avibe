@@ -606,3 +606,85 @@ def test_disabled_touched_method_is_not_passing_evidence(tmp_path):
         selection(TARGET, [(Owners({"PhoneTests"}), True, tmp_path / "Phone.swift")], enabled, disabled)
     with pytest.raises(ValueError):
         enumeration({"errors": ["failed"], "values": [config]}, TARGET)
+
+
+def test_wire_fixture_change_selects_and_requires_only_its_three_classes(tmp_path):
+    wire_classes = {
+        "AvibeTests/DeviceChannelWireContractTests",
+        "AvibeTests/DeviceLinkTests",
+        "AvibeTests/DeviceRequestPushTests",
+    }
+    wire_members = {
+        "AvibeTests/DeviceChannelWireContractTests/testEveryFixtureHasAnExpectation",
+        "AvibeTests/DeviceChannelWireContractTests/testTheRedeemReplyIsAnOpaqueStringEpochOnTheRedeemRoute",
+        "AvibeTests/DeviceLinkTests/testTheRecordedRedeemReplyInstallsTheLinkWithItsOpaqueEpoch",
+        "AvibeTests/DeviceLinkTests/testDefiniteRefusalsMapToReasonsAndDropTheCandidate",
+        "AvibeTests/DeviceRequestPushTests/testTheProducersOwnPayloadsRender",
+    }
+    catalog = ALL | wire_members
+    fixture_path = "tests/fixtures/device_channel_wire/redeem.json"
+
+    assert not changed_sources([fixture_path], tmp_path, "HEAD")
+    selectors, required = selection(TARGET, [], catalog, set(), [fixture_path])
+    assert selectors == sorted(CONTRACTS | wire_classes)
+    assert TARGET not in selectors
+    assert required == CONTRACTS | wire_members
+    for absent in wire_members:
+        with pytest.raises(ValueError):
+            verify(tree(dict.fromkeys(required - {absent}, "Passed")), TARGET, required)
+
+    # Other target is unchanged by AvibeTests resource fixtures.
+    fix = "AvibeSheetFixtureTests/HoldTouchUITests/testTouch"
+    assert selection("AvibeSheetFixtureTests", [], {fix}, set(), [fixture_path]) == ([], set())
+
+    # PRs not touching the fixture folder stay unchanged.
+    for unrelated in (
+        (),
+        ("ios/Avibe/App.swift",),
+        ("tests/fixtures/device_channel_wire_extra/redeem.json",),
+        ("tests/fixtures/device_channel_wire.json",),
+    ):
+        assert selection(TARGET, [], catalog, set(), unrelated) == (sorted(CONTRACTS), CONTRACTS)
+
+    # Every required wire-contract class must enumerate at least one enabled member.
+    for cls in sorted(wire_classes):
+        without_class = {m for m in catalog if not m.startswith(cls + "/")}
+        with pytest.raises(ValueError, match="unavailable"):
+            selection(TARGET, [], without_class, set(), [fixture_path])
+    disabled_member = "AvibeTests/DeviceLinkTests/testDefiniteRefusalsMapToReasonsAndDropTheCandidate"
+    with pytest.raises(ValueError, match="unavailable"):
+        selection(TARGET, [], catalog - {disabled_member}, {disabled_member}, [fixture_path])
+
+
+def test_main_forwards_verified_paths_for_wire_fixture_only_pr(monkeypatch, tmp_path, fixture_project):
+    for key in ("SIMULATOR_ID", "NATIVE_PATH_RECEIPT", "RUNNER_TEMP", "GITHUB_STEP_SUMMARY"):
+        monkeypatch.setenv(key, str(tmp_path / key))
+    wire_classes = {
+        "AvibeTests/DeviceChannelWireContractTests",
+        "AvibeTests/DeviceLinkTests",
+        "AvibeTests/DeviceRequestPushTests",
+    }
+    wire_members = {
+        "AvibeTests/DeviceChannelWireContractTests/testEveryFixtureHasAnExpectation",
+        "AvibeTests/DeviceLinkTests/testTheRecordedRedeemReplyInstallsTheLinkWithItsOpaqueEpoch",
+        "AvibeTests/DeviceRequestPushTests/testTheProducersOwnPayloadsRender",
+    }
+    catalog = ALL | wire_members
+    builds, runs = [], []
+
+    def run(cmd, **kwargs):
+        builds.append(cmd)
+        assert kwargs["check"]
+
+    monkeypatch.setattr(native, "verified_merge_paths", lambda *_: ("base", ("tests/fixtures/device_channel_wire/redeem.json",)))
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(native, "enumerate_tests", lambda *_: (catalog, set()))
+    monkeypatch.setattr(
+        native,
+        "execute_tests",
+        lambda _common, target, selectors, required, *_args: runs.append((target, selectors, required)) or 0,
+    )
+    native.main()
+
+    assert [cmd[cmd.index("-scheme") + 1] for cmd in builds if cmd[-1] == "build-for-testing"] == ["Avibe"]
+    assert runs == [(TARGET, sorted(CONTRACTS | wire_classes), CONTRACTS | wire_members)]

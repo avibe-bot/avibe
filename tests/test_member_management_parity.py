@@ -162,6 +162,16 @@ _RETAINED_OWNER_ROUTES = {
     ("GET", "/api/bots/{handle}/avatar"),
     # Browser policy stays Owner-only. Exact device routes use the independent
     # bearer/code boundary, covered by test_mobile_health.py.
+    # Native channel: the browser-policy fallback is Owner. No role substitutes
+    # for a device credential or challenge-bound admission code in these handlers.
+    ("DELETE", "/api/device/v1/link"),
+    ("POST", "/api/device/v1/redeem"),
+    ("PUT", "/api/device/v1/manifest"),
+    ("POST", "/api/device/v1/requests/claim"),
+    ("POST", "/api/device/v1/requests/progress"),
+    ("POST", "/api/device/v1/requests/result"),
+    ("POST", "/api/device/v1/requests/consent"),
+    ("PUT", "/api/device/v1/health/days"),
     ("POST", "/api/mobile/pairings"),
     ("GET", "/api/mobile/requests/{request_id}"),
     ("POST", "/api/mobile/device/v1/pair"),
@@ -287,8 +297,9 @@ def test_complete_registered_api_management_inventory():
     # + 1 assistant trial method (same authority as backend Settings writes).
     # + 1 Bot conversation reset (Editor floor, with the same Session ACL as message send).
     # + 2 Owner-only Experimental Bot replies setting methods.
+    # + 8 native channel methods and 2 signed installation methods.
     # + 4 configured assistant settings operations; all require backend-settings write authority.
-    assert len(endpoints) == 410
+    assert len(endpoints) == 420
     for method in ("GET", "POST", "PATCH", "DELETE"):
         collection = method in {"GET", "POST"}
         route = "/api/settings/assistants" if collection else "/api/settings/assistants/{backend}"
@@ -381,6 +392,11 @@ def test_complete_registered_api_management_inventory():
     )
     baseline_read_roles.update({
         "GET /api/antigravity/models": "editor",
+        # Viewer reaches these handlers, not the operation: link checks the caller's
+        # current installation SID, subject and binding; approval also checks the
+        # account authority, exact request, display and lease (device_health_consent).
+        "POST /api/devices/self/link": "viewer",
+        "POST /api/devices/self/health-approval": "viewer",
         "GET /api/devices/activity": "viewer",
         "POST /api/devices/health/clear": "viewer",
         "GET /api/devices/example/health": "viewer",
@@ -523,9 +539,9 @@ def test_backend_connection_native_route_preserves_management_roles(management_h
     [
         ("editor", {"strict_approvals": True}, 403),
         ("editor", {"unlock_window_seconds": 1800}, 403),
-        ("editor", {"last_grant_ttl": 900}, 200),
+        ("editor", {"last_grant_ttl": 1800}, 200),
         ("editor", {"last_grant_ttl": "one-time"}, 200),
-        ("editor", {"strict_approvals": True, "unlock_window_seconds": 1800, "last_grant_ttl": 900}, 403),
+        ("editor", {"strict_approvals": True, "unlock_window_seconds": 1800, "last_grant_ttl": 1800}, 403),
         ("member", {"strict_approvals": True}, 200),
         ("owner", {"strict_approvals": True}, 200),
     ],

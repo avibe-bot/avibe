@@ -5,8 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use avibe_runtime_host::notifications::{
-    run_notifications, AnswerRequest, HttpNotificationTransport, NotificationFilter, NotificationGate,
-    NotificationIntent, NotificationReceipt, NotificationRegistry, NotificationSink, NotificationSnapshot,
+    run_notifications, AnswerRequest, HttpNotificationTransport, NotificationDecision, NotificationDecisionLog,
+    NotificationFilter, NotificationGate, NotificationIntent, NotificationObservation, NotificationReceipt,
+    NotificationRegistry, NotificationSink, NotificationSnapshot, NOTIFICATION_DECISION_LOG_NAME,
 };
 use avibe_runtime_host::LoopbackOrigin;
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,7 @@ use crate::{native_catalog_for_locales, pet, updater, MAIN_WINDOW};
 
 #[cfg(target_os = "macos")]
 mod answer;
+mod inspection;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 mod native;
@@ -143,6 +145,8 @@ struct Connection {
 
 pub struct Notifications {
     preference_path: PathBuf,
+    state_directory: PathBuf,
+    decision_log: NotificationDecisionLog,
     enabled: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     connection: Mutex<Option<Connection>>,
@@ -156,8 +160,14 @@ impl Notifications {
             eprintln!("Desktop notifications disabled: the notification preference could not be read.");
             false
         });
+        let state_directory = preference_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
         Self {
             preference_path,
+            decision_log: NotificationDecisionLog::at(state_directory.join(NOTIFICATION_DECISION_LOG_NAME)),
+            state_directory,
             enabled: Arc::new(AtomicBool::new(enabled)),
             generation: Arc::new(AtomicU64::new(0)),
             connection: Mutex::new(None),
@@ -201,6 +211,7 @@ impl Notifications {
             generation: self.generation.clone(),
             observed_generation,
             registry: self.registry.clone(),
+            decision_log: self.decision_log.clone(),
         };
         let filter = self.filter.clone();
         let poll_sink = sink.clone();
@@ -226,6 +237,14 @@ impl Notifications {
             connection.remote_request_poll.abort();
         }
     }
+
+    fn state_directory(&self) -> &Path {
+        &self.state_directory
+    }
+
+    fn decision_log(&self) -> &NotificationDecisionLog {
+        &self.decision_log
+    }
 }
 
 #[derive(Clone)]
@@ -235,6 +254,7 @@ struct NativeSink {
     generation: Arc<AtomicU64>,
     observed_generation: u64,
     registry: Arc<Mutex<NotificationRegistry>>,
+    decision_log: NotificationDecisionLog,
 }
 
 impl NativeSink {
@@ -257,15 +277,35 @@ impl NativeSink {
 
     fn post(&self, posted: Result<native::Posted, String>, receipt: &Arc<NotificationReceipt>) {
         match posted {
-            Ok(native::Posted::Now) => receipt.posted(),
+            Ok(native::Posted::Now) => {
+                receipt.posted();
+                self.record_receipt(receipt, NotificationDecision::Delivered, "system_accepted");
+            }
             Ok(native::Posted::Later) => {}
             Err(_) => {
+                self.record_receipt(receipt, NotificationDecision::Suppressed, "system_submission_failed");
                 self.registry
                     .lock()
                     .expect("notification registry lock")
                     .forget(receipt.id());
                 eprintln!("The desktop notification could not be submitted to the operating system.");
             }
+        }
+    }
+
+    fn record_receipt(&self, receipt: &Arc<NotificationReceipt>, decision: NotificationDecision, reason: &'static str) {
+        if let Some(observation) = receipt.observation() {
+            self.decision_log.record(observation, decision, reason);
+        }
+    }
+
+    fn stopped_reason(&self, receipt: &NotificationReceipt) -> &'static str {
+        if receipt.superseded() {
+            "answer_notification"
+        } else if receipt.retired() {
+            "already_read"
+        } else {
+            "desktop_gate_closed"
         }
     }
 }
@@ -280,6 +320,15 @@ impl NotificationSink for NativeSink {
 
     fn registry(&self) -> &Mutex<NotificationRegistry> {
         &self.registry
+    }
+
+    fn record_decision(
+        &self,
+        observation: &Arc<NotificationObservation>,
+        decision: NotificationDecision,
+        reason: &'static str,
+    ) {
+        self.decision_log.record(observation, decision, reason);
     }
 
     fn presentation_generation(&self) -> u64 {
@@ -317,6 +366,13 @@ impl NotificationSink for NativeSink {
                 || sink.presentation_generation() != presentation_generation
                 || !sink.gate().allows()
             {
+                let decision = if receipt.superseded() {
+                    NotificationDecision::Coalesced
+                } else {
+                    NotificationDecision::Suppressed
+                };
+                let reason = sink.stopped_reason(&receipt);
+                sink.record_receipt(&receipt, decision, reason);
                 sink.registry
                     .lock()
                     .expect("notification registry lock")
@@ -328,11 +384,19 @@ impl NotificationSink for NativeSink {
                 .render(intent, source);
             let wanted = sink.still_wanted(&receipt, presentation_generation);
             sink.post(
-                native::show(&sink.app, &receipt, copy, sink.registry.clone(), wanted),
+                native::show(
+                    &sink.app,
+                    &receipt,
+                    copy,
+                    sink.registry.clone(),
+                    sink.decision_log.clone(),
+                    wanted,
+                ),
                 &receipt,
             );
         });
         if queued.is_err() {
+            self.record_receipt(&cleanup, NotificationDecision::Suppressed, "main_thread_unavailable");
             self.registry
                 .lock()
                 .expect("notification registry lock")
@@ -373,6 +437,8 @@ impl NotificationSink for NativeSink {
         let cleanup = receipt.clone();
         let queued = self.app.run_on_main_thread(move || {
             if receipt.retired() || sink.presentation_generation() != presentation_generation || !sink.gate().allows() {
+                let reason = sink.stopped_reason(&receipt);
+                sink.record_receipt(&receipt, NotificationDecision::Suppressed, reason);
                 sink.registry
                     .lock()
                     .expect("notification registry lock")
@@ -390,18 +456,26 @@ impl NotificationSink for NativeSink {
                     &request,
                     source,
                     &catalog.answer,
-                    sink.registry.clone(),
+                    (sink.registry.clone(), sink.decision_log.clone()),
                     wanted,
                 );
                 return;
             }
             let _ = (&request, source);
             sink.post(
-                native::show(&sink.app, &receipt, copy, sink.registry.clone(), wanted),
+                native::show(
+                    &sink.app,
+                    &receipt,
+                    copy,
+                    sink.registry.clone(),
+                    sink.decision_log.clone(),
+                    wanted,
+                ),
                 &receipt,
             );
         });
         if queued.is_err() {
+            self.record_receipt(&cleanup, NotificationDecision::Suppressed, "main_thread_unavailable");
             self.registry
                 .lock()
                 .expect("notification registry lock")
@@ -449,13 +523,7 @@ fn paint_badge(app: &AppHandle, total: u64) {
 /// Vibey, notification answers) exist on macOS only.
 #[cfg(target_os = "macos")]
 pub(crate) fn notice(app: &AppHandle, title: String, body: String) {
-    if app
-        .try_state::<Notifications>()
-        .is_some_and(|notifications| !notifications.enabled())
-    {
-        return;
-    }
-    if native::notice(
+    notice_copy(
         app,
         NotificationCopy {
             title,
@@ -463,15 +531,55 @@ pub(crate) fn notice(app: &AppHandle, title: String, body: String) {
             body,
         },
         None,
-    )
-    .is_err()
-    {
-        eprintln!("The desktop notification could not be submitted to the operating system.");
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn notice_copy(app: &AppHandle, copy: NotificationCopy, opens: Option<String>) {
+    let Some(notifications) = app.try_state::<Notifications>() else {
+        return;
+    };
+    let observation = NotificationObservation::shell_notice();
+    if !notifications.enabled() {
+        notifications.decision_log().record(
+            &observation,
+            NotificationDecision::Suppressed,
+            "desktop_notifications_disabled",
+        );
+        return;
+    }
+    let result = native::notice(
+        app,
+        copy,
+        opens,
+        notifications.decision_log().clone(),
+        observation.clone(),
+    );
+    match result {
+        Ok(native::Posted::Now) => {
+            notifications
+                .decision_log()
+                .record(&observation, NotificationDecision::Delivered, "system_accepted")
+        }
+        Ok(native::Posted::Later) => {}
+        Err(_) => {
+            notifications.decision_log().record(
+                &observation,
+                NotificationDecision::Suppressed,
+                "system_submission_failed",
+            );
+            eprintln!("The desktop notification could not be submitted to the operating system.");
+        }
     }
 }
 
 pub fn start(app: &AppHandle, origin: LoopbackOrigin) {
     app.state::<Notifications>().start(app, origin);
+}
+
+pub fn start_inspection(app: &AppHandle) {
+    let directory = app.state::<Notifications>().state_directory().to_path_buf();
+    inspection::start(directory);
 }
 
 /// Presentation changes retire queued output, not the local control transport.

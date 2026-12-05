@@ -887,6 +887,10 @@ class WindowHandle {
     );
   }
 
+  async invokeMenu(path) {
+    return this._windowAction("window.invokeMenu", "invoke_menu", { path });
+  }
+
   async click(options) {
     return this._windowAction("window.click", "click", options);
   }

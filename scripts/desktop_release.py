@@ -280,7 +280,7 @@ def prepare(
             resources = bundle.setdefault("resources", {})
             resources.update(
                 {
-                    "../cua-driver/policy.yaml": "computer-use/policy.yaml",
+                    "../cua-driver/policy-macos.yaml": "computer-use/policy.yaml",
                     "../cua-driver/tools-v0.31.0.json": "computer-use/tools-v0.31.0.json",
                     "../cua-driver/LICENSE.md": "computer-use/LICENSE.md",
                     "../cua-driver/sources.json": "computer-use/sources.json",
@@ -336,6 +336,10 @@ def asset_names(version: str, target: str) -> list[str]:
 
 def pinned_driver_source(target: str | None = None) -> dict:
     source = json.loads(CUA_DRIVER_SOURCES.read_text(encoding="utf-8"))["driver"]
+    return _driver_source_fields(source, target)
+
+
+def _driver_source_fields(source: dict, target: str | None = None) -> dict:
     patch = source["windows"]["patch"] if target == "x86_64-pc-windows-msvc" else source["patch"]
     pinned = {
         "version": source["version"],
@@ -359,6 +363,45 @@ def pinned_driver_source(target: str | None = None) -> dict:
         pinned["patch_order"] = source["windows"]["patch_order"]
         pinned["patch_chain"] = source["windows"]["patches"]
     return pinned
+
+
+def _historical_driver_source(tag: str, source_sha: str, target: str | None = None) -> dict:
+    """Read a tag-bound immutable manifest only for historical verification."""
+    desktop_version_from_tag(tag)
+    if SHA.fullmatch(source_sha) is None:
+        raise ValueError("Invalid source SHA")
+    # Never inherit the caller's cwd (for example an enclosing Bot repository).
+    command = ["git", "-C", str(Path(__file__).resolve().parents[1])]
+    environment = {
+        **os.environ,
+        "GIT_NO_LAZY_FETCH": "1",
+        "GIT_NO_REPLACE_OBJECTS": "1",
+    }
+    unavailable = (
+        "Desktop Cua Driver provenance needs local historical Git data: "
+        f"ensure this repository contains trusted tag {tag}, commit {source_sha}, "
+        "and its desktop/cua-driver/sources.json; no automatic fetch is performed"
+    )
+    try:
+        commit = subprocess.check_output(
+            [*command, "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"],
+            text=True, encoding="utf-8", stderr=subprocess.PIPE, env=environment,
+        ).strip()
+    except (OSError, UnicodeError, subprocess.CalledProcessError) as exc:
+        raise ValueError(unavailable) from exc
+    if commit != source_sha:
+        raise ValueError("Desktop Cua Driver provenance tag does not match the requested source SHA")
+    try:
+        contents = subprocess.check_output(
+            [*command, "show", f"{source_sha}:desktop/cua-driver/sources.json"],
+            text=True, encoding="utf-8", stderr=subprocess.PIPE, env=environment,
+        )
+        manifest = json.loads(contents)
+        if not isinstance(manifest, dict) or manifest.get("schema_version") != 1:
+            raise ValueError("unsupported historical source manifest")
+        return _driver_source_fields(manifest["driver"], target)
+    except (OSError, UnicodeError, subprocess.CalledProcessError, ValueError, KeyError, TypeError) as exc:
+        raise ValueError(unavailable) from exc
 
 
 def verify_windows_driver_pe(binary: Path) -> None:
@@ -536,7 +579,10 @@ def validate_installed_hashes(hashes: object, packaged_driver_sha: str) -> None:
 
 
 def validate_windows_driver_record(target: str, driver: dict, *, inner_signed: bool) -> None:
-    pinned = pinned_driver_source(target)
+    _validate_windows_driver_fields(target, driver, pinned_driver_source(target), inner_signed=inner_signed)
+
+
+def _validate_windows_driver_fields(target: str, driver: dict, pinned: dict, *, inner_signed: bool) -> None:
     fields = PATCHED_DRIVER_FIELDS
     if inner_signed:
         fields += ("patch_order", "patch_chain")
@@ -746,6 +792,10 @@ def verify(directory: Path, tag: str, source_sha: str, *, updater_enabled: bool 
                 ):
                     raise ValueError("Desktop Cua Driver provenance mismatch")
             elif driver.get("schema_version") == 2:  # driver provenance schema, not the record's
+                if any(driver.get(field) != pinned[field] for field in patched_fields):
+                    # Only a profile mismatch enters history. Producers and
+                    # the checks below never gain a compatibility fallback.
+                    pinned = _historical_driver_source(tag, source_sha)
                 if (
                     any(driver.get(field) != pinned[field] for field in patched_fields)
                     or driver.get("target") != target
@@ -765,7 +815,16 @@ def verify(directory: Path, tag: str, source_sha: str, *, updater_enabled: bool 
             else:
                 raise ValueError("Desktop Cua Driver provenance mismatch")
         elif inner_signed or schema_version == WINDOWS_DRIVER_SOURCE_SCHEMA_VERSION:
-            validate_windows_driver_record(target, driver, inner_signed=inner_signed)
+            pinned = pinned_driver_source(target)
+            fields = (
+                (*PATCHED_DRIVER_FIELDS, "patch_order", "patch_chain")
+                if inner_signed
+                else PATCHED_DRIVER_FIELDS
+            )
+            if (isinstance(driver, dict) and driver.get("schema_version") == 2
+                    and any(driver.get(field) != pinned[field] for field in fields)):
+                pinned = _historical_driver_source(tag, source_sha, target)
+            _validate_windows_driver_fields(target, driver, pinned, inner_signed=inner_signed)
             if inner_signed:
                 validate_installed_hashes(source.pop("installed_sha256", None), driver["packaged_sha256"])
         elif driver is not None:

@@ -1,7 +1,7 @@
 """Only a live grant for this holder, acquisition and this registry may touch either store."""
 from concurrent.futures import ThreadPoolExecutor
 import threading
-from contextlib import closing
+from contextlib import closing, ExitStack
 import os
 import sqlite3
 
@@ -74,14 +74,26 @@ def test_service_is_born_pinned_then_becomes_the_same_ordinary_acquisition(monke
 
 
 def test_process_thread_lease_and_registry_binding(monkeypatch, tmp_path):
+    from sqlalchemy import create_engine
+    from vibe.device_cutover_handoff import InvalidCutoverState
+
     ensure_sqlite_state()
-    try:
+    wrong_path = tmp_path / 'another.sqlite'
+    with ExitStack() as stack:
+        # Borrow an already-open independent registry: an application engine
+        # opened during handoff is refused even before seal_schedule is called.
+        other = create_engine('sqlite://', creator=lambda: sqlite3.connect(wrong_path))
+        stack.callback(other.dispose)
+        wrong = stack.enter_context(other.begin())
+        stack.callback(runtime.release_service_instance_lock)
         with CutoverUILease() as gate, admitted(gate) as guard:
-            with get_cached_sqlite_engine(tmp_path/'another.sqlite').begin() as wrong:
-                wrong.exec_driver_sql('BEGIN IMMEDIATE')
-                with monkeypatch.context() as m, pytest.raises(cut.CutoverNotReady):
-                    forbid_io(m)
-                    cut.seal_schedule(wrong, guard=guard)
+            with pytest.raises(InvalidCutoverState, match='not the instance registry'):
+                with get_cached_sqlite_engine(wrong_path).connect():
+                    pytest.fail('application opened another registry during handoff')
+            wrong.exec_driver_sql('BEGIN IMMEDIATE')
+            with monkeypatch.context() as m, pytest.raises(cut.CutoverNotReady):
+                forbid_io(m)
+                cut.seal_schedule(wrong, guard=guard)
             with registry(guard) as reg:
                 with monkeypatch.context() as m:
                     m.setenv('AVIBE_HOME', str(tmp_path/'different-home'))
@@ -139,5 +151,3 @@ def test_process_thread_lease_and_registry_binding(monkeypatch, tmp_path):
             assert cut.verify_sealed_source(guard=new).private is None
         with closing(sqlite3.connect(paths.get_sqlite_state_path())) as db:
             assert db.execute("SELECT value_json FROM state_meta WHERE key='compatibility_epoch'").fetchone() == ('4',)
-    finally:
-        runtime.release_service_instance_lock()

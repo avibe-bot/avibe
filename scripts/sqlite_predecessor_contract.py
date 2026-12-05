@@ -44,6 +44,37 @@ READER_FACTS = {"epoch3-read": {"cache", "catalog", "vault"}, "epoch3-exercise":
                 "projection-read": {"projection"}}
 
 
+def _prepare_fixture_registry(home: Path, db: Path) -> None:
+    """Run service-owned startup on exactly the registry the caller seeded."""
+    from unittest.mock import patch
+
+    from config import paths
+    from config.v2_config import V2Config
+    from vibe import device_cutover_handoff as handoff, runtime
+
+    if paths.get_sqlite_state_path().resolve() != db.resolve() or db.resolve().parent.parent != home.resolve():
+        raise RuntimeError("Service preparation must own the fixture registry")
+    if runtime.current_process_owns_service_instance():
+        raise RuntimeError("Fixture process already owns a service instance")
+    import main as service
+
+    try:
+        if not service.device_channel_release.SHIPS_V1:
+            # Match the ordinary service entry. OFF owns the registry lock but
+            # cannot issue a device handoff or claim to have crossed the cut.
+            runtime.acquire_service_instance_lock()
+            service.prepare_sqlite_state(V2Config.default())
+            return
+        # The fixture is private to this probe. Restrict discovery, not the
+        # exclusion check, issued guard, migration or pair verification.
+        with patch.object(handoff.processes.psutil, "pids", lambda: [os.getpid()]):
+            with service._shipping_preparation() as prepare:
+                prepare(V2Config.default())
+    finally:
+        if runtime.current_process_owns_service_instance():
+            runtime.release_service_instance_lock()
+
+
 def _probe(action: str, home: Path) -> dict:
     """Run common real store APIs under whichever binary owns this interpreter."""
     import storage
@@ -55,6 +86,9 @@ def _probe(action: str, home: Path) -> dict:
     except importlib.metadata.PackageNotFoundError:
         version = "source"
     identity = {"version": version, "storage": str(Path(storage.__file__).resolve())}
+    if action == "prepare-head":
+        _prepare_fixture_registry(home, db)
+        return identity
     if action == "identity":
         try:
             from storage.compatibility import SUPPORTED_COMPATIBILITY_EPOCHS
@@ -75,7 +109,17 @@ def _probe(action: str, home: Path) -> dict:
         from alembic.script import ScriptDirectory
         from storage.compatibility import BRIDGE_REVISION
 
+        from storage.device_migration_target import device_boundary
+
         graph = ScriptDirectory.from_config(migrations.alembic_config(db))
+        boundary = device_boundary(graph)
+        if boundary is not None:
+            # Certify the actual last additive stamp, not just any epoch-3
+            # ancestor. A stale/deferred fixture must fail before a reader runs.
+            parent = boundary.down_revision
+            migrations.run_migrations(db, revision=parent)
+            _require_position(db, parent, 3)
+            return {**identity, 'revision': parent}
         head = graph.get_current_head()
         for revision in graph.iterate_revisions(head, BRIDGE_REVISION, inclusive=True):
             if migrations.declared_compatibility_epoch(graph, {revision.revision}) == 3:
@@ -157,6 +201,7 @@ def _probe(action: str, home: Path) -> dict:
             # A deferred seed at the parent isn't evidence about the graph head.
             from alembic.script import ScriptDirectory
 
+            _prepare_fixture_registry(home, db)
             graph = ScriptDirectory.from_config(migrations.alembic_config(db))
             head = graph.get_current_head()
             _require_position(db, head, migrations.declared_compatibility_epoch(graph, {head}))
@@ -364,15 +409,15 @@ def previous_release(repo: str, *, release_tag: str | None = None) -> dict:
     return max(candidates, key=lambda item: item["published_at"])
 
 
-def _probe_env(home: Path) -> dict[str, str]:
+def _probe_env(home: Path, *, tmpdir: str | None = None) -> dict[str, str]:
     # Do not leak the caller's Avibe routing, credentials, config overrides or
     # Python import environment into either binary. All writes are test-owned.
     env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "LANG") if key in os.environ}
     for name, subdir in {
-        "HOME": "home", "AVIBE_HOME": "avibe", "XDG_CONFIG_HOME": "config", "XDG_DATA_HOME": "data",
+        "HOME": "home", "AVIBE_HOME": ".", "XDG_CONFIG_HOME": "config", "XDG_DATA_HOME": "data",
         "XDG_STATE_HOME": "xdg-state", "XDG_CACHE_HOME": "cache", "TMPDIR": "tmp",
     }.items():
-        path = home / subdir
+        path = Path(tmpdir) if name == "TMPDIR" and tmpdir else home / subdir
         path.mkdir(parents=True, exist_ok=True)
         env[name] = str(path)
     return env
@@ -386,7 +431,7 @@ def run_probe(python: Path, action: str, home: Path, *, current: bool = False) -
         # always executes the external script with isolated site-packages.
         command += ["-c", f"import sys,runpy;sys.path.insert(0,{str(ROOT)!r});sys.argv=sys.argv[1:];runpy.run_path(sys.argv[0],run_name='__main__')"]
     try:
-        result = _run(*command, *arguments, cwd=home, env=_probe_env(home))
+        result = _run(*command, *arguments, cwd=home, env=_probe_env(home, tmpdir=os.environ.get("TMPDIR")))
     except subprocess.CalledProcessError as exc:
         # These subprocesses receive only the sanitized fixture environment.
         raise RuntimeError(f"Isolated {action} probe failed:\n{exc.stderr[-6000:]}") from exc
@@ -572,7 +617,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--release-tag", help="Target being published (excluded from predecessor selection)")
     parser.add_argument("--activate", action="store_true", help="Fill both release build capability literals after verification")
     parser.add_argument("--require-refusal", action="store_true", help="Negative floor control: require unsupported-reader refusal, never activate")
-    parser.add_argument("--probe", choices=("identity", "seed", "seed-head", "open", "exercise", "verify", "projection-seed", "projection-read",
+    parser.add_argument("--probe", choices=("identity", "prepare-head", "seed", "seed-head", "open", "exercise", "verify", "projection-seed", "projection-read",
                                            "epoch3-prepare", "epoch3-seed", "epoch3-read", "epoch3-exercise", "epoch3-return"), help=argparse.SUPPRESS)
     parser.add_argument("--home", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)

@@ -529,7 +529,7 @@ def test_startup_failure_drains_error_and_cleanup_even_when_cleanup_raises(monke
     output = io.StringIO()
     handler = main.ServiceStreamHandler(output)
     monkeypatch.setattr(main, "_build_logging_handlers", lambda _: [handler])
-    monkeypatch.setattr(main, "acquire_service_instance_lock", lambda: None)
+    from vibe import runtime
     from types import SimpleNamespace
 
     monkeypatch.setattr(main, "load_config", lambda: SimpleNamespace(runtime=SimpleNamespace(log_level="INFO", default_cwd="/tmp")))
@@ -537,12 +537,15 @@ def test_startup_failure_drains_error_and_cleanup_even_when_cleanup_raises(monke
     def fail_startup(*_args):
         raise RuntimeError("startup failure after logging setup")
 
-    def release():
+    def release(*, verify_owner):
+        assert verify_owner is True
+        assert runtime.current_process_owns_service_instance()
         # No successor may acquire the same log path until this runtime's last
         # write/rotation and handler close have completed.
         assert service_logging._runtime is None
         assert handler._closed
         assert "final service diagnostics cleanup" in output.getvalue()
+        runtime.release_service_instance_lock(verify_owner=verify_owner)
         if release_fails:
             raise RuntimeError("cleanup failure")
 

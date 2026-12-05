@@ -1,6 +1,7 @@
 """Two independent storage commits, not a feature switch or a downgrade test hook."""
 from contextlib import closing, ExitStack
 import json
+import shutil
 import sqlite3
 
 import pytest
@@ -38,9 +39,29 @@ def verified():
 
 
 @pytest.fixture
-def sealed_source(service):
+def released_empty_file(tagged_device_seed, tmp_path):
+    """Introduce a real released private file at the point this case specifies."""
+    def introduce(*, fill_zero=False, phase='empty-file'):
+        assert phase in ('empty-file', 'callback-request')
+        source = tagged_device_seed(phase) / 'state/mobile/mobile.sqlite3'
+        dest = mobile_store_path()
+        assert dest.resolve().is_relative_to(tmp_path.resolve())
+        assert not any(source.with_name(source.name + suffix).exists() for suffix in ('-wal', '-shm', '-journal'))
+        dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if fill_zero:
+            assert dest.is_file() and dest.stat().st_size == 0
+        with source.open('rb') as src, dest.open('r+b' if fill_zero else 'xb') as dst:
+            shutil.copyfileobj(src, dst)
+        dest.chmod(0o600)
+        assert not dest.samefile(source)
+        return dest
+    return introduce
+
+
+@pytest.fixture
+def sealed_source(service, released_empty_file):
     """Real seals over an isolated home for the subsequent classification contract."""
-    MobileStore()
+    released_empty_file()
     main_seal()
     return verified()
 
@@ -81,6 +102,129 @@ def test_postseal_baseline_and_channel_writer(sealed_source):
         verified()
 
 
+@pytest.mark.parametrize('private_state', ['missing', 'foreign'])
+def test_completed_main_does_not_read_or_recreate_unavailable_private(sealed_source, private_state):
+    from storage import migrations
+    from vibe.device_cutover_handoff import cut_state
+
+    source = sealed_source
+    old = source.private
+    old.rename(old.with_suffix('.original'))  # Keep the original inode allocated.
+    if private_state == 'foreign':
+        with closing(sqlite3.connect(old)) as foreign:
+            foreign.execute('CREATE TABLE unrelated(value)')
+        old.chmod(0o600)
+    sidecar = old.with_name(old.name + '-wal')
+    sidecar.write_bytes(b'foreign sidecar, not for recovery')
+    before = old.read_bytes() if old.exists() else None
+    with closing(sqlite3.connect(source.main)) as db:
+        db.execute('BEGIN')
+        assert cut.require_completed_main(db) is None
+        with pytest.raises(cut.CutoverNotReady):
+            cut.open_paired_source(db)
+    assert cut_state() == 'paired'
+    from core import device_channel_release
+    if device_channel_release.SHIPS_V1:
+        decision = migrations.preflight_database(source.main, read_only=True)
+        assert decision.compatibility_epoch == 4 and decision.backup_revisions is None
+    else:
+        # Format recognition is useful for offline diagnostics. It cannot let
+        # an OFF application run against sealed schedule tables.
+        with pytest.raises(migrations.IncompatibleDatabaseRevisionError, match='unsupported compatibility_epoch'):
+            migrations.preflight_database(source.main, read_only=True)
+        assert not migrations.background_tables_ready(source.main)
+    assert (old.read_bytes() if old.exists() else None) == before
+    assert sidecar.read_bytes() == b'foreign sidecar, not for recovery'
+
+
+def test_later_epoch_keeps_sealed_table_names_without_granting_a_reader(sealed_source):
+    from storage import compatibility, migrations
+    from storage.device_migration_target import cut_epoch, device_boundary
+
+    path = sealed_source.main
+    graph = migrations._script_directory(migrations.alembic_config(path))
+    first = cut_epoch(device_boundary(graph))
+    with closing(sqlite3.connect(path)) as db:
+        db.execute('BEGIN')
+        assert compatibility.read_compatibility_epoch(db) == first
+        later = first + 1
+        db.execute('UPDATE state_meta SET value_json=? WHERE key=?', (str(later), compatibility.COMPATIBILITY_EPOCH_KEY))
+        assert migrations._compatible_schema_problem(db, script=graph) is None
+        assert migrations._head_schema_ready(db, migrations._table_names(db))
+        with pytest.raises(compatibility.CompatibilityEpochError, match='unsupported compatibility_epoch'):
+            compatibility.require_supported_compatibility_epoch(later)
+        db.rollback()
+
+
+def test_empty_pair_main_read_failure_is_not_private_loss(service):
+    main_seal()
+    source = verified()
+    assert source.private is None
+    with closing(sqlite3.connect(source.main)) as db:
+        db.execute('BEGIN')
+        assert cut.completed_start_private_available(db) is True
+        def authorize(action, table, *_):
+            return (sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_READ and table == 'device_health_links'
+                    else sqlite3.SQLITE_OK)
+        db.set_authorizer(authorize)
+        with pytest.raises(cut.CutoverNotReady):
+            cut.completed_start_private_available(db)
+        db.set_authorizer(None)
+    lazy = source.mobile_store(create=True).path
+    lazy.rename(lazy.with_suffix('.original'))
+    with closing(sqlite3.connect(source.main)) as db:
+        db.execute('BEGIN')
+        assert cut.completed_start_private_available(db) is False
+        assert not lazy.exists()
+
+
+@pytest.mark.parametrize('damage', ['wrong-stamp', 'view-not-table', 'bad-receipt-digest'])
+def test_no_completed_main_on_damaged_registry(sealed_source, damage):
+    with closing(sqlite3.connect(sealed_source.main)) as db:
+        db.execute('BEGIN')
+        if damage == 'wrong-stamp':
+            db.execute("UPDATE alembic_version SET version_num='not-installed'")
+        elif damage == 'view-not-table':
+            name = cut.PREFIX + cut.MAIN_TABLES[0]
+            db.execute(f'ALTER TABLE {name} RENAME TO retained')
+            db.execute(f'CREATE VIEW {name} AS SELECT * FROM retained')
+        else:
+            record = cut._phase(db)
+            cut._record(db, {**record, 'manifest': 'not a digest'})
+        with pytest.raises(cut.CutoverNotReady):
+            cut.require_completed_main(db)
+
+
+@pytest.mark.parametrize('remaining', ['directory-gone', 'neither', 'original', 'orphan', 'link', 'baseline-damaged'])
+def test_original_generation_absence_requires_positive_evidence(sealed_source, remaining):
+    s = sealed_source
+    old = s.private
+    if remaining == 'directory-gone':
+        old.parent.rename(old.parent.with_name('retained-mobile'))
+    elif remaining == 'baseline-damaged':
+        (s.baseline / 'main.sqlite3').write_bytes(b'not the sealed image')
+    else:
+        s.baseline.rename(s.baseline.with_suffix('.retained'))
+        if remaining != 'original':
+            old.rename(old.with_suffix('.retained'))
+        if remaining == 'orphan':
+            old.with_name(old.name + '-journal').write_bytes(b'retain')
+        elif remaining == 'link':
+            old.symlink_to(old.with_suffix('.missing'))
+    with closing(sqlite3.connect(s.main)) as db:
+        db.execute('BEGIN')
+        assert cut.require_completed_main(db) is None
+        if remaining in ('directory-gone', 'neither'):
+            assert cut.completed_start_private_available(db) is False
+            assert not old.exists() and not s.baseline.exists()
+        else:
+            with pytest.raises(cut.CutoverNotReady):
+                cut.completed_start_private_available(db)
+        if remaining != 'baseline-damaged':  # paired lookup uses the bounded manifest, not a full hash scan
+            with pytest.raises(cut.CutoverNotReady):
+                cut.open_paired_source(db)
+
+
 def test_unanchored_or_obsolete_publication_is_not_adopted(sealed_source):
     s = sealed_source
     with closing(sqlite3.connect(s.main)) as db:
@@ -103,14 +247,13 @@ def test_unanchored_or_obsolete_publication_is_not_adopted(sealed_source):
             verified()
 
 
-def test_separate_snapshots_keep_the_same_callback_keys_during_capture(service,monkeypatch):
+def test_separate_snapshots_keep_the_same_callback_keys_during_capture(service,monkeypatch,released_empty_file):
     from storage import device_evidence_slice as fmt, device_evidence_read as read, device_legacy_cut as legacy
     from tests.fixtures import device_evidence_oracle as full
-    store = MobileStore()
-    req,_ = store.create_request('health.connect',dict(id='inst',owner='fixture',name='Fixture'),callback_session='original')
-    rid = req['id']
+    private_path = released_empty_file(phase='callback-request')
     path = paths.get_sqlite_state_path()
-    with closing(sqlite3.connect(store.path)) as db:
+    with closing(sqlite3.connect(private_path)) as db:
+        (rid,), = db.execute("SELECT id FROM requests WHERE callback_session='original'").fetchall()
         assert db.execute('PRAGMA journal_mode=WAL').fetchone()[0]=='wal'
     with closing(sqlite3.connect(path)) as main, main:
         assert main.execute('PRAGMA journal_mode=WAL').fetchone()[0]=='wal'
@@ -124,7 +267,7 @@ def test_separate_snapshots_keep_the_same_callback_keys_during_capture(service,m
             assert main.in_transaction and private.in_transaction
             expected.append(tuple(full.prior_notice(private,'health',rid)))
             expected.append(tuple(full.destination(main,'original')))
-            with closing(sqlite3.connect(store.path)) as db,db:
+            with closing(sqlite3.connect(private_path)) as db,db:
                 db.execute("UPDATE device_private_requests SET callback_session='replacement' WHERE id=?",(rid,))
             with closing(sqlite3.connect(path)) as db,db:
                 db.execute("UPDATE agent_sessions SET status='archived' WHERE id='original'")
@@ -140,9 +283,9 @@ def test_separate_snapshots_keep_the_same_callback_keys_during_capture(service,m
 
 
 @pytest.mark.parametrize('stop', ['before-rename','after-rename'])
-def test_anchored_replay_validates_stage_or_publication_without_recapture(service,monkeypatch,stop):
+def test_anchored_replay_validates_stage_or_publication_without_recapture(service,monkeypatch,stop,released_empty_file):
     from storage import mobile_store_file
-    MobileStore()
+    released_empty_file()
     main_seal()
     rename = mobile_store_file.rename_exclusive
     def interrupt(stage,path):
@@ -189,15 +332,17 @@ def test_manifest_refuses_incomplete_or_wrong_domain_before_admission(sealed_sou
     file = s.baseline/'manifest'
     manifest = json.loads(file.read_bytes())
     main = manifest['images']['main']
-    assert manifest['source']['main']==[s.main.stat().st_dev,s.main.stat().st_ino]
-    assert manifest['source']['private']==list(s.file_identity) and manifest['source']['revisions']==['fixture_cut']
+    assert manifest['cut'] == s.cut and manifest['source']['private_version'] == cut.ns.VERSION
+    with closing(sqlite3.connect(s.main.as_uri() + '?mode=ro', uri=True)) as live:
+        revisions = [row[0] for row in live.execute('SELECT version_num FROM alembic_version ORDER BY version_num')]
+    assert len(revisions) == 1 and manifest['source']['revisions'] == revisions
     assert manifest['layout']=='present' and file.stat().st_size>1024
     if damage=='unknown-version':
         manifest['version']+=1
     elif damage=='domain':
         main['domain']['health']['domain_sha256']='0'*64
     elif damage=='source':
-        manifest['source']['private']=None
+        manifest['source']['private_version']=None
     elif damage=='role-swap':
         a,b = s.baseline/'main.sqlite3',s.baseline/'private.sqlite3'
         tmp = s.baseline/'swap'
@@ -219,9 +364,9 @@ def test_manifest_refuses_incomplete_or_wrong_domain_before_admission(sealed_sou
         cut._verify_pair(s.baseline,s.cut,True)  # independent of mismatch to the outer anchor
 
 
-def test_registration_and_durability_precede_publication(service,monkeypatch):
+def test_registration_and_durability_precede_publication(service,monkeypatch,released_empty_file):
     from storage import mobile_store_file
-    MobileStore()
+    released_empty_file()
     main_seal()
     events=[]
     connect, fsync, dirsync, rename = cut._connect,cut._fsync_file,cut._fsync_directory,mobile_store_file.rename_exclusive
@@ -232,7 +377,7 @@ def test_registration_and_durability_precede_publication(service,monkeypatch):
     def open_db(path,mode):
         if path.parent.name.startswith('.pair-') and mode=='rw':
             r=phase()
-            assert (r['stage'],r['stage_id'])==(path.parent.name,[path.parent.stat().st_dev,path.parent.stat().st_ino])
+            assert r['stage'] == path.parent.name and r['stage'].startswith('.pair-' + r['cut'] + '-')
             assert events[0]=='parent' and 'manifest' not in r
             events.append('write:'+path.name)
         return connect(path,mode)
@@ -340,10 +485,11 @@ def test_publication_primitive_refuses_before_main_seal(service,monkeypatch):
         assert not db.execute('SELECT 1 FROM state_meta WHERE key=?',(cut.PHASE_KEY,)).fetchone()
 
 
-def test_no_service_or_busy_before_seals(service):
-    old = MobileStore()
-    with old.transaction(), pytest.raises(cut.CutoverNotReady, match='busy; retry'):
-        main_seal()
+def test_no_service_or_busy_before_seals(service, released_empty_file):
+    with closing(sqlite3.connect(released_empty_file())) as old:
+        old.execute('BEGIN IMMEDIATE')
+        with pytest.raises(cut.CutoverNotReady, match='busy; retry'):
+            main_seal()
     service.close()
     with pytest.raises(cut.CutoverNotReady):
         main_seal()
@@ -354,10 +500,10 @@ def test_no_service_or_busy_before_seals(service):
 
 @pytest.mark.parametrize('mode', ['wal', 'delete'])
 @pytest.mark.parametrize('late', [False, True])
-def test_private_classification_writer_survives_through_seal_commit(service, monkeypatch, mode, late):
+def test_private_classification_writer_survives_through_seal_commit(service, monkeypatch, mode, late, released_empty_file):
     if late:
         main_seal()
-    path = MobileStore().path
+    path = released_empty_file()
     with closing(sqlite3.connect(path)) as db:
         assert db.execute('PRAGMA journal_mode='+mode).fetchone() == (mode,)
     if not late:
@@ -378,29 +524,37 @@ def test_private_classification_writer_survives_through_seal_commit(service, mon
         assert db.in_transaction
         with closing(sqlite3.connect(paths.get_sqlite_state_path().as_uri()+'?mode=ro',uri=True)) as reg:
             receipt = json.loads(reg.execute('SELECT value_json FROM state_meta WHERE key=?',(cut.PHASE_KEY,)).fetchone()[0])
-        assert receipt['phase'] == 'main' and receipt['file'] == [path.stat().st_dev,path.stat().st_ino]
+        assert receipt['phase'] == 'main' and receipt['file'] is True
         events.append(('seal',db))
         install(db,identity)
     monkeypatch.setattr(cut,'_connect',traced)
     monkeypatch.setattr(cut,'released_shape',shape)
     monkeypatch.setattr(cut,'_seal_private',seal)
+    if late:
+        before = path.read_bytes()
+        with pytest.raises(cut.CutoverNotReady):
+            verified()
+        assert path.read_bytes() == before and not events
+        return
     assert verified().private == path
     phases = [event for event,db in events if event in ('open','BEGIN','shape','seal','ALTER','COMMIT','ROLLBACK')]
     assert phases == ['open','BEGIN','shape','seal',*['ALTER']*len(cut.ns.TABLES),'COMMIT']
     assert len({id(db) for _,db in events}) == 1
 
 
-def test_busy_after_main_retries_without_replacing_private(service):
-    old = MobileStore()
+def test_busy_after_main_retries_without_replacing_private(service, released_empty_file):
+    path = released_empty_file()
     main_seal()
-    with old.transaction(), pytest.raises(cut.CutoverNotReady, match='busy; retry'):
-        verified()
-    assert verified().private == old.path
+    with closing(sqlite3.connect(path)) as old:
+        old.execute('BEGIN IMMEDIATE')
+        with pytest.raises(cut.CutoverNotReady, match='busy; retry'):
+            verified()
+    assert verified().private == path
 
 
 @pytest.mark.parametrize('after_main', [False, True])
-def test_leftover_shm_without_wal_is_not_a_corruption_signal(service, after_main):
-    path = MobileStore().path
+def test_leftover_shm_without_wal_is_not_a_corruption_signal(service, after_main, released_empty_file):
+    path = released_empty_file()
     if after_main:
         main_seal()
     shm = path.with_name(path.name+'-shm')
@@ -419,8 +573,8 @@ def test_leftover_shm_without_wal_is_not_a_corruption_signal(service, after_main
 
 
 @pytest.mark.parametrize('after_main', [False, True])
-def test_sidecar_must_be_a_private_file_before_any_recovery_open(service, monkeypatch, after_main):
-    path = MobileStore().path
+def test_sidecar_must_be_a_private_file_before_any_recovery_open(service, monkeypatch, after_main, released_empty_file):
+    path = released_empty_file()
     if after_main:
         main_seal()
     journal = path.with_name(path.name+'-journal')
@@ -435,11 +589,11 @@ def test_sidecar_must_be_a_private_file_before_any_recovery_open(service, monkey
     assert journal.is_dir()
 
 
-def test_recovery_never_opens_a_replacement_for_the_witnessed_file(service, monkeypatch):
-    path = MobileStore().path
+def test_recovery_never_opens_a_replacement_for_the_witnessed_file(service, monkeypatch, released_empty_file):
+    path = released_empty_file()
     main_seal()
     path.rename(path.with_name('original'))
-    MobileStore()
+    released_empty_file()
     connect = cut._connect
     def guard(candidate, mode):
         assert candidate != path, 'opened private replacement before checking its identity'
@@ -449,18 +603,66 @@ def test_recovery_never_opens_a_replacement_for_the_witnessed_file(service, monk
         verified()
 
 
+def test_different_cut_private_is_not_servable(prepare_moved_device, tagged_device_seed, tmp_path, monkeypatch):
+    from config.v2_config import V2Config
+    from tests.fixtures.device_fresh_paired import started_pair
+
+    first = prepare_moved_device('pair')
+    other = tmp_path / 'other-instance'
+    shutil.copytree(tagged_device_seed('pair'), other)
+    with monkeypatch.context() as m:
+        m.setenv('AVIBE_HOME', str(other))
+        with started_pair(m, V2Config.load(), test_root=tmp_path) as second:
+            assert second.cut != first.cut
+    assert not any(second.private.with_name(second.private.name + s).exists() for s in ('-wal','-journal'))
+    first.private.rename(first.private.with_suffix('.kept'))
+    shutil.copy2(second.private, first.private)
+    before = first.private.read_bytes()
+    with closing(sqlite3.connect(first.main.as_uri() + '?mode=ro', uri=True)) as db:
+        db.execute('BEGIN')
+        with pytest.raises(cut.CutoverNotReady):
+            cut.open_paired_source(db)
+    assert first.private.read_bytes() == before
+
+
+def test_documented_limit_hand_replaced_health_file_in_the_window_is_continued(service, released_empty_file):
+    """If the Health file is replaced by hand between a power loss during the move and the next start, its
+    contents can be damaged: the Health days (the phone can send them again), the phone's pairing (pair it
+    again) and the record of what was read (not recoverable).
+
+    This documents a stated limit and asserts nothing about what survives: the move continues with the
+    released-shape file that is at the path and seals it with main's cut.
+    """
+    path = released_empty_file()
+    main_seal()
+    service.close()
+    path.unlink()
+    released_empty_file(phase='callback-request')
+    with closing(sqlite3.connect(paths.get_sqlite_state_path())) as reg:
+        reg.execute('BEGIN')
+        generation = cut._phase(reg)['cut']
+    # Leaving the fresh borrow hands the service lock to its ordinary owner.
+    service.callback(runtime.release_service_instance_lock)
+    with CutoverUILease() as gate, admitted(gate):
+        assert verified().cut == generation
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        assert db.execute(f'SELECT cut FROM {cut.PRIVATE_SEAL}').fetchall() == [(generation,)]
+
+
 @pytest.mark.parametrize('late_private', [False, True])
-def test_restart_after_main_observes_actual_private_root(service, late_private):
+def test_restart_after_main_observes_actual_private_root(service, late_private, released_empty_file):
     main_seal()
     assert not mobile_store_path().exists()
     if late_private:
-        MobileStore()
-    s = verified()
-    assert (s.private is not None) == late_private
-    if late_private:
-        assert s.private == mobile_store_path()
+        path = released_empty_file()
+        before = path.read_bytes()
+        with pytest.raises(cut.CutoverNotReady):
+            verified()
+        assert path.read_bytes() == before
+        return
     else:
-        assert mobile_store_path().is_dir()
+        s = verified()
+        assert s.private is None and mobile_store_path().is_dir()
         assert not (s.baseline / 'private.sqlite3').exists()
         with pytest.raises(cut.CutoverNotReady):
             s.mobile_store()
@@ -471,14 +673,14 @@ def test_restart_after_main_observes_actual_private_root(service, late_private):
 
 
 @pytest.mark.parametrize('present', [True, False])
-def test_interrupted_after_private_commit_reopens_forward_only(service, monkeypatch, present):
+def test_interrupted_after_private_commit_reopens_forward_only(service, monkeypatch, present, released_empty_file):
     if present:
-        MobileStore()
+        released_empty_file()
     main_seal()
     name = '_commit_private' if present else '_absent'
     original = getattr(cut, name)
-    def interrupt(*args):
-        original(*args)
+    def interrupt(*args, **kwargs):
+        original(*args, **kwargs)
         raise InterruptedError
     with monkeypatch.context() as m:
         m.setattr(cut, name, interrupt)
@@ -490,14 +692,14 @@ def test_interrupted_after_private_commit_reopens_forward_only(service, monkeypa
     assert bool(verified().private) == present
 
 
-def test_resolver_uses_only_borrowed_wal_snapshot(service, monkeypatch):
+def test_resolver_uses_only_borrowed_wal_snapshot(service, monkeypatch, released_empty_file):
     # Keep the pre-cut reader open so the final paired commit lives only in WAL.
     main = paths.get_sqlite_state_path()
     with closing(sqlite3.connect(main)) as old:
         old.execute('PRAGMA wal_checkpoint(TRUNCATE)')
         old.execute('BEGIN')
         assert old.execute("SELECT value_json FROM state_meta WHERE key='compatibility_epoch'").fetchone() == ('3',)
-        MobileStore()
+        released_empty_file()
         with pytest.raises(cut.CutoverNotReady):
             cut.open_paired_source(old)
         main_seal()
@@ -509,10 +711,26 @@ def test_resolver_uses_only_borrowed_wal_snapshot(service, monkeypatch):
         service.close()
         with pytest.raises(cut.CutoverNotReady):
             cut.open_paired_source(old)
-        with get_cached_sqlite_engine().connect() as live:
+        from core import device_channel_release
+        from storage.migrations import IncompatibleDatabaseRevisionError
+        engine = get_cached_sqlite_engine()
+        if not device_channel_release.SHIPS_V1:
+            with pytest.raises(IncompatibleDatabaseRevisionError, match='unsupported compatibility_epoch 4'):
+                with engine.connect():
+                    pytest.fail('OFF application opened the sealed registry')
+            # Storage-format inspection only. Borrow a real read-only handle
+            # without claiming an OFF application can admit it for serving.
+            from sqlalchemy import create_engine
+            from sqlalchemy.pool import NullPool
+            engine = create_engine('sqlite:///' + main.as_uri() + '?mode=ro&uri=true', poolclass=NullPool)
+        with engine.connect() as live:
             live.exec_driver_sql('BEGIN')
             db = live.connection.driver_connection
-            monkeypatch.setattr(sqlite3, 'connect', lambda *a, **k: pytest.fail('opened SQLite'))
+            connect = sqlite3.connect
+            def private_only(filename, *args, **kw):
+                assert filename == source.private.as_uri() + '?mode=ro' and kw['uri']
+                return connect(filename, *args, **kw)
+            monkeypatch.setattr(sqlite3, 'connect', private_only)
             writes = (sqlite3.SQLITE_TRANSACTION, sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE)
             db.set_authorizer(lambda action, *_: sqlite3.SQLITE_DENY if action in writes else sqlite3.SQLITE_OK)
             try:
@@ -539,10 +757,10 @@ def test_resolver_never_begins_or_reconnects_a_registry(service):
         cut.open_paired_source(reg)
 
 
-@pytest.mark.parametrize('damage', ['sealed', 'cut', 'digest', 'manifest', 'epoch', 'main-id', 'private-id', 'lost', 'registered'])
-def test_resolver_does_not_recover_missing_or_mismatched_state(service, damage):
+@pytest.mark.parametrize('damage', ['sealed', 'cut', 'digest', 'manifest', 'epoch', 'half-layout', 'private-id', 'lost', 'registered'])
+def test_resolver_does_not_recover_missing_or_mismatched_state(service, damage, released_empty_file):
     if damage != 'registered':
-        MobileStore()
+        released_empty_file()
     main_seal()
     source = verified()
     service.close()
@@ -559,7 +777,7 @@ def test_resolver_does_not_recover_missing_or_mismatched_state(service, damage):
             db.execute("INSERT INTO state_meta VALUES('device_channel_queue_incarnation_v1','\"fixture\"','0')")
         else:
             field, value = {'sealed':('phase','sealed'), 'digest':('manifest','a'*64), 'cut':('cut','b'*32),
-                            'main-id':('main_file',[0,0]), 'private-id':('file',[0,0])}[damage]
+                            'half-layout':('file',None), 'private-id':('file',[0,0])}[damage]
             record[field] = value
             db.execute('UPDATE state_meta SET value_json=? WHERE key=?', (json.dumps(record), *key))
         db.commit()
@@ -591,7 +809,11 @@ def test_absent_resolver_and_existing_handle_do_not_touch_the_constructor(servic
         lock.unlink()
         before = entries()
         with monkeypatch.context() as m:
-            m.setattr(sqlite3, 'connect', lambda *a, **k: pytest.fail('opened SQLite'))
+            connect = sqlite3.connect
+            def lazy_only(filename, *args, **kw):
+                assert filename == new.path.as_uri() + '?mode=ro' and kw['uri']
+                return connect(filename, *args, **kw)
+            m.setattr(sqlite3, 'connect', lazy_only)
             assert cut.open_paired_source(reg).mobile_store().path == new.path
         assert entries() == before
         new.path.rename(new.path.with_suffix('.kept'))
@@ -603,8 +825,8 @@ def test_absent_resolver_and_existing_handle_do_not_touch_the_constructor(servic
 
 
 @pytest.mark.parametrize('damage', ['unknown-version','wrong-schema','truncated','missing-registered','zero-registered'])
-def test_preflight_preserves_both_inputs_on_refusal(service, damage):
-    path = MobileStore().path
+def test_preflight_preserves_both_inputs_on_refusal(service, damage, released_empty_file):
+    path = released_empty_file()
     if damage in ('missing-registered', 'zero-registered'):
         with closing(sqlite3.connect(paths.get_sqlite_state_path())) as reg, reg:
             reg.execute("INSERT INTO state_meta VALUES('device_channel_queue_incarnation_v1','\"fixture\"','0')")
@@ -628,14 +850,19 @@ def test_preflight_preserves_both_inputs_on_refusal(service, damage):
 
 
 @pytest.mark.parametrize('late', ['empty','initialized','invalid'])
-def test_unregistered_zero_file_is_reclassified_at_private_commit(service, late):
+def test_unregistered_zero_file_is_reclassified_at_private_commit(service, late, released_empty_file):
     path = mobile_store_path()
     path.parent.mkdir(mode=0o700)
     path.touch(mode=0o600)
     main_seal()
     assert path.stat().st_size == 0
     if late == 'initialized':
-        MobileStore()
+        released_empty_file(fill_zero=True)
+        before = path.read_bytes()
+        with pytest.raises(cut.CutoverNotReady):
+            verified()
+        assert path.read_bytes() == before
+        return
     elif late == 'invalid':
         path.write_bytes(b'fixture-incomplete')
         with pytest.raises(cut.CutoverNotReady, match='Preserve both stores'):
@@ -648,11 +875,11 @@ def test_unregistered_zero_file_is_reclassified_at_private_commit(service, late)
 
 
 @pytest.mark.parametrize('populated', [False, True])
-def test_explicit_history_schedule_and_retirement_readers(service, populated):
+def test_explicit_history_schedule_and_retirement_readers(service, populated, released_empty_file):
     from storage import mobile_store, device_request_store as queue, device_health_retirement as retire
     from tests.test_mobile_health import pair_device, upload_payload, device_for
     if populated:
-        MobileStore()
+        released_empty_file()
     main_seal()
     source = verified()
     service.close()

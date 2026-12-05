@@ -11254,10 +11254,11 @@ class ModelHubService:
                         retry_after_ms=getattr(outcome, "retry_after_ms", None) if outcome is not None else None,
                         response_received_at=outcome.response_received_at if outcome is not None else None,
                         upstream_retry_at=decision.retry_at,
+                        retry_delays=decision.retry_delays,
                     )
                 if not changed:
                     return event_reason, False
-                if not settlement_rule.may_write_health:
+                if not settlement_rule.may_write_health or not decision.write_health:
                     if emit_event:
                         self._record_event(
                             agent=cast(EventAgent, backend), kind="cooldown", model_id=model_id,

@@ -281,6 +281,12 @@ async fn cmd_start_receipt_timeout_override() {
         trace["result"], 1,
         "the producer also expires, rather than keeping its old 120s budget"
     );
+    assert_eq!(trace["service_starts"], 1);
+    assert_eq!(trace["ui_starts"], 1);
+    assert!(
+        trace["python_ready_probes"].as_u64().unwrap_or(0) >= 1,
+        "the producer must actively probe readiness within its 1s budget; trace: {trace}"
+    );
     // The producer's budget begins immediately before start_service, not while
     // parsing arguments or loading pre-launch dependencies. Keep the bound on
     // the entire startup/timeout cleanup, without charging lazy imports to it.

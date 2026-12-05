@@ -134,6 +134,14 @@ os._exit(72)
 
 @pytest.mark.no_sqlite_template
 def test_verified_epoch_three_keeps_no_copy_for_subsequent_additive_upgrades(tmp_path, monkeypatch):
+    """Model the released, verified epoch-three graph, not the candidate's proof.
+
+    The additive child extends the admitted epoch-three stamp. Keeping the later
+    device break in this fixture would fork the graph; the candidate itself has
+    no verified predecessor for that break. This is not release-guard evidence.
+    """
+    from alembic.script import ScriptDirectory
+    from pathlib import Path
     from storage import importer
     from tests.test_sqlite_readiness import COMPLETED, DATA_MARKER
 
@@ -145,9 +153,16 @@ def test_verified_epoch_three_keeps_no_copy_for_subsequent_additive_upgrades(tmp
                      (DATA_MARKER, json.dumps(COMPLETED), COMPLETED["updated_at"]))
     graph = tmp_path / "alembic"
     shutil.copytree(migrations.alembic_dir(), graph, ignore=shutil.ignore_patterns("__pycache__"))
+    parent = latest_migration_revision()
+    script = ScriptDirectory.from_config(migrations.alembic_config(path))
+    ancestors = {item.revision for item in script.walk_revisions(head=parent)}
+    for item in script.walk_revisions():
+        if item.revision not in ancestors:
+            (graph / 'versions' / Path(item.path).name).unlink()
+    monkeypatch.setattr(migrations, 'VERIFIED_PREDECESSOR_EPOCH', 3)  # Historical proof, not SHIPS_V1.
     (graph / "versions" / "20990101_9999_additive.py").write_text(
         "from alembic import op\nrevision='20990101_9999'\n"
-        f"down_revision={latest_migration_revision()!r}\n"
+        f"down_revision={parent!r}\n"
         "MIGRATION_COMPATIBILITY='additive'\n"
         "def upgrade():\n    op.create_index('ix_epoch_two_next', 'agents', ['description'], unique=False)\n"
     )

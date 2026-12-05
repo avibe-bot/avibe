@@ -1294,6 +1294,13 @@ def _positive_int(value: str) -> int:
     return parsed
 
 
+def _notification_limit(value: str) -> int:
+    parsed = _positive_int(value)
+    if parsed > 100:
+        raise argparse.ArgumentTypeError("must be <= 100")
+    return parsed
+
+
 def _task_examples_text() -> str:
     return dedent(
         """\
@@ -14931,11 +14938,11 @@ def _available_alembic_revisions(alembic_versions_dir: Path) -> set[str]:
 
 
 def _current_sqlite_revision() -> str | None:
-    db_path = paths.get_sqlite_state_path().expanduser()
-    if not db_path.exists():
-        return None
+    from contextlib import closing
+
+    db_path = paths.get_sqlite_state_path().expanduser().absolute()
     try:
-        with sqlite3.connect(db_path) as conn:
+        with closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True)) as conn:
             row = conn.execute("select version_num from alembic_version").fetchone()
     except sqlite3.Error:
         return None
@@ -16115,6 +16122,12 @@ def cmd_start(
     # the service and then waits for it to take the lock, and a Ctrl-C in that
     # wait left a live, reserved service that no rollback had been asked about.
     try:
+        from vibe import device_cutover_handoff
+        # Decide before spawn: the service may already be holding the registry
+        # writer by the time start_service returns. This never authorizes a stop.
+        # Keep the lazy import and preflight check outside the startup budget so
+        # startup_deadline begins immediately before start_service.
+        order_ui = device_cutover_handoff.pending_file_move_before_ui()
         service_kwargs = {
             "wait_for_ready": False,
             "start_info": service_start,
@@ -16129,6 +16142,11 @@ def cmd_start(
         service_pid = runtime.start_service(**service_kwargs)
         started_service_pid = service_start.pid or service_pid
         service_reused = service_start.reused
+        if order_ui and not service_reused:
+            remaining = None if startup_deadline is None else max(0.0, startup_deadline - time.monotonic())
+            ready_pid = device_cutover_handoff.service_ready_before_ui(service_pid, timeout=remaining)
+            runtime.claim_ready_service(ready_pid, started_pid=service_pid)
+            service_pid = ready_pid
         if not service_reused:
             from vibe.restart_supervisor import OUTSIDE_DESKTOP_SESSION_WARNING, outside_desktop_session
 
@@ -16404,6 +16422,15 @@ def cmd_desktop_remove_backends() -> int:
             return 3
         _print_stop_json({"failed": exc.code})
         return 2
+    return 0
+
+
+def cmd_desktop_notifications(limit: int) -> int:
+    """Print recent Desktop notification decisions and current native deliveries."""
+
+    from vibe.desktop_notifications import notification_diagnostics
+
+    print(json.dumps(notification_diagnostics(limit), separators=(",", ":"), ensure_ascii=False))
     return 0
 
 
@@ -18570,7 +18597,7 @@ def _report_desktop_update_check(*, json_output: bool) -> int:
 
 def cmd_check_update(args=None):
     """Check for available updates."""
-    from vibe.upgrade import is_desktop_managed_runtime
+    from vibe.upgrade import is_desktop_managed_runtime, self_update_block
 
     if is_desktop_managed_runtime():
         return _report_desktop_update_check(json_output=getattr(args, "json", False))
@@ -18585,6 +18612,8 @@ def cmd_check_update(args=None):
                 )
             )
             return 1
+        if info["has_update"] and (block := self_update_block(language="en")):
+            info = {**info, "self_update_block": block}
         _print_cli_payload("update_check", **info, desktop_managed=False)
         return 0
     print(f"Current version: {__version__}")
@@ -18598,7 +18627,10 @@ def cmd_check_update(args=None):
 
     if info["has_update"]:
         print(f"\033[32mNew version available: {info['latest']}\033[0m")
-        print(f"\nRun '\033[1mvibe upgrade\033[0m' to update.")
+        if block := self_update_block(language="en"):
+            print(f"\n{block['message']}")
+        else:
+            print(f"\nRun '\033[1mvibe upgrade\033[0m' to update.")
     else:
         print("\033[32mYou are using the latest version.\033[0m")
 
@@ -18644,6 +18676,7 @@ def cmd_upgrade():
         record_install_blocked_locked,
         record_install_locked,
         restart_is_pending,
+        self_update_block,
         should_skip_show_runtime_prepare,
         upgrade_download_help,
         verify_upgrade_candidate,
@@ -18653,6 +18686,9 @@ def cmd_upgrade():
     if is_desktop_managed_runtime():
         print("This Runtime is managed by the Avibe desktop app. Update the app to update Avibe.")
         return 0
+    if block := self_update_block(language="en"):
+        _emit_upgrade_advisory(block["message"])
+        return 2
     from vibe.device_update_hold import format_cli_hold_message, update_hold
 
     if (hold := update_hold()) is not None:
@@ -18729,11 +18765,13 @@ def cmd_upgrade():
                 timeout=UPGRADE_INSTALL_TIMEOUT_SECONDS,
             )
             if result.returncode == 0 and plan.activation is not None:
+                verified_for_deferred_launch = False
                 try:
                     if os.name == "nt" and launcher_is_current_process(plan.activation.launcher):
                         candidate_result = verify_upgrade_candidate(plan.activation)
                         if not candidate_result.ok:
                             raise RuntimeError(candidate_result.detail)
+                        verified_for_deferred_launch = True
                         deferred_process = defer_upgrade_activation(
                             plan.activation,
                             parent_pid=os.getpid(),
@@ -18752,6 +18790,10 @@ def cmd_upgrade():
                         activation_committed = True
                 except Exception as exc:  # noqa: BLE001
                     activation_committed = activation_committed or plan.activation.committed
+                    if not activation_committed and verified_for_deferred_launch:
+                        # The candidate passed verification. Let the ordinary upgrade failure
+                        # path discard it and report the helper launch error.
+                        raise
                     if not activation_committed:
                         discard_atomic_uv_install_generation(plan.activation.candidate_launcher)
                         print(f"\033[31mUpdate candidate failed integrity verification: {exc}\033[0m")
@@ -19595,11 +19637,9 @@ def _cmd_restart_with_delay(delay_seconds: float) -> int:
 def build_parser():
     parser = VibeArgumentParser(prog="vibe")
     subparsers = parser.add_subparsers(dest="command")
-    device_parser = subparsers.add_parser("device", help="Optional LAN voice device", add_help=False)
-    device_parser.add_argument("device_args", nargs=argparse.REMAINDER)
-    from vibe.cli_mobile import add_mobile_parser
+    from vibe.cli_device_channel import add_device_parser
 
-    add_mobile_parser(subparsers)
+    add_device_parser(subparsers)
     # ``vibe mcp`` is dispatched from raw argv in ``main`` (server and tool names
     # are dynamic); this entry only lists it in ``vibe --help``.
     subparsers.add_parser("mcp", help="Discover and call generated MCP server tools (vibe mcp --help)", add_help=False)
@@ -19641,6 +19681,8 @@ def build_parser():
     desktop_endpoint_parser = desktop_subparsers.add_parser("endpoint")
     desktop_endpoint_parser.add_argument("--json", action="store_true", required=True, help=argparse.SUPPRESS)
     desktop_subparsers.add_parser("remove-backends")
+    desktop_notifications_parser = desktop_subparsers.add_parser("notifications")
+    desktop_notifications_parser.add_argument("--limit", type=_notification_limit, default=50)
     restart_parser = subparsers.add_parser("restart", help="Restart all services")
     restart_parser.add_argument(
         "--delay-seconds",
@@ -19660,76 +19702,6 @@ def build_parser():
     # first. See `_dispatch_restart_supervisor`.
     status_parser = subparsers.add_parser("status", help="Show service status")
     _add_json_noop(status_parser)
-    schedule_parser = subparsers.add_parser(
-        "schedule",
-        help="Create, inspect, or cancel a system alarm or reminder on a connected iPhone",
-    )
-    schedule_subparsers = schedule_parser.add_subparsers(
-        dest="schedule_command",
-        metavar="{create,status,cancel}",
-    )
-    schedule_subparsers.required = True
-    schedule_create_parser = schedule_subparsers.add_parser(
-        "create",
-        help="Request a one-time system alarm or reminder",
-    )
-    schedule_create_parser.add_argument(
-        "--kind",
-        choices=("alarm", "reminder"),
-        required=True,
-        help="System item to create.",
-    )
-    schedule_create_parser.add_argument("--title", required=True, help="Title shown by the system item.")
-    schedule_create_parser.add_argument(
-        "--at",
-        dest="fire_at",
-        required=True,
-        help="Exact ISO-8601 time with a UTC offset.",
-    )
-    schedule_create_parser.add_argument(
-        "--time-zone",
-        required=True,
-        help="IANA time zone for the requested wall-clock time.",
-    )
-    schedule_create_parser.add_argument(
-        "--operation-id",
-        required=True,
-        help=(
-            "Stable idempotency key chosen by the Agent. Reuse it for status "
-            "and cancel; do not create a replacement while awaiting_device."
-        ),
-    )
-    schedule_create_parser.add_argument(
-        "--expires-in",
-        type=int,
-        default=300,
-        help=(
-            "Seconds the iPhone may first claim this request (30-900; default "
-            "300). Once claimed, its result may arrive after this window."
-        ),
-    )
-    _add_json_noop(schedule_create_parser)
-    for schedule_action, schedule_help in (
-        ("status", "Read one system schedule operation, including awaiting_device"),
-        ("cancel", "Cancel a system schedule by its existing operation ID"),
-    ):
-        schedule_leaf = schedule_subparsers.add_parser(
-            schedule_action,
-            help=schedule_help,
-        )
-        schedule_leaf.add_argument("operation_id", help="Operation ID returned by create.")
-        if schedule_action == "cancel":
-            schedule_leaf.add_argument(
-                "--expires-in",
-                type=int,
-                default=300,
-                help=(
-                    "Seconds the iPhone may first claim this cancellation "
-                    "(30-900; default 300). A claimed cancellation keeps "
-                    "waiting for its device result."
-                ),
-            )
-        _add_json_noop(schedule_leaf)
     doctor_parser = subparsers.add_parser(
         "doctor",
         help="Run diagnostics and optional safe repairs",
@@ -22155,6 +22127,12 @@ def _dispatch_installer_activation(argv: list[str]) -> int:
     return 0
 
 
+def _device_leaf_paths():
+    from vibe.cli_device_channel import leaf_paths
+
+    return leaf_paths(VibeArgumentParser)
+
+
 #: The role floor each public command namespace runs under, keyed by the parser
 #: leaf path the user actually typed (aliases are their own keys). It is a
 #: NAMESPACE floor, not a second policy engine: the resource answer — which
@@ -22165,12 +22143,6 @@ def _dispatch_installer_activation(argv: list[str]) -> int:
 #: later fails closed until it is classified; ``test_cli_command_admission``
 #: walks the parser so that classification cannot be forgotten silently.
 _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
-    ("mobile", "health", "status"): None,
-    ("mobile", "health", "read"): None,
-    ("mobile", "health", "connect"): None,
-    ("mobile", "health", "revoke"): None,
-    ("mobile", "requests", "show"): None,
-    ("mobile", "requests", "await"): None,
     # Public facts, unchanged: a version and an update check answer the same
     # thing to anyone, and status is not gated merely because doctor is.
     ("version",): None,
@@ -22178,6 +22150,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("status",): None,
     ("desktop", "endpoint"): "member",
     ("desktop", "remove-backends"): "member",
+    ("desktop", "notifications"): "member",
     # Computer Use is admitted as a local member operation, then narrowed by
     # the Controller to the caller's active Session and Turn.
     ("computer", "observe", "apps"): "member",
@@ -22263,9 +22236,6 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("runs", "list"): "editor",
     ("runs", "show"): "editor",
     ("runs", "cancel"): "editor",
-    ("schedule", "create"): "editor",
-    ("schedule", "status"): "editor",
-    ("schedule", "cancel"): "editor",
     ("who",): "viewer",
     ("who", "set"): "member",
     ("harness", "status"): "editor",
@@ -22352,6 +22322,13 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("mcp-discover",): "owner",
     ("device",): "owner",
 }
+# `vibe device` keeps the floors of the commands it replaces (#4510): Editor, as `vibe schedule` had; none
+# for Health, as `vibe mobile` had (the Health gate in vibe/cli_device_channel.py decides there); and none for
+# `request`, which follows either kind: the service admits a request by its own kind (Editor for alarms and
+# reminders, the Health gate for Health), as `vibe mobile requests` had no floor.
+_CLI_COMMAND_FLOORS.update(
+    {path: None if path[1:2] in (("health",), ("request",)) else "editor" for path in _device_leaf_paths()}
+)
 
 #: Argv-level entry points the supervisor, the installer and the launch-at-login
 #: LaunchAgent use. They are not parser leaves, and they are Owner work: an
@@ -22501,14 +22478,23 @@ def main():
         except Exception:
             status = 1  # even missing handles or an authority-resolution error has no diagnostic body
         sys.exit(status)
-    if argv[:1] == ["mobile"]:
-        # The whole namespace concerns Health. A refused account gets the same
-        # answer even for malformed leaf arguments; admitted callers keep argparse.
-        from vibe.cli_mobile import dispatch_health_cli
+    if argv[:2] == ["device", "health"]:
+        from vibe.cli_device_channel import dispatch_health_cli
 
         sys.exit(dispatch_health_cli(argv))
     cache_running_vibe_path()
-    if not (argv and argv[0] in (*_INTERNAL_ACTIVATION_COMMANDS, "mcp", "mcp-add", "mcp-discover", "device")):
+    # `vibe device`: the phone-device words (list, alarm, reminder, health, request) parse below; bare and --help
+    # print their help; `vibe device voicebox ...` is the optional voice hardware (#4221), dispatched from raw argv.
+    voice_device = False
+    if argv[:1] == ["device"]:
+        from vibe.cli_device_channel import print_device_help, route
+
+        where = route(argv)
+        if where == "help":
+            print_device_help()
+            sys.exit(0)
+        voice_device = where == "voice"
+    if not (argv and (argv[0] in (*_INTERNAL_ACTIVATION_COMMANDS, "mcp", "mcp-add", "mcp-discover") or voice_device)):
         parser = build_parser()
         args = parser.parse_args()
         if args.command == "version":
@@ -22527,7 +22513,7 @@ def main():
     from vibe.authorization import invocation_authority
 
     with invocation_authority(_cli_invocation_authority()):
-        if argv and argv[0] == "device":
+        if voice_device:
             from vibe.cli_device import main as device_main
 
             try:
@@ -22535,7 +22521,7 @@ def main():
             except TaskCliError as exc:
                 _print_task_error(exc)
                 sys.exit(1)
-            sys.exit(device_main(argv[1:]))
+            sys.exit(device_main(argv[2:]))
         if argv and argv[0] in _INTERNAL_ACTIVATION_COMMANDS:
             _require_internal_activation_admission(argv[0])
         if argv and argv[0] == "__restart-supervisor":
@@ -22584,24 +22570,20 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
         sys.exit(cmd_desktop_endpoint())
     if args.command == "desktop" and args.desktop_command == "remove-backends":
         sys.exit(cmd_desktop_remove_backends())
+    if args.command == "desktop" and args.desktop_command == "notifications":
+        sys.exit(cmd_desktop_notifications(args.limit))
     if args.command == "restart":
         if _generation_downgrade_blocks("restart", allow_downgrade=args.allow_downgrade):
             sys.exit(1)
         sys.exit(_cmd_restart_with_delay(args.delay_seconds))
-    if args.command == "device":
-        from vibe.cli_device import main as device_main
-
-        sys.exit(device_main(args.device_args))
     if args.command == "status":
         sys.exit(cmd_status())
-    if args.command == "schedule":
-        sys.exit(_control_command(f"schedule.{args.schedule_command}", args))
     if args.command == "skill":
         sys.exit(cmd_skill(args))
-    if args.command == "mobile":
-        from vibe.cli_mobile import cmd_mobile
+    if args.command == "device":
+        from vibe.cli_device_channel import cmd_device
 
-        sys.exit(cmd_mobile(args))
+        sys.exit(cmd_device(args))
     if args.command == "computer":
         try:
             sys.exit(cmd_computer(args))

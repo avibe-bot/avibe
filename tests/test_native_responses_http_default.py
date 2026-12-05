@@ -5,7 +5,7 @@ from dataclasses import replace
 import aiohttp
 import pytest
 from core.agent_core.ai.openai_responses import OpenAIResponsesAdapter
-from core.agent_core.ai.provider import Done
+from core.agent_core.ai.provider import Done, ThreadObservation
 from core.agent_core.cancel import CancelToken
 from core.agent_core.messages import UserMessage, TextBlock
 from core.handlers.model_hub.adapter import RawOutcomeKind
@@ -46,9 +46,14 @@ async def test_closed_gateway_never_upgrades_and_answers_both_turns_by_full_hist
                         )
                     assert denied.value.status == 405
                     assert not svc.adapter.requests
-            req = replace(_request("openai_responses"), endpoint=selection_from_hop(hop).endpoint, messages=history)
+            observation = ThreadObservation("closed-default")
+            req = replace(_request("openai_responses"), endpoint=selection_from_hop(hop).endpoint,
+                          messages=history, thread_observation=observation)
             events = [e async for e in adapter.stream(req, CancelToken())]
             assert isinstance(events[-1], Done), events[-1]
+            frame, = observation.attempts
+            assert set(frame) == {"mode", "reason", "input_items", "client_body_bytes", "engine_create_bytes"}
+            assert (frame["mode"], frame["reason"]) == ("direct_full", "no_admission")
             history = (*history, events[-1].message, UserMessage((TextBlock("second-user-marker"),)))
             done = router.settle_turn(tid, settled_by=SETTLED_BY_TERMINAL_RESULT, ts="2026-12-03T00:32:00Z")
             if done:

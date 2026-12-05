@@ -255,6 +255,7 @@ def test_version_endpoint_keeps_the_ordinary_result_for_a_malformed_remote_subse
     assert response.get_json() == {
         **DESKTOP_NO_CONCLUSION,
         **DESKTOP_FIXTURE_CHECK,
+        "device_channel": 0,
         "latest": "3.2.3",
         "has_update": True,
         "remote_install_allowed": True,

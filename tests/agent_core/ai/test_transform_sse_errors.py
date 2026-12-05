@@ -522,6 +522,22 @@ def test_network_errors_are_retryable_before_any_streamed_output() -> None:
     assert error.retryable is True
 
 
+def test_openrouter_in_flight_credit_402_is_retryable_rate_limit() -> None:
+    error = classify_error(
+        status=402,
+        body=(
+            '{"error":{"message":"This request would exceed your available credits given your current '
+            'in-flight requests. Retry after in-flight requests settle, or add credits.","code":402}}'
+        ),
+    )
+    assert error.kind == "rate_limit"
+    assert error.retryable is True
+
+    opaque = classify_error(status=402, body='{"error":{"message":"Payment required"}}')
+    assert opaque.kind == "invalid_request"
+    assert opaque.retryable is False
+
+
 def test_error_json_without_message_redacts_sensitive_values() -> None:
     error = _redacted_error(body='{"token":"secret-token","api_key":"sk-secret"}')
 

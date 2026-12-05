@@ -514,7 +514,7 @@ def _run_restart_job(
             from vibe import device_cutover_handoff
 
             try:
-                if device_cutover_handoff.cut_state() != 'paired':
+                if device_cutover_handoff.restart_needs_handoff():
                     handoff = device_cutover_handoff
                     restart_ui = True
                     payload['scope'] = 'all'
@@ -644,7 +644,12 @@ def _run_restart_job(
                 return None
 
         try:
-            start_options = {'defer_ui_until_service_ready': True} if handoff is not None else {}
+            # A guarded move must get its turn before our own UI takes the
+            # listener lease, even if the ordinary stop was sufficient.
+            order_ui = restart_ui and device_channel_release.SHIPS_V1 and (
+                handoff is not None or device_cutover_handoff.pending_file_move_before_ui()
+            )
+            start_options = {'defer_ui_until_service_ready': True} if order_ui else {}
             started = _start_runtime_processes(start_ui=restart_ui, service_start=service_start, ui_start=ui_start,
                                                **start_options)
             new_pid, ui_pid = started.service_pid, started.ui_pid
@@ -989,7 +994,7 @@ def _schedule_restart_locked(
     )
     join_path = None
     if device_channel_release.SHIPS_V1:
-        from vibe.device_cutover_handoff import cut_state
+        from vibe.device_cutover_handoff import restart_needs_handoff
         from vibe.upgrade import restart_record_is_pending
 
         if source_checkout is not None:
@@ -998,7 +1003,7 @@ def _schedule_restart_locked(
             invocation = [python_executable, '-I', '-c',
                           'import sys; sys.path.insert(0, sys.argv.pop(1)); from vibe.cli import main; main()',
                           str(source_checkout), 'restart']
-        if cut_state() != 'paired':
+        if restart_needs_handoff():
             # This is a scheduling hint under the existing activation lock,
             # never an exit witness. Keep launch identity out of HTTP status.
             join_path = paths.get_runtime_dir() / 'device-restart-job.json'
@@ -1069,7 +1074,7 @@ def _schedule_restart_locked(
                 stderr=subprocess.STDOUT,
                 close_fds=True,
                 cwd=get_safe_cwd(),
-                env=runtime.independent_process_env(env),
+                **runtime._owned_python_options(command, runtime.independent_process_env(env)),
                 **isolated_subprocess_kwargs(),
             )
     except OSError as exc:

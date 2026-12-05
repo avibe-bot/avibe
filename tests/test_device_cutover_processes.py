@@ -240,6 +240,37 @@ def test_neutral_interpreter_alias_runs_checkout_entry(tmp_path, monkeypatch):
             child.wait(timeout=5)
 
 
+@pytest.mark.parametrize('matching', [True, False], ids=['configured-base', 'unrelated-base'])
+def test_windows_redirector_ui_uses_only_its_configured_base(tmp_path, monkeypatch, matching):
+    prefix = tmp_path / 'tool'
+    binary = prefix / 'Scripts' / 'python.exe'
+    binary.parent.mkdir(parents=True)
+    binary.touch()
+    base = tmp_path / 'Python 基础' / 'python.exe'
+    base.parent.mkdir()
+    base.touch()
+    (prefix / 'pyvenv.cfg').write_text(f'home = {base.parent}\n', encoding='utf-8')
+    other = tmp_path / 'other' / 'python.exe'
+    other.parent.mkdir()
+    other.touch()
+    pkg = prior_install(prefix / 'Lib' / 'site-packages')
+    (pkg / '__init__.py').touch()
+    (pkg / 'ui_server.py').touch()
+    image = base if matching else other
+    proc = SimpleNamespace(pid=1, _proc=SimpleNamespace(exe=lambda: str(image)), environ=lambda: {},
+                           cwd=lambda: str(pkg), create_time=fixture_birth)
+    monkeypatch.setattr(inventory, 'sys', SimpleNamespace(platform='win32'))
+    if os.name != 'nt':
+        # Stand in only for the Win32 attribute-handle ABI on portable hosts.
+        from core.agent_core.tools import windows_files
+        monkeypatch.setattr(windows_files, 'open_attributes', lambda path: os.open(path, os.O_RDONLY))
+        monkeypatch.setattr(windows_files, 'change_time_ns', lambda fd: os.fstat(fd).st_ctime_ns)
+    monkeypatch.setattr(inventory, 'os', SimpleNamespace(**{**vars(os), 'name': 'nt'}))
+    argv = runtime.ui_server_argv(str(binary), '127.0.0.1', 5123)
+    assert not binary.samefile(image)
+    assert inventory._role(proc, argv, image=inventory._native_image(proc)) == ('ui' if matching else 'unknown')
+
+
 def test_clustered_isolated_module_resolves_in_observed_install(tmp_path, monkeypatch):
     prefix = tmp_path/'private-runtime'
     binary = prefix/('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
@@ -382,6 +413,24 @@ def test_unrelated_complete_argv_does_not_inspect_the_filesystem(monkeypatch, ar
         monkeypatch.setattr(inventory, name, forbidden)
     monkeypatch.setattr(runtime, 'process_start_token', forbidden)
     assert inventory._observe(37, {37}, None, 'user') is None
+
+
+@pytest.mark.parametrize('age, recent', [(1, True), (10, False)])
+def test_windows_entry_uses_pinned_change_time_not_path_creation(tmp_path, monkeypatch, age, recent):
+    from core.agent_core.tools import windows_files
+    entry = tmp_path / 'main.py'
+    entry.touch()
+    born = entry.stat().st_ctime + 100
+    proc = SimpleNamespace(create_time=lambda: born)
+    monkeypatch.setattr(inventory, 'os', SimpleNamespace(name='nt', fstat=os.fstat,
+                                                         path=os.path, close=os.close))
+    monkeypatch.setattr(windows_files, 'open_attributes', lambda path: os.open(path, os.O_RDONLY))
+    monkeypatch.setattr(windows_files, 'change_time_ns', lambda fd: int((born - age) * 1e9))
+    if recent:
+        with pytest.raises(inventory._RecentFile):
+            inventory._entry_file(proc, entry)
+    else:
+        assert inventory._entry_file(proc, entry) == entry
 
 
 @pytest.mark.parametrize('age, older', [(-.1, False), (.001, False), (4.0, False), (4.01, True)])

@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
   "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization",
   "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_RemoteDesktop",
   "Win32_System_StationsAndDesktops", "Win32_System_Threading",

@@ -12,7 +12,7 @@
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
-use tauri::{AppHandle, Manager, Webview};
+use tauri::{AppHandle, Webview};
 
 use super::macos::{Picked, Question};
 use super::{AnswerCatalog, NotificationCopy};
@@ -219,12 +219,7 @@ pub(super) fn replaced(app: &AppHandle, opens: Option<String>) {
 fn follow_up(app: &AppHandle, copy: NotificationCopy, opens: Option<String>) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
-        if handle
-            .try_state::<super::Notifications>()
-            .is_some_and(|notifications| notifications.enabled())
-        {
-            super::macos::notice(copy, opens);
-        }
+        super::notice_copy(&handle, copy, opens);
     });
 }
 

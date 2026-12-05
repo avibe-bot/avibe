@@ -429,7 +429,7 @@
       "offlineBody": "在这台电脑上启动 Avibe 并连接网络，然后刷新列表，或选择其他在线实例。"
     },
     "empty": {
-      "newAccount": "已经有 Avibe 账号？这是刚新建的账号，请退出后用原来的方式登录。",
+      "newAccount": "之前用过 Avibe？这是一个新账号，所以还没有实例。换回原来的登录方式，就能看到你的实例。",
       "newAccountSignOut": "退出登录",
       "title": "让电脑与手机相连。",
       "subtitle": "在电脑上运行，从手机上连接",
@@ -864,6 +864,19 @@
       }
     },
     "shortcuts": {
+      "builtIn": {
+        "title": "内置快捷键",
+        "description": "桌面应用的固定快捷键。",
+        "switchBot": "切换伙伴",
+        "switchBotDescription": "按侧栏顺序切换。在 Mac 上按住 ⌘，或在 Windows 上按住 Ctrl，可查看编号。",
+        "usedByMini": "{{shortcut}} 已被桌面迷你窗的快捷键使用。",
+        "switchDock": "切换应用栏中的应用",
+        "archiveConversation": "归档会话",
+        "botMac": "⌘1–⌘9",
+        "botWindows": "Ctrl+1–9",
+        "dockMac": "⌥1–⌥9",
+        "dockWindows": "Alt+1–9"
+      },
       "title": "快捷键",
       "subtitle": "设置你在聊天和 Show Page 中最常用的键盘操作。",
       "panelTitle": "操作快捷键",
@@ -3699,6 +3712,7 @@
     "sandbox_ready_timeout": "已验证的保险库沙箱未能启动。请检查网络、更新 Avibe 后重试。",
     "avault_authorization_required": "avault 需要在运行 Avibe 的 Mac 上完成一次性的 macOS 钥匙串授权。请选择「授权 avault」，然后在那台 Mac 上回应对话框。",
     "stale_login_session": "Avibe 仍运行在一个已经结束的 macOS 登录会话中。请在 Mac 当前桌面的终端运行 `vibe restart`，然后重试。请不要重复重试此操作。",
+    "restart_to_link_phone": "重启一次 Avibe，就能连接手机了。",
     "outside_gui_session": "Avibe 运行在桌面会话之外，钥匙串里的凭据（GitHub CLI、Vault）不可用。请在这台 Mac 桌面的终端里重启 Avibe。",
     "invalid_field_name": "字段名须为 1–64 个小写字母、数字或下划线，且以字母开头。",
     "cache_ttl_unsupported": "此路由不支持该缓存时长。请使用内置估计或符合供应商能力的值。",
@@ -5521,6 +5535,7 @@
     "add": "添加",
     "addLabel": "添加伙伴",
     "slotLabelUnread": "{{name}}，{{count}} 条未读",
+    "shortcutTooltip": "{{name}} {{shortcut}}",
     "running": "运行中",
     "latest": "最近",
     "statusAt": "{{status}} · {{time}}",
@@ -7069,11 +7084,12 @@
       "duration": "时长",
       "durationValue": "访问持续 {{time}}",
       "grantDuration": "Agent 授权时长",
-      "grantOneTime": "一次性",
+      "grantOneTime": "仅一次",
       "grantMinutes": "{{count}} 分钟",
+      "grantOneHour": "1 小时",
       "grantDurationHelp": "批准后 Agent 可以使用这个密钥多久。",
       "grantOneTimeHelp": "Agent 完成这一次投递后,访问即结束。",
-      "grantOneShotHelp": "此请求为一次性——Agent 只获得单次投递,时长固定。",
+      "grantOneShotHelp": "这个请求只能用一次，不能选时长。",
       "thisSessionOnly": "仅限本会话",
       "sessionBound": "绑定到此会话",
       "approve": "批准",
@@ -8172,6 +8188,7 @@
     "row": {
       "current": "当前版本",
       "offered": "可更新到",
+      "latest": "最新版本",
       "latestStable": "最新正式版",
       "checkedAt": "上次检查",
       "package": "包版本"

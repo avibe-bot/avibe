@@ -187,9 +187,15 @@ def test_recover_interrupted_private_upload(tmp_path, after_main, mode):
     service('recover-upload')
 
 
-def test_pair_staging_survives_process_death_without_duplicate_backups(tmp_path):
+def test_pair_staging_survives_process_death_without_duplicate_backups(tmp_path, tagged_device_seed):
+    import shutil
+
     home = tmp_path/'home'
     home.mkdir(mode=0o700)
+    seed = tagged_device_seed('empty-file')
+    shutil.copytree(seed, home/'instance')
+    private = home/'instance/state/mobile/mobile.sqlite3'
+    assert private.is_file() and not private.samefile(seed/'state/mobile/mobile.sqlite3')
     def service(phase, status):
         assert subprocess.run(args(ROOT,home,'pair-copy-'+phase), timeout=60, cwd=home,
                               env=phone_env(home)).returncode == status

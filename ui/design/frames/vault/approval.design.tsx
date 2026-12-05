@@ -5,12 +5,18 @@ import type { VaultRequest } from '@/context/ApiContext';
 import { VaultsPage } from '@/components/workbench/VaultsPage';
 
 import { frames } from '../../frame';
+import { settingsConfig } from '../settings/fixtures';
 import { consolePage, phoneShell } from '../workbench/fixtures';
 import { accessRequest, deleteRequest, signRequest, skillAccessRequest, vaultApi, vaultFixtures } from './fixtures';
 
 const page = consolePage(<VaultsPage />);
 const phone = phoneShell('/vaults', <VaultsPage />);
-const pending = (request: VaultRequest) => vaultFixtures(vaultApi({ grants: [], requests: [request] }));
+// The shell adopts the instance's saved language, so an `--lang en` capture needs `/api/config` to match.
+const isEn = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('lang') === 'en';
+const pending = (request: VaultRequest) => vaultFixtures({
+  ...vaultApi({ grants: [], requests: [request] }),
+  '/api/config': { ...settingsConfig, language: isEn ? 'en' : 'zh' },
+});
 const review = ['role=button[name="{t:vaults.requests.review}"]'];
 
 // A new Bitcoin signing request as a list carries it (protected Bitcoin contract rev0.4 §4.3, #3871):
@@ -73,6 +79,17 @@ const designFrames = frames([
     title: '审批 · 使用密钥 · 手机',
     width: 390,
     height: 844,
+    status: 'shipped',
+    route: '/vaults',
+    fixtures: pending(accessRequest),
+    click: review,
+    render: phone,
+  },
+  {
+    name: 'access-phone-narrow',
+    title: '审批 · 使用密钥 · 窄屏手机（360px）',
+    width: 360,
+    height: 800,
     status: 'shipped',
     route: '/vaults',
     fixtures: pending(accessRequest),

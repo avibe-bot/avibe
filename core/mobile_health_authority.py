@@ -16,7 +16,7 @@ from vibe.authorization import (
     INSTANCE_ROLES, AuthorizationContext, current_invocation_authority, instance_owner_context,
 )
 
-HEALTH_AUTHORITY_REQUIRED = "health_owner_session_required"
+HEALTH_AUTHORITY_REQUIRED = "health_sign_in_required"
 HEALTH_AUTHORITY_MESSAGE = "Sign in to this Avibe again to use Health."
 HEALTH_AUTHORITY_NEXT = "Health was not used. Tell the user to sign in to this Avibe again to use Health."
 

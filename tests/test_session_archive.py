@@ -623,8 +623,8 @@ def test_the_reserved_workspace_notice_session_cannot_be_archived(tmp_path: Path
     )
 
     db_path = tmp_path / "vibe.sqlite"
-    engine = create_sqlite_engine(db_path)
     SQLiteSessionsService(db_path).close()  # create_all
+    engine = create_sqlite_engine(db_path)
     with engine.begin() as conn:
         reserved = resolve_workspace_notice_session(conn, title="Workspace notifications")
     assert reserved == WORKSPACE_NOTICE_SESSION_ID

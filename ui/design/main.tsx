@@ -17,6 +17,7 @@ import { loadAllFrames, loadFrame } from './registry';
 import { installFixedClock } from './shell/clock';
 import { apiResponses } from './shell/fixtures';
 import { designNetwork, installDesignNetwork } from './shell/network';
+import { setDeviceChannelRestartHint } from '@/lib/deviceLink';
 import { setLocalSnapshotPrincipal } from '@/lib/localSnapshots';
 import { loadDeferredParts } from '@/components/deferredParts';
 
@@ -30,7 +31,7 @@ void i18n.changeLanguage(lang);
 declare global {
   interface Window {
     __DESIGN__?: {
-      frames: { id: string; file: string; title: string; status: string; width: number; height: number; themes: DesignTheme[]; hover?: string; click?: FrameStep[]; wait?: number; press?: string; reducedMotion?: boolean; browserColorScheme?: boolean; safeArea?: FrameSafeArea }[];
+      frames: { id: string; file: string; title: string; status: string; width: number; height: number; themes: DesignTheme[]; hover?: string; click?: FrameStep[]; wait?: number; press?: string; keyHold?: 'Meta' | 'Control'; reducedMotion?: boolean; browserColorScheme?: boolean; safeArea?: FrameSafeArea }[];
       unfixtured: () => string[];
       quiet: () => Promise<void>;
       t: (key: string) => string;
@@ -56,6 +57,12 @@ async function boot() {
   if (shown?.fixtures?.localSnapshotReader) setLocalSnapshotPrincipal(shown.fixtures.localSnapshotReader);
   // The desktop app marks its own window before any page script runs (`isDesktopShell()`).
   if (shown?.fixtures?.desktopShell) Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { configurable: true, value: true });
+  if (shown?.fixtures?.desktopPlatform) {
+    Object.defineProperty(window.navigator, 'platform', {
+      configurable: true,
+      value: shown.fixtures.desktopPlatform === 'macos' ? 'MacIntel' : 'Win32',
+    });
+  }
   // The shell's Computer Use markers and IPC, as it injects them; a call never settles.
   if (shown?.fixtures?.desktopComputerUse) {
     Object.defineProperty(window, '__AVIBE_DESKTOP_COMPUTER_USE__', { configurable: true, value: true });
@@ -104,8 +111,10 @@ async function boot() {
     if (isolation) isolation.setNativeMock(mock);
     else Object.defineProperty(window, 'avibeNative', { configurable: true, value: mock });
   }
+  // The shell's notice bar after the phone link failed through every back-off on a quiet unmoved home.
+  if (shown?.fixtures?.deviceChannelRestartHint) setDeviceChannelRestartHint(true);
   window.__DESIGN__ = {
-    frames: frames.map((f) => ({ id: f.id, file: f.file, title: f.title, status: f.status, width: f.width, height: f.height, themes: f.themes ?? ['light', 'dark'], hover: f.hover, click: f.click, wait: f.wait, press: f.press, reducedMotion: f.reducedMotion, browserColorScheme: f.browserColorScheme, safeArea: f.safeArea })),
+    frames: frames.map((f) => ({ id: f.id, file: f.file, title: f.title, status: f.status, width: f.width, height: f.height, themes: f.themes ?? ['light', 'dark'], hover: f.hover, click: f.click, wait: f.wait, press: f.press, keyHold: f.keyHold, reducedMotion: f.reducedMotion, browserColorScheme: f.browserColorScheme, safeArea: f.safeArea })),
     unfixtured: () => designNetwork.unfixtured(),
     quiet: () => designNetwork.quiet(),
     // Click selectors name copy by key (`{t:<key>}`); the page resolves it in the frame's language.

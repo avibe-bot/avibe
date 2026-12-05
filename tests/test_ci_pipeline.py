@@ -606,10 +606,11 @@ def test_ios_gate_builds_the_mobile_bundle_before_building_app_schemes() -> None
         (ROOT / ".github/workflows/ios-gate.yml").read_text(encoding="utf-8")
     )
     assert workflow["name"] == "ios-gate"
-    assert workflow["run-name"] == "ios-gate rc ${{ inputs.source_sha }}"
+    assert "format('ios-gate drill {0}', inputs.source_sha)" in workflow["run-name"]
+    assert "format('ios-gate rc {0}', inputs.source_sha)" in workflow["run-name"]
     assert set(workflow[True]) == {"workflow_dispatch"}
     inputs = workflow[True]["workflow_dispatch"]["inputs"]
-    assert set(inputs) == {"source_sha"}
+    assert set(inputs) == {"source_sha", "drill"}
     assert inputs["source_sha"]["required"] is True
     # PR / merge_group / master push lint.yml has zero iOS simulator jobs or placeholders.
     lint_jobs = _jobs()
@@ -627,8 +628,6 @@ def test_ios_gate_builds_the_mobile_bundle_before_building_app_schemes() -> None
         "prepare",
         "gate-build",
         "gate-shard",
-        "gate-stall-adjudicate",
-        "gate-stall-retry",
         "ios-gate-verdict",
     }
     assert "simulator" not in jobs
@@ -687,8 +686,6 @@ def test_ios_gate_builds_the_mobile_bundle_before_building_app_schemes() -> None
         "prepare",
         "gate-build",
         "gate-shard",
-        "gate-stall-adjudicate",
-        "gate-stall-retry",
     ]
     assert gate_verdict["if"] == "always()"
     assert not any(job.get("continue-on-error") for job in jobs.values())
@@ -705,6 +702,7 @@ def test_ios_gate_builds_the_mobile_bundle_before_building_app_schemes() -> None
     assert gate_build["outputs"] == {
         "plan": "${{ steps.prepare.outputs.plan }}",
         "products": "${{ steps.products.outputs.artifact-id }}",
+        "build_attempt": "${{ github.run_attempt }}",
         "node_fixture_shards": "${{ steps.prepare.outputs.node_fixture_shards }}",
         "node_fixture": "${{ steps.node_fixture.outputs.artifact-id }}",
     }
@@ -1836,7 +1834,10 @@ def test_web_fetch_runtime_verifies_every_python_in_its_own_interpreter(tmp_path
             "--no-binary claude-agent-sdk --no-binary http-ece -r fetch-requirements.txt"
         ) == 1
         assert log.count(f"uv pip install --system --python {interpreter} --no-deps dist/avibe_os-1-py3-none-any.whl") == 1
-        assert log.count(f"uv pip install --system --python {interpreter} pytest pytest-asyncio jsonschema") == 1
+        assert log.count(
+            f"uv pip install --system --python {interpreter} "
+            "-c fetch-requirements.txt -c dev-constraints.txt pytest pytest-asyncio jsonschema"
+        ) == 1
         named = f"::error::web-fetch-runtime failed on Python {version}" in result.stdout
         assert named == (version in failing)
     if failing:
@@ -1851,3 +1852,836 @@ def test_iroh_apple_gate_pr_paths_exclude_unrelated_release_backstop() -> None:
     assert "packaging/iroh-apple/**" in paths
     assert "scripts/cargo_notices.py" in paths
     assert "scripts/ci_release_backstop.py" not in paths
+
+
+def _extract_cargo_invocations(script: str) -> list[list[str]]:
+    """Parse executed `cargo` commands from bash/pwsh scripts, ignoring comments."""
+    normalized = script.replace("\\\n", " ").replace("`\n", " ")
+    invocations: list[list[str]] = []
+    for raw_line in normalized.splitlines():
+        lexer = shlex.shlex(raw_line, posix=True, punctuation_chars=";&|()")
+        lexer.whitespace_split = True
+        try:
+            tokens = list(lexer)
+        except ValueError:
+            continue
+        segments: list[list[str]] = [[]]
+        for token in tokens:
+            if token in {"{", "}"} or all(ch in ";&|()" for ch in token):
+                segments.append([])
+            else:
+                segments[-1].append(token)
+        for seg in segments:
+            if "cargo" not in seg:
+                continue
+            idx = seg.index("cargo")
+            prefix = seg[:idx]
+            is_env_prefix = all("=" in tok and not tok.startswith("-") for tok in prefix)
+            is_ps_assign = len(prefix) >= 2 and prefix[-1] == "=" and prefix[0].startswith("$")
+            if prefix and not (is_env_prefix or is_ps_assign or prefix == ["&"]):
+                continue
+            cmd = [tok for tok in seg[idx:] if tok not in {"2>&1", "2>"}]
+            if len(cmd) >= 2:
+                invocations.append(cmd)
+    return invocations
+
+
+def _split_cargo_args(cmd: list[str]) -> tuple[str, list[str], list[str]]:
+    subcommand = cmd[1]
+    rest = cmd[2:]
+    if "--" in rest:
+        sep = rest.index("--")
+        return subcommand, rest[:sep], rest[sep + 1 :]
+    return subcommand, rest, []
+
+
+def _cargo_option_values(args: list[str], long_flag: str, short_flag: str | None = None) -> list[str]:
+    values: list[str] = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == long_flag or (short_flag and arg == short_flag):
+            if i + 1 < len(args):
+                values.append(args[i + 1])
+                i += 2
+                continue
+        elif arg.startswith(f"{long_flag}="):
+            values.append(arg.split("=", 1)[1])
+        elif short_flag and arg.startswith(f"{short_flag}="):
+            values.append(arg.split("=", 1)[1])
+        i += 1
+    return values
+
+
+def test_desktop_shell_moves_full_clippy_to_nightly_and_reuses_workspace_targets() -> None:
+    from scripts.ci_manifest_guard import WORKFLOW_NAMES
+
+    shell = yaml.safe_load(
+        (ROOT / ".github/workflows/desktop-shell.yml").read_text(encoding="utf-8")
+    )
+    assert set(shell["jobs"]) == {"windows-driver", "shell"}
+
+    steps = shell["jobs"]["shell"]["steps"]
+    all_shell_cargo: list[tuple[int, dict, list[str]]] = []
+    for index, step in enumerate(steps):
+        for cmd in _extract_cargo_invocations(step.get("run") or ""):
+            all_shell_cargo.append((index, step, cmd))
+
+    # No Clippy command remains in the PR desktop-shell workflow.
+    assert not any(cmd[1] == "clippy" for _, _, cmd in all_shell_cargo)
+
+    # Cross-platform steps keep lib/bin/integration tests, doctests, and the
+    # release-consumed `verify_update` example compiled and tested on both OSes.
+    unconditional_cargo = [
+        _split_cargo_args(cmd)
+        for _, step, cmd in all_shell_cargo
+        if not step.get("if")
+    ]
+    assert any(
+        sub == "test"
+        and {"--locked", "--workspace", "--all-features", "--lib", "--bins", "--tests"}.issubset(args)
+        and "--no-run" not in args
+        for sub, args, _ in unconditional_cargo
+    )
+    assert any(
+        sub == "test"
+        and {"--locked", "--workspace", "--all-features", "--doc"}.issubset(args)
+        and "--no-run" not in args
+        for sub, args, _ in unconditional_cargo
+    )
+    assert any(
+        sub == "build"
+        and {"--locked", "--workspace", "--all-features"}.issubset(args)
+        and "verify_update" in _cargo_option_values(args, "--example")
+        for sub, args, _ in unconditional_cargo
+    )
+
+    # Every --all-features test/build invocation stays on the unified workspace
+    # feature graph rather than recompiling a single `-p` package.
+    all_features_cmds = [
+        cmd
+        for _, _, cmd in all_shell_cargo
+        if cmd[1] in {"test", "build"} and "--all-features" in _split_cargo_args(cmd)[1]
+    ]
+    assert all_features_cmds
+    for cmd in all_features_cmds:
+        _, args, _ = _split_cargo_args(cmd)
+        assert "--workspace" in args, cmd
+        assert not _cargo_option_values(args, "--package", "-p"), cmd
+
+    # Before macOS verifies LC_BUILD_VERSION on target/debug/avibe-desktop, the
+    # most recent macOS-applicable shell build restores the default-feature binary.
+    def _has_executed_token(script: str, expected: str) -> bool:
+        for line in script.replace("\\\n", " ").splitlines():
+            lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|()")
+            lexer.whitespace_split = True
+            try:
+                if expected in list(lexer):
+                    return True
+            except ValueError:
+                continue
+        return False
+
+    sdk_check_indices = [
+        index
+        for index, step in enumerate(steps)
+        if _has_executed_token(step.get("run") or "", "verify-macos-build-version")
+    ]
+    assert len(sdk_check_indices) == 1
+    sdk_check_index = sdk_check_indices[0]
+    macos_builds_before_sdk = [
+        (index, _split_cargo_args(cmd))
+        for index, step, cmd in all_shell_cargo
+        if index < sdk_check_index
+        and "Windows" not in str(step.get("if") or "")
+        and cmd[1] in {"build", "test"}
+    ]
+    assert macos_builds_before_sdk
+    _, (last_sub, last_args, _) = macos_builds_before_sdk[-1]
+    assert last_sub == "build"
+    assert {"--locked", "--workspace"}.issubset(last_args)
+    assert "--all-features" not in last_args
+
+    # Ordinary-user Windows Computer Use script reuses the same workspace lib artifact.
+    cu_cmds = _extract_cargo_invocations(
+        (ROOT / "desktop/scripts/test-windows-computer-use-process.ps1").read_text(encoding="utf-8")
+    )
+    assert any(
+        sub == "test"
+        and {"--locked", "--workspace", "--all-features", "--lib", "--no-run"}.issubset(args)
+        and not _cargo_option_values(args, "--package", "-p")
+        for sub, args, _ in (_split_cargo_args(cmd) for cmd in cu_cmds)
+    )
+
+    # Nightly workflow owns full-target Clippy (including all examples) on both
+    # macOS and Windows, is staggered on schedule, and is actionlint-guarded.
+    assert "desktop-shell-nightly.yml" in WORKFLOW_NAMES
+    nightly = yaml.safe_load(
+        (ROOT / ".github/workflows/desktop-shell-nightly.yml").read_text(encoding="utf-8")
+    )
+    triggers = nightly.get(True) or nightly.get("on") or {}
+    assert any(isinstance(item, dict) and item.get("cron") for item in triggers.get("schedule", []))
+    assert "workflow_dispatch" in triggers
+    assert nightly["permissions"] == {"contents": "read"}
+    assert nightly["concurrency"] == {"group": "desktop-shell-nightly", "cancel-in-progress": False}
+
+    clippy_job = nightly["jobs"]["clippy"]
+    assert clippy_job["strategy"]["fail-fast"] is False
+    oses = {entry["os"]: entry for entry in clippy_job["strategy"]["matrix"]["include"]}
+    assert set(oses) == {"macos-26", "windows-latest"}
+    assert oses["macos-26"]["developer_dir"] == "/Applications/Xcode_26.6.app/Contents/Developer"
+    nightly_cargo = [
+        _split_cargo_args(cmd)
+        for step in clippy_job["steps"]
+        for cmd in _extract_cargo_invocations(step.get("run") or "")
+    ]
+    assert any(
+        sub == "clippy"
+        and {"--locked", "--workspace", "--all-targets", "--all-features"}.issubset(args)
+        and (
+            "-Dwarnings" in passthrough
+            or any(passthrough[i : i + 2] == ["-D", "warnings"] for i in range(len(passthrough) - 1))
+        )
+        for sub, args, passthrough in nightly_cargo
+    )
+
+
+def test_migration_release_guard_lanes_cover_exact_suite_and_fail_closed(tmp_path: Path) -> None:
+    """migration-release-guard splits its exact target list across concurrent lanes and fails closed."""
+    from scripts import ci_migration_release_guard_lanes as guard_lanes
+
+    job = _jobs()["migration-release-guard"]
+    assert "AVIBE_CI_JUNIT_DIR" in job.get("env", {})
+    guard_steps = [
+        step for step in job["steps"] if "ci_migration_release_guard_lanes.py" in (step.get("run") or "")
+    ]
+    assert len(guard_steps) == 1
+    script = re.sub(r"\\\r?\n", " ", guard_steps[0]["run"])
+    cmd_lines = [
+        line.strip()
+        for line in script.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert len(cmd_lines) == 1
+    tokens = shlex.split(cmd_lines[0])
+    script_index = tokens.index("scripts/ci_migration_release_guard_lanes.py")
+    lanes = guard_lanes._parse_args(tokens[script_index + 1 :])
+    assert len(lanes) == 4
+    expected_targets = {
+        "tests/test_migration_release_guard.py",
+        "tests/test_github_read_retry.py",
+        "tests/test_device_health_release_compat.py",
+        "tests/test_device_cutover_released.py",
+        "tests/test_device_legacy_cut.py",
+        "tests/test_device_legacy_notice.py",
+        "tests/test_device_legacy_attachment.py",
+        "tests/test_device_sealed_health_adopt.py",
+        "tests/test_device_sealed_health_upgrade.py",
+        "tests/test_epoch3_low_space.py::test_low_space_released_home_defers_at_declared_parent[v3.2.9]",
+        "tests/test_device_guarded_restart.py::test_upgrade_job_stops_and_starts_without_a_device_census[v3.2.7]",
+        "tests/test_mobile_health_history.py::test_actual_4509_store_roundtrip_when_release_source_is_available",
+    }
+    flattened = [target for lane in lanes for target in lane]
+    assert len(flattened) == len(expected_targets)
+    assert set(flattened) == expected_targets
+
+    # Passing concurrent lanes succeed and emit distinct per-lane JUnit XML files when AVIBE_CI_JUNIT_DIR is set.
+    junit_dir = tmp_path / "junit"
+    (tmp_path / "conftest.py").write_text(
+        "import os, time\n"
+        "def pytest_configure(config):\n"
+        "    d = os.environ.get('AVIBE_CI_JUNIT_DIR')\n"
+        "    if d:\n"
+        "        os.makedirs(d, exist_ok=True)\n"
+        "        config.option.xmlpath = os.path.join(d, f'{os.getpid()}-{time.monotonic_ns()}.xml')\n",
+        encoding="utf-8",
+    )
+    t_pass_a = tmp_path / "test_pass_a.py"
+    t_pass_b = tmp_path / "test_pass_b.py"
+    t_skip = tmp_path / "test_skip.py"
+    t_fail = tmp_path / "test_fail.py"
+    t_empty = tmp_path / "test_empty.py"
+    t_pass_a.write_text("def test_a():\n    assert True\n", encoding="utf-8")
+    t_pass_b.write_text("def test_b():\n    assert True\n", encoding="utf-8")
+    t_skip.write_text("import pytest\ndef test_s():\n    pytest.skip('no tags')\n", encoding="utf-8")
+    t_fail.write_text("def test_f():\n    assert False\n", encoding="utf-8")
+    t_empty.write_text("x = 1\n", encoding="utf-8")
+
+    launcher = str(ROOT / "scripts/ci_migration_release_guard_lanes.py")
+    base_env = {
+        **{k: v for k, v in os.environ.items() if k != "AVIBE_CI_JUNIT_DIR"},
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+        "PYTEST_ADDOPTS": "",
+    }
+
+    ok = subprocess.run(
+        [sys.executable, launcher, "--lane", str(t_pass_a), "--lane", str(t_pass_b)],
+        cwd=tmp_path,
+        env={**base_env, "AVIBE_CI_JUNIT_DIR": str(junit_dir)},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    assert "[lane 0]" in ok.stdout and "[lane 1]" in ok.stdout
+    assert len(list(junit_dir.glob("*.xml"))) == 2
+
+    # ANSI-colored pytest summaries still parse accurately.
+    assert guard_lanes._lane_failure_reason(0, "\x1b[32m1 passed\x1b[0m in 0.10s") is None
+    assert guard_lanes._lane_failure_reason(0, "\x1b[33m1 skipped\x1b[0m in 0.10s") is not None
+
+    # Any skipped test fails closed even when another lane passes.
+    skipped = subprocess.run(
+        [sys.executable, launcher, "--lane", str(t_pass_a), "--lane", str(t_skip)],
+        cwd=tmp_path,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert skipped.returncode == 1
+    assert "skipped" in skipped.stderr.lower()
+
+    # Any failing test fails closed.
+    failed = subprocess.run(
+        [sys.executable, launcher, "--lane", str(t_pass_a), "--lane", str(t_fail)],
+        cwd=tmp_path,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert failed.returncode == 1
+
+    # An empty lane (pytest exit 5) fails closed.
+    empty = subprocess.run(
+        [sys.executable, launcher, "--lane", str(t_pass_a), "--lane", str(t_empty)],
+        cwd=tmp_path,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert empty.returncode == 1
+
+    # Duplicate target across lanes is rejected.
+    dup = subprocess.run(
+        [sys.executable, launcher, "--lane", str(t_pass_a), "--lane", str(t_pass_a)],
+        cwd=tmp_path,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert dup.returncode == 2
+
+    # SIGTERM cancellation escalates across owned lane process groups, including a stubborn grandchild
+    # that ignores SIGTERM and closes stdio so the relay thread sees EOF as soon as pytest exits.
+    if os.name == "posix":
+        import signal
+        import time
+        import psutil
+
+        pid_file = tmp_path / "grandchild.pid"
+        pid_tmp = tmp_path / "grandchild.pid.tmp"
+        t_nested = tmp_path / "test_nested.py"
+        grandchild_code = (
+            "import os, pathlib, signal, time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            f"tmp = pathlib.Path({json.dumps(str(pid_tmp))}); "
+            "tmp.write_text(str(os.getpid()), encoding='utf-8'); "
+            f"tmp.replace({json.dumps(str(pid_file))}); "
+            "time.sleep(60)"
+        )
+        t_nested.write_text(
+            "import subprocess, sys\n"
+            "def test_spawn():\n"
+            f"    code = {grandchild_code!r}\n"
+            "    p = subprocess.Popen([sys.executable, '-c', code], stdin=subprocess.DEVNULL, "
+            "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "    p.wait()\n",
+            encoding="utf-8",
+        )
+        proc = subprocess.Popen(
+            [sys.executable, launcher, "--lane", str(t_nested)],
+            cwd=tmp_path,
+            env=base_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        grandchild: psutil.Process | None = None
+        born: float | None = None
+        try:
+            deadline = time.monotonic() + 15.0
+            while not pid_file.exists() or not pid_file.read_text(encoding="utf-8").strip():
+                assert proc.poll() is None and time.monotonic() < deadline
+                time.sleep(0.05)
+            grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            grandchild = psutil.Process(grandchild_pid)
+            born = grandchild.create_time()
+            proc.send_signal(signal.SIGTERM)
+            assert proc.wait(timeout=15) != 0
+            # Verify termination by identity + live status (not bare PID existence, which matches zombies).
+            gone_deadline = time.monotonic() + 5.0
+            while time.monotonic() < gone_deadline:
+                try:
+                    live = psutil.Process(grandchild_pid)
+                    if live.create_time() != born or live.status() == psutil.STATUS_ZOMBIE:
+                        break
+                except psutil.NoSuchProcess:
+                    break
+                time.sleep(0.05)
+            else:
+                pytest.fail(f"stubborn grandchild PID {grandchild_pid} survived launcher SIGTERM escalation")
+        finally:
+            if grandchild is not None and born is not None:
+                try:
+                    if grandchild.is_running() and grandchild.create_time() == born and grandchild.status() != psutil.STATUS_ZOMBIE:
+                        grandchild.kill()
+                except psutil.Error:
+                    pass
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+
+def test_desktop_shell_runs_main_flow_smoke_on_both_platforms_and_fails_closed(tmp_path: Path) -> None:
+    import importlib.util
+
+    shell = yaml.safe_load(
+        (ROOT / ".github/workflows/desktop-shell.yml").read_text(encoding="utf-8")
+    )
+    steps = shell["jobs"]["shell"]["steps"]
+    unconditional_cargo = [
+        _split_cargo_args(cmd)
+        for step in steps
+        if not step.get("if")
+        for cmd in _extract_cargo_invocations(step.get("run") or "")
+    ]
+    assert any(
+        sub == "build"
+        and {"--locked", "--workspace", "--all-features"}.issubset(args)
+        and "dsmoke_fake_claude" in _cargo_option_values(args, "--example")
+        for sub, args, _ in unconditional_cargo
+    )
+    dsmoke_step = next(
+        step
+        for step in steps
+        if step.get("name") == "Verify desktop main-flow smoke (DSMOKE-001..004) in a real WebView"
+    )
+    assert not dsmoke_step.get("if")
+    assert "run_desktop_main_flow_smoke.py" in (dsmoke_step.get("run") or "")
+    step_names = [step.get("name") for step in steps]
+    assert step_names.index("Build Workbench UI") < step_names.index(
+        "Verify desktop main-flow smoke (DSMOKE-001..004) in a real WebView"
+    )
+    assert step_names.index("Install startup fixture dependencies") < step_names.index(
+        "Verify desktop main-flow smoke (DSMOKE-001..004) in a real WebView"
+    )
+
+    runner_path = ROOT / "desktop/src-tauri/tests/run_desktop_main_flow_smoke.py"
+    spec = importlib.util.spec_from_file_location("run_desktop_main_flow_smoke", runner_path)
+    assert spec and spec.loader
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+
+    # All 8 named cases + summary pass -> green.
+    lines = [
+        json.dumps({"id": cid, "ok": True, "detail": {}})
+        for cid in runner.REQUIRED_CASE_IDS
+    ]
+    lines.append(json.dumps({"event": "summary", "all_ok": True}))
+    passed, errors, results = runner.verify_smoke_output("\n".join(lines), 0)
+    assert passed and not errors and set(results) == set(runner.REQUIRED_CASE_IDS)
+
+    # Missing any case, negative control failure, non-zero exit, or non-loopback
+    # egress violation must fail closed.
+    missing_passed, missing_errors, _ = runner.verify_smoke_output("\n".join(lines[1:]), 0)
+    assert not missing_passed and any("DSMOKE-001-neg" in err for err in missing_errors)
+
+    bad_lines = [
+        json.dumps({"id": cid, "ok": cid != "DSMOKE-003-neg", "detail": {"error": "echo"}})
+        for cid in runner.REQUIRED_CASE_IDS
+    ] + [json.dumps({"event": "summary", "all_ok": True})]
+    bad_passed, bad_errors, _ = runner.verify_smoke_output("\n".join(bad_lines), 0)
+    assert not bad_passed and any("DSMOKE-003-neg" in err for err in bad_errors)
+
+    nonzero_passed, _, _ = runner.verify_smoke_output("\n".join(lines), 1)
+    assert not nonzero_passed
+
+    egress_passed, egress_errors, _ = runner.verify_smoke_output(
+        "\n".join(lines), 0, egress_violations=[{"host": "example.com"}]
+    )
+    assert not egress_passed and any("egress" in err for err in egress_errors)
+
+    # Isolated environment redirects user/WebView2 state strictly inside root.
+    fixtures = ROOT / "desktop/runtime-host/tests/fixtures/updater"
+    for is_windows in (False, True):
+        env = runner.build_isolated_env(tmp_path, fixtures, is_windows=is_windows)
+        for key in (
+            "HOME",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "WEBVIEW2_USER_DATA_FOLDER",
+            "AVIBE_COMPUTER_USE_STATE_DIR",
+            "AVIBE_DSMOKE_ROOT",
+        ):
+            assert Path(env[key]).resolve().is_relative_to(tmp_path.resolve()), key
+
+    # Preserve symlinked venv python path (macOS `.venv/bin/python` -> framework python3).
+    if os.name == "posix":
+        venv_bin = tmp_path / "fake-venv" / "bin"
+        venv_bin.mkdir(parents=True)
+        venv_python = venv_bin / "python"
+        venv_python.symlink_to(Path(sys.executable).resolve())
+        rt = runner.IsolatedDesktopRuntime(
+            root=tmp_path / "rt-root",
+            repo_root=ROOT,
+            runtime_python=venv_python,
+            fake_claude_exe=Path(sys.executable),
+            base_env=runner.build_isolated_env(tmp_path / "rt-root", fixtures, is_windows=False),
+        )
+        try:
+            assert rt.runtime_python == Path(os.path.abspath(venv_python))
+        finally:
+            rt.stop()
+
+    # Ephemeral workspace staging materializes the smoke runner outside the
+    # repository, excludes build caches, copies i18n assets, mounts the
+    # `tests/dsmoke/` harness paths only in the staged copy, and leaves the
+    # repository's production files byte-for-byte untouched.
+    prod_lib_before = (ROOT / "desktop/src-tauri/src/lib.rs").read_bytes()
+    prod_updater_before = (ROOT / "desktop/src-tauri/src/updater.rs").read_bytes()
+    staged_root = tmp_path / "staged-dsmoke"
+    staged = runner.stage_smoke_workspace(ROOT, staged_root)
+    assert staged.resolve().is_relative_to(staged_root.resolve())
+    assert not (staged / "target").exists() and not (staged / "node_modules").exists()
+    assert (staged_root / "ui/src/i18n/en.json").is_file()
+    assert (staged_root / "ui/src/i18n/zh.json").is_file()
+    assert (staged / "src-tauri/examples/dsmoke_runner.rs").is_file()
+    assert not (ROOT / "desktop/src-tauri/examples/dsmoke_runner.rs").exists()
+    assert (ROOT / "desktop/src-tauri/src/lib.rs").read_bytes() == prod_lib_before
+    assert (ROOT / "desktop/src-tauri/src/updater.rs").read_bytes() == prod_updater_before
+    assert (staged / "src-tauri/src/lib.rs").read_bytes() != prod_lib_before
+    assert (staged / "src-tauri/src/updater.rs").read_bytes() != prod_updater_before
+    assert "../tests/dsmoke/mod.rs" in (staged / "src-tauri/src/lib.rs").read_text(encoding="utf-8")
+    assert "../tests/dsmoke/updater_loopback.rs" in (staged / "src-tauri/src/updater.rs").read_text(encoding="utf-8")
+
+
+def _flag_values(argv: list[str], short_flag: str, long_flag: str) -> list[str]:
+    values: list[str] = []
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        if token in (short_flag, long_flag) and index + 1 < len(argv):
+            values.append(argv[index + 1])
+            index += 2
+            continue
+        if token.startswith(f"{long_flag}="):
+            values.append(token.split("=", 1)[1])
+        index += 1
+    return values
+
+
+def _normalize_tool_call(record: dict) -> tuple[str, list[str]] | None:
+    tool = record["tool"]
+    argv = record["argv"]
+    if tool == "uv":
+        return ("uv", argv)
+    if tool == "python" and len(argv) >= 2 and argv[0] == "-m" and argv[1] in ("uv", "pip"):
+        return (argv[1], argv[2:])
+    return None
+
+
+def _is_powershell_step(job: dict, step: dict) -> bool:
+    shell = step.get("shell")
+    if shell:
+        return shell in ("pwsh", "powershell")
+    runs_on = str(job.get("runs-on", "")).lower()
+    if "windows" in runs_on:
+        return True
+    matrix = json.dumps(job.get("strategy", {})).lower()
+    return "windows" in matrix and "runs-on" in job and "${{" in runs_on
+
+
+def _is_uv_bootstrap_pip_install(argv: list[str]) -> bool:
+    return argv[:1] == ["install"] and any(arg.startswith("uv==") for arg in argv[1:])
+
+
+def _verify_recorded_install_calls(
+    calls: list[dict],
+    *,
+    sandbox: Path,
+    expect_editable: bool,
+    expect_dev: bool,
+    expect_pip_wheel: bool,
+    label: str,
+) -> None:
+    normalized = [item for record in calls if (item := _normalize_tool_call(record)) is not None]
+    exports: list[tuple[list[str], Path]] = []
+    install_call: tuple[str, list[str]] | None = None
+
+    for tool, argv in normalized:
+        if tool == "uv" and argv[:1] == ["export"]:
+            outputs = _flag_values(argv, "-o", "--output-file")
+            assert outputs, f"{label}: uv export must write to an output file"
+            output_path = (sandbox / outputs[-1]).resolve()
+            assert output_path.is_file(), f"{label}: uv export output {output_path} was not created"
+            exports.append((argv, output_path))
+        elif (tool == "uv" and argv[:2] == ["pip", "install"]) or (
+            tool == "pip" and argv[:1] == ["install"] and (expect_pip_wheel or "-e" in argv)
+            and not _is_uv_bootstrap_pip_install(argv)
+        ):
+            install_call = (tool, argv)
+            break
+
+    assert install_call is not None, f"{label}: expected install command in {normalized!r}"
+    install_tool, install_argv = install_call
+    constraints = {(sandbox / value).resolve() for value in _flag_values(install_argv, "-c", "--constraint")}
+
+    if expect_editable:
+        runtime_constraints = (sandbox / "vibe/dependency_constraints.txt").resolve()
+        assert runtime_constraints in constraints, (
+            f"{label}: editable install must constrain runtime deps with vibe/dependency_constraints.txt; got {constraints}"
+        )
+
+    if expect_dev:
+        matching_exports = [
+            (argv, path)
+            for argv, path in exports
+            if "--frozen" in argv
+            and (("--only-group" in argv and "dev" in _flag_values(argv, "", "--only-group")) or "--only-group=dev" in argv)
+            and path in constraints
+        ]
+        assert matching_exports, (
+            f"{label}: install must receive a frozen dev-group export via -c/--constraint; "
+            f"exports={exports!r}, constraints={constraints!r}"
+        )
+        if install_tool == "pip":
+            assert any("--no-hashes" in argv for argv, _ in matching_exports), (
+                f"{label}: pip -c install must export --no-hashes to avoid triggering global --require-hashes"
+            )
+
+
+def _verify_powershell_dataflow_fallback(
+    run: str,
+    *,
+    expect_editable: bool,
+    expect_dev: bool,
+    expect_pip_wheel: bool,
+    label: str,
+) -> None:
+    """Identifier- and flag-order-agnostic fallback when pwsh is not installed locally."""
+    lines = [line.strip() for line in run.splitlines() if line.strip() and not line.strip().startswith("#")]
+    export_idx: int | None = None
+    export_tokens: list[str] = []
+    install_idx: int | None = None
+    install_tokens: list[str] = []
+
+    for idx, line in enumerate(lines):
+        tokens = [tok.strip("'\"") for tok in line.split()]
+        if "uv" in tokens and "export" in tokens and export_idx is None:
+            export_idx = idx
+            export_tokens = tokens
+        elif (
+            ("uv" in tokens and "pip" in tokens and "install" in tokens)
+            or ("pip" in tokens and "install" in tokens and not any(tok.startswith("uv==") for tok in tokens))
+        ):
+            install_idx = idx
+            install_tokens = tokens
+
+    assert install_idx is not None, f"{label}: missing install command"
+    install_constraints = _flag_values(install_tokens, "-c", "--constraint")
+    if expect_editable:
+        assert "vibe/dependency_constraints.txt" in install_constraints, (
+            f"{label}: editable install must constrain runtime deps with vibe/dependency_constraints.txt"
+        )
+    if expect_dev:
+        assert export_idx is not None and export_idx < install_idx, (
+            f"{label}: missing frozen dev-group uv export before install"
+        )
+        assert "--frozen" in export_tokens and (
+            "dev" in _flag_values(export_tokens, "", "--only-group") or "--only-group=dev" in export_tokens
+        ), f"{label}: uv export must use --frozen --only-group dev"
+        outputs = _flag_values(export_tokens, "-o", "--output-file")
+        assert outputs, f"{label}: uv export must pass --output-file"
+        if expect_pip_wheel:
+            assert "--no-hashes" in export_tokens, (
+                f"{label}: pip -c install must export --no-hashes to avoid triggering global --require-hashes"
+            )
+        assert outputs[-1] in install_constraints, (
+            f"{label}: install must pass the exported dev constraints ({outputs[-1]}) via -c/--constraint"
+        )
+        between = "\n".join(lines[export_idx + 1 : install_idx])
+        assert "$LASTEXITCODE" in between, f"{label}: PowerShell step must fail closed on export error"
+
+
+def test_ci_checkout_installs_constrain_runtime_and_dev_dependencies(tmp_path: Path) -> None:
+    """Every CI job installing this checkout for tests must constrain dependencies to the project lock.
+
+    Executes the actual workflow install steps against hermetic stub tools (bash everywhere,
+    and pwsh wherever available) so the contract checks resolved constraint behavior without
+    pinning local shell variable names or filenames. Release-proof workflows (`publish.yml`,
+    `release_ai.yml`) remain explicitly outside this CI/tests guard.
+    """
+    release_proof_allowlist = {"publish.yml", "release_ai.yml"}
+    editable_jobs: set[tuple[str, str]] = set()
+    wheel_test_jobs: set[tuple[str, str]] = set()
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub_code = (
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, sys\n"
+        "tool = pathlib.Path(sys.argv[0]).name\n"
+        "argv = sys.argv[1:]\n"
+        "with open(os.environ['STUB_CALLS'], 'a', encoding='utf-8') as stream:\n"
+        "    stream.write(json.dumps({'tool': tool, 'argv': argv}) + '\\n')\n"
+        "is_export = (tool == 'uv' and argv[:1] == ['export']) or (tool == 'python' and argv[:3] == ['-m', 'uv', 'export'])\n"
+        "if is_export:\n"
+        "    if os.environ.get('STUB_FAIL_EXPORT') == '1':\n"
+        "        sys.exit(17)\n"
+        "    for idx, tok in enumerate(argv):\n"
+        "        out = None\n"
+        "        if tok in ('-o', '--output-file') and idx + 1 < len(argv):\n"
+        "            out = argv[idx + 1]\n"
+        "        elif tok.startswith('--output-file='):\n"
+        "            out = tok.split('=', 1)[1]\n"
+        "        if out:\n"
+        "            target = pathlib.Path(out)\n"
+        "            target.parent.mkdir(parents=True, exist_ok=True)\n"
+        "            target.write_text('# stub constraints\\n', encoding='utf-8')\n"
+    )
+    for name in ("uv", "python", "python3"):
+        stub = bin_dir / name
+        stub.write_text(stub_code, encoding="utf-8")
+        stub.chmod(0o755)
+
+    pwsh_bin = shutil.which("pwsh")
+    case_index = 0
+
+    for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+        workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+        for job_name, job in (workflow.get("jobs") or {}).items():
+            for step in job.get("steps") or []:
+                if not isinstance(step, dict):
+                    continue
+                run = step.get("run", "")
+                if not run:
+                    continue
+                if re.search(r"\bpip\s+install\b[^\n]*\s-e\s+\.", run) and "uv pip install" not in run:
+                    assert path.name in release_proof_allowlist, f"Unlocked pip editable install in {path.name}:{job_name}"
+
+                is_editable = bool(re.search(r"\buv\s+pip\s+install\b[^\n]*\s-e\s+\.", run))
+                is_wheel_test = bool(
+                    re.search(r"\b(?:uv\s+pip\s+install|pip\s+install)\b[^\n]*(?:dist/\*\.whl|\$wheel)[^\n]*\bpytest\b", run)
+                )
+                if not is_editable and not is_wheel_test:
+                    continue
+
+                if is_editable:
+                    editable_jobs.add((path.name, job_name))
+                if is_wheel_test:
+                    wheel_test_jobs.add((path.name, job_name))
+
+                expect_dev = ("--group dev" in run) or is_wheel_test
+                expect_pip_wheel = is_wheel_test and "uv pip install" not in run
+                is_pwsh = _is_powershell_step(job, step)
+                label = f"{path.name}:{job_name}"
+
+                if is_pwsh and (os.name != "posix" or not pwsh_bin):
+                    _verify_powershell_dataflow_fallback(
+                        run,
+                        expect_editable=is_editable,
+                        expect_dev=expect_dev,
+                        expect_pip_wheel=expect_pip_wheel,
+                        label=label,
+                    )
+                    continue
+
+                if os.name != "posix":
+                    continue
+
+                scripts = [run]
+                expr = "${{ runner.os == 'Linux' && '--only-binary lxml' || '' }}"
+                if expr in run:
+                    scripts = [run.replace(expr, "--only-binary lxml"), run.replace(expr, "")]
+
+                for script in scripts:
+                    case_index += 1
+                    sandbox = tmp_path / f"case-{case_index}"
+                    (sandbox / "vibe").mkdir(parents=True)
+                    (sandbox / "vibe/dependency_constraints.txt").write_text("# runtime\n", encoding="utf-8")
+                    (sandbox / "dist").mkdir()
+                    (sandbox / "dist/avibe_os-3.0.99rc1-py3-none-any.whl").write_bytes(b"wheel")
+                    runner_temp = sandbox / "runner-temp"
+                    runner_temp.mkdir()
+                    calls_file = sandbox / "calls.jsonl"
+                    env = {
+                        **os.environ,
+                        "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                        "RUNNER_TEMP": str(runner_temp),
+                        "AVIBE_CI_PYTHON": str(bin_dir / "python"),
+                        "STUB_CALLS": str(calls_file),
+                    }
+                    cmd = (
+                        [pwsh_bin, "-NoProfile", "-NonInteractive", "-Command", script]
+                        if is_pwsh
+                        else ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script]
+                    )
+                    result = subprocess.run(cmd, cwd=sandbox, env=env, capture_output=True, text=True, check=False)
+                    assert result.returncode == 0, f"{label} failed: {result.stdout}\n{result.stderr}"
+                    calls = [json.loads(line) for line in calls_file.read_text(encoding="utf-8").splitlines()]
+                    _verify_recorded_install_calls(
+                        calls,
+                        sandbox=sandbox,
+                        expect_editable=is_editable,
+                        expect_dev=expect_dev,
+                        expect_pip_wheel=expect_pip_wheel,
+                        label=label,
+                    )
+
+                    if expect_dev:
+                        fail_calls_file = sandbox / "fail-calls.jsonl"
+                        fail_result = subprocess.run(
+                            cmd,
+                            cwd=sandbox,
+                            env={**env, "STUB_CALLS": str(fail_calls_file), "STUB_FAIL_EXPORT": "1"},
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        assert fail_result.returncode != 0, f"{label}: failed uv export must abort install"
+                        fail_calls = [
+                            _normalize_tool_call(json.loads(line))
+                            for line in fail_calls_file.read_text(encoding="utf-8").splitlines()
+                        ]
+                        assert not any(
+                            item and (
+                                (item[0] == "uv" and item[1][:2] == ["pip", "install"])
+                                or (item[0] == "pip" and item[1][:1] == ["install"] and not _is_uv_bootstrap_pip_install(item[1]))
+                            )
+                            for item in fail_calls
+                        ), f"{label}: install ran despite failed uv export: {fail_calls!r}"
+
+    assert {
+        ("lint.yml", "unit-test-shards"),
+        ("lint.yml", "model-hub-hosted-wire"),
+        ("lint.yml", "scenario-evidence"),
+        ("lint.yml", "migration-release-guard"),
+        ("lint.yml", "windows-agent"),
+        ("model-hub-e2e.yml", "model-hub-e2e-wire-mock"),
+        ("model-hub-e2e.yml", "model-hub-e2e-remaining"),
+        ("model-hub-e2e.yml", "model-hub-e2e"),
+        ("model-hub-engine-channel-contract.yml", "published-verifier"),
+        ("model-hub-engine-channel-contract.yml", "smoke-harness"),
+        ("model-hub-engine-qualification.yml", "platform-smoke"),
+        ("model-hub-engine-qualification.yml", "hosted-wire"),
+    } <= editable_jobs
+    assert {
+        ("lint.yml", "install-upgrade-shards"),
+        ("lint.yml", "windows-model-hub"),
+        ("lint.yml", "windows-control-ipc"),
+    } <= wheel_test_jobs

@@ -1,6 +1,7 @@
 """Schedule commands and native receipts share one owner, registry and private-store fence."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 import json
@@ -10,7 +11,13 @@ import secrets
 import threading
 import time
 
+from typing import TYPE_CHECKING
+
 from sqlalchemy import select
+
+if TYPE_CHECKING:
+    from sqlalchemy.engine import Connection
+    from storage.device_cutover import SealedSource
 
 from config.v2_config import V2Config, config_file_lock
 from core import device_channel_contract as wire, device_poll_wake
@@ -19,7 +26,7 @@ from core.mobile_health_contract import MobileError, integer, object_fields, tex
 from storage import device_channel_registry as links, device_request_store as queue, workbench_sessions_service as sessions
 from storage.resource_access_service import metadata_with_resource_user_context
 from storage import device_legacy_attach as legacy
-from storage.device_legacy_provider import serving_errors
+from storage.device_legacy_provider import serving_errors, serving_resolver
 from storage import mobile_read_proof
 from storage.db import get_cached_sqlite_engine
 from storage.lock import MigrationFileLock, probe_lock_holder, remove_unheld_lock, try_shared_file_lease
@@ -33,12 +40,14 @@ from vibe.authorization import AuthorizationContext, current_invocation_authorit
 class Invocation:
     session_id: str | None
     authority: AuthorizationContext
+    # A resolver, not a cached selection. Re-run it inside each releasing transaction.
+    open_source: Callable[[Connection], SealedSource] | None = None
 
 
-def invocation():
+def invocation(*, open_source=None):
     authority = current_invocation_authority()
     return Invocation(os.environ.get('AVIBE_SESSION_ID') or None,
-                      instance_owner_context() if authority is None else authority)
+                      instance_owner_context() if authority is None else authority, open_source)
 
 
 def _caller(ctx):
@@ -98,6 +107,9 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
     from core.handlers.devices import _enabled, _scope
     _enabled()
     auth = _caller(ctx) if token is None else None
+    if ctx is not None and open_source is None:
+        open_source = ctx.open_source
+    open_source = serving_resolver(open_source)
     # A local refusal discloses signed registry facts. Pin Session ACL, link
     # absence and any signed-device projection to one physical read snapshot.
     with config_file_lock(), get_cached_sqlite_engine().begin() as db:
@@ -186,7 +198,9 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
                     try:
                         yield db, None, owner, confirm(), row
                     finally:
-                        confirm()
+                        admitted_at = confirm(attachment)
+                if row is not None and admission.empty_poll_replied:
+                    _refresh_link_activity(db, owner, row, admitted_at)
                 return
             raise MobileError('private_storage_unavailable', 503)
         store = open_source(db).mobile_store() if open_source is not None else MobileStore(existing_only=True)
@@ -228,8 +242,12 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
                     raise MobileError('poll_detached', 409)
             admitted_at = confirm(attachment)
             if row is not None:
-                db.execute(links.links.update().where(_link_key(owner, row),
-                    links.links.c.credential_hash == row['credential_hash']).values(last_seen=int(admitted_at)))
+                _refresh_link_activity(db, owner, row, admitted_at)
+
+
+def _refresh_link_activity(db, owner, row, admitted_at):
+    db.execute(links.links.update().where(_link_key(owner, row),
+        links.links.c.credential_hash == row['credential_hash']).values(last_seen=int(admitted_at)))
 
 
 def _link_key(owner, row):
@@ -646,8 +664,9 @@ def cancel_item(ctx, capability, item_id, *, device=None, wait=0):
 
 def _cancel_command(receipt, ctx, capability, item_id, device, until):
     with ExitStack() as stack:
-        req, waiter = _cancel_schedule(stack, ctx, capability, item_id, device, until, receipt)
-        return {'request': AcceptedReceipt.facts(receipt.observed(_follow_up(ctx, req, waiter, until, status_only=True))['request'])}
+        req, waiter, reused = _cancel_schedule(stack, ctx, capability, item_id, device, until, receipt)
+        return {'request': AcceptedReceipt.facts(receipt.observed(_follow_up(ctx, req, waiter, until, status_only=True))['request']),
+                **({'reused': True} if reused else {})}
 
 
 def _cancel_schedule(stack, ctx, capability, item_id, device, until, receipt):
@@ -662,10 +681,12 @@ def _cancel_schedule(stack, ctx, capability, item_id, device, until, receipt):
                 if candidate['device_id'] == target:
                     legacy.publish(db, private, owner, _used(candidate), now)
         row = checked(lambda: _item_target(private, db, owner, now, device, capability, item_id))
-        req, _ = queue.cancel_item(private, _target(row), capability, item_id, ctx.session_id, now, check=_check_for(row), metadata=metadata_with_resource_user_context(None, ctx.authority))
+        req, fresh = queue.cancel_item(private, _target(row), capability, item_id, ctx.session_id, now, check=_check_for(row), metadata=metadata_with_resource_user_context(None, ctx.authority))
         public = AcceptedReceipt.facts(queue.public(req))
-        receipt.stage({'request':public})
-        return public, _reserve_wait(stack, private, row, req, ctx, until)
+        # An existing pending removal may belong to another Session: say so, so its callback is not promised here.
+        reused = not fresh and req['operation'].endswith('.cancel')
+        receipt.stage({'request':public, **({'reused': True} if reused else {})})
+        return public, _reserve_wait(stack, private, row, req, ctx, until), reused
 
 
 def _item_target(private, db, owner, now, device, capability, item_id):
@@ -685,7 +706,7 @@ class _HeldPoll:
     presenting: bool = False
 
 
-def _claim_scan(token, data, *, detached, poll, until):
+def _claim_scan(token, data, *, detached, poll, until, open_source=None):
     """One admitted scan: return a wire reply, or (None, next wall-clock deadline)."""
     if detached.is_set():
         raise MobileError('poll_detached', 409)
@@ -693,18 +714,27 @@ def _claim_scan(token, data, *, detached, poll, until):
     from core.handlers.mobile_health import LiveOwnerUnavailable
     fallback = False
     options = {k: data[k] for k in ('allow_create', 'exclude', 'request_id') if k in data}
-    selected = native.hint(token, claim=options)
+    selected = native.hint(token, claim=options, open_source=open_source)
     if selected and selected.operation in wire.HEALTH:
         try:
-            return native.health_scan(token, options, selected, detached=detached, poll=poll, until=until)
+            return native.health_scan(token, options, selected, detached=detached, poll=poll, until=until, open_source=open_source)
         except LiveOwnerUnavailable:
             if 'request_id' in data:
                 raise
             fallback = True  # one fresh schedule-only pass; never spend the failed GET's hint
     admission = Admission()
-    with _release(token=token, attachment=detached, admission=admission) as (db, private, owner, now, row):
+    with _release(token=token, attachment=detached, admission=admission, open_source=open_source, allow_empty=True) as (db, private, owner, now, row):
         if _superseded(poll, row):
+            admission.empty_poll_replied = private is None
             return {'requests': []}, None  # superseded; even this empty reply needs admission
+        if private is None:
+            # The final writer proved the original pair and the absence of its queue.
+            # Polling may wait for first work, but may never materialize it.
+            if selected is not None:
+                raise MobileError('private_storage_unavailable', 503)
+            reply, deadline = _scan_reply(db, None, now, {'requests': []}, detached, poll, until)
+            admission.empty_poll_replied = reply is not None  # a parked scan is not a successful response
+            return reply, deadline
         target = _target(row)
         claimed = queue.claim(private, target, now, schedule_only=True, **options, first_lease=admission.first_lease,
                               select_head=None if fallback else lambda rows: native.mixed_head(
@@ -724,7 +754,7 @@ def _scan_reply(db, private, now, claimed, detached, poll, until):
     remaining = until - time.monotonic()
     if claimed['requests'] or remaining <= 0 or poll is None:
         return claimed, None
-    deadline = queue.next_deadline(private, poll.epoch)
+    deadline = queue.next_deadline(private, poll.epoch) if private is not None else None
     if not poll.presenting:
         if not detached.attach(_poll_path(poll.id)):
             raise MobileError('poll_detached', 409)
@@ -734,7 +764,7 @@ def _scan_reply(db, private, now, claimed, detached, poll, until):
     return None, deadline if isinstance(deadline, (float, int)) and deadline > now else None
 
 
-def claim_once(token, data, *, detached=None):
+def claim_once(token, data, *, detached=None, open_source=None, recheck=None):
     object_fields(data, {'wait_seconds','allow_create','exclude'}, {'request_id'})
     wait = integer(data['wait_seconds'], 0, 25)
     exclude = data['exclude']
@@ -757,7 +787,7 @@ def claim_once(token, data, *, detached=None):
             # This commit fences the predecessor even if no candidate can be
             # admitted, or the worker dies before its first scan. NULL expiry
             # means not presenting: replacement is not evidence of reach.
-            with _release(token=token, registry_only=True, registry_write=True) as (db, _, owner, _, row):
+            with _release(token=token, registry_only=True, registry_write=True, open_source=open_source) as (db, _, owner, _, row):
                 if detached.is_set():
                     raise MobileError('poll_detached', 409)
                 epoch = row['epoch']
@@ -770,7 +800,7 @@ def claim_once(token, data, *, detached=None):
                 device_poll_wake.changed()
         while True:
             generation = device_poll_wake.generation() if wait else None
-            reply, deadline = _claim_scan(token, data, detached=detached, poll=poll, until=until)
+            reply, deadline = _claim_scan(token, data, detached=detached, poll=poll, until=until, open_source=open_source)
             if reply is not None:
                 return reply
             # IPC or replacement during the scan is visible before sleeping. Never
@@ -779,10 +809,12 @@ def claim_once(token, data, *, detached=None):
             if deadline is not None:
                 timeout = min(timeout, deadline - time.time())
             device_poll_wake.wait(generation, detached, timeout)
+            if recheck is not None:
+                recheck()  # Outside both writers; a parked HTTP poll cannot spend its pre-wait proof.
     except LeaseDeadline:
         # The failed lease admits nothing. Admit the empty response separately;
         # if proof or attachment was lost, do not substitute a successful poll.
-        with _release(token=token, existing_queue=True, attachment=detached):
+        with _release(token=token, existing_queue=True, attachment=detached, open_source=open_source):
             return {'requests': []}
     finally:
         detached.set()
@@ -845,17 +877,17 @@ def _lease_input(value):
         raise MobileError('invalid_payload')
 
 
-def progress(token, data):
+def progress(token, data, *, open_source=None):
     object_fields(data, {'id', 'lease_token', 'phase'})
     text(data['id'])
     _lease_input(data['lease_token'])
     if data['phase'] != 'waiting_for_user':
         raise MobileError('invalid_payload')
     from core.handlers import device_native_delivery as native
-    selected = native.hint(token, request_id=data['id'])
+    selected = native.hint(token, request_id=data['id'], open_source=open_source)
     if selected and selected.operation in wire.HEALTH:
-        return native.health_status_update(token, data, selected, progress=True)
-    with _release(token=token, existing_queue=True) as (_, private, _, now, row):
+        return native.health_status_update(token, data, selected, progress=True, open_source=open_source)
+    with _release(token=token, existing_queue=True, open_source=open_source) as (_, private, _, now, row):
         queue.expire(private, _target(row), now, schedule_only=True)
         def progress_target():
             req = queue.require_lease(private, _target(row), data['id'], data['lease_token'])
@@ -870,7 +902,7 @@ def progress(token, data):
         return {'state': req['state']}
 
 
-def result(token, data):
+def result(token, data, *, open_source=None):
     object_fields(data, {'id','lease_token','operation','item_id','generation','receipt'})
     text(data['id']); integer(data['generation'],1,2**31-1)
     _lease_input(data['lease_token'])
@@ -888,10 +920,10 @@ def result(token, data):
         if data['item_id'] is not None:
             raise MobileError('invalid_payload')
     from core.handlers import device_native_delivery as native
-    selected = native.hint(token, request_id=data['id'])
+    selected = native.hint(token, request_id=data['id'], open_source=open_source)
     if selected and selected.operation in wire.HEALTH:
-        return native.health_status_update(token, data, selected, progress=False)
-    with _release(token=token, existing_queue=True) as (_, private, _, now, row):
+        return native.health_status_update(token, data, selected, progress=False, open_source=open_source)
+    with _release(token=token, existing_queue=True, open_source=open_source) as (_, private, _, now, row):
         req, receipt, state, reason = checked(lambda: _result_evidence(private, row, data))
         queue.expire(private, _target(row), now, schedule_only=True)
         response = queue.settle(private, req, receipt=receipt, state=state, reason=reason, now=now)

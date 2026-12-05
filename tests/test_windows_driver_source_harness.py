@@ -239,7 +239,7 @@ def test_windows_manifest_records_ordered_final_patch():
     for patch in windows["patches"]:
         content = (ROOT / "desktop/cua-driver" / patch["file"]).read_bytes()
         assert hashlib.sha256(content).hexdigest() == patch["sha256"]
-    assert windows["patch"]["sha256"] == "5f277c1bfc5e0e3d07710e903cf15a68ef5ee3d07f87de1fbe0cf64f364a10a0"
+    assert windows["patch"]["sha256"] == "4a069466f84c2e10178a9f4d4e76dde97301dfaefd81275db0811c7eabcf1896"
 
 
 def test_native_evidence_upload_is_bounded():

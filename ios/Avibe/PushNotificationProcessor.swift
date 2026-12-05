@@ -42,11 +42,12 @@ struct PushNotificationProcessor {
     }
 
     /// Whether a `device.request` push (#4510) is rendered from its operation.
-    /// Off until the device channel ships: then the extension treats such a
-    /// payload as it always did (it is not an instance push, so the relay's
-    /// fallback stays). `DeviceChannelRelease.shipsV1` is not in the
-    /// extension's target, so a test holds the two together.
-    static let rendersDeviceRequests = false
+    /// On, since the device channel ships; a request that fits nothing still
+    /// shows no request text. Off, the extension would treat such a payload as
+    /// it always did (it is not an instance push, so the relay's fallback
+    /// stays). `DeviceChannelRelease.shipsV1` is not in the extension's
+    /// target, so a test holds the two together.
+    static let rendersDeviceRequests = true
 
     /// The category a request notification carries. It has no actions in v1:
     /// a tap opens native confirmation, nothing more.

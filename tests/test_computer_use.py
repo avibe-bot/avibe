@@ -11,6 +11,8 @@ from core.computer_use import (
     COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS,
     COMPUTER_USE_TOOL_SNAPSHOT_SHA256,
     COMPUTER_USE_TOOL_NAMES,
+    COMPUTER_USE_MACOS_TOOL_NAMES,
+    COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256,
     ComputerUseStateError,
     SnapshotVerifier,
     desktop_computer_use_dir,
@@ -69,6 +71,41 @@ def test_tool_contract_has_exactly_the_approved_29_names() -> None:
         "move_cursor",
         "invoke_menu",
     }.isdisjoint(COMPUTER_USE_TOOL_NAMES)
+    assert COMPUTER_USE_MACOS_TOOL_NAMES == (*COMPUTER_USE_TOOL_NAMES, "invoke_menu")
+    assert len(set(COMPUTER_USE_MACOS_TOOL_NAMES)) == 30
+
+
+def test_mac_only_extension_preserves_every_released_digest_and_old_metadata() -> None:
+    """The new snapshot cannot silently widen old pins or alter the old 29 tools."""
+    delivered_bytes = Path(
+        "tests/fixtures/computer_use/delivered-tools-v0.31.0-29.json"
+    ).read_bytes()
+    delivered_digest = hashlib.sha256(delivered_bytes).hexdigest()
+    assert delivered_digest == "45e30d82b6744d334029fae30b350a9e611fe5fe6f90b403126f6a4d819dc456"
+    old_tools = json.loads(delivered_bytes)["tools"]
+    old_names = frozenset(tool["name"] for tool in old_tools)
+    assert old_names == frozenset(COMPUTER_USE_TOOL_NAMES)
+    for digest in (
+        delivered_digest,
+        "d46448a2f8a03c7be23d52c8089f5a86b3abb61add102b950170d89cc238a944",
+        "20bfe2c6c205c22e35465706736704f5f8effbab88a1e79357646f556d9a5cad",
+        "f446154884a6ac3e3126c1d6ca4a886c8d1caea7f41449124a9ad5ca47e9c7fe",
+        "1614e37e369df122b2bb74be4d1c790f304c9325d3b57b301deb62f8c11e8fd6",
+        "37b99238c5f59a64ddece25467aa51148ac6267baa928cbb5d3404196d9d4c71",
+        "0af1e40dbf8d48303c25d969fa54b54ccff5d0c36f2f7966b4f04964c13e5ba0",
+    ):
+        assert COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS[digest] == old_names
+    assert COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS[
+        "edf496838092b2fa21807724b30308c4e9a90a404c9a9b7783a299b71e427144"
+    ] == old_names - {"bring_to_front"}
+    current_tools = json.loads(Path("desktop/cua-driver/tools-v0.31.0.json").read_bytes())["tools"]
+    assert len(current_tools) == 30
+    assert [tool for tool in current_tools if tool["name"] != "invoke_menu"] == old_tools
+    windows_bytes = Path("desktop/cua-driver/tools-windows-v0.31.0.json").read_bytes()
+    assert hashlib.sha256(windows_bytes).hexdigest() == (
+        COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256
+    ) == "73bfd2054d93bbc57e8ee3a6bb99d5ddda0e25cc08a1d0713c5902eb599e9d15"
+    assert {tool["name"] for tool in json.loads(windows_bytes)["tools"]} == old_names
 
 
 def test_tool_snapshot_digest_matches_core_and_manifest_pins() -> None:
@@ -93,7 +130,7 @@ def test_tool_snapshot_digest_matches_core_and_manifest_pins() -> None:
     assert "37b99238c5f59a64ddece25467aa51148ac6267baa928cbb5d3404196d9d4c71" in COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS
     assert "0af1e40dbf8d48303c25d969fa54b54ccff5d0c36f2f7966b4f04964c13e5ba0" in COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS
     assert "edf496838092b2fa21807724b30308c4e9a90a404c9a9b7783a299b71e427144" in COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS
-    assert COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS[actual] == frozenset(COMPUTER_USE_TOOL_NAMES)
+    assert COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS[actual] == frozenset(COMPUTER_USE_MACOS_TOOL_NAMES)
 
     mutated = bytearray(snapshot_bytes)
     mutated[0] ^= 1

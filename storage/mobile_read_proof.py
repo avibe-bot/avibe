@@ -57,8 +57,18 @@ def _slot():
 def _registry(*, timeout=5, writer=True):
     # Both registry checks are primary-key reads. Do not initialize/migrate the
     # main database or load its ORM in a fresh CLI process just to check them.
-    uri = paths.get_sqlite_state_path().as_uri() + ('?mode=rw' if writer else '?mode=ro')
-    with closing(sqlite3.connect(uri, uri=True, isolation_level=None, timeout=timeout)) as conn:
+    path = paths.get_sqlite_state_path()
+    if writer and device_channel_release.SHIPS_V1:
+        from storage.registry_binding import IncompatibleDatabaseRevisionError, RegistryBinding
+
+        try:
+            connection = RegistryBinding(path).open_writer(sqlite3.connect, isolation_level=None, timeout=timeout)
+        except IncompatibleDatabaseRevisionError as exc:
+            raise ChannelRegistryUnavailable() from exc
+    else:
+        uri = path.as_uri() + ('?mode=rw' if writer else '?mode=ro')
+        connection = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=timeout)
+    with closing(connection) as conn:
         conn.execute('BEGIN IMMEDIATE' if writer else 'BEGIN')
         yield conn  # no registry writes; close releases the reservation
 
@@ -290,6 +300,13 @@ class ReadAdmission:
                         raise _Miss
                     from storage.device_health_selection import Selection
                     selected = Selection.published(self.open_source(reg), reg, evidence)
+                    from core.handlers.mobile_health import remembered_owner
+                    try:
+                        identity, _ = remembered_owner(V2Config.load())
+                    except MobileError:
+                        identity = {}
+                    email = identity.get('owner') if (identity.get('id'), identity.get('owner_subject')) == (selected.instance, record['subject']) else None
+                    selected = selected.for_history(reg, record['subject'], email)
                     if self.selection is not None and self.selection != selected:
                         raise _Miss
                     self.selection = selected
@@ -453,7 +470,12 @@ def refresh_service_proof(store=None, *, periodic=False) -> bool:
 
     if device_channel_release.SHIPS_V1:
         from storage.device_link_read_proof import coordinated_refresh
-        return coordinated_refresh(store, periodic=periodic)
+        # A Health sweep re-resolves in each registry snapshot. A link-only
+        # refresh (including the proof IPC) must never open private storage.
+        if store is not None:
+            from storage.device_cutover import open_paired_source
+            return coordinated_refresh(None, periodic=periodic, open_source=open_paired_source)
+        return coordinated_refresh(None, periodic=periodic)
     global _flight
     scheduled = store is not None
     if not scheduled and not current_process_owns_service_instance():

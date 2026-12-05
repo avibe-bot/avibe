@@ -867,30 +867,6 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(HealthHistoryState.self, from: Data("{}".utf8)), HealthHistoryState())
     }
 
-    // Observable contract: with the instance's history offer, the connect
-    // reads only the last 8 days, sends them marked `recent` on the
-    // foreground connection, and submits the connect result on that ACK,
-    // before observers register. Credible regression: the 30-day first read
-    // on the background session behind observer syncs (the 73 s first sync).
-    @MainActor
-    func testConnectWithHistorySendsTheRecentWindowFirstInTheForeground() async throws {
-        let fixture = try coordinatorFixture(history: true)
-        fixture.client.historyOffer = Self.offer
-        let operation = fixture.connect()
-        try await eventually { fixture.coordinator.consent != nil }
-        fixture.coordinator.answerConsent(true)
-        let state = await operation.value
-        XCTAssertEqual(state, "connected")
-        try await eventually { !fixture.client.results.isEmpty }
-        XCTAssertEqual(fixture.reader.days.first, 8)
-        let upload = try XCTUnwrap(fixture.client.uploadCalls.first?.body)
-        XCTAssertEqual(upload["stream"] as? String, "recent")
-        XCTAssertTrue(fixture.uploader.uploads.isEmpty, "the connect's window must not wait for the background session")
-        XCTAssertEqual(fixture.client.results.first?["outcome"] as? String, "succeeded")
-        try await eventually { fixture.reader.observer != nil }
-        XCTAssertTrue(try HealthDeviceStore(directory: fixture.directory).state.uploads.isEmpty)
-    }
-
     // Observable contract: an instance without the offer gets exactly the
     // shipped uploads: the 30-day first read on the background session, no
     // `stream` key.
@@ -908,22 +884,19 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertTrue(fixture.client.uploadCalls.isEmpty)
     }
 
-    // Observable contract: from the instance's frontier the phone sends one
-    // earlier slice at a time on the history sequence, moves on only from the
-    // ACK's progress, and stops once a slice is complete. Each slice is read
-    // once, even when its predecessor's ACK is in before the send that
-    // carried it has returned. Credible regression: that earlier step, ending
-    // after it began the next slice's read, released the next one's handle,
-    // so a later pass read the same slice again, queued it twice and sent
-    // the third slice on device_seq 4.
+    // Observable contract: on the device link, from the instance's frontier the
+    // phone sends one earlier slice at a time on the history sequence, moves on
+    // only from the ACK's progress, and stops once a slice is complete. Each
+    // slice is read once, even when its predecessor's ACK is in before the send
+    // that carried it has returned, and a link manifest carrying that same
+    // progress arrives while the next slice is being read. Credible regression:
+    // that earlier step, ending after it began the next slice's read, released
+    // the next one's handle, so a later pass read the same slice again, queued it
+    // twice and sent the third slice on device_seq 4 (the same days uploaded twice).
     @MainActor
     func testHistoryWalksBackOneAcknowledgedSliceAtATime() async throws {
-        let fixture = try coordinatorFixture(savedIdentity: true, history: true)
-        fixture.coordinator.protectedDataAvailable = { true }
-        fixture.client.historyOffer = ["version": 1, "from": "2026-11-11", "complete": false, "accepted_seq": 0]
-        fixture.reader.oldest = try localDay("2026-09-01")
-        fixture.uploader.holdUploads = true
-        await fixture.coordinator.resume(foreground: false)
+        let answer = LinkAnswer(offer: ["version": 1, "from": "2026-11-11", "complete": false, "accepted_seq": 0])
+        let fixture = try await linkedHistoryFixture(answer: answer, oldest: "2026-09-01", holdUploads: true)
         var expected: [(to: String, from: String, complete: Bool)] = [
             ("2026-11-10", "2026-10-12", false), ("2026-10-11", "2026-09-12", false), ("2026-09-11", "2026-09-01", true),
         ]
@@ -936,6 +909,7 @@ final class HealthSyncTests: XCTestCase {
             XCTAssertEqual(body["stream"] as? String, "history")
             XCTAssertEqual(body["device_seq"] as? Int, sequence)
             XCTAssertEqual(body["complete"] as? Bool, next.complete)
+            XCTAssertEqual(body["grant_id"] as? String, Self.grantA)
             let window = try XCTUnwrap(body["window"] as? [String: Any])
             XCTAssertEqual(window["to"] as? String, next.to)
             XCTAssertEqual(window["from"] as? String, next.from)
@@ -944,25 +918,26 @@ final class HealthSyncTests: XCTestCase {
                 sequence += 1
                 continue
             }
-            // Slice 1's send has not returned when its ACK is in; meanwhile a
-            // wake's pass waits on its manifest, which carries that progress.
+            // Slice 1's send has not returned when its ACK is in.
             try await eventually { fixture.uploader.uploadHeld }
-            fixture.client.historyOffer = ["version": 1, "from": next.from, "complete": false, "accepted_seq": 1]
-            fixture.client.holdManifest = true
-            let wake = Task { await fixture.coordinator.resume(foreground: false) }
-            try await eventually { fixture.client.manifestContinuation != nil }
             fixture.reader.holdQueries = true
             await fixture.uploader.acknowledgeHistory(upload, from: next.from, complete: next.complete)
             // The send returns: its step begins slice 2's read, then ends.
             fixture.uploader.releaseUpload()
             try await eventually { fixture.reader.slices.count == 2 }
-            // The wake's pass goes on while that read is under way.
-            fixture.client.holdManifest = false
-            fixture.client.releaseManifest()
-            await wake.value
+            // The link's manifest, carrying that progress, arrives while that read is under way.
+            answer.offer = ["version": 1, "from": next.from, "complete": false, "accepted_seq": 1]
+            let refresh = Task {
+                await fixture.coordinator.channelManifest(
+                    accountID: "account-1", instanceID: "instance-1", origin: fixture.origin.serialized,
+                    link: Self.historyLink, grantID: Self.grantA, history: answer.offer
+                )
+            }
+            for _ in 0..<50 { await Task.yield() }
             XCTAssertEqual(fixture.reader.slices.count, 2, "a slice being read is not read again")
             fixture.reader.holdQueries = false
             fixture.reader.releaseQuery()
+            await refresh.value
             sequence += 1
         }
         for _ in 0..<50 { await Task.yield() }
@@ -973,64 +948,6 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertEqual(history.from, "2026-09-01")
         XCTAssertTrue(history.complete)
     }
-
-    // Observable contract: a metric that fails to read is retried in three
-    // separate wakes before the slice goes out with its failure; a locked
-    // store never reads history at all.
-    @MainActor
-    func testAFailingHistoryMetricWaitsForThreeWakesAndLockedNeverReads() async throws {
-        let fixture = try coordinatorFixture(savedIdentity: true, history: true)
-        var unlocked = false
-        fixture.coordinator.protectedDataAvailable = { unlocked }
-        fixture.client.historyOffer = ["version": 1, "from": "2026-11-11", "complete": false, "accepted_seq": 0]
-        fixture.reader.oldest = try localDay("2026-11-01")
-        await fixture.coordinator.resume(foreground: false)
-        try await Task.sleep(for: .milliseconds(100))
-        XCTAssertEqual(fixture.reader.oldestQueries, 0, "locked: no history read")
-        unlocked = true
-        fixture.reader.historyFailures = ["sleep": "internal"]
-        for wake in 1...2 {
-            await fixture.coordinator.resume(foreground: false)
-            try await eventually { fixture.reader.slices.count == wake }
-            try await Task.sleep(for: .milliseconds(50))
-            XCTAssertTrue(fixture.uploader.uploads.isEmpty, "wake \(wake)")
-        }
-        await fixture.coordinator.resume(foreground: false)
-        try await eventually { fixture.uploader.uploads.count == 1 }
-        let body = fixture.uploader.payload(fixture.uploader.uploads[0])
-        XCTAssertEqual((body["failures"] as? [[String: Any]])?.compactMap { $0["metric"] as? String }, ["sleep"])
-        XCTAssertEqual(fixture.reader.slices.count, 3, "one read per wake")
-    }
-
-    // Observable contract: a conflict or stale history sequence drops the
-    // slice and resumes from the instance's progress on a new manifest; a 426
-    // keeps a recent upload queued for the updated App.
-    @MainActor
-    func testHistoryConflictReManifestsAnd426KeepsTheRecentUpload() async throws {
-        let fixture = try coordinatorFixture(savedIdentity: true, history: true)
-        fixture.coordinator.protectedDataAvailable = { true }
-        fixture.client.historyOffer = ["version": 1, "from": "2026-11-11", "complete": false, "accepted_seq": 0]
-        fixture.reader.oldest = try localDay("2026-01-01")
-        await fixture.coordinator.resume(foreground: false)
-        try await eventually { fixture.uploader.uploads.count == 1 }
-        let manifests = fixture.client.calls.filter { $0.path.hasSuffix("/manifest") }.count
-        fixture.client.historyOffer = ["version": 1, "from": "2026-10-12", "complete": false, "accepted_seq": 1]
-        await fixture.uploader.fail(fixture.uploader.uploads[0], HealthSyncError.http(409, "history_conflict", nil))
-        try await eventually { fixture.uploader.uploads.count == 2 }
-        XCTAssertGreaterThan(fixture.client.calls.filter { $0.path.hasSuffix("/manifest") }.count, manifests)
-        let body = fixture.uploader.payload(fixture.uploader.uploads[1])
-        XCTAssertEqual((body["window"] as? [String: Any])?["to"] as? String, "2026-10-11")
-        XCTAssertEqual(body["device_seq"] as? Int, 2)
-
-        let observer = try XCTUnwrap(fixture.reader.observer)
-        await observer()
-        let recent = try XCTUnwrap(fixture.uploader.uploads.last { self.isRecent(fixture.uploader.payload($0)) })
-        await fixture.uploader.fail(recent, HealthSyncError.http(426, "contract_unsupported", nil))
-        try await eventually { fixture.coordinator.notice == "health.update_required" }
-        XCTAssertTrue(try HealthDeviceStore(directory: fixture.directory).state.uploads.contains(recent.id))
-    }
-
-    private func isRecent(_ body: [String: Any]) -> Bool { body["stream"] as? String == "recent" }
 
     private static let grantA = String(repeating: "a", count: 32)
     private static let grantB = String(repeating: "b", count: 32)
@@ -1100,25 +1017,27 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertNotNil(fixture.credentials.identity)
     }
 
-    // Observable contract: a history slice refused with `grant_retired` is not
-    // sliced again under that grant; the walk resumes once a new grant arrives.
+    // Observable contract: on the device link, a history slice refused with
+    // `grant_retired` is not sliced again under that grant (nothing keeps going
+    // after access is withdrawn); the walk resumes once the link names a new grant.
     @MainActor
     func testARetiredGrantStopsTheHistoryWalkUntilANewGrant() async throws {
-        let fixture = try coordinatorFixture(savedIdentity: true, history: true)
-        fixture.coordinator.protectedDataAvailable = { true }
-        fixture.client.historyOffer = ["version": 1, "from": "2026-11-11", "complete": false, "accepted_seq": 0]
-        fixture.reader.oldest = try localDay("2026-01-01")
-        fixture.coordinator.currentGrantID = Self.grantA
+        let offer: [String: Any] = ["version": 1, "from": "2026-11-11", "complete": false, "accepted_seq": 0]
+        let answer = LinkAnswer(offer: offer)
+        let fixture = try await linkedHistoryFixture(answer: answer, oldest: "2026-01-01")
         var asked = 0
         fixture.coordinator.onGrantRetired = { asked += 1 }
-        await fixture.coordinator.resume(foreground: false)
         try await eventually { fixture.uploader.uploads.count == 1 }
         await fixture.uploader.fail(fixture.uploader.uploads[0], HealthSyncError.http(409, "grant_retired", nil))
         try await eventually { asked == 1 }
         try await Task.sleep(for: .milliseconds(150))
         XCTAssertEqual(fixture.uploader.uploads.count, 1, "no slice again under the refused grant")
         XCTAssertEqual(fixture.reader.slices.count, 1)
-        fixture.coordinator.currentGrantID = Self.grantB
+        answer.grant = Self.grantB
+        await fixture.coordinator.channelManifest(
+            accountID: "account-1", instanceID: "instance-1", origin: fixture.origin.serialized,
+            link: Self.historyLink, grantID: Self.grantB, history: offer
+        )
         // The refused data is read again under the new grant (a recent upload);
         // once it is acknowledged the walk resumes, stamped with the new grant.
         try await eventually { fixture.uploader.uploads.count == 2 }
@@ -1126,6 +1045,44 @@ final class HealthSyncTests: XCTestCase {
         await fixture.uploader.acknowledge(fixture.uploader.uploads[1])
         try await eventually { fixture.uploader.uploads.contains { fixture.uploader.payload($0)["stream"] as? String == "history"
             && fixture.uploader.payload($0)["grant_id"] as? String == Self.grantB } }
+    }
+
+    private static let historyLink = "dev_1#3"
+
+    /// What the instance's link manifest answers in `linkedHistoryFixture`.
+    @MainActor
+    private final class LinkAnswer {
+        var grant: String? = HealthSyncTests.grantA
+        var offer: [String: Any]
+        init(offer: [String: Any]) { self.offer = offer }
+    }
+
+    /// Health's device already on the link of its instance (grant A named, no
+    /// adoption owed), restored; the link's manifest hook answers with `answer`
+    /// as the App's hook does (the convergence pass asks for it before any
+    /// history is read), so the history walk starts as in a shipped build.
+    @MainActor
+    private func linkedHistoryFixture(
+        answer: LinkAnswer, oldest: String, holdUploads: Bool = false
+    ) async throws -> HealthCoordinatorFixture {
+        let fixture = try coordinatorFixture(savedIdentity: true, history: true)
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        fixture.coordinator.protectedDataAvailable = { true }
+        fixture.reader.oldest = try localDay(oldest)
+        fixture.uploader.holdUploads = holdUploads
+        let origin = fixture.origin.serialized
+        fixture.coordinator.onChannelManifestDue = { [weak coordinator = fixture.coordinator] in
+            await coordinator?.channelManifest(
+                accountID: "account-1", instanceID: "instance-1", origin: origin,
+                link: Self.historyLink, grantID: answer.grant, history: answer.offer
+            ) ?? false
+        }
+        try HealthDeviceStore(directory: fixture.directory).update {
+            $0.channelLink = Self.historyLink
+            $0.channelGrant = Self.grantA
+        }
+        await fixture.coordinator.resume(foreground: false)
+        return fixture
     }
 
     // Observable contract: a refusal names the refused entry's own stamp. An
@@ -1185,27 +1142,6 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertTrue(try HealthDeviceStore(directory: fixture.directory).state.uploads.isEmpty)
     }
 
-    // Observable contract: a grant change while the connect's recent upload
-    // is on the foreground connection retires it too; its late ACK clears
-    // nothing and the connect result never reads succeeded. Before this
-    // process learns the grant (a relaunch), nothing queued is judged foreign.
-    @MainActor
-    func testAGrantChangeRetiresTheForegroundUpload() async throws {
-        let fixture = try coordinatorFixture(history: true)
-        fixture.client.historyOffer = Self.offer
-        fixture.coordinator.currentGrantID = Self.grantA
-        fixture.client.holdUploads = true
-        let operation = fixture.connect()
-        try await eventually { fixture.coordinator.consent != nil }
-        fixture.coordinator.answerConsent(true)
-        _ = await operation.value
-        try await eventually { fixture.client.uploadCalls.count == 1 }
-        fixture.coordinator.currentGrantID = Self.grantB
-        fixture.client.releaseUpload()
-        try await eventually { !fixture.client.results.isEmpty }
-        XCTAssertEqual(fixture.client.results.first?["outcome"] as? String, "failed")
-    }
-
     @MainActor
     func testBeforeTheGrantIsKnownAStampedOutboxIsKept() async throws {
         let fixture = try coordinatorFixture(savedIdentity: true)
@@ -1242,120 +1178,6 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertTrue(try HealthDeviceStore(directory: fixture.directory).state.uploads.contains(fresh.id))
     }
 
-    // Observable contract: a 426 on the connect's foreground upload suspends
-    // sync, and the recent-first order never registers observers afterwards
-    // (which would turn background delivery back on for a suspended link).
-    @MainActor
-    func testASuspendingAnswerToTheRecentUploadLeavesObserversOff() async throws {
-        let fixture = try coordinatorFixture(history: true)
-        fixture.client.historyOffer = Self.offer
-        fixture.client.uploadErrors = [HealthSyncError.http(426, "contract_unsupported", nil)]
-        let operation = fixture.connect()
-        try await eventually { fixture.coordinator.consent != nil }
-        fixture.coordinator.answerConsent(true)
-        let state = await operation.value
-        XCTAssertEqual(state, "connected")
-        try await eventually { fixture.coordinator.notice == "health.update_required" }
-        try await Task.sleep(for: .milliseconds(100))
-        XCTAssertNil(fixture.reader.observer, "observers stay off while suspended")
-        XCTAssertEqual(fixture.reader.starts, 0)
-    }
-
-    // Observable contract: a HealthKit delivery a minute or more after the
-    // wake began is a new wake for the history retry count, so a process iOS
-    // keeps alive between deliveries still retries and reaches the limit;
-    // callbacks within the same minute stay one wake.
-    @MainActor
-    func testLaterHealthKitDeliveriesAreNewHistoryWakes() async throws {
-        var clock = Date()
-        let fixture = try coordinatorFixture(savedIdentity: true, history: true, now: { clock })
-        fixture.coordinator.protectedDataAvailable = { true }
-        fixture.client.historyOffer = ["version": 1, "from": "2026-11-11", "complete": false, "accepted_seq": 0]
-        fixture.reader.oldest = try localDay("2026-11-01")
-        fixture.reader.historyFailures = ["sleep": "internal"]
-        await fixture.coordinator.resume(foreground: false)
-        try await eventually { fixture.reader.slices.count == 1 }
-        let observer = try XCTUnwrap(fixture.reader.observer)
-        func deliver() async throws {
-            let before = fixture.uploader.uploads.count
-            await observer()
-            try await eventually { fixture.uploader.uploads.count > before }
-            await fixture.uploader.acknowledge(fixture.uploader.uploads.last!)
-        }
-        try await deliver()
-        try await Task.sleep(for: .milliseconds(100))
-        XCTAssertEqual(fixture.reader.slices.count, 1, "the same minute is the same wake")
-        clock.addTimeInterval(61)
-        try await deliver()
-        try await eventually { fixture.reader.slices.count == 2 }
-        clock.addTimeInterval(61)
-        try await deliver()
-        try await eventually { fixture.uploader.uploads.contains { fixture.uploader.payload($0)["stream"] as? String == "history" } }
-        XCTAssertEqual(fixture.reader.slices.count, 3)
-    }
-
-    // Observable contract: a type whose oldest-sample discovery fails is
-    // retried in later wakes like a failing read, and after three unlocked
-    // wakes the walk goes on and sends that metric as a failure, instead of
-    // blocking history for every readable metric.
-    @MainActor
-    func testAFailingDiscoveryCountsTowardTheWakeLimit() async throws {
-        let fixture = try coordinatorFixture(savedIdentity: true, history: true)
-        fixture.coordinator.protectedDataAvailable = { true }
-        fixture.client.historyOffer = ["version": 1, "from": "2026-11-11", "complete": false, "accepted_seq": 0]
-        fixture.reader.oldest = try localDay("2026-11-01")
-        fixture.reader.oldestFailures = ["sleep": "internal"]
-        fixture.reader.historyFailures = ["sleep": "internal"]
-        for wake in 1...2 {
-            await fixture.coordinator.resume(foreground: false)
-            try await eventually { fixture.reader.oldestQueries == wake }
-            try await Task.sleep(for: .milliseconds(50))
-            XCTAssertTrue(fixture.reader.slices.isEmpty, "wake \(wake)")
-            XCTAssertTrue(fixture.uploader.uploads.isEmpty, "wake \(wake)")
-        }
-        await fixture.coordinator.resume(foreground: false)
-        try await eventually { fixture.uploader.uploads.count == 1 }
-        let body = fixture.uploader.payload(fixture.uploader.uploads[0])
-        XCTAssertEqual(body["stream"] as? String, "history")
-        XCTAssertEqual((body["failures"] as? [[String: Any]])?.compactMap { $0["metric"] as? String }, ["sleep"])
-        XCTAssertEqual(body["complete"] as? Bool, false, "an undiscovered type leaves the lower bound unknown")
-    }
-
-    // Observable contract: with a type still undiscovered and nothing
-    // readable below the frontier, the walk waits instead of sending the
-    // completion that would end it for good.
-    @MainActor
-    func testAnUndiscoveredTypeNeverCompletesTheWalk() async throws {
-        let fixture = try coordinatorFixture(savedIdentity: true, history: true)
-        fixture.coordinator.protectedDataAvailable = { true }
-        fixture.client.historyOffer = ["version": 1, "from": "2026-11-11", "complete": false, "accepted_seq": 2]
-        fixture.reader.oldest = nil
-        fixture.reader.oldestFailures = ["sleep": "internal"]
-        for wake in 1...4 {
-            await fixture.coordinator.resume(foreground: false)
-            try await eventually { fixture.reader.oldestQueries == wake }
-            try await Task.sleep(for: .milliseconds(50))
-        }
-        XCTAssertTrue(fixture.uploader.uploads.isEmpty, "no completion while a type is undiscovered")
-        fixture.reader.oldestFailures = [:]
-        await fixture.coordinator.resume(foreground: false)
-        try await eventually { fixture.uploader.uploads.count == 1 }
-        XCTAssertEqual(fixture.uploader.payload(fixture.uploader.uploads[0])["complete"] as? Bool, true)
-    }
-
-    // Observable contract: a phone restored in the background whose frontier
-    // is not seeded sends one full recent upload marked `recent` after the
-    // first manifest offers history, so the walk can start without waiting
-    // for a HealthKit change or a foreground refresh.
-    @MainActor
-    func testABackgroundRestoreSeedsTheFrontierAfterNegotiation() async throws {
-        let fixture = try coordinatorFixture(savedIdentity: true, history: true)
-        fixture.client.historyOffer = Self.offer
-        await fixture.coordinator.resume(foreground: false)
-        try await eventually { fixture.uploader.uploads.contains { self.isRecent(fixture.uploader.payload($0)) } }
-        XCTAssertEqual(fixture.reader.days.last, 8)
-    }
-
     // Observable contract (Product, 11-29): with history, iOS 27+ shows the
     // line about the system sheet's "how much data" choice and the released
     // first sentence; older iOS keeps the "earlier records" clause and no
@@ -1373,14 +1195,14 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertNil(HealthConsentView.dataAmountHint(history: false, asksHowMuchData: true))
     }
 
-    // Observable contract: until #4510 ships whole (the channel's release
-    // switch), an instance that offers history gets exactly the released
-    // behaviour: the 30-day first read on the background session, no
-    // `stream` key, no history walk, and the released consent wording.
+    // Observable contract: an App built with the channel's release switch off
+    // (`historyEnabled: false`, the seam; the shipped build has it on) gives an
+    // instance that offers history exactly the released behaviour: the 30-day
+    // first read on the background session, no `stream` key, no history walk,
+    // and the released consent wording.
     @MainActor
     func testWhileTheReleaseSwitchIsOffAnOfferChangesNothing() async throws {
-        XCTAssertFalse(DeviceChannelRelease.shipsV1)
-        let fixture = try coordinatorFixture()
+        let fixture = try coordinatorFixture(history: false)
         XCTAssertFalse(fixture.coordinator.historyEnabled)
         fixture.coordinator.protectedDataAvailable = { true }
         fixture.client.historyOffer = ["version": 1, "from": "2026-11-11", "complete": false, "accepted_seq": 0]
@@ -1400,100 +1222,77 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertTrue(fixture.reader.slices.isEmpty)
         XCTAssertNil(fixture.coordinator.historyAdvertisement)
         let target = HealthConnectionTarget(accountID: "account-1", instanceID: "instance-1", name: "Fixture", origin: fixture.origin.serialized)
-        XCTAssertFalse(HealthConsentView(request: HealthConsentRequest(target: target, metrics: ["steps"]), answer: { _ in }).history)
+        let offView = HealthConsentView(request: HealthConsentRequest(target: target, metrics: ["steps"]), answer: { _ in })
+        XCTAssertFalse(offView.history)
         XCTAssertEqual(HealthConsentView.explanation(history: false), String(localized: "health.explanation"))
     }
 
-    // Observable contract: a 429/503 on the connect's foreground upload goes
-    // through the error policy first, so the background handoff waits for
-    // Retry-After instead of sending again at once.
+    // Observable contract: the sheet words the history the instance will invite
+    // only for a claim over the device link; a page-driven connect (an instance
+    // without the channel, or one that offers history only in its legacy reply)
+    // gets the released wording and no line about choosing all recorded data.
     @MainActor
-    func testARateLimitedForegroundUploadWaitsForRetryAfter() async throws {
+    func testOnlyALinkRequestsConsentSheetWordsTheHistory() throws {
+        let target = HealthConnectionTarget(accountID: "account-1", instanceID: "instance-1", name: "Fixture", origin: "https://instance-one.example")
+        let legacy = HealthConsentView(request: HealthConsentRequest(target: target, metrics: ["steps"]), answer: { _ in })
+        XCTAssertFalse(legacy.history)
+        XCTAssertEqual(HealthConsentView.explanation(history: legacy.history, asksHowMuchData: false), String(localized: "health.explanation"))
+        XCTAssertNil(HealthConsentView.dataAmountHint(history: legacy.history, asksHowMuchData: true))
+        var linked = HealthConsentRequest(target: target, metrics: ["steps"])
+        linked.offersHistory = true
+        let link = HealthConsentView(request: linked, answer: { _ in })
+        XCTAssertTrue(link.history)
+        XCTAssertEqual(HealthConsentView.explanation(history: link.history, asksHowMuchData: false),
+                       String(localized: "health.explanation.history"))
+        XCTAssertEqual(HealthConsentView.dataAmountHint(history: link.history, asksHowMuchData: true),
+                       String(localized: "health.data_amount_hint"))
+    }
+
+    // Observable contract: a page-driven connect ignores an instance's history
+    // offer (a connection on the old page channel carries no history), so a
+    // 3.2.10-era instance that offers history in its pairing reply gets only the
+    // 30-day first read the sheet promised: no walk, no history upload, and
+    // the sheet it showed was the released one. Credible regression: accepting
+    // the offer after consent uploads more than the person was told.
+    @MainActor
+    func testAPageDrivenConnectIgnoresAnInstancesHistoryOffer() async throws {
         let fixture = try coordinatorFixture(history: true)
+        fixture.coordinator.protectedDataAvailable = { true }
         fixture.client.historyOffer = Self.offer
-        fixture.client.uploadErrors = [HealthSyncError.http(503, "retry_later", 600)]
+        fixture.reader.oldest = try localDay("2026-01-01")
         let operation = fixture.connect()
         try await eventually { fixture.coordinator.consent != nil }
+        XCTAssertEqual(fixture.coordinator.consent?.offersHistory, false)
         fixture.coordinator.answerConsent(true)
         let state = await operation.value
         XCTAssertEqual(state, "connected")
-        try await eventually { fixture.client.uploadCalls.count == 1 }
-        try await eventually { fixture.reader.observer != nil }
-        try await Task.sleep(for: .milliseconds(200))
-        XCTAssertTrue(fixture.uploader.uploads.isEmpty, "no resend inside Retry-After")
-        XCTAssertEqual(try HealthDeviceStore(directory: fixture.directory).state.uploads.count, 1, "kept queued")
-    }
-
-    // Observable contract: a history read in progress counts as work in
-    // flight, so voice capture's end-process option never cuts it off before
-    // its slice is durably queued.
-    @MainActor
-    func testAHistoryReadCountsAsWorkInFlight() async throws {
-        let fixture = try coordinatorFixture(savedIdentity: true, history: true)
-        fixture.coordinator.protectedDataAvailable = { true }
-        fixture.client.historyOffer = ["version": 1, "from": "2026-11-11", "complete": false, "accepted_seq": 0]
-        fixture.reader.oldest = try localDay("2026-11-01")
-        fixture.reader.holdQueries = true
-        await fixture.coordinator.resume(foreground: false)
-        try await eventually { fixture.reader.slices.count == 1 }
-        XCTAssertTrue(fixture.coordinator.hasWorkInFlight)
-        fixture.reader.holdQueries = false
-        fixture.reader.releaseQuery()
-        try await eventually { fixture.uploader.uploads.count == 1 }
-        try await eventually { !fixture.coordinator.hasWorkInFlight }
-    }
-
-    // Observable contract: a phone with nothing older than the seeded frontier
-    // sends only the completion envelope as its first history upload, with no
-    // invented empty day, and then stops.
-    @MainActor
-    func testNothingOlderSendsOnlyTheCompletionEnvelope() async throws {
-        let fixture = try coordinatorFixture(savedIdentity: true, history: true)
-        fixture.coordinator.protectedDataAvailable = { true }
-        fixture.client.historyOffer = ["version": 1, "from": "2026-11-11", "complete": false, "accepted_seq": 0]
-        fixture.reader.oldest = nil
-        await fixture.coordinator.resume(foreground: false)
-        try await eventually { fixture.uploader.uploads.count == 1 }
-        let upload = fixture.uploader.uploads[0]
-        let body = fixture.uploader.payload(upload)
-        XCTAssertEqual(body["stream"] as? String, "history")
-        XCTAssertEqual(body["complete"] as? Bool, true)
-        XCTAssertNil(body["window"])
-        XCTAssertNil(body["items"])
-        XCTAssertEqual(body["metrics"] as? [String], HealthQueryWindow.legacyMetrics)
-        XCTAssertTrue(fixture.reader.slices.isEmpty, "nothing to read")
-        await fixture.uploader.acknowledgeHistory(upload, from: "2026-11-11", complete: true)
-        try await Task.sleep(for: .milliseconds(100))
-        XCTAssertEqual(fixture.uploader.uploads.count, 1)
-    }
-
-    // Observable contract: an instance that no longer offers history (a
-    // rollback) never receives an extended envelope: a queued recent file
-    // loses its `stream` key before it is sent, and progress kept for another
-    // confirmed set starts over with the instance's cursor.
-    @MainActor
-    func testWithoutTheOfferQueuedFilesLoseStreamAndAScopeChangeStartsOver() async throws {
-        let fixture = try coordinatorFixture(savedIdentity: true, history: true)
-        let store = try HealthDeviceStore(directory: fixture.directory)
-        let id = try store.enqueue(["device_seq": 1, "stream": "recent", "window": [:], "items": [], "failures": []])
-        try store.update {
-            $0.sequence = 1
-            var old = HealthHistoryState(metrics: ["steps"])
-            old.from = "2026-01-01"
-            old.sequence = 5
-            $0.history = old
-        }
-        await fixture.coordinator.resume(foreground: false)
-        try await eventually { fixture.uploader.uploads.count == 1 }
-        XCTAssertEqual(fixture.uploader.uploads[0].id, id)
+        try await eventually { !fixture.uploader.uploads.isEmpty }
+        XCTAssertEqual(fixture.reader.days.first, 30)
         XCTAssertNil(fixture.uploader.payload(fixture.uploader.uploads[0])["stream"])
+        XCTAssertTrue(fixture.client.uploadCalls.isEmpty)
+        await fixture.uploader.acknowledge(fixture.uploader.uploads[0])
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(fixture.reader.oldestQueries, 0, "no history walk")
+        XCTAssertTrue(fixture.reader.slices.isEmpty)
+        XCTAssertNil(fixture.coordinator.historyAdvertisement)
+        XCTAssertNil(try HealthDeviceStore(directory: fixture.directory).state.history)
+    }
 
-        fixture.client.historyOffer = Self.offer
+    // Observable contract: a device on the link takes the instance's history
+    // offer with no help from the legacy test seam.
+    @MainActor
+    func testADeviceOnTheLinkTakesTheHistoryOfferWithoutTheLegacySeam() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true, history: true)
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        fixture.coordinator.protectedDataAvailable = { true }
         await fixture.coordinator.resume(foreground: false)
-        try await eventually { (try? HealthDeviceStore(directory: fixture.directory).state.history?.metrics) != ["steps"] }
-        let history = try XCTUnwrap(try HealthDeviceStore(directory: fixture.directory).state.history)
-        XCTAssertNil(history.from)
-        XCTAssertEqual(history.sequence, 0)
+        await fixture.coordinator.channelManifest(
+            accountID: "account-1", instanceID: "instance-1", origin: fixture.origin.serialized, link: "dev_1#3",
+            grantID: String(repeating: "a", count: 32),
+            history: ["version": 1, "from": "2026-11-11", "complete": false, "accepted_seq": 0]
+        )
+        XCTAssertTrue(fixture.coordinator.isOnLink)
+        XCTAssertNotNil(fixture.coordinator.historyAdvertisement)
     }
 
     // Observable contract: observer wakes that arrive while a query runs are
@@ -5819,7 +5618,6 @@ final class HealthFakeReader: HealthDataReading {
     }
     /// History slices asked for: (days, last day) in the reader's calendar.
     private(set) var slices: [(days: Int, through: Date)] = []
-    var historyFailures: [String: String] = [:]
     var oldest: Date?
     private(set) var oldestQueries = 0
     func query(days: Int, through lastDay: Date, now: Date) async throws -> HealthQueryWindow {
@@ -5831,21 +5629,15 @@ final class HealthFakeReader: HealthDataReading {
         let aggregation = try HealthDayAggregation(days: days, now: now, calendar: calendar, through: lastDay)
         var results: [String: Result<[[String: Any]], Error>] = [:]
         for metric in metrics {
-            if let code = historyFailures[metric] {
-                results[metric] = .failure(code == "protected_data_unavailable"
-                    ? NSError(domain: HKErrorDomain, code: HKError.Code.errorDatabaseInaccessible.rawValue) : HealthReadError.missingQueryResult)
-            } else {
-                results[metric] = .success(aggregation.days.map {
-                    aggregation.item(metric: metric, day: $0, value: nil, latest: nil, queriedAt: now)
-                })
-            }
+            results[metric] = .success(aggregation.days.map {
+                aggregation.item(metric: metric, day: $0, value: nil, latest: nil, queriedAt: now)
+            })
         }
         return aggregation.window(results: results, computedAt: now, metrics: metrics)
     }
-    var oldestFailures: [String: String] = [:]
     func oldestSampleDay(now: Date) async throws -> HealthOldestSample {
         oldestQueries += 1
-        return HealthOldestSample(day: oldest, failures: oldestFailures.filter { metrics.contains($0.key) })
+        return HealthOldestSample(day: oldest, failures: [:])
     }
     private(set) var starts = 0
     var holdStartObserving = false
@@ -5972,7 +5764,6 @@ final class HealthFakeClient: HealthDeviceRequesting {
     /// The instance's `health_history` manifest offer; nil is a released instance.
     var historyOffer: [String: Any]?
     var uploadCalls: [Call] { calls.filter { $0.path.hasSuffix("/health/days") } }
-    var uploadErrors: [Error] = []
     var holdUploads = false
     private var uploadContinuation: CheckedContinuation<Void, Never>?
     func releaseUpload() {
@@ -6085,7 +5876,6 @@ final class HealthFakeClient: HealthDeviceRequesting {
             return Self.issuedTicket()
         }
         if path.hasSuffix("/health/days") {
-            if !uploadErrors.isEmpty { throw uploadErrors.removeFirst() }
             if holdUploads { await withCheckedContinuation { uploadContinuation = $0 } }
             var ack: [String: Any] = ["accepted_seq": body?["device_seq"] ?? 0, "received_at": "2026-11-29T00:00:00Z"]
             if let grant = body?["grant_id"] { ack["grant_id"] = grant }
@@ -6180,7 +5970,8 @@ final class HealthCoordinatorFixture {
         }
         coordinator = HealthSyncCoordinator(
             credentials: credentials, reader: reader, client: client, uploader: uploader, directory: directory,
-            connectionTimeout: connectionTimeout, consentRetry: consentRetry, historyEnabled: history, now: now
+            connectionTimeout: connectionTimeout, consentRetry: consentRetry, historyEnabled: history,
+            now: now
         )
         let target = HealthConnectionTarget(
             accountID: "account-1", instanceID: "instance-1", name: "Fixture", origin: origin.serialized

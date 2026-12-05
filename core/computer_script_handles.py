@@ -80,6 +80,7 @@ _WINDOW_HANDLE_TOOLS = frozenset(
         "scroll",
         "drag",
         "set_value",
+        "invoke_menu",
     }
 )
 

@@ -1,0 +1,148 @@
+name: Nightly desktop shell and Windows install-command start
+
+# Daily full-target Clippy (including all examples and fixtures) for the desktop
+# shell on both macOS and Windows. Scheduled at 21:19 UTC (05:19 Beijing time),
+# staggered away from desktop-package.yml (18:41 UTC) and nightly browser
+# regression (19:37 UTC). PR/master desktop-shell keeps formatting, builds,
+# tests, and real native probes without paying a duplicate Clippy runner or
+# compiling unused examples on every push.
+
+on:
+  schedule:
+    - cron: "19 21 * * *"
+  workflow_dispatch:
+    inputs:
+      install_commit:
+        description: 'Test Windows install-command start at this full commit SHA (leave blank for Clippy only)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-shell-nightly
+  cancel-in-progress: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  windows-install-command-start:
+    name: Windows install-command start
+    if: github.event_name == 'schedule' || inputs.install_commit != ''
+    runs-on: windows-latest
+    timeout-minutes: 35
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Select completed lint producer for Windows install-command start
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_COMMIT: ${{ inputs.install_commit }}
+        run: python scripts/windows_install_wheel_proof.py select
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        if: steps.select.outputs.run != ''
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.select.outputs.run }}
+          artifact-ids: ${{ steps.select.outputs.artifact }}
+          merge-multiple: true
+          path: dist
+      - name: Verify Windows install-command wheel and source tree
+        if: steps.select.outputs.run != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_COMMIT: ${{ steps.select.outputs.commit }}
+        run: python scripts/windows_install_wheel_proof.py verify
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        if: steps.select.outputs.run != ''
+        with:
+          ref: ${{ steps.select.outputs.commit }}
+          persist-credentials: false
+          path: source
+      - name: Install the verified wheel and exercise Windows install-command start
+        if: steps.select.outputs.run != ''
+        shell: pwsh
+        working-directory: source
+        run: |
+          $wheels = @(Get-ChildItem ..\dist\*.whl)
+          if ($wheels.Count -ne 1) { throw 'Expected exactly one verified lint wheel' }
+          $env:AVIBE_INSTALL_PACKAGE_SPEC = $wheels[0].FullName
+          & .\install.ps1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+          $launcher = (Get-Command vibe -CommandType Application | Select-Object -First 1).Source
+          $pythons = @(Get-Item "$env:USERPROFILE\.avibe\runtime\install-generations\*\uv\tools\avibe-os\Scripts\python.exe")
+          if ($pythons.Count -ne 1) { throw 'Expected exactly one installed environment' }
+          $managedDir = (uv python dir).Trim()
+          if ($LASTEXITCODE -or -not $managedDir) { throw 'Could not determine the uv-managed Python directory' }
+          uv run --isolated --no-project --with pytest --with psutil python -m tests.e2e.windows_installer_service --launcher $launcher --python $pythons[0].FullName --wheel $wheels[0].FullName --managed-dir $managedDir
+          exit $LASTEXITCODE
+  clippy:
+    if: github.event_name == 'schedule' || !inputs.install_commit
+    name: clippy (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: ${{ matrix.developer_dir }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-26
+            developer_dir: /Applications/Xcode_26.6.app/Contents/Developer
+          - os: windows-latest
+            developer_dir: ""
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Report pinned Apple toolchain
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          [ -d "$DEVELOPER_DIR" ] || {
+            echo "Pinned Xcode is missing: $DEVELOPER_DIR" >&2
+            exit 1
+          }
+          xcodebuild -version
+          [ "$(xcodebuild -version | sed -n '1p')" = "Xcode 26.6" ] || {
+            echo "Expected Xcode 26.6 from $DEVELOPER_DIR" >&2
+            exit 1
+          }
+          xcrun --sdk macosx --show-sdk-version
+          echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: "22.23.4"
+          cache: "npm"
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Install bootstrap UI dependencies
+        run: npm ci
+
+      - name: Install shared account UI dependencies
+        working-directory: ui
+        run: npm ci
+
+      # `tauri::generate_context!` embeds `frontendDist` (../dist) at compile time.
+      - name: Build bootstrap UI
+        run: npm run build
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Lint Rust (all workspace targets including examples)
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings

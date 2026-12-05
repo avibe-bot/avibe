@@ -336,23 +336,39 @@ final class DeviceRequestPushTests: XCTestCase {
         XCTAssertEqual(content.title, "relay title")
     }
 
-    // MARK: - Inert while the switch is off
+    // MARK: - The switch
 
+    // A processor built with the switch off (the seam) leaves a device
+    // request as it always was; the shipped default renders it.
     func testWhileTheSwitchIsOffADeviceRequestIsAsBefore() throws {
-        XCTAssertFalse(PushNotificationProcessor.rendersDeviceRequests)
         let key = P256.KeyAgreement.PrivateKey()
         let record = makeRecord(key: key, authSecret: Data(repeating: 7, count: 16))
         let body = try encrypt(
             JSONSerialization.data(withJSONObject: payload(operation: "alarm.cancel")),
             to: key.publicKey, authSecret: record.authSecret
         )
-        // The default processor: the relay's text stays; no thread, category or ID.
-        let content = run(record: record, body: body, rendersDeviceRequests: PushNotificationProcessor.rendersDeviceRequests)
+        // The switch off: the relay's text stays; no thread, category or ID.
+        let content = run(record: record, body: body, rendersDeviceRequests: false)
         XCTAssertEqual(content.title, "relay title")
         XCTAssertEqual(content.body, "relay body")
         XCTAssertEqual(content.threadIdentifier, "")
         XCTAssertEqual(content.categoryIdentifier, "")
         XCTAssertNil(content.userInfo["request_id"])
+    }
+
+    func testTheShippedProcessorRendersADeviceRequestWithoutBeingTold() throws {
+        XCTAssertTrue(PushNotificationProcessor.rendersDeviceRequests)
+        let key = P256.KeyAgreement.PrivateKey()
+        let record = makeRecord(key: key, authSecret: Data(repeating: 7, count: 16))
+        let body = try encrypt(
+            JSONSerialization.data(withJSONObject: payload(operation: "alarm.cancel")),
+            to: key.publicKey, authSecret: record.authSecret
+        )
+        // No `rendersDeviceRequests` argument: the extension's own default.
+        let content = run(record: record, body: body, rendersDeviceRequests: nil)
+        XCTAssertEqual(content.title, "Remove this alarm")
+        XCTAssertEqual(content.categoryIdentifier, PushNotificationProcessor.deviceRequestCategory)
+        XCTAssertEqual(content.userInfo["request_id"] as? String, requestID)
     }
 
     func testAnInstancePushRendersTheSameWithTheSwitchOnOrOff() throws {
@@ -377,8 +393,8 @@ final class DeviceRequestPushTests: XCTestCase {
     }
 
     func testTheExtensionsSwitchIsTheReleaseSwitch() {
-        // The extension does not compile `DeviceChannelRelease`; the flip PR
-        // changes both, and this fails if only one moves.
+        // The extension does not compile `DeviceChannelRelease`; this fails if
+        // only one of the two switches moves.
         XCTAssertEqual(PushNotificationProcessor.rendersDeviceRequests, DeviceChannelRelease.shipsV1)
     }
 
@@ -438,7 +454,7 @@ final class DeviceRequestPushTests: XCTestCase {
     }
 
     private func run(
-        record: PushKeyRecord, body: Data, rendersDeviceRequests: Bool = true, now: Date? = nil,
+        record: PushKeyRecord, body: Data, rendersDeviceRequests: Bool? = true, now: Date? = nil,
         localize: @escaping (String) -> String = { DeviceRequestPushTests.english[$0] ?? $0 },
         locale: Locale? = nil
     ) -> UNNotificationContent {
@@ -450,10 +466,16 @@ final class DeviceRequestPushTests: XCTestCase {
         content.title = "relay title"
         content.body = "relay body"
         content.userInfo = ["avibe": ["kid": record.kid, "ct": PushBase64URL.encode(body)]]
-        return PushNotificationProcessor(
+        let processor = rendersDeviceRequests.map {
+            PushNotificationProcessor(
+                keychain: keychain, generationStore: generation, now: { now ?? Self.clock },
+                rendersDeviceRequests: $0, localize: localize, locale: locale ?? enLocale
+            )
+        } ?? PushNotificationProcessor(
             keychain: keychain, generationStore: generation, now: { now ?? Self.clock },
-            rendersDeviceRequests: rendersDeviceRequests, localize: localize, locale: locale ?? enLocale
-        ).process(content)
+            localize: localize, locale: locale ?? enLocale
+        )
+        return processor.process(content)
     }
 
     /// RFC 8291 aes128gcm, the sender's half, so a payload of any shape can

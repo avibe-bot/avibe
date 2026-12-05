@@ -2094,7 +2094,7 @@ new file mode 100644
 index 0000000..c356518
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-windows/src/literal_launch_native_tests.rs
-@@ -0,0 +1,457 @@
+@@ -0,0 +1,541 @@
 +// Native acceptance: run these tests as a disposable ordinary Windows user
 +// with its profile loaded. No early-return/skip on missing APIs or profile.
 +use super::*;
@@ -2113,11 +2113,12 @@ index 0000000..c356518
 +};
 +use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 +use windows::Win32::System::Threading::{
-+    OpenProcess, ResumeThread, TerminateProcess, CREATE_SUSPENDED,
++    GetExitCodeProcess, OpenProcess, ResumeThread, TerminateProcess, CREATE_SUSPENDED,
 +    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 +};
 +
 +const FIXTURE_TEST: &str = "literal_launch::native::tests::literal_driver_fixture";
++const HELPER_FIXTURE_TEST: &str = "literal_launch::native::tests::literal_helper_fixture";
 +const SENTINELS: [&str; 4] = [
 +    "AVIBE_LITERAL_SENTINEL",
 +    "CUA_LITERAL_SENTINEL",
@@ -2137,7 +2138,27 @@ index 0000000..c356518
 +    )
 +}
 +
-+fn wait_file(path: &Path) -> String {
++fn exit_code(process: &TestProcess) -> Option<u32> {
++    if unsafe { WaitForSingleObject(HANDLE(process.0.as_raw_handle()), 0) } == WAIT_OBJECT_0 {
++        let mut code = 0u32;
++        let _ = unsafe { GetExitCodeProcess(HANDLE(process.0.as_raw_handle()), &mut code) };
++        Some(code)
++    } else {
++        None
++    }
++}
++
++fn write_atomic(path: &Path, content: &str) {
++    let temp = path.with_extension("tmp");
++    std::fs::write(&temp, content).unwrap();
++    std::fs::rename(&temp, path).unwrap();
++}
++
++fn wait_file_while_running(
++    path: &Path,
++    watched: &[(&str, &TestProcess)],
++    error_path: Option<&Path>,
++) -> String {
 +    let deadline = Instant::now() + Duration::from_secs(30);
 +    loop {
 +        if let Ok(text) = std::fs::read_to_string(path) {
@@ -2145,11 +2166,33 @@ index 0000000..c356518
 +                return text;
 +            }
 +        }
-+        assert!(
-+            Instant::now() < deadline,
-+            "timed out waiting for {}",
-+            path.display()
-+        );
++        for (name, process) in watched {
++            if let Some(code) = exit_code(process) {
++                if let Ok(text) = std::fs::read_to_string(path) {
++                    if !text.is_empty() {
++                        return text;
++                    }
++                }
++                let detail = error_path
++                    .and_then(|err| std::fs::read_to_string(err).ok())
++                    .unwrap_or_default();
++                panic!(
++                    "{name} exited with code {code} before writing {} (detail: {})",
++                    path.display(),
++                    detail.trim()
++                );
++            }
++        }
++        if Instant::now() >= deadline {
++            let detail = error_path
++                .and_then(|err| std::fs::read_to_string(err).ok())
++                .unwrap_or_default();
++            panic!(
++                "timed out waiting for {} (detail: {})",
++                path.display(),
++                detail.trim()
++            );
++        }
 +        std::thread::sleep(Duration::from_millis(50));
 +    }
 +}
@@ -2296,39 +2339,65 @@ index 0000000..c356518
 +    let script = r#"
 +param([string]$Report, [long]$ForbiddenHandle, [string]$ForbiddenPath)
 +$ErrorActionPreference = 'Stop'
-+Add-Type -TypeDefinition @'
-+using System;
-+using System.Text;
-+using System.Runtime.InteropServices;
-+public static class LiteralHandleProbe {
-+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
-+    public static extern uint GetFinalPathNameByHandle(IntPtr handle, StringBuilder path, uint length, uint flags);
-+}
-+'@
-+$handlePath = New-Object Text.StringBuilder 32768
-+$handleLength = [LiteralHandleProbe]::GetFinalPathNameByHandle([IntPtr]$ForbiddenHandle, $handlePath, 32768, 0)
-+if ($handleLength -gt 0 -and $handlePath.ToString() -ieq $ForbiddenPath) { throw 'caller file handle inherited' }
-+foreach ($name in @('AVIBE_LITERAL_SENTINEL','CUA_LITERAL_SENTINEL','AVAULT_LITERAL_SENTINEL','CI_LITERAL_SENTINEL')) {
-+    if ([Environment]::GetEnvironmentVariable($name, 'Process')) { throw 'caller sentinel inherited' }
-+}
-+foreach ($name in @('USERPROFILE','APPDATA','LOCALAPPDATA','SystemRoot','TEMP','TMP','PATH')) {
-+    if (-not [Environment]::GetEnvironmentVariable($name, 'Process')) { throw "missing profile variable: $name" }
-+}
-+if ($env:USERPROFILE -ine [Environment]::GetFolderPath('UserProfile')) { throw 'wrong user profile' }
-+if ($env:APPDATA -ine [Environment]::GetFolderPath('ApplicationData')) { throw 'wrong AppData' }
-+if ($env:LOCALAPPDATA -ine [Environment]::GetFolderPath('LocalApplicationData')) { throw 'wrong LocalAppData' }
-+$leaf = 'avibe-literal-test-' + [guid]::NewGuid().ToString('N')
-+$profileFile = Join-Path $env:LOCALAPPDATA $leaf
-+$tempFile = Join-Path $env:TEMP $leaf
 +try {
-+    [IO.File]::WriteAllText($profileFile, 'profile-dependent-app')
-+    [IO.File]::WriteAllText($tempFile, [IO.File]::ReadAllText($profileFile))
-+    if ([IO.File]::ReadAllText($tempFile) -ne 'profile-dependent-app') { throw 'profile roundtrip failed' }
-+} finally {
-+    Remove-Item -LiteralPath $profileFile,$tempFile -Force -ErrorAction SilentlyContinue
++    # Emit the kernel32 P/Invoke in memory so the test never invokes csc.exe
++    # under a fresh disposable user TEMP directory.
++    $asmName = New-Object Reflection.AssemblyName 'LiteralHandleProbeAsm'
++    $asm = [AppDomain]::CurrentDomain.DefineDynamicAssembly($asmName, [Reflection.Emit.AssemblyBuilderAccess]::Run)
++    $mod = $asm.DefineDynamicModule('LiteralHandleProbeMod')
++    $tb = $mod.DefineType('LiteralHandleProbe', [Reflection.TypeAttributes]::Public -bor [Reflection.TypeAttributes]::Abstract -bor [Reflection.TypeAttributes]::Sealed)
++    $mb = $tb.DefinePInvokeMethod(
++        'GetFinalPathNameByHandleW',
++        'kernel32.dll',
++        [Reflection.MethodAttributes]::Public -bor [Reflection.MethodAttributes]::Static -bor [Reflection.MethodAttributes]::PinvokeImpl,
++        [Reflection.CallingConventions]::Standard,
++        [uint32],
++        [Type[]]@([IntPtr], [Text.StringBuilder], [uint32], [uint32]),
++        [Runtime.InteropServices.CallingConvention]::Winapi,
++        [Runtime.InteropServices.CharSet]::Unicode
++    )
++    $mb.SetImplementationFlags($mb.GetMethodImplementationFlags() -bor [Reflection.MethodImplAttributes]::PreserveSig)
++    $probeType = $tb.CreateType()
++    $selfStream = [IO.File]::Open($PSCommandPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
++    try {
++        $selfPath = New-Object Text.StringBuilder 32768
++        $selfLength = $probeType::GetFinalPathNameByHandleW($selfStream.SafeFileHandle.DangerousGetHandle(), $selfPath, [uint32]32768, [uint32]0)
++        if ($selfLength -eq 0 -or -not $selfPath.ToString().EndsWith('\profile.ps1', [StringComparison]::OrdinalIgnoreCase)) {
++            throw "handle probe self-check failed: len=$selfLength path=$($selfPath.ToString())"
++        }
++    } finally {
++        $selfStream.Dispose()
++    }
++    $handlePath = New-Object Text.StringBuilder 32768
++    $handleLength = $probeType::GetFinalPathNameByHandleW([IntPtr]$ForbiddenHandle, $handlePath, [uint32]32768, [uint32]0)
++    if ($handleLength -gt 0 -and $handlePath.ToString() -ieq $ForbiddenPath) { throw 'caller file handle inherited' }
++    foreach ($name in @('AVIBE_LITERAL_SENTINEL','CUA_LITERAL_SENTINEL','AVAULT_LITERAL_SENTINEL','CI_LITERAL_SENTINEL')) {
++        if ([Environment]::GetEnvironmentVariable($name, 'Process')) { throw 'caller sentinel inherited' }
++    }
++    foreach ($name in @('USERPROFILE','APPDATA','LOCALAPPDATA','SystemRoot','TEMP','TMP','PATH')) {
++        if (-not [Environment]::GetEnvironmentVariable($name, 'Process')) { throw "missing profile variable: $name" }
++    }
++    if ($env:USERPROFILE -ine [Environment]::GetFolderPath('UserProfile')) { throw 'wrong user profile' }
++    if ($env:APPDATA -ine [Environment]::GetFolderPath('ApplicationData')) { throw 'wrong AppData' }
++    if ($env:LOCALAPPDATA -ine [Environment]::GetFolderPath('LocalApplicationData')) { throw 'wrong LocalAppData' }
++    $leaf = 'avibe-literal-test-' + [guid]::NewGuid().ToString('N')
++    $profileFile = Join-Path $env:LOCALAPPDATA $leaf
++    $tempFile = Join-Path $env:TEMP $leaf
++    try {
++        [IO.File]::WriteAllText($profileFile, 'profile-dependent-app')
++        [IO.File]::WriteAllText($tempFile, [IO.File]::ReadAllText($profileFile))
++        if ([IO.File]::ReadAllText($tempFile) -ne 'profile-dependent-app') { throw 'profile roundtrip failed' }
++    } finally {
++        Remove-Item -LiteralPath $profileFile,$tempFile -Force -ErrorAction SilentlyContinue
++    }
++    $tmpReport = "$Report.tmp"
++    @{pid=$PID; cwd=[Environment]::CurrentDirectory; profile=$env:USERPROFILE; profileRoundtrip=$true} |
++        ConvertTo-Json -Compress | Set-Content -LiteralPath $tmpReport -Encoding UTF8
++    Move-Item -LiteralPath $tmpReport -Destination $Report -Force
++} catch {
++    try { $_ | Out-String | Set-Content -LiteralPath "$Report.err" -Encoding UTF8 } catch { }
++    exit 1
 +}
-+@{pid=$PID; cwd=[Environment]::CurrentDirectory; profile=$env:USERPROFILE; profileRoundtrip=$true} |
-+    ConvertTo-Json -Compress | Set-Content -LiteralPath $Report -Encoding UTF8
 +Start-Sleep -Seconds 60
 +"#;
 +    std::fs::write(directory.path().join("profile.ps1"), script).unwrap();
@@ -2426,17 +2495,29 @@ index 0000000..c356518
 +        .unwrap();
 +        assert_ne!(ResumeThread(HANDLE(thread.as_raw_handle())), u32::MAX);
 +    }
-+    let target_pid: u32 = wait_file(&directory.path().join("target-pid"))
-+        .trim()
-+        .parse()
-+        .unwrap();
++    let target_pid: u32 = wait_file_while_running(
++        &directory.path().join("target-pid"),
++        &[("driver", &driver)],
++        None,
++    )
++    .trim()
++    .parse()
++    .unwrap();
 +    let target = test_process(target_pid);
-+    let helper_pid: u32 = wait_file(&directory.path().join("helper-pid"))
-+        .trim()
-+        .parse()
-+        .unwrap();
++    let helper_pid: u32 = wait_file_while_running(
++        &directory.path().join("helper-pid"),
++        &[("driver", &driver)],
++        None,
++    )
++    .trim()
++    .parse()
++    .unwrap();
 +    let helper = test_process(helper_pid);
-+    let report = wait_file(&directory.path().join("report.json"));
++    let report = wait_file_while_running(
++        &directory.path().join("report.json"),
++        &[("driver", &driver), ("target", &target)],
++        Some(&directory.path().join("report.json.err")),
++    );
 +    let report: Value = serde_json::from_str(report.trim_start_matches('\u{feff}')).unwrap();
 +    assert_eq!(report["pid"], target_pid);
 +    assert_eq!(report["profileRoundtrip"], true);
@@ -2519,17 +2600,14 @@ index 0000000..c356518
 +    assert!(length > 0 && length < final_name.len());
 +    let final_name = String::from_utf16(&final_name[..length]).unwrap();
 +    // Normal helper inherits driver Job, unlike the one production app target.
-+    let helper = std::process::Command::new(&executable)
-+        .args([
-+            "-NoLogo",
-+            "-NoProfile",
-+            "-NonInteractive",
-+            "-Command",
-+            "Start-Sleep -Seconds 60",
-+        ])
++    // Use the compiled test executable so the helper does not contend with a
++    // second concurrent PowerShell/.NET startup on the disposable profile.
++    let helper_exe = std::env::current_exe().unwrap();
++    let helper = std::process::Command::new(&helper_exe)
++        .args(["--exact", HELPER_FIXTURE_TEST, "--ignored", "--nocapture"])
 +        .spawn()
 +        .unwrap();
-+    std::fs::write(directory.join("helper-pid"), helper.id().to_string()).unwrap();
++    write_atomic(&directory.join("helper-pid"), &helper.id().to_string());
 +    let target = prepare(&executable)
 +        .unwrap()
 +        .spawn(
@@ -2548,8 +2626,14 @@ index 0000000..c356518
 +            0,
 +        )
 +        .unwrap();
-+    std::fs::write(directory.join("target-pid"), target.pid.to_string()).unwrap();
++    write_atomic(&directory.join("target-pid"), &target.pid.to_string());
 +    assert!(target.running());
++    std::thread::sleep(Duration::from_secs(60));
++}
++
++#[test]
++#[ignore = "child fixture; explicitly executed by literal_driver_fixture"]
++fn literal_helper_fixture() {
 +    std::thread::sleep(Duration::from_secs(60));
 +}
 diff --git a/libs/cua-driver/rust/crates/platform-windows/src/security.rs b/libs/cua-driver/rust/crates/platform-windows/src/security.rs

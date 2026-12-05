@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import re
 
-from scripts.ci_docs_only import Scope, WINDOWS_CONTROL_IPC_PATHS
+from scripts.ci_docs_only import Scope, WINDOWS_CONTROL_IPC_PATHS, well_formed
 from scripts.ci_scope import DESKTOP_CONTRACTS
 from scripts.ci_targeted_paths import matched_proofs
 
@@ -56,6 +56,54 @@ WINDOWS_AGENT_PATHS = frozenset({
     'tests/test_file_browser_backend.py',
     'tests/test_file_browser_database_reads.py',
 })
+# Real installed-service startup, restart, single-instance/service lock, handoff,
+# and shared migration/storage call-chain paths (disjoint from the 7 exact
+# windows-device-start paths in selected()) that must run windows-model-hub
+# (x64 and ARM64) on PRs rather than waiting for post-merge master.
+WINDOWS_SERVICE_START_PATHS = frozenset({
+    # Service entrypoints and readiness.
+    'main.py',
+    'vibe/cli.py',
+    'vibe/runtime.py',
+    'vibe/restart_supervisor.py',
+    'vibe/upgrade.py',
+    'vibe/device_update_hold.py',
+    'vibe/ui_server.py',
+    'vibe/ui_device_channel_routes.py',
+    # Remaining startup handoff helpers (complementing windows-device-start).
+    'vibe/device_listener_readiness.py',
+    'vibe/device_start_messages.py',
+    'vibe/device_start_result.py',
+    # Shared storage, startup cutover/migration call chain, private-fs, release-flag, and paths.
+    'storage/migrations.py',
+    'storage/compatibility.py',
+    'storage/db.py',
+    'storage/registry_binding.py',
+    'storage/mobile_store.py',
+    'storage/mobile_store_file.py',
+    'storage/mobile_read_proof.py',
+    'storage/device_migration_target.py',
+    'storage/device_move_space.py',
+    'storage/device_private_namespace.py',
+    'storage/device_cutover_predecessor.py',
+    'storage/device_evidence_domains.py',
+    'storage/device_evidence_slice.py',
+    'storage/device_legacy_attach.py',
+    'storage/device_legacy_notice.py',
+    'core/private_fs.py',
+    'core/device_channel_release.py',
+    'config/paths.py',
+    # Scripts executing real service startup and predecessor migration contracts.
+    'scripts/migration_release_guard.py',
+    'scripts/sqlite_predecessor_contract.py',
+})
+
+
+def matches_windows_service_start(path: str) -> bool:
+    """Match named startup/restart/lock/handoff/shared files and Alembic revisions."""
+    if not well_formed(path):
+        return False
+    return path in WINDOWS_SERVICE_START_PATHS or path.startswith('storage/alembic/versions/')
 
 
 def is_sensitive_request_marker(path: str) -> bool:
@@ -103,6 +151,16 @@ def selected(scope: Scope) -> tuple[set[str], set[str]]:
     # This is additive even when a PR also requests the standard sensitive portfolio.
     if 'config/v2_config.py' in paths or 'tests/test_config_snapshots.py' in paths:
         groups = groups | {'windows-config'}
+        jobs = jobs | {'windows-model-hub'}
+    if not set(paths).isdisjoint({
+        'storage/device_verified_image.py', 'storage/device_cutover.py', 'storage/device_cutover_admission.py',
+        'storage/device_empty_move.py', 'vibe/device_cutover_handoff.py', 'vibe/device_cutover_processes.py',
+        'tests/e2e/test_model_hub_service_acceptance.py',
+    }):
+        groups = groups | {'windows-device-start'}
+        jobs = jobs | {'windows-model-hub'}
+    if any(matches_windows_service_start(p) for p in paths):
+        groups = groups | {'windows-service-start'}
         jobs = jobs | {'windows-model-hub'}
     # File semantics and configured ACP process identity both need native Windows proof.
     if any(p in WINDOWS_AGENT_PATHS for p in paths):

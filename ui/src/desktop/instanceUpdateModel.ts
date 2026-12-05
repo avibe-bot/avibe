@@ -5,7 +5,7 @@
 // about its own request.
 // ui/design: update/instance-and-app
 import { modelFromDesktopRelay, modelFromRuntime, type UpdatePanelModel } from '../components/update/updatePanelModel';
-import { installRunning, normalizeVersion, RECONNECT_LIMIT_MS } from '../components/update/versions';
+import { activeSelfUpdateBlock, installRunning, normalizeVersion, RECONNECT_LIMIT_MS } from '../components/update/versions';
 import type { InstanceUpdateState } from './bridge';
 
 export type InstanceSection = {
@@ -70,6 +70,7 @@ export function instanceSection(update: InstanceUpdateState, now: number): Insta
 
   const can = update.can_manage;
   const takes = (action: 'prereleases' | 'auto_update' | 'install' | 'check') => !managed || (snapshot.host_actions?.includes(action) ?? false);
+  const blocked = Boolean(activeSelfUpdateBlock(snapshot));
   const model = managed
     // An account that cannot manage the host is shown no switches, as on a standalone Runtime.
     ? modelFromDesktopRelay(can ? snapshot : { ...snapshot, prereleases: null, auto_update: null }, {
@@ -103,8 +104,8 @@ export function instanceSection(update: InstanceUpdateState, now: number): Insta
   return {
     model,
     target: offered,
-    canUpdate: free && takes('install') && offered !== null,
-    canSet: { prereleases: free && takes('prereleases'), autoUpdate: free && takes('auto_update') },
+    canUpdate: free && takes('install') && !blocked && offered !== null,
+    canSet: { prereleases: free && takes('prereleases'), autoUpdate: free && takes('auto_update') && !blocked },
     canCheck: update.status === 'ready' && free && takes('check'),
     busy,
   };

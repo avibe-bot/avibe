@@ -12,8 +12,7 @@ import json
 import sqlite3
 
 import pytest
-from tests.migration_helpers import downgrade_legacy_schema
-from alembic.script import ScriptDirectory
+from tests.migration_helpers import downgrade_legacy_schema, latest_migration_revision
 from sqlalchemy import event, select
 
 from config import paths
@@ -28,7 +27,7 @@ NOW = "2026-10-20T00:00:00.000000Z"
 SESSION = "ses_last_reply"
 TURN = "trn_last_reply"
 PREVIOUS_REVISION = "20261018_0070"
-HEAD = ScriptDirectory.from_config(migrations.alembic_config()).get_current_head()
+ADMITTED_STAMP = latest_migration_revision()
 
 
 def _seed(conn) -> dict:
@@ -221,7 +220,7 @@ async def test_a_released_database_upgrades_and_its_running_turn_ends_without_a_
         dispose_cached_sqlite_engines()
 
     with sqlite3.connect(path) as conn:
-        assert conn.execute("select version_num from alembic_version").fetchone() == (HEAD,)
+        assert conn.execute("select version_num from alembic_version").fetchone() == (ADMITTED_STAMP,)
     downgrade_legacy_schema(migrations.alembic_config(path), PREVIOUS_REVISION)
     with sqlite3.connect(path) as conn:
         tables = {row[0] for row in conn.execute("select name from sqlite_master where type = 'table'")}

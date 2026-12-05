@@ -165,7 +165,9 @@ def _observed_path(path: Path, born: float) -> Path:
             resolved = candidate
             continue
         links += 1
-        if links > 40 or not _predates_birth(info, born):
+        # readlink follows a path, not a pinned handle. Windows lstat's creation
+        # clock cannot prove the reparse point was unchanged since launch.
+        if links > 40 or os.name == 'nt' or not _predates_birth(info, born):
             raise CoverageUnknown
         target = candidate.readlink()
         after = candidate.lstat()
@@ -181,6 +183,9 @@ def _observed_path(path: Path, born: float) -> Path:
 
 def _home_creation_time(directory: Path, info: os.stat_result) -> float | None:
     """Creation time of this physical directory only, never evidence of path/link stability."""
+    if os.name == 'nt':
+        # Here (and only here) the question is the directory's creation time.
+        return getattr(info, 'st_birthtime', info.st_ctime)
     if sys.platform == 'darwin':
         return getattr(info, 'st_birthtime', None)
     if not sys.platform.startswith('linux'):
@@ -366,7 +371,19 @@ def _entry_file(proc, path):
     info = file.stat()
     if not stat.S_ISREG(info.st_mode):
         raise CoverageUnknown
-    if not _predates_birth(info, born):
+    if os.name == 'nt':
+        from core.agent_core.tools.windows_files import change_time_ns, open_attributes
+        fd = open_attributes(str(file))
+        try:
+            if not os.path.samestat(info, os.fstat(fd)):
+                raise CoverageUnknown
+            changed = change_time_ns(fd) / 1_000_000_000
+        finally:
+            os.close(fd)
+        predates = math.isfinite(born) and 0 < changed < born - _PATH_BIRTH_MARGIN
+    else:
+        predates = _predates_birth(info, born)
+    if not predates:
         raise _RecentFile(file)
     return file
 
@@ -430,7 +447,16 @@ def _import_role(proc, argv, switches, leaf, role, image):
     python = Path(argv[0])
     if image is not None and python.is_absolute() and 'S' not in switches:
         prefix = _target_path(proc, str(python.parent.parent))
-        if (prefix/'pyvenv.cfg').is_file() and _target_path(proc, str(python)).samefile(image[0]):
+        interpreter = _target_path(proc, str(python))
+        cfg = prefix/'pyvenv.cfg'
+        same_environment = cfg.is_file() and interpreter.samefile(image[0])
+        if (not same_environment and cfg.is_file() and os.name == 'nt'
+                and python.parent.name.casefold() == 'scripts'
+                and python.name.casefold() in {'python.exe', 'pythonw.exe'} and interpreter.is_file()):
+            # A Windows redirector is a separate file. Only its configured base
+            # image (not any Python with the same basename) can supply this root.
+            same_environment = runtime._windows_venv_base(interpreter).samefile(image[0])
+        if same_environment:
             sites = [prefix/'Lib/site-packages'] if os.name == 'nt' else list(prefix.glob('lib/python*/site-packages'))
             if len(sites) == 1:
                 # Already in the process's filesystem context.

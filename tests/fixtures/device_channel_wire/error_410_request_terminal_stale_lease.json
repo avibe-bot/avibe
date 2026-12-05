@@ -2,9 +2,9 @@
   "request": {
     "body": {
       "generation": 1,
-      "id": "dreq_3ae2cca32ccde5f768daaa76131aee77",
-      "item_id": "dreq_3ae2cca32ccde5f768daaa76131aee77",
-      "lease_token": "RR1Ua-9WCY6CXoVilliUUp5nYOXUeaxtMwKukJcdDgE",
+      "id": "dreq_dbb679736d9d88448bdab150c90bf018",
+      "item_id": "dreq_dbb679736d9d88448bdab150c90bf018",
+      "lease_token": "gKvYMGeME_mIYfQ4TuK4RDavzKe5kgEyIXOXOXrwung",
       "operation": "alarm.create",
       "receipt": {
         "authorization": "authorized",
@@ -12,8 +12,8 @@
         "error": null,
         "fireAt": "2026-11-30T15:00:00.000Z",
         "kind": "alarm",
-        "operationId": "dreq_3ae2cca32ccde5f768daaa76131aee77",
-        "requestId": "dreq_3ae2cca32ccde5f768daaa76131aee77",
+        "operationId": "dreq_dbb679736d9d88448bdab150c90bf018",
+        "requestId": "dreq_dbb679736d9d88448bdab150c90bf018",
         "state": "scheduled",
         "systemIdentifier": "stale-os-id",
         "timeZone": "America/Los_Angeles"
@@ -24,6 +24,7 @@
   },
   "response": {
     "code": "request_terminal",
+    "device_channel": 1,
     "ok": false
   },
   "status": 410

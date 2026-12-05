@@ -17,6 +17,7 @@ from vibe import api, cli, device_cutover_handoff, device_update_hold, runtime, 
 def _enable_switch(monkeypatch: pytest.MonkeyPatch, status: dict | None, *, cut_state: str = "pre_cut", token: str | None = "1700000000.0") -> None:
     monkeypatch.setattr(device_channel_release, "SHIPS_V1", True)
     monkeypatch.setattr(device_cutover_handoff, "local_status", lambda: status)
+    monkeypatch.setattr(device_cutover_handoff, "_has_device_data", lambda: True)
     monkeypatch.setattr(device_cutover_handoff, "cut_state", lambda **_kw: cut_state)
     monkeypatch.setattr(runtime, "process_start_token", lambda _pid: token)
 
@@ -114,6 +115,7 @@ def test_update_hold_names_process_only_when_verified_and_readable(monkeypatch: 
 def test_update_hold_preserved_when_cut_state_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(device_channel_release, "SHIPS_V1", True)
     monkeypatch.setattr(device_cutover_handoff, "local_status", lambda: {"reason": "registry_phase_unknown"})
+    monkeypatch.setattr(device_cutover_handoff, "_has_device_data", lambda: True)
     monkeypatch.setattr(
         device_cutover_handoff,
         "cut_state",
@@ -125,7 +127,8 @@ def test_update_hold_preserved_when_cut_state_raises(monkeypatch: pytest.MonkeyP
 def test_update_hold_async_fails_closed_on_timeout_or_exception_when_switch_on(monkeypatch: pytest.MonkeyPatch) -> None:
     import time
 
-    # Switch on + timeout -> fail closed without naming a process
+    monkeypatch.setattr(device_cutover_handoff, "_has_device_data", lambda: True)
+    # Switch on + timeout on a populated home -> fail closed without naming a process
     monkeypatch.setattr(device_channel_release, "SHIPS_V1", True)
     monkeypatch.setattr(device_update_hold, "update_hold", lambda: time.sleep(0.2))
     assert asyncio.run(device_update_hold.update_hold_async(timeout=0.02)) == {"reason": "waiting_for_admission"}
@@ -254,6 +257,25 @@ def test_do_upgrade_declines_without_planning_or_state(monkeypatch: pytest.Monke
     assert res["upgrade_result"]["state"] == "update_held_by_cutover"
     assert res["upgrade_result"]["pid"] == 4242
     assert res["upgrade_result"]["label"] == "python main.py"
+
+
+@pytest.mark.parametrize('switched', [False, True], ids=['released', 'switched-no-responder'])
+def test_version_without_a_serving_device_generation(monkeypatch, switched):
+    # A UI can accept a request without any paired, staged controller behind it.
+    # Preserve the ordinary version fields; an absent key means legacy to the phone.
+    ordinary = {'current': 'fixture', 'latest': 'fixture', 'has_update': False}
+    monkeypatch.setattr(api, 'get_version_info', lambda: ordinary.copy())
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', switched)
+    response = ui_server.app.test_client().get('/api/version', base_url='http://127.0.0.1:5123')
+    assert response.status_code == 200
+    payload = response.get_json()
+    if switched:
+        assert type(payload.get('device_channel')) is int and payload.pop('device_channel') == 0
+        assert 'no-store' in response.headers['Cache-Control']
+        assert int(response.headers['Retry-After']) > 0
+    else:
+        assert 'device_channel' not in payload
+    assert payload == ordinary
 
 
 def test_get_version_info_omits_update_hold_when_clear_and_includes_when_held(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -419,3 +441,13 @@ def test_ui_server_endpoints_idle_desktop_request_and_upgrade(monkeypatch: pytes
     assert upg["ok"] is False
     assert upg["code"] == "update_held_by_cutover"
     assert upg["upgrade_result"]["state"] == "update_held_by_cutover"
+
+    # The same hold cannot supersede a permanent installation refusal.
+    monkeypatch.setattr(upgrade, "windows_pip_self_update_blocked", lambda: True)
+    blocked = client.post(
+        "/api/upgrade", json={"target_version": "3.2.11", "confirm_interrupt": False},
+        headers=headers, base_url=base_url,
+    )
+    assert blocked.status_code == 200
+    assert blocked.get_json() == api.self_update_refusal()
+    assert blocked.get_json()["code"] == "windows_pip_install"

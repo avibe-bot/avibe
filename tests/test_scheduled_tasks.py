@@ -12354,23 +12354,39 @@ def test_hfr_477_consumed_terminal_outcome_belongs_to_the_consuming_run(
 
 
 @pytest.mark.parametrize("initial", ["absent", "empty", "revoked", "paired"])
-def test_mobile_maintenance_follows_pairing_lifecycle(tmp_path: Path, monkeypatch, initial) -> None:
+def test_mobile_maintenance_follows_pairing_lifecycle(tmp_path: Path, monkeypatch, initial, prepare_moved_device) -> None:
     from core import inbox_events
-    from storage.mobile_store import MobileStore
-    from tests.test_mobile_health import pair_device
+    from storage.device_link_read_proof import has_witness
+    from tests.fixtures.device_fresh_paired import started_pair
+    from tests.test_device_health_cleanup import pair_health_install
+    from tests.test_device_health_service import signed_phones
+    from tests.test_remote_access_vibe_cloud import _config
+    from vibe.ui_device_channel_routes import _close
 
     monkeypatch.setattr(inbox_events, "is_controller_process", lambda: True)
-    mobile_dir = paths.get_state_dir() / "mobile"
-    mobile = None if initial == "absent" else MobileStore()
+    config = _config()
+
+    def configure():
+        pair_health_install(config, monkeypatch)
+        return config
+
+    if initial == "absent":
+        home = tmp_path / "no-private-store"
+        monkeypatch.setenv("AVIBE_HOME", str(home))
+        configure()
+        with started_pair(monkeypatch, config, test_root=tmp_path) as moved:
+            assert moved.existing_store() is None
+    else:
+        moved = prepare_moved_device("empty-file", configure=configure)
+    phones = signed_phones(config)
     if initial in {"paired", "revoked"}:
-        _, setup = pair_device(mobile)
-        mobile.cancel_request(setup["id"])  # Finish setup before connecting the second phone.
+        original, _ = phones.add("original")
         if initial == "revoked":
-            mobile.revoke()
+            _close(original.token, None)
     store = ScheduledTaskStore(tmp_path / "scheduled_tasks.json")
     service = ScheduledTaskService(controller=SimpleNamespace(platform_settings_managers={}), store=store)
     service.scheduler = _StubScheduler()
-    job_id = "mobile-health-maintenance"
+    job_id = "device-link-owner-check"
 
     async def exercise():
         service.start()
@@ -12378,23 +12394,30 @@ def test_mobile_maintenance_follows_pairing_lifecycle(tmp_path: Path, monkeypatc
             await service._mobile_probe
             assert (service.scheduler.get_job(job_id) is not None) == (initial == "paired")
             assert service.scheduler.get_job("mobile-health-callback-recovery") is None
+            assert service.scheduler.get_job("mobile-health-maintenance") is None
             if initial == "absent":
-                assert not mobile_dir.exists()
-            devices = mobile or MobileStore()
-            first, _ = await asyncio.to_thread(
-                pair_device, devices, installation="other", legacy_initial=initial == "paired")
+                assert moved.existing_store() is None
+            first, _ = await asyncio.to_thread(phones.add, "other")
+            assert await asyncio.to_thread(has_witness)
+            await service._mobile_probe
+            if initial != "paired":
+                assert service.scheduler.get_job(job_id) is None
+            # Allow the next supervisor period without sleeping through the throttle.
+            service._mobile_probe_after = 0
+            service._request_mobile_probe(periodic=True)
             await service._mobile_probe
             job = service.scheduler.get_job(job_id)
             assert job is not None and job.options["seconds"] == 60
             service.reconcile_jobs()
             assert service.scheduler.get_job(job_id) is job
             if initial == "paired":
-                await asyncio.to_thread(devices.revoke, device_id=first["device_id"])
+                await asyncio.to_thread(_close, first.token, None)
                 await service._mobile_probe
                 assert service.scheduler.get_job(job_id) is job
-            await asyncio.to_thread(devices.revoke)
+            await asyncio.to_thread(_close, original.token if initial == "paired" else first.token, None)
             await service._mobile_probe
             assert service.scheduler.get_job(job_id) is None
+            assert service.scheduler.get_job("mobile-health-maintenance") is None
             assert service.scheduler.get_job("mobile-health-callback-recovery") is None
         finally:
             await service.stop()
@@ -12403,115 +12426,177 @@ def test_mobile_maintenance_follows_pairing_lifecycle(tmp_path: Path, monkeypatc
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("scenario", ["offline-expiry", "live-connect", "last-revoke", "lost-pair-hint"])
-async def test_mobile_callback_recovery(tmp_path: Path, monkeypatch, scenario) -> None:
-    from core import inbox_events, scheduled_tasks
-    from storage import mobile_store
-    from tests.test_mobile_health import IDENTITY, pair_device
+@pytest.fixture
+def channel_callbacks(prepare_moved_device, monkeypatch, tmp_path):
+    from functools import partial
+    from core import inbox_events
+    from storage.db import get_cached_sqlite_engine
+    from storage.models import agent_sessions
+    from tests.fixtures.device_serving_origin import serving_paired_origin
+    from tests.test_device_health_cleanup import pair_health_install
+    from tests.test_device_health_service import signed_phones
+    from tests.test_remote_access_vibe_cloud import _config
 
+    config = _config()
+
+    def configure():
+        pair_health_install(config, monkeypatch)
+        return config
+
+    moved = prepare_moved_device("empty-file", configure=configure)
     monkeypatch.setattr(inbox_events, "is_controller_process", lambda: True)
-    callbacks = []
-    monkeypatch.setattr(scheduled_tasks, "enqueue_session_callback", lambda _, **kw: callbacks.append(kw))
-    devices = mobile_store.MobileStore()
-    service = ScheduledTaskService(controller=SimpleNamespace(platform_settings_managers={}),
-                                   store=ScheduledTaskStore(tmp_path / "tasks.json"))
-    service.scheduler = _StubScheduler()
-    if scenario == "last-revoke":
-        pair_device(devices)
-        devices.create_request("health.refresh", IDENTITY, callback_session="session")
-    if scenario == "offline-expiry":
-        devices.create_request("health.connect", IDENTITY, callback_session="session")
+    sid = "scheduler-origin"
+    monkeypatch.setenv("AVIBE_SESSION_ID", sid)
+    with get_cached_sqlite_engine().begin() as db:
+        stamp = datetime.now(timezone.utc).isoformat()
+        db.execute(agent_sessions.insert().values(id=sid, agent_backend="fixture", agent_variant="default",
+                   session_anchor=sid, native_session_id=sid, status="active", metadata_json="{}",
+                   created_at=stamp, updated_at=stamp))
+    phones = signed_phones(config)
+    phone, _ = phones.add("callback-phone")
+    with serving_paired_origin(monkeypatch, config) as (_, controller):
+        controller.runtime_work_supervisor = None
+        controller.platform_settings_managers = {}
+        service = ScheduledTaskService(controller, store=ScheduledTaskStore(tmp_path / "tasks.json"))
+        monkeypatch.setattr(service.scheduler, "start", partial(service.scheduler.start, paused=True))
+        yield service, moved.mobile_store(), phones, phone
+
+
+def _channel_runs(rid):
+    from storage.db import get_cached_sqlite_engine
+    from storage.models import agent_runs
+    with get_cached_sqlite_engine().connect() as db:
+        return db.execute(agent_runs.select().where(agent_runs.c.source_actor == "device:" + rid)).mappings().all()
+
+
+def _refresh_request(ctx, phone):
+    from dataclasses import replace
+    from core.handlers import device_schedule, devices
+    from tests.test_device_native_health_delivery import result
+
+    # Set up consent without owing a callback for the setup itself.
+    setup = devices.create_request(replace(ctx, session_id=None), "health.connect", {}, device=phone.device)["request"]
+    claim = phone.claim(setup["id"])
+    metrics = ["steps", "sleep"]
+    grant = phone.consume(claim, metrics, phone.approve(claim, metrics))
+    phone.upload(grant, 1, metrics)
+    success = {"outcome": "succeeded", "result": {"metrics": dict.fromkeys(metrics, "empty")}}
+    assert device_schedule.result(phone.token, result(claim, success), open_source=ctx.open_source)["state"] == "done"
+    rid = devices.create_request(ctx, "health.refresh", {})["request"]["id"]
+    return rid, grant, metrics, success
+
+
+@pytest.mark.parametrize("scenario", ["offline-expiry", "live-connect", "last-revoke", "other-linked"])
+async def test_mobile_callback_recovery(channel_callbacks, scenario) -> None:
+    from core.handlers import devices
+    from vibe.ui_device_channel_routes import _close
+
+    service, store, phones, phone = channel_callbacks
+    ctx = phones.ctx
+    revoked = scenario in {"last-revoke", "other-linked"}
+
+    def enqueue(target):
+        return devices.create_request(ctx, "health.connect", {}, device=target.device)["request"]["id"]
+
+    if revoked:
+        rid, _, _, _ = await asyncio.to_thread(_refresh_request, ctx, phone)
+        if scenario == "other-linked":
+            other, _ = await asyncio.to_thread(phones.add, "still-linked")
+            sibling = await asyncio.to_thread(enqueue, other)
+    elif scenario == "offline-expiry":
+        rid = await asyncio.to_thread(enqueue, phone)
     service.start()
     try:
         await service._mobile_probe
         if scenario == "live-connect":
-            await asyncio.to_thread(devices.create_request, "health.connect", IDENTITY, callback_session="session")
-        elif scenario == "last-revoke":
-            await asyncio.to_thread(devices.revoke)
-        elif scenario == "lost-pair-hint":
-            monkeypatch.setattr(mobile_store, "publish_mobile_schedule_changed", lambda: None)
-            pair_device(devices)
-            service._mobile_probe_after = 0  # next existing scheduler reconciliation
-            service._request_mobile_probe(periodic=True)
+            rid = await asyncio.to_thread(enqueue, phone)
             await service._mobile_probe
-            assert service.scheduler.get_job("mobile-health-maintenance") is not None
-            return
-        await service._mobile_probe
+        with store.transaction(read_only=True) as db:
+            deadline, stable = db.execute("SELECT deadline,callback_run FROM channel_requests WHERE id=?", (rid,)).fetchone()
+        assert not _channel_runs(rid)
         assert service.scheduler.get_job("mobile-health-maintenance") is None
-        if scenario == "last-revoke":
-            # The revoke commit announces the cancellation, so it is delivered at once (#3989).
-            assert [json.loads(c["message"])["state"] for c in callbacks] == ["canceled"]
-            assert service.scheduler.get_job("mobile-health-callback-recovery") is None
-            return
-        job = service.scheduler.get_job("mobile-health-callback-recovery")
-        assert job.options["seconds"] == 60 and job.options["next_run_time"] is not None
-        with devices.transaction() as conn:
-            conn.execute("UPDATE requests SET expires_at='2000-01-01'")
-        await job.func(*job.args)
+        assert service.scheduler.get_job("mobile-health-callback-recovery") is None
+        job = service.scheduler.get_job("device-channel-deadline")
+        assert job.trigger.run_date.timestamp() == pytest.approx(deadline, rel=0, abs=1e-5)
+        if revoked:
+            if scenario == "other-linked":
+                with store.transaction() as db:
+                    db.execute("UPDATE channel_requests SET deadline=0 WHERE id=?", (sibling,))
+            await asyncio.to_thread(_close, phone.token, None)
+        else:
+            await job.func()  # An early wake must not spend a live request.
+            await service._mobile_probe
+            assert not _channel_runs(rid)
+            with store.transaction() as db:
+                db.execute("UPDATE channel_requests SET deadline=0 WHERE id=?", (rid,))
+            await job.func()
         await service._mobile_probe
-        assert [json.loads(c["message"])["state"] for c in callbacks] == ["expired"]
-        assert service.scheduler.get_job(job.id) is None
-        assert service.scheduler.get_job("mobile-health-maintenance") is None
+        expected = "canceled" if revoked else "expired"
+        with store.transaction(read_only=True) as db:
+            state, continuation = db.execute("SELECT state,continuation FROM channel_requests WHERE id=?", (rid,)).fetchone()
+        assert state == expected
+        if revoked:
+            assert continuation == "consumed" and not _channel_runs(rid)
+            if scenario == "last-revoke":
+                assert service.scheduler.get_job("device-link-owner-check") is None
+            if scenario == "other-linked":
+                callback, = _channel_runs(sibling)
+                assert (callback["session_id"], json.loads(callback["prompt"])["state"]) == (ctx.session_id, "expired")
+        else:
+            assert continuation == "sent"
+            callback, = _channel_runs(rid)
+            assert (callback["id"], callback["session_id"], json.loads(callback["prompt"])["state"]) == (stable, ctx.session_id, expected)
+        await job.func()  # Duplicate/dequeued wake, not a second callback.
+        await service._mobile_probe
+        assert [run["id"] for run in _channel_runs(rid)] == ([] if revoked else [stable])
+        await service._reconcile_device_channel()
+        assert [run["id"] for run in _channel_runs(rid)] == ([] if revoked else [stable])
     finally:
         await service.stop()
 
 
-@pytest.mark.parametrize("event", ["device-result", "cancel", "released-waiter", "restart"])
-async def test_mobile_callbacks_follow_commits_not_a_timer(tmp_path: Path, monkeypatch, event) -> None:
-    """#3989: a paired instance delivers on the commit that owes a continuation; the sweep is low frequency."""
-    from core import inbox_events, scheduled_tasks
-    from storage import mobile_store
-    from tests.test_mobile_health import IDENTITY, device_for, pair_device, upload_payload
+@pytest.mark.parametrize("event", ["device-result", "cancel", "restart"])
+async def test_mobile_callbacks_follow_commits_not_a_timer(channel_callbacks, event) -> None:
+    from dataclasses import replace
+    from core.handlers import devices, device_schedule
+    from tests.test_device_native_health_delivery import result
 
-    monkeypatch.setattr(inbox_events, "is_controller_process", lambda: True)
-    callbacks = []
-    monkeypatch.setattr(scheduled_tasks, "enqueue_session_callback", lambda _, **kw: callbacks.append(kw))
-    devices = mobile_store.MobileStore()
-    paired, _ = pair_device(devices)
-    device = device_for(devices, paired)
-    request, _ = devices.create_request("health.refresh", IDENTITY, callback_session="session")
-    claim = devices.claim(device["id"], maximum=1, request_id=request["id"])["requests"][0]
-    devices.upload(device, upload_payload())
+    service, store, phones, phone = channel_callbacks
+    ctx = phones.ctx
+    rid, grant, metrics, success = await asyncio.to_thread(_refresh_request, ctx, phone)
+    claim = await asyncio.to_thread(phone.claim, rid)
+    await asyncio.to_thread(phone.upload, grant, 2, metrics)
 
     def post_result():
-        devices.result(device, request["id"], {
-            "claim_token": claim["claim_token"], "outcome": "succeeded",
-            "result": {"metrics": {"steps": "ok", "sleep": "ok"}},
-        })
+        return device_schedule.result(phone.token, result(claim, success), open_source=ctx.open_source)
 
     if event == "restart":
-        # Committed while no controller listened: the hint is lost, the continuation is not.
-        with monkeypatch.context() as offline:
-            offline.setattr(mobile_store, "publish_mobile_schedule_changed", lambda: None)
-            post_result()
-    service = ScheduledTaskService(controller=SimpleNamespace(platform_settings_managers={}),
-                                   store=ScheduledTaskStore(tmp_path / "tasks.json"))
-    service.scheduler = _StubScheduler()
+        assert (await asyncio.to_thread(post_result))["state"] == "done"
+        # A scheduler with no staged listener generation cannot spend even a terminal debt.
+        unready = ScheduledTaskService(SimpleNamespace(platform_settings_managers={}), store=service.store)
+        await unready._reconcile_device_channel()
+    assert not _channel_runs(rid)
+    with store.transaction(read_only=True) as db:
+        stable, = db.execute("SELECT callback_run FROM channel_requests WHERE id=?", (rid,)).fetchone()
     service.start()
     try:
         await service._mobile_probe
-        job = service.scheduler.get_job("mobile-health-maintenance")
-        assert job is not None and job.options["seconds"] == 60
         if event != "restart":
-            assert callbacks == []
+            assert not _channel_runs(rid)
             if event == "device-result":
-                await asyncio.to_thread(post_result)
-            elif event == "cancel":
-                await asyncio.to_thread(devices.cancel_request, request["id"])
+                assert (await asyncio.to_thread(post_result))["state"] == "done"
             else:
-                waiter = "b" * 32
-                assert await asyncio.to_thread(devices.arm_wait, request["id"], waiter, 20)
-                await asyncio.to_thread(post_result)
-                await service._mobile_probe
-                assert callbacks == []  # a live synchronous waiter owns the continuation
-                await asyncio.to_thread(devices.finish_wait, request["id"], waiter, consumed=False)
+                # Withdrawing outside the origin Session still owes it a callback.
+                canceled = await asyncio.to_thread(devices.cancel_request, replace(ctx, session_id=None), rid)
+                assert canceled["request"]["state"] == "canceled"
             await service._mobile_probe
-        # Delivered without running the interval job.
-        assert [json.loads(c["message"])["state"] for c in callbacks] == [
-            "canceled" if event == "cancel" else "succeeded"
-        ]
-        await service._mobile_probe
-        assert len(callbacks) == 1  # claimed and sent once
+        expected = "canceled" if event == "cancel" else "done"
+        callback, = _channel_runs(rid)
+        assert (callback["id"], callback["session_id"], json.loads(callback["prompt"])["state"]) == (stable, ctx.session_id, expected)
+        assert service.scheduler.get_job("mobile-health-maintenance") is None
+        assert service.scheduler.get_job("mobile-health-callback-recovery") is None
+        await service._reconcile_device_channel()
+        assert [run["id"] for run in _channel_runs(rid)] == [stable]
     finally:
         await service.stop()
 

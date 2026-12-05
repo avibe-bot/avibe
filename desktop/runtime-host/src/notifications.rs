@@ -1,10 +1,11 @@
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::DateTime;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, RwLock, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -13,8 +14,10 @@ use url::Url;
 use crate::LoopbackOrigin;
 
 mod answers;
+mod log;
 mod registry;
 use answers::{AnswerPosts, Turn};
+pub use log::{NotificationDecisionLog, NOTIFICATION_DECISION_LOG_NAME};
 pub use registry::{NotificationReceipt, NotificationRegistry, NotificationSnapshot};
 
 #[derive(Clone, Debug)]
@@ -159,6 +162,91 @@ pub enum NotificationIntent {
     RunCanceled,
 }
 
+impl NotificationIntent {
+    fn title_category(self) -> NotificationTitleCategory {
+        match self {
+            Self::ApprovalRequested => NotificationTitleCategory::ApprovalRequested,
+            Self::AnswerRequested => NotificationTitleCategory::AnswerRequested,
+            Self::RunSucceeded => NotificationTitleCategory::RunSucceeded,
+            Self::RunFailed => NotificationTitleCategory::RunFailed,
+            Self::RunCanceled => NotificationTitleCategory::RunCanceled,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationDecision {
+    Delivered,
+    Suppressed,
+    Coalesced,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationTitleCategory {
+    ApprovalRequested,
+    AnswerRequested,
+    RunSucceeded,
+    RunFailed,
+    RunCanceled,
+    ShellNotice,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NotificationSource {
+    pub kind: String,
+    pub id: String,
+}
+
+impl NotificationSource {
+    fn new(kind: &str, id: &str) -> Self {
+        const MAX_ID_CHARS: usize = 128;
+        let mut bounded = id
+            .chars()
+            .filter(|character| !character.is_control() && !is_invisible_format(*character))
+            .take(MAX_ID_CHARS)
+            .collect::<String>();
+        if bounded.is_empty() {
+            bounded = "unknown".to_owned();
+        }
+        Self {
+            kind: kind.to_owned(),
+            id: bounded,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct NotificationObservation {
+    pub source: NotificationSource,
+    pub title_category: NotificationTitleCategory,
+    decided: AtomicBool,
+}
+
+impl NotificationObservation {
+    pub fn new(source: NotificationSource, title_category: NotificationTitleCategory) -> Arc<Self> {
+        Arc::new(Self {
+            source,
+            title_category,
+            decided: AtomicBool::new(false),
+        })
+    }
+
+    pub fn shell_notice() -> Arc<Self> {
+        Self::new(
+            NotificationSource::new("shell", "desktop"),
+            NotificationTitleCategory::ShellNotice,
+        )
+    }
+
+    pub fn claim_decision(&self) -> bool {
+        self.decided
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct NotificationGate {
     pub enabled: bool,
@@ -220,6 +308,14 @@ pub trait NotificationSink: Send + Sync {
     }
 
     fn registry(&self) -> &Mutex<NotificationRegistry>;
+    fn record_decision(
+        &self,
+        observation: &Arc<NotificationObservation>,
+        _decision: NotificationDecision,
+        _reason: &'static str,
+    ) {
+        observation.claim_decision();
+    }
     fn gate(&self) -> NotificationGate;
     /// Capture before asynchronous detail/badge reads. The sink rechecks this
     /// receipt at the final output boundary, including queued main-thread work.
@@ -252,6 +348,13 @@ pub trait NotificationSink: Send + Sync {
         receipt: Arc<NotificationReceipt>,
     ) {
         let _ = (request, source, presentation_generation);
+        if let Some(observation) = receipt.observation() {
+            self.record_decision(
+                observation,
+                NotificationDecision::Suppressed,
+                "answer_actions_unavailable",
+            );
+        }
         self.registry()
             .lock()
             .expect("notification registry lock")
@@ -430,6 +533,7 @@ impl RunDetail {
 struct RunEvent {
     run_id: String,
     session_id: Option<String>,
+    definition_id: Option<String>,
     status: String,
     run_type: Option<String>,
     command_cron: Option<String>,
@@ -549,8 +653,12 @@ fn preview(text: Option<&str>) -> Option<String> {
 enum Candidate {
     Approval {
         request_id: String,
+        observation: Arc<NotificationObservation>,
     },
-    Question(AnswerRequest),
+    Question {
+        request: AnswerRequest,
+        observation: Arc<NotificationObservation>,
+    },
     Run {
         run_id: String,
         session_id: Option<String>,
@@ -559,11 +667,21 @@ enum Candidate {
         /// Already background work by type or by the event's own stamps; the
         /// detail read only supplies the source label.
         background: bool,
+        observation: Arc<NotificationObservation>,
+    },
+}
+
+enum Consideration {
+    Candidate(Candidate),
+    Decision {
+        observation: Arc<NotificationObservation>,
+        decision: NotificationDecision,
+        reason: &'static str,
     },
 }
 
 impl NotificationFilter {
-    fn consider(&mut self, frame: SseFrame, now: Instant) -> Option<Candidate> {
+    fn consider(&mut self, frame: SseFrame, now: Instant) -> Option<Consideration> {
         if !matches!(frame.event.as_str(), "vaults.updated" | "runs.updated" | "message.new") {
             return None;
         }
@@ -574,10 +692,22 @@ impl NotificationFilter {
         if frame.event == "message.new" {
             let message: MessageEvent = serde_json::from_value(envelope.data).ok()?;
             let question = message.question()?;
-            return self
-                .questions
-                .insert(&question.message_id, now)
-                .then_some(Candidate::Question(question));
+            let observation = NotificationObservation::new(
+                NotificationSource::new("session", &question.session_id),
+                NotificationTitleCategory::AnswerRequested,
+            );
+            return Some(if self.questions.insert(&question.message_id, now) {
+                Consideration::Candidate(Candidate::Question {
+                    request: question,
+                    observation,
+                })
+            } else {
+                Consideration::Decision {
+                    observation,
+                    decision: NotificationDecision::Coalesced,
+                    reason: "duplicate_event",
+                }
+            });
         }
         if frame.event == "vaults.updated" {
             let approval: Approval = serde_json::from_value(envelope.data).ok()?;
@@ -588,12 +718,22 @@ impl NotificationFilter {
                 self.approvals.remove(&approval.request_id);
                 return None;
             }
-            return self
-                .approvals
-                .insert(&approval.request_id, now)
-                .then_some(Candidate::Approval {
+            let observation = NotificationObservation::new(
+                NotificationSource::new("approval", &approval.request_id),
+                NotificationTitleCategory::ApprovalRequested,
+            );
+            return Some(if self.approvals.insert(&approval.request_id, now) {
+                Consideration::Candidate(Candidate::Approval {
                     request_id: approval.request_id,
-                });
+                    observation,
+                })
+            } else {
+                Consideration::Decision {
+                    observation,
+                    decision: NotificationDecision::Coalesced,
+                    reason: "duplicate_event",
+                }
+            });
         }
         let run: RunEvent = serde_json::from_value(envelope.data).ok()?;
         if run.run_id.is_empty() {
@@ -605,22 +745,73 @@ impl NotificationFilter {
             "canceled" => NotificationIntent::RunCanceled,
             _ => return None,
         };
+        let (source_kind, source_id) = run
+            .definition_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .map(|id| ("task", id))
+            .or_else(|| {
+                run.session_id
+                    .as_deref()
+                    .filter(|id| !id.trim().is_empty())
+                    .map(|id| ("session", id))
+            })
+            .unwrap_or(("run", &run.run_id));
+        let observation =
+            NotificationObservation::new(NotificationSource::new(source_kind, source_id), intent.title_category());
         // Before either detail lookup or overload delivery: both paths must
         // preserve failures and one-shots while excluding routine successes.
         if quiet_command_success(intent, run.run_type.as_deref(), run.command_cron.as_deref()) {
-            return None;
+            return Some(Consideration::Decision {
+                observation,
+                decision: NotificationDecision::Suppressed,
+                reason: "recurring_command_success",
+            });
         }
         if !self.runs.insert(&run.run_id, now) {
-            return None;
+            return Some(Consideration::Decision {
+                observation,
+                decision: NotificationDecision::Coalesced,
+                reason: "duplicate_event",
+            });
         }
         let background = matches!(run.run_type.as_deref(), Some("scheduled" | "watch")) || run.stamps.is_long_running();
-        (background || run.stamps.missing()).then_some(Candidate::Run {
-            run_id: run.run_id,
-            session_id: run.session_id,
-            stamps: run.stamps,
-            intent,
-            background,
+        Some(if background || run.stamps.missing() {
+            Consideration::Candidate(Candidate::Run {
+                run_id: run.run_id,
+                session_id: run.session_id,
+                stamps: run.stamps,
+                intent,
+                background,
+                observation,
+            })
+        } else {
+            Consideration::Decision {
+                observation,
+                decision: NotificationDecision::Suppressed,
+                reason: "not_background",
+            }
         })
+    }
+}
+
+fn decide_observation(
+    sink: &dyn NotificationSink,
+    observation: &Arc<NotificationObservation>,
+    decision: NotificationDecision,
+    reason: &'static str,
+) {
+    sink.record_decision(observation, decision, reason);
+}
+
+fn decide_receipt(
+    sink: &dyn NotificationSink,
+    receipt: &Arc<NotificationReceipt>,
+    decision: NotificationDecision,
+    reason: &'static str,
+) {
+    if let Some(observation) = receipt.observation() {
+        decide_observation(sink, observation, decision, reason);
     }
 }
 
@@ -885,25 +1076,60 @@ pub async fn run_notifications(
                     }
                     let at_receipt = *preferences.read().await;
                     let presentation_generation = sink.presentation_generation();
-                    let allowed_at_receipt = sink.gate().allows() && at_receipt.enabled;
                     if frame.event == "desktop.update.requested" {
                         sink.desktop_update_requested();
                         continue;
                     }
-                    let candidate = filter
+                    let consideration = filter
                         .lock()
                         .ok()
-                        .and_then(|mut filter| filter.consider(frame, Instant::now()))
-                        .filter(|_| allowed_at_receipt);
+                        .and_then(|mut filter| filter.consider(frame, Instant::now()));
+                    let candidate = match consideration {
+                        Some(Consideration::Decision {
+                            observation,
+                            decision,
+                            reason,
+                        }) => {
+                            decide_observation(&*sink, &observation, decision, reason);
+                            continue;
+                        }
+                        Some(Consideration::Candidate(candidate)) => candidate,
+                        None => continue,
+                    };
+                    let observation = match &candidate {
+                        Candidate::Approval { observation, .. }
+                        | Candidate::Question { observation, .. }
+                        | Candidate::Run { observation, .. } => observation,
+                    };
+                    if !at_receipt.enabled {
+                        decide_observation(
+                            &*sink,
+                            observation,
+                            NotificationDecision::Suppressed,
+                            "account_notifications_disabled",
+                        );
+                        continue;
+                    }
+                    if !sink.gate().allows() {
+                        decide_observation(
+                            &*sink,
+                            observation,
+                            NotificationDecision::Suppressed,
+                            "desktop_gate_closed",
+                        );
+                        continue;
+                    }
                     match candidate {
-                        None => {}
-                        Some(Candidate::Approval { request_id }) => {
+                        Candidate::Approval {
+                            request_id,
+                            observation,
+                        } => {
                             if sink.gate().allows() {
                                 let receipt = sink
                                     .registry()
                                     .lock()
                                     .expect("notification registry lock")
-                                    .reserve(None);
+                                    .reserve_candidate(None, observation.clone());
                                 if let Some(receipt) = receipt {
                                     receipt.set_opens(format!("avibe://vaults/request/{request_id}"));
                                     sink.deliver(
@@ -912,25 +1138,52 @@ pub async fn run_notifications(
                                         presentation_generation,
                                         receipt,
                                     );
+                                } else {
+                                    decide_observation(
+                                        &*sink,
+                                        &observation,
+                                        NotificationDecision::Suppressed,
+                                        "registry_unavailable",
+                                    );
                                 }
+                            } else {
+                                decide_observation(
+                                    &*sink,
+                                    &observation,
+                                    NotificationDecision::Suppressed,
+                                    "desktop_gate_closed",
+                                );
                             }
                         }
-                        Some(Candidate::Question(request)) => {
+                        Candidate::Question { request, observation } => {
                             if !sink.gate().allows() {
+                                decide_observation(
+                                    &*sink,
+                                    &observation,
+                                    NotificationDecision::Suppressed,
+                                    "desktop_gate_closed",
+                                );
                                 continue;
                             }
                             let Some(receipt) = sink
                                 .registry()
                                 .lock()
                                 .expect("notification registry lock")
-                                .reserve(Some(request.session_id.clone()))
+                                .reserve_candidate(Some(request.session_id.clone()), observation.clone())
                             else {
+                                decide_observation(
+                                    &*sink,
+                                    &observation,
+                                    NotificationDecision::Suppressed,
+                                    "registry_unavailable",
+                                );
                                 continue;
                             };
                             while lookups.try_join_next().is_some() {}
                             if lookups.len() >= MAX_PENDING_LOOKUPS {
                                 // A question's category is only known from its
                                 // read; overloaded, it fails closed.
+                                decide_receipt(&*sink, &receipt, NotificationDecision::Suppressed, "detail_queue_full");
                                 sink.registry()
                                     .lock()
                                     .expect("notification registry lock")
@@ -959,19 +1212,26 @@ pub async fn run_notifications(
                                 notify_question(transport, sink, request, preferences).await;
                             });
                         }
-                        Some(Candidate::Run {
+                        Candidate::Run {
                             run_id,
                             session_id,
                             stamps,
                             intent,
                             background,
-                        }) => {
+                            observation,
+                        } => {
                             let Some(receipt) = sink
                                 .registry()
                                 .lock()
                                 .expect("notification registry lock")
-                                .reserve(session_id)
+                                .reserve_candidate(session_id, observation.clone())
                             else {
+                                decide_observation(
+                                    &*sink,
+                                    &observation,
+                                    NotificationDecision::Suppressed,
+                                    "registry_unavailable",
+                                );
                                 continue;
                             };
                             while lookups.try_join_next().is_some() {}
@@ -980,12 +1240,19 @@ pub async fn run_notifications(
                                 // event already qualifies notifies now with
                                 // generic copy; a run only its read could
                                 // qualify fails closed.
-                                sink.registry()
-                                    .lock()
-                                    .expect("notification registry lock")
-                                    .forget(receipt.id());
                                 if background && at_receipt.allows_run(None) && sink.gate().allows() {
                                     sink.deliver(intent, None, presentation_generation, receipt);
+                                } else {
+                                    decide_receipt(
+                                        &*sink,
+                                        &receipt,
+                                        NotificationDecision::Suppressed,
+                                        "detail_queue_full",
+                                    );
+                                    sink.registry()
+                                        .lock()
+                                        .expect("notification registry lock")
+                                        .forget(receipt.id());
                                 }
                                 continue;
                             }
@@ -1055,6 +1322,12 @@ async fn notify_question(
     preferences: DeliveryContext,
 ) {
     let Ok(slot) = preferences.slots.clone().acquire_owned().await else {
+        decide_receipt(
+            &*sink,
+            &preferences.receipt,
+            NotificationDecision::Suppressed,
+            "delivery_stopped",
+        );
         sink.registry()
             .lock()
             .expect("notification registry lock")
@@ -1069,12 +1342,19 @@ async fn notify_question(
     let category = detail.as_ref().and_then(|detail| detail.category.as_deref());
     let current = preferences.current.read().await;
     let receipt = preferences.receipt;
-    if detail.is_none()
-        || !preferences.at_receipt.allows_run(category)
-        || !current.allows_run(category)
-        || receipt.retired()
-        || !sink.gate().allows()
-    {
+    let reason = if detail.is_none() {
+        Some("detail_unavailable")
+    } else if !preferences.at_receipt.allows_run(category) || !current.allows_run(category) {
+        Some("category_muted")
+    } else if receipt.retired() {
+        Some("already_read")
+    } else if !sink.gate().allows() {
+        Some("desktop_gate_closed")
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        decide_receipt(&*sink, &receipt, NotificationDecision::Suppressed, reason);
         sink.registry()
             .lock()
             .expect("notification registry lock")
@@ -1100,6 +1380,12 @@ async fn notify_run(
     preferences: DeliveryContext,
 ) {
     let Ok(slot) = preferences.slots.clone().acquire_owned().await else {
+        decide_receipt(
+            &*sink,
+            &preferences.receipt,
+            NotificationDecision::Suppressed,
+            "delivery_stopped",
+        );
         sink.registry()
             .lock()
             .expect("notification registry lock")
@@ -1122,6 +1408,12 @@ async fn notify_run(
         detail.as_ref().and_then(|detail| detail.run_type.as_deref()),
         command_cron,
     ) {
+        decide_receipt(
+            &*sink,
+            &preferences.receipt,
+            NotificationDecision::Suppressed,
+            "recurring_command_success",
+        );
         sink.registry()
             .lock()
             .expect("notification registry lock")
@@ -1146,6 +1438,12 @@ async fn notify_run(
         .and_then(|detail| detail.notification_category.as_deref());
     let current = preferences.current.read().await;
     if !preferences.at_receipt.allows_run(category) || !current.allows_run(category) {
+        decide_receipt(
+            &*sink,
+            &preferences.receipt,
+            NotificationDecision::Suppressed,
+            "category_muted",
+        );
         sink.registry()
             .lock()
             .expect("notification registry lock")
@@ -1170,44 +1468,92 @@ async fn notify_run(
     if let Some(detail) = detail {
         stamps.fill_missing(detail.stamps);
     }
-    if (background || stamps.is_long_running()) && sink.gate().allows() && !preferences.receipt.retired() {
-        if matches!(intent, NotificationIntent::RunSucceeded) {
-            if let Some(turn) = turn {
-                preferences
-                    .receipt
-                    .follow_answer(answers::Completion::new(&preferences.answers, turn.clone()));
-                let submissions = preferences.answers.lock().expect("answer posts").submissions(&turn);
-                if answers::any_submitted(submissions).await {
-                    sink.registry()
-                        .lock()
-                        .expect("notification registry lock")
-                        .forget(preferences.receipt.id());
-                    return;
-                }
+    if !(background || stamps.is_long_running()) {
+        decide_receipt(
+            &*sink,
+            &preferences.receipt,
+            NotificationDecision::Suppressed,
+            "not_background",
+        );
+        sink.registry()
+            .lock()
+            .expect("notification registry lock")
+            .forget(preferences.receipt.id());
+        return;
+    }
+    if preferences.receipt.retired() {
+        decide_receipt(
+            &*sink,
+            &preferences.receipt,
+            NotificationDecision::Suppressed,
+            "already_read",
+        );
+        sink.registry()
+            .lock()
+            .expect("notification registry lock")
+            .forget(preferences.receipt.id());
+        return;
+    }
+    if !sink.gate().allows() {
+        decide_receipt(
+            &*sink,
+            &preferences.receipt,
+            NotificationDecision::Suppressed,
+            "desktop_gate_closed",
+        );
+        sink.registry()
+            .lock()
+            .expect("notification registry lock")
+            .forget(preferences.receipt.id());
+        return;
+    }
+    if matches!(intent, NotificationIntent::RunSucceeded) {
+        if let Some(turn) = turn {
+            preferences
+                .receipt
+                .follow_answer(answers::Completion::new(&preferences.answers, turn.clone()));
+            let submissions = preferences.answers.lock().expect("answer posts").submissions(&turn);
+            if answers::any_submitted(submissions).await {
+                decide_receipt(
+                    &*sink,
+                    &preferences.receipt,
+                    NotificationDecision::Coalesced,
+                    "answer_notification",
+                );
+                sink.registry()
+                    .lock()
+                    .expect("notification registry lock")
+                    .forget(preferences.receipt.id());
+                return;
             }
         }
-        // A pending OS response may outlive the preference/focus snapshot.
-        let current = preferences.current.read().await;
-        if !current.allows_run(category.as_deref()) || !sink.gate().allows() || preferences.receipt.retired() {
-            sink.registry()
-                .lock()
-                .expect("notification registry lock")
-                .forget(preferences.receipt.id());
-            return;
-        }
-        if !preferences.receipt.readable() {
-            sink.registry()
-                .lock()
-                .expect("notification registry lock")
-                .forget(preferences.receipt.id());
-        }
-        sink.deliver(intent, source, preferences.presentation_generation, preferences.receipt);
+    }
+    // A pending OS response may outlive the preference/focus snapshot.
+    let current = preferences.current.read().await;
+    let reason = if !current.allows_run(category.as_deref()) {
+        Some("category_muted")
+    } else if preferences.receipt.retired() {
+        Some("already_read")
+    } else if !sink.gate().allows() {
+        Some("desktop_gate_closed")
     } else {
+        None
+    };
+    if let Some(reason) = reason {
+        decide_receipt(&*sink, &preferences.receipt, NotificationDecision::Suppressed, reason);
+        sink.registry()
+            .lock()
+            .expect("notification registry lock")
+            .forget(preferences.receipt.id());
+        return;
+    }
+    if !preferences.receipt.readable() {
         sink.registry()
             .lock()
             .expect("notification registry lock")
             .forget(preferences.receipt.id());
     }
+    sink.deliver(intent, source, preferences.presentation_generation, preferences.receipt);
 }
 
 #[cfg(test)]
@@ -1239,7 +1585,9 @@ mod tests {
     fn an_open_agent_question_on_the_workbench_becomes_one_answer_request() {
         let mut filter = NotificationFilter::default();
         let now = Instant::now();
-        let Some(Candidate::Question(request)) = filter.consider(message(agent_question("m1")), now) else {
+        let Some(Consideration::Candidate(Candidate::Question { request, .. })) =
+            filter.consider(message(agent_question("m1")), now)
+        else {
             panic!("an open question is a candidate");
         };
         assert_eq!(
@@ -1254,7 +1602,14 @@ mod tests {
             }
         );
         // The same message again (a mirror republish) asks nothing new.
-        assert!(filter.consider(message(agent_question("m1")), now).is_none());
+        assert!(matches!(
+            filter.consider(message(agent_question("m1")), now),
+            Some(Consideration::Decision {
+                decision: NotificationDecision::Coalesced,
+                reason: "duplicate_event",
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -1299,7 +1654,9 @@ mod tests {
             let mut data = agent_question("m1");
             data["content"]["quick_reply_revision"] = revision;
             let mut filter = NotificationFilter::default();
-            let Some(Candidate::Question(request)) = filter.consider(message(data), Instant::now()) else {
+            let Some(Consideration::Candidate(Candidate::Question { request, .. })) =
+                filter.consider(message(data), Instant::now())
+            else {
                 panic!("the question itself still qualifies");
             };
             assert_eq!(request.revision, None);

@@ -42,6 +42,7 @@ jobs:
           uv sync --python 3.11 --frozen --no-install-project --group dev
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .venv\Scripts\python.exe -m pytest -v tests/test_config_snapshots.py -k hot_config_revision
+      - uses: ./.github/actions/device-test-seed
       - name: Verify exclusive device publication and replay on Windows
         shell: pwsh
         run: |
