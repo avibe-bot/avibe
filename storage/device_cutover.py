@@ -6,7 +6,7 @@ runs the migration itself or opens the ordinary ORM (older readers refuse).
 """
 from __future__ import annotations
 
-from contextlib import closing, contextmanager, ExitStack
+from contextlib import closing, contextmanager, ExitStack, nullcontext
 from dataclasses import dataclass
 import hashlib
 import json
@@ -48,6 +48,16 @@ _INPUT_ERROR = ('Private Health storage is missing, damaged, or not a supported 
 def _require(ok):
     if not ok:
         raise CutoverNotReady('device storage cut not verified')
+
+
+@contextmanager
+def _serving_main_sql():
+    """A failed MAIN query is never a verdict about the private store."""
+    from core.mobile_health_contract import ChannelRegistryUnavailable
+    try:
+        yield
+    except sqlite3.Error as exc:
+        raise ChannelRegistryUnavailable() from exc
 
 
 @contextmanager
@@ -693,7 +703,7 @@ def verified_predecessor(registry) -> bool:
     from storage.device_migration_target import cut_epoch, device_boundary
     from storage.migrations import _compatible_schema_problem, _script_directory, alembic_config
 
-    with _not_ready():
+    with _not_ready(), _serving_main_sql():
         db = _registry_transaction(registry)
         main = paths.get_sqlite_state_path()
         _require(Path(db.execute('PRAGMA database_list').fetchone()[2]).samefile(main))
@@ -738,14 +748,16 @@ class _MissingPairedStore(StoredDeviceDefect):
     """The paired receipt promises a live store, absent on first inspection."""
 
 
-def _live_pin(reg, record, old):
+def _live_pin(reg, record, old, *, main_sql=nullcontext):
     """None for witnessed absence; otherwise pin this verified private snapshot for the caller."""
     path = old
     if record['file'] is None:
         witness = _absent(old, record['cut'], install=False)
         path = old.with_name('device-v1.sqlite3')
         if witness is None:
-            _require(not any(os.path.lexists(p) for p in (path, *_sidecars(path))) and not _registered(reg))
+            _require(not any(os.path.lexists(p) for p in (path, *_sidecars(path))))
+            with main_sql():
+                _require(not _registered(reg))
             return None
     pin = _released_file(path)
     if pin is None:
@@ -753,7 +765,8 @@ def _live_pin(reg, record, old):
     with closing(_connect(path, 'ro')) as db:
         db.execute('BEGIN')
         _check_private(db, record['cut'])
-        marker = reg.execute("SELECT value_json FROM state_meta WHERE key='device_channel_queue_incarnation_v1'").fetchone()
+        with main_sql():
+            marker = reg.execute("SELECT value_json FROM state_meta WHERE key='device_channel_queue_incarnation_v1'").fetchone()
         if marker:
             from core.mobile_health_contract import MobileError
             from storage import device_request_store as queue
@@ -832,14 +845,15 @@ def open_paired_source(registry: sqlite3.Connection | Connection) -> SealedSourc
     reads the private seal and queue from one pinned snapshot, without a writer.
     """
     with _not_ready():
-        db = _registry_transaction(registry)
-        record = _completed_main(db)
-        main, old = _paired_paths(db, record)
+        with _serving_main_sql():
+            db = _registry_transaction(registry)
+            record = _completed_main(db)
+            main, old = _paired_paths(db, record)
         cut, file = record['cut'], record['file']
         baseline = _baseline(old.parent, record)
         _private_dir(old.parent)
         _baseline_contents(record, baseline, check_bytes=False)
-        pin = _live_pin(db, record, old)
+        pin = _live_pin(db, record, old, main_sql=_serving_main_sql)
         return SealedSource(cut, main, old if file is not None else None, baseline, pin, record['manifest'])
 
 

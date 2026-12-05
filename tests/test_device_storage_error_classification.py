@@ -111,7 +111,7 @@ def test_paired_private_seal_damage_is_distinct_from_a_busy_store(tmp_path, move
         assert _run_real_start(home, tmp_path)['state'] == 'ready'
 
 
-@pytest.mark.parametrize('change', ['fingerprint', 'absent', 'stable-mismatch'])
+@pytest.mark.parametrize('change', ['fingerprint', 'absent', 'stable-mismatch', 'stable-empty', 'growing-empty'])
 def test_only_a_stable_digest_mismatch_marks_registry_unusable(tmp_path, monkeypatch, capsys, change):
     import os
     import time
@@ -125,6 +125,8 @@ def test_only_a_stable_digest_mismatch_marks_registry_unusable(tmp_path, monkeyp
     proof = reg.with_name('historical.sqlite')
     with sqlite3.connect(proof) as db:
         db.execute('CREATE TABLE sample(id)')
+    if change in ('stable-empty', 'growing-empty'):
+        proof.write_bytes(b'')
     proof.chmod(0o600)
     calls = []
     sha256 = image._sha256
@@ -132,6 +134,8 @@ def test_only_a_stable_digest_mismatch_marks_registry_unusable(tmp_path, monkeyp
     def hash_and_change(stream):
         digest = sha256(stream)
         calls.append(digest)
+        if change == 'growing-empty':
+            proof.write_bytes(b'not finished')
         if change == 'fingerprint':
             info = proof.stat()
             os.utime(proof, ns=(info.st_atime_ns, info.st_mtime_ns - 2_000_000_000))
@@ -148,7 +152,7 @@ def test_only_a_stable_digest_mismatch_marks_registry_unusable(tmp_path, monkeyp
     monkeypatch.setattr(handoff, '_parent', lambda deadline: None)
     monkeypatch.setattr(sys, 'argv', ['worker', '1', '0', 'graph'])
     handoff._worker_result(time.monotonic() + 5, lambda: False)
-    damaged = change == 'stable-mismatch'
+    damaged = change in ('stable-mismatch', 'stable-empty')
     assert bool(calls) == (change != 'absent')
     assert capsys.readouterr().out.strip() == ('unusable' if damaged else 'waiting')
     with sqlite3.connect(reg) as db:

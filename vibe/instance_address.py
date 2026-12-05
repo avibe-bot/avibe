@@ -2045,7 +2045,7 @@ def _health_store() -> Any:
         with get_cached_sqlite_engine().connect() as reg:
             reg.exec_driver_sql('BEGIN')
             if serving_layout(reg) == 'predecessor' and predecessor_health_absent(reg):
-                return None  # No enrollment to revoke; otherwise preserve the journal on refusal.
+                return None  # Proven absence, not a failed private read.
             return opener(reg).existing_store()
     if not mobile_store_path().exists():
         return None
@@ -2060,9 +2060,26 @@ def _revoke_health(cutoff: Any) -> None:
         return
     from core import device_channel_release
     if device_channel_release.SHIPS_V1:
+        import sqlite3
+        from core.mobile_health_contract import ChannelRegistryUnavailable, MobileError
+        from storage.device_cutover_admission import CutoverNotReady
         from storage.device_health_address import defer_if_unpaired
+
         if defer_if_unpaired(cutoff):
             return
+        try:
+            _revoke_health_before(before)
+        except ChannelRegistryUnavailable:
+            raise
+        except (MobileError, CutoverNotReady, OSError, sqlite3.Error):
+            # The journal completes only after MAIN commits its exact cutoff.
+            # A later start ignores already-revoked rows if this attempt partly succeeded.
+            defer_if_unpaired(cutoff, private_unavailable=True)
+        return
+    _revoke_health_before(before)
+
+
+def _revoke_health_before(before: datetime) -> None:
     store = _health_store()
     if store is None:
         return

@@ -27,7 +27,7 @@ def _refuse():
 
 
 def _fingerprint(info):
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_size:
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         _refuse()
     # A Windows path stat and a descriptor stat need not use the same clock for ctime.
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, (0 if os.name == 'nt' else info.st_ctime_ns)
@@ -77,7 +77,7 @@ def open_verified_image(*, role: Literal['main', 'private'], expected_sha256: st
                 if key not in _verified:
                     digest = _sha256(image)
                     check()
-                    if digest != expected_sha256:
+                    if not info.st_size or digest != expected_sha256:
                         raise StoredDeviceDefect('Historical device image does not match its sealed digest.')
                     _verified[key] = None
                     if len(_verified) > _LIMIT:

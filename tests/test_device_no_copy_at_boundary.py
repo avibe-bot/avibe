@@ -37,6 +37,9 @@ def test_large_parent_without_room_for_a_copy_starts_without_a_new_backup(tmp_pa
         assert runtime.service_instance_started(os.getpid()) and time.monotonic() - begin < 10
         with closing(sqlite3.connect(registry)) as db:
             assert db.execute('SELECT version_num FROM alembic_version').fetchone() == ('20261201_0107',)
+            assert db.execute('SELECT name FROM sqlite_schema WHERE type=\'table\' AND name IN (?,?) ORDER BY name',
+                              ('device_sealed_system_schedule_attempts', 'device_sealed_system_schedule_operations')).fetchall() == [
+                ('device_sealed_system_schedule_attempts',), ('device_sealed_system_schedule_operations',)]
             assert db.execute('SELECT length(body) FROM chat_archive_fixture').fetchone() == (8388608,)
         assert copies(registry) == before
     finally:

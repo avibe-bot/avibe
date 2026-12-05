@@ -577,8 +577,9 @@ def test_real_migration_import_and_service_readiness_enable_expiry(monkeypatch, 
 
 
 @pytest.mark.no_sqlite_template
-@pytest.mark.parametrize('device', ['waiting', 'unusable'])
-def test_direct_service_backup_expires_from_ordinary_readiness(monkeypatch, tmp_path, device):
+@pytest.mark.parametrize('device,sweep', [('waiting', None), ('unusable', None),
+                                          ('waiting', 'refused'), ('waiting', 'batch'), ('waiting', 'cancel')])
+def test_direct_service_backup_expires_from_ordinary_readiness(monkeypatch, tmp_path, device, sweep):
     from types import SimpleNamespace
 
     import main as service
@@ -589,6 +590,8 @@ def test_direct_service_backup_expires_from_ordinary_readiness(monkeypatch, tmp_
     db = paths.get_sqlite_state_path()
     db.parent.mkdir(parents=True, exist_ok=True)
     run_migrations(db, revision='20260627_0025')
+    if sweep:
+        older = _attempt(db, revision='20260627_0025', now=datetime.now(timezone.utc) - timedelta(days=1))
     if device == 'unusable':
         with sqlite3.connect(db) as conn:
             conn.execute('INSERT OR REPLACE INTO state_meta (key,value_json,updated_at) VALUES (?,?,?)',
@@ -616,9 +619,32 @@ def test_direct_service_backup_expires_from_ordinary_readiness(monkeypatch, tmp_
         runtime.mark_service_instance_started()
         assert _manifest(copy)['expiry_lifecycle'] == settled
         deadline = ready + timedelta(hours=72)
-        assert not backups.expire_sqlite_migration_backups(db, now=deadline - timedelta(microseconds=1))['removed']
+        if not sweep:
+            assert not backups.expire_sqlite_migration_backups(db, now=deadline - timedelta(microseconds=1))['removed']
+        else:
+            stop = threading.Event()
+            removed = backups._remove_candidate
+            attempted = []
+            def interrupt(candidate):
+                attempted.append(candidate.root)
+                assert candidate.root == older
+                if sweep == 'refused':
+                    return False
+                if sweep == 'cancel':
+                    stop.set()
+                return removed(candidate)
+            with monkeypatch.context() as interrupted:
+                interrupted.setattr(backups, '_remove_candidate', interrupt)
+                if sweep == 'batch':
+                    interrupted.setattr(backups, '_SQLITE_PRUNE_BATCH', 1)
+                result = backups.expire_sqlite_migration_backups(db, now=deadline, cancel_event=stop)
+            assert attempted == [older]
+            assert result == {'status': {'refused':'deferred','cancel':'cancelled','batch':'more'}[sweep],
+                              'removed': [] if sweep == 'refused' else [older.name]}
+            assert _manifest(copy)['expiry_lifecycle'] == settled
         assert copy.is_dir()
-        assert backups.expire_sqlite_migration_backups(db, now=deadline)['removed'] == [copy.name]
+        expected = [older.name, copy.name] if sweep == 'refused' else [copy.name]
+        assert backups.expire_sqlite_migration_backups(db, now=deadline)['removed'] == expected
         assert not copy.exists()
     finally:
         if runtime.current_process_owns_service_instance():

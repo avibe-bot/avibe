@@ -1390,7 +1390,14 @@ def expire_sqlite_migration_backups(
                     if not additive:
                         return {"status": "unconfirmed", "removed": []}
             budget = _SQLITE_PRUNE_BATCH
-            for candidate in _managed_candidates(root, sqlite_only=True):
+            candidates = _managed_candidates(root, sqlite_only=True)
+            # A direct start's own manifest is required again on every sweep.
+            # Keep it through cancellation, batch exhaustion and a failed removal.
+            proof_name = record['backup_name'] if 'service_final_revision' in record else None
+            if proof_name is not None:
+                candidates.sort(key=lambda candidate: candidate.root.name == proof_name)
+            removal_failed = False
+            for candidate in candidates:
                 if cancel_event is not None and cancel_event.is_set():
                     return {"status": "cancelled", "removed": removed}
                 if not _plain_directory(candidate.root):
@@ -1421,6 +1428,8 @@ def expire_sqlite_migration_backups(
                     names = {entry.name for _, entry in zip(range(3), entries)}
                 if names != {"manifest.json", "vibe.sqlite"}:
                     continue
+                if candidate.root.name == proof_name and removal_failed:
+                    return {"status": "deferred", "removed": removed}
                 if budget == 0:
                     return {"status": "more", "removed": removed}
                 budget -= 1
@@ -1432,6 +1441,8 @@ def expire_sqlite_migration_backups(
                         candidate.root.name,
                         logical_bytes,
                     )
+                else:
+                    removal_failed = True
     except MigrationLockTimeout:
         logger.info("SQLite backup expiry deferred: migration or restore owns the database lock")
         return {"status": "busy", "removed": []}

@@ -14,14 +14,15 @@ def serving_resolver(opener=None):
 
 def serving_layout(registry):
     """Optional device evidence on an already-admitted main transaction, not main availability."""
-    from storage.device_cutover import CutoverNotReady, _registry_transaction, verified_predecessor
+    from storage.device_cutover import CutoverNotReady, _registry_transaction, _serving_main_sql, verified_predecessor
     from vibe.device_storage_state import RESTAGE_KEY, UNUSABLE_KEY
     from storage.device_pool_erase import CLEANUP_ONLY, INTENT
 
     db = _registry_transaction(registry)
-    if db.execute('SELECT 1 FROM state_meta WHERE key IN (?,?,?,?) LIMIT 1',
-                  (RESTAGE_KEY, UNUSABLE_KEY, INTENT, CLEANUP_ONLY)).fetchone():
-        return 'unavailable'
+    with _serving_main_sql():
+        if db.execute('SELECT 1 FROM state_meta WHERE key IN (?,?,?,?) LIMIT 1',
+                      (RESTAGE_KEY, UNUSABLE_KEY, INTENT, CLEANUP_ONLY)).fetchone():
+            return 'unavailable'
     try:
         return 'predecessor' if verified_predecessor(registry) else 'paired'
     except CutoverNotReady:
@@ -45,11 +46,12 @@ def predecessor_health_absent(registry):
     """Observation only: neither a missing main link nor a missing file alone proves absence."""
     from config.paths import get_sqlite_state_path
     from storage.device_empty_move import released_health_absent
-    from storage.device_cutover import _registered, _registry_transaction
+    from storage.device_cutover import _registered, _registry_transaction, _serving_main_sql
 
     main = get_sqlite_state_path()
-    return (not _registered(_registry_transaction(registry))
-            and all(released_health_absent(p) for p in {main, main.resolve(strict=True)}))
+    with _serving_main_sql():
+        registered = _registered(_registry_transaction(registry))
+    return not registered and all(released_health_absent(p) for p in {main, main.resolve(strict=True)})
 
 
 @contextmanager

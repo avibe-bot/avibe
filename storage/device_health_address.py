@@ -10,7 +10,7 @@ def pending(reg):
     return execute('SELECT value_json FROM state_meta WHERE key=?', (KEY,)).fetchone()
 
 
-def defer_if_unpaired(cutoff):
+def defer_if_unpaired(cutoff, *, private_unavailable=False):
     from storage.db import get_cached_sqlite_engine
     from storage.device_legacy_provider import serving_layout
 
@@ -18,7 +18,7 @@ def defer_if_unpaired(cutoff):
     with get_cached_sqlite_engine().begin() as reg:
         reg.exec_driver_sql('BEGIN IMMEDIATE')
         prior = pending(reg)
-        if not prior and serving_layout(reg) == 'paired':
+        if not private_unavailable and not prior and serving_layout(reg) == 'paired':
             return False
         if not prior or datetime.fromisoformat(json.loads(prior[0])) < datetime.fromisoformat(cutoff):
             reg.exec_driver_sql('INSERT OR REPLACE INTO state_meta(key,value_json,updated_at) '
