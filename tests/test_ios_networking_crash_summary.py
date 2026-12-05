@@ -188,7 +188,7 @@ def test_poisoned_frames_symbols_and_image_names_never_reach_the_output(tmp_path
 def test_an_identity_split_by_a_stripped_character_is_still_dropped():
     for value in (
         "api.example.c#om", "api.example.c\u200bom", "10.0.0#.1", "user@#example.c#om",
-        "fe80::1ce:c01d:bee2:15a", "2001:db8:85a3::8a2e:370:7334", "::1",
+        "fe80::1ce:c01d:bee2:15a", "2001:db8:85a3::8a2e:370:7334", "::1", "fdab::abcd", "fdab:abcd::", "dead::beef",
     ):
         assert crash.clean(value) == "-", value
     # A C++ scope is not an address.
@@ -309,18 +309,28 @@ def test_only_the_modern_name_in_the_window_is_read_and_the_newest_wins(tmp_path
     assert "EXC_NEW" in joined and "EXC_OLD" not in joined and "EXC_LEGACY_READ" not in joined
 
 
-def test_the_shared_name_constant_is_the_host_evidence_one():
+def test_report_selection_follows_the_shared_host_evidence_filter(tmp_path):
     sys.path.insert(0, str(ROOT / "ios/scripts"))
     try:
         import host_evidence
     finally:
         sys.path.pop(0)
-    root = Path("/nonexistent")
-    assert crash.report_names(root, NETWORKING, 0, 1) == []
-    # The script imports the name pattern; it holds no copy of it.
-    assert "from host_evidence import CRASH_NAME" in SCRIPT.read_text(encoding="utf-8")
-    assert "Networking-[0-9]" not in SCRIPT.read_text(encoding="utf-8")
-    assert host_evidence.CRASH_NAME.fullmatch(NAME)
+    write(tmp_path, NAME, report())
+    write(tmp_path, "other-shape.ips", report())
+    now = time.time()
+    # With the real filter, the modern name is selected and the other shape is not.
+    assert [path.name for path in crash.report_names(tmp_path, NETWORKING, now, 600)] == [NAME]
+    # The reader takes whatever the shared filter accepts: swap it and the selection follows.
+    original = host_evidence.CRASH_NAME
+    host_evidence.CRASH_NAME = re.compile(r"other-shape\.ips")
+    try:
+        write(tmp_path, "x-WebKit.Networking-other-shape.ips", report())
+        names = [path.name for path in crash.report_names(tmp_path, NETWORKING, now, 600)]
+        assert names == []
+        host_evidence.CRASH_NAME = re.compile(r"x-WebKit\.Networking-other-shape\.ips")
+        assert [path.name for path in crash.report_names(tmp_path, NETWORKING, now, 600)] == ["x-WebKit.Networking-other-shape.ips"]
+    finally:
+        host_evidence.CRASH_NAME = original
 
 
 def test_the_helper_mode_is_unchanged_and_never_reads_a_networking_report(tmp_path):

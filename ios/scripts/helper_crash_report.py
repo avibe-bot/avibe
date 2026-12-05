@@ -46,9 +46,10 @@ SENSITIVE = re.compile(
     r"|[A-Za-z0-9_.+-]+@[A-Za-z0-9-]+\.[A-Za-z]"
     r"|(?i:[A-Za-z0-9-]+\.(?:[A-Za-z0-9-]+\.)*(?:bot|com|net|org|io|ai|co|me|cloud|local|internal|lan|test|example|invalid|localhost)(?![A-Za-z0-9_-]|\.[A-Za-z0-9]))"
     r"|(?<![0-9])[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?![0-9])"
-    # IPv6: a token of only hex digits and colons with at least two colons and a digit (a C++ `a::b` has
-    # no digit and no letter beyond a-f outside it, and `WebKit::Foo` starts inside a word).
-    r"|(?<![A-Za-z0-9_:])(?=[0-9A-Fa-f:]*[0-9])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?![A-Za-z0-9_:])"
+    # IPv6: a whole token of only hex digits and colons with at least two colons, letters-only addresses
+    # (`fdab::abcd`) included. A C++ scope made only of the letters a-f (`add::bad`) prints as "-" too: the
+    # cost of that false positive is one symbol, the cost of a missed address is a leak.
+    r"|(?<![A-Za-z0-9_:])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?![A-Za-z0-9_:])"
 )
 
 MAX_LINES = 30
