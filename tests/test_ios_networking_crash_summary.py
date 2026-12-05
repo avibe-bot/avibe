@@ -199,7 +199,7 @@ def test_an_identity_split_by_a_stripped_character_is_still_dropped():
 def test_a_long_field_is_dropped_before_any_regex_runs():
     started = time.monotonic()
     assert crash.clean("a." * 500000) == "-" and crash.clean("a" * 2000) == "-"
-    assert crash.clean("a" * crash.MAX_FIELD) == "a" * 160
+    assert crash.clean("z" * crash.MAX_FIELD) == "z" * 160
     assert time.monotonic() - started < 2
 
 
