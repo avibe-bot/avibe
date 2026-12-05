@@ -686,15 +686,19 @@ final class WebViewController: UIViewController {
     }
     /// The navigation generation whose committed primary document is
     /// positively the instance's live Workbench page: a main-frame 200 for
-    /// a Workbench URL of the instance's origin, no redirect on the way,
-    /// and no service worker controlling the document. A document restored
+    /// a Workbench URL of the instance's origin, reached only through the
+    /// instance and avibe.bot's sign-in (`isTrustedNavigationPath`), and no
+    /// service worker controlling the document. A document restored
     /// from WebKit's back-forward cache gets no response, so never counts.
     private var primaryDocumentVerifiedEpoch: Int?
     /// The primary navigation in progress: its main-frame response was a
     /// Workbench 200 of the instance (`decidePolicyFor navigationResponse`),
-    /// and whether the server redirected it on the way.
+    /// the URLs it passed through (where it started, then each main-frame
+    /// request WebKit asked about, redirects included; nil once not known)
+    /// and how many server redirects it took.
     private var primaryResponseVerified = false
-    private var primaryNavigationRedirected = false
+    private var primaryNavigationHops: [URL]?
+    private var primaryNavigationRedirects = 0
     /// The navigation generation in which the page shown from the cache was
     /// found to be exactly what the instance serves now at its URL
     /// (`checkCachedPageIsCurrent`): a fresh 200, no redirect, the same
@@ -724,6 +728,20 @@ final class WebViewController: UIViewController {
             return false
         }
         return true
+    }
+
+    /// A navigation's way to its document counts toward a live one only when
+    /// every URL on it (the start and each redirect's target) is the
+    /// instance's own origin or avibe.bot's sign-in: the instance's sign-in
+    /// handshake. Any other hop, or a way not fully seen (one hop per
+    /// redirect plus the start), does not.
+    static func isTrustedNavigationPath(
+        _ hops: [URL]?, redirects: Int, of origin: WebOrigin, policy: NavigationPolicy
+    ) -> Bool {
+        guard let hops, hops.count == redirects + 1 else { return false }
+        return hops.allSatisfy { url in
+            WebOrigin(url: url, requiresHTTPS: false) == origin || policy.destination(for: url) == .authentication
+        }
     }
 
     /// A Workbench page of the instance: its origin, and not a Show page,
@@ -2961,6 +2979,11 @@ extension WebViewController: WKNavigationDelegate {
             return
         }
 
+        if isPrimaryWebView(webView) {
+            // A redirect's target, or the start of a navigation that resets
+            // this at its start; anything else makes the count disagree.
+            primaryNavigationHops?.append(url)
+        }
         let decision = mainFrameNavigationDecision(for: url, in: webView)
         if isPrimaryWebView(webView), decision == .allow {
             primaryNavigationDestination = navigationPolicy.destination(for: url)
@@ -3127,7 +3150,8 @@ extension WebViewController: WKNavigationDelegate {
             }
             systemScheduleNavigationEpoch += 1
             primaryResponseVerified = false
-            primaryNavigationRedirected = false
+            primaryNavigationHops = webView.url.map { [$0] }
+            primaryNavigationRedirects = 0
             preparePrimaryNavigationSettlement(for: webView, isMainFrame: true)
             primaryWebContentTerminationHandled = false
             primaryNavigationInProgress = true
@@ -3152,7 +3176,7 @@ extension WebViewController: WKNavigationDelegate {
         didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!
     ) {
         guard acceptsRuntimeCallback(from: webView), isPrimaryWebView(webView) else { return }
-        primaryNavigationRedirected = true
+        primaryNavigationRedirects += 1
     }
 
     /// A committed primary document counts as live only once it is known
@@ -3186,11 +3210,16 @@ extension WebViewController: WKNavigationDelegate {
             verifyCommittedDocument(
                 in: webView,
                 live: (navigation == nil || navigation !== cachedNavigation)
-                    && primaryResponseVerified && !primaryNavigationRedirected
+                    && primaryResponseVerified
+                    && Self.isTrustedNavigationPath(
+                        primaryNavigationHops, redirects: primaryNavigationRedirects,
+                        of: instanceOrigin, policy: navigationPolicy
+                    )
             )
             // Used once: a later commit needs a response of its own.
             primaryResponseVerified = false
-            primaryNavigationRedirected = false
+            primaryNavigationHops = nil
+            primaryNavigationRedirects = 0
             if navigation !== cachedNavigation, cachedNavigation != nil {
                 // A live document replaced the cached page.
                 leaveCachedPage()
