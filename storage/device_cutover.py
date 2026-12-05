@@ -27,7 +27,9 @@ from storage import device_private_namespace as ns
 from storage.backup_maintenance import request_backup_pass
 from storage.backups import _fsync_directory, _fsync_file
 from storage.compatibility import advance_compatibility_epoch, read_compatibility_epoch
-from storage.device_cutover_admission import CutoverAdmissionGuard, CutoverBusy, CutoverNotReady, sqlite_contention
+from storage.device_cutover_admission import (
+    CutoverAdmissionGuard, CutoverBusy, CutoverNotReady, sqlite_contention, transient_storage_error,
+)
 from storage.device_cutover_predecessor import released_shape
 from storage.device_verified_image import open_verified_image
 from storage.lock import MigrationFileLock, MigrationLockTimeout, migration_lock_path_for
@@ -53,8 +55,8 @@ def _not_ready():
     try:
         yield
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError) as exc:
-        if sqlite_contention(exc):
-            raise CutoverBusy('Device storage is busy; retry the cutover.') from exc
+        if transient_storage_error(exc):
+            raise CutoverBusy('Could not read device storage on this attempt.') from exc
         raise CutoverNotReady('device storage cut not verified') from None
 
 

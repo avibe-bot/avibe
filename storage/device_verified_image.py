@@ -13,7 +13,7 @@ from threading import Lock
 from typing import Iterator, Literal
 
 from core.private_fs import is_private
-from storage.device_cutover_admission import CutoverNotReady
+from storage.device_cutover_admission import CutoverBusy, CutoverNotReady, transient_storage_error
 
 _LIMIT = 32
 _verified: OrderedDict[tuple, None] = OrderedDict()
@@ -67,7 +67,7 @@ def open_verified_image(*, role: Literal['main', 'private'], expected_sha256: st
             def check():
                 if (changed is not None and change_time_ns(image.fileno()) != changed
                         or _fingerprint(os.fstat(image.fileno())) != identity or _fingerprint(path.lstat()) != identity):
-                    _refuse()
+                    raise CutoverBusy('Historical device evidence changed during verification.')
 
             key = role, expected_sha256, identity if changed is None else (*identity, changed)
             with _lock:
@@ -86,5 +86,7 @@ def open_verified_image(*, role: Literal['main', 'private'], expected_sha256: st
             db.execute('SELECT rootpage FROM sqlite_schema LIMIT 1').fetchone()  # pin a physical read
             check()
         except (OSError, ValueError, sqlite3.Error) as exc:
+            if transient_storage_error(exc):
+                raise CutoverBusy('Historical device evidence could not be read on this attempt.') from exc
             raise CutoverNotReady('Historical device evidence could not be verified.') from exc
         yield db

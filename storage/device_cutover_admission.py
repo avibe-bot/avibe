@@ -35,6 +35,20 @@ def sqlite_contention(exc):
     return str(exc).split(':', 1)[0] in ('database is locked', 'database table is locked', 'database schema is locked')
 
 
+def transient_storage_error(exc):
+    """Only known damage is a format verdict; failed I/O can succeed on retry."""
+    if isinstance(exc, OSError):
+        return not isinstance(exc, (FileNotFoundError, NotADirectoryError, IsADirectoryError))
+    if isinstance(exc, sqlite3.Error):
+        code = (getattr(exc, 'sqlite_errorcode', 0) or 0) & 0xff
+        if code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+            return False
+        if code == sqlite3.SQLITE_ERROR and str(exc).startswith(('no such table:', 'no such column:')):
+            return False
+        return True
+    return False
+
+
 def _reject():
     # Admission describes this attempt, not the contents of a person's store.
     raise CutoverBusy('Device storage requires a live, exclusive restart handoff.')
