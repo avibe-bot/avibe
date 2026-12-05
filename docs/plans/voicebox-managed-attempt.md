@@ -1,0 +1,8 @@
+# Plugin-owned voice hardware pairing attempt
+
+Change contract: add an opt-in plugin capability for a settings-initiated attempt, without turning the existing offline CLI pair into a network action. Device identity remains the selected MAC on a trusted LAN; only later use of the new bearer at an already authorized endpoint is evidence of possession. It does not attest the physical board or durable storage.
+
+- One fresh attempt on an empty pairing store. The serving process owns the 120-second monotonic admission deadline and plaintext in memory. No credential artifact, host-owned timer, automatic re-open, or new public endpoint. Status and conditional close take only plugin-owned state and project fixed fields.
+- Before giving a document to the OTA handler, durably record that the credential **may** have left. This does not end the wait. A successful WebSocket upgrade or authenticated OTA recheck confirms only the same credential/generation. Cancellations carry an independent attempt ID. Conditional close and the decision to release a document serialize under the same lock. Once a credential may have left, absence of confirmation is never grounds to revoke.
+- Old pairings without attempt metadata have no inferred outcome. Ordinary pair/enable/serve/stop/revoke keep their semantics. Probe for the new capability rather than silently emulating it on an older wheel.
+- Validate in temporary plugin state with a fake clock, loopback-only simulated board, contention, listener loss, stale cancellation, legacy pairs, and allowlisted results. No physical hardware, LAN listener, service install, settings UI or cloud changes in this prerequisite.
