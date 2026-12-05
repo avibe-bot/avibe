@@ -62,12 +62,26 @@ def candidate(home, work, fault):
     def phase():
         with closing(sqlite3.connect(registry.as_uri() + '?mode=ro', uri=True)) as db:
             return json.loads(db.execute("SELECT value_json FROM state_meta WHERE key='device.storage.cut.v1'").fetchone()[0])['phase']
-    if fault == 'die-before-proof':
+    if fault in ('die-before-proof', 'waiting'):
+        # Discovery belongs to the preparing service, not the private worker.
+        # Do not let its fail-closed handling hide a missed injection or let an
+        # unrelated WAITING satisfy the proof that *this* generation blocked it.
+        expected_role, target = (work/'earlier-generation').read_text().split()
         census = handoff.processes.discover
         def after_census(**kw):
-            observed = census(**kw)
-            assert any(g.role == 'ui' and g.pid == int((work/'serving-pid').read_text()) for g in observed)
-            os._exit(72)  # Before any authorization; P remains the real, serving generation.
+            try:
+                observed = census(**kw)
+            except handoff.processes.CoverageUnknown as exc:
+                blocker = exc.blocker.fields() if exc.blocker else None
+                (work/'census-error').write_text(f'coverage unknown: {blocker}')
+                raise
+            if any(g.role == expected_role and g.pid == int(target) for g in observed):
+                (work/'observed-earlier').touch()
+                if fault == 'die-before-proof':
+                    os._exit(72)  # Worker asked; no private-move authorization was sent.
+            else:
+                (work/'census-error').write_text(f'{expected_role} {target} absent from real census')
+            return observed
         handoff.processes.discover = after_census
     if fault == 'die-after-main':
         prepare_main = service.prepare_sqlite_state
@@ -81,7 +95,12 @@ def candidate(home, work, fault):
     try:
         with service._shipping_preparation() as prepare:
             prepare(V2Config.load())
-        expected = 'waiting' if fault == 'waiting' else 'ready'
+        if fault in ('die-before-proof', 'waiting') and not (work/'observed-earlier').exists():
+            evidence = work/'census-error'
+            raise AssertionError((fault, evidence.read_text() if evidence.exists() else 'census not reached',
+                                  prepare.device_storage.state))
+        assert fault in ('ready', 'waiting'), f'fault did not terminate the candidate: {fault}'
+        expected = fault
         assert prepare.device_storage.state == expected, (fault, prepare.device_storage)
         assert bool(getattr(prepare, 'device_staged_generation', None)) == (expected == 'ready')
         runtime.mark_service_instance_started()
@@ -163,6 +182,7 @@ else:
     with socket.socket() as sock:
         assert sock.connect_ex(('127.0.0.1',port)) != 0
     assert phase_epoch() == ('4',stamp) and not list(private.parent.glob('baseline-*'))
+    (retry/'earlier-generation').write_text(f'service {old.pid}')
     fresh = start_candidate(stack, retry, 'waiting')
     until((retry/'waiting').exists, 'ordinary service started while released execution remains')
     assert old.poll() is None and fresh.poll() is None and private_bytes(private) == unchanged
@@ -186,7 +206,7 @@ def run_case(home, tree, root, crash, host, *, before_proof=False):
     env.update(XDG_RUNTIME_DIR=str(home/'run'), TMPDIR=str(home/'tmp'), PYTHONNOUSERSITE='1', PYTHONDONTWRITEBYTECODE='1')
     for key in ('XDG_RUNTIME_DIR','TMPDIR'):
         Path(env[key]).mkdir(mode=0o700)
-    released = {**env, 'PYTHONPATH': str(tree)}
+    released = {**env, 'PYTHONPATH': str(tree), 'VIBE_STARTUP_DEPENDENCY_RECONCILE': '0'}
     def phase_epoch():
         with closing(sqlite3.connect(main.as_uri()+'?mode=ro', uri=True)) as db:
             db.execute('BEGIN')
@@ -227,7 +247,15 @@ def run_case(home, tree, root, crash, host, *, before_proof=False):
                 "  store.set_polling(dev,60); assert store.active_device()['polling_until']; store.clear_polling(dev)\n"
                 "  (w/'exercised').touch()\n"
                 " time.sleep(.05)\n")
+        # A just-extracted checkout is not an established installed release:
+        # discovery intentionally refuses to identify an entry changed within
+        # the process-birth uncertainty window. Age setup BEFORE starting P;
+        # no running launcher, service call or page lock is made to wait.
+        from vibe.device_cutover_processes import _PATH_BIRTH_MARGIN
+        entry = tree/'vibe/ui_server.py'
+        until(lambda: time.time() - entry.stat().st_ctime > _PATH_BIRTH_MARGIN + 2, 'tagged install predates P')
         p = owned_child(stack, [sys.executable,'-c',code,str(first),str(work),str(tree)], cwd=home, env=released)
+        assert psutil.Process(p.pid).create_time() - entry.stat().st_ctime > _PATH_BIRTH_MARGIN
         def request_ready(client):
             try:
                 r = client.get('/api/csrf-token')
@@ -243,8 +271,9 @@ def run_case(home, tree, root, crash, host, *, before_proof=False):
                 unchanged = private_bytes(private)
                 first_try = root/'before-proof'
                 first_try.mkdir()
-                (first_try/'serving-pid').write_text(str(p.pid))
+                (first_try/'earlier-generation').write_text(f'ui {p.pid}')
                 assert start_candidate(stack, first_try, 'die-before-proof').wait(timeout=40) == 72
+                assert (first_try/'observed-earlier').is_file()
                 assert p.poll() is None and request_ready(client)
                 assert phase_epoch()[0] == '4' and phase_epoch()[1] != before[1]
                 assert private_bytes(private) == unchanged and snapshot(private) == original
@@ -281,6 +310,7 @@ def run_case(home, tree, root, crash, host, *, before_proof=False):
             _main_only_retry(stack, work, holder, tree, home, released, first, private, phase_epoch, start_candidate)
         else:
             unchanged = private_bytes(private)
+            (work/'earlier-generation').write_text(f'ui {p.pid}')
             c = start_candidate(stack, work, 'waiting')
             until((work/'waiting').exists, 'ordinary service started with unrecorded P still alive')
             assert c.poll() is None and p.poll() is None
