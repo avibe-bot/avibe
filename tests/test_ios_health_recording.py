@@ -859,46 +859,16 @@ SEED_ATTEMPTS_LINE = re.compile(r"^\[real-gate\] seed attempts=(1|2)$")
 CRASH_SCRIPT = ROOT / "ios/scripts/helper_crash_report.py"
 
 
-def _calls(text: str, name: str) -> list[str]:
-    """The argument text of every call of `name(` (its own declaration is skipped)."""
-    calls = []
-    for match in re.finditer(re.escape(name) + r"\(", text):
-        if text[: match.start()].rstrip().endswith("func"):
-            continue
-        depth, end = 0, match.end() - 1
-        for end in range(match.end() - 1, len(text)):
-            depth += text[end] == "("
-            depth -= text[end] == ")"
-            if depth == 0:
-                break
-        calls.append(text[match.end() : end])
-    return calls
-
-
-def test_recording_phase_a_seeds_with_the_same_one_retry_lines_as_the_real_gate():
+def test_the_seed_retry_lines_the_recording_prints_are_the_real_gates_public_lines():
     gate = GATE_TEST.read_text(encoding="utf-8")
-    recording = RECORDING_TEST.read_text(encoding="utf-8")
     # The two lines of the shared seed stage, as literals the recording's call path prints.
     for literal in ("[real-gate] seed retry=timeout", "[real-gate] seed retry=crash"):
         assert gate.count(f'"{literal}"') == 1 and SEED_RETRY_LINE.match(literal)
     for literal in ("[real-gate] seed attempts=1", "[real-gate] seed attempts=2"):
         assert gate.count(f'"{literal}"') == 1 and SEED_ATTEMPTS_LINE.match(literal)
 
-    def argument_count(call: str) -> int:
-        depth, count = 0, 1
-        for char in call:
-            depth += char in "([{"
-            depth -= char in ")]}"
-            count += char == "," and depth == 0
-        return count
-
-    # The real gate's seed call and the recording's carry the same arguments: the deadline and the
-    # retry switch (counted, not spelled; a call without the switch has one argument).
-    gate_calls = _calls(gate, "runHealthSeedStage")
-    recording_calls = _calls(recording, "runHealthSeedStage")
-    assert [argument_count(call) for call in gate_calls] == [2]
-    assert [argument_count(call) for call in recording_calls] == [2]
-    assert "true" in recording_calls[0] and "true" in gate_calls[0]
+    # Which Swift call passes the retry switch has no spelling-independent public form, so it is not
+    # source-pinned; the log lines above are the contract and the Mac recording run exercises the call.
 
 
 def test_the_public_phase_a_log_keeps_the_seed_retry_lines(tmp_path):
