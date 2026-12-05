@@ -113,6 +113,7 @@ from vibe.upgrade import (
     discard_atomic_uv_install_generation,
     UpgradeSpaceError,
     installer_no_space,
+    package_space_detail,
     execute_upgrade_plan,
     format_deferred_activation_log,
     get_latest_version_info,
@@ -8414,6 +8415,14 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
                 "activation_notice": None,
                 "restarting": False,
             }
+    except UpgradeSpaceError as exc:
+        # The pre-download guard returned before any candidate or wheel existed.
+        return {
+            "ok": False, "upgrade_result": failed_result, "install_failure": "insufficient_free_space",
+            "required_bytes": exc.required_bytes, "available_bytes": exc.available_bytes, "path": exc.path,
+            "message": package_space_detail(exc.required_bytes, exc.available_bytes, exc.path, _configured_backend_language()),
+            "output": None, "activation_notice": None, "restarting": False,
+        }
     except MigrationLockTimeout:
         return {"ok": False, "code": "install_locked", "message": "Upgrade already in progress",
                 "output": None, "activation_notice": None, "restarting": False}
@@ -8448,9 +8457,7 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
         return {
             "ok": False,
             "upgrade_result": failed_result,
-            **({"required_bytes": e.required_bytes, "available_bytes": e.available_bytes}
-               if isinstance(e, UpgradeSpaceError) else {}),
-            "install_failure": "insufficient_free_space" if isinstance(e, UpgradeSpaceError) else _package_failure_code(str(e)),
+            "install_failure": _package_failure_code(str(e)),
             "message": str(e),
             "output": upgrade_download_help(plan.method, _configured_backend_language()),
             "activation_notice": None,

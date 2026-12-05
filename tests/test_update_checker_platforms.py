@@ -1078,7 +1078,7 @@ def test_auto_update_backs_off_across_reload_and_pauses_only_this_release(monkey
 
     async def fake_perform_update(target_version, **kwargs):
         attempts.append(target_version)
-        return {"ok": False, "install_failure": "insufficient_free_space", "required_bytes": 1024, "available_bytes": 12}
+        return {"ok": False, "install_failure": "insufficient_free_space", "required_bytes": 1024, "available_bytes": 12, "path": "/volume"}
 
     monkeypatch.setattr(checker, "_perform_update", fake_perform_update)
     for delay in (7200, 14400):
@@ -1096,7 +1096,7 @@ def test_auto_update_backs_off_across_reload_and_pauses_only_this_release(monkey
     assert attempts == ["3.0.4"] * 3
     assert update_checker.UpdateState.load().package_status("3.0.3") == {
         "state": "paused", "count": 3, "reason": "insufficient_free_space", "target_version": "3.0.4",
-        "required_bytes": 1024, "available_bytes": 12, "next_attempt_at": None,
+        "required_bytes": 1024, "available_bytes": 12, "next_attempt_at": None, "path": "/volume",
     }
     assert checker.state.package_status("3.0.4") == {"state": "ok"}
     # A channel change can offer a target below the paused one but above current.

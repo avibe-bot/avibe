@@ -176,6 +176,7 @@ class PackageFailure:
     next_attempt_at: int | None  # Unix UTC seconds; None after the last try.
     required_bytes: int | None = None
     available_bytes: int | None = None
+    path: str | None = None
 
     @classmethod
     def parse(cls, value: Any) -> Optional["PackageFailure"]:
@@ -189,7 +190,8 @@ class PackageFailure:
                 or type(item.count) is not int or not 1 <= item.count <= 3
                 or (item.count < 3 and type(item.next_attempt_at) is not int)
                 or (item.count == 3 and item.next_attempt_at is not None)
-                or any(x is not None and type(x) is not int for x in (item.required_bytes, item.available_bytes))):
+                or (item.path is not None and not isinstance(item.path, str))
+                or any(x is not None and (type(x) is not int or x < 0) for x in (item.required_bytes, item.available_bytes))):
             return None
         return item
 
@@ -581,7 +583,8 @@ class UpdateChecker:
                         reason = result.get("install_failure") or "install_failed"
                         next_at = int(time.time()) + (2 ** count) * 3600 if count < 3 else None
                         self.state.package_failure = PackageFailure(latest, count, reason, next_at,
-                                                                    result.get("required_bytes"), result.get("available_bytes"))
+                                                                    result.get("required_bytes"), result.get("available_bytes"),
+                                                                    result.get("path"))
                         self.state.save()
                         logger.warning("Automatic update to %s failed (%d/3): %s; next automatic attempt: %s",
                                        latest, count, reason, next_at)

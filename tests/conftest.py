@@ -208,10 +208,11 @@ _TEST_PROCESSES = pytest.StashKey[process_reaper.TestProcesses]()
 
 
 @pytest.fixture
-def package_install_disk_capacity(monkeypatch):
+def package_install_disk_capacity(monkeypatch, tmp_path):
     """Package-install tests model a machine, not the test host's free space."""
     from types import SimpleNamespace
 
+    monkeypatch.setattr("vibe.upgrade._uv_cache_path", lambda _plan, _cwd: tmp_path)
     monkeypatch.setattr("vibe.upgrade.disk_usage", lambda _: SimpleNamespace(free=8 * 1024**3))
 
 

@@ -295,8 +295,7 @@ def test_python_patch_upgrade_runs_first_and_never_blocks_the_staged_install(cap
     # The staged install runs after the patch upgrade so it can select it.
     assert [command for command, _ in calls] == [python_upgrade, plan.command]
     patch_kwargs, install_kwargs = calls[0][1], calls[1][1]
-    assert patch_kwargs["env"] == install_kwargs["env"]
-    assert plan.env.items() <= patch_kwargs["env"].items()
+    assert patch_kwargs["env"] == plan.env
     assert patch_kwargs["timeout"] == vibe_upgrade.PYTHON_PATCH_UPGRADE_TIMEOUT_SECONDS
     assert install_kwargs["timeout"] == vibe_upgrade.UPGRADE_INSTALL_TIMEOUT_SECONDS
     assert ("Keeping the installed Python patch" in caplog.text) is (outcome != "upgraded")
@@ -1208,6 +1207,29 @@ def test_doctor_resolves_hardlinked_atomic_generation(monkeypatch, tmp_path, too
     assert site_packages in cli._uv_tool_site_packages_for_vibe(launcher)
 
 
+def test_low_space_cli_advice_is_local_to_upgrade_and_status(monkeypatch, tmp_path, capsys):
+    from core.update_checker import PackageFailure, UpdateState
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.setattr(cli, "__version__", "1.0")
+    monkeypatch.setattr(cli, "get_latest_version", lambda: {"latest": "2.0", "has_update": True, "error": None})
+    monkeypatch.setattr(vibe_upgrade, "build_upgrade_plan", lambda **_: UpgradePlan(["python", "-m", "pip"], {}, "pip"))
+    monkeypatch.setattr(vibe_upgrade, "disk_usage", lambda _: SimpleNamespace(free=1))
+    monkeypatch.setattr(cli, "_runtime_process_was_running", lambda: False)
+    assert cli.cmd_upgrade() == 1
+    output = capsys.readouterr().out
+    hint = "Old package files may be taking the space: uv cache prune frees them."
+    assert "the update didn't start; nothing was changed" in output and output.strip().endswith(hint)
+    state = UpdateState(package_failure=PackageFailure("2.0", 3, "insufficient_free_space", None, 200_000_000, 100_000_000, "/Data"))
+    state.save()
+    monkeypatch.setattr(cli, "_render_status", lambda: "{}")
+    assert cli.cmd_status() == 0
+    status = json.loads(capsys.readouterr().out)["auto_update_status"]
+    assert status["state"] == "paused" and status["hint"] == hint
+    assert "Free at least 0.1 GB on the disk that holds /Data" in status["message"]
+    assert "hint" not in UpdateState.load().package_status("1.0")  # Only the CLI recommends pruning.
+
+
 def test_do_upgrade_keeps_active_launcher_when_staged_install_fails(monkeypatch, tmp_path):
     launcher = tmp_path / "bin" / "vibe"
     old = tmp_path / "old" / "vibe"
@@ -1642,7 +1664,7 @@ def test_do_upgrade_uses_upgrade_plan_env_and_restarts(monkeypatch):
     assert calls["run_kwargs"]["capture_output"] is True
     assert calls["run_kwargs"]["text"] is True
     assert calls["run_kwargs"]["timeout"] == 1800
-    assert plan.env.items() <= calls["run_kwargs"]["env"].items()
+    assert calls["run_kwargs"]["env"] == plan.env
     # The offered release candidate installs from its own wheel, through the same plan.
     assert calls["plan_kwargs"]["target_version"] == "3.0.15rc1"
     assert calls["plan_kwargs"]["package_spec"] == rc_spec
@@ -1892,7 +1914,7 @@ def test_cmd_upgrade_uses_upgrade_plan_env(monkeypatch, capsys, refused):
     assert calls["cmd"] == plan.command
     assert calls["kwargs"]["capture_output"] is True
     assert calls["kwargs"]["text"] is True
-    assert plan.env.items() <= calls["kwargs"]["env"].items()
+    assert calls["kwargs"]["env"] == plan.env
     assert calls["plan_kwargs"]["target_version"] == "2.2.0"
     assert "cwd" in calls["kwargs"], "subprocess.run must specify cwd to avoid stale venv cwd"
     assert os.path.isabs(calls["kwargs"]["cwd"]), f"cwd must be absolute, got {calls['kwargs']['cwd']!r}"
