@@ -117,6 +117,16 @@ function PairPanel({ accepting, wrongCode, guideOpen }: { accepting: boolean; wr
             </CompactSelect>
           )}
         />
+        {/* Whatever you can turn on you can turn off, in the same place. Without this an owner who
+            gives up halfway has left a listener open on the LAN with no way back. */}
+        {accepting && (
+          <div className="flex flex-wrap items-center gap-3 px-5 py-4">
+            <p className="text-xs leading-relaxed text-muted">
+              {d('这台电脑的接入已开启，正在等板子连上来。', 'This computer’s connection point is on, waiting for a board.')}
+            </p>
+            <Button variant="secondary" className="ml-auto min-h-11">{d('停止接入', 'Turn off')}</Button>
+          </div>
+        )}
       </SettingsPanel>
       <BoardGuide open={guideOpen} />
     </>

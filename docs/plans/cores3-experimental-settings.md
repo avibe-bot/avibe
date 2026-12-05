@@ -215,6 +215,8 @@ enforce Owner admission independently of the UI.
 
 - Entering and leaving the page performs no device I/O, and a fresh install accepts nothing until
   the owner presses Turn on.
+- The connection point is symmetric in every state: an owner who turns it on and then abandons
+  pairing can turn it off from the same panel, without pairing anything first.
 - No response, log, or UI surface carries the device credential **or the six-digit code**.
 - The browser never supplies a device identity. Redeeming a code binds the `Device-Id` the code
   was minted for; a request naming any other device is rejected.
