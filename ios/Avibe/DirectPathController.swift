@@ -226,6 +226,9 @@ final class DirectRouteOwner {
     private var hostsByStore: [UUID: [RoutedHost]] = [:]
     /// The port each store's route was last written with.
     private var portByStore: [UUID: UInt16] = [:]
+    /// How many times a route was written onto each store: a count for the
+    /// log line at an authentication page (`AwaitingUserLine`), nothing more.
+    private var writesByStore: [UUID: Int] = [:]
     /// Hosts a store loaded without a route and that get none there later:
     /// the listener was failed, closed or never started when they loaded.
     /// (A host that loaded while the first bind was still under way is not
@@ -237,6 +240,10 @@ final class DirectRouteOwner {
     /// another store routes.
     func routedHosts(store: UUID) -> [String] {
         (hostsByStore[store] ?? []).map(\.name)
+    }
+
+    func writeCount(store: UUID) -> Int {
+        writesByStore[store] ?? 0
     }
 
     func routes(_ host: String, store: UUID) -> Bool {
@@ -321,6 +328,7 @@ final class DirectRouteOwner {
             write(remaining, store: store, dataStore: dataStore, port: port)
         } else {
             hostsByStore[store] = remaining
+            writesByStore[store, default: 0] += 1
             dataStore.proxyConfigurations = []
         }
         excluded.insert(StoreHost(store: store, host: host))
@@ -330,6 +338,7 @@ final class DirectRouteOwner {
     private func write(_ hosts: [RoutedHost], store: UUID, dataStore: WKWebsiteDataStore, port: UInt16) {
         hostsByStore[store] = hosts
         portByStore[store] = port
+        writesByStore[store, default: 0] += 1
         dataStore.proxyConfigurations = [false, true].compactMap { allowsFailover in
             let domains = hosts.filter { $0.allowsFailover == allowsFailover }.map(\.name)
             guard !domains.isEmpty else { return nil }
@@ -818,6 +827,9 @@ final class DirectPathController {
         let host: String
     }
     private var lateRoute: LateRoute?
+    /// How many times a first bind was confirmed after a first load, in this
+    /// process (`addLateRoute`); read as a difference over one open.
+    private(set) var lateRouteConfirmations = 0
     private var lateRouteTask: Task<Void, Never>?
     /// When the first bind of the listener that is there now was started.
     private var firstBindStarted: ContinuousClock.Instant?
@@ -2713,6 +2725,7 @@ final class DirectPathController {
             return
         }
         if let started = firstBindStarted {
+            lateRouteConfirmations += 1
             let took = ContinuousClock.now - started
             let milliseconds = took.components.seconds * 1000 + took.components.attoseconds / 1_000_000_000_000_000
             appendToRecord(DirectListenerFailure(
