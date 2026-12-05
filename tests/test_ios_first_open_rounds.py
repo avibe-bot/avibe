@@ -2,14 +2,15 @@
 
 Contracts guarded here, all with public values only:
 
-* the DEBUG-only bind-delay hook (`AvibeDirectBindDelayMs`) occurs in the App's sources only inside
-  `#if DEBUG` regions, and the round test's delay sits between the 2 s first-load wait and the 5 s
-  foreground watchdog;
+* the DEBUG-only hooks (`AvibeDirectBindDelayMs`, `AvibeDirectPathMode`) and the DEBUG-only path
+  log line occur in the App's sources only inside `#if DEBUG` regions, in the direct path's file;
+  the round test passes `-AvibeDirectPathMode webkit` in the webkit arm only, and the App's log line
+  is the one `host_evidence.py`'s template reads;
 * `ios/scripts/first_open_rounds.py` is the one place the rounds' public output is made: its round,
   shape and summary lines keep a closed form whatever the log, record or crash-report names hold;
 * the rounds step writes records the script reads (driven here with stub `xcrun`/`xcodebuild`);
 * the workflow is dispatch-only from master, its secrets reach the rounds step only, nothing is
-  uploaded, and the Release build is checked for the hook.
+  uploaded, and the Release build is checked for both hooks.
 """
 
 from __future__ import annotations
@@ -34,6 +35,9 @@ ROUND_TEST = ROOT / "ios/AvibeRealGateUITests/FirstOpenRoundUITests.swift"
 DIRECT_PATH = ROOT / "ios/Avibe/DirectPathController.swift"
 PBXPROJ = ROOT / "ios/Avibe.xcodeproj/project.pbxproj"
 HOOK = "AvibeDirectBindDelayMs"
+MODE_HOOK = "AvibeDirectPathMode"
+PATH_LOG = "route_before_first_load"
+HOST_EVIDENCE = ROOT / "ios/scripts/host_evidence.py"
 
 SPEC = importlib.util.spec_from_file_location("first_open_rounds", SCRIPT)
 assert SPEC and SPEC.loader
@@ -41,7 +45,9 @@ rounds = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(rounds)
 
 ROUND_LINE = re.compile(
-    r"\[rounds\] round=[0-9]{1,2} arm=(delay|plain) landed=(workbench|signin|other|none) "
+    r"\[rounds\] round=[0-9]{1,2} arm=(automatic|webkit) landed=(workbench|signin|other|none) "
+    r"second=(workbench|signin|other|none) path_first_load=(direct|webkit|unknown) "
+    r"mode_seen=(automatic|webkit|unknown) "
     r"late_route=(true|false|unknown) ms=([0-9]{1,9}|none) "
     r"(networking_crash_new=[0-9]{1,3} legacy_new=[0-9]{1,3} crash_offsets=(none|-?[0-9]{1,6}(;-?[0-9]{1,6}){0,9})"
     r"|networking_crash_new=unknown legacy_new=unknown crash_offsets=unknown) "
@@ -49,14 +55,15 @@ ROUND_LINE = re.compile(
     r"start=[0-9]{9,11} end=[0-9]{9,11}"
 )
 SHAPE_LINE = re.compile(
-    r"\[rounds\] shape (round=[0-9]{1,2} arm=(delay|plain) (keyword_lines=[0-9]{1,3} template_matches=[0-9]{1,3}"
+    r"\[rounds\] shape (round=[0-9]{1,2} arm=(automatic|webkit) (keyword_lines=[0-9]{1,3} template_matches=[0-9]{1,3}"
     r"|unified log unavailable)"
-    r"|round=[0-9]{1,2} line=[0-9] signature=[AN0-9 .:;()+-]{0,200}"
     r"|job (keyword_lines=[0-9]{1,3} template_matches=[0-9]{1,3}|unified log unavailable))"
 )
 SUMMARY_LINE = re.compile(
-    r"\[rounds\] arm=(delay|plain) n=[0-9]{1,2} signin=[0-9]{1,2} workbench=[0-9]{1,2} other=[0-9]{1,2} "
-    r"late_route=[0-9]{1,2} networking_crash=[0-9]{1,2} no_result=[0-9]{1,2}"
+    r"\[rounds\] arm=(automatic|webkit) n=[0-9]{1,2} signin=[0-9]{1,2} workbench=[0-9]{1,2} other=[0-9]{1,2} "
+    r"late_route=[0-9]{1,2} networking_crash=[0-9]{1,2} no_result=[0-9]{1,2} "
+    r"second_workbench=[0-9]{1,2} second_signin=[0-9]{1,2} second_other=[0-9]{1,2} "
+    r"first_load_direct=[0-9]{1,2} first_load_webkit=[0-9]{1,2}"
 )
 OTHER_LINES = re.compile(
     r"\[rounds\] (crash_outside_rounds=([0-9]{1,4}|unknown)|unmatched record lines=[0-9]{1,3}"
@@ -67,6 +74,10 @@ LATE = (
     "2026-12-05 08:00:{s:02d}.123 Df Avibe[4321:1f2e] [bot.avibe.ios:DirectPath] "
     "Direct path: the first bind was confirmed after the first load, {ms} ms after it started"
 )
+OPEN = (
+    "2026-12-05 08:00:{s:02d}.100 Df Avibe[4321:1f2e] [bot.avibe.ios:DirectPath] "
+    "Direct path: debug open route_before_first_load={routed} webkit_mode={webkit}"
+)
 POISON_LOG = [
     "2026-12-05 08:00:03.000 Df Avibe[4321:1f2e] [bot.avibe.ios:DirectPath] cookie avibe_session=abc123 first bind was confirmed",
     "2026-12-05 08:00:03.100 Df Avibe[4321:1f2e] [bot.avibe.ios:Web] GET https://health-demo-app.avibe.bot/oauth/authorize?token=s3cr3t",
@@ -74,6 +85,11 @@ POISON_LOG = [
     "2026-12-05 08:00:03.300 Df Avibe[4321:1f2e] [bot.avibe.ios:Auth] first bind was confirmed /Users/runner/Library/x",
     "2026-12-05 08:00:03.400 Df Avibe[4321:1f2e] [bot.avibe.ios:Net] first bind was confirmed 0x00007ff8a1b2c3d4 Bearer eyJhbGciOi",
     "first bind was confirmed \x1b[31m\r\x00 \u0430vibe_session=\uff11\uff12 \u202e",
+    # Lookalikes of the path line: another subsystem, a value outside 0/1, trailing text, no prefix.
+    OPEN.format(s=3, routed=1, webkit=0).replace("bot.avibe.ios", "com.apple.WebKit"),
+    OPEN.format(s=3, routed=2, webkit=0),
+    OPEN.format(s=3, routed=1, webkit=0) + " avibe_session=abc123",
+    "Direct path: debug open route_before_first_load=1 webkit_mode=0",
 ]
 POISON_TOKENS = (
     "avibe_session", "abc123", "s3cr3t", "token", "oauth", "owner", "example", "/Users", "runner",
@@ -128,29 +144,51 @@ def test_the_scanner_is_strict():
         outside_debug_lines("#if DEBUG\nX\n", "X")
 
 
-def test_the_bind_delay_hook_is_only_inside_debug_regions():
+@pytest.mark.parametrize("needle", [HOOK, MODE_HOOK, PATH_LOG, "debug open"])
+def test_the_hooks_and_the_path_line_are_only_inside_debug_regions(needle):
     carriers = []
     for path in sorted(APP_SOURCES.rglob("*.swift")):
         text = path.read_text(encoding="utf-8")
-        if HOOK in text:
+        if needle in text:
             carriers.append(path)
-        assert outside_debug_lines(text, HOOK) == [], path.relative_to(ROOT)
-    # The hook is there (the measurement needs it), read once, in the direct path's first bind.
+        assert outside_debug_lines(text, needle) == [], (needle, path.relative_to(ROOT))
+    # Each is there (the measurement needs it), in the direct path's file and nowhere else.
     assert carriers == [DIRECT_PATH]
-    assert DIRECT_PATH.read_text(encoding="utf-8").count(f'UserDefaults.standard.integer(forKey: "{HOOK}")') == 1
 
 
-def test_the_delay_arm_lands_between_the_first_load_wait_and_the_watchdog():
+def test_the_hooks_are_read_where_the_measurement_needs_them():
     source = DIRECT_PATH.read_text(encoding="utf-8")
-    wait = float(re.search(r"static let standard = DirectPathTiming\(listenerWaitSeconds: ([0-9.]+),", source).group(1))
-    watchdog = float(re.search(r"foregroundSeconds: TimeInterval = ([0-9.]+),", source).group(1))
+    # The bind delay, once, in the first bind; the path mode by its string value, once to keep the
+    # host off the route and once for the path line. Neither writes anything back.
+    assert source.count(f'UserDefaults.standard.integer(forKey: "{HOOK}")') == 1
+    assert source.count(f'UserDefaults.standard.string(forKey: "{MODE_HOOK}") == "webkit"') == 2
+    assert f'UserDefaults.standard.set' not in source
+
+
+def test_the_round_test_passes_the_mode_in_the_webkit_arm_only():
     test = ROUND_TEST.read_text(encoding="utf-8")
-    delay_ms = int(re.search(r"static let bindDelayMilliseconds = ([0-9]+)", test).group(1))
-    # Past the wait by at least a second, and at least a second short of the watchdog, which
-    # would fail the bind instead of letting its route come late.
-    assert wait * 1000 + 1000 <= delay_ms <= watchdog * 1000 - 1000
-    assert '["-AvibeDirectBindDelayMs", String(Self.bindDelayMilliseconds)]' in test
-    assert test.count('"-AvibeDirectBindDelayMs"') == 1 and 'if arm == "delay" {' in test
+    assert test.count('"-AvibeDirectPathMode"') == 1
+    assert 'if arm == "webkit" {\n            avibe.launchArguments += ["-AvibeDirectPathMode", "webkit"]\n        }' in test
+    assert 'arm == "automatic" || arm == "webkit"' in test
+    # The delay arm is gone: the round test no longer passes the bind delay.
+    assert "AvibeDirectBindDelayMs" not in test
+
+
+def test_the_apps_path_line_is_the_one_the_template_reads():
+    """The App's DEBUG log text, with its two integers filled in, is matched whole by the
+    allowlisted template, and only 0/1 values are."""
+    source = DIRECT_PATH.read_text(encoding="utf-8")
+    literal = re.search(r'"(Direct path: debug open [^"]*)"', source).group(1)
+    assert literal == ("Direct path: debug open route_before_first_load=\\(routed, privacy: .public) "
+                       "webkit_mode=\\(webkit, privacy: .public)")
+    pattern = rounds.host_evidence.TEMPLATES["direct debug_open"]
+    for routed in (0, 1):
+        for webkit in (0, 1):
+            message = literal.replace("\\(routed, privacy: .public)", str(routed)).replace(
+                "\\(webkit, privacy: .public)", str(webkit))
+            assert pattern.fullmatch(message), message
+    assert not pattern.fullmatch("Direct path: debug open route_before_first_load=2 webkit_mode=0")
+    assert "route_before_first_load" in HOST_EVIDENCE.read_text(encoding="utf-8")
 
 
 def test_the_round_test_is_in_the_gate_ui_test_target_only():
@@ -167,8 +205,10 @@ def test_the_round_test_is_in_the_gate_ui_test_target_only():
 
 
 def test_round_order_alternates_and_is_bounded():
-    assert rounds.round_order(1) == [(1, "delay"), (1, "plain")]
-    assert rounds.round_order(3) == [(1, "delay"), (1, "plain"), (2, "delay"), (2, "plain"), (3, "delay"), (3, "plain")]
+    assert rounds.round_order(1) == [(1, "automatic"), (1, "webkit")]
+    assert rounds.round_order(3) == [
+        (1, "automatic"), (1, "webkit"), (2, "automatic"), (2, "webkit"), (3, "automatic"), (3, "webkit"),
+    ]
     assert len(rounds.round_order(12)) == 24
     for bad in (0, 13, -1, True, "3", 2.0):
         with pytest.raises(ValueError):
@@ -184,40 +224,42 @@ def test_plan_refuses_out_of_range_rounds(value, capsys):
 
 def test_plan_prints_only_the_order(capsys):
     assert rounds.main(["plan", "--rounds", "2"]) == 0
-    assert capsys.readouterr().out.splitlines() == ["1 delay", "1 plain", "2 delay", "2 plain"]
-
-
-def test_signature_keeps_only_structure():
-    line = LATE.format(s=1, ms=3512)
-    assert rounds.signature(line) == (
-        "N4-N2-N2 N2:N2:N2.N3 A2 A5N4:N1A1N1A1 A3.A5.A3:A10 "
-        "A6 A4: A3 A5 A4 A3 A9 A5 A3 A5 A4 N4 A2 A5 A2 A7"
-    )
-    for poisoned in POISON_LOG:
-        shape = rounds.signature(poisoned)
-        assert re.fullmatch(r"[AN0-9 .:;()+-]*", shape), shape
-        for token in POISON_TOKENS:
-            assert token not in shape, (token, shape)
-    # Letters and digits of other scripts are dropped, not counted as runs.
-    assert rounds.signature("\u0430\u0431 \uff11\uff12 \u0661") == "  "
-    assert len(rounds.signature("a." * 1000)) == rounds.SIGNATURE_LIMIT
+    assert capsys.readouterr().out.splitlines() == ["1 automatic", "1 webkit", "2 automatic", "2 webkit"]
 
 
 def test_records_are_matched_whole():
-    good = "1 1 delay signin true none 1800000000 1800000100 1"
+    good = "1 1 automatic signin workbench true none 1800000000 1800000100 1"
     hostile = [
-        "1 1 delay signin true none 1800000000 1800000100 1 owner@example.com",
-        "2 1 plain https://x.avibe.bot true none 1800000000 1800000100 1",
-        "3 13 plain other true none 1800000000 1800000100 1",
-        "25 1 plain other true none 1800000000 1800000100 1",
-        "4 1 plain other true none 1800000100 1800000000 1",
-        "5 1 plain other true sign-in;rm 1800000000 1800000100 0",
-        "6 1 plain \uff57orkbench true none 1800000000 1800000100 1",
+        "1 1 automatic signin workbench true none 1800000000 1800000100 1 owner@example.com",
+        "2 1 webkit https://x.avibe.bot none true none 1800000000 1800000100 1",
+        "3 13 webkit other none true none 1800000000 1800000100 1",
+        "25 1 webkit other none true none 1800000000 1800000100 1",
+        "4 1 webkit other none true none 1800000100 1800000000 1",
+        "5 1 webkit other none true sign-in;rm 1800000000 1800000100 0",
+        "6 1 webkit \uff57orkbench none true none 1800000000 1800000100 1",
+        # The retired arms, a second open after a first that did not land on sign-in, a bad second.
+        "7 1 delay signin workbench true none 1800000000 1800000100 1",
+        "8 1 webkit workbench signin true none 1800000000 1800000100 1",
+        "9 1 webkit signin https://x true none 1800000000 1800000100 1",
+        "10 1 webkit signin true none 1800000000 1800000100 1",
         "avibe_session=abc",
     ]
     records, bad = rounds.parse_records("\n".join([good, *hostile, ""]))
-    assert [(r.seq, r.k, r.arm, r.landed, r.ok) for r in records] == [(1, 1, "delay", "signin", True)]
+    assert [(r.seq, r.k, r.arm, r.landed, r.second, r.ok) for r in records] == [
+        (1, 1, "automatic", "signin", "workbench", True)
+    ]
     assert bad == len(hostile)
+
+
+def test_the_first_load_path_comes_only_from_the_apps_own_line():
+    # Poison and lookalikes alone name no path; the round's first real line decides it.
+    poisoned = rounds.analyze_log("\n".join(POISON_LOG))
+    assert (poisoned.path_first_load, poisoned.mode_seen) == ("unknown", "unknown")
+    for routed, webkit, expected in ((1, 0, ("direct", "automatic")), (0, 1, ("webkit", "webkit")),
+                                     (0, 0, ("webkit", "automatic"))):
+        found = rounds.analyze_log("\n".join([*POISON_LOG, OPEN.format(s=5, routed=routed, webkit=webkit),
+                                              OPEN.format(s=50, routed=1 - routed, webkit=1 - webkit)]))
+        assert (found.path_first_load, found.mode_seen) == expected
 
 
 def _write(path: Path, text: str, mtime: int) -> None:
@@ -245,10 +287,10 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path, int]:
     (names_dir / "after-2.txt").write_text((names_dir / "after-1.txt").read_text(encoding="utf-8"), encoding="utf-8")
     (names_dir / "records.txt").write_text(
         "\n".join([
-            f"1 1 delay signin true none {start} {start + 150} 1",
-            f"2 1 plain workbench true none {start + 160} {start + 300} 1",
-            f"3 2 delay none none sign-in {start + 310} {start + 400} 0",
-            "4 2 plain https://leak owner@example.com",
+            f"1 1 automatic signin workbench true none {start} {start + 150} 1",
+            f"2 1 webkit workbench none true none {start + 160} {start + 300} 1",
+            f"3 2 automatic none none none sign-in {start + 310} {start + 400} 0",
+            "4 2 webkit https://leak owner@example.com",
         ]) + "\n",
         encoding="utf-8",
     )
@@ -272,9 +314,11 @@ def _fake_log(start: int) -> callable:
             return "\n".join([LATE.format(s=1, ms=3512), *POISON_LOG, LATE.format(s=9, ms=3499)])
         window_start = command[command.index("--start") + 1]
         if window_start == rounds._local(start - 2):
-            return "\n".join([*POISON_LOG, LATE.format(s=1, ms=3512)])
+            # The first open's line comes first; the second open's (after the Cancel) does not count.
+            return "\n".join([*POISON_LOG, OPEN.format(s=1, routed=1, webkit=0), LATE.format(s=1, ms=3512),
+                              OPEN.format(s=40, routed=0, webkit=0)])
         if window_start == rounds._local(start + 160 - 2):
-            return "\n".join(POISON_LOG[1:2])
+            return "\n".join([POISON_LOG[1], OPEN.format(s=9, routed=0, webkit=1)])
         raise subprocess.CalledProcessError(1, command, "secret avibe_session=abc")
     return run
 
@@ -292,21 +336,23 @@ def test_the_report_prints_closed_lines_only(tmp_path, capsys):
             assert token not in line, (token, line)
         assert "Networking" not in line and ".ips" not in line and ".crash" not in line
     assert lines[0] == (
-        f"[rounds] round=1 arm=delay landed=signin late_route=true ms=3512 networking_crash_new=1 legacy_new=1 "
+        f"[rounds] round=1 arm=automatic landed=signin second=workbench path_first_load=direct mode_seen=automatic "
+        f"late_route=true ms=3512 networking_crash_new=1 legacy_new=1 "
         f"crash_offsets=30;40 fresh=true test=passed stage=none start={start} end={start + 150}"
     )
-    assert lines[1] == "[rounds] shape round=1 arm=delay keyword_lines=6 template_matches=1"
-    # The first delay round's keyword lines, as structure only: five poisoned lines and the template.
-    signatures = [line for line in lines if " signature=" in line]
-    assert len(signatures) == rounds.MAX_SIGNATURES
-    assert lines[len(signatures) + 2].startswith("[rounds] round=1 arm=plain landed=workbench late_route=false ms=none "
-                                                 "networking_crash_new=0 legacy_new=0 crash_offsets=none")
-    assert "[rounds] shape round=2 arm=delay unified log unavailable" in lines
-    assert any(line.startswith("[rounds] round=2 arm=delay landed=none late_route=unknown ms=none "
-                               "networking_crash_new=unknown") and "test=failed stage=sign-in" in line for line in lines)
+    assert lines[1] == "[rounds] shape round=1 arm=automatic keyword_lines=6 template_matches=1"
+    assert lines[2].startswith("[rounds] round=1 arm=webkit landed=workbench second=none path_first_load=webkit "
+                               "mode_seen=webkit late_route=false ms=none "
+                               "networking_crash_new=0 legacy_new=0 crash_offsets=none")
+    assert "[rounds] shape round=2 arm=automatic unified log unavailable" in lines
+    assert any(line.startswith("[rounds] round=2 arm=automatic landed=none second=none path_first_load=unknown "
+                               "mode_seen=unknown late_route=unknown ms=none networking_crash_new=unknown")
+               and "test=failed stage=sign-in" in line for line in lines)
     assert "[rounds] shape job keyword_lines=7 template_matches=2" in lines
-    assert ("[rounds] arm=delay n=1 signin=1 workbench=0 other=0 late_route=1 networking_crash=1 no_result=1") in lines
-    assert ("[rounds] arm=plain n=1 signin=0 workbench=1 other=0 late_route=0 networking_crash=0 no_result=0") in lines
+    assert ("[rounds] arm=automatic n=1 signin=1 workbench=0 other=0 late_route=1 networking_crash=1 no_result=1 "
+            "second_workbench=1 second_signin=0 second_other=0 first_load_direct=1 first_load_webkit=0") in lines
+    assert ("[rounds] arm=webkit n=1 signin=0 workbench=1 other=0 late_route=0 networking_crash=0 no_result=0 "
+            "second_workbench=0 second_signin=0 second_other=0 first_load_direct=0 first_load_webkit=1") in lines
     # The old report predates the job; the stray one is after every round's window.
     assert "[rounds] crash_outside_rounds=1" in lines
     assert "[rounds] unmatched record lines=1" in lines
@@ -326,9 +372,9 @@ def test_a_wedged_unified_log_is_asked_once(tmp_path, capsys):
     lines = capsys.readouterr().out.splitlines()
     assert len(calls) == 1
     assert [line for line in lines if "unified log unavailable" in line] == [
-        "[rounds] shape round=1 arm=delay unified log unavailable",
-        "[rounds] shape round=1 arm=plain unified log unavailable",
-        "[rounds] shape round=2 arm=delay unified log unavailable",
+        "[rounds] shape round=1 arm=automatic unified log unavailable",
+        "[rounds] shape round=1 arm=webkit unified log unavailable",
+        "[rounds] shape round=2 arm=automatic unified log unavailable",
         "[rounds] shape job unified log unavailable",
     ]
     assert "avibe_session" not in "\n".join(lines)
@@ -371,18 +417,19 @@ def test_the_rounds_step_records_what_the_report_reads(tmp_path):
     bin_dir = tmp_path / "bin"
     for d in (temp, home / "Library/Logs/DiagnosticReports", bin_dir):
         d.mkdir(parents=True)
-    (temp / "first-open-rounds-plan.txt").write_text("1 delay\n1 plain\n2 delay\n2 plain\n", encoding="utf-8")
+    (temp / "first-open-rounds-plan.txt").write_text("1 automatic\n1 webkit\n2 automatic\n2 webkit\n", encoding="utf-8")
     _executable(bin_dir / "xcrun", "exit 0\n")
-    # A stub test run: round 1 delay lands on sign-in, 1 plain on the workbench, 2 delay fails at
-    # sign-in (no line); it also echoes a credential-like line that must never reach a record.
+    # A stub test run: round 1 automatic lands on sign-in and its second open on the workbench, 1
+    # webkit on the workbench, 2 automatic fails at sign-in (no line); it also echoes a
+    # credential-like line that must never reach a record.
     _executable(bin_dir / "xcodebuild", r'''
 cat > /dev/null
 echo "Type 'owner@example.com' into TextField"
 case "$TEST_RUNNER_ROUND_INDEX $TEST_RUNNER_ROUND_ARM" in
-  "1 delay") echo "2026-12-05 08:00:00.000 [rounds] round=1 arm=delay landed=signin fresh=true";;
-  "1 plain") echo "[rounds] round=1 arm=plain landed=workbench fresh=true";;
-  "2 delay") echo "error: -[AvibeRealGateUITests.FirstOpenRoundUITests testOneRound] : failed - Stage 2 (sign-in): password sign-in rejected by avibe.bot (rate_limited)"; exit 65;;
-  *) echo "[rounds] round=9 arm=plain landed=workbench fresh=true";;
+  "1 automatic") echo "2026-12-05 08:00:00.000 [rounds] round=1 arm=automatic first=signin second=workbench fresh=true";;
+  "1 webkit") echo "[rounds] round=1 arm=webkit first=workbench second=none fresh=true";;
+  "2 automatic") echo "error: -[AvibeRealGateUITests.FirstOpenRoundUITests testOneRound] : failed - Stage 2 (sign-in): password sign-in rejected by avibe.bot (rate_limited)"; exit 65;;
+  *) echo "[rounds] round=9 arm=webkit first=workbench second=none fresh=true";;
 esac
 ''')
     run = _step("Run the rounds")["run"].replace("/usr/bin/xcodebuild", "xcodebuild").replace("sleep 5", ":")
@@ -402,12 +449,12 @@ esac
     assert "owner" not in text and "avibe.bot" not in text
     records, bad = rounds.parse_records(text)
     assert bad == 0
-    assert [(r.seq, r.k, r.arm, r.landed, r.fresh, r.stage, r.ok) for r in records] == [
-        (1, 1, "delay", "signin", "true", "none", True),
-        (2, 1, "plain", "workbench", "true", "none", True),
-        (3, 2, "delay", "none", "none", "sign-in", False),
+    assert [(r.seq, r.k, r.arm, r.landed, r.second, r.fresh, r.stage, r.ok) for r in records] == [
+        (1, 1, "automatic", "signin", "workbench", "true", "none", True),
+        (2, 1, "webkit", "workbench", "none", "true", "none", True),
+        (3, 2, "automatic", "none", "none", "none", "sign-in", False),
         # A line naming another round is not this round's.
-        (4, 2, "plain", "none", "none", "none", False),
+        (4, 2, "webkit", "none", "none", "none", "none", False),
     ]
     for seq in range(1, 5):
         assert (temp / f"first-open-rounds/before-{seq}.txt").is_file()
@@ -417,10 +464,16 @@ esac
 
 def test_the_round_test_prints_the_line_the_step_reads():
     test = ROUND_TEST.read_text(encoding="utf-8")
-    assert 'print("[rounds] round=\\(roundIndex) arm=\\(arm) landed=\\(landed.rawValue) fresh=\\(fresh)")' in test
+    assert ('print("[rounds] round=\\(roundIndex) arm=\\(arm) first=\\(first.rawValue) '
+            'second=\\(second?.rawValue ?? \"none\") fresh=\\(fresh)")') in test
     assert re.findall(r"^\s+case (\w+)$", test, re.M) == ["workbench", "signin", "other"]
+    # The second open follows only a first that landed on sign-in, and its banner Cancel is the
+    # banner's own button.
+    assert "let second: Landed? = first == .signin ? secondOpen(" in test
+    assert 'let cancel = banner.buttons["Cancel"].firstMatch' in test
     run = _step("Run the rounds")["run"]
-    assert '"\\[rounds\\] round=$k arm=$arm landed=(workbench|signin|other) fresh=(true|false)$"' in run
+    assert ('"\\[rounds\\] round=$k arm=$arm first=(workbench|signin|other) '
+            'second=(workbench|signin|other|none) fresh=(true|false)$"') in run
     assert "-only-testing:AvibeRealGateUITests/FirstOpenRoundUITests/testOneRound" in run
 
 
@@ -489,9 +542,11 @@ def test_the_report_runs_the_shared_script_from_the_workflow_revision():
     assert names.index("Run the rounds") < names.index("Report the rounds (closed alphabet)")
 
 
-def test_the_release_build_is_checked_for_the_hook():
+def test_the_release_build_is_checked_for_both_hooks():
     debug = _step("Build the Debug App")["run"]
-    assert "-configuration Debug" in debug and "echo \"[rounds] debug build carries the hook=true\"" in debug
+    assert "-configuration Debug" in debug and "echo \"[rounds] debug build carries the hooks=true\"" in debug
+    for hook in (HOOK, MODE_HOOK):
+        assert f'grep -r -a -F -l "{hook}" "$debug_app"' in debug
     step = _step("Build the Release App")
     run = step["run"]
     # Built and checked before any secret is loaded, unconditionally: a hook in Release stops the run.
@@ -500,11 +555,11 @@ def test_the_release_build_is_checked_for_the_hook():
     assert "if" not in step and "continue-on-error" not in step
     for part in ("-scheme Avibe \\", "-configuration Release", "CODE_SIGNING_ALLOWED=NO",
                  "Release-iphonesimulator/Avibe.app", 'strings -a "$app/Avibe" > "$RUNNER_TEMP/release-strings.txt"',
-                 'grep -F -q "AvibeDirectBindDelayMs" "$RUNNER_TEMP/release-strings.txt" || binary=$?',
-                 'grep -r -a -F -l "AvibeDirectBindDelayMs" "$app" > /dev/null || bundle=$?',
-                 'if [ "$binary" = 1 ] && [ "$bundle" = 1 ]; then',
-                 'echo "[rounds] release build excludes the hook=true"',
-                 'echo "[rounds] release build excludes the hook=false"'):
+                 "for hook in AvibeDirectBindDelayMs AvibeDirectPathMode; do",
+                 'grep -F -q "$hook" "$RUNNER_TEMP/release-strings.txt" || binary=$?',
+                 'grep -r -a -F -l "$hook" "$app" > /dev/null || bundle=$?',
+                 'echo "[rounds] release build excludes the hooks=true"',
+                 'echo "[rounds] release build excludes the hooks=false"'):
         assert part in run, part
     assert "|| true" not in run.split("[ -f \"$app/Avibe\" ]", 1)[1]
     assert "secrets." not in yaml.safe_dump(step)
