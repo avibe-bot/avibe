@@ -191,27 +191,55 @@ def reap_child(
                     pass
 
 
+def _wait_psutil_gone_or_zombie(proc: psutil.Process, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
+                return True
+        except psutil.NoSuchProcess:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.05, remaining))
+
+
 def reap_psutil_process(
     proc: psutil.Process,
     *,
     grace: float = CHILD_STOP_GRACE_SECONDS,
     kill_wait: float = CHILD_KILL_WAIT_SECONDS,
+    allow_zombie: bool = False,
 ) -> None:
-    """Bounded teardown of a verified test-owned psutil.Process."""
+    """Bounded teardown of a verified test-owned psutil.Process.
+
+    Set ``allow_zombie=True`` for a grandchild whose parent is deliberately kept
+    alive by the test: this process cannot reap it, so reaching ``STATUS_ZOMBIE``
+    completes termination and leaves reaping to its parent.
+    """
     try:
         proc.terminate()
     except psutil.NoSuchProcess:
         return
-    try:
-        proc.wait(timeout=grace)
-        return
-    except psutil.NoSuchProcess:
-        return
-    except psutil.TimeoutExpired:
-        pass
+    if allow_zombie:
+        if _wait_psutil_gone_or_zombie(proc, grace):
+            return
+    else:
+        try:
+            proc.wait(timeout=grace)
+            return
+        except psutil.NoSuchProcess:
+            return
+        except psutil.TimeoutExpired:
+            pass
     try:
         proc.kill()
     except psutil.NoSuchProcess:
+        return
+    if allow_zombie:
+        if not _wait_psutil_gone_or_zombie(proc, kill_wait):
+            raise psutil.TimeoutExpired(kill_wait, pid=proc.pid)
         return
     try:
         proc.wait(timeout=kill_wait)

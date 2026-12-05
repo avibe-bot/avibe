@@ -181,3 +181,34 @@ def test_r6_start_until_ready_retries_only_budget_exhaustion(tmp_path: Path):
     with pytest.raises(AssertionError, match="not budget-exhausted"):
         start_until_ready(run_early_waiting, label="r6-early", private_path=tmp_path / "mobile.sqlite3")
     assert early_calls == [1]
+
+
+def test_reap_psutil_process_accepts_zombie_grandchild():
+    import psutil
+    from tests.fixtures.device_test_helpers import reap_psutil_process
+
+    class _ZombieGrandchild:
+        pid = 999999
+
+        def __init__(self) -> None:
+            self.terminated = False
+            self.killed = False
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+        def kill(self) -> None:
+            self.killed = True
+
+        def is_running(self) -> bool:
+            return True
+
+        def status(self) -> str:
+            return psutil.STATUS_ZOMBIE if self.terminated else psutil.STATUS_SLEEPING
+
+        def wait(self, timeout: float | None = None):
+            raise AssertionError("allow_zombie=True must not call blocking wait() on un-reapable grandchild")
+
+    proc = _ZombieGrandchild()
+    reap_psutil_process(proc, grace=0.5, kill_wait=0.5, allow_zombie=True)  # type: ignore[arg-type]
+    assert proc.terminated is True and proc.killed is False

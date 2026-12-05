@@ -1543,6 +1543,9 @@ def pytest_terminal_summary(terminalreporter) -> None:
         terminalreporter.section("network access past loopback was refused outside any test", red=True)
         for message in refused:
             terminalreporter.line(message, red=True)
+    helpers = sys.modules.get("tests.fixtures.device_test_helpers")
+    if helpers is not None:
+        helpers.emit_recorded_timings(terminalreporter.write_line)
 
 
 @pytest.hookimpl(trylast=True)
@@ -1764,9 +1767,3 @@ def pytest_collection_modifyitems(config, items):
         # library. stderr still reaches the operator and, unlike
         # ``warnings.warn``, cannot be promoted to an exception.
         print(f"\n{message}", file=sys.stderr)
-
-
-def pytest_terminal_summary(terminalreporter, exitstatus, config):
-    helpers = sys.modules.get("tests.fixtures.device_test_helpers")
-    if helpers is not None:
-        helpers.emit_recorded_timings(terminalreporter.write_line)

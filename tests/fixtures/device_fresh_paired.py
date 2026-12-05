@@ -61,14 +61,21 @@ def started_pair(monkeypatch, config, *, test_root):
         runtime.release_service_instance_lock()
 
     try:
-        prepare, timing = start_until_ready(
-            _run_attempt,
-            label='started_pair',
-            registry=registry,
-            private_path=private_path,
-            on_budget_exhausted=_check_waiting,
-        )
-        assert getattr(prepare, 'device_staged_generation', None)
+        from vibe.binding_admission import reset_in_progress
+
+        if reset_in_progress():
+            prepare, timing = _run_attempt(1)
+            timing.assert_within_budget(context='started_pair (reset_in_progress)')
+            assert prepare.device_storage.state == 'waiting'
+        else:
+            prepare, timing = start_until_ready(
+                _run_attempt,
+                label='started_pair',
+                registry=registry,
+                private_path=private_path,
+                on_budget_exhausted=_check_waiting,
+            )
+            assert getattr(prepare, 'device_staged_generation', None)
         with closing(sqlite3.connect(registry.as_uri() + '?mode=ro', uri=True)) as conn:
             conn.execute('BEGIN')
             require_completed_main(conn)

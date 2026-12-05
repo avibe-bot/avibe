@@ -94,7 +94,7 @@ def _child_env(instance: Path) -> dict[str, str]:
     return env
 
 
-def _run_real_start(instance: Path, tmp_path: Path, *, label: str) -> dict:
+def _run_real_start(instance: Path, tmp_path: Path, *, label: str = 's03') -> dict:
     assert instance.resolve().is_relative_to(tmp_path.resolve())
     proc = subprocess.run(
         [sys.executable, '-IB', '-c', _REAL_START_SCRIPT, str(_REPO_ROOT)],

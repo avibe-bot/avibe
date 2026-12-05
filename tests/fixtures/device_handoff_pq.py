@@ -294,7 +294,7 @@ def run_case(home, tree, root, crash, host, *, before_proof=False):
         assert q.environ().get('PYTHONPATH') == str(tree) and 'run_ui_server' in q.cmdline()[2]
         with httpx.Client(base_url=f'http://127.0.0.1:{second}', trust_env=False, timeout=3) as client:
             until(lambda: request_ready(client), 'released Q serving')
-        reap_psutil_process(q)  # only the verified child execution of this test's P
+        reap_psutil_process(q, allow_zombie=True)  # only the verified child execution of this test's P; P is held alive so Q may remain zombie until P finishes
         until(lambda: not q.is_running() or q.status() == psutil.STATUS_ZOMBIE, 'exact Q exit')
         for endpoint in (first,second):
             with socket.socket() as sock:
