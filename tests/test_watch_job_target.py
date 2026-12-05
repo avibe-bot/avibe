@@ -14,7 +14,9 @@ import asyncio
 import fcntl
 import json
 import os
+import signal
 import sqlite3
+import subprocess
 import sys
 import time
 from contextlib import closing
@@ -31,6 +33,8 @@ from config import paths
 from core import watches as watches_module
 from core.agent_core.tools.base import CallInstance
 from core.agent_core.tools.jobs import LocalJobHost
+from core.agent_core.tools.shell import Shell
+from core.process_isolation import PROCESS_IDENTITY_ENV, fingerprint_process_marker, new_process_identity_marker
 from core.scheduled_tasks import TaskExecutionStore
 from core.watches import (
     JobWatchUpdateRefused,
@@ -897,10 +901,158 @@ def test_vibe_stop_ends_a_foreground_job_that_no_watch_owns(tmp_path: Path, monk
     monkeypatch.setattr(cli, "_stop_opencode_server", lambda *args: False)
     monkeypatch.setattr(cli, "_write_status", lambda state, detail=None: None)
 
-    assert cli.cmd_stop() == 0
+    other = LocalJobHost(str(tmp_path / "other-home" / "jobs"))
+    other_job = asyncio.run(_start_job(other, tmp_path, "sleep 60"))
+    try:
+        assert cli.cmd_stop() == 0
+        assert host.status(job_id).state == "gone"
+        assert host.stop_reason(job_id) == "vibe_stop"
+        # Same call/slot id in a different home: its live wrapper is not a candidate.
+        assert other_job == job_id and other.status(other_job).state == "running"
+        assert other.stop_reason(other_job) is None
+    finally:
+        asyncio.run(other.kill(other_job))
 
-    assert host.status(job_id).state == "gone"
-    assert host.stop_reason(job_id) == "vibe_stop"
+
+@pytest.mark.parametrize("removed_watch", [False, True], ids=["foreground", "removed-watch"])
+def test_vibe_stop_ends_draining_children_without_opening_history(tmp_path: Path, monkeypatch, removed_watch) -> None:
+    from core.agent_core.tools import jobs
+
+    directory = watches_module.agent_jobs_dir()
+    store = ManagedWatchStore()
+    host = LocalJobHost(str(directory), on_hand_over=partial(hand_over_job, store=store))
+    # An exit code is the shell's result, not proof its children stopped.
+    job_id = asyncio.run(_start_job(host, tmp_path, "sleep 30 & echo $! > child.pid"))
+    assert asyncio.run(host.wait(job_id, deadline_s=5)).state == "exited"
+    child = int((tmp_path / "child.pid").read_text())
+    assert not _gone(child)
+    if removed_watch:
+        _end_by_remove(store, asyncio.run(host.hand_over(job_id)))
+    history = directory / "job_1234"
+    history.mkdir()
+    (history / "exit").write_text("0\n")
+    real_open = jobs._open_for_reading
+    reads = []
+
+    def observe(path, **kwargs):
+        reads.append(Path(path))
+        return real_open(path, **kwargs)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(jobs, "_open_for_reading", observe)
+            for op in ("listdir", "scandir"):
+                original = getattr(os, op)
+
+                def bounded(path=".", *args, original=original):
+                    if not isinstance(path, int) and os.path.realpath(path) == str(directory.resolve()):
+                        pytest.fail("stop enumerated the jobs archive")
+                    return original(path, *args)
+
+                patch.setattr(os, op, bounded)
+            stop_all_jobs()
+        assert not any(p.parent == history for p in reads)
+        assert _gone(child)
+        assert host.stop_reason(job_id) == ("watch_removed" if removed_watch else "vibe_stop")
+    finally:
+        asyncio.run(host.kill(job_id))
+
+
+@pytest.mark.parametrize(
+    ("removed", "matching"), [(False, True), (True, True), (False, False)], ids=["enabled", "removed", "unverified"]
+)
+def test_vibe_stop_finds_legacy_orphan_through_its_watch(tmp_path: Path, removed: bool, matching: bool) -> None:
+    store = ManagedWatchStore()
+    # Recreate the released form: a child inherits only a random marker, not
+    # the job address. Redirecting its output lets the wrapper exit normally.
+    marker = new_process_identity_marker()
+    script = (
+        "import os, subprocess, sys; "
+        "proc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
+        f"env={{**os.environ, {PROCESS_IDENTITY_ENV!r}: {marker!r}}}, "
+        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); print(proc.pid)"
+    )
+    host = LocalJobHost(
+        _jobs_dir(tmp_path), shell=Shell(sys.executable), on_hand_over=partial(hand_over_job, store=store)
+    )
+    job_id = asyncio.run(_start_job(host, tmp_path, script))
+    assert asyncio.run(host.wait(job_id, deadline_s=5)).state == "exited"
+    child = int(Path(host.output_path(job_id)).read_text())
+    meta = host.meta(job_id)
+    leader = meta["process"]["pid"]
+    record = Path(host.job_dir(job_id), "meta.json")
+    meta["process"]["worker_fingerprint"] = fingerprint_process_marker(marker if matching else new_process_identity_marker())
+    record.write_text(json.dumps(meta))
+    try:
+        asyncio.run(_until(lambda: not psutil.pid_exists(leader), "wrapper was not reaped"))
+        assert os.getpgid(child) == leader and not _gone(child)
+        watch_id = asyncio.run(host.hand_over(job_id))
+        if removed:
+            _end_by_remove(store, watch_id)
+        stop_all_jobs(store, jobs_dir=Path(_jobs_dir(tmp_path)))
+        assert _gone(child) == matching  # a positive PGID probe alone must not authorize a signal
+        reason = "watch_removed" if removed else "vibe_stop"
+        assert host.stop_reason(job_id) == (reason if matching else None)
+        assert _released(watch_id) == removed
+    finally:
+        if not matching:
+            meta["process"]["worker_fingerprint"] = fingerprint_process_marker(marker)
+            record.write_text(json.dumps(meta))
+        asyncio.run(host.kill(job_id))
+
+
+def test_vibe_stop_finds_a_foreground_job_after_wrapper_loss(tmp_path: Path) -> None:
+    # Use Python as the shell: macOS hides /bin/sleep's environment.
+    host = LocalJobHost(str(watches_module.agent_jobs_dir()), shell=Shell(sys.executable))
+    ready = tmp_path / "pid"
+    script = f"import os,time; open({str(ready)!r},'w').write(str(os.getpid())); time.sleep(30)"
+    job_id = asyncio.run(_start_job(host, tmp_path, script))
+    try:
+        asyncio.run(_until(lambda: ready.exists() and ready.stat().st_size, "child did not start"))
+        wrapper = host.meta(job_id)["process"]["pid"]
+        os.kill(wrapper, signal.SIGKILL)
+        asyncio.run(_until(lambda: not psutil.pid_exists(wrapper), "wrapper was not reaped"))
+        assert host.status(job_id).state == "running"
+        stop_all_jobs()
+        assert host.stop_reason(job_id) == "vibe_stop" and _gone(int(ready.read_text()))
+    finally:
+        asyncio.run(host.kill(job_id))
+
+
+@pytest.mark.parametrize("dead", [False, True], ids=["unverifiable-group", "dead-pid"])
+def test_stop_candidate_is_not_authority_to_signal(tmp_path: Path, dead: bool, monkeypatch, caplog) -> None:
+    host = LocalJobHost(str(watches_module.agent_jobs_dir()))
+    job_id = asyncio.run(_start_job(host, tmp_path, "exec sleep 30"))
+    record = Path(host.job_dir(job_id), "meta.json")
+    original = record.read_bytes()
+    # A real live wrapper names the slot, but its record names a different
+    # private group. With no terminal state it must still go through J2.
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True, env={})
+    try:
+        if dead:
+            other.terminate()
+            other.wait(timeout=5)
+        meta = host.meta(job_id)
+        meta["process"].update(pid=other.pid, pgid=other.pid)
+        record.write_text(json.dumps(meta))
+        real_killpg = os.killpg
+
+        def probe_only(pgid, sig):
+            if sig:
+                pytest.fail(f"signalled unverified group {pgid}")
+            return real_killpg(pgid, sig)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "killpg", probe_only)
+            stop_all_jobs()
+        assert host.stop_reason(job_id) is None
+        assert ("cannot be verified; not signaling" in caplog.text) == (not dead)
+        assert (other.poll() is not None) == dead
+    finally:
+        other.terminate()
+        other.wait(timeout=5)
+        record.write_bytes(original)
+        asyncio.run(host.kill(job_id))
 
 
 def _corrupt_state_database() -> None:
