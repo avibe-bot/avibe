@@ -55,10 +55,12 @@ def _install_worker_hook(snippet: str) -> None:
     handoff.subprocess.Popen = hooked
 
 
-if variant == 'changed-folder-identity':
-    # This row tests a change *inside* the move, not host process discovery.
-    # Keep the real census, limit its inventory, and observe its actual answer.
+if variant != 'lost-lock-during-census':
+    # These rows test faults *inside* the move, not host process discovery.
+    # Keep the real census, limit its inventory to this process, and observe its actual answer.
     handoff.processes.psutil.pids = lambda: [os.getpid()]
+
+if variant == 'changed-folder-identity':
     census = {'scan': 'not reached', 'admission': 'not reached'}
     discover = handoff.processes.discover
     def observed_discover(**kw):
