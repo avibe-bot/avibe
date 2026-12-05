@@ -329,6 +329,12 @@ final class AppModel: ObservableObject {
     @Published private(set) var systemScheduleConfirmation: SystemScheduleConfirmation?
 
     let websiteDataStore: AccountWebsiteDataStore
+    /// Where the line for an open that reached an authentication page goes
+    /// (`reportAwaitingUser`); tests substitute it.
+    var awaitingUserReporting: any AwaitingUserReporting = LiveAwaitingUserReporting()
+    /// The counts at the start of the current open attempt, which the line
+    /// at an authentication page is measured from.
+    private var runtimeOpenRouteBaseline: (attemptID: Int, writes: Int, lateRoutes: Int)?
     /// The next open of this runtime loads live, skipping the cache once
     /// (Retry over a cached page that could not connect).
     private var runtimeLoadsLiveOnce: MobileRuntimeContext?
@@ -2549,8 +2555,64 @@ final class AppModel: ObservableObject {
             isTakingLong: false
         )
         runtimeOpenAttempt = attempt
+        runtimeOpenRouteBaseline = (
+            attempt.id,
+            directPathController?.routeOwner.writeCount(store: runtime.websiteDataStoreID) ?? 0,
+            directPathController?.lateRouteConfirmations ?? 0
+        )
         scheduleRuntimeOpenTimers(attemptID: attempt.id)
         return attempt.id
+    }
+
+    /// One log line when an open attempt switches to `.awaitingUser`, to say
+    /// why the instance's view reached an authentication page: whether the
+    /// store held the sign-in cookies (names and domains only, never values)
+    /// and what the direct path did to the store during the open. It changes
+    /// no state; the cookie read runs after the switch and the line is
+    /// dropped if the attempt has moved on by then.
+    private func reportAwaitingUser(attemptID: Int, runtime: MobileRuntimeContext) {
+        let store = runtime.websiteDataStoreID
+        let storeCurrent = store == websiteDataStore.identifier
+        let baseline = runtimeOpenRouteBaseline?.attemptID == attemptID ? runtimeOpenRouteBaseline : nil
+        let writes = max(
+            0,
+            (directPathController?.routeOwner.writeCount(store: store) ?? 0) - (baseline?.writes ?? 0)
+        )
+        let lateRoute = (directPathController?.lateRouteConfirmations ?? 0) - (baseline?.lateRoutes ?? 0) > 0
+        // A store that is no longer the account's is not opened again just
+        // to be read.
+        let dataStore = storeCurrent ? websiteDataStore.dataStore : nil
+        let controlPlaneHost = controlPlane.baseURL.host
+        let authenticationHosts = Set(
+            NavigationPolicy.productionAuthenticationOrigins.map(\.host) + [controlPlaneHost].compactMap { $0 }
+        )
+        let reporting = awaitingUserReporting
+        Task { @MainActor [weak self] in
+            let cookies: [HTTPCookie]
+            if let dataStore {
+                cookies = await reporting.cookies(in: dataStore)
+            } else {
+                cookies = []
+            }
+            guard let self,
+                  self.runtimeIdentity == attemptID,
+                  self.runtimeOpenAttempt?.id == attemptID,
+                  self.runtimeOpenAttempt?.phase == .awaitingUser
+            else {
+                return
+            }
+            reporting.emit(AwaitingUserLine(
+                storeCurrent: storeCurrent,
+                hasAvibeSession: AwaitingUserCookieCheck.hasAvibeSession(
+                    cookies, controlPlaneHost: controlPlaneHost
+                ),
+                hasSupabaseAuth: AwaitingUserCookieCheck.hasSupabaseAuth(
+                    cookies, authenticationHosts: authenticationHosts
+                ),
+                routeWritesDuringOpen: writes,
+                lateRoute: lateRoute
+            ))
+        }
     }
 
     private func setRuntimeOpenPhase(
@@ -2989,11 +3051,15 @@ final class AppModel: ObservableObject {
                 return
             }
             if isAuthenticationDestination(event.destination) {
+                let entersAwaitingUser = attempt.phase != .awaitingUser
                 pauseRuntimeOpenBudget(
                     phase: .awaitingUser,
                     canResume: attempt.canResumeAutomaticBudget,
                     attemptID: attemptID
                 )
+                if entersAwaitingUser {
+                    reportAwaitingUser(attemptID: attemptID, runtime: attempt.runtime)
+                }
             } else {
                 finishRuntimeOpenAutomaticBudget(
                     phase: .documentLoaded,
