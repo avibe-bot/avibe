@@ -103,14 +103,26 @@ def _repair_sealed_schedule(reg):
     if read_compatibility_epoch(reg.connection.driver_connection) != declared_compatibility_epoch(graph, stamps):
         raise DetachUnavailable('Cannot establish the sealed registry epoch')
     objects = dict(reg.exec_driver_sql('SELECT name,type FROM sqlite_schema').all())
+    # These are the only two tables owned in full by this erase. Rebuild
+    # from the schema that the next start actually consumes: a table existing
+    # by name proves nothing about its columns, keys, defaults or indexes.
+    # DROP TABLE can cascade through incoming FKs; never touch another
+    # owner's rows to repair our schedule. A virtual table is not ours either.
     for name in cut.MAIN_TABLES:
         sealed = cut.PREFIX + name
         if name in objects:
             raise DetachUnavailable('Ambiguous schedule namespace')
         kind = objects.get(sealed)
         if kind == 'table':
-            continue
-        if kind == 'view':
+            plain = reg.exec_driver_sql("SELECT type FROM pragma_table_list WHERE schema='main' AND name=?",
+                                        (sealed,)).scalar()
+            referenced = reg.exec_driver_sql('SELECT 1 FROM sqlite_schema AS s, pragma_foreign_key_list(s.name) AS f '
+                                             'WHERE s.type=\'table\' AND f."table"=? COLLATE NOCASE LIMIT 1',
+                                             (sealed,)).first()
+            if plain != 'table' or referenced:
+                raise DetachUnavailable('Cannot replace a shared or virtual schedule object')
+            reg.exec_driver_sql(f'DROP TABLE {sealed}')
+        elif kind == 'view':
             reg.exec_driver_sql(f'DROP VIEW {sealed}')  # Never modify what the view selected.
         elif kind is not None:
             raise DetachUnavailable('Unrecognized sealed schedule object')
@@ -119,7 +131,7 @@ def _repair_sealed_schedule(reg):
         for index in sorted(definition.indexes, key=lambda i: i.name):
             # A retained unrelated object may own the old global index name.
             # Its index is not ours to drop or rename.
-            if index.name not in objects:
+            if not reg.exec_driver_sql('SELECT 1 FROM sqlite_schema WHERE name=?', (index.name,)).first():
                 index.create(reg)
 
 

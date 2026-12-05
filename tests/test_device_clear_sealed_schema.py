@@ -13,7 +13,7 @@ from vibe import runtime
 
 
 @pytest.mark.no_sqlite_template
-@pytest.mark.parametrize('damage', ['missing', 'view'])
+@pytest.mark.parametrize('damage', ['missing', 'view', 'wrong-columns', 'shared-reference'])
 def test_clear_damaged_sealed_schedule_restages_after_restart(tmp_path, monkeypatch, released_device_data, damage):
     cfg, registry, private = _init_precut_home(tmp_path, monkeypatch, released_device_data)
     _advance_main_to_uninspected(cfg, registry)
@@ -24,6 +24,12 @@ def test_clear_damaged_sealed_schedule_restages_after_restart(tmp_path, monkeypa
         db.execute("INSERT INTO untouched_fixture VALUES ('not device data')")
         if damage == 'view':
             db.execute(f'CREATE VIEW {name} AS SELECT * FROM untouched_fixture')
+        elif damage in ('wrong-columns', 'shared-reference'):
+            db.execute(f'CREATE TABLE {name}(wrong TEXT PRIMARY KEY)')
+            if damage == 'shared-reference':
+                db.execute(f'CREATE TABLE independent(child TEXT REFERENCES {name}(wrong) ON DELETE CASCADE)')
+                db.execute(f"INSERT INTO {name} VALUES('keep')")
+                db.execute("INSERT INTO independent VALUES('keep')")
     try:
         prepare, _ = _cold_start(cfg)
         assert prepare.device_storage.state == 'unusable' and private.exists()
@@ -31,6 +37,12 @@ def test_clear_damaged_sealed_schedule_restages_after_restart(tmp_path, monkeypa
         with serving_prepared_origin(monkeypatch, prepare) as (origin, _), httpx.Client(base_url=origin, trust_env=False) as client:
             token = client.get('/api/csrf-token').json()['csrf_token']
             reply = client.post('/api/devices/storage/clear', json={}, headers={'Origin': origin, 'X-Vibe-CSRF-Token': token})
+            if damage == 'shared-reference':
+                assert reply.status_code == 503 and private.exists()
+                with closing(sqlite3.connect(registry)) as db:
+                    assert db.execute('SELECT child FROM independent').fetchall() == [('keep',)]
+                    assert db.execute(f'SELECT wrong FROM {name}').fetchall() == [('keep',)]
+                return
             assert reply.status_code == 200, reply.text
             assert reply.json() == {'ok': True, 'purged': True}
             assert client.get('/api/devices').json()['device_storage']['state'] == 'waiting'

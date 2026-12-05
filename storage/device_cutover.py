@@ -116,6 +116,12 @@ def _record(db, record):
 def _main_names(db):
     objects = dict(db.execute('SELECT name,type FROM sqlite_schema'))
     _require(all(t not in objects and objects.get(PREFIX + t) == 'table' for t in MAIN_TABLES))
+    # Identify a broken schedule schema before an evidence query fails with
+    # a generic SQLite error. Extra columns from a known successor are fine.
+    from storage.models import metadata
+    for table in MAIN_TABLES:
+        columns = {row[1] for row in db.execute(f'PRAGMA table_info({PREFIX}{table})')}
+        _require(set(metadata.tables[table].columns.keys()) <= columns)
 
 
 @contextmanager
