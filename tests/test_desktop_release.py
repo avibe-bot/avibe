@@ -1999,10 +1999,9 @@ def test_release_notes_start_at_the_previous_release_not_a_runtime_tag(tmp_path,
     commit("git-runtime-v2.55.0-1", "staging-20260319-24b5356")
     commit("model-hub-engine-v7.2.149-1", "pre-v3.0.6-rc1")
     commit("gh-v3.0.6rc2")
-    command = step("Compute previous tag", job="release", file="release_ai.yml")["run"].replace(
-        "${{ steps.tag.outputs.tag }}", "gh-v3.0.6rc2")
+    command = step("Compute previous tag", job="release", file="release_ai.yml")["run"]
     output = tmp_path / "github_output"
     result = subprocess.run(["bash", "-e", "-c", command], cwd=tmp_path, capture_output=True, text=True,
-                            env={**os.environ, "GITHUB_OUTPUT": str(output)}, timeout=10)
+                            env={**os.environ, "GITHUB_OUTPUT": str(output), "TAG": "gh-v3.0.6rc2"}, timeout=10)
     assert result.returncode == 0, result.stderr
     assert output.read_text().splitlines() == [f"prev={previous}"]
