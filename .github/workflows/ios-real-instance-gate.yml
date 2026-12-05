@@ -500,6 +500,25 @@ jobs:
             echo "[host-evidence] script unavailable"
           fi
 
+      - name: Print the WebKit Networking crash report summary after a failed run
+        if: ${{ always() && !cancelled() && steps.run-gate.outcome == 'failure' }}
+        run: |
+          set -euo pipefail
+          # A closed summary of the newest modern-named Networking crash report in the job window
+          # (ios/scripts/helper_crash_report.py, same filter as the helper's): charset
+          # [A-Za-z0-9_.:+<>$ -], 160 characters, no paths, no addresses, no raw report text. No secret,
+          # nothing uploaded, never fails the job, never prints an exception text.
+          export EVIDENCE_WINDOW_SECONDS="$(( ${GATE_SECONDS:-3600} + 120 ))"
+          # Both scripts are taken from the workflow's own revision, not from the App source checkout.
+          dir="$RUNNER_TEMP/networking-crash"
+          mkdir -p "$dir" || true
+          if git show "$GITHUB_SHA:ios/scripts/helper_crash_report.py" > "$dir/helper_crash_report.py" 2>/dev/null \
+            && git show "$GITHUB_SHA:ios/scripts/host_evidence.py" > "$dir/host_evidence.py" 2>/dev/null; then
+            /usr/bin/python3 "$dir/helper_crash_report.py" com.apple.WebKit.Networking 2>/dev/null || echo "[networking-crash] unreadable"
+          else
+            echo "[networking-crash] script unavailable"
+          fi
+
       - name: Record gate timing summary
         if: ${{ always() && !cancelled() }}
         run: |
