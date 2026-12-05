@@ -1195,6 +1195,19 @@ final class DirectPathController {
         preparations += 1
         await addRoute(for: runtime, late: late, stillWanted: stillWanted)
         preparations -= 1
+        #if DEBUG
+        // Measurement only (`ios-first-open-rounds.yml`): whether an open's
+        // host had its route when the preparation ended, just before the
+        // first load, and whether `-AvibeDirectPathMode webkit` was set.
+        // Integers only.
+        if !late, let authority = DirectAuthority(instanceURL: runtime.instance.url) {
+            let routed = routeOwner.routes(authority.host, store: websiteDataStore.identifier) ? 1 : 0
+            let webkit = UserDefaults.standard.string(forKey: "AvibeDirectPathMode") == "webkit" ? 1 : 0
+            Self.logger.notice(
+                "Direct path: debug open route_before_first_load=\(routed, privacy: .public) webkit_mode=\(webkit, privacy: .public)"
+            )
+        }
+        #endif
         // A listener no route points at, and no open is waiting for, has
         // nothing to do.
         if routeOwner.allowedHosts.isEmpty, preparations == 0, listener != nil, !firstRouteWanted, lateRoute == nil {
@@ -1218,6 +1231,18 @@ final class DirectPathController {
         guard !routeOwner.isExcluded(authority.host, store: store) else {
             return
         }
+        #if DEBUG
+        // Measurement only (`ios-first-open-rounds.yml`): the launch argument
+        // `-AvibeDirectPathMode webkit` keeps an automatic host off the route
+        // for the rest of the process, as `bypassListener` does, so its first
+        // load and every later one go by WebKit's own path. Nothing is
+        // written to the path preference.
+        if !needsListener(authority.host),
+           UserDefaults.standard.string(forKey: "AvibeDirectPathMode") == "webkit" {
+            routeOwner.exclude(authority.host, store: store)
+            return
+        }
+        #endif
         if needsListener(authority.host), stillWanted(),
            (firstRouteWait?.runtime != runtime || firstRouteWait?.store != store) {
             cancelFirstRouteWait()

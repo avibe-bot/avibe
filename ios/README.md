@@ -1714,17 +1714,22 @@ have Health not yet connected, and have a Main Bot with a working model.
 
 `.github/workflows/ios-first-open-rounds.yml` (same dispatch rules and
 environment; inputs `source_sha`, `instance_url`, `rounds` 1–12) measures where
-the first open of the instance lands after a fresh password sign-in. Each round
-reinstalls the Debug App, resets the simulator keychain, signs in and opens the
-instance once (`FirstOpenRoundUITests`); the `delay` arm launches the App with
-the DEBUG-only `-AvibeDirectBindDelayMs 3500`, which keeps the direct path's
-first bind unconfirmed past the 2 s first-load wait so the route is written
-late, and the `plain` arm passes nothing; the arms alternate. Only
-`ios/scripts/first_open_rounds.py` prints about the rounds, in a closed alphabet
-(where each round landed, the late-route log line, new WebKit Networking crash
-reports with integer time offsets, a per-arm summary); nothing is uploaded. The
-job also builds the Release App unsigned and fails if it contains the hook.
-Rounds take about 3 minutes each, two per `rounds`.
+the first open of the instance lands after a fresh password sign-in, and where a
+second open lands after it. Each round reinstalls the Debug App, resets the
+simulator keychain, signs in and opens the instance (`FirstOpenRoundUITests`);
+when that open lands on avibe.bot's sign-in, the round does what a person does,
+once: Cancel on the banner (or Switch Instance), then the same row again. The
+`webkit` arm launches the App with the DEBUG-only `-AvibeDirectPathMode webkit`,
+which keeps the instance's host off the direct path's route for the process, so
+every load goes by WebKit's own path; the `automatic` arm passes nothing; the
+arms alternate. A DEBUG-only App log line (`route_before_first_load`) says
+which path each first load took. Only `ios/scripts/first_open_rounds.py` prints
+about the rounds, in a closed alphabet (where each open landed, the first load's
+path, the late-route log line, new WebKit Networking crash reports with integer
+time offsets, a per-arm summary); nothing is uploaded. The job also builds the
+Release App unsigned and fails if it contains either DEBUG-only hook
+(`-AvibeDirectPathMode`, and the unused `-AvibeDirectBindDelayMs`). Rounds take
+about 3 minutes each, two per `rounds`.
 
 Non-RC reviewed iOS methods remain accounted for in `ios/ci/reviewed-tests.tsv`,
 `ios/ci/rc-candidate-set.tsv`, and `ios/ci/test-owners.tsv` — they are not
