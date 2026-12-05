@@ -60,7 +60,7 @@ jobs:
   rounds:
     runs-on: xcode-27
     environment: ios-real-pairing
-    timeout-minutes: 150
+    timeout-minutes: 180
     steps:
       - name: Record job start time
         run: |
