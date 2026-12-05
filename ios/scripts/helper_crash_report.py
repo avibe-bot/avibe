@@ -49,7 +49,7 @@ SENSITIVE = re.compile(
     # IPv6: a whole token of only hex digits and colons with at least two colons, letters-only addresses
     # (`fdab::abcd`) included. A C++ scope made only of the letters a-f (`add::bad`) prints as "-" too: the
     # cost of that false positive is one symbol, the cost of a missed address is a leak.
-    r"|(?<![A-Za-z0-9_:])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?![A-Za-z0-9_:])"
+    r"|(?<![A-Za-z0-9_:])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,8}(?![A-Za-z0-9_:])"
 )
 
 MAX_LINES = 30

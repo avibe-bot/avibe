@@ -188,7 +188,7 @@ def test_poisoned_frames_symbols_and_image_names_never_reach_the_output(tmp_path
 def test_an_identity_split_by_a_stripped_character_is_still_dropped():
     for value in (
         "api.example.c#om", "api.example.c\u200bom", "10.0.0#.1", "user@#example.c#om",
-        "fe80::1ce:c01d:bee2:15a", "2001:db8:85a3::8a2e:370:7334", "::1", "fdab::abcd", "fdab:abcd::", "dead::beef",
+        "fe80::1ce:c01d:bee2:15a", "2001:db8:85a3::8a2e:370:7334", "::1", "fdab::abcd", "fdab:abcd::", "dead::beef", "::1:2:3:4:5:6:7", "1:2:3:4:5:6:7::",
     ):
         assert crash.clean(value) == "-", value
     # A C++ scope is not an address.
@@ -349,33 +349,109 @@ def _steps(path: Path) -> list[dict]:
     return next(iter(jobs.values()))["steps"]
 
 
-def test_both_workflows_call_the_same_script_with_the_same_condition_and_no_secret_or_upload():
-    runs = []
-    for path, test_step_ids in ((GATE_WORKFLOW, ("run-gate",)), (RECORDING_WORKFLOW, ("phase-a", "recorded-flow"))):
+WORKFLOWS = (
+    (GATE_WORKFLOW, ("run-gate",), {"GATE_SECONDS": "300"}),
+    (RECORDING_WORKFLOW, ("phase-a", "recorded-flow"), {"JOB_START_EPOCH": str(int(time.time()) - 300)}),
+)
+
+
+def _networking_step(path: Path) -> dict:
+    return next(step for step in _steps(path) if "WebKit Networking crash report" in step.get("name", ""))
+
+
+def test_both_workflows_have_the_same_condition_and_no_secret_or_upload():
+    for path, test_step_ids, _ in WORKFLOWS:
         steps = _steps(path)
         ids = {step.get("id"): index for index, step in enumerate(steps) if step.get("id")}
-        host = next(step for step in steps if "ios/scripts/host_evidence.py" in step.get("run", "") and "helper_crash_report" not in step["run"])
-        step = next(step for step in steps if "WebKit Networking crash report" in step.get("name", ""))
-        index = steps.index(step)
+        host = next(step for step in steps if step.get("name") == "Print closed-alphabet host evidence after a failed run")
+        step = _networking_step(path)
         # The same `if:` as the host-evidence step, after every test step it watches.
         assert step["if"] == host["if"]
         assert "always()" in step["if"] and "!cancelled()" in step["if"]
         for test_id in test_step_ids:
-            assert ids[test_id] < index
+            assert ids[test_id] < steps.index(step)
             assert f"steps.{test_id}.outcome == 'failure'" in step["if"]
         serialized = yaml.safe_dump(step)
         assert "secrets." not in serialized and "AVIBE_CI_PAIRING" not in serialized and "env" not in step
-        assert "uses" not in step and "upload-artifact" not in serialized and "set -x" not in step["run"]
-        run = step["run"]
-        assert "EVIDENCE_WINDOW_SECONDS" in run
-        # Both scripts come from the workflow's own revision; a missing copy is one fixed line.
-        assert 'git show "$GITHUB_SHA:ios/scripts/helper_crash_report.py"' in run
-        assert 'git show "$GITHUB_SHA:ios/scripts/host_evidence.py"' in run
-        assert "[networking-crash] script unavailable" in run
-        # The one allowed process argument, no exception text (stderr dropped), fixed fallback line.
-        assert '"$dir/helper_crash_report.py" com.apple.WebKit.Networking 2>/dev/null || echo "[networking-crash] unreadable"' in run
-        runs.append(re.sub(r"EVIDENCE_WINDOW_SECONDS=.*", "", run))
-    assert runs[0].replace("now=\"$(date +%s)\"\n", "") == runs[1].replace("now=\"$(date +%s)\"\n", "")
+        assert "uses" not in step and "upload-artifact" not in serialized
+
+
+def _run_step(tmp_path: Path, path: Path, extra_env: dict, git_mode: str):
+    """Run the workflow step's shell with a stub `git` and the stub script `git show` hands out.
+
+    git_mode: "real" serves the repository's two scripts, "missing" fails, "broken" serves a script that
+    raises with a text that must never reach the log.
+    """
+    script = _networking_step(path)["run"].replace("/usr/bin/python3", sys.executable)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(parents=True)
+    calls = tmp_path / "git-calls.txt"
+    git = bin_dir / "git"
+    git.write_text(
+        "#!/bin/bash\n"
+        'echo "$@" >> "$GIT_CALLS"\n'
+        'case "$GIT_MODE" in\n'
+        '  missing) exit 128 ;;\n'
+        '  broken) case "$2" in *helper_crash_report.py) echo "raise RuntimeError(\'secret /Users/runner avibe_session=abc\')" ;; *) echo "" ;; esac ;;\n'
+        '  real) git_path="${2#*:}"; cat "$REPO_ROOT/$git_path" ;;\n'
+        "esac\n",
+        encoding="utf-8",
+    )
+    git.chmod(0o755)
+    reports = tmp_path / "reports"
+    write(reports, NAME, report())
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir(parents=True)
+    env = {
+        "PATH": f"{bin_dir}:/usr/bin:/bin", "GITHUB_SHA": "a" * 40, "RUNNER_TEMP": str(runner_temp),
+        "GIT_CALLS": str(calls), "GIT_MODE": git_mode, "REPO_ROOT": str(ROOT), "CRASH_REPORT_DIR": str(reports),
+        **extra_env,
+    }
+    done = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+    return done, calls.read_text(encoding="utf-8") if calls.exists() else ""
+
+
+def test_both_workflow_steps_run_the_workflows_own_revision_with_the_networking_process(tmp_path):
+    for number, (path, _, extra_env) in enumerate(WORKFLOWS):
+        done, calls = _run_step(tmp_path / str(number), path, extra_env, "real")
+        assert done.returncode == 0 and done.stderr == ""
+        lines = done.stdout.splitlines()
+        assert lines[0] == "[networking-crash] process com.apple.WebKit.Networking", lines
+        assert all(LINE_CHARSET.match(line) for line in lines)
+        # Both scripts were read from the workflow's own revision, nothing else from git.
+        sha = "a" * 40
+        assert sorted(calls.split("\n")[:-1]) == sorted(
+            [f"show {sha}:ios/scripts/helper_crash_report.py", f"show {sha}:ios/scripts/host_evidence.py"]
+        )
+
+
+def test_both_workflow_steps_print_fixed_lines_and_succeed_when_a_script_is_missing_or_broken(tmp_path):
+    for number, (path, _, extra_env) in enumerate(WORKFLOWS):
+        missing, _ = _run_step(tmp_path / f"m{number}", path, extra_env, "missing")
+        assert missing.returncode == 0 and missing.stdout.splitlines() == ["[networking-crash] script unavailable"]
+        broken, _ = _run_step(tmp_path / f"b{number}", path, extra_env, "broken")
+        assert broken.returncode == 0 and broken.stdout.splitlines() == ["[networking-crash] unreadable"]
+        assert broken.stderr == "" and "secret" not in broken.stdout
+
+
+def test_both_workflow_steps_pass_a_job_window_to_the_script(tmp_path):
+    # The window the script gets covers the job (gate: its time budget plus slack; recording: since job start).
+    for number, (path, _, extra_env) in enumerate(WORKFLOWS):
+        old = tmp_path / str(number)
+        done, _ = _run_step(old, path, extra_env, "real")
+        assert done.stdout.splitlines()[0].endswith("com.apple.WebKit.Networking")
+        # A report older than the window is not read: age the file beyond it and run again.
+        reports = old / "reports"
+        stamp = time.time() - 100000
+        os.utime(reports / NAME, (stamp, stamp))
+        script = _networking_step(path)["run"].replace("/usr/bin/python3", sys.executable)
+        env = {
+            "PATH": f"{old / 'bin'}:/usr/bin:/bin", "GITHUB_SHA": "a" * 40, "RUNNER_TEMP": str(old / "runner-temp"),
+            "GIT_CALLS": str(old / "calls2.txt"), "GIT_MODE": "real", "REPO_ROOT": str(ROOT), "CRASH_REPORT_DIR": str(reports),
+            **extra_env,
+        }
+        again = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+        assert again.stdout.splitlines() == ["[networking-crash] none"]
 
 
 def test_the_prefix_is_inside_the_public_charsets():
