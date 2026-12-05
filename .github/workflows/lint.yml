@@ -941,9 +941,9 @@ jobs:
           uv export --frozen --only-group dev --no-emit-project --no-header --no-annotate --offline --no-python-downloads --quiet --output-file "$RUNNER_TEMP/dev-constraints.txt"
           uv pip install --system --only-binary lxml -c vibe/dependency_constraints.txt -c "$RUNNER_TEMP/dev-constraints.txt" -e . --group dev
 
-      - name: Guard the migration graph against every released version
+      - name: Check migration history and upgrade supported releases
         env:
-          # Lane 0 owns the 69-graph sweep; two isolated workers balance it against the
+          # Lane 0 owns the supported-tag sweep; two isolated workers balance it against the
           # three device release-compat lanes on the 4-vCPU hosted runner.
           AVIBE_MIGRATION_GUARD_WORKERS: "2"
         run: |
