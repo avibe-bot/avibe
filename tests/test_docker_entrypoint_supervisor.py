@@ -62,10 +62,21 @@ if len(args) >= 2 and args[0] == "-c":
     if "get_runtime_dir" in code:
         print(runtime)
     elif "run_ui_server" in code:
+        publish(ctl / "ui.pid", str(os.getpid()))
+        if os.environ.get("UI_GATE"):
+            held_until("ui-may-exit")
+            try:
+                (ctl / "ui-may-exit").unlink()
+                sys.exit(int(os.environ.get("UI_EXIT", "1")))
+            except FileNotFoundError:
+                pass
         time.sleep(30)
     elif "write_status" in code:
+        line = " ".join(code.split())
         with (ctl / "status-calls.log").open("a", encoding="utf-8") as calls:
-            calls.write(" ".join(code.split()) + "\\n")
+            calls.write(line + "\\n")
+        if "'ui restarted after crash'" in line:
+            publish(ctl / "ui-restarted-status", line)
         state = re.search(r"write_status\\('([a-z]+)'", code)
         if state:
             publish(runtime / "status.json", json.dumps({"state": state.group(1)}))
@@ -159,6 +170,11 @@ class Stage:
     def service_pid(self):
         path = self.ctl / "service.pid"
         self.until("the service started", lambda: complete(path) is not None)
+        return int(complete(path))
+
+    def ui_pid(self):
+        path = self.ctl / "ui.pid"
+        self.until("the UI started", lambda: complete(path) is not None)
         return int(complete(path))
 
     def status_calls(self):
@@ -435,6 +451,25 @@ class DockerEntrypointSupervisorTests(unittest.TestCase):
         seen = stage.passes()
         stage.until("two more passes after the death", lambda: stage.passes() >= seen + 2)
         self.assertIsNone(stage.proc.poll())
+        self.assertNotIn("Service exited unexpectedly", stage.log())
+
+    def test_ui_restart_after_service_replacement_records_the_replacement_pid(self):
+        stage = Stage(self, SERVICE_GATE="1", UI_GATE="1")
+        stage.start()
+        pid = stage.service_pid()
+        stage.ui_pid()
+        stage.until("the supervisor started", lambda: "'running', 'started'" in stage.status_calls())
+        replacement = stage.replacement()
+        self._replacement_is_adopted(stage, replacement)
+        stage.release("ui-may-exit")
+        stage.until(
+            "the restarted UI was recorded in the status",
+            lambda: complete(stage.ctl / "ui-restarted-status") is not None,
+        )
+        record = complete(stage.ctl / "ui-restarted-status")
+        self.assertIn(f"'running', 'ui restarted after crash', {replacement},", record)
+        self.assertNotIn(f"'ui restarted after crash', {pid},", record)
+        self.assertIsNone(stage.proc.poll(), stage.log())
         self.assertNotIn("Service exited unexpectedly", stage.log())
 
     def test_a_status_that_cannot_be_written_does_not_stop_the_container_of_a_replaced_service(self):
