@@ -1,0 +1,2 @@
+probe root: <disposable directory redacted>
+vault window probe: without the signed association there is no marker and no in-app window

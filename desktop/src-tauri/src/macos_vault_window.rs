@@ -197,7 +197,7 @@ const SANDBOX_CREDENTIALS: &str = "webcredentials:sandbox.avibe.bot";
 /// macOS 15, but 15 is not here: on a hosted macOS 15 runner the probe could
 /// not read the sandbox page back from the window, so nothing shows there
 /// that an opener's page is never displayed.
-const PROBED_MACOS: [isize; 1] = [26];
+const PROBED_MACOS: [isize; 2] = [26, 27];
 
 /// How long a child may exist without displaying a sandbox document. The
 /// Workbench verifies the pinned release (15 s at most) before it navigates a
@@ -2469,14 +2469,16 @@ mod tests {
             "webcredentials:avibe.bot".to_owned(),
             "webcredentials:sandbox.avibe.bot".to_owned(),
         ];
-        assert!(advertises_passkeys(26, Some(&signed)));
+        for major in [26, 27] {
+            assert!(advertises_passkeys(major, Some(&signed)));
+            assert!(!advertises_passkeys(major, None));
+            assert!(!advertises_passkeys(major, Some(&[])));
+        }
         // Not a floor: neither older systems (15 has passkey PRF, but the
         // probe has not passed there) nor ones newer than CI has run on.
-        for unproven in [13, 14, 15, 16, 25, 27, 99] {
+        for unproven in [13, 14, 15, 16, 25, 28, 99] {
             assert!(!advertises_passkeys(unproven, Some(&signed)), "{unproven}");
         }
-        assert!(!advertises_passkeys(26, None));
-        assert!(!advertises_passkeys(26, Some(&[])));
         for other in [
             "webcredentials:avibe.bot",
             "webcredentials:sandbox.avibe.bot.evil.example",
@@ -2484,7 +2486,9 @@ mod tests {
             "applinks:sandbox.avibe.bot",
             "sandbox.avibe.bot",
         ] {
-            assert!(!advertises_passkeys(26, Some(&[other.to_owned()])), "{other}");
+            for major in [26, 27] {
+                assert!(!advertises_passkeys(major, Some(&[other.to_owned()])), "{other}");
+            }
         }
     }
 
