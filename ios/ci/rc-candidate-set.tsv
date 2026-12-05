@@ -131,6 +131,7 @@ AvibeTests	DirectConnectListenerTests	testWorkAdmittedBeforeAFailureIsNotPlanned
 AvibeTests	DirectPathAppTests	testAClaimedAlarmIsConfirmedNativelyAndSettledOverItsLink	BOUNDARY_CONFIRMED	7.8	device link main flow: an alarm the instance asks for is created only after the person confirms it, and is settled over the current link
 AvibeTests	DirectPathAppTests	testAColdStartOpensTheLastInstanceBeforeTheAccountIsChecked	MAIN_PATH	63.2	read
 AvibeTests	DirectPathAppTests	testAColdStartPastTheConfirmationsLifetimeAsksAvibeBotBeforeOpening	BOUNDARY_CONFIRMED	37.7	session lifetime: asks before opening
+AvibeTests	DirectPathAppTests	testAFailedOpenNeverLocksTheUserOutAndRetryTriesEveryWayIn	BOUNDARY_CONFIRMED	7.0	never locked out of an instance by a connection choice: a failed open under direct-only goes back to automatic and opens again, and each Retry on the failure screen tries another way in (the listener, then WebKit's own path)
 AvibeTests	DirectPathAppTests	testALapseDuringAClaimedConfirmationSettlesNothing	BOUNDARY_CONFIRMED	23.6	account fence: while the account owes a second factor, link use is suspended: a confirmation creates and settles nothing, and the same claim is asked again after sign-in
 AvibeTests	DirectPathAppTests	testANewSignInDuringTheOpenReturnsToTheList	BOUNDARY_CONFIRMED	10.6	sign-in during open
 AvibeTests	DirectPathAppTests	testASignOutDuringTheOpenReturnsToTheList	BOUNDARY_CONFIRMED	10.1	sign-out during open

@@ -458,7 +458,7 @@ AvibeTests	DirectPathAppTests	testAColdStartPastTheConfirmationsLifetimeAsksAvib
 AvibeTests	DirectPathAppTests	testADifferentInstanceOpenedMeanwhileRefusesTheLateRegistrationWhileAProviderUpdateIsInFlight	NIGHTLY	28.1	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testADropOverASignInPageReopensOnlyWhenTheInstanceIsBack	NIGHTLY	30.3	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testADropUnderDirectOnlyReopensTheInstanceOnceAndKeepsTheChoice	NIGHTLY	27.5	direct-path behaviour/timing
-AvibeTests	DirectPathAppTests	testAFailedOpenNeverLocksTheUserOutAndRetryTriesEveryWayIn	NIGHTLY	7.0	retry ladder of the remote direct path, which is inactive (AvibeApp passes no direct transport); not shipped
+AvibeTests	DirectPathAppTests	testAFailedOpenNeverLocksTheUserOutAndRetryTriesEveryWayIn	GATING	7.0	restored to gate (#4795): never locked out of an instance by a connection choice: a failed open under direct-only goes back to automatic and opens again, and each Retry on the failure screen tries another way in (the listener, then WebKit's own path)
 AvibeTests	DirectPathAppTests	testAHandOverActsOnlyWhileTheHostsPathIsUsableAndOnlyForTheSoleDocument	NIGHTLY	6.0	other functional flow
 AvibeTests	DirectPathAppTests	testAHeldFirstLoadIsMadeOnceByTheReturnAndNeverForAReplacedRuntime	NIGHTLY	7.2	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testAHeldOpenIsEndedByANewerOpenOrASignOut	NIGHTLY	12.9	open/recovery flow the owner meets in an RC
@@ -590,7 +590,7 @@ AvibeTests	DirectPathAppTests	testUnlinkedAnswersChangeNothingForAutomatic	NIGHT
 AvibeTests	DirectPathAppTests	testWebContentRestartResumesOnlyAStoppedAuthenticationRemainder	NIGHTLY	5.7	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testWebViewControllerReportsInstancePageLoadsByReasonAndForegroundState	NIGHTLY	1.1	other functional flow
 AvibeTests	DirectPathAppTests	testWithATransportTheRouteIsWrittenBeforeTheFirstLoadAndTheStatusReachesThePage	NIGHTLY	13.4	direct-path behaviour/timing
-AvibeTests	DirectPathAppTests	testWithTheChannelOffNothingIsClaimed	NIGHTLY	14.1	checks the injected-off switch (nothing is claimed), which no shipped build takes; the on half is covered by testAClaimedAlarmIsConfirmedNativelyAndSettledOverItsLink in the RC set
+AvibeTests	DirectPathAppTests	testWithTheChannelOffNothingIsClaimed	NIGHTLY	14.1	checks the injected-off switch (nothing is claimed), which no shipped build takes; the same test also runs the channel-on half (a claim is made); the claimed-alarm flow itself is pinned by testAClaimedAlarmIsConfirmedNativelyAndSettledOverItsLink in the RC set
 AvibeTests	DirectPathAppTests	testWithTheChannelOnTheOldBridgeNeedsAVerifiedLegacyDocument	GATING	12.6	restored to gate (#4795): device-link admission: with the channel on, the old bridge refuses a marked binding and a document that was never verified
 AvibeTests	DirectPathAppTests	testWithoutATransportHasNoDirectCapabilityNoListenerAndNoRouteWrite	NIGHTLY	13.5	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testWithoutATransportNoRendezvousWebViewIsHandedOut	NIGHTLY	7.5	direct-path behaviour/timing
@@ -963,7 +963,7 @@ AvibeTests	InstanceSessionCopyTests	testOnlyTheInstancesOwnSessionCookieForThatH
 AvibeTests	InstanceSessionCopyTests	testTheClientAsksFromAStoreOfItsOwnAndCopiesTheSessionOnceMoreOnA401	GATING	11.9	class default
 AvibeTests	InstanceSessionCopyTests	testTheSessionAloneIsCopiedAndTheAccountsStoreKeepsWhatItHad	GATING	0.1	the copy boundary through recording stores, no WebKit
 AvibeTests	InstanceSessionCopyTests	testWebKitsStoresCarryTheSessionAsTheInstanceSetIt	NIGHTLY	11.4	WebKit cookie round trip of the gated copy; CI simulator cookie IPC stalls for minutes
-AvibeTests	MobileAuthTransportIntegrationTests	testAnOperationTellsTheDirectPathBeforeAnythingReachesTheControlPlane	NIGHTLY	6.7	hook order for the inactive remote direct path (DirectAppRequests); not shipped
+AvibeTests	MobileAuthTransportIntegrationTests	testAnOperationTellsTheDirectPathBeforeAnythingReachesTheControlPlane	NIGHTLY	6.7	order of the direct-path hook (DirectAppRequests.begin): the path is told before the first byte of an App-initiated control-plane request, so a background request gets route fail-over; a miss costs only that fail-over, no account, credential or data boundary, so it stays NIGHTLY
 AvibeTests	MobileAuthTransportIntegrationTests	testCallbackTokensDoNotFollowACrossOriginRedirect	GATING	5.8	class default
 AvibeTests	MobileAuthTransportIntegrationTests	testCookieHandoffRotationDeletionAndMutationOrigin	GATING	6.0	class default
 AvibeTests	MobileAuthTransportIntegrationTests	testDelayedOldStoreResponseCannotRestoreCookiesAfterRotation	GATING	1.2	class default
@@ -1253,7 +1253,7 @@ AvibeTests	NativePushCoordinatorTests	testUnsubscribeScopesTheRecordToAccountAnd
 AvibeTests	NavigationPolicyTests	testACachedPageEnforcesTheCSPItWasServedWith	NIGHTLY	2.6	navigation/appearance flow
 AvibeTests	NavigationPolicyTests	testADepartedAddressIsRemovedOnlyAfterTwoAnswersADayApart	GATING	0.1	main path / document-trust boundary
 AvibeTests	NavigationPolicyTests	testALiveDocumentCountsOnlyOnPositiveEvidence	GATING	19.4	restored to gate (#4795): device-link admission: a document is live only on positive evidence (200 for a Workbench URL, no redirect, no service worker)
-AvibeTests	NavigationPolicyTests	testALiveLoadKeepsItsPageOnlyWhenItsSecurityHeadersMatch	NIGHTLY	13.6	page-cache capture rule (a live load keeps its page only when its security headers match); cached-page behaviour like the other cached-page tests, not part of the device-link admission
+AvibeTests	NavigationPolicyTests	testALiveLoadKeepsItsPageOnlyWhenItsSecurityHeadersMatch	NIGHTLY	13.6	page-cache family stays NIGHTLY as a whole: a live load keeps its page only when its security headers match; cached-page behaviour, not the device-link admission
 AvibeTests	NavigationPolicyTests	testAMarkedCachedPageWaitsOutAnUnreachableInstance	NIGHTLY	7.6	navigation/appearance flow
 AvibeTests	NavigationPolicyTests	testAMarkedCachedPageWithoutAReplayedShellLoadsLive	NIGHTLY	6.9	navigation/appearance flow
 AvibeTests	NavigationPolicyTests	testANewRuntimeForgetsThePreviousPagesColorScheme	NIGHTLY	6.4	navigation/appearance flow
