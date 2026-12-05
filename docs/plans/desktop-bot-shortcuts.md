@@ -13,7 +13,8 @@ Contract: issue #4845, updated December 4, 2026.
   existing `isDesktopShell()` marker, never a UA or viewport guess. Web and iOS
   register no Bot shortcuts and show no built-in section, including on devices
   reporting an Apple platform.
-- Hold the command modifier alone for 500 ms to reveal the first nine numbers.
+- Hold the command modifier alone for 150 ms to reveal the first nine numbers
+  (reduced from 500 ms after user feedback on December 5, 2026).
   Another key, release, blur or visibility change clears the hint. Tooltip and
   Settings expose the chords without an onboarding surface.
 - Desktop custom action shortcuts cannot reserve these chords, including
