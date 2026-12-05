@@ -852,3 +852,85 @@ def test_open_stage_reopen_lines_default_off_and_only_the_recording_phase_a_sets
     assert argument_count(gate_calls[0]) == 4
     recording_counts = sorted(argument_count(call) for call in _open_stage_calls(recording))
     assert recording_counts == [3, 4]
+
+
+SEED_RETRY_LINE = re.compile(r"^\[real-gate\] seed retry=(timeout|crash)$")
+SEED_ATTEMPTS_LINE = re.compile(r"^\[real-gate\] seed attempts=(1|2)$")
+CRASH_SCRIPT = ROOT / "ios/scripts/helper_crash_report.py"
+
+
+def _calls(text: str, name: str) -> list[str]:
+    """The argument text of every call of `name(` (its own declaration is skipped)."""
+    calls = []
+    for match in re.finditer(re.escape(name) + r"\(", text):
+        if text[: match.start()].rstrip().endswith("func"):
+            continue
+        depth, end = 0, match.end() - 1
+        for end in range(match.end() - 1, len(text)):
+            depth += text[end] == "("
+            depth -= text[end] == ")"
+            if depth == 0:
+                break
+        calls.append(text[match.end() : end])
+    return calls
+
+
+def test_recording_phase_a_seeds_with_the_same_one_retry_lines_as_the_real_gate():
+    gate = GATE_TEST.read_text(encoding="utf-8")
+    recording = RECORDING_TEST.read_text(encoding="utf-8")
+    # The two lines of the shared seed stage, as literals the recording's call path prints.
+    for literal in ("[real-gate] seed retry=timeout", "[real-gate] seed retry=crash"):
+        assert gate.count(f'"{literal}"') == 1 and SEED_RETRY_LINE.match(literal)
+    for literal in ("[real-gate] seed attempts=1", "[real-gate] seed attempts=2"):
+        assert gate.count(f'"{literal}"') == 1 and SEED_ATTEMPTS_LINE.match(literal)
+
+    def argument_count(call: str) -> int:
+        depth, count = 0, 1
+        for char in call:
+            depth += char in "([{"
+            depth -= char in ")]}"
+            count += char == "," and depth == 0
+        return count
+
+    # The real gate's seed call and the recording's carry the same arguments: the deadline and the
+    # retry switch (counted, not spelled; a call without the switch has one argument).
+    gate_calls = _calls(gate, "runHealthSeedStage")
+    recording_calls = _calls(recording, "runHealthSeedStage")
+    assert [argument_count(call) for call in gate_calls] == [2]
+    assert [argument_count(call) for call in recording_calls] == [2]
+    assert "true" in recording_calls[0] and "true" in gate_calls[0]
+
+
+def test_the_public_phase_a_log_keeps_the_seed_retry_lines(tmp_path):
+    log = tmp_path / "phase-a-seed.log"
+    log.write_text(
+        "[real-gate] seed retry=crash\n[real-gate] seed attempts=2\n"
+        + _xcodebuild_log("HealthRecordingSetupUITests", "testRecordingSetup"),
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [sys.executable, "-", str(log), str(tmp_path / "hashes.json"), "0"],
+        input=_python(PHASE_A), capture_output=True, text=True,
+        env={**os.environ, "TEST_RUNNER_GATE_EMAIL": "ci.owner@example.test", "TEST_RUNNER_GATE_PASSWORD": "pw"},
+    )
+    assert result.returncode == 0, result.stderr
+    assert "[real-gate] seed retry=crash" in result.stdout.splitlines()
+    assert "[real-gate] seed attempts=2" in result.stdout.splitlines()
+
+
+def test_recording_workflow_prints_the_helper_crash_report_summary_from_the_shared_script():
+    names = [step.get("name") for step in _steps()]
+    index = names.index("Print the Health seed helper crash report summary")
+    step = _steps()[index]
+    # Always runs, after phase A (the only phase that runs the helper), no secret, no upload.
+    assert names.index(PHASE_A) < index < names.index(PHASE_B)
+    assert "always()" in step["if"] and "!cancelled()" in step["if"]
+    serialized = yaml.safe_dump(step)
+    assert "secrets." not in serialized and not any(name in serialized for name in SECRET_NAMES)
+    assert "upload-artifact" not in serialized and "uses" not in step
+    # The one shared script, read from the workflow's own revision, with the job window.
+    assert 'git show "$GITHUB_SHA:ios/scripts/helper_crash_report.py"' in step["run"]
+    assert "EVIDENCE_WINDOW_SECONDS" in step["run"]
+    # Its charset and cut are the same public constants the real gate's step is tested against.
+    script = CRASH_SCRIPT.read_text(encoding="utf-8")
+    assert 'UNSAFE = re.compile(r"[^A-Za-z0-9_.:+<>$ -]")' in script and "[:160]" in script

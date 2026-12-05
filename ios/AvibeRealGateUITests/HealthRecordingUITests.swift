@@ -53,7 +53,7 @@ final class HealthRecordingSetupUITests: RealGateUITestCase {
         let deadline = Date().addingTimeInterval(TimeInterval(config.timeoutMinutes * 60))
 
         step("seed-health-day") {
-            let seed = runHealthSeedStage(deadline: deadline)
+            let seed = runHealthSeedStage(deadline: deadline, allowRetry: true)
             guard (seed["ok"] as? Bool) == true else {
                 XCTFail("Phase A (setup): the Health seed helper did not write the sample day")
                 return

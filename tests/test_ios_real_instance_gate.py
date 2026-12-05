@@ -649,11 +649,13 @@ def test_seed_retry_error_text_is_the_closed_healthkit_contract():
     assert '"SeedReplaceExisting"' in helper
 
 
+CRASH_SCRIPT = ROOT / "ios/scripts/helper_crash_report.py"
+
+
 def _crash_step_script() -> str:
     _, wf = _load_workflow()
     steps = wf["jobs"]["gate"]["steps"]
     index = next(i for i, step in enumerate(steps) if step.get("name") == CRASH_STEP_NAME)
-    run = steps[index]["run"]
     # After the test step and before the artifact upload; it always runs, uploads nothing, holds no secret.
     names = [step.get("name") for step in steps]
     assert names.index("Run RealInstanceGateUITests") < index < names.index("Upload non-sensitive gate evidence")
@@ -661,7 +663,11 @@ def _crash_step_script() -> str:
     assert "secrets." not in yaml.safe_dump(steps[index])
     assert not any(name in yaml.safe_dump(steps[index]) for name in SECRET_NAMES)
     assert "upload-artifact" not in yaml.safe_dump(steps[index]) and "uses" not in steps[index]
-    body = run.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+    # The shared script is read from the workflow's own revision, so an older source_sha still gets it.
+    run = steps[index]["run"]
+    assert 'git show "$GITHUB_SHA:ios/scripts/helper_crash_report.py"' in run
+    assert "EVIDENCE_WINDOW_SECONDS" in run
+    body = CRASH_SCRIPT.read_text(encoding="utf-8")
     # The charset and the cut are the public contract of what reaches the log.
     assert 'UNSAFE = re.compile(r"[^A-Za-z0-9_.:+<>$ -]")' in body
     assert "[:160]" in body
@@ -674,7 +680,7 @@ def _run_crash_step(tmp_path, report_text: str | None):
     reports.mkdir()
     if report_text is not None:
         (reports / "AvibeHealthSeedHelper-2026-12-05-120000.ips").write_text(report_text, encoding="utf-8")
-    env = {"CRASH_REPORT_DIR": str(reports), "GATE_SECONDS": "300", "PATH": "/usr/bin:/bin"}
+    env = {"CRASH_REPORT_DIR": str(reports), "EVIDENCE_WINDOW_SECONDS": "420", "PATH": "/usr/bin:/bin"}
     done = subprocess.run([sys.executable, "-c", body], env=env, capture_output=True, text=True, check=True)
     return done.stdout.splitlines()
 
