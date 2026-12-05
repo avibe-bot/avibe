@@ -913,16 +913,20 @@ def test_vibe_stop_ends_a_foreground_job_that_no_watch_owns(tmp_path: Path, monk
         asyncio.run(other.kill(other_job))
 
 
-def test_vibe_stop_does_not_open_history_or_verify_a_recorded_exit(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("removed_watch", [False, True], ids=["foreground", "removed-watch"])
+def test_vibe_stop_ends_draining_children_without_opening_history(tmp_path: Path, monkeypatch, removed_watch) -> None:
     from core.agent_core.tools import jobs
 
     directory = watches_module.agent_jobs_dir()
-    host = LocalJobHost(str(directory))
-    # The shell exited, but a background child holds the output pipe: even a
-    # live wrapper is not grounds to signal a job with a recorded exit.
-    job_id = asyncio.run(_start_job(host, tmp_path, "sleep 30 &"))
-    wrapper = psutil.Process(host.meta(job_id)["process"]["pid"])
+    store = ManagedWatchStore()
+    host = LocalJobHost(str(directory), on_hand_over=partial(hand_over_job, store=store))
+    # An exit code is the shell's result, not proof its children stopped.
+    job_id = asyncio.run(_start_job(host, tmp_path, "sleep 30 & echo $! > child.pid"))
     assert asyncio.run(host.wait(job_id, deadline_s=5)).state == "exited"
+    child = int((tmp_path / "child.pid").read_text())
+    assert not _gone(child)
+    if removed_watch:
+        _end_by_remove(store, asyncio.run(host.hand_over(job_id)))
     history = directory / "job_1234"
     history.mkdir()
     (history / "exit").write_text("0\n")
@@ -947,8 +951,8 @@ def test_vibe_stop_does_not_open_history_or_verify_a_recorded_exit(tmp_path: Pat
                 patch.setattr(os, op, bounded)
             stop_all_jobs()
         assert not any(p.parent == history for p in reads)
-        assert Path(host.job_dir(job_id), "meta.json") not in reads
-        assert wrapper.is_running() and host.stop_reason(job_id) is None
+        assert _gone(child)
+        assert host.stop_reason(job_id) == ("watch_removed" if removed_watch else "vibe_stop")
     finally:
         asyncio.run(host.kill(job_id))
 

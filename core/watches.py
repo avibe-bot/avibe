@@ -3622,17 +3622,26 @@ def stop_all_jobs(store: Optional[ManagedWatchStore] = None, *, jobs_dir: Option
     from core.agent_core.tools.jobs import live_job_candidates
 
     async def _stop_all() -> None:
+        try:
+            candidates = live_job_candidates(directories)
+        except Exception:
+            logger.warning("vibe stop could not discover live jobs; still checking job Watches", exc_info=True)
+            candidates = None
         for row in rows:
             try:
                 owned = _job_still_owned(row)
                 reason = JOB_STOP_VIBE_STOP if owned else _unowned_job_stop_reason(row)
-                if await _stop_job(row["target"], reason, skip_exited=True) and not owned:
+                target = row["target"]
+                # An exit records the shell's result. A live wrapper may still
+                # drain background children; stop its group with the Watch's reason.
+                skip_exited = candidates is not None and os.path.realpath(target["state_dir"]) not in candidates
+                if await _stop_job(target, reason, skip_exited=skip_exited) and not owned:
                     store.release_job_watch(row["id"], released_at=_utc_now_iso())
             except Exception:
                 logger.warning("vibe stop could not settle job Watch %s", row["id"], exc_info=True)
-        for state_dir in sorted(live_job_candidates(directories)):
+        for state_dir in sorted(candidates or ()):
             target = {"job_id": os.path.basename(state_dir), "state_dir": state_dir}
-            await _stop_job(target, JOB_STOP_VIBE_STOP, skip_exited=True)
+            await _stop_job(target, JOB_STOP_VIBE_STOP)
 
     asyncio.run(_stop_all())
 
