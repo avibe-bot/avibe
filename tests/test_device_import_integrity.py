@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 REMOVED_FROM = frozenset({
     'vibe.device_update_hold', 'vibe.docker_start', 'vibe.device_cutover_handoff',
     'core.update_checker', 'storage.device_legacy_notice', 'vibe.device_quiet_home',
+    'vibe.device_start_messages',
 })
 
 
