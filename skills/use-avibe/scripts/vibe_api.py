@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
 import sys
@@ -16,17 +17,115 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Mapping
 from http.cookiejar import MozillaCookieJar
 from pathlib import Path
 from typing import Any
 
 MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
-DEFAULT_BASE = "http://127.0.0.1:5123"
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 5123
+DEFAULT_BASE = f"http://{DEFAULT_HOST}:{DEFAULT_PORT}"
+_BOUND_CLOUD_FIELDS = (
+    "instance_id",
+    "instance_secret",
+    "backend_url",
+    "tunnel_token",
+    "client_id",
+    "session_secret",
+)
+
+
+def _resolve_avibe_home(env: Mapping[str, str], home: Path | None = None) -> Path:
+    custom = (env.get("AVIBE_HOME") or "").strip()
+    if custom:
+        return Path(custom).expanduser().resolve()
+    base_home = Path(home).expanduser() if home is not None else Path.home()
+    avibe_dir = base_home / ".avibe"
+    legacy_dir = base_home / ".vibe_remote"
+    if avibe_dir.exists() or avibe_dir.is_symlink():
+        return avibe_dir
+    if legacy_dir.exists() or legacy_dir.is_symlink():
+        return legacy_dir
+    return avibe_dir
+
+
+def _is_bound_config(data: Mapping[str, Any], avibe_dir: Path) -> bool:
+    if (avibe_dir / "state" / "remote-binding-reset.json").exists():
+        return True
+    remote_access = data.get("remote_access")
+    if not isinstance(remote_access, Mapping):
+        return False
+    cloud = remote_access.get("vibe_cloud")
+    if not isinstance(cloud, Mapping):
+        return False
+    return any(isinstance(cloud.get(field), str) and cloud[field].strip() for field in _BOUND_CLOUD_FIELDS)
+
+
+def _normalize_local_ui_host(raw_host: str, *, bound: bool) -> str:
+    host = raw_host.strip()
+    bare = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    if not bare or bare in {"0.0.0.0", "*"}:
+        return DEFAULT_HOST
+    if bare == "::":
+        return "[::1]"
+    if bare.lower() == "localhost":
+        return "localhost"
+    parsed_ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
+    try:
+        parsed_ip = ipaddress.ip_address(bare)
+    except ValueError:
+        parsed_ip = None
+    if bound and (parsed_ip is None or not parsed_ip.is_loopback):
+        if isinstance(parsed_ip, ipaddress.IPv6Address):
+            return "[::1]"
+        return DEFAULT_HOST
+    if ":" in bare:
+        return f"[{bare}]"
+    return bare
+
+
+def resolve_default_base(
+    env: Mapping[str, str] | None = None,
+    *,
+    home: Path | None = None,
+) -> str:
+    """Resolve the local Avibe Web UI base URL from env or Avibe's config.json."""
+    active_env = os.environ if env is None else env
+    override = (active_env.get("VIBE_UI_BASE") or "").strip()
+    if override:
+        return override
+
+    avibe_dir = _resolve_avibe_home(active_env, home=home)
+    config_path = avibe_dir / "config" / "config.json"
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return DEFAULT_BASE
+    if not isinstance(data, Mapping):
+        return DEFAULT_BASE
+    ui = data.get("ui")
+    if not isinstance(ui, Mapping):
+        return DEFAULT_BASE
+
+    raw_port = ui.get("setup_port")
+    if raw_port is None:
+        port = DEFAULT_PORT
+    elif isinstance(raw_port, int) and not isinstance(raw_port, bool) and 1 <= raw_port <= 65535:
+        port = raw_port
+    else:
+        return DEFAULT_BASE
+
+    raw_host = ui.get("setup_host")
+    host_text = raw_host if isinstance(raw_host, str) and raw_host.strip() else DEFAULT_HOST
+    host = _normalize_local_ui_host(host_text, bound=_is_bound_config(data, avibe_dir))
+    return f"http://{host}:{port}"
 
 
 class VibeApiClient:
-    def __init__(self, base_url: str, cookie_jar_path: Path | None = None, timeout: float = 30.0):
-        self.base_url = base_url.rstrip("/")
+    def __init__(self, base_url: str | None = None, cookie_jar_path: Path | None = None, timeout: float = 30.0):
+        resolved_base = resolve_default_base() if base_url is None else base_url
+        self.base_url = resolved_base.rstrip("/")
         self.timeout = timeout
         self.cookie_jar_path = cookie_jar_path or self._default_cookie_jar_path(self.base_url)
         self.cookie_jar_path.parent.mkdir(parents=True, exist_ok=True)
@@ -98,8 +197,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--base",
-        default=os.environ.get("VIBE_UI_BASE", DEFAULT_BASE),
-        help=f"Web UI base URL. Defaults to VIBE_UI_BASE or {DEFAULT_BASE}.",
+        default=None,
+        help=(
+            "Web UI base URL. Defaults to VIBE_UI_BASE, "
+            f"ui.setup_host/ui.setup_port in config.json, or {DEFAULT_BASE}."
+        ),
     )
     parser.add_argument(
         "--cookie-jar",
@@ -109,8 +211,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--timeout", type=float, default=30.0, help="Request timeout in seconds.")
     args = parser.parse_args(argv)
 
+    base_url = args.base or resolve_default_base()
     cookie_jar_path = Path(args.cookie_jar).expanduser() if args.cookie_jar else None
-    client = VibeApiClient(args.base, cookie_jar_path=cookie_jar_path, timeout=args.timeout)
+    client = VibeApiClient(base_url, cookie_jar_path=cookie_jar_path, timeout=args.timeout)
     payload = _load_payload(args.payload)
     result = client.call(args.method, args.path, payload)
     print(json.dumps(result, indent=2, sort_keys=True))

@@ -19,6 +19,8 @@ from core import device_channel_release
 from vibe import cli, desktop_startup, device_cutover_processes, device_start_messages
 from vibe import device_storage_state, restart_supervisor, runtime
 
+pytestmark = pytest.mark.reap_processes
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 

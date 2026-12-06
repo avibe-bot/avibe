@@ -34,6 +34,7 @@ import pytest
 
 from config import paths
 from config.v2_config import V2Config
+from tests.fixtures.device_test_helpers import reap_child, register_owned_process
 from tests.ui_server_test_helpers import csrf_headers
 from vibe import cli, desktop_backends, desktop_runtime, remote_access, restart_supervisor, runtime, ui_server
 
@@ -48,7 +49,10 @@ OPENCODE_SERVE = ["serve", "--hostname=127.0.0.1", "--port=4096"]
 # Programs that carry the manager's stamp: the server, and the agent work it runs.
 OPENCODE_STAMPED = {"opencode", "opencode-native", "opencode-configured", "opencode-agent-work"}
 
-pytestmark = pytest.mark.skipif(os.name == "nt", reason="POSIX signal delivery")
+pytestmark = [
+    pytest.mark.skipif(os.name == "nt", reason="POSIX signal delivery"),
+    pytest.mark.reap_processes,
+]
 
 # The CLI's refusal lines, in English whatever the UI language.
 _STOP_REFUSED = "Nothing was stopped: this command runs from a desktop-managed Avibe Runtime, and the running {part} is not that Runtime's ({reason}). Stop it from the Avibe that started it."
@@ -136,16 +140,14 @@ def spawn(argv_for, bundle):
             text=True,
             start_new_session=True,
         )
+        register_owned_process(child, founded_group=True)
         children.append(child)
         assert child.stdout.readline() == "ready\n"
         return child
 
     yield _spawn
     for child in children:
-        if child.poll() is None:
-            child.kill()
-        child.wait(timeout=10)
-        child.stdout.close()
+        reap_child(child, close_stdin=False, grace=0.0, kill_wait=10.0, founded_group=True)
 
 
 def _alive(child: subprocess.Popen) -> bool:

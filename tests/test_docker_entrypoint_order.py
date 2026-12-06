@@ -7,7 +7,6 @@ propagation with cleanup.
 """
 import os
 import shutil
-import signal
 import subprocess
 import time
 from pathlib import Path
@@ -15,6 +14,9 @@ from pathlib import Path
 import pytest
 
 from tests.fixtures.control_files import complete
+from tests.fixtures.device_test_helpers import reap_child, register_owned_process
+
+pytestmark = pytest.mark.reap_processes
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "docker-entrypoint.sh"
 
@@ -50,6 +52,7 @@ class Entry:
             env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_LOG": str(self.log),
                  "FAKE_RUNTIME": str(runtime), **env},
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        register_owned_process(self.process, founded_group=True)
 
     def calls(self):
         return [line for line in self.log.read_text().splitlines() if line]
@@ -78,12 +81,7 @@ class Entry:
 
     def close(self):
         # Its trap would carry on supervising the stand-in's sleepers; and the sleepers outlive a script that left.
-        try:
-            os.killpg(self.process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        self.process.wait(timeout=15)
-        return self.process.returncode
+        return reap_child(self.process, close_stdin=False, grace=0.0, kill_wait=15.0, founded_group=True)
 
 
 def run_until(tmp_path, needle, **env):

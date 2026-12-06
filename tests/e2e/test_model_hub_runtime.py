@@ -26,7 +26,7 @@ from tests.e2e.drivers.model_hub_app import (
 )
 
 
-pytestmark = pytest.mark.e2e_model_hub
+pytestmark = [pytest.mark.e2e_model_hub, pytest.mark.reap_processes]
 
 def _local_engine_manifest() -> str:
     raw = os.environ.get("VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH", "").strip()

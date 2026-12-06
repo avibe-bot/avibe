@@ -14,11 +14,13 @@ from config import paths
 from config.v2_config import V2Config
 from core import device_channel_release
 from storage import device_cutover as cut
-from tests.fixtures.device_test_helpers import reap_child
+from tests.fixtures.device_test_helpers import reap_child, register_owned_process
 from tests.test_device_legacy_cut import released_home
 from tests.test_instance_address import LOCAL, NEW, OLD, address, binding, run  # noqa: F401
 from tests.ui_server_test_helpers import csrf_headers
 from vibe import binding_admission, binding_reset, device_cutover_handoff as handoff, remote_access, runtime, ui_server
+
+pytestmark = pytest.mark.reap_processes
 
 _PRIOR_UI_SCRIPT = """from vibe.ui_server import run_ui_server
 import sys
@@ -33,6 +35,7 @@ def _spawn_earlier_ui(root: Path, home: Path, tmp_path: Path) -> subprocess.Pope
     env = {key: os.environ[key] for key in ('HOME', 'PATH', 'SYSTEMROOT', 'TMPDIR') if key in os.environ}
     env['AVIBE_HOME'] = str(home)
     env['PYTHONPATH'] = str(root)
+    posix = os.name != 'nt'
     proc = subprocess.Popen(
         [sys.executable, '-B', '-c', _PRIOR_UI_SCRIPT],
         cwd=tmp_path,
@@ -40,7 +43,9 @@ def _spawn_earlier_ui(root: Path, home: Path, tmp_path: Path) -> subprocess.Pope
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
+        start_new_session=posix,
     )
+    register_owned_process(proc, founded_group=posix)
     try:
         assert proc.stdout.readline().strip() == 'ready'
     except BaseException:

@@ -22,6 +22,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -145,16 +146,273 @@ def is_budget_exhausted_waiting(
     )
 
 
+_POSIX_PROCESS_GROUPS = os.name != "nt" and hasattr(os, "killpg") and hasattr(os, "getpgid") and hasattr(os, "getpgrp")
+_OWNED_GROUPS_LOCK = threading.Lock()
+_ACTIVE_OWNED_GROUPS: dict[int, tuple[subprocess.Popen[Any], bool, float | None]] = {}
+_PREVIOUS_SIGTERM_HANDLER: Any = None
+_SIGTERM_HANDLER_INSTALLED = False
+
+
+def _proc_create_time(pid: int) -> float | None:
+    try:
+        return psutil.Process(pid).create_time()
+    except psutil.Error:
+        return None
+
+
+def _group_still_owned(pgid: int, created: float | None, proc: subprocess.Popen[Any]) -> bool:
+    if not _POSIX_PROCESS_GROUPS:
+        return False
+    try:
+        if pgid == os.getpgrp():
+            return False
+    except OSError:
+        return False
+    if proc.poll() is None:
+        return True
+    if created is None:
+        return not psutil.pid_exists(pgid)
+    try:
+        return psutil.Process(pgid).create_time() == created
+    except psutil.NoSuchProcess:
+        return True
+    except psutil.Error:
+        return False
+
+
+def _resolve_owned_pgid(
+    proc: subprocess.Popen[Any],
+    *,
+    founded_group: bool | None,
+    created: float | None,
+) -> int | None:
+    if not _POSIX_PROCESS_GROUPS or not isinstance(getattr(proc, "pid", None), int) or proc.pid <= 0:
+        return None
+    if founded_group is False:
+        return None
+    if founded_group is True:
+        return proc.pid if _group_still_owned(proc.pid, created, proc) else None
+    if proc.poll() is not None:
+        return None
+    try:
+        pgid = os.getpgid(proc.pid)
+        my_pgid = os.getpgrp()
+    except OSError:
+        return None
+    return proc.pid if pgid == proc.pid and pgid != my_pgid else None
+
+
+def _collect_descendants(proc: subprocess.Popen[Any], pgid: int | None) -> list[psutil.Process]:
+    by_pid: dict[int, psutil.Process] = {}
+    me = os.getpid()
+    pid = getattr(proc, "pid", None)
+    if isinstance(pid, int) and pid > 0 and proc.poll() is None:
+        try:
+            for child in psutil.Process(pid).children(recursive=True):
+                if child.pid != me and child.pid != pid:
+                    by_pid[child.pid] = child
+        except psutil.Error:
+            pass
+    if pgid is not None and _POSIX_PROCESS_GROUPS:
+        for candidate in psutil.process_iter():
+            if candidate.pid == me or candidate.pid == pid or candidate.pid in by_pid:
+                continue
+            try:
+                if os.getpgid(candidate.pid) == pgid and candidate.status() != psutil.STATUS_ZOMBIE:
+                    by_pid[candidate.pid] = candidate
+            except (OSError, psutil.Error):
+                pass
+    return list(by_pid.values())
+
+
+def _alive_non_zombie(procs: Sequence[psutil.Process]) -> list[psutil.Process]:
+    alive: list[psutil.Process] = []
+    for item in procs:
+        try:
+            if item.is_running() and item.status() != psutil.STATUS_ZOMBIE:
+                alive.append(item)
+        except psutil.Error:
+            continue
+    return alive
+
+
+def _reap_process_entry_now(
+    proc: subprocess.Popen[Any],
+    *,
+    founded_group: bool,
+    created: float | None,
+    kill_wait: float = 2.0,
+) -> None:
+    """Immediate SIGKILL cleanup for worker SIGTERM shutdown."""
+    pgid = _resolve_owned_pgid(proc, founded_group=founded_group, created=created)
+    descendants = _collect_descendants(proc, pgid)
+    if pgid is None:
+        for desc in descendants:
+            try:
+                desc.kill()
+            except (psutil.Error, OSError):
+                pass
+    else:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    for desc in _alive_non_zombie(descendants):
+        try:
+            desc.kill()
+        except (psutil.Error, OSError):
+            pass
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=kill_wait)
+        except subprocess.TimeoutExpired:
+            pass
+    remaining = _alive_non_zombie(
+        list({p.pid: p for p in (*descendants, *_collect_descendants(proc, pgid))}.values())
+    )
+    for desc in remaining:
+        try:
+            desc.kill()
+        except (psutil.Error, OSError):
+            pass
+    if remaining:
+        psutil.wait_procs(remaining, timeout=kill_wait)
+
+
+def _on_worker_sigterm(signum: int, frame: Any) -> None:
+    global _PREVIOUS_SIGTERM_HANDLER, _SIGTERM_HANDLER_INSTALLED
+    with _OWNED_GROUPS_LOCK:
+        entries = list(_ACTIVE_OWNED_GROUPS.values())
+        _ACTIVE_OWNED_GROUPS.clear()
+        previous = _PREVIOUS_SIGTERM_HANDLER
+        _PREVIOUS_SIGTERM_HANDLER = None
+        _SIGTERM_HANDLER_INSTALLED = False
+    for proc, founded_group, created in reversed(entries):
+        try:
+            _reap_process_entry_now(proc, founded_group=founded_group, created=created)
+        except Exception:
+            pass
+    if threading.current_thread() is threading.main_thread():
+        try:
+            signal.signal(
+                signal.SIGTERM,
+                previous if previous is not None else signal.SIG_DFL,
+            )
+        except (OSError, ValueError):
+            pass
+    if callable(previous):
+        previous(signum, frame)
+        return
+    if previous == signal.SIG_IGN:
+        return
+    signal.raise_signal(signal.SIGTERM)
+
+
+def register_owned_process(
+    proc: subprocess.Popen[Any],
+    *,
+    founded_group: bool | None = None,
+) -> tuple[bool, float | None]:
+    """Track a test-owned child so worker SIGTERM reaps its process group before exit."""
+    created = _proc_create_time(proc.pid) if isinstance(getattr(proc, "pid", None), int) and proc.pid > 0 else None
+    resolved_founded = founded_group
+    if resolved_founded is None:
+        resolved_founded = _resolve_owned_pgid(proc, founded_group=None, created=created) is not None
+    if not _POSIX_PROCESS_GROUPS or not isinstance(getattr(proc, "pid", None), int) or proc.pid <= 0:
+        return bool(resolved_founded), created
+    global _PREVIOUS_SIGTERM_HANDLER, _SIGTERM_HANDLER_INSTALLED
+    with _OWNED_GROUPS_LOCK:
+        _ACTIVE_OWNED_GROUPS[proc.pid] = (proc, bool(resolved_founded), created)
+        if not _SIGTERM_HANDLER_INSTALLED and threading.current_thread() is threading.main_thread():
+            try:
+                _PREVIOUS_SIGTERM_HANDLER = signal.getsignal(signal.SIGTERM)
+                signal.signal(signal.SIGTERM, _on_worker_sigterm)
+                _SIGTERM_HANDLER_INSTALLED = True
+            except (OSError, ValueError):
+                pass
+    return bool(resolved_founded), created
+
+
+def unregister_owned_process(proc: subprocess.Popen[Any] | None) -> tuple[bool | None, float | None]:
+    """Stop tracking a test-owned child once its own teardown takes over."""
+    if proc is None or not isinstance(getattr(proc, "pid", None), int):
+        return None, None
+    global _PREVIOUS_SIGTERM_HANDLER, _SIGTERM_HANDLER_INSTALLED
+    with _OWNED_GROUPS_LOCK:
+        entry = _ACTIVE_OWNED_GROUPS.pop(proc.pid, None)
+        if not _ACTIVE_OWNED_GROUPS and _SIGTERM_HANDLER_INSTALLED and threading.current_thread() is threading.main_thread():
+            try:
+                if signal.getsignal(signal.SIGTERM) is _on_worker_sigterm:
+                    signal.signal(
+                        signal.SIGTERM,
+                        _PREVIOUS_SIGTERM_HANDLER if _PREVIOUS_SIGTERM_HANDLER is not None else signal.SIG_DFL,
+                    )
+            except (OSError, ValueError):
+                pass
+            _PREVIOUS_SIGTERM_HANDLER = None
+            _SIGTERM_HANDLER_INSTALLED = False
+    if entry is None:
+        return None, None
+    return entry[1], entry[2]
+
+
+@contextmanager
+def owned_process_group(
+    *args: Any,
+    close_stdin: bool = True,
+    grace: float = CHILD_STOP_GRACE_SECONDS,
+    kill_wait: float = CHILD_KILL_WAIT_SECONDS,
+    **kwargs: Any,
+) -> Iterator[subprocess.Popen[Any]]:
+    """Launch a child in its own process group and reap the whole group on exit or worker SIGTERM."""
+    if _POSIX_PROCESS_GROUPS and "process_group" not in kwargs:
+        kwargs.setdefault("start_new_session", True)
+    proc = subprocess.Popen(*args, **kwargs)
+    founded_group = bool(
+        _POSIX_PROCESS_GROUPS
+        and (kwargs.get("start_new_session") or kwargs.get("process_group") == 0)
+    )
+    founded_group, created = register_owned_process(proc, founded_group=founded_group)
+    try:
+        yield proc
+    finally:
+        unregister_owned_process(proc)
+        reap_child(
+            proc,
+            close_stdin=close_stdin,
+            grace=grace,
+            kill_wait=kill_wait,
+            founded_group=founded_group,
+            created=created,
+        )
+
+
 def reap_child(
     proc: subprocess.Popen[Any] | None,
     *,
     close_stdin: bool = True,
     grace: float = CHILD_STOP_GRACE_SECONDS,
     kill_wait: float = CHILD_KILL_WAIT_SECONDS,
+    founded_group: bool | None = None,
+    created: float | None = None,
 ) -> int | None:
-    """Bounded teardown of a test-owned subprocess: EOF -> terminate -> kill -> wait -> close pipes."""
+    """Bounded teardown of a test-owned subprocess and its process group/descendants."""
     if proc is None:
         return None
+    reg_founded, reg_created = unregister_owned_process(proc)
+    if founded_group is None:
+        founded_group = reg_founded
+    if created is None:
+        created = reg_created
+    if created is None and isinstance(getattr(proc, "pid", None), int) and proc.pid > 0 and proc.poll() is None:
+        created = _proc_create_time(proc.pid)
+    pgid = _resolve_owned_pgid(proc, founded_group=founded_group, created=created)
+    descendants = _collect_descendants(proc, pgid)
     try:
         if close_stdin and proc.stdin is not None and not proc.stdin.closed:
             try:
@@ -166,21 +424,82 @@ def reap_child(
                     proc.wait(timeout=grace)
                 except subprocess.TimeoutExpired:
                     pass
-        if proc.poll() is None:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
-            try:
-                proc.wait(timeout=grace)
-            except subprocess.TimeoutExpired:
-                pass
-        if proc.poll() is None:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-            proc.wait(timeout=kill_wait)
+        descendants = _alive_non_zombie(
+            list({p.pid: p for p in (*descendants, *_collect_descendants(proc, pgid))}.values())
+        )
+        if proc.poll() is None or descendants:
+            if pgid is not None:
+                try:
+                    os.killpg(pgid, signal.SIGTERM)
+                except OSError:
+                    pass
+            else:
+                for desc in descendants:
+                    try:
+                        desc.terminate()
+                    except (psutil.Error, OSError):
+                        pass
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+            for desc in _alive_non_zombie(descendants):
+                try:
+                    desc.terminate()
+                except (psutil.Error, OSError):
+                    pass
+            deadline = time.monotonic() + grace
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=grace)
+                except subprocess.TimeoutExpired:
+                    pass
+            remaining = _alive_non_zombie(
+                list({p.pid: p for p in (*descendants, *_collect_descendants(proc, pgid))}.values())
+            )
+            if remaining:
+                wait_left = max(0.0, deadline - time.monotonic())
+                if wait_left > 0:
+                    _, remaining = psutil.wait_procs(remaining, timeout=wait_left)
+                    remaining = _alive_non_zombie(remaining)
+        else:
+            remaining = []
+
+        remaining = _alive_non_zombie(
+            list({p.pid: p for p in (*remaining, *_collect_descendants(proc, pgid))}.values())
+        )
+        if proc.poll() is None or remaining:
+            if pgid is not None:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except OSError:
+                    pass
+            else:
+                for desc in remaining:
+                    try:
+                        desc.kill()
+                    except (psutil.Error, OSError):
+                        pass
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            for desc in _alive_non_zombie(remaining):
+                try:
+                    desc.kill()
+                except (psutil.Error, OSError):
+                    pass
+            deadline = time.monotonic() + kill_wait
+            if proc.poll() is None:
+                proc.wait(timeout=kill_wait)
+            still_alive = _alive_non_zombie(
+                list({p.pid: p for p in (*remaining, *_collect_descendants(proc, pgid))}.values())
+            )
+            if still_alive:
+                wait_left = max(0.0, deadline - time.monotonic())
+                psutil.wait_procs(still_alive, timeout=wait_left)
         return proc.returncode
     finally:
         for stream in (proc.stdin, proc.stdout, proc.stderr):

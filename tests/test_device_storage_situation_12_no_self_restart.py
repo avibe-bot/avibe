@@ -19,10 +19,12 @@ from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
 from tests.fixtures.device_test_helpers import (
     assert_boundary_within_budget,
     measure_device_boundary,
-    reap_child,
+    owned_process_group,
     record_boundary_timing,
 )
 from vibe import device_cutover_handoff as handoff, restart_supervisor as supervisor, runtime, upgrade
+
+pytestmark = pytest.mark.reap_processes
 
 
 _OLDER_PAGE = """from vibe.ui_server import run_ui_server
@@ -130,7 +132,7 @@ def _child_env(tmp_path: Path, home: Path, repo_root: Path) -> dict[str, str]:
 
 
 def _spawn_older_page(stack: ExitStack, repo_root: Path, env: dict[str, str]):
-    ui = stack.enter_context(subprocess.Popen(
+    ui = stack.enter_context(owned_process_group(
         [sys.executable, '-B', '-c', _OLDER_PAGE],
         cwd=repo_root,
         env=env,
@@ -139,7 +141,6 @@ def _spawn_older_page(stack: ExitStack, repo_root: Path, env: dict[str, str]):
         stderr=subprocess.PIPE,
         text=True,
     ))
-    stack.callback(reap_child, ui)
     port_line = ui.stdout.readline().strip()
     assert port_line.isdigit(), f'older page failed to bind: {ui.stderr.read()}'
     port = int(port_line)
@@ -200,7 +201,7 @@ def test_direct_start_with_older_page_waits_without_self_restart(
         lock_holder = None
         if installer_busy:
             assert upgrade._install_lock_path().resolve().is_relative_to(tmp_path.resolve())
-            lock_holder = stack.enter_context(subprocess.Popen(
+            lock_holder = stack.enter_context(owned_process_group(
                 [sys.executable, '-IB', '-c', _INSTALLER_HOLDER, str(repo_root)],
                 cwd=tmp_path,
                 env=env,
@@ -209,7 +210,6 @@ def test_direct_start_with_older_page_waits_without_self_restart(
                 stderr=subprocess.PIPE,
                 text=True,
             ))
-            stack.callback(reap_child, lock_holder)
             assert lock_holder.stdout.readline().strip() == 'locked'
 
         completed = subprocess.run(
