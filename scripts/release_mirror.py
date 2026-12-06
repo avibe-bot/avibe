@@ -146,6 +146,7 @@ class Release:
     assets: tuple[Asset, ...]
     # The release notes ask clients not to announce it (docs/release.md).
     silent: bool = False
+    incomplete_signed_stable: bool = False
 
     def key(self, asset: Asset) -> str:
         return f"{release_prefix(self.repository)}{self.tag}/{asset.name}"
@@ -302,6 +303,8 @@ def index_visible(release: Release) -> bool:
     target's signed updater set exists. Object mirroring still includes it, so
     core downloads need not wait for desktop. Pre-releases are never gated.
     """
+    if release.incomplete_signed_stable:
+        return False
     if release.repository != LATEST_REPOSITORY:
         return True
     match = _STABLE_TAG_RE.fullmatch(release.tag)
@@ -604,7 +607,7 @@ def _desktop_admission_policy():
 
 
 def admit_desktop(release: Release, pinned_keys: set[str]) -> Release:
-    if not requires_signed_desktop(release.tag):
+    if not (_STABLE_TAG_RE.fullmatch(release.tag) or _RC_TAG_RE.fullmatch(release.tag)):
         return release
     assets = {a.name: a for a in release.assets}
     pinned = {a.name for a in release.assets if release.key(a) in pinned_keys}
@@ -621,10 +624,11 @@ def admit_desktop(release: Release, pinned_keys: set[str]) -> Release:
                 raise ValueError("Desktop evidence download failed") from exc
             return path.read_bytes()
 
-    admitted = _desktop_admission_policy()(
+    admitted, incomplete = _desktop_admission_policy()(
         release.tag, release.commit, {n: a.sha256 for n, a in assets.items()}, pinned, read, DESKTOP_PUBLIC_KEY,
+        signed_era=requires_signed_desktop(release.tag),
     )
-    return replace(release, assets=tuple(a for a in release.assets if a.name in admitted))
+    return replace(release, assets=tuple(a for a in release.assets if a.name in admitted), incomplete_signed_stable=incomplete)
 
 
 def reconcile(repository: str, bucket: Bucket, *, keep_prereleases: int, dry_run: bool) -> int:
@@ -648,7 +652,7 @@ def reconcile(repository: str, bucket: Bucket, *, keep_prereleases: int, dry_run
     )
     history_key = f"{REPOSITORIES[repository]}{RETIRED_KEY}"
     retired = read_retired(bucket, history_key) if history_key in objects else {}
-    if repository == LATEST_REPOSITORY and any(requires_signed_desktop(r.tag) for r in releases):
+    if repository == LATEST_REPOSITORY:
         # Pins bypass only first-publication admission, never the immutable digest
         # and metadata checks below. Rejected new names never reach any sink.
         pinned_keys = objects.keys() | retired.keys() | _indexed_digests(repository, previous_index).keys()
@@ -726,7 +730,10 @@ def reconcile(repository: str, bucket: Bucket, *, keep_prereleases: int, dry_run
         for deletion in result.deletions:
             bucket.delete(deletion)
             print(f"deleted {deletion}")
-    return 0
+    incomplete = [r.tag for r in releases if r.incomplete_signed_stable]
+    for tag in incomplete:
+        print(f"error: {repository}: withheld stable {tag}: incomplete signed Desktop set", file=sys.stderr)
+    return int(bool(incomplete))
 
 
 def main(argv: list[str] | None = None) -> int:

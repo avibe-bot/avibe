@@ -66,13 +66,15 @@ def test_squatted_name_is_never_pinned_and_genuine_stage_two_later_completes_dis
     dmg = f"Avibe_3.2.12_{MAC}.dmg"
     core = {"avibe_os-3.2.12-py3-none-any.whl": b"core"}
     key = f"releases/{STABLE}/{dmg}"
-    assert publish(STABLE, core | {dmg: b"intruder"}) == 0
+    assert publish(STABLE, core | {dmg: b"intruder"}) == 1
+    assert blobs[f"releases/{STABLE}/avibe_os-3.2.12-py3-none-any.whl"] == b"core"
     assert key not in blobs and all(not url.endswith(dmg) for url in downloads)
     assert json.loads(blobs[mirror.INDEX_KEY])["releases"] == []
     files = core | sets[0] | sets[1] | sets[2]
     # The proof arrived but this one file still does not match it. Other
     # targets and matching names are independent, even within this release.
-    assert publish(STABLE, files | {dmg: b"intruder"}) == 0
+    assert publish(STABLE, files | {dmg: b"intruder"}) == 1
+    assert json.loads(blobs[mirror.INDEX_KEY])["releases"] == []
     assert key not in blobs and f"releases/{STABLE}/Avibe_3.2.12_{WIN}.exe" in blobs
     assert not any(n.startswith("latest/") for n in writes)
     assert publish(STABLE, files) == 0 and blobs[key] == sets[0][dmg]
@@ -123,16 +125,33 @@ def test_preexisting_unindexed_desktop_pin_survives_without_evidence_and_still_r
     blobs[key] = b"verified before rollout"
     digests[key] = hashlib.sha256(blobs[key]).hexdigest()
     other = f"Avibe_3.2.12_{INTEL}.dmg"
-    assert publish(STABLE, {name: blobs[key], other: b"unsigned"}) == 0
+    assert publish(STABLE, {name: blobs[key], other: b"unsigned"}) == 1
     assert key not in writes and f"releases/{STABLE}/{other}" not in blobs
     assert publish(STABLE, {name: b"replacement", other: b"unsigned"}) == 1 and writes == []
     assert blobs[key] == b"verified before rollout"
 
 
-@pytest.mark.parametrize("tag, legacy", [("gh-v3.2.12rc3", True), ("v3.2.11", True), (RC, False),
-                                        (STABLE, False), ("gh-v3.2.13rc1", False)])
-def test_unsigned_manual_desktop_names_are_legacy_only_before_the_cutover(cycle, tag, legacy):
+@pytest.mark.parametrize("tag", ["gh-v3.2.12rc3", "v3.2.11", RC, STABLE, "gh-v3.2.13rc1"])
+def test_unsigned_new_desktop_names_are_never_admitted(cycle, tag):
     publish, _, _, blobs, _ = cycle
-    assert publish(tag, {"manual.dmg": b"unsigned", "desktop-update-unknown.json": b"{}"}) == 0
-    assert (f"releases/{tag}/manual.dmg" in blobs) == legacy
-    assert (f"releases/{tag}/desktop-update-unknown.json" in blobs) == legacy
+    assert publish(tag, {"manual.dmg": b"unsigned", "desktop-update-unknown.json": b"{}"}) == int(tag == STABLE)
+    assert f"releases/{tag}/manual.dmg" not in blobs
+    assert f"releases/{tag}/desktop-update-unknown.json" not in blobs
+
+
+def test_legacy_desktop_serves_only_existing_object_index_or_retirement_pins(mirror_cycle, cycle, capsys):
+    _, _, _, blobs, digests = mirror_cycle
+    publish, _, _, _, _ = cycle
+    tag = "v3.2.11"
+    prefix = f"releases/{tag}/"
+    legitimate = [f"Avibe_3.2.11_{MAC}.dmg", f"Avibe_3.2.11_{INTEL}.dmg", f"Avibe_3.2.11_{WIN}.exe"]
+    sha = hashlib.sha256(b"legitimate").hexdigest()
+    blobs[prefix + legitimate[0]] = b"legitimate"
+    digests[prefix + legitimate[0]] = sha
+    blobs[mirror.INDEX_KEY] = json.dumps({"releases": [{"tag": tag, "assets": [{"name": legitimate[1], "sha256": sha}]}]}).encode()
+    blobs[mirror.RETIRED_KEY] = json.dumps({prefix + legitimate[2]: sha}).encode()
+    extra = f"Avibe_3.2.11_{MAC}-fixed.dmg"
+    assert publish(tag, dict.fromkeys(legitimate, b"legitimate") | {extra: b"intruder"}) == 0
+    assert all(blobs[prefix + name] == b"legitimate" for name in legitimate)
+    assert prefix + extra not in blobs
+    assert f"{tag}/{extra}: no legacy mirror pin" in capsys.readouterr().err

@@ -59,19 +59,23 @@ def _verified_digests(
 
 def admitted_names(
     tag: str, commit: str, digests: Mapping[str, str], pinned: set[str], read: Callable[[str, int], bytes],
-    public_key_path: Path,
-) -> set[str]:
+    public_key_path: Path, *, signed_era: bool,
+) -> tuple[set[str], bool]:
     """Withhold new unproven names without reserving them or blocking another target."""
     pending = {name for name in digests if name not in pinned and desktop_name(name)}
     admitted = digests.keys() - pending
-    if not pending:
-        return set(digests)
-    public = public_key_path.read_text(encoding="ascii")
+    if not signed_era:
+        for name in sorted(pending):
+            print(f"warning: withholding Desktop asset: {tag}/{name}: no legacy mirror pin", file=sys.stderr)
+        return admitted, False
+    public = public_key_path.read_text(encoding="ascii") if pending else ""
+    required = set()
     version = _producer["desktop_version_from_tag"](tag)
     for target in _producer["release_targets"](tag):
         sums_name = _producer["asset_names"](version, target)[4]
         members = _updater["checksum_entries"](version, target)
         evidence = {sums_name, sums_name + ".sig"}
+        required.update(members | evidence)
         candidates = pending & (members | evidence)
         if not candidates:
             continue
@@ -91,4 +95,4 @@ def admitted_names(
                 print(f"warning: withholding Desktop asset: {tag}/{name}: digest not authorized", file=sys.stderr)
     for name in sorted(pending):
         print(f"warning: withholding Desktop asset: {tag}/{name}: unsupported name for release", file=sys.stderr)
-    return admitted
+    return admitted, tag.startswith("v") and not required <= admitted

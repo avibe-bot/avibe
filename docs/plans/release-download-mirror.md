@@ -197,12 +197,14 @@ It must also hash a `SOURCE.json` whose tag, source commit, Desktop version
 and target match the release. The checksums and their signature authenticate
 one another via signature verification, not self-referential checksum entries.
 
-Missing or invalid target evidence produces a warning: the new names are not
-uploaded, indexed, aliased or reserved. Core and other verified targets still
-proceed. When Stage 2 attaches the genuine set, the next pass can admit it.
-Older releases keep legacy behavior. Existing mirror pins still enforce the
-original SHA-256 and fail the root on replacement; this is not retroactive
-signature verification or an upstream release repair.
+Missing or invalid evidence withholds new Desktop names without reserving them.
+Core and independently verified targets still proceed. A post-cutover stable
+stays out of the index and `latest/` until its complete Desktop set is present;
+if incomplete, the job exits nonzero after the normal writes. RCs warn without
+failing the run. On legacy canonical tags only already-pinned Desktop names
+remain eligible; a newly attached installer is withheld. Existing mirror pins
+still enforce the original SHA-256 and fail the root on replacement. The
+mirror neither authenticates non-Desktop names nor frees a name on GitHub.
 
 Roots are disjoint, so a repository that fails does not stop the others; the
 run fails after all of them were tried.
