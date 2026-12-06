@@ -12,7 +12,9 @@ import psutil
 import pytest
 
 from config import paths
+from tests.fake_pid_helpers import fake_pid
 from tests.fixtures.device_handoff_entry import after_fixture_birth, fixture_birth, prior_install, settle_launch_files
+from tests.fixtures.device_test_helpers import reap_child
 from vibe import device_cutover_processes as inventory
 from vibe import runtime
 
@@ -72,7 +74,7 @@ def test_unrecorded_process_of_aliased_home_remains_until_os_exit(tmp_path, monk
                 [sys.executable, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 cwd=tmp_path, env={**env, 'HOME': str(tmp_path), 'AVIBE_HOME': str(directory)}, text=True,
             ))
-            stack.callback(proc.stdin.close)
+            stack.callback(reap_child, proc)
             assert proc.stdout.readline().strip() == 'ready'
             return proc
 
@@ -203,8 +205,7 @@ def test_desktop_slot_swap_never_excludes_first_unrecorded_released_entry(tmp_pa
                     assert {(g.pid, g.role) for g in live} == {(child.pid, 'ui' if shape == 'ui' else 'service')}
                 assert child.poll() is None
         finally:
-            child.stdin.close()
-            child.wait(timeout=5)
+            reap_child(child)
 
 
 def test_neutral_interpreter_alias_runs_checkout_entry(tmp_path, monkeypatch):
@@ -236,8 +237,7 @@ def test_neutral_interpreter_alias_runs_checkout_entry(tmp_path, monkeypatch):
             monkeypatch.setattr(sys, '_base_executable', str(original))
             assert {(g.pid, g.role) for g in inventory.discover(retained=set(), recorded=set())} == {(child.pid, 'service')}
         finally:
-            child.stdin.close()
-            child.wait(timeout=5)
+            reap_child(child)
 
 
 @pytest.mark.parametrize('matching', [True, False], ids=['configured-base', 'unrelated-base'])
@@ -257,7 +257,7 @@ def test_windows_redirector_ui_uses_only_its_configured_base(tmp_path, monkeypat
     (pkg / '__init__.py').touch()
     (pkg / 'ui_server.py').touch()
     image = base if matching else other
-    proc = SimpleNamespace(pid=1, _proc=SimpleNamespace(exe=lambda: str(image)), environ=lambda: {},
+    proc = SimpleNamespace(pid=fake_pid(), _proc=SimpleNamespace(exe=lambda: str(image)), environ=lambda: {},
                            cwd=lambda: str(pkg), create_time=fixture_birth)
     monkeypatch.setattr(inventory, 'sys', SimpleNamespace(platform='win32'))
     if os.name != 'nt':
@@ -291,8 +291,6 @@ def test_clustered_isolated_module_resolves_in_observed_install(tmp_path, monkey
     (None, 'service', False), ('', 'ui', False), ('python3.12', 'service', True), ('PyPy3', 'ui', True),
 ])
 def test_role_needs_native_interpreter_evidence(tmp_path, monkeypatch, name, entry, accepted):
-    from vibe import device_cutover_handoff as handoff
-
     # Synthetic observations only. Neither an editor nor a page server is run or signalled.
     pid = os.getpid()
     home = tmp_path/paths.AVIBE_HOME_DIRNAME
@@ -323,26 +321,23 @@ def test_role_needs_native_interpreter_evidence(tmp_path, monkeypatch, name, ent
         monkeypatch.setattr(Path, 'stat', lambda p, *a, **kw: stat_path(image if p == obj else p, *a, **kw))
     monkeypatch.setattr(psutil, 'Process', lambda _: proc)
     monkeypatch.setattr(runtime, 'process_start_token', lambda _: '1234.5')
-    records = {'service': pid if entry == 'service' else None, 'ui': pid if entry == 'ui' else None}
-    monkeypatch.setattr(handoff, '_role_pids', lambda: records)
     if accepted:
         g = inventory._observe(pid, {pid}, home.stat(), 'user')
         assert (g.pid, g.role, g.start) == (pid, entry, '1234.5')
-        assert handoff._stop_refusal(records, {g}) is None
     else:
         with pytest.raises(inventory.CoverageUnknown) as refused:
             inventory._observe(pid, {pid}, home.stat(), 'user')
         label = 'process main.py' if entry == 'service' else 'process page server'
         assert refused.value.blocker == inventory.Blocker(pid, '1234.5', label, 'identity_unverified')
-        assert handoff._stop_refusal(records, set()) is not None
 
 
 def test_inaccessible_argv_is_unknown_without_a_name_exemption(monkeypatch, tmp_path):
     home = paths.get_vibe_remote_dir()
     home.mkdir(exist_ok=True, parents=True)
     user = psutil.Process().username()
+    target_pid = fake_pid()
     class Process:
-        pid = 37
+        pid = target_pid
 
         def username(self):
             return user
@@ -365,15 +360,15 @@ def test_inaccessible_argv_is_unknown_without_a_name_exemption(monkeypatch, tmp_
         def status(self):
             return psutil.STATUS_SLEEPING
 
-    monkeypatch.setattr(psutil, 'pids', lambda: [os.getpid(), 37])
+    monkeypatch.setattr(psutil, 'pids', lambda: [os.getpid(), target_pid])
     monkeypatch.setattr(psutil, 'Process', lambda pid=None: Process())
     monkeypatch.setattr(runtime, 'process_start_token', lambda pid: '1234.5')
     with pytest.raises(inventory.CoverageUnknown) as refused:
         inventory.discover(retained=set(), recorded=set())
-    assert refused.value.blocker.fields() == dict(pid=37, start='1234.5', label='process command unreadable',
+    assert refused.value.blocker.fields() == dict(pid=target_pid, start='1234.5', label='process command unreadable',
                                                   reason='argv_unavailable')
     with pytest.raises(inventory.CoverageUnknown):
-        inventory.discover(retained=set(), recorded={37})
+        inventory.discover(retained=set(), recorded={target_pid})
     monkeypatch.setattr(Process, 'cmdline', lambda self: [])
     with pytest.raises(inventory.CoverageUnknown):
         inventory.discover(retained=set(), recorded=set())
@@ -388,10 +383,10 @@ def test_inaccessible_argv_is_unknown_without_a_name_exemption(monkeypatch, tmp_
 
         def cmdline(self):
             pytest.fail('different effective UID must be excluded before argv')
-    assert not inventory.discover(retained=set(), recorded={37})
+    assert not inventory.discover(retained=set(), recorded={target_pid})
     if os.name == 'posix':
         def unreadable(_):
-            raise psutil.AccessDenied(37)
+            raise psutil.AccessDenied(target_pid)
         monkeypatch.setattr(Foreign, 'uids', unreadable)
         monkeypatch.setattr(Foreign, 'cmdline', unreadable)
         with pytest.raises(inventory.CoverageUnknown) as refused:
@@ -412,7 +407,8 @@ def test_unrelated_complete_argv_does_not_inspect_the_filesystem(monkeypatch, ar
     for name in ('_target_path', '_observed_path', '_same_home', '_python_entry', '_role'):
         monkeypatch.setattr(inventory, name, forbidden)
     monkeypatch.setattr(runtime, 'process_start_token', forbidden)
-    assert inventory._observe(37, {37}, None, 'user') is None
+    pid = fake_pid()
+    assert inventory._observe(pid, {pid}, None, 'user') is None
 
 
 @pytest.mark.parametrize('age, recent', [(1, True), (10, False)])
@@ -517,7 +513,7 @@ def test_two_live_homes_after_directory_churn(tmp_path, monkeypatch, defaults, l
             argv = [sys.executable, str(service)] if index == 0 else runtime.ui_server_argv(sys.executable, '127.0.0.1', 1)
             child = stack.enter_context(subprocess.Popen(argv, cwd=tree, env=env, stdin=subprocess.PIPE,
                                                         stdout=subprocess.PIPE, text=True))
-            stack.callback(child.stdin.close)
+            stack.callback(reap_child, child)
             assert child.stdout.readline().strip() == 'ready'
             processes.append(psutil.Process(child.pid))
         user = os.path.normcase(psutil.Process().username())

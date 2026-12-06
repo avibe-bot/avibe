@@ -73,6 +73,7 @@ final class MobileAuthTransport: NSObject, MobileAuthTransporting {
     private static let logger = Logger(subsystem: "bot.avibe.ios", category: "auth-transport")
 
     private let controlPlaneURL: URL
+    let storeIdentifier: UUID
     private let deadlines: MobileAuthTransportDeadlines
     private var webView: WKWebView?
     private var loadStartedAt: ContinuousClock.Instant?
@@ -83,9 +84,11 @@ final class MobileAuthTransport: NSObject, MobileAuthTransporting {
     init(
         controlPlaneURL: URL,
         websiteDataStore: WKWebsiteDataStore,
+        storeIdentifier: UUID,
         deadlines: MobileAuthTransportDeadlines = .standard
     ) {
         self.controlPlaneURL = controlPlaneURL
+        self.storeIdentifier = storeIdentifier
         self.deadlines = deadlines
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = websiteDataStore

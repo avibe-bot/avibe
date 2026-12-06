@@ -196,57 +196,6 @@ it('shows approved restart-blocked copy with a single Restart button in en and z
   expect(screen.getByText(en.update.failure.install.title)).toBeTruthy();
   expect(screen.getByRole('button', { name: en.update.action.retry })).toBeTruthy();
 });
-
-it('renders cutover-hold in en and zh for named process, unnamed, and record_conflict with no Update button', async () => {
-  const update = vi.fn();
-  const restart = vi.fn();
-  const named = { reason: 'waiting_for_previous_service', pid: 4242, label: 'python main.py' };
-
-  render(<I18nextProvider i18n={i18n}>
-    <UpdatePanel model={instance({ update_hold: named })} actions={{ update: { run: update }, restart: { run: restart } }} />
-  </I18nextProvider>);
-  const namedAlert = screen.getByRole('alert');
-  expect(namedAlert.textContent).toContain(en.update.status.cutoverHoldNamedTitle);
-  expect(namedAlert.textContent).toContain(en.update.status.cutoverHoldNamedDetail);
-  expect(namedAlert.textContent).toContain('python main.py (PID 4242)');
-  expect(screen.queryByRole('button', { name: en.update.action.update })).toBeNull();
-  expect(screen.queryByRole('button', { name: en.common.restart })).toBeNull();
-  cleanup();
-
-  render(<I18nextProvider i18n={i18n}>
-    <UpdatePanel model={instance({ update_hold: { reason: 'coverage_unknown' } })} actions={{ update: { run: update } }} />
-  </I18nextProvider>);
-  const unnamedAlert = screen.getByRole('alert');
-  expect(unnamedAlert.textContent).toContain(en.update.status.cutoverHoldTitle);
-  expect(unnamedAlert.textContent).toContain(en.update.status.cutoverHoldDetail);
-  expect(screen.queryByRole('button', { name: en.update.action.update })).toBeNull();
-  cleanup();
-
-  render(<I18nextProvider i18n={i18n}>
-    <UpdatePanel model={instance({ update_hold: { reason: 'record_conflict' } })} actions={{ update: { run: update } }} />
-  </I18nextProvider>);
-  const conflictAlert = screen.getByRole('alert');
-  expect(conflictAlert.textContent).toContain(en.update.status.cutoverHoldRestartComputerTitle);
-  expect(conflictAlert.textContent).toContain(en.update.status.cutoverHoldDetail);
-  expect(screen.queryByRole('button', { name: en.update.action.update })).toBeNull();
-  cleanup();
-
-  await i18n.changeLanguage('zh');
-  try {
-    render(<I18nextProvider i18n={i18n}>
-      <UpdatePanel model={instance({ update_hold: named })} actions={{ update: { run: update } }} />
-    </I18nextProvider>);
-    const zhAlert = screen.getByRole('alert');
-    expect(zhAlert.textContent).toContain(zh.update.status.cutoverHoldNamedTitle);
-    expect(zhAlert.textContent).toContain(zh.update.status.cutoverHoldNamedDetail);
-    expect(zhAlert.textContent).toContain('python main.py (PID 4242)');
-    expect(screen.queryByRole('button', { name: zh.update.action.update })).toBeNull();
-  } finally {
-    await i18n.changeLanguage('en');
-    cleanup();
-  }
-});
-
 it('renders self_update_block with Latest version label, hidden auto-update row, kept pre-release row, and origin-checked tappable link', async () => {
   const snapshot = windowsPipFixture.snapshot as UpdateSnapshot;
   const update = vi.fn();
@@ -349,4 +298,117 @@ it('renders self_update_block with Latest version label, hidden auto-update row,
     await i18n.changeLanguage('en');
     cleanup();
   }
+});
+
+it('shows the single paused auto-update sentence in en and zh with the Update button, and hides it when not paused', async () => {
+  const paused = {
+    state: 'paused' as const,
+    target_version: '3.2.8rc4',
+    count: 3,
+    reason: 'insufficient_free_space',
+    next_attempt_at: null,
+    required_bytes: 1024 * 1024 * 1024,
+    available_bytes: 128 * 1024 * 1024,
+    path: '/var/lib/avibe',
+    cache_hint_eligible: true,
+  };
+  const update = vi.fn();
+  const actions = { update: { run: update }, check: { run: () => {} }, setPrereleases: () => {}, setAutoUpdate: () => {} };
+
+  // Paused in en: verbatim sentence in neutral quiet style, Update button unchanged, no space-related text.
+  render(<I18nextProvider i18n={i18n}>
+    <UpdatePanel model={instance({ auto_update_status: paused }, { autoUpdate: true })} actions={actions} />
+  </I18nextProvider>);
+  const enNote = screen.getByRole('status');
+  expect(enNote.textContent).toBe("Automatic update didn't succeed and is paused. Press Update to try again.");
+  expect(enNote.className).toContain('border-edge');
+  expect(enNote.className).not.toContain('border-gold');
+  expect(enNote.querySelector('p')?.className).toContain('font-normal');
+  expect(screen.queryByText(en.update.status.available)).toBeNull();
+  expect(document.body.textContent).not.toMatch(/space|disk|GiB|MiB|\/var\/lib\/avibe/i);
+  fireEvent.click(screen.getByRole('button', { name: en.update.action.update }));
+  expect(update).toHaveBeenCalledOnce();
+  cleanup();
+
+  // Paused in zh: verbatim sentence and 更新 button.
+  await i18n.changeLanguage('zh');
+  try {
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel model={instance({ auto_update_status: paused }, { autoUpdate: true })} actions={actions} />
+    </I18nextProvider>);
+    const zhNote = screen.getByRole('status');
+    expect(zhNote.textContent).toBe('自动更新没有成功，已暂停。可以点「更新」再试一次。');
+    expect(screen.queryByText(zh.update.status.available)).toBeNull();
+    expect(screen.getByRole('button', { name: zh.update.action.update })).toBeTruthy();
+  } finally {
+    await i18n.changeLanguage('en');
+    cleanup();
+  }
+
+  // Hidden when status is ok, retrying, blocked_by_free_space, absent, or a newer release is offered.
+  for (const extra of [
+    {},
+    { auto_update_status: { state: 'ok' as const } },
+    { auto_update_status: { state: 'retrying' as const, target_version: '3.2.8rc4', count: 1, reason: 'install_failed', next_attempt_at: 1800000000 } },
+    { auto_update_status: { state: 'blocked_by_free_space' as const, target_version: '3.2.8rc4', count: 2, reason: 'insufficient_free_space', next_attempt_at: 1800000000, required_bytes: 1000, available_bytes: 100, path: '/tmp' } },
+    { latest: '3.2.9', auto_update_status: paused },
+  ]) {
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel model={instance(extra, { autoUpdate: true })} actions={actions} />
+    </I18nextProvider>);
+    expect(screen.queryByText("Automatic update didn't succeed and is paused. Press Update to try again.")).toBeNull();
+    expect(screen.getByText(en.update.status.available)).toBeTruthy();
+    expect(screen.getByRole('button', { name: en.update.action.update })).toBeTruthy();
+    cleanup();
+  }
+
+  // Hidden when "Update automatically" is OFF, even if status is paused (both via modelFromRuntime and direct model).
+  render(<I18nextProvider i18n={i18n}>
+    <UpdatePanel model={instance({ auto_update: true, auto_update_status: paused }, { autoUpdate: false })} actions={actions} />
+  </I18nextProvider>);
+  expect(screen.queryByText("Automatic update didn't succeed and is paused. Press Update to try again.")).toBeNull();
+  expect(screen.getByText(en.update.status.available)).toBeTruthy();
+  expect(screen.getByRole('button', { name: en.update.action.update })).toBeTruthy();
+  cleanup();
+
+  render(<I18nextProvider i18n={i18n}>
+    <UpdatePanel
+      model={{
+        ...instance({ auto_update_status: paused }, { autoUpdate: false }),
+        status: { kind: 'auto-update-paused', version: '3.2.8rc4' },
+      }}
+      actions={actions}
+    />
+  </I18nextProvider>);
+  expect(screen.queryByText("Automatic update didn't succeed and is paused. Press Update to try again.")).toBeNull();
+  expect(screen.getByText(en.update.status.available)).toBeTruthy();
+  expect(screen.getByRole('button', { name: en.update.action.update })).toBeTruthy();
+  cleanup();
+
+  // Hidden when up to date.
+  render(<I18nextProvider i18n={i18n}>
+    <UpdatePanel model={instance({ current: '3.2.8rc4', has_update: false, auto_update_status: paused }, { autoUpdate: true })} actions={actions} />
+  </I18nextProvider>);
+  expect(screen.queryByText("Automatic update didn't succeed and is paused. Press Update to try again.")).toBeNull();
+  expect(screen.getByText(en.update.status.current)).toBeTruthy();
+  cleanup();
+
+  // Two-subject desktop panel shows the paused sentence only while auto-update is ON and hides it when OFF.
+  const updateInstance = vi.fn();
+  const { alex } = mount(
+    { model: instance({ auto_update_status: paused }, { autoUpdate: true }), actions: { update: { run: updateInstance } } },
+    { model: app('current'), actions: {} },
+  );
+  expect(alex.getByRole('status').textContent).toBe("Automatic update didn't succeed and is paused. Press Update to try again.");
+  fireEvent.click(alex.getByRole('button', { name: 'Update alex' }));
+  expect(updateInstance).toHaveBeenCalledOnce();
+  cleanup();
+
+  const offSubjects = mount(
+    { model: instance({ auto_update: true, auto_update_status: paused }, { autoUpdate: false }), actions: { update: { run: updateInstance } } },
+    { model: app('current'), actions: {} },
+  );
+  expect(offSubjects.alex.queryByText("Automatic update didn't succeed and is paused. Press Update to try again.")).toBeNull();
+  expect(offSubjects.alex.getByText(en.update.status.available)).toBeTruthy();
+  expect(offSubjects.alex.getByRole('button', { name: 'Update alex' })).toBeTruthy();
 });

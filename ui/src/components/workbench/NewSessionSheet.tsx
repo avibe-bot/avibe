@@ -150,7 +150,7 @@ export const NewSessionSheet: React.FC<NewSessionSheetProps> = ({ open, onClose,
           />
 
           {ns.error && (
-            <div className="rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink">
+            <div role="alert" className="break-words rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink">
               {ns.error}
               {ns.uncertainSessionId && (
                 <Link className="ml-2 underline" to={`/chat/${encodeURIComponent(ns.uncertainSessionId)}`} target="_blank" rel="noopener noreferrer">

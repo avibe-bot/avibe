@@ -78,6 +78,7 @@
     "/settings/access",
     "/settings/experimental",
     "/settings/experimental/source-filter",
+    "/settings/experimental/voicebox",
     "/remote-access",
     "/doctor",
     "/doctor/logs"

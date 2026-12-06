@@ -11,6 +11,9 @@ import pytest
 from vibe import upgrade
 
 
+pytestmark = pytest.mark.usefixtures("package_install_disk_capacity")
+
+
 @pytest.mark.parametrize(('language', 'readme'), [('en', 'README.md'), ('zh', 'README_ZH.md')])
 
 def test_desktop_download_url_matches_the_primary_windows_readme_link(language, readme):

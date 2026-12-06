@@ -120,6 +120,35 @@ process, and confirms exit before changing state. The state directory and
 control socket are owner-only; keep the directory path short enough for the
 platform Unix socket limit (104 bytes on macOS).
 
+## Code pairing (capability v2)
+
+The approved pairing path for current CoreS3 firmware. The instance Owner turns on the
+connection point in Avibe Settings (the host runs `serve-v2 --bind <private-ipv4> --port 8766`
+in this instance's private state directory), copies the shown address
+`https://<ip>:<port>/device/v2#<fingerprint>` into the device's setup page, and types the six
+digits the device then shows. The listener speaks only TLS with this instance's own service key
+(`service-key.pem`, created once, 0600); the device pins that key. The device's own P-256 key is
+the binding: no bearer exists, every request is signed with a strictly increasing counter, and
+a binding exists only for the key whose code the Owner typed (an unpaired device simply asks for
+a new code). Codes are single-use, rotate every five minutes, are attempt-limited, and exist in
+plaintext only in the listener's memory. If the pairing directory's state and key no longer
+match (a file was deleted or replaced), everything refuses until the Owner presses Reset pairing
+in Settings. Restoring a backup of that directory restores the pairing it recorded: afterwards,
+review the paired device in Settings and Unpair it if needed.
+
+Hosts call `avibe_device.v2_service` (`status`, `start`, `stop`, `bind`, `target`, `unpair`, `reset`)
+only after verifying instance-Owner admission; results never include keys, counters or codes.
+`avibe-device --state-dir <dir> v2-status` and `stop-v2` are the CLI views. Contract and evidence:
+[`docs/plans/voicebox-pairing-v2.md`](../../docs/plans/voicebox-pairing-v2.md).
+
+## Managed pairing window (optional capability v1)
+
+The original `pair`, `serve --provision-file`, and `status` commands are unchanged. For settings integrations, `window-status` reports `{version: 1, attempt: null | {...}}`. A wheel without this capability cannot be used to infer or cancel a window. A legacy pairing has no attempt metadata and no inferred connection status.
+
+`pair-window --device-id <MAC> --bot <handle> --bind <private-ipv4> --port <port>` is a **foreground listener**. Start it only after an explicit pairing request, in the chosen plugin state directory. It refuses an existing pairing. The plugin keeps the fresh bootstrap secret only in memory, opens a 120-second window when its own endpoint is listening, and does not widen the trusted-LAN device authorization rules. On the board, set the OTA address, restart and wake it once to confirm the connection. The plugin cannot erase an old token stored on a board.
+
+`window-status` exposes only the attempt ID, open flag, expiry (Unix seconds while open), confirmation time, and bound host/port. `close-window --attempt-id <observed-id>` closes only that window. Cancellation or timeout before any possible delivery discards the unused pairing; once delivery was possible the binding remains, including when the response was lost. An authenticated WebSocket upgrade or authenticated OTA recheck confirms use of the current credential, not possession of a particular physical board or durable device storage. Confirmation may arrive later. A closed window without confirmation means **connection not confirmed**, not pairing failure. A crashed listener never resumes its window; use an explicit conditional close to discard a demonstrably unoffered attempt, or an explicit Unpair (`revoke`) to remove a retained binding. After possible delivery the existing listener can continue to serve the paired device; ending the window is not a Stop or Unpair.
+
 ## Conversation target
 
 Pairing stores a Bot handle in the local device record. `pair --bot <handle>`

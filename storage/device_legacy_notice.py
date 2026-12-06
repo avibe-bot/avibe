@@ -210,19 +210,8 @@ def _settle_row(engine, frozen, private_history, notice, source):
 
 
 # A startup hint, not authority: the worker must resolve the current pair again.
-_retry_source = None
-
-
-def request_retry(source):
-    global _retry_source
-    _retry_source = source
-
-
 def retry_pending():
-    global _retry_source
-    expected = _retry_source
-    if expected is None:
-        return
+    """The settled flag belongs to the home, not the worker which staged it."""
     from storage.db import get_cached_sqlite_engine
     from storage.device_cutover import open_paired_source
     from vibe.runtime import current_process_owns_service_instance
@@ -232,8 +221,15 @@ def retry_pending():
     with engine.connect() as reg:
         reg.exec_driver_sql('BEGIN')
         source = open_paired_source(reg)
-    if source == expected and reconcile(source, engine) and _retry_source is expected:
-        _retry_source = None
+    store = source.existing_store()
+    if store is None:
+        return
+    with store.transaction(read_only=True) as private:
+        if not private.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='channel_legacy_notices'").fetchone():
+            return
+        if not private.execute('SELECT 1 FROM channel_legacy_notices WHERE cut=? AND settled=0 LIMIT 1', (source.cut,)).fetchone():
+            return
+    reconcile(source, engine)
 
 
 def reconcile(source: SealedSource, engine):

@@ -1,9 +1,4 @@
-"""Storage consumer of the candidate service's completed, in-process restart handoff.
-
-The handoff owns discovery under ui_start_exclusion, not storage. Only its
-owning thread can finish or use the resulting scope. An inert binding by
-itself (including one taken before discovery) grants no permission to seal.
-"""
+"""Physical bindings held by the short-lived device move after earlier generations have drained."""
 from __future__ import annotations
 
 from contextvars import ContextVar
@@ -26,6 +21,10 @@ class CutoverNotReady(RuntimeError):
     """No serving, projection or downgrade without complete evidence."""
 
 
+class StoredDeviceDefect(CutoverNotReady):
+    """A positive diagnosis about persisted device data, not a failed attempt to read it."""
+
+
 class CutoverBusy(CutoverNotReady):
     """Verification was not completed because another writer holds storage."""
 
@@ -40,8 +39,33 @@ def sqlite_contention(exc):
     return str(exc).split(':', 1)[0] in ('database is locked', 'database table is locked', 'database schema is locked')
 
 
+def sqlite_corruption(exc):
+    """SQLite's primary result is authoritative; Python 3.10 exposes only its message."""
+    if not isinstance(exc, sqlite3.Error):
+        return False
+    code = getattr(exc, 'sqlite_errorcode', None)
+    if code is not None:
+        return code & 0xff in (11, 26)  # SQLITE_CORRUPT, SQLITE_NOTADB
+    return str(exc) in ('database disk image is malformed', 'file is not a database')
+
+
+def transient_storage_error(exc):
+    """Only known damage is a format verdict; failed I/O can succeed on retry."""
+    if isinstance(exc, OSError):
+        return not isinstance(exc, (FileNotFoundError, NotADirectoryError, IsADirectoryError))
+    if isinstance(exc, sqlite3.Error):
+        if sqlite_corruption(exc):
+            return False
+        code = getattr(exc, 'sqlite_errorcode', None)
+        if (code is None or code & 0xff == 1) and str(exc).startswith(('no such table:', 'no such column:')):
+            return False
+        return True
+    return False
+
+
 def _reject():
-    raise CutoverNotReady('Device storage requires a live, exclusive restart handoff.')
+    # Admission describes this attempt, not the contents of a person's store.
+    raise CutoverBusy('Device storage requires a live, exclusive restart handoff.')
 
 
 def _inode(path, *, directory=False):
@@ -52,8 +76,12 @@ def _inode(path, *, directory=False):
 
 
 def _location():
+    main = paths.get_sqlite_state_path()
+    resolved = main.resolve(strict=True)
+    if not main.parent.samefile(resolved.parent):
+        _reject()
     return (_inode(paths.get_vibe_remote_dir(), directory=True), _inode(paths.get_runtime_dir(), directory=True),
-            _inode(runtime.get_service_lock_path()), _inode(paths.get_sqlite_state_path()))
+            _inode(runtime.get_service_lock_path()), _inode(resolved))
 
 
 class CutoverUILease:
@@ -109,9 +137,8 @@ def _handle_inode(file):
 @dataclass(frozen=True, eq=False)
 class CutoverAdmissionGuard:
     """Borrowed only. No public factory, serializable proof or caller-supplied checker."""
-    _gate: CutoverUILease
-    _acquisition: object
-    _service_borrow: object
+    _service: tuple[int, str]
+    _deadline: float
     _holder: tuple
     _location: tuple
     _registry: RegistryBinding
@@ -124,13 +151,14 @@ class CutoverAdmissionGuard:
         # completed discovery can place this exact binding in the active scope.
         try:
             if (type(self) is not CutoverAdmissionGuard or _completed_handoff.get() is not self
-                    or self._holder[:2] != (os.getpid(), threading.current_thread())
-                    or not self._holder[2] or self._holder[2] != runtime.process_start_token(os.getpid())
+                    or self._holder != (os.getpid(), threading.current_thread())
+                    or time.monotonic() >= self._deadline
                     or self._registry.original != paths.get_sqlite_state_path().expanduser().absolute()
                     or self._registry.identity != self._location[-1]
-                    or self._location != _location() or not runtime.service_borrow_is_live(self._service_borrow)
-                    or type(self._gate) is not CutoverUILease or self._acquisition is None
-                    or self._gate.held_acquisition(paths.get_runtime_dir() / 'ui-start.lock') is not self._acquisition):
+                    or self._location != _location()):
+                _reject()
+            from vibe.device_cutover_handoff import _parent
+            if _parent(self._deadline) != self._service:
                 _reject()
         except (OSError, ValueError, AttributeError, TypeError, IndexError):
             _reject()
@@ -170,6 +198,5 @@ class CutoverAdmissionGuard:
         return db
 
 
-# The candidate service binds one guard only after reconciliation under its
-# uninterrupted UI acquisition and service borrow. Serving never sets this.
+# Serving code never binds a guard. A scope belongs only to the move worker.
 _completed_handoff: ContextVar[CutoverAdmissionGuard | None] = ContextVar('completed_cutover_handoff', default=None)

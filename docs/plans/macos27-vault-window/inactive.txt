@@ -1,0 +1,4 @@
+probe root: <disposable directory redacted>
+vault window probe: the redirected window's native window was gone by the deadline; its opener first read closed=true and read closed=true after 0 ms (1 reads)
+vault window probe: three windows were reserved while another window of the app was destroyed, 10 times, and none was lost; its web view announced its leaving before the first was asked for 4 times, between the first and the last 6 times, after the last 0 times, and not during the round 0 times
+vault window probe (app not active): marker scope, hidden reservation, URL scheme guard, no window while the app is not active, redirect refusal, deadline, cap and main-window teardown passed

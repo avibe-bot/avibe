@@ -417,15 +417,35 @@ def test_cached_writers_keep_selected_alias(tmp_path, monkeypatch, entry, releas
 
 
 @pytest.mark.parametrize('read_only', [False, True])
-def test_new_connection_on_cached_engine_rechecks_in_place_partial_evidence(tmp_path, read_only):
-    from storage.db import dispose_cached_sqlite_engines, get_cached_sqlite_engine
+def test_new_connection_on_cached_engine_rechecks_in_place_partial_evidence(tmp_path, monkeypatch, read_only):
+    from sqlalchemy import event
 
-    db = tmp_path / 'vibe.sqlite'
+    from config import paths
+    from core.mobile_health_contract import MobileError
+    from storage import device_cutover as cut
+    from storage.db import dispose_cached_sqlite_engines, get_cached_sqlite_engine
+    from storage.device_legacy_provider import serving_layout, serving_resolver
+    from storage.device_migration_target import check_connection_cut
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'home'))
+    db = paths.get_sqlite_state_path()
     migrations.run_migrations(db)
     engine = get_cached_sqlite_engine(db, read_only=read_only)
+    physical_opens = 0
+
+    @event.listens_for(engine, 'connect')
+    def _count_physical_open(_dbapi_conn, _record):
+        nonlocal physical_opens
+        physical_opens += 1
+
     try:
         with engine.connect() as conn:
             assert conn.exec_driver_sql('SELECT 1').scalar_one() == 1
+            assert physical_opens == 1
+            conn.exec_driver_sql('BEGIN')
+            assert check_connection_cut(conn.connection.driver_connection, db) is False
+            assert serving_layout(conn) == 'predecessor'
+            assert cut.verified_predecessor(conn) is True
         engine.dispose()  # Same factory memo and Engine; next checkout must physically reopen.
         identity = db.stat().st_ino
         with closing(sqlite3.connect(db)) as writer:
@@ -433,20 +453,90 @@ def test_new_connection_on_cached_engine_rechecks_in_place_partial_evidence(tmp_
             writer.execute('ALTER TABLE system_schedule_attempts RENAME TO device_sealed_system_schedule_attempts')
         assert db.stat().st_ino == identity
         assert get_cached_sqlite_engine(db, read_only=read_only) is engine
-        with pytest.raises(migrations.IncompatibleDatabaseRevisionError):
-            with engine.connect() as conn:
-                conn.exec_driver_sql('SELECT 1')
+        with engine.connect() as conn:
+            assert conn.exec_driver_sql('SELECT 1').scalar_one() == 1
+            assert physical_opens == 2
+            assert db.stat().st_ino == identity
+            if read_only:
+                assert conn.exec_driver_sql('PRAGMA query_only').scalar_one() == 1
+            conn.exec_driver_sql('BEGIN')
+            assert check_connection_cut(conn.connection.driver_connection, db) is True
+            assert serving_layout(conn) == 'unavailable'
+            with pytest.raises(cut.CutoverNotReady):
+                cut.verified_predecessor(conn)
+            with pytest.raises(cut.CutoverNotReady):
+                cut.require_completed_main(conn, path=db)
+            with pytest.raises(cut.CutoverNotReady):
+                cut.open_paired_source(conn)
+            with pytest.raises(MobileError, match='device_channel_not_ready') as exc_info:
+                serving_resolver()(conn)
+            assert exc_info.value.status == 503
         with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True)) as check:
-            assert check.execute('PRAGMA journal_mode').fetchone() == ('delete',)
+            expected_journal = 'delete' if read_only else 'wal'
+            assert check.execute('PRAGMA journal_mode').fetchone() == (expected_journal,)
+            tables = {row[0] for row in check.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+            assert 'device_sealed_system_schedule_attempts' in tables
+            assert 'system_schedule_attempts' not in tables
+            assert 'system_schedule_operations' in tables
+            assert not check.execute('SELECT 1 FROM state_meta WHERE key=?', (cut.PHASE_KEY,)).fetchone()
+        if read_only:
+            assert not db.with_name(db.name + '-wal').exists()
+            assert not db.with_name(db.name + '-shm').exists()
     finally:
         dispose_cached_sqlite_engines(db)
 
 
-def test_partial_evidence_never_treated_as_an_uncut_parent(tmp_path):
-    db = tmp_path / 'vibe.sqlite'
+def test_partial_evidence_never_treated_as_an_uncut_parent(tmp_path, monkeypatch):
+    from config import paths
+    from core.mobile_health_contract import MobileError
+    from storage import device_cutover as cut
+    from storage.device_legacy_provider import serving_layout, serving_resolver
+    from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'home'))
+    db = paths.get_sqlite_state_path()
+    graph = ScriptDirectory.from_config(migrations.alembic_config(db))
+    boundary = device_boundary(graph)
+    assert boundary is not None and isinstance(boundary.down_revision, str)
     migrations.run_migrations(db)
+    with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True)) as conn:
+        conn.execute('BEGIN')
+        assert cut.verified_predecessor(conn) is True
+        assert serving_layout(conn) == 'predecessor'
+
     with closing(sqlite3.connect(db)) as conn:
         conn.execute('ALTER TABLE system_schedule_attempts RENAME TO device_sealed_system_schedule_attempts')
-    with pytest.raises(migrations.IncompatibleDatabaseRevisionError):
-        migrations.run_migrations(db)
+
+    for decision in (
+        migrations.run_migrations(db),
+        migrations.run_migrations(db, revision=boundary.revision),
+        migrations.run_migrations(db, move_empty=True),
+    ):
+        assert decision.effective_revision == boundary.down_revision
+        assert decision.backup_revisions is None
+        assert decision.move_after_parent is False
     assert not (db.parent / 'backups').exists()
+    assert not (db.parent / 'mobile').exists()
+
+    with closing(SQLiteSessionsService(db)) as sessions:
+        assert sessions.classify_reserved_agent_session('absent') == RESERVATION_ABSENT
+
+    with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True)) as conn:
+        assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [(boundary.down_revision,)]
+        assert conn.execute("SELECT value_json FROM state_meta WHERE key='compatibility_epoch'").fetchall() == [('3',)]
+        assert not conn.execute('SELECT 1 FROM state_meta WHERE key=?', (cut.PHASE_KEY,)).fetchone()
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        assert 'device_sealed_system_schedule_attempts' in tables
+        assert 'system_schedule_attempts' not in tables
+        assert 'system_schedule_operations' in tables
+        conn.execute('BEGIN')
+        assert serving_layout(conn) == 'unavailable'
+        with pytest.raises(cut.CutoverNotReady):
+            cut.verified_predecessor(conn)
+        with pytest.raises(cut.CutoverNotReady):
+            cut.require_completed_main(conn, path=db)
+        with pytest.raises(cut.CutoverNotReady):
+            cut.open_paired_source(conn)
+        with pytest.raises(MobileError, match='device_channel_not_ready') as exc_info:
+            serving_resolver()(conn)
+        assert exc_info.value.status == 503

@@ -44,6 +44,7 @@ import { Button } from '../ui/button';
 import { Switch } from '../ui/switch';
 import { Combobox } from '../ui/combobox';
 import type { ComboboxOption } from '../ui/combobox';
+import { Input } from '../ui/input';
 import { Textarea } from '../ui/textarea';
 import { EditorDialog } from '../ui/editor-dialog';
 import { onPageReactivated } from '../../lib/pageActivity';
@@ -55,7 +56,7 @@ import { compatibleEffort, refusedSavedEffort, resolveEffortOptions } from '../.
 // Backend order / labels / accent classes live in lib/backendAccent, shared
 // with the Skills surface (BACKEND_TEXT is this page's old BACKEND_ICON_CLASS).
 import { BACKEND_LABEL, type Backend } from '../../lib/backendAccent';
-import { getBackendUiMeta, type NativeCliBackend } from '@/lib/agentBackends';
+import { agentDisplayLabel, backendDisplayLabel, getBackendUiMeta, isConfiguredAssistantId, type NativeCliBackend } from '@/lib/agentBackends';
 import { isBuiltinAgent } from '../onboarding/setupTargets';
 import { modelsApi } from '../settings/models/modelsApi';
 import { agentsWithoutModel } from '../settings/models/supply';
@@ -1327,6 +1328,7 @@ export const AgentsPage: React.FC = () => {
         if (backendFilter !== 'all' && agent.backend !== backendFilter) return false;
         if (!query) return true;
         return (
+          agentDisplayLabel(agent, t('common.removedAssistant')).toLowerCase().includes(query) ||
           agent.name.toLowerCase().includes(query) ||
           (agent.description ?? '').toLowerCase().includes(query) ||
           (agent.model ?? '').toLowerCase().includes(query)
@@ -1407,7 +1409,9 @@ export const AgentsPage: React.FC = () => {
 
   const onDelete = async () => {
     if (!selected || isSystemAgent(selected)) return;
-    const confirmed = window.confirm(t('agents.deleteConfirm', { name: selected.name }));
+    const confirmed = window.confirm(
+      t('agents.deleteConfirm', { name: agentDisplayLabel(selected, t('common.removedAssistant')) }),
+    );
     if (!confirmed) return;
     const name = selected.name;
     const errorGeneration = beginResourceError('mutation');
@@ -1658,9 +1662,15 @@ const OrganizationAgentOnboarding: React.FC<OrganizationAgentOnboardingProps> = 
               return (
                 <div key={agent.id} className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-3 py-2.5">
                   <div className="min-w-0">
-                    <div className="truncate text-[12px] font-semibold text-foreground">{agent.name}</div>
+                    <div className="truncate text-[12px] font-semibold text-foreground">
+                      {agentDisplayLabel(agent, t('common.removedAssistant'))}
+                    </div>
                     <div className="truncate font-mono text-[10px] text-muted">
-                      {getBackendUiMeta(agent.backend).label} · {system ? t('agents.onboarding.system') : t('agents.onboarding.custom')}
+                      {backendDisplayLabel(
+                        agent.backend,
+                        agent.backend_display_name ?? (isConfiguredAssistantId(agent.backend) && agent.name === agent.backend ? agent.display_name : null),
+                        t('common.removedAssistant'),
+                      )} · {system ? t('agents.onboarding.system') : t('agents.onboarding.custom')}
                     </div>
                   </div>
                   <Badge variant={statusVariant} className="max-w-[45vw]">
@@ -1714,9 +1724,10 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
   const isBot = liveBotAgents ? liveBotAgents.has(agent.name) : Boolean(agent.bot);
   const bot = isBot ? bots.botForAgent(agent.name) : undefined;
   const [removingBot, setRemovingBot] = useState(false);
-  // While an Agent is a Bot it stays enabled and keeps its name and row; the
-  // server refuses those writes, so they are not offered.
-  const nameLocked = locked || isBot;
+  // While an Agent is a Bot it stays enabled and keeps its name and row; a
+  // configured assistant's routing name is its stable internal id, so inline
+  // rename is not offered here either.
+  const nameLocked = locked || isBot || agent.source === 'configured';
   // The built-in Agent of the built-in backend is part of the platform: it stays enabled.
   const alwaysEnabled = agent.source === 'builtin' && isBuiltinAgent(agent) && getBackendUiMeta(agent.backend).builtin;
   // Only what applies is drawn (ui/design: agents/bots-redesign/agent): no switch
@@ -2102,7 +2113,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
     setSettingDefault(true);
     try {
       await onSetDefault();
-      showToast(t('agents.detail.defaultSet', { name: agent.name }), 'success');
+      showToast(t('agents.detail.defaultSet', { name: agentDisplayLabel(agent, t('common.removedAssistant')) }), 'success');
     } catch (err) {
       showToast(errorMessage(err) ?? String(err), 'error');
     } finally {
@@ -2187,10 +2198,13 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
             <div className="flex min-w-0 flex-1 flex-col gap-0.5 pt-0.5">
               <div className="flex min-w-0 items-center gap-1.5">
                 {nameLocked ? (
-                  <span className="truncate text-lg font-bold text-foreground">{agent.name}</span>
+                  <span className="truncate text-lg font-bold text-foreground">
+                    {agentDisplayLabel(agent, t('common.removedAssistant'))}
+                  </span>
                 ) : (
                   <>
-                    <input
+                    <Input
+                      variant="bare"
                       value={name}
                       size={Math.max(name.length, 1)}
                       aria-label={t('agents.detail.name')}
@@ -2204,7 +2218,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
                         if (e.key === 'Escape') cancelFieldEdit('name', serverSnapshotRef.current.name);
                       }}
                       disabled={renaming}
-                      className="field-sizing-content min-w-0 max-w-full rounded-md bg-transparent text-lg font-bold text-foreground outline-none transition hover:bg-wash focus:bg-surface-2 focus-visible:ring-2 focus-visible:ring-ring"
+                      className="field-sizing-content min-w-0 max-w-full rounded-md text-lg font-bold transition hover:bg-wash focus:bg-surface-2 focus-visible:ring-2 focus-visible:ring-ring"
                     />
                     <Pencil className="size-3 shrink-0 text-muted" aria-hidden="true" />
                   </>
@@ -2215,7 +2229,13 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
                   </Badge>
                 )}
               </div>
-              <span className="text-xs text-muted">{getBackendUiMeta(agent.backend).label}</span>
+              <span className="text-xs text-muted">
+                {backendDisplayLabel(
+                  agent.backend,
+                  agent.backend_display_name ?? (isConfiguredAssistantId(agent.backend) && agent.name === agent.backend ? agent.display_name : null),
+                  t('common.removedAssistant'),
+                )}
+              </span>
             </div>
             {canToggle && (
               <span className="flex shrink-0 items-center gap-2 pt-1.5 text-xs text-muted">

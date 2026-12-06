@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 from runpy import run_path
@@ -18,6 +19,7 @@ TARGETS = {
 }
 REPOSITORY = 'avibe-bot/avibe'
 ROOT = Path(__file__).resolve().parents[1]
+verify_minisign = run_path(str(Path(__file__).with_name('desktop_sums_verify.py')))['verify_minisign']
 
 
 def names(version: str, target: str) -> set[str]:
@@ -25,11 +27,18 @@ def names(version: str, target: str) -> set[str]:
     return {f'Avibe_{version}_{target}{TARGETS[target][1]}', manifest, manifest + '.sig'}
 
 
+def checksum_entries(version: str, target: str) -> set[str]:
+    # Windows uses the same .exe for manual installation and updating.
+    return set(release['asset_names'](version, target)[:4]) | names(version, target)
+
+
 def configuration(enabled: bool, public_key: str, private_key: str) -> None:
     if enabled and (not public_key.strip() or not private_key.strip()):
         raise ValueError('Enabled updater requires DESKTOP_UPDATER_PUBLIC_KEY and TAURI_SIGNING_PRIVATE_KEY')
     if '\n' in public_key or '\r' in public_key:
         raise ValueError('Updater public key must be the single-line Tauri base64 public key')
+    if enabled:
+        release['require_pinned_key'](public_key, release['PINNED_KEY'])
 
 
 def configure(config: Path, env_file: Path, enabled: bool) -> None:
@@ -52,6 +61,19 @@ def verify(directory: Path, tag: str, source_sha: str, public_key: Path, targets
         ], check=True)
 
 
+def verify_sums(directory: Path, version: str, target: str, public: str) -> None:
+    path = directory / release['asset_names'](version, target)[4]
+    data = path.read_bytes()
+    sig = Path(str(path) + '.sig')
+    if sig.is_symlink() or not sig.is_file():
+        raise ValueError(f'Missing/non-regular checksum signature: {sig.name}')
+    comment = verify_minisign(data, sig.read_text(encoding='ascii'), public)
+    if not re.fullmatch(r'timestamp:[0-9]+\tfile:' + re.escape(path.name), comment):
+        raise ValueError('Checksum signature has the wrong trusted filename/comment')
+    if data != release['checksum_text'](directory, checksum_entries(version, target)).encode('ascii'):
+        raise ValueError('Signed Desktop checksums differ from the final target files')
+
+
 def produce(directory: Path, tag: str, source_sha: str, target: str, app: Path | None) -> None:
     if target not in release['release_targets'](tag):
         raise ValueError('Desktop target is not published for this release channel')
@@ -64,6 +86,7 @@ def produce(directory: Path, tag: str, source_sha: str, target: str, app: Path |
     provenance = json.loads((directory / f'Avibe_{version}_{target}.SOURCE.json').read_text(encoding='utf-8'))
     if any(provenance.get(k) != v for k, v in {'tag': tag, 'source_sha': source_sha, 'target': target, 'version': version}.items()):
         raise ValueError('Updater source provenance mismatch')
+    sums = release['verify_checksums'](directory, release['asset_names'](version, target))
     artifact = directory / f'Avibe_{version}_{target}{TARGETS[target][1]}'
     if target.endswith('apple-darwin'):
         if app is None or not app.is_dir() or app.name != 'Avibe.app':
@@ -80,6 +103,7 @@ def produce(directory: Path, tag: str, source_sha: str, target: str, app: Path |
         return Path(str(path) + '.sig').read_text(encoding='utf-8').strip()
 
     signature = sign(artifact)
+    Path(str(artifact) + '.sig').unlink()  # Payload signature lives inside the manifest.
     manifest = directory / f'desktop-update-{target}.json'
     manifest.write_text(json.dumps({
         'schema_version': 1, 'repository': REPOSITORY, 'tag': tag, 'source_sha': source_sha,
@@ -90,13 +114,12 @@ def produce(directory: Path, tag: str, source_sha: str, target: str, app: Path |
         }},
     }, indent=2, sort_keys=True) + '\n', encoding='utf-8')
     sign(manifest)
-    key_file = directory / 'updater-public-key.txt'
-    try:
-        key_file.write_text(public, encoding='utf-8')
-        verify(directory, tag, source_sha, key_file, [target])
-    finally:
-        key_file.unlink(missing_ok=True)
-        Path(str(artifact) + '.sig').unlink(missing_ok=True)
+    verify(directory, tag, source_sha, release['PINNED_KEY'], [target])
+    # Seal only after the updater payload, manifest and detached manifest signature
+    # are final. Use LF on every runner, and never list the sums or their signature.
+    sums.write_bytes(release['checksum_text'](directory, checksum_entries(version, target)).encode('ascii'))
+    sign(sums)
+    verify_sums(directory, version, target, public)
 
 
 def stage(directory: Path, tag: str, source_sha: str, repo: str, enabled: bool) -> None:
@@ -129,6 +152,7 @@ def stage(directory: Path, tag: str, source_sha: str, repo: str, enabled: bool) 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
+    sub.add_parser('check-key', help='compare the repository variable to the committed public key')
     config = sub.add_parser('configure')
     config.add_argument('--config', type=Path, required=True)
     config.add_argument('--env-file', type=Path, required=True)
@@ -145,7 +169,11 @@ def main():
             command.add_argument('--repo', required=True)
             command.add_argument('--enabled', action='store_true')
     args = vars(parser.parse_args())
-    globals()[args.pop('command')](**args)
+    command = args.pop('command')
+    if command == 'check-key':
+        release['require_pinned_key'](os.environ.get('AVIBE_DESKTOP_UPDATER_PUBLIC_KEY', ''), release['PINNED_KEY'])
+    else:
+        globals()[command](**args)
 
 
 if __name__ == '__main__':

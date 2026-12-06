@@ -971,7 +971,8 @@ fn recreated_windows_transfer_monitor_ownership_before_bootstrapping() {
 fn every_navigation_stays_on_the_shell_or_the_proved_runtime_listener() {
     let source = shipping_source("src/lib.rs");
     for required in [
-        ".on_navigation(|webview, url|",
+        ".on_navigation(shell_navigation)",
+        "fn shell_navigation(webview: &Webview, url: &Url) -> bool",
         "fn navigation_is_allowed",
         "origin.matches_url_origin(url)",
         "active_origin",
@@ -1368,12 +1369,23 @@ fn remote_auxiliary_menu_uses_plain_copy_and_preserves_availability_controls() {
             && source.contains("MenuItem::with_id(app, \"instance-auxiliary-limitation\", label, false, None::<&str>)"),
         "the native limitation item must consume the shared localized copy without becoming an action"
     );
-    for (locale, expected) in [
-        ("en", "While connected to another computer, Desktop Mini and system notifications are off. Switch back to this Mac to use them."),
-        ("zh", "连接到其他电脑时，桌面迷你窗和系统通知暂时关闭。切回本机即可使用。"),
-    ] {
+    let locked = read_json(crate_dir().join("../../tests/fixtures/desktop_i18n_locked_copy.json"));
+    let locked_expected = |id: &str| -> String {
+        locked["entries"]
+            .as_array()
+            .expect("locked copy entries")
+            .iter()
+            .find(|entry| entry["id"].as_str() == Some(id))
+            .and_then(|entry| entry["expected"].as_str())
+            .unwrap_or_else(|| panic!("missing locked copy entry {id:?}"))
+            .to_owned()
+    };
+    for locale in ["en", "zh"] {
+        let expected = locked_expected(&format!("desktopClient.auxiliaryIncomplete.{locale}"));
         let catalog = read_json(crate_dir().join(format!("../../ui/src/i18n/{locale}.json")));
-        let note = catalog["desktopClient"]["auxiliaryIncomplete"].as_str().expect("remote limitation copy");
+        let note = catalog["desktopClient"]["auxiliaryIncomplete"]
+            .as_str()
+            .expect("remote limitation copy");
         assert_eq!(note, expected);
         assert!(!note.contains("Phase 1") && !note.contains("第一阶段"));
     }

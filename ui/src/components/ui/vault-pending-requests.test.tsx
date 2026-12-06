@@ -9,6 +9,12 @@ import { afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
 
 import type { VaultRequest } from '@/context/ApiContext';
+import {
+  readVaultPendingRequestsFold,
+  VAULT_PENDING_REQUESTS_FOLD_STORAGE_KEYS,
+  writeVaultPendingRequestsFold,
+  type VaultPendingRequestsSurface,
+} from '@/lib/vaultPendingRequests';
 
 import { LazyVaultApprovalDialog } from './vault-approval-dialog-lazy';
 import { VaultPendingRequests } from './vault-pending-requests';
@@ -32,28 +38,208 @@ vi.mock('./vault-secret-dialog', () => ({
 beforeAll(async () => {
   await Promise.all([LazyVaultApprovalDialog.preload(), LazyVaultSecretDialog.preload()]);
 });
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  window.localStorage.clear();
+});
 
 const request = (id: string, type: string) =>
   ({ id, request_type: type, secret_name: id.toUpperCase(), card: { request_type: type }, session: null }) as unknown as VaultRequest;
+
+const section = (surface: VaultPendingRequestsSurface, requests: VaultRequest[]) => (
+  <MemoryRouter><VaultPendingRequests surface={surface} requests={requests} onSettled={vi.fn()} /></MemoryRouter>
+);
+
+it('defaults to folded in Inbox and unfolded on Vaults when nothing is stored', () => {
+  const pending = [request('vrq_a', 'access'), request('vrq_b', 'sign')];
+
+  const inbox = render(section('inbox', pending));
+  const inboxToggle = screen.getByRole('button', { name: 'vaults.requests.expand' });
+  expect(inboxToggle.getAttribute('aria-expanded')).toBe('false');
+  expect(inboxToggle.textContent).toContain('2');
+  expect(screen.queryByText('VRQ_A')).toBeNull();
+  inbox.unmount();
+
+  render(section('vaults', pending));
+  const vaultsToggle = screen.getByRole('button', { name: 'vaults.requests.collapse' });
+  expect(vaultsToggle.getAttribute('aria-expanded')).toBe('true');
+  expect(vaultsToggle.textContent).toContain('2');
+  expect(screen.getByText('VRQ_A')).toBeTruthy();
+  expect(screen.getByText('VRQ_B')).toBeTruthy();
+});
+
+it.each(['inbox', 'vaults'] as const)('%s stays folded across reload for the same requests and unfolds on a new request (live and after reload)', (surface) => {
+  const first = request('vrq_1', 'access');
+  const second = request('vrq_2', 'sign');
+  const third = request('vrq_3', 'access');
+  const fourth = request('vrq_4', 'delete');
+  const fifth = request('vrq_5', 'provision');
+
+  const view = render(section(surface, [first, second]));
+  // Ensure we fold explicitly on both surfaces so seenIds = [vrq_1, vrq_2] is recorded.
+  if (surface === 'inbox') {
+    fireEvent.click(screen.getByRole('button', { name: 'vaults.requests.expand' }));
+  }
+  const collapseBtn = screen.getByRole('button', { name: 'vaults.requests.collapse' });
+  fireEvent.click(collapseBtn);
+  expect(collapseBtn.getAttribute('aria-expanded')).toBe('false');
+  expect(screen.queryByText('VRQ_1')).toBeNull();
+
+  // Reload with the same requests (or a subset): stays folded.
+  view.unmount();
+  const sameReload = render(section(surface, [first, second]));
+  expect(screen.getByRole('button', { name: 'vaults.requests.expand' }).getAttribute('aria-expanded')).toBe('false');
+  expect(screen.queryByText('VRQ_1')).toBeNull();
+  sameReload.rerender(section(surface, [first]));
+  expect(screen.getByRole('button', { name: 'vaults.requests.expand' }).getAttribute('aria-expanded')).toBe('false');
+
+  // New request arrives live: automatically unfolds and updates count.
+  sameReload.rerender(section(surface, [first, second, third]));
+  const liveUnfolded = screen.getByRole('button', { name: 'vaults.requests.collapse' });
+  expect(liveUnfolded.getAttribute('aria-expanded')).toBe('true');
+  expect(liveUnfolded.textContent).toContain('3');
+  const listId = liveUnfolded.getAttribute('aria-controls');
+  expect(listId).toBeTruthy();
+  expect(document.getElementById(listId!)?.textContent).toContain('VRQ_3');
+
+  // Folding again holds for [vrq_1, vrq_2, vrq_3] until the next unseen request arrives.
+  fireEvent.click(liveUnfolded);
+  expect(liveUnfolded.getAttribute('aria-expanded')).toBe('false');
+  expect(screen.queryByText('VRQ_3')).toBeNull();
+  sameReload.unmount();
+
+  const stillFolded = render(section(surface, [first, second, third]));
+  expect(screen.getByRole('button', { name: 'vaults.requests.expand' }).getAttribute('aria-expanded')).toBe('false');
+  stillFolded.unmount();
+
+  // New request arrives while the page was closed (after reload): mounts unfolded.
+  const arrivedWhileClosed = render(section(surface, [first, second, third, fourth]));
+  const reloadUnfolded = screen.getByRole('button', { name: 'vaults.requests.collapse' });
+  expect(reloadUnfolded.getAttribute('aria-expanded')).toBe('true');
+  expect(screen.getByText('VRQ_4')).toBeTruthy();
+
+  // Fold again, then verify a fifth request unfolds it again.
+  fireEvent.click(reloadUnfolded);
+  expect(reloadUnfolded.getAttribute('aria-expanded')).toBe('false');
+  arrivedWhileClosed.rerender(section(surface, [first, second, third, fourth, fifth]));
+  expect(screen.getByRole('button', { name: 'vaults.requests.collapse' }).getAttribute('aria-expanded')).toBe('true');
+  expect(screen.getByText('VRQ_5')).toBeTruthy();
+});
+
+it('auto-unfolds Inbox on a live new request even on first visit with nothing stored, and stays open after that request leaves', () => {
+  const first = request('vrq_init', 'access');
+  const second = request('vrq_arrived', 'sign');
+
+  const view = render(section('inbox', [first]));
+  expect(screen.getByRole('button', { name: 'vaults.requests.expand' }).getAttribute('aria-expanded')).toBe('false');
+  expect(screen.queryByText('VRQ_INIT')).toBeNull();
+
+  view.rerender(section('inbox', [first, second]));
+  expect(screen.getByRole('button', { name: 'vaults.requests.collapse' }).getAttribute('aria-expanded')).toBe('true');
+  expect(screen.getByText('VRQ_ARRIVED')).toBeTruthy();
+
+  // Approving/expiring the triggering request does not snap the remaining row shut (live or after reload).
+  view.rerender(section('inbox', [first]));
+  expect(screen.getByRole('button', { name: 'vaults.requests.collapse' }).getAttribute('aria-expanded')).toBe('true');
+  expect(screen.getByText('VRQ_INIT')).toBeTruthy();
+
+  view.unmount();
+  render(section('inbox', [first]));
+  expect(screen.getByRole('button', { name: 'vaults.requests.collapse' }).getAttribute('aria-expanded')).toBe('true');
+  expect(screen.getByText('VRQ_INIT')).toBeTruthy();
+});
+
+it('retains the open state after a new request unfolds a previously folded section and then leaves', () => {
+  const first = request('vrq_a', 'access');
+  const second = request('vrq_b', 'sign');
+  const third = request('vrq_c', 'access');
+
+  // Fold on [A, B], let C arrive (auto-unfolds), then drop C so only [A, B] remain.
+  const view = render(section('vaults', [first, second]));
+  fireEvent.click(screen.getByRole('button', { name: 'vaults.requests.collapse' }));
+  expect(screen.getByRole('button', { name: 'vaults.requests.expand' }).getAttribute('aria-expanded')).toBe('false');
+
+  view.rerender(section('vaults', [first, second, third]));
+  expect(screen.getByRole('button', { name: 'vaults.requests.collapse' }).getAttribute('aria-expanded')).toBe('true');
+
+  view.rerender(section('vaults', [first, second]));
+  expect(screen.getByRole('button', { name: 'vaults.requests.collapse' }).getAttribute('aria-expanded')).toBe('true');
+  expect(screen.getByText('VRQ_A')).toBeTruthy();
+
+  view.unmount();
+  render(section('vaults', [first, second]));
+  expect(screen.getByRole('button', { name: 'vaults.requests.collapse' }).getAttribute('aria-expanded')).toBe('true');
+  expect(screen.getByText('VRQ_A')).toBeTruthy();
+});
+
+it('keeps the Inbox first-visit baseline across an empty-list gap so a later arrival unfolds', () => {
+  const initial = request('vrq_initial', 'access');
+  const later = request('vrq_later', 'sign');
+
+  const { rerender } = render(section('inbox', [initial]));
+  expect(screen.getByRole('button', { name: 'vaults.requests.expand' }).getAttribute('aria-expanded')).toBe('false');
+
+  rerender(section('inbox', []));
+  expect(screen.queryByRole('button')).toBeNull();
+
+  rerender(section('inbox', [later]));
+  expect(screen.getByRole('button', { name: 'vaults.requests.collapse' }).getAttribute('aria-expanded')).toBe('true');
+  expect(screen.getByText('VRQ_LATER')).toBeTruthy();
+});
+
+it('keeps Inbox and Vaults fold state independent', () => {
+  const pending = [request('vrq_shared', 'access')];
+
+  // Unfold Inbox by hand: Vaults stays on its own key.
+  const inbox = render(section('inbox', pending));
+  fireEvent.click(screen.getByRole('button', { name: 'vaults.requests.expand' }));
+  expect(screen.getByRole('button', { name: 'vaults.requests.collapse' }).getAttribute('aria-expanded')).toBe('true');
+  inbox.unmount();
+
+  // Fold Vaults by hand: Inbox must remain unfolded when mounted again.
+  const vaults = render(section('vaults', pending));
+  fireEvent.click(screen.getByRole('button', { name: 'vaults.requests.collapse' }));
+  expect(screen.getByRole('button', { name: 'vaults.requests.expand' }).getAttribute('aria-expanded')).toBe('false');
+  vaults.unmount();
+
+  const inboxAgain = render(section('inbox', pending));
+  expect(screen.getByRole('button', { name: 'vaults.requests.collapse' }).getAttribute('aria-expanded')).toBe('true');
+  expect(screen.getByText('VRQ_SHARED')).toBeTruthy();
+  inboxAgain.unmount();
+
+  render(section('vaults', pending));
+  expect(screen.getByRole('button', { name: 'vaults.requests.expand' }).getAttribute('aria-expanded')).toBe('false');
+  expect(screen.queryByText('VRQ_SHARED')).toBeNull();
+});
+
+it('degrades to each surface default when storage is corrupt or throws', () => {
+  window.localStorage.setItem(VAULT_PENDING_REQUESTS_FOLD_STORAGE_KEYS.inbox, 'not-json');
+  window.localStorage.setItem(VAULT_PENDING_REQUESTS_FOLD_STORAGE_KEYS.vaults, JSON.stringify({ state: 'folded', seenIds: 'bad' }));
+  expect(readVaultPendingRequestsFold('inbox')).toBeNull();
+  expect(readVaultPendingRequestsFold('vaults')).toBeNull();
+
+  const broken = {
+    getItem: () => { throw new Error('blocked'); },
+    setItem: () => { throw new Error('blocked'); },
+  };
+  expect(readVaultPendingRequestsFold('inbox', broken)).toBeNull();
+  expect(() => writeVaultPendingRequestsFold('vaults', { state: 'folded', seenIds: ['vrq_1'] }, broken)).not.toThrow();
+});
 
 it.each([
   ['an approval', request('vrq_use', 'access'), 'vaults.requests.review', 'approve:vrq_use'],
   ['a value to provide', request('vrq_new', 'provision'), 'vaults.request.provide', 'provide:vrq_new'],
 ])('keeps %s open after its request leaves the list', (_label, pending, button, dialog) => {
-  const view = (requests: VaultRequest[]) => (
-    <MemoryRouter><VaultPendingRequests requests={requests} onSettled={vi.fn()} /></MemoryRouter>
-  );
-  const { rerender } = render(view([pending]));
+  const { rerender } = render(section('vaults', [pending]));
   fireEvent.click(screen.getByRole('button', { name: button }));
   expect(screen.getByRole('dialog').textContent).toBe(dialog);
 
-  rerender(view([]));
+  rerender(section('vaults', []));
   expect(screen.getByRole('dialog').textContent).toBe(dialog);
 });
 
 it('draws nothing while nothing is listed, open or to open', () => {
-  const { container } = render(<MemoryRouter><VaultPendingRequests requests={[]} onSettled={vi.fn()} /></MemoryRouter>);
+  const { container } = render(section('inbox', []));
   expect(container.innerHTML).toBe('');
 });
 
@@ -70,7 +256,7 @@ it.each([
   ['the generic line when the name is withheld, still Protected', summary(null, 'protected'), 'vaults.requests.detailsOnReview', true],
   ['its key without a chip on a standard key', summary('STD_KEY', null), 'STD_KEY', false],
 ])('a summary row shows %s', (_label, pending, name, isProtected) => {
-  render(<MemoryRouter><VaultPendingRequests requests={[pending]} onSettled={vi.fn()} /></MemoryRouter>);
+  render(section('vaults', [pending]));
   expect(screen.getByText(name)).toBeTruthy();
   expect(screen.getByText('vaults.requests.sign')).toBeTruthy();
   expect(Boolean(screen.queryByText('vaults.protected'))).toBe(isProtected);
@@ -88,6 +274,7 @@ it('keeps a focused hand-off unconsumed if loading its lazy dialog fails', async
   render(
     <MemoryRouter>
       <VaultPendingRequests
+        surface="vaults"
         requests={[]}
         focusRequestId="vrq_handoff"
         onFocusRequestOpened={onFocusRequestOpened}

@@ -49,8 +49,8 @@ Require **both**:
    preserving prior-attempt failure history; historical schema-v1 `#4817` proofs
    remain strictly checked under exact-attempt v1 rules), and
    independently recomputing `rc_set_sha256` from GitHub's
-   `ios/ci/rc-candidate-set.tsv` at exact `source_sha` (284 exact IDs under
-   Slice A, plus any dormant methods restored when
+   `ios/ci/rc-candidate-set.tsv` at exact `source_sha` (314 exact IDs, including
+   the 18 `shipsV1` dormant methods now in the set, plus any dormant methods restored when
    `DeviceChannelRelease.shipsV1` or `TurnActivityCoordinator.shipsLockScreenProgress`
    turns on, all ending `Passed` with zero skips, duplicates, or missing
    methods). On RC tags (`gh-vX.Y.ZrcN`) and TestFlight builds, any candidate
@@ -106,6 +106,57 @@ Stage 1 still accepts the PR gate, so it always needs the full check):
 GH_TOKEN="$(gh auth token)" python3 scripts/ci_release_backstop.py \
   --repository avibe-bot/avibe --source-sha <sha>
 ```
+
+### Independent full master channel for a selected RC candidate
+
+Ordinary `master` pushes, pull requests, merge groups, and manual `lint.yml`
+dispatches without `rc_candidate_sha` continue to use their existing
+concurrency groups (so routine merges still batch pending full `master` runs).
+
+When the release lead selects the current `master` tip `<40-hex-sha>` as an RC
+candidate, use the idempotent entry point instead of dispatching `lint.yml` by
+hand:
+
+```bash
+GH_TOKEN="$(gh auth token)" python3 scripts/ci_rc_candidate_full.py \
+  --repository avibe-bot/avibe --sha <40-hex-sha> --wait \
+  --json-out _tmp/rc-candidate-<sha>.json
+```
+
+Only the trusted release controller pinned in CODEOWNERS-protected
+`.github/rc-candidate-controllers.json` may enter the independent per-SHA
+channel (`lint-rc-candidate-<sha>`), and only for the current `master` tip
+(one candidate SHA at a time). Both the entry point and `lint.yml` bind
+`rc_candidate_sha` to GitHub's server-side `refs/heads/master` ref,
+`run.head_sha`, and the real git checkout, rejecting head movement or
+unauthorized callers before any heavy job runs.
+
+Before dispatching, `scripts/ci_rc_candidate_full.py` performs a read-only
+check at that exact SHA:
+
+- An existing verified green full backstop is reused (reporting confirmation
+  latency separately from historical execution).
+- An existing natural full run that has actually started (determined from
+  exact-attempt jobs, never from `run.status` or `run_started_at` alone because
+  concurrency-queued runs can report `in_progress` with zero jobs) is followed
+  without dispatching a second run.
+- An already-dispatched same-SHA candidate run is followed without dispatching
+  a duplicate.
+- An actually failed run is refused rather than re-dispatched (note: GitHub's
+  pre-existing UI "Re-run failed jobs" on a red run can still produce a green
+  later attempt; consumers bind to the exact producing `run_attempt` and the
+  telemetry records any earlier non-green attempts).
+- If a zero-job pending natural `push` run wakes up after the pre-dispatch
+  query and starts while the candidate run is also running, **both runs are
+  allowed to finish without cancelling each other** (an accepted cost
+  trade-off—roughly one extra full pass, around 6–7 runner-hours based on
+  observed samples, not a fixed cap—so `lint.yml` needs no extra write
+  permissions, locks, or interference with natural `master` runs).
+
+Both `scripts/ci_release_backstop.py` and `scripts/testflight_source_gate.py`
+continue to verify the exact producing `run_id`, `run_attempt`, `head_sha`,
+workflow path, event, conclusion, unique `master-full-backstop`, and trusted
+4-shard `ios-gate.yml` RC proof at that exact SHA.
 
 **The one RC exception (Product's plain override).** It is an accepted risk,
 not evidence. When exactly one non-iOS `master-full-backstop` job never got a
@@ -213,7 +264,7 @@ Session reports it complete only after all of these hold:
   40 minutes later) publish from that tag; a failed Stage 2 is rerun or fixed
   at once, never left for later. Failure or cancellation before the announcement
   leaves the stable silent. After reading back the signed Desktop bytes and
-  checking the complete asset list (currently 33), Stage 2 removes only the
+  checking the complete asset list (36 with signed checksums), Stage 2 removes only the
   two leading silent marker lines unless the tag says `none`. With stable
   Desktop builds disabled the release stays silent. Recover by rerunning
   Stage 2, not by hand-editing the notes. After the flip do **not** rerun
@@ -267,6 +318,34 @@ manifest. Replaying a tag that predates this contract still runs its original
 builder with its original pin. Stage 2 attaches the verified signed desktop set to the same release.
 The updater and mirror each treat a partial desktop set as unavailable until
 Stage 2 completes.
+
+**Desktop assets per target.** `P` is `Avibe_<desktop-version>_<target>`.
+
+| Release asset | What it covers |
+| --- | --- |
+| `P.dmg` (macOS) or `P.exe` (Windows) | Manual installer |
+| `P.runtime-manifest.json`, `P.SOURCE.json`, `P.SIGNATURE` | Runtime metadata, source identity (`tag`, `version`, `target`, `source_sha`), and OS-signing **label**, respectively |
+| `P.SHA256SUMS` | Sorted SHA-256 entries for the installer and its three metadata files. When the updater is enabled, also covers the updater payload, `desktop-update-<target>.json`, and its `.json.sig`; the Windows EXE appears only once. |
+| `P.SHA256SUMS.sig` (updater enabled) | Tauri/minisign signature of the exact checksum file bytes; authenticates the filename as well |
+| `desktop-update-<target>.json` and `.json.sig` (updater enabled) | Existing signed updater manifest; identifies and authenticates `P.app.tar.gz` on macOS or `P.exe` on Windows |
+
+For updater-enabled builds Stage 2 checks the compiled-in repository variable
+against `desktop/updater/public-key.txt` and verifies the checksum signature
+with that pin. The signed listing is written after the updater files are final:
+seven distinct files on macOS, six on Windows. Neither the checksum file nor
+its detached signature is listed; those two are verified directly. Stage 2
+uploads missing files only, rejects changed existing bytes,
+then downloads and compares the complete set, including each `.SHA256SUMS.sig`.
+Do not regenerate signatures to repair a partial upload: retry with the same
+verified artifacts. The signed comment is `timestamp:<seconds><TAB>file:P.SHA256SUMS`.
+The installer is bound to the release through the signed digest of `P.SOURCE.json`.
+
+An updater-disabled RC still publishes its manual Desktop set to GitHub, with
+**no** `.SHA256SUMS.sig` and no updater signing secret in the producer. An absent
+signature is expected *only* for that build mode, never as a fallback when one
+target of a signed release is incomplete. Such unsigned sets are GitHub-only
+under signed mirror admission: not eligible for the bucket, index or `latest/`.
+Historical releases are not re-signed.
 
 The two release workflows may reuse a canonical Show Runtime bundle set from a
 previous successful release run when every identity field matches: trusted

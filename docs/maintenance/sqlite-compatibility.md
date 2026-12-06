@@ -417,7 +417,9 @@ module annotation/default that could run code is also not proof. Extend this all
 only with actual operation and old-writer tests, not a label exemption.
 
 The existing release guard still checks all shipped graphs and populated
-upgrades. In addition, new revisions must carry a literal classification; an
+upgrades. A successor to `20261201_0107` must upgrade ordinary data even on a
+home where neither sealed schedule table exists; only the device boundary repairs them.
+In addition, new revisions must carry a literal classification; an
 unproved additive label fails CI. Breaking revisions must declare a positive
 literal `COMPATIBILITY_EPOCH` greater than both their ancestors' epochs and the
 released graph's highest epoch, including semantic changes without DDL. The

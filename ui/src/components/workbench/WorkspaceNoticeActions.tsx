@@ -7,7 +7,7 @@ import type { WorkbenchMessage } from '../../context/ApiContext';
 import { useToast } from '../../context/ToastContext';
 import { isRetriedFailureNotice } from '../../lib/chatMessageTypes';
 import { requestFailureRetry, retryAdmitted } from '../../lib/failureRetryRequest';
-import { selectApiErrorFields } from '../../context/apiErrorParse';
+import { parseServerLocalizedRejection, selectApiErrorFields } from '../../context/apiErrorParse';
 import { Button } from '../ui/button';
 import { FailureRetry } from './FailureRetry';
 import { chatHref } from './useCardOpen';
@@ -28,8 +28,13 @@ export function WorkspaceNoticeActions({ message, source }: { message: Workbench
     try {
       const { response, body } = await requestFailureRetry(source.session_id, noticeId);
       if (response.ok) return retryAdmitted(body);
-      const parsed = body ? selectApiErrorFields(body, t('chat.retryFailed')) : null;
-      showToast(parsed?.code ? t(`errors.${parsed.code}`, { defaultValue: parsed.fallback }) : parsed?.fallback ?? t('chat.retryFailed'), 'warning');
+      const localized = parseServerLocalizedRejection(body);
+      if (localized) {
+        showToast(localized.message, 'warning');
+      } else {
+        const parsed = body ? selectApiErrorFields(body, t('chat.retryFailed')) : null;
+        showToast(parsed?.code ? t(`errors.${parsed.code}`, { defaultValue: parsed.fallback }) : parsed?.fallback ?? t('chat.retryFailed'), 'warning');
+      }
     } catch {
       showToast(t('chat.retryFailed'), 'warning');
     }

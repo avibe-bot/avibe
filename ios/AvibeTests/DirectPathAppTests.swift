@@ -3800,6 +3800,364 @@ final class DirectPathAppTests: XCTestCase {
         XCTAssertEqual(app.runtimeOpenAttempt?.phase, .connecting)
     }
 
+    // MARK: The line at the switch to awaiting the user
+
+    /// The switch logs one line of closed fields. The store holds the
+    /// sign-in cookies under poisoned values, and a cookie of the same names
+    /// on another domain, and neither a value, a domain nor a URL reaches
+    /// what is emitted. The phase after the switch is the same as without it.
+    @MainActor
+    func testTheSwitchToAwaitingTheUserLogsOneLineOfClosedFieldsAndNoValues() async throws {
+        let reporting = RecordingAwaitingUserReporting()
+        let app = try await makeApp(directTransport: nil, runtimeOpenTiming: RuntimeOpenManualTiming())
+        app.awaitingUserReporting = reporting
+        let host = try XCTUnwrap(app.mobileSessionCoordinator.controlPlaneURL.host)
+        let secret = "SECRET-" + String(repeating: "s3cr3t", count: 200)
+        let tokenURL = "https://instance-one.example/cb?access_token=TOKEN-IN-A-URL"
+        reporting.cookies = [
+            try cookie("avibe_session", secret, domain: host),
+            try cookie("avibe_session", secret + "-elsewhere", domain: "other.example"),
+            try cookie("sb-x-auth-token", secret + "-other", domain: "other.example"),
+            try cookie("sb-x-auth-token.0", secret + "-auth", domain: ".auth.avibe.bot"),
+            try cookie("unrelated", tokenURL, domain: host),
+        ]
+        let runtime = try await select("instance-1", in: app)
+        let attemptID = try XCTUnwrap(app.runtimeOpenAttempt?.id)
+
+        app.handleRuntimeNavigation(
+            RuntimeNavigationEvent(stage: .finished, destination: .authentication),
+            attemptID: attemptID,
+            runtime: runtime
+        )
+        // The switch itself does not wait for the cookie read.
+        XCTAssertEqual(app.runtimeOpenAttempt?.phase, .awaitingUser)
+        try await eventually { reporting.lines.count == 1 }
+
+        XCTAssertEqual(
+            reporting.lines.map(\.text),
+            [
+                "Runtime open: awaiting the user: store_current=true b_has_avibe_session=true "
+                    + "b_has_sb_auth=true route_writes_during_open=0 late_route=false"
+            ]
+        )
+        for line in reporting.lines {
+            for poison in [secret, "s3cr3t", "TOKEN-IN-A-URL", "other.example", "instance-one", "https://"] {
+                XCTAssertFalse(line.text.contains(poison), poison)
+            }
+        }
+        // A second finish at the same page is no new switch.
+        app.handleRuntimeNavigation(
+            RuntimeNavigationEvent(stage: .finished, destination: .authentication),
+            attemptID: attemptID,
+            runtime: runtime
+        )
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(reporting.lines.count, 1)
+        XCTAssertEqual(app.runtimeOpenAttempt?.phase, .awaitingUser)
+        XCTAssertNil(app.runtimeOpenAttempt?.deadline)
+    }
+
+    /// Cookies of the same names on other domains are not the sign-in
+    /// cookies: both booleans stay false.
+    @MainActor
+    func testTheAwaitingUserLineIsFalseForCookiesOnOtherDomains() async throws {
+        let reporting = RecordingAwaitingUserReporting()
+        let app = try await makeApp(directTransport: nil, runtimeOpenTiming: RuntimeOpenManualTiming())
+        app.awaitingUserReporting = reporting
+        reporting.cookies = [
+            try cookie("avibe_session", "VALUE-ONE", domain: "other.example"),
+            try cookie("sb-x-auth-token", "VALUE-TWO", domain: "other.example"),
+            try cookie("sb-x-other", "VALUE-THREE", domain: app.mobileSessionCoordinator.controlPlaneURL.host ?? ""),
+        ]
+        let runtime = try await select("instance-1", in: app)
+        app.handleRuntimeNavigation(
+            RuntimeNavigationEvent(stage: .finished, destination: .authentication),
+            attemptID: try XCTUnwrap(app.runtimeOpenAttempt?.id),
+            runtime: runtime
+        )
+        try await eventually { reporting.lines.count == 1 }
+        XCTAssertEqual(
+            reporting.lines.first?.text,
+            "Runtime open: awaiting the user: store_current=true b_has_avibe_session=false "
+                + "b_has_sb_auth=false route_writes_during_open=0 late_route=false"
+        )
+    }
+
+    /// An attempt that is no longer current when the cookie read returns
+    /// leaves no line.
+    @MainActor
+    func testTheAwaitingUserLineIsDroppedWhenTheAttemptHasMovedOn() async throws {
+        let reporting = RecordingAwaitingUserReporting()
+        reporting.holdsReads = true
+        let app = try await makeApp(directTransport: nil, runtimeOpenTiming: RuntimeOpenManualTiming())
+        app.awaitingUserReporting = reporting
+        let runtime = try await select("instance-1", in: app)
+        let attemptID = try XCTUnwrap(app.runtimeOpenAttempt?.id)
+
+        app.handleRuntimeNavigation(
+            RuntimeNavigationEvent(stage: .finished, destination: .authentication),
+            attemptID: attemptID,
+            runtime: runtime
+        )
+        XCTAssertEqual(app.runtimeOpenAttempt?.phase, .awaitingUser)
+        try await eventually { reporting.readsStarted == 1 }
+        // The person signed in: the open moves on before the read returns.
+        app.handleRuntimeNavigation(
+            RuntimeNavigationEvent(stage: .started, destination: .instance),
+            attemptID: attemptID,
+            runtime: runtime
+        )
+        XCTAssertEqual(app.runtimeOpenAttempt?.phase, .connecting)
+        reporting.releaseReads()
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(reporting.lines, [])
+        XCTAssertEqual(app.runtimeOpenAttempt?.phase, .connecting)
+    }
+
+    /// The store is taken only for the read: an attempt that has moved on
+    /// before the read starts never touches it.
+    @MainActor
+    func testTheAwaitingUserLineDoesNotReadTheStoreOfAnAttemptThatHasMovedOn() async throws {
+        let reporting = RecordingAwaitingUserReporting()
+        let app = try await makeApp(directTransport: nil, runtimeOpenTiming: RuntimeOpenManualTiming())
+        app.awaitingUserReporting = reporting
+        let runtime = try await select("instance-1", in: app)
+        let attemptID = try XCTUnwrap(app.runtimeOpenAttempt?.id)
+
+        // Both events in one turn: the read has not started when the open
+        // moves on.
+        app.handleRuntimeNavigation(
+            RuntimeNavigationEvent(stage: .finished, destination: .authentication),
+            attemptID: attemptID,
+            runtime: runtime
+        )
+        app.handleRuntimeNavigation(
+            RuntimeNavigationEvent(stage: .started, destination: .instance),
+            attemptID: attemptID,
+            runtime: runtime
+        )
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(reporting.readsStarted, 0)
+        XCTAssertEqual(reporting.lines, [])
+        XCTAssertEqual(app.runtimeOpenAttempt?.phase, .connecting)
+    }
+
+    // MARK: Every landing on the sign-in page waits for the person
+
+    /// The instance serves its shell without a session, so its page can load
+    /// (the open settles) before its script sends the view to sign-in: the
+    /// sign-in document commits or finishes after `.documentLoaded`, in every
+    /// order WebKit may report the way there. Each lands in `.awaitingUser`, with
+    /// the banner and Cancel and one line, and a second finish at the same
+    /// page is no second switch. The same way with the script's navigation
+    /// started before the shell finished (the open never settled) lands
+    /// the same.
+    @MainActor
+    func testASignInPageReachedInAnyOrderAfterTheOpenSettledWaitsForThePerson() async throws {
+        let loaded: [(RuntimeNavigationStage, NavigationDestination)] = [
+            (.started, .instance), (.committed, .instance), (.finished, .instance),
+        ]
+        let orders: [(String, [(RuntimeNavigationStage, NavigationDestination)])] = [
+            // The script goes to the instance's /auth/login, redirected on
+            // to avibe.bot.
+            ("via the instance's login path", loaded + [
+                (.started, .instance), (.committed, .authentication), (.finished, .authentication),
+            ]),
+            // The script goes to avibe.bot directly.
+            ("straight to avibe.bot", loaded + [
+                (.started, .authentication), (.committed, .authentication), (.finished, .authentication),
+            ]),
+            // Only the sign-in document's finish is seen after the shell's.
+            ("finish only", loaded + [(.finished, .authentication)]),
+            // A link tapped on the sign-in page before it finished takes
+            // its finish: a declined third-party sign-in, or a hand-off.
+            ("third-party link before the finish", loaded + [
+                (.started, .instance), (.committed, .authentication), (.finished, .thirdPartySignIn(.google)),
+            ]),
+            ("hand-off before the finish", loaded + [
+                (.started, .instance), (.committed, .authentication), (.handedOff, .external),
+            ]),
+            // The script's navigation started before the shell finished.
+            ("before the shell finished", [
+                (.started, .instance), (.committed, .instance),
+                (.started, .instance), (.committed, .authentication), (.finished, .authentication),
+            ]),
+        ]
+        for (name, events) in orders {
+            let reporting = RecordingAwaitingUserReporting()
+            let app = try await makeApp(directTransport: nil, runtimeOpenTiming: RuntimeOpenManualTiming())
+            app.awaitingUserReporting = reporting
+            let runtime = try await select("instance-1", in: app)
+            let attemptID = try XCTUnwrap(app.runtimeOpenAttempt?.id)
+            for (stage, destination) in events {
+                app.handleRuntimeNavigation(
+                    RuntimeNavigationEvent(stage: stage, destination: destination),
+                    attemptID: attemptID,
+                    runtime: runtime
+                )
+            }
+            XCTAssertEqual(app.runtimeOpenAttempt?.phase, .awaitingUser, name)
+            XCTAssertEqual(BrowserOverlay(attemptPhase: app.runtimeOpenAttempt?.phase), .awaitingUser, name)
+            XCTAssertNil(app.runtimeOpenAttempt?.deadline, name)
+            XCTAssertEqual(app.route, .browser(runtime), name)
+            try await eventually { reporting.lines.count == 1 }
+
+            app.handleRuntimeNavigation(
+                RuntimeNavigationEvent(stage: .finished, destination: .authentication),
+                attemptID: attemptID,
+                runtime: runtime
+            )
+            try await Task.sleep(for: .milliseconds(100))
+            XCTAssertEqual(reporting.lines.count, 1, name)
+            XCTAssertEqual(app.runtimeOpenAttempt?.phase, .awaitingUser, name)
+        }
+    }
+
+    /// What #4916 is for stays: a navigation through avibe.bot's sign-in
+    /// that lands on the instance's own page is that page, loaded, with no
+    /// switch; so is the sign-in round trip of a loaded page that comes
+    /// straight back, and a third-party sign-in the App declines from the
+    /// loaded page (the view stays on it).
+    @MainActor
+    func testAWayThroughSignInThatLandsOnTheInstancesPageIsNoWait() async throws {
+        let reporting = RecordingAwaitingUserReporting()
+        let app = try await makeApp(directTransport: nil, runtimeOpenTiming: RuntimeOpenManualTiming())
+        app.awaitingUserReporting = reporting
+        let runtime = try await select("instance-1", in: app)
+        let attemptID = try XCTUnwrap(app.runtimeOpenAttempt?.id)
+        let events: [(RuntimeNavigationStage, NavigationDestination)] = [
+            // The first open, redirected through the sign-in handshake.
+            (.started, .authentication), (.committed, .instance), (.finished, .instance),
+            // Later, the page's own trip through avibe.bot and back.
+            (.started, .instance), (.committed, .instance), (.finished, .instance),
+            (.finished, .thirdPartySignIn(.google)),
+        ]
+        for (stage, destination) in events {
+            app.handleRuntimeNavigation(
+                RuntimeNavigationEvent(stage: stage, destination: destination),
+                attemptID: attemptID,
+                runtime: runtime
+            )
+            if stage == .finished {
+                XCTAssertEqual(app.runtimeOpenAttempt?.phase, .documentLoaded, "\(stage) \(destination)")
+            }
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(reporting.lines, [])
+        XCTAssertEqual(app.route, .browser(runtime))
+    }
+
+    /// On the sign-in page the open's time does not run out, however long
+    /// the person takes. When the sign-in returns to the instance, the way
+    /// back is timed as a new open (the whole budget), and only that can
+    /// run out. Leaving and landing again is a new landing, with its line.
+    @MainActor
+    func testTheSignInPageAfterTheOpenSettledNeverTimesOutAndTheWayBackHasAWholeBudget() async throws {
+        let timing = RuntimeOpenManualTiming()
+        let reporting = RecordingAwaitingUserReporting()
+        let app = try await makeApp(directTransport: nil, runtimeOpenTiming: timing)
+        app.awaitingUserReporting = reporting
+        let runtime = try await select("instance-1", in: app)
+        let attemptID = try XCTUnwrap(app.runtimeOpenAttempt?.id)
+        timing.advance(by: .seconds(5))
+        for (stage, destination) in [
+            (RuntimeNavigationStage.finished, NavigationDestination.instance),
+            (.finished, .authentication),
+        ] {
+            app.handleRuntimeNavigation(
+                RuntimeNavigationEvent(stage: stage, destination: destination),
+                attemptID: attemptID,
+                runtime: runtime
+            )
+        }
+        XCTAssertEqual(app.runtimeOpenAttempt?.phase, .awaitingUser)
+        XCTAssertEqual(app.runtimeOpenAttempt?.remainingAutomaticBudget, AppModel.runtimeOpenAutomaticBudget)
+        try await eventually { reporting.lines.count == 1 }
+
+        timing.advance(by: .seconds(600))
+        XCTAssertEqual(app.runtimeOpenAttempt?.phase, .awaitingUser)
+        XCTAssertEqual(app.route, .browser(runtime))
+        XCTAssertNil(app.runtimeOpenNotice)
+
+        // Signed in: the way back to the instance.
+        app.handleRuntimeNavigation(
+            RuntimeNavigationEvent(stage: .started, destination: .authentication),
+            attemptID: attemptID,
+            runtime: runtime
+        )
+        XCTAssertEqual(app.runtimeOpenAttempt?.phase, .authenticating)
+        XCTAssertEqual(app.runtimeOpenAttempt?.deadline, timing.now + AppModel.runtimeOpenAutomaticBudget)
+        app.handleRuntimeNavigation(
+            RuntimeNavigationEvent(stage: .finished, destination: .instance),
+            attemptID: attemptID,
+            runtime: runtime
+        )
+        XCTAssertEqual(app.runtimeOpenAttempt?.phase, .documentLoaded)
+
+        // Sent to sign-in again: a new landing.
+        app.handleRuntimeNavigation(
+            RuntimeNavigationEvent(stage: .finished, destination: .authentication),
+            attemptID: attemptID,
+            runtime: runtime
+        )
+        XCTAssertEqual(app.runtimeOpenAttempt?.phase, .awaitingUser)
+        try await eventually { reporting.lines.count == 2 }
+
+        // A way back that hangs ends as any open does, at its own budget.
+        app.handleRuntimeNavigation(
+            RuntimeNavigationEvent(stage: .started, destination: .instance),
+            attemptID: attemptID,
+            runtime: runtime
+        )
+        timing.advance(by: AppModel.runtimeOpenAutomaticBudget - .seconds(1))
+        XCTAssertEqual(app.route, .browser(runtime))
+        timing.advance(by: .seconds(1))
+        XCTAssertTrue(isOnInstancePicker(app))
+        XCTAssertEqual(app.lastRuntimeOpenTermination?.reason, .timedOut)
+    }
+
+    /// Cancel on the banner of a sign-in page reached after the open settled
+    /// returns to the list, and a late event of that page does not bring the
+    /// wait back.
+    @MainActor
+    func testCancelOnASignInPageReachedAfterTheOpenSettledReturnsToTheList() async throws {
+        let app = try await makeApp(directTransport: nil, runtimeOpenTiming: RuntimeOpenManualTiming())
+        let runtime = try await select("instance-1", in: app)
+        let attemptID = try XCTUnwrap(app.runtimeOpenAttempt?.id)
+        for (stage, destination) in [
+            (RuntimeNavigationStage.finished, NavigationDestination.instance),
+            (.committed, .authentication),
+            (.finished, .authentication),
+        ] {
+            app.handleRuntimeNavigation(
+                RuntimeNavigationEvent(stage: stage, destination: destination),
+                attemptID: attemptID,
+                runtime: runtime
+            )
+        }
+        XCTAssertEqual(app.runtimeOpenAttempt?.phase, .awaitingUser)
+
+        app.cancelRuntimeOpen(attemptID: attemptID)
+        XCTAssertTrue(isOnInstancePicker(app))
+        XCTAssertNil(app.runtimeOpenAttempt)
+        XCTAssertNil(app.runtimeOpenNotice)
+        XCTAssertEqual(app.lastRuntimeOpenTermination?.reason, .cancelled)
+
+        app.handleRuntimeNavigation(
+            RuntimeNavigationEvent(stage: .finished, destination: .authentication),
+            attemptID: attemptID,
+            runtime: runtime
+        )
+        XCTAssertTrue(isOnInstancePicker(app))
+        XCTAssertNil(app.runtimeOpenAttempt)
+    }
+
+    private func cookie(_ name: String, _ value: String, domain: String) throws -> HTTPCookie {
+        try XCTUnwrap(HTTPCookie(properties: [
+            .name: name, .value: value, .domain: domain, .path: "/",
+        ]))
+    }
+
     @MainActor
     func testRuntimeOpenAuthDocumentPausesAndResumesOnlyTheRemainingBudget() async throws {
         let timing = RuntimeOpenManualTiming()
@@ -4381,10 +4739,18 @@ final class DirectPathAppTests: XCTestCase {
             (try? await primary.evaluateJavaScript("document.title") as? String)
                 == "Authentication"
         }
+        // A sign-in page reached after the page loaded waits for the
+        // person, as every landing on it does.
+        try await eventually {
+            app.runtimeOpenAttempt?.phase == .awaitingUser
+        }
         _ = primary.load(URLRequest(url: url))
         try await eventually {
             (try? await primary.evaluateJavaScript("document.title") as? String)
                 == "Instance" && primary.canGoBack
+        }
+        try await eventually {
+            app.runtimeOpenAttempt?.phase == .documentLoaded
         }
         let cancellationsBefore = events.filter { $0.stage == .cancelled }.count
         _ = primary.goBack()
@@ -10170,4 +10536,34 @@ private final class RootViewStandIn {
 @MainActor
 private final class StandInNetworkPath: NetworkPathReading {
     var isSatisfied = true
+}
+
+/// Stands in for the App's logger and WebKit's cookie store: it answers the
+/// cookies it is given, optionally only once released, and records the lines.
+@MainActor
+final class RecordingAwaitingUserReporting: AwaitingUserReporting {
+    var cookies: [HTTPCookie] = []
+    var holdsReads = false
+    private(set) var readsStarted = 0
+    private(set) var lines: [AwaitingUserLine] = []
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    func cookies(in store: WKWebsiteDataStore) async -> [HTTPCookie] {
+        readsStarted += 1
+        if holdsReads {
+            await withCheckedContinuation { waiting.append($0) }
+        }
+        return cookies
+    }
+
+    func emit(_ line: AwaitingUserLine) {
+        lines.append(line)
+    }
+
+    func releaseReads() {
+        holdsReads = false
+        let held = waiting
+        waiting = []
+        held.forEach { $0.resume() }
+    }
 }

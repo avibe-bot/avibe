@@ -106,4 +106,39 @@ describe('ShowPagesView availability control', () => {
 
     expect(setOffline).toHaveBeenCalledWith(page(true), false);
   });
+
+  it('uses localized removedAssistant only when a removed Show Page has no binding snapshot', () => {
+    const withSnapshot: ShowPage = {
+      ...page(false),
+      session_id: 'ses-snap',
+      title: 'Snapshot page',
+      agent: '旧版代码助手',
+      agent_display_state: 'removed',
+    };
+    const withoutSnapshot: ShowPage = {
+      ...page(false),
+      session_id: 'ses-nosnap',
+      title: 'Missing snapshot page',
+      agent: null,
+      agent_display_state: 'removed',
+    };
+    render(
+      <MemoryRouter>
+        <I18nextProvider i18n={i18n}>
+          <ShowPagesView
+            pages={[withSnapshot, withoutSnapshot]}
+            loading={false}
+            loaded
+            busyId={null}
+            setOffline={vi.fn()}
+            rename={vi.fn()}
+            uploadIcon={vi.fn()}
+            reload={vi.fn()}
+          />
+        </I18nextProvider>
+      </MemoryRouter>,
+    );
+    expect(screen.getByText(/旧版代码助手/)).toBeTruthy();
+    expect(screen.getByText(/Removed assistant/)).toBeTruthy();
+  });
 });

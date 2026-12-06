@@ -6,10 +6,10 @@ import asyncio
 import logging
 import random
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
-from typing import Awaitable, Callable
+from typing import Any, Awaitable, Callable, Mapping
 
 from config.v2_config import ModelHubConfig, ModelHubSourceConfig
 
@@ -92,6 +92,10 @@ class RecoveryRequest:
     source_id: str | None = None
     reason: str | None = None
     observer: Callable[[dict | None], None] | None = None
+    # Private request-local snapshot, never published or persisted. Final admission
+    # refuses a replay if re-rendering changes the payload (e.g. opaque history).
+    buffered_body: Mapping[str, Any] | None = field(default=None, repr=False)
+    resending: bool = False
     # A hard failure this request itself observed ends it with that verdict.
     non_retryable_failure: bool = False
     # Carried across walks so a later blocked walk still names what failed.

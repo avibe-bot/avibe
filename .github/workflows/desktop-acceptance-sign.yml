@@ -1,0 +1,139 @@
+name: desktop-acceptance-sign
+run-name: Acceptance ${{ inputs.commit }} from build ${{ inputs.build_run_id }} — public for 3 days
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Requested acceptance branch commit (40 lowercase hex characters)
+        type: string
+        required: true
+      build_run_id:
+        description: Successful unsigned desktop-package run ID (not a rerun)
+        type: string
+        required: true
+      version:
+        description: Exact X.Y.Z-acceptance.N stamped into the unsigned app
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  sign:
+    name: Sign reviewed acceptance commit — public for 3 days
+    if: github.repository == 'avibe-bot/avibe' && github.ref == 'refs/heads/master'
+    environment: desktop-updater
+    runs-on: macos-26
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      ACCEPTANCE_COMMIT: ${{ inputs.commit }}
+      BUILD_RUN_ID: ${{ inputs.build_run_id }}
+      ACCEPTANCE_VERSION: ${{ inputs.version }}
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - name: Check exact master ref before checkout
+        run: test "$GITHUB_REF" = refs/heads/master
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Require pinned Xcode
+        run: test "$(xcodebuild -version | head -n 1)" = 'Xcode 26.6'
+      - name: Admit build run, pusher and artifact ID through GitHub
+        id: admit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -I desktop/scripts/acceptance_build_run.py
+      # Never let a download action unpack an attacker-supplied transport ZIP.
+      # The producer uploads one raw TAR. Select the admitted immutable ID,
+      # save its bytes outside the checkout and require the fixed filename.
+      - name: Download admitted artifact without extracting it
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.BUILD_RUN_ID }}
+          artifact-ids: ${{ steps.admit.outputs.artifact_id }}
+          path: ${{ runner.temp }}/acceptance-incoming
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Admit untrusted bundle before importing identity
+        env:
+          EXPECTED_DIGEST: ${{ steps.admit.outputs.artifact_sha256 }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/acceptance-incoming"
+          printf '%s  unsigned-acceptance-app.tar\n' "$EXPECTED_DIGEST" | shasum -a 256 -c -
+          cd "$GITHUB_WORKSPACE"
+          python -I desktop/scripts/macos_acceptance_signing.py admit-app \
+            --version "$ACCEPTANCE_VERSION" --tar "$RUNNER_TEMP/acceptance-incoming/unsigned-acceptance-app.tar" \
+            --work "$RUNNER_TEMP/acceptance-work"
+          mkdir -m 700 "$RUNNER_TEMP/acceptance-output"
+          echo "APP=$RUNNER_TEMP/acceptance-work/bundle/Avibe.app" >> "$GITHUB_ENV"
+          echo "DMG=$RUNNER_TEMP/acceptance-output/Avibe_${ACCEPTANCE_VERSION}_aarch64-apple-darwin.dmg" >> "$GITHUB_ENV"
+      - name: Import approved Developer ID identity
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+          APPLE_PROVISIONING_PROFILE: ${{ secrets.APPLE_PROVISIONING_PROFILE }}
+        # Nonempty release-tag selects the existing complete-credentials policy.
+        run: >-
+          python -I desktop/scripts/macos_signing.py import-identity --release-tag acceptance
+          --env-file "$GITHUB_ENV" --work-dir "$RUNNER_TEMP/apple-signing"
+      - name: Re-sign admitted Runtime from master
+        run: python -I desktop/scripts/macos_acceptance_signing.py resign-runtime --work "$RUNNER_TEMP/acceptance-work"
+      - name: Sign app and install approved profile
+        run: python -I desktop/scripts/macos_signing.py sign-app "$APP"
+      - name: Notarize and staple app
+        run: python -I desktop/scripts/macos_signing.py notarize "$APP"
+      - name: Create DMG without launching the app
+        run: sh desktop/scripts/create-macos-dmg.sh "$APP" "$DMG"
+      - name: Sign DMG
+        run: python -I desktop/scripts/macos_signing.py sign-dmg "$DMG"
+      - name: Notarize and staple DMG
+        run: python -I desktop/scripts/macos_signing.py notarize "$DMG"
+      - name: Verify signed app and shipped DMG
+        run: python -I desktop/scripts/macos_signing.py verify-release --app "$APP" --dmg "$DMG"
+      - name: Record exact sources, download digest and audience
+        run: |
+          cd "$RUNNER_TEMP/acceptance-output"
+          shasum -a 256 "${DMG##*/}" > SHA256SUMS
+          python -I - <<'PY'
+          import json, os
+          from pathlib import Path
+          proof = json.loads((Path(os.environ['RUNNER_TEMP']) / 'acceptance-build.json').read_text())
+          proof.update(signer_run=os.environ['GITHUB_RUN_ID'], signer_attempt=os.environ['GITHUB_RUN_ATTEMPT'],
+                       master=os.environ['GITHUB_SHA'], audience='public for 3 days')
+          Path('SOURCE.json').write_text(json.dumps(proof, indent=2, sort_keys=True) + '\n')
+          with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a') as summary:
+              print(f"Acceptance `{proof['commit']}` · build `{proof['build_run']}` · signer `{proof['signer_run']}` · public for 3 days", file=summary)
+          PY
+      - name: Publish only the verified acceptance DMG and records
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: avibe-acceptance-${{ env.ACCEPTANCE_VERSION }}-aarch64
+          path: |
+            ${{ runner.temp }}/acceptance-output/Avibe_${{ env.ACCEPTANCE_VERSION }}_aarch64-apple-darwin.dmg
+            ${{ runner.temp }}/acceptance-output/SHA256SUMS
+            ${{ runner.temp }}/acceptance-output/SOURCE.json
+          if-no-files-found: error
+          retention-days: 3
+      - name: Remove temporary signing material and staged files
+        if: always()
+        run: |
+          python -I desktop/scripts/macos_signing.py cleanup --work-dir "$RUNNER_TEMP/apple-signing"
+          rm -rf -- "$RUNNER_TEMP/acceptance-incoming" "$RUNNER_TEMP/acceptance-work" "$RUNNER_TEMP/acceptance-output"
+          rm -f -- "$RUNNER_TEMP/acceptance-build.json"

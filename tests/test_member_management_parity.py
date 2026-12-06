@@ -110,6 +110,13 @@ _RETAINED_OWNER_ROUTES = {
     ("GET", "/api/settings/experimental/source-filter"),
     ("GET", "/api/settings/experimental/source-filter/sessions"),
     ("PUT", "/api/settings/experimental/source-filter"),
+    # Voice hardware pairing starts a LAN listener and binds a device: Owner-only.
+    ("GET", "/api/settings/experimental/voicebox"),
+    ("POST", "/api/settings/experimental/voicebox/listener"),
+    ("POST", "/api/settings/experimental/voicebox/bind"),
+    ("POST", "/api/settings/experimental/voicebox/target"),
+    ("DELETE", "/api/settings/experimental/voicebox/pairing"),
+    ("POST", "/api/settings/experimental/voicebox/reset"),
     ("GET", "/api/mcp/{name}/oauth/start"),
     ("POST", "/api/mcp/{name}/oauth/complete"),
     ("POST", "/api/mcp/{name}/oauth/logout"),
@@ -298,8 +305,10 @@ def test_complete_registered_api_management_inventory():
     # + 1 Bot conversation reset (Editor floor, with the same Session ACL as message send).
     # + 2 Owner-only Experimental Bot replies setting methods.
     # + 8 native channel methods and 2 signed installation methods.
+    # + 6 Owner-only Settings › Experimental › Voice hardware methods.
+    # + 1 whole-device clear method (Editor; only an unusable device pool).
     # + 4 configured assistant settings operations; all require backend-settings write authority.
-    assert len(endpoints) == 420
+    assert len(endpoints) == 427
     for method in ("GET", "POST", "PATCH", "DELETE"):
         collection = method in {"GET", "POST"}
         route = "/api/settings/assistants" if collection else "/api/settings/assistants/{backend}"
@@ -311,6 +320,8 @@ def test_complete_registered_api_management_inventory():
     assert http_authorization_policy(*trial).minimum_role == "member"
     assert ("POST", "/api/devices/health/clear") in endpoints
     assert http_authorization_policy("POST", "/api/devices/health/clear").minimum_role == "viewer"
+    assert ("POST", "/api/devices/storage/clear") in endpoints
+    assert http_authorization_policy("POST", "/api/devices/storage/clear").minimum_role == "editor"
     assert ("GET", "/api/sessions/{session_id}/messages/find") in endpoints
     assert http_authorization_policy("GET", "/api/sessions/ses_1/messages/find").minimum_role == "viewer"
     for method in ("GET", "POST"):
@@ -399,6 +410,7 @@ def test_complete_registered_api_management_inventory():
         "POST /api/devices/self/health-approval": "viewer",
         "GET /api/devices/activity": "viewer",
         "POST /api/devices/health/clear": "viewer",
+        "POST /api/devices/storage/clear": "editor",
         "GET /api/devices/example/health": "viewer",
         "GET /api/devices/example/health/reads": "viewer",
         "PUT /api/devices/example/notifications": "viewer",

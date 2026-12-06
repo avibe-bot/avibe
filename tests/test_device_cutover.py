@@ -105,7 +105,6 @@ def test_postseal_baseline_and_channel_writer(sealed_source):
 @pytest.mark.parametrize('private_state', ['missing', 'foreign'])
 def test_completed_main_does_not_read_or_recreate_unavailable_private(sealed_source, private_state):
     from storage import migrations
-    from vibe.device_cutover_handoff import cut_state
 
     source = sealed_source
     old = source.private
@@ -122,7 +121,9 @@ def test_completed_main_does_not_read_or_recreate_unavailable_private(sealed_sou
         assert cut.require_completed_main(db) is None
         with pytest.raises(cut.CutoverNotReady):
             cut.open_paired_source(db)
-    assert cut_state() == 'paired'
+    with closing(sqlite3.connect(source.main.as_uri() + '?mode=ro', uri=True)) as db:
+        db.execute('BEGIN')
+        assert cut._phase(db)['phase'] == 'paired'
     from core import device_channel_release
     if device_channel_release.SHIPS_V1:
         decision = migrations.preflight_database(source.main, read_only=True)

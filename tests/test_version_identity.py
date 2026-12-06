@@ -46,6 +46,7 @@ def test_source_sync_identity_refreshes_without_package_reinstall(monkeypatch, t
         "error": None,
         "prereleases": False,
         "auto_update": True,
+        "auto_update_status": {"state": "ok"},
         "host_actions": ["check", "prereleases", "auto_update"],
         "install": None,
         "build": {"kind": "source", "revision": first_revision, "dirty": False},
@@ -107,6 +108,7 @@ def test_packaged_install_keeps_semantic_update_behavior(monkeypatch) -> None:
     assert api.get_version_info() == {
         **expected,
         "prereleases": False,
+        "auto_update_status": {"state": "ok"},
         "auto_update": True,
         "host_actions": ["check", "prereleases", "auto_update", "install"],
         "install": None,

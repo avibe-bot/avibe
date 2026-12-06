@@ -180,11 +180,17 @@ def test_standalone_channel_is_transactional_and_checks_the_updated_preference(m
 
 
 def test_standalone_auto_update_reuses_the_runtime_policy(monkeypatch, tmp_path):
+    from core.update_checker import PackageFailure, UpdateState
+
     monkeypatch.delenv("AVIBE_DESKTOP_MANAGED_RUNTIME", raising=False)
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     config = _save_config(tmp_path, paired=True)
     config.update.auto_update = True
     config.save()
+    UpdateState(
+        notified_version="9.9.9",
+        package_failure=PackageFailure("9.9.9", 3, "install_failed", None),
+    ).save()
     monkeypatch.setattr(
         api,
         "get_latest_version_info",
@@ -199,9 +205,31 @@ def test_standalone_auto_update_reuses_the_runtime_policy(monkeypatch, tmp_path)
     response = post(client, "auto-update", {"enabled": False})
 
     assert response.status_code == 200
-    assert response.get_json()["snapshot"]["auto_update"] is False
-    assert response.get_json()["snapshot"]["host_actions"] == ["check", "prereleases", "auto_update", "install"]
+    snapshot = response.get_json()["snapshot"]
+    assert snapshot["auto_update"] is False
+    assert snapshot["auto_update_status"] == {"state": "ok"}
+    assert snapshot["host_actions"] == ["check", "prereleases", "auto_update", "install"]
     assert V2Config.load().update.auto_update is False
+    state = UpdateState.load()
+    assert state.package_failure is None
+    assert state.notified_version == "9.9.9"
+
+    # Re-enabling keeps it cleared.
+    reenable = post(client, "auto-update", {"enabled": True})
+    assert reenable.status_code == 200
+    assert reenable.get_json()["snapshot"]["auto_update"] is True
+    assert reenable.get_json()["snapshot"]["auto_update_status"] == {"state": "ok"}
+    assert UpdateState.load().package_failure is None
+
+    # Saving while already off (off -> off) leaves package_failure untouched.
+    config = V2Config.load()
+    config.update.auto_update = False
+    config.save()
+    synthetic = PackageFailure("9.9.9", 2, "install_failed", 1800000000)
+    UpdateState(notified_version="9.9.9", package_failure=synthetic).save()
+    still_off = post(client, "auto-update", {"enabled": False})
+    assert still_off.status_code == 200
+    assert UpdateState.load().package_failure == synthetic
 
 
 def test_standalone_check_failure_is_not_reported_as_success(monkeypatch):

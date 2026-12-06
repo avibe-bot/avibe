@@ -1251,20 +1251,25 @@ describe('a silent release on a standalone Runtime', () => {
   it("keeps the offer a manager's check found over later unprompted reads, and installs exactly that version", async () => {
     api.getVersion.mockResolvedValue({ current: '3.2.7', latest: '3.2.7', has_update: false });
     await openBrowserPopup('v3.2.7');
+    const checkButton = await screen.findByRole('button', { name: i18n.t('update.action.check') });
     expect(screen.queryByRole('button', { name: i18n.t('update.action.update') })).toBeNull();
 
     api.requestUpdateControl.mockResolvedValueOnce({
       ok: true, snapshot: { current: '3.2.7', latest: '3.2.8rc1', has_update: true, error: null },
     });
-    fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.check') }));
+    fireEvent.click(checkButton);
     await vi.waitFor(() => expect(api.requestUpdateControl).toHaveBeenCalledWith('check'));
     expect(await screen.findByRole('button', { name: i18n.t('update.action.update') })).toBeTruthy();
 
     // A later unprompted read (the window coming back to the front) does not take the offer away.
-    // Flush post-check passive effects so useReadOnReturn has re-attached its focus listener.
+    // Flush post-check passive effects so useReadOnReturn has re-attached its focus listener,
+    // then await the background read promise chain and its React commit before clicking Update.
     await act(async () => {});
-    act(() => { window.dispatchEvent(new Event('focus')); document.dispatchEvent(new Event('visibilitychange')); });
-    await vi.waitFor(() => expect(api.getVersion).toHaveBeenCalledWith({ cache: false, background: true }));
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'));
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    expect(api.getVersion).toHaveBeenCalledWith({ cache: false, background: true });
     let finish!: (result: UpgradeResult) => void;
     api.doUpgrade.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
     fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.update') }));
@@ -1275,19 +1280,22 @@ describe('a silent release on a standalone Runtime', () => {
   it('lets a newer announced release or another running version replace the kept offer', async () => {
     api.getVersion.mockResolvedValue({ current: '3.2.7', latest: '3.2.7', has_update: false });
     await openBrowserPopup('v3.2.7');
+    const checkButton = await screen.findByRole('button', { name: i18n.t('update.action.check') });
     api.requestUpdateControl.mockResolvedValueOnce({
       ok: true, snapshot: { current: '3.2.7', latest: '3.2.8rc1', has_update: true, error: null },
     });
-    fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.check') }));
+    fireEvent.click(checkButton);
     expect(await screen.findByRole('button', { name: i18n.t('update.action.update') })).toBeTruthy();
 
     // A newer announced release, read unprompted, is the one offered.
     api.getVersion.mockResolvedValue({ current: '3.2.7', latest: '3.2.9', has_update: true });
-    // Flush post-check passive effects so useReadOnReturn has re-attached its focus listener.
+    // Flush post-check passive effects so useReadOnReturn has re-attached its focus listener,
+    // then await the background read's commit and the replaced offer in the DOM before clicking Update.
     await act(async () => {});
-    act(() => { window.dispatchEvent(new Event('focus')); });
-    await vi.waitFor(() => expect(api.getVersion).toHaveBeenCalledWith({ cache: false, background: true }));
-    fireEvent.click(await screen.findByRole('button', { name: i18n.t('update.action.update') }));
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    expect(api.getVersion).toHaveBeenCalledWith({ cache: false, background: true });
+    expect(await screen.findByText('3.2.9')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.update') }));
     expect(api.doUpgrade).toHaveBeenLastCalledWith({ confirmInterrupt: true, targetVersion: '3.2.9' });
   });
 
@@ -1295,7 +1303,7 @@ describe('a silent release on a standalone Runtime', () => {
     authorization.capabilities.can_manage_instance = false;
     api.getVersion.mockResolvedValue({ current: '3.2.7', latest: '3.2.7', has_update: false });
     await openBrowserPopup('v3.2.7');
-    fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.check') }));
+    fireEvent.click(await screen.findByRole('button', { name: i18n.t('update.action.check') }));
     await vi.waitFor(() => expect(api.getVersion).toHaveBeenCalledWith({ cache: false }));
     expect(api.requestUpdateControl).not.toHaveBeenCalled();
   });
@@ -1777,5 +1785,42 @@ describe('Windows pip self-update block contract', () => {
 
     expect(await screen.findByText(i18n.t('update.failure.install.title'))).toBeTruthy();
     expect(screen.getByRole('button', { name: i18n.t('update.action.retry') })).toBeTruthy();
+  });
+
+  it('hides the paused automatic-update note when toggled off and keeps it cleared when toggled back on', async () => {
+    api.getVersion.mockResolvedValueOnce({
+      current: '3.2.12',
+      latest: '3.2.13',
+      has_update: true,
+      error: null,
+      prereleases: false,
+      auto_update: true,
+      host_actions: ['check', 'prereleases', 'auto_update', 'install'],
+      build: { kind: 'package' },
+      install: null,
+      auto_update_status: {
+        state: 'paused',
+        target_version: '3.2.13',
+        count: 3,
+        reason: 'install_failed',
+        next_attempt_at: null,
+      },
+    });
+    api.getConfig.mockResolvedValueOnce({ update: { auto_update: true, prereleases: false } });
+    render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+
+    fireEvent.click(await screen.findByTitle('v3.2.12'));
+    expect(await screen.findByText(i18n.t('update.status.autoUpdatePaused'))).toBeTruthy();
+
+    const toggle = screen.getByRole('switch', { name: i18n.t('update.setting.autoUpdate') });
+    fireEvent.click(toggle);
+    await vi.waitFor(() => expect(screen.queryByText(i18n.t('update.status.autoUpdatePaused'))).toBeNull());
+    expect(screen.getByText(i18n.t('update.status.available'))).toBeTruthy();
+
+    // Turning auto-update back on in the same open panel keeps the cleared pause hidden.
+    fireEvent.click(screen.getByRole('switch', { name: i18n.t('update.setting.autoUpdate') }));
+    await vi.waitFor(() => expect(screen.getByRole('switch', { name: i18n.t('update.setting.autoUpdate') }).getAttribute('aria-checked')).toBe('true'));
+    expect(screen.queryByText(i18n.t('update.status.autoUpdatePaused'))).toBeNull();
+    expect(screen.getByText(i18n.t('update.status.available'))).toBeTruthy();
   });
 });

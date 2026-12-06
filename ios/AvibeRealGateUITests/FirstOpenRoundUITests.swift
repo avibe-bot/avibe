@@ -1,0 +1,411 @@
+import Foundation
+import XCTest
+
+/// One round of `ios-first-open-rounds.yml`: a fresh install signs in with the CI account and opens
+/// the instance, and the round says where that first open landed and, when it landed on avibe.bot's
+/// sign-in, where a second open lands after what a person does about it, step by step.
+///
+/// The workflow uninstalls and reinstalls the App before every round, so each round starts from a
+/// new website data store, as a new user does. The first open's row is tapped as soon as it is seen
+/// online in the list (the round says how long it was listed offline first, `row_online_after`).
+/// The arm is `ROUND_ARM` (`TEST_RUNNER_ROUND_ARM`), and it is the only difference between rounds:
+/// `probes_off` launches the App with no argument, `probes_on` with the DEBUG-only
+/// `-AvibeCookieProbes 1` (the App's cookie probes at the sign-in, the tap and before the first
+/// load).
+///
+/// The second open, once, only after a first open that landed on sign-in: Cancel
+/// on the sign-in banner (or, with no banner, the toolbar's Switch Instance), the instance list, the
+/// same row again, and the same 60 s classification. After a first open that reached anything else
+/// the second is `none`.
+///
+/// The round prints one closed line, `[rounds] round=<k> arm=<probes_off|probes_on>
+/// first=<workbench|signin|other> second=<workbench|signin|other|none> fresh=<true|false>
+/// row_online_after=<whole seconds from the row first listed to first seen online>`, and,
+/// only when the first open landed on sign-in, each step of the second open after it:
+/// `cancel_found=<bool> back_via=<cancel|menu|none> back_at_list=<bool> row_found=<bool>
+/// row_tapped=<bool> second_class=<workbench|signin|instance-list|consent|error|unknown|none>`
+/// (`second_class` is the screen class at the end of the second open's wait, `none` when no way
+/// back was found), and `second_from=<epoch seconds>`, when the second open began (the report reads
+/// the first open's App log lines only before it), then what a person could reach on that sign-in
+/// page, read once before the second open's first tap (booleans and counts clamped to 0...99, no
+/// tap, no label text; read in the printed order within `reachableSeconds`, checked between reads;
+/// a field not read in time, or whose query raised an XCTest issue, and every field after it, is
+/// `none`; such an issue is an expected failure and does not end the round): `banner=<bool>` (the
+/// banner's identifier anywhere in the App), `banner_button=<bool>` (a button that itself carries
+/// that identifier: SwiftUI hands a parent's identifier to each child, so the banner may be no
+/// container), `cancel_any=<bool>` (a button labelled Cancel anywhere), `cancel_in_web=<bool>`, `instance_options=<bool>`,
+/// `refresh_instances=<bool>`, `back_button=<bool>` (a navigation bar back button or a button
+/// labelled Back), `keyboard=<bool>`, `webview_count=<n>`, `signin_web_buttons=<n>`,
+/// `signin_web_statics=<n>`, `onboarding_welcome=<bool>` (a text only the App's own onboarding
+/// shows: its welcome greeting or title, or its email step's title), `app_list=<bool>` (the App's
+/// instance list or empty page, as the gate reads it) and `web_login=<bool>` (a control only
+/// avibe.bot's own login page has: its header's "Back to avibe.bot" or its "Sign up with email +
+/// password" link; "Continue with email" and "Sign in with password" are on both pages).
+/// A second closed line follows it, `[rounds] marks round=<k> arm=<arm> list_at=<epoch seconds>
+/// tap_at=<epoch seconds> landed_at=<epoch seconds>`: when the instance row was first seen online,
+/// when the first open's tap was made, and when the screen it landed on was first seen (before the
+/// hold that decides it; the workflow reads the App's cookie files' modification time and count at
+/// those moments).
+/// It never fails for where it landed: that is the measurement. It fails only when
+/// it could not measure (configuration, sign-in, the instance row of the first open). No
+/// screenshots, no attachments, no label text, host or address in any line.
+final class FirstOpenRoundUITests: RealGateUITestCase {
+    override var capturesScreenshots: Bool { false }
+
+    /// How long the round waits for an open to land.
+    static let outcomeSeconds: TimeInterval = 60
+    /// The sign-in banner or page must stay this long to count (as in the gate's Stage 3).
+    static let signInHoldSeconds: TimeInterval = GateEvidence.awaitingUserSeconds
+    /// After the way back from the sign-in page: how long to wait for the instance list and its row.
+    static let backToListSeconds: TimeInterval = GateEvidence.reopenListSeconds
+    /// The arms and the DEBUG-only launch arguments each adds to every round's.
+    static let armArguments: [String: [String]] = [
+        "probes_off": [],
+        "probes_on": ["-AvibeCookieProbes", "1"],
+    ]
+    /// The most the controls read may take (checked between reads; one read is bounded by XCTest).
+    static let reachableSeconds: TimeInterval = 20
+
+    /// Epoch seconds: when the screen the last `waitForLanding` returned was first seen.
+    private var landingSeenAt = 0
+
+    enum Landed: String {
+        case workbench
+        case signin
+        case other
+    }
+
+    /// What the wait for the instance row saw: the list's own markers, the row, and the tap.
+    struct RowWait {
+        var listSeen = false
+        var rowFound = false
+        var tapped = false
+        /// Whole seconds from the row first listed to first seen online.
+        var onlineAfter = 0
+        /// Epoch seconds: the row first seen online, and the tap.
+        var onlineAt = 0
+        var tappedAt = 0
+    }
+
+    /// The second open, step by step; the strings are the printed values.
+    struct SecondOpen {
+        var landed: Landed = .other
+        var cancelFound = false
+        var backVia = "none"
+        var backAtList = false
+        var rowFound = false
+        var rowTapped = false
+        var screenClass = "none"
+        var startedAt = 0
+    }
+
+    /// What a person could reach when a round landed on sign-in, as printed: `true`/`false` or a
+    /// count, `none` when not read; the round line prints `text`.
+    struct Reachable {
+        var banner = "none"
+        var bannerButton = "none"
+        var cancelAny = "none"
+        var cancelInWeb = "none"
+        var instanceOptions = "none"
+        var refreshInstances = "none"
+        var backButton = "none"
+        var keyboard = "none"
+        var webViewCount = "none"
+        var webButtons = "none"
+        var webStatics = "none"
+        var onboardingWelcome = "none"
+        var appList = "none"
+        var webLogin = "none"
+
+        var text: String {
+            "banner=\(banner) banner_button=\(bannerButton) cancel_any=\(cancelAny) cancel_in_web=\(cancelInWeb) instance_options=\(instanceOptions) refresh_instances=\(refreshInstances) back_button=\(backButton) keyboard=\(keyboard) webview_count=\(webViewCount) signin_web_buttons=\(webButtons) signin_web_statics=\(webStatics) onboarding_welcome=\(onboardingWelcome) app_list=\(appList) web_login=\(webLogin)"
+        }
+    }
+
+    func testOneRound() {
+        let env = ProcessInfo.processInfo.environment
+        let roundIndex = Int(env["ROUND_INDEX"] ?? env["TEST_RUNNER_ROUND_INDEX"] ?? "") ?? 0
+        let arm = env["ROUND_ARM"] ?? env["TEST_RUNNER_ROUND_ARM"] ?? ""
+        guard (1...10).contains(roundIndex), let armArguments = Self.armArguments[arm] else {
+            XCTFail("Stage 0 (config): ROUND_INDEX must be 1-10 and ROUND_ARM probes_off or probes_on")
+            return
+        }
+        let config = loadConfigOrFail()
+        let deadline = Date().addingTimeInterval(8 * 60)
+
+        let avibe = XCUIApplication(bundleIdentifier: avibeBundleID)
+        avibe.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+            + armArguments
+        avibe.launch()
+        defer { avibe.terminate() }
+        guard avibe.wait(for: .runningForeground, timeout: 30) else {
+            XCTFail("Stage 2 (sign-in): Avibe did not reach runningForeground within 30s")
+            return
+        }
+
+        let signIn = runPasswordSignInStage(in: avibe, config: config, deadline: deadline)
+        guard (signIn["ok"] as? Bool) == true else {
+            return
+        }
+        let fresh = (signIn["alreadySignedIn"] as? Bool) == false
+
+        let firstRow = tapInstanceRow(in: avibe, host: config.instanceHost, deadline: deadline)
+        guard firstRow.tapped else {
+            XCTFail("Stage 3 (open-instance): the instance row did not appear online within 90s")
+            return
+        }
+        let first = waitForLanding(in: avibe, host: config.instanceHost)
+        // An open that settled on neither screen: when its wait ended.
+        let landedAt = landingSeenAt > 0 ? landingSeenAt : Int(Date().timeIntervalSince1970)
+        // Read before the second open's first tap, while the page is the one the round held.
+        let reach: Reachable? = first == .signin ? reachable(in: avibe) : nil
+        let second: SecondOpen? = first == .signin ? secondOpen(in: avibe, host: config.instanceHost, deadline: deadline) : nil
+        var line = "[rounds] round=\(roundIndex) arm=\(arm) first=\(first.rawValue) second=\(second?.landed.rawValue ?? "none") fresh=\(fresh) row_online_after=\(firstRow.onlineAfter)"
+        if let second {
+            line += " cancel_found=\(second.cancelFound) back_via=\(second.backVia) back_at_list=\(second.backAtList) row_found=\(second.rowFound) row_tapped=\(second.rowTapped) second_class=\(second.screenClass) second_from=\(second.startedAt)"
+        }
+        if let reach {
+            line += " " + reach.text
+        }
+        line += "\n[rounds] marks round=\(roundIndex) arm=\(arm) list_at=\(firstRow.onlineAt) tap_at=\(firstRow.tappedAt) landed_at=\(landedAt)"
+        print(line)
+    }
+
+    /// Set by the expected-failure matcher when a query inside the controls read raised an issue.
+    final class IssueFlag: @unchecked Sendable {
+        var raised = false
+    }
+
+    /// Which controls exist on the page a round landed on as sign-in, by closed predicates only:
+    /// nothing is tapped, no label is read out, every count is clamped to 0...99. The fields are read
+    /// in the printed order; the read stops at `reachableSeconds` or at the first query that raised an
+    /// XCTest issue (a snapshot that timed out, say), leaving that field and the rest `none`. Such an
+    /// issue is an expected failure here, so it never ends the round.
+    private func reachable(in app: XCUIApplication) -> Reachable {
+        let end = Date().addingTimeInterval(Self.reachableSeconds)
+        let flag = IssueFlag()
+        let options = XCTExpectedFailure.Options()
+        options.isStrict = false
+        options.issueMatcher = { _ in
+            flag.raised = true
+            return true
+        }
+        // An expected failure may still stop a test that does not continue after failures.
+        let continuing = continueAfterFailure
+        continueAfterFailure = true
+        defer { continueAfterFailure = continuing }
+        return XCTExpectFailure("the controls read is diagnostic only", options: options) { () -> Reachable in
+            let bannerID = "runtime-open-awaiting-user"
+            let cancel = NSPredicate(format: "label ==[c] %@", "Cancel")
+            let webView = app.webViews.firstMatch
+            var webExists = false
+            func named(_ text: String) -> NSPredicate {
+                NSPredicate(format: "identifier == %@ OR label == %@", text, text)
+            }
+            func clamped(_ count: Int) -> String {
+                "\(min(max(count, 0), 99))"
+            }
+            // The web view first (not printed): with none, its fields are false and 0.
+            let reads: [(WritableKeyPath<Reachable, String>?, () -> String)] = [
+                (nil, { webExists = webView.exists; return "" }),
+                (\.banner, { "\(app.descendants(matching: .any)[bannerID].firstMatch.exists)" }),
+                (\.bannerButton, { "\(app.buttons.matching(identifier: bannerID).firstMatch.exists)" }),
+                (\.cancelAny, { "\(app.buttons.matching(cancel).firstMatch.exists)" }),
+                (\.cancelInWeb, { "\(webExists && webView.buttons.matching(cancel).firstMatch.exists)" }),
+                (\.instanceOptions, { "\(app.buttons.matching(named("Instance options")).firstMatch.exists)" }),
+                (\.refreshInstances, { "\(app.buttons.matching(named("Refresh instances")).firstMatch.exists)" }),
+                (\.backButton, {
+                    "\(app.navigationBars.buttons.matching(identifier: "BackButton").firstMatch.exists || app.buttons.matching(NSPredicate(format: "label ==[c] %@", "Back")).firstMatch.exists)"
+                }),
+                (\.keyboard, { "\(app.keyboards.firstMatch.exists)" }),
+                (\.webViewCount, { clamped(app.webViews.count) }),
+                (\.webButtons, { webExists ? clamped(webView.buttons.count) : "0" }),
+                (\.webStatics, { webExists ? clamped(webView.staticTexts.count) : "0" }),
+                // The App's own onboarding: the welcome greeting and title, the email step's title.
+                (\.onboardingWelcome, {
+                    "\(webExists && webView.staticTexts.matching(NSPredicate(format: "label CONTAINS %@ OR label BEGINSWITH %@ OR label == %@", "I’m Vibey", "Your AI partner", "It starts with an email.")).firstMatch.exists)"
+                }),
+                (\.appList, { "\(webExists && self.isOnInstancesOrEmptyScreen(in: webView))" }),
+                // avibe.bot's own login page: its header link and its sign-up link (not in the App).
+                (\.webLogin, {
+                    "\(webExists && (webView.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS[c] %@", "Back to avibe.bot")).firstMatch.exists || webView.buttons.matching(NSPredicate(format: "label == %@", "Sign up with email + password")).firstMatch.exists))"
+                }),
+            ]
+            var result = Reachable()
+            for (field, read) in reads {
+                guard Date() < end, !flag.raised else { break }
+                let value = read()
+                guard !flag.raised else { break }
+                if let field {
+                    result[keyPath: field] = value
+                }
+            }
+            return result
+        }
+    }
+
+    /// What a person does on avibe.bot's sign-in page, once: Cancel on the banner (the button inside
+    /// the banner element only, never a Cancel of the page) or, with no banner, Switch Instance in
+    /// the runtime toolbar's menu; then the same row of the instance list again, and where that open
+    /// lands. No way back, or no row within 30 s, is `other`. Each step is recorded; nothing is
+    /// tapped that v2 did not tap.
+    private func secondOpen(in app: XCUIApplication, host: String, deadline: Date) -> SecondOpen {
+        var result = SecondOpen()
+        result.startedAt = Int(Date().timeIntervalSince1970)
+        let banner = app.descendants(matching: .any)["runtime-open-awaiting-user"].firstMatch
+        let cancel = banner.buttons["Cancel"].firstMatch
+        result.cancelFound = banner.exists && cancel.exists && cancel.isHittable
+        if result.cancelFound {
+            cancel.tap()
+            result.backVia = "cancel"
+        } else {
+            // The App's own menu label; avibe.bot's sign-in page has no such button.
+            let options = app.buttons["Instance options"].firstMatch
+            guard options.exists && options.isHittable else {
+                return result
+            }
+            options.tap()
+            let switchInstance = app.buttons["Switch Instance"].firstMatch
+            guard switchInstance.waitForExistence(timeout: 5) && switchInstance.isHittable else {
+                return result
+            }
+            switchInstance.tap()
+            result.backVia = "menu"
+        }
+        let row = tapInstanceRow(in: app, host: host, deadline: deadline, budget: Self.backToListSeconds, watchList: true)
+        result.backAtList = row.listSeen
+        result.rowFound = row.rowFound
+        result.rowTapped = row.tapped
+        if row.tapped {
+            result.landed = waitForLanding(in: app, host: host)
+        }
+        result.screenClass = screenClass(in: app)
+        return result
+    }
+
+    /// The gate's screen class, printed as the round line spells it.
+    private func screenClass(in app: XCUIApplication) -> String {
+        switch classifyGateScreen(in: app) {
+        case .signIn: return "signin"
+        case let screen: return screen.rawValue
+        }
+    }
+
+    /// Taps the instance's row once it is listed and not offline, refreshing the list every 6 s
+    /// while the row is missing or offline. With `watchList`, it also records whether the instance
+    /// list's own markers showed.
+    private func tapInstanceRow(in app: XCUIApplication, host: String, deadline: Date, budget: TimeInterval = 90,
+                                watchList: Bool = false) -> RowWait {
+        let webView = app.webViews.firstMatch
+        let end = min(deadline, Date().addingTimeInterval(budget))
+        var result = RowWait()
+        var firstFound: Date?
+        var lastRefreshAt = Date.distantPast
+        while Date() < end {
+            _ = dismissSystemAlertsIfPresent()
+            if watchList && !result.listSeen && isOnInstancesOrEmptyScreen(in: webView) {
+                result.listSeen = true
+            }
+            if let row = findInstanceRow(matchingHost: host, in: webView) {
+                result.rowFound = true
+                let found = firstFound ?? Date()
+                firstFound = found
+                let label = row.label
+                if !label.localizedCaseInsensitiveContains("Offline ·") && !label.localizedCaseInsensitiveContains("is offline") {
+                    result.onlineAfter = Int(Date().timeIntervalSince(found))
+                    result.onlineAt = Int(Date().timeIntervalSince1970)
+                    if !row.isHittable {
+                        webView.swipeUp(velocity: .slow)
+                        Thread.sleep(forTimeInterval: 0.3)
+                    }
+                    row.tap()
+                    result.tapped = true
+                    result.tappedAt = Int(Date().timeIntervalSince1970)
+                    return result
+                }
+            }
+            if Date().timeIntervalSince(lastRefreshAt) >= 6 {
+                let refresh = webView.buttons["Refresh instances"].firstMatch
+                if refresh.exists && refresh.isHittable {
+                    refresh.tap()
+                    lastRefreshAt = Date()
+                }
+            }
+            Thread.sleep(forTimeInterval: 0.6)
+        }
+        return result
+    }
+
+    /// Where an open landed within `outcomeSeconds`: the workbench (seen steadily for 3 s,
+    /// nothing loading), avibe.bot's sign-in (the awaiting banner or the sign-in page, held for
+    /// `signInHoldSeconds`), or anything else (an error, a page that never settled, an outcome
+    /// that showed too late to be held before the time ran out). The consent
+    /// page of an instance the account does not own gets one Continue, as in the gate.
+    private func waitForLanding(in app: XCUIApplication, host: String) -> Landed {
+        landingSeenAt = 0
+        let webView = app.webViews.firstMatch
+        let end = Date().addingTimeInterval(Self.outcomeSeconds)
+        var workbenchSince: Date?
+        var workbenchObservations = 0
+        var signInSince: Date?
+        var consentTapped = false
+        while Date() < end {
+            _ = dismissSystemAlertsIfPresent()
+            if app.descendants(matching: .any)["listener-recovery-failure"].firstMatch.exists
+                || app.descendants(matching: .any)["runtime-open-timeout-notice"].firstMatch.exists {
+                return .other
+            }
+            let screen = classifyGateScreen(in: app)
+            if screen == .error {
+                return .other
+            }
+            if screen == .consent {
+                workbenchSince = nil
+                workbenchObservations = 0
+                signInSince = nil
+                if !consentTapped && consentNames(host: host, in: webView) {
+                    let proceed = webView.buttons["Continue"].firstMatch
+                    if proceed.exists && proceed.isHittable {
+                        proceed.tap()
+                        consentTapped = true
+                    }
+                }
+                Thread.sleep(forTimeInterval: 0.6)
+                continue
+            }
+
+            let awaiting = app.descendants(matching: .any)["runtime-open-awaiting-user"].firstMatch.exists
+            if awaiting || screen == .signIn {
+                let since = signInSince ?? Date()
+                signInSince = since
+                if Date().timeIntervalSince(since) >= Self.signInHoldSeconds {
+                    landingSeenAt = Int(since.timeIntervalSince1970)
+                    return .signin
+                }
+            } else {
+                signInSince = nil
+            }
+
+            let loading = app.descendants(matching: .any)["runtime-open-progress"].firstMatch.exists
+                || app.descendants(matching: .any)["listener-recovery-progress"].firstMatch.exists
+                || app.descendants(matching: .any)["held-retry-progress"].firstMatch.exists
+                || app.descendants(matching: .any)["runtime-skeleton"].firstMatch.exists
+            if screen == .workbench && !loading && !awaiting {
+                let since = workbenchSince ?? Date()
+                workbenchSince = since
+                workbenchObservations += 1
+                if workbenchObservations >= GateEvidence.minStableObservations
+                    && Date().timeIntervalSince(since) >= GateEvidence.stableWorkbenchSeconds {
+                    landingSeenAt = Int(since.timeIntervalSince1970)
+                    return .workbench
+                }
+            } else {
+                workbenchSince = nil
+                workbenchObservations = 0
+            }
+            Thread.sleep(forTimeInterval: 0.6)
+        }
+        // Out of time before either outcome was held: neither counts.
+        return .other
+    }
+}

@@ -16,8 +16,12 @@ def _main(path, phase):
         db.execute('CREATE TABLE state_meta(key TEXT, value_json TEXT)')
         db.execute('CREATE TABLE alembic_version(version_num TEXT)')
         db.execute("INSERT INTO alembic_version VALUES ('fixture_cut')")
+        from sqlalchemy.dialects.sqlite import dialect
+        from sqlalchemy.schema import CreateTable
+        from storage.models import metadata
         for table in cut.MAIN_TABLES:
-            db.execute(f'CREATE TABLE {cut.PREFIX}{table}(id)')
+            db.execute(str(CreateTable(metadata.tables[table]).compile(dialect=dialect())))
+            db.execute(f'ALTER TABLE {table} RENAME TO {cut.PREFIX}{table}')
         if phase:
             info = path.stat()
             db.execute('INSERT INTO state_meta VALUES (?,?)', (cut.PHASE_KEY, json.dumps(dict(

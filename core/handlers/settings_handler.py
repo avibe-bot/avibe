@@ -6,7 +6,6 @@ import sys
 from typing import Optional
 from urllib.parse import urlencode
 
-from modules.agents import get_agent_display_name
 from modules.agents.catalog import (
     AGENT_BACKENDS,
     NATIVE_CLI_BACKENDS,
@@ -101,12 +100,6 @@ class SettingsHandler(BaseHandler):
             lines.append(f"⚠️ {self._t('error.languageUpdateFailed')}")
         return "\n".join(lines)
 
-    def _get_agent_display_name(self, context: MessageContext) -> str:
-        """Return a friendly agent name for the current context."""
-        agent_name = self.controller.resolve_agent_for_context(context)
-        default_agent = getattr(self.controller.agent_service, "default_agent", None)
-        return get_agent_display_name(agent_name, fallback=default_agent)
-
     async def handle_settings(self, context: MessageContext, args: str = ""):
         """Handle settings command - show settings menu"""
         try:
@@ -192,8 +185,8 @@ class SettingsHandler(BaseHandler):
 
         keyboard = InlineKeyboard(buttons=buttons)
 
-        # Send settings message with escaped dash
-        agent_label = self._get_agent_display_name(context)
+        # Send settings message with escaped agent label
+        agent_label = self._escape_im_text(context, await self._get_agent_display_name(context))
         await im_client.send_message_with_buttons(
             context,
             f"⚙️ *{self._t('settings.visibilityTitle')}*\n\n{self._t('settings.visibilityDesc', agent=agent_label)}",
@@ -243,9 +236,10 @@ class SettingsHandler(BaseHandler):
 
             keyboard = InlineKeyboard(buttons=buttons)
 
+            agent_label = self._escape_im_text(context, await self._get_agent_display_name(context))
             await im_client.send_message_with_buttons(
                 context,
-                f"⚙️ *{self._t('settings.personalizationTitle')}*\n\n{self._t('settings.personalizationDesc', agent=self._get_agent_display_name(context))}",
+                f"⚙️ *{self._t('settings.personalizationTitle')}*\n\n{self._t('settings.personalizationDesc', agent=agent_label)}",
                 keyboard,
             )
 
@@ -428,7 +422,8 @@ class SettingsHandler(BaseHandler):
         """Show information about how the bot works"""
         try:
             formatter = self._get_formatter(context)
-            agent_label = self._get_agent_display_name(context)
+            # Pass raw label: format_info_message escapes items and footer once via format_text.
+            agent_label = await self._get_agent_display_name(context)
 
             # Use format_info_message for clean, platform-agnostic formatting
             info_text = formatter.format_info_message(

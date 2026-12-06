@@ -16,7 +16,7 @@ import type { TFunction } from 'i18next';
 import clsx from 'clsx';
 
 import { useApi } from '../../context/ApiContext';
-import { selectApiErrorFields } from '../../context/apiErrorParse';
+import { parseServerLocalizedRejection, selectApiErrorFields } from '../../context/apiErrorParse';
 import { useToast } from '../../context/ToastContext';
 import { useWorkbenchInbox } from '../../context/WorkbenchInboxContext';
 import { WorkbenchProjectsContext } from '../../context/WorkbenchProjectsContext';
@@ -239,7 +239,7 @@ import { errorMessage } from '@/lib/errorMessage';
 import { pendingInitialMessageHandoff } from '@/lib/chatInitialMessage';
 import { messageAuthorAgent, sessionAgentBackend, sessionAgentDisplayName } from './sessionAgentName';
 import { useModelHubRecovery } from '../../lib/modelHubRecovery';
-import { getBackendUiMeta } from '@/lib/agentBackends';
+import { agentDisplayLabel, backendDisplayLabel, isConfiguredAssistantId } from '@/lib/agentBackends';
 
 // While a turn is in flight, reconcile the working/Stop state against the
 // controller on this cadence (the backend ``GET /turn-state`` is authoritative).
@@ -268,6 +268,41 @@ const emptyRuntimeState = (): SessionRuntimeState => ({
   pending_activity_output_count: 0,
   connection: 'unknown',
 });
+
+const backgroundActivitySignature = (
+  state: Pick<SessionRuntimeState, 'background_activities' | 'pending_activity_output_count'>,
+): string => {
+  const items = (state.background_activities ?? [])
+    .map((item) => JSON.stringify([item.id, item.status, item.updated_at]))
+    .sort()
+    .join(',');
+  return `${state.pending_activity_output_count ?? 0}|${items}`;
+};
+
+// Client-side marker for the last successful (or in-flight) idle activity
+// summary read. ``GET /api/sessions/<id>/turn-state`` carries no server-side
+// activity version/sequence marker today, so steady idle ticks compare the
+// session id, turn epoch, live generation, recovery invalidation sequence,
+// and background-activity signature.
+type IdleActivitySummaryMarker = {
+  sessionId: string;
+  turnEpoch: number;
+  liveGen: number;
+  recoverySeq: number;
+  backgroundSig: string;
+};
+
+const sameIdleActivitySummaryMarker = (
+  a: IdleActivitySummaryMarker | null,
+  b: IdleActivitySummaryMarker,
+): boolean => (
+  a !== null
+  && a.sessionId === b.sessionId
+  && a.turnEpoch === b.turnEpoch
+  && a.liveGen === b.liveGen
+  && a.recoverySeq === b.recoverySeq
+  && a.backgroundSig === b.backgroundSig
+);
 
 // Bounded retained transcript window: cap how many message rows stay mounted so a
 // long streaming session (or a deep upward scroll) doesn't keep thousands of full
@@ -823,6 +858,7 @@ export const ChatPage: React.FC = () => {
   workingRef.current = working;
   const [runtimeState, setRuntimeState] = useState<SessionRuntimeState>(emptyRuntimeState);
   const [eventStreamConnected, setEventStreamConnected] = useState(false);
+  const eventStreamConnectedRef = useRef(false);
   // Global background-work banner toggle (spec req 2), persisted server-side.
   // Tri-state: null = not yet known → suppress the banner so a stored "off"
   // never flashes on first paint; resolves to the stored value (ON when absent),
@@ -875,6 +911,11 @@ export const ChatPage: React.FC = () => {
   // settle fetch schedules exactly one bounded retry (the next settle also rebuilds).
   const activityRefreshInFlightRef = useRef(false);
   const activityRefreshPendingRef = useRef(false);
+  // Cross-cycle dedup state for repeated idle turn-state reconciliation ticks.
+  const activityRecoverySeqRef = useRef(0);
+  const backgroundActivitySigRef = useRef(backgroundActivitySignature(emptyRuntimeState()));
+  const lastIdleActivitySummaryRef = useRef<IdleActivitySummaryMarker | null>(null);
+  const inFlightIdleActivitySummaryRef = useRef<IdleActivitySummaryMarker | null>(null);
   // The controller-owned state used to interpret an open durable group. This is
   // deliberately tri-state: a route switch starts unknown, so an early activity
   // read cannot turn "not hydrated yet" into a visible interrupted result.
@@ -929,6 +970,8 @@ export const ChatPage: React.FC = () => {
     // Resume before hydrating, so the next live row cannot discard that history.
     if (liveStateRef.current.settled) dispatchLive({ type: 'turn_start' });
     turnEpochRef.current += 1;
+    lastIdleActivitySummaryRef.current = null;
+    inFlightIdleActivitySummaryRef.current = null;
     workingSetAtRef.current = Date.now();
     activityForegroundRef.current = 'running';
     workingSeededRef.current = false;
@@ -955,11 +998,34 @@ export const ChatPage: React.FC = () => {
     async (issuedGen: number): Promise<boolean> => {
       const sid = sessionIdRef.current;
       if (!sid || !showAgentActivityRef.current) return true;
+      const epochAtRequest = turnEpochRef.current;
+      const recoverySeqAtRequest = activityRecoverySeqRef.current;
+      const backgroundSigAtRequest = backgroundActivitySigRef.current;
+      const idleMarkerAtRequest: IdleActivitySummaryMarker | null =
+        activityForegroundRef.current === 'idle'
+          ? {
+              sessionId: sid,
+              turnEpoch: epochAtRequest,
+              liveGen: issuedGen,
+              recoverySeq: recoverySeqAtRequest,
+              backgroundSig: backgroundSigAtRequest,
+            }
+          : null;
+      inFlightIdleActivitySummaryRef.current = idleMarkerAtRequest;
       let res: { groups: TurnActivityGroupWire[] };
       try {
         res = await api.getSessionActivity(sid);
       } catch {
+        if (inFlightIdleActivitySummaryRef.current === idleMarkerAtRequest) {
+          inFlightIdleActivitySummaryRef.current = null;
+        }
+        if (sid === sessionIdRef.current) {
+          lastIdleActivitySummaryRef.current = null;
+        }
         return false; // transient failure → caller retries; a stale card is hidden by the working gate
+      }
+      if (inFlightIdleActivitySummaryRef.current === idleMarkerAtRequest) {
+        inFlightIdleActivitySummaryRef.current = null;
       }
       if (sid !== sessionIdRef.current || !showAgentActivityRef.current) return true;
       const fetched = (res.groups ?? []).map(groupFromWire);
@@ -976,6 +1042,7 @@ export const ChatPage: React.FC = () => {
         return groups.map((g) => (g.rows || !prevRows.has(g.id) ? g : { ...g, rows: prevRows.get(g.id) }));
       });
       if (inflight) {
+        lastIdleActivitySummaryRef.current = null;
         // A live tail does not prove history is loaded. Always reconcile the
         // current running generation with its durable rows; the reducer merges
         // overlap and keeps live events that arrived during this read.
@@ -1002,6 +1069,20 @@ export const ChatPage: React.FC = () => {
         // Authoritative idle: clear the finished buffer so the card swaps to its
         // chip, but only if still the same generation (newer rows are kept).
         dispatchLive({ type: 'clear_for_gen', gen: issuedGen });
+        if (
+          idleMarkerAtRequest !== null
+          && turnEpochRef.current === epochAtRequest
+          && activityRecoverySeqRef.current === recoverySeqAtRequest
+          && backgroundActivitySigRef.current === backgroundSigAtRequest
+          && liveStateRef.current.gen === issuedGen
+          && liveStateRef.current.rows.length === 0
+        ) {
+          lastIdleActivitySummaryRef.current = idleMarkerAtRequest;
+        } else {
+          lastIdleActivitySummaryRef.current = null;
+        }
+      } else {
+        lastIdleActivitySummaryRef.current = null;
       }
       return true;
     },
@@ -1057,6 +1138,8 @@ export const ChatPage: React.FC = () => {
         setLoadingActivity({});
         setActivityError({});
         activityRefreshPendingRef.current = false;
+        lastIdleActivitySummaryRef.current = null;
+        inFlightIdleActivitySummaryRef.current = null;
         if (activityRetryTimerRef.current !== null) {
           window.clearTimeout(activityRetryTimerRef.current);
           activityRetryTimerRef.current = null;
@@ -2077,6 +2160,7 @@ export const ChatPage: React.FC = () => {
         // overlapping sync whose idle response lands AFTER this one can't clear
         // the Stop we just confirmed live — its captured epoch is now stale (P2).
         markWorking();
+        backgroundActivitySigRef.current = backgroundActivitySignature(res);
         setRuntimeState(res);
         scheduleActivityRefresh();
         return;
@@ -2089,8 +2173,10 @@ export const ChatPage: React.FC = () => {
       //      false negative.
       const sinceSet = Date.now() - workingSetAtRef.current;
       // Idle cannot carry live recovery, even inside the optimistic send grace.
+      backgroundActivitySigRef.current = backgroundActivitySignature(res);
       setRuntimeState({ ...res, model_recovery: [] });
       if (sinceSet > WORKING_SETTLE_GRACE_MS) {
+        const previousForeground = activityForegroundRef.current;
         const recoveredDroppedTurnEnd = workingRef.current;
         if (recoveredDroppedTurnEnd) turnEpochRef.current += 1;
         activityForegroundRef.current = 'idle';
@@ -2100,10 +2186,30 @@ export const ChatPage: React.FC = () => {
         // FIFTH settle signal (same contract as terminal message.new / turn.end /
         // reconnect / visibility) — mark the generation settled and rebuild from
         // storage so the finished turn gets its chip and the stale buffer clears.
-        // The card is already hidden by the working gate; this produces the chip.
+        // Skip the summary refetch on steady idle ticks when nothing changed since
+        // the last successful (or already in-flight) idle summary read.
         if (showAgentActivityRef.current) {
-          dispatchLive({ type: 'settle' });
-          scheduleActivityRefresh();
+          const currentIdleMarker: IdleActivitySummaryMarker = {
+            sessionId,
+            turnEpoch: turnEpochRef.current,
+            liveGen: liveStateRef.current.gen,
+            recoverySeq: activityRecoverySeqRef.current,
+            backgroundSig: backgroundActivitySigRef.current,
+          };
+          const unchangedIdle =
+            eventStreamConnectedRef.current
+            && previousForeground === 'idle'
+            && !recoveredDroppedTurnEnd
+            && !res.recovered_agent_status
+            && liveStateRef.current.rows.length === 0
+            && (
+              sameIdleActivitySummaryMarker(lastIdleActivitySummaryRef.current, currentIdleMarker)
+              || sameIdleActivitySummaryMarker(inFlightIdleActivitySummaryRef.current, currentIdleMarker)
+            );
+          if (!unchangedIdle) {
+            dispatchLive({ type: 'settle' });
+            scheduleActivityRefresh();
+          }
         }
         if (recoveredDroppedTurnEnd) void refreshSessionRow();
       } else if (graceResyncRef.current === null) {
@@ -2239,6 +2345,7 @@ export const ChatPage: React.FC = () => {
           workingRef.current = false;
           setWorking(false);
         }
+        backgroundActivitySigRef.current = backgroundActivitySignature(bootstrap.turn_state);
         setRuntimeState({
           ...bootstrap.turn_state,
           model_recovery: bootstrap.turn_state.foreground === 'running'
@@ -2357,7 +2464,9 @@ export const ChatPage: React.FC = () => {
     turnKnownRef.current = false;
     workingRef.current = false;
     setWorking(false);
-    setRuntimeState(emptyRuntimeState());
+    const resetRuntime = emptyRuntimeState();
+    backgroundActivitySigRef.current = backgroundActivitySignature(resetRuntime);
+    setRuntimeState(resetRuntime);
     setQueue([]);
     setSendingQueueNow(false);
     setInitialDraft(sessionId ? api.getCachedSessionDraft(sessionId) : null);
@@ -2373,6 +2482,8 @@ export const ChatPage: React.FC = () => {
     setLoadingActivity({});
     setActivityError({});
     activityRefreshPendingRef.current = false;
+    lastIdleActivitySummaryRef.current = null;
+    inFlightIdleActivitySummaryRef.current = null;
     if (activityRetryTimerRef.current !== null) {
       window.clearTimeout(activityRetryTimerRef.current);
       activityRetryTimerRef.current = null;
@@ -2404,6 +2515,7 @@ export const ChatPage: React.FC = () => {
         void refresh();
         return;
       }
+      activityRecoverySeqRef.current += 1;
       void reconcile({ force: true });
       void refreshQueue();
       void syncTurnState({ quiet: true });
@@ -2427,6 +2539,7 @@ export const ChatPage: React.FC = () => {
         // Apply it before history/cap filters can drop the message from this view;
         // detached completions only refresh storage, never reset the live group.
         if (showAgentActivityRef.current && shouldRefreshAgentActivityForMessage(msg)) {
+          activityRecoverySeqRef.current += 1;
           if (isTerminalAgentMessage(msg)) dispatchLive({ type: 'settle' });
           else if (isAgentActivityBoundaryMessage(msg)) dispatchLive({ type: 'reset' });
           scheduleActivityRefresh();
@@ -2439,6 +2552,7 @@ export const ChatPage: React.FC = () => {
         // cannot match here and needs no metadata-keyed exemption to escape the
         // activity buffer.
         if (showAgentActivityRef.current && isActivityMessageType(msg.type)) {
+          activityRecoverySeqRef.current += 1;
           if (!historicalWindowRef.current) ingestActivityRow(msg);
           if (hasUnconfirmedHostedInterruption(liveStateRef.current.rows)) scheduleActivityRefresh();
           return;
@@ -2575,12 +2689,16 @@ export const ChatPage: React.FC = () => {
       },
       onConnectionState: (state) => {
         const connected = state === 'connected';
+        eventStreamConnectedRef.current = connected;
         setEventStreamConnected(connected);
-        // Not from a hidden page in a shell with a direct path: this read
-        // would take the page off that path (`nativeDirectPageHidden`). The
-        // return catches up through `onConnected`, and the interval below
-        // covers a stream that stays down; it never runs while hidden.
-        if (!connected && !nativeDirectPageHidden()) void syncTurnState({ quiet: true });
+        if (!connected) {
+          activityRecoverySeqRef.current += 1;
+          // Not from a hidden page in a shell with a direct path: this read
+          // would take the page off that path (`nativeDirectPageHidden`). The
+          // return catches up through `onConnected`, and the interval below
+          // covers a stream that stays down; it never runs while hidden.
+          if (!nativeDirectPageHidden()) void syncTurnState({ quiet: true });
+        }
       },
       onError: () => {
         // ApiContext owns the explicit retry loop; keep the page usable while
@@ -2593,6 +2711,25 @@ export const ChatPage: React.FC = () => {
   useEffect(() => {
     setRuntimeState((current) => ({ ...current, pending_input_count: queue.length }));
   }, [queue.length]);
+
+  // Returning to visible after being hidden invalidates the idle-reconcile
+  // dedup marker so the next reconciliation read re-verifies durable activity
+  // without issuing an unsolicited fetch on a healthy idle tab with no timer.
+  useEffect(() => {
+    let wasHidden = document.visibilityState === 'hidden';
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        wasHidden = true;
+        return;
+      }
+      if (wasHidden && document.visibilityState === 'visible') {
+        wasHidden = false;
+        activityRecoverySeqRef.current += 1;
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, []);
 
   // Reconcile (don't kill) while foreground or background work is present: there is no turn-duration
   // timeout, so a long agent can run for hours and must keep Stop + the indicator
@@ -2789,20 +2926,25 @@ export const ChatPage: React.FC = () => {
           if (sessionId === sessionIdRef.current) {
             void syncTurnStateRef.current?.();
             setWorking(false);
-            // Routes answer either the flat ``{"error": "<sentence>"}`` or the shared
-            // CODED shape (``{"error": {code, message}, code, message}``) — the
-            // runtime-owned session's ``403 reserved_session`` is the latter, and
-            // ``String(body.error)`` renders that object as literal "[object Object]".
-            const parsed = body ? selectApiErrorFields(body, `HTTP ${response.status}`) : null;
-            setError(
-              parsed
-                ? parsed.code
-                  ? t(`errors.${parsed.code}`, { defaultValue: parsed.fallback })
-                  : parsed.fallback
-                : body?.detail
-                  ? String(body.detail)
-                  : `HTTP ${response.status}`,
-            );
+            // Routes answer either a server-localized ``_coded_error_response``
+            // (``{"error": {code, message}, code, message}``) or the flat
+            // ``{"error": "<sentence>"}`` shape — ``String(body.error)`` would
+            // render the nested object as literal "[object Object]".
+            const localized = parseServerLocalizedRejection(body);
+            if (localized) {
+              setError(localized.message);
+            } else {
+              const parsed = body ? selectApiErrorFields(body, `HTTP ${response.status}`) : null;
+              setError(
+                parsed
+                  ? parsed.code
+                    ? t(`errors.${parsed.code}`, { defaultValue: parsed.fallback })
+                    : parsed.fallback
+                  : body?.detail
+                    ? String(body.detail)
+                    : `HTTP ${response.status}`,
+              );
+            }
           }
           return false;
         }
@@ -3108,10 +3250,15 @@ export const ChatPage: React.FC = () => {
         api.convergeSessionArchived(sid);
       }
       if (!response.ok) {
-        const parsed = body ? selectApiErrorFields(body, t('chat.retryFailed')) : null;
-        setError(parsed?.code
-          ? t(`errors.${parsed.code}`, { defaultValue: parsed.fallback })
-          : parsed?.fallback ?? t('chat.retryFailed'));
+        const localized = parseServerLocalizedRejection(body);
+        if (localized) {
+          setError(localized.message);
+        } else {
+          const parsed = body ? selectApiErrorFields(body, t('chat.retryFailed')) : null;
+          setError(parsed?.code
+            ? t(`errors.${parsed.code}`, { defaultValue: parsed.fallback })
+            : parsed?.fallback ?? t('chat.retryFailed'));
+        }
         return false;
       }
       // The retry's input row joins the transcript like any other ingest, through
@@ -3146,12 +3293,14 @@ export const ChatPage: React.FC = () => {
       // On success the backend is interrupted and the authoritative ``turn.end``
       // clears the working state, so we don't clear it here.
       if (res && res.status === 'stale_released') {
+        activityRecoverySeqRef.current += 1;
         setWorking(false);
         void syncTurnState();
       } else if (res && res.ok === false) {
         if (res.code === 'not_in_flight') {
           // The controller has no running turn — our working state was stale
           // (a missed turn.end). Clear it instead of leaving Stop stuck (Codex P2).
+          activityRecoverySeqRef.current += 1;
           setWorking(false);
           void syncTurnState();
         } else {
@@ -3229,10 +3378,14 @@ export const ChatPage: React.FC = () => {
     // state if no newer authoritative Turn event has arrived in the meantime.
     markWorking();
     const turnEpochAtSend = turnEpochRef.current;
-    const reconcileFailure = async (keepWorking = false) => {
+    const reconcileFailure = async (keepWorking = false, explicitMessage?: string | null) => {
       const refreshedQueue = await refreshQueue(isCurrentRequest);
       if (!isCurrentRequest()) return;
       if (!keepWorking && turnEpochAtSend === turnEpochRef.current) setWorking(false);
+      if (explicitMessage) {
+        setError(explicitMessage);
+        return;
+      }
       // HTTP refusals and transport failures have the same evidence boundary:
       // retry advice is safe only for this exact, still-unfenced Delivery.
       // A gone/fenced row or an unreadable/superseded snapshot is ambiguous.
@@ -3257,7 +3410,8 @@ export const ChatPage: React.FC = () => {
         // Response detail is a transport/controller diagnostic, not
         // user-facing copy. Reconcile even HTTP failures such as stale_head:
         // another tab may already have sent the clicked Delivery.
-        await reconcileFailure(res.code === 'stop_failed');
+        const localized = parseServerLocalizedRejection(res);
+        await reconcileFailure(res.code === 'stop_failed', localized?.message);
         return;
       } else if (res?.status === 'queued') {
         const deferredBot = botForSession(sid);
@@ -3740,7 +3894,7 @@ export const ChatPage: React.FC = () => {
     failedBootstrapSessionId,
     snapshotSessionId: chatSnapshotView?.sessionId ?? null,
   });
-  const agentDisplayName = session ? sessionAgentDisplayName(session, agents) : '';
+  const agentDisplayName = session ? sessionAgentDisplayName(session, agents, t('common.removedAssistant')) : '';
   const conversationBot = botConversation ? botForSession(sessionId) : undefined;
   // A Bot's conversation reads like talking to a person while its "Hide details"
   // is on (docs/plans/bots.md D5): on unless the Bot turned it off, including
@@ -3856,6 +4010,7 @@ export const ChatPage: React.FC = () => {
             read_at: result.reset_at,
           });
         }
+        activityRecoverySeqRef.current += 1;
         void syncTurnState();
         return;
       }
@@ -4044,7 +4199,7 @@ export const ChatPage: React.FC = () => {
           />
         )}
         {error && (
-          <div className="motion-appear mx-auto mt-3 w-full max-w-[1080px] rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink">
+          <div role="alert" className="motion-appear mx-auto mt-3 w-full max-w-[1080px] break-words rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink">
             {error}
           </div>
         )}
@@ -4490,7 +4645,7 @@ const ActivityRow: React.FC<{
   const returnKey = activityReturnI18nKey(item);
   const subtitle =
     kind === 'backend_activity' && item.backend
-      ? `${getBackendUiMeta(item.backend).label} · ${relative}`
+      ? `${backendDisplayLabel(item.backend, null, t('common.removedAssistant'))} · ${relative}`
       : returnKey
         ? `${relative} · ${t(`chat.activities.return.${returnKey}`)}`
         : relative;
@@ -5017,7 +5172,7 @@ const ChatRoutePicker: React.FC<ChatRoutePickerProps> = ({ session, agents, defa
       defaultLabel={
         canClearToDefault
           ? defaultAgent
-            ? t('newSession.defaultAgentNamed', { name: defaultAgent.name })
+            ? t('newSession.defaultAgentNamed', { name: agentDisplayLabel(defaultAgent, t('common.removedAssistant')) })
             : t('newSession.defaultAgent')
           : undefined
       }
@@ -5157,7 +5312,7 @@ export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, d
     || (typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent));
   const showCompactSessionActions = hasSessionActions && !(mobileDevice && showPageMode);
   const defaultAgent = defaultAgentName ? agents.find((agent) => agent.name === defaultAgentName) : null;
-  const sessionAgentLabel = sessionAgentDisplayName(session, agents);
+  const sessionAgentLabel = sessionAgentDisplayName(session, agents, t('common.removedAssistant'));
   const header = (
     // A single compact row (ui/design: chat/header/title-hover): back button + click-to-edit
     // title and the session menu on the left, page controls on the right. The
@@ -5218,7 +5373,7 @@ export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, d
           <div className="flex min-w-0 shrink-0 items-center gap-1.5">
             {readOnlyReason !== 'system' && (
               <span className="truncate text-[12px] font-medium text-muted">
-                {sessionAgentLabel || (defaultAgent ? defaultAgent.name : t('newSession.defaultAgent'))}
+                {sessionAgentLabel || (defaultAgent ? agentDisplayLabel(defaultAgent, t('common.removedAssistant')) : t('newSession.defaultAgent'))}
               </span>
             )}
             {readOnlyReason && (
@@ -5862,14 +6017,24 @@ export const Transcript: React.FC<TranscriptProps> = ({
     const before = activity?.enabled ? activity.beforeAnchor.get(message.id) : undefined;
     const after = activity?.enabled ? activity.afterAnchor.get(message.id) : undefined;
     // A reply keeps the Agent that wrote it, which a switch may have replaced.
-    const author = message.author === 'agent' ? messageAuthorAgent(message, agents) : null;
+    // Never borrow the session's name for a reply marked removed without a
+    // per-message snapshot: pass the localized removed-assistant fallback only.
+    const removedFallback = t('common.removedAssistant');
+    const author = message.author === 'agent'
+      ? messageAuthorAgent(message, agents, removedFallback)
+      : null;
+    const rowAgentDisplayName = author
+      ? author.displayName
+      : message.author_display_state === 'removed'
+        ? removedFallback
+        : agentDisplayName;
     return (
       <>
         {before?.map((group) => renderActivityChip(group))}
         <MessageRow
           message={message}
           session={session}
-          agentDisplayName={author ? author.displayName : agentDisplayName}
+          agentDisplayName={rowAgentDisplayName}
           agentBackend={author?.backend ?? agentBackend}
           messageFontSize={messageFontSize}
           onQuickReply={onQuickReply}
@@ -6964,7 +7129,18 @@ export const ThinkingBubble: React.FC<{
             <RoleAvatar tone="mint"><BackendAvatar backend={agentBackend ?? session.agent_backend ?? ''} /></RoleAvatar>
           )}
           <span className="text-[11px] font-medium text-muted">
-            {statusLabel || (replyBot ? botDisplayName(replyBot) : null) || agentDisplayName || session.agent_name || t('chat.thinking')}
+            {statusLabel
+              || (replyBot ? botDisplayName(replyBot) : null)
+              || agentDisplayName
+              || (session.agent_display_name && !isConfiguredAssistantId(session.agent_display_name)
+                ? session.agent_display_name
+                : null)
+              || (session.agent_name && !isConfiguredAssistantId(session.agent_name)
+                ? session.agent_name
+                : isConfiguredAssistantId(session.agent_name)
+                  ? t('common.removedAssistant')
+                  : null)
+              || t('chat.thinking')}
           </span>
         </div>
         {onShowActivity ? (
@@ -7499,9 +7675,32 @@ export const MessageRow = memo(function MessageRow({
 
   // ----- Agent / boundary / system: left-aligned bubble with identity header -----
   const agentIdentity = isAgent || isBoundary;
+  const isRemovedAuthor = message.author_display_state === 'removed';
+  const safeSessionSnapshot =
+    session.agent_display_name && !isConfiguredAssistantId(session.agent_display_name)
+      ? session.agent_display_name
+      : null;
+  const safeAuthorName =
+    message.author_name && !isConfiguredAssistantId(message.author_name)
+      ? message.author_name
+      : null;
+  const fallbackAgentLabel = isRemovedAuthor
+    ? (safeAuthorName || t('common.removedAssistant'))
+    : (
+        safeSessionSnapshot
+        || safeAuthorName
+        || (session.agent_name && !isConfiguredAssistantId(session.agent_name)
+          ? session.agent_name
+          : isConfiguredAssistantId(session.agent_name) || isConfiguredAssistantId(agentBackend) || isConfiguredAssistantId(session.agent_backend)
+            ? t('common.removedAssistant')
+            : null)
+      );
   const name = agentIdentity
-    ? (replyBot ? botDisplayName(replyBot) : null) || agentDisplayName || session.agent_name || message.author_name
-    : message.author_name;
+    ? (replyBot ? botDisplayName(replyBot) : null)
+      || (isRemovedAuthor
+        ? (safeAuthorName || agentDisplayName || t('common.removedAssistant'))
+        : (agentDisplayName || fallbackAgentLabel))
+    : safeAuthorName;
   // Temporary RC indicator: small plain muted tag beside the Bot name above the
   // bubble for stored mid-Turn reply tool results (metadata.output_id starting "reply:").
   const showMidTurnReplyTag = isAgent && isMidTurnReplyMessage(message);

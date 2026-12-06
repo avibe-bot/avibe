@@ -39,6 +39,8 @@ import pytest
 
 from tests.e2e import windows_install_observation as win_observation
 
+pytestmark = pytest.mark.reap_processes
+
 _MOCK_UPSTREAM = Path(__file__).resolve().parent / "drivers" / "mock_llm_upstream.py"
 _BACKEND_CATALOG = Path(__file__).resolve().parents[2] / "vibe" / "data" / "backend_models.json"
 _CHAT_KEY = "sk-acceptance-chat-not-real"
@@ -51,6 +53,12 @@ _ENGINE_START_SECONDS = 600
 _ENGINE_MANIFEST_ENV = "VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH"
 _ENGINE_MANIFEST_URL_ENV = "VIBE_MODEL_HUB_ENGINE_MANIFEST_URL"
 _TURN_SECONDS = 300
+# Product start-time device-storage check budget (vibe/device_cutover_handoff.py:_BUDGET = 10.0s)
+# plus the page's read timeout for one consistent (/api/version, /api/devices) check:
+# ticket() does up to two health_identity() calls (2.0s each, vibe/internal_client.py)
+# plus one loopback /health challenge (1.0s, vibe/device_listener_readiness.py), and
+# /api/devices does one health_identity() call (2.0s) -> 10.0 + 5.0 + 2.0 = 17.0s.
+_DEVICE_ANSWER_DEADLINE_SECONDS = 17.0
 
 
 def _free_port() -> int:
@@ -72,6 +80,99 @@ def _await(condition, *, what: str, seconds: float, interval: float = 1.0):
                 return last
         time.sleep(interval)
     raise AssertionError(f"timed out waiting for {what}; last observation: {last!r}")
+
+
+def _await_device_ready(
+    service: _Service,
+    *,
+    since: float,
+    what: str,
+    read_storage=None,
+    seconds: float = _DEVICE_ANSWER_DEADLINE_SECONDS,
+    interval: float = 0.5,
+) -> tuple[dict[str, Any], dict[str, Any], float]:
+    """Wait within ``since + seconds`` for one consistent ready (version, device_storage) pair."""
+    deadline = since + seconds
+    samples: list[tuple[float, Any, Any]] = []
+    first_channel_one: list[float] = []
+
+    def poll():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        version: dict[str, Any] | None = None
+        device_channel: Any = None
+        try:
+            v_status, v_body = service.request("GET", "/api/version", timeout=min(15.0, remaining))
+        except (OSError, ValueError) as exc:
+            offset = round(time.monotonic() - since, 3)
+            samples.append((offset, f"error:{type(exc).__name__}", None))
+            return None
+        version_at = time.monotonic()
+        offset = round(version_at - since, 3)
+        if 200 <= v_status < 300 and isinstance(v_body, dict) and v_body.get("ok") is not False:
+            version = v_body
+            device_channel = version.get("device_channel")
+        else:
+            device_channel = f"http:{v_status}"
+        channel_ready = type(device_channel) is int and device_channel == 1
+        if channel_ready and version_at <= deadline and not first_channel_one:
+            first_channel_one.append(offset)
+
+        remaining = deadline - version_at
+        if remaining <= 0:
+            samples.append((offset, device_channel, "deadline_exceeded"))
+            return None
+
+        storage: dict[str, Any] | None = None
+        storage_state: Any = None
+        try:
+            if read_storage is not None:
+                raw_storage = read_storage(version, min(15.0, remaining))
+                if isinstance(raw_storage, dict):
+                    storage = raw_storage
+                    storage_state = raw_storage.get("state")
+            else:
+                d_status, d_body = service.request("GET", "/api/devices", timeout=min(15.0, remaining))
+                if 200 <= d_status < 300 and isinstance(d_body, dict) and d_body.get("ok") is not False:
+                    raw_storage = d_body.get("device_storage")
+                    if isinstance(raw_storage, dict):
+                        storage = raw_storage
+                        storage_state = raw_storage.get("state")
+                else:
+                    storage_state = f"http:{d_status}"
+        except (OSError, ValueError) as exc:
+            storage_state = f"error:{type(exc).__name__}"
+
+        completed_at = time.monotonic()
+        samples.append((offset, device_channel, storage_state))
+        if (
+            completed_at <= deadline
+            and version is not None
+            and channel_ready
+            and storage is not None
+            and storage_state == "ready"
+        ):
+            return version, storage, first_channel_one[0]
+        return None
+
+    try:
+        return _await(poll, what=what, seconds=max(0.0, deadline - time.monotonic()), interval=interval)
+    except AssertionError:
+        for offset, channel, state in samples:
+            print(
+                f"device-answer-sample +{offset:.3f}s device_channel={channel!r} device_storage={state!r}",
+                flush=True,
+            )
+        summary = "; ".join(
+            f"+{offset:.3f}s(device_channel={channel!r}, device_storage={state!r})"
+            for offset, channel, state in samples
+        ) or "<no samples>"
+        elapsed = round(time.monotonic() - since, 3)
+        raise AssertionError(
+            f"timed out waiting for {what} within {seconds:.1f}s of since (elapsed=+{elapsed:.3f}s); "
+            f"samples=[{summary}]"
+        ) from None
 
 
 class _Upstream:
@@ -723,8 +824,19 @@ def test_published_3211_home_starts_restarts_and_answers_after_upgrade(tmp_path,
             return current if current and current[0] != previous[0] and current != previous else None
 
         _await(restarted, what='a new service PID after restart', seconds=120)
+        new_pid_at = time.monotonic()
         service.wait_ready()
-        assert service.ok('GET', '/api/version')['device_channel'] == 1
+        version, storage, first_offset = _await_device_ready(
+            service,
+            since=new_pid_at,
+            what='device_channel == 1 and device_storage == ready after restart',
+        )
+        assert version['device_channel'] == 1 and storage['state'] == 'ready', (version, storage)
+        with capsys.disabled():
+            print(
+                f'device-answer-window after restart: device_channel first read 1 at +{first_offset:.3f}s since new PID',
+                flush=True,
+            )
         registry = service.avibe_home / 'state' / 'vibe.sqlite'
         with contextlib.closing(sqlite3.connect(registry.as_uri() + '?mode=ro', uri=True)) as db:
             assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0107',)]

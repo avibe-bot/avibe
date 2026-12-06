@@ -83,6 +83,15 @@ def list_devices(ctx):
             now = int(time.time())
             active = bool(service._local_links(db, instance, binding, pairing, now))
             phones = _signed(db, binding, now, auth.subject) if not active and auth.is_remote and auth.is_instance_owner else {}
+    if not bound and auth.is_remote:
+        raise MobileError('instance_access_forbidden', 403)
+    from vibe.device_storage_state import current_state
+    storage = current_state()
+    if storage.state != 'ready':
+        answer = storage.localized('en')
+        if storage.quiet:
+            answer['quiet'] = True
+        return {'devices': [_host()], 'device_storage': answer}
     if active:
         with service._release(ctx=ctx, registry_only=True) as (db, _, owner, now, _):
             from storage import device_health_source as sources
@@ -110,11 +119,4 @@ def list_devices(ctx):
                 reach = 'live' if live else 'push' if exact_native_target(db, owner.binding, row['subject'], row['device_id']) else 'none'
                 phones[row['device_id']] = {'id': row['device_id'], 'kind': 'iphone', 'name': row['display_name'] or 'iPhone',
                                             'linked': True, 'reach': reach, 'capabilities': caps, 'health_source':source}
-    listing = {'devices': [_host(), *(phones[key] for key in sorted(phones))]}
-    if bound and not active:
-        # A home left unmoved at its start with nothing waiting: the CLI tells the person to restart once.
-        # Only a home bound to Avibe Cloud: on an unbound one a restart does not yet let a phone link.
-        from vibe.device_quiet_home import quiet_unmoved_home
-        if quiet_unmoved_home():
-            listing['restart_to_link'] = True
-    return listing
+    return {'devices': [_host(), *(phones[key] for key in sorted(phones))], 'device_storage': storage.localized('en')}

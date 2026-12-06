@@ -93,7 +93,7 @@ import {
 } from '../lib/workbenchEventConnection';
 import { latestRequestVia, liveStreamVia, pageVia, setLiveStreamVia, subscribePageVia } from '../lib/liveStreamVia';
 import type { DockDoc } from './dockDoc';
-import { archivedConflictSessionId, selectApiErrorFields } from './apiErrorParse';
+import { archivedConflictSessionId, parseServerLocalizedRejection, selectApiErrorFields } from './apiErrorParse';
 import {
   SessionDraftPersistence,
   type SessionDraftSaveResult,
@@ -1408,6 +1408,8 @@ export type WorkbenchSession = {
   title: string | null;
   agent_id: string | null;
   agent_name: string | null;
+  /** Live display name or preserved historical snapshot for configured assistants. */
+  agent_display_name?: string | null;
   agent_backend: string | null;
   agent_variant: string | null;
   model: string | null;
@@ -1515,7 +1517,9 @@ export type VibeAgentFull = VibeAgentBrief & {
 export type VibeAgentOnboardingItem = {
   id: string;
   name: string;
+  display_name?: string | null;
   backend: string;
+  backend_display_name?: string | null;
   source: string;
   enabled: boolean;
   status: 'not_onboarded' | 'private' | 'published' | 'managed_elsewhere';
@@ -1790,6 +1794,8 @@ export type WorkbenchMessage = {
   source: 'user' | 'agent' | 'harness' | string | null;
   author_id: string | null;
   author_name: string | null;
+  /** Read-side author lifecycle state (e.g. ``'removed'`` when the configured assistant was deleted). */
+  author_display_state?: string | null;
   // Read-side display name for a human sender on an Organization instance,
   // resolved from author_id. Absent on a personal instance and whenever the
   // sender cannot be resolved; never carries the underlying email address.
@@ -2050,6 +2056,10 @@ export type HarnessTask = HarnessSessionSummary & HarnessDefinitionState & {
   id: string;
   name: string | null;
   agent_name: string | null;
+  agent_display_name?: string | null;
+  backend_display_name?: string | null;
+  agent_display_state?: string | null;
+  agent_removed?: boolean;
   session_policy: string | null;
   session_id: string | null;
   session_key: string;
@@ -2104,6 +2114,10 @@ export type HarnessWatch = HarnessSessionSummary & HarnessDefinitionState & {
   id: string;
   name: string | null;
   agent_name: string | null;
+  agent_display_name?: string | null;
+  backend_display_name?: string | null;
+  agent_display_state?: string | null;
+  agent_removed?: boolean;
   session_policy: string | null;
   session_id: string | null;
   session_key: string;
@@ -2210,7 +2224,11 @@ export type HarnessRun = HarnessSessionSummary & {
   callback_error: string | null;
   agent_name: string | null;
   agent_id: string | null;
+  agent_display_name?: string | null;
   agent_backend: string | null;
+  backend_display_name?: string | null;
+  agent_display_state?: string | null;
+  agent_removed?: boolean;
   model: string | null;
   reasoning_effort: string | null;
   session_policy: string | null;
@@ -2381,7 +2399,6 @@ export type DesktopRemoteUpdateErrorCode =
   | 'not_desktop_managed'
   | 'no_update_available'
   | 'update_in_progress'
-  | 'update_held_by_cutover'
   | 'desktop_shell_unavailable'
   | 'confirmation_required';
 
@@ -2392,7 +2409,6 @@ export type DesktopRemoteUpdateResult =
       ok: false;
       error: Exclude<DesktopRemoteUpdateErrorCode, 'confirmation_required'>;
       message?: string;
-      update_hold?: UpdateSnapshot['update_hold'];
       upgrade_result?: UpdateSnapshot['upgrade_result'];
     };
 
@@ -3189,14 +3205,20 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     try {
       const data = await res.json();
-      const parsed = selectApiErrorFields(data, errorMessage);
-      if (parsed) {
-        // Localize by code, falling back to the server-provided message so we never render a
-        // key like ``errors.[object Object]``.
-        errorCode = parsed.code;
-        errorMessage = parsed.code
-          ? tRef.current(`errors.${parsed.code}`, { defaultValue: parsed.fallback })
-          : parsed.fallback;
+      const localized = parseServerLocalizedRejection(data);
+      if (localized) {
+        errorCode = localized.code;
+        errorMessage = localized.message;
+      } else {
+        const parsed = selectApiErrorFields(data, errorMessage);
+        if (parsed) {
+          // Localize by code, falling back to the server-provided message so we never render a
+          // key like ``errors.[object Object]``.
+          errorCode = parsed.code;
+          errorMessage = parsed.code
+            ? tRef.current(`errors.${parsed.code}`, { defaultValue: parsed.fallback })
+            : parsed.fallback;
+        }
       }
     } catch {
       // Response is not JSON, use status text
@@ -5389,7 +5411,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         { handleError: false },
       );
       if (!res.ok && !['not_desktop_managed', 'no_update_available', 'update_in_progress',
-        'update_held_by_cutover', 'desktop_shell_unavailable', 'confirmation_required'].includes(payloadJson?.error)) {
+        'desktop_shell_unavailable', 'confirmation_required'].includes(payloadJson?.error)) {
         throw new ApiError('Desktop update request failed', res.status, payloadJson?.error ?? null);
       }
       return payloadJson as DesktopRemoteUpdateResult;

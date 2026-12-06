@@ -39,6 +39,12 @@ jobs:
         include:
           - os: macos-26
             developer_dir: /Applications/Xcode_26.6.app/Contents/Developer
+            macos_major: '26'
+            xcode: '26.6'
+          - os: xcode-27
+            developer_dir: /Applications/Xcode_27.2.app/Contents/Developer
+            macos_major: '27'
+            xcode: '27.2'
           - os: windows-latest
             developer_dir: ""
     defaults:
@@ -49,15 +55,22 @@ jobs:
 
       - name: Report pinned Apple toolchain
         if: runner.os == 'macOS'
+        env:
+          EXPECTED_MAJOR: ${{ matrix.macos_major }}
+          EXPECTED_XCODE: ${{ matrix.xcode }}
         run: |
           set -euo pipefail
+          sw_vers
+          uname -m
+          version=$(sw_vers -productVersion)
+          test "${version%%.*}" = "$EXPECTED_MAJOR"
           [ -d "$DEVELOPER_DIR" ] || {
             echo "Pinned Xcode is missing: $DEVELOPER_DIR" >&2
             exit 1
           }
           xcodebuild -version
-          [ "$(xcodebuild -version | sed -n '1p')" = "Xcode 26.6" ] || {
-            echo "Expected Xcode 26.6 from $DEVELOPER_DIR" >&2
+          [ "$(xcodebuild -version | sed -n '1p')" = "Xcode $EXPECTED_XCODE" ] || {
+            echo "Expected Xcode $EXPECTED_XCODE from $DEVELOPER_DIR" >&2
             exit 1
           }
           xcrun --sdk macosx --show-sdk-version
@@ -106,7 +119,7 @@ jobs:
       # PRs keep the existing restore-only Actions cache strategy unchanged.
       - name: Find a fresh trusted master debug artifact
         id: trusted-artifact
-        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        if: matrix.os != 'xcode-27' && github.event_name == 'push' && github.ref == 'refs/heads/master'
         continue-on-error: true
         timeout-minutes: 2
         shell: bash
@@ -149,7 +162,7 @@ jobs:
 
       - name: Find an exact debug-profile entry on master
         id: trusted
-        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        if: matrix.os != 'xcode-27' && (github.event_name == 'push' || github.event_name == 'pull_request')
         continue-on-error: true
         shell: python
         env:
@@ -208,18 +221,31 @@ jobs:
           cargo --version
           node --version
 
-      - name: Install bootstrap UI dependencies
-        run: npm ci
+      # Pure-throughput dependency installation (no WebView, account state, or
+      # timing assertions): `desktop/npm ci`, `ui/npm ci`, and the startup `.venv`
+      # (`uv==0.13.7` + `uv sync`) write disjoint trees and finish before
+      # `Install pinned driver validation dependency` (avoiding concurrent `pip`)
+      # and before `Build bootstrap and Workbench UI bundles`. Every lane streams
+      # live output and writes `$RUNNER_TEMP/desktop-prep-<lane>.log`; exact
+      # first non-zero exit codes are preserved after joining all lanes (hard
+      # OS-level cancel/SIGKILL cannot flush buffered bytes beyond already-flushed
+      # lines).
+      - name: Install bootstrap, shared UI, and startup fixture dependencies
+        timeout-minutes: 10
+        shell: python
+        run: |
+          import pathlib, sys
+          sys.path.insert(0, str(pathlib.Path('..').resolve()))
+          from scripts.desktop_prep_lanes import run_lanes
 
-      - name: Install shared account UI dependencies
-        working-directory: ui
-        run: npm ci
-
-      - name: Verify bootstrap localization contract
-        run: npm run test:i18n
-
-      - name: Test the bootstrap page's connection rule
-        run: npm run test:bootstrap
+          sys.exit(run_lanes([
+              ('desktop-npm-ci', [(['npm', 'ci'], '.')]),
+              ('ui-npm-ci', [(['npm', 'ci'], '../ui')]),
+              ('startup-venv', [
+                  (['python', '-m', 'pip', 'install', '--disable-pip-version-check', '--only-binary=:all:', '--no-deps', 'uv==0.13.7'], '..'),
+                  (['uv', 'sync', '--frozen', '--no-install-project', '--no-dev'], '..'),
+              ]),
+          ]))
 
       - name: Install pinned driver validation dependency
         working-directory: .
@@ -236,19 +262,27 @@ jobs:
           python desktop/scripts/prepare-cua-driver.py --check-manifest
 
       # Must precede every cargo step: `tauri::generate_context!` embeds
-      # `frontendDist` (../dist) at compile time, so the shell does not compile
-      # until the bootstrap UI has been built.
-      - name: Build bootstrap UI
-        run: npm run build
+      # `frontendDist` (`desktop/dist`) at compile time, and DSMOKE-001..004
+      # serves the shipped Workbench bundle (`ui/dist`). All four lanes are pure
+      # throughput with disjoint outputs and no timing assertions; they join
+      # completely before any Cargo build, WebView probe, or timing test runs.
+      - name: Build bootstrap and Workbench UI bundles and run static checks
+        timeout-minutes: 10
+        shell: python
+        run: |
+          import pathlib, sys
+          sys.path.insert(0, str(pathlib.Path('..').resolve()))
+          from scripts.desktop_prep_lanes import run_lanes
 
-      # Build the shipped Workbench bundle (`ui/dist`) served by the real local
-      # Runtime during DSMOKE-001..004.
-      - name: Build Workbench UI
-        working-directory: ui
-        run: node node_modules/vite/bin/vite.js build
-
-      - name: Check Rust formatting
-        run: cargo fmt --all -- --check
+          sys.exit(run_lanes([
+              ('bootstrap-build', [(['npm', 'run', 'build'], '.')]),
+              ('workbench-build', [(['node', 'node_modules/vite/bin/vite.js', 'build'], '../ui')]),
+              ('bootstrap-checks', [
+                  (['npm', 'run', 'test:i18n'], '.'),
+                  (['npm', 'run', 'test:bootstrap'], '.'),
+              ]),
+              ('rustfmt', [(['cargo', 'fmt', '--all', '--', '--check'], '.')]),
+          ]))
 
       # Every cargo step that resolves dependencies passes --locked, as the
       # release's updater step does: a Cargo.lock that no longer matches the
@@ -309,9 +343,11 @@ jobs:
           exit "$compile_status"
 
       # Keep every unit/bin/integration test, doctest, and the release-consumed
-      # `verify_update` example compiled and tested on both OSes; non-gate
+      # `verify_update` example compiled and tested on both OSes with its own
+      # independent timeout (never sharing a step timeout with DSMOKE); non-gate
       # examples are checked daily by desktop-shell-nightly.yml.
       - name: Test Rust
+        timeout-minutes: 20
         shell: bash
         run: |
           set -euo pipefail
@@ -373,12 +409,6 @@ jobs:
         shell: pwsh
         run: ./scripts/test-windows-computer-use-process.ps1
 
-      - name: Install startup fixture dependencies
-        working-directory: .
-        run: |
-          python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
-          uv sync --frozen --no-install-project --no-dev
-
       - name: Verify launcher stdout closes while Runtime children stay alive
         env:
           AVIBE_TEST_PYTHON: ${{ github.workspace }}/.venv/${{ runner.os == 'Windows' && 'Scripts/python.exe' || 'bin/python' }}
@@ -393,8 +423,10 @@ jobs:
       # Real Tauri + OS WebView (WKWebView on macOS, WebView2 on Windows)
       # main-flow smoke covering DSMOKE-001..004 and negative controls against
       # the real shipped Workbench (`ui/dist`) + Python Runtime and isolated
-      # loopback peers with disposable state and no installer execution.
-      - name: Verify desktop main-flow smoke (DSMOKE-001..004) in a real WebView
+      # loopback peers with disposable state and no installer execution. On
+      # macOS, DSMOKE-005 brings the in-app Vault's protected panel ready under
+      # the shell's navigation rule, reading the public pinned sandbox release.
+      - name: Verify desktop main-flow smoke (DSMOKE-001..005) in a real WebView
         timeout-minutes: 10
         shell: bash
         env:
@@ -419,7 +451,7 @@ jobs:
             --fixtures runtime-host/tests/fixtures/updater \
             --repo-root "$AVIBE_DSMOKE_REPO_ROOT" \
             --runtime-python "$AVIBE_DSMOKE_RUNTIME_PYTHON" \
-            --timeout 180 \
+            --timeout 300 \
             --log "$RUNNER_TEMP/desktop-main-flow-smoke.log"
 
       - name: Verify Windows installer transaction with isolated native fixtures
@@ -468,8 +500,12 @@ jobs:
       # capture: the empty chat composer below a scrolled conversation must
       # draw its caret after a click. WebKit can keep the caret's state and not
       # draw it, which neither the DOM nor Playwright's WebKit shows.
+      # Not on xcode-27: on its 27.0.1 (26A434) image the capture is blank before
+      # the click (darkest 247; macos-26 reads 103 for the placeholder text), so
+      # the measurement is invalid there. macos-26 keeps this gate. Follow-up:
+      # restore it on xcode-27 once the capture shows the placeholder.
       - name: Verify the composer draws its caret in a real WebView
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && matrix.os != 'xcode-27'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -493,8 +529,9 @@ jobs:
       # A cache or artifact failure is never a product failure.
       - name: Measure trusted debug dependency cache
         id: cargo-size
+        # No second macOS cache producer or budget: the candidate host builds cold.
         if: >-
-          github.event_name == 'push' && github.ref == 'refs/heads/master' &&
+          matrix.os != 'xcode-27' && github.event_name == 'push' && github.ref == 'refs/heads/master' &&
           (steps.trusted-artifact.outputs.fresh != 'true' || steps.artifact-unpack.outputs.ready != 'true' || steps.reuse.outcome != 'success' ||
            (steps.trusted.outputs.fresh != 'true' && inputs.cache-maintained))
         continue-on-error: true

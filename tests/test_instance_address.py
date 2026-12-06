@@ -619,6 +619,134 @@ def active_health_devices(store):
         return [row["id"] for row in conn.execute("SELECT id FROM devices WHERE revoked_at IS NULL")]
 
 
+@pytest.mark.parametrize('key', ['UNUSABLE_KEY', 'RESTAGE_KEY'])
+def test_address_change_does_not_wait_for_unservable_local_enrollment(address_phone, monkeypatch, tmp_path, key):
+    from vibe import device_storage_state
+    from vibe.binding_admission import admitted
+
+    _, _, store, phone = address_phone
+    assert active_health_devices(store) == [phone]
+    with get_cached_sqlite_engine().begin() as conn:
+        assert conn.exec_driver_sql('SELECT count(*) FROM device_health_links').scalar_one() == 0
+        conn.exec_driver_sql('INSERT INTO state_meta(key,value_json,updated_at) VALUES(?,?,CURRENT_TIMESTAMP)',
+                             (getattr(device_storage_state, key), 'true'))
+    from storage import device_health_address
+    # Stop immediately after the exact cutoff commits to MAIN, before marking
+    # the journal step complete. Neither attempt may open the private store.
+    with monkeypatch.context() as crash:
+        defer = device_health_address.defer_if_unpaired
+
+        def die_after_main_commit(cutoff):
+            assert defer(cutoff)
+            raise KeyboardInterrupt('after cutoff commit')
+
+        crash.setattr(device_health_address, 'defer_if_unpaired', die_after_main_commit)
+        crash.setattr(instance_address, '_health_store', lambda: pytest.fail('opened Health on rename'))
+        rename_to('new')
+        with pytest.raises(KeyboardInterrupt, match='after cutoff commit'):
+            run()
+    interrupted = instance_address._journal(binding())
+    assert 'health' not in interrupted['steps']
+    with get_cached_sqlite_engine().connect() as reg:
+        assert json.loads(device_health_address.pending(reg)[0]) == interrupted['health_cutoff']
+    with monkeypatch.context() as retry:
+        retry.setattr(instance_address, '_health_store', lambda: pytest.fail('opened Health on retry'))
+        run()
+    assert binding().active_host == NEW
+    assert instance_address._journal(binding()) is None
+    assert instance_address._load_state(binding().instance_id)['last_operation']['state'] == 'applied'
+    for admission in ('pairing', 'desktop', 'publication', 'address', 'reset'):
+        with admitted(admission):
+            pass
+
+    from tests.fixtures.device_fresh_paired import started_pair
+    from config.v2_config import V2Config
+    with get_cached_sqlite_engine().connect() as reg:
+        first_cutoff = json.loads(device_health_address.pending(reg)[0])
+    assert first_cutoff == interrupted['health_cutoff']
+    rename_to('third')
+    run()
+    assert instance_address._journal(binding()) is None
+    with get_cached_sqlite_engine().connect() as reg:
+        assert json.loads(device_health_address.pending(reg)[0]) > first_cutoff
+    if key == 'UNUSABLE_KEY':
+        from vibe import internal_client
+        monkeypatch.setattr(internal_client, 'health_identity_sync', lambda: {'device_storage': 'unusable'})
+        browser = ui_server.app.test_client()
+        reply = browser.post('/api/devices/storage/clear', base_url=LOCAL, json={}, headers=csrf_headers(browser, LOCAL))
+        assert reply.status_code == 200, reply.text
+        with get_cached_sqlite_engine().connect() as reg:
+            assert device_health_address.pending(reg) is None
+        with started_pair(monkeypatch, V2Config.load(), test_root=tmp_path) as recovered:
+            assert recovered.existing_store() is None
+    else:
+        from contextlib import closing
+        from tests.test_device_storage_situation_14_unlink_finishes import _run_real_start
+        from vibe import runtime
+
+        with closing(sqlite3.connect(store.path, timeout=0)) as locker:
+            locker.execute('BEGIN IMMEDIATE')
+            try:
+                state, generation, timing = _run_real_start(V2Config.load(), label='instance_address:locked-pending')
+                assert state == 'waiting' and generation is None
+                timing.assert_within_budget(context='instance_address:locked-pending')
+                with get_cached_sqlite_engine().connect() as reg:
+                    assert device_health_address.pending(reg) is not None
+                    assert not reg.exec_driver_sql('SELECT 1 FROM state_meta WHERE key=?',
+                                                   (device_storage_state.UNUSABLE_KEY,)).first()
+            finally:
+                if runtime.current_process_owns_service_instance():
+                    runtime.release_service_instance_lock()
+        with started_pair(monkeypatch, V2Config.load(), test_root=tmp_path) as recovered:
+            assert phone not in active_health_devices(recovered.mobile_store())
+        with get_cached_sqlite_engine().connect() as reg:
+            assert device_health_address.pending(reg) is None
+
+
+@pytest.mark.no_sqlite_template
+def test_waiting_predecessor_finishes_local_rename_without_opening_health(tmp_path, monkeypatch, tagged_device_seed, request):
+    import shutil
+    from contextlib import closing
+    from config import paths
+    from config.v2_config import V2Config
+    from storage import device_health_address
+    from tests.fixtures.device_fresh_paired import started_pair
+    from tests.test_device_storage_situation_14_unlink_finishes import _run_real_start
+    from vibe import device_cutover_handoff as handoff, runtime
+    from vibe.binding_admission import admitted
+
+    home = tmp_path / 'instance'
+    shutil.copytree(tagged_device_seed('address-local'), home)
+    monkeypatch.setenv('AVIBE_HOME', str(home))
+    request.getfixturevalue('address')
+    private = paths.get_state_dir() / 'mobile' / 'mobile.sqlite3'
+    with closing(sqlite3.connect(private.as_uri() + '?mode=ro', uri=True)) as db:
+        phone, = db.execute('SELECT id FROM devices WHERE revoked_at IS NULL').fetchone()
+    before = private.read_bytes()
+    with monkeypatch.context() as blocked:
+        blocked.setattr(handoff, '_drained', lambda previous, deadline: False)
+        try:
+            state, generation, timing = _run_real_start(V2Config.load(), label='instance_address:waiting-predecessor')
+            assert state == 'waiting' and generation is None
+            timing.assert_within_budget(context='instance_address:waiting-predecessor')
+        finally:
+            if runtime.current_process_owns_service_instance():
+                runtime.release_service_instance_lock()
+        blocked.setattr(instance_address, '_health_store', lambda: pytest.fail('rename opened predecessor Health'))
+        rename_to('new')
+        run()
+        assert instance_address._load_state(binding().instance_id)['last_operation']['state'] == 'applied'
+        with admitted('pairing'):
+            pass
+        with get_cached_sqlite_engine().connect() as reg:
+            assert device_health_address.pending(reg) is not None
+        assert private.read_bytes() == before
+    with started_pair(monkeypatch, V2Config.load(), test_root=tmp_path) as recovered:
+        assert phone not in active_health_devices(recovered.mobile_store())
+    with get_cached_sqlite_engine().connect() as reg:
+        assert device_health_address.pending(reg) is None
+
+
 def test_b1_c1_an_own_change_switches_ends_sessions_and_lists_the_devices(address_phone):
     plane, _, store, _ = address_phone
     owner_cookie, owner_sid = sign_in()
@@ -1549,24 +1677,169 @@ def test_b5_an_older_reply_cannot_name_the_address_or_decide_what_is_deleted(add
     assert instance_address.describe()["unrecognized_change"]["hostname"] == THIRD
 
 
-def test_c4_a_health_store_that_cannot_be_read_is_not_taken_for_no_pairings(address_phone):
-    from storage.device_cutover import CutoverNotReady
+@pytest.mark.parametrize('failure', ['same-inode', 'busy', 'unreadable'])
+def test_c4_a_health_store_that_cannot_be_read_is_not_taken_for_no_pairings(address_phone, monkeypatch, tmp_path, failure):
+    from config.v2_config import V2Config
+    import os
+    import stat
+    from core.mobile_health_contract import MobileError
+    from storage import device_cutover as cut, device_health_address
+    from tests.fixtures.device_fresh_paired import started_pair
+    from vibe.binding_admission import admitted
+    from vibe.device_storage_state import READY, WAITING, recheck_state
 
     _, _, store, phone = address_phone
-    rename_to("new")
+    rename_to('new')
     path = store.path
-    held = path.rename(path.with_suffix('.held'))
-    with pytest.raises(CutoverNotReady):
+    mode = stat.S_IMODE(path.parent.stat().st_mode)
+    ino = path.stat().st_ino
+    observed = []
+    revoke = instance_address._revoke_health
+
+    def observing_revoke(cutoff):
+        observed.append(instance_address._journal(binding())['health_cutoff'])
+        return revoke(cutoff)
+
+    monkeypatch.setattr(instance_address, '_revoke_health', observing_revoke)
+    with monkeypatch.context() as broken:
+        if failure == 'same-inode':
+            held = path.rename(path.with_suffix('.held'))
+        elif failure == 'busy':
+            def busy(*args):
+                raise cut.CutoverBusy('fixture busy private source')
+            broken.setattr(cut, 'open_paired_source', busy)
+        else:
+            if os.name == 'nt' or os.geteuid() == 0:
+                pytest.skip('requires enforced POSIX directory permissions')
+            path.parent.chmod(0)
+        try:
+            run()
+        finally:
+            if failure == 'unreadable':
+                path.parent.chmod(mode)
+            elif failure == 'same-inode':
+                held.rename(path)
+                assert path.stat().st_ino == ino
+    assert binding().active_host == NEW and instance_address._journal(binding()) is None
+    assert instance_address._load_state(binding().instance_id)['last_operation']['state'] == 'applied'
+    assert active_health_devices(store) == [phone]  # Physical access returned, but serving must not.
+    with get_cached_sqlite_engine().connect() as reg:
+        assert observed == [json.loads(device_health_address.pending(reg)[0])]
+        assert recheck_state(READY, reg) == WAITING
+    with admitted('pairing'):
+        pass
+    with pytest.raises(MobileError, match='private_storage_unavailable') as refused:
+        instance_address._health_store()
+    assert refused.value.status == 503
+    # The status command and the Devices backend both narrow the same live sample.
+    from vibe import internal_client
+    from vibe.device_storage_state import current_state
+    with monkeypatch.context() as sampled:
+        sampled.setattr(internal_client, 'health_identity_sync', lambda: {'device_storage': 'ready'})
+        assert current_state() == WAITING
+        browser = ui_server.app.test_client()
+        reply = browser.post('/api/devices/health/clear', base_url=LOCAL, json={}, headers=csrf_headers(browser, LOCAL))
+        assert reply.status_code == 503 and 'private_storage_unavailable' in reply.text
+    if failure == 'same-inode' and os.name != 'nt':
+        # The released constructor's sibling lock is not the private DB.
+        lock = path.parent / 'mobile.migration.lock'
+        assert lock.is_file() and lock.stat().st_nlink == 1
+        lock.chmod(0o644)
+    with started_pair(monkeypatch, V2Config.load(), test_root=tmp_path) as pair:
+        assert active_health_devices(pair.mobile_store()) == []
+    with get_cached_sqlite_engine().connect() as reg:
+        assert device_health_address.pending(reg) is None
+
+
+def test_partial_address_revocation_finishes_on_next_start(address_phone, tmp_path, monkeypatch):
+    from config.v2_config import V2Config
+    from storage import device_health_address
+    from tests.fixtures.device_fresh_paired import started_pair
+
+    _, _, store, phone = address_phone
+    other = health_pairing(store, legacy_initial=True)
+    assert set(active_health_devices(store)) == {phone, other}
+    rename_to('new')
+    committed = []
+    revoke = type(store).revoke
+    def interrupt_after_commit(self, **kwargs):
+        revoke(self, **kwargs)
+        committed.append(kwargs['device_id'])
+        raise OSError('fixture interruption after one private commit')
+    with monkeypatch.context() as first:
+        first.setattr(type(store), 'revoke', interrupt_after_commit)
         run()
-    # The address moved; the real private file could not be opened, so the journal owes Health.
-    assert binding().active_host == NEW and instance_address._journal(binding()) is not None
-    cutoff = instance_address._journal(binding())['health_cutoff']
-    held.rename(path)  # restore the same file, not a copy with a different identity
-    assert active_health_devices(store) == [phone]
-    assert instance_address.describe()["health"]["cleanup"] == "pending"
-    assert instance_address._journal(binding())['health_cutoff'] == cutoff
+    assert len(committed) == 1 and set(active_health_devices(store)) == {phone, other} - set(committed)
+    assert instance_address._journal(binding()) is None
+    with get_cached_sqlite_engine().connect() as reg:
+        assert device_health_address.pending(reg)
+    with started_pair(monkeypatch, V2Config.load(), test_root=tmp_path) as pair:
+        assert active_health_devices(pair.mobile_store()) == []
+    with get_cached_sqlite_engine().connect() as reg:
+        assert device_health_address.pending(reg) is None
+
+
+def test_paired_address_cutoff_survives_permanent_private_loss_until_authorized_clear(address_phone, monkeypatch, tmp_path):
+    import os
+    from config.v2_config import V2Config
+    from storage import device_health_address
+    from tests.test_device_storage_situation_14_unlink_finishes import _run_real_start
+    from vibe import device_cutover_processes, internal_client, runtime
+    from vibe.device_storage_state import UNUSABLE, recheck_state
+
+    _, _, store, _ = address_phone
+    rename_to('new')
+    store.path.rename(tmp_path / 'held-private.sqlite')
     run()
-    assert active_health_devices(store) == [] and instance_address.describe()["health"]["cleanup"] == "none"
+    assert instance_address._journal(binding()) is None
+    monkeypatch.setattr(device_cutover_processes.psutil, 'pids', lambda: [os.getpid()])
+    try:
+        state, generation, timing = _run_real_start(V2Config.load(), label='instance_address:permanent-loss')
+        assert state == 'unusable' and not generation
+        timing.assert_within_budget(context='instance_address:permanent-loss')
+        with get_cached_sqlite_engine().connect() as reg:
+            assert device_health_address.pending(reg) and recheck_state(UNUSABLE, reg) == UNUSABLE
+        monkeypatch.setattr(internal_client, 'health_identity_sync', lambda: {'device_storage': state})
+        browser = ui_server.app.test_client()
+        result = browser.post('/api/devices/storage/clear', base_url=LOCAL, json={}, headers=csrf_headers(browser, LOCAL))
+        assert result.status_code == 200, result.text
+        with get_cached_sqlite_engine().connect() as reg:
+            assert device_health_address.pending(reg) is None
+    finally:
+        if runtime.current_process_owns_service_instance():
+            runtime.release_service_instance_lock()
+
+
+@pytest.mark.parametrize('broken', ['main-query', 'cutoff-write'])
+def test_main_failure_during_address_health_step_leaves_journal(address_phone, monkeypatch, broken):
+    from core.mobile_health_contract import ChannelRegistryUnavailable
+    from sqlalchemy.exc import IntegrityError
+    from storage import device_cutover as cut, device_health_address
+
+    _, _, store, _ = address_phone
+    rename_to('new')
+    health_step = instance_address._revoke_health
+    def fail_in_step(cutoff):
+        if broken == 'main-query':
+            def bad_query(db, *args):
+                db.execute('SELECT value FROM missing_fixture_table')
+            monkeypatch.setattr(cut, '_completed_main', bad_query)
+        else:
+            store.path.rename(store.path.with_suffix('.held'))
+            with get_cached_sqlite_engine().begin() as reg:
+                reg.exec_driver_sql(f"CREATE TRIGGER fail_cutoff BEFORE INSERT ON state_meta WHEN NEW.key='{device_health_address.KEY}' "
+                                    "BEGIN SELECT RAISE(ABORT,'fixture cutoff write refused'); END")
+        health_step(cutoff)
+    monkeypatch.setattr(instance_address, '_revoke_health', fail_in_step)
+    with pytest.raises(ChannelRegistryUnavailable if broken == 'main-query' else IntegrityError) as refused:
+        run()
+    if broken == 'main-query':
+        assert 'missing_fixture_table' in str(refused.value.__cause__)
+    else:
+        assert 'fixture cutoff write refused' in str(refused.value)
+    assert 'health' not in instance_address._journal(binding())['steps']
+    with get_cached_sqlite_engine().connect() as reg:
+        assert device_health_address.pending(reg) is None
 
 
 def test_a5_a_return_made_elsewhere_is_drained_and_settled_like_our_own(address, monkeypatch):
@@ -2465,15 +2738,39 @@ def test_paired_address_warns_on_private_uncertainty_without_blocking_change(tmp
 
 
 @pytest.mark.no_sqlite_template
-def test_paired_address_does_not_report_private_uncertainty_when_main_refuses(address_phone):
+def test_missing_device_phase_reports_unknown_without_authorizing_transfer(address_phone, monkeypatch):
     from contextlib import closing
     from config import paths
-    from storage.device_cutover import CutoverNotReady, PHASE_KEY
+    from storage import device_legacy_provider as provider
+    from storage.device_cutover import PHASE_KEY
+    from vibe import personal_claims
 
+    _, _, store, _ = address_phone
     assert instance_address._health_connected() is True
     with closing(sqlite3.connect(paths.get_sqlite_state_path())) as db, db:
         assert db.execute('DELETE FROM state_meta WHERE key=?', (PHASE_KEY,)).rowcount == 1
-    with pytest.raises(CutoverNotReady):
+        assert db.execute('SELECT count(*) FROM device_health_links').fetchone() == (0,)
+    def private_files():
+        return {p.name: p.read_bytes() for p in store.path.parent.glob(store.path.name + '*') if p.is_file()}
+    before = private_files()
+    assert store.path.name in before
+    monkeypatch.setattr(provider, '_serving_source', lambda reg: pytest.fail('private open on unknown layout'))
+    preview = instance_address.preview('new', ('loopback',))
+    assert preview['health_connected'] is None and preview['health_preview'] == 'unavailable'
+    assert instance_address.describe()['health'] == {'connected': None, 'held': True, 'cleanup': 'none'}
+    with pytest.raises(personal_claims.ClaimError, match='already_bound'):
+        personal_claims._Source.load(None, None)
+    assert private_files() == before
+
+
+def test_paired_address_does_not_report_private_uncertainty_when_main_refuses(address_phone):
+    from contextlib import closing
+    from config import paths
+    from sqlalchemy.exc import OperationalError
+
+    with closing(sqlite3.connect(paths.get_sqlite_state_path())) as db, db:
+        db.execute('ALTER TABLE device_health_links RENAME TO withheld_health_links')
+    with pytest.raises(OperationalError, match='no such table: device_health_links'):
         instance_address.preview('new', ('loopback',))
 
 

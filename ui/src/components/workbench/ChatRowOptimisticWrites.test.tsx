@@ -892,4 +892,94 @@ describe('the chat row under an optimistic write', () => {
     await settle();
     expect(shownRoute()).toMatchObject({ agent: 'claude', model: 'sonnet', saving: 'no' });
   });
+
+  it.each([
+    [
+      'assistant_disabled',
+      "Local {{Qwen}} is turned off, so this session can't continue on it. Start a new session with another assistant.",
+    ],
+    [
+      'assistant_removed',
+      '这个会话的助手已被移除，没法继续。可以新开一个会话，换一个助手。',
+    ],
+    [
+      'agent_assistant_unavailable',
+      'Reviewer runs on an assistant that was removed. Choose another Agent.',
+    ],
+  ] as const)(
+    'shows the server-localized 409 %s rejection verbatim, withdraws the optimistic row, and keeps the draft editable',
+    async (code, message) => {
+      await mountChat();
+      mocks.apiFetch.mockResolvedValueOnce({
+        ok: false,
+        status: 409,
+        json: async () => ({
+          ok: false,
+          code,
+          message,
+          error: { code, message },
+        }),
+      });
+
+      let accepted: unknown = true;
+      await act(async () => {
+        accepted = await mocks.onSend!('Draft that must stay editable');
+      });
+      await settle();
+
+      expect(accepted).toBe(false);
+      const alert = screen.getByRole('alert');
+      expect(alert.textContent).toBe(message);
+      expect(alert.className).toContain('break-words');
+      expect(screen.queryByText('Draft that must stay editable')).toBeNull();
+      expect(mocks.api.recoverSessionDraftAfterRejectedSend).toHaveBeenCalledWith(SESSION_ID);
+      expect(mocks.api.convergeSessionArchived).not.toHaveBeenCalled();
+      expect(messagePosts()).toHaveLength(1);
+    },
+  );
+
+  it('does not auto-retry an unknown send outcome and withdraws the pending row', async () => {
+    await mountChat();
+    mocks.apiFetch.mockRejectedValueOnce(new Error('network lost'));
+
+    let accepted: unknown = true;
+    await act(async () => {
+      accepted = await mocks.onSend!('Unknown outcome draft');
+    });
+    await settle();
+
+    expect(accepted).toBe(false);
+    expect(screen.getByRole('alert').textContent).toBe('network lost');
+    expect(screen.queryByText('Unknown outcome draft')).toBeNull();
+    expect(messagePosts()).toHaveLength(1);
+  });
+
+  it('surfaces a 409 configured-assistant rejection on failure retry verbatim without claiming retry succeeded', async () => {
+    await mountChat();
+    const failure = {
+      id: 'msg-failure', session_id: SESSION_ID, author: 'agent', source: 'agent',
+      type: 'notify', text: 'failed', content: {},
+      metadata: { event: 'backend_failure', turn_id: 'failed-turn', failure_id: 'failed-turn' },
+    } as WorkbenchMessage;
+    act(() => mocks.events?.onMessageNew?.(failure));
+
+    const message = 'Local Qwen 已停用，这个会话没法继续。可以新开一个会话，换一个助手。';
+    mocks.apiFetch.mockResolvedValueOnce({
+      ok: false,
+      status: 409,
+      json: async () => ({
+        ok: false,
+        code: 'assistant_disabled',
+        message,
+        error: { code: 'assistant_disabled', message },
+      }),
+    });
+
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'common.retry' })); });
+    await settle();
+
+    expect(screen.getByRole('alert').textContent).toBe(message);
+    expect(screen.queryByRole('button', { name: 'chat.retryRequested' })).toBeNull();
+    expect(mocks.api.recoverSessionDraftAfterRejectedSend).not.toHaveBeenCalled();
+  });
 });

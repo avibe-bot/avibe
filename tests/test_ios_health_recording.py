@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/ios-health-recording.yml"
 PBXPROJ = ROOT / "ios/Avibe.xcodeproj/project.pbxproj"
 RECORDING_TEST = ROOT / "ios/AvibeRealGateUITests/HealthRecordingUITests.swift"
+GATE_TEST = ROOT / "ios/AvibeRealGateUITests/RealInstanceGateUITests.swift"
 
 SECRET_NAMES = ("AVIBE_CI_PAIRING_EMAIL", "AVIBE_CI_PAIRING_PASSWORD")
 PHASE_A = "Phase A: seed, sign in, and open the instance (not recorded)"
@@ -492,7 +493,7 @@ def test_phase_b_never_prints_or_uploads_its_log_and_writes_a_whitelist_summary(
     assert not report_path.exists()
     assert [p.name for p in failure_dir.iterdir()] == ["summary.json"]
     summary = json.loads((failure_dir / "summary.json").read_text(encoding="utf-8"))
-    assert summary == {"exitCode": 65, "failedStages": ["devices"], "steps": [
+    assert summary == {"exitCode": 65, "failedStages": ["devices"], "failures": [], "steps": [
         {"step": "01-open-runtime", "seconds": 4.2, "ok": True},
         {"step": "07-open-this-iphone", "seconds": None, "ok": False},
     ]}
@@ -506,6 +507,100 @@ def test_phase_b_never_prints_or_uploads_its_log_and_writes_a_whitelist_summary(
     assert "[health-recording] phase B tests: executed=1 started=AvibeRealGateUITests.HealthRecordedFlowUITests.testRecordedHealthFlow" in result.stdout
     assert list(failure_dir.iterdir()) == []
     assert json.loads(report_path.read_text(encoding="utf-8"))["samples"] == report["samples"]
+
+
+def test_failure_summary_keeps_only_safe_constant_messages(tmp_path):
+    email = "ci.owner@example.test"
+    const_composer = "Phase B (connect request): the Main Bot composer was not hittable within 60s"
+    const_send = "Phase B (step 2): the 'Send' button was not hittable"
+    const_sign_in = "Phase B (open-runtime): Avibe is not signed in; testRecordingSetup must run first"
+    const_sync = "Phase B (sync): neither a card status nor the end of the Bot's turn within 120s (sawBusy=false)"
+    const_clear = "Phase B (clear): the 'Clear Health data?' confirmation did not open"
+    phase_b_log = tmp_path / "phase-b-fail.log"
+    phase_b_log.write_text(
+        f"/repo/HealthRecordingUITests.swift:295: error: -[AvibeRealGateUITests.HealthRecordedFlowUITests testRecordedHealthFlow] : failed - {const_composer}\n"
+        f"/repo/HealthRecordingUITests.swift:305: error: -[AvibeRealGateUITests.HealthRecordedFlowUITests testRecordedHealthFlow] : failed - {const_send}\n"
+        f"/repo/HealthRecordingUITests.swift:236: error: -[AvibeRealGateUITests.HealthRecordedFlowUITests testRecordedHealthFlow] : failed - {const_sign_in}\n"
+        f"/repo/HealthRecordingUITests.swift:412: error: -[AvibeRealGateUITests.HealthRecordedFlowUITests testRecordedHealthFlow] : failed - {const_sync}\n"
+        f"/repo/HealthRecordingUITests.swift:518: error: -[AvibeRealGateUITests.HealthRecordedFlowUITests testRecordedHealthFlow] : failed - {const_clear}\n"
+        # XCTest element description with screen text must be discarded.
+        f"/repo/HealthRecordingUITests.swift:300: error: -[AvibeRealGateUITests.HealthRecordedFlowUITests testRecordedHealthFlow] : Failed to synthesize event: Neither element nor any descendant has keyboard focus. Event dispatch snapshot: TextView, label: '{email}', StaticText, label: 'You slept 7 hours'\n"
+        # A failure line containing '@' must be discarded even if prefixed with Phase B.
+        f"/repo/HealthRecordingUITests.swift:310: error: -[AvibeRealGateUITests.HealthRecordedFlowUITests testRecordedHealthFlow] : failed - Phase B (devices): account {email} not found\n"
+        # A failure line with an extra colon (e.g. dynamic alert text) must be discarded.
+        "/repo/HealthRecordingUITests.swift:337: error: -[AvibeRealGateUITests.HealthRecordedFlowUITests testRecordedHealthFlow] : failed - Phase B (sync): Avibe showed a Health alert: You slept 7 hours\n"
+        "[health-recording] send failure state: composerFound=true composerHittable=false keyboardExists=false sendExists=false sendHittable=false\n"
+        "[health-recording] send diagnostics: sendMatches=2 keyboardExists=true composerHittable=true\n"
+        "[health-recording] send match 1: exists=true hittable=false enabled=true\n"
+        "[health-recording] sendRecovery=none\n"
+        + _xcodebuild_log("HealthRecordedFlowUITests", "testRecordedHealthFlow", executed=1, failures=1, passed=False),
+        encoding="utf-8",
+    )
+    failure_dir = tmp_path / "phase-b-failure"
+    failure_dir.mkdir()
+    report_path = tmp_path / "phase-b-report.json"
+    result_b = subprocess.run(
+        [sys.executable, "-", str(phase_b_log), str(report_path), str(failure_dir), "65"],
+        input=_python(PHASE_B), capture_output=True, text=True,
+    )
+    assert result_b.returncode == 65
+    for leaked in (email, "slept", "synthesize", "keyboard focus", "Health alert"):
+        assert leaked not in result_b.stdout
+    for expected_msg in (const_composer, const_send, const_sign_in, const_sync, const_clear):
+        assert f"[health-recording] failure: {expected_msg}" in result_b.stdout
+    assert "[health-recording] send failure state: composerFound=true composerHittable=false keyboardExists=false sendExists=false sendHittable=false" in result_b.stdout
+    # The send diagnostics are closed-alphabet lines the public filter keeps.
+    for kept in (
+        "[health-recording] send diagnostics: sendMatches=2 keyboardExists=true composerHittable=true",
+        "[health-recording] send match 1: exists=true hittable=false enabled=true",
+        "[health-recording] sendRecovery=none",
+    ):
+        assert kept in result_b.stdout
+    summary = json.loads((failure_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["failures"] == [const_composer, const_send, const_sign_in, const_sync, const_clear]
+    assert summary["failedStages"] == ["clear", "connect request", "devices", "open-runtime", "step 2", "sync"]
+    assert email not in json.dumps(summary) and "slept" not in json.dumps(summary)
+
+    # Bounded: more than 20 distinct constant failure lines are capped at 20.
+    many_log = tmp_path / "phase-b-many.log"
+    many_log.write_text(
+        "".join(
+            f"/repo/HealthRecordingUITests.swift:{i}: error: -[AvibeRealGateUITests.HealthRecordedFlowUITests testRecordedHealthFlow] : failed - Phase B (step {i}): failure number {i}\n"
+            for i in range(25)
+        )
+        + _xcodebuild_log("HealthRecordedFlowUITests", "testRecordedHealthFlow", executed=1, failures=1, passed=False),
+        encoding="utf-8",
+    )
+    many_dir = tmp_path / "phase-b-many-failure"
+    many_dir.mkdir()
+    result_many = subprocess.run(
+        [sys.executable, "-", str(many_log), str(tmp_path / "many-report.json"), str(many_dir), "65"],
+        input=_python(PHASE_B), capture_output=True, text=True,
+    )
+    assert result_many.returncode == 65
+    many_summary = json.loads((many_dir / "summary.json").read_text(encoding="utf-8"))
+    assert len(many_summary["failures"]) == 20
+    assert result_many.stdout.count("[health-recording] failure: ") == 20
+
+    const_a = "Phase A (setup 1): password sign-in did not finish"
+    phase_a_log = tmp_path / "phase-a-fail.log"
+    phase_a_log.write_text(
+        f"/repo/HealthRecordingUITests.swift:106: error: -[AvibeRealGateUITests.HealthRecordingSetupUITests testRecordingSetup] : failed - {const_a}\n"
+        f"/repo/HealthRecordingUITests.swift:107: error: -[AvibeRealGateUITests.HealthRecordingSetupUITests testRecordingSetup] : failed - Phase A (setup): leaked {email}\n"
+        "/repo/HealthRecordingUITests.swift:108: error: -[AvibeRealGateUITests.HealthRecordingSetupUITests testRecordingSetup] : Failed to synthesize event: TextField\n"
+        + _xcodebuild_log("HealthRecordingSetupUITests", "testRecordingSetup", executed=1, failures=1, passed=False),
+        encoding="utf-8",
+    )
+    hashes_a = tmp_path / "phase-a-hashes.json"
+    result_a = subprocess.run(
+        [sys.executable, "-", str(phase_a_log), str(hashes_a), "65"],
+        input=_python(PHASE_A), capture_output=True, text=True,
+        env={**os.environ, "TEST_RUNNER_GATE_EMAIL": email, "TEST_RUNNER_GATE_PASSWORD": "secret"},
+    )
+    assert result_a.returncode == 65
+    assert f"[health-recording] failure: {const_a}" in result_a.stdout
+    assert "[health-recording] failure: Phase A (setup): leaked" not in result_a.stdout
+    assert email not in result_a.stdout
 
 
 def test_zero_test_guard_fails_closed_for_both_phases(tmp_path):
@@ -625,6 +720,9 @@ def test_recording_test_takes_no_screenshots_and_is_only_in_the_gate_target():
     # Phase B samples the screen and reports where an "@" is, never what it says.
     assert 'screenSamples.append(["t": epoch(at), "rects": frames, "signOut": signOut])' in text
     assert "override func observeScreen()" in text
+    assert "[health-recording] send failure state: composerFound=\\(composerFound)" in text
+    assert 'XCTFail("Phase B (sync): Avibe showed a Health alert")' in text
+    assert "Avibe showed a Health alert:" not in text
     # The sign-out line counts when KeptTail splits it into "…of ci.bot", "@", "x.com …"; the
     # rule is proven at the start of every phase B run.
     assert 'labels.joined().contains("signed out of") && labels.contains { $0.contains("@") }' in text
@@ -640,3 +738,237 @@ def test_recording_test_takes_no_screenshots_and_is_only_in_the_gate_target():
     gate_sources = sources.split("/* Real Gate UI Tests Sources */ = {", 1)[1].split("};", 1)[0]
     assert "HealthRecordingUITests.swift in Sources" in gate_sources
     assert sources.count("HealthRecordingUITests.swift in Sources") == 1
+
+
+SEND_DIAGNOSTICS_LINE = re.compile(
+    r"^\[health-recording\] send diagnostics: sendMatches=\d+ keyboardExists=(true|false) composerHittable=(true|false)$"
+)
+SEND_MATCH_LINE = re.compile(
+    r"^\[health-recording\] send match \d+: exists=(true|false) hittable=(true|false) enabled=(true|false)$"
+)
+SEND_RECOVERY_LINE = re.compile(r"^\[health-recording\] sendRecovery=(tried|none)$")
+PUBLIC_LINE_ALPHABET = re.compile(r"^\[health-recording\] [A-Za-z0-9 :;=_.()-]+$")
+
+
+def _print_template(text: str, prefix: str) -> str:
+    """The text a `print(...)` call emits, found by the literal prefix of its first string literal.
+
+    Adjacent string literals are joined and each Swift interpolation is left as `\\(...)`.
+    """
+    start = text.rindex("print(", 0, text.index(f'"{prefix}'))
+    depth, end = 0, start
+    for end in range(text.index("(", start), len(text)):
+        depth += text[end] == "("
+        depth -= text[end] == ")"
+        if depth == 0:
+            break
+    return "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', text[start : end + 1]))
+
+
+def _fill(template: str, values: list[str]) -> str:
+    out, i, remaining = [], 0, iter(values)
+    while i < len(template):
+        if template.startswith("\\(", i):
+            depth, j = 0, i + 1
+            while True:
+                depth += template[j] == "("
+                depth -= template[j] == ")"
+                if depth == 0:
+                    break
+                j += 1
+            out.append(next(remaining))
+            i = j + 1
+        else:
+            out.append(template[i])
+            i += 1
+    return "".join(out)
+
+
+def test_send_diagnostics_lines_and_bounds_are_the_public_contract():
+    text = RECORDING_TEST.read_text(encoding="utf-8")
+    diagnostics = _fill(_print_template(text, "[health-recording] send diagnostics: "), ["3", "true", "false"])
+    match = _fill(_print_template(text, "[health-recording] send match "), ["1", "true", "false", "true"])
+    recovery = _fill(_print_template(text, "[health-recording] sendRecovery="), ["tried"])
+    assert SEND_DIAGNOSTICS_LINE.match(diagnostics), diagnostics
+    assert SEND_MATCH_LINE.match(match), match
+    assert SEND_RECOVERY_LINE.match(recovery), recovery
+    # Every new line survives the public log filter's alphabet: no screen text can be in it.
+    for line in (diagnostics, match, recovery):
+        assert PUBLIC_LINE_ALPHABET.match(line), line
+    # The two bounds, as literals: 10 s to find a hittable Send, 5 s after the one recovery.
+    assert len(re.findall(r"TimeInterval\s*=\s*10\b", text)) == 1
+    assert len(re.findall(r"TimeInterval\s*=\s*5\b", text)) == 1
+    # The recovery line says `tried` or `none` and nothing else.
+    assert '"tried"' in text and '"none"' in text
+
+
+SEND_PROBE_LINE = re.compile(
+    r"^\[health-recording\] send probe: sendMatches=\d+ hittable=(true|false) "
+    r"intersectsKeyboard=(true|false) insideViewport=(true|false) "
+    r"sendFrame=-?\d+(;-?\d+){3} keyboardFrame=-?\d+(;-?\d+){3} viewportFrame=-?\d+(;-?\d+){3}$"
+)
+SEND_TAP_LINE = re.compile(r"^\[health-recording\] sendTap=coordinate$")
+PUBLIC_FAILURE = re.compile(r"^Phase [AB] \([a-z0-9 -]{1,40}\): [A-Za-z0-9 ',.()/;=?-]{1,160}$")
+
+
+def test_send_probe_and_coordinate_tap_lines_are_the_public_contract():
+    text = RECORDING_TEST.read_text(encoding="utf-8")
+    template = _print_template(text, "[health-recording] send probe: ")
+    # Three frames, each filled by one interpolation: the frame text helper (no comma) is the only one.
+    frames = ["10;-20;30;40", "0;0;0;0", "0;600;390;300"]
+    probe = _fill(template, ["1", "false", "false", "true", *frames])
+    assert SEND_PROBE_LINE.match(probe), probe
+    tap = "[health-recording] sendTap=coordinate"
+    assert SEND_TAP_LINE.match(tap), tap
+    assert '"[health-recording] sendTap=coordinate"' in text
+    # Both survive the public log filter's alphabet (a comma in a frame would be stripped).
+    for line in (probe, tap):
+        assert PUBLIC_LINE_ALPHABET.match(line), line
+    assert 'joined(separator: ";")' in text and 'joined(separator: ",")' not in text
+
+
+def test_send_stop_constants_match_the_public_failure_filter():
+    text = RECORDING_TEST.read_text(encoding="utf-8")
+    for what in ("connect request", "sleep and steps question"):
+        for tail in ("the Send button is covered by the keyboard", "the Send button is outside the visible viewport"):
+            assert f"\\(what)): {tail}\"" in text
+            assert PUBLIC_FAILURE.match(f"Phase B ({what}): {tail}"), tail
+
+
+def test_the_workflow_keeps_the_probe_and_tap_lines_in_the_public_phase_b_log(tmp_path):
+    probe = (
+        "[health-recording] send probe: sendMatches=1 hittable=false intersectsKeyboard=false insideViewport=true "
+        "sendFrame=340;700;44;44 keyboardFrame=0;520;390;324 viewportFrame=0;0;390;844"
+    )
+    covered = probe.replace("intersectsKeyboard=false", "intersectsKeyboard=true")
+    log = tmp_path / "phase-b.log"
+    log.write_text(
+        f"{probe}\n[health-recording] sendTap=coordinate\n{covered}\n"
+        "[health-recording] send probe: sendFrame=1,2,3,4\n"
+        + _xcodebuild_log("HealthRecordedFlowUITests", "testRecordedHealthFlow"),
+        encoding="utf-8",
+    )
+    failure_dir = tmp_path / "failure"
+    failure_dir.mkdir()
+    result = subprocess.run(
+        [sys.executable, "-", str(log), str(tmp_path / "report.json"), str(failure_dir), "0"],
+        input=_python(PHASE_B), capture_output=True, text=True,
+    )
+    lines = result.stdout.splitlines()
+    assert probe in lines and covered in lines
+    assert "[health-recording] sendTap=coordinate" in lines
+    # A line with a comma is not in the alphabet and is dropped, never half printed.
+    assert not any("sendFrame=1,2" in line for line in lines)
+
+
+REOPEN_LINE = re.compile(r"^\[real-gate\] stage3 reopen=(true|false)$")
+
+
+def _open_stage_calls(text: str) -> list[str]:
+    """The argument text of every call of the open-instance stage (its own declaration is skipped)."""
+    calls = []
+    for match in re.finditer(r"runOpenInstanceStage\(", text):
+        if text[: match.start()].rstrip().endswith("func"):
+            continue
+        depth, end = 0, match.end() - 1
+        for end in range(match.end() - 1, len(text)):
+            depth += text[end] == "("
+            depth -= text[end] == ")"
+            if depth == 0:
+                break
+        calls.append(text[match.end() : end])
+    return calls
+
+
+def test_open_stage_reopen_lines_default_off_and_only_the_recording_phase_a_sets_it():
+    gate = GATE_TEST.read_text(encoding="utf-8")
+    recording = RECORDING_TEST.read_text(encoding="utf-8")
+
+    # The two exact lines, as literals, once each.
+    for value in ("true", "false"):
+        literal = f"[real-gate] stage3 reopen={value}"
+        assert gate.count(f'"{literal}"') == 1
+        assert REOPEN_LINE.match(literal)
+    assert len(re.findall(r"\[real-gate\] stage3 reopen=", gate)) == 2
+    # The wait for the list after the one Cancel is a named 30 s bound.
+    assert len(re.findall(r"TimeInterval\s*=\s*30\b", gate)) == 1
+
+    # The recovery is an extra argument of the stage call, off when absent. Counted by arguments,
+    # not by spelling, so a rename keeps the test valid: the real gate's call keeps exactly its four
+    # (the screen, host, deadline and the evidence flag); of the recording's two calls only phase A
+    # carries a fifth.
+    def argument_count(call: str) -> int:
+        depth, count = 0, 1
+        for char in call:
+            depth += char in "([{"
+            depth -= char in ")]}"
+            count += char == "," and depth == 0
+        return count
+
+    gate_calls = _open_stage_calls(gate)
+    assert len(gate_calls) == 1
+    assert "captureEvidence: true" in gate_calls[0]
+    assert argument_count(gate_calls[0]) == 4
+    recording_counts = sorted(argument_count(call) for call in _open_stage_calls(recording))
+    assert recording_counts == [3, 4]
+
+
+SEED_RETRY_LINE = re.compile(r"^\[real-gate\] seed retry=(timeout|crash)$")
+SEED_ATTEMPTS_LINE = re.compile(r"^\[real-gate\] seed attempts=(1|2)$")
+CRASH_SCRIPT = ROOT / "ios/scripts/helper_crash_report.py"
+
+
+def test_the_seed_retry_lines_the_recording_prints_are_the_real_gates_public_lines():
+    gate = GATE_TEST.read_text(encoding="utf-8")
+    # The two lines of the shared seed stage, as literals the recording's call path prints.
+    for literal in ("[real-gate] seed retry=timeout", "[real-gate] seed retry=crash"):
+        assert gate.count(f'"{literal}"') == 1 and SEED_RETRY_LINE.match(literal)
+    for literal in ("[real-gate] seed attempts=1", "[real-gate] seed attempts=2"):
+        assert gate.count(f'"{literal}"') == 1 and SEED_ATTEMPTS_LINE.match(literal)
+
+    # Which Swift call passes the retry switch has no spelling-independent public form, so it is not
+    # source-pinned; the log lines above are the contract and the Mac recording run exercises the call.
+
+
+def test_the_public_phase_a_log_keeps_the_seed_retry_lines(tmp_path):
+    log = tmp_path / "phase-a-seed.log"
+    log.write_text(
+        "[real-gate] seed retry=crash\n[real-gate] seed attempts=2\n"
+        + _xcodebuild_log("HealthRecordingSetupUITests", "testRecordingSetup"),
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [sys.executable, "-", str(log), str(tmp_path / "hashes.json"), "0"],
+        input=_python(PHASE_A), capture_output=True, text=True,
+        env={**os.environ, "TEST_RUNNER_GATE_EMAIL": "ci.owner@example.test", "TEST_RUNNER_GATE_PASSWORD": "pw"},
+    )
+    assert result.returncode == 0, result.stderr
+    assert "[real-gate] seed retry=crash" in result.stdout.splitlines()
+    assert "[real-gate] seed attempts=2" in result.stdout.splitlines()
+
+
+def test_recording_workflow_prints_the_helper_crash_report_summary_from_the_shared_script():
+    names = [step.get("name") for step in _steps()]
+    index = names.index("Print the Health seed helper crash report summary")
+    step = _steps()[index]
+    # Always runs, after phase A (the only phase that runs the helper), no secret, no upload.
+    assert names.index(PHASE_A) < index < names.index(PHASE_B)
+    assert "always()" in step["if"] and "!cancelled()" in step["if"]
+    serialized = yaml.safe_dump(step)
+    assert "secrets." not in serialized and not any(name in serialized for name in SECRET_NAMES)
+    assert "upload-artifact" not in serialized and "uses" not in step
+    # The one shared script, read from the workflow's own revision, with the job window.
+    assert 'git show "$GITHUB_SHA:ios/scripts/helper_crash_report.py"' in step["run"]
+    assert "EVIDENCE_WINDOW_SECONDS" in step["run"]
+    # Its charset and cut are the same public constants the real gate's step is tested against.
+    script = CRASH_SCRIPT.read_text(encoding="utf-8")
+    assert 'UNSAFE = re.compile(r"[^A-Za-z0-9_.:+<>$ -]")' in script and "[:160]" in script
+
+
+def test_a_seed_helper_still_running_after_terminate_fails_stage_1_with_a_fixed_text():
+    # The failure text is the public contract; the check itself (no second attempt, no pass over Stage 1
+    # while the helper lives) has no seam a Python test can run, so the Mac run exercises it.
+    gate = GATE_TEST.read_text(encoding="utf-8")
+    text = "Stage 1 (health-seed): the seed helper is still running after terminate"
+    assert gate.count(f'"{text}"') == 1
+    assert re.fullmatch(r"Stage 1 \(health-seed\): [A-Za-z ]+", text)

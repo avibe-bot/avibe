@@ -18,6 +18,7 @@ import yaml
 from core.model_hub_engine_channel import TrustRoot, TrustRoots
 from core.process_isolation import PROCESS_IDENTITY_ENV, fingerprint_process_marker
 from tests.engine_channel_support import LocalVerifier
+from tests.fixtures import control_files
 from vibe.model_hub_runtime.engine_channel import EngineChannel
 from vibe.model_hub_runtime.installer import EngineRuntimeManager
 from vibe.model_hub_runtime.lifecycle import EngineGeneration
@@ -35,7 +36,7 @@ def main(spec):
     def boundary(name):
         if name != spec["boundary"]:
             return
-        Path(spec["reached"]).write_text(json.dumps({"owner_pid": os.getpid(), "boundary": name}))
+        control_files.publish(spec["reached"], json.dumps({"owner_pid": os.getpid(), "boundary": name}))
         while True:
             time.sleep(1)
 

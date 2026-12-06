@@ -155,6 +155,16 @@ export const VersionBadge: React.FC<{
       }
       await api.mutateConfig([setConfigField(['update', 'auto_update'], enabled)]);
       setAutoUpdate(enabled);
+      setVersionInfo((previous) => previous && {
+        ...previous,
+        auto_update: enabled,
+        ...(enabled ? {} : { auto_update_status: { state: 'ok' } }),
+      });
+      setCheckedOffer((previous) => previous && {
+        ...previous,
+        auto_update: enabled,
+        ...(enabled ? {} : { auto_update_status: { state: 'ok' } }),
+      });
     } catch (e) {
       console.error('Failed to save auto-update setting:', e);
     } finally {
@@ -598,13 +608,8 @@ export const VersionBadge: React.FC<{
     try {
       const result = await api.requestDesktopUpdate(target, options);
       if (!result.ok) {
-        if (result.error === 'update_held_by_cutover' && 'update_hold' in result && result.update_hold) {
-          const hold = result.update_hold;
-          setVersionInfo((previous) => previous && ({ ...previous, update_hold: hold }));
-        } else {
-          setRemoteRequestError(result.error);
-          if (result.error === 'update_in_progress') void checkVersion(true);
-        }
+        setRemoteRequestError(result.error);
+        if (result.error === 'update_in_progress') void checkVersion(true);
       } else {
         setRemoteUpdateTimedOut(false);
         // Keep tracking this receipt even if the host disconnects before its
@@ -904,7 +909,7 @@ export const VersionBadge: React.FC<{
     // The desktop app's own updater, over its IPC.
     const actions = desktopUpdateState.hostActions;
     panelActions.check = { run: refresh, disabled: checkDisabled };
-    if (desktopUpdateState.phase === 'available' && !desktopUpdateState.updateHold) {
+    if (desktopUpdateState.phase === 'available') {
       panelActions.update = { run: () => void handleUpgrade(), disabled: upgrading };
       panelActions.skip = { run: () => void handleSkipDesktopUpdate(), ignoreRequest: Boolean(localRemoteRequest), disabled: upgrading };
     }
@@ -926,7 +931,7 @@ export const VersionBadge: React.FC<{
     }
     if (manager && actions.includes('prereleases')) panelActions.setPrereleases = (enabled) => void sendControl('prereleases', enabled);
     if (manager && actions.includes('auto_update')) panelActions.setAutoUpdate = (enabled) => void sendControl('auto_update', enabled);
-    if (canRequestRemoteUpdate && !versionInfo?.update_hold) {
+    if (canRequestRemoteUpdate) {
       panelActions.update = {
         run: () => void handleUpgrade(),
         disabled: remoteRequesting || Boolean(remoteRequest && !requestSettled) || remoteUpdateTimedOut || followingInstall || hostInstallActive || followTimedOut,

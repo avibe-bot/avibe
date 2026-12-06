@@ -1287,6 +1287,28 @@ def complete_sqlite_backup_validation(
         )
 
 
+@dataclass(frozen=True)
+class DirectBackupEdge:
+    """In-memory evidence from the migration that created this copy, never recovered from disk."""
+    attempt: str
+    parent: str
+    final: str
+    identity: tuple[int, int]
+
+
+def confirm_direct_backup_readiness(db_path: Path, edge: DirectBackupEdge, now: datetime) -> bool:
+    target = db_path.expanduser().resolve()
+    with MigrationFileLock(migration_lock_path_for(target), timeout_seconds=0):
+        record = _lifecycle_record(target)
+        if not (record and record['phase'] == 'migrated' and record['attempt_id'] == edge.attempt
+                and tuple(record['database_identity']) == edge.identity and record['to_revisions'] == [edge.parent]):
+            return False
+        _validate_migrated_database(target, (edge.final,))
+        _advance_backup_lifecycle(target, record, phase='ready', service_final_revision=edge.final,
+                                  validated_at=now.isoformat(), ready_at=now.isoformat())
+        return True
+
+
 def confirm_sqlite_backup_readiness(
     db_path: Path, *, attempt_id: str, expected_revisions: Iterable[str], now: datetime | None = None
 ) -> bool:
@@ -1348,7 +1370,14 @@ def expire_sqlite_migration_backups(
             with sqlite3.connect(f"{target.as_uri()}?mode=ro", uri=True) as connection:
                 connection.execute("BEGIN")
                 current = _stamped_revisions(connection)
-                if current != _normalized_position(record["to_revisions"]):
+                if 'service_final_revision' in record:
+                    # Only an already-settled, matching manifest makes this
+                    # final stamp usable. Never reconstruct a pending handoff.
+                    if (not isinstance(record['service_final_revision'], str)
+                            or current != (record['service_final_revision'],)
+                            or _attempt_manifest(target, record) is None):
+                        return {"status": "unconfirmed", "removed": []}
+                elif current != _normalized_position(record["to_revisions"]):
                     from storage.compatibility import CompatibilityEpochError, read_compatibility_epoch
                     from storage.migrations import is_proven_additive_successor
 
@@ -1361,7 +1390,14 @@ def expire_sqlite_migration_backups(
                     if not additive:
                         return {"status": "unconfirmed", "removed": []}
             budget = _SQLITE_PRUNE_BATCH
-            for candidate in _managed_candidates(root, sqlite_only=True):
+            candidates = _managed_candidates(root, sqlite_only=True)
+            # A direct start's own manifest is required again on every sweep.
+            # Keep it through cancellation, batch exhaustion and a failed removal.
+            proof_name = record['backup_name'] if 'service_final_revision' in record else None
+            if proof_name is not None:
+                candidates.sort(key=lambda candidate: candidate.root.name == proof_name)
+            removal_failed = False
+            for candidate in candidates:
                 if cancel_event is not None and cancel_event.is_set():
                     return {"status": "cancelled", "removed": removed}
                 if not _plain_directory(candidate.root):
@@ -1392,6 +1428,8 @@ def expire_sqlite_migration_backups(
                     names = {entry.name for _, entry in zip(range(3), entries)}
                 if names != {"manifest.json", "vibe.sqlite"}:
                     continue
+                if candidate.root.name == proof_name and removal_failed:
+                    return {"status": "deferred", "removed": removed}
                 if budget == 0:
                     return {"status": "more", "removed": removed}
                 budget -= 1
@@ -1403,6 +1441,8 @@ def expire_sqlite_migration_backups(
                         candidate.root.name,
                         logical_bytes,
                     )
+                else:
+                    removal_failed = True
     except MigrationLockTimeout:
         logger.info("SQLite backup expiry deferred: migration or restore owns the database lock")
         return {"status": "busy", "removed": []}
@@ -1694,12 +1734,26 @@ def _check_restore_boundaries(staged: Path, registry: Path) -> None:
     staged_refusal = ("This backup cannot be restored: Avibe cannot confirm that it is a database from before "
                       "its device update. No database was replaced. Keep the backup and choose one made before "
                       "that update.")
+    def has_cut_evidence(db):
+        tables = {row[0] for row in db.execute('SELECT name FROM sqlite_schema')}
+        return (any(PREFIX + t in tables for t in MAIN_TABLES) or
+                ('alembic_version' in tables and any(row[0] in _descendants(graph, boundary)
+                    for row in db.execute('SELECT version_num FROM alembic_version'))) or
+                ('state_meta' in tables and db.execute('SELECT 1 FROM state_meta WHERE key=?', (PHASE_KEY,)).fetchone()) or
+                (read_compatibility_epoch(db) or 0) >= epoch)
+
+    # Ordinary open preflight admits incomplete device storage. A restore must
+    # independently establish that the image being installed predates the cut.
     try:
         decision = preflight_database(staged, cfg=cfg, read_only=True)
-    except IncompatibleDatabaseRevisionError as exc:
+        if epoch is not None:
+            with closing(sqlite3.connect(staged.as_uri() + '?mode=ro', uri=True)) as db:
+                db.execute('BEGIN')
+                if has_cut_evidence(db):
+                    raise IncompatibleDatabaseRevisionError(staged_refusal)
+    except (IncompatibleDatabaseRevisionError, sqlite3.DatabaseError, CompatibilityEpochError) as exc:
         raise IncompatibleDatabaseRevisionError(staged_refusal) from exc
     # The first backup of a pre-Alembic home can predate both protocols.
-    # Preflight already rejected sealed names or a cut receipt on that snapshot.
     unstamped = not decision.stored_revisions and decision.compatibility_epoch is None
     single_stamp = len(decision.stored_revisions) == 1 and '' not in decision.stored_revisions
     if (decision.compatible_open or not (unstamped or single_stamp)
@@ -1715,12 +1769,7 @@ def _check_restore_boundaries(staged: Path, registry: Path) -> None:
     try:
         with closing(sqlite3.connect(registry.as_uri() + '?mode=ro', uri=True)) as db:
             db.execute('BEGIN')
-            tables = {row[0] for row in db.execute('SELECT name FROM sqlite_schema')}
-            if (any(PREFIX + t in tables for t in MAIN_TABLES) or ('alembic_version' in tables and any(
-                row[0] in _descendants(graph, boundary) for row in db.execute('SELECT version_num FROM alembic_version')
-            )) or ('state_meta' in tables and db.execute('SELECT 1 FROM state_meta WHERE key=?', (PHASE_KEY,)).fetchone())):
-                raise IncompatibleDatabaseRevisionError(refusal)
-            if (read_compatibility_epoch(db) or 0) >= epoch:
+            if has_cut_evidence(db):
                 raise IncompatibleDatabaseRevisionError(refusal)
     except (sqlite3.DatabaseError, CompatibilityEpochError):
         pass  # An unreadable main alone is not affirmative cut evidence.

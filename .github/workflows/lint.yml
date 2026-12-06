@@ -1,4 +1,20 @@
 name: lint
+run-name: >-
+  ${{
+    github.event_name == 'workflow_dispatch' && inputs.rc_candidate_sha != ''
+      && (
+        github.repository == 'avibe-bot/avibe'
+        && github.ref == 'refs/heads/master'
+        && github.actor_id == '5381613'
+        && github.actor == 'cyhhao'
+        && github.triggering_actor == 'cyhhao'
+        && inputs.rc_candidate_sha == github.sha
+        && format('lint rc-candidate {0}', github.sha)
+        || format('lint rc-candidate-rejected {0}', github.sha)
+      )
+    || (github.event_name == 'pull_request' && github.event.pull_request.title)
+    || format('lint {0} {1}', github.event_name, github.sha)
+  }}
 
 on:
   pull_request:
@@ -9,13 +25,39 @@ on:
   push:
     branches: [master]
   workflow_dispatch:
+    inputs:
+      rc_candidate_sha:
+        description: "Trusted RC candidate only: exact 40-char lowercase master tip SHA for an independent per-SHA full run (leave empty for an ordinary manual master run)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  # Batch pending full master runs; an RC still needs its exact SHA green.
-  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && 'push' || github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  # Batch pending full master runs; only trusted RC candidate dispatches for the
+  # current master tip use an independent per-SHA channel.
+  group: >-
+    ${{
+      github.event_name == 'workflow_dispatch' && inputs.rc_candidate_sha != ''
+        && (
+          github.repository == 'avibe-bot/avibe'
+          && github.ref == 'refs/heads/master'
+          && github.actor_id == '5381613'
+          && github.actor == 'cyhhao'
+          && github.triggering_actor == 'cyhhao'
+          && inputs.rc_candidate_sha == github.sha
+          && format('{0}-rc-candidate-{1}', github.workflow, github.sha)
+          || format('{0}-rc-candidate-reject-{1}', github.workflow, github.run_id)
+        )
+      || format(
+        '{0}-{1}-{2}',
+        github.workflow,
+        github.event_name == 'workflow_dispatch' && 'push' || github.event_name,
+        github.event.pull_request.number || github.ref
+      )
+    }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -49,7 +91,12 @@ jobs:
         id: scope
         env:
           FAST_PR_ENABLED: ${{ vars.FAST_PR_ENABLED }}
+          RC_CANDIDATE_SHA: ${{ inputs.rc_candidate_sha }}
+          GITHUB_ACTOR_ID: ${{ github.actor_id }}
+          GITHUB_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
         run: python3 scripts/ci_scope.py
+      - name: Verify desktop shared i18n catalog contract
+        run: python3 scripts/ci_desktop_i18n_contract.py
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         if: steps.scope.outputs.docs_only == 'true'
         with:
@@ -117,6 +164,16 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
           key: ${{ runner.os }}-ci-manifests-${{ hashFiles('uv.lock', 'desktop/Cargo.lock') }}
+      - name: Check the Desktop updater public-key pin
+        if: github.repository == 'avibe-bot/avibe'
+        env:
+          AVIBE_DESKTOP_UPDATER_PUBLIC_KEY: ${{ vars.DESKTOP_UPDATER_PUBLIC_KEY }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ -z "$AVIBE_DESKTOP_UPDATER_PUBLIC_KEY" ]; then
+            echo '::notice::Desktop updater public key unavailable in this PR; skipping pin comparison.'
+            exit 0
+          fi
+          python scripts/desktop_updater.py check-key
       - name: Install locked Python test dependencies and pinned workflow validator
         shell: bash
         run: |
@@ -138,10 +195,10 @@ jobs:
         run: >-
           .venv/bin/python -m pytest -q
           tests/test_ci_scope.py tests/test_ci_manifest_guard.py tests/test_ci_native_pr_tests.py
-          tests/test_ci_release_backstop.py tests/test_ci_docs_only.py tests/test_ci_scenario_evidence.py
-          tests/test_ios_method_gate.py tests/test_ios_candidate_proof.py tests/test_testflight_source_gate.py
-          tests/test_workflow_call_permissions.py tests/test_workflow_runner_isolation.py
-          tests/test_repository_guidance.py tests/test_ci_pipeline.py
+          tests/test_ci_rc_candidate_full.py tests/test_ci_release_backstop.py tests/test_ci_docs_only.py
+          tests/test_ci_scenario_evidence.py tests/test_ios_method_gate.py tests/test_ios_candidate_proof.py
+          tests/test_testflight_source_gate.py tests/test_workflow_call_permissions.py
+          tests/test_workflow_runner_isolation.py tests/test_repository_guidance.py tests/test_ci_pipeline.py
           -k 'not unit_file and not file_metrics and not shard_lanes and not release_gating_is_read'
 
   python-smoke:
@@ -228,6 +285,9 @@ jobs:
       - name: Certify this exact SHA only after every full-scope job succeeded
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
+          RC_CANDIDATE_SHA: ${{ inputs.rc_candidate_sha }}
+          GITHUB_ACTOR_ID: ${{ github.actor_id }}
+          GITHUB_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
         run: python3 scripts/ci_scope.py --gate master-full-backstop
 
   ruff:
@@ -598,6 +658,19 @@ jobs:
 
       - uses: ./.github/actions/device-test-seed
 
+      - name: Fetch pinned writers for device upgrade tests
+        shell: bash
+        run: |
+          # This shard's shallow checkout has no release names. The 0106 RC
+          # and final release share a commit; keep both names for their cases.
+          rc1=refs/tags/gh-v3.2.12rc1
+          rc7=refs/tags/gh-v3.2.11rc7
+          release=refs/tags/v3.2.11
+          git fetch --no-tags --depth=1 origin "$rc1:$rc1" "$rc7:$rc7" "$release:$release"
+          test "$(git rev-parse --verify "$rc1^{commit}")" = 9fa6a36faa4aa14722533ab80045738b3ccbad82
+          test "$(git rev-parse --verify "$rc7^{commit}")" = c9bc6cdb239cc749e1056611124225b243289bbf
+          test "$(git rev-parse --verify "$release^{commit}")" = c9bc6cdb239cc749e1056611124225b243289bbf
+
       - name: Fetch a release from before SQLite migrations
         shell: bash
         run: |
@@ -928,9 +1001,9 @@ jobs:
           uv export --frozen --only-group dev --no-emit-project --no-header --no-annotate --offline --no-python-downloads --quiet --output-file "$RUNNER_TEMP/dev-constraints.txt"
           uv pip install --system --only-binary lxml -c vibe/dependency_constraints.txt -c "$RUNNER_TEMP/dev-constraints.txt" -e . --group dev
 
-      - name: Guard the migration graph against every released version
+      - name: Check migration history and upgrade supported releases
         env:
-          # Lane 0 owns the 69-graph sweep; two isolated workers balance it against the
+          # Lane 0 owns the supported-tag sweep; two isolated workers balance it against the
           # three device release-compat lanes on the 4-vCPU hosted runner.
           AVIBE_MIGRATION_GUARD_WORKERS: "2"
         run: |
@@ -950,7 +1023,7 @@ jobs:
                    tests/test_device_legacy_attachment.py \
                    tests/test_mobile_health_history.py::test_actual_4509_store_roundtrip_when_release_source_is_available \
                    tests/test_device_sealed_health_adopt.py \
-                   'tests/test_epoch3_low_space.py::test_low_space_released_home_defers_at_declared_parent[v3.2.9]' \
+                   'tests/test_epoch3_low_space.py::test_low_space_released_home_reaches_cut_after_required_parent_backup[v3.2.9]' \
                    'tests/test_device_guarded_restart.py::test_upgrade_job_stops_and_starts_without_a_device_census[v3.2.7]'
 
       - name: Exercise the immediately previous published SQLite reader and writer

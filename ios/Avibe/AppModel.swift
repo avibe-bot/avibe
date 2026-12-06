@@ -329,6 +329,12 @@ final class AppModel: ObservableObject {
     @Published private(set) var systemScheduleConfirmation: SystemScheduleConfirmation?
 
     let websiteDataStore: AccountWebsiteDataStore
+    /// Where the line for an open that reached an authentication page goes
+    /// (`reportAwaitingUser`); tests substitute it.
+    var awaitingUserReporting: any AwaitingUserReporting = LiveAwaitingUserReporting()
+    /// The counts at the start of the current open attempt, which the line
+    /// at an authentication page is measured from.
+    private var runtimeOpenRouteBaseline: (attemptID: Int, writes: Int, lateRoutes: Int)?
     /// The next open of this runtime loads live, skipping the cache once
     /// (Retry over a cached page that could not connect).
     private var runtimeLoadsLiveOnce: MobileRuntimeContext?
@@ -543,10 +549,11 @@ final class AppModel: ObservableObject {
         defaults: defaults,
         controlPlane: controlPlane,
         websiteDataStore: websiteDataStore,
-        transportFactory: { [deadlines = runtimeOpenTiming.accountTransportDeadlines] url, store in
+        transportFactory: { [deadlines = runtimeOpenTiming.accountTransportDeadlines] url, store, identifier in
             MobileAuthTransport(
                 controlPlaneURL: url,
                 websiteDataStore: store,
+                storeIdentifier: identifier,
                 deadlines: deadlines
             )
         },
@@ -2549,8 +2556,70 @@ final class AppModel: ObservableObject {
             isTakingLong: false
         )
         runtimeOpenAttempt = attempt
+        runtimeOpenRouteBaseline = (
+            attempt.id,
+            directPathController?.routeOwner.writeCount(store: runtime.websiteDataStoreID) ?? 0,
+            directPathController?.lateRouteConfirmations ?? 0
+        )
         scheduleRuntimeOpenTimers(attemptID: attempt.id)
         return attempt.id
+    }
+
+    /// One log line when an open attempt switches to `.awaitingUser`, to say
+    /// why the instance's view reached an authentication page: whether the
+    /// store held the sign-in cookies (names and domains only, never values)
+    /// and what the direct path did to the store during the open. It changes
+    /// no state; the cookie read runs after the switch and the line is
+    /// dropped if the attempt has moved on by then.
+    private func reportAwaitingUser(attemptID: Int, runtime: MobileRuntimeContext) {
+        let store = runtime.websiteDataStoreID
+        let storeCurrent = store == websiteDataStore.identifier
+        let baseline = runtimeOpenRouteBaseline?.attemptID == attemptID ? runtimeOpenRouteBaseline : nil
+        let writes = max(
+            0,
+            (directPathController?.routeOwner.writeCount(store: store) ?? 0) - (baseline?.writes ?? 0)
+        )
+        let lateRoute = (directPathController?.lateRouteConfirmations ?? 0) - (baseline?.lateRoutes ?? 0) > 0
+        let controlPlaneHost = controlPlane.baseURL.host
+        let authenticationHosts = Set(
+            NavigationPolicy.productionAuthenticationOrigins.map(\.host) + [controlPlaneHost].compactMap { $0 }
+        )
+        let reporting = awaitingUserReporting
+        Task { @MainActor [weak self] in
+            // The account's store is taken only for the read and let go of
+            // after it: the task holds no reference to it before or after,
+            // so a sign-out's removal of the store is not kept waiting. A
+            // store that is no longer the account's is not read at all.
+            var cookies: [HTTPCookie] = []
+            if storeCurrent {
+                guard let self,
+                      self.runtimeOpenAttempt?.id == attemptID,
+                      self.runtimeOpenAttempt?.phase == .awaitingUser,
+                      self.websiteDataStore.identifier == store
+                else {
+                    return
+                }
+                cookies = await reporting.cookies(in: self.websiteDataStore.dataStore)
+            }
+            guard let self,
+                  self.runtimeIdentity == attemptID,
+                  self.runtimeOpenAttempt?.id == attemptID,
+                  self.runtimeOpenAttempt?.phase == .awaitingUser
+            else {
+                return
+            }
+            reporting.emit(AwaitingUserLine(
+                storeCurrent: storeCurrent,
+                hasAvibeSession: AwaitingUserCookieCheck.hasAvibeSession(
+                    cookies, controlPlaneHost: controlPlaneHost
+                ),
+                hasSupabaseAuth: AwaitingUserCookieCheck.hasSupabaseAuth(
+                    cookies, authenticationHosts: authenticationHosts
+                ),
+                routeWritesDuringOpen: writes,
+                lateRoute: lateRoute
+            ))
+        }
     }
 
     private func setRuntimeOpenPhase(
@@ -2952,9 +3021,14 @@ final class AppModel: ObservableObject {
                 attemptID: attemptID
             )
         case .committed:
-            guard attempt.phase != .documentLoaded,
-                  attempt.phase != .failed
-            else {
+            guard attempt.phase != .failed else {
+                return
+            }
+            if leavesSignInInFront(event, phase: attempt.phase) {
+                enterAwaitingUser(attempt)
+                return
+            }
+            guard attempt.phase != .documentLoaded else {
                 return
             }
             if showsCachedPageUncovered {
@@ -2974,12 +3048,17 @@ final class AppModel: ObservableObject {
                 attemptID: attemptID
             )
         case .finished:
-            guard attempt.phase != .documentLoaded,
-                  attempt.phase != .failed
-            else {
+            guard attempt.phase != .failed else {
                 return
             }
-            if event.fromCache, !isAuthenticationDestination(event.destination) {
+            if leavesSignInInFront(event, phase: attempt.phase) {
+                enterAwaitingUser(attempt)
+                return
+            }
+            guard attempt.phase != .documentLoaded else {
+                return
+            }
+            if event.fromCache {
                 // Loaded but covered until the instance answers for this
                 // session (`runtimeCachedPageConnected`): the Web UI cannot
                 // yet show content without its instance (it would fall back
@@ -2988,19 +3067,11 @@ final class AppModel: ObservableObject {
                 setRuntimeOpenPhase(.showingCached, attemptID: attemptID)
                 return
             }
-            if isAuthenticationDestination(event.destination) {
-                pauseRuntimeOpenBudget(
-                    phase: .awaitingUser,
-                    canResume: attempt.canResumeAutomaticBudget,
-                    attemptID: attemptID
-                )
-            } else {
-                finishRuntimeOpenAutomaticBudget(
-                    phase: .documentLoaded,
-                    attemptID: attemptID
-                )
-                didFinishRuntimeLoading()
-            }
+            finishRuntimeOpenAutomaticBudget(
+                phase: .documentLoaded,
+                attemptID: attemptID
+            )
+            didFinishRuntimeLoading()
         case .handedOff:
             guard attempt.phase != .documentLoaded,
                   attempt.phase != .failed,
@@ -3612,6 +3683,56 @@ final class AppModel: ObservableObject {
         reopenRuntime(runtime, at: runtimeController?.instancePageURL)
     }
 
+    /// Whether a navigation event leaves avibe.bot's sign-in in front of the
+    /// person, the one place the open decides it. A sign-in document that
+    /// finished does, whatever the open had reached. Once the instance's
+    /// page has loaded, one that committed does too: the page's script can
+    /// send the view there after the open settled (the shell is served
+    /// without a session), and a link tapped before that document finishes
+    /// takes its finish. During the open a committed sign-in stays covered
+    /// until it finishes. A third-party sign-in the App declined leaves the
+    /// view where it was: the sign-in page during the open (or once one
+    /// committed after the load), the instance's page once loaded.
+    private func leavesSignInInFront(
+        _ event: RuntimeNavigationEvent,
+        phase: RuntimeOpenPhase
+    ) -> Bool {
+        switch (event.stage, event.destination) {
+        case (.finished, .authentication):
+            return true
+        case (.committed, .authentication):
+            return phase == .documentLoaded
+        case (.finished, .thirdPartySignIn):
+            return phase != .documentLoaded
+        default:
+            return false
+        }
+    }
+
+    /// The open waits for the person at avibe.bot's sign-in: the banner
+    /// with Cancel, the budget paused, one line, once per landing (a later
+    /// navigation leaves it). From a page that had loaded, the way back to
+    /// the instance is timed as a new open's: its budget starts whole when
+    /// the sign-in returns.
+    private func enterAwaitingUser(_ attempt: RuntimeOpenAttempt) {
+        guard attempt.phase != .awaitingUser else {
+            return
+        }
+        var attempt = attempt
+        if attempt.phase == .documentLoaded {
+            attempt.remainingAutomaticBudget = runtimeOpenBudget
+            attempt.canResumeAutomaticBudget = true
+            attempt.isTakingLong = false
+            runtimeOpenAttempt = attempt
+        }
+        pauseRuntimeOpenBudget(
+            phase: .awaitingUser,
+            canResume: attempt.canResumeAutomaticBudget,
+            attemptID: attempt.id
+        )
+        reportAwaitingUser(attemptID: attempt.id, runtime: attempt.runtime)
+    }
+
     private func isAuthenticationDestination(
         _ destination: NavigationDestination?
     ) -> Bool {
@@ -3908,6 +4029,9 @@ final class AppModel: ObservableObject {
                 for: runtime,
                 stillWanted: stillWanted
             )
+            #if DEBUG
+            self?.cookieProbeBeforeFirstLoad(attemptID: identity, runtime: runtime)
+            #endif
             guard let self,
                   self.runtimeIdentity == identity,
                   self.runtimeOpenAttempt?.id == identity,
@@ -4794,3 +4918,19 @@ extension DirectMeasureLeg {
         )
     }
 }
+
+#if DEBUG
+/// The cookie probes' first-load point (`CookieProbes`, off unless `-AvibeCookieProbes 1`).
+extension AppModel {
+    /// After the route is prepared, before the instance's view is made.
+    fileprivate func cookieProbeBeforeFirstLoad(attemptID: Int, runtime: MobileRuntimeContext) {
+        let store = runtime.websiteDataStoreID
+        CookieProbes.probe(.beforeFirstLoad, controlPlaneHost: controlPlane.baseURL.host) { [weak self] in
+            guard let self, self.runtimeOpenAttempt?.id == attemptID, self.websiteDataStore.identifier == store else {
+                return nil
+            }
+            return self.websiteDataStore.dataStore
+        }
+    }
+}
+#endif

@@ -16,7 +16,7 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from typing import BinaryIO, Final, Optional
+from typing import Any, BinaryIO, Final, Optional
 
 import aiohttp
 from aiohttp import web
@@ -244,6 +244,22 @@ def _consume_codex_request_metadata(payload: dict, header: dict | None) -> bool:
 
 
 @dataclass
+class _StreamReplayAudit:
+    """One closed-field record per matching failure, after its replacement settles."""
+
+    delivered: str
+    hosted: bool
+    resent: bool = False
+    outcome: str = "not_resent"
+
+    def emit(self) -> None:
+        logger.warning(
+            "Responses transport failure text_delivered=%s hosted_tool_seen=%s resent=%s resend_outcome=%s",
+            self.delivered, self.hosted, self.resent, self.outcome,
+        )
+
+
+@dataclass
 class _TurnExecution:
     """Resources and settlement state owned by one gateway request boundary."""
 
@@ -289,7 +305,9 @@ class _TurnExecution:
     # flag is armed only after the entire body is safely stored, never during
     # cancellation or a failed spool write.
     buffered_stream: BinaryIO | None = None
-    retry_buffered_overload: bool = False
+    allow_buffered_replay: bool = False
+    replay_audits: list[_StreamReplayAudit] = field(default_factory=list)
+    resend_audit: _StreamReplayAudit | None = None
 
     def next_attempt(self) -> None:
         """Retire a fully settled/metered discarded attempt without ending its request."""
@@ -308,7 +326,7 @@ class _TurnExecution:
         self.completed_at = None
         self.usage_write = None
         self.buffered_stream = None
-        self.retry_buffered_overload = False
+        self.allow_buffered_replay = False
 
     @property
     def upstream_observation(self) -> ProtocolSSEState | None:
@@ -1153,7 +1171,12 @@ class ModelHubTurnGateway:
                                 terminalizer,
                                 timeout_settlement,
                             )
+                if execution.resend_audit is not None and execution.resend_audit.resent:
+                    execution.resend_audit.outcome = "canceled"
                 raise cancelled
+            finally:
+                for audit in execution.replay_audits:
+                    audit.emit()
 
     async def _run_request_turn(
         self,
@@ -1300,6 +1323,9 @@ class ModelHubTurnGateway:
             origin: HopOrigin | None,
         ) -> None:
             if outcome is None or decision is None:
+                if execution.resend_audit is not None:
+                    execution.resend_audit.resent = True
+                    execution.resend_audit.outcome = "failed"
                 terminalizer.begin_attempt(
                     source_id=source_id,
                     resolved_model_id=resolved_model_id,
@@ -1316,6 +1342,7 @@ class ModelHubTurnGateway:
             )
 
         protocol = "google" if google_request else _REQUEST_PROTOCOLS[endpoint]
+        buffer_responses = stream and protocol == "openai_responses" and self.service.recovery.window_seconds > 0
         replayed = False
 
         def adopt(resolved: ResolvedInvocation) -> None:
@@ -1331,13 +1358,17 @@ class ModelHubTurnGateway:
             adopt(resolved)
             if replayed or resolved.outcome is not None or execution.handle is None:
                 return None
-            outcome, settlement = await self._buffer_responses_stream(execution, terminalizer, resources)
+            outcome, settlement = await self._buffer_responses_stream(
+                execution, terminalizer, resources, request_body=payload,
+            )
             if settlement.decision is None or settlement.decision.action != "fallback":
                 return None
             # The first partial text/tool calls never reached the consumer. Its
             # attempt has already settled and been metered, independently of
             # whatever the next route resolves to (including a local refusal).
             await run_owned_in_thread(execution.buffered_stream.close)
+            if outcome.responses_transport_failure:
+                execution.resend_audit = execution.replay_audits[-1]
             replayed = True
             execution.next_attempt()
             return outcome
@@ -1358,6 +1389,7 @@ class ModelHubTurnGateway:
                     request=ModelHubRequest(
                         payload,
                         protocol=protocol,
+                        buffer_responses=buffer_responses,
                         headers=caller_headers,
                         thread_calls=thread_calls,
                         primary_origin=terminalizer.primary_origin,
@@ -1376,10 +1408,7 @@ class ModelHubTurnGateway:
                     supply_channel="hub",
                     attempt_observer=observe_attempt,
                     recovery_observer=terminalizer.update_recovery,
-                    prepare_response=(
-                        prepare_response if stream and protocol == "openai_responses"
-                        and self.service.recovery.window_seconds > 0 else None
-                    ),
+                    prepare_response=prepare_response if buffer_responses else None,
                 )
                 if execution.resolved is not resolved:
                     adopt(resolved)
@@ -1535,6 +1564,8 @@ class ModelHubTurnGateway:
         execution: _TurnExecution,
         terminalizer: GatewayTurnTerminalizer,
         resources: AsyncExitStack,
+        *,
+        request_body: Mapping[str, Any],
     ) -> tuple[RawCallOutcome, HandleSettlement]:
         """Observe and settle one uncommitted stream; no content leaves here."""
 
@@ -1560,7 +1591,14 @@ class ModelHubTurnGateway:
             error_types = set(wire_state.error_type_candidates)
             if () in wire_state.error_envelope_paths:
                 error_types.discard("error")
-            execution.retry_buffered_overload = (
+            # Only observed hosted execution counts, not an enabled declaration.
+            # A stateful/background continuation is not a private, self-contained call.
+            execution.allow_buffered_replay = (
+                wire_state.responses_transport_failure
+                and not wire_state.hosted_activity
+                and not request_body.keys() & {"previous_response_id", "conversation"}
+                and not request_body.get("background")
+            ) or (
                 wire_state.terminal_outcome == "failed_terminal"
                 and wire_state.model_output_started
                 and error_types | set(wire_state.error_code_candidates) == {"server_error"}
@@ -1573,7 +1611,7 @@ class ModelHubTurnGateway:
         except OSError as exc:
             # A local spool failure is never a reason to replay the upstream.
             # Meter/settle its actual observation before reporting delivery loss.
-            execution.retry_buffered_overload = False
+            execution.allow_buffered_replay = False
             await self._settle_metered_turn(
                 execution, terminalizer, termination_origin="local_delivery_failure", defer_projection=True,
             )
@@ -2119,6 +2157,17 @@ class ModelHubTurnGateway:
             execution.settlement_origin = termination_origin
         outcome = await handle.outcome() if handle is not None and handle.outcome_available else None
         execution.handle_outcome = outcome
+        if outcome is not None:
+            if outcome.responses_transport_failure:
+                observation = handle.observed if handle is not None else None
+                execution.replay_audits.append(_StreamReplayAudit(
+                    # A private spool proves no surface could have received the text. A
+                    # downstream write proves nothing about what the surface displayed.
+                    "no" if execution.buffered_stream is not None else "unknown",
+                    bool(observation and observation.hosted_activity),
+                ))
+            if execution.resend_audit is not None and outcome.kind == RawOutcomeKind.SUCCESS:
+                execution.resend_audit.outcome = "succeeded"
         await self._record_usage(execution)
 
         def record_attempt(
@@ -2136,7 +2185,7 @@ class ModelHubTurnGateway:
             outcome,
             termination_origin=termination_origin,
             record_attempt=record_attempt,
-            retry_buffered_overload=execution.retry_buffered_overload,
+            allow_buffered_replay=execution.allow_buffered_replay,
         )
         if termination_origin in {"downstream_cancel", "local_delivery_failure"}:
             return settlement.outcome, settlement

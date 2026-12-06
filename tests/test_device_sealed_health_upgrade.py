@@ -19,7 +19,7 @@ from tests.test_device_channel_schedule_flow import create as create_alarm
 from tests.test_device_health_cleanup import pair_health_install, phone
 from tests.test_device_health_consent import Phone
 from tests.test_device_health_release_compat import run_phone, source as released_source
-from tests.test_device_cutover import main_seal, service, verified  # noqa: F401
+from tests.fixtures.device_serving_origin import serving_paired_origin
 from vibe.authorization import AuthorizationContext
 
 
@@ -27,8 +27,7 @@ from vibe.authorization import AuthorizationContext
     (tag,phase,first) for tag,phase in [('v3.2.9','pair-local'),('gh-v3.2.10rc4','pair-ended')]
     for first in ('alarm','health')
 ] + [('v3.2.9',phase,'health') for phase in ('restored','expired','pair-local-other-email')])
-def test_first_private_work_without_an_index(tmp_path, monkeypatch, tag, phase, first, request):
-    legacy = pytest.importorskip('storage.device_legacy_attach', reason='composed upgrade case requires S1b')
+def test_first_private_work_without_an_index(tmp_path, monkeypatch, tag, phase, first):
     from storage import device_legacy_health as index
     from core import inbox_events
     producer, home = tmp_path/'producer', tmp_path/'released-home'
@@ -73,12 +72,11 @@ def test_first_private_work_without_an_index(tmp_path, monkeypatch, tag, phase, 
     p = Phone(viewer,did,who,paired=True)
     ctx = schedule.Invocation(None,who,open_source=cut.open_paired_source)
     engine = get_cached_sqlite_engine()
-    with request.getfixturevalue('service'):
-        main_seal()
-        paired = verified()
+    with serving_paired_origin(monkeypatch, config):
+        with engine.connect() as reg:
+            reg.exec_driver_sql('BEGIN')
+            paired = cut.open_paired_source(reg)
         guard_released_calls(monkeypatch)
-        # Exercise the resolver installed by the shipping channel itself.
-        legacy.prepare(paired, engine, 1)
         with index.prepared_health_index(paired) as index_pair, devices._live_transaction() as (reg, owner, _now, _start):
             assert not index_pair(reg, owner)
             assert schedule._incarnation(reg) is None and sources.slot(reg, owner) is None

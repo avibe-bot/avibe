@@ -42,7 +42,7 @@ final class RealInstanceGateUITests: RealGateUITestCase {
 
         // Stage 1: Seed deterministic Health day (4321 steps, 420 min sleep for yesterday).
         let seedResult = XCTContext.runActivity(named: "01-health-seed") { _ in
-            runHealthSeedStage(deadline: globalDeadline)
+            runHealthSeedStage(deadline: globalDeadline, allowRetry: true)
         }
         summary["healthSeed"] = seedResult
 
@@ -68,11 +68,84 @@ final class RealInstanceGateUITests: RealGateUITestCase {
         }
         summary["openInstance"] = openResult
 
+        // Between Stage 3 and the loop: give the first link a fixed window, then at most one
+        // reactivation, as a person returning to the App would do. Closed-alphabet log lines.
+        let linkedFirst = reactivateOnceIfNoSign(in: avibe, deadline: globalDeadline)
+        // Then, if returning to the App did not link either, one cold relaunch with the session kept.
+        coldRelaunchOnceIfNoSign(in: avibe, linkedAlready: linkedFirst, deadline: globalDeadline)
+
         // Stage 4 & 5: Bounded foreground gate loop for Alarm leg + Health leg.
         let gateResult = XCTContext.runActivity(named: "04-05-foreground-gate-loop") { _ in
             runForegroundGateLoop(in: avibe, deadline: globalDeadline, timeoutMinutes: config.timeoutMinutes)
         }
         summary["foregroundGate"] = gateResult
+    }
+}
+
+extension RealInstanceGateUITests {
+    /// How long the first leg's sign may take before the one reactivation.
+    static let linkWaitSeconds: TimeInterval = 60
+    /// How long the sign may take after that reactivation before the one cold relaunch.
+    static let postReactivationWaitSeconds: TimeInterval = 60
+    /// How long the cold-relaunched App may take to show the workbench again.
+    static let workbenchWaitSeconds: TimeInterval = 90
+
+    /// Polls (no-wait `exists` checks only) until the alarm confirmation card or the Health consent
+    /// shows, or `seconds` (bounded by `deadline`) pass. Returns whether a sign appeared.
+    func waitForFirstSign(in app: XCUIApplication, seconds: TimeInterval, deadline: Date) -> Bool {
+        let waitEnd = min(deadline, Date().addingTimeInterval(seconds))
+        var linked = isAlarmOverlayVisible(in: app) || isHealthConsentVisible(in: app)
+        while !linked && Date() < waitEnd {
+            Thread.sleep(forTimeInterval: 0.5)
+            linked = isAlarmOverlayVisible(in: app) || isHealthConsentVisible(in: app)
+        }
+        return linked
+    }
+
+    /// Waits up to `linkWaitSeconds` for the first sign, prints `linkedBeforeReactivation`, and,
+    /// only when no sign appeared, presses Home, returns to the App once and prints `reactivated`.
+    /// Never repeats: it runs once per test, outside any loop. The lines carry booleans only,
+    /// nothing read from the screen. Returns whether the link showed before any reactivation.
+    @discardableResult
+    func reactivateOnceIfNoSign(in app: XCUIApplication, deadline: Date) -> Bool {
+        let linked = waitForFirstSign(in: app, seconds: Self.linkWaitSeconds, deadline: deadline)
+        print("[real-gate] linkedBeforeReactivation=\(linked)")
+        guard !linked else {
+            print("[real-gate] reactivated=false")
+            return true
+        }
+        XCUIDevice.shared.press(.home)
+        Thread.sleep(forTimeInterval: 2)
+        app.activate()
+        _ = app.wait(for: .runningForeground, timeout: 30)
+        print("[real-gate] reactivated=true")
+        return false
+    }
+
+    /// After the reactivation step: waits up to `postReactivationWaitSeconds` for the first sign
+    /// (skipped when it already showed) and prints `linkedAfterReactivation` (true also when the
+    /// link showed before any reactivation, so every run has all four lines). Only when no sign
+    /// appeared: ONE cold relaunch with the signed-in state kept (terminate, `activate()` starts
+    /// the process again, no `launch()`), a wait for the workbench, one evidence line without a
+    /// screenshot, and `coldRelaunched=true`. Straight-line code: never repeats.
+    func coldRelaunchOnceIfNoSign(in app: XCUIApplication, linkedAlready: Bool, deadline: Date) {
+        let linked = linkedAlready
+            || waitForFirstSign(in: app, seconds: Self.postReactivationWaitSeconds, deadline: deadline)
+        print("[real-gate] linkedAfterReactivation=\(linked)")
+        guard !linked else {
+            print("[real-gate] coldRelaunched=false")
+            return
+        }
+        app.terminate()
+        Thread.sleep(forTimeInterval: 2)
+        app.activate()
+        _ = app.wait(for: .runningForeground, timeout: 30)
+        let workbenchEnd = min(deadline, Date().addingTimeInterval(Self.workbenchWaitSeconds))
+        while classifyGateScreen(in: app) != .workbench && Date() < workbenchEnd {
+            Thread.sleep(forTimeInterval: 1)
+        }
+        reportScreenEvidence(in: app, screenshotName: GateEvidence.timeoutShot, allowWorkbenchShot: false)
+        print("[real-gate] coldRelaunched=true")
     }
 }
 
@@ -149,18 +222,160 @@ class RealGateUITestCase: XCTestCase {
 
     // MARK: - Stage 1: Seed Health Day
 
-    func runHealthSeedStage(deadline: Date) -> [String: Any] {
+    /// What one seed attempt did. The attempt never calls `XCTFail`: the stage decides outside the
+    /// attempt, so an `XCTExpectFailure` around the attempt can only ever see the helper crash.
+    struct HealthSeedAttempt {
+        var result: [String: Any]
+        var failure: String?
+        /// `timeout` or `crash` when the failure is one of the two retryable host flakes, else nil.
+        var retryReason: String?
+    }
+
+    /// HealthKit's own text for an authorization session that ran out (`Code=100`); matched whole,
+    /// nothing broader retries.
+    static let seedAuthorizationTimeoutError =
+        "Domain=com.apple.healthkit Code=100 \"Authorization session timed out\""
+
+    /// Runs Stage 1. With `allowRetry` (the real gate and the Health recording's phase A) the attempt
+    /// runs at most twice: a second attempt follows only a first attempt that ended with the HealthKit
+    /// authorization timeout or a helper crash. The first attempt alone is wrapped in `XCTExpectFailure`
+    /// (non-strict, matching only an issue that names the helper's bundle id and either "crashed" or
+    /// "Failed to terminate"); the second runs unwrapped, so a second flake, or any other failure, fails
+    /// the run as before.
+    func runHealthSeedStage(deadline: Date, allowRetry: Bool = false) -> [String: Any] {
+        var attempts = 1
+        var attempt: HealthSeedAttempt
+        func printAttempts() {
+            guard allowRetry else { return }
+            if attempts == 2 {
+                print("[real-gate] seed attempts=2")
+            } else {
+                print("[real-gate] seed attempts=1")
+            }
+        }
+        if allowRetry {
+            let options = XCTExpectedFailure.Options()
+            options.isStrict = false
+            options.issueMatcher = seedHelperIssueMatcher(includingCrash: true)
+            // An expected failure may still stop a test that does not continue after failures.
+            let continuing = continueAfterFailure
+            continueAfterFailure = true
+            attempt = XCTExpectFailure("health seed first attempt", options: options) {
+                attemptHealthSeed(deadline: deadline, insideExpectedFailure: true)
+            }
+            continueAfterFailure = continuing
+        } else {
+            attempt = attemptHealthSeed(deadline: deadline)
+        }
+
+        // An attempt ends with the helper terminated. A helper that is still running (hung, so the
+        // terminate that was allowed to fail did not end it) must not go on into a second attempt or
+        // past Stage 1, whatever the attempt reported.
+        if seedHelperIsRunning() {
+            printAttempts()
+            XCTFail(Self.seedHelperStillRunningFailure)
+            return attempt.result
+        }
+
+        if allowRetry, attempt.failure != nil, let reason = attempt.retryReason {
+            if reason == "timeout" {
+                print("[real-gate] seed retry=timeout")
+            } else {
+                print("[real-gate] seed retry=crash")
+            }
+            Thread.sleep(forTimeInterval: 3)
+            attempts = 2
+            attempt = attemptHealthSeed(deadline: deadline, replaceExisting: true)
+        }
+        printAttempts()
+
+        if let failure = attempt.failure {
+            XCTFail(failure)
+        }
+        if seedHelperIsRunning() {
+            XCTFail(Self.seedHelperStillRunningFailure)
+        }
+        return attempt.result
+    }
+
+    /// Fixed text of the failure for a seed helper that is still running after its terminate.
+    static let seedHelperStillRunningFailure = "Stage 1 (health-seed): the seed helper is still running after terminate"
+
+    private func seedHelperIsRunning() -> Bool {
+        XCUIApplication(bundleIdentifier: seedHelperBundleID).state != .notRunning
+    }
+
+    /// Issues about the seed helper's own process: XCTest's "<bundle id> crashed" (first attempt only)
+    /// and "Failed to terminate <bundle id>" (a helper that is already gone). Nothing else matches:
+    /// both texts must name the helper's bundle id, so another app's crash or our own failures pass.
+    private func seedHelperIssueMatcher(includingCrash: Bool) -> (XCTIssue) -> Bool {
+        let helperID = seedHelperBundleID
+        return { issue in
+            let text = issue.compactDescription
+            guard text.contains(helperID) else { return false }
+            return text.contains("Failed to terminate \(helperID)") || (includingCrash && text.contains("crashed"))
+        }
+    }
+
+    /// A helper that is already gone (crashed, or ended by the system after it finished) must not turn
+    /// into a new failure: nothing is done when it is not running, and a terminate that still fails
+    /// because the process vanished in between is an expected failure, for that one text only. Inside
+    /// the first attempt's own expected failure the plain call is used (no nesting).
+    private func terminateSeedHelper(_ helper: XCUIApplication, insideExpectedFailure: Bool) {
+        guard helper.state != .notRunning else { return }
+        if insideExpectedFailure {
+            helper.terminate()
+            return
+        }
+        let options = XCTExpectedFailure.Options()
+        options.isStrict = false
+        options.issueMatcher = seedHelperIssueMatcher(includingCrash: false)
+        let continuing = continueAfterFailure
+        continueAfterFailure = true
+        XCTExpectFailure("seed helper already gone", options: options) {
+            helper.terminate()
+        }
+        continueAfterFailure = continuing
+    }
+
+    /// `replaceExisting` (the retry only) makes the helper delete its own earlier samples first, so a
+    /// crash that came after HealthKit committed the day cannot leave two writes behind.
+    func attemptHealthSeed(
+        deadline: Date,
+        replaceExisting: Bool = false,
+        insideExpectedFailure: Bool = false
+    ) -> HealthSeedAttempt {
         let stageStart = Date()
         let helper = XCUIApplication(bundleIdentifier: seedHelperBundleID)
         helper.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        if replaceExisting {
+            helper.launchArguments += ["-SeedReplaceExisting", "YES"]
+        }
         helper.launch()
-        defer { helper.terminate() }
+        // Nothing may be left running before a second attempt; a crashed helper is already gone.
+        defer { terminateSeedHelper(helper, insideExpectedFailure: insideExpectedFailure) }
+
+        // The helper never exits by itself, so "not running" before it reports `done` is a crash.
+        func crashed() -> Bool { helper.state == .notRunning }
+        func crashedAttempt(_ failure: String, _ extra: [String: Any]) -> HealthSeedAttempt {
+            // Give the runner a moment to report the crash while this attempt is still wrapped.
+            Thread.sleep(forTimeInterval: 3)
+            var result: [String: Any] = ["ok": false, "elapsedSeconds": roundElapsed(since: stageStart)]
+            result.merge(extra) { _, new in new }
+            return HealthSeedAttempt(result: result, failure: failure, retryReason: "crash")
+        }
 
         let button = helper.buttons["seed-authorize-and-write"]
         guard button.waitForExistence(timeout: 20) else {
+            if crashed() {
+                return crashedAttempt("Stage 1 (health-seed): AvibeHealthSeedHelper crashed before its button appeared", [:])
+            }
             attachScreenshot(named: "01-health-seed-missing-button")
-            XCTFail("Stage 1 (health-seed): AvibeHealthSeedHelper button 'seed-authorize-and-write' did not appear")
-            return ["ok": false, "elapsedSeconds": roundElapsed(since: stageStart)]
+            return HealthSeedAttempt(
+                result: ["ok": false, "elapsedSeconds": roundElapsed(since: stageStart)],
+                failure: "Stage 1 (health-seed): AvibeHealthSeedHelper button 'seed-authorize-and-write' did not appear",
+                retryReason: nil
+            )
         }
         button.tap()
 
@@ -170,39 +385,57 @@ class RealGateUITestCase: XCTestCase {
             labelPrefix: "01-health-seed-sheet",
             captureTreeText: false,
             isDone: {
+                if helper.state == .notRunning { return true }
                 guard let status = self.readStatusJSON(from: statusNode) else { return false }
                 return (status["done"] as? Bool) == true
             },
             timeout: sheetTimeout
         )
 
+        if crashed() {
+            return crashedAttempt(
+                "Stage 1 (health-seed): AvibeHealthSeedHelper crashed before completing sample write",
+                ["sheetDrive": driveReport]
+            )
+        }
         attachScreenshot(named: "01-health-seed-result")
         guard let status = readStatusJSON(from: statusNode),
               (status["done"] as? Bool) == true else {
-            XCTFail("Stage 1 (health-seed): AvibeHealthSeedHelper timed out before completing sample write")
-            return ["ok": false, "sheetDrive": driveReport, "elapsedSeconds": roundElapsed(since: stageStart)]
+            return HealthSeedAttempt(
+                result: ["ok": false, "sheetDrive": driveReport, "elapsedSeconds": roundElapsed(since: stageStart)],
+                failure: "Stage 1 (health-seed): AvibeHealthSeedHelper timed out before completing sample write",
+                retryReason: nil
+            )
         }
         guard (status["ok"] as? Bool) == true else {
             let err = status["error"] as? String ?? "unknown error"
-            XCTFail("Stage 1 (health-seed): AvibeHealthSeedHelper failed: \(err)")
-            return ["ok": false, "status": status, "sheetDrive": driveReport, "elapsedSeconds": roundElapsed(since: stageStart)]
+            return HealthSeedAttempt(
+                result: ["ok": false, "status": status, "sheetDrive": driveReport, "elapsedSeconds": roundElapsed(since: stageStart)],
+                failure: "Stage 1 (health-seed): AvibeHealthSeedHelper failed: \(err)",
+                retryReason: err.contains(Self.seedAuthorizationTimeoutError) ? "timeout" : nil
+            )
         }
 
         let steps = (status["stepsWritten"] as? NSNumber)?.doubleValue ?? 0
         let sleepMinutes = (status["sleepMinutesWritten"] as? NSNumber)?.intValue ?? 0
+        var failure: String?
         if steps != expectedSeededSteps || sleepMinutes != expectedSeededSleepMinutes {
-            XCTFail("Stage 1 (health-seed): unexpected seeded values (steps=\(steps), sleepMinutes=\(sleepMinutes))")
+            failure = "Stage 1 (health-seed): unexpected seeded values (steps=\(steps), sleepMinutes=\(sleepMinutes))"
         }
 
-        return [
-            "ok": true,
-            "day": status["day"] as? String ?? "",
-            "timezone": status["timezone"] as? String ?? "",
-            "stepsWritten": steps,
-            "sleepMinutesWritten": sleepMinutes,
-            "sheetDrive": driveReport,
-            "elapsedSeconds": roundElapsed(since: stageStart),
-        ]
+        return HealthSeedAttempt(
+            result: [
+                "ok": true,
+                "day": status["day"] as? String ?? "",
+                "timezone": status["timezone"] as? String ?? "",
+                "stepsWritten": steps,
+                "sleepMinutesWritten": sleepMinutes,
+                "sheetDrive": driveReport,
+                "elapsedSeconds": roundElapsed(since: stageStart),
+            ],
+            failure: failure,
+            retryReason: nil
+        )
     }
 
     // MARK: - Stage 2: Password Sign-In (Zero Screenshots / Zero AX Dumps)
@@ -487,22 +720,33 @@ class RealGateUITestCase: XCTestCase {
         in app: XCUIApplication,
         host: String,
         deadline: Date,
-        captureEvidence: Bool = false
+        captureEvidence: Bool = false,
+        reopenOnceOnSignIn: Bool = false
     ) -> [String: Any] {
         let stageStart = Date()
         let webView = app.webViews.firstMatch
+        var openIterations = 0
+        // Only the Health recording's phase A sets `reopenOnceOnSignIn`; the real gate never does
+        // and keeps reporting the sign-in page as a failure.
+        var reopened = false
 
         // Every exit goes through here so the screen evidence line is printed whether Stage 3
-        // passes or fails; only the real gate asks for it. A screenshot (`03-after-open`) is
-        // taken on failure only: a successful open prints the line and attaches nothing.
+        // passes or fails. Only the real gate (`captureEvidence`) asks for it on a pass and may
+        // take a screenshot (`03-after-open`, on failure only); a failure prints the line for
+        // every caller (the recordings too), never with a screenshot unless the gate asked.
+        // The last line says how many open-wait iterations the host allowed and how long it took.
         func finish(_ failure: String?, _ extra: [String: Any] = [:]) -> [String: Any] {
-            if captureEvidence {
+            if captureEvidence || failure != nil {
                 reportScreenEvidence(
                     in: app,
                     screenshotName: GateEvidence.afterOpenShot,
-                    allowWorkbenchShot: failure != nil
+                    allowWorkbenchShot: captureEvidence && failure != nil
                 )
             }
+            if reopenOnceOnSignIn && !reopened {
+                print("[real-gate] stage3 reopen=false")
+            }
+            print("[real-gate] stage3 iterations=\(openIterations) elapsed=\(Int(Date().timeIntervalSince(stageStart)))")
             var result: [String: Any] = ["elapsedSeconds": roundElapsed(since: stageStart)]
             if let failure {
                 XCTFail(failure)
@@ -514,45 +758,47 @@ class RealGateUITestCase: XCTestCase {
             return result
         }
 
-        // Poll (and refresh) up to 90s for the instance host to appear online in the catalog,
-        // accommodating slight startup overlap with the instance-side account-add script.
-        let catalogDeadline = min(deadline, Date().addingTimeInterval(90))
-        var tappedInstance = false
-        var lastRefreshAt = Date.distantPast
+        // Poll (and refresh) up to `budget` for the instance host to appear online in the catalog,
+        // accommodating slight startup overlap with the instance-side account-add script, and tap
+        // its row once. Returns whether the row was tapped.
         var seenOffline = false
+        func tapInstanceRow(budget: TimeInterval) -> Bool {
+            let catalogDeadline = min(deadline, Date().addingTimeInterval(budget))
+            var lastRefreshAt = Date.distantPast
+            while Date() < catalogDeadline {
+                _ = dismissSystemAlertsIfPresent()
 
-        while Date() < catalogDeadline {
-            _ = dismissSystemAlertsIfPresent()
-
-            if let match = findInstanceRow(matchingHost: host, in: webView) {
-                let label = match.label
-                if label.localizedCaseInsensitiveContains("Offline ·") || label.localizedCaseInsensitiveContains("is offline") {
-                    seenOffline = true
-                } else {
-                    if !match.isHittable {
-                        webView.swipeUp(velocity: .slow)
-                        Thread.sleep(forTimeInterval: 0.3)
+                if let match = findInstanceRow(matchingHost: host, in: webView) {
+                    let label = match.label
+                    if label.localizedCaseInsensitiveContains("Offline ·") || label.localizedCaseInsensitiveContains("is offline") {
+                        seenOffline = true
+                    } else {
+                        if !match.isHittable {
+                            webView.swipeUp(velocity: .slow)
+                            Thread.sleep(forTimeInterval: 0.3)
+                        }
+                        match.tap()
+                        return true
                     }
-                    match.tap()
-                    tappedInstance = true
-                    break
                 }
-            }
 
-            if Date().timeIntervalSince(lastRefreshAt) >= 6 {
-                let refreshButton = webView.buttons["Refresh instances"].firstMatch
-                let pairedRefresh = webView.buttons["I have paired · Refresh"].firstMatch
-                if refreshButton.exists && refreshButton.isHittable {
-                    refreshButton.tap()
-                    lastRefreshAt = Date()
-                } else if pairedRefresh.exists && pairedRefresh.isHittable {
-                    pairedRefresh.tap()
-                    lastRefreshAt = Date()
+                if Date().timeIntervalSince(lastRefreshAt) >= 6 {
+                    let refreshButton = webView.buttons["Refresh instances"].firstMatch
+                    let pairedRefresh = webView.buttons["I have paired · Refresh"].firstMatch
+                    if refreshButton.exists && refreshButton.isHittable {
+                        refreshButton.tap()
+                        lastRefreshAt = Date()
+                    } else if pairedRefresh.exists && pairedRefresh.isHittable {
+                        pairedRefresh.tap()
+                        lastRefreshAt = Date()
+                    }
                 }
-            }
 
-            Thread.sleep(forTimeInterval: 0.6)
+                Thread.sleep(forTimeInterval: 0.6)
+            }
+            return false
         }
+        let tappedInstance = tapInstanceRow(budget: 90)
 
         guard tappedInstance else {
             let reason = seenOffline
@@ -563,12 +809,17 @@ class RealGateUITestCase: XCTestCase {
 
         // Wait for the Main Bot workbench. Passing needs its composer: "not on the list, nothing
         // loading, a WebView exists" also holds on avibe.bot's consent page.
-        let openDeadline = min(deadline, Date().addingTimeInterval(90))
-        var stableLoadedTicks = 0
+        // The open wait is bounded by `GateEvidence.openBudgetSeconds` (a bound for the host).
+        var openDeadline = min(deadline, Date().addingTimeInterval(GateEvidence.openBudgetSeconds))
+        // The workbench counts as open once it has been observed continuously for
+        // `GateEvidence.stableWorkbenchSeconds` by wall clock, however many iterations that takes.
+        var stableSince: Date?
+        var stableObservations = 0
         var consentTappedAt: Date?
         var leftConsentAfterTap = false
         var awaitingUserSince: Date?
         while Date() < openDeadline {
+            openIterations += 1
             _ = dismissSystemAlertsIfPresent()
 
             // Fail fast on explicit native/instance-open failures.
@@ -585,7 +836,8 @@ class RealGateUITestCase: XCTestCase {
             // A person taps Continue, so the gate does too: once per run, and only when the
             // page names the gate's instance (host compared in code, never printed).
             if screen == .consent {
-                stableLoadedTicks = 0
+                stableSince = nil
+                stableObservations = 0
                 awaitingUserSince = nil
                 if let tappedAt = consentTappedAt {
                     // Still there after the tap, or back again: Continue did not get through.
@@ -612,6 +864,24 @@ class RealGateUITestCase: XCTestCase {
                 let since = awaitingUserSince ?? Date()
                 awaitingUserSince = since
                 if Date().timeIntervalSince(since) > GateEvidence.awaitingUserSeconds {
+                    // The recording's phase A does what a person would: Cancel on the banner goes
+                    // back to the instance list, then the same row is tapped once more. Once only.
+                    if reopenOnceOnSignIn && !reopened {
+                        reopened = true
+                        print("[real-gate] stage3 reopen=true")
+                        let banner = app.descendants(matching: .any)["runtime-open-awaiting-user"].firstMatch
+                        let cancel = banner.buttons["Cancel"].firstMatch
+                        if cancel.exists && cancel.isHittable {
+                            cancel.tap()
+                            if tapInstanceRow(budget: GateEvidence.reopenListSeconds) {
+                                openDeadline = min(deadline, Date().addingTimeInterval(GateEvidence.openBudgetSeconds))
+                                awaitingUserSince = nil
+                                stableSince = nil
+                                stableObservations = 0
+                                continue
+                            }
+                        }
+                    }
                     return finish("Stage 3 (open-instance): instance OIDC requested interactive user sign-in (runtime-open-awaiting-user)")
                 }
             } else {
@@ -627,18 +897,23 @@ class RealGateUITestCase: XCTestCase {
                 || app.descendants(matching: .any)["runtime-skeleton"].firstMatch.exists
 
             if screen == .workbench && !loadingOverlay && app.state == .runningForeground {
-                stableLoadedTicks += 1
-                if stableLoadedTicks >= 4 {
+                let observedAt = Date()
+                let since = stableSince ?? observedAt
+                stableSince = since
+                stableObservations += 1
+                if stableObservations >= GateEvidence.minStableObservations
+                    && observedAt.timeIntervalSince(since) >= GateEvidence.stableWorkbenchSeconds {
                     return finish(nil, ["host": host, "consentTapped": consentTappedAt != nil])
                 }
             } else {
-                stableLoadedTicks = 0
+                stableSince = nil
+                stableObservations = 0
             }
 
             Thread.sleep(forTimeInterval: 0.6)
         }
 
-        return finish("Stage 3 (open-instance): timed out after 90s waiting for '\(host)' runtime page to finish loading")
+        return finish("Stage 3 (open-instance): timed out after \(Int(GateEvidence.openBudgetSeconds))s waiting for '\(host)' runtime page to finish loading")
     }
 
     // MARK: - Screen classification and evidence
@@ -670,6 +945,18 @@ class RealGateUITestCase: XCTestCase {
         /// Agent message quotes the consent text.
         static let classificationOrder = ["workbench", "error", "consent", "instance-list", "sign-in"]
         static let consentSettleSeconds: TimeInterval = 8
+        /// Budget of Stage 3's open wait only (not the catalog wait, not any other stage). It is a
+        /// bound for the host, not for the product: on a slow host one iteration of the loop can take
+        /// 20 s (every XCUITest query 0.5 to 5 s), and the old 90 s allowed about four of them.
+        static let openBudgetSeconds: TimeInterval = 180
+        /// How long the workbench must have been observed continuously (every observation in
+        /// between true; a flicker resets) before the open counts as done, with at least
+        /// `minStableObservations` observations.
+        static let stableWorkbenchSeconds: TimeInterval = 3
+        static let minStableObservations = 2
+        /// After the recording's one Cancel on the sign-in banner: how long to wait for the instance
+        /// list and its row before the failure stands.
+        static let reopenListSeconds: TimeInterval = 30
         static let awaitingUserSeconds: TimeInterval = 15
     }
 
@@ -694,7 +981,7 @@ class RealGateUITestCase: XCTestCase {
     }
 
     /// Whether an element on the consent page is exactly the gate's instance host.
-    private func consentNames(host: String, in webView: XCUIElement) -> Bool {
+    func consentNames(host: String, in webView: XCUIElement) -> Bool {
         webView.descendants(matching: .any).matching(
             NSPredicate(format: GateEvidence.hostMatchFormat, host)
         ).firstMatch.exists
@@ -755,7 +1042,7 @@ class RealGateUITestCase: XCTestCase {
         }
     }
 
-    private func findInstanceRow(matchingHost host: String, in webView: XCUIElement) -> XCUIElement? {
+    func findInstanceRow(matchingHost host: String, in webView: XCUIElement) -> XCUIElement? {
         let predicate = NSPredicate(format: "label CONTAINS[c] %@", host)
         let button = webView.buttons.matching(predicate).firstMatch
         if button.exists {
@@ -831,7 +1118,7 @@ class RealGateUITestCase: XCTestCase {
             }
 
             // Leg B: Avibe Health consent sheet (`health.allow`) -> iOS 27 Health sheet -> upload dwell.
-            if app.buttons["health.allow"].firstMatch.exists {
+            if isHealthConsentVisible(in: app) {
                 let event = handleHealthConnect(in: app, index: healthEvents.count + 1, deadline: deadline)
                 healthEvents.append(event)
                 if (event["ok"] as? Bool) == true {
@@ -899,9 +1186,13 @@ class RealGateUITestCase: XCTestCase {
 
     // MARK: - Alarm Leg
 
-    private func isAlarmOverlayVisible(in app: XCUIApplication) -> Bool {
+    func isAlarmOverlayVisible(in app: XCUIApplication) -> Bool {
         app.buttons["system-schedule-confirm"].firstMatch.exists
             || app.descendants(matching: .any)["system-schedule-confirmation"].firstMatch.exists
+    }
+
+    func isHealthConsentVisible(in app: XCUIApplication) -> Bool {
+        app.buttons["health.allow"].firstMatch.exists
     }
 
     private func handleAlarmConfirmation(

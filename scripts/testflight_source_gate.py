@@ -200,17 +200,17 @@ def _succeeded_unique_job(
     ):
         return None
     job_run_id = job.get("run_id")
-    if job_run_id is not None and job_run_id != run_id:
+    if type(job_run_id) is not int or job_run_id != run_id:
         raise TestFlightSourceError(
             f"job identity mismatch on {name!r}: run_id={job_run_id!r} != {run_id}"
         )
     job_attempt = job.get("run_attempt")
-    if job_attempt is not None and job_attempt != run_attempt:
+    if type(job_attempt) is not int or job_attempt != run_attempt:
         raise TestFlightSourceError(
             f"job identity mismatch on {name!r}: run_attempt={job_attempt!r} != {run_attempt}"
         )
     job_sha = job.get("head_sha")
-    if job_sha is not None and (not isinstance(job_sha, str) or job_sha.lower() != head_sha):
+    if not isinstance(job_sha, str) or job_sha.lower() != head_sha:
         raise TestFlightSourceError(
             f"job identity mismatch on {name!r}: head_sha={job_sha!r} != {head_sha}"
         )
@@ -221,6 +221,8 @@ def _verify_master_backstop_run(api: backstop.GitHubApi, sha: str) -> tuple[int,
     for run in backstop._candidate_runs(api, sha):
         run_id = run.get("id")
         if not isinstance(run_id, int) or isinstance(run_id, bool):
+            continue
+        if backstop.is_rejected_or_mismatched_candidate_run(run, sha):
             continue
         if run.get("status") != "completed" or run.get("conclusion") != "success":
             continue

@@ -40,6 +40,7 @@ BOUNDARIES = {
         'ios/scripts/method_gate_plan.py',
         'tests/test_ci_manifest_guard.py',
         'tests/test_ci_native_pr_tests.py',
+        'tests/test_ci_rc_candidate_full.py',
         'tests/test_ci_scope.py',
         'tests/test_ci_release_backstop.py',
         'tests/test_ci_docs_only.py',

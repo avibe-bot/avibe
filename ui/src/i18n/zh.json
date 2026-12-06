@@ -571,6 +571,7 @@
     "disabled": "已禁用",
     "archived": "已归档",
     "systemSession": "系统",
+    "removedAssistant": "已移除的助手",
     "default": "默认",
     "running": "运行中",
     "stopped": "已停止",
@@ -3557,6 +3558,90 @@
           "countSelected": "已选 {{count}} 个",
           "countSelectedWithActive": "已选 {{total}} 个（{{active}} 个生效）"
         }
+      },
+      "voicebox": {
+        "title": "语音硬件设备",
+        "summary": "用支持语音对话的硬件设备和AI伙伴聊天",
+        "subtitle": "把一台支持语音对话的硬件设备配对到这台电脑，用它和 AI 伙伴说话。现在支持 M5Stack CoreS3。",
+        "pair": {
+          "title": "配对设备",
+          "descriptionOn": "语音硬件联网之后，屏幕上会显示六位数字，输进来就绑上了。",
+          "descriptionOff": "默认不接受任何语音硬件。先开启接入，它才来得了。",
+          "codeLabel": "六位激活码",
+          "digitLabel": "第 {{n}} 位，共 6 位",
+          "hint": "数字会过一阵换一次，以屏幕上当前显示的为准。",
+          "wrong": "这个码不对，或者已经过期了。语音硬件屏幕上现在显示的才算数。",
+          "tooMany": "错得太多次了。等一分钟，再输入屏幕上现在显示的数字。",
+          "bind": "绑定",
+          "turnOnNote": "开启之后，语音硬件可以来要一个配对码。在你把码输进来之前，它还不能用来说话。",
+          "turnOn": "开启接入",
+          "onNote": "接入已开启，语音硬件可以来要配对码了。",
+          "turnOff": "停止接入"
+        },
+        "whoAnswers": {
+          "title": "由谁来回答",
+          "description": "设备用这个伙伴的名字和模型说话。",
+          "stopFirst": "停止后可以更换。"
+        },
+        "guide": {
+          "summary": "屏幕上没看到数字？",
+          "step1": "语音硬件的固件要支持配对码——就是联网后屏幕上自己显示六位数字的那种。出厂自带的固件不一定支持。",
+          "step2": "用手机连语音硬件自己的热点，名字像 Vibey-xxxx。连接时要输入密码，密码这会儿就显示在语音硬件的屏幕上。连上之后，在弹出的页面里把它接进你家的 Wi-Fi——这一步在设备上做，Avibe 不经手你家的 Wi-Fi 密码。",
+          "notTheCode": "这个热点密码和后面要输进 Avibe 的六位数字不是一回事。",
+          "step3": "还在那个页面里，打开「高级选项」，把 OTA 地址改成这台电脑的地址：",
+          "step4": "语音硬件联网之后再过一会儿，屏幕上才会出现六位数字——联上网不等于马上有码。等久了没出现，就重启一次再看。",
+          "copyOta": "复制 OTA 地址",
+          "addressOff": "开启这台电脑的接入后，这里会显示地址。"
+        },
+        "paired": {
+          "title": "已配对的设备",
+          "deviceName": "语音硬件",
+          "recordNote": "这台电脑记下了这台语音硬件。它现在在不在线，这里看不到。",
+          "connectionTitle": "这台电脑的接入",
+          "connectionOn": "语音硬件现在可以连上来。",
+          "connectionOff": "开启后语音硬件才能连上来。",
+          "on": "已开启",
+          "off": "已停止",
+          "otaTitle": "OTA 地址",
+          "stop": "停止",
+          "turnOn": "开启",
+          "unpair": "取消配对",
+          "keep": "保留配对",
+          "unpairBody": "取消配对会立刻断开这台语音硬件。",
+          "cannotUnpair": "当前版本的语音硬件插件还不能安全解除配对，升级后再试。",
+          "restartHint": "语音硬件没反应？把它重启一次——每次开机联网，它都会到这台电脑来报到一次。",
+          "separateHint": "设备上的对话和 Avibe 里的聊天分开，也不能执行任务。"
+        },
+        "install": {
+          "title": "先在这台电脑上安装语音硬件支持",
+          "description": "语音硬件需要一个单独的插件，只能在运行 Avibe 的 Mac 或 Linux 电脑上安装。装好后回到这里配对。",
+          "outdatedTitle": "先更新这台电脑上的语音硬件支持",
+          "outdatedDescription": "已安装的语音硬件插件版本太旧，不支持配对码。请在运行 Avibe 的电脑上更新后，再回来检查。",
+          "guide": "打开安装指南（英文）",
+          "guideAria": "打开安装指南（英文，在新标签页打开）",
+          "checkAgain": "装好了，重新检查",
+          "diagnostic": "检查不到的话，在那台电脑的终端跑：",
+          "diagnosticCommand": "vibe device voicebox status"
+        },
+        "reset": {
+          "title": "配对记录需要重置",
+          "description": "这台电脑的语音硬件配对记录和它的密钥对不上了，在你重置之前它会拒绝所有设备。重置之后，所有语音硬件都要用新的地址重新配对。",
+          "action": "重置配对",
+          "confirmBody": "重置会删除这台电脑上的语音硬件配对记录和密钥，所有语音硬件都要重新配对。",
+          "cancel": "取消"
+        },
+        "errors": {
+          "generic": "出了点问题，再试一次。",
+          "loadFailed": "语音硬件设置加载失败，再试一次。",
+          "noLanAddress": "这台电脑没有语音硬件能连到的局域网地址。",
+          "occupied": "已经有一台语音硬件配对了，先取消它的配对。",
+          "stopFirst": "先停止接入，再更换由谁来回答。",
+          "bindingChanged": "配对刚刚变了，页面已显示当前的配对。",
+          "listenerFailed": "接入没能开启。确认 8766 端口没被占用后再试。",
+          "stopListenerFirst": "先停止接入。",
+          "pluginUnsupported": "这台电脑上的语音硬件插件做不了这件事。",
+          "stateUnavailable": "配对记录需要重置。"
+        }
       }
     }
   },
@@ -3766,6 +3851,7 @@
     "missing_share_id": "请先输入自定义链接。",
     "not_public": "请先把展示页面设为公开，再修改链接。",
     "session_agent_unavailable": "源会话的 Agent 已不可用。请选择一个已启用的 Agent 来复刻此会话。",
+    "session_send_forbidden": "你没有权限在这个会话里发送消息。",
     "session_archived": "该会话已归档，无法修改它的展示页面。",
     "backend_locked": "这个会话现在不能切换到该后端：正在运行的回合需要先结束，Vibey 会话只能留在 Vibey。",
     "backend_busy": "这个会话在当前后端上还有后台任务在运行，等它结束后再切换。",
@@ -7032,6 +7118,10 @@
     "requests": {
       "title": "待处理请求",
       "subtitle": "Agent 在等你批准。",
+      "expand_one": "展开 {{count}} 个待处理请求",
+      "expand_other": "展开 {{count}} 个待处理请求",
+      "collapse_one": "收起 {{count}} 个待处理请求",
+      "collapse_other": "收起 {{count}} 个待处理请求",
       "reviewTitle": "审阅请求",
       "review": "审阅",
       "reviewInBrowser": "在浏览器中审阅",
@@ -8215,12 +8305,7 @@
       "restarting": "正在重新启动 Avibe…",
       "restartingHost": "运行 Avibe 的电脑正在重新启动 Avibe，稍后会自动重新连接…",
       "restartBlocked": "新版本已安装，但没能自动重启。请重启 Avibe 完成更新。",
-      "cutoverHoldNamedTitle": "请退出下面这个程序，或者重启运行 Avibe 的电脑，然后再更新。",
-      "cutoverHoldNamedDetail": "更新没有安装：上一次更新还没有完成，Avibe 在等这个程序退出。自动更新会自己重试。",
-      "cutoverHoldMono": "{{label}} (PID {{pid}})",
-      "cutoverHoldTitle": "请重启 Avibe；还是这样的话，重启运行它的电脑，然后再更新。",
-      "cutoverHoldDetail": "更新没有安装：上一次更新还没有完成。自动更新会自己重试。",
-      "cutoverHoldRestartComputerTitle": "请重启运行 Avibe 的电脑，然后再更新。",
+      "autoUpdatePaused": "自动更新没有成功，已暂停。可以点「更新」再试一次。",
       "verifying": "正在确认新版本…",
       "updated": "更新已安装",
       "updatedTo": "已更新到 {{version}}",
@@ -8505,6 +8590,10 @@
       "clearAction": "清空健康数据",
       "clearedToast": "已清空健康数据"
     },
+    "storage": {
+      "clearAction": "清空设备数据",
+      "clearedToast": "已清空设备数据"
+    },
     "detail": {
       "connection": "连接",
       "lastActive": "最近活跃",
@@ -8565,6 +8654,9 @@
       "healthClearTitle": "清空健康数据？",
       "healthClearBody": "这台 Avibe 上的健康数据会全部删除，所有手机也会断开健康连接。删除后不能恢复。",
       "healthClearAction": "清空",
+      "storageClearTitle": "清空设备数据？",
+      "storageClearBody": "会删除这个 Avibe 上的手机连接、健康数据、闹钟和提醒。登录和通知不受影响。删除后不能恢复。",
+      "storageClearAction": "清空",
       "removeOthersTitle": "退出其他所有设备？",
       "removeOthersBody": "除了这台设备，其他 {{count}} 台都会退出 {{account}}。",
       "removeOthersAction": "全部退出",
@@ -8840,6 +8932,7 @@
     "problem": {
       "functionNeedsDevice": "要先在那台设备上打开这一项。",
       "failed": "没有完成，请再试一次。",
+      "storageClearFailed": "没能清空设备数据。请稍后再试。",
       "gone": "这台设备已经不在列表里了。",
       "lost": "没有收到结果，不确定有没有完成。下面是重新读取到的状态。",
       "offFromAfar": "没有收到回答，这正是关闭成功时的样子：远程访问一关，这台设备就收不到回答了。要再用，回到运行 Avibe 的电脑上重新开启。",

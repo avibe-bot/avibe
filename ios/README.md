@@ -1379,7 +1379,7 @@ builds with Xcode 27.2; adopting them is separate work).
 | `decidePolicyFor navigationAction:preferences:` | Intentionally not implemented because WebKit calls this overload instead of the implemented action-policy method. `defaultWebpagePreferences` remains the single preference owner. | Simulator build verifies the selected overload. |
 | `decidePolicyFor navigationResponse` | Implemented. Attachment and non-displayable responses use the same download admission rule; displayable responses use WebKit. | Simulator XCTest and build cover response conversion to `WKDownload`. |
 | `didStartProvisionalNavigation` | Implemented. Cancels stale JavaScript dialogs and starts primary loading state. | Simulator build; exactly-once dialog cleanup is a manual interaction check. |
-| `didReceiveServerRedirectForProvisionalNavigation` | Uses WebKit default. Final action/response policy and download redirect admission remain authoritative. | Redirected downloads are rechecked by `WKDownloadDelegate`; normal redirects are a manual navigation check. |
+| `didReceiveServerRedirectForProvisionalNavigation` | Implemented for the primary WebView: counts redirects so a document is live for the device link only when its start and every redirect target, seen by the action policy, are the instance origin or authentication origins (#4510). Final action/response policy and download redirect admission remain authoritative. | Redirected downloads are rechecked by `WKDownloadDelegate`; normal redirects are a manual navigation check. |
 | `didFailProvisionalNavigation` | Implemented. Reports non-cancellation primary failures. | Simulator build; failure UI is a manual check. |
 | `didCommit` | A commit in any managed WebView releases that WebView's document-requested outer-scroll lock before the new document runs. | Per-WebView outer-scroll state XCTest plus simulator build. |
 | `didFinish` | Implemented. Completes primary loading state. | Simulator build. |
@@ -1668,7 +1668,7 @@ iOS XCTest runs live in two physically separated manual 4-shard workflows
 (`workflow_dispatch` only from `master` with an explicit 40-hex `source_sha`):
 
 - `.github/workflows/ios-gate.yml` (`name: ios-gate`, `run-name: ios-gate rc <source_sha>`):
-  RC-only trusted candidate proof (currently 305 exact IDs: 8 `MAIN_PATH` + 297
+  RC-only trusted candidate proof (currently 314 exact IDs: 8 `MAIN_PATH` + 306
   `BOUNDARY_CONFIRMED` from `ios/ci/rc-candidate-set.tsv`, pinned by
   `rc_set_sha256`, with 19 dormant methods (18 `shipsV1` ones now in the set) guarded by `ios/ci/dormant-feature-rc.tsv`
   for `DeviceChannelRelease.shipsV1` and `TurnActivityCoordinator.shipsLockScreenProgress`)
@@ -1711,6 +1711,39 @@ With `upload` on, only the masked 30–300 s mp4 and its timings are uploaded,
 for 1 day; phase B's log is never printed or uploaded. The instance must run
 3.2.12rc or later with the device channel on, be owned by the CI account,
 have Health not yet connected, and have a Main Bot with a working model.
+
+`.github/workflows/ios-first-open-rounds.yml` (same dispatch rules and
+environment; inputs `source_sha`, `instance_url`, `rounds` per arm 1–10, default
+8) is the proof of the one-store sign-in: after a fresh password sign-in, does
+the first open of the instance land on the instance or on avibe.bot's sign-in?
+Each round reinstalls the Debug App, resets the simulator keychain, signs in and
+opens the instance (`FirstOpenRoundUITests`), tapping the row as soon as it is
+seen online. The arms alternate: `probes_off` (no argument) and `probes_on`
+(the DEBUG-only `-AvibeCookieProbes 1`, off by default: the App's `Cookie
+probe:` lines say at the sign-in, the tap and before the first load whether the
+store held the `avibe_session` and Supabase auth cookies, by name and domain,
+and how many control-plane cookies it had). Every build writes the sign-in
+guard's line, `Sign-in guard: verified=<bool> repeated=<bool> ms=<n>`: before a
+sign-in is published, the account's current store must hold the session and the
+transport must be bound to that store (`MobileSessionCoordinator`). The rounds
+step samples how many WebKit `*.binarycookies` files the App's `Library/WebKit`
+holds and the newest one's modification time every 0.5 s, and at the end how
+many other cookie files `Library` holds (Foundation's own among them). When the first open lands on
+avibe.bot's sign-in, the round does what a person does, once: Cancel on the
+banner (or Switch Instance), then the same row again, and records each step.
+Only `ios/scripts/first_open_rounds.py` prints about the rounds, in a closed
+alphabet: where each open landed and the second open's steps, the first load's
+path, the late-route and awaiting-the-user lines, the guard's line, the probes,
+WebKit Networking's process ids (a restart) and three line counts, WebKit's
+cookie files' modification time and count at the list, the tap and the landing,
+and the WebKit and other cookie file counts at the end, new
+WebKit Networking crash reports with integer time offsets, and summaries per arm
+(the guard's median and worst milliseconds, its repeats, and `met`: at most one
+sign-in landing in eight rounds); nothing is uploaded. The job also builds the
+Release App unsigned and fails if it contains any DEBUG-only hook or the probes'
+log text, and if any tracked file still carries the retired cookie experiment.
+Rounds take about 2–3.5 minutes each, two per `rounds`, plus about 10–25 minutes
+of builds.
 
 Non-RC reviewed iOS methods remain accounted for in `ios/ci/reviewed-tests.tsv`,
 `ios/ci/rc-candidate-set.tsv`, and `ios/ci/test-owners.tsv` — they are not

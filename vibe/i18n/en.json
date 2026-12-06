@@ -3,6 +3,8 @@
     "chatOnly": "I can chat and offer suggestions here. To have work performed, send the specific task in signed-in Avibe Web.",
     "pluginMissing": "The optional avibe-device package is not installed in this Avibe environment.",
     "restartToLink": "Restart Avibe once, then you can link a phone.",
+    "storageWaiting": "Restart Avibe once and the phone features come back.",
+    "storageUnusable": "The device data on this Avibe can't be used. Clear it, then link your phone again.",
     "expired": "Device voice request expired.",
     "localOnly": "Device voice requires the local host.",
     "invalidRequest": "Invalid device voice request.",
@@ -20,6 +22,10 @@
     "enableOnDevice": "No phone that can receive this has Alarms and reminders turned on. Ask the user to turn it on in Devices before proposing another."
   },
   "storage": {
+    "update": {
+      "insufficientSpaceUnchanged": "Not enough free disk space, so the update didn't start; nothing was changed. Free at least {need} on the disk that holds {path}, then retry.",
+      "cliCacheHint": "Old package files may be taking the space: uv cache prune frees them."
+    },
     "startup": {
       "insufficientSpace": "Not enough free disk space, so Avibe didn't start. Free at least {need} on the disk that holds {path}, then retry.",
       "insufficientSpaceUnchanged": "Not enough free disk space, so Avibe didn't start; nothing was changed. Free at least {need} on the disk that holds {path}, then retry."
@@ -300,6 +306,7 @@
     }
   },
   "common": {
+    "removedAssistant": "Removed assistant",
     "save": "Save",
     "cancel": "Cancel",
     "submit": "Submit",
@@ -440,6 +447,14 @@
     },
     "sessionArchived": "This session is archived and can no longer be changed.",
     "sessionArchiveUnavailable": "This session cannot be archived while the Avibe controller is unavailable. Please try again shortly.",
+    "configuredAssistant": {
+      "agentRemoved": "{agent} runs on an assistant that was removed. Choose another Agent.",
+      "agentDisabled": "{agent} runs on {name}, which is turned off. Choose another Agent.",
+      "startDisabled": "{name} is turned off. Choose another assistant.",
+      "startRemoved": "That assistant was removed. Choose another assistant.",
+      "disabled": "{name} is turned off, so this session can't continue on it. Start a new session with another assistant.",
+      "removed": "The assistant for this session was removed, so it can't continue. Start a new session with another assistant."
+    },
     "projectAccessDenied": "You do not have permission to create a session in this project.",
     "projectArchived": "This project was archived, so no new session can start in it.",
     "projectNotFound": "Project not found.",
@@ -694,9 +709,6 @@
     "availableMarkdown": "🚀 Avibe Update Available\n\nUpdate from {current} → {latestLink}",
     "availableText": "🚀 Avibe Update Available\n\nUpdate from {current} → {latestLink}",
     "actionUpdateNow": "Update Now",
-    "cutoverHoldNamed": "Quit the program below, or restart the computer running Avibe, then choose Update Now again. The update was not installed: the last update hasn't finished, and Avibe is waiting for that program to exit.\n{label} (PID {pid})",
-    "cutoverHold": "Restart Avibe; if it is still the same, restart the computer running it, then choose Update Now again. The update was not installed: the last update hasn't finished.",
-    "cutoverHoldRestartComputer": "Restart the computer running Avibe, then choose Update Now again. The update was not installed: the last update hasn't finished.",
     "windowsPipInstall": "This Avibe was installed with pip, which cannot update itself on Windows. On Windows, use the Avibe desktop app: {downloadUrl}"
   },
   "discord": {

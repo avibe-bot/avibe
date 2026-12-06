@@ -11,7 +11,8 @@ The change belongs to the shared Model Hub, not a Desktop or Agent adapter.
 
 With automatic recovery enabled, the gateway buffers the first streamed
 `openai_responses` body before committing response headers or bytes. Once fully
-consumed, only this conjunction permits one buffered-output replay:
+consumed, one exact overload or transport failure (below) permits a single replay.
+The overload requires all of:
 
 - an HTTP 200 stream with recognized model output;
 - its classified failure is `server_error`, and its wire type/code candidates
@@ -36,6 +37,24 @@ resolved stream is forwarded normally, including its partial output if it
 fails; it is not buffered/replayed again. Ordinary pre-output retries retain
 their existing budget, so total upstream attempts need not be limited to two.
 If no retry can be admitted, only the resolver's terminal error is delivered.
+
+For an HTTP 200 Responses `error` event (`type:error`) with machine code
+`upstream_http2_stream_error`, the gateway instead immediately resends the full
+request to the same eligible Source/model/identity. The code may be at the
+root or in the engine's nested `error.code`; conflicting codes or prose alone
+never grant replay. A failure before the first output uses the same spool.
+The first body must still be private, with no observed provider-hosted tool
+call item or progress event; merely declaring a tool is not execution.
+Stateful continuations and background work are not replayed. This is not a
+Turn rerun and sets no shared cooldown. Stop cancels the wait. On success
+only the replacement is delivered; a failed replacement is final.
+
+The gateway logs one `Responses transport failure` line per matching stream:
+`text_delivered=no` for a still-private spool, `unknown` when the gateway
+cannot tell what reached the person's surface, `hosted_tool_seen`, `resent`,
+and `resend_outcome` (`not_resent`, `succeeded`, `failed`, or `canceled`). A
+write to Vibey is not a display receipt. No model text or request data is in
+this line. Both kinds of replay share the same one-attempt allowance.
 
 ## Ownership and implementation
 

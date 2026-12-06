@@ -95,11 +95,14 @@ env:
 
 jobs:
   package:
+    # Never allocate a credentialed matrix job on an acceptance branch, including
+    # when its dispatch inputs are invalid. The branch build below has no environment.
+    if: ${{ !startsWith(github.ref, 'refs/heads/acceptance/') }}
     name: ${{ matrix.target }}
     # Each target builds on its own architecture. A target this map does not
     # name resolves to no runner, so the job cannot start.
     runs-on: ${{ fromJSON('{"aarch64-apple-darwin":"macos-26","x86_64-apple-darwin":"macos-26-intel","x86_64-pc-windows-msvc":"windows-latest"}')[matrix.target] }}
-    environment: desktop-updater
+    environment: ${{ !inputs.release_tag && github.ref == 'refs/heads/master' && ((github.event_name == 'push' || github.event_name == 'schedule') || (github.event_name == 'workflow_dispatch' && inputs.warmup)) && 'desktop-cache' || 'desktop-updater' }}
     outputs:
       shell_sha256: ${{ steps.inner.outputs.shell_sha256 }}
       driver_sha256: ${{ steps.prepared_driver.outputs.driver_sha256 }}
@@ -231,17 +234,22 @@ jobs:
             --source-sha "$SOURCE_SHA" --config desktop/tauri.release.conf.json \
             --env-file "$GITHUB_ENV" --target "${{ matrix.target }}"
 
-      - name: Configure signed updater or explicitly disable it
+      - name: Disable updater
+        if: ${{ !inputs.updater_enabled || env.DESKTOP_CACHE_WARMUP == 'true' }}
+        shell: bash
+        env:
+          UPDATER_ENABLED: ${{ inputs.updater_enabled }}
+          AVIBE_DESKTOP_UPDATER_PUBLIC_KEY: ${{ vars.DESKTOP_UPDATER_PUBLIC_KEY }}
+        run: python scripts/desktop_updater.py configure --config desktop/tauri.release.conf.json --env-file "$GITHUB_ENV"
+
+      - name: Configure signed updater
+        if: inputs.updater_enabled && env.DESKTOP_CACHE_WARMUP != 'true'
         shell: bash
         env:
           UPDATER_ENABLED: ${{ inputs.updater_enabled }}
           AVIBE_DESKTOP_UPDATER_PUBLIC_KEY: ${{ vars.DESKTOP_UPDATER_PUBLIC_KEY }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-        run: |
-          args=()
-          if [ "$UPDATER_ENABLED" = "true" ]; then args+=(--enabled); fi
-          python scripts/desktop_updater.py configure \
-            --config desktop/tauri.release.conf.json --env-file "$GITHUB_ENV" ${args[@]+"${args[@]}"}
+        run: python scripts/desktop_updater.py configure --enabled --config desktop/tauri.release.conf.json --env-file "$GITHUB_ENV"
 
       # Signing must exist before the Runtime is built: every Mach-O inside
       # runtime.zip is signed before the archive and its hashes exist. A tag
@@ -254,7 +262,9 @@ jobs:
       - name: Import Apple signing identity
         if: runner.os == 'macOS' && env.DESKTOP_CACHE_WARMUP != 'true'
         env:
-          RELEASE_TAG: ${{ inputs.release_tag }}
+          # A direct dispatch on a tag must not turn absent credentials into an
+          # unsigned manual build merely because it lacks a workflow_call input.
+          RELEASE_TAG: ${{ inputs.release_tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -753,7 +763,7 @@ jobs:
             --signing "$signing" ${driver_args[@]+"${driver_args[@]}"}
 
       - name: Sign and verify final updater artifacts
-        if: inputs.updater_enabled && (runner.os != 'Windows' || (!startsWith(inputs.release_tag, 'gh-v') && !startsWith(inputs.release_tag, 'v')))
+        if: env.DESKTOP_CACHE_WARMUP != 'true' && inputs.updater_enabled && (runner.os != 'Windows' || (!startsWith(inputs.release_tag, 'gh-v') && !startsWith(inputs.release_tag, 'v')))
         shell: bash
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
@@ -793,3 +803,76 @@ jobs:
       - name: Remove Apple signing material
         if: always() && runner.os == 'macOS'
         run: python desktop/scripts/macos_signing.py cleanup --work-dir "$RUNNER_TEMP/apple-signing"
+
+  unsigned-acceptance:
+    name: Unsigned Apple silicon acceptance app
+    if: github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/acceptance/') && !inputs.warmup && !inputs.release_tag
+    runs-on: macos-26
+    permissions:
+      contents: read
+    env:
+      TARGET: aarch64-apple-darwin
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      ACCEPTANCE_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Check Apple silicon, Xcode and acceptance version
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          test "$(xcodebuild -version | head -n 1)" = 'Xcode 26.6'
+          python -I -c 'import os,re; n=r"(?:0|[1-9][0-9]*)"; v=os.environ["ACCEPTANCE_VERSION"]; assert len(v)<=80 and re.fullmatch(rf"{n}\.{n}\.{n}-acceptance\.{n}", v), "expected X.Y.Z-acceptance.N"'
+          echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '22.23.4'
+          # Do not let a previous run on this branch supply build inputs outside
+          # the diff the release lead reviews for this commit.
+          package-manager-cache: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+        with:
+          enable-cache: false
+      - name: Build Workbench and bootstrap UI
+        run: |
+          (cd ui && npm ci && npm run build)
+          (cd desktop && npm ci && npm run build)
+      - name: Configure branch build without updater
+        run: |
+          python scripts/desktop_release.py prepare --version "$ACCEPTANCE_VERSION" --target "$TARGET" \
+            --config desktop/tauri.release.conf.json --env-file "$GITHUB_ENV"
+          python scripts/desktop_updater.py configure --config desktop/tauri.release.conf.json --env-file "$GITHUB_ENV"
+      - name: Prepare Show Runtime manifest
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python scripts/prepare_local_show_runtime_manifest.py --output "$RUNNER_TEMP/show-runtime-manifest.json"
+      - name: Build unsigned Runtime and prepare helper
+        env:
+          AVIBE_DESKTOP_SHOW_MANIFEST: ${{ runner.temp }}/show-runtime-manifest.json
+        run: |
+          python desktop/scripts/build-runtime-bundle.py --target "$TARGET"
+          python -m pip install --disable-pip-version-check --only-binary=:all: 'PyYAML==6.0.3'
+          python desktop/scripts/prepare-cua-driver.py --target "$TARGET" --keep-arm64-linker-signature
+      - name: Build unsigned app
+        working-directory: desktop
+        run: npm run tauri -- build --no-sign --bundles app --features bundled-runtime --config tauri.release.conf.json -- --locked
+      - name: Package only the app as uncompressed ustar
+        working-directory: desktop/target/release/bundle/macos
+        run: |
+          python -I - <<'PY'
+          import os, tarfile
+          with tarfile.open(os.path.join(os.environ['RUNNER_TEMP'], 'unsigned-acceptance-app.tar'), 'x', format=tarfile.USTAR_FORMAT) as archive:
+              archive.add('Avibe.app', arcname='Avibe.app')
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: ${{ runner.temp }}/unsigned-acceptance-app.tar
+          archive: false
+          if-no-files-found: error
+          retention-days: 3

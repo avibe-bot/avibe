@@ -26,6 +26,10 @@ def candidate():
 def enrollment(monkeypatch, request):
     from tests.device_channel_fixture import enable_channel
     if getattr(request, 'param', None) == 'guarded':
+        from core import device_channel_release
+        with monkeypatch.context() as prior:
+            prior.setattr(device_channel_release, 'SHIPS_V1', False)
+            ensure_sqlite_state()
         request.getfixturevalue('released_device_data')()
     enable_channel(monkeypatch)
     ensure_sqlite_state()
@@ -44,6 +48,7 @@ def enrollment(monkeypatch, request):
     return ('binding','person',True,'signed')
 
 
+@pytest.mark.no_sqlite_template
 @pytest.mark.parametrize('enrollment', ['guarded'], indirect=True)
 def test_signed_issue_native_redeem_manifest_and_retire(enrollment, monkeypatch, request):
     token, challenge = candidate()
@@ -69,12 +74,15 @@ def test_signed_issue_native_redeem_manifest_and_retire(enrollment, monkeypatch,
     # The actual service preparation now moves this same guarded registry.
     from config.v2_config import V2Config
     from contextlib import ExitStack
-    from tests.fixtures.device_serving_origin import paired_http_client
+    import httpx
+    from tests.fixtures.device_serving_origin import serving_paired_origin
     stack = ExitStack()
     request.addfinalizer(stack.close)
     config = V2Config.default()
     config.save()
-    client = stack.enter_context(paired_http_client(monkeypatch, config))
+    origin, controller = stack.enter_context(serving_paired_origin(monkeypatch, config))
+    assert controller.device_storage.state == 'ready' and controller.device_staged_generation
+    client = stack.enter_context(httpx.Client(base_url=origin, trust_env=False, timeout=40))
     csrf = client.get('/api/csrf-token')
     headers = {'Origin': str(client.base_url).rstrip('/'), ui_server.CSRF_HEADER_NAME: csrf.cookies[ui_server.CSRF_COOKIE_NAME]}
     issue = client.post(routes.SIGNED_LINK_PATH, json={'challenge':challenge},headers=headers)

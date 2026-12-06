@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import subprocess
 import sys
 import zipfile
@@ -11,6 +12,9 @@ import pytest
 
 from vibe import release_dependencies as release
 from vibe.upgrade import UpgradePlan, execute_upgrade_plan
+
+pytestmark = pytest.mark.usefixtures("package_install_disk_capacity")
+
 
 ROOT = Path(__file__).resolve().parents[1]
 PINS = "example==1.2.3 \\\n    --hash=sha256:" + "a" * 64 + "\n"
@@ -154,6 +158,23 @@ def test_upgrade_passes_target_constraints_and_keeps_files_until_install_exits(t
     assert not Path(calls[0][-1]).exists()
 
 
+def test_space_refusal_precedes_python_and_release_download(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from vibe import upgrade
+
+    monkeypatch.setattr(upgrade.tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(upgrade, "disk_usage", lambda _path: SimpleNamespace(free=1))
+    monkeypatch.setattr(release, "prepare_release", lambda *_: pytest.fail("wheel download before free-space check"))
+    plan = UpgradePlan(["uv", "tool", "install", "avibe-os"], {}, "uv", release_spec_index=3,
+                       python_upgrade_command=["uv", "python", "install"],
+                       activation=upgrade.AtomicActivation(tmp_path / "existing", tmp_path / "new/bin/vibe"))
+    with pytest.raises(upgrade.UpgradeSpaceError) as caught:
+        execute_upgrade_plan(plan, run=lambda *_, **__: pytest.fail("installer ran"))
+    assert caught.value.required_bytes == 1792 * 1024**2 and caught.value.available_bytes == 1
+    assert caught.value.path == str(tmp_path)
+    assert not list(tmp_path.iterdir())
+
+
 def test_pip_constraints_do_not_accidentally_enable_partial_hash_mode(tmp_path):
     target = wheel(tmp_path)
 
@@ -198,6 +219,32 @@ def test_missing_constraints_does_not_invoke_installer(tmp_path):
 
 def test_installer_embedded_resolver_is_current():
     subprocess.run([sys.executable, str(ROOT / "scripts/sync_install_dependencies.py"), "--check"], check=True)
+
+
+def test_shell_wheel_helper_isolated_from_paste_directory(tmp_path):
+    uv = shutil.which("uv")
+    if not uv:
+        pytest.skip("offline bootstrap test requires uv")
+    caller = tmp_path / "paste here"
+    scratch = caller / "temp dir"
+    scratch.mkdir(parents=True)
+    target = wheel(caller)
+    (caller / "uv.toml").write_text("not valid TOML")
+    # A non-module sentinel also detects accidental PYTHONPATH inheritance.
+    (caller / "json.py").write_text("not valid Python!")
+    script = (ROOT / "install.sh").read_text()
+    helper = script[script.index("prepare_release_candidate()"):script.index("install_package_candidate()")]
+    result = subprocess.run(
+        ["bash", "-ec", helper + '\nprepare_release_candidate "$1" "$2"\npwd -P',
+         "bash", target.name, scratch.name], cwd=caller, capture_output=True, text=True, timeout=30,
+        env={"HOME": str(tmp_path), "PATH": f"{Path(uv).parent}:{Path(sys.executable).parent}:/usr/bin:/bin",
+             "UV_CACHE_DIR": str(tmp_path / "cache"), "UV_OFFLINE": "1", "UV_PYTHON_DOWNLOADS": "never",
+             "PYTHONPATH": str(caller)},
+    )
+    assert result.returncode == 0, result.stderr
+    assert Path(result.stdout.strip()) == caller.resolve()
+    assert Path((scratch / "package-spec").read_text()) == target.resolve()
+    assert Path((scratch / "constraints-path").read_text()).read_text() == PINS
 
 
 def test_installer_passes_constraints_and_never_tries_third_party_index(tmp_path):

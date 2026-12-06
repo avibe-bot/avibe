@@ -414,6 +414,39 @@ def test_the_command_fires_refusal_sentences_resolve_in_every_language() -> None
 
 
 @pytest.mark.parametrize(
+    ("key", "language", "expected"),
+    [
+        (
+            "device.storageWaiting",
+            "en",
+            "Restart Avibe once and the phone features come back.",
+        ),
+        (
+            "device.storageWaiting",
+            "zh",
+            "重启一次 Avibe，手机相关的功能就会恢复。",
+        ),
+        (
+            "device.storageUnusable",
+            "en",
+            "The device data on this Avibe can't be used. Clear it, then link your phone again.",
+        ),
+        (
+            "device.storageUnusable",
+            "zh",
+            "这个 Avibe 上的设备数据用不了了。清空后重新连接手机即可。",
+        ),
+    ],
+)
+def test_device_storage_copy_matches_product_language(
+    key: str,
+    language: str,
+    expected: str,
+) -> None:
+    assert t(key, language) == expected
+
+
+@pytest.mark.parametrize(
     ("language", "expected"),
     [
         (

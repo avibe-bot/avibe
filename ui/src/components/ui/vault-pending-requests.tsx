@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
-import { Clock, ExternalLink, Inbox, KeyRound, Trash2, Wallet } from 'lucide-react';
+import { useCallback, useEffect, useId, useState } from 'react';
+import { ChevronDown, Clock, ExternalLink, Inbox, KeyRound, Trash2, Wallet } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import { useApi, type VaultRequest } from '@/context/ApiContext';
@@ -9,7 +9,11 @@ import { cn } from '@/lib/utils';
 import { openVaultsInBrowser, useVaultPasskeyHandoff } from '@/lib/vaultBrowserHandoff';
 import { vaultErrorMessage } from '@/lib/vaultErrors';
 import { readFullVaultRequest, vaultRequestNeedsFullRead } from '@/lib/vaultFullRequest';
-import { vaultRequestReviewType } from '@/lib/vaultPendingRequests';
+import {
+  useVaultPendingRequestsOpen,
+  vaultRequestReviewType,
+  type VaultPendingRequestsSurface,
+} from '@/lib/vaultPendingRequests';
 import { vaultApprovalNeedsPasskey } from '@/lib/vaultRequestPlacement';
 
 import { Badge } from './badge';
@@ -82,6 +86,8 @@ const RequestRow: React.FC<{ request: VaultRequest; onReview: (request: VaultReq
  * was answered so it can drop that row and read the list again.
  */
 type PendingRequestsProps = {
+  /** Which page hosts this section: sets the default fold state and its separate storage key. */
+  surface: VaultPendingRequestsSurface;
   requests: VaultRequest[];
   onSettled: (requestId: string) => void;
   /** A request to open on arrival, read in full by its id (an IM link or the desktop app's hand-off). */
@@ -104,25 +110,34 @@ type OpenDialogs = {
 export const VaultPendingRequests: React.FC<PendingRequestsProps> = (props) => {
   // The open dialog is held here, above the list: a dialog outlives the row it was opened from, as
   // the request it answers leaves the list while it finishes (a wallet's done screen, a retry).
+  // The fold hook also lives here so an Inbox first-visit baseline survives an empty-list gap.
   const [reviewing, setReviewing] = useState<VaultRequest | null>(null);
   const [provisioning, setProvisioning] = useState<VaultRequest | null>(null);
   const [provisionStartsProtected, setProvisionStartsProtected] = useState(false);
+  const [expanded, toggleExpanded] = useVaultPendingRequestsOpen(props.surface, props.requests);
   // Nothing listed, open or to open: no section.
   if (props.requests.length === 0 && !reviewing && !provisioning && !props.focusRequestId) return null;
   return (
     <PendingRequestsBody
       {...props}
+      expanded={expanded}
+      onToggleExpanded={toggleExpanded}
       open={{ reviewing, setReviewing, provisioning, setProvisioning, provisionStartsProtected, setProvisionStartsProtected }}
     />
   );
 };
 
-const PendingRequestsBody: React.FC<PendingRequestsProps & { open: OpenDialogs }> = ({
-  requests, onSettled, focusRequestId, focusStartProtected = false, onFocusRequestOpened, className, open,
+const PendingRequestsBody: React.FC<PendingRequestsProps & {
+  expanded: boolean;
+  onToggleExpanded: () => void;
+  open: OpenDialogs;
+}> = ({
+  requests, onSettled, focusRequestId, focusStartProtected = false, onFocusRequestOpened, className, expanded, onToggleExpanded, open,
 }) => {
   const { t } = useTranslation();
   const api = useApi();
   const { showToast } = useToast();
+  const listId = useId();
   const { reviewing, setReviewing, provisioning, setProvisioning, provisionStartsProtected, setProvisionStartsProtected } = open;
 
   useEffect(() => {
@@ -219,15 +234,35 @@ const PendingRequestsBody: React.FC<PendingRequestsProps & { open: OpenDialogs }
 
   return (
     <div className={cn('flex flex-col gap-2', className)}>
-      {requests.length > 0 ? <div className="flex items-center gap-2 px-1">
-        <Inbox className="size-4 text-gold-ink" />
-        <span className="text-sm font-semibold">{t('vaults.requests.title')}</span>
-        <Badge variant="warning">{requests.length}</Badge>
-        <span className="hidden text-xs text-muted sm:inline">{t('vaults.requests.subtitle')}</span>
-      </div> : null}
-      {requests.map((r) => (
-        <RequestRow key={r.id} request={r} onReview={(request) => openRequest(request)} />
-      ))}
+      {requests.length > 0 ? (
+        <button
+          type="button"
+          aria-expanded={expanded}
+          aria-controls={expanded ? listId : undefined}
+          aria-label={t(expanded ? 'vaults.requests.collapse' : 'vaults.requests.expand', { count: requests.length })}
+          onClick={onToggleExpanded}
+          className="group flex min-h-9 w-full cursor-pointer items-center gap-2 rounded-lg px-1 py-1.5 text-left transition-colors hover:bg-wash active:bg-wash-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <Inbox className="size-4 shrink-0 text-gold-ink" aria-hidden="true" />
+          <span className="text-sm font-semibold text-foreground">{t('vaults.requests.title')}</span>
+          <Badge variant="warning">{requests.length}</Badge>
+          <span className="hidden min-w-0 truncate text-xs text-muted sm:inline">{t('vaults.requests.subtitle')}</span>
+          <ChevronDown
+            className={cn(
+              'ml-auto size-4 shrink-0 text-muted transition-transform group-hover:text-foreground',
+              expanded && 'rotate-180',
+            )}
+            aria-hidden="true"
+          />
+        </button>
+      ) : null}
+      {expanded && requests.length > 0 ? (
+        <div id={listId} className="flex flex-col gap-2">
+          {requests.map((r) => (
+            <RequestRow key={r.id} request={r} onReview={(request) => openRequest(request)} />
+          ))}
+        </div>
+      ) : null}
       <VaultApprovalDialogHost request={reviewing} onResolved={handleOutcome} onClose={() => setReviewing(null)} />
       {provisioning != null ? (
         <LazyDialog onFailed={() => setProvisioning(null)}>

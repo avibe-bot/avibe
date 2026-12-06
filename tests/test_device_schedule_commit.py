@@ -447,15 +447,27 @@ def test_cleanup_accepted_then_proof_lost_redacts_both_receipts(started_flow, mo
 
 
 def test_recovery_checks_main_witness_first(flow,monkeypatch):
+    from pathlib import Path
+    from urllib.parse import unquote, urlsplit
     ctx, _, _, _ = flow
+    private_dir = mobile_store_path().parent.resolve()
+    connect = sqlite3.connect
+    def no_private_open(database, *args, **kwargs):
+        name = str(database)
+        target = Path(unquote(urlsplit(name).path) if name.startswith('file:') else name).resolve()
+        assert private_dir not in target.parents and target != private_dir, 'touched private store before first channel use'
+        return connect(database, *args, **kwargs)
     with monkeypatch.context() as m:
         m.setattr(recovery,'mobile_store_path',lambda:pytest.fail('touched private path before first channel use'))
+        m.setattr(sqlite3, 'connect', no_private_open)
         assert recovery.next_wake(time.time()) is None
     create(ctx)
-    path = mobile_store_path()
+    path = paired_store().path
+    assert path.is_file()
     path.rename(path.with_suffix('.test-saved'))
     with pytest.raises(MobileError,match='private_storage_unavailable'):
         recovery.next_wake(time.time())
+    assert not path.exists()
 
 
 def test_cancel_item_withdraws_unleased_create_without_returning_intent(flow):

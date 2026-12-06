@@ -58,6 +58,16 @@ MODE_VERDICT_JOBS = {
     RC_DRILL_MODE: 'ios-gate-verdict',
     'optional-pr': 'ios-optional-pr-verdict',
 }
+MODE_INPUT_ARTIFACT_PREFIXES = {
+    'rc': candidate_proof.RC_INPUT_ARTIFACT_PREFIX,
+    RC_DRILL_MODE: candidate_proof.RC_INPUT_ARTIFACT_PREFIX,
+    'optional-pr': 'ios-optional-pr-input-',
+}
+MODE_EVIDENCE_ARTIFACT_PREFIXES = {
+    'rc': candidate_proof.RC_EVIDENCE_ARTIFACT_PREFIX,
+    RC_DRILL_MODE: candidate_proof.RC_EVIDENCE_ARTIFACT_PREFIX,
+    'optional-pr': 'ios-optional-pr-evidence-',
+}
 TRUSTED_REF = 'refs/heads/master'
 VERDICT_JOB = 'ios-gate-verdict'
 PACKAGE_LOCK = Path('ui/package-lock.json')
@@ -321,7 +331,7 @@ def load_plan(file, *, mac: bool, checkout_role: str = 'candidate', expected_bui
     mode = os.environ.get('IOS_GATE_MODE', '')
     if expected_build_attempt is not None:
         build_attempt = str(expected_build_attempt)
-    elif mode in RC_LIKE_MODES and os.environ.get('BUILD_ATTEMPT'):
+    elif mode in SHARDS and os.environ.get('BUILD_ATTEMPT'):
         build_attempt = os.environ['BUILD_ATTEMPT']
     else:
         build_attempt = os.environ['GITHUB_RUN_ATTEMPT']
@@ -997,6 +1007,58 @@ def _find_drill_shards(plan: dict) -> tuple[int, int]:
     return retry_shard, fail_shard
 
 
+# A failed first-pass method without a usable structured first-failure reason is never retried and
+# never accepted: the shard ends red with one named line from this closed alphabet. Nothing from the
+# xcresult, the log or the timing document reaches that line except these constants, identifiers that
+# fullmatch `_NAMED_ID_RE`, and clamped integers.
+FIRST_FAILURE_REASON_MISSING = 'missing'
+FIRST_FAILURE_REASON_EXTRACTION_FAILED = 'extraction_failed'
+FIRST_FAILURE_REASONS = frozenset({FIRST_FAILURE_REASON_MISSING, FIRST_FAILURE_REASON_EXTRACTION_FAILED})
+_NAMED_ID_RE = re.compile(r'[A-Za-z0-9_]{1,128}')
+NAMED_REFUSAL_MAX_METHODS = 5
+NAMED_REFUSAL_MAX_COUNT = 9999
+
+
+def _named_id(value: object) -> str:
+    return value if isinstance(value, str) and _NAMED_ID_RE.fullmatch(value) else 'unknown'
+
+
+class MissingFirstFailureReason(ValueError):
+    """A failed first-pass method has no structured first-failure reason: not retryable, fail closed."""
+
+    def __init__(self, target: str, reason: str, methods: list[tuple[str, int]]):
+        if reason not in FIRST_FAILURE_REASONS:
+            raise ValueError('unknown first-failure reason code')
+        self.target = target
+        self.reason = reason
+        self.methods = methods
+        super().__init__(self.named_line())
+
+    def named_line(self) -> str:
+        parts = []
+        for method, assertions in self.methods[:NAMED_REFUSAL_MAX_METHODS]:
+            _target, cls, name = (method.split('/') + ['', '', ''])[:3]
+            count = min(max(assertions, 0), NAMED_REFUSAL_MAX_COUNT) if type(assertions) is int else 0
+            parts.append(
+                f'first_failure_reason={self.reason} target={_named_id(self.target)} '
+                f'method={_named_id(cls)}.{_named_id(name)} failed_assertions={count}'
+            )
+        omitted = len(self.methods) - NAMED_REFUSAL_MAX_METHODS
+        if omitted > 0:
+            parts.append(f'omitted_methods={min(omitted, NAMED_REFUSAL_MAX_COUNT)}')
+        return '; '.join(parts)
+
+
+def _count_failed_assertions(log_lines: list[str], method: str) -> int:
+    """Count the log's attributed ``error:`` lines for one ``Target/Class/method`` (the XCTAssert family)."""
+    count = 0
+    for line in log_lines:
+        error_of = _ERROR_OF.search(line)
+        if error_of and f"{error_of['target']}/{error_of['cls']}/{error_of['method']}" == method:
+            count += 1
+    return count
+
+
 def _extract_first_pass_retry_plan(
     report: dict,
     log_path: Path,
@@ -1004,15 +1066,27 @@ def _extract_first_pass_retry_plan(
     target: str,
     assigned_methods: list[str],
 ) -> tuple[list[str], dict]:
-    """Validate pass-1 failure cleanliness and return ``(failed_methods, case_timings)``."""
+    """Validate pass-1 failure cleanliness and return ``(failed_methods, case_timings)``.
+
+    A failed method without a structured first-failure reason is not retryable: this raises
+    ``MissingFirstFailureReason`` naming it (no retry plan exists for the target, so nothing is retried).
+    """
     failed_methods = _extract_first_pass_failed_methods(report, target, assigned_methods)
     log_lines = log_path.read_text(encoding='utf-8', errors='replace').splitlines()
     validate_first_pass_log_clean_failure(log_lines, target, failed_methods)
     case_timings = parse_timing_payload(timing_doc, expected_target=target)
+    missing = []
     for method in failed_methods:
         timing = case_timings.get(method)
         if timing is None or not timing.first_failure_message.strip():
-            raise ValueError(f'{target}: missing structured xcresult first-failure reason for {method}')
+            missing.append((method, _count_failed_assertions(log_lines, method)))
+    if missing:
+        extraction_failed = isinstance(timing_doc, dict) and 'extraction_error' in timing_doc
+        raise MissingFirstFailureReason(
+            target,
+            FIRST_FAILURE_REASON_EXTRACTION_FAILED if extraction_failed else FIRST_FAILURE_REASON_MISSING,
+            missing,
+        )
     return failed_methods, case_timings
 
 
@@ -1141,7 +1215,17 @@ def collect(temp, index):
             executions[target] = entry
 
     transport.save(exported / 'receipt.json', {**binding(plan, index), 'executions': executions})
-    retry_records, _outcomes = verify_worker(plan, index, exported)
+    try:
+        retry_records, _outcomes = verify_worker(plan, index, exported)
+    except MissingFirstFailureReason as refusal:
+        # Evidence is already written and uploaded by the workflow (`if: always()`); end red with a
+        # named verdict instead of a traceback. Same fail-closed result as a red method: exit 1.
+        print(
+            f'::error title=iOS gate shard failed - no retry::Shard {index} attempt {current_attempt}: '
+            f'{refusal.named_line()}',
+            flush=True,
+        )
+        raise SystemExit(1) from None
     if output := os.environ.get('GITHUB_OUTPUT'):
         with open(output, 'a', encoding='utf-8') as stream:
             had_retry = 'true' if retry_records else 'false'
@@ -1298,8 +1382,12 @@ def resolve_evidence(temp: Path) -> dict:
         raise ValueError('Producer and every shard must have succeeded before resolving evidence')
     plan = load_plan(temp / 'gate-input/plan.json', mac=False, checkout_role='trusted')
     ident = plan['identity']
-    if ident['mode'] not in RC_LIKE_MODES:
-        raise ValueError(f'resolve-evidence is only valid for RC/drill modes, got {ident["mode"]!r}')
+    mode = ident['mode']
+    if mode not in MODE_INPUT_ARTIFACT_PREFIXES:
+        raise ValueError(f'resolve-evidence is not valid for mode {mode!r}')
+    is_rc_like = mode in RC_LIKE_MODES
+    input_prefix = MODE_INPUT_ARTIFACT_PREFIXES[mode]
+    evidence_prefix = MODE_EVIDENCE_ARTIFACT_PREFIXES[mode]
     token = os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN') or ''
     if not token:
         raise ValueError('GH_TOKEN is required for server-side cross-attempt evidence resolution')
@@ -1317,10 +1405,11 @@ def resolve_evidence(temp: Path) -> dict:
         expected_build_attempt=build_attempt,
         require_verdict_completed=False,
         allow_verdict_in_progress=True,
+        verdict_job_name=MODE_VERDICT_JOBS[mode],
     )
     artifacts = candidate_proof._paged(api, f'actions/runs/{run_id}/artifacts', query={})
 
-    input_art_name = f'{candidate_proof.RC_INPUT_ARTIFACT_PREFIX}{build_attempt}'
+    input_art_name = f'{input_prefix}{build_attempt}'
     input_arts = [
         a for a in artifacts
         if a.get('name') == input_art_name and not a.get('expired', False)
@@ -1335,7 +1424,7 @@ def resolve_evidence(temp: Path) -> dict:
     for index in range(len(plan['assignment']['shards'])):
         srv = resolved['shards'][index]
         p_att = srv['producing_attempt']
-        ev_name = f'{candidate_proof.RC_EVIDENCE_ARTIFACT_PREFIX}{p_att}-{index}'
+        ev_name = f'{evidence_prefix}{p_att}-{index}'
         ev_arts = [
             a for a in artifacts
             if a.get('name') == ev_name and not a.get('expired', False) and type(a.get('id')) is int
@@ -1349,7 +1438,7 @@ def resolve_evidence(temp: Path) -> dict:
         prior_enriched: list[dict] = []
         for prior in srv['prior_attempts']:
             prior_att = prior['attempt']
-            prior_ev_name = f'{candidate_proof.RC_EVIDENCE_ARTIFACT_PREFIX}{prior_att}-{index}'
+            prior_ev_name = f'{evidence_prefix}{prior_att}-{index}'
             prior_arts = [
                 a for a in artifacts
                 if a.get('name') == prior_ev_name and not a.get('expired', False) and type(a.get('id')) is int
@@ -1359,7 +1448,7 @@ def resolve_evidence(temp: Path) -> dict:
             prior_ev_id = prior_arts[0]['id'] if len(prior_arts) == 1 else None
             failed_methods: list[dict[str, str]] = []
             evidence_available = False
-            if prior_ev_id is not None:
+            if prior_ev_id is not None and is_rc_like:
                 raw_zip = api.get_bytes(f'actions/artifacts/{prior_ev_id}/zip')
                 failed_methods = candidate_proof.extract_prior_failed_methods_from_zip(raw_zip, strict=True)
                 evidence_available = True
@@ -1581,11 +1670,14 @@ def verdict(temp):
         raise ValueError('Missing, duplicate or extraneous shard evidence')
 
     if not is_rc_like:
-        # optional-pr mode: single-attempt, zero retries, schema v1.
+        # optional-pr mode: zero in-shard retries, schema v1, server-verified cross-attempt provenance.
+        prov = _load_and_validate_provenance(temp, plan)
         outcomes: dict[str, str] = {}
         for index in range(len(shards)):
+            sp = prov['shards'][str(index)]
+            p_att = sp['producing_attempt']
             shard_retries, shard_outcomes = verify_worker(
-                plan, index, root / str(index), shard_attempt=current_attempt,
+                plan, index, root / str(index), shard_attempt=str(p_att),
             )
             if shard_retries:
                 raise ValueError(f'Shard {index}: retries are forbidden in mode {mode!r}')
@@ -1606,6 +1698,7 @@ def verdict(temp):
             'event': ident['event'],
             'run_id': ident['run'],
             'run_attempt': current_attempt,
+            'build_attempt': str(prov['build_attempt']),
             'mode': mode,
             'source_sha': ident['source_sha'],
             'verdict_job': MODE_VERDICT_JOBS[mode],

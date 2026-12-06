@@ -88,8 +88,9 @@ private final class SheetFixtureRootViewController: UIViewController,
         return MobileSessionCoordinator(
             defaults: defaults,
             websiteDataStore: store,
-            transportFactory: { _, _ in
-                transport
+            transportFactory: { _, _, identifier in
+                transport.storeIdentifier = identifier
+                return transport
             },
             onOpenRuntime: { _ in },
             onPrepareAccountTransition: { [] }
@@ -736,6 +737,7 @@ struct PushManagementResponse {
 
 @MainActor
 private final class FixtureMobileAuthTransport: MobileAuthTransporting {
+    var storeIdentifier = UUID()
     private let session: MobileSessionSnapshot
     private let failRefresh: Bool
     private let didFetch: (Int) -> Void

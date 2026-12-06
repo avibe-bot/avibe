@@ -12,6 +12,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import wave
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,6 +24,11 @@ import pytest
 
 from core.bots import BotService
 from core.control_requests import new_request
+from tests.fixtures.device_test_helpers import (
+    ASYNC_WAIT_TIMEOUT_SECONDS,
+    CHILD_READY_TIMEOUT_SECONDS,
+    reap_child,
+)
 from core.handlers.cli_requests import handle_control_request
 from core.handlers.device_voice import speech_projection
 from core.scheduled_tasks import TaskExecutionStore
@@ -256,9 +262,8 @@ async def test_real_two_turn_socket_codec_host_cloud(plugin, controller, monkeyp
         host_app(controller), uds=str(socket_path), lifespan="off", log_config=None, log_level="critical",
     ))
     ipc_task = asyncio.create_task(ipc_server.serve())
-    for _ in range(100):
-        if ipc_server.started:
-            break
+    deadline = time.monotonic() + CHILD_READY_TIMEOUT_SECONDS
+    while not ipc_server.started and time.monotonic() < deadline:
         await asyncio.sleep(0.01)
     assert ipc_server.started
     os.chmod(socket_path, 0o600)
@@ -364,7 +369,7 @@ async def test_real_two_turn_socket_codec_host_cloud(plugin, controller, monkeyp
     finally:
         await device_runner.cleanup()
         ipc_server.should_exit = True
-        await asyncio.wait_for(ipc_task, 5)
+        await asyncio.wait_for(ipc_task, ASYNC_WAIT_TIMEOUT_SECONDS)
         socket_root.cleanup()
         await cloud_runner.cleanup()
 
@@ -466,7 +471,7 @@ async def test_device_faults_do_not_replay_or_transcribe_playback(plugin, tmp_pa
                     assert fault == "duplicate_drain"
                     assert event.type == aiohttp.WSMsgType.TEXT
                     assert json.loads(event.data)["type"] == "listen"
-                await asyncio.wait_for(closed.wait(), 2)
+                await asyncio.wait_for(closed.wait(), ASYNC_WAIT_TIMEOUT_SECONDS)
                 assert host.calls == ["open", "transcribe", "answer", "speech", "close"]
     finally:
         await runner.cleanup()
@@ -497,7 +502,8 @@ async def test_repeated_stop_releases_listener_preserves_pairing_and_host(plugin
                                          provision_file=provision_file if cycle == 0 else None))
         try:
             async with aiohttp.ClientSession() as client:
-                for attempt in range(30):
+                deadline = time.monotonic() + CHILD_READY_TIMEOUT_SECONDS
+                while time.monotonic() < deadline:
                     try:
                         async with client.get(f"http://127.0.0.1:{port}/device/ws") as response:
                             assert response.status == 401
@@ -520,7 +526,7 @@ async def test_repeated_stop_releases_listener_preserves_pairing_and_host(plugin
                 await serve(pairing, bind="127.0.0.1", port=0, inactivity=20,
                             threshold=600, stopped=asyncio.Event())
             pairing.enable(False)
-            await asyncio.wait_for(task, 2)
+            await asyncio.wait_for(task, ASYNC_WAIT_TIMEOUT_SECONDS)
             assert not pairing.status()["running"]
             with socket.socket() as proof:
                 proof.bind(("127.0.0.1", port))
@@ -578,7 +584,8 @@ async def test_plugin_process_crash_leaves_host_chat_available(plugin, controlle
     )
     try:
         async with aiohttp.ClientSession() as client:
-            for _ in range(100):
+            deadline = time.monotonic() + CHILD_READY_TIMEOUT_SECONDS
+            while time.monotonic() < deadline:
                 try:
                     async with client.get(f"http://127.0.0.1:{port}/device/ws") as response:
                         assert response.status == 401
@@ -590,7 +597,7 @@ async def test_plugin_process_crash_leaves_host_chat_available(plugin, controlle
             else:
                 pytest.fail("isolated optional process did not listen")
         process.kill()
-        await asyncio.to_thread(process.wait, 5)
+        await asyncio.to_thread(process.wait, ASYNC_WAIT_TIMEOUT_SECONDS)
         normal = await handle_control_request(controller, new_request("agent.run", {
             "bot": "main", "queue": True, "no_reply": True, "message": "Synthetic host still works",
         }).to_payload())
@@ -600,10 +607,7 @@ async def test_plugin_process_crash_leaves_host_chat_available(plugin, controlle
         with socket.socket() as proof:
             proof.bind(("127.0.0.1", port))
     finally:
-        if process.poll() is None:
-            process.kill()
-        await asyncio.to_thread(process.wait, 5)
-        process.stderr.close()
+        await asyncio.to_thread(reap_child, process, close_stdin=False)
 
 
 def test_pair_cli_emits_only_private_device_provisioning(plugin, tmp_path, capsys):
@@ -854,11 +858,11 @@ async def test_abort_cancels_pending_voice_capability(plugin, tmp_path):
                 for pcm in [voiced] * 3 + [b"\0" * 1920] * 14:
                     await ws.send_bytes(codec.encode(pcm))
                     await asyncio.sleep(0.003)
-                await ws.send_json(await ws.receive_json(timeout=2))
-                await asyncio.wait_for(started.wait(), 2)
+                await ws.send_json(await ws.receive_json(timeout=ASYNC_WAIT_TIMEOUT_SECONDS))
+                await asyncio.wait_for(started.wait(), ASYNC_WAIT_TIMEOUT_SECONDS)
                 await ws.send_json({"type": "abort", "session_id": hello["session_id"]})
-                assert (await ws.receive(timeout=2)).type == aiohttp.WSMsgType.CLOSE
-                await asyncio.wait_for(cancelled.wait(), 2)
+                assert (await ws.receive(timeout=ASYNC_WAIT_TIMEOUT_SECONDS)).type == aiohttp.WSMsgType.CLOSE
+                await asyncio.wait_for(cancelled.wait(), ASYNC_WAIT_TIMEOUT_SECONDS)
     finally:
         await runner.cleanup()
 
@@ -901,10 +905,10 @@ async def test_real_host_disconnect_cancels_cloud_audio(monkeypatch, action):
              "headers": [(b"content-type", b"application/json")], "server": ("localhost", 80), "client": ("localhost", 123)}
     task = asyncio.create_task(app(scope, receive, send))
     try:
-        await asyncio.wait_for(started.wait(), 2)
+        await asyncio.wait_for(started.wait(), ASYNC_WAIT_TIMEOUT_SECONDS)
         disconnected.set()
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(task, 2)
+            await asyncio.wait_for(task, ASYNC_WAIT_TIMEOUT_SECONDS)
         assert cancelled.is_set()
     finally:
         disconnected.set()

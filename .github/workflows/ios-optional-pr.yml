@@ -156,6 +156,7 @@ jobs:
     outputs:
       plan: ${{ steps.prepare.outputs.plan }}
       products: ${{ steps.products.outputs.artifact-id }}
+      build_attempt: ${{ github.run_attempt }}
       node_fixture_shards: ${{ steps.prepare.outputs.node_fixture_shards }}
       node_fixture: ${{ steps.node_fixture.outputs.artifact-id }}
     steps:
@@ -257,12 +258,13 @@ jobs:
         env:
           PLAN_SHA: ${{ steps.prepare.outputs.plan }}
           PRODUCTS_ID: ${{ steps.products.outputs.artifact-id }}
+          BUILD_ATTEMPT: ${{ github.run_attempt }}
           NODE_FIXTURE_PACKAGED: ${{ steps.prepare.outputs.node_fixture_packaged }}
           NODE_FIXTURE_ID: ${{ steps.node_fixture.outputs.artifact-id }}
         run: |
           set -euo pipefail
-          [[ "$PLAN_SHA" =~ ^[0-9a-f]{64}$ && "$PRODUCTS_ID" =~ ^[1-9][0-9]*$ ]] || {
-            echo "::error::Invalid gate-build outputs (plan=${PLAN_SHA:-<empty>} products=${PRODUCTS_ID:-<empty>})." >&2
+          [[ "$PLAN_SHA" =~ ^[0-9a-f]{64}$ && "$PRODUCTS_ID" =~ ^[1-9][0-9]*$ && "$BUILD_ATTEMPT" =~ ^[1-9][0-9]*$ ]] || {
+            echo "::error::Invalid gate-build outputs (plan=${PLAN_SHA:-<empty>} products=${PRODUCTS_ID:-<empty>} build_attempt=${BUILD_ATTEMPT:-<empty>})." >&2
             exit 1
           }
           if [ "$NODE_FIXTURE_PACKAGED" = "true" ] && [[ ! "$NODE_FIXTURE_ID" =~ ^[1-9][0-9]*$ ]]; then
@@ -277,7 +279,8 @@ jobs:
       needs.prepare.outputs.execution_mode == 'shards' &&
       needs.gate-build.result == 'success' &&
       needs.gate-build.outputs.plan != '' &&
-      needs.gate-build.outputs.products != ''
+      needs.gate-build.outputs.products != '' &&
+      needs.gate-build.outputs.build_attempt != ''
     runs-on: xcode-27
     timeout-minutes: 30
     strategy:
@@ -293,6 +296,7 @@ jobs:
       WORKFLOW_PATH: .github/workflows/ios-optional-pr.yml
       PLAN_SHA: ${{ needs.gate-build.outputs.plan }}
       PRODUCTS_ID: ${{ needs.gate-build.outputs.products }}
+      BUILD_ATTEMPT: ${{ needs.gate-build.outputs.build_attempt }}
       NODE_FIXTURE_ID: ${{ needs.gate-build.outputs.node_fixture }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -385,6 +389,9 @@ jobs:
       needs.prepare.outputs.execution_mode == 'shards'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
     env:
       IOS_GATE_MODE: optional-pr
       SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
@@ -393,6 +400,7 @@ jobs:
       WORKFLOW_PATH: .github/workflows/ios-optional-pr.yml
       PLAN_SHA: ${{ needs.gate-build.outputs.plan }}
       PRODUCTS_ID: ${{ needs.gate-build.outputs.products }}
+      BUILD_ATTEMPT: ${{ needs.gate-build.outputs.build_attempt }}
       NODE_FIXTURE_ID: ${{ needs.gate-build.outputs.node_fixture }}
       PREPARE_RESULT: ${{ needs.prepare.result }}
       BUILD_RESULT: ${{ needs.gate-build.result }}
@@ -409,8 +417,8 @@ jobs:
             echo "::error::ios-optional-pr requires gate-build=success and gate-shard=success (got build=$BUILD_RESULT shards=$SHARDS_RESULT)." >&2
             exit 1
           fi
-          [[ "$PLAN_SHA" =~ ^[0-9a-f]{64}$ && "$PRODUCTS_ID" =~ ^[1-9][0-9]*$ ]] || {
-            echo "::error::Invalid gate-build outputs (plan=${PLAN_SHA:-<empty>} products=${PRODUCTS_ID:-<empty>})." >&2
+          [[ "$PLAN_SHA" =~ ^[0-9a-f]{64}$ && "$PRODUCTS_ID" =~ ^[1-9][0-9]*$ && "$BUILD_ATTEMPT" =~ ^[1-9][0-9]*$ ]] || {
+            echo "::error::Invalid gate-build outputs (plan=${PLAN_SHA:-<empty>} products=${PRODUCTS_ID:-<empty>} build_attempt=${BUILD_ATTEMPT:-<empty>})." >&2
             exit 1
           }
 
@@ -434,35 +442,41 @@ jobs:
           git fetch --no-tags --depth=1 origin "$SOURCE_SHA"
           git cat-file -e "${SOURCE_SHA}^{commit}"
 
-      - name: Download exact-attempt gate plan
+      - name: Download immutable gate-build plan and products receipt
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           artifact-ids: ${{ needs.gate-build.outputs.products }}
           path: ${{ runner.temp }}/gate-input
 
-      - name: Download exact-attempt shard evidence
+      - name: Resolve latest server-verified per-shard attempt and immutable artifact IDs
+        id: resolve_evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m ios.scripts.method_gate resolve-evidence
+
+      - name: Download server-verified shard 0 evidence
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
-          pattern: ios-optional-pr-evidence-${{ github.run_attempt }}-*
-          path: ${{ runner.temp }}/gate-evidence-raw
+          artifact-ids: ${{ steps.resolve_evidence.outputs.shard_0_id }}
+          path: ${{ runner.temp }}/gate-evidence/0
 
-      - name: Stage disjoint shard evidence directories
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/gate-evidence"
-          for shard in 0 1 2 3; do
-            src="$RUNNER_TEMP/gate-evidence-raw/ios-optional-pr-evidence-$GITHUB_RUN_ATTEMPT-$shard"
-            test -d "$src" || {
-              echo "::error::Missing exact-attempt shard evidence directory: $src" >&2
-              exit 1
-            }
-            mv "$src" "$RUNNER_TEMP/gate-evidence/$shard"
-          done
-          leftover="$(find "$RUNNER_TEMP/gate-evidence-raw" -mindepth 1 -maxdepth 1)"
-          if [ -n "$leftover" ]; then
-            echo "::error::Unexpected shard evidence artifacts: $leftover" >&2
-            exit 1
-          fi
+      - name: Download server-verified shard 1 evidence
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          artifact-ids: ${{ steps.resolve_evidence.outputs.shard_1_id }}
+          path: ${{ runner.temp }}/gate-evidence/1
+
+      - name: Download server-verified shard 2 evidence
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          artifact-ids: ${{ steps.resolve_evidence.outputs.shard_2_id }}
+          path: ${{ runner.temp }}/gate-evidence/2
+
+      - name: Download server-verified shard 3 evidence
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          artifact-ids: ${{ steps.resolve_evidence.outputs.shard_3_id }}
+          path: ${{ runner.temp }}/gate-evidence/3
 
       - name: Verify complete 4-shard proof and emit optional-PR summary artifact
         run: python3 -m ios.scripts.method_gate verdict

@@ -481,7 +481,10 @@ def prepare(
     output_dir: Path | None = None,
     reuse: bool = False,
     verify_windows_contract: bool = True,
+    keep_arm64_linker_signature: bool = False,
 ) -> Path:
+    if keep_arm64_linker_signature and target != "aarch64-apple-darwin":
+        raise ValueError("only an arm64 acceptance build can keep its linker signature")
     if target not in TARGET_ARCH:
         raise ValueError("unsupported Cua Driver target")
     manifest = load_manifest()
@@ -504,7 +507,10 @@ def prepare(
             if verify_windows_contract:
                 verify_windows_built_contract(prepared)
         else:
-            sign_adhoc(prepared)
+            if keep_arm64_linker_signature:
+                verify_code_signature(prepared)
+            else:
+                sign_adhoc(prepared)
             verify_built_contract(prepared)
         temporary_output = destination / f".{output.name}.{os.getpid()}.tmp"
         shutil.copyfile(prepared, temporary_output)
@@ -542,6 +548,8 @@ def main() -> None:
         action="store_true",
         help="build Windows without executing the helper; an ordinary-user fixture must verify it before packaging",
     )
+    parser.add_argument("--keep-arm64-linker-signature", action="store_true",
+                        help="unsigned acceptance: verify the existing arm64 signature instead of re-signing")
     args = parser.parse_args()
     if args.check_manifest:
         load_manifest()
@@ -555,6 +563,7 @@ def main() -> None:
         output_dir=args.output_dir,
         reuse=args.reuse_verified,
         verify_windows_contract=not args.defer_windows_contract,
+        keep_arm64_linker_signature=args.keep_arm64_linker_signature,
     )
     print(output)
 

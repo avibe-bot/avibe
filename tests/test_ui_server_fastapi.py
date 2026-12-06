@@ -1732,6 +1732,91 @@ def test_harness_run_detail_preserves_stored_duration_timestamps(started_at, com
     assert payload["run"]["completed_at"] == completed_at
 
 
+def test_harness_assistant_labels_follow_current_definition_then_matching_binding(monkeypatch, tmp_path):
+    from storage import configured_assistants as registry
+    from storage.agent_session_rows import create_agent_session_row
+    from storage.background import SQLiteBackgroundTaskStore
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    ensure_sqlite_state()
+    store = SQLiteBackgroundTaskStore()
+    try:
+        with store.engine.begin() as conn:
+            route = registry.create(conn, name="At binding", verified=registry.CheckedCommand("private-peer", False, []))
+            unrelated = registry.create(conn, name="Other binding", verified=registry.CheckedCommand("peer2", False, []))
+            sid = create_agent_session_row(conn, scope_id=None, session_anchor=None, agent_id=route, agent_name=route,
+                                          agent_backend=route, workdir=str(tmp_path))
+            registry.change(conn, route, name="Current label", enabled=False)
+        timestamps = {"created_at": "2026-06-04T00:00:00+00:00", "updated_at": "2026-06-04T00:00:00+00:00"}
+        store.upsert_scheduled_task({**timestamps, "id": "named-task", "agent_name": route, "session_id": sid,
+                                     "message": "hello", "schedule_type": "cron", "cron": "0 * * * *"})
+        store.upsert_watch({**timestamps, "id": "named-watch", "agent_name": route, "command": ["wait"]})
+        for run_id, backend in (("bound", route), ("other", unrelated)):
+            store.enqueue_run({**timestamps, "id": run_id, "request_type": "agent_run", "agent_backend": backend,
+                               "agent_name": backend, "agent_id": backend, "session_id": sid, "message": "hello"})
+        client = app.test_client()
+        for tab in ("tasks", "watches", "runs"):
+            listing = client.get(f"/api/harness/{tab}?page=1").get_json()[tab]
+            bootstrap = client.get(f"/api/harness/bootstrap?tab={tab}").get_json()["page"][tab]
+            for items in (listing, bootstrap):
+                item = next(row for row in items if row["agent_name"] == route)
+                assert item["agent_display_name"] == item["backend_display_name"] == "Current label"
+                assert "private-peer" not in json.dumps(item)
+        with store.engine.begin() as conn:
+            registry.remove(conn, route)
+            registry.remove(conn, unrelated)
+        for run_id, expected in (("bound", "At binding"), ("other", None)):
+            run = client.get(f"/api/harness/runs/{run_id}").get_json()["run"]
+            assert run["agent_display_name"] == run["backend_display_name"] == expected
+            assert run["agent_display_state"] == run["backend_display_state"] == "removed"
+        watch = client.get("/api/harness/watches").get_json()["watches"][0]
+        assert watch["agent_name"] == route and watch["agent_display_name"] is None
+    finally:
+        store.close()
+
+
+def test_harness_archived_named_agent_keeps_title_not_route_key(monkeypatch, tmp_path):
+    from core.vibe_agents import VibeAgentStore
+    from storage import configured_assistants as registry
+    from storage.agent_session_rows import create_agent_session_row
+    from storage.background import SQLiteBackgroundTaskStore
+    from storage.models import agents
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    ensure_sqlite_state()
+    catalog = VibeAgentStore()
+    store = SQLiteBackgroundTaskStore()
+    try:
+        member = catalog.create(name="Review Worker", backend="codex")
+        with store.engine.begin() as conn:
+            backend = registry.create(conn, name="Shared assistant", verified=registry.CheckedCommand("peer", False, []))
+            conn.execute(agents.update().where(agents.c.id == member.id).values(backend=backend))
+            sid = create_agent_session_row(conn, scope_id=None, session_anchor=None, agent_id=member.id,
+                                           agent_name=member.name, agent_backend=backend, workdir=str(tmp_path))
+        times = dict.fromkeys(("created_at", "updated_at"), "2026-06-04T00:00:00+00:00")
+        task = {**times, "message": "work", "schedule_type": "cron", "cron": "0 * * * *"}
+        store.upsert_scheduled_task({**task, "id": "explicit", "agent_name": member.name})
+        store.upsert_scheduled_task({**task, "id": "inherited", "session_id": sid})
+        store.upsert_watch({**times, "id": "watch", "agent_name": member.name, "command": ["wait"]})
+        store.enqueue_run({**times, "id": "run", "request_type": "agent_run", "agent_id": member.id,
+                           "agent_name": member.name, "agent_backend": backend, "session_id": sid, "message": "work"})
+        archived = catalog.archive(member.name)
+        assert archived and archived.archived_name != member.name
+        client = app.test_client()
+        for tab, key in (("tasks", "explicit"), ("tasks", "inherited"), ("watches", "watch"), ("runs", "run")):
+            items = client.get(f"/api/harness/{tab}").get_json()[tab]
+            row = next(item for item in items if item["id"] == key)
+            assert row["agent_display_name"] == "Review Worker"
+            assert row["backend_display_name"] == "Shared assistant"
+            if key != "inherited":
+                assert row["agent_name"] == archived.archived_name
+            if tab == "runs":
+                assert (row["agent_id"], row["agent_backend"]) == (member.id, backend)
+    finally:
+        store.close()
+        catalog.close()
+
+
 def test_harness_routes_page_filter_and_return_counts(monkeypatch, tmp_path):
     from storage.background import SQLiteBackgroundTaskStore
 

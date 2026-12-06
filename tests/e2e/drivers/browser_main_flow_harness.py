@@ -49,6 +49,14 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from tests.fixtures.device_test_helpers import (  # noqa: E402
+    reap_child,
+    register_owned_process,
+    unregister_owned_process,
+)
+
 LOOPBACK_GUARD_SITE = Path(__file__).resolve().parent / "loopback_guard_site"
 
 _SAFE_ENV_KEYS = ("LANG", "LC_ALL", "LC_CTYPE", "TZ", "PATH")
@@ -1029,6 +1037,7 @@ class IsolatedAvibeInstance:
             text=True,
             start_new_session=True,
         )
+        register_owned_process(seed_proc, founded_group=True)
         self._processes.append(seed_proc)
         deadline = time.monotonic() + 30.0
         while time.monotonic() < deadline:
@@ -1040,6 +1049,7 @@ class IsolatedAvibeInstance:
         if seed_proc.poll() is None:
             raise RuntimeError(f"Timed out seeding isolated state for {self.tag}")
         _, stderr_text = seed_proc.communicate(timeout=2)
+        unregister_owned_process(seed_proc)
         if seed_proc in self._processes:
             self._processes.remove(seed_proc)
         if seed_proc.returncode != 0:
@@ -1060,6 +1070,7 @@ class IsolatedAvibeInstance:
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
+        register_owned_process(proc, founded_group=True)
         self._processes.append(proc)
         return proc
 
@@ -1109,30 +1120,34 @@ class IsolatedAvibeInstance:
     def start(self) -> None:
         if self.stop_event is not None and self.stop_event.is_set():
             raise RuntimeError(f"Instance {self.tag} startup cancelled by stop signal")
-        self.tls_proxy.start()
-        self.idp.register_client(
-            OIDCClientSpec(
-                client_id=self.client_id,
-                instance_id=self.instance_id,
-                public_host=self.public_host,
-                tls_port=self.tls_proxy.port,
-                subject=self.subject,
-                email=self.email,
+        try:
+            self.tls_proxy.start()
+            self.idp.register_client(
+                OIDCClientSpec(
+                    client_id=self.client_id,
+                    instance_id=self.instance_id,
+                    public_host=self.public_host,
+                    tls_port=self.tls_proxy.port,
+                    subject=self.subject,
+                    email=self.email,
+                )
             )
-        )
-        self._seed_config_and_state()
-        if self.stop_event is not None and self.stop_event.is_set():
-            raise RuntimeError(f"Instance {self.tag} startup cancelled by stop signal")
-        self._spawn([sys.executable, str(REPO_ROOT / "main.py")], "controller")
-        self._spawn(
-            [
-                sys.executable,
-                "-c",
-                f"from vibe.ui_server import run_ui_server; run_ui_server('127.0.0.1', {self.ui_port})",
-            ],
-            "ui_server",
-        )
-        self._wait_ready()
+            self._seed_config_and_state()
+            if self.stop_event is not None and self.stop_event.is_set():
+                raise RuntimeError(f"Instance {self.tag} startup cancelled by stop signal")
+            self._spawn([sys.executable, str(REPO_ROOT / "main.py")], "controller")
+            self._spawn(
+                [
+                    sys.executable,
+                    "-c",
+                    f"from vibe.ui_server import run_ui_server; run_ui_server('127.0.0.1', {self.ui_port})",
+                ],
+                "ui_server",
+            )
+            self._wait_ready()
+        except BaseException:
+            self.stop()
+            raise
 
     def stop(self) -> None:
         self.tls_proxy.stop()
@@ -1142,14 +1157,9 @@ class IsolatedAvibeInstance:
                     os.killpg(proc.pid, signal.SIGTERM)
         deadline = time.monotonic() + 5.0
         for proc in reversed(self._processes):
-            remaining = max(0.1, deadline - time.monotonic())
-            with suppress(subprocess.TimeoutExpired):
-                proc.wait(timeout=remaining)
-            if proc.poll() is None:
-                with suppress(OSError):
-                    os.killpg(proc.pid, signal.SIGKILL)
-                with suppress(subprocess.TimeoutExpired):
-                    proc.wait(timeout=2.0)
+            remaining = max(0.0, deadline - time.monotonic())
+            with suppress(OSError, subprocess.TimeoutExpired):
+                reap_child(proc, close_stdin=False, grace=remaining, kill_wait=2.0, founded_group=True)
         self._processes.clear()
         for handle in self._log_handles:
             with suppress(Exception):
@@ -1350,7 +1360,7 @@ class BrowserMainFlowHarness:
                 inst.start()
             self._start_control_server()
             return self.public_info()
-        except Exception:
+        except BaseException:
             self.stop()
             raise
 

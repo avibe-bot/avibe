@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type CompositionEvent, type FocusEvent } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { AlertTriangle, ChevronRight, ExternalLink, Eye, Globe, History, KeyRound, Link2, Loader2, Lock, MoreHorizontal, Pencil, Plus, Puzzle, RefreshCw, Search, Settings, ShieldCheck, Tag, Trash2, Wallet, WalletCards, X } from 'lucide-react';
 import type { TFunction } from 'i18next';
@@ -19,6 +19,7 @@ import { cn } from '../../lib/utils';
 import { isSkillTag, partitionTags, skillName, toSkillTag } from '../../lib/vaultTags';
 import { vaultDefaultField, vaultFieldFingerprint, vaultFieldNames, vaultHasNamedFieldShape, vaultRecordName } from '../../lib/vaultFields';
 import { vaultErrorMessage } from '../../lib/vaultErrors';
+import { isComposingKey } from '../../lib/imeComposition';
 import { matchesVaultQuery, vaultSearchTerms } from '../../lib/vaultSearch';
 import { formatRelativeTime } from '../../lib/relativeTime';
 import { useRouteSurfaceWindowEvent } from '../../lib/routeSurfaceActivity';
@@ -61,6 +62,7 @@ import {
 } from '../../context/InstanceAuthorizationContext';
 
 const PENDING_REQUEST_EXPIRY_GRACE_MS = 100;
+const SEARCH_URL_SETTLE_MS = 150;
 const MAX_BROWSER_TIMEOUT_MS = 2_147_483_647;
 // A reveal context stays valid for two minutes; the one an open row menu keeps ready for its click is
 // at most half a minute old.
@@ -420,6 +422,7 @@ const PendingRequestsSection: React.FC<{
 
   return (
     <VaultPendingRequests
+      surface="vaults"
       requests={requests}
       onSettled={onSettled}
       focusRequestId={focusRequestId}
@@ -462,7 +465,16 @@ export const VaultsPage: React.FC = () => {
   const [showAudit, setShowAudit] = useState(false);
   const [audit, setAudit] = useState<VaultAuditEvent[]>([]);
   // URL state has one owner; handoff and unrelated parameters are never rebuilt from scratch.
-  const query = searchParams.get('q') ?? '';
+  const urlQuery = searchParams.get('q') ?? '';
+  // Local synchronous state owns the search input's value so React never snaps the DOM value back
+  // to a stale URL parameter while React Router's startTransition navigation is pending or during
+  // an active IME composition (which corrupts marked text in iOS/WebKit Pinyin keyboards).
+  const [searchDraft, setSearchDraft] = useState(urlQuery);
+  const [query, setQuery] = useState(urlQuery);
+  const composingRef = useRef(false);
+  const urlSyncTimerRef = useRef<number | undefined>(undefined);
+  const desiredQueryRef = useRef(urlQuery);
+  const pendingUrlWritesRef = useRef<string[]>([]);
   const activeTags = useMemo(() => [...new Set(searchParams.getAll('tag').filter(Boolean))], [searchParams]);
   const activeSkills = useMemo(() => [...new Set(searchParams.getAll('skill').filter(Boolean))], [searchParams]);
   const quick = QUICK_FILTERS.find((value) => value === searchParams.get('filter')) ?? 'all';
@@ -476,6 +488,92 @@ export const VaultsPage: React.FC = () => {
     }
     return next;
   }, { replace: true });
+  const cancelUrlSync = useCallback(() => {
+    window.clearTimeout(urlSyncTimerRef.current);
+    urlSyncTimerRef.current = undefined;
+  }, []);
+  const syncQueryToUrl = useCallback((next: string) => {
+    cancelUrlSync();
+    setSearchParams((prev) => {
+      if ((prev.get('q') ?? '') === next) return prev;
+      if (pendingUrlWritesRef.current.at(-1) !== next) pendingUrlWritesRef.current.push(next);
+      const updated = new URLSearchParams(prev);
+      if (next) updated.set('q', next);
+      else updated.delete('q');
+      return updated;
+    }, { replace: true });
+  }, [cancelUrlSync, setSearchParams]);
+  const scheduleUrlSync = useCallback((next: string) => {
+    cancelUrlSync();
+    urlSyncTimerRef.current = window.setTimeout(() => {
+      urlSyncTimerRef.current = undefined;
+      syncQueryToUrl(next);
+    }, SEARCH_URL_SETTLE_MS);
+  }, [cancelUrlSync, syncQueryToUrl]);
+  useEffect(() => cancelUrlSync, [cancelUrlSync]);
+  useEffect(() => {
+    const pending = pendingUrlWritesRef.current;
+    const matched = pending.indexOf(urlQuery);
+    if (matched >= 0) {
+      pending.splice(0, matched + 1);
+      return;
+    }
+    if (urlQuery === desiredQueryRef.current) {
+      pending.length = 0;
+      return;
+    }
+    // External navigation (Back/Forward, shared link, saved view, or reveal handoff clearing filters):
+    // adopt the URL's query and drop any pending local write.
+    cancelUrlSync();
+    pending.length = 0;
+    composingRef.current = false;
+    desiredQueryRef.current = urlQuery;
+    setSearchDraft(urlQuery);
+    setQuery(urlQuery);
+  }, [urlQuery, cancelUrlSync]);
+  const handleSearchChange = (event: ChangeEvent<HTMLInputElement>) => {
+    const next = event.target.value;
+    setSearchDraft(next);
+    if (composingRef.current || (event.nativeEvent as InputEvent | undefined)?.isComposing) {
+      return;
+    }
+    setQuery(next);
+    desiredQueryRef.current = next;
+    scheduleUrlSync(next);
+  };
+  const handleSearchCompositionStart = () => {
+    composingRef.current = true;
+    cancelUrlSync();
+  };
+  const handleSearchCompositionEnd = (event: CompositionEvent<HTMLInputElement>) => {
+    composingRef.current = false;
+    const next = event.currentTarget.value;
+    setSearchDraft(next);
+    setQuery(next);
+    desiredQueryRef.current = next;
+    scheduleUrlSync(next);
+  };
+  const handleSearchBlur = (event: FocusEvent<HTMLInputElement>) => {
+    if (composingRef.current) {
+      composingRef.current = false;
+      const next = event.currentTarget.value;
+      setSearchDraft(next);
+      setQuery(next);
+      desiredQueryRef.current = next;
+      syncQueryToUrl(next);
+      return;
+    }
+    if (urlSyncTimerRef.current !== undefined) {
+      syncQueryToUrl(desiredQueryRef.current);
+    }
+  };
+  const clearSearch = () => {
+    composingRef.current = false;
+    desiredQueryRef.current = '';
+    setSearchDraft('');
+    setQuery('');
+    syncQueryToUrl('');
+  };
   useRouteSurfaceWindowEvent('keydown', (event) => {
     const target = document.activeElement;
     const editing = target instanceof HTMLElement && (target.matches('input, textarea, select') || target.isContentEditable || target.closest('[contenteditable]:not([contenteditable="false"])'));
@@ -675,7 +773,21 @@ export const VaultsPage: React.FC = () => {
     const value = skillName(tag);
     updateView({ [key]: values.includes(value) ? values.filter((item) => item !== value) : [...values, value] });
   };
-  const clearFilters = () => updateView({ q: [], tag: [], skill: [], filter: [] });
+  const clearFilters = () => {
+    cancelUrlSync();
+    composingRef.current = false;
+    desiredQueryRef.current = '';
+    setSearchDraft('');
+    setQuery('');
+    setSearchParams((prev) => {
+      if ((prev.get('q') ?? '') !== '' && pendingUrlWritesRef.current.at(-1) !== '') {
+        pendingUrlWritesRef.current.push('');
+      }
+      const next = new URLSearchParams(prev);
+      for (const key of ['q', 'tag', 'skill', 'filter']) next.delete(key);
+      return next;
+    }, { replace: true });
+  };
   const hasActiveFilter = terms.length > 0 || selected.length > 0 || quick !== 'all';
 
   const toggleAudit = useCallback(async () => {
@@ -881,15 +993,20 @@ export const VaultsPage: React.FC = () => {
             <Search className="pointer-events-none absolute left-3 top-2.5 size-4 text-muted" />
             <Input
               ref={searchRef}
-              value={query}
-              onChange={(event) => updateView({ q: [event.target.value] })}
-              onKeyDown={(event) => { if (event.key === 'Escape') updateView({ q: [] }); }}
+              value={searchDraft}
+              onChange={handleSearchChange}
+              onCompositionStart={handleSearchCompositionStart}
+              onCompositionEnd={handleSearchCompositionEnd}
+              onBlur={handleSearchBlur}
+              onKeyDown={(event) => {
+                if (event.key === 'Escape' && !composingRef.current && !isComposingKey(event)) clearSearch();
+              }}
               aria-label={t('vaults.search.label')}
               placeholder={t('vaults.search.placeholder')}
               className="h-9 pl-9 pr-16 text-[13px]"
             />
-            {query ? (
-              <Button variant="ghost" size="icon" className="absolute right-8 top-0.5 size-8" aria-label={t('vaults.search.clear')} onClick={() => updateView({ q: [] })}>
+            {searchDraft ? (
+              <Button variant="ghost" size="icon" className="absolute right-8 top-0.5 size-8" aria-label={t('vaults.search.clear')} onClick={clearSearch}>
                 <X className="size-3.5" />
               </Button>
             ) : null}

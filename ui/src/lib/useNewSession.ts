@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { useApi } from '../context/ApiContext';
+import { parseServerLocalizedRejection } from '../context/apiErrorParse';
 import { useWorkbenchProjectsTree } from '../context/WorkbenchProjectsContext';
 import type { ApiContextType, SessionSpeed, VibeAgentBrief, WorkbenchProject, WorkbenchSessionCreate } from '../context/ApiContext';
 import { sortProjectsByRecent } from './projectOrder';
+import { agentDisplayLabel, isConfiguredAssistantId } from './agentBackends';
 import { apiFetch } from './apiFetch';
 import { uploadWorkbenchAttachment, workbenchUploadErrorTranslationKey, WorkbenchUploadError, type WorkbenchUploadResult } from './workbenchUpload';
 import type { ComposerAttachment } from '../components/workbench/Composer';
@@ -341,9 +343,20 @@ export function useNewSession({ active = true, loadErrorText, createFailedText, 
 
   // Label for the picker's "Default" option: the project default's agent when
   // set, otherwise the global default agent.
-  const effectiveDefaultAgentName = projectDefaultAvailable
+  const rawEffectiveDefaultAgentName = projectDefaultAvailable
     ? target?.default_agent?.agent_name ?? defaultAgentName
     : defaultAgentName;
+  const effectiveDefaultAgent = rawEffectiveDefaultAgentName
+    ? agents.find((agent) => agent.name === rawEffectiveDefaultAgentName) || null
+    : null;
+  const removedAssistantLabel = errorText ? errorText('common.removedAssistant') : undefined;
+  const effectiveDefaultAgentName = effectiveDefaultAgent
+    ? agentDisplayLabel(effectiveDefaultAgent, removedAssistantLabel)
+    : rawEffectiveDefaultAgentName && !isConfiguredAssistantId(rawEffectiveDefaultAgentName)
+      ? rawEffectiveDefaultAgentName
+      : isConfiguredAssistantId(rawEffectiveDefaultAgentName)
+        ? (removedAssistantLabel ?? null)
+        : null;
 
   const send = useCallback(
     async (text: string, attachments: ComposerAttachment[] = [], metadata?: Record<string, unknown>): Promise<{ sessionId: string } | null> => {
@@ -437,6 +450,11 @@ export function useNewSession({ active = true, loadErrorText, createFailedText, 
             return null;
           }
           if ([403, 404, 409].includes(response.status)) pendingSessionRef.current = null;
+          const localized = parseServerLocalizedRejection(body);
+          if (localized) {
+            setError(localized.message);
+            return null;
+          }
           throw new Error(createFailedText);
         }
         const sessionId = pending.id;

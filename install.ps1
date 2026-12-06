@@ -835,13 +835,22 @@ if __name__ == "__main__":
     $helperPath = Join-Path $Destination "release_dependencies.py"
     [System.IO.File]::WriteAllText($helperPath, $helper, (New-Object System.Text.UTF8Encoding($false)))
     $python = if (Test-WindowsOnArm) { "cpython-3.12-windows-x86_64-none" } else { ">=3.10" }
-    if ($PythonInstallMirror) { $env:UV_PYTHON_INSTALL_MIRROR = $PythonInstallMirror }
+    # Resolve local wheel inputs while still in the caller's directory.
+    if ($PackageSpec -like '*.whl' -and $PackageSpec -notmatch '://' -and
+        (Test-Path -LiteralPath $PackageSpec -PathType Leaf)) {
+        $PackageSpec = (Resolve-Path -LiteralPath $PackageSpec).ProviderPath
+    }
+    # Keep user-level mirror settings, but stop uv's project config search here.
+    [System.IO.File]::WriteAllText((Join-Path $Destination "uv.toml"), "")
+    Push-Location -LiteralPath $Destination -ErrorAction Stop
     try {
+        if ($PythonInstallMirror) { $env:UV_PYTHON_INSTALL_MIRROR = $PythonInstallMirror }
         return Invoke-NativeCommand -FilePath "uv" -Arguments @(
-            "run", "--no-project", "--python", $python,
-            "python", $helperPath, $PackageSpec, $Destination
+            "run", "--no-project", "--isolated", "--python", $python,
+            "python", "-I", $helperPath, $PackageSpec, $Destination
         )
     } finally {
+        Pop-Location
         if ($PythonInstallMirror) { Remove-Item Env:UV_PYTHON_INSTALL_MIRROR -ErrorAction SilentlyContinue }
     }
 }

@@ -242,6 +242,7 @@ impl Notifications {
         &self.state_directory
     }
 
+    #[cfg(target_os = "macos")]
     fn decision_log(&self) -> &NotificationDecisionLog {
         &self.decision_log
     }
@@ -791,15 +792,14 @@ mod tests {
 
     #[test]
     fn answerable_replies_keep_their_preview_with_neutral_catalog_titles() {
-        for (locale, title, fallback) in [
-            ("en-US", "New reply", "An Agent is waiting for your answer."),
-            ("zh-CN", "新回复", "Agent 在等你回复。"),
-        ] {
+        for (locale, lang) in [("en-US", "en"), ("zh-CN", "zh")] {
+            let title = crate::locked_i18n_copy(&format!("notifications.answerRequested.title.{lang}"));
+            let fallback = crate::locked_i18n_copy(&format!("notifications.answerRequested.body.{lang}"));
             let catalog = native_catalog_for_locales([locale.to_owned()]).notifications;
             let preview = "The report is ready. 报告已完成。";
             let sourced = catalog.render_question(Some("Project · Session".into()), Some(preview.into()));
             assert_eq!(sourced.title, "Project · Session");
-            assert_eq!(sourced.subtitle.as_deref(), Some(title));
+            assert_eq!(sourced.subtitle.as_deref(), Some(title.as_str()));
             assert_eq!(sourced.body, preview);
             let generic = catalog.render_question(None, Some(preview.into()));
             assert_eq!(generic.title, title);

@@ -19,11 +19,17 @@ import pytest
 from core.process_isolation import (
     PROCESS_IDENTITY_ENV, fingerprint_process_marker, new_process_identity_marker, reap_marked_processes,
 )
+from tests.fixtures.control_files import wait_for_owner_witness
 from tests.model_hub_engine_test_environment import child_environment
 from tests.test_model_hub_engine_lifecycle import signed_candidate
 from tests.test_model_hub_engine_processes import finish, real_owner
 
 pytestmark = pytest.mark.integration  # dedicated native owner-death harness
+
+
+# Failure detector for the entire fixture activation on a loaded native runner,
+# not a latency requirement. The driver's own engine startup checks still apply.
+OWNER_BOUNDARY_TIMEOUT_SECONDS = 60
 
 
 def alive(pid):
@@ -90,12 +96,14 @@ def test_native_owner_death_recovers_only_a_durable_authorized_generation(
                 command, cwd=source, env=environment,
                 stdout=output, stderr=subprocess.STDOUT,
             )
-            deadline = time.monotonic() + 30
-            while not reached.exists() and owner_process.poll() is None and time.monotonic() < deadline:
-                time.sleep(0.01)
-            output.flush()
-            assert reached.exists(), (tmp_path / "owner-output.log").read_text()
-            actual_owner = psutil.Process(json.loads(reached.read_text())["owner_pid"])
+            deadline = time.monotonic() + OWNER_BOUNDARY_TIMEOUT_SECONDS
+            message = wait_for_owner_witness(reached, deadline=deadline, poll=owner_process.poll)
+            if message is None:
+                pytest.fail(f"no complete {boundary} marker (owner exit={owner_process.poll()}): "
+                            + (tmp_path / "owner-output.log").read_text(errors="replace"))
+            witness = json.loads(message)
+            assert witness["boundary"] == boundary
+            actual_owner = psutil.Process(witness["owner_pid"])
             launcher = psutil.Process(owner_process.pid)
             assert actual_owner == launcher or actual_owner in launcher.children(recursive=True)
             actual_marker = actual_owner.environ().get(PROCESS_IDENTITY_ENV)

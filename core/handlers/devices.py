@@ -112,6 +112,49 @@ def invocation():
     return device_schedule.invocation(open_source=open_paired_source)
 
 
+def require_ready_storage(ctx, command):
+    """Report known storage unavailability only after proving this caller may learn it.
+
+    This is not an operation grant. If a floor or scope is uncertain, let the
+    original command return its own refusal (including its own envelope).
+    """
+    from core.handlers import device_health_service as health, device_schedule as schedule
+    from vibe.binding_admission import reset_in_progress
+    from vibe.device_storage_state import DeviceStorageState, recheck_state
+    from vibe.internal_client import health_identity_sync
+
+    if command not in {'health', 'alarm', 'reminder', 'request'} or reset_in_progress():
+        return
+    sample = health_identity_sync()  # IPC must precede both locks.
+    if not isinstance(sample, dict) or sample.get('device_storage') not in ('ready', 'waiting', 'unusable'):
+        return
+    state = DeviceStorageState.from_health(sample)
+    try:
+        if command != 'health':
+            schedule._caller(ctx)
+        # A request's actual operation is private. Disclose nothing here to a
+        # caller eligible for just one of its two possible policies.
+        admission = health.admitted(ctx) if command in {'health', 'request'} else nullcontext()
+        with config_file_lock(), admission, _preflight_read() as reg:
+            if reset_in_progress():
+                return
+            if command != 'health':
+                schedule._session(reg, ctx.session_id, ctx.authority, edit=True)
+            if command in {'health', 'request'}:
+                health._session(reg, ctx)
+            instance, binding, _ = _scope(V2Config.load())
+            if registry.device_registry.binding_retired(reg, binding) or (
+                    ctx.authority.is_remote and ctx.authority.instance_id != instance):
+                return
+            state = recheck_state(state, reg)
+    except MobileError:
+        return  # Preserve the command's own authority, session and scope failures.
+    if state.state == 'unusable':
+        raise MobileError('device_storage_unusable', 503)
+    if state.state == 'waiting':
+        raise MobileError('device_storage_waiting', 503, details={'reason': 'quiet'} if state.quiet else None)
+
+
 def create_request(ctx, operation, args, *, device=None, wait=0):
     _enabled()
     from core.handlers import device_schedule
@@ -195,14 +238,16 @@ def issue_link(viewer, instance, data, *, open_source=None):
     if (instance, binding) != expected[:2]:
         raise MobileError('instance_not_eligible', 403)
     from storage.device_legacy_health import prepared_health_index
+    from storage.device_health_source import health_serving_pending
     from storage.device_legacy_provider import serving_errors
     with serving_errors():
         with _preflight_read() as db:
             registry.issuer(db, binding, subject, sid, int(time.time()))
             selected = open_source(db) if open_source is not None else None
+            may_index = selected is not None and not health_serving_pending(db)
         # Hash/borrow evidence before the writer. Only index on a live owner
         # observation and an admitted code issuance in the same transaction.
-        indexing = prepared_health_index(selected) if open_source is not None else nullcontext()
+        indexing = prepared_health_index(selected) if may_index else nullcontext()
         with indexing as index, _live_transaction() as (db, owner, now, _):
             if expected != (owner.instance, owner.binding, owner.pairing_epoch):
                 raise MobileError('instance_not_eligible', 403)
@@ -210,10 +255,9 @@ def issue_link(viewer, instance, data, *, open_source=None):
                 raise MobileError('private_storage_unavailable', 503)
             issued = registry.issue(db, owner, subject, sid, now, challenge=data['challenge'], rotate='mode' in data)
             if index is not None and subject == owner.subject:
-                from storage.device_health_source import transfer_pending
-                # The installation code is not Health consent. Never index or
-                # adopt the previous owner's enrollment while its erase is owed.
-                if not transfer_pending(db):
+                # The installation code is not Health consent. Recheck any
+                # retirement owed since preflight without refusing code issuance.
+                if not health_serving_pending(db):
                     index(db, owner)
             return issued
 

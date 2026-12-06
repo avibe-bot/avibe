@@ -34,7 +34,7 @@ const REFRESH_MS = 30_000;
 const FOLLOW_STEPS_MS = [2_000, 4_000, 8_000, 15_000];
 /** How long one thing is followed. After that the ordinary refresh is what reads. */
 const FOLLOW_FOR_MS = 120_000;
-const EMPTY: DevicesSnapshot = { devices: [], unlinkedHealth: [], signedOut: [], bulk: null };
+const EMPTY: DevicesSnapshot = { devices: [], unlinkedHealth: [], signedOut: [], bulk: null, deviceClearAction: null };
 
 const hostOf = (status: RemoteAccessStatus | null): string | null => {
   if (!status?.public_url) return null;
@@ -97,7 +97,7 @@ export function DevicesPage() {
   const [add, setAdd] = useState<AddKind | undefined>();
   const [busy, setBusy] = useState(false);
   const [switching, setSwitching] = useState(false);
-  const [problem, setProblem] = useState<'functionNeedsDevice' | 'failed' | 'gone' | 'lost' | 'offFromAfar' | 'closedFromAfar' | 'restrictedFromAfar' | undefined>();
+  const [problem, setProblem] = useState<'functionNeedsDevice' | 'failed' | 'storageClearFailed' | 'gone' | 'lost' | 'offFromAfar' | 'closedFromAfar' | 'restrictedFromAfar' | undefined>();
   // The callback's own refusal arrives as one allowlisted word in the address, read once here.
   const [returned] = useState(() => returnRefusal(location.search));
   // A bind-again started from the connection page comes back here (the claim's return is one
@@ -117,17 +117,25 @@ export function DevicesPage() {
 
   const go = useCallback((to: string, replace = false) => navigate(to, { state: location.state, replace }), [location.state, navigate]);
 
+  const language = i18n.resolvedLanguage || i18n.language;
+
   /** Reads the page again. Says whether remote access's state could be read, and what it was. */
   const load = useCallback(async (): Promise<{ readable: boolean; status: RemoteAccessStatus | null }> => {
     const mine = ++readCount.current;
     const current = () => alive.current && mine === readCount.current;
-    const [devices, remote] = await Promise.allSettled([api.devices(), reads ? api.status() : Promise.resolve(null)]);
+    const [devices, remote] = await Promise.allSettled([api.devices(language), reads ? api.status() : Promise.resolve(null)]);
     const read = remote.status === 'fulfilled' && remote.value && typeof remote.value.paired === 'boolean' ? remote.value : null;
     const result = { readable: read !== null, status: read };
     if (!current()) return result;
     if (devices.status === 'fulfilled') {
       setSnapshot(devices.value);
       setListRead('known');
+      // Drop any open Clear confirmation whose action the instance no longer offers.
+      setConfirm((current) => {
+        if (current === 'storage-clear' && devices.value.deviceClearAction !== 'storage') return undefined;
+        if (current === 'health-clear' && devices.value.deviceClearAction !== 'health') return undefined;
+        return current;
+      });
     } else {
       // A list that could not be read is not an empty list; one read before stays as it was.
       setListRead((current) => (current === 'known' ? current : 'unknown'));
@@ -161,7 +169,7 @@ export function DevicesPage() {
       setUnrecognizedChange(address.value?.unrecognizedChange ? { hostname: address.value.unrecognizedChange.hostname } : undefined);
     }
     return result;
-  }, [owner, reads, t]);
+  }, [language, owner, reads, t]);
 
   const onEnd = useCallback((end: ClaimEnd) => {
     if (end.state === 'bound' || end.code === 'already_bound') {
@@ -444,6 +452,10 @@ export function DevicesPage() {
       return void act(async () => { await api.revokeHealth(opened.id); });
     }
     if (confirm === 'health-clear') {
+      if (snapshot.deviceClearAction !== 'health') {
+        setConfirm(undefined);
+        return undefined;
+      }
       return void act(async () => {
         await api.clearHealth();
         setSnapshot((current) => ({
@@ -457,6 +469,44 @@ export function DevicesPage() {
         }));
         showToast(t('devices.health.clearedToast'), 'success');
       });
+    }
+    if (confirm === 'storage-clear') {
+      if (snapshot.deviceClearAction !== 'storage') {
+        setConfirm(undefined);
+        return undefined;
+      }
+      return void (async () => {
+        setBusy(true);
+        setProblem(undefined);
+        try {
+          await api.clearStorage();
+          // After a successful whole-device Clear the backend transitions to `waiting` with
+          // `device_clear_action: null` until the next start; drop both the Clear action and the
+          // stale `unusable` storage notice immediately so no "Clear it" prompt lingers while
+          // `load()` fetches the real server state (or if that read fails).
+          setSnapshot((current) => ({
+            ...current,
+            healthHistory: false,
+            unlinkedHealth: [],
+            deviceStorage: undefined,
+            deviceClearAction: null,
+            devices: current.devices.map((each) => ({
+              ...each,
+              functions: each.functions.filter((fn) => fn.kind !== 'health'),
+            })),
+          }));
+          showToast(t('devices.storage.clearedToast'), 'success');
+        } catch (error) {
+          if (error instanceof LostAnswer) setProblem('lost');
+          else setProblem('storageClearFailed');
+        } finally {
+          if (alive.current) {
+            setBusy(false);
+            setConfirm(undefined);
+          }
+          await load();
+        }
+      })();
     }
     if (confirm === 'remove-others' || confirm === 'remove-all-remote') {
       return void act(async () => {
@@ -530,6 +580,8 @@ export function DevicesPage() {
       proxyAccess={snapshot.proxyAccess}
       deviceChannelWait={snapshot.deviceChannelWait}
       deviceChannelRestart={snapshot.deviceChannelRestart}
+      deviceStorage={snapshot.deviceStorage}
+      deviceClearAction={snapshot.deviceClearAction}
       rebindOffered={rebindOffered}
       problem={problem}
       detail={detail}
@@ -573,13 +625,14 @@ export function DevicesPage() {
       onSignOutOthers={() => setConfirm(snapshot.bulk === 'all_remote' ? 'remove-all-remote' : 'remove-others')}
       onDisconnectHealth={(id) => setConfirm({ unlinkedHealth: id })}
       onClearHealth={() => setConfirm('health-clear')}
+      onClearStorage={() => setConfirm('storage-clear')}
       onConfirm={confirmed}
       onCancelConfirm={() => setConfirm(undefined)}
       onDismissNotice={() => { setProblem(undefined); }}
       onShowActivity={() => go(DEVICES_ACTIVITY_PATH)}
       moreActivity={nextCursor ? (loadingOlder ? 'loading' : 'available') : undefined}
       onMoreActivity={() => { void loadOlder(); }}
-      onAddDevice={() => setAdd('iphone')}
+      onAddDevice={() => setAdd(snapshot.deviceStorage?.state === 'waiting' || snapshot.deviceStorage?.state === 'unusable' ? 'computer' : 'iphone')}
       onAddKindChange={setAdd}
       onCloseAdd={() => setAdd(undefined)}
       onOpenDownloads={() => openLinkInNewContext(AVIBE_DOWNLOAD_URL, 'noopener,noreferrer')}

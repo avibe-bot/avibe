@@ -681,6 +681,8 @@ _MEMBER_HTTP_RULES = tuple(
 _EDITOR_HTTP_RULES = tuple(
     (method, re.compile(pattern))
     for method, pattern in (
+        # Whole-device erasure includes schedule operations. Health-only clear stays Viewer.
+        ("POST", r"^/api/devices/storage/clear$"),
         ("GET", r"^/api/agents$"),
         ("GET", r"^/api/agents/[^/]+$"),
         # MCP Hub reads match Skills; its management routes stay Owner-only.

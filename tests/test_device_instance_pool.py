@@ -14,6 +14,7 @@ from storage import project_access_service as acl, projects_service, resource_ac
 from storage.db import get_cached_sqlite_engine
 from storage.models import agent_runs, agent_sessions, remote_access_authorizations as authorizations
 from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
+from tests.fixtures.device_serving_origin import serving_paired_origin
 from tests.device_channel_fixture import accept_instance_account
 from tests.test_device_link_read_proof import channel as channel, enroll, validated
 from tests.test_projects_service import _restrict_project_to
@@ -76,63 +77,64 @@ def test_disclosure_and_callback_use_target_and_initiator_not_witness(channel, t
     monkeypatch.setattr(inbox_events, 'is_controller_process', lambda: True)
     from core import computer_use
     monkeypatch.setattr(computer_use, 'desktop_computer_use_shell_is_live', lambda: False)
-    witness, _ = enroll(installation(channel, 'A', 'witness'))
-    target, epoch = enroll(installation(channel, 'B', 'target'))
-    devices.report_manifest(witness, MANIFEST)
-    devices.report_manifest(target, MANIFEST)
-    installation(channel, owner[1], 'never-linked', 'owner')
-    newest_witness('witness')
-    assert proof.prepare_schedule_proof() and validated(cfg).witness_subject == 'A'
-    caller = replace(devices.invocation(), session_id='origin', authority=AuthorizationContext(instance_role='editor', instance_id=instance,
-        subject='C', email='C@example.invalid', instance_kind='personal', instance_access_source='email', is_remote=True))
-    engine = get_cached_sqlite_engine()
-    with engine.begin() as db:
-        project = projects_service.create_project(db, str(tmp_path))['id']
-        stamp = '2026-01-01T00:00:00Z'
-        db.execute(agent_sessions.insert().values(id='origin', agent_backend='fixture', agent_variant='default',
-            session_anchor='origin', native_session_id='origin', status='active', metadata_json='{}',
-            scope_id=acl.project_scope_id(project), created_at=stamp, updated_at=stamp))
-        endpoint = 'https://avibe.bot/api/push/apns/' + 'b' * 43
-        sub = web_push_service.upsert_subscription(db, user_key='remote:B', device_id='target-push',
-            payload={'endpoint': endpoint, 'keys': {'p256dh': 'fixture', 'auth': 'fixture'}})
-        pushes.attest(db, sub, 'signed-target', owner[0], 'B', 'target', 'B@example.invalid', 'viewer')
-    phones = {d['id']: d for d in devices.list_devices(caller)['devices'] if d['kind'] != 'host'}
-    assert set(phones) == {'witness', 'target'} and phones['target']['reach'] == 'push'
-    with pytest.raises(MobileError, match='device_required') as choice:
-        devices.create_request(caller, 'alarm.create', args('Ambiguous'))
-    assert {d['id'] for d in choice.value.details['candidates']} == set(phones)
-
-    handoffs, deliveries = [], []
-    accept_instance_account(instance, 'B', 'viewer')
-    def transport(*, subscription, payload, admit_payload):
-        assert subscription['endpoint'] == endpoint and payload is None
-        handoffs.append(True)
+    with serving_paired_origin(monkeypatch, cfg):
+        witness, _ = enroll(installation(channel, 'A', 'witness'))
+        target, epoch = enroll(installation(channel, 'B', 'target'))
+        devices.report_manifest(witness, MANIFEST)
+        devices.report_manifest(target, MANIFEST)
+        installation(channel, owner[1], 'never-linked', 'owner')
+        newest_witness('witness')
+        assert proof.prepare_schedule_proof() and validated(cfg).witness_subject == 'A'
+        caller = replace(devices.invocation(), session_id='origin', authority=AuthorizationContext(instance_role='editor', instance_id=instance,
+            subject='C', email='C@example.invalid', instance_kind='personal', instance_access_source='email', is_remote=True))
+        engine = get_cached_sqlite_engine()
         with engine.begin() as db:
-            _restrict_project_to(db, project, caller.authority.email)  # C still edits, B can no longer read.
-        deliveries.append(admit_payload())
-    monkeypatch.setattr(web_push, 'send_web_push', transport)
-    req = devices.create_request(caller, 'alarm.create', args('Only the target may see this'), device='target')['request']
-    assert handoffs == [True] and not deliveries and not req['notified']
-    assert schedule.claim_once(target, POLL, open_source=devices.invocation().open_source) == {'requests': []}
-    assert devices.show_request(caller, req['id'])['request']['state'] == 'waiting_for_device'
+            project = projects_service.create_project(db, str(tmp_path))['id']
+            stamp = '2026-01-01T00:00:00Z'
+            db.execute(agent_sessions.insert().values(id='origin', agent_backend='fixture', agent_variant='default',
+                session_anchor='origin', native_session_id='origin', status='active', metadata_json='{}',
+                scope_id=acl.project_scope_id(project), created_at=stamp, updated_at=stamp))
+            endpoint = 'https://avibe.bot/api/push/apns/' + 'b' * 43
+            sub = web_push_service.upsert_subscription(db, user_key='remote:B', device_id='target-push',
+                payload={'endpoint': endpoint, 'keys': {'p256dh': 'fixture', 'auth': 'fixture'}})
+            pushes.attest(db, sub, 'signed-target', owner[0], 'B', 'target', 'B@example.invalid', 'viewer')
+        phones = {d['id']: d for d in devices.list_devices(caller)['devices'] if d['kind'] != 'host'}
+        assert set(phones) == {'witness', 'target'} and phones['target']['reach'] == 'push'
+        with pytest.raises(MobileError, match='device_required') as choice:
+            devices.create_request(caller, 'alarm.create', args('Ambiguous'))
+        assert {d['id'] for d in choice.value.details['candidates']} == set(phones)
 
-    # End only the witness. B is still the same phone, but a new proof is required.
-    with engine.begin() as db:
-        registry.end_signed_scope(db, owner[0], 'A', owner=False, caller='signed-witness', device_id='witness',
-                                  keeper_device=None, now=int(time.time()))
-        assert registry.known_device(db, target, int(time.time()))['epoch'] == epoch
-    assert validated(cfg) is None and proof.prepare_schedule_proof() and validated(cfg).witness_subject == 'B'
-    with engine.begin() as db:
-        assert acl.apply_project_access_intent(db, {'project_id': project, 'revision': 2, 'mode': 'inherit',
-                                                    'bindings': []}).outcome == 'applied'
-    assert schedule.claim_once(target, POLL, open_source=devices.invocation().open_source)['requests'][0]['args']['title'] == 'Only the target may see this'
-    other = replace(caller, session_id=None)
-    devices.cancel_request(other, req['id'])
-    recovery.recover_paired(scheduled_tasks.TaskExecutionStore())
-    with engine.connect() as db:
-        run = db.execute(agent_runs.select().where(agent_runs.c.source_actor == 'device:' + req['id'])).mappings().one()
-        saved = json.loads(run['metadata_json'])[access.RESOURCE_USER_CONTEXT_METADATA_KEY]
-        assert (saved['sub'], saved['vibe_instance_role']) == ('C', 'editor')
+        handoffs, deliveries = [], []
+        accept_instance_account(instance, 'B', 'viewer')
+        def transport(*, subscription, payload, admit_payload):
+            assert subscription['endpoint'] == endpoint and payload is None
+            handoffs.append(True)
+            with engine.begin() as db:
+                _restrict_project_to(db, project, caller.authority.email)  # C still edits, B can no longer read.
+            deliveries.append(admit_payload())
+        monkeypatch.setattr(web_push, 'send_web_push', transport)
+        req = devices.create_request(caller, 'alarm.create', args('Only the target may see this'), device='target')['request']
+        assert handoffs == [True] and not deliveries and not req['notified']
+        assert schedule.claim_once(target, POLL, open_source=devices.invocation().open_source) == {'requests': []}
+        assert devices.show_request(caller, req['id'])['request']['state'] == 'waiting_for_device'
+
+        # End only the witness. B is still the same phone, but a new proof is required.
+        with engine.begin() as db:
+            registry.end_signed_scope(db, owner[0], 'A', owner=False, caller='signed-witness', device_id='witness',
+                                      keeper_device=None, now=int(time.time()))
+            assert registry.known_device(db, target, int(time.time()))['epoch'] == epoch
+        assert validated(cfg) is None and proof.prepare_schedule_proof() and validated(cfg).witness_subject == 'B'
+        with engine.begin() as db:
+            assert acl.apply_project_access_intent(db, {'project_id': project, 'revision': 2, 'mode': 'inherit',
+                                                        'bindings': []}).outcome == 'applied'
+        assert schedule.claim_once(target, POLL, open_source=devices.invocation().open_source)['requests'][0]['args']['title'] == 'Only the target may see this'
+        other = replace(caller, session_id=None)
+        devices.cancel_request(other, req['id'])
+        recovery.recover_paired(scheduled_tasks.TaskExecutionStore())
+        with engine.connect() as db:
+            run = db.execute(agent_runs.select().where(agent_runs.c.source_actor == 'device:' + req['id'])).mappings().one()
+            saved = json.loads(run['metadata_json'])[access.RESOURCE_USER_CONTEXT_METADATA_KEY]
+            assert (saved['sub'], saved['vibe_instance_role']) == ('C', 'editor')
 
 
 @pytest.mark.parametrize('bad', ['missing', 'revoked', 'wrong_scope', 'malformed_claims', 'wrong_claim_instance',

@@ -3,7 +3,7 @@
 // desktop-managed host), and a standalone Runtime's package check all map onto
 // this one model, so the same computer reads the same on every surface.
 import type { DesktopUpdateState } from '../../lib/desktopShell';
-import type { UpdateHold, UpdateSnapshot as VersionInfo, UpgradeOutcome } from './types';
+import type { UpdateSnapshot as VersionInfo, UpgradeOutcome } from './types';
 import { activeSelfUpdateBlock, isPrereleaseVersion, normalizeVersion, releasePrecedes, remoteRequestSettled } from './versions';
 
 export { remoteRequestSettled };
@@ -19,6 +19,7 @@ export type UpdatePanelStatus =
   | { kind: 'checking' }
   | { kind: 'current'; awaitingStable?: boolean }
   | { kind: 'available'; version: string }
+  | { kind: 'auto-update-paused'; version: string }
   | { kind: 'not-checked' }
   /** A desktop-managed host whose desktop app has published no result: the only time the neutral line is true. */
   | { kind: 'unknown' }
@@ -32,7 +33,6 @@ export type UpdatePanelStatus =
   | { kind: 'installing' }
   | { kind: 'restarting' }
   | { kind: 'restart-blocked' }
-  | { kind: 'cutover-hold'; reason: string; pid?: number; label?: string }
   | { kind: 'self-update-blocked'; code: string; message: string }
   | { kind: 'verifying' }
   | { kind: 'updated'; version: string | null; restarting?: boolean }
@@ -55,24 +55,6 @@ export type UpdatePanelModel = {
   status: UpdatePanelStatus | null;
 };
 
-
-const RECORD_CONFLICT_REASONS = new Set(['record_conflict', 'partial_cut_record_conflict']);
-
-function cutoverHoldStatus(hold?: UpdateHold | null): UpdatePanelStatus | null {
-  if (!hold || typeof hold.reason !== 'string' || !hold.reason.trim()) return null;
-  const reason = hold.reason.trim();
-  if (
-    !RECORD_CONFLICT_REASONS.has(reason)
-    && typeof hold.pid === 'number'
-    && Number.isInteger(hold.pid)
-    && hold.pid > 0
-    && typeof hold.label === 'string'
-    && hold.label.trim()
-  ) {
-    return { kind: 'cutover-hold', reason, pid: hold.pid, label: hold.label.trim() };
-  }
-  return { kind: 'cutover-hold', reason };
-}
 
 /** While running a pre-release with only an older stable on offer, that stable is "latest stable", not an update. */
 function awaitingStable(current: string | null, latest: string | null, hasUpdate: boolean): boolean {
@@ -101,25 +83,24 @@ export function modelFromDesktopState(state: DesktopUpdateState, {
   // An install a browser asked for carries its progress and outcome on the request.
   const remote = state.remoteRequest ?? null;
   const remoteFailed = remote?.phase === 'failed' && remote.errorCode !== 'check_failed';
-  const holdStatus = cutoverHoldStatus(state.updateHold);
   const status: UpdatePanelStatus = (() => {
     switch (state.phase) {
       case 'checking': return { kind: 'checking' };
-      case 'available': return holdStatus ?? (hidden || !latest ? { kind: 'current' } : { kind: 'available', version: latest });
+      case 'available': return hidden || !latest ? { kind: 'current' } : { kind: 'available', version: latest };
       case 'downloading':
         return { kind: 'downloading', progress: remote?.phase === 'downloading' ? remote.progress : null };
       case 'installing': return { kind: 'installing' };
       case 'installed': return { kind: 'updated', version: latest, restarting: true };
       case 'disabled': return { kind: 'disabled' };
       case 'error':
-        return holdStatus ?? (installFailed || remoteFailed
+        return installFailed || remoteFailed
           ? { kind: 'update-failed', reason: remote?.errorCode === 'requires_host' ? 'requires-host' : 'install' }
-          : { kind: 'check-failed' });
-      case 'current': return holdStatus ?? { kind: 'current' };
-      case 'idle': return holdStatus ?? { kind: 'not-checked' };
+          : { kind: 'check-failed' };
+      case 'current': return { kind: 'current' };
+      case 'idle': return { kind: 'not-checked' };
     }
   })();
-  const offered = ['available', 'cutover-hold', 'downloading', 'installing', 'installed'].includes(status.kind) ? latest : null;
+  const offered = ['available', 'downloading', 'installing', 'installed'].includes(status.kind) ? latest : null;
   return {
     subject,
     current: normalizeVersion(current),
@@ -226,12 +207,10 @@ export function modelFromDesktopRelay(
         : { kind: 'installing' }
     : null;
   // The newer of an install request and a check or setting request speaks first.
-  const holdStatus = cutoverHoldStatus(info.update_hold);
   const controlFirst = Boolean(controlStatus && control
     && (!request || Date.parse(control.updated_at) >= Date.parse(request.updated_at)));
   const status: UpdatePanelStatus = installStatus
     ?? (controlFirst ? controlStatus : null)
-    ?? holdStatus
     ?? (superseded && !view.requesting && !view.error ? null : remoteStatus(info, view))
     ?? controlStatus
     ?? (hasUpdate && latest ? { kind: 'available', version: latest }
@@ -302,11 +281,15 @@ export function modelFromRuntime(info: VersionInfo, {
   const blockStatus: UpdatePanelStatus | null = activeBlock && info.has_update && latest
     ? { kind: 'self-update-blocked', code: activeBlock.code, message: activeBlock.message }
     : null;
-  const holdStatus = cutoverHoldStatus(
-    info.update_hold
-      ?? (outcome?.state === 'update_held_by_cutover'
-        ? { reason: outcome.reason ?? 'waiting_for_admission', pid: outcome.pid, label: outcome.label }
-        : null),
+  const autoUpdateStatus = info.auto_update_status;
+  const autoUpdateEnabled = autoUpdate ?? info.auto_update;
+  const autoUpdatePaused = Boolean(
+    autoUpdateEnabled === true
+    && info.has_update
+    && latest
+    && autoUpdateStatus?.state === 'paused'
+    && (!autoUpdateStatus.target_version?.trim()
+      || normalizeVersion(autoUpdateStatus.target_version) === latest),
   );
   const status: UpdatePanelStatus = restarting
     ? outcome?.state === 'installed_restart_blocked'
@@ -316,14 +299,14 @@ export function modelFromRuntime(info: VersionInfo, {
       : reported?.phase === 'restarting' ? { kind: 'updated', version: reportedTarget, restarting: true }
       : reported ? { kind: 'installing' }
       : blockStatus && !checking ? blockStatus
-      : holdStatus
-      ?? (outcome?.state === 'installed_restart_blocked' ? { kind: 'restart-blocked' }
+      : outcome?.state === 'installed_restart_blocked' ? { kind: 'restart-blocked' }
       : outcome?.state === 'install_failed' || (activeResult && !activeResult.ok) ? { kind: 'update-failed', reason: 'install', retry: true }
         : activeResult?.ok ? { kind: 'updated', version: activeResult.target ? normalizeVersion(activeResult.target) : null }
           : checking ? { kind: 'checking' }
-            : info.has_update && latest ? { kind: 'available', version: latest }
-              : info.error ? { kind: 'check-failed' }
-                : { kind: 'current', awaitingStable: stable });
+            : autoUpdatePaused && latest ? { kind: 'auto-update-paused', version: latest }
+              : info.has_update && latest ? { kind: 'available', version: latest }
+                : info.error ? { kind: 'check-failed' }
+                  : { kind: 'current', awaitingStable: stable };
   return {
     subject: 'runtime',
     current: info.current,

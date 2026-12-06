@@ -1,4 +1,5 @@
 import type React from 'react';
+import i18next from 'i18next';
 import { Bot, Sparkles, Terminal } from 'lucide-react';
 import { BACKEND_CATALOG } from './agentBackendCatalog.generated';
 import { BACKEND_BRAND_MARKS } from '@/components/visual/backendBrandMarks';
@@ -168,13 +169,78 @@ export function defaultCliForBackend(id: string): string {
   return getBackendUiMeta(id).defaultCli || id;
 }
 
+const CONFIGURED_ASSISTANT_ID_RE = /^assistant-[0-9a-f]{16}$/;
+
+/** True for an opaque generated configured-assistant identifier (``assistant-<16hex>``).
+ *  These identifiers are stable storage/routing keys and must not surface as user-facing titles. */
+export function isConfiguredAssistantId(value: string | null | undefined): boolean {
+  return typeof value === 'string' && CONFIGURED_ASSISTANT_ID_RE.test(value.trim());
+}
+
+/** Localized generic fallback when a configured assistant has no display name
+ *  (uses the existing `common.removedAssistant` catalog entry). */
+export function defaultRemovedAssistantLabel(): string {
+  if (i18next.isInitialized) {
+    const translated = i18next.t('common.removedAssistant');
+    if (translated && translated !== 'common.removedAssistant') return translated;
+  }
+  return 'Removed assistant';
+}
+
+/** Human-facing display label for an Agent row, preferring the backend-provided
+ *  ``display_name`` (or ``backend_display_name`` when the Agent uses the backend's
+ *  own routing name) over opaque configured-assistant routing names, and falling back
+ *  to ``removedFallback`` (localized) when only a raw id remains. */
+export function agentDisplayLabel(
+  agent: {
+    name: string;
+    backend?: string | null;
+    display_name?: string | null;
+    backend_display_name?: string | null;
+  },
+  removedFallback?: string,
+): string {
+  const name = agent.name.trim();
+  const displayName = agent.display_name?.trim() || '';
+  const backendDisplayName = agent.backend_display_name?.trim() || '';
+  const backend = agent.backend?.trim() || '';
+  if (
+    backendDisplayName &&
+    !isConfiguredAssistantId(backendDisplayName) &&
+    backend &&
+    name === backend &&
+    (!displayName || displayName === name)
+  ) {
+    return backendDisplayName;
+  }
+  if (displayName && !isConfiguredAssistantId(displayName)) return displayName;
+  if (backendDisplayName && !isConfiguredAssistantId(backendDisplayName)) return backendDisplayName;
+  if (name && !isConfiguredAssistantId(name)) return name;
+  return removedFallback || defaultRemovedAssistantLabel();
+}
+
+/** Human-facing label for a backend id, preferring a display name and never formatting
+ *  an opaque ``assistant-<16hex>`` id into ``Assistant-<16hex>``. */
+export function backendDisplayLabel(
+  backend: string,
+  displayName?: string | null,
+  removedFallback?: string,
+): string {
+  const custom = displayName?.trim() || '';
+  if (custom && !isConfiguredAssistantId(custom)) return custom;
+  if (isConfiguredAssistantId(backend)) return removedFallback || defaultRemovedAssistantLabel();
+  return getBackendUiMeta(backend).label;
+}
+
 export function getBackendUiMeta(id: AgentBackendId): (typeof AGENT_BACKENDS)[number];
 export function getBackendUiMeta(id: string): BackendUiMeta;
 export function getBackendUiMeta(id: string): BackendUiMeta {
   return (
     AGENT_BACKEND_BY_ID[id] || {
       id,
-      label: id.replace(/_/g, ' ').replace(/\b\w/g, (char) => char.toUpperCase()),
+      label: isConfiguredAssistantId(id)
+        ? defaultRemovedAssistantLabel()
+        : id.replace(/_/g, ' ').replace(/\b\w/g, (char) => char.toUpperCase()),
       defaultCli: null,
       defaultEnabled: false,
       builtin: false,

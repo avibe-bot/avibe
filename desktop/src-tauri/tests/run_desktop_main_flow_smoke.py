@@ -1,4 +1,4 @@
-"""Run desktop_main_flow_smoke (DSMOKE-001..004) against the real Avibe Runtime.
+"""Run desktop_main_flow_smoke (DSMOKE-001..005) against the real Avibe Runtime.
 
 Works on both hosted macOS (WKWebView) and hosted Windows (WebView2):
 - Assembles an ephemeral test-only copy of `desktop/` (reusing `CARGO_TARGET_DIR`)
@@ -11,8 +11,8 @@ Works on both hosted macOS (WKWebView) and hosted Windows (WebView2):
   external model CLI via `dsmoke_fake_claude` (a native executable on both
   macOS and Windows).
 - Enforces zero non-loopback network egress via `loopback_guard_site`.
-- Verifies all 8 named cases (DSMOKE-001..004 + -neg controls), zero egress
-  violations, and exit code 0.
+- Verifies every named case (DSMOKE-001..004 + -neg controls, and on macOS the
+  in-app Vault's DSMOKE-005 pair), zero egress violations, and exit code 0.
 """
 
 from __future__ import annotations
@@ -43,6 +43,59 @@ REQUIRED_CASE_IDS: tuple[str, ...] = (
     "DSMOKE-004-neg",
     "DSMOKE-004",
 )
+# macOS only: the in-app Vault's sandbox frame under the shell's navigation
+# rule. No other shell advertises the in-app Vault.
+MACOS_CASE_IDS: tuple[str, ...] = (
+    "DSMOKE-005",
+    "DSMOKE-005-neg",
+)
+
+
+# The Workbench's own wording for each way loading the pinned sandbox can fail,
+# by catalog key (ui/src/i18n/en.json, `errors`).
+_UNREACHABLE_KEYS = ("sandbox_unreachable", "sandbox_offline")
+_UNPROMOTED_KEYS = ("sandbox_integrity_failed", "sandbox_build_mismatch")
+
+
+def load_vault_messages(repo_root: Path) -> dict[str, str]:
+    catalog = json.loads((repo_root / "ui/src/i18n/en.json").read_text(encoding="utf-8"))
+    return {key: catalog["errors"][key] for key in _UNREACHABLE_KEYS + _UNPROMOTED_KEYS}
+
+
+def vault_failure_cause(detail: dict, messages: dict[str, str]) -> str:
+    """One line saying which of three things a failed DSMOKE-005 is.
+
+    DSMOKE-005 reads the production sandbox origin, so an outage there or a pin
+    the origin does not serve yet must not read as the shell bug it guards.
+    The shell refusing the frame is decided first: it is the only cause the
+    case was written for, and the shell's own refusal list proves it.
+    """
+    refused = [item.get("url") for item in detail.get("sandbox_navigations_refused") or [] if isinstance(item, dict)]
+    if refused:
+        return f"frame refused by the shell: its navigation rule cancelled {refused[0]}"
+    panel = detail.get("panel_error") or ""
+    probe = detail.get("origin_probe") or {}
+    status = probe.get("status")
+    target = probe.get("url") or "https://sandbox.avibe.bot"
+    if probe.get("error") and probe.get("url"):
+        return f"origin unreachable: {target} did not answer ({probe['error']})"
+    if isinstance(status, int) and status >= 500:
+        return f"origin unreachable: {target} answered HTTP {status}"
+    if any(messages[key] in panel for key in _UNREACHABLE_KEYS):
+        return f"origin unreachable: the Workbench could not download the pinned release (probe: {probe})"
+    if isinstance(status, int) and status != 200:
+        return f"pin not yet promoted: {target} answered HTTP {status}, so the UI pin is ahead of what vault-sandbox serves"
+    if any(messages[key] in panel for key in _UNPROMOTED_KEYS):
+        return f"pin not yet promoted: the served release does not match the UI pin (missing file or hash mismatch; probe: {probe})"
+    return (
+        f"unclassified: the shell refused nothing and the origin answered {status}; panel: {panel or 'no error shown'}"
+    )
+
+
+def required_case_ids(*, is_macos: bool | None = None) -> tuple[str, ...]:
+    macos = (sys.platform == "darwin") if is_macos is None else is_macos
+    return REQUIRED_CASE_IDS + (MACOS_CASE_IDS if macos else ())
+
 
 _WINDOWS_SYSTEM_KEYS = (
     "PATH",
@@ -135,6 +188,8 @@ def verify_smoke_output(
     output: str,
     returncode: int,
     egress_violations: list[dict] | None = None,
+    required: tuple[str, ...] = REQUIRED_CASE_IDS,
+    vault_messages: dict[str, str] | None = None,
 ) -> tuple[bool, list[str], dict[str, dict]]:
     results: dict[str, dict] = {}
     summary_all_ok: bool | None = None
@@ -149,7 +204,7 @@ def verify_smoke_output(
         if not isinstance(payload, dict):
             continue
         case_id = payload.get("id")
-        if isinstance(case_id, str) and case_id in REQUIRED_CASE_IDS:
+        if isinstance(case_id, str) and case_id in required:
             results[case_id] = payload
         elif payload.get("event") == "summary" and isinstance(payload.get("all_ok"), bool):
             summary_all_ok = payload["all_ok"]
@@ -157,12 +212,15 @@ def verify_smoke_output(
     errors: list[str] = []
     if returncode != 0:
         errors.append(f"process exited with code {returncode}")
-    for case_id in REQUIRED_CASE_IDS:
+    for case_id in required:
         record = results.get(case_id)
         if record is None:
             errors.append(f"missing required case result: {case_id}")
         elif record.get("ok") is not True:
-            errors.append(f"case {case_id} failed: {record.get('detail')}")
+            detail = record.get("detail")
+            if case_id == "DSMOKE-005" and vault_messages is not None and isinstance(detail, dict):
+                errors.append(f"case DSMOKE-005 failed: {vault_failure_cause(detail, vault_messages)}")
+            errors.append(f"case {case_id} failed: {detail}")
     if summary_all_ok is not True:
         errors.append(f"missing or non-true summary event (all_ok={summary_all_ok!r})")
     if egress_violations:
@@ -671,7 +729,13 @@ def main() -> int:
         output = args.log.read_text(encoding="utf-8", errors="replace")
         print(output, end="")
         egress_violations = read_egress_violations(runtime.egress_log)
-        passed, errors, _ = verify_smoke_output(output, returncode, egress_violations)
+        passed, errors, _ = verify_smoke_output(
+            output,
+            returncode,
+            egress_violations,
+            required=required_case_ids(),
+            vault_messages=load_vault_messages(args.repo_root),
+        )
         if not passed:
             runtime_tail = runtime.dump_logs()
             if runtime_tail:

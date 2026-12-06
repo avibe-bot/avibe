@@ -16,7 +16,12 @@ from __future__ import annotations
 import inspect
 import itertools
 import json
+import os
+import shutil
 import sqlite3
+import subprocess
+import sys
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -489,6 +494,9 @@ def test_the_real_graph_has_no_undeclared_edit_and_no_spent_declaration():
     divergence nobody wrote down, and a spent declaration is a written permission that
     outlived the edit it was written for.
     """
+    if guard._git('rev-parse', '--is-shallow-repository').strip() == 'true':
+        pytest.skip('pinned tags in a shallow checkout cannot establish the published baseline; '
+                    'the required full-history migration-release-guard lane checks both assertions')
     assert guard.edited_released_bodies() == []
     assert guard.spent_body_edit_declarations() == []
 
@@ -775,6 +783,77 @@ def test_head_tables_is_what_a_fresh_install_has():
     assert guard.fresh_install_tables() == guard.HEAD_TABLES
 
 
+@pytest.mark.no_sqlite_template
+def test_unusable_0107_without_schedule_tables_upgrades_to_current_head(tmp_path, monkeypatch):
+    """Every successor must migrate ordinary data even if the cut could not seal schedules."""
+    from contextlib import closing
+    from config import paths
+    from vibe import runtime
+
+    home = tmp_path / 'instance'
+    monkeypatch.setenv('AVIBE_HOME', str(home))
+    db = paths.get_sqlite_state_path()
+    assert db.resolve() == (home / 'state/vibe.sqlite').resolve()
+    db.parent.mkdir(parents=True, exist_ok=True)
+    config = guard._alembic_config(db)
+    guard.command.upgrade(config, '20261201_0106')
+    assert background_tables_ready(db)  # Released names are required before the cut.
+    with closing(sqlite3.connect(db)) as reg, reg:
+        reg.execute('DROP TABLE system_schedule_attempts')
+        reg.execute('DROP TABLE system_schedule_operations')
+    assert not background_tables_ready(db)
+    runtime.acquire_service_instance_lock()
+    try:
+        with runtime.service_database_preparation():
+            guard.command.upgrade(config, guard.DEVICE_CUT_REVISION)
+    finally:
+        runtime.release_service_instance_lock()
+    assert guard.stamped_revision(db) == guard.DEVICE_CUT_REVISION
+    with closing(sqlite3.connect(db)) as reg:
+        assert reg.execute("SELECT value_json FROM state_meta WHERE key='device.storage.unusable.v1'").fetchone() == ('true',)
+        assert not reg.execute("SELECT 1 FROM sqlite_schema WHERE name IN "
+                               "('device_sealed_system_schedule_operations','device_sealed_system_schedule_attempts')").fetchone()
+    guard.prepare_fixture_head(db)
+    assert guard.stamped_revision(db) in guard.shipped_head_revisions(guard.working_tree_sources())
+    from storage import background
+
+    assert background_tables_ready(db), guard.describe_schema_gap(db)
+    monkeypatch.setattr(background, 'initialize_background_tables', lambda path: pytest.fail(f'unexpected initialization: {path}'))
+    when = '2026-12-05T09:00:00+00:00'
+    with closing(background.SQLiteBackgroundTaskStore(db)) as tasks:
+        assert tasks.upsert_scheduled_task_with_queued_run(
+            {'id': 'guard-task', 'created_at': when, 'schedule_type': 'once', 'run_at': when, 'message': 'ordinary task'},
+            expect=None, run_payload={'id': 'guard-run', 'task_id': 'guard-task', 'source_kind': 'scheduler',
+                                      'request_type': 'scheduled', 'created_at': when, 'status': 'queued'},
+        )
+        assert tasks.get_definition_record('scheduled', 'guard-task')['id'] == 'guard-task'
+        claimed = tasks.claim_pending_run('guard-run', started_at=when)
+        assert claimed['id'] == 'guard-run' and claimed['status'] == 'running'
+    with closing(sqlite3.connect(db)) as reg, reg:
+        assert reg.execute("SELECT value_json FROM state_meta WHERE key='device.storage.unusable.v1'").fetchone() == ('true',)
+        reg.execute('DROP TABLE run_definitions')
+    assert not background_tables_ready(db)  # An ordinary schema defect still fails closed.
+
+
+@pytest.mark.no_sqlite_template
+def test_background_store_initializes_missing_ordinary_schema(tmp_path, monkeypatch):
+    from contextlib import closing
+    from config import paths
+    from storage import background
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'instance'))
+    db = paths.get_sqlite_state_path()
+    db.parent.mkdir(parents=True, exist_ok=True)
+    # An ordinary forward migration (not an invented repair of a damaged epoch).
+    guard.command.upgrade(guard._alembic_config(db), '20260627_0025')
+    missing = guard.HEAD_TABLES - guard.table_names(db) - {'device_sealed_system_schedule_operations',
+                                                          'device_sealed_system_schedule_attempts'}
+    assert missing and not background_tables_ready(db)
+    with closing(background.SQLiteBackgroundTaskStore(db)):
+        assert missing <= guard.table_names(db)
+        assert background_tables_ready(db)
+
+
 def test_a_complete_set_of_tables_is_not_by_itself_a_complete_schema(tmp_path):
     """Readiness has to mean what production means by it, columns included.
 
@@ -848,14 +927,8 @@ def test_no_tag_the_publisher_can_build_falls_outside_the_guard():
     ids=["reaches-head-over-rows", "a-table-it-could-not-seed", "a-schema-that-came-out-short"],
 )
 def test_a_release_the_property_could_not_cover_is_reported_as_a_failure(monkeypatch, gap, short, expected):
-    """Coverage the run did not reach is a violation, not a note printed beside them.
-
-    A note blocks nothing, so a guard that downgrades its own gaps into notes goes on
-    reporting success over the part of its subject it never touched. That is the same
-    failure as passing over a release that fell outside the window, and it is worse for
-    being visible: the run says both "passed" and "did not look", and only one is read.
-    """
-    monkeypatch.setattr(guard, "released_graphs", lambda: ["v9.9.9"])
+    """An incomplete populated upgrade for a tag in the support window must fail the guard."""
+    monkeypatch.setattr(guard, "upgrade_window", lambda: (["v9.9.9"], []))
     monkeypatch.setattr(guard, "schema_gap_after_upgrade", lambda tag: (gap, short, {}))
 
     reasons = guard.unrepairable_releases()[0].get("v9.9.9", [])
@@ -865,8 +938,8 @@ def test_a_release_the_property_could_not_cover_is_reported_as_a_failure(monkeyp
 
 
 @requires_release_history
-def test_every_release_that_wrote_a_database_is_inside_the_upgrade_window():
-    """The upgrade property's window is an equation about releases, so it is checked as one.
+def test_every_release_that_wrote_a_database_is_in_the_graph_inventory():
+    """Inventory is independent of the narrower support window used for populated upgrades.
 
     ``released_tags`` reads "shipped no versions directory" as "left no migrated database
     in the field". That is true today because state and the graph arrived together --
@@ -1462,17 +1535,25 @@ def test_the_upgrade_property_runs_over_a_database_that_carries_rows(monkeypatch
 
 
 @requires_release_history
-def test_every_installable_tag_is_covered_exactly_once():
-    """Coverage is per shipped graph: nothing skipped, nothing rebuilt.
+def test_graph_inventory_covers_every_released_versions_tree():
+    """Historical metadata and plain-Alembic refusals do not use the support window."""
+    assert {guard.versions_tree(tag) for tag in guard.released_graphs()} == {
+        guard.versions_tree(tag) for tag in guard.released_tags()
+    }
 
-    The unit has to be the graph rather than the tag, because a graph is what put a
-    database in the field -- and because covering ~95 installable tags one database each
-    would cost minutes to prove what ~30 distinct directories already prove.
-    """
-    covered = guard.released_graphs()
 
-    assert {guard.versions_tree(tag) for tag in covered} == {guard.versions_tree(tag) for tag in guard.released_tags()}
-    assert len({guard.versions_tree(tag) for tag in covered}) == len(covered)
+@requires_release_history
+def test_latest_released_sources_match_independent_git_show():
+    tag = guard.latest_released_tag()
+    tree = f'{tag}:{guard.VERSIONS_PATH}'
+    names = subprocess.check_output(['git', 'ls-tree', '-z', '--name-only', tree], cwd=guard.REPO_ROOT)
+    expected = {
+        os.fsdecode(name): subprocess.check_output(['git', 'show', f'{tree}/{os.fsdecode(name)}'],
+                                                  cwd=guard.REPO_ROOT).decode('utf-8')
+        for name in names.split(b'\0') if name.endswith(b'.py')
+    }
+    assert expected
+    assert guard.released_sources(tag) == expected
 
 
 @requires_release_history
@@ -1486,15 +1567,9 @@ def test_no_released_revision_has_been_rechained():
 
 
 @requires_release_history
-def test_every_released_database_still_reaches_head(capsys):
-    """A database built by any released graph must reach the full schema under today's.
-
-    This is the property the v3.0.11 outage violated, and the one no other test in this
-    repository could see: every existing migration test builds its starting database by
-    replaying the current chain from empty, which produces the schema the current graph
-    intends rather than the schema a release actually left behind.
-    """
-    with capsys.disabled():  # Keep per-graph evidence in the successful CI job log.
+def test_supported_releases_reach_head_over_populated_databases(capsys):
+    """Each tag inside the support window must reach current head with its own populated database."""
+    with capsys.disabled():  # Publish the support window and per-tag evidence in the CI job log.
         failures, _ = guard.unrepairable_releases()
     assert failures == {}
 
@@ -1503,17 +1578,124 @@ def test_every_released_database_still_reaches_head(capsys):
 def test_post_cut_released_graph_refuses_plain_alembic(tmp_path):
     from storage.device_cutover_admission import CutoverNotReady
 
-    tag = RELEASE_HISTORY[-1]
-    versions = guard.extract_released_versions(tag, tmp_path / 'released')
-    # A shallow unit job can have only a pinned pre-cut tag. Still exercise
-    # admission there; the full-history job uses the post-cut released files.
-    if guard.DEVICE_CUT_REVISION not in guard.revision_graph(guard.released_sources(tag)):
-        versions = guard.REPO_ROOT / guard.VERSIONS_PATH
-    db = tmp_path / 'state/vibe.sqlite'
-    db.parent.mkdir()
-    with pytest.raises(CutoverNotReady, match='migration lock or service handoff'):
-        guard.command.upgrade(guard._alembic_config(db, versions), 'head')
-    assert guard.stamped_revision(db) == '20261201_0106'
+    def check_plain(versions, sources, db):
+        if guard._released_entry(sources) == 'service preparation':
+            error, reason = RuntimeError, 'Only the preparing service can advance its registry epoch'
+        else:
+            error, reason = CutoverNotReady, 'migration lock or service handoff'
+        with pytest.raises(error, match=reason):
+            guard.command.upgrade(guard._alembic_config(db, versions), 'head')
+        assert guard.stamped_revision(db) == '20261201_0106'
+
+    # Exercise each distinct shipped cut rather than replacing rc1's refusal
+    # when a newer tag appears. A shallow job still checks the checkout's cut.
+    checked = False
+    for tag in guard.released_graphs():
+        sources = guard.released_sources(tag)
+        if guard.DEVICE_CUT_REVISION not in guard.revision_graph(sources):
+            continue
+        versions = guard.extract_released_versions(tag, tmp_path / tag)
+        check_plain(versions, sources, tmp_path / tag / 'state.sqlite')
+        checked = True
+    if not checked:
+        check_plain(guard.REPO_ROOT / guard.VERSIONS_PATH, guard.working_tree_sources(), tmp_path / 'state.sqlite')
+
+
+def _scratch_git(repo, *args):
+    return subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid', *args],
+                          cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def test_upgrade_window_rolls_forward_without_coalescing_same_commit_tags(tmp_path, monkeypatch, capsys):
+    _scratch_git(tmp_path, 'init')
+    versions = tmp_path / guard.VERSIONS_PATH
+    versions.mkdir(parents=True)
+    cut = next((guard.REPO_ROOT / guard.VERSIONS_PATH).glob('*_0107_*.py'))
+    shutil.copyfile(cut, versions / cut.name)
+    handoff = tmp_path / 'vibe/device_cutover_handoff.py'
+    handoff.parent.mkdir()
+    first, second, stable = ('gh-v9.0.0rc1', 'gh-v9.0.0rc10', 'v9.0.0')
+    for tag in (first, second):
+        handoff.write_text(f'# writer for {tag}\n')
+        _scratch_git(tmp_path, 'add', '.')
+        _scratch_git(tmp_path, 'commit', '-m', tag)
+        _scratch_git(tmp_path, 'tag', tag)
+    _scratch_git(tmp_path, 'tag', 'gh-v9.0.0rc2')  # same commit as rc10
+    monkeypatch.setattr(guard, 'REPO_ROOT', tmp_path)
+    assert guard.versions_tree(first) == guard.versions_tree(second)
+    visited = []
+
+    def visit(tag):
+        visited.append(tag)
+        return None, {}, {}
+
+    monkeypatch.setattr(guard, 'schema_gap_after_upgrade', visit)
+    assert guard.unrepairable_releases(workers=1) == ({}, {})
+    assert visited == [first, 'gh-v9.0.0rc2', second]
+    assert capsys.readouterr().out.splitlines() == [
+        f'Populated upgrade sweep (3 tags): {first}, gh-v9.0.0rc2, {second}',
+        'Not run (0 historical RC tags outside the support window; 0 RC-only graphs not proved): (none)',
+    ]
+    # The prior three RCs share one tree. A fourth RC already has the stable tree.
+    (versions / 'fixture.py').write_text('# a distinct graph directory\n')
+    _scratch_git(tmp_path, 'add', '.')
+    _scratch_git(tmp_path, 'commit', '-m', 'next graph')
+    _scratch_git(tmp_path, 'tag', 'gh-v9.0.0rc11')
+    for tag in (stable, 'v9.0.1', 'gh-v10.0.0rc1'):
+        _scratch_git(tmp_path, 'tag', tag)  # all at the very same SHA
+    visited.clear()
+    assert guard.unrepairable_releases(workers=1) == ({}, {})
+    assert visited == [stable, 'v9.0.1', 'gh-v10.0.0rc1']
+    assert capsys.readouterr().out.splitlines() == [
+        f'Populated upgrade sweep (3 tags): {stable}, v9.0.1, gh-v10.0.0rc1',
+        'Not run (4 historical RC tags outside the support window; 1 RC-only graphs not proved): '
+        f'{first}, gh-v9.0.0rc2, {second}, gh-v9.0.0rc11',
+    ]
+
+
+def test_documented_pretag_command_refuses_unselected_candidate(tmp_path):
+    # A published tag appears on a test-owned origin only AFTER the checkout.
+    # Use the real guard. A passing canary stands in for the nested pytest so
+    # running the wrong tag would actually return green, not recurse.
+    origin, checkout = tmp_path / 'origin', tmp_path / 'checkout'
+    guard._released_tree('HEAD', origin, service=True)
+    # Only tracked sources belong in the fixture; never copy a developer's
+    # untracked scripts or caches into a Git repository.
+    archive = subprocess.run(['git', 'archive', 'HEAD', 'scripts'], cwd=guard.REPO_ROOT,
+                             check=True, capture_output=True).stdout
+    subprocess.run(['tar', '-x', '-C', str(origin)], input=archive, check=True)
+    (origin / 'tests').mkdir()
+    (origin / 'tests/test_migration_release_guard.py').write_text('def test_canary(): pass\n')
+    _scratch_git(origin, 'init')
+    _scratch_git(origin, 'add', '.')
+    _scratch_git(origin, 'commit', '-m', 'fixture')
+    _scratch_git(origin, 'tag', 'v8.0.0')
+    _scratch_git(tmp_path, 'clone', '--quiet', str(origin), str(checkout))
+    _scratch_git(origin, 'tag', 'v9.0.0')
+    command = textwrap.dedent(guard.__doc__.split('dependencies installed:\n\n', 1)[1].split('\n\n', 1)[0])
+    for tag in ('gh-v8.1.0rc1', 'not-a-release'):
+        proc = subprocess.run(['sh', '-ec', command], cwd=checkout, text=True, capture_output=True,
+                              env={**os.environ, 'CANDIDATE_TAG': tag, 'TMPDIR': str(tmp_path),
+                                   'PATH': str(Path(sys.executable).parent) + os.pathsep + os.environ['PATH']})
+        assert proc.returncode != 0, proc.stdout
+        assert 'migration release guard passed (baseline v9.0.0)' in proc.stdout, proc.stderr
+        assert f'{tag} is not the selected latest release (v9.0.0)' in proc.stderr
+
+
+def test_unpublished_tag_in_a_scratch_clone_reaches_head(tmp_path, monkeypatch):
+    # Only the clone receives a tag. Exercise this commit's actual service even
+    # if its graph is byte-identical to a previously covered release.
+    repo = tmp_path / 'candidate'
+    subprocess.run(['git', 'clone', '--quiet', '--shared', '--no-checkout', str(guard.REPO_ROOT), str(repo)], check=True)
+    tag = 'gh-v999.0.0rc1'
+    subprocess.run(['git', 'tag', tag, 'HEAD'], cwd=repo, check=True)
+    subprocess.run(['git', 'checkout', 'HEAD', '--', guard.VERSIONS_PATH], cwd=repo, check=True)
+    monkeypatch.setattr(guard, 'REPO_ROOT', repo)
+    assert guard.latest_released_tag() == tag
+    assert tag in guard.upgrade_window()[0]
+    assert guard.main(['--skip-upgrade']) == 0
+    gap, short, _ = guard.schema_gap_after_upgrade(tag)
+    assert gap is None and not short
 
 
 @requires_release_history

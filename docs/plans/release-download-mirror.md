@@ -55,14 +55,17 @@ only the releases that `vibe/ripgrep_runtime_manifest.json` and
 - Release objects are immutable:
   `Cache-Control: public, max-age=31536000, immutable`. Published assets are
   upload-once (release workflows replace assets only on drafts), so a tag and
-  asset name never change bytes.
+  asset name never change bytes. New versioned objects use `Content-Disposition:
+  attachment`; their content type comes from the mirror's extension allowlist
+  (otherwise `application/octet-stream`), not the GitHub upload headers.
 - `https://dl.avibe.bot/<root>index/releases.json` is the repository's release
   index: `Cache-Control: public, max-age=60`.
 - `https://dl.avibe.bot/latest/Avibe_<target>.<ext>` is a stable download
   link for people, not clients: a copy of `Avibe_<version>_<target>.<ext>`
   (`.dmg` and `.exe` installers) from the highest-SemVer stable `vX.Y.Z`
-  release that ships installers, the release the desktop updater's stable
-  channel offers. Its bytes change when that release changes, so it carries
+  release that is visible in the index and ships all three supported installer
+  names. Extra installer-like names never get aliases. Its bytes change when
+  that release changes, so it carries
   `Cache-Control: public, max-age=60` and
   `Content-Disposition: attachment; filename="Avibe_<version>_<target>.<ext>"`.
   Only Avibe's root has `latest/`; clients keep using versioned URLs.
@@ -98,8 +101,9 @@ only the releases that `vibe/ripgrep_runtime_manifest.json` and
 ```
 
 - Releases are ordered newest `published_at` first; assets by name.
-- The index lists the releases the mirror holds. When it is written, every
-  listed asset already exists in the bucket with those bytes.
+- Avibe's installer/update index admits only canonical `vX.Y.Z` and
+  `gh-vX.Y.ZrcN` tags. When written, every listed asset already exists in the
+  bucket with those bytes.
   One transition exception protects Desktop 3.2.5's latest-release selector:
   Avibe `v3.2.6` is omitted until its signed updater sets (manifest, detached
   signature and payload) exist for macOS arm64, macOS x64 and Windows x64.
@@ -124,9 +128,16 @@ only the releases that `vibe/ripgrep_runtime_manifest.json` and
 
 ### Retention
 
-- Every full release (`prerelease: false`) is kept: stable `v*`,
-  `model-hub-engine-*`, and `git-runtime-*`. Pinned runtime manifests depend on
-  those URLs.
+- Avibe keeps canonical `model-hub-engine-vX.Y.Z-N`, `git-runtime-vX.Y.Z-N`
+  and `direct-transport-vX.Y.Z-N` releases as objects only (positive build
+  number). They never enter the release index, notifications or `latest/`, or
+  consume RC retention slots. Git and direct transport select archive URLs by
+  packaged manifest and verify their hashes; engines use the signed channel and
+  manifest. A matching tag is not authorization to install a runtime.
+- Other Avibe tags are named in a warning and skipped before asset validation.
+  Previously published objects under now-ignored tags (including Iroh Apple,
+  whose iOS build reads pinned GitHub URLs directly) are left in place, not
+  refreshed or advertised. Other repositories retain their own selection policy.
 - The newest 20 prereleases by `published_at` are kept. Older prereleases leave
   the mirror and the index; their downloads fall back to GitHub.
 - Drafts are never mirrored.
@@ -151,20 +162,28 @@ reconciles each mirrored repository against its own root:
 
 1. List published releases through the GitHub API and tag commits through
    `git ls-remote`. Refuse to continue if GitHub reports no published releases.
-2. List the bucket and read the previous index.
-3. Upload each selected asset that is missing, has the wrong size, or is not
-   recorded with the same digest in the previous index, after verifying the
-   downloaded size and sha256 against GitHub's digest.
+2. Before writing anything for this repository, compare GitHub's SHA-256 for
+   each selected `(tag, asset name)` with the digest in the previous R2 index.
+   For an existing object not yet indexed (e.g. a stable waiting for desktop),
+   use the SHA-256 metadata the mirror wrote with the verified object. Never
+   replace an existing object to learn its digest. Missing or malformed release
+   digests, or existing objects with no trustworthy digest, fail closed.
+3. A mismatch emits `<repository>: AssetDigestMismatch: <tag>/<name> <mirrored hex> <GitHub hex>`
+   and leaves this root untouched, including its index and aliases. The lead
+   investigates; the hourly job never heals a changed URL. Upload missing assets
+   only after verifying downloaded size and SHA-256. New names may be attached
+   later; release body edits still update the index's notification policy.
 4. For Avibe, copy each `latest/` installer whose recorded sha256 differs
    from its source inside the bucket, after the source is verified or
    uploaded.
-5. Write the index if its bytes changed, then delete `<root>releases/` objects
+5. Before removing the last record of an asset, preserve its digest in
+   `<root>index/retired-asset-digests.json`. Recreating a release with the same
+   tag and name still has to match, even if a run pruned its old object in
+   between. The record is mirror-owned, not a client release listing.
+6. Write the index if its bytes changed, then delete `<root>releases/` objects
    that left the selection and `latest/` installers the latest release no
    longer ships. Objects appear before the index names them and disappear only
    after it stops naming them.
-6. If GitHub's digest for an indexed asset changed, re-upload it and fail the
-   run: published bytes changed, and edge caches may hold the old copy until
-   that URL is purged.
 
 Roots are disjoint, so a repository that fails does not stop the others; the
 run fails after all of them were tried.

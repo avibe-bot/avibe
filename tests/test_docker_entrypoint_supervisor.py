@@ -2,7 +2,6 @@ import inspect
 import json
 import os
 import shutil
-import signal
 import stat
 import subprocess
 import sys
@@ -13,7 +12,12 @@ import unittest
 from pathlib import Path
 
 
+import pytest
+
 from tests.fixtures.control_files import complete, publish
+from tests.fixtures.device_test_helpers import owned_process_group, reap_child, register_owned_process
+
+pytestmark = pytest.mark.reap_processes
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 ENTRYPOINT = REPO_ROOT / "scripts" / "docker-entrypoint.sh"
@@ -62,13 +66,24 @@ if len(args) >= 2 and args[0] == "-c":
     if "get_runtime_dir" in code:
         print(runtime)
     elif "run_ui_server" in code:
+        publish(ctl / "ui.pid", str(os.getpid()))
+        if os.environ.get("UI_GATE"):
+            held_until("ui-may-exit")
+            try:
+                (ctl / "ui-may-exit").unlink()
+                sys.exit(int(os.environ.get("UI_EXIT", "1")))
+            except FileNotFoundError:
+                pass
         time.sleep(30)
     elif "write_status" in code:
-        with (ctl / "status-calls.log").open("a", encoding="utf-8") as calls:
-            calls.write(" ".join(code.split()) + "\\n")
+        line = " ".join(code.split())
         state = re.search(r"write_status\\('([a-z]+)'", code)
         if state:
             publish(runtime / "status.json", json.dumps({"state": state.group(1)}))
+        with (ctl / "status-calls.log").open("a", encoding="utf-8") as calls:
+            calls.write(line + "\\n")
+        if "'ui restarted after crash'" in line:
+            publish(ctl / "ui-restarted-status", line)
         if "'running', 'started'" in code and os.environ.get("HOLD_START_UNTIL"):
             held_until(os.environ["HOLD_START_UNTIL"])
         if os.environ.get("FAIL_STATUS") and os.environ["FAIL_STATUS"] in code:
@@ -76,11 +91,11 @@ if len(args) >= 2 and args[0] == "-c":
 sys.exit(0)
 """
 
-# `sleep` is how the supervisor loop paces itself (one second per pass); the shim only records it.
+# `sleep` is how the supervisor loop paces itself (one second per pass); the shim records it once the sleep finishes.
 SLEEP_SHIM = """\
 #!/bin/bash
+"$REAL_SLEEP" "$@" || exit $?
 echo "$*" >> "$CTL/sleep.log"
-exec "$REAL_SLEEP" "$@"
 """
 
 # `tr` is the first thing a pass runs (it reads the pid file): armed, the next pass stops there, inside
@@ -126,20 +141,14 @@ class Stage:
         self.proc = subprocess.Popen(
             ["bash", str(ENTRYPOINT), "full"], cwd=REPO_ROOT, env=self.env, stdout=subprocess.DEVNULL,
             stderr=self.stderr_file, start_new_session=True)
+        register_owned_process(self.proc, founded_group=True)
 
     def close(self):
         if self.proc is not None:
-            try:
-                os.killpg(self.proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            self.proc.wait(timeout=15)
+            reap_child(self.proc, close_stdin=False, grace=0.0, kill_wait=15.0, founded_group=True)
             self.stderr_file.close()
-        for pid in self.extra:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+        for process in self.extra:
+            reap_child(process, close_stdin=False, grace=0.0, kill_wait=15.0, founded_group=True)
 
     def until(self, what, condition, seconds=60):
         """Polls for an event that will happen, and fails with the script's stderr if it does not."""
@@ -159,6 +168,11 @@ class Stage:
     def service_pid(self):
         path = self.ctl / "service.pid"
         self.until("the service started", lambda: complete(path) is not None)
+        return int(complete(path))
+
+    def ui_pid(self):
+        path = self.ctl / "ui.pid"
+        self.until("the UI started", lambda: complete(path) is not None)
         return int(complete(path))
 
     def status_calls(self):
@@ -185,7 +199,8 @@ class Stage:
         """A process of its own, named in the pid file as the service that replaced the old one."""
         process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"], start_new_session=True,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.extra.append(process.pid)
+        register_owned_process(process, founded_group=True)
+        self.extra.append(process)
         self.runtime.mkdir(parents=True, exist_ok=True)
         publish(self.runtime / "vibe.pid", str(process.pid))
         return process.pid
@@ -296,17 +311,20 @@ class DockerEntrypointSupervisorTests(unittest.TestCase):
             env["PATH"] = f"{tmp_path}{os.pathsep}{env.get('PATH', '')}"
             env["AVIBE_HOME"] = str(tmp_path / "home")
 
-            result = subprocess.run(
+            with owned_process_group(
                 ["bash", str(ENTRYPOINT), "full"],
                 cwd=REPO_ROOT,
                 env=env,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=10,
-            )
+                close_stdin=False,
+                grace=0.0,
+            ) as proc:
+                stdout, stderr = proc.communicate(timeout=10)
 
-            self.assertEqual(result.returncode, 42, result.stdout + result.stderr)
-            self.assertIn("Service exited unexpectedly", result.stderr)
+            self.assertEqual(proc.returncode, 42, stdout + stderr)
+            self.assertIn("Service exited unexpectedly", stderr)
 
     def test_the_service_that_died_before_the_first_pass_gives_its_own_exit_code(self):
         # The start-up status call is held until the service is dead, so the loop's first pass comes after it.
@@ -379,16 +397,17 @@ class DockerEntrypointSupervisorTests(unittest.TestCase):
             env["AVIBE_HOME"] = str(tmp_path / "avibe-home")
             env["VIBE_REMOTE_HOME"] = str(tmp_path / "legacy-home")
 
-            proc = subprocess.Popen(
+            with owned_process_group(
                 ["bash", str(ENTRYPOINT), "full"],
                 cwd=REPO_ROOT,
                 env=env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
-                start_new_session=True,
-            )
-            try:
+                close_stdin=False,
+                grace=5.0,
+                kill_wait=5.0,
+            ):
                 runtime_pid_path = Path(env["AVIBE_HOME"]) / "runtime" / "vibe.pid"
                 for _ in range(50):
                     if runtime_pid_path.exists():
@@ -397,13 +416,6 @@ class DockerEntrypointSupervisorTests(unittest.TestCase):
                 self.assertTrue(runtime_pid_path.exists())
                 legacy_pid_path = Path(env["VIBE_REMOTE_HOME"]) / "runtime" / "vibe.pid"
                 self.assertFalse(legacy_pid_path.exists())
-            finally:
-                os.killpg(proc.pid, signal.SIGTERM)
-                try:
-                    proc.communicate(timeout=5)
-                except subprocess.TimeoutExpired:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                    proc.communicate(timeout=5)
 
     def _replacement_is_adopted(self, stage, replacement_pid):
         stage.until("the replacement was recorded in the status",
@@ -437,6 +449,25 @@ class DockerEntrypointSupervisorTests(unittest.TestCase):
         self.assertIsNone(stage.proc.poll())
         self.assertNotIn("Service exited unexpectedly", stage.log())
 
+    def test_ui_restart_after_service_replacement_records_the_replacement_pid(self):
+        stage = Stage(self, SERVICE_GATE="1", UI_GATE="1")
+        stage.start()
+        pid = stage.service_pid()
+        stage.ui_pid()
+        stage.until("the supervisor started", lambda: "'running', 'started'" in stage.status_calls())
+        replacement = stage.replacement()
+        self._replacement_is_adopted(stage, replacement)
+        stage.release("ui-may-exit")
+        stage.until(
+            "the restarted UI was recorded in the status",
+            lambda: complete(stage.ctl / "ui-restarted-status") is not None,
+        )
+        record = complete(stage.ctl / "ui-restarted-status")
+        self.assertIn(f"'running', 'ui restarted after crash', {replacement},", record)
+        self.assertNotIn(f"'ui restarted after crash', {pid},", record)
+        self.assertIsNone(stage.proc.poll(), stage.log())
+        self.assertNotIn("Service exited unexpectedly", stage.log())
+
     def test_a_status_that_cannot_be_written_does_not_stop_the_container_of_a_replaced_service(self):
         stage = Stage(self, SERVICE_GATE="1", FAIL_STATUS="service restarted in container")
         stage.start()
@@ -467,6 +498,9 @@ class DockerEntrypointSupervisorTests(unittest.TestCase):
         stage.start()
         pid = stage.service_pid()
         stage.until("the supervisor started", lambda: "'running', 'started'" in stage.status_calls())
+        start_status = complete(stage.runtime / "status.json")
+        self.assertIsNotNone(start_status)
+        self.assertEqual(json.loads(start_status), {"state": "running"})
         # As the stop command leaves it: the status says stopped, then the service goes.
         publish(stage.runtime / "status.json", json.dumps({"state": "stopped"}))
         stage.release("service-may-exit")

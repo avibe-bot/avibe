@@ -46,14 +46,14 @@ def test_selection_keeps_every_full_release_and_only_the_newest_prereleases():
     parsed = releases(
         github_release("v1.0.0", published_at="2026-01-01T00:00:00Z"),
         github_release("gh-v1.0.1rc1", published_at="2026-01-02T00:00:00Z", prerelease=True),
-        github_release("model-hub-engine-v1-1", published_at="2026-01-03T00:00:00Z"),
+        github_release("model-hub-engine-v1.0.0-1", published_at="2026-01-03T00:00:00Z"),
         github_release("gh-v1.0.1rc2", published_at="2026-01-04T00:00:00Z", prerelease=True),
         github_release("gh-v1.0.1rc3", published_at="2026-01-05T00:00:00Z", prerelease=True),
         github_release("gh-v1.0.1rc4", published_at="2026-01-06T00:00:00Z", prerelease=True, draft=True),
     )
 
     assert [release.tag for release in mirror.select(parsed, keep_prereleases=2)] == [
-        "gh-v1.0.1rc3", "gh-v1.0.1rc2", "model-hub-engine-v1-1", "v1.0.0",
+        "gh-v1.0.1rc3", "gh-v1.0.1rc2", "model-hub-engine-v1.0.0-1", "v1.0.0",
     ]
 
 
@@ -363,11 +363,11 @@ def test_reconcile_plan_trusts_only_objects_the_prior_index_verified():
 
     assert [key for key, _ in result.uploads] == [
         "releases/v1.0.0/absent.tgz",
-        "releases/v1.0.0/replaced.tgz",
         "releases/v1.0.0/truncated.tgz",
         "releases/v1.0.0/unindexed.tgz",
     ]
-    assert result.changed == ("releases/v1.0.0/replaced.tgz",)
+    original = hashlib.sha256(b"replaced.tgz").hexdigest()
+    assert result.changed == (f"AssetDigestMismatch: v1.0.0/replaced.tgz {original} {'f' * 64}",)
     assert result.deletions == ("releases/gh-v0.9.0rc1/old.tgz",)
 
 
@@ -542,6 +542,53 @@ def test_a_completed_reconcile_is_a_no_op_on_the_next_run():
     assert again.index == first.index
 
 
+@pytest.mark.parametrize("complete", [False, True])
+def test_latest_aliases_require_an_index_visible_stable_and_exact_target_names(complete):
+    targets = ("aarch64-apple-darwin.dmg", "x86_64-apple-darwin.dmg", "x86_64-pc-windows-msvc.exe")
+    extra = "aarch64-apple-darwin-fixed.dmg"
+    assets = {f"Avibe_3.2.11_{suffix}" for suffix in (*targets, extra)}
+    if complete:
+        assets.update(updater_assets("3.2.11"))
+    prior = github_release("v1.0.0", published_at="2026-01-01", assets=[f"Avibe_1.0.0_{s}" for s in targets])
+    current = github_release("v3.2.11", published_at="2026-01-02", assets=assets)
+    stale = f"latest/Avibe_{extra}"
+    result = mirror.plan(REPOSITORY, releases(prior, current), {}, None, {stale: "0" * 64})
+    chosen = "3.2.11" if complete else "1.0.0"
+    assert {(key, source) for key, source, _ in result.aliases} == {
+        (f"latest/Avibe_{target}", f"releases/v{chosen}/Avibe_{chosen}_{target}") for target in targets
+    }
+    assert result.deletions == (stale,)
+
+
+def test_bucket_puts_release_assets_as_attachments_with_mirror_chosen_mime_types(monkeypatch):
+    types = {"x.html": "application/octet-stream", "x.svg": "application/octet-stream",
+             "signed.json": "application/json", "archive.tar.gz": "application/gzip", "a.whl": "application/zip"}
+    item = github_release("v1.0.0", published_at="2026-01-01", assets=types)
+    for raw in item["assets"]:
+        raw["content_type"] = "text/html"
+    monkeypatch.setattr(mirror, "github_releases", lambda repo: [item])
+    monkeypatch.setattr(mirror, "tag_commits", lambda repo: {"v1.0.0": "0" * 40})
+    monkeypatch.setattr(mirror, "download", lambda asset, dest: dest.write_bytes(asset.name.encode()))
+    puts = {}
+
+    def s3api(*args):
+        if args[0] == "list-objects-v2":
+            return "{}"
+        assert args[0] == "put-object"
+        puts[args[args.index("--key") + 1]] = args
+        return ""
+
+    # Exercise the actual CLI arguments, not just an intermediate Asset or fake bucket's defaults.
+    bucket = mirror.Bucket("test", "https://r2.invalid")
+    monkeypatch.setattr(bucket, "_s3api", s3api)
+    assert mirror.reconcile(REPOSITORY, bucket, keep_prereleases=20, dry_run=False) == 0
+    for name, expected in types.items():
+        args = puts[f"releases/v1.0.0/{name}"]
+        assert args[args.index("--content-type") + 1] == expected
+        assert args[args.index("--content-disposition") + 1] == "attachment"
+    assert "--content-disposition" not in puts[mirror.INDEX_KEY]
+
+
 def test_latest_installers_follow_the_highest_stable_release_that_ships_them():
     installers = (
         "aarch64-apple-darwin.dmg", "x86_64-apple-darwin.dmg", "x86_64-pc-windows-msvc.exe",
@@ -671,19 +718,170 @@ class RecordingBucket:
         self.writes.append(key)
 
 
+@pytest.mark.parametrize("evidence", ["index", "index-only", "metadata"])
 @pytest.mark.parametrize("dry_run", [True, False])
-def test_published_bytes_changing_upstream_fails_the_run_even_as_a_dry_run(monkeypatch, dry_run):
-    item = github_release("v1.0.0", published_at="2026-01-01T00:00:00Z")
+def test_published_bytes_changing_upstream_fails_the_run_even_as_a_dry_run(monkeypatch, capsys, evidence, dry_run):
+    item = github_release("v1.0.0", published_at="2026-01-01", assets=("a-new.tgz", "z.tgz"))
+    other = "avibe-bot/askill"
+    sibling = github_release("v0.1", published_at="2026-01-01", repository=other)
     (release,) = releases(item)
-    (asset,) = release.assets
+    asset = release.assets[-1]
     prior = mirror.render_index(REPOSITORY, [replace(release, assets=(replace(asset, sha256="f" * 64),))])
-    bucket = RecordingBucket({release.key(asset): asset.size, "index/releases.json": len(prior)}, prior)
-    monkeypatch.setattr(mirror, "github_releases", lambda repository: [item])
-    monkeypatch.setattr(mirror, "tag_commits", lambda repository: {"v1.0.0": "0" * 40})
-    monkeypatch.setattr(mirror, "download", lambda asset, destination: destination.write_bytes(b""))
+    objects = {release.key(asset): asset.size} if evidence != "index-only" else {}
+    if evidence != "metadata":
+        objects[mirror.INDEX_KEY] = len(prior)
+    bucket = RecordingBucket(objects, prior)
+    bucket.sha256 = lambda key: "f" * 64
+    monkeypatch.setattr(mirror, "Bucket", lambda *args: bucket)
+    monkeypatch.setattr(mirror, "github_releases", lambda repo: [item if repo == REPOSITORY else sibling])
+    monkeypatch.setattr(mirror, "tag_commits", lambda repo: {"v1.0.0": "0" * 40, "v0.1": "1" * 40})
+    downloaded = []
 
-    assert mirror.reconcile(REPOSITORY, bucket, keep_prereleases=20, dry_run=dry_run) == 1
-    assert bucket.writes == ([] if dry_run else ["releases/v1.0.0/a.tgz", "index/releases.json"])
+    def download(asset, destination):
+        downloaded.append(asset.name)
+        destination.write_bytes(asset.name.encode())
+
+    monkeypatch.setattr(mirror, "download", download)
+    args = ["--repository", REPOSITORY, "--repository", other, "--bucket", "test", "--endpoint-url", "https://r2.invalid"]
+    assert mirror.main([*args, *(["--dry-run"] if dry_run else [])]) == 1
+    assert capsys.readouterr().err == f"{REPOSITORY}: AssetDigestMismatch: v1.0.0/z.tgz {'f' * 64} {asset.sha256}\n"
+    assert downloaded == ([] if dry_run else ["a.tgz"])
+    assert bucket.writes == ([] if dry_run else ["askill/releases/v0.1/a.tgz", "askill/index/releases.json"])
+
+
+@pytest.fixture
+def mirror_cycle(monkeypatch):
+    """Run the real CLI repeatedly with GitHub listings and R2 bytes confined to memory."""
+    items, blobs, digests = [], {}, {}
+
+    class MemoryBucket(RecordingBucket):
+        def objects(self):
+            return {key: len(body) for key, body in blobs.items()}
+
+        def put(self, key, path, **metadata):
+            super().put(key, path, **metadata)
+            blobs[key], digests[key] = path.read_bytes(), metadata["sha256"]
+
+        def delete(self, key):
+            super().delete(key)
+            del blobs[key], digests[key]
+
+    bucket = MemoryBucket({}, None)
+    bucket.sha256, bucket.read = digests.get, blobs.__getitem__
+    monkeypatch.setattr(mirror, "Bucket", lambda *args: bucket)
+    monkeypatch.setattr(mirror, "github_releases", lambda repo: items)
+    monkeypatch.setattr(mirror, "tag_commits", lambda repo: {item["tag_name"]: "0" * 40 for item in items})
+    monkeypatch.setattr(mirror, "download_to_path", lambda req, dest, **kwargs: dest.write_bytes(req.full_url.rsplit("/", 1)[1].encode()))
+
+    def run(keep=20):
+        bucket.writes.clear()
+        return mirror.main(["--repository", REPOSITORY, "--bucket", "test", "--endpoint-url", "https://r2.invalid",
+                            "--keep-prereleases", str(keep)])
+
+    return run, items, bucket.writes, blobs, digests
+
+
+def test_unsupported_avibe_tags_are_reported_before_looking_at_assets(mirror_cycle, capsys):
+    run, items, writes, blobs, digests = mirror_cycle
+    denied = (
+        "install-stable", "other", "v01.2.3", "v1.2.3rc1", "gh-v1.2.3", "gh-v1.2.3rc01",
+        "model-hub-engine-v8.1.12-3x", "model-hub-engine-v8.1.12-0",
+        "git-runtime-v02.55.0-1", "direct-transport-v0.1.0-01", "iroh-apple-v1.2.0-1",
+    )
+    items.extend({"tag_name": tag, "draft": False} for tag in denied)  # No assets or usable release metadata.
+    legacy = f"releases/{denied[-1]}/archive.tgz"
+    blobs[legacy] = b"already served"
+    digests[legacy] = hashlib.sha256(blobs[legacy]).hexdigest()
+    blobs[mirror.INDEX_KEY] = json.dumps({"releases": [
+        {"tag": denied[-1], "assets": [{"name": "archive.tgz", "sha256": digests[legacy]}]},
+    ]}).encode()
+    assert run() == 0
+    assert capsys.readouterr().err.splitlines() == [f"warning: ignoring unsupported Avibe release tag: {tag!r}" for tag in denied]
+    assert json.loads(blobs[mirror.INDEX_KEY])["releases"] == []
+    assert blobs[legacy] == b"already served"
+    assert not any(key.startswith(("releases/", "latest/")) for key in writes)
+    items.append(github_release("v1.0.1", published_at="2026-01-01"))
+    assert run() == 0 and writes == ["releases/v1.0.1/a.tgz", mirror.INDEX_KEY]
+    assert [r["tag"] for r in json.loads(blobs[mirror.INDEX_KEY])["releases"]] == ["v1.0.1"]
+    assert blobs[legacy] == b"already served"
+
+
+@pytest.mark.parametrize("tag", ["model-hub-engine-v8.1.12-3", "git-runtime-v2.55.0-1", "direct-transport-v0.1.0-4"])
+def test_runtime_objects_are_immutable_but_never_update_candidates(mirror_cycle, capsys, tag):
+    run, items, writes, blobs, _ = mirror_cycle
+    rc = "gh-v1.2.4rc1"
+    stable = "v1.2.3"
+    # Even with installer-shaped filenames, a wheel and notification markers,
+    # an unpinned runtime release cannot publish itself as an installer update.
+    filenames = ("Avibe_1.2.3_aarch64-apple-darwin.dmg", "Avibe_1.2.3_x86_64-apple-darwin.dmg",
+                 "Avibe_1.2.3_x86_64-pc-windows-msvc.exe")
+    wheel = "avibe_os-99.0.0-py3-none-any.whl"
+    runtime_item = github_release(tag, published_at="2026-01-03", prerelease=True, assets=(*filenames, wheel),
+                                 body="<!-- avibe:update-notification=none -->")
+    items.extend([github_release(stable, published_at="2026-01-01"),
+                  github_release(rc, published_at="2026-01-02", prerelease=True), runtime_item])
+    assert run(keep=1) == 0  # A runtime marked prerelease must not evict the older real RC.
+    assert {key for key in writes if key.startswith(f"releases/{tag}/")} == {f"releases/{tag}/{n}" for n in (*filenames, wheel)}
+    assert not any(key.startswith("latest/") for key in writes)
+    assert [r["tag"] for r in json.loads(blobs[mirror.INDEX_KEY])["releases"]] == [rc, stable]
+    runtime_item["assets"][-1]["digest"] = "sha256:" + "1" * 64
+    assert run() == 1 and writes == []
+    assert capsys.readouterr().err == f"{REPOSITORY}: AssetDigestMismatch: {tag}/{wheel} {hashlib.sha256(wheel.encode()).hexdigest()} {'1' * 64}\n"
+    assert blobs[f"releases/{tag}/{wheel}"] == wheel.encode()
+
+
+def test_notes_remain_mutable_and_stage_two_can_add_new_names(mirror_cycle):
+    run, items, writes, blobs, _ = mirror_cycle
+    rc = github_release("gh-v3.2.7rc1", prerelease=True, published_at="2026-01-01")
+    items.append(rc)
+    key = "releases/gh-v3.2.7rc1/a.tgz"
+    assert run() == 0 and writes == [key, mirror.INDEX_KEY]
+    assert blobs[key] == b"a.tgz"
+    assert run() == 0 and writes == []
+
+    for policy in ("none", "default"):
+        rc["body"] = f"New notes\n<!-- avibe:update-notification={policy} -->"
+        assert run() == 0 and writes == [mirror.INDEX_KEY]
+        entry, = json.loads(blobs[mirror.INDEX_KEY])["releases"]
+        assert entry.get("update_notification", "default") == policy
+
+    rc["assets"] += github_release(rc["tag_name"], published_at="2026-01-01", assets=("desktop.dmg",))["assets"]
+    assert run() == 0 and writes == ["releases/gh-v3.2.7rc1/desktop.dmg", mirror.INDEX_KEY]
+    assert blobs[key] == b"a.tgz"
+
+
+def test_pruning_bytes_does_not_reset_a_recreated_tags_digest(mirror_cycle, capsys):
+    run, items, writes, blobs, _ = mirror_cycle
+    item = github_release("v1.0.0", published_at="2026-01-01")
+    items.extend([item, github_release("v1.1.0", published_at="2026-01-02")])
+    assert run() == 0
+    items.remove(item)
+    assert run() == 0
+    assert writes == [mirror.RETIRED_KEY, mirror.INDEX_KEY, "releases/v1.0.0/a.tgz"]
+    assert "releases/v1.0.0/a.tgz" not in blobs
+    items.append(item)
+    old = hashlib.sha256(b"a.tgz").hexdigest()
+    item["assets"][0]["digest"] = "sha256:" + "1" * 64
+    assert run() == 1 and writes == []
+    assert capsys.readouterr().err == f"{REPOSITORY}: AssetDigestMismatch: v1.0.0/a.tgz {old} {'1' * 64}\n"
+
+
+@pytest.mark.parametrize("bad", [None, "sha256:not-hex"])
+@pytest.mark.parametrize("source", ["github", "object"])
+def test_unindexed_stable_needs_valid_digests_from_both_sides(mirror_cycle, capsys, source, bad):
+    run, items, writes, _, digests = mirror_cycle
+    item = github_release("v3.2.7", published_at="2026-01-01")  # Core before desktop: no index entry.
+    items.append(item)
+    assert run() == 0
+    assert run() == 0 and writes == []
+    if source == "github":
+        item["assets"][0]["digest"] = bad
+        reason = "no sha256 digest"
+    else:
+        digests["releases/v3.2.7/a.tgz"] = bad
+        reason = "MissingOrInvalidMirrorDigest"
+    assert run() == 1 and writes == []
+    assert f"{reason}: v3.2.7/a.tgz" in capsys.readouterr().err
 
 
 def test_an_empty_release_listing_never_plans_deleting_the_mirror():

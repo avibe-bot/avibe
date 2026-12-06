@@ -22,11 +22,11 @@ reason, and nothing needs an old Python environment -- ``env.py`` reads
                                   or DECLARED_BODY_EDITS pins the body replacing it
     spent_body_edit               no declaration outlives the edit it was written for,
     _declarations()               so that list holds only unreleased edits
-    unrepairable_releases()       a database built by a released graph, carrying rows,
-                                  still comes out ready when the upgrade users run
-                                  upgrades it
-    releases_with_state_but_no   every release that wrote a database is inside the
-    _graph()                      window the property above walks
+    unrepairable_releases()       each tag in the support window builds a populated
+                                  database that must reach the current head and pass
+                                  ordinary readiness after upgrade
+    releases_with_state_but_no   every release that shipped SQLite state is accounted
+    _graph()                      for in the historical graph inventory
     migration_safety_problems()   each post-latest-release revision has one finite, explicit
                                   migration-safety attestation
     migration_compatibility      new additive declarations are mechanically proven;
@@ -40,18 +40,35 @@ released schema first, because an empty database is the one case no user is in a
 the case under which adding a NOT NULL column, tightening a nullable one, and building
 a unique index all succeed unconditionally.
 
-Coverage is reported as failure, never as a note. A table the seeder could not fill and
-a release that fell outside the window are both counted with the violations, because a
-property proved over less than its subject is a different, weaker property, and the one
-thing it must not do is read like the stronger one.
-
-A release here is any installable tag, ``gh-vX.Y.ZrcN`` prereleases included, because a
-database in the field can have been built by one. The first three properties are metadata
-only; the fourth builds a database per *distinct shipped graph*, which is what makes that
-wider window affordable -- many tags ship byte-identical migrations.
+A release that shipped SQLite state without a graph, or a selected database the seeder
+could not populate, is a failure. The historical tag inventory includes all installable
+releases. The populated upgrade sweep runs every stable tag with migrations and every
+RC newer than the latest such stable, each with its own tagged writer. Historical RCs
+outside that support window are reported as not run, not as equivalent to a stable.
 
 Run it directly, or through the ``migration-release-guard`` workflow, which is the job
-that supplies the full tag history this needs.
+that supplies the full tag history this needs. Before publishing a migration tag, check
+its committed candidate against existing releases first, then check the proposed tag in
+an independent local clone (never a linked worktree, which shares tag refs). From a
+clean, full-history candidate checkout with only published release refs and test dependencies installed:
+
+    (set -eu
+     git fetch --tags origin
+     PY=$(python -c 'import sys; print(sys.executable)')
+     SHA=$(git rev-parse HEAD); scratch=$(mktemp -d)
+     git clone --quiet --shared . "$scratch/candidate"
+     cd "$scratch/candidate"
+     git checkout --quiet --detach "$SHA"
+     "$PY" -m scripts.migration_release_guard --skip-upgrade
+     git tag "$CANDIDATE_TAG" HEAD
+     latest=$("$PY" -c 'from scripts.migration_release_guard import latest_released_tag; print(latest_released_tag())')
+     if [ "$latest" != "$CANDIDATE_TAG" ]; then
+       echo "$CANDIDATE_TAG is not the selected latest release ($latest)" >&2; exit 1
+     fi
+     "$PY" -m pytest -q tests/test_migration_release_guard.py)
+
+Set CANDIDATE_TAG to the intended next release name; nothing is pushed. The populated
+upgrade property exercises the selected candidate itself, even if it shares a commit with another tag.
 """
 
 from __future__ import annotations
@@ -305,8 +322,8 @@ def _tree_ids_at(tags: Sequence[str], path: str) -> dict[str, str | None]:
 def versions_tree(tag: str) -> str | None:
     """The git object id of ``tag``'s versions directory, or ``None`` if it shipped none.
 
-    Identity of a shipped graph, straight from git: two tags with the same object id
-    shipped byte-identical migrations and therefore put the same database in the field.
+    Two tags with the same object id shipped byte-identical migrations. Service preparation
+    may nevertheless build different databases from those migrations.
     """
     return tree_at(tag, VERSIONS_PATH)
 
@@ -376,19 +393,38 @@ def latest_released_tag() -> str:
     return released_tags()[-1]
 
 
-def released_graphs() -> list[str]:
-    """One tag per distinct shipped graph, oldest first: the first release that shipped it.
+# Keep the service writer's fingerprint and the tagged entry's import tree in lockstep.
+_RELEASED_PACKAGES = ('config', 'core', 'modules', 'storage', 'vibe')
+_SERVICE_INPUTS = (*_RELEASED_PACKAGES, 'main.py')
 
-    The unit is a graph, not a tag. What puts a database in the field is a versions
-    directory, so the many prerelease tags that ship a byte-identical one all put the same
-    database there and building it once is building it for all of them. That is what makes
-    covering every installable tag affordable: one batched ``git cat-file`` check instead
-    of one database per tag, with no release left unexercised.
-    """
-    graphs: dict[str, str] = {}
-    for tag, tree_oid in _released_version_trees():
-        graphs.setdefault(tree_oid, tag)
-    return sorted(graphs.values(), key=version_key)
+
+def upgrade_window() -> tuple[list[str], list[str]]:
+    """Partition graph-bearing tags in package-version order; never group by tree or commit."""
+    releases = [version_key(tag) for tag in released_tags()]
+    latest_stable = max((version for version, _ in releases if not version.is_prerelease), default=None)
+    selected, historical = [], []
+    for version, tag in releases:
+        if not version.is_prerelease or latest_stable is None or version > latest_stable:
+            selected.append(tag)
+        else:
+            historical.append(tag)
+    return selected, historical
+
+
+def released_graphs() -> list[str]:
+    """Historical representatives for plain-Alembic refusal checks, independent of the upgrade window."""
+    releases = _released_version_trees()
+    uses_service: dict[str, bool] = {}
+    for tag, graph in releases:
+        if graph not in uses_service:
+            uses_service[graph] = _released_entry(released_sources(tag)) == 'service preparation'
+    service_tags = [tag for tag, graph in releases if uses_service[graph]]
+    inputs = [_tree_ids_at(service_tags, path) for path in _SERVICE_INPUTS]
+    first = {}
+    for tag, graph in releases:
+        key = (graph, *(objects[tag] for objects in inputs)) if uses_service[graph] else (graph,)
+        first.setdefault(key, tag)
+    return list(first.values())
 
 
 def _read_git_blobs(oids: Sequence[str]) -> dict[str, str]:
@@ -2045,9 +2081,22 @@ def seed_representative_rows(db_path: Path, *, preserve: frozenset[str] = frozen
     return short, refused
 
 
-def _released_tree(tag: str, tree: Path, *, versions: Path | None = None) -> None:
+def _released_entry(sources):
+    cut = revision_graph(sources).get(DEVICE_CUT_REVISION)
+    if cut is None:
+        return 'Alembic'
+    imports = {(node.module, name.name) for node in ast.walk(ast.parse(sources[cut[0]]))
+               if isinstance(node, ast.ImportFrom) for name in node.names}
+    if ('vibe.runtime', 'service_preparation_owns') in imports:
+        return 'service preparation'
+    if ('storage.device_empty_move', 'seal_empty') in imports:
+        return 'locked run_migrations(move_empty=True)'
+    raise MigrationGuardError('Unrecognized released 0107 entry; cannot build its shipped database')
+
+
+def _released_tree(tag: str, tree: Path, *, versions: Path | None = None, service=False) -> None:
     tree.mkdir()
-    files = ['config', 'core', 'modules', 'storage', 'vibe']
+    files = list(_SERVICE_INPUTS if service else _RELEASED_PACKAGES)
     if versions is not None:
         files.append(f':(exclude){VERSIONS_PATH}')
     archive = subprocess.run(['git', 'archive', tag, *files], cwd=REPO_ROOT, capture_output=True, check=True).stdout
@@ -2062,6 +2111,19 @@ def _released_writer(tree, home, action, ids=()):
     subprocess.run([sys.executable, '-IB', str(Path(__file__).with_name('migration_release_health_fixture.py')),
                     str(tree), str(home), action], cwd=home, env=env,
                    input=json.dumps(ids), text=True, check=True, timeout=90)
+
+
+def _check_empty_move(tag, db_path, record):
+    private = db_path.parent / 'mobile' / 'mobile.sqlite3'
+    marker = private / record['cut']
+    baseline = private.parent / (record['stage'] if record.get('publication') == 'retained-baseline'
+                                 else 'baseline-' + record['cut'])
+    if (record['file'] is not None or not private.is_dir() or private.is_symlink()
+            or not marker.is_file() or marker.is_symlink() or marker.read_bytes() != b''
+            or set(p.name for p in baseline.iterdir()) != {'main.sqlite3', 'manifest'}
+            or os.path.lexists(private.with_name('device-v1.sqlite3'))
+            or os.path.lexists(db_path.parent.parent / 'runtime/device-handoff.json')):
+        raise MigrationGuardError(f'{tag}: device-empty release did not complete the silent empty move')
 
 
 def _paired_record(db_path):
@@ -2156,13 +2218,29 @@ def schema_gap_after_upgrade(tag: str) -> tuple[str | None, dict[str, str], dict
         # legitimately repair -- whose clean upgrade would be read as evidence.
         sources = released_sources(tag)
         shipped_heads = shipped_head_revisions(sources)
-        post_cut = DEVICE_CUT_REVISION in revision_graph(sources)
+        entry = _released_entry(sources)
+        post_cut = entry != 'Alembic'
         if post_cut:
             tree = root / 'writer'
-            _released_tree(tag, tree, versions=released)
+            _released_tree(tag, tree, versions=released, service=entry == 'service preparation')
             if {p.name: p.read_text(encoding='utf-8') for p in (tree / VERSIONS_PATH).glob('*.py')} != sources:
                 raise MigrationGuardError(f'{tag}: the extracted shipped graph differs from the release')
-            _released_writer(tree, root, 'build-paired')
+            if entry == 'service preparation':
+                # The same isolated preparation probe as the upgrade stage, but all
+                # product imports (including the optional worker) belong to this tag.
+                probe = Path(__file__).with_name('sqlite_predecessor_contract.py')
+                code = ('import sys,runpy;sys.path.insert(0,sys.argv.pop(1));sys.argv=sys.argv[1:];'
+                        'runpy.run_path(sys.argv[0],run_name="__main__")')
+                result = subprocess.run([sys.executable, '-IB', '-c', code, str(tree), str(probe), '--probe',
+                                         'prepare-head', '--home', str(root)], cwd=root, env=_probe_env(root),
+                                        capture_output=True, text=True, timeout=90)
+                if result.returncode:
+                    raise MigrationGuardError(f'{tag}: tagged service preparation failed: {result.stderr[-3000:]}')
+                imported = Path(json.loads(result.stdout.strip().splitlines()[-1])['storage'])
+                if not imported.samefile(tree / 'storage/__init__.py'):
+                    raise MigrationGuardError(f'{tag}: service prepared the fixture using a different storage module: {imported}')
+            else:
+                _released_writer(tree, root, 'build-paired')
         else:
             command.upgrade(_alembic_config(db_path, released), "head")
 
@@ -2175,7 +2253,9 @@ def schema_gap_after_upgrade(tag: str) -> tuple[str | None, dict[str, str], dict
 
         original = _paired_record(db_path) if post_cut else None
         if post_cut:
-            if original.get('empty_move') is not True or original['file'] is not None:
+            if entry == 'service preparation':
+                _check_empty_move(tag, db_path, original)
+            elif original.get('empty_move') is not True or original['file'] is not None:
                 raise MigrationGuardError(f'{tag}: expected a released paired empty move')
             # As for pre-cut releases, complete the tagged product's own initial
             # import before offering arbitrary rows, never on top of those rows.
@@ -2210,11 +2290,14 @@ def schema_gap_after_upgrade(tag: str) -> tuple[str | None, dict[str, str], dict
         elif needs_guard:
             if record['file'] != expected_file or record.get('empty_move'):
                 raise MigrationGuardError(f'{tag}: seeded device data did not take the verified guarded move')
-        elif record.get('empty_move') is not True or os.path.lexists(root / 'runtime/device-handoff.json'):
-            raise MigrationGuardError(f'{tag}: device-empty release did not complete the silent empty move')
+        else:
+            # 0107 no longer inspects files in the main transaction. The later
+            # service-owned move must prove absence on disk; a receipt flag
+            # from the old migration is neither required nor sufficient.
+            _check_empty_move(tag, db_path, record)
         gap = None if background_tables_ready(db_path) else describe_schema_gap(db_path)
         if post_cut:
-            print(f'{tag}: tagged locked run_migrations(move_empty=True), stamp {stamp} -> {landed}; '
+            print(f'{tag}: tagged {entry}, stamp {stamp} -> {landed}; '
                   f'same paired receipt; no generic writes to {sorted(PAIRED_FIXTURE_TABLES)}; '
                   'no post-cut fixture originally moved with private data')
         else:
@@ -2257,7 +2340,7 @@ def _evaluate_release_upgrade(tag: str) -> tuple[str, list[str], dict[str, str]]
 
 
 def unrepairable_releases(workers: int | None = None) -> tuple[dict[str, list[str]], dict[str, str]]:
-    """``({tag: reasons}, refused)`` for every release today's graph runs over real rows.
+    """``({tag: reasons}, refused)`` for populated upgrades from the support window.
 
     A limit in the seeding is one of the reasons, not a footnote beside them. The property is
     that a populated released database survives the upgrade, so anything the run left short is
@@ -2270,7 +2353,12 @@ def unrepairable_releases(workers: int | None = None) -> tuple[dict[str, list[st
     guard permanently red over primary keys, which is the same as not having one.
     """
     worker_count = _resolve_upgrade_workers(workers)
-    tags = released_graphs()
+    tags, historical = upgrade_window()
+    graphs = _tree_ids_at([*tags, *historical], VERSIONS_PATH) if historical else {}
+    outside = {graphs[tag] for tag in historical} - {graphs[tag] for tag in tags} if historical else set()
+    print(f'Populated upgrade sweep ({len(tags)} tags):', ', '.join(tags))
+    print(f'Not run ({len(historical)} historical RC tags outside the support window; '
+          f'{len(outside)} RC-only graphs not proved):', ', '.join(historical) or '(none)')
     if (
         worker_count > 1
         and len(tags) > 1

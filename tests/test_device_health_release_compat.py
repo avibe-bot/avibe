@@ -188,11 +188,21 @@ def test_service_start_does_not_replace_a_released_ui_listener(tmp_path, monkeyp
             finally:
                 runtime.release_service_instance_lock()
         finally:
-            if old.poll() is None:
-                old.kill()
+            from tests.fixtures.device_test_helpers import reap_child
+
+            reap_child(old)
 
 
-def test_pre_adoption_live_read_matches_released_command(tmp_path, control):
+def test_pre_adoption_live_read_matches_released_command(tmp_path, control, monkeypatch):
+    from contextlib import closing
+    import sqlite3
+
+    from config.v2_config import V2Config
+    from tests.fixtures.device_fresh_paired import started_pair
+
+    def reads(db):
+        return [tuple(r) for r in db.execute("SELECT * FROM accesses WHERE operation='health.read' ORDER BY id")]
+
     producer = tmp_path / 'producer'
     original = tmp_path / 'produced'
     producer.mkdir()
@@ -202,6 +212,18 @@ def test_pre_adoption_live_read_matches_released_command(tmp_path, control):
     for tree, phase in ((control,'legacy-read'),(ROOT,'channel-read')):
         home = tmp_path / phase
         shutil.copytree(original,home)
+        if phase == 'channel-read':
+            # The reader forbids all child processes. The service, not the
+            # reader, must stage this exact copy with its real bounded worker.
+            private = home / 'instance/state/mobile/mobile.sqlite3'
+            with closing(sqlite3.connect(private.as_uri() + '?mode=ro', uri=True)) as db:
+                before = reads(db)
+            with monkeypatch.context() as service:
+                for key, value in phone_env(home).items():
+                    service.setenv(key, value)
+                with started_pair(service, V2Config.load(), test_root=home) as paired:
+                    with paired.mobile_store().transaction(read_only=True) as db:
+                        assert reads(db) == before
         run_phone(tree,home,phase)
         outputs.append(json.loads((home / 'observed.json').read_text()))
     assert outputs[0] == outputs[1]

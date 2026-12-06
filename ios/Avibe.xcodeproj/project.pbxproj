@@ -33,6 +33,7 @@
 		100000000000000000000165 /* DirectPathUse.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000165 /* DirectPathUse.swift */; };
 		100000000000000000000167 /* DirectProbation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000167 /* DirectProbation.swift */; };
 		10000000000000000000016A /* InstanceSessionCopy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000016A /* InstanceSessionCopy.swift */; };
+		10000000000000000000016C /* AwaitingUserDiagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000016C /* AwaitingUserDiagnostics.swift */; };
 		1000000000000000000000F2 /* DirectTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000F2 /* DirectTransport.swift */; };
 		1000000000000000000000F3 /* DirectConnectListenerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000F3 /* DirectConnectListenerTests.swift */; };
 		1000000000000000000000F4 /* DirectPathControllerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000F4 /* DirectPathControllerTests.swift */; };
@@ -155,6 +156,7 @@
 		91000000000000000000000E /* FixtureNativeBridgeSupport.swift in Fixture Sources */ = {isa = PBXBuildFile; fileRef = 920000000000000000000006 /* FixtureNativeBridgeSupport.swift */; };
 		3D0000000000000000000003 /* DirectPathPreference.swift in Fixture Sources */ = {isa = PBXBuildFile; fileRef = 3D0000000000000000000002 /* DirectPathPreference.swift */; };
 		3D0000000000000000000006 /* DirectPathSeams.swift in Fixture Sources */ = {isa = PBXBuildFile; fileRef = 3D0000000000000000000005 /* DirectPathSeams.swift */; };
+		91000000000000000000016C /* AwaitingUserDiagnostics.swift in Fixture Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000016C /* AwaitingUserDiagnostics.swift */; };
 		A11300000000000000000001 /* ShowHomeScreenUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11300000000000000000002 /* ShowHomeScreenUITests.swift */; };
 		91000000000000000000000C /* RealBundleCaptureUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 930000000000000000000003 /* RealBundleCaptureUITests.swift */; };
 		910000000000000000000009 /* InstanceSheetGestureUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 930000000000000000000001 /* InstanceSheetGestureUITests.swift */; };
@@ -211,6 +213,7 @@
 		F10000000000000000000021 /* HealthSeedHelperApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000011 /* HealthSeedHelperApp.swift */; };
 		F30000000000000000000021 /* RealInstanceGateUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F30000000000000000000011 /* RealInstanceGateUITests.swift */; };
 		F30000000000000000000022 /* HealthRecordingUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F30000000000000000000012 /* HealthRecordingUITests.swift */; };
+		F30000000000000000000023 /* FirstOpenRoundUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F30000000000000000000013 /* FirstOpenRoundUITests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -285,6 +288,7 @@
 		200000000000000000000165 /* DirectPathUse.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectPathUse.swift; sourceTree = "<group>"; };
 		200000000000000000000167 /* DirectProbation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectProbation.swift; sourceTree = "<group>"; };
 		20000000000000000000016A /* InstanceSessionCopy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InstanceSessionCopy.swift; sourceTree = "<group>"; };
+		20000000000000000000016C /* AwaitingUserDiagnostics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AwaitingUserDiagnostics.swift; sourceTree = "<group>"; };
 		2000000000000000000000F2 /* DirectTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectTransport.swift; sourceTree = "<group>"; };
 		2000000000000000000000F3 /* DirectConnectListenerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectConnectListenerTests.swift; sourceTree = "<group>"; };
 		2000000000000000000000F4 /* DirectPathControllerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectPathControllerTests.swift; sourceTree = "<group>"; };
@@ -448,6 +452,7 @@
 		F30000000000000000000003 /* AvibeRealGateUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = AvibeRealGateUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		F30000000000000000000011 /* RealInstanceGateUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RealInstanceGateUITests.swift; sourceTree = "<group>"; };
 		F30000000000000000000012 /* HealthRecordingUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthRecordingUITests.swift; sourceTree = "<group>"; };
+		F30000000000000000000013 /* FirstOpenRoundUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FirstOpenRoundUITests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -567,6 +572,7 @@
 				200000000000000000000165 /* DirectPathUse.swift */,
 				200000000000000000000167 /* DirectProbation.swift */,
 				20000000000000000000016A /* InstanceSessionCopy.swift */,
+				20000000000000000000016C /* AwaitingUserDiagnostics.swift */,
 				2000000000000000000000F6 /* DirectPublicBackend.swift */,
 				2000000000000000000000F2 /* DirectTransport.swift */,
 				2000000000000000000000A1 /* FormAccessoryBar.swift */,
@@ -800,6 +806,7 @@
 		F30000000000000000000002 /* AvibeRealGateUITests */ = {
 			isa = PBXGroup;
 			children = (
+				F30000000000000000000013 /* FirstOpenRoundUITests.swift */,
 				F30000000000000000000012 /* HealthRecordingUITests.swift */,
 				F30000000000000000000011 /* RealInstanceGateUITests.swift */,
 			);
@@ -1270,6 +1277,7 @@
 				100000000000000000000165 /* DirectPathUse.swift in Sources */,
 				100000000000000000000167 /* DirectProbation.swift in Sources */,
 				10000000000000000000016A /* InstanceSessionCopy.swift in Sources */,
+				10000000000000000000016C /* AwaitingUserDiagnostics.swift in Sources */,
 				1000000000000000000000F6 /* DirectPublicBackend.swift in Sources */,
 				1000000000000000000000F2 /* DirectTransport.swift in Sources */,
 				1000000000000000000000A1 /* FormAccessoryBar.swift in Sources */,
@@ -1426,6 +1434,7 @@
 				91000000000000000000000E /* FixtureNativeBridgeSupport.swift in Fixture Sources */,
 				3D0000000000000000000003 /* DirectPathPreference.swift in Fixture Sources */,
 				3D0000000000000000000006 /* DirectPathSeams.swift in Fixture Sources */,
+				91000000000000000000016C /* AwaitingUserDiagnostics.swift in Fixture Sources */,
 				910000000000000000000002 /* FixtureKeyboardViewport.swift in Sources */,
 				910000000000000000000155 /* FixtureHoldPage.swift in Sources */,
 				910000000000000000000003 /* MobileAccount.swift in Fixture Sources */,
@@ -1475,6 +1484,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				F30000000000000000000023 /* FirstOpenRoundUITests.swift in Sources */,
 				F30000000000000000000022 /* HealthRecordingUITests.swift in Sources */,
 				F30000000000000000000021 /* RealInstanceGateUITests.swift in Sources */,
 			);

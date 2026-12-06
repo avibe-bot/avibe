@@ -1,1091 +1,522 @@
-"""Candidate service's one startup handoff, entered only by a build shipping the cut.
+"""One bounded, optional device-storage attempt for an already-owned service.
 
-The live UI gate, service lifetime lock and completed process census belong to
-this thread. Restart status, command arguments and environment never grant admission.
+SQLite may spend arbitrary time inside a statement, and filesystem reads, fsync
+and process enumeration do not accept a Python deadline. Run storage in a
+short-lived child, not a future which can keep mutating a home after timeout.
+The service owns discovery; only its private pipe can authorize the cut. No UI
+lease, stop decision, restart job or installer participates.
 """
 from __future__ import annotations
 
-from contextlib import closing, contextmanager, ExitStack, nullcontext
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 import json
-import math
-from time import time as wall_time
+import logging
 import os
 from pathlib import Path
 import sqlite3
-import stat
+import subprocess
 import sys
-import tempfile
 import threading
 import time
 
-import psutil
-
 from config import paths
-from config.atomic_io import write_atomic
 from storage import device_cutover_admission as admission
-from storage.compatibility import CompatibilityEpochError, read_compatibility_epoch
-from storage.lock import MigrationLockTimeout
-from vibe import device_cutover_processes as processes
-from vibe import runtime
-from vibe.device_start_result import REFUSALS, REGISTRY_REFUSALS as _REGISTRY_REFUSALS, STORAGE_REFUSALS, start_result
+from storage.lock import MigrationFileLock, MigrationLockTimeout, migration_lock_path_for
+from vibe import device_cutover_processes as processes, runtime
+from vibe.device_storage_state import (
+    BASELINE_KEY, DeviceStorageState, QUIET, READY, RESTAGE_KEY, UNUSABLE, UNUSABLE_KEY, WAITING,
+)
 
-_RESTART_TRIGGER = 'device-storage-handoff'
-# Leave ordinary controller startup its own budget. A deadline abandons this
-# attempt; it is never evidence that a generation exited.
-_DRAIN_SECONDS = 15.0
+_BUDGET = 10.0
+_EXIT_SETTLE = 1.0  # Time for an exiting process to be reaped, shared by all read races in this start.
 
 
-class DeviceNotReady(RuntimeError):
-    code = 'device_channel_not_ready'
-
-    def __init__(self, message, last_observed_blocker: processes.Blocker | None = None):
-        super().__init__(message)
-        self.last_observed_blocker = last_observed_blocker
+_WORKER_REASONS = frozenset(('census', 'low_space', 'lock_held', 'reset_pending', 'address_cutoff_pending',
+                             'handoff_unavailable', 'transient_io', 'unknown'))
 
 
-def require_service_owner():
-    if not runtime.current_process_owns_service_instance():
-        raise runtime.ServiceAlreadyRunningError(lock_path=runtime.get_service_lock_path())
+_LOG_REASONS = _WORKER_REASONS | processes._REASONS | {
+    'previous_service', 'previous_page', 'page_publication_pending', 'incomplete_inventory',
+    'census_deadline', 'budget_exhausted', 'owner_unavailable',
+}
 
 
 @dataclass(frozen=True)
-class GuardHeld:
-    guard: admission.CutoverAdmissionGuard
+class _WaitReason:
+    code: str = 'unknown'
+    subject: processes.Blocker | processes.Generation | None = None
+    settled: bool = False
 
-    def before_preparation(self):
-        require_service_owner()
-        with guarded_storage_result():
-            self.guard.require_live()
-
-
-@dataclass(frozen=True)
-class OrdinaryPreparation:
-    def before_preparation(self):
-        require_service_owner()
-
-
-@dataclass(frozen=True)
-class PreCutDeferred:
-    reason: str
-    last_observed_blocker: processes.Blocker | None = None
-
-    def before_preparation(self):
-        require_service_owner()
-        # Recheck the actual registry before any configuration-backed store
-        # bootstraps. The migration owner repeats the selection under its lock.
-        from storage.device_migration_target import cut_epoch, device_boundary
-        from storage.migrations import alembic_config, declared_compatibility_epoch, preflight_database
-        from alembic.script import ScriptDirectory
-
-        path = paths.get_sqlite_state_path()
-        with _terminal_storage_check('registry_phase_unknown'):
-            cfg = alembic_config(path)
-            decision = preflight_database(path, cfg=cfg, read_only=True)
-            graph = ScriptDirectory.from_config(cfg)
-            cut = device_boundary(graph)
-            if decision.compatible_open:
-                # target() excluded cut evidence in the same snapshot in which
-                # preflight verified the unfamiliar stamp, epoch and schema.
-                # The parent is a fence, not a request to restamp the database.
-                if (cut is not None and decision.effective_revision == cut.down_revision
-                        and decision.compatibility_epoch is not None and decision.compatibility_epoch < cut_epoch(cut)):
-                    return
-                raise InvalidCutoverState('Compatible open did not verify a pre-cut registry')
-            targets = {rev.revision for rev in graph.get_revisions(decision.effective_revision)}
-            if cut is None or declared_compatibility_epoch(graph, targets) >= cut_epoch(cut):
-                raise InvalidCutoverState('Deferred device start requires the pre-cut migration fence')
+    def fields(self):
+        # Only closed codes, a class label and a PID. Never render the subject itself (birth included).
+        fields = ' reason=' + (self.code if self.code in _LOG_REASONS else 'unknown')
+        if self.subject is not None:
+            pid, label = self.subject.pid, self.subject.label
+            if type(pid) is int and 0 < pid < 2**32 and label in processes._LABELS:
+                fields += f' pid={pid} label="{label}"'
+        return fields + (' settle=exhausted' if self.settled else '')
 
 
-@dataclass(frozen=True)
-class PartialCutDeferred:
-    reason: str
-    last_observed_blocker: processes.Blocker | None = None
-
-    def before_preparation(self):
-        raise DeviceNotReady('Partial device storage cut requires fresh recovery admission', self.last_observed_blocker)
-
-
-@dataclass(frozen=True)
-class Paired:
-    private_available: bool
-
-    def before_preparation(self):
-        require_service_owner()
-
-
-@dataclass(frozen=True)
-class RegistryUnknown:
-    reason: str = 'registry_phase_unknown'
-
-    def before_preparation(self):
-        if self.reason == 'registry_recovery_files_present':
-            raise InvalidCutoverState('Cannot initialize the registry with unattributed SQLite recovery files present')
-        if self.reason == 'registry_link_target_missing':
-            raise InvalidCutoverState('Registry link target is missing')
-        raise InvalidCutoverState('Cannot establish the device storage registry phase')
-
-
-class InvalidCutoverState(RuntimeError):
+def _ignore_reason(reason):
     pass
 
 
-class _MissingRegistryTarget(InvalidCutoverState):
-    pass
+def _page_record(pid, birth):
+    from vibe import __version__
+    from vibe.build_identity import get_build_identity
+
+    home = paths.get_vibe_remote_dir().stat()
+    return {'pid': pid, 'birth': birth, 'home': [home.st_dev, home.st_ino],
+            'build': [__version__, get_build_identity().as_dict()],
+            'capability': 'no-private-access-before-activation-v1'}
 
 
-class _RegistryRecoveryFiles(InvalidCutoverState):
-    pass
-
-
-def _sqlite_contention(exc):
-    return isinstance(exc, admission.CutoverBusy) or admission.sqlite_contention(exc)
-
-
-def guarded_storage_result():
-    """Report only for the service issuer's thread; never for ordinary preparation."""
-    guard = admission._completed_handoff.get()
-    if guard is None or guard._holder[:2] != (os.getpid(), threading.current_thread()):
-        return nullcontext()
-    return _terminal_storage_check('device_recovery_failed', busy_reason='device_recovery_busy')
-
-
-@contextmanager
-def _terminal_storage_check(reason, *, busy_reason='registry_busy'):
-    """Record failure of this storage operation, never substitute a diagnostic error."""
+def _current_page(generation):
+    """Current entries publish their promise not to use private storage before activation."""
+    if generation.role != 'ui':
+        return False
     try:
-        yield
-    except Exception as exc:
-        try:
-            from sqlalchemy.exc import DBAPIError
-
-            storage_error = exc.orig if isinstance(exc, DBAPIError) else exc
-            busy = isinstance(storage_error, MigrationLockTimeout) or _sqlite_contention(storage_error)
-            _status(busy_reason if busy else reason)
-        except Exception:
-            # A full or unreadable volume can also prevent publication. The
-            # launch must still fail with the original storage exception.
-            pass
-        raise
+        return (runtime.read_json(paths.get_runtime_dir() / 'device-page.json') == _page_record(generation.pid, generation.start)
+                and runtime.process_start_token(generation.pid) == generation.start)
+    except (ValueError, OSError):
+        return False
 
 
-def cut_state(*, budget_seconds: float = 5.0) -> str:
-    # Share the ordinary sqlite3.connect read budget (5 seconds), not one
-    # budget per retry. LOCKED can return before SQLite's busy handler waits.
-    deadline = time.monotonic() + max(0.0, budget_seconds)
-    while True:
-        try:
-            return _read_cut_state(timeout=max(0, deadline - time.monotonic()))
-        except (sqlite3.OperationalError, admission.CutoverBusy) as exc:
-            if _sqlite_contention(exc):
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise  # Preserve ordinary preparation's SQLite error.
-                time.sleep(min(0.05, remaining))
-                continue
-            from storage.migrations import _needs_hot_journal_recovery
-
-            if not _needs_hot_journal_recovery(exc, paths.get_sqlite_state_path()):
-                raise
-            # Only admitted recovery can establish the phase of a hot journal.
-            return 'registry_recovery'
-
-
-def _read_cut_state(*, timeout) -> str:
-    """Decide from the main registry only. No ordinary store/ORM/repair path.
-
-    In particular a corrupt paired receipt must not send startup back through
-    either seal. The read-only registry transaction observes committed WAL too;
-    an immutable view of a live main database could miss its last commit.
-    """
-    from storage.db import inspect_registry_path, RegistryPathError
-
-    path = paths.get_sqlite_state_path()
+def publish_page_entry():
+    """Optional evidence for discovery, never a prerequisite for binding the page."""
     try:
-        inspect_registry_path(path, require_link_target=True)
-    except RegistryPathError as exc:
-        if exc.reason == 'registry_link_target_missing':
-            raise _MissingRegistryTarget(str(exc)) from exc
-        raise _RegistryRecoveryFiles(str(exc)) from exc
-    try:
-        entry = path.lstat()
-    except FileNotFoundError:
-        if any(os.path.lexists(str(path) + suffix) for suffix in ('-wal', '-shm', '-journal')):
-            raise _RegistryRecoveryFiles('Main registry missing with SQLite recovery files present') from None
-        return 'initial'
-    try:
-        info = path.stat()  # Ordinary startup follows a registry alias; a cut guard never does.
-    except FileNotFoundError:
-        if stat.S_ISLNK(entry.st_mode):
-            raise _MissingRegistryTarget('Registry link target is missing') from None
-        raise
-    if not stat.S_ISREG(info.st_mode):
-        raise InvalidCutoverState('Cannot identify the device storage registry')
-    if info.st_size == 0:
-        # Even a first-transaction journal is recovery evidence, not an
-        # invitation to run the empty move over the database that owns it.
-        if any(os.path.lexists(str(p) + suffix) for p in {path, path.resolve()}
-               for suffix in ('-wal', '-shm', '-journal')):
-            raise _RegistryRecoveryFiles('Empty main registry with SQLite recovery files present')
-        return 'initial'
-    with closing(sqlite3.connect(path.absolute().as_uri() + '?mode=ro', uri=True, timeout=timeout)) as db:
-        db.execute('PRAGMA query_only=ON')
-        db.execute('BEGIN')
-        epoch = read_compatibility_epoch(db)
-        # A cut receipt with a missing epoch is damage, not a predecessor.
-        # The metadata table itself is absent in some pre-protocol registries.
-        has_meta = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='state_meta'").fetchone()
-        from storage.device_cutover import PHASE_KEY
-        from storage.device_migration_target import cut_epoch, device_boundary
-        from storage.migrations import _script_directory, alembic_config
-
-        graph = _script_directory(alembic_config(path))
-        boundary = device_boundary(graph)
-        if boundary is None:
-            raise InvalidCutoverState('Cannot identify the device storage cut in the installed graph')
-        first = cut_epoch(boundary)
-        row = (db.execute('SELECT 1 FROM state_meta WHERE key=?', (PHASE_KEY,)).fetchone() if has_meta else None)
-        if row is None and (epoch is None or epoch < first):
-            # Missing receipt alone is not evidence of pre-cut state if sealed
-            # tables survived. Never restore, stamp or repair a partial cut here.
-            from storage.device_cutover import MAIN_TABLES, PREFIX
-
-            if any(db.execute('SELECT 1 FROM sqlite_master WHERE name=?', (PREFIX + t,)).fetchone() for t in MAIN_TABLES):
-                raise InvalidCutoverState('Sealed schedule without a device storage cut receipt')
-            if epoch is None and (not db.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='alembic_version'"
-            ).fetchone() or not db.execute('SELECT 1 FROM alembic_version WHERE length(version_num)>0 LIMIT 1').fetchone()):
-                return 'uninitialized'  # Existing file, including zero bytes. Ordinary repair owns it.
-            return 'predecessor'
-        if epoch is None or epoch < first or row is None:
-            raise InvalidCutoverState('Device storage cut receipt does not match the registry epoch')
-        from storage import device_cutover as cut
-
-        try:
-            record = cut._phase(db)  # The same bounded receipt parser used by recovery.
-        except (admission.CutoverNotReady, TypeError, ValueError, RecursionError) as exc:
-            raise InvalidCutoverState('Malformed device storage cut receipt') from exc
-        phase = record['phase']
-        if phase == 'paired':
-            cut.require_completed_main(db)  # A completed cut does not depend on today's Health store.
-        else:
-            if epoch != first:
-                raise InvalidCutoverState('Incomplete cut has advanced past its breaking epoch')
-            _require_cut_revision(db, graph, boundary, first, cut)
-        return phase
-
-
-def _require_cut_revision(db, graph, boundary, first, cut):
-    """A partial cut is the exact breaking stamp and its sealed main shape, not 'at head'."""
-    from storage.migration_policy import classify_migration_source
-    from storage.migrations import declared_compatibility_epoch
-
-    stamps = db.execute('SELECT version_num FROM alembic_version LIMIT 2').fetchall()
-    if stamps != [(boundary.revision,)]:
-        raise InvalidCutoverState('Unknown partial-cut revision')
-    source = Path(boundary.path).read_text(encoding='utf-8')
-    if (classify_migration_source(source).declared != 'breaking'
-            or declared_compatibility_epoch(graph, {boundary.down_revision}) != first - 1):
-        raise InvalidCutoverState('Partial cut does not carry the supported breaking revision')
-    cut._main_names(db)
-    for name in cut.MAIN_TABLES:
-        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (cut.PREFIX + name,)).fetchone():
-            raise InvalidCutoverState('Partial cut is missing a sealed schedule table')
-
-
-def _startup_phase():
-    try:
-        return cut_state()
-    except _RegistryRecoveryFiles:
-        return 'registry_recovery_files_present'
-    except _MissingRegistryTarget:
-        return 'registry_link_target_missing'
-    except (sqlite3.DatabaseError, OSError, CompatibilityEpochError, InvalidCutoverState, admission.CutoverNotReady) as exc:
-        if _sqlite_contention(exc):
-            from storage.device_empty_move import released_health_protected
-            if runtime.current_process_owns_service_instance() and released_health_protected(paths.get_sqlite_state_path()):
-                _status('registry_busy')
-            raise
-        return 'registry_unreadable' if isinstance(exc, (sqlite3.DatabaseError, OSError)) else 'unknown'
-
-
-def _unguarded(phase, reason, generation=None, blocker=None):
-    require_service_owner()
-    if phase == 'paired':
-        from storage.device_cutover import completed_start_private_available
-
-        path = paths.get_sqlite_state_path()
-        try:
-            with closing(sqlite3.connect(path.absolute().as_uri() + '?mode=ro', uri=True)) as db:
-                db.execute('BEGIN')
-                available = completed_start_private_available(db)
-        except (OSError, sqlite3.DatabaseError, admission.CutoverNotReady) as exc:
-            if _sqlite_contention(exc):
-                _status('registry_busy')
-                raise
-            _status('registry_phase_unknown')
-            return RegistryUnknown()
-        if not available:
-            _status('private_store_unavailable')  # Diagnostic, not proof of loss or authorization to replace.
-        else:
-            # This service owns startup and has proved the pair. A refusal from
-            # a previous launch must not be rendered as the current outcome.
-            _remove_status_file(_status_path())
-        return Paired(private_available=available)
-    if phase == 'predecessor':
-        # Negative cut evidence alone doesn't make a foreign/corrupt stamp a
-        # verified predecessor. Ask the ordinary owner, read-only, and never
-        # recover or reinterpret an incompatible registry on deferral.
-        from storage.migrations import IncompatibleDatabaseRevisionError, preflight_database
-        try:
-            preflight_database(paths.get_sqlite_state_path(), read_only=True)
-        except (IncompatibleDatabaseRevisionError, sqlite3.DatabaseError, OSError) as exc:
-            if _sqlite_contention(exc):
-                _status('registry_busy')
-                raise
-            phase = 'unknown'
-    if generation is not None:
-        blocker = generation.blocker('awaiting_exit')
-    if phase in ('initial', 'uninitialized', 'predecessor'):
-        if not _has_device_data():
-            return PreCutDeferred(reason, blocker)
-        _status(reason, generation, blocker=blocker)
-        return PreCutDeferred(reason, blocker)
-    if phase in ('main', 'sealed'):
-        _status('partial_cut_waiting_for_recovery', blocker=blocker)
-        return PartialCutDeferred(reason, blocker)
-    refusal = phase if phase in _REGISTRY_REFUSALS else 'registry_phase_unknown'
-    _status(refusal)
-    return RegistryUnknown(refusal)
-
-
-def _ordinary_start(phase):
-    if phase in _REGISTRY_REFUSALS or phase in ('paired', 'unknown', 'uninitialized'):
-        return _unguarded(phase, 'registry_uninitialized')
-    if phase == 'predecessor':
-        info = paths.get_sqlite_state_path().lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            # An alias is usable by ordinary preparation but cannot be bound
-            # to the cut guard. Don't replace it or tighten ordinary repair.
-            return _unguarded(phase, 'coverage_unknown')
-    return None
-
-
-def _status_path() -> Path:
-    # Never use restart_status.json: the HTTP status renderer returns it verbatim.
-    return paths.get_runtime_dir() / 'device-handoff.json'
-
-
-def _status(reason: str, generation: processes.Generation | None = None, *, blocker: processes.Blocker | None = None) -> None:
-    # Status is diagnostic on every path, including contention. Neither token
-    # resolution nor a failed write may replace the outcome being reported.
-    try:
-        _publish_status(reason, generation, blocker=blocker)
+        pid = os.getpid()
+        if birth := runtime.process_start_token(pid):
+            runtime.write_json(paths.get_runtime_dir() / 'device-page.json', _page_record(pid, birth))
     except Exception:
         pass
 
 
-_listener_wait = None  # Only the publishing service can retire this diagnostic.
-
-
-def _publish_status(reason, generation, *, blocker):
-    global _listener_wait
-    payload = {'reason': reason, 'code': DeviceNotReady.code, 'recorded_at': wall_time(),
-               'writer_pid': os.getpid(), 'writer_start': runtime.process_start_token(os.getpid())}
-    if generation is not None:
-        blocker = generation.blocker('awaiting_exit')
-        payload.update(pid=blocker.pid, start=blocker.start)
-    if blocker is not None:
-        payload['last_observed_blocker'] = blocker.fields()
-    path = _status_path()
-    write_atomic(path, json.dumps(payload))
-    _listener_wait = (path, payload['recorded_at']) if reason == 'waiting_for_new_listener' else None
-
-
-def _remove_status_file(path):
-    try:
-        info = path.lstat()
-        if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-            path.unlink()
-    except OSError:
-        pass  # An optional diagnostic is never a startup prerequisite.
-
-
-async def retire_listener_wait():
-    if _listener_wait is not None:
-        import asyncio
-        await asyncio.to_thread(_retire_own_wait, _listener_wait)
-
-
-def _retire_own_wait(pending):
-    global _listener_wait
-    try:
-        path, stamp = pending
-        if pending == _listener_wait and path == _status_path():
-            status = local_status() or {}
-            if (status.get('reason') == 'waiting_for_new_listener' and status['writer_pid'] == os.getpid()
-                    and status.get('recorded_at') == stamp and status['writer_start'] == runtime.process_start_token(os.getpid())):
-                _remove_status_file(path)
-            if not path.exists() or (status and status.get('recorded_at') != stamp):
-                _listener_wait = None
-    except Exception:
-        pass  # Never turn a successful dispatch proof into a failure over a diagnostic.
-
-
-def local_status() -> dict | None:
-    return _read_local_status()
-
-
-def refused_start_result(*, pid: int, writer_start: str, since: float) -> dict | None:
-    """Require both launcher-observed identity fields and this invocation's time window."""
-    if (type(pid) is not int or not 0 < pid <= 2**31-1 or not processes.valid_birth(writer_start)
-            or type(since) not in (float, int) or not 0 <= since <= wall_time()):
-        return None
-    status = _read_local_status(child_pid=pid, child_start=writer_start, since=since)
-    if status is not None and status['start_result']['reason'] in REFUSALS:
-        return status['start_result']
-    return None
-
-
-def _read_local_status(*, child_pid=None, child_start=None, since=None):
-    from core.private_fs import is_private
-
-    try:
-        path = _status_path()
-        before = path.lstat()
-        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
-            return None
-        # Do not block on a substituted pipe or follow a substituted link. A
-        # platform without safe open flags cannot supply this optional receipt.
-        if not hasattr(os, 'O_NOFOLLOW') or not hasattr(os, 'O_NONBLOCK'):
-            return None
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+def _wait_for_page(page, deadline):
+    while time.monotonic() < deadline:
         try:
-            info = os.fstat(fd)
-            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not os.path.samestat(before, info)
-                    or info.st_uid != os.geteuid() or not is_private(path, info.st_mode, fd=fd)
-                    or info.st_size > 4096):
-                return None
-            data = os.read(fd, 4097)
-        finally:
-            os.close(fd)
-        if len(data) > 4096:
-            return None
-        entry = json.loads(data)
-    except (OSError, ValueError, RecursionError):
-        return None
-    if not isinstance(entry, dict) or not isinstance(entry.get('reason'), str) or entry['reason'] not in _REGISTRY_REFUSALS | STORAGE_REFUSALS | {
-        'waiting_for_previous_ui', 'waiting_for_previous_service', 'waiting_for_new_listener',
-        'coverage_unknown', 'waiting_for_admission', 'sealing', 'registry_uninitialized',
-        'partial_cut_waiting_for_recovery', 'installer_busy', 'private_store_unavailable', 'device_cut_space_short',
-    }:
-        return None
-    # A dead startup/supervisor cannot still be waiting or sealing. Keep an
-    # explicit refusal: it is the last attempt's outcome, not an active wait.
-    pid, start = entry.get('writer_pid'), entry.get('writer_start')
-    if type(pid) is not int or not 0 < pid <= 2**31-1 or not processes.valid_birth(start):
-        return None
-    if child_pid is not None:
-        stamp = entry.get('recorded_at')
-        if (pid != child_pid or start != child_start or type(stamp) not in (float, int) or not since <= stamp <= wall_time()
-                or not math.isfinite(stamp)):
-            return None
-    refusals = _REGISTRY_REFUSALS | STORAGE_REFUSALS | {'coverage_unknown', 'partial_cut_waiting_for_recovery'}
-    if entry['reason'] not in refusals and runtime.process_start_token(pid) != start:
-        return None
-    result = dict(reason=entry['reason'], code=DeviceNotReady.code, writer_pid=pid, writer_start=start)
-    stamp = entry.get('recorded_at')
-    if type(stamp) in (int, float) and 0 <= stamp <= wall_time():
-        result['recorded_at'] = stamp
-    blocker = processes.Blocker.from_status(entry.get('last_observed_blocker'))
-    if blocker:
-        result['last_observed_blocker'] = blocker.fields()
-        if entry['reason'] in ('waiting_for_previous_ui', 'waiting_for_previous_service'):
-            result.update(pid=blocker.pid, start=blocker.start)
-    # Keep the handoff reason for old local diagnostics. The start result is
-    # more specific: a conflicting PID record is not a confirmed predecessor.
-    # Neither spelling is ever consumed as authority to stop a process.
-    result['start_result'] = start_result(entry['reason'], blocker)
-    return result
+            if _current_page(page) or page.exited():
+                return True
+        except processes.CoverageUnknown:
+            pass  # An unreadable birth has not demonstrated exit.
+        time.sleep(min(.05, max(0., deadline - time.monotonic())))
+    return False
 
 
-def _not_ready(message):
-    # Only diagnostic. A local record never grants admission or authorizes a stop.
-    return DeviceNotReady(message, processes.Blocker.from_status((local_status() or {}).get('last_observed_blocker')))
+def _drained(previous, deadline, *, note=_ignore_reason):
+    live = set(previous)
+    recheck = set()
+    remaining = _EXIT_SETTLE
+    settle = None
 
+    def pause_settle():
+        # Preserve the unused allowance before an ordinary retirement/publication wait.
+        nonlocal remaining, settle
+        if settle is not None:
+            remaining = max(0., settle - time.monotonic())
+            settle = None
 
-def previous_service() -> set[processes.Generation]:
-    """Capture the lock record before acquire replaces it. Absence is not proof."""
-    record = runtime.read_service_instance_lock_record() or {}
-    pid, start = record.get('pid'), record.get('start_token')
-    if type(pid) is int and pid > 0 and pid != os.getpid() and isinstance(start, str) and start:
-        return {processes.Generation(pid, start, 'service')}
-    return set()
+    def retry_read():
+        nonlocal settle
+        now = time.monotonic()
+        if settle is None:
+            settle = min(deadline, now + remaining)
+        if now < settle:
+            time.sleep(min(.05, settle - now))
+        return time.monotonic() < settle
 
-
-def _role_pids() -> dict[str, int | None]:
-    return {'ui': runtime._read_pid_file(paths.get_runtime_ui_pid_path()),
-            'service': runtime._read_pid_file(paths.get_runtime_pid_path())}
-
-
-def _stop_refusal(records: dict[str, int | None], generations: set[processes.Generation]) -> processes.CoverageUnknown | None:
-    """None only for an unchanged, freshly verified selection. A refusal never names a stop target."""
-    if records != _role_pids():
-        return processes.CoverageUnknown()
-    for role, pid in records.items():
-        if not pid:
-            continue
+    now = time.monotonic()
+    retirement_deadline = now + max(0., deadline - now) / 2
+    while time.monotonic() < deadline:
         try:
-            if psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
-                continue
-            token = runtime.process_start_token(pid)
-            if token is None:
-                return processes.CoverageUnknown()
-            if processes.Generation(pid, token, role) not in generations:
-                # Attribute the refusal only if publication and birth still agree.
-                # No command evidence for this selection; don't invent an entry.
-                if (processes.valid_birth(token) and records == _role_pids()
-                        and runtime.process_start_token(pid) == token):
-                    return processes.CoverageUnknown(processes.Blocker(
-                        pid, token, 'process command unreadable', 'record_conflict'))
-                return processes.CoverageUnknown()
-        except psutil.NoSuchProcess:
-            continue  # This recorded process no longer needs a stop.
-        except (psutil.Error, OSError):
-            return processes.CoverageUnknown()
-    return None
-
-
-class _StopPublication(runtime._RuntimePidRecord):
-    """Classify just this numeric publication, under the ordinary PID writer lock."""
-    @classmethod
-    def _from_identities(cls, pid, path, stamp, identities):
-        if path.with_suffix('.pid.json').is_symlink():
-            raise ValueError('Unverified PID companion')
-        matched = False
-        for item in identities:
-            saved = item.get('stamp')
-            if (type(item.get('pid')) is not int or item['pid'] <= 0 or not isinstance(saved, list)
-                    or len(saved) != 2 or not all(type(n) is int for n in saved) or 'start_token' not in item
-                    or (item['start_token'] is not None and not processes.valid_birth(item['start_token']))):
-                raise ValueError('Malformed PID companion')
-            if item['pid'] == pid and saved == stamp:
-                if matched or item['start_token'] is None:
-                    raise ValueError('Ambiguous or unreadable published birth')
-                matched = True
-        return super()._from_identities(pid, path, stamp, identities)
-
-
-def _publications():
-    return {role: _StopPublication.read(path) for role, path in (
-        ('service', paths.get_runtime_pid_path()), ('ui', paths.get_runtime_ui_pid_path()))}
-
-
-def _held_service_publication(pid, start):
-    """A record read through the same physical handle on which contention was observed."""
-    path = runtime.get_service_lock_path()
-    try:
-        with path.open('r+', encoding='utf-8') as lock:
-            if runtime._take_lock_file(lock):  # Unlike _try_lock_file, errors are not contention.
-                runtime._unlock_file(lock)
+            live = processes.discover(retained=live, recorded=processes.recorded_pids(), current_page=_current_page,
+                                      recheck=recheck)
+        except processes.PagePublicationPending as pending:
+            # Re-read publication for this birth, not the import roots, while it
+            # starts. Rescan everyone before handing permission to the worker.
+            pause_settle()
+            if not _wait_for_page(pending.generation, deadline):
+                note(_WaitReason('page_publication_pending', pending.generation))
                 return False
-            obj = os.fstat(lock.fileno())
-            lock.seek(0)
-            record = json.load(lock)
-            return (stat.S_ISREG(obj.st_mode) and os.path.samestat(obj, path.stat())
-                    and isinstance(record, dict) and record.get('pid') == pid and record.get('start_token') == start)
-    except (OSError, UnicodeError, ValueError):
-        return False
-
-
-class _StopSelection:
-    """Private to a supervisor census. No issuer or storage guard consumes these witnesses."""
-    def __init__(self, publications):
-        self.publications = publications
-        self.witnessed = {}
-
-    def witness(self, role, proc, start, argv):
-        record = self.publications[role]
-        other = self.publications['ui' if role == 'service' else 'service']
-        if (not record or record.pid != proc.pid or not processes.valid_birth(start)
-                or (other and other.pid == proc.pid)):
-            return False
-        if record.start_token is not None:
-            ok = record.start_token == start
-        elif role == 'service':
-            ok = _held_service_publication(proc.pid, start)
-        else:
-            # A released republication can leave a newer launcher's companion
-            # behind. Only an identity bound to this PID and stamp counts.
-            ok = processes.owns_released_ui_endpoint(proc, argv)
-        if ok:
-            self.witnessed[proc.pid] = (role, start)
-        return ok
-
-    def companion_conflict(self):
-        # A different publisher birth vetoes even an otherwise fresh role.
-        # Never blame a different role's (possibly perfectly valid) PID.
-        for record in self.publications.values():
-            if not record or record.start_token is None:
-                continue
-            try:
-                if psutil.Process(record.pid).status() == psutil.STATUS_ZOMBIE:
-                    continue
-                live = runtime.process_start_token(record.pid)
-                if not processes.valid_birth(live):
-                    return processes.CoverageUnknown()
-                if record.start_token != live:
-                    blocker = (processes.Blocker(record.pid, live, 'process command unreadable', 'record_conflict')
-                               if runtime.process_start_token(record.pid) == live else None)
-                    return processes.CoverageUnknown(blocker)
-            except psutil.NoSuchProcess:
-                continue
-        return None
-
-
-def stopped_generations() -> set[processes.Generation]:
-    """Precondition for promoting the existing stop, not admission to storage."""
-    retained = previous_service()
-    for _ in range(3):
-        try:
-            publications = _publications()
-            records = {role: rec.pid if rec else None for role, rec in publications.items()}
-            selection = _StopSelection(publications)
-            try:
-                conflict = selection.companion_conflict()
-                if conflict:
-                    raise conflict
-                # Retention is wait evidence, never evidence to stop its current occupant.
-                recorded = processes.recorded_pids() | {g.pid for g in retained}
-                observed = processes.discover(retained=set(), recorded=recorded, stop_witness=selection.witness)
-                retained = {g for g in retained if not g.exited()} | observed
-                if selection.witnessed:
-                    home = paths.get_vibe_remote_dir().stat()
-                    user = os.path.normcase(psutil.Process().username()) if os.name != 'posix' else ''
-                    for pid, (role, birth) in tuple(selection.witnessed.items()):
-                        selected = processes._observe(pid, recorded, home, user, stop_witness=selection.witness)
-                        if selected != processes.Generation(pid, birth, role):
-                            raise processes.CoverageUnknown()
-                refusal = _stop_refusal(records, observed)
-            except processes.CoverageUnknown as exc:
-                refusal = exc
-            if _publications() != publications:
-                refusal = processes.CoverageUnknown()  # Unattributable publication churn.
-        except (psutil.Error, OSError, KeyError, ValueError, RuntimeError):
-            refusal = processes.CoverageUnknown()
-        if refusal is None:
-            return {g for g in retained if g.role == 'service' or g.pid == records['ui']}
-    if _has_device_data():
-        _status('coverage_unknown', blocker=refusal.blocker)
-    raise refusal
-
-
-def wait_for_stopped(generations: set[processes.Generation]) -> None:
-    deadline = time.monotonic() + _DRAIN_SECONDS
-    try:
-        for generation in sorted(generations, key=lambda item: (item.role, item.pid)):
-            if not generation.exited():
-                if _has_device_data():
-                    _status('waiting_for_previous_' + generation.role, generation)
-                while not generation.exited():
-                    if time.monotonic() >= deadline:
-                        return  # Not an exit proof. The candidate must rediscover.
-                    time.sleep(0.1)
-    except processes.CoverageUnknown as exc:
-        if _has_device_data():
-            _status('coverage_unknown', blocker=exc.blocker)
-        raise
-
-
-def pending_file_move_before_ui() -> bool:
-    """Launch ordering only: never a census, a stop decision or permission to migrate."""
-    from core import device_channel_release
-    from storage.device_empty_move import both_siblings_absent
-
-    if not device_channel_release.SHIPS_V1:
-        return False
-    try:
-        registry = paths.get_sqlite_state_path()
-        return not both_siblings_absent(registry) and cut_state(budget_seconds=0) == 'predecessor'
-    except (OSError, sqlite3.Error, CompatibilityEpochError, InvalidCutoverState, admission.CutoverNotReady):
-        # The starting service still resolves the actual files under its locks.
-        return False
-
-
-def service_ready_before_ui(service_pid: int, *, timeout=None) -> int:
-    """One ordinary readiness budget, including its bounded database-prep allowance."""
-    pid = runtime.wait_for_service_ready(service_pid, timeout=runtime.SERVICE_SLOW_START_TIMEOUT_SECONDS
-                                         if timeout is None else timeout)
-    if pid is None:
-        raise _not_ready('Service did not complete its device storage handoff')
-    return pid
-
-
-def _active_supervisor() -> dict | None:
-    from vibe.upgrade import restart_record_is_pending
-
-    path = runtime.get_restart_status_path()
-    entry = runtime.read_json(path) or {}
-    return entry if restart_record_is_pending(entry, path) else None
-
-
-class _Abandon(Exception):
-    def __init__(self, reason, generation=None, *, blocker=None):
-        self.reason, self.generation, self.blocker = reason, generation, blocker
-
-
-class _RequestRestart(_Abandon):
-    def __init__(self, generation, records, generations):
-        super().__init__('waiting_for_previous_ui', generation)
-        self.records, self.generations = records, generations
-
-
-def _has_device_data():
-    """Positive evidence governs waits/diagnostics, never permission to seal."""
-    from storage.device_empty_move import has_device_data
-    return has_device_data(paths.get_sqlite_state_path())
-
-
-def restart_needs_handoff():
-    """Select the stop plan only; the starting service independently guards every seal."""
-    try:
-        return cut_state(budget_seconds=0) in ('initial', 'uninitialized', 'predecessor') and _has_device_data()
-    except Exception:
-        return False
-
-
-def _drain(previous: set[processes.Generation]) -> None:
-    recorded = processes.recorded_pids()
-    live = processes.discover(retained=previous, recorded=recorded)
-    announced = None
-    deadline = time.monotonic() + _DRAIN_SECONDS
-    next_check = 0.0
-    while live:
-        # Retiring reload parents and a service's last worker can legitimately
-        # outlive their records. Do not signal them or discard their identity.
-        current = min(live, key=lambda item: (item.role, item.pid))
-        if current != announced:
-            if not _has_device_data():
-                raise _Abandon('waiting_for_previous_' + current.role, current)
-            _status('waiting_for_previous_' + current.role, current)
-            announced = current
-        if time.monotonic() >= next_check:
-            # Status can keep naming a retiring P long after the real UI PID
-            # file publishes Q. Only the *currently published* UI is a stop
-            # target. Rediscover a new publication rather than signalling P.
-            roles = _role_pids()
-            if roles['ui'] and not any(g.role == 'ui' and g.pid == roles['ui'] for g in live):
-                updated = processes.recorded_pids()
-                if roles['ui'] not in recorded or updated != recorded:
-                    recorded = updated
-                    live = processes.discover(retained=live, recorded=recorded)
-            published = next((g for g in live if g.role == 'ui' and g.pid == roles['ui']), None)
-            job = _active_supervisor()
-            serving = next((g for g in live if g.role == 'ui' and g != published and processes.has_listener(g)), None)
-            stopped = job is not None and 'wait_service_lock_release_seconds' in (job.get('stage_durations') or {})
-            if published is not None and stopped and processes.has_container_ui_supervisor(published):
-                raise processes.CoverageUnknown(published.blocker('respawning_ui'))
-            incumbent = published or serving
-            if incumbent is not None and (job is None or stopped or serving is not None):
-                if job is not None:
-                    raise _Abandon('waiting_for_previous_ui', incumbent)  # join; never recursively seed
-                own_start = runtime.process_start_token(os.getpid())
-                if not own_start:
-                    raise processes.CoverageUnknown
-                raise _RequestRestart(incumbent, roles, live | {processes.Generation(os.getpid(), own_start, 'service')})
-            next_check = time.monotonic() + 2
-        if time.monotonic() >= deadline:
-            raise _Abandon('waiting_for_previous_' + current.role, current)
-        time.sleep(0.1)
-        require_service_owner()
-        if time.monotonic() >= deadline:
-            raise _Abandon('waiting_for_previous_' + current.role, current)
-        live = {g for g in live if not g.exited()}
+            continue
+        except processes.CoverageUnknown as doubt:
+            if not doubt.read_race or not retry_read():
+                blocker = doubt.blocker
+                note(_WaitReason(blocker.reason if blocker else 'incomplete_inventory', blocker, doubt.read_race))
+                return False  # Stable entry, origin, home or inventory uncertainty will not settle on exit time.
+            continue
         if not live:
-            recorded = processes.recorded_pids()
-            live = processes.discover(retained=set(), recorded=recorded)
+            clear = time.monotonic() < deadline
+            if not clear:
+                note(_WaitReason('census_deadline'))
+            return clear
+        if any(g.role == 'ui' for g in live):
+            # Resolved page, possibly observed just before publication. A
+            # previously witnessed predecessor is never excused by a later file.
+            prior = next((g for g in live if g in previous), None)
+            if prior is not None:
+                note(_WaitReason('previous_page' if prior.role == 'ui' else 'previous_service', prior))
+                return False
+            for page in [g for g in live if g.role == 'ui']:
+                # The current page publishes before it binds. An already-serving
+                # same-home page without that publication is not in its launch race.
+                try:
+                    if not _current_page(page) and processes.has_listener(page) and not _current_page(page):
+                        note(_WaitReason('previous_page', page))
+                        return False
+                except processes.CoverageUnknown:
+                    if not retry_read():
+                        note(_WaitReason('identity_unverified', page, True))
+                        return False
+                    break  # Re-read listener / publication. Denial does not establish a late publisher.
+                pause_settle()
+                if not _wait_for_page(page, deadline):
+                    note(_WaitReason('page_publication_pending', page))
+                    return False
+                live.discard(page)
+            continue
+        pause_settle()
+        if time.monotonic() >= retirement_deadline:
+            note(_WaitReason('previous_service', next(iter(live))))
+            return False
+        time.sleep(min(.1, max(0., retirement_deadline - time.monotonic())))
+    note(_WaitReason('census_deadline'))
+    return False
 
 
-def _publish_initial_registry(main):
-    """Publish one closed, fully stamped database; a failed attempt owns only its staging dir."""
-    from config.atomic_io import _fsync_directory
-    from storage.migrations import INITIAL_REVISION, run_migrations
-    from storage.mobile_store_file import rename_exclusive
-
-    with tempfile.TemporaryDirectory(prefix='.handoff-', dir=main.parent) as directory:
-        staged = Path(directory) / main.name
-        run_migrations(staged, revision=INITIAL_REVISION, prune_backups_after_upgrade=False)
-        with closing(sqlite3.connect(staged)) as db:
-            if (db.execute('PRAGMA journal_mode=DELETE').fetchone() != ('delete',)
-                    or db.execute('SELECT version_num FROM alembic_version').fetchall() != [(INITIAL_REVISION,)]):
-                raise InvalidCutoverState('Cannot publish incomplete initial registry')
-        if cut_state() != 'initial':
-            raise InvalidCutoverState('Instance registry changed during initialization')
-        if os.name == 'nt':
-            os.rename(staged, main)  # Windows rename already refuses an existing destination.
-        else:
-            rename_exclusive(staged, main)
-        _fsync_directory(main.parent)
+def previous_service():
+    record = runtime.read_service_instance_lock_record() or {}
+    pid, birth = record.get('pid'), record.get('start_token')
+    return {processes.Generation(pid, birth, 'service')} if (
+        type(pid) is int and pid > 0 and pid != os.getpid() and processes.valid_birth(birth)) else set()
 
 
-def _drained_registry():
-    """Called holding the ordinary migration lock through preparation and pairing."""
-    from storage.migrations import guard_source_checkout_default_state_migration, preflight_for_write
-
-    main = paths.get_sqlite_state_path()
-    guard_source_checkout_default_state_migration(main)
-    phase = _startup_phase()
-    if phase == 'registry_recovery':
-        with _terminal_storage_check('registry_phase_unknown'):
-            preflight_for_write(main)
-        phase = _startup_phase()
-    if phase == 'initial':
-        with _terminal_storage_check('registry_phase_unknown'):
-            _publish_initial_registry(main)
-        phase = _startup_phase()
-    return phase
+def prepare_device_storage(*, previous=(), missing_main=False) -> DeviceStorageState:
+    """Return a feature result within one wall-clock budget, including census and staging."""
+    start = time.monotonic()
+    state, reason = _bounded_prepare(previous, missing_main, start + _BUDGET - .1)
+    elapsed = time.monotonic() - start
+    try:
+        logging.getLogger(__name__).info('device_storage_start state=%s elapsed_s=%.3f%s',
+                                         'quiet' if state.quiet else state.state, elapsed,
+                                         reason.fields() if state.state == 'waiting' else '')
+    except Exception:
+        pass  # Diagnostics cannot prevent service startup.
+    return state
 
 
-@contextmanager
-def _reconciled_storage(held, gate, borrow, previous):
-    """The sole runtime issuer. No separate factory taking an all-clear."""
-    ui_path = paths.get_runtime_dir() / 'ui-start.lock'
-    acquisition = gate.held_acquisition(ui_path)
-    holder = (os.getpid(), threading.current_thread(), runtime.process_start_token(os.getpid()))
-    def location():
-        return (admission._inode(paths.get_vibe_remote_dir(), directory=True),
-                admission._inode(paths.get_runtime_dir(), directory=True), admission._inode(runtime.get_service_lock_path()))
-    origin = location()
-    def check_exclusion():
-        if not runtime.service_borrow_is_live(borrow):
-            raise runtime.ServiceAlreadyRunningError(lock_path=runtime.get_service_lock_path())
-        if (not holder[2] or acquisition is None
-                or gate.held_acquisition(ui_path) is not acquisition or location() != origin):
-            raise processes.CoverageUnknown
-    check_exclusion()
-    _drain(previous)
-    check_exclusion()
-    from storage.lock import MigrationFileLock, migration_lock_path_for
+def _bounded_prepare(previous, missing_main, deadline):
+    result = [(WAITING, _WaitReason())]
+    child = []
+    cancelled = threading.Event()
+    done = threading.Event()
+
+    def attempt():
+        process = None
+        try:
+            if not runtime.current_process_owns_service_instance():
+                result[0] = WAITING, _WaitReason('owner_unavailable')
+                return
+            root = str(Path(__file__).resolve().parents[1])
+            code = ('import sys;sys.path.insert(0,sys.argv.pop(1));'
+                    'from vibe.device_cutover_handoff import _worker;_worker()')
+            from storage.migrations import alembic_dir
+            process = subprocess.Popen([sys.executable, '-IB', '-c', code, root, str(deadline), str(int(missing_main)),
+                                        str(alembic_dir())],
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                       text=True, encoding='ascii', errors='replace')
+            child.append(process)
+            if cancelled.is_set():
+                return
+            census_notes = []
+            reply = process.stdout.readline(64)
+            if reply.strip() == 'census':
+                # A late page may publish after ordinary retirement stops waiting.
+                # End its wait before the hard deadline so the worker can classify
+                # a refusal (including quiet WAITING), reply, and exit.
+                remaining = max(0., deadline - time.monotonic())
+                clear = _drained(previous, deadline - min(1., remaining / 2), note=census_notes.append)
+                if cancelled.is_set():
+                    return
+                process.stdin.write('clear\n' if clear else 'wait\n')
+                process.stdin.flush()
+                reply = process.stdout.readline(64)
+            word, _, detail = reply.strip().partition(' ')
+            if len(reply) == 64 and not reply.endswith('\n'):
+                # Reject the entire frame. Drain bounded chunks so a full pipe
+                # does not prevent worker exit.
+                word, detail = '', ''
+                while not cancelled.is_set() and process.stdout.read(4096):
+                    pass
+            if detail and not (word in ('waiting', 'quiet') and detail in _WORKER_REASONS):
+                word, detail = '', ''  # Junk after a valid prefix is not a valid state reply.
+            code = process.wait(timeout=max(0, deadline - time.monotonic()))
+            if not code and not cancelled.is_set():
+                state = {'ready': READY, 'quiet': QUIET, 'unusable': UNUSABLE}.get(word, WAITING)
+                reason = _WaitReason()
+                if word in ('waiting', 'quiet') and detail in _WORKER_REASONS:
+                    if detail == 'census':
+                        reason = census_notes[-1] if census_notes else reason
+                    else:
+                        reason = _WaitReason(detail)
+                result[0] = state, reason
+            elif time.monotonic() >= deadline:
+                result[0] = WAITING, _WaitReason('budget_exhausted')
+        except subprocess.TimeoutExpired:
+            result[0] = WAITING, _WaitReason('budget_exhausted')
+        except OSError:
+            result[0] = WAITING, _WaitReason('transient_io')
+        except Exception:
+            pass
+        finally:
+            if process is not None:
+                try:
+                    if process.poll() is None:
+                        process.kill()
+                    process.wait()
+                finally:
+                    for pipe in (process.stdin, process.stdout):
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass  # The worker may already be gone; close its other pipe too.
+            done.set()
 
     try:
-        held.enter_context(MigrationFileLock(migration_lock_path_for(paths.get_sqlite_state_path()),
-                                             timeout_seconds=_DRAIN_SECONDS if _has_device_data() else 0))
-    except MigrationLockTimeout:
-        raise _Abandon('waiting_for_admission') from None
-    check_exclusion()
-    phase = _drained_registry()
-    check_exclusion()
-    ordinary = _ordinary_start(phase)
-    if ordinary is not None or phase not in ('main', 'sealed', 'predecessor'):
-        held.close()  # No borrowed guard. Keep only ordinary service lifetime ownership.
-        yield ordinary if ordinary is not None else _unguarded('unknown', 'registry_phase_unknown')
-        return
-    registry = admission.RegistryBinding(paths.get_sqlite_state_path())
-    binding = admission._location()
-    if binding[:3] != origin or registry.identity != binding[-1]:
-        raise processes.CoverageUnknown
-    guard = admission.CutoverAdmissionGuard(gate, acquisition, borrow, holder, binding, registry)
-    if phase == 'predecessor':
-        from storage.device_move_space import move_has_space
-        if not move_has_space(registry.path, registry.path.parent / 'mobile'):
-            raise _Abandon('device_cut_space_short')
-    token = admission._completed_handoff.set(guard)
-    try:
-        guard.require_live()
-        visible = _has_device_data()
-        if visible:
-            _status('sealing')
-        from storage.device_cutover import verify_sealed_source
-
-        if phase in ('main', 'sealed'):
-            # The main migration already committed. Finish forward before
-            # letting normal startup construct a store or a controller.
-            with _terminal_storage_check('device_recovery_failed', busy_reason='device_recovery_busy'), runtime.service_database_preparation():
-                verify_sealed_source(guard=guard)
-            yield GuardHeld(guard)
-        else:
-            yield GuardHeld(guard)  # Includes Alembic stamp and outer commit.
-            with _terminal_storage_check('device_recovery_failed', busy_reason='device_recovery_busy'), runtime.service_database_preparation():
-                verify_sealed_source(guard=guard)
-    finally:
-        admission._completed_handoff.reset(token)
-        for db in guard._registries:
-            db.close()
-    if visible:
-        _status('waiting_for_new_listener')
+        threading.Thread(target=attempt, daemon=True, name='device-storage-start').start()
+        if done.wait(max(0, deadline - time.monotonic())):
+            return result[0]
+        cancelled.set()
+        if child and child[0].poll() is None:
+            child[0].kill()  # Only the exact child we spawned. The helper thread reaps it.
+    except Exception:
+        cancelled.set()
+        return WAITING, _WaitReason()
+    return WAITING, _WaitReason('budget_exhausted')
 
 
 def current_guard():
-    """Borrowed by the breaking revision on this same startup thread only."""
     guard = admission._completed_handoff.get()
     if guard is None:
-        raise _not_ready('Device storage migration requires the service handoff')
+        raise admission.CutoverNotReady('No active device move')
     guard.require_live()
     return guard
 
 
-def alembic_guard(url: str):
-    """Borrow only in the issuer thread, and never redirect a different DB.
-
-    Absence is ordinary Alembic behavior, not permission for a breaking
-    revision. The revision itself must require current_guard().
-    """
+def alembic_guard(url):
     guard = admission._completed_handoff.get()
     if guard is not None:
         from storage.db import sqlite_url
-
         guard.require_live()
-        if url != sqlite_url(paths.get_sqlite_state_path()):
-            raise InvalidCutoverState('Guarded migration target is not the instance registry')
+        if url != sqlite_url(guard._registry.path):
+            raise admission.CutoverNotReady('Unexpected device migration registry')
     return guard
 
 
 @contextmanager
-def _admitted_start(previous: set[processes.Generation]):
+def _move_scope(main, parent, deadline, *, binding=None):
+    if binding is None:
+        binding = admission.RegistryBinding(main)
+    holder = (os.getpid(), threading.current_thread())
+    guard = admission.CutoverAdmissionGuard(parent, deadline, holder, admission._location(), binding)
+    token = admission._completed_handoff.set(guard)
     try:
-        # Do not wait in reverse of offline maintenance's UI -> service order.
-        # No proof exists on a failed try. Give up the service lock and start
-        # afresh in canonical order, retaining any new predecessor record.
-        with ExitStack() as held:
-            borrow = held.enter_context(runtime.borrow_service_instance_lock())
-            require_service_owner()
-            phase = _startup_phase()
-            if phase == 'registry_unreadable':
-                from storage.device_empty_move import released_health_protected
-                if not released_health_protected(paths.get_sqlite_state_path()):
-                    # Let ordinary preparation diagnose the main file. Do not
-                    # turn its own SQLite error into a device wait or hold.
-                    yield OrdinaryPreparation()
-                    return
-            if phase in ('registry_recovery_files_present', 'registry_link_target_missing'):
-                from storage.device_empty_move import released_health_protected
-                from storage.registry_binding import ordinary_missing_registry
-                main = paths.get_sqlite_state_path()
-                if not main.exists() and not released_health_protected(main):
-                    # No existing main and no protected private store. Keep the
-                    # released SQLite initialization behavior, not a cut refusal.
-                    with ordinary_missing_registry(main):
-                        yield PreCutDeferred('ordinary_initialization')
-                    return
-            if phase in ('main', 'sealed'):
-                from storage.device_empty_move import resume_empty
-                if resume_empty(paths.get_sqlite_state_path()):
-                    phase = _startup_phase()
-            if phase in ('initial', 'predecessor'):
-                from storage.device_empty_move import EmptyPublicationUnavailable, candidate
-                from storage.migrations import run_migrations
-                main = paths.get_sqlite_state_path()
-                if phase == 'initial':
-                    empty = candidate(None, main)
-                else:
-                    with closing(sqlite3.connect(main.absolute().as_uri() + '?mode=ro', uri=True)) as db:
-                        db.execute('BEGIN')
-                        empty = candidate(db, main)
-                if empty:
-                    # The ordinary migrator rechecks under its lock and in the cut's
-                    # writer. If data appeared it leaves the cut unapplied: drain below.
-                    try:
-                        with runtime.service_database_preparation():
-                            run_migrations(main, move_empty=True)
-                    except EmptyPublicationUnavailable:
-                        yield PreCutDeferred('empty_publication_unavailable')
-                        return
-                    phase = _startup_phase()
-            ordinary = _ordinary_start(phase)
-            if ordinary is not None:
-                yield ordinary
-                return
-            try:
-                gate = held.enter_context(admission.CutoverUILease())
-            except MigrationLockTimeout:
-                if phase not in ('main', 'sealed') and not _has_device_data():
-                    raise _Abandon('waiting_for_admission') from None
-                _status('waiting_for_admission')
-                held.close()  # End the borrow, not the lifetime lock.
-                require_service_owner()
-                runtime.release_service_instance_lock(verify_owner=True)
-                deadline = time.monotonic() + 5
-                while True:
-                    try:
-                        gate = held.enter_context(admission.CutoverUILease())
-                        break
-                    except MigrationLockTimeout:
-                        if time.monotonic() >= deadline:
-                            runtime.acquire_service_instance_lock()  # Ordinary lifetime ownership, never a grant.
-                            raise _Abandon('waiting_for_admission') from None
-                        time.sleep(0.05)
-                previous = previous | previous_service()
-                borrow = held.enter_context(runtime.borrow_service_instance_lock())
-                require_service_owner()
-                ordinary = _ordinary_start(_startup_phase())
-                if ordinary is not None:
-                    gate.release()  # Not migrating; no proof to keep.
-                    yield ordinary
-                    return
-            with _reconciled_storage(held, gate, borrow, previous) as outcome:
-                yield outcome
-    except processes.CoverageUnknown as exc:
-        raise _Abandon('coverage_unknown', blocker=exc.blocker) from None
+        guard.require_live()
+        yield guard
+    finally:
+        admission._completed_handoff.reset(token)
+        for db in guard._registries:
+            db.close()
 
 
 @contextmanager
-def storage_start():
-    """Acquire the service lifetime lock already pinned; main owns final teardown."""
-    from core import device_channel_release
+def _marker_writer(binding, deadline):
+    """Change metadata only on the registry selected for this worker's attempt."""
+    from storage.device_detach import owned_parent
 
-    if not device_channel_release.SHIPS_V1:
-        raise DeviceNotReady('This build does not issue a device storage handoff')
-    previous = previous_service()
-    with ExitStack() as held:
-        for attempt in range(3):
-            blocker = None
+    with MigrationFileLock(migration_lock_path_for(binding.path), timeout_seconds=0):
+        _parent(deadline)
+        owned_parent(paths.get_state_dir(), binding.original)
+        with closing(binding.open_writer(sqlite3.connect, timeout=0)) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            binding.check()
+            yield db
+            binding.check()
+            _parent(deadline)
+
+
+def _meta(binding, deadline, key, value):
+    with _marker_writer(binding, deadline) as db:
+        db.execute("INSERT INTO state_meta(key,value_json,updated_at) VALUES(?,?,CURRENT_TIMESTAMP) "
+                   "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
+                   (key, json.dumps(value, separators=(',', ':'))))
+
+
+def _parent(deadline):
+    pid = os.getppid()
+    record = runtime.read_service_instance_lock_record() or {}
+    if (time.monotonic() >= deadline or record.get('pid') != pid or not record.get('start_token')
+            or record['start_token'] != runtime.process_start_token(pid)
+            or record.get('phase') not in (runtime.SERVICE_PHASE_STARTING, runtime.SERVICE_PHASE_MIGRATING)
+            or runtime.service_instance_lock_available() != (False, pid)):
+        raise admission.CutoverBusy('No starting service owns this move')
+    return pid, record['start_token']
+
+
+def _attempt(main, deadline, missing_main, script_location=None, *, binding=None, census=None, note=_ignore_reason):
+    from storage import device_cutover as cut, device_empty_move as empty
+    from storage.device_detach import DetachUnavailable, owned_parent
+    from storage.device_pool_erase import CLEANUP_ONLY, INTENT
+    from vibe.binding_admission import reset_in_progress
+    from storage.device_legacy_attach import stage_paired_start
+    from storage.device_move_space import move_has_space
+
+    parent = _parent(deadline)
+    if binding is None:
+        binding = admission.RegistryBinding(main)
+    binding.check()
+    try:
+        owned_parent(paths.get_state_dir(), main)
+    except DetachUnavailable:
+        # Do not write a diagnostic into another home's physical registry.
+        return UNUSABLE
+    with MigrationFileLock(migration_lock_path_for(main), timeout_seconds=0):
+        with closing(sqlite3.connect(main.as_uri() + '?mode=ro', uri=True, timeout=0)) as db:
+            db.execute('BEGIN')
+            if db.execute('SELECT 1 FROM state_meta WHERE key IN (?,?,?) LIMIT 1',
+                          (UNUSABLE_KEY, INTENT, CLEANUP_ONLY)).fetchone():
+                return UNUSABLE
+            if reset_in_progress():
+                note('reset_pending')
+                return WAITING
+            restage = db.execute('SELECT 1 FROM state_meta WHERE key=?', (RESTAGE_KEY,)).fetchone()
+            new_registry = db.execute("SELECT 1 FROM state_meta WHERE key='device.storage.new-registry.v1'").fetchone()
+            if (missing_main or new_registry) and not empty.both_siblings_absent(main):
+                raise admission.StoredDeviceDefect('No registry for existing private storage')
+            record = cut._phase(db)
+            phase = record['phase']
+            cached = db.execute('SELECT CASE WHEN length(value_json)<2048 THEN value_json END '
+                                'FROM state_meta WHERE key=?', (BASELINE_KEY,)).fetchone()
             try:
-                outcome = held.enter_context(_admitted_start(previous))
-                break
-            except _RequestRestart as request:
-                from vibe.restart_supervisor import schedule_restart
+                cached = json.loads(cached[0]) if cached else None
+            except (ValueError, TypeError):
+                cached = None
+            verified = []
+            if phase == 'paired' and not cut.completed_start_private_available(db, cached=cached, verified=verified):
+                # A previously paired receipt names a component already absent
+                # on first inspection. Races or failed reads raise instead.
+                raise admission.StoredDeviceDefect('Stored pairing is missing its private generation')
+        if phase != 'paired':
+            if not move_has_space(main, main.parent / 'mobile'):
+                note('low_space')
+                return WAITING if empty.has_device_data(main) else QUIET
+            print('census', flush=True)
+            if census is None or not census():
+                note('census')
+                return WAITING if empty.has_device_data(main) else QUIET
+            with _move_scope(main, parent, deadline, binding=binding) as guard:
+                if new_registry:
+                    guard.require_live()
+                    if not empty.both_siblings_absent(main):
+                        raise admission.StoredDeviceDefect('No registry for existing private storage')
+                    with _marker_writer(binding, deadline) as db:
+                        db.execute("DELETE FROM state_meta WHERE key='device.storage.new-registry.v1'")
+                if not (record.get('empty_move') and empty.resume_empty(main, script_location=script_location)):
+                    cut.verify_sealed_source(guard=guard)
+            with closing(sqlite3.connect(main.as_uri() + '?mode=ro', uri=True, timeout=0)) as db:
+                db.execute('BEGIN')
+                if not cut.completed_start_private_available(db, verified=verified):
+                    raise admission.CutoverNotReady('Private generation unavailable')
+        from storage import device_health_address
+        try:
+            with _marker_writer(binding, deadline) as reg:
+                device_health_address.settle(reg)
+        except Exception:
+            # The cutoff belongs to the unfinished rename cleanup, not a diagnosis
+            # of the phone. A later admitted start retries the same cutoff.
+            note('address_cutoff_pending')
+            return WAITING
+        if verified and verified[0] != cached:
+            _meta(binding, deadline, BASELINE_KEY, verified[0])
+        try:
+            stage_paired_start(proof=verified[0] if verified else None)
+        except sqlite3.OperationalError as exc:
+            # SQLITE_ERROR includes programmer errors as well as schema damage.
+            # Only a missing part of the stored schema establishes a bad home.
+            if str(exc).startswith(('no such table:', 'no such column:', 'table has no column named ')):
+                raise admission.StoredDeviceDefect('Stored device schema is incomplete') from exc
+            raise
+        if restage:
+            with _marker_writer(binding, deadline) as reg:
+                reg.execute('DELETE FROM state_meta WHERE key=?', (RESTAGE_KEY,))
+    return READY
 
-                require_service_owner()
-                phase = _startup_phase()
-                if phase in ('initial', 'uninitialized', 'predecessor') and not _has_device_data():
-                    outcome = _unguarded(phase, request.reason, request.generation)
-                    break
-                refusal = _stop_refusal(request.records, request.generations)
-                if refusal is not None:
-                    if attempt < 2:
-                        previous |= {g for g in request.generations if g.pid != os.getpid()}
-                        require_service_owner()
-                        runtime.release_service_instance_lock(verify_owner=True)
-                        previous |= previous_service()
-                        continue
-                    reason, generation, blocker = 'coverage_unknown', None, refusal.blocker
-                else:
-                    reason, generation = request.reason, request.generation
-                    if _active_supervisor() is None:
-                        from vibe.upgrade import _get_source_checkout_root
 
-                        checkout = _get_source_checkout_root()
-                        require_service_owner()
-                        try:
-                            schedule_restart(trigger=_RESTART_TRIGGER, scope='all', python_executable=sys.executable,
-                                             source_checkout=Path(checkout) if checkout else None,
-                                             try_activation=True)
-                        except MigrationLockTimeout:
-                            reason, generation = 'installer_busy', None
-                        except runtime.ServiceAlreadyRunningError:
-                            raise
-                        except (OSError, RuntimeError, TimeoutError):
-                            # A failed restart seed is not a reason to lose ordinary service startup.
-                            import logging
-                            logging.getLogger(__name__).warning('Device restart was not scheduled', exc_info=True)
-            except _Abandon as refused:
-                reason, generation, blocker = refused.reason, refused.generation, refused.blocker
-            require_service_owner()
-            # The other candidate may have committed while we were waiting to
-            # reacquire. A wait reason says nothing about the current phase.
-            outcome = _unguarded(_startup_phase(), reason, generation, blocker)
-            break
-        # Outside the exception/retry boundary: never re-enter a failed migration.
-        require_service_owner()
-        yield outcome
-    require_service_owner()  # Before main constructs a controller.
+def _worker():
+    """Arm lifetime enforcement before opening the registry or taking any lock."""
+    import faulthandler
+    from queue import SimpleQueue
+
+    deadline = float(sys.argv[1])
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return
+    # Native watchdog: even a stuck extension holding the GIL cannot extend the
+    # lock lifetime. This child has stderr redirected to DEVNULL by its parent.
+    faulthandler.dump_traceback_later(remaining, exit=True)
+    decision = SimpleQueue()
+
+    def read_owner_pipe():
+        # Only the preparing parent holds the writing end, on Windows as on
+        # POSIX. It sends at most one census result and keeps the pipe open
+        # until the child exits. EOF is owner death, not migration authority.
+        try:
+            with os.fdopen(os.dup(sys.stdin.fileno()), 'rb', buffering=0) as owner:
+                line = owner.readline(16)
+                if line in (b'clear\n', b'clear\r\n', b'wait\n', b'wait\r\n'):
+                    decision.put(line.startswith(b'clear'))
+                    owner.read(1)
+        finally:
+            os._exit(1)
+
+    threading.Thread(target=read_owner_pipe, daemon=True, name='device-storage-owner').start()
+    _worker_result(deadline, decision.get)
+
+
+def _worker_result(deadline, census):
+    from storage.device_legacy_cut import InvalidLegacyData
+
+    main = paths.get_sqlite_state_path().absolute()
+    result = WAITING
+    binding = None
+    notes = []
+    try:
+        binding = admission.RegistryBinding(main)
+        result = _attempt(main, deadline, sys.argv[2] == '1', sys.argv[3], binding=binding, census=census, note=notes.append)
+    except (admission.CutoverBusy, MigrationLockTimeout, OSError) as exc:
+        notes.append(_exception_reason(exc))
+    except (admission.StoredDeviceDefect, InvalidLegacyData, sqlite3.DatabaseError) as exc:
+        # Only a positively diagnosed storage defect can justify offering Clear.
+        if not isinstance(exc, sqlite3.Error) or admission.sqlite_corruption(exc):
+            result = UNUSABLE
+            try:
+                if binding is not None:
+                    _meta(binding, deadline, UNUSABLE_KEY, True)
+            except Exception:
+                pass
+        else:
+            notes.append(_exception_reason(exc))
+    except Exception as exc:
+        notes.append(_exception_reason(exc))
+    word = 'quiet' if result.quiet else result.state
+    print(word + (' ' + (notes[-1] if notes else 'unknown') if result.state == 'waiting' else ''), flush=True)
+
+
+def _exception_reason(exc):
+    for error in (exc, exc.__cause__, exc.__context__):
+        if isinstance(error, MigrationLockTimeout) or admission.sqlite_contention(error):
+            return 'lock_held'
+        if isinstance(error, (OSError, sqlite3.Error)):
+            return 'transient_io'
+    return 'handoff_unavailable' if isinstance(exc, admission.CutoverNotReady) else 'unknown'

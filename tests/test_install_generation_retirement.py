@@ -22,6 +22,9 @@ from vibe import install_generations as retention
 from vibe import upgrade
 from vibe import runtime
 
+pytestmark = pytest.mark.usefixtures("package_install_disk_capacity")
+
+
 OFFICIAL_PATHS = retention._runtime_paths
 INSTALLER_IS_LIVE = retention._installer_is_live
 

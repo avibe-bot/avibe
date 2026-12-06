@@ -337,8 +337,8 @@ the sandbox unmodified.
 The Workbench learns that passkey steps can stay in the app from
 `window.__AVIBE_DESKTOP_VAULT_PASSKEY__`, which the same code defines on the
 top-level document only when all of this holds: the hooks above are installed
-on that webview; the system is a macOS version on which the probe below has
-passed in CI, today only 26; and the running
+on that webview; the system's macOS major version is
+listed in `PROBED_MACOS` (26 and 27, not a minimum version); and the running
 app's own code signature carries
 `com.apple.developer.associated-domains` with
 `webcredentials:sandbox.avibe.bot`, read from the process with `SecTask`. A
@@ -362,7 +362,7 @@ Until that is understood, macOS 15 to 25 keep the browser hand-off.
 
 The pure rules are unit-tested in the module. The behavior is checked with
 real WebKit windows by `src-tauri/examples/vault_window_probe.rs`, which CI runs
-on macOS 26. The probe plays the Workbench and the sandbox from two loopback
+on the macOS 26 and 27 hosts. The probe plays the Workbench and the sandbox from two loopback
 origins with a disposable data store. It reads back what a window's own views
 draw to check that an opener's page is never displayed, and it delivers clicks
 and keys to the window through the application's own event dispatch to check
@@ -705,7 +705,9 @@ The macOS app and DMG are Developer ID signed, notarized, and stapled as
 described above; Windows is signed as in the policy above. Each raw
 DMG/EXE download has a target-qualified `.SHA256SUMS`, `.SIGNATURE`,
 `.SOURCE.json`, and `.runtime-manifest.json` alongside it. `SIGNATURE` describes
-the verified layer; it is not a cryptographic signature. Hashes and source
+the verified layer; it is not a cryptographic signature. Updater-enabled builds
+also include `.SHA256SUMS.sig`, which authenticates the checksums for these files.
+Hashes and source
 metadata are checked before upload and downloaded desktop bytes are checked
 again before publication. New macOS `.SOURCE.json` records use schema 3, which
 requires the signed macOS layers; every macOS record includes the pinned Cua
@@ -1245,8 +1247,9 @@ never use the disposable test-fixture key for a release.
    `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (empty for an unencrypted key). These are
    Tauri/Minisign updater credentials, independent of Apple/Windows OS signing.
 2. Set repository variable `DESKTOP_UPDATER_PUBLIC_KEY` to the single-line
-   base64 Tauri public key. It is compiled into the app and used again by the
-   publication verifier. It is public and must be readable by the finalizer.
+   base64 Tauri public key, matching `desktop/updater/public-key.txt`. The
+   variable is compiled into the app; CI, packaging and publication reject a
+   mismatch. The pinned file is public and must be readable by the finalizer.
 3. After native acceptance, set repository variables `DESKTOP_UPDATER_TEST`
    and/or `DESKTOP_UPDATER_STABLE` to exactly `true`. Absent/false TEST builds
    remain manual-only; absent/false stable does not add desktop artifacts to

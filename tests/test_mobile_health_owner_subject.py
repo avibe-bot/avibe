@@ -339,21 +339,25 @@ def test_signed_enrollment_matches_subject_with_null_email(prepare_moved_device,
 
 
 def test_catalog_subject_scope_survives_email_change(prepare_moved_device, monkeypatch):
+    from tests.fixtures.device_serving_origin import serving_paired_origin
     from tests.test_device_health_service import connect
     from tests.test_instance_device_registry import listing
 
     config, _, ctx, phone, browser = _signed_owner_on_moved_store(prepare_moved_device, monkeypatch,
                                                                  email='old@example.test')
     connect(phone, ctx, ['steps'])
-    def health_function():
-        row, = [r for r in listing(browser)['mine'] if r['id'] == phone.device]
-        feature, = [f for f in row['functions'] if f['kind'] == 'health']
-        return feature
-    before = health_function()
-    assert before['on']
-    _live_owner(monkeypatch, config, 'owner', 'new@example.test')
-    assert devices.health_read(ctx, ['steps'], period='today')['metrics']
-    assert health_function() == before
+    with serving_paired_origin(monkeypatch, config):
+        def health_function():
+            page = listing(browser)
+            assert page['device_storage']['state'] == 'ready'
+            row, = [r for r in page['mine'] if r['id'] == phone.device]
+            feature, = [f for f in row['functions'] if f['kind'] == 'health']
+            return feature
+        before = health_function()
+        assert before['on']
+        _live_owner(monkeypatch, config, 'owner', 'new@example.test')
+        assert devices.health_read(ctx, ['steps'], period='today')['metrics']
+        assert health_function() == before
 
 
 from tests.test_instance_device_registry import install  # noqa: F401, E402
@@ -751,6 +755,7 @@ def test_unproven_owner_blocks_consumers_and_status_hides_metadata(prepare_moved
 
 
 def test_read_audit_projection_matches_subject_after_email_change(prepare_moved_device, monkeypatch):
+    from tests.fixtures.device_serving_origin import serving_paired_origin
     from tests.test_device_health_service import connect
     from tests.test_instance_device_registry import ORIGIN
 
@@ -762,32 +767,33 @@ def test_read_audit_projection_matches_subject_after_email_change(prepare_moved_
     # The activity feed includes agent reads, not the owner's local reads.
     monkeypatch.setenv('AVIBE_AGENT_NAME', 'synthetic-agent')
     devices.health_read(ctx, ['steps'], period='today')
-    # No remembered projection yet: the ordinary feed must not disclose the
-    # agent's audit, even though the read itself succeeded.
-    cold = browser.get('/api/devices/activity', base_url=ORIGIN)
-    assert cold.status_code == 200
-    assert not any(r['kind'] == 'healthRead' for r in cold.get_json()['items'])
-    owner = {'user_id': 'owner', 'email': 'new@example.test'}
-    def issuer(cfg, _reload, method, suffix):
-        assert (method, suffix) == ('GET', '')
-        projection = _projection(cfg.remote_access.vibe_cloud.instance_id)
-        projection['access']['owner'].update(owner)
-        return projection, {}
-    monkeypatch.setattr(permissions, '_backend_request', issuer)
-    monkeypatch.setattr(permissions, '_get_current_permissions', get_permissions)
-    path = f'/api/devices/{phone.device}/health/reads'
-    response = browser.get(path, base_url=ORIGIN)
-    assert response.status_code == 200
-    assert [(r['kind'], r['device_id']) for r in response.get_json()['items']] == [('healthRead', phone.device)]
-    activity = browser.get('/api/devices/activity', base_url=ORIGIN)
-    assert activity.status_code == 200
-    assert any(r['kind'] == 'healthRead' and r['device_id'] == phone.device for r in activity.get_json()['items'])
+    with serving_paired_origin(monkeypatch, config):
+        # No remembered projection yet: the ordinary feed must not disclose the
+        # agent's audit, even though the read itself succeeded.
+        cold = browser.get('/api/devices/activity', base_url=ORIGIN)
+        assert cold.status_code == 200
+        assert not any(r['kind'] == 'healthRead' for r in cold.get_json()['items'])
+        owner = {'user_id': 'owner', 'email': 'new@example.test'}
+        def issuer(cfg, _reload, method, suffix):
+            assert (method, suffix) == ('GET', '')
+            projection = _projection(cfg.remote_access.vibe_cloud.instance_id)
+            projection['access']['owner'].update(owner)
+            return projection, {}
+        monkeypatch.setattr(permissions, '_backend_request', issuer)
+        monkeypatch.setattr(permissions, '_get_current_permissions', get_permissions)
+        path = f'/api/devices/{phone.device}/health/reads'
+        response = browser.get(path, base_url=ORIGIN)
+        assert response.status_code == 200
+        assert [(r['kind'], r['device_id']) for r in response.get_json()['items']] == [('healthRead', phone.device)]
+        activity = browser.get('/api/devices/activity', base_url=ORIGIN)
+        assert activity.status_code == 200
+        assert any(r['kind'] == 'healthRead' and r['device_id'] == phone.device for r in activity.get_json()['items'])
 
-    # Device-scoped audits require live authority. The general activity feed
-    # has a different cached policy; do not infer its denial from this request.
-    owner['user_id'] = 'different-owner'
-    denied = browser.get(path, base_url=ORIGIN)
-    assert (denied.status_code, denied.get_json()) == (403, {'error': 'device_access_forbidden'})
+        # Device-scoped audits require live authority. The general activity feed
+        # has a different cached policy; do not infer its denial from this request.
+        owner['user_id'] = 'different-owner'
+        denied = browser.get(path, base_url=ORIGIN)
+        assert (denied.status_code, denied.get_json()) == (403, {'error': 'device_access_forbidden'})
 
 
 def test_verified_status_never_queries_health_value_rows(channel_owner, monkeypatch):

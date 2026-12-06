@@ -79,6 +79,7 @@ export const APPLICATION_ROUTE_PATHS = [
   '/settings/access',
   '/settings/experimental',
   '/settings/experimental/source-filter',
+  '/settings/experimental/voicebox',
   '/remote-access',
   '/doctor',
   '/doctor/logs',

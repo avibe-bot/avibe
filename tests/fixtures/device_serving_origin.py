@@ -10,9 +10,16 @@ import httpx
 import pytest
 import uvicorn
 
+from config import paths
 from config.v2_config import V2Config
 from core import control_ipc, internal_server
 from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
+from tests.fixtures.device_test_helpers import (
+    CHILD_READY_TIMEOUT_SECONDS,
+    WORKER_REAP_TIMEOUT_SECONDS,
+    measure_device_boundary,
+    start_until_ready,
+)
 from tests.test_internal_server import _build_controller_double
 from vibe import device_cutover_handoff as handoff, runtime, ui_server
 
@@ -23,14 +30,14 @@ def _listening(app, sock):
     thread = threading.Thread(target=server.run, kwargs={'sockets': [sock]}, daemon=True)
     thread.start()
     try:
-        deadline = time.monotonic() + 8
+        deadline = time.monotonic() + CHILD_READY_TIMEOUT_SECONDS
         while not server.started:
             assert thread.is_alive() and time.monotonic() < deadline, 'fixture listener did not start'
             time.sleep(.01)
         yield
     finally:
         server.should_exit = True
-        thread.join(8)
+        thread.join(WORKER_REAP_TIMEOUT_SECONDS)
         assert not thread.is_alive(), 'fixture listener did not stop'
 
 
@@ -55,15 +62,34 @@ def paired_http_client(monkeypatch, config):
 def serving_paired_origin(monkeypatch, config):
     """Restart the already paired test home without replacing its config or data."""
     import main as service
+    registry = paths.get_sqlite_state_path()
+    private_path = registry.parent / 'mobile' / 'mobile.sqlite3'
     with ExitStack() as stack:
         def release():
             if runtime.current_process_owns_service_instance():
                 runtime.release_service_instance_lock()
         stack.callback(release)
-        with monkeypatch.context() as census:
-            census.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
-            with service._shipping_preparation() as prepare:
-                prepare(config)
+
+        def _run_attempt(attempt: int):
+            release()
+            with monkeypatch.context() as census, measure_device_boundary(label=f'serving_paired_origin[{attempt}]') as timing:
+                census.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
+                with service._shipping_preparation() as prepare:
+                    prepare(config)
+            return prepare, timing
+
+        def _check_waiting(prepare, _timing, _attempt):
+            assert runtime.current_process_owns_service_instance()
+            assert not getattr(prepare, 'device_staged_generation', None)
+            release()
+
+        prepare, _ = start_until_ready(
+            _run_attempt,
+            label='serving_paired_origin',
+            registry=registry,
+            private_path=private_path,
+            on_budget_exhausted=_check_waiting,
+        )
         # Existing paired-origin tests must still fail if preparation did not stage.
         assert prepare.device_staged_generation
         with serving_prepared_origin(monkeypatch, prepare) as result:
@@ -75,6 +101,7 @@ def serving_prepared_origin(monkeypatch, prepare):
     """Serve exactly the service preparation that the launcher completed, including deferral."""
     with ExitStack() as stack:
         controller = _build_controller_double()
+        controller.device_storage = getattr(prepare, 'device_storage', None)
         controller.device_staged_generation = getattr(prepare, 'device_staged_generation', None)
         if os.name != 'nt':
             # Isolate IPC and keep the pathname below sockaddr_un's limit.

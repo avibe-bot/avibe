@@ -4390,12 +4390,6 @@ async def desktop_capabilities():
 async def desktop_update_idle():
     """A fresh local-controller observation, never a cached install grant."""
     from vibe import internal_client
-    from vibe.device_update_hold import update_hold_async
-
-    if (hold := await update_hold_async()) is not None:
-        result = jsonify({"idle_seconds": 0, "update_hold": hold})
-        result.headers["Cache-Control"] = "no-store"
-        return result
 
     try:
         payload = await internal_client.desktop_update_idle()
@@ -6100,6 +6094,107 @@ async def model_hub_source_filter_put(starlette_request: FastAPIRequest):
             return _model_hub_success(**await _model_hub_service().set_source_filter(body))
         except ModelHubError as exc:
             return _model_hub_error(exc)
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+def _voicebox_settings():
+    """Owner-only, verified here as well as by the route policy (docs/plans/cores3-experimental-settings.md)."""
+    from core.bots import BotService, voice_target_refusal
+    from vibe.voicebox_settings import VoiceboxSettings
+
+    context = _bot_owner_context()
+    with BotService() as service:
+        service.ensure_main_bot(authorization_context=context)
+        # Only Bots voice can talk with are offered, and bind/target accept nothing else.
+        bots = [bot.to_payload() for bot in service.list_bots(authorization_context=context)
+                if voice_target_refusal(bot.agent) is None]
+    return VoiceboxSettings(bots)
+
+
+async def _voicebox_call(operation, *args):
+    from vibe.authorization import InstanceAuthorizationError
+    from vibe.voicebox_settings import VoiceboxError
+
+    def run():
+        settings = _voicebox_settings()
+        return getattr(settings, operation)(*args)
+
+    try:
+        return jsonify({"ok": True, **await asyncio.to_thread(run)})
+    except InstanceAuthorizationError:
+        return jsonify({"ok": False, "error": "instance_access_forbidden", "required_role": "owner"}), 403
+    except VoiceboxError as exc:
+        # Only the typed code (and a retry hint) leaves: never the request body or plugin output.
+        return jsonify({"ok": False, "error": exc.code, **exc.detail}), exc.status
+
+
+def _voicebox_body(*keys):
+    body = request.json
+    if not isinstance(body, dict) or set(body) != set(keys) or not all(isinstance(body[k], str) for k in keys):
+        return None
+    return body
+
+
+@app.get("/api/settings/experimental/voicebox", include_in_schema=False)
+async def voicebox_settings_get(starlette_request: FastAPIRequest):
+    async def handler():
+        return await _voicebox_call("status")
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.post("/api/settings/experimental/voicebox/listener", include_in_schema=False)
+async def voicebox_settings_listener(starlette_request: FastAPIRequest):
+    async def handler():
+        body = _voicebox_body("action")
+        if body is None or body["action"] not in {"start", "stop"}:
+            return jsonify({"ok": False, "error": "invalid_request"}), 400
+        return await _voicebox_call(body["action"])
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.post("/api/settings/experimental/voicebox/bind", include_in_schema=False)
+async def voicebox_settings_bind(starlette_request: FastAPIRequest):
+    async def handler():
+        body = _voicebox_body("code", "bot_id")
+        if body is None:
+            return jsonify({"ok": False, "error": "invalid_request"}), 400
+        return await _voicebox_call("bind", body["code"], body["bot_id"])
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.post("/api/settings/experimental/voicebox/target", include_in_schema=False)
+async def voicebox_settings_target(starlette_request: FastAPIRequest):
+    async def handler():
+        body = _voicebox_body("bot_id")
+        if body is None:
+            return jsonify({"ok": False, "error": "invalid_request"}), 400
+        return await _voicebox_call("target", body["bot_id"])
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.post("/api/settings/experimental/voicebox/reset", include_in_schema=False)
+async def voicebox_settings_reset(starlette_request: FastAPIRequest):
+    async def handler():
+        body = _voicebox_body("confirm")
+        if body is None or body["confirm"] != "reset":
+            return jsonify({"ok": False, "error": "invalid_request"}), 400
+        return await _voicebox_call("reset")
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.delete("/api/settings/experimental/voicebox/pairing", include_in_schema=False)
+async def voicebox_settings_unpair(starlette_request: FastAPIRequest):
+    async def handler():
+        body = _voicebox_body("binding_id")
+        if body is None:
+            return jsonify({"ok": False, "error": "invalid_request"}), 400
+        return await _voicebox_call("unpair", body["binding_id"])
 
     return await _dispatch_native_ui_request(starlette_request, handler)
 
@@ -8727,9 +8822,17 @@ async def _run_update_control(action: str, enabled: bool | None = None):
 
             await asyncio.to_thread(update_config_fields, lambda config: setattr(config.update, "prereleases", enabled))
         elif action == "auto_update":
-            from config.v2_config import update_config_fields
+            from config.v2_config import config_write_transaction
+            from core.update_checker import clear_package_failure
 
-            await asyncio.to_thread(update_config_fields, lambda config: setattr(config.update, "auto_update", enabled))
+            def _save_auto_update() -> None:
+                with config_write_transaction() as config:
+                    was_enabled = bool(config.update.auto_update)
+                    config.update.auto_update = enabled
+                if was_enabled and not enabled:
+                    clear_package_failure()
+
+            await asyncio.to_thread(_save_auto_update)
         # A check, or a channel switch that rechecks, is the user's own: it also
         # finds a silent release, which unprompted version reads leave out.
         snapshot = await asyncio.to_thread(api.get_version_info, explicit=action != "auto_update")
@@ -8810,27 +8913,7 @@ async def desktop_update_request():
     if not is_desktop_managed_runtime():
         return jsonify({"ok": False, "error": "not_desktop_managed"}), 409
 
-    from vibe import __version__
-    from vibe.device_update_hold import hold_upgrade_result, skip_version_hold_read, update_hold_async
-
-    if (hold := await update_hold_async()) is not None:
-        return (
-            jsonify(
-                {
-                    "ok": False,
-                    "error": "update_held_by_cutover",
-                    "update_hold": hold,
-                    "upgrade_result": hold_upgrade_result(hold, __version__),
-                }
-            ),
-            409,
-        )
-
-    def _read_version_without_duplicate_hold() -> dict:
-        with skip_version_hold_read():
-            return api.get_version_info()
-
-    version = await asyncio.to_thread(_read_version_without_duplicate_hold)
+    version = await asyncio.to_thread(api.get_version_info)
     if (
         version.get("managed_by") != "desktop"
         or version.get("has_update") is not True
@@ -10344,6 +10427,8 @@ def _paired_device_catalog(viewer, *, write=False, require_health=False):
     from storage.device_cutover import CutoverNotReady, open_paired_source
     from storage.device_functions import DeviceError
     from core.handlers.devices import _preflight_read
+    from vibe.device_storage_state import current_state, recheck_state
+    sampled = current_state()
     try:
         with _device_health_access(viewer) as (context, reg, identity):
             allowed = bool(viewer[2] and context.is_instance_owner)
@@ -10375,6 +10460,8 @@ def _paired_device_catalog(viewer, *, write=False, require_health=False):
                 health = identity if allowed and identity and identity.get('owner_subject') else {}
                 from storage.device_health_source import require_transfer_settled
                 require_transfer_settled(conn)
+                if recheck_state(sampled, conn).state != 'ready':
+                    raise DeviceError('device_channel_not_ready', 503)
                 yield conn, scoped_viewer, health, open_paired_source(conn), scope
     except SQLAlchemyError:
         raise DeviceError('device_access_forbidden',403) from None
@@ -10567,13 +10654,20 @@ async def device_list():
             'account': None, 'system_version': None, 'signed_in_at': None, 'last_active_at': None,
             'push_only': False, 'current_path': None, 'current': bool(viewer and not viewer[3]), 'capabilities': {'push_enabled': False}}
     host['functions'] = []
+    storage_state = None
+    storage_fields = {}
+    if device_channel_release.SHIPS_V1:
+        from vibe.device_storage_state import current_state_async
+        storage_state = await current_state_async()
+        storage_fields['device_storage'] = storage_state.localized(_request_ui_language())
+        storage_fields['device_clear_action'] = None  # An advertised route is not a grant.
     if viewer is None:
         host.update(await asyncio.to_thread(_host_network_fields, ui_network_access.active_listeners(_server)))
         config = _load_remote_access_config()
         if config and binding_state(config) is BindingState.UNBOUND and _is_setup_host_request(config):
             context = _request_authorization_context()
             fields = await asyncio.to_thread(_device_owner_fields) if context and context.is_instance_owner else {}
-            return jsonify({'mine': [host], 'others': [], 'unattributed': [], 'bulk_action': None, 'recent_sign_outs': [], **fields})
+            return jsonify({'mine': [host], 'others': [], 'unattributed': [], 'bulk_action': None, 'recent_sign_outs': [], **fields, **storage_fields})
         return jsonify({'error': 'device_access_forbidden'}), 403
     binding, subject, _, caller = viewer
     from storage.db import get_cached_sqlite_engine
@@ -10622,6 +10716,8 @@ async def device_list():
 
         with get_cached_sqlite_engine().connect() as conn:
             conn.exec_driver_sql('BEGIN')
+            if storage_state is not None and storage_state.state != 'ready':
+                return *snapshot(conn, {}, paired_store=None), fields
             if device_channel_release.SHIPS_V1 and fields:
                 return paired_catalog(conn, identity)
             try:
@@ -10648,17 +10744,72 @@ async def device_list():
             effective = 'unavailable'
         host['functions'] = [{'kind':'computerUse','fixed':True,'can_change':False,'on':status.enabled,'status':effective}]
     fields = await asyncio.to_thread(_device_owner_fields) if owner else {}
-    if caller and device_channel_release.SHIPS_V1:
-        from vibe.device_update_hold import update_hold
-        hold = await asyncio.to_thread(update_hold, include_since=True)
-        if hold and all(key in hold for key in ('pid', 'label', 'since')):
-            fields = {**fields, 'device_channel_wait': {key: hold[key] for key in ('pid', 'label', 'since')}}
-    if owner and device_channel_release.SHIPS_V1 and 'device_channel_wait' not in fields:
-        # A quiet home left unmoved at its start: the add-a-device steps say to restart once (device_quiet_home).
-        from vibe.device_quiet_home import quiet_unmoved_home
-        if await asyncio.to_thread(quiet_unmoved_home):
-            fields = {**fields, 'device_channel_restart': True}
-    return jsonify({**groups, **fields, **health_fields, 'unlinked_health':unlinked, 'recent_sign_outs':history, 'bulk_action': ('other_sessions' if caller else 'all_remote') if binding else None})
+    if storage_state is not None and 'health_history' in health_fields:
+        from vibe.binding_admission import reset_in_progress
+        context = _request_authorization_context()
+        if not reset_in_progress() and context:
+            if storage_state.state == 'ready':
+                storage_fields['device_clear_action'] = {'method': 'POST', 'path': '/api/devices/health/clear'}
+            elif (storage_state.state == 'unusable' and 'next' in storage_fields['device_storage']
+                  and context.has_role('editor')):
+                storage_fields['device_clear_action'] = {'method': 'POST', 'path': '/api/devices/storage/clear'}
+    return jsonify({**groups, **fields, **storage_fields, **health_fields, 'unlinked_health':unlinked, 'recent_sign_outs':history, 'bulk_action': ('other_sessions' if caller else 'all_remote') if binding else None})
+
+
+@app.post('/api/devices/storage/clear', include_in_schema=False)
+async def device_storage_clear(starlette_request: FastAPIRequest):
+    async def handler():
+        from contextlib import ExitStack, nullcontext
+        import sqlite3
+        from sqlalchemy.exc import SQLAlchemyError
+        from core.mobile_health_authority import admitted_health_command
+        from core.mobile_health_contract import MobileError
+        from storage import device_pool_erase as pool
+        from storage.device_channel_registry import settings_writer
+        from storage.device_functions import DeviceError
+        from storage.lock import MigrationLockTimeout
+        from vibe import binding_admission as binding
+        from vibe.device_storage_state import current_state, recheck_state
+
+        viewer = _device_viewer()
+        original = _request_authorization_context()
+
+        def clear():
+            if not device_channel_release.SHIPS_V1 or not original or not original.has_role('editor'):
+                raise DeviceError('device_access_forbidden', 403)
+            sampled = current_state()
+            with binding.admitted('pairing'), ExitStack() as operation:
+                with _device_health_access(viewer, clearing=True) as (live, reg, _), admitted_health_command(live):
+                    if not live.has_role('editor'):
+                        raise DeviceError('device_access_forbidden', 403)
+                    if sampled.state != 'unusable':
+                        raise DeviceError('device_storage_not_unusable', 409)
+                    # Nonblocking, shared with the ordinary service's optional move. Keep it
+                    # through completion; a concurrent start may not stage a retiring root.
+                    operation.enter_context(pool.exclude_move())
+                    with (settings_writer() if reg is None else nullcontext(reg)) as writer:
+                        if recheck_state(sampled, writer).state != 'unusable':
+                            raise DeviceError('device_storage_not_unusable', 409)
+                        item = pool.begin(writer)
+                # Consent to erase this exact entry is durable, not a lookup of a path later.
+                pool.fence(item)
+                operation.close()  # The retired entry no longer needs the migration lock.
+                pool.cleanup(clear=True)
+            return {'ok': True, 'purged': True}
+
+        try:
+            result = await asyncio.to_thread(clear)
+        except (DeviceError, MobileError) as exc:
+            return jsonify({'error': exc.code}), exc.status
+        except (binding.OperationBusy, SQLAlchemyError):
+            return jsonify({'error': 'device_access_forbidden'}), 403
+        except (OSError, sqlite3.Error, MigrationLockTimeout):
+            return jsonify({'error': 'private_storage_unavailable'}), 503
+        response = jsonify(result)
+        response.headers['Cache-Control'] = 'no-store'
+        return response
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
 
 
 @app.post('/api/devices/health/clear', include_in_schema=False)
@@ -10680,9 +10831,15 @@ async def device_health_clear(starlette_request: FastAPIRequest):
                 from storage.device_channel_registry import settings_writer
                 from core.handlers.device_health_transaction import changed
                 from storage.device_cutover import open_paired_source
+                from vibe.device_storage_state import current_state, recheck_state
+                sampled = current_state()
                 def begin(reg):
+                    if recheck_state(sampled, reg).state != 'ready':
+                        raise MobileError('private_storage_unavailable', 503)
                     return retire.begin_erase(reg,caller='devices',source=retire.paired(reg,open_paired_source))
                 with _device_health_access(viewer, clearing=True) as (context, reg, _), admitted_health_command(context):
+                    if sampled.state != 'ready':
+                        raise MobileError('private_storage_unavailable', 503)
                     if reg is None:
                         with settings_writer() as reg:
                             intent = begin(reg)
@@ -11907,10 +12064,6 @@ async def upgrade():
         return jsonify(refusal)
     # Missing preserves the released endpoint: old Workbenches continue without
     # acquiring a new confirmation contract.
-    from vibe.device_update_hold import hold_upgrade_response, update_hold_async
-
-    if (hold := await update_hold_async()) is not None:
-        return jsonify(await asyncio.to_thread(hold_upgrade_response, hold))
     if confirm_interrupt is False:
         interruptions = await count_upgrade_interruptions()
         if interruptions.requires_confirmation:
@@ -13404,6 +13557,7 @@ def workbench_projects_bootstrap():
 @app.route("/api/sessions", methods=["POST"])
 def sessions_create():
     from core.services import sessions as workbench_sessions_service
+    from storage.configured_assistants import ConfiguredAssistantRefusal
     from vibe.sse_broker import broker
 
     payload = request.json or {}
@@ -13430,11 +13584,7 @@ def sessions_create():
 
             reserve_write_lock(conn)
             if agent_id or agent_name:
-                identity = workbench_sessions_service.require_enabled_agent_identity(
-                    conn,
-                    agent_id=agent_id,
-                    agent_name=agent_name,
-                )
+                identity = _workbench_selected_identity(conn, project_id, agent_id, agent_name)
                 agent_id = identity["id"]
                 agent_name = identity["name"]
                 agent_backend = identity["backend"]
@@ -13452,6 +13602,8 @@ def sessions_create():
                 speed=payload.get("speed"),
                 authorization_context=getattr(g, "authorization_context", None),
             )
+    except ConfiguredAssistantRefusal as err:
+        return _assistant_refusal_response(err, starting=True)
     except workbench_sessions_service.ProjectNotFoundError as err:
         return _coded_error_response(err.code, t("error.projectNotFound", _request_ui_language()), 404)
     except LookupError as err:
@@ -16594,19 +16746,94 @@ def _publish_visible_input_message(
     return row
 
 
+def _require_workbench_send_target(conn, session, user_context):
+    from core.vibe_agents import AgentUnavailableError, VibeAgentStore, ensure_agent_selection_access, ensure_session_agent_access
+    from storage.configured_assistants import assistant_refusal, configured_id
+
+    # On pre-integration releases the general default resolver can substitute
+    # an enabled Agent. Check an explicit configured default before that lookup.
+    if not any(session.get(k) for k in ('agent_id', 'agent_name', 'agent_backend')):
+        default = VibeAgentStore._default_agent_name(conn)
+        if configured_id(default):
+            refusal = assistant_refusal(conn, default)
+            if refusal is not None:
+                # Only disclose unavailability to someone entitled to the Agent.
+                # A healthy default is advisory: principal-specific selection below
+                # may choose a different, accessible Agent for this unpinned Session.
+                ensure_agent_selection_access(conn, agent_id=default, user_context=user_context)
+                raise refusal
+
+    try:
+        selected = ensure_session_agent_access(conn, session, user_context=user_context)
+    except AgentUnavailableError as exc:
+        # The strict default resolver can refuse before checking the Agent ACL.
+        if not configured_id(exc.agent_name):
+            raise
+        ensure_agent_selection_access(conn, agent_id=exc.agent_name, user_context=user_context)
+        refusal = assistant_refusal(conn, exc.agent_name)
+        if refusal is not None:
+            raise refusal from exc
+        raise
+    backend = selected.backend if selected is not None else session.get('agent_backend')
+    if selected is None and configured_id(backend):
+        # Even a backend-only historical Session must not disclose an assistant's
+        # display name to someone who cannot use its Agent resource.
+        ensure_agent_selection_access(conn, agent_id=backend, user_context=user_context)
+    refusal = assistant_refusal(conn, backend, agent_name=selected.name if selected is not None else None)
+    if refusal is not None:
+        raise refusal
+
+
+def _workbench_selected_identity(conn, project_id, agent_id, agent_name):
+    """Explain a stale configured selection only to an authorized project caller."""
+    from core.services import sessions as workbench_sessions_service
+    from core.vibe_agents import ensure_agent_selection_access
+    from storage import project_access_service
+    from storage.configured_assistants import assistant_refusal, configured_id
+
+    try:
+        identity = workbench_sessions_service.require_enabled_agent_identity(conn, agent_id=agent_id, agent_name=agent_name)
+    except LookupError:
+        identity = None
+    else:
+        if not configured_id(identity['backend']):
+            return identity
+    authorization = getattr(g, 'authorization_context', None)
+    if authorization is not None and not _has_runtime_management_access(authorization) and not project_access_service.can_chat_project(conn, authorization, project_id):
+        raise workbench_sessions_service.ProjectAccessDeniedError
+    _, _, user_context = _remote_resource_access_context()
+    selected = ensure_agent_selection_access(conn, agent_id=agent_id, agent_name=agent_name, user_context=user_context)
+    if selected is not None:
+        refusal = assistant_refusal(conn, selected.backend, agent_name=selected.name)
+        if refusal is not None:
+            raise refusal
+    if identity is None:
+        # A mismatched or unresolvable pair is not evidence of a deleted assistant.
+        if configured_id(agent_id) or configured_id(agent_name):
+            raise LookupError('Agent not found')
+        return workbench_sessions_service.require_enabled_agent_identity(conn, agent_id=agent_id, agent_name=agent_name)
+    return identity
+
+
+def _assistant_refusal_response(refusal, *, starting=False):
+    language = _request_ui_language()
+    message = refusal.render(lambda key, **fields: t(key, language, **fields), starting=starting)
+    return _coded_error_response(refusal.code, message, 409)
+
+
 def _load_workbench_send_target(engine, session_id: str, *, continuing: bool = False):
     """Resolve the Session and Agent access for a user-facing message action."""
     from core.services import sessions as workbench_sessions_service
-    from core.vibe_agents import ensure_session_agent_access
 
     with engine.connect() as conn:
-        session = workbench_sessions_service.get_session(
-            conn, session_id, authorization_context=getattr(g, "authorization_context", None),
-        )
+        authorization = getattr(g, "authorization_context", None)
+        session = workbench_sessions_service.get_session(conn, session_id, authorization_context=authorization)
+        if authorization is not None and not _session_can_chat(conn, authorization, session_id):
+            raise PermissionError("session chat access denied")
         _, _, user_context = _remote_resource_access_context()
         # A continue-on-backend action checks its replacement Agent instead.
         if not continuing:
-            ensure_session_agent_access(conn, session, user_context=user_context)
+            _require_workbench_send_target(conn, session, user_context)
     return session, user_context
 
 
@@ -16630,7 +16857,7 @@ async def sessions_messages_create(session_id: str):
 
     from core.agent_input import is_voice_input
     from core.services import sessions as workbench_sessions_service
-    from core.vibe_agents import ensure_session_agent_access
+    from storage.configured_assistants import ConfiguredAssistantRefusal
     from core.web_push_notifications import (
         WEB_PUSH_AUTHORIZATION_CONTEXTS_METADATA,
         web_push_authorization_context_record,
@@ -16686,6 +16913,8 @@ async def sessions_messages_create(session_id: str):
         session, user_context = await asyncio.to_thread(
             _load_workbench_send_target, engine, session_id, continuing=continue_on_backend is not None,
         )
+    except ConfiguredAssistantRefusal as err:
+        return _assistant_refusal_response(err)
     except LookupError as err:
         if native_answer:
             return jsonify({"answer": answer.receipt("not_found")}), 404
@@ -16693,7 +16922,7 @@ async def sessions_messages_create(session_id: str):
     except PermissionError as err:
         if native_answer:
             return jsonify({"answer": answer.receipt("forbidden")}), 403
-        return _coded_error_response("agent_access_forbidden", str(err), 403)
+        return _coded_error_response("session_send_forbidden", str(err), 403)
 
     # A stale tab cannot start a turn in an archived or runtime-owned Session,
     # even though the reserved workspace-notifications row appears in the inbox.
@@ -16722,7 +16951,7 @@ async def sessions_messages_create(session_id: str):
         try:
             await _session_db(engine.connect, ensure_agent_selection_access, agent_id=continue_agent.id, user_context=user_context)
         except VibeAgentAccessError as err:
-            return _coded_error_response("agent_access_forbidden", str(err), 403)
+            return _coded_error_response("session_send_forbidden", str(err), 403)
         # The switch commits only with the controller there to run the input it
         # retries: committing it for a dispatch that cannot happen would move the
         # session for nothing.
@@ -16813,14 +17042,15 @@ async def sessions_messages_create(session_id: str):
             reserve_write_lock(conn)
             if workbench_sessions_service.is_session_archived(conn, session_id):
                 return None
-            if answer is not None:
+            if continue_agent is None:
                 authorization = getattr(g, "authorization_context", None)
                 current_session = workbench_sessions_service.get_session(
                     conn, session_id, authorization_context=authorization,
                 )
-                ensure_session_agent_access(conn, current_session, user_context=user_context)
                 if authorization is not None and not _session_can_chat(conn, authorization, session_id):
                     raise PermissionError("session chat access denied")
+                _require_workbench_send_target(conn, current_session, user_context)
+            if answer is not None:
                 refused = message_answers.prepare(conn, session_id, web_push_user_key, answer)
                 if refused is not None and refused.get("legacy_passthrough"):
                     # Released clients dispatch unmatched targets/options as ordinary input.
@@ -16933,6 +17163,8 @@ async def sessions_messages_create(session_id: str):
 
     try:
         message = await asyncio.to_thread(_persist_user_row)
+    except ConfiguredAssistantRefusal as err:
+        return _assistant_refusal_response(err)
     except RetryUnavailable as error:
         return _coded_error_response(error.code, error.code, 409)
     except workbench_sessions_service.SessionArchivedError:
@@ -16951,9 +17183,9 @@ async def sessions_messages_create(session_id: str):
         if native_answer:
             return jsonify({"answer": answer.receipt("forbidden")}), 403
         if answer is not None:
-            return _coded_error_response("agent_access_forbidden", str(err), 403)
+            return _coded_error_response("session_send_forbidden", str(err), 403)
         if continue_agent is None:
-            raise
+            return _coded_error_response("session_send_forbidden", str(err), 403)
         return jsonify({"error": str(err)}), 403
     if message is not None and "_response" in message:
         result = message["_response"]
@@ -17165,6 +17397,7 @@ async def sessions_messages_create(session_id: str):
 @app.route("/api/sessions/<session_id>/reset", methods=["POST"])
 async def sessions_reset(session_id: str):
     """A Workbench user action, not a registered Agent or CLI operation."""
+    from storage.configured_assistants import ConfiguredAssistantRefusal
     from vibe import internal_client
 
     authority = getattr(g, "authorization_context", None)
@@ -17176,6 +17409,8 @@ async def sessions_reset(session_id: str):
         return jsonify({"ok": False, "code": "invalid_request"}), 400
     try:
         session, _ = await asyncio.to_thread(_load_workbench_send_target, _projects_engine(), session_id)
+    except ConfiguredAssistantRefusal as err:
+        return _assistant_refusal_response(err)
     except LookupError:
         return jsonify({"ok": False, "code": "not_found"}), 404
     except PermissionError as err:
@@ -18157,7 +18392,7 @@ def _harness_store():
     # mirror or need a dedicated data_version connection from the shared pool.
     from storage.background import SQLiteBackgroundTaskStore
 
-    store = SQLiteBackgroundTaskStore(include_private_metadata=False, track_changes=False)
+    store = SQLiteBackgroundTaskStore(include_private_metadata=False, track_changes=False, present_harness_agents=True)
     try:
         yield store
     finally:
@@ -22915,6 +23150,8 @@ def run_ui_server(host: str, port: int) -> None:
     # Direct/container entry and reload must pass the same admission boundary
     # as start_ui, before config reconciliation or any serving/background work.
     runtime.register_ui_start()
+    from vibe.device_cutover_handoff import publish_page_entry
+    publish_page_entry()
     # A page that embeds many frames opens hundreds of files at once.
     from vibe.process_limits import raise_open_file_limit
 

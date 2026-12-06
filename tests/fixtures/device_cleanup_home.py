@@ -78,15 +78,19 @@ def write_release(tree, phase):
 
 @pytest.fixture
 def moved_issuer(install, monkeypatch, tagged_device_seed, prepare_moved_device):
+    from contextlib import ExitStack
+    from tests.fixtures.device_serving_origin import serving_paired_origin
     from tests.test_device_health_cleanup import pair_health_install
 
-    def prepare(phase):
-        data = json.loads((tagged_device_seed(phase).parent / 'issuer.json').read_text())
-        source = prepare_moved_device(phase, configure=lambda: install)
-        pair_health_install(install, monkeypatch)
-        return source.mobile_store(), data
+    with ExitStack() as stack:
+        def prepare(phase):
+            data = json.loads((tagged_device_seed(phase).parent / 'issuer.json').read_text())
+            source = prepare_moved_device(phase, configure=lambda: install)
+            pair_health_install(install, monkeypatch)
+            stack.enter_context(serving_paired_origin(monkeypatch, install))
+            return source.mobile_store(), data
 
-    return prepare
+        yield prepare
 
 
 if __name__ == '__main__':

@@ -171,12 +171,14 @@ def health_held() -> bool:
     opener = serving_resolver()
     if opener is not None:
         from storage.db import get_cached_sqlite_engine
-        from storage.device_cutover import CutoverNotReady, verified_predecessor
-        from storage.device_legacy_provider import predecessor_health_absent
+        from storage.device_cutover import CutoverNotReady
+        from storage.device_legacy_provider import predecessor_health_absent, serving_layout
         with get_cached_sqlite_engine().connect() as reg:
             reg.exec_driver_sql('BEGIN')
-            # Refusal of the main home is not an actionable private-data warning.
-            if verified_predecessor(reg):
+            layout = serving_layout(reg)
+            if layout == 'unavailable':
+                return True  # Cannot promise that clearing this home would erase nothing.
+            if layout == 'predecessor':
                 return not predecessor_health_absent(reg)
             try:
                 store = opener(reg).existing_store()

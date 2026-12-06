@@ -21,7 +21,8 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
         // Made, and not yet asked anything: its WebView has no address.
         let transport = MobileAuthTransport(
             controlPlaneURL: try XCTUnwrap(URL(string: "https://avibe.example")),
-            websiteDataStore: store
+            websiteDataStore: store,
+            storeIdentifier: UUID()
         )
         XCTAssertEqual(DirectWebViewRegistry.shared.otherDocument(than: page, host: "instance-one.example"), .sole)
         _ = transport.invalidate()
@@ -394,6 +395,7 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
         let transport = MobileAuthTransport(
             controlPlaneURL: baseURL,
             websiteDataStore: .nonPersistent(),
+            storeIdentifier: UUID(),
             deadlines: MobileAuthTransportDeadlines(
                 readinessMilliseconds: readinessMilliseconds,
                 requestMilliseconds: 500,
@@ -454,6 +456,7 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
         let transport = MobileAuthTransport(
             controlPlaneURL: baseURL,
             websiteDataStore: .nonPersistent(),
+            storeIdentifier: UUID(),
             deadlines: Self.readyAfterWebContentLaunch
         )
         defer {
@@ -506,6 +509,7 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
         let transport = MobileAuthTransport(
             controlPlaneURL: baseURL,
             websiteDataStore: .nonPersistent(),
+            storeIdentifier: UUID(),
             deadlines: Self.readyAfterWebContentLaunch
         )
         defer {
@@ -567,6 +571,7 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
         let transport = MobileAuthTransport(
             controlPlaneURL: baseURL,
             websiteDataStore: .nonPersistent(),
+            storeIdentifier: UUID(),
             deadlines: MobileAuthTransportDeadlines(
                 readinessMilliseconds: 30_000,
                 requestMilliseconds: 500,
@@ -601,7 +606,8 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
         }
         let transport = MobileAuthTransport(
             controlPlaneURL: baseURL,
-            websiteDataStore: .nonPersistent()
+            websiteDataStore: .nonPersistent(),
+            storeIdentifier: UUID()
         )
 
         let request = Task {
@@ -663,6 +669,7 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
                 MobileAuthTransport(
                     controlPlaneURL: $0,
                     websiteDataStore: $1,
+                    storeIdentifier: $2,
                     deadlines: MobileAuthTransportDeadlines(
                         // The control-plane page may take a web content
                         // launch; this test is about the logout deadline.
@@ -736,7 +743,8 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
         }
         let transport = MobileAuthTransport(
             controlPlaneURL: baseURL,
-            websiteDataStore: .nonPersistent()
+            websiteDataStore: .nonPersistent(),
+            storeIdentifier: UUID()
         )
 
         _ = try await transport.requestOTP(email: "alex@example.com")
@@ -793,7 +801,8 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
         }
         let transport = MobileAuthTransport(
             controlPlaneURL: baseURL,
-            websiteDataStore: .nonPersistent()
+            websiteDataStore: .nonPersistent(),
+            storeIdentifier: UUID()
         )
 
         do {
@@ -870,6 +879,7 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
         let transport = MobileAuthTransport(
             controlPlaneURL: baseURL,
             websiteDataStore: dataStore,
+            storeIdentifier: UUID(),
             deadlines: Self.readyAfterWebContentLaunch
         )
 
@@ -1146,6 +1156,7 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
         let transport = MobileAuthTransport(
             controlPlaneURL: baseURL,
             websiteDataStore: .nonPersistent(),
+            storeIdentifier: UUID(),
             deadlines: Self.readyAfterWebContentLaunch
         )
 
@@ -1269,6 +1280,7 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
         let transport = MobileAuthTransport(
             controlPlaneURL: baseURL,
             websiteDataStore: dataStore,
+            storeIdentifier: UUID(),
             deadlines: Self.readyAfterWebContentLaunch
         )
         let expectedRequirement = MobileSecondFactorRequirement(
@@ -1454,6 +1466,7 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
         let transport = MobileAuthTransport(
             controlPlaneURL: baseURL,
             websiteDataStore: dataStore,
+            storeIdentifier: UUID(),
             deadlines: Self.readyAfterWebContentLaunch
         )
 
@@ -1586,6 +1599,7 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
         let transport = MobileAuthTransport(
             controlPlaneURL: baseURL,
             websiteDataStore: .nonPersistent(),
+            storeIdentifier: UUID(),
             deadlines: Self.readyAfterWebContentLaunch
         )
 
@@ -1673,6 +1687,7 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
         let transport = MobileAuthTransport(
             controlPlaneURL: baseURL,
             websiteDataStore: .nonPersistent(),
+            storeIdentifier: UUID(),
             deadlines: Self.readyAfterWebContentLaunch
         )
 
@@ -1768,6 +1783,7 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
         let transport = MobileAuthTransport(
             controlPlaneURL: baseURL,
             websiteDataStore: dataStore,
+            storeIdentifier: UUID(),
             deadlines: Self.readyAfterWebContentLaunch
         )
 
@@ -1886,6 +1902,7 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
         let transport = MobileAuthTransport(
             controlPlaneURL: baseURL,
             websiteDataStore: .nonPersistent(),
+            storeIdentifier: UUID(),
             deadlines: Self.readyAfterWebContentLaunch
         )
         let granted = LocalHTTPResponse.json(
@@ -2110,6 +2127,7 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
         let transport = MobileAuthTransport(
             controlPlaneURL: baseURL,
             websiteDataStore: .nonPersistent(),
+            storeIdentifier: UUID(),
             deadlines: Self.readyAfterWebContentLaunch
         )
 

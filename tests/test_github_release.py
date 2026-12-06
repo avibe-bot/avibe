@@ -243,7 +243,7 @@ def test_update_notes_never_changes_publication_flags(
     assert "--prerelease=false" not in edit
 
 
-@pytest.mark.parametrize("case", ["complete", "missing-intel", "missing-core", "none", "legacy-none", "lightweight",
+@pytest.mark.parametrize("case", ["complete", "missing-intel", "missing-core", "missing-sums-sig", "none", "legacy-none", "lightweight",
                                   "draft", "prerelease", "rc", "moved", "quoted-silent", "starter", "empty"])
 def test_announce_only_complete_published_stable(monkeypatch, tmp_path, case):
     tag = "gh-v3.0.14rc1" if case == "rc" else TAG
@@ -258,11 +258,16 @@ def test_announce_only_complete_published_stable(monkeypatch, tmp_path, case):
             names.add(f"vibe-show-runtime-node-{platform}-{arch}.tgz")
     for target in ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-pc-windows-msvc"]:
         exts = [".exe"] if "windows" in target else [".dmg", ".app.tar.gz"]
-        names.update(f"Avibe_3.0.14_{target}{ext}" for ext in [*exts, ".SIGNATURE", ".SHA256SUMS", ".SOURCE.json", ".runtime-manifest.json"])
+        names.update(f"Avibe_3.0.14_{target}{ext}" for ext in [*exts, ".SIGNATURE", ".SHA256SUMS", ".SHA256SUMS.sig", ".SOURCE.json", ".runtime-manifest.json"])
         names.update([f"desktop-update-{target}.json", f"desktop-update-{target}.json.sig"])
-    assert len(names) == 33
-    if case in {"missing-intel", "missing-core"}:
-        names.remove("Avibe_3.0.14_x86_64-apple-darwin.SOURCE.json" if case == "missing-intel" else "dependency-constraints.txt")
+    missing = {
+        'missing-core': 'dependency-constraints.txt',
+        'missing-intel': 'Avibe_3.0.14_x86_64-apple-darwin.SOURCE.json',
+        'missing-sums-sig': 'Avibe_3.0.14_x86_64-apple-darwin.SHA256SUMS.sig',
+    }
+    assert len(names) == 36
+    if case in missing:
+        names.remove(missing[case])
         names.add("unrelated")  # The same count is not proof of completeness.
     release = {**json.loads(_release_payload(draft=case == "draft", prerelease=case == "prerelease", body=silent)),
                "tag_name": tag, "id": 123, "assets": [{"name": n, "size": 1, "state": "uploaded"} for n in names]}
@@ -290,7 +295,7 @@ def test_announce_only_complete_published_stable(monkeypatch, tmp_path, case):
 
     monkeypatch.setattr(github_release, "_run_gh", gh)
     args = ["announce", "--repo", REPO, "--tag", tag, "--source-sha", SOURCE_SHA]
-    rejected = {"missing-intel", "missing-core", "draft", "prerelease", "rc", "moved", "quoted-silent", "empty", "starter"}
+    rejected = {"missing-intel", "missing-core", "missing-sums-sig", "draft", "prerelease", "rc", "moved", "quoted-silent", "empty", "starter"}
     assert github_release.main(args) == int(case in rejected)
     announced = case in {"complete", "lightweight"}
     if announced:
@@ -635,8 +640,10 @@ def test_release_workflows_stage_then_finalize_once() -> None:
     )
     assert "finalize-github-release:" in publish
     assert "python scripts/github_release.py wait-notes" in publish
-    assert "--run-sha \"${{ needs.resolve-tag.outputs.workflow_sha }}\"" in publish
-    assert "--source-sha \"${{ needs.resolve-tag.outputs.source_sha }}\"" in publish
+    assert "WORKFLOW_SHA: ${{ needs.resolve-tag.outputs.workflow_sha }}" in publish
+    assert "SOURCE_SHA: ${{ needs.resolve-tag.outputs.source_sha }}" in publish
+    assert '--run-sha "$WORKFLOW_SHA"' in publish
+    assert '--source-sha "$SOURCE_SHA"' in publish
     assert "python scripts/github_release.py finalize" in publish
     avibe_publish = publish.split("  publish-avibe-os:", 1)[1].split(
         "  publish-vibe-remote:", 1

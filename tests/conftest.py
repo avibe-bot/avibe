@@ -75,6 +75,7 @@ import pytest
 
 from tests import network_guard, process_reaper
 from tests.fake_pid_helpers import PID_LIMIT
+from tests.fixtures.process_cleanup_api import cleanup as _cleanup_psutil
 
 pytest_plugins = ('tests.fixtures.guarded_device_home', 'tests.fixtures.device_moved_home')
 
@@ -205,6 +206,16 @@ _active_test_processes: process_reaper.TestProcesses | None = None
 _process_warden: process_reaper.Warden | None = None
 _reaped_processes: list[str] = []
 _TEST_PROCESSES = pytest.StashKey[process_reaper.TestProcesses]()
+
+
+@pytest.fixture
+def package_install_disk_capacity(monkeypatch, tmp_path):
+    """Package-install tests model a machine, not the test host's free space."""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr("vibe.upgrade._pip_destination", lambda _plan, _cwd: tmp_path)
+    monkeypatch.setattr("vibe.upgrade._uv_cache_path", lambda _plan, _cwd: tmp_path)
+    monkeypatch.setattr("vibe.upgrade.disk_usage", lambda _: SimpleNamespace(free=8 * 1024**3))
 
 
 @pytest.fixture
@@ -448,6 +459,24 @@ def _has_sqlite_sidecars(db_path: Path) -> bool:
         _path_present(db_path.with_name(f"{db_path.name}{suffix}"))
         for suffix in _SQLITE_SIDECAR_SUFFIXES
     )
+
+
+def _seed_absent_sqlite_database(template: Path, target: Path) -> None:
+    """Publish a complete clone without replacing an opener's DB or its WAL."""
+    if _path_present(target) or _has_sqlite_sidecars(target):
+        return
+    with tempfile.NamedTemporaryFile(dir=target.parent, prefix=f".{target.name}.", delete=False) as tmp:
+        staged = Path(tmp.name)
+    try:
+        shutil.copy2(template, staged)
+        # Other openers don't take the fixture's lock. Even an atomic rename
+        # can replace their live DB with a different inode under the same WAL.
+        try:
+            os.link(staged, target)
+        except FileExistsError:
+            pass  # Normal ensure handles the winner; never remove its sidecars.
+    finally:
+        staged.unlink()
 
 
 def _unwrap_template_seeder(func: object) -> object:
@@ -725,7 +754,8 @@ def _no_background_web_push(request: pytest.FixtureRequest, monkeypatch):
     developer's real home and migrated its database. Scheduling still runs, and
     the payloads that would have been pushed are returned, so a test that asserts
     on them requests this fixture. ``real_web_push_sender`` opts out a test that
-    drives the sender itself.
+    drives the sender itself. Badge reconciliation uses a separate delayed
+    worker that opens the then-current home; don't start it in unrelated tests.
     """
 
     if request.node.get_closest_marker("real_web_push_sender"):
@@ -735,6 +765,7 @@ def _no_background_web_push(request: pytest.FixtureRequest, monkeypatch):
 
     def stub(web_push_notifications) -> None:
         monkeypatch.setattr(web_push_notifications, "_send_to_enabled_subscriptions", pushed.append)
+        monkeypatch.setattr(web_push_notifications, "schedule_badge_reconciliation", lambda user_key, context: None)
 
     with _stubbed_for_this_test("core.web_push_notifications", stub):
         yield pushed
@@ -869,7 +900,7 @@ def _seed_sqlite_state_template(
 
         target = paths.get_sqlite_state_path()
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(template_factory(), target)
+        _seed_absent_sqlite_database(template_factory(), target)
 
     allowed_root = tmp_path.resolve()
     active = True
@@ -930,15 +961,7 @@ def _seed_sqlite_state_template(
                                 else:
                                     resolved_state_dir.mkdir(parents=True, exist_ok=True)
                                     resolved_db.parent.mkdir(parents=True, exist_ok=True)
-                                tmp_copy = resolved_db.with_name(
-                                    f".{resolved_db.name}.{threading.get_ident()}.template.tmp"
-                                )
-                                shutil.copy2(template, tmp_copy)
-                                try:
-                                    os.replace(tmp_copy, resolved_db)
-                                except BaseException:
-                                    tmp_copy.unlink(missing_ok=True)
-                                    raise
+                                _seed_absent_sqlite_database(template, resolved_db)
             return raw_ensure(
                 db_path=db_path,
                 state_dir=state_dir,
@@ -997,7 +1020,7 @@ _REAL_OS_GETPID = os.getpid
 _REAL_OS_GETPGID = getattr(os, "getpgid", None)
 _REAL_OS_GETSID = getattr(os, "getsid", None)
 _REAL_OS_GETPGRP = getattr(os, "getpgrp", None)
-_REAL_PSUTIL_PROCESS = psutil.Process
+_REAL_PSUTIL_PROCESS = _cleanup_psutil.Process
 _REAL_PSUTIL_PROCESS_INIT = psutil.Process.__init__
 _REAL_PSUTIL_PIDS = psutil.pids
 _REAL_POPEN_INIT = subprocess.Popen.__init__
@@ -1283,6 +1306,9 @@ if _SIGNAL_GUARD_SUPPORTED:
     subprocess.Popen.__init__ = _recording_popen_init
     psutil.Process.__init__ = _guarded_process_init
     psutil.pids = _listing_pids
+    # Private cleanup calls still go through the same ownership/lookup guards.
+    _cleanup_psutil.Process.__init__ = _guarded_process_init
+    _cleanup_psutil.pids = _listing_pids
 
 
 @pytest.fixture(autouse=True)
@@ -1533,6 +1559,9 @@ def pytest_terminal_summary(terminalreporter) -> None:
         terminalreporter.section("network access past loopback was refused outside any test", red=True)
         for message in refused:
             terminalreporter.line(message, red=True)
+    helpers = sys.modules.get("tests.fixtures.device_test_helpers")
+    if helpers is not None:
+        helpers.emit_recorded_timings(terminalreporter.write_line)
 
 
 @pytest.hookimpl(trylast=True)

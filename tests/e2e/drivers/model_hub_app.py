@@ -29,6 +29,8 @@ from urllib.request import (
 
 import psutil
 
+from tests.fixtures.device_test_helpers import reap_child, register_owned_process
+
 
 _MISSING = object()
 # The controller's ``sitecustomize``: its native-CLI scan sees only this harness's processes.
@@ -450,6 +452,7 @@ class ModelHubTestApp:
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
+        register_owned_process(self._controller, founded_group=True)
 
     def _start_ui(self) -> None:
         if self._ui is not None:
@@ -471,6 +474,7 @@ class ModelHubTestApp:
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
+        register_owned_process(self._ui, founded_group=True)
 
     def _start_ui_with_port_retry(self) -> None:
         for attempt in range(_UI_PORT_START_ATTEMPTS):
@@ -593,22 +597,7 @@ class ModelHubTestApp:
     def _stop_process(process: subprocess.Popen[bytes] | None) -> None:
         if process is None:
             return
-        if process.poll() is not None:
-            process.wait(timeout=0)
-            return
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            process.wait(timeout=5)
-            return
-        try:
-            process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            process.wait(timeout=5)
+        reap_child(process, close_stdin=False, grace=10.0, kill_wait=5.0, founded_group=True)
 
     def _terminate_owned_process_groups(self) -> None:
         """Prove no running process still references the runtime marker."""

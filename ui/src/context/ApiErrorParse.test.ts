@@ -1,6 +1,12 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-import { archivedConflictSessionId, selectApiErrorFields } from './apiErrorParse';
+import {
+  archivedConflictSessionId,
+  parseServerLocalizedRejection,
+  selectApiErrorFields,
+} from './apiErrorParse';
 
 // ── Codex review #4 (ui_server.py:6611) ───────────────────────────────────────
 // PATCH /api/sessions/<id> on an archived session answered
@@ -166,5 +172,74 @@ describe('every session_archived-capable route converges through the seam', () =
     // ...and it must be the code, not the human sentence, that the locator sees —
     // the sentence is exactly what a flat body would have handed it.
     expect(archivedConflictSessionId(parsed?.code ?? null, String(path))).toBe('ses_1');
+  });
+});
+
+const vibeI18n = (locale: 'en' | 'zh') => JSON.parse(
+  readFileSync(join(__dirname, '..', '..', '..', 'vibe', 'i18n', `${locale}.json`), 'utf8'),
+) as { error: { configuredAssistant: Record<string, string> } };
+
+const uiI18n = (locale: 'en' | 'zh') => JSON.parse(
+  readFileSync(join(__dirname, '..', 'i18n', `${locale}.json`), 'utf8'),
+) as { errors: Record<string, string> };
+
+const codedRejectionBody = (code: string, message: string) => ({
+  ok: false,
+  code,
+  message,
+  error: { code, message },
+});
+
+describe('configured-assistant send rejection wire contract (_coded_error_response)', () => {
+  it('defines the approved EN and ZH configuredAssistant and session_send_forbidden copy exactly', () => {
+    const en = vibeI18n('en').error.configuredAssistant;
+    const zh = vibeI18n('zh').error.configuredAssistant;
+
+    expect(en).toEqual({
+      agentRemoved: '{agent} runs on an assistant that was removed. Choose another Agent.',
+      agentDisabled: '{agent} runs on {name}, which is turned off. Choose another Agent.',
+      startDisabled: '{name} is turned off. Choose another assistant.',
+      startRemoved: 'That assistant was removed. Choose another assistant.',
+      disabled: "{name} is turned off, so this session can't continue on it. Start a new session with another assistant.",
+      removed: "The assistant for this session was removed, so it can't continue. Start a new session with another assistant.",
+    });
+    expect(zh).toEqual({
+      agentRemoved: '{agent} 用的助手已被移除。请换一个 Agent。',
+      agentDisabled: '{agent} 用的助手「{name}」已停用。请换一个 Agent。',
+      startDisabled: '{name} 已停用，请换一个助手。',
+      startRemoved: '这个助手已被移除，请换一个助手。',
+      disabled: '{name} 已停用，这个会话没法继续。可以新开一个会话，换一个助手。',
+      removed: '这个会话的助手已被移除，没法继续。可以新开一个会话，换一个助手。',
+    });
+    expect(en).not.toHaveProperty('agentUnavailable');
+    expect(en).not.toHaveProperty('removedName');
+    expect(zh).not.toHaveProperty('agentUnavailable');
+    expect(zh).not.toHaveProperty('removedName');
+    for (const value of Object.values(zh)) {
+      expect(value).not.toContain('  ');
+    }
+
+    expect(uiI18n('en').errors.session_send_forbidden).toBe("You don't have permission to send in this session.");
+    expect(uiI18n('zh').errors.session_send_forbidden).toBe('你没有权限在这个会话里发送消息。');
+    expect(uiI18n('en').errors).not.toHaveProperty('agent_access_forbidden');
+    expect(uiI18n('zh').errors).not.toHaveProperty('agent_access_forbidden');
+  });
+
+  it.each([
+    ['assistant_disabled', "Local {{Qwen}} is turned off, so this session can't continue on it. Start a new session with another assistant."],
+    ['assistant_removed', "The assistant for this session was removed, so it can't continue. Start a new session with another assistant."],
+    ['agent_assistant_unavailable', 'Reviewer 用的助手「Local {{Qwen}}」已停用。请换一个 Agent。'],
+  ] as const)('preserves machine code and verbatim localized message for %s', (code, message) => {
+    const body = codedRejectionBody(code, message);
+    expect(selectApiErrorFields(body, DEFAULT)).toEqual({ code, fallback: message });
+    expect(parseServerLocalizedRejection(body)).toEqual({ code, message });
+    expect(archivedConflictSessionId(code, '/api/sessions/ses_1/messages')).toBeNull();
+  });
+
+  it('ignores unrelated codes, empty messages, and flat string error bodies', () => {
+    expect(parseServerLocalizedRejection(codedRejectionBody('session_archived', 'archived'))).toBeNull();
+    expect(parseServerLocalizedRejection(codedRejectionBody('assistant_disabled', '   '))).toBeNull();
+    expect(parseServerLocalizedRejection({ code: 'assistant_disabled', error: 'flat string' })).toBeNull();
+    expect(parseServerLocalizedRejection(null)).toBeNull();
   });
 });

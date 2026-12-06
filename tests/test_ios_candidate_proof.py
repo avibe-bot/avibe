@@ -57,7 +57,7 @@ def _zip_proof(payload: dict[str, Any], *, filename: str = ios_proof.RC_PROOF_FI
 
 
 def _swapped_rc_tsv() -> tuple[str, int, str]:
-    """Swap 40 BOUNDARY_CONFIRMED and 40 RETAIN_NOT_AUTOMATIC rows: identical count 305, different digest."""
+    """Swap 40 BOUNDARY_CONFIRMED and 40 RETAIN_NOT_AUTOMATIC rows: identical count 317, different digest."""
     lines = RC_TSV_TEXT.splitlines()
     out = [lines[0]]
     demoted = promoted = 0
@@ -250,7 +250,10 @@ class FakeCandidateApi:
             return {"total_count": 0, "workflow_runs": []}
         if path == "actions/runs/900/jobs" or path == "actions/runs/900/attempts/1/jobs":
             rows = (
-                [{"id": 901, "name": "master-full-backstop", "status": "completed", "conclusion": "success"}]
+                [{
+                    "id": 901, "name": "master-full-backstop", "status": "completed", "conclusion": "success",
+                    "run_id": 900, "run_attempt": 1, "head_sha": SOURCE_SHA,
+                }]
                 if self.lint_jobs is None
                 else self.lint_jobs
             )
@@ -407,9 +410,9 @@ def test_nightly_is_never_rc_proof() -> None:
 
 
 def test_rc_set_digest_rejects_equal_count_swap_and_missing_digest() -> None:
-    """P2: equal-count RC set substitution (305 == 305, different digest) fails closed."""
+    """P2: equal-count RC set substitution (317 == 317, different digest) fails closed."""
     swapped_tsv, swapped_count, swapped_digest = _swapped_rc_tsv()
-    assert swapped_count == RC_COUNT == 305 and swapped_digest != RC_DIGEST
+    assert swapped_count == RC_COUNT == 317 and swapped_digest != RC_DIGEST
 
     # Artifact certifies the original digest, but candidate source_sha manifest has the swapped 284 methods.
     api_swapped_manifest = _valid_api()
@@ -465,14 +468,18 @@ def test_fail_closed_on_missing_workflows_missing_api_capability_and_unproven_le
         ios_proof.classify_commit_ios_gate(MinimalApi(), SOURCE_SHA)
 
     # 3. Legacy commit with green master-full-backstop but missing/failed/skipped ios-shell / simulator fails closed.
+    backstop_job = {
+        "id": 901, "name": "master-full-backstop", "status": "completed", "conclusion": "success",
+        "run_id": 900, "run_attempt": 1, "head_sha": SOURCE_SHA,
+    }
     for bad_jobs in (
-        [{"id": 901, "name": "master-full-backstop", "status": "completed", "conclusion": "success"}],
+        [backstop_job],
         [
-            {"id": 901, "name": "master-full-backstop", "status": "completed", "conclusion": "success"},
+            backstop_job,
             {"id": 902, "name": "ios-shell / simulator", "status": "completed", "conclusion": "skipped"},
         ],
         [
-            {"id": 901, "name": "master-full-backstop", "status": "completed", "conclusion": "success"},
+            backstop_job,
             {"id": 902, "name": "ios-shell / simulator", "status": "completed", "conclusion": "failure"},
         ],
     ):
@@ -683,7 +690,10 @@ def test_end_to_end_consumers_verify_real_github_api_http_redirect_and_zip(
         if rel in ("actions/runs/900/jobs", "actions/runs/900/attempts/1/jobs"):
             return json_resp({
                 "total_count": 1,
-                "jobs": [{"id": 901, "name": "master-full-backstop", "status": "completed", "conclusion": "success"}],
+                "jobs": [{
+                    "id": 901, "name": "master-full-backstop", "status": "completed", "conclusion": "success",
+                    "run_id": 900, "run_attempt": 1, "head_sha": SOURCE_SHA,
+                }],
             })
         if rel == "actions/workflows/ios-gate.yml/runs":
             runs = [_rc_run(500)] if include_ios_run else []

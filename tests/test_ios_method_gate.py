@@ -20,7 +20,7 @@ from ios.scripts import method_gate as gate
 from ios.scripts.method_gate_plan import DATA, Policy, RC_BUCKETS, TARGETS, rows
 
 ROOT = Path(__file__).resolve().parents[1]
-RC_SET_SHA256 = '76566f34322bd1d86a46489f671a34c70cd9aad7deabb1a39a32599b4493842c'
+RC_SET_SHA256 = 'f33d9cab123c86bbaab0bc946ab0835d80692030fe69a60912832b08b8b93416'
 DORMANT_SET_SHA256 = '1cb3c78d7c4538a40482e8f70520e54de4610ad6bcbf819afae5a992314e274d'
 APP, UI = TARGETS
 A = APP + '/SharedTests/testPrimary'
@@ -97,16 +97,16 @@ def test_rc_candidate_set_cross_verifies_partition_and_fails_closed_on_drift(tmp
     p = Policy.load()
     gating = {m for m, c in p.categories.items() if c == 'GATING'}
     assert set(p.rc_buckets) == gating
-    assert len(gating) == 630
+    assert len(gating) == 642
     assert p.rc_methods <= gating
-    assert len(p.rc_methods) == 305
+    assert len(p.rc_methods) == 317
     assert p.rc_set_sha256() == RC_SET_SHA256
     assert p.dormant_set_sha256() == DORMANT_SET_SHA256
     # No unread BOUNDARY_PRESUMED rows remain after Slice A review.
     assert 'BOUNDARY_PRESUMED' not in p.rc_buckets.values()
     assert Counter(p.rc_buckets.values())['MAIN_PATH'] == 8
 
-    # Equal-count swap (40 BOUNDARY_CONFIRMED <-> 40 RETAIN_NOT_AUTOMATIC) keeps count 305 but changes rc_set_sha256.
+    # Equal-count swap (40 BOUNDARY_CONFIRMED <-> 40 RETAIN_NOT_AUTOMATIC) keeps count 317 but changes rc_set_sha256.
     swapped_dir = tmp_path / 'equal-count-swap'
     swapped_dir.mkdir()
     for name in ('reviewed-tests.tsv', 'test-owners.tsv', 'rc-candidate-set.tsv', 'dormant-feature-rc.tsv'):
@@ -126,7 +126,7 @@ def test_rc_candidate_set_cross_verifies_partition_and_fails_closed_on_drift(tmp
     assert demoted == 40 and promoted == 40
     (swapped_dir / 'rc-candidate-set.tsv').write_text('\n'.join(swapped_out) + '\n', encoding='utf-8')
     swapped_policy = Policy.load(swapped_dir)
-    assert len(swapped_policy.rc_methods) == len(p.rc_methods) == 305
+    assert len(swapped_policy.rc_methods) == len(p.rc_methods) == 317
     assert swapped_policy.rc_set_sha256() != RC_SET_SHA256
 
     # Drift checks: missing row, renamed row, extra row, or bad bucket fail closed.
@@ -158,7 +158,7 @@ def current_catalog(policy):
 def test_rc_selects_exact_manifest_ids_and_accounts_for_non_rc_without_running_deleting_or_faking():
     p = Policy.load()
     compiled = current_catalog(p)
-    assert Counter(p.categories.values()) == {'GATING': 630, 'NIGHTLY': 1001}
+    assert Counter(p.categories.values()) == {'GATING': 642, 'NIGHTLY': 992}
     owners = {k: {m for m, (kind, _) in p.owners.items() if kind == k} for k in ('fixture', 'external', 'retired')}
 
     # RC mode runs the exact RC manifest set across 4 shards, with 0 Node fixture consumers.
@@ -284,11 +284,11 @@ def test_shipping_flags_require_dormant_rc_methods(tmp_path):
     with pytest.raises(ValueError, match=missing_one):
         p_v1p.verify_dormant_shipping_flags(box_v1_partial, selected_rc=sel_v1p)
 
-    # 4. shipsV1 = true with all 18 promoted (the repository's own state) -> passes at 305 methods.
+    # 4. shipsV1 = true with all 18 promoted (the repository's own state) -> passes at 317 methods.
     box_v1_ok = make_sandbox('v1-ok', ships_v1='true')
     p_v1ok = Policy.load(box_v1_ok / 'ios/ci')
     sel_v1ok = set(sum(p_v1ok.select(current_catalog(p_v1ok), [], 'workflow_dispatch', 'rc')['shards'], []))
-    assert len(sel_v1ok) == len(p.rc_methods) == 305
+    assert len(sel_v1ok) == len(p.rc_methods) == 317
     assert p_v1ok.verify_dormant_shipping_flags(box_v1_ok, selected_rc=sel_v1ok) == {
         'shipsV1': True, 'shipsLockScreenProgress': False,
     }
@@ -894,8 +894,26 @@ def test_nightly_browser_regression_is_linux_only_serialized_with_max_two_runner
     workflow = yaml.safe_load((ROOT / '.github/workflows/model-hub-ui-regression.yml').read_text(encoding='utf-8'))
     assert workflow['name'] == 'Nightly browser regression'
     triggers = workflow.get(True) or workflow.get('on')
-    assert set(triggers) == {'schedule', 'workflow_dispatch'}
-    assert triggers['schedule'] == [{'cron': '37 19 * * *'}]
+    assert set(triggers) == {'workflow_dispatch'}
+    assert 'schedule' not in triggers
+
+    dispatch = triggers['workflow_dispatch'] or {}
+    inputs = dispatch.get('inputs') or {}
+    assert set(inputs) == {'nightly_slot'}
+    nightly_slot = inputs['nightly_slot']
+    assert nightly_slot['type'] == 'string'
+    assert nightly_slot['required'] is False
+    assert nightly_slot['default'] == ''
+
+    run_name = workflow.get('run-name', '')
+    assert run_name.startswith('${{') and run_name.endswith('}}')
+    assert "inputs.nightly_slot != ''" in run_name
+    assert "format('Nightly browser {0}', inputs.nightly_slot)" in run_name
+    assert '||' in run_name
+    fallback = run_name.split('||', 1)[1]
+    assert 'manual' in fallback.lower()
+    assert 'Nightly browser {0}' not in fallback
+
     assert workflow['permissions'] == {'contents': 'read'}
     assert workflow['concurrency'] == {'group': 'nightly-browser-regression', 'cancel-in-progress': False}
 
@@ -904,9 +922,11 @@ def test_nightly_browser_regression_is_linux_only_serialized_with_max_two_runner
     for name, job in jobs.items():
         assert job['runs-on'] == 'ubuntu-latest', name
         assert 'uses' not in job, name
+        assert 'schedule' not in str(job.get('if', '')), name
         assert isinstance(job.get('timeout-minutes'), int) and 0 < job['timeout-minutes'] <= 60, name
         test_steps = [s for s in job['steps'] if 'run' in s]
         assert test_steps and all(isinstance(s.get('timeout-minutes'), int) and s['timeout-minutes'] > 0 for s in test_steps), name
+        assert all('schedule' not in str(s.get('if', '')) for s in job['steps']), name
 
     # Hard 3-stage needs serialization: model-hub-ui -> pet-mini (<=2) -> browser-nightly (<=2).
     assert 'needs' not in jobs['model-hub-ui']
@@ -1030,8 +1050,7 @@ def test_verdict_uses_git_authenticated_candidate_policy_when_source_differs_fro
             if mode == 'rc':
                 receipt_body['build_attempt'] = '2'
             write(folder / 'receipt.json', receipt_body)
-        if mode == 'rc':
-            _write_toy_provenance(case_dir, ident)
+        _write_toy_provenance(case_dir, ident)
         return gate.verdict(case_dir)
 
     # 1. Forward: optional-pr promotes dormant method while trusted master (old_sha) still has 4 methods.
@@ -1403,7 +1422,7 @@ def test_rc_in_shard_immediate_1x_retry_single_and_multi_method_and_no_rerun_of_
     ('crash-restart', 'crashed or timed out and was restarted'),
     ('driver-error', 'independent xcodebuild/driver error'),
     ('retry-skipped', 'not allowed'),
-    ('missing-reason', 'missing structured xcresult first-failure reason'),
+    ('missing-reason', 'first_failure_reason=missing target=AvibeSheetFixtureTests method=SharedTests.testPrimary'),
     ('duplicate-digest', 'duplicate in-shard retry report digest'),
 ])
 def test_rc_in_shard_retry_fails_closed_on_faults(toy, fault, expected_match):
@@ -1750,6 +1769,132 @@ def test_rc_drill_two_attempt_end_to_end_and_marker_isolation(tmp_path, monkeypa
     seen_env_markers.clear()
     gate.collect(rc_dir, retry_shard)
     assert seen_env_markers == [None]
+
+
+def _assertion_fail_log(method: str, assertions: int) -> str:
+    """A clean first-pass log for one method with ``assertions`` attributed XCTAssertEqual failures."""
+    target, cls, meth = method.split('/')
+    lines = [f"Test Case '-[{target}.{cls} {meth}]' started."]
+    lines += [
+        f'/Users/runner/work/avibe/avibe/ios/{target}/{cls}.swift:{300 + n}: error: '
+        f'-[{target}.{cls} {meth}] : XCTAssertEqual failed: ("{n}") is not equal to ("0")'
+        for n in range(assertions)
+    ]
+    lines += [
+        f"Test Case '-[{target}.{cls} {meth}]' failed (1.051 seconds).",
+        "Test Suite 'Selected tests' failed at 2026-12-05 14:36:22.000.",
+        '** TEST EXECUTE FAILED **',
+    ]
+    return '\n'.join(lines) + '\n'
+
+
+_NAMED_REFUSAL_LINE = re.compile(
+    r'(first_failure_reason=(missing|extraction_failed) target=\w+ method=\w+\.\w+ failed_assertions=\d+'
+    r'|omitted_methods=\d+)(; (first_failure_reason=(missing|extraction_failed) target=\w+ method=\w+\.\w+ '
+    r'failed_assertions=\d+|omitted_methods=\d+))*'
+)
+
+
+def test_rc_shard_with_several_failed_assertions_and_no_structured_reason_ends_red_with_a_named_reason(
+    toy, monkeypatch, capsys,
+):
+    """The rc2 shard-3 shape: six XCTAssertEqual failures, an xcresult timing export without the case."""
+    worker, _ = _stage_collect_shard_0(toy, monkeypatch, log_text='')
+    calls: list[list[str]] = []
+
+    def failing_run_methods(root, t, row, methods, result, log, temp):
+        calls.append(list(methods))
+        result.mkdir()
+        _target, cls, meth = A.split('/')
+        write(result / 'simulated-tree', {'testNodes': [{'nodeType': 'Unit test bundle', 'name': t, 'children': [
+            {'nodeType': 'Test Case', 'nodeIdentifier': f'{cls}/{meth}()', 'result': 'Failed'}]}]})
+        log.write_text(_assertion_fail_log(A, 6), encoding='utf-8')
+        return subprocess.CompletedProcess([], 65)
+
+    monkeypatch.setattr(gate.transport, 'run_methods', failing_run_methods)
+    # What the exporter wrote for rc2 shard 3: a valid document with no failed case (its first failure
+    # time preceded the test's logged start, so the exporter dropped the case).
+    monkeypatch.setattr(
+        gate, 'extract_xcresult_case_timings',
+        lambda result, t: {'schema_version': 1, 'clock': 'utc_wall_clock', 'target': t, 'failed_cases': {}},
+    )
+    with pytest.raises(SystemExit) as exit_info:
+        gate.collect(worker, 0)
+    out = capsys.readouterr().out
+    assert exit_info.value.code == 1
+    assert 'Traceback' not in out and 'ValueError' not in out
+    assert (
+        f'::error title=iOS gate shard failed - no retry::Shard 0 attempt 2: first_failure_reason=missing '
+        f'target={APP} method=SharedTests.testPrimary failed_assertions=6'
+    ) in out
+    # Not retryable: the failed method ran once, and the evidence is on disk for the upload step.
+    assert calls == [[A]]
+    evidence = worker / 'gate-evidence/0'
+    assert {p.name for p in evidence.iterdir()} == {
+        'receipt.json', f'{APP}.json', f'{APP}.log', f'{APP}-timing.json',
+    }
+    receipt = json.loads((evidence / 'receipt.json').read_bytes())
+    assert receipt['executions'][APP]['exit'] == 65 and 'retries' not in receipt['executions'][APP]
+
+
+def test_a_retry_plan_refuses_only_for_missing_reasons_and_names_a_failed_extraction(tmp_path):
+    m1, m2 = f'{APP}/PlanSuite/testHasReason', f'{APP}/PlanSuite/testNoReason'
+    report = {'testNodes': [{'nodeType': 'Unit test bundle', 'name': APP, 'children': [
+        {'nodeType': 'Test Case', 'nodeIdentifier': 'PlanSuite/testHasReason()', 'result': 'Failed'},
+        {'nodeType': 'Test Case', 'nodeIdentifier': 'PlanSuite/testNoReason()', 'result': 'Failed'},
+    ]}]}
+    log_path = tmp_path / 'first.log'
+    log_path.write_text(_clean_fail_log([
+        (m1, 'Failed', 'XCTAssertTrue failed'), (m2, 'Failed', 'XCTAssertEqual failed: ("1") is not equal to ("2")'),
+    ]), encoding='utf-8')
+    timing = _timing_doc_for_method(m1, first_failure_message='XCTAssertTrue failed')
+    # Every failed method has a reason: the plan is unchanged by the explicit classification.
+    both = {**timing, 'failed_cases': {
+        **timing['failed_cases'],
+        m2: _timing_doc_for_method(m2, first_failure_message='XCTAssertEqual failed')['failed_cases'][m2],
+    }}
+    failed, case_timings = gate._extract_first_pass_retry_plan(report, log_path, both, APP, [m1, m2])
+    assert failed == sorted([m1, m2]) and set(case_timings) == {m1, m2}
+    # One method without a reason: no plan at all (neither method is retried), and only that method is named.
+    with pytest.raises(gate.MissingFirstFailureReason) as refusal:
+        gate._extract_first_pass_retry_plan(report, log_path, timing, APP, [m1, m2])
+    assert str(refusal.value) == (
+        f'first_failure_reason=missing target={APP} method=PlanSuite.testNoReason failed_assertions=1'
+    )
+    # A timing export that itself failed is named as such; its free text is never printed.
+    failed_export = {
+        'schema_version': 1, 'clock': 'utc_wall_clock', 'target': APP, 'failed_cases': {},
+        'extraction_error': 'boom\n::error::injected ::set-output name=x::y',
+    }
+    with pytest.raises(gate.MissingFirstFailureReason) as refusal:
+        gate._extract_first_pass_retry_plan(report, log_path, failed_export, APP, [m1, m2])
+    line = str(refusal.value)
+    assert _NAMED_REFUSAL_LINE.fullmatch(line)
+    assert line.count('first_failure_reason=extraction_failed') == 2
+    assert 'boom' not in line and 'injected' not in line
+
+
+def test_the_named_refusal_stays_in_its_closed_alphabet_for_odd_inputs():
+    odd = [
+        ('Avibe Tests\n::error::x', 'Bad Class/with space'),
+        (f'{APP}/Suite/test;rm -rf', 7),
+        (f'{APP}/Suite/{"a" * 500}', 10 ** 12),
+        ('///', -3),
+        (f'{APP}/Suite/testOk', True),
+    ]
+    refusal = gate.MissingFirstFailureReason(
+        'Avibe\x1b[31mTests\n::error::pwn', gate.FIRST_FAILURE_REASON_MISSING,
+        [(method, count) for method, count in odd] + [(f'{APP}/S/t{n}', n) for n in range(10)],
+    )
+    line = refusal.named_line()
+    assert '\n' not in line and '\x1b' not in line and '::' not in line
+    assert _NAMED_REFUSAL_LINE.fullmatch(line)
+    assert line.count('first_failure_reason=') == gate.NAMED_REFUSAL_MAX_METHODS
+    assert line.endswith('omitted_methods=10')
+    assert 'target=unknown' in line and 'method=unknown.unknown' in line
+    assert f'failed_assertions={gate.NAMED_REFUSAL_MAX_COUNT}' in line
+    with pytest.raises(ValueError):
+        gate.MissingFirstFailureReason(APP, 'a free-form reason', [(f'{APP}/S/t', 1)])
 
 
 def test_optional_pr_mode_never_admits_stall_retry(toy, monkeypatch):
@@ -2408,7 +2553,8 @@ def test_optional_fixture_workflow_job_graph_mutual_exclusion_and_trusted_bounda
     assert jobs['gate-shard']['strategy']['matrix'] == {'shard': [0, 1, 2, 3]}
 
     def eval_job_if(expr: str, *, prepare_result: str, execution_mode: str, gate_build_result: str = 'skipped',
-                    gate_build_plan: str = '', gate_build_products: str = '') -> bool:
+                    gate_build_plan: str = '', gate_build_products: str = '',
+                    gate_build_attempt: str = '') -> bool:
         py_expr = ' '.join(expr.split())
         replacements = {
             'always()': 'True',
@@ -2418,6 +2564,7 @@ def test_optional_fixture_workflow_job_graph_mutual_exclusion_and_trusted_bounda
             "needs.gate-build.result == 'success'": repr(gate_build_result == 'success'),
             "needs.gate-build.outputs.plan != ''": repr(gate_build_plan != ''),
             "needs.gate-build.outputs.products != ''": repr(gate_build_products != ''),
+            "needs.gate-build.outputs.build_attempt != ''": repr(gate_build_attempt != ''),
             '&&': 'and',
             '||': 'or',
         }
@@ -2431,7 +2578,13 @@ def test_optional_fixture_workflow_job_graph_mutual_exclusion_and_trusted_bounda
     assert eval_job_if(
         jobs['gate-shard']['if'], prepare_result='success', execution_mode='shards',
         gate_build_result='success', gate_build_plan='p' * 64, gate_build_products='123',
+        gate_build_attempt='1',
     ) is True
+    assert eval_job_if(
+        jobs['gate-shard']['if'], prepare_result='success', execution_mode='shards',
+        gate_build_result='success', gate_build_plan='p' * 64, gate_build_products='123',
+        gate_build_attempt='',
+    ) is False
     assert eval_job_if(jobs['ios-optional-pr-verdict']['if'], prepare_result='success', execution_mode='shards') is True
     assert eval_job_if(jobs['fixture-test']['if'], prepare_result='success', execution_mode='shards') is False
 
@@ -3740,5 +3893,255 @@ def test_incident_47296832746_negative_control_and_cross_attempt_guards(toy, mon
     monkeypatch.setenv('GITHUB_RUN_ATTEMPT', '2')
     with pytest.raises(ValueError, match='Missing server-verified gate-provenance.json'):
         gate.verdict(toy)
+
+
+def test_optional_pr_workflow_cross_attempt_failed_jobs_rerun_and_negative_controls(
+    toy, monkeypatch, tmp_path,
+):
+    """Real ios-optional-pr.yml wiring supports failed-only attempt-2 shard reruns and fails closed on bad provenance."""
+    from scripts import ci_release_backstop as backstop
+    from scripts import ios_candidate_proof as candidate_proof
+
+    wf = yaml.safe_load((ROOT / '.github/workflows/ios-optional-pr.yml').read_text(encoding='utf-8'))
+    jobs = wf['jobs']
+
+    # 1. Verify actual ios-optional-pr.yml wiring mirrors ios-gate.yml provenance semantics.
+    assert jobs['gate-build']['outputs']['build_attempt'] == '${{ github.run_attempt }}'
+    assert jobs['gate-shard']['env']['BUILD_ATTEMPT'] == '${{ needs.gate-build.outputs.build_attempt }}'
+    assert jobs['ios-optional-pr-verdict']['permissions'] == {'actions': 'read', 'contents': 'read'}
+    assert jobs['ios-optional-pr-verdict']['env']['BUILD_ATTEMPT'] == '${{ needs.gate-build.outputs.build_attempt }}'
+    verdict_steps = jobs['ios-optional-pr-verdict']['steps']
+    resolve_step = next(s for s in verdict_steps if s.get('id') == 'resolve_evidence')
+    assert resolve_step['env']['GH_TOKEN'] == '${{ github.token }}'
+    assert 'python3 -m ios.scripts.method_gate resolve-evidence' in resolve_step['run']
+    verdict_downloads = [
+        s['with'] for s in verdict_steps if s.get('uses', '').startswith('actions/download-artifact@')
+    ]
+    assert not any('pattern' in d for d in verdict_downloads), verdict_downloads
+    for shard_idx in range(4):
+        assert {
+            'artifact-ids': f'${{{{ steps.resolve_evidence.outputs.shard_{shard_idx}_id }}}}',
+            'path': f'${{{{ runner.temp }}}}/gate-evidence/{shard_idx}',
+        } in verdict_downloads
+
+    # Execute the real gate-build & verdict output-validation shell steps: valid passes, missing BUILD_ATTEMPT fails.
+    check_build_step = next(s for s in jobs['gate-build']['steps'] if s.get('name') == 'Check exported gate-build outputs')
+    require_verdict_step = next(
+        s for s in verdict_steps if s.get('name') == 'Require prepare, gate-build, and all 4 shards succeeded'
+    )
+    base_check_env = {
+        **os.environ,
+        'PLAN_SHA': 'a' * 64,
+        'PRODUCTS_ID': '15981042776',
+        'BUILD_ATTEMPT': '1',
+        'NODE_FIXTURE_PACKAGED': 'false',
+        'NODE_FIXTURE_ID': '',
+        'PREPARE_RESULT': 'success',
+        'BUILD_RESULT': 'success',
+        'SHARDS_RESULT': 'success',
+    }
+    assert subprocess.run(['bash', '-e', '-c', check_build_step['run']], env=base_check_env, capture_output=True).returncode == 0
+    assert subprocess.run(['bash', '-e', '-c', require_verdict_step['run']], env=base_check_env, capture_output=True).returncode == 0
+    missing_attempt_env = {**base_check_env, 'BUILD_ATTEMPT': ''}
+    assert subprocess.run(['bash', '-e', '-c', check_build_step['run']], env=missing_attempt_env, capture_output=True).returncode != 0
+    assert subprocess.run(['bash', '-e', '-c', require_verdict_step['run']], env=missing_attempt_env, capture_output=True).returncode != 0
+
+    # Helper to stage toy for optional-pr with chosen (build_attempt, current_attempt, shard_attempts).
+    plan_file = toy / 'gate-input/plan.json'
+    orig_plan = json.loads(plan_file.read_bytes())
+    head = orig_plan['identity']['workflow_sha']
+    monkeypatch.setattr(gate, 'toolchain', lambda: orig_plan['toolchain'])
+
+    def stage_optional_pr(build_att: str, curr_att: str, shard_atts: dict[int, str], *,
+                          run_id: str = '42', source_sha: str | None = None) -> tuple[dict, str]:
+        plan = json.loads(json.dumps(orig_plan))
+        plan['identity']['mode'] = 'optional-pr'
+        plan['identity']['workflow_path'] = '.github/workflows/ios-optional-pr.yml'
+        plan['identity']['attempt'] = build_att
+        plan['identity']['run'] = run_id
+        if source_sha is not None:
+            plan['identity']['source_sha'] = source_sha
+        write(plan_file, plan)
+        plan_sha = sha(plan_file)
+        monkeypatch.setenv('IOS_GATE_MODE', 'optional-pr')
+        monkeypatch.setenv('WORKFLOW_PATH', '.github/workflows/ios-optional-pr.yml')
+        monkeypatch.setenv('PLAN_SHA', plan_sha)
+        monkeypatch.setenv('BUILD_ATTEMPT', build_att)
+        monkeypatch.setenv('GITHUB_RUN_ATTEMPT', curr_att)
+        monkeypatch.setenv('GITHUB_RUN_ID', '42')
+        monkeypatch.setenv('GH_TOKEN', 'tok')
+        for idx, satt in shard_atts.items():
+            rp = toy / 'gate-evidence' / str(idx) / 'receipt.json'
+            rec = json.loads(rp.read_bytes())
+            rec['plan'] = plan_sha
+            rec.pop('build_attempt', None)  # optional-pr receipts stay compatible with pre-change PR heads
+            rec['identity'] = {**plan['identity'], 'attempt': satt}
+            write(rp, rec)
+        return plan, plan_sha
+
+    def _job(jid, name, att, *, status='completed', conclusion='success',
+             start='2026-12-06T10:00:00Z', end='2026-12-06T10:07:55Z',
+             runner_id=57, runner_name='Mac-mini-4'):
+        return {
+            'id': jid, 'name': name, 'run_id': 42, 'run_attempt': att, 'head_sha': head,
+            'status': status, 'conclusion': conclusion,
+            'started_at': start, 'completed_at': end, 'runner_id': runner_id, 'runner_name': runner_name,
+        }
+
+    # 2. Failed-only attempt 2 (mirroring run 47633690209/2):
+    #    prepare + gate-build + shards 1 & 2 cloned from attempt 1; shards 0 & 3 re-run in attempt 2.
+    stage_optional_pr('1', '2', {0: '2', 1: '1', 2: '1', 3: '2'})
+
+    # Shard 0 & 3 load attempt-1 plan cleanly at `Inspect shard Node fixture requirement`.
+    assert gate.shard_node_mode(toy, 0) == 'none'
+    assert gate.shard_node_mode(toy, 3) == 'none'
+
+    # Mutation / pre-fix negative proof: omitting BUILD_ATTEMPT (pre-fix ios-optional-pr.yml) reproduces the exact failure.
+    monkeypatch.delenv('BUILD_ATTEMPT')
+    with pytest.raises(ValueError, match='Different checkout/run/attempt/event/mode/workflow'):
+        gate.shard_node_mode(toy, 0)
+    monkeypatch.setenv('BUILD_ATTEMPT', '1')
+
+    jobs_a1 = [
+        _job(1000, 'prepare', 1, start='2026-12-06T09:50:00Z', end='2026-12-06T09:50:30Z', runner_id=10, runner_name='ubuntu-1'),
+        _job(1001, 'gate-build', 1, start='2026-12-06T09:51:00Z', end='2026-12-06T09:59:00Z', runner_id=55, runner_name='Mac-mini-2'),
+        _job(1010, 'gate-shard (0)', 1, conclusion='failure', runner_id=56, runner_name='Mac-mini-3'),
+        _job(1011, 'gate-shard (1)', 1, runner_id=57, runner_name='Mac-mini-4'),
+        _job(1012, 'gate-shard (2)', 1, runner_id=58, runner_name='Mac-mini-5'),
+        _job(1013, 'gate-shard (3)', 1, conclusion='failure', runner_id=59, runner_name='Mac-mini-6'),
+        _job(1099, 'ios-optional-pr-verdict', 1, conclusion='failure', runner_id=11, runner_name='ubuntu-2'),
+        _job(1100, 'fixture-test', 1, conclusion='skipped', runner_id=0, runner_name=''),
+    ]
+    jobs_a2 = [
+        _job(2000, 'prepare', 2, start='2026-12-06T09:50:00Z', end='2026-12-06T09:50:30Z', runner_id=10, runner_name='ubuntu-1'),
+        _job(2001, 'gate-build', 2, start='2026-12-06T09:51:00Z', end='2026-12-06T09:59:00Z', runner_id=55, runner_name='Mac-mini-2'),
+        _job(2010, 'gate-shard (0)', 2, start='2026-12-06T10:24:22Z', end='2026-12-06T10:30:00Z', runner_id=56, runner_name='Mac-mini-3'),
+        _job(2011, 'gate-shard (1)', 2, runner_id=57, runner_name='Mac-mini-4'),
+        _job(2012, 'gate-shard (2)', 2, runner_id=58, runner_name='Mac-mini-5'),
+        _job(2013, 'gate-shard (3)', 2, start='2026-12-06T10:24:22Z', end='2026-12-06T10:30:00Z', runner_id=59, runner_name='Mac-mini-6'),
+        _job(2099, 'ios-optional-pr-verdict', 2, status='in_progress', conclusion=None, start='2026-12-06T10:31:00Z', end=None, runner_id=12, runner_name='ubuntu-3'),
+        _job(2100, 'fixture-test', 2, conclusion='skipped', runner_id=0, runner_name=''),
+    ]
+    artifacts = [
+        {'id': 88, 'name': 'ios-optional-pr-input-1', 'expired': False},
+        {'id': 910, 'name': 'ios-optional-pr-evidence-1-0', 'expired': False},
+        {'id': 911, 'name': 'ios-optional-pr-evidence-1-1', 'expired': False},
+        {'id': 912, 'name': 'ios-optional-pr-evidence-1-2', 'expired': False},
+        {'id': 913, 'name': 'ios-optional-pr-evidence-1-3', 'expired': False},
+        {'id': 920, 'name': 'ios-optional-pr-evidence-2-0', 'expired': False},
+        {'id': 923, 'name': 'ios-optional-pr-evidence-2-3', 'expired': False},
+    ]
+
+    api_state = {'jobs': {1: jobs_a1, 2: jobs_a2}, 'artifacts': artifacts}
+
+    class FakeOptionalApi:
+        def __init__(self, _repo, _tok):
+            pass
+
+        def get(self, path, query=None):
+            for att, rows in api_state['jobs'].items():
+                if path == f'actions/runs/42/attempts/{att}/jobs':
+                    return {'total_count': len(rows), 'jobs': rows}
+            if path == 'actions/runs/42/artifacts':
+                return {'total_count': len(api_state['artifacts']), 'artifacts': api_state['artifacts']}
+            raise AssertionError(f'Unexpected GET {path}')
+
+        def get_bytes(self, path):
+            raise AssertionError(f'optional-pr must not download prior zip {path}')
+
+    monkeypatch.setattr(backstop, 'GitHubApi', FakeOptionalApi)
+    gh_out = tmp_path / 'optional-resolve.out'
+    monkeypatch.setenv('GITHUB_OUTPUT', str(gh_out))
+    prov = gate.resolve_evidence(toy)
+    assert prov['build_attempt'] == '1' and prov['build_job_id'] == 1001
+    assert [prov['shards'][str(i)]['producing_attempt'] for i in range(4)] == [2, 1, 1, 2]
+    assert dict(line.split('=', 1) for line in gh_out.read_text(encoding='utf-8').splitlines()) == {
+        'build_attempt': '1', 'shard_0_id': '920', 'shard_1_id': '911', 'shard_2_id': '912', 'shard_3_id': '923',
+    }
+    proof = gate.verdict(toy)
+    assert proof['schema_version'] == gate.OPTIONAL_PR_PROOF_SCHEMA_VERSION
+    assert proof['mode'] == 'optional-pr'
+    assert proof['run_attempt'] == '2' and proof['build_attempt'] == '1'
+    assert proof['verdict_job'] == 'ios-optional-pr-verdict'
+
+    # 3. Missing evidence for re-executed shard 0 in attempt 2 fails closed (never borrows attempt-1 evidence).
+    api_state['artifacts'] = [a for a in artifacts if a['name'] != 'ios-optional-pr-evidence-2-0']
+    with pytest.raises(ValueError, match='lacks unique non-expired ios-optional-pr-evidence-2-0'):
+        gate.resolve_evidence(toy)
+
+    # Ambiguous duplicate input artifact fails closed.
+    api_state['artifacts'] = [*artifacts, {'id': 999, 'name': 'ios-optional-pr-input-1', 'expired': False}]
+    with pytest.raises(ValueError, match='does not uniquely match PRODUCTS_ID=88'):
+        gate.resolve_evidence(toy)
+    api_state['artifacts'] = artifacts
+
+    # Missing gate-provenance.json fails closed in optional-pr verdict.
+    (toy / 'gate-provenance.json').unlink()
+    with pytest.raises(ValueError, match='Missing server-verified gate-provenance.json'):
+        gate.verdict(toy)
+
+    # 4. Normal first attempt (attempt 1): prepare, build, shards, and verdict all in attempt 1.
+    stage_optional_pr('1', '1', {0: '1', 1: '1', 2: '1', 3: '1'})
+    assert gate.shard_node_mode(toy, 0) == 'none'
+    api_state['jobs'] = {
+        1: [
+            _job(1001, 'gate-build', 1, start='2026-12-06T09:51:00Z', end='2026-12-06T09:59:00Z', runner_id=55, runner_name='Mac-mini-2'),
+            _job(1010, 'gate-shard (0)', 1, runner_id=56, runner_name='Mac-mini-3'),
+            _job(1011, 'gate-shard (1)', 1, runner_id=57, runner_name='Mac-mini-4'),
+            _job(1012, 'gate-shard (2)', 1, runner_id=58, runner_name='Mac-mini-5'),
+            _job(1013, 'gate-shard (3)', 1, runner_id=59, runner_name='Mac-mini-6'),
+            _job(1099, 'ios-optional-pr-verdict', 1, status='in_progress', conclusion=None, start='2026-12-06T10:08:00Z', end=None, runner_id=11, runner_name='ubuntu-2'),
+        ],
+    }
+    api_state['artifacts'] = [
+        {'id': 88, 'name': 'ios-optional-pr-input-1', 'expired': False},
+        {'id': 910, 'name': 'ios-optional-pr-evidence-1-0', 'expired': False},
+        {'id': 911, 'name': 'ios-optional-pr-evidence-1-1', 'expired': False},
+        {'id': 912, 'name': 'ios-optional-pr-evidence-1-2', 'expired': False},
+        {'id': 913, 'name': 'ios-optional-pr-evidence-1-3', 'expired': False},
+    ]
+    prov_a1 = gate.resolve_evidence(toy)
+    assert [prov_a1['shards'][str(i)]['producing_attempt'] for i in range(4)] == [1, 1, 1, 1]
+    proof_a1 = gate.verdict(toy)
+    assert proof_a1['run_attempt'] == '1' and proof_a1['build_attempt'] == '1'
+
+    # 5. Full rerun replaced producer (attempt 2 gate-build): attempt-1 plan is refused; attempt-2 plan works,
+    #    and any shard still from attempt 1 is refused by resolve_evidence.
+    monkeypatch.setenv('GITHUB_RUN_ATTEMPT', '2')
+    monkeypatch.setenv('BUILD_ATTEMPT', '2')
+    with pytest.raises(ValueError, match='Different checkout/run/attempt/event/mode/workflow'):
+        gate.shard_node_mode(toy, 0)
+
+    stage_optional_pr('2', '2', {0: '2', 1: '2', 2: '2', 3: '2'})
+    assert gate.shard_node_mode(toy, 0) == 'none'
+    api_state['jobs'] = {
+        1: jobs_a1,
+        2: [
+            _job(2001, 'gate-build', 2, start='2026-12-06T11:00:00Z', end='2026-12-06T11:08:00Z', runner_id=55, runner_name='Mac-mini-2'),
+            _job(2010, 'gate-shard (0)', 2, start='2026-12-06T11:09:00Z', end='2026-12-06T11:15:00Z', runner_id=56, runner_name='Mac-mini-3'),
+            _job(2011, 'gate-shard (1)', 2, runner_id=57, runner_name='Mac-mini-4'),  # cloned from attempt 1 (< build_attempt 2)
+            _job(2012, 'gate-shard (2)', 2, start='2026-12-06T11:09:00Z', end='2026-12-06T11:15:00Z', runner_id=58, runner_name='Mac-mini-5'),
+            _job(2013, 'gate-shard (3)', 2, start='2026-12-06T11:09:00Z', end='2026-12-06T11:15:00Z', runner_id=59, runner_name='Mac-mini-6'),
+            _job(2099, 'ios-optional-pr-verdict', 2, status='in_progress', conclusion=None, start='2026-12-06T11:16:00Z', end=None, runner_id=12, runner_name='ubuntu-3'),
+        ],
+    }
+    api_state['artifacts'] = [
+        {'id': 88, 'name': 'ios-optional-pr-input-2', 'expired': False},
+        {'id': 920, 'name': 'ios-optional-pr-evidence-2-0', 'expired': False},
+        {'id': 921, 'name': 'ios-optional-pr-evidence-2-1', 'expired': False},
+        {'id': 922, 'name': 'ios-optional-pr-evidence-2-2', 'expired': False},
+        {'id': 923, 'name': 'ios-optional-pr-evidence-2-3', 'expired': False},
+    ]
+    with pytest.raises(candidate_proof.IosCandidateProofError, match='precedes build_attempt 2'):
+        gate.resolve_evidence(toy)
+
+    # 6. Wrong run_id or wrong source_sha in plan.json cannot borrow another run's plan.
+    stage_optional_pr('1', '2', {0: '2', 1: '1', 2: '1', 3: '2'}, run_id='999999')
+    with pytest.raises(ValueError, match='Different checkout/run/attempt/event/mode/workflow'):
+        gate.shard_node_mode(toy, 0)
+    stage_optional_pr('1', '2', {0: '2', 1: '1', 2: '1', 3: '2'}, source_sha='f' * 40)
+    with pytest.raises(ValueError, match='Different checkout/run/attempt/event/mode/workflow'):
+        gate.shard_node_mode(toy, 0)
+
 
 

@@ -1514,7 +1514,7 @@ class SessionHandler(BaseHandler):
                 stored_claude_session_id=stored_claude_session_id,
                 current_model=current_model,
                 effective_effort=effective_effort,
-                agent_system_prompt=None,
+                agent_system_prompt=resolved_agent.system_prompt,
                 model_hub_launch=model_hub_launch,
                 launch_inputs=launch_inputs,
             )
@@ -1581,7 +1581,7 @@ class SessionHandler(BaseHandler):
                     stored_claude_session_id=stored_claude_session_id,
                     current_model=runtime_model,
                     effective_effort=effective_effort,
-                    agent_system_prompt=None,
+                    agent_system_prompt=resolved_agent.system_prompt,
                     model_hub_launch=model_hub_launch,
                     launch_inputs=launch_inputs,
                 )

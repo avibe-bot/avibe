@@ -216,6 +216,34 @@ async def test_chat_google_colon_model_is_not_a_google_frontend_skip(tmp_path, m
         assert frames[-1]["choices"][0]["finish_reason"] == "stop"
 
 
+def _assert_replayed_call(call_part, response, chat_id):
+    # The fixture supplies no id. CPA v8.1.12 preserves the public Chat id
+    # on both halves of the tool exchange when translating back to Gemini.
+    assert call_part["functionCall"] == {"name": "weather", "args": TOOL_ARGS, "id": chat_id}
+    assert response.get("id") == chat_id
+    assert call_part.get("thoughtSignature") == THOUGHT_SIGNATURE
+
+
+@pytest.mark.parametrize(("target", "field", "replacement"), [
+    ("functionCall", "id", None), ("functionCall", "id", "other-call"),
+    ("functionResponse", "id", None), ("functionResponse", "id", "other-call"),
+    ("functionCall", "name", "forecast"), ("functionCall", "args", {"city": "北京"}),
+    ("part", "thoughtSignature", None),
+])
+def test_replayed_call_rejects_corruption(target, field, replacement):
+    chat_id = "chat-call-1"
+    call = {"functionCall": {"id": chat_id, "name": "weather", "args": TOOL_ARGS}, "thoughtSignature": THOUGHT_SIGNATURE}
+    response = {"id": chat_id, "name": "weather"}
+    _assert_replayed_call(call, response, chat_id)
+    obj = {"functionCall": call["functionCall"], "functionResponse": response, "part": call}[target]
+    if replacement is None:
+        del obj[field]
+    else:
+        obj[field] = replacement
+    with pytest.raises(AssertionError):
+        _assert_replayed_call(call, response, chat_id)
+
+
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("supply_signature", [False, True])
 async def test_chat_google_tool_round_trip_restores_signature_and_explicit_carrier_survives(
@@ -281,13 +309,12 @@ async def test_chat_google_tool_round_trip_restores_signature_and_explicit_carri
         calls = [part for content in requests[1]["contents"] for part in content["parts"] if "functionCall" in part]
         results = [part for content in requests[1]["contents"] for part in content["parts"] if "functionResponse" in part]
         assert len(calls) == len(results) == 1
-        assert calls[0]["functionCall"] == {"name": "weather", "args": TOOL_ARGS}
+        _assert_replayed_call(calls[0], results[0]["functionResponse"], tool["id"])
         assert results[0]["functionResponse"]["name"] == "weather"
         assert "thoughtSignature" not in results[0]
         # CPA wraps the tool content's JSON string encoding as result, instead
         # of converting the JSON text into functionResponse.response fields.
         assert json.loads(results[0]["functionResponse"]["response"]["result"]) == TOOL_RESULT, results
-        assert calls[0]["thoughtSignature"] == THOUGHT_SIGNATURE, (tool, calls)
 
 
 @pytest.mark.parametrize("ending", [

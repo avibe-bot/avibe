@@ -34,6 +34,7 @@ const mocks = vi.hoisted(() => ({
   events: null as null | {
     onSessionActivity: (data: { session_id: string; event: string }) => void;
     onConnected: () => void;
+    onConnectionState: (state: 'connected' | 'reconnecting') => void;
     onAuthorizationChanged: (data: {
       resource_kinds?: string[];
       instance_authorization_revision?: number;
@@ -1620,6 +1621,7 @@ describe('ChatPage transcript hydration', () => {
         <MemoryRouter initialEntries={['/chat/session-new']}>
           <SessionSwitcher />
           <SessionSwitcher sessionId="session-new" label="return chat" />
+          <SessionSwitcher sessionId="session-new" search="?msg=historical-prompt" label="read history" />
           <Routes>
             <Route path="/chat/:sessionId" element={<ChatPage />} />
           </Routes>
@@ -2295,6 +2297,581 @@ describe('ChatPage transcript hydration', () => {
       await act(async () => stale.resolve({ ...bootstrapPayload('session-new'), turn_state: running() }));
       expect(screen.queryByText('chat.modelRecovery.waitingSeconds')).toBeNull();
       expect(mocks.composer?.busy).toBe(false);
+    });
+  });
+
+  describe('idle activity summary reconciliation deduplication', () => {
+    const backgroundWatch = {
+      id: 'watch-1',
+      backend: 'harness',
+      runtime_key: 'watch:watch-1',
+      session_id: 'session-new',
+      kind: 'watch',
+      status: 'enabled',
+      description: 'PR watch',
+      started_at: '2026-12-06T00:00:00Z',
+      updated_at: '2026-12-06T00:00:00Z',
+      item_kind: 'watch' as const,
+      label: 'PR watch',
+    };
+    const idleWithBackground: SessionRuntimeState = {
+      ...idleTurnState,
+      background_activities: [backgroundWatch],
+    };
+    const runningWithBackground: SessionRuntimeState = {
+      ...idleWithBackground,
+      in_flight: true,
+      foreground: 'running',
+    };
+    const setVisibility = (value: 'visible' | 'hidden') => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value });
+      document.dispatchEvent(new Event('visibilitychange'));
+    };
+    const flushPromises = async () => {
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+    };
+    const mountIdleWithActivity = async (initialState: SessionRuntimeState = idleWithBackground) => {
+      mocks.api.getSession.mockImplementation((id: string) => Promise.resolve({ id }));
+      mocks.api.getSessionBootstrap.mockImplementation((id: string) => Promise.resolve({
+        ...bootstrapPayload(id),
+        config: { ui: { show_agent_activity: true } },
+        turn_state: initialState,
+      }));
+      mocks.api.getTurnState.mockResolvedValue(initialState);
+      mocks.api.getSessionActivity.mockResolvedValue({ groups: [] });
+      render(
+        <MemoryRouter initialEntries={['/chat/session-new']}>
+          <SessionSwitcher />
+          <SessionSwitcher sessionId="session-new" label="return chat" />
+          <SessionSwitcher sessionId="session-new" search="?msg=historical-prompt" label="read history" />
+          <Routes>
+            <Route path="/chat/:sessionId" element={<ChatPage />} />
+          </Routes>
+        </MemoryRouter>,
+      );
+      await flushPromises();
+      act(() => mocks.events?.onConnectionState('connected'));
+      await flushPromises();
+    };
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      vi.setSystemTime(Date.parse('2026-12-06T02:00:00Z'));
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    });
+
+    afterEach(() => {
+      Reflect.deleteProperty(document, 'visibilityState');
+    });
+
+    it('reads activity once on open and skips repeated unchanged idle reconciliation ticks', async () => {
+      await mountIdleWithActivity();
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(1);
+      expect(mocks.api.getTurnState).toHaveBeenCalledTimes(0);
+
+      for (let tick = 1; tick <= 6; tick += 1) {
+        await act(async () => {
+          vi.advanceTimersByTime(10_000);
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+      }
+
+      expect(mocks.api.getTurnState).toHaveBeenCalledTimes(6);
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps activity requests at 1 per open across route switches and idle ticks', async () => {
+      await mountIdleWithActivity();
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(1);
+
+      for (let tick = 0; tick < 3; tick += 1) {
+        await act(async () => {
+          vi.advanceTimersByTime(10_000);
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+      }
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(1);
+
+      act(() => screen.getByRole('button', { name: 'switch chat' }).click());
+      await flushPromises();
+      for (let tick = 0; tick < 3; tick += 1) {
+        await act(async () => {
+          vi.advanceTimersByTime(10_000);
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+      }
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(2);
+
+      act(() => screen.getByRole('button', { name: 'return chat' }).click());
+      await flushPromises();
+      for (let tick = 0; tick < 3; tick += 1) {
+        await act(async () => {
+          vi.advanceTimersByTime(10_000);
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+      }
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(3);
+    });
+
+    it('does not queue a duplicate refetch when an idle tick lands while the first idle read is in flight', async () => {
+      const slowSummary = deferred<{ groups: TurnActivityGroupWire[] }>();
+      mocks.api.getSession.mockResolvedValue({ id: 'session-new' });
+      mocks.api.getSessionBootstrap.mockResolvedValue({
+        ...bootstrapPayload('session-new'),
+        config: { ui: { show_agent_activity: true } },
+        turn_state: idleWithBackground,
+      });
+      mocks.api.getTurnState.mockResolvedValue(idleWithBackground);
+      mocks.api.getSessionActivity.mockReturnValueOnce(slowSummary.promise).mockResolvedValue({ groups: [] });
+
+      render(
+        <MemoryRouter initialEntries={['/chat/session-new']}>
+          <Routes>
+            <Route path="/chat/:sessionId" element={<ChatPage />} />
+          </Routes>
+        </MemoryRouter>,
+      );
+      await flushPromises();
+      act(() => mocks.events?.onConnectionState('connected'));
+      await flushPromises();
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mocks.api.getTurnState).toHaveBeenCalledTimes(1);
+
+      await act(async () => slowSummary.resolve({ groups: [] }));
+      await flushPromises();
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(1);
+    });
+
+    it('refetches on idle -> running and running -> idle state jumps, then deduplicates steady idle again', async () => {
+      await mountIdleWithActivity();
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(1);
+
+      // State jump: idle -> running (missed turn.start).
+      mocks.api.getTurnState.mockResolvedValue(runningWithBackground);
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(2);
+
+      // State jump: running -> idle past settle grace (missed turn.end).
+      mocks.api.getTurnState.mockResolvedValue(idleWithBackground);
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(3);
+
+      // Steady idle ticks after the transition are skipped again.
+      for (let tick = 0; tick < 2; tick += 1) {
+        await act(async () => {
+          vi.advanceTimersByTime(10_000);
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+      }
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(3);
+    });
+
+    it('refetches on unknown -> idle transition and deduplicates subsequent steady idle ticks', async () => {
+      const unknownWithBackground: SessionRuntimeState = {
+        ...idleWithBackground,
+        in_flight: null,
+        foreground: 'unknown',
+      };
+      await mountIdleWithActivity(unknownWithBackground);
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(1);
+
+      // State jump: unknown -> idle. The open read ran while foreground was unknown,
+      // so it was not cached as an idle summary and this tick must refetch once.
+      mocks.api.getTurnState.mockResolvedValue(idleWithBackground);
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(2);
+
+      // Steady idle ticks after unknown -> idle are skipped.
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(2);
+    });
+
+    it('refetches once when background_activities or pending_activity_output_count changes, then skips unchanged ticks', async () => {
+      await mountIdleWithActivity();
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(1);
+
+      // background_activities change triggers one refetch, then steady ticks skip.
+      const updatedBackground: SessionRuntimeState = {
+        ...idleWithBackground,
+        background_activities: [
+          { ...backgroundWatch, updated_at: '2026-12-06T00:05:00Z' },
+        ],
+      };
+      mocks.api.getTurnState.mockResolvedValue(updatedBackground);
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(2);
+
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(2);
+
+      // pending_activity_output_count change triggers one refetch, then steady ticks skip.
+      const withPendingOutput: SessionRuntimeState = {
+        ...updatedBackground,
+        pending_activity_output_count: 1,
+      };
+      mocks.api.getTurnState.mockResolvedValue(withPendingOutput);
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(3);
+
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(3);
+    });
+
+    it('refetches on the next idle tick when an activity message.new arrives while idle in a historical window', async () => {
+      vi.stubGlobal('requestAnimationFrame', () => 0);
+      mocks.api.listSessionMessages.mockImplementation((_sid: string, options?: { aroundId?: string }) => (
+        Promise.resolve(options?.aroundId ? {
+          messages: [{ ...projectedMessage('historical-prompt', 'historical prompt'), projection: undefined }],
+          next_after_id: 'historical-prompt',
+        } : { messages: [] })
+      ));
+      await mountIdleWithActivity();
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(1);
+
+      // Enter a historical window where live activity rows are not ingested.
+      act(() => screen.getByRole('button', { name: 'read history' }).click());
+      await flushPromises();
+      expect(screen.getByText('historical prompt')).toBeTruthy();
+
+      // Steady idle tick in historical window still skips.
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(1);
+
+      // Activity row arrives while idle in historical window: not ingested, only
+      // invalidates the idle marker so the next reconciliation tick refetches once.
+      act(() => {
+        mocks.events?.onMessageNew({
+          ...projectedMessage('hist-activity-1', 'hidden step'),
+          author: 'agent',
+          type: 'assistant',
+          source: 'agent',
+        });
+      });
+      await flushPromises();
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(2);
+
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(2);
+    });
+
+    it('still refetches on reconnect (including historical window where reconcile exits early) and resumes idle deduplication', async () => {
+      vi.stubGlobal('requestAnimationFrame', () => 0);
+      mocks.api.listSessionMessages.mockImplementation((_sid: string, options?: { aroundId?: string }) => (
+        Promise.resolve(options?.aroundId ? {
+          messages: [{ ...projectedMessage('historical-prompt', 'historical prompt'), projection: undefined }],
+          next_after_id: 'historical-prompt',
+        } : { messages: [] })
+      ));
+      await mountIdleWithActivity();
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(1);
+
+      // Live-tail reconnect: catchUpAfterGap runs reconcile + syncTurnState (coalesced to 1 read).
+      act(() => mocks.events?.onConnected());
+      await flushPromises();
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(2);
+
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(2);
+
+      // Historical-window reconnect: reconcile returns early without calling
+      // scheduleActivityRefresh, isolating catchUpAfterGap's recoverySeq bump in syncTurnState.
+      act(() => screen.getByRole('button', { name: 'read history' }).click());
+      await flushPromises();
+      expect(screen.getByText('historical prompt')).toBeTruthy();
+
+      act(() => mocks.events?.onConnected());
+      await flushPromises();
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(3);
+
+      for (let tick = 0; tick < 2; tick += 1) {
+        await act(async () => {
+          vi.advanceTimersByTime(10_000);
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+      }
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(3);
+    });
+
+    it('still refetches on missed-event signals (stream loss and recovered_agent_status)', async () => {
+      await mountIdleWithActivity();
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(1);
+
+      // Event stream drops: immediate recovery read refreshes activity once.
+      act(() => mocks.events?.onConnectionState('reconnecting'));
+      await flushPromises();
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(2);
+
+      // While the event stream stays down, periodic fallback ticks continue
+      // reconciling activity so fast turns completed between polls are not missed.
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(3);
+
+      // Once the stream reconnects, catch-up refreshes once and steady idle dedups again.
+      act(() => {
+        mocks.events?.onConnectionState('connected');
+        mocks.events?.onConnected();
+      });
+      await flushPromises();
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(4);
+
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(4);
+
+      // Server-side missed turn.end repair signal refreshes once, then dedups again.
+      mocks.api.getTurnState
+        .mockResolvedValueOnce({ ...idleWithBackground, recovered_agent_status: true })
+        .mockResolvedValue(idleWithBackground);
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(5);
+
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(5);
+    });
+
+    it('still refetches after returning from hidden to visible, then deduplicates steady idle ticks', async () => {
+      await mountIdleWithActivity();
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(1);
+      const turnReadsBeforeHide = mocks.api.getTurnState.mock.calls.length;
+
+      // Hidden: interval skips while away.
+      act(() => setVisibility('hidden'));
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mocks.api.getTurnState).toHaveBeenCalledTimes(turnReadsBeforeHide);
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(1);
+
+      // Visible again: next reconciliation refreshes once, then steady idle ticks skip.
+      act(() => setVisibility('visible'));
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(2);
+
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(2);
+    });
+
+    it('still refetches on terminate (stop stale_released/not_in_flight and turn.end) and deduplicates steady idle afterwards', async () => {
+      await mountIdleWithActivity(runningWithBackground);
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(1);
+
+      // Stop releases a stale turn -> forces activity refresh via syncTurnState.
+      mocks.api.cancelSession.mockResolvedValueOnce({ ok: true, status: 'stale_released' });
+      mocks.api.getTurnState.mockResolvedValue(idleWithBackground);
+      await act(async () => {
+        vi.advanceTimersByTime(5_000);
+        await mocks.composer?.onStop?.();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(2);
+
+      // Start a new turn and click Stop while cancelSession stays in flight;
+      // turn.end settles foreground to idle first, then not_in_flight lands —
+      // stopMessage's recoverySeq bump still forces one final syncTurnState refresh.
+      const pendingCancel = deferred<{ ok: boolean; code?: string }>();
+      mocks.api.cancelSession.mockReturnValueOnce(pendingCancel.promise);
+      act(() => mocks.events?.onTurnStart({ session_id: 'session-new' }));
+      await act(async () => {
+        vi.advanceTimersByTime(5_000);
+      });
+      let stopCall: Promise<void> | undefined;
+      act(() => {
+        stopCall = mocks.composer?.onStop?.();
+      });
+      act(() => mocks.events?.onTurnEnd({ session_id: 'session-new' }));
+      await flushPromises();
+      // onTurnEnd triggers direct scheduleActivityRefresh + reconcile -> 2 coalesced reads (2 -> 4).
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(4);
+
+      await act(async () => {
+        pendingCancel.resolve({ ok: false, code: 'not_in_flight' });
+        await stopCall;
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await flushPromises();
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(5);
+
+      // Steady idle ticks after terminate settle do not re-fetch.
+      for (let tick = 0; tick < 2; tick += 1) {
+        await act(async () => {
+          vi.advanceTimersByTime(10_000);
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+      }
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(5);
+    });
+
+    it('does not cache a failed idle summary read, so a later steady idle tick still recovers', async () => {
+      mocks.api.getSession.mockResolvedValue({ id: 'session-new' });
+      mocks.api.getSessionBootstrap.mockResolvedValue({
+        ...bootstrapPayload('session-new'),
+        config: { ui: { show_agent_activity: true } },
+        turn_state: idleWithBackground,
+      });
+      mocks.api.getTurnState.mockResolvedValue(idleWithBackground);
+      mocks.api.getSessionActivity
+        .mockRejectedValueOnce(new Error('open summary failed'))
+        .mockRejectedValueOnce(new Error('bounded retry failed'))
+        .mockResolvedValue({ groups: [] });
+
+      render(
+        <MemoryRouter initialEntries={['/chat/session-new']}>
+          <Routes>
+            <Route path="/chat/:sessionId" element={<ChatPage />} />
+          </Routes>
+        </MemoryRouter>,
+      );
+      await flushPromises();
+      act(() => mocks.events?.onConnectionState('connected'));
+      await flushPromises();
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(1);
+
+      // Bounded retry (+1500ms) also fails; no successful idle summary exists yet.
+      await act(async () => {
+        vi.advanceTimersByTime(1_500);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(2);
+
+      // Next steady idle tick (no visibility/reconnect/state change) retries and succeeds.
+      await act(async () => {
+        vi.advanceTimersByTime(8_500);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(3);
+
+      // Once succeeded, subsequent unchanged idle ticks skip again.
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(3);
     });
   });
 });

@@ -17,7 +17,11 @@ import time
 import httpx
 import psutil
 
+from tests.fixtures.control_files import complete, publish
+from tests.fixtures.device_test_helpers import reap_child, reap_psutil_process
 from tests.test_device_health_release_compat import ROOT, RELEASES, phone_env, run_phone, source
+
+_PQ_POLL_TIMEOUT_SECONDS = 40.0
 
 
 def isolated(host):
@@ -31,7 +35,7 @@ def isolated(host):
         raise RuntimeError('requires only loopback, no host control socket')
 
 
-def until(fn, label, timeout=40):
+def until(fn, label, timeout=_PQ_POLL_TIMEOUT_SECONDS):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         result = fn()
@@ -43,56 +47,70 @@ def until(fn, label, timeout=40):
 
 def owned_child(stack, argv, **kw):
     child = subprocess.Popen(argv, **kw)
-    def reap():
-        if child.poll() is None:
-            child.kill()
-        child.wait(timeout=10)
-    stack.callback(reap)
+    stack.callback(reap_child, child)
     return child
 
 
 def candidate(home, work, fault):
     from config import paths
-    from storage import migrations
-    from tests.fixtures.device_handoff_graph import cut_graph
+    from config.v2_config import V2Config
+    import main as service
     from vibe import device_cutover_handoff as handoff, runtime
 
     assert Path.home() == home and paths.get_sqlite_state_path() == home/'instance/state/vibe.sqlite'
-    trace = work/'storage-events'
-    def audit(event, args):
-        if event == 'sqlite3.connect' and '/state/mobile/' in str(args[0]):
-            with trace.open('a') as log:
-                log.write('private-connection\n')
-    sys.addaudithook(audit)
-    backup = migrations.create_sqlite_migration_backup
-    def traced_copy(*args, **kwargs):
-        with trace.open('a') as log:
-            log.write('registry-backup\n')
-        return backup(*args, **kwargs)
-    migrations.create_sqlite_migration_backup = traced_copy
-    if fault == 'die-before-proof':
+    registry = paths.get_sqlite_state_path()
+    def phase():
+        with closing(sqlite3.connect(registry.as_uri() + '?mode=ro', uri=True)) as db:
+            return json.loads(db.execute("SELECT value_json FROM state_meta WHERE key='device.storage.cut.v1'").fetchone()[0])['phase']
+    if fault in ('die-before-proof', 'waiting'):
+        # Discovery belongs to the preparing service, not the private worker.
+        # Do not let its fail-closed handling hide a missed injection or let an
+        # unrelated WAITING satisfy the proof that *this* generation blocked it.
+        raw_target = complete(work/'earlier-generation')
+        assert raw_target is not None, 'earlier-generation control file incomplete'
+        expected_role, target = raw_target.split()
         census = handoff.processes.discover
         def after_census(**kw):
-            observed = census(**kw)
-            assert any(g.role == 'ui' and g.pid == int((work/'serving-pid').read_text()) for g in observed)
-            os._exit(72)  # Before any authorization; P remains the real, serving generation.
+            try:
+                observed = census(**kw)
+            except handoff.processes.CoverageUnknown as exc:
+                blocker = exc.blocker.fields() if exc.blocker else None
+                publish(work/'census-error', f'coverage unknown: {blocker}')
+                raise
+            if any(g.role == expected_role and g.pid == int(target) for g in observed):
+                (work/'observed-earlier').touch()
+                if fault == 'die-before-proof':
+                    os._exit(72)  # Worker asked; no private-move authorization was sent.
+            else:
+                publish(work/'census-error', f'{expected_role} {target} absent from real census')
+            return observed
         handoff.processes.discover = after_census
+    if fault == 'die-after-main':
+        prepare_main = service.prepare_sqlite_state
+        def stop_after_main(config):
+            prepare_main(config)
+            assert phase() == 'uninspected'
+            (work/'main-committed').touch()
+            until((work/'release-holder').exists, 'independent tagged launcher acquired page gate')
+            os._exit(73)
+        service.prepare_sqlite_state = stop_after_main
     try:
-        with cut_graph(work) as revision:
-            with handoff.storage_start() as outcome:  # No fallback to an unguarded migration.
-                if not isinstance(outcome, handoff.GuardHeld):
-                    blocker = getattr(outcome, 'last_observed_blocker', None)
-                    print(json.dumps({'outcome': type(outcome).__name__, 'reason': getattr(outcome, 'reason', None),
-                                      'last_observed_blocker': blocker.fields() if blocker else None}), flush=True)
-                    raise AssertionError('candidate did not acquire the storage guard')
-                if fault != 'resume':
-                    migrations.run_migrations(revision=revision)
-                    assert handoff.cut_state() == 'main'
-                if fault == 'die-after-main':
-                    (work/'main-committed').touch()
-                    until((work/'release-holder').exists, 'queued launch before injected exit')
-                    os._exit(73)  # outer Alembic transaction and stamp have actually committed
-            assert handoff.cut_state() == 'paired'
+        with service._shipping_preparation() as prepare:
+            prepare(V2Config.load())
+        if fault in ('die-before-proof', 'waiting') and not (work/'observed-earlier').exists():
+            evidence = complete(work/'census-error')
+            raise AssertionError((fault, evidence.strip() if evidence is not None else 'census not reached',
+                                  prepare.device_storage.state))
+        assert fault in ('ready', 'waiting'), f'fault did not terminate the candidate: {fault}'
+        expected = fault
+        assert prepare.device_storage.state == expected, (fault, prepare.device_storage)
+        assert bool(getattr(prepare, 'device_staged_generation', None)) == (expected == 'ready')
+        runtime.mark_service_instance_started()
+        assert runtime.service_instance_started(os.getpid())
+        assert phase() == ('paired' if expected == 'ready' else 'uninspected')
+        (work/expected).touch()
+        if expected == 'waiting':
+            until((work/'checked').exists, 'parent verified waiting service and open gate')
     finally:
         runtime.release_service_instance_lock()
 
@@ -106,25 +124,23 @@ def snapshot(path, sealed=False):
                 db.execute(f'SELECT metric,synced_at FROM {prefix}metric_sync ORDER BY metric').fetchall())
 
 
+def private_bytes(path):
+    # Compare the released DB and durable journals without opening the store.
+    return {p.name: p.read_bytes() for p in (path, Path(str(path)+'-wal'), Path(str(path)+'-journal')) if p.exists()}
+
+
 def _main_only_retry(stack, work, holder, tree, home, released, port, private, phase_epoch, start_candidate):
-    # Never try to make a tagged writer survive the main commit. Queue a
-    # launcher on the actual released gate after the commit, while it is still
-    # held. No PID record or receipt is planted to steer recovery.
+    # Keep the exact tagged executable through its own teardown; never plant a PID.
     retry = work.parent/'resume'
     retry.mkdir()
     launch = '''from pathlib import Path
-import os,sys
+import os,sys,time
 from vibe import runtime
-from storage.lock import MigrationLockTimeout
 w, tree = map(Path, sys.argv[1:])
 assert Path(runtime.__file__).resolve().is_relative_to(tree)
-try:
-    with runtime.ui_start_exclusion(timeout_seconds=0):
-        raise AssertionError('first candidate released admission early')
-except MigrationLockTimeout:
-    (w/'queued').touch()
-with runtime.ui_start_exclusion(timeout_seconds=45):
+with runtime.ui_start_exclusion(timeout_seconds=0):
     (w/'entered').touch()
+while not (w/'exec').exists(): time.sleep(.05)
 # -i with an empty, test-owned pipe keeps this same process at its exit
 # boundary after main's real finally. No statements are sent to the pipe.
 os.execv(sys.executable, [sys.executable, '-i', str(tree/'main.py')])
@@ -134,14 +150,17 @@ os.execv(sys.executable, [sys.executable, '-i', str(tree/'main.py')])
     old = owned_child(stack, [sys.executable,'-c',launch,str(retry),str(tree)], cwd=home, env=released,
                       stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT)
     stack.callback(old.stdin.close)
-    until((retry/'queued').exists, 'released launch observed closed admission')
-    assert not (retry/'entered').exists() and holder.poll() is None
+    until((retry/'entered').exists, 'released launcher acquired admission without waiting')
+    assert holder.poll() is None
+    unchanged = private_bytes(private)
     (work/'release-holder').touch()
     assert holder.wait(timeout=15) == 73
+    (retry/'exec').touch()
+    stamp = phase_epoch()[1]
     def refused():
         assert old.poll() is None
         evidence = output.read_text(errors='replace')
-        return ('Refusing SQLite migration' in evidence and 'handoff_local_cut' in evidence
+        return ('Refusing SQLite migration' in evidence and stamp in evidence
                 and 'SystemExit: 1' in evidence and '>>> ' in evidence)
     until(refused, 'released service refused committed stamp and finished teardown', timeout=60)
     assert (retry/'entered').exists()
@@ -150,35 +169,35 @@ os.execv(sys.executable, [sys.executable, '-i', str(tree/'main.py')])
     assert not (rt/'vibe.pid').exists() or (rt/'vibe.pid').read_text().strip() != str(old.pid)
     # Separately keep the actual released listener refusal from the first run:
     # an unavailable route is not by itself evidence of epoch rejection.
-    ui = '''from vibe.ui_server import run_ui_server
-from storage.migrations import IncompatibleDatabaseRevisionError
+    ui = '''from storage.migrations import IncompatibleDatabaseRevisionError
 import sys
 try:
+    from vibe.ui_server import run_ui_server
     run_ui_server('127.0.0.1', int(sys.argv[1]))
 except IncompatibleDatabaseRevisionError as exc:
-    assert 'handoff_local_cut' in str(exc)
+    assert sys.argv[2] in str(exc), exc
+    print('tagged cold page refused database revision:', sys.argv[2], flush=True)
 else:
     raise AssertionError('released listener served a stamped registry')
 '''
-    subprocess.run([sys.executable, '-c', ui, str(port)], cwd=home, env=released, check=True, timeout=60)
+    subprocess.run([sys.executable, '-c', ui, str(port), stamp], cwd=home, env=released, check=True, timeout=60)
     with socket.socket() as sock:
         assert sock.connect_ex(('127.0.0.1',port)) != 0
-    assert phase_epoch() == ('4','handoff_local_cut') and not list(private.parent.glob('baseline-*'))
-    fresh = start_candidate(stack, retry, 'resume')
-    def waiting():
-        assert fresh.poll() is None and old.poll() is None
-        record = json.loads((rt/'device-handoff.json').read_text())
-        return (record.get('writer_pid'),record.get('reason'),record.get('pid')) == (
-            fresh.pid,'waiting_for_previous_service',old.pid)
-    until(waiting, 'fresh candidate rediscovered the refused released execution')
-    assert not (retry/'storage-events').exists() and not list(private.parent.glob('baseline-*'))
+    assert phase_epoch() == ('4',stamp) and not list(private.parent.glob('baseline-*'))
+    publish(retry/'earlier-generation', f'service {old.pid}')
+    fresh = start_candidate(stack, retry, 'waiting')
+    until((retry/'waiting').exists, 'ordinary service started while released execution remains')
+    assert old.poll() is None and fresh.poll() is None and private_bytes(private) == unchanged
+    assert not list(private.parent.glob('baseline-*'))
+    (retry/'checked').touch()
+    assert fresh.wait(timeout=15) == 0
     old.stdin.close()  # EOF only. The released execution must actually exit.
     assert old.wait(timeout=10) == 0
-    assert fresh.wait(timeout=90) == 0 and (retry/'storage-events').is_file()
-    print(f'{tree.name}: queued release refused stamp; recovery waited for OS exit', flush=True)
+    assert start_candidate(stack, retry, 'ready').wait(timeout=90) == 0
+    print(f'{tree.name}: tagged admission open; cold database open refused {stamp}; ready after exit', flush=True)
 
 
-def run_case(home, tree, root, crash, host):
+def run_case(home, tree, root, crash, host, *, before_proof=False):
     home.mkdir(mode=0o700)
     run_phone(tree, home, 'pair')  # tagged pairing/manifest/upload and committed ACK 20
     main = home/'instance/state/vibe.sqlite'
@@ -189,7 +208,7 @@ def run_case(home, tree, root, crash, host):
     env.update(XDG_RUNTIME_DIR=str(home/'run'), TMPDIR=str(home/'tmp'), PYTHONNOUSERSITE='1', PYTHONDONTWRITEBYTECODE='1')
     for key in ('XDG_RUNTIME_DIR','TMPDIR'):
         Path(env[key]).mkdir(mode=0o700)
-    released = {**env, 'PYTHONPATH': str(tree)}
+    released = {**env, 'PYTHONPATH': str(tree), 'VIBE_STARTUP_DEPENDENCY_RECONCILE': '0'}
     def phase_epoch():
         with closing(sqlite3.connect(main.as_uri()+'?mode=ro', uri=True)) as db:
             db.execute('BEGIN')
@@ -201,7 +220,6 @@ def run_case(home, tree, root, crash, host):
         return owned_child(stack, [sys.executable,'-m','tests.fixtures.device_handoff_pq','candidate',*host,
                                    str(home),str(work),fault], cwd=home, env={**env,'PYTHONPATH':str(ROOT)})
 
-    fault = 'die-after-main' if crash else 'ordinary'
     work = root/'initial'
     work.mkdir()
     with ExitStack() as stack:
@@ -222,8 +240,24 @@ def run_case(home, tree, root, crash, host):
         code = ("from vibe.ui_server import run_ui_server; import sys,time; from pathlib import Path; "
                 "assert Path(sys.modules['vibe.ui_server'].__file__).resolve().is_relative_to(Path(sys.argv[3])); "
                 "run_ui_server('127.0.0.1',int(sys.argv[1])); w=Path(sys.argv[2]); (w/'draining').touch(); "
-                "\nwhile not (w/'finish').exists(): time.sleep(.05)\n")
+                "\nwhile not (w/'finish').exists():\n"
+                " if (w/'exercise').exists() and not (w/'exercised').exists():\n"
+                "  from storage.mobile_store import MobileStore\n"
+                "  store=MobileStore(existing_only=True); day='2026-11-17'\n"
+                "  item=store.read(['steps'],day,day,caller='released-P')['metrics']['steps']['items'][0]\n"
+                "  assert item['day']==day and item['received_at']; dev=store.active_device()['id']\n"
+                "  store.set_polling(dev,60); assert store.active_device()['polling_until']; store.clear_polling(dev)\n"
+                "  (w/'exercised').touch()\n"
+                " time.sleep(.05)\n")
+        # A just-extracted checkout is not an established installed release:
+        # discovery intentionally refuses to identify an entry changed within
+        # the process-birth uncertainty window. Age setup BEFORE starting P;
+        # no running launcher, service call or page lock is made to wait.
+        from vibe.device_cutover_processes import _PATH_BIRTH_MARGIN
+        entry = tree/'vibe/ui_server.py'
+        until(lambda: time.time() - entry.stat().st_ctime > _PATH_BIRTH_MARGIN + 2, 'tagged install predates P')
         p = owned_child(stack, [sys.executable,'-c',code,str(first),str(work),str(tree)], cwd=home, env=released)
+        assert psutil.Process(p.pid).create_time() - entry.stat().st_ctime > _PATH_BIRTH_MARGIN
         def request_ready(client):
             try:
                 r = client.get('/api/csrf-token')
@@ -233,15 +267,21 @@ def run_case(home, tree, root, crash, host):
         origin = f'http://127.0.0.1:{first}'
         with httpx.Client(base_url=origin, trust_env=False, timeout=3) as client:
             csrf = until(lambda: request_ready(client), 'released P CSRF')
-            if crash:
+            if before_proof:
+                # A separate tagged home: a cold Q after the real main commit
+                # is not a valid control for a serving Q from the old revision.
+                unchanged = private_bytes(private)
                 first_try = root/'before-proof'
                 first_try.mkdir()
-                (first_try/'serving-pid').write_text(str(p.pid))
+                publish(first_try/'earlier-generation', f'ui {p.pid}')
                 assert start_candidate(stack, first_try, 'die-before-proof').wait(timeout=40) == 72
+                assert (first_try/'observed-earlier').is_file()
                 assert p.poll() is None and request_ready(client)
-                assert phase_epoch() == before and not (first_try/'storage-events').exists()
+                assert phase_epoch()[0] == '4' and phase_epoch()[1] != before[1]
+                assert private_bytes(private) == unchanged and snapshot(private) == original
                 assert not list(private.parent.glob('baseline-*'))
                 print(f'{tree.name}: serving P spanned candidate death before proof', flush=True)
+                return
             response = client.post('/api/ui/reload', headers={'Origin':origin,'X-Vibe-CSRF-Token':csrf},
                                    json={'host':'127.0.0.1','port':second})
             assert response.status_code == 200 and response.json()['ok']
@@ -254,38 +294,42 @@ def run_case(home, tree, root, crash, host):
         assert q.environ().get('PYTHONPATH') == str(tree) and 'run_ui_server' in q.cmdline()[2]
         with httpx.Client(base_url=f'http://127.0.0.1:{second}', trust_env=False, timeout=3) as client:
             until(lambda: request_ready(client), 'released Q serving')
-        q.terminate()  # only the verified child execution of this test's P
+        reap_psutil_process(q, allow_zombie=True)  # only the verified child execution of this test's P; P is held alive so Q may remain zombie until P finishes
         until(lambda: not q.is_running() or q.status() == psutil.STATUS_ZOMBIE, 'exact Q exit')
         for endpoint in (first,second):
             with socket.socket() as sock:
                 assert sock.connect_ex(('127.0.0.1', endpoint)) != 0
-        c = start_candidate(stack, work, fault)
-        def waiting():
-            assert c.poll() is None and p.poll() is None
-            try:
-                record = json.loads((rt/'device-handoff.json').read_text())
-            except FileNotFoundError:
-                return False
-            return (record.get('writer_pid'),record.get('reason'),record.get('pid')) == (
-                c.pid,'waiting_for_previous_ui',p.pid)
-        until(waiting, 'same candidate waiting for unrecorded P')
-        from storage.lock import MigrationFileLock, MigrationLockTimeout
-        try:
-            with MigrationFileLock(rt/'ui-start.lock',timeout_seconds=0):
-                raise AssertionError('UI admission is open')
-        except MigrationLockTimeout:
-            pass
-        assert not (work/'storage-events').exists() and not list(private.parent.glob('baseline-*'))
-        assert phase_epoch() == before
-        (work/'finish').touch()
-        assert p.wait(timeout=15) == 0
         if crash:
-            until((work/'main-committed').exists, 'guarded durable main commit')
-            assert phase_epoch() == ('4','handoff_local_cut') and not list(private.parent.glob('baseline-*'))
-            _main_only_retry(stack, work, c, tree, home, released, first, private, phase_epoch, start_candidate)
+            # Inject on the first upgrade of this tagged registry, not on a
+            # second visit to an already committed main revision.
+            (work/'finish').touch()
+            assert p.wait(timeout=15) == 0 and phase_epoch() == before
+            unchanged = private_bytes(private)
+            holder = start_candidate(stack, work, 'die-after-main')
+            until((work/'main-committed').exists, 'durable committed main before private admission')
+            assert phase_epoch()[0] == '4' and phase_epoch()[1] != before[1]
+            assert private_bytes(private) == unchanged and not list(private.parent.glob('baseline-*'))
+            _main_only_retry(stack, work, holder, tree, home, released, first, private, phase_epoch, start_candidate)
         else:
-            assert c.wait(timeout=90) == 0
-        assert (work/'storage-events').is_file()
+            unchanged = private_bytes(private)
+            publish(work/'earlier-generation', f'ui {p.pid}')
+            c = start_candidate(stack, work, 'waiting')
+            until((work/'waiting').exists, 'ordinary service started with unrecorded P still alive')
+            assert c.poll() is None and p.poll() is None
+            gate = ('from vibe import runtime; import sys; from pathlib import Path; '
+                    'assert Path(runtime.__file__).resolve().is_relative_to(Path(sys.argv[1])); '
+                    '\nwith runtime.ui_start_exclusion(timeout_seconds=0): pass')
+            subprocess.run([sys.executable, '-c', gate, str(tree)], cwd=home, env=released, check=True, timeout=15)
+            assert phase_epoch()[0] == '4' and phase_epoch()[1] != before[1]
+            assert private_bytes(private) == unchanged and not list(private.parent.glob('baseline-*'))
+            (work/'exercise').touch()
+            until((work/'exercised').exists, 'tagged P read the original day and wrote polling state')
+            assert snapshot(private) == original
+            (work/'checked').touch()
+            assert c.wait(timeout=15) == 0
+            (work/'finish').touch()
+            assert p.wait(timeout=15) == 0
+            assert start_candidate(stack, work, 'ready').wait(timeout=90) == 0
     baseline, = private.parent.glob('baseline-*/private.sqlite3')
     assert snapshot(private, True) == original
     with closing(sqlite3.connect(baseline.as_uri()+'?mode=ro', uri=True)) as db:
@@ -307,6 +351,9 @@ if __name__ == '__main__':
                 tree = Path(scratch)/release
                 tree.mkdir()
                 source(release,tree)
+                before = Path(scratch)/(release+'-before-proof')
+                before.mkdir()
+                run_case(before/'home',tree,before,False,host,before_proof=True)
                 for crash in (False,True):
                     case = Path(scratch)/(release+('-recovery' if crash else '-normal'))
                     case.mkdir()

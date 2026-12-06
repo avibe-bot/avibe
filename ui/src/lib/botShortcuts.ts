@@ -19,7 +19,7 @@ export function botShortcutLabel(index: number, apple = isApplePlatform()): stri
   return index >= 0 && index < 9 ? `${apple ? '⌘' : 'Ctrl+'}${index + 1}` : undefined;
 }
 
-/** Bind the modifier-only hold; another key cancels until the next fresh press. */
+/** Reveal after a 150ms modifier-only hold; another key cancels until the next fresh press. */
 export function bindBotShortcutReveal(
   target: Window,
   reveal: (visible: boolean) => void,
@@ -47,7 +47,7 @@ export function bindBotShortcutReveal(
     timer = setTimeout(() => {
       timer = undefined;
       if (!blocked(event)) reveal(true);
-    }, 500);
+    }, 150);
   };
   const up = (event: KeyboardEvent) => {
     if (apple ? !event.metaKey : !event.ctrlKey) {

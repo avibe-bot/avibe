@@ -226,6 +226,9 @@ final class DirectRouteOwner {
     private var hostsByStore: [UUID: [RoutedHost]] = [:]
     /// The port each store's route was last written with.
     private var portByStore: [UUID: UInt16] = [:]
+    /// How many times a route was written onto each store: a count for the
+    /// log line at an authentication page (`AwaitingUserLine`), nothing more.
+    private var writesByStore: [UUID: Int] = [:]
     /// Hosts a store loaded without a route and that get none there later:
     /// the listener was failed, closed or never started when they loaded.
     /// (A host that loaded while the first bind was still under way is not
@@ -237,6 +240,10 @@ final class DirectRouteOwner {
     /// another store routes.
     func routedHosts(store: UUID) -> [String] {
         (hostsByStore[store] ?? []).map(\.name)
+    }
+
+    func writeCount(store: UUID) -> Int {
+        writesByStore[store] ?? 0
     }
 
     func routes(_ host: String, store: UUID) -> Bool {
@@ -321,6 +328,7 @@ final class DirectRouteOwner {
             write(remaining, store: store, dataStore: dataStore, port: port)
         } else {
             hostsByStore[store] = remaining
+            writesByStore[store, default: 0] += 1
             dataStore.proxyConfigurations = []
         }
         excluded.insert(StoreHost(store: store, host: host))
@@ -330,6 +338,7 @@ final class DirectRouteOwner {
     private func write(_ hosts: [RoutedHost], store: UUID, dataStore: WKWebsiteDataStore, port: UInt16) {
         hostsByStore[store] = hosts
         portByStore[store] = port
+        writesByStore[store, default: 0] += 1
         dataStore.proxyConfigurations = [false, true].compactMap { allowsFailover in
             let domains = hosts.filter { $0.allowsFailover == allowsFailover }.map(\.name)
             guard !domains.isEmpty else { return nil }
@@ -818,6 +827,9 @@ final class DirectPathController {
         let host: String
     }
     private var lateRoute: LateRoute?
+    /// How many times a first bind was confirmed after a first load, in this
+    /// process (`addLateRoute`); read as a difference over one open.
+    private(set) var lateRouteConfirmations = 0
     private var lateRouteTask: Task<Void, Never>?
     /// When the first bind of the listener that is there now was started.
     private var firstBindStarted: ContinuousClock.Instant?
@@ -1183,6 +1195,19 @@ final class DirectPathController {
         preparations += 1
         await addRoute(for: runtime, late: late, stillWanted: stillWanted)
         preparations -= 1
+        #if DEBUG
+        // Measurement only (`ios-first-open-rounds.yml`): whether an open's
+        // host had its route when the preparation ended, just before the
+        // first load, and whether `-AvibeDirectPathMode webkit` was set.
+        // Integers only.
+        if !late, let authority = DirectAuthority(instanceURL: runtime.instance.url) {
+            let routed = routeOwner.routes(authority.host, store: websiteDataStore.identifier) ? 1 : 0
+            let webkit = UserDefaults.standard.string(forKey: "AvibeDirectPathMode") == "webkit" ? 1 : 0
+            Self.logger.notice(
+                "Direct path: debug open route_before_first_load=\(routed, privacy: .public) webkit_mode=\(webkit, privacy: .public)"
+            )
+        }
+        #endif
         // A listener no route points at, and no open is waiting for, has
         // nothing to do.
         if routeOwner.allowedHosts.isEmpty, preparations == 0, listener != nil, !firstRouteWanted, lateRoute == nil {
@@ -1206,6 +1231,18 @@ final class DirectPathController {
         guard !routeOwner.isExcluded(authority.host, store: store) else {
             return
         }
+        #if DEBUG
+        // Measurement only (`ios-first-open-rounds.yml`): the launch argument
+        // `-AvibeDirectPathMode webkit` keeps an automatic host off the route
+        // for the rest of the process, as `bypassListener` does, so its first
+        // load and every later one go by WebKit's own path. Nothing is
+        // written to the path preference.
+        if !needsListener(authority.host),
+           UserDefaults.standard.string(forKey: "AvibeDirectPathMode") == "webkit" {
+            routeOwner.exclude(authority.host, store: store)
+            return
+        }
+        #endif
         if needsListener(authority.host), stillWanted(),
            (firstRouteWait?.runtime != runtime || firstRouteWait?.store != store) {
             cancelFirstRouteWait()
@@ -2650,6 +2687,20 @@ final class DirectPathController {
                 nonce: listener.ownershipNonce,
                 within: rebindSeconds
             )
+            #if DEBUG
+            // Measurement only (`ios-first-open-rounds.yml`): the launch argument
+            // `-AvibeDirectBindDelayMs <n>` (1...20000) holds the process's first
+            // bind unconfirmed until n ms after it started, as a slow bind would, so
+            // a first load past the 2 s wait goes ahead on WebKit's own path and
+            // gets its route late. The 5 s foreground watchdog still fails a bind
+            // held past it.
+            if firstInProcess {
+                let delay = UserDefaults.standard.integer(forKey: "AvibeDirectBindDelayMs")
+                if (1...20_000).contains(delay), let started = await MainActor.run(body: { self?.firstBindStarted }) {
+                    try? await Task.sleep(until: started.advanced(by: .milliseconds(delay)), clock: .continuous)
+                }
+            }
+            #endif
             return await MainActor.run {
                 guard let self, self.listener === listener else {
                     return false
@@ -2713,6 +2764,7 @@ final class DirectPathController {
             return
         }
         if let started = firstBindStarted {
+            lateRouteConfirmations += 1
             let took = ContinuousClock.now - started
             let milliseconds = took.components.seconds * 1000 + took.components.attoseconds / 1_000_000_000_000_000
             appendToRecord(DirectListenerFailure(

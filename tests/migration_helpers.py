@@ -10,7 +10,7 @@ from sqlalchemy.engine import make_url
 
 
 def migration_seed_data(conn: sqlite3.Connection) -> list[str]:
-    """Compare all real seed rows, ignoring only the epoch's wall-clock time.
+    """Compare real seed rows, normalizing validated migration timestamps only.
 
     A copied schema template and a new migration run have identical persisted
     contracts, but were established at different times. Validate that timestamp
@@ -18,7 +18,8 @@ def migration_seed_data(conn: sqlite3.Connection) -> list[str]:
     """
     replacements = []
     for key, stamp in conn.execute(
-        "SELECT key, updated_at FROM state_meta WHERE key IN ('compatibility_epoch', 'vault_audit_snapshot_high_water')"
+        "SELECT key, updated_at FROM state_meta WHERE key IN "
+        "('compatibility_epoch', 'vault_audit_snapshot_high_water', 'device.storage.new-registry.v1')"
     ):
         assert datetime.fromisoformat(stamp.replace("Z", "+00:00")).tzinfo is not None
         (literal,) = conn.execute("SELECT quote(?)", (stamp,)).fetchone()
