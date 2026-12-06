@@ -845,6 +845,7 @@ export const ChatPage: React.FC = () => {
   workingRef.current = working;
   const [runtimeState, setRuntimeState] = useState<SessionRuntimeState>(emptyRuntimeState);
   const [eventStreamConnected, setEventStreamConnected] = useState(false);
+  const eventStreamConnectedRef = useRef(false);
   // Global background-work banner toggle (spec req 2), persisted server-side.
   // Tri-state: null = not yet known → suppress the banner so a stored "off"
   // never flashes on first paint; resolves to the stored value (ON when absent),
@@ -2176,7 +2177,8 @@ export const ChatPage: React.FC = () => {
             recoverySeq: activityRecoverySeqRef.current,
           };
           const unchangedIdle =
-            previousForeground === 'idle'
+            eventStreamConnectedRef.current
+            && previousForeground === 'idle'
             && !recoveredDroppedTurnEnd
             && !res.recovered_agent_status
             && liveStateRef.current.rows.length === 0
@@ -2664,6 +2666,7 @@ export const ChatPage: React.FC = () => {
       },
       onConnectionState: (state) => {
         const connected = state === 'connected';
+        eventStreamConnectedRef.current = connected;
         setEventStreamConnected(connected);
         if (!connected) {
           activityRecoverySeqRef.current += 1;

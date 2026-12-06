@@ -2531,13 +2531,30 @@ describe('ChatPage transcript hydration', () => {
       await flushPromises();
       expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(2);
 
-      // Repeated unchanged idle ticks while stream remains down do not re-fetch.
+      // While the event stream stays down, periodic fallback ticks continue
+      // reconciling activity so fast turns completed between polls are not missed.
       await act(async () => {
         vi.advanceTimersByTime(10_000);
         await Promise.resolve();
         await Promise.resolve();
       });
-      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(2);
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(3);
+
+      // Once the stream reconnects, catch-up refreshes and steady idle dedups again.
+      act(() => {
+        mocks.events?.onConnectionState('connected');
+        mocks.events?.onConnected();
+      });
+      await flushPromises();
+      const afterReconnect = mocks.api.getSessionActivity.mock.calls.length;
+      expect(afterReconnect).toBeGreaterThan(3);
+
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(afterReconnect);
 
       // Server-side missed turn.end repair signal refreshes once, then dedups again.
       mocks.api.getTurnState
@@ -2548,14 +2565,14 @@ describe('ChatPage transcript hydration', () => {
         await Promise.resolve();
         await Promise.resolve();
       });
-      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(3);
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(afterReconnect + 1);
 
       await act(async () => {
         vi.advanceTimersByTime(10_000);
         await Promise.resolve();
         await Promise.resolve();
       });
-      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(3);
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(afterReconnect + 1);
     });
 
     it('still refetches after returning from hidden to visible, then deduplicates steady idle ticks', async () => {
