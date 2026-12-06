@@ -16641,9 +16641,12 @@ def _require_workbench_send_target(conn, session, user_context):
     if not any(session.get(k) for k in ('agent_id', 'agent_name', 'agent_backend')):
         default = VibeAgentStore._default_agent_name(conn)
         if configured_id(default):
-            ensure_agent_selection_access(conn, agent_id=default, user_context=user_context)
             refusal = assistant_refusal(conn, default)
             if refusal is not None:
+                # Only disclose unavailability to someone entitled to the Agent.
+                # A healthy default is advisory: principal-specific selection below
+                # may choose a different, accessible Agent for this unpinned Session.
+                ensure_agent_selection_access(conn, agent_id=default, user_context=user_context)
                 raise refusal
 
     try:
