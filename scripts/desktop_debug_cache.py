@@ -14,12 +14,13 @@ except ModuleNotFoundError:  # Python 3.10 unit-test lane; the desktop workflow 
 # Per-platform registry root closures selected from Cargo.lock and hosted
 # desktop-shell timelines to maximize reusable compile coverage within the
 # unchanged 100 MB artifact / 550 MB Actions-cache budgets:
-# - macOS includes `rustls` (`ring` C/asm + TLS) since `windows-sys` is absent.
-# - Windows omits `rustls` (which pulls 4 `windows-sys` units) so the archive
-#   stays under the 100 MB bundle limit while keeping the shared early/mid wave.
+# - macOS includes `tokio-rustls` (`tokio` + `ring` C/asm + `rustls`) since
+#   `windows-sys` is absent.
+# - Windows omits `tokio-rustls`/`rustls` (which pull 4 `windows-sys` units) so
+#   the archive stays under the 100 MB bundle limit while keeping the shared wave.
 DEFAULT_ROOTS: tuple[str, ...] = ('serde', 'thiserror')
 PLATFORM_ROOTS: dict[str, tuple[str, ...]] = {
-    'macOS': ('serde', 'thiserror', 'iroh-base', 'dom_query', 'rustls', 'schemars'),
+    'macOS': ('serde', 'thiserror', 'iroh-base', 'dom_query', 'tokio-rustls'),
     'Windows': ('serde', 'thiserror', 'iroh-base', 'dom_query', 'schemars'),
 }
 

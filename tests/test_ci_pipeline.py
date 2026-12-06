@@ -2757,12 +2757,30 @@ def test_ci_checkout_installs_constrain_runtime_and_dev_dependencies(tmp_path: P
     } <= wheel_test_jobs
 
 
-@pytest.mark.parametrize("fail_side", ["none", "probe", "background", "missing_binary"])
+@pytest.mark.parametrize("fail_side", ["none", "probe", "background", "sidecar_fixture", "missing_binary"])
 def test_desktop_shell_macos_overlapped_steps_keep_probes_serial_and_propagate_failures(
     tmp_path: Path, fail_side: str
 ) -> None:
     shell = yaml.safe_load((ROOT / ".github/workflows/desktop-shell.yml").read_text(encoding="utf-8"))
     steps = shell["jobs"]["shell"]["steps"]
+    install_ui_idx, install_ui_step = next(
+        (i, s) for i, s in enumerate(steps) if s.get("name") == "Install bootstrap and shared account UI dependencies"
+    )
+    bootstrap_idx = next(i for i, s in enumerate(steps) if s.get("name") == "Build bootstrap UI")
+    assert install_ui_idx < bootstrap_idx
+
+    # Every OS runs direct_sidecar_fixture.py in a strictly earlier step than
+    # desktop_direct_real_sidecar so GITHUB_ENV applies across the step boundary.
+    for os_name in ("macOS", "Windows"):
+        other = "Windows" if os_name == "macOS" else "macOS"
+        os_steps = [
+            (i, s) for i, s in enumerate(steps) if f"runner.os == '{other}'" not in str(s.get("if") or "")
+        ]
+        producer_indices = [i for i, s in os_steps if "direct_sidecar_fixture.py" in (s.get("run") or "")]
+        consumer_indices = [i for i, s in os_steps if "desktop_direct_real_sidecar" in (s.get("run") or "")]
+        assert len(producer_indices) == 1 and len(consumer_indices) == 1, os_name
+        assert producer_indices[0] < consumer_indices[0], os_name
+
     prep_step = next(
         s for s in steps if s.get("name") == "Verify direct, retired, and Show WebView probes while preparing Workbench and Runtime fixtures"
     )
@@ -2776,9 +2794,41 @@ def test_desktop_shell_macos_overlapped_steps_keep_probes_serial_and_propagate_f
     ui_vite = ws / "ui/node_modules/vite/bin"
     runner_temp = tmp_path / "runner-temp"
     fake_bin = tmp_path / "bin"
+    github_env = tmp_path / "github.env"
     for d in (examples, ui_vite, runner_temp, fake_bin):
         d.mkdir(parents=True)
     (ui_vite / "vite.js").write_text("", encoding="utf-8")
+    github_env.write_text("", encoding="utf-8")
+
+    # Functional test of shared UI install step: both desktop and ui run `npm ci`,
+    # and a failing producer in either directory blocks `Build bootstrap UI`.
+    if fail_side == "none":
+        npm_trace = tmp_path / "npm-install.log"
+        npm_stub = fake_bin / "npm"
+        npm_stub.write_text(
+            '#!/bin/sh\n'
+            'echo "$(pwd):$*" >> "$NPM_TRACE"\n'
+            'if [ "${FAIL_UI_NPM:-0}" = "1" ] && [ "$(basename "$(pwd)")" = "ui" ]; then exit 41; fi\n'
+            'exit 0\n',
+            encoding="utf-8",
+        )
+        npm_stub.chmod(0o755)
+        install_env = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}", "NPM_TRACE": str(npm_trace)}
+        res_ok = subprocess.run(
+            [sys.executable, "-c", install_ui_step["run"]], cwd=desktop, env=install_env, capture_output=True, text=True
+        )
+        assert res_ok.returncode == 0, res_ok.stderr
+        recorded = set(npm_trace.read_text(encoding="utf-8").splitlines())
+        assert {f"{desktop.resolve()}:ci", f"{(ws / 'ui').resolve()}:ci"} == recorded
+
+        res_fail = subprocess.run(
+            [sys.executable, "-c", install_ui_step["run"]],
+            cwd=desktop,
+            env={**install_env, "FAIL_UI_NPM": "1"},
+            capture_output=True,
+            text=True,
+        )
+        assert res_fail.returncode == 41
 
     trace = tmp_path / "trace.log"
     for name in ("direct_webview_probe", "retired_workbench_probe", "show_window_probe", "dsmoke_runner", "dsmoke_fake_claude"):
@@ -2797,11 +2847,26 @@ def test_desktop_shell_macos_overlapped_steps_keep_probes_serial_and_propagate_f
     write_stub("npm", 'echo "npm:$*" >> "$TRACE"; exit 0')
     write_stub("node", 'echo "node:$*" >> "$TRACE"; exit 0')
     write_stub("uv", f'echo "uv:$*" >> "$TRACE"; exit {23 if fail_side == "background" else 0}')
-    write_stub("cargo", f'echo "cargo:$*" >> "$TRACE"; exit {29 if fail_side == "background" else 0}')
+    write_stub(
+        "cargo",
+        f'''echo "cargo:$*" >> "$TRACE"
+case "$*" in
+  *desktop_direct_real_sidecar*)
+    [ -n "${{AVIBE_TEST_DIRECT_SIDECAR:-}}" ] || {{ echo "missing AVIBE_TEST_DIRECT_SIDECAR" >&2; exit 43; }}
+    echo "sidecar_env=$AVIBE_TEST_DIRECT_SIDECAR" >> "$TRACE"
+    ;;
+esac
+exit {29 if fail_side == "background" else 0}''',
+    )
     write_stub(
         "python",
         f'''echo "python:$*" >> "$TRACE"
 case "$*" in
+  *direct_sidecar_fixture.py*)
+    if [ "{fail_side}" = "sidecar_fixture" ]; then exit 37; fi
+    echo "AVIBE_TEST_DIRECT_SIDECAR={runner_temp}/desktop-direct-interop/avibe-direct-transport" >> "$GITHUB_ENV"
+    exit 0
+    ;;
   *run_desktop_main_flow_smoke.py*) exit {19 if fail_side == "probe" else 0} ;;
   *) exit 0 ;;
 esac''',
@@ -2812,6 +2877,7 @@ esac''',
         "PATH": f"{fake_bin}:{os.environ['PATH']}",
         "RUNNER_TEMP": str(runner_temp),
         "GITHUB_WORKSPACE": str(ws),
+        "GITHUB_ENV": str(github_env),
         "AVIBE_DSMOKE_REPO_ROOT": str(ws),
         "AVIBE_DSMOKE_RUNTIME_PYTHON": str(fake_bin / "python"),
         "TRACE": str(trace),
@@ -2827,16 +2893,29 @@ esac''',
         assert direct_idx < retired_idx < show_idx
         assert any("vite.js build" in l for l in lines)
         assert any(l.startswith("uv:sync ") for l in lines)
+        assert any("direct_sidecar_fixture.py" in l for l in lines)
     else:
         assert res_prep.returncode != 0
+        if fail_side == "sidecar_fixture":
+            # A failed sidecar producer fails Step 19 and never exports GITHUB_ENV.
+            assert "AVIBE_TEST_DIRECT_SIDECAR=" not in github_env.read_text(encoding="utf-8")
+            return
+
+    # Apply GITHUB_ENV exports from Step 19 into Step 20, modeling GitHub Actions.
+    step20_env = dict(env)
+    for line in github_env.read_text(encoding="utf-8").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            step20_env[k] = v
 
     trace.unlink(missing_ok=True)
-    res_smoke = subprocess.run(["bash", "-c", smoke_step["run"]], cwd=desktop, env=env, capture_output=True, text=True)
+    res_smoke = subprocess.run(["bash", "-c", smoke_step["run"]], cwd=desktop, env=step20_env, capture_output=True, text=True)
     if fail_side == "none":
         assert res_smoke.returncode == 0, res_smoke.stderr
         lines = trace.read_text(encoding="utf-8").splitlines()
         assert any("run_desktop_main_flow_smoke.py" in l for l in lines)
         assert any("cargo:test --locked --workspace --all-features --lib --bins --tests" in l for l in lines)
         assert any("cargo:test --locked --workspace --all-features --doc" in l for l in lines)
+        assert f"sidecar_env={runner_temp}/desktop-direct-interop/avibe-direct-transport" in lines
     else:
         assert res_smoke.returncode != 0

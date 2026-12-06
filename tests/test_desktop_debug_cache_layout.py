@@ -161,7 +161,7 @@ def test_platform_registry_subgraph_selection_stays_registry_only_and_platform_t
     win = cache.package_names(lock, runner_os='Windows')
     default = cache.package_names(lock, runner_os='')
 
-    assert {'serde', 'thiserror', 'syn', 'iroh-base', 'dom_query', 'html5ever', 'rustls', 'ring', 'schemars'} <= mac
+    assert {'serde', 'thiserror', 'syn', 'iroh-base', 'dom_query', 'html5ever', 'tokio-rustls', 'tokio', 'rustls', 'ring'} <= mac
     assert {'serde', 'thiserror', 'syn', 'iroh-base', 'dom_query', 'html5ever', 'schemars'} <= win
     assert {'windows-sys', 'windows', 'webview2-com'}.isdisjoint(win)
     assert {'avibe-desktop', 'avibe-runtime-host', 'avibe-computer-use-windows'}.isdisjoint(mac | win)

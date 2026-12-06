@@ -221,8 +221,21 @@ jobs:
           cargo --version
           node --version
 
-      - name: Install bootstrap UI dependencies
-        run: npm ci
+      # `Build bootstrap UI` type-checks `desktop/src/account.tsx` against
+      # `../ui/src/*` and runs `npm --prefix ../ui run build:desktop-account`,
+      # so both `desktop/node_modules` and `ui/node_modules` must be installed
+      # before the bootstrap build. Install them concurrently.
+      - name: Install bootstrap and shared account UI dependencies
+        shell: python
+        run: |
+          import shutil, subprocess, sys
+          npm = shutil.which('npm')
+          assert npm, 'npm not found on PATH'
+          desktop = subprocess.Popen([npm, 'ci'])
+          ui = subprocess.Popen([npm, 'ci'], cwd='../ui')
+          codes = [desktop.wait(), ui.wait()]
+          if any(codes):
+              sys.exit(next(c for c in codes if c != 0))
 
       - name: Install pinned driver validation dependency
         working-directory: .
@@ -310,7 +323,8 @@ jobs:
 
       # On macOS, run the three pre-built WebKit probes strictly in sequence
       # (never two real WebViews together) while preparing the Workbench UI
-      # bundle (`ui/dist`), bootstrap npm checks, rustfmt check, and startup
+      # bundle (`ui/dist`), bootstrap npm checks, rustfmt check, verified direct
+      # sidecar fixture (`GITHUB_ENV` exported into the next step), and startup
       # Python `.venv` in parallel before DSMOKE-001..005.
       - name: Verify direct, retired, and Show WebView probes while preparing Workbench and Runtime fixtures
         if: runner.os == 'macOS'
@@ -329,7 +343,8 @@ jobs:
             npm run test:i18n
             npm run test:bootstrap
             cargo fmt --all -- --check
-            (cd ../ui && npm ci && node node_modules/vite/bin/vite.js build)
+            python src-tauri/tests/direct_sidecar_fixture.py
+            (cd ../ui && node node_modules/vite/bin/vite.js build)
             (
               cd .. &&
               python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7 &&
@@ -379,7 +394,6 @@ jobs:
             cargo test --locked --workspace --all-features --lib --bins --tests
             cargo test --locked --workspace --all-features --doc
             cargo build --locked --workspace --all-features --example verify_update
-            python src-tauri/tests/direct_sidecar_fixture.py
             cargo test --locked --workspace --all-features --lib direct::interop::desktop_direct_real_sidecar -- --ignored --exact
             AVIBE_TEST_PYTHON="$AVIBE_DSMOKE_RUNTIME_PYTHON" \
               cargo test --locked --workspace --all-features --lib cmd_start_stdout_reaches_eof -- --ignored --nocapture
@@ -519,8 +533,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Push-Location ../ui
           try {
-            npm ci
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             node node_modules/vite/bin/vite.js build
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
