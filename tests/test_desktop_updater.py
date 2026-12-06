@@ -445,9 +445,6 @@ def test_real_release_verifier_checks_complete_channel_set(tmp_path, rust_verifi
         shutil.copyfile(fixtures / 'artifact.bin', directory / f'Avibe_{version}_{target}{extension}')
         # The Windows installer is also the signed updater payload.
         names = desktop_release.asset_names(version, target)
-        (directory / names[4]).write_text(''.join(
-            f'{desktop_release.digest(directory / name)}  {name}\n' for name in sorted(names[:4])
-        ))
         # Re-sign the synthetic release under a fresh test key; the original
         # fixture signer is unavailable, and sums bind the generated provenance.
         _, sign = signer
@@ -456,8 +453,11 @@ def test_real_release_verifier_checks_complete_channel_set(tmp_path, rust_verifi
         parsed = json.loads(manifest.read_bytes())
         parsed['platforms'][desktop_updater.TARGETS[target][0]]['signature'] = sign(artifact.read_bytes(), artifact.name)
         manifest.write_text(json.dumps(parsed))
-        for path in (manifest, directory / names[4]):
-            Path(str(path) + '.sig').write_text(sign(path.read_bytes(), path.name))
+        Path(str(manifest) + '.sig').write_text(sign(manifest.read_bytes(), manifest.name))
+        sums = directory / names[4]
+        entries = set(names[:4]) | {artifact.name, manifest.name, manifest.name + '.sig'}
+        sums.write_bytes(''.join(f'{desktop_release.digest(directory / name)}  {name}\n' for name in sorted(entries)).encode())
+        Path(str(sums) + '.sig').write_text(sign(sums.read_bytes(), sums.name))
     desktop_release.verify(directory, tag, 'a' * 40, updater_enabled=True)
     for target in targets:
         for name in desktop_updater.names(version, target):
@@ -566,6 +566,15 @@ def test_produced_checksum_signatures_are_required_in_stage_upload_and_readback(
     app.mkdir()
     for target in targets:
         desktop_updater.produce(directory, tag, source, target, app)
+        prefix = f'Avibe_{version}_{target}'
+        expected = [prefix + suffix for suffix in ('.SOURCE.json', '.SIGNATURE', '.runtime-manifest.json')]
+        expected += [f'desktop-update-{target}.json', f'desktop-update-{target}.json.sig']
+        expected += [prefix + '.exe'] if 'windows' in target else [prefix + '.dmg', prefix + '.app.tar.gz']
+        sums = directory / (prefix + '.SHA256SUMS')
+        assert sums.read_bytes() == b''.join(
+            f'{hashlib.sha256((directory / name).read_bytes()).hexdigest()}  {name}\n'.encode()
+            for name in sorted(expected)
+        )
     desktop_release.stage(directory, tag, source, repo, updater_enabled=True)
     desktop_release.stage(directory, tag, source, repo, updater_enabled=True)
     sigs = {f'Avibe_{version}_{target}.SHA256SUMS.sig' for target in targets}
@@ -579,6 +588,15 @@ def test_produced_checksum_signatures_are_required_in_stage_upload_and_readback(
         desktop_release.check_remote(directory, tag, source, repo, complete=True, updater_enabled=True)
     sig = directory / name
     sums = sig.with_suffix('')
+    original = sums.read_bytes()
+    entries = original.splitlines(keepends=True)
+    # Even a valid signature must not bless a missing final entry or a stale digest.
+    for changed in (b''.join(entries[:-1]), original.replace(entries[-1][:64], b'0' * 64)):
+        sums.write_bytes(changed)
+        sig.write_text(signer[1](changed, sums.name))
+        with pytest.raises(ValueError, match='checksums differ from the final target files'):
+            desktop_release.stage(directory, tag, source, repo, updater_enabled=True)
+    sums.write_bytes(original)
     sig.write_text(signer[1](sums.read_bytes(), 'other.SHA256SUMS'))
     with pytest.raises(ValueError, match='trusted filename'):
         desktop_release.verify(directory, tag, source, updater_enabled=True)
