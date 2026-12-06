@@ -255,17 +255,19 @@ def test_plan_prints_only_the_order(capsys):
     assert capsys.readouterr().out.splitlines() == ["1 0", "1 3", "1 8", "2 0", "2 3", "2 8"]
 
 
-NO_STEPS = "none none none none none none"
-STEPS_OK = "false menu true true true signin"
+# The six steps and the epoch second the second open began (never printed).
+NO_STEPS = "none none none none none none none"
+STEPS_OK = "false menu true true true signin 1800000050"
+SIX_NONE = "none none none none none none"
 WINDOW = "1800000000 1800000100"
 
 
 def test_records_are_matched_whole():
     good = [
-        f"1 1 0 signin workbench true cancel true true true workbench true none {WINDOW} 1",
+        f"1 1 0 signin workbench true cancel true true true workbench 1800000050 true none {WINDOW} 1",
         f"2 1 3 workbench none {NO_STEPS} true none {WINDOW} 1",
         # No way back: no screen class, and the second is `other`.
-        f"3 1 8 signin other false none false false false none true none {WINDOW} 1",
+        f"3 1 8 signin other false none false false false none 1800000000 true none {WINDOW} 1",
         f"4 2 0 none none {NO_STEPS} none sign-in {WINDOW} 0",
     ]
     hostile = [
@@ -290,13 +292,20 @@ def test_records_are_matched_whole():
         # screen class with no way back and a way back with no screen class.
         f"5 1 0 workbench none {STEPS_OK} true none {WINDOW} 1",
         f"5 1 0 signin other {NO_STEPS} true none {WINDOW} 1",
-        f"5 1 0 signin other false menu none true true signin true none {WINDOW} 1",
-        f"5 1 0 signin other false none false false false unknown true none {WINDOW} 1",
-        f"5 1 0 signin other true cancel true true true none true none {WINDOW} 1",
+        f"5 1 0 signin other false menu none true true signin 1800000050 true none {WINDOW} 1",
+        f"5 1 0 signin other false none false false false unknown 1800000050 true none {WINDOW} 1",
+        f"5 1 0 signin other true cancel true true true none 1800000050 true none {WINDOW} 1",
+        # The second open's start: missing after a sign-in landing, present without one, outside
+        # the round's window.
+        f"5 1 0 signin other false menu true true true signin none true none {WINDOW} 1",
+        f"5 1 0 workbench none none none none none none none 1800000050 true none {WINDOW} 1",
+        f"5 1 0 signin other false menu true true true signin 1799999999 true none {WINDOW} 1",
+        f"5 1 0 signin other false menu true true true signin 1800000101 true none {WINDOW} 1",
         "avibe_session=abc",
     ]
     # Each step's position, poisoned: a value outside its closed set is not a record.
-    poison = ("owner@example.com", "https://x.avibe.bot", "TRUE", "1", "sign-in", "instance_list", "\uff54rue", "")
+    poison = ("owner@example.com", "https://x.avibe.bot", "TRUE", "-1", "sign-in", "instance_list", "\uff54rue", "",
+              "\uff11800000050")
     steps = STEPS_OK.split()
     for index in range(len(steps)):
         for value in poison:
@@ -304,11 +313,13 @@ def test_records_are_matched_whole():
             bad_steps[index] = value
             hostile.append(f"5 1 0 signin other {' '.join(bad_steps)} true none {WINDOW} 1")
     records, bad = rounds.parse_records("\n".join([*good, *hostile, ""]))
-    assert [(r.seq, r.k, r.tap_delay, r.landed, r.second, tuple(r.steps.values()), r.ok) for r in records] == [
-        (1, 1, "0", "signin", "workbench", ("true", "cancel", "true", "true", "true", "workbench"), True),
-        (2, 1, "3", "workbench", "none", tuple(NO_STEPS.split()), True),
-        (3, 1, "8", "signin", "other", ("false", "none", "false", "false", "false", "none"), True),
-        (4, 2, "0", "none", "none", tuple(NO_STEPS.split()), False),
+    six = tuple(NO_STEPS.split()[:6])
+    assert [(r.seq, r.k, r.tap_delay, r.landed, r.second, tuple(r.steps.values()), r.second_from, r.ok)
+            for r in records] == [
+        (1, 1, "0", "signin", "workbench", ("true", "cancel", "true", "true", "true", "workbench"), 1800000050, True),
+        (2, 1, "3", "workbench", "none", six, None, True),
+        (3, 1, "8", "signin", "other", ("false", "none", "false", "false", "false", "none"), 1800000000, True),
+        (4, 2, "0", "none", "none", six, None, False),
     ]
     assert bad == len(hostile)
 
@@ -320,6 +331,22 @@ def test_the_awaiting_line_comes_only_from_the_apps_own_line():
                                           AWAIT.format(s=50, session="false")]))
     assert found.awaiting == {"store_current": "true", "b_has_avibe_session": "true", "b_has_sb_auth": "true",
                               "route_writes": "1", "late_route": "false"}
+
+
+def test_the_awaiting_line_is_the_first_opens_only():
+    """A line stamped after the second open began is not the first open's: with no earlier line the
+    first open's is absent (the App drops it when the Cancel retires the attempt first)."""
+    began = 1_800_000_040
+
+    def at(epoch: int, session: str) -> str:
+        return AWAIT.format(s=0, session=session).replace("2026-12-05 08:00:00", rounds._local(epoch), 1)
+
+    second_only = "\n".join([at(began + 5, "true"), at(began + 30, "false")])
+    assert rounds.analyze_log(second_only, began).awaiting is None
+    both = "\n".join([at(began - 25, "false"), at(began + 5, "true")])
+    assert rounds.analyze_log(both, began).awaiting["b_has_avibe_session"] == "false"
+    # Without a second open the whole window is the first open's.
+    assert rounds.analyze_log(second_only, None).awaiting["b_has_avibe_session"] == "true"
 
 
 def test_the_first_load_path_comes_only_from_the_apps_own_line():
@@ -358,7 +385,7 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path, int]:
     (names_dir / "after-2.txt").write_text((names_dir / "after-1.txt").read_text(encoding="utf-8"), encoding="utf-8")
     (names_dir / "records.txt").write_text(
         "\n".join([
-            f"1 1 0 signin workbench true cancel true true true workbench true none {start} {start + 150} 1",
+            f"1 1 0 signin workbench true cancel true true true workbench {start + 30} true none {start} {start + 150} 1",
             f"2 1 3 workbench none {NO_STEPS} true none {start + 160} {start + 300} 1",
             f"3 1 8 none none {NO_STEPS} none sign-in {start + 310} {start + 400} 0",
             "4 2 0 https://leak owner@example.com",
@@ -520,9 +547,9 @@ def test_the_rounds_step_records_what_the_report_reads(tmp_path):
 cat > /dev/null
 echo "Type 'owner@example.com' into TextField"
 case "$TEST_RUNNER_ROUND_INDEX $TEST_RUNNER_ROUND_TAP_DELAY" in
-  "1 0") echo "2026-12-05 08:00:00.000 [rounds] round=1 tap_delay=0 first=signin second=workbench fresh=true cancel_found=true back_via=cancel back_at_list=true row_found=true row_tapped=true second_class=workbench";;
-  "1 3") echo "[rounds] round=1 tap_delay=3 first=signin second=other fresh=true cancel_found=false back_via=menu back_at_list=true row_found=true row_tapped=false second_class=owner@example.com";;
-  "1 8") echo "[rounds] round=1 tap_delay=8 first=signin second=other fresh=true cancel_found=false back_via=none back_at_list=false row_found=false row_tapped=false second_class=none";;
+  "1 0") echo "2026-12-05 08:00:00.000 [rounds] round=1 tap_delay=0 first=signin second=workbench fresh=true cancel_found=true back_via=cancel back_at_list=true row_found=true row_tapped=true second_class=workbench second_from=$(date +%s)";;
+  "1 3") echo "[rounds] round=1 tap_delay=3 first=signin second=other fresh=true cancel_found=false back_via=menu back_at_list=true row_found=true row_tapped=false second_class=owner@example.com second_from=$(date +%s)";;
+  "1 8") echo "[rounds] round=1 tap_delay=8 first=signin second=other fresh=true cancel_found=false back_via=none back_at_list=false row_found=false row_tapped=false second_class=none second_from=$(date +%s)";;
   "2 0") echo "[rounds] round=9 tap_delay=0 first=workbench second=none fresh=true";;
   "2 3") echo "error: -[AvibeRealGateUITests.FirstOpenRoundUITests testOneRound] : failed - Stage 2 (sign-in): password sign-in rejected by avibe.bot (rate_limited)"; exit 65;;
   *) echo "[rounds] round=2 tap_delay=8 first=workbench second=none fresh=true";;
@@ -545,15 +572,16 @@ esac
     assert "owner" not in text and "avibe.bot" not in text
     records, bad = rounds.parse_records(text)
     assert bad == 0
+    assert [r.second_from is None for r in records] == [False, True, False, True, True]
     assert [(r.seq, r.k, r.tap_delay, r.landed, r.second, " ".join(r.steps.values()), r.fresh, r.stage, r.ok)
             for r in records] == [
         (1, 1, "0", "signin", "workbench", "true cancel true true true workbench", "true", "none", True),
         # A poisoned step: the line is not read at all.
-        (2, 1, "3", "none", "none", NO_STEPS, "none", "none", False),
+        (2, 1, "3", "none", "none", SIX_NONE, "none", "none", False),
         (3, 1, "8", "signin", "other", "false none false false false none", "true", "none", True),
         # A line naming another round is not this round's.
-        (4, 2, "0", "none", "none", NO_STEPS, "none", "none", False),
-        (5, 2, "3", "none", "none", NO_STEPS, "none", "sign-in", False),
+        (4, 2, "0", "none", "none", SIX_NONE, "none", "none", False),
+        (5, 2, "3", "none", "none", SIX_NONE, "none", "sign-in", False),
     ]
     for seq in range(1, 6):
         assert (temp / f"first-open-rounds/before-{seq}.txt").is_file()
@@ -568,7 +596,7 @@ def test_the_round_test_prints_the_line_the_step_reads():
     assert len(re.findall(rf'"\[rounds\] round={hole} tap_delay={hole} first={hole} second={hole} fresh={hole}"',
                           test)) == 1
     assert len(re.findall(rf'" cancel_found={hole} back_via={hole} back_at_list={hole} row_found={hole} '
-                          rf'row_tapped={hole} second_class={hole}"', test)) == 1
+                          rf'row_tapped={hole} second_class={hole} second_from={hole}"', test)) == 1
     assert test.count("print(") == 1
     assert re.findall(r"^\s+case (\w+)$", test, re.M) == ["workbench", "signin", "other"]
     # The printed step values the test spells itself (the ways back, the sign-in screen class as
@@ -583,7 +611,8 @@ def test_the_round_test_prints_the_line_the_step_reads():
     assert '"\\[rounds\\] round=$k tap_delay=$delay $fields"' in run
     assert ("fields='first=(workbench|signin|other) second=(workbench|signin|other|none) fresh=(true|false)"
             "( cancel_found=(true|false) back_via=(cancel|menu|none) back_at_list=(true|false) row_found=(true|false) "
-            "row_tapped=(true|false) second_class=(workbench|signin|instance-list|consent|error|unknown|none))?$'") in run
+            "row_tapped=(true|false) second_class=(workbench|signin|instance-list|consent|error|unknown|none) "
+            "second_from=([0-9]{9,11}))?$'") in run
     assert "-only-testing:AvibeRealGateUITests/FirstOpenRoundUITests/testOneRound" in run
 
 

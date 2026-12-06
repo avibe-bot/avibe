@@ -23,7 +23,8 @@ import XCTest
 /// `cancel_found=<bool> back_via=<cancel|menu|none> back_at_list=<bool> row_found=<bool>
 /// row_tapped=<bool> second_class=<workbench|signin|instance-list|consent|error|unknown|none>`
 /// (`second_class` is the screen class at the end of the second open's wait, `none` when no way
-/// back was found). It never fails for where it landed: that is the measurement. It fails only when
+/// back was found), and `second_from=<epoch seconds>`, when the second open began (the report reads
+/// the first open's App log lines only before it). It never fails for where it landed: that is the measurement. It fails only when
 /// it could not measure (configuration, sign-in, the instance row of the first open). No
 /// screenshots, no attachments, no label text, host or address in any line.
 final class FirstOpenRoundUITests: RealGateUITestCase {
@@ -60,6 +61,7 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
         var rowFound = false
         var rowTapped = false
         var screenClass = "none"
+        var startedAt = 0
     }
 
     func testOneRound() {
@@ -98,7 +100,7 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
         let second: SecondOpen? = first == .signin ? secondOpen(in: avibe, host: config.instanceHost, deadline: deadline) : nil
         var line = "[rounds] round=\(roundIndex) tap_delay=\(tapDelay) first=\(first.rawValue) second=\(second?.landed.rawValue ?? "none") fresh=\(fresh)"
         if let second {
-            line += " cancel_found=\(second.cancelFound) back_via=\(second.backVia) back_at_list=\(second.backAtList) row_found=\(second.rowFound) row_tapped=\(second.rowTapped) second_class=\(second.screenClass)"
+            line += " cancel_found=\(second.cancelFound) back_via=\(second.backVia) back_at_list=\(second.backAtList) row_found=\(second.rowFound) row_tapped=\(second.rowTapped) second_class=\(second.screenClass) second_from=\(second.startedAt)"
         }
         print(line)
     }
@@ -110,6 +112,7 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
     /// tapped that v2 did not tap.
     private func secondOpen(in app: XCUIApplication, host: String, deadline: Date) -> SecondOpen {
         var result = SecondOpen()
+        result.startedAt = Int(Date().timeIntervalSince1970)
         let banner = app.descendants(matching: .any)["runtime-open-awaiting-user"].firstMatch
         let cancel = banner.buttons["Cancel"].firstMatch
         result.cancelFound = banner.exists && cancel.exists && cancel.isHittable

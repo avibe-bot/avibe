@@ -12,7 +12,8 @@ by step. This one script is everything that workflow prints about the rounds:
   per arm, 1..10.
 * ``report --records FILE --names DIR`` reads the records the rounds step wrote (``<seq> <k>
   <tap_delay> <landed> <second> <cancel_found> <back_via> <back_at_list> <row_found> <row_tapped>
-  <second_class> <fresh> <stage> <start> <end> <ok>`` per line, every field matched whole; any
+  <second_class> <second_from> <fresh> <stage> <start> <end> <ok>`` per line (``second_from``: the
+  integer epoch second the second open began, never printed), every field matched whole; any
   other line is only counted) and the lists of WebKit Networking crash report names the rounds step
   took before and after each round (``before-<seq>.txt``, ``after-<seq>.txt``; never printed), and
   prints, prefixed ``[rounds] ``:
@@ -26,7 +27,8 @@ by step. This one script is everything that workflow prints about the rounds:
     allowlisted templates - the crash reports that are new after the round (modern names counted as
     ``networking_crash_new``, any other name only as ``legacy_new``) with each one's modification
     time as integer seconds after the round's start, and the round's window as integer epoch seconds;
-  - one ``awaiting`` line per round: the round's first ``runtime awaiting_user`` App log line (the
+  - one ``awaiting`` line per round: the first open's ``runtime awaiting_user`` App log line (the
+    first one in the round's window that is stamped before the second open began; the
     App writes it when an open switches to awaiting the user, reading the store's cookies by name
     and domain only, after the sign-in page has come): ``awaiting_line=present`` with its five
     closed fields, ``absent`` with the fields ``none``, or ``unknown`` when the log was unavailable;
@@ -84,6 +86,7 @@ RECORD = re.compile(
     r"(?P<cancel_found>true|false|none) (?P<back_via>cancel|menu|none) (?P<back_at_list>true|false|none) "
     r"(?P<row_found>true|false|none) (?P<row_tapped>true|false|none) "
     r"(?P<second_class>workbench|signin|instance-list|consent|error|unknown|none) "
+    r"(?P<second_from>[0-9]{9,11}|none) "
     r"(?P<fresh>true|false|none) (?P<stage>none|config|sign-in|open-instance|other) "
     r"(?P<start>[0-9]{9,11}) (?P<end>[0-9]{9,11}) (?P<ok>[01])"
 )
@@ -108,9 +111,9 @@ def round_order(rounds: int) -> list[tuple[int, str]]:
 
 class Record:
     def __init__(self, seq: int, k: int, tap_delay: str, landed: str, second: str, steps: dict[str, str], fresh: str,
-                 stage: str, start: int, end: int, ok: bool) -> None:
+                 stage: str, start: int, end: int, ok: bool, second_from: int | None = None) -> None:
         self.seq, self.k, self.tap_delay, self.landed, self.second = seq, k, tap_delay, landed, second
-        self.steps, self.fresh, self.stage = steps, fresh, stage
+        self.steps, self.fresh, self.stage, self.second_from = steps, fresh, stage, second_from
         self.start, self.end, self.ok = start, end, ok
 
 
@@ -141,6 +144,10 @@ def parse_records(text: str) -> tuple[list[Record], int]:
             # A second open follows only a first that landed on sign-in.
             or (match["second"] != "none" and match["landed"] != "signin")
             or not _steps_consistent(match["landed"], {name: match[name] for name in STEPS})
+            # The second open's start is there exactly when there was one, inside the round.
+            or (match["second_from"] == "none") != (match["landed"] != "signin")
+            or (match["second_from"] != "none"
+                and not int(match["start"]) <= int(match["second_from"]) <= int(match["end"]))
         ):
             bad += 1
             continue
@@ -148,6 +155,7 @@ def parse_records(text: str) -> tuple[list[Record], int]:
             int(match["seq"]), int(match["k"]), match["tap_delay"], match["landed"], match["second"],
             {name: match[name] for name in STEPS}, match["fresh"], match["stage"],
             int(match["start"]), int(match["end"]), match["ok"] == "1",
+            None if match["second_from"] == "none" else int(match["second_from"]),
         ))
     return records[:MAX_RECORDS], min(bad, 999)
 
@@ -172,11 +180,12 @@ AWAITING = re.compile(
 AWAITING_FIELDS = ("store_current", "b_has_avibe_session", "b_has_sb_auth", "route_writes", "late_route")
 
 
-def analyze_log(text: str) -> LogFindings:
+def analyze_log(text: str, awaiting_before: int | None = None) -> LogFindings:
     """Through the allowlisted templates only: the late route, and the round's FIRST debug_open line
     (the first open's route preparation: a route before the first load is ``direct``, none is
-    ``webkit``) and its FIRST awaiting_user line (the first open's switch to awaiting the user); and
-    the keyword and late-template counts."""
+    ``webkit``) and the first open's awaiting_user line: the first one stamped before
+    ``awaiting_before`` (epoch seconds, when the second open began), so a line only the second open
+    wrote is not taken for the first's; and the keyword and late-template counts."""
     keyword = [line for line in text.splitlines() if KEYWORD in line]
     templates = host_evidence.template_lines(text)
     late = [line for line in templates if line.startswith("direct late_route")]
@@ -189,7 +198,14 @@ def analyze_log(text: str) -> LogFindings:
     if opens:
         path = "direct" if opens[0].group(1) == "1" else "webkit"
         mode = "webkit" if opens[0].group(2) == "1" else "automatic"
-    awaiting = [found.groupdict() for found in map(AWAITING.fullmatch, templates) if found]
+    first_open = text
+    if awaiting_before is not None:
+        # `log show --style compact` stamps each line with the runner's local time, as `_local`
+        # writes it; the same fixed-width form compares in time order.
+        cut = _local(awaiting_before)
+        first_open = "\n".join(line for line in text.splitlines() if line[:19] < cut)
+    awaiting = [found.groupdict() for found in map(AWAITING.fullmatch, host_evidence.template_lines(first_open))
+                if found]
     return LogFindings(bool(late), ms, min(len(keyword), 999), min(len(late), 999), path, mode,
                        awaiting[0] if awaiting else None)
 
@@ -296,7 +312,7 @@ def report(records: list[Record], bad: int, simulator: str, crash_dir: Path, nam
         findings: LogFindings | None = None
         if not log_wedged:
             try:
-                findings = analyze_log(round_log(simulator, record.start, record.end, run))
+                findings = analyze_log(round_log(simulator, record.start, record.end, run), record.second_from)
             except subprocess.TimeoutExpired:
                 log_wedged = True
             except Exception:  # noqa: BLE001 - never print an exception text

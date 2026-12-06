@@ -97,8 +97,11 @@ def _awaiting(store="true", session="false", sb="true", writes="2", late="false"
 def test_the_apps_awaiting_line_is_the_one_the_template_reads():
     """The App's line, its five interpolations filled with every closed value, is matched whole."""
     source = AWAITING_SOURCE.read_text(encoding="utf-8")
-    body = source.split("var text: String {", 1)[1].split("}\n", 1)[0]
-    literal = "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', body))
+    # The message's string literals from its fixed opening words to the end of the concatenation,
+    # whatever the names around them.
+    text = re.search(r'"Runtime open: awaiting the user: (?:[^"\\]|\\.)*"(?:\s*\+\s*"(?:[^"\\]|\\.)*")*', source)
+    assert text, "the awaiting line's text is not in the App's source"
+    literal = "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', text.group(0)))
     holes = re.findall(r"\\\([^)]*\)", literal)
     assert len(holes) == 5, literal
     pattern = host_evidence.TEMPLATES["runtime awaiting_user"]

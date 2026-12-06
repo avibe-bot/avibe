@@ -341,9 +341,10 @@ jobs:
           }
           trap cleanup EXIT INT TERM
 
-          # The round line's fields after `tap_delay`; the steps of the second open follow only a
+          # The round line's fields after `tap_delay`; the steps of the second open, and the epoch
+          # second it began (which bounds the first open's App log for the report), follow only a
           # first open that landed on sign-in.
-          fields='first=(workbench|signin|other) second=(workbench|signin|other|none) fresh=(true|false)( cancel_found=(true|false) back_via=(cancel|menu|none) back_at_list=(true|false) row_found=(true|false) row_tapped=(true|false) second_class=(workbench|signin|instance-list|consent|error|unknown|none))?$'
+          fields='first=(workbench|signin|other) second=(workbench|signin|other|none) fresh=(true|false)( cancel_found=(true|false) back_via=(cancel|menu|none) back_at_list=(true|false) row_found=(true|false) row_tapped=(true|false) second_class=(workbench|signin|instance-list|consent|error|unknown|none) second_from=([0-9]{9,11}))?$'
           seq=0
           failed=0
           in_a_row=0
@@ -387,14 +388,14 @@ jobs:
             landed=none
             second=none
             fresh=none
-            steps="none none none none none none"
+            steps="none none none none none none none"
             line="$(grep -aoE "\[rounds\] round=$k tap_delay=$delay $fields" "$raw_log" | tail -n 1 || true)"
             if [[ "$line" =~ $fields ]]; then
               landed="${BASH_REMATCH[1]}"
               second="${BASH_REMATCH[2]}"
               fresh="${BASH_REMATCH[3]}"
               if [ -n "${BASH_REMATCH[4]}" ]; then
-                steps="${BASH_REMATCH[5]} ${BASH_REMATCH[6]} ${BASH_REMATCH[7]} ${BASH_REMATCH[8]} ${BASH_REMATCH[9]} ${BASH_REMATCH[10]}"
+                steps="${BASH_REMATCH[5]} ${BASH_REMATCH[6]} ${BASH_REMATCH[7]} ${BASH_REMATCH[8]} ${BASH_REMATCH[9]} ${BASH_REMATCH[10]} ${BASH_REMATCH[11]}"
               fi
             fi
             stage=none
