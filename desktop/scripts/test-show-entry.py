@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Exercise the real macOS installer without launching apps or touching user roots.
 
-Usage: python3 desktop/scripts/test-show-entry.py /path/to/compiled/show-entry
+Usage: python3 desktop/scripts/test-show-entry.py /path/to/compiled/show-entry [/path/to/previous/show-entry]
+
+With a previous build's launcher, also checks that installing over an entry made
+by it replaces only the launcher program (#4972) and that a refresh never creates
+an entry.
 """
 import hashlib
 import json
@@ -22,7 +26,7 @@ def fingerprint(path):
     }
 
 
-def exercise(launcher, root):
+def exercise(launcher, root, previous=None):
     host = root / "Acceptance Avibe.app"
     (host / "Contents").mkdir(parents=True)
     (host / "Contents/Info.plist").write_bytes(plistlib.dumps({
@@ -32,7 +36,7 @@ def exercise(launcher, root):
     show.write_text("This Show belongs to the instance, not the launcher.")
     show_before = show.read_bytes()
 
-    def install(key, destination, **changes):
+    def install(key, destination, program=launcher, **changes):
         request = {
             "key": key, "title": "Same Show", "hostApplication": str(host),
             "destination": str(destination), "icon": None,
@@ -40,7 +44,7 @@ def exercise(launcher, root):
             "acknowledge": "OK", **changes,
         }
         result = subprocess.run(
-            [str(launcher), "--install"], input=json.dumps(request), text=True,
+            [str(program), "--install"], input=json.dumps(request), text=True,
             capture_output=True, check=False, env={
                 **os.environ, "HOME": str(root / "home"), "CFFIXED_USER_HOME": str(root / "home"),
                 "XDG_CONFIG_HOME": str(root / "home/config"), "XDG_CACHE_HOME": str(root / "home/cache"),
@@ -77,8 +81,31 @@ def exercise(launcher, root):
     assert show.read_bytes() == show_before
     assert install("a" * 64, a).returncode == 0
     assert show.read_bytes() == show_before
+    refreshed = None
+    if previous:
+        old = root / "Apps C" / "Older Show.app"
+        assert install("c" * 64, old, program=previous).returncode == 0
+        before = fingerprint(old)
+        info_before = plistlib.loads((old / "Contents/Info.plist").read_bytes())
+        assert "AvibeLauncherDigest" not in info_before
+        assert install("c" * 64, old, refreshOnly=True).returncode == 0
+        after = fingerprint(old)
+        assert after["Contents/MacOS/show-entry"] != before["Contents/MacOS/show-entry"]
+        assert after["Contents/Resources/Show.icns"] == before["Contents/Resources/Show.icns"]
+        info_after = plistlib.loads((old / "Contents/Info.plist").read_bytes())
+        digest = info_after.pop("AvibeLauncherDigest")
+        assert digest == hashlib.sha256(launcher.read_bytes()).hexdigest()
+        assert info_after == info_before, "a refresh changed more than the launcher record"
+        subprocess.run(["codesign", "--verify", "--deep", "--strict", str(old)], check=True)
+        assert install("c" * 64, old, refreshOnly=True).returncode == 0
+        assert fingerprint(old) == after, "a current launcher was rewritten"
+        missing = root / "Apps D" / "Removed Show.app"
+        assert install("d" * 64, missing, refreshOnly=True).returncode != 0
+        assert not missing.exists(), "a refresh created an entry"
+        refreshed = True
     assert not list(root.rglob(".show-*.app")), "staging bundles leaked"
     return {
+        "previousLauncherRefreshed": refreshed if previous else "not exercised",
         "identities": identities,
         "sameNameDifferentTargets": True,
         "repeatInstallPreservesSeal": True,
@@ -93,5 +120,6 @@ def exercise(launcher, root):
 
 if __name__ == "__main__":
     launcher = Path(sys.argv[1]).resolve(strict=True)
+    previous = Path(sys.argv[2]).resolve(strict=True) if len(sys.argv) > 2 else None
     with tempfile.TemporaryDirectory(prefix="avibe-show-entry-test-") as temporary:
-        print(json.dumps(exercise(launcher, Path(temporary)), indent=2))
+        print(json.dumps(exercise(launcher, Path(temporary), previous), indent=2))

@@ -1,22 +1,20 @@
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        let source = "../show-entry/main.swift";
+        // main.swift last: it holds the program's top-level code.
+        let sources = ["../show-entry/Lifecycle.swift", "../show-entry/main.swift"];
         let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("build output")).join("show-entry");
-        println!("cargo:rerun-if-changed={source}");
+        for source in sources {
+            println!("cargo:rerun-if-changed={source}");
+        }
         let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
             Ok("aarch64") => "arm64",
             Ok("x86_64") => "x86_64",
             _ => panic!("unsupported macOS architecture"),
         };
         let status = std::process::Command::new("xcrun")
-            .args([
-                "swiftc",
-                "-O",
-                "-target",
-                &format!("{arch}-apple-macosx12.0"),
-                source,
-                "-o",
-            ])
+            .args(["swiftc", "-O", "-target", &format!("{arch}-apple-macosx12.0")])
+            .args(sources)
+            .arg("-o")
             .arg(&output)
             .status()
             .expect("build macOS Show entry launcher");
