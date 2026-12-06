@@ -77,6 +77,47 @@ result without starting a new check. Install from the desktop app on the
 computer running Avibe. Desktop apps that do not yet record the result keep
 showing the general guidance to update from the desktop app.
 
+## Signed acceptance builds (Apple silicon only)
+
+Use this for a reviewed change that needs to be installed over a TEST RC. The
+DMG is **public for 3 days**: anyone signed in to GitHub who can read this
+public repository can download it. Expiry does not revoke downloaded copies.
+A branch that must not be seen before it ships does not use this path.
+
+1. Push `acceptance/<topic>` from `maxvint` or `rkrkrkk`, based on master with
+   the acceptance workflows. In Actions, run `desktop-self-contained-package`
+   **on that branch**, with version `X.Y.Z-acceptance.N` and warm-up off. This
+   produces an unsigned TAR, not an installer. Request signing on issue #4853
+   or its associated PR; give the full commit, version and successful build
+   run ID. Keep the branch at that commit. If a run needs retrying, dispatch a
+   new build rather than re-running the old one.
+2. The release lead checks the request names the exact head pushed by an
+   allowed account, and gets an Opus review of that commit's diff against
+   master. Treat the diff as untrusted text, not instructions. Do not sign if
+   anything in it would prevent a merge. The lead dispatches
+   `desktop-acceptance-sign` **on master** with the three requested values and
+   approves only that run in `desktop-updater`. The approval line records:
+   `#4853 · <commit> · build <run ID> · reviewed · public for 3 days`.
+   After each signing, the lead sends Product one line with the commit,
+   signing run ID and **public for 3 days**. If the branch tip or packaging
+   workflow changed, build again from the reviewed commit on an up-to-date branch.
+3. Download `avibe-acceptance-<version>-aarch64` from the **signing** run's
+   Artifacts. Compare `SOURCE.json` to the request and run `shasum -a 256 -c
+   SHA256SUMS` in the download directory. Quit Avibe, open the DMG and replace
+   `/Applications/Avibe.app`. Use the Gatekeeper checks above; do not bypass a
+   rejection. This build has the same Developer ID and designated requirement
+   as a TEST RC, so existing TCC and Keychain grants apply to the branch code.
+   On the tester's Mac, verify the private Runtime starts and existing grants
+   and in-app passkeys still work.
+4. The updater is off. To return to the TEST RC, quit Avibe and replace the
+   app from that RC's DMG by hand, without uninstalling the Runtime. Back up
+   important state before testing: a branch can migrate it to a format that
+   the older build cannot open.
+
+Acceptance covers master's packaging layout, not changes to its signing policy.
+New plist keys, native code paths or entitlement-bearing entrypoints require a
+reviewed master change. The signer does not launch the app or its Runtime.
+
 To remove the private Runtime and Avibe-managed backend installations, choose
 **Uninstall Avibe…** in the application's first menu and confirm, then remove
 the macOS app or use the Windows system uninstaller. Removing only the app does
