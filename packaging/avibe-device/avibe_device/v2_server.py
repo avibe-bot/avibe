@@ -1,0 +1,259 @@
+"""Pinned-TLS listener for code pairing (protocol v2). Explicitly started; never autostarts."""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import ipaddress
+import json
+import os
+import signal
+import time
+
+from .v2 import BindingGate, Identity, PairingError, Store
+
+STATUS = {"invalid_request": 400, "unauthorized": 401, "occupied": 409, "revoked": 410, "busy": 429}
+_RATE_WINDOW, _RATE_LIMIT, _RATE_PEERS = 10.0, 12, 64
+
+
+def create_v2_app(store: Store, fingerprint: str, host=None, *, inactivity=20, threshold=600, settling=0.2):
+    from aiohttp import web
+    from .host import Host
+    from .server import ConnectionScope, Conversation, ScopeEnded
+
+    app = web.Application(client_max_size=4096)
+    codes: dict[str, str] = {}  # Plaintext codes exist only here, never on disk or in a log.
+    peers: dict[str, list[float]] = {}
+    connections: dict = {}
+    selected_host = host or Host()
+    stopping = False
+
+    def limited(request) -> bool:
+        now = time.monotonic()
+        for peer in [p for p, hits in peers.items() if hits[-1] < now - _RATE_WINDOW]:
+            del peers[peer]
+        hits = [t for t in peers.get(request.remote or "", []) if t >= now - _RATE_WINDOW]
+        if len(hits) >= _RATE_LIMIT or (not hits and len(peers) >= _RATE_PEERS):
+            return True
+        peers[request.remote or ""] = [*hits, now]
+        return False
+
+    def refuse(code: str):
+        return web.json_response({"state": code}, status=STATUS.get(code, 403),
+                                 headers={"Cache-Control": "no-store"})
+
+    async def claim(request):
+        if stopping:
+            return refuse("closed")
+        if limited(request):
+            return refuse("busy")
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise PairingError("invalid_request")
+            result = await asyncio.to_thread(
+                store.claim, fingerprint=fingerprint, request_id=body.get("request_id"),
+                public_key=body.get("public_key"), device_id=body.get("device_id"),
+                counter=body.get("counter"), signature=body.get("signature"), codes=codes)
+        except PairingError as error:
+            return refuse(error.code)
+        except (ValueError, UnicodeDecodeError):
+            return refuse("invalid_request")
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
+
+    async def websocket(request):
+        if stopping or limited(request):
+            raise web.HTTPUnauthorized()
+        try:
+            admitted = await asyncio.to_thread(
+                store.admit, fingerprint=fingerprint, public_key=request.headers.get("Device-Key", ""),
+                counter=request.headers.get("Device-Counter", ""),
+                signature=request.headers.get("Device-Signature", ""))
+        except PairingError:
+            raise web.HTTPUnauthorized() from None
+        if connections:
+            raise web.HTTPConflict()
+        gate = BindingGate(store, admitted)
+        ws = web.WebSocketResponse(max_msg_size=16384, heartbeat=15, timeout=1)
+        scope = ConnectionScope(gate, gate.generation, gate.binding_id, "", ws, selected_host)
+        connections[ws] = scope
+        try:
+            await scope.prepare(request)
+            conversation = Conversation(ws, scope, inactivity=inactivity, threshold=threshold,
+                                        settling=settling, device_id=gate.binding_id)
+            tasks = [scope.spawn(conversation.receive()), scope.spawn(conversation.run()), scope.spawn(scope.watch())]
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+        except ScopeEnded:
+            if not ws.prepared:
+                raise web.HTTPUnauthorized() from None
+        except (ValueError, KeyError, TypeError, asyncio.TimeoutError, asyncio.QueueFull, ConnectionError):
+            pass  # Payload-free close: no transcript, key, counter or code in logs.
+        finally:
+            try:
+                await scope.close()
+            finally:
+                connections.pop(ws, None)
+        return ws
+
+    async def shutdown(_app):
+        nonlocal stopping
+        stopping = True
+        codes.clear()
+        await asyncio.gather(*(scope.close() for scope in tuple(connections.values())))
+
+    app.router.add_post("/device/v2/claim", claim)
+    app.router.add_get("/device/v2/ws", websocket)
+    app.on_shutdown.append(shutdown)
+    return app
+
+
+def check_bind(bind: str, port: int) -> None:
+    address = ipaddress.ip_address(bind)
+    if address.version != 4 or not (address.is_private or address.is_loopback) or address.is_unspecified:
+        raise PairingError("explicit_lan_address_required")
+    if type(port) is not int or not 1024 <= port <= 65535:
+        raise PairingError("invalid_port")
+
+
+async def serve_v2(root, *, bind: str, port: int, stopped: asyncio.Event | None = None, host=None,
+                   ready=None) -> None:
+    """Hold the instance listener lease until stopped. One listener per state directory."""
+    from aiohttp import web
+    from . import lifecycle
+
+    check_bind(bind, port)
+    store = Store(root)
+    identity = Identity(root)
+    with store._locked():
+        identity.ensure()
+    fingerprint = identity.fingerprint()
+
+    class _Lease:  # lifecycle helpers take an object with a ``root``.
+        pass
+
+    lease = _Lease()
+    lease.root = root
+    with lifecycle.locked(lease):
+        lock = lifecycle.claim(lease)
+        if lock is None:
+            raise PairingError("listener_already_running")
+        try:
+            owner = lifecycle.register(lock)
+        except BaseException:
+            os.close(lock)
+            raise
+    loop = asyncio.get_running_loop()
+    signals, runner, control = [], None, None
+    stop_requested = asyncio.Event()
+    install_signals = stopped is None
+    stopped = stopped or asyncio.Event()
+    control_path = root / "control.sock"
+    try:
+        if install_signals:
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
+                    loop.add_signal_handler(sig, stopped.set)
+                    signals.append(sig)
+
+        async def handle_control(reader, writer):
+            try:
+                request = json.loads(await asyncio.wait_for(reader.readline(), 2))
+                if request.get("nonce") == owner["nonce"] and request.get("command") == "stop":
+                    stop_requested.set()
+                    writer.write(b'{"ok": true}\n')
+                    await writer.drain()
+            except (ValueError, OSError, asyncio.TimeoutError, AttributeError):
+                pass
+            finally:
+                writer.close()
+
+        control_path.unlink(missing_ok=True)
+        control = await asyncio.start_unix_server(handle_control, path=str(control_path), limit=1024)
+        os.chmod(control_path, 0o600)
+        runner = web.AppRunner(create_v2_app(store, fingerprint, host), access_log=None, shutdown_timeout=5)
+        await runner.setup()
+        await web.TCPSite(runner, bind, port, ssl_context=identity.ssl_context()).start()
+        _write_listener(root, bind, port)
+        if ready is not None:
+            ready.set()
+        while not stopped.is_set() and not stop_requested.is_set():
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(stopped.wait(), 0.25)
+    finally:
+        try:
+            if runner is not None:
+                await runner.cleanup()
+        finally:
+            (root / "listener.json").unlink(missing_ok=True)
+            if control is not None:
+                control.close()
+                await control.wait_closed()
+            control_path.unlink(missing_ok=True)
+            for sig in signals:
+                loop.remove_signal_handler(sig)
+            os.close(lock)
+
+
+def _write_listener(root, bind: str, port: int) -> None:
+    from .v2 import _atomic_write
+
+    _atomic_write(root / "listener.json", json.dumps({"host": bind, "port": port}).encode(), 0o600)
+
+
+def listener(root) -> dict | None:
+    """The running listener's address, or None. Truth is the lease, not the file."""
+    import fcntl
+
+    try:
+        with (root / "serve.lock").open("rb") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                try:
+                    value = json.loads((root / "listener.json").read_text())
+                    return {"host": str(value["host"]), "port": int(value["port"])}
+                except (OSError, ValueError, KeyError, TypeError):
+                    return {"host": None, "port": None}
+            fcntl.flock(lock, fcntl.LOCK_UN)
+    except FileNotFoundError:
+        pass
+    return None
+
+
+def stop_v2(root) -> None:
+    """Return only after the listener released its lease."""
+    import socket
+    from . import lifecycle
+
+    class _Lease:
+        pass
+
+    lease = _Lease()
+    lease.root = root
+    with lifecycle.locked(lease):
+        lock = lifecycle.claim(lease)
+        if lock is not None:
+            os.close(lock)
+            return
+        owner = json.loads((root / "serve.lock").read_text())
+        with contextlib.suppress(OSError, ValueError, KeyError):
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.settimeout(lifecycle.CONTROL_TIMEOUT)
+                client.connect(str(root / "control.sock"))
+                client.sendall(json.dumps({"command": "stop", "nonce": owner["nonce"]}).encode() + b"\n")
+                client.recv(64)
+        deadline = time.monotonic() + 8
+        while True:
+            lock = lifecycle.claim(lease)
+            if lock is not None:
+                os.close(lock)
+                return
+            if time.monotonic() >= deadline:
+                lifecycle._terminate(lease, owner)
+                lock = lifecycle.claim(lease)
+                if lock is None:
+                    raise PairingError("listener_still_running")
+                os.close(lock)
+                return
+            time.sleep(0.05)

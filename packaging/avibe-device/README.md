@@ -120,6 +120,23 @@ process, and confirms exit before changing state. The state directory and
 control socket are owner-only; keep the directory path short enough for the
 platform Unix socket limit (104 bytes on macOS).
 
+## Code pairing (capability v2)
+
+The approved pairing path for current CoreS3 firmware. The instance Owner turns on the
+connection point in Avibe Settings (the host runs `serve-v2 --bind <private-ipv4> --port 8766`
+in this instance's private state directory), copies the shown address
+`https://<ip>:<port>/device/v2#<fingerprint>` into the device's setup page, and types the six
+digits the device then shows. The listener speaks only TLS with this instance's own service key
+(`service-key.pem`, created once, 0600); the device pins that key. The device's own P-256 key is
+the binding: no bearer exists, every request is signed with a strictly increasing counter, and
+an unpaired key is never accepted again. Codes are single-use, rotate every five minutes, are
+attempt-limited, and exist in plaintext only in the listener's memory.
+
+Hosts call `avibe_device.v2_service` (`status`, `start`, `stop`, `bind`, `target`, `unpair`)
+only after verifying instance-Owner admission; results never include keys, counters or codes.
+`avibe-device --state-dir <dir> v2-status` and `stop-v2` are the CLI views. Contract and evidence:
+[`docs/plans/voicebox-pairing-v2.md`](../../docs/plans/voicebox-pairing-v2.md).
+
 ## Managed pairing window (optional capability v1)
 
 The original `pair`, `serve --provision-file`, and `status` commands are unchanged. For settings integrations, `window-status` reports `{version: 1, attempt: null | {...}}`. A wheel without this capability cannot be used to infer or cancel a window. A legacy pairing has no attempt metadata and no inferred connection status.

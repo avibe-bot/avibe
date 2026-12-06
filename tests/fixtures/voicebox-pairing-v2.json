@@ -1,0 +1,51 @@
+{
+  "note": "Synthetic vectors shared by the plugin and the firmware. Not a real key.",
+  "private_scalar_hex": "1f2e3d4c5b6a79881726354453627180a9b8c7d6e5f40312233445566778899a",
+  "public_key": "BMI5OZVrt7JjtUnxz8YI_LrU0jWivD4wzridI0Cy4YJjqyxVsnVhA9rn9HymNjOR_9IROFxBXOKU3ZAfboyUTGw",
+  "fingerprint": "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU",
+  "request_id": "0123456789abcdef0123456789abcdef",
+  "claim": {
+    "counter": 7,
+    "message": "avibe-device-v2\nclaim\nQUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU\n0123456789abcdef0123456789abcdef\nBMI5OZVrt7JjtUnxz8YI_LrU0jWivD4wzridI0Cy4YJjqyxVsnVhA9rn9HymNjOR_9IROFxBXOKU3ZAfboyUTGw\n7",
+    "signature": "GseR-eEFgJ2-SZDfk0r-LC9g56Rp8w226CJCUK1oNSEEW1quwzho9iKQ0hcnkhf_BC7T93wJOxTiqq0ZQN9A6g"
+  },
+  "ws": {
+    "counter": 8,
+    "message": "avibe-device-v2\nws\nQUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU\nBMI5OZVrt7JjtUnxz8YI_LrU0jWivD4wzridI0Cy4YJjqyxVsnVhA9rn9HymNjOR_9IROFxBXOKU3ZAfboyUTGw\n8",
+    "signature": "bcIDE41bb4IcSrD1Wi7VayxMmsdSdeFqYqd4Mw7uV9VlwxjKWCEqIyrKJzxtgGZEBrlhACR235w9WbfHiSFv7A"
+  },
+  "descriptors": {
+    "valid": [
+      {
+        "text": "https://192.168.0.109:8766/device/v2#QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU",
+        "host": "192.168.0.109",
+        "port": 8766
+      },
+      {
+        "text": "https://10.1.2.3:65535/device/v2#QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU",
+        "host": "10.1.2.3",
+        "port": 65535
+      }
+    ],
+    "invalid": [
+      "http://192.168.0.109:8766/device/v2#QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU",
+      "https://192.168.0.109:8766/device/v2",
+      "https://192.168.0.109/device/v2#QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU",
+      "https://192.168.0.109:8766/device/ota#QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU",
+      "https://192.168.0.109:8766/device/v2#QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzND",
+      "https://192.168.0.109:8766/device/v2#QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDUA",
+      "https://192.168.0.109:8766/device/v2?x=1#QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU",
+      "https://user@192.168.0.109:8766/device/v2#QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU",
+      "https://8.8.8.8:8766/device/v2#QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU",
+      "https://0.0.0.0:8766/device/v2#QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU",
+      "https://192.168.0.109:0/device/v2#QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU",
+      "https://192.168.0.109:70000/device/v2#QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU",
+      "https://192.168.0.109:8766/device/v2#QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzND+",
+      "https://vibey.local:8766/device/v2#QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU",
+      "https://192.168.0.109:8766/device/v2/#QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU",
+      "https://[::1]:8766/device/v2#QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU",
+      "",
+      "https://"
+    ]
+  }
+}

@@ -1,0 +1,427 @@
+"""Code pairing (protocol v2): instance key, device key, Owner-redeemed six-digit code.
+
+Trust model (docs/plans/voicebox-pairing-v2.md):
+
+* The instance's TLS service key is pinned by the device from a descriptor the Owner copies
+  out of Settings. Every device exchange runs over that pinned TLS.
+* The device generates its own P-256 key before its first request. A binding is the device's
+  public key; no long-lived bearer is ever issued or stored.
+* Every device request is signed over a purpose, this instance's key fingerprint and a counter
+  that must strictly increase per device key, so a signature never replays or crosses instances.
+* A six-digit code only links "the screen the Owner is looking at" to a pending device key. It is
+  shown by the device, typed by the authenticated Owner, single-use, rotating and attempt-limited.
+  Plaintext codes live only in the listener's memory; this store keeps a keyed hash.
+
+The state file is owner-private and every mutation runs under one process-safe lock.
+"""
+from __future__ import annotations
+
+import base64
+from contextlib import contextmanager
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import tempfile
+import time
+from pathlib import Path
+
+PROTOCOL = "avibe-device-v2"
+CODE_SECONDS = 300
+REQUEST_SECONDS = 1800
+MAX_REQUESTS = 4
+FAILURE_LIMIT = 5
+LOCKOUT_SECONDS = 60
+DEFAULT_PORT = 8766
+
+_HEX32 = re.compile(r"[0-9a-f]{32}")
+_CODE = re.compile(r"[0-9]{6}")
+_B64URL = re.compile(r"[A-Za-z0-9_-]+")
+_DEVICE_ID = re.compile(r"[A-Za-z0-9_.:-]{1,96}")
+_BOT = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+MAX_COUNTER = 2**53
+
+
+class PairingError(ValueError):
+    """A typed, payload-free refusal. ``code`` is safe to show and log."""
+
+    def __init__(self, code: str, **detail):
+        super().__init__(code)
+        self.code = code
+        self.detail = detail
+
+
+def b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def unb64url(value: str, *, limit: int) -> bytes:
+    if not isinstance(value, str) or not 0 < len(value) <= limit or not _B64URL.fullmatch(value):
+        raise PairingError("invalid_request")
+    try:
+        return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+    except ValueError:
+        raise PairingError("invalid_request") from None
+
+
+def message(purpose: str, fingerprint: str, *fields: str) -> bytes:
+    """The exact bytes a device signs. Fields never contain a newline (validated formats)."""
+    return "\n".join((PROTOCOL, purpose, fingerprint, *fields)).encode("ascii")
+
+
+def load_public_key(encoded: str):
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    raw = unb64url(encoded, limit=88)
+    if len(raw) != 65 or raw[0] != 4:
+        raise PairingError("invalid_request")
+    try:
+        return ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), raw)
+    except ValueError:
+        raise PairingError("invalid_request") from None
+
+
+def verify(encoded_key: str, signature: str, data: bytes) -> None:
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+
+    key = load_public_key(encoded_key)
+    raw = unb64url(signature, limit=86)
+    if len(raw) != 64:  # IEEE P1363 r||s, what PSA produces on the device.
+        raise PairingError("unauthorized")
+    der = encode_dss_signature(int.from_bytes(raw[:32], "big"), int.from_bytes(raw[32:], "big"))
+    try:
+        key.verify(der, data, ec.ECDSA(hashes.SHA256()))
+    except InvalidSignature:
+        raise PairingError("unauthorized") from None
+
+
+def parse_counter(value) -> int:
+    if isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,15}", value):
+        value = int(value)
+    if type(value) is not int or not 0 < value < MAX_COUNTER:
+        raise PairingError("invalid_request")
+    return value
+
+
+def _key_digest(public_key: str) -> str:
+    return hashlib.sha256(public_key.encode("ascii")).hexdigest()
+
+
+def validate_bot(bot) -> str:
+    if not isinstance(bot, str) or not _BOT.fullmatch(bot):
+        raise PairingError("invalid_bot")
+    return bot
+
+
+# --- instance identity -------------------------------------------------------------------------
+
+class Identity:
+    """This instance's TLS service key. The fingerprint is SHA-256 over its SubjectPublicKeyInfo."""
+
+    def __init__(self, root: Path):
+        self.key_path = root / "service-key.pem"
+        self.cert_path = root / "service-cert.pem"
+
+    def exists(self) -> bool:
+        return self.key_path.is_file() and self.cert_path.is_file()
+
+    def ensure(self) -> None:
+        if self.exists():
+            return
+        import datetime as dt
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.x509.oid import NameOID
+
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Avibe voice hardware")])
+        now = dt.datetime.now(dt.timezone.utc)
+        cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+                .public_key(key.public_key()).serial_number(x509.random_serial_number())
+                .not_valid_before(now - dt.timedelta(days=1))
+                .not_valid_after(now + dt.timedelta(days=36500))
+                .sign(key, hashes.SHA256()))
+        self.key_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Write the key first, exclusively and private; publish the certificate last so a crash
+        # never leaves a certificate without its key.
+        fd = os.open(self.key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as out:
+            out.write(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                        serialization.NoEncryption()))
+            out.flush()
+            os.fsync(out.fileno())
+        _atomic_write(self.cert_path, cert.public_bytes(serialization.Encoding.PEM), 0o644)
+
+    def fingerprint(self) -> str:
+        from cryptography import x509
+        from cryptography.hazmat.primitives import serialization
+
+        cert = x509.load_pem_x509_certificate(self.cert_path.read_bytes())
+        spki = cert.public_key().public_bytes(serialization.Encoding.DER,
+                                              serialization.PublicFormat.SubjectPublicKeyInfo)
+        return b64url(hashlib.sha256(spki).digest())
+
+    def ssl_context(self):
+        import ssl
+
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(self.cert_path, self.key_path)
+        return context
+
+
+def descriptor(host: str, port: int, fingerprint: str) -> str:
+    """What the Owner pastes into the device's setup page (its Custom OTA URL field)."""
+    return f"https://{host}:{port}/device/v2#{fingerprint}"
+
+
+def _atomic_write(path: Path, data: bytes, mode: int) -> None:
+    fd, name = tempfile.mkstemp(dir=path.parent)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(name, path)
+        dirfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dirfd)
+        finally:
+            os.close(dirfd)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+# --- pairing store -----------------------------------------------------------------------------
+
+class Store:
+    """One instance-private pairing directory. At most one binding, never overwritten."""
+
+    def __init__(self, root: Path):
+        self.root = root
+        self.path = root / "v2.json"
+
+    @contextmanager
+    def _locked(self):
+        import fcntl
+
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if self.root.stat().st_uid != os.getuid():
+            raise PairingError("invalid_state_owner")
+        os.chmod(self.root, 0o700)
+        fd = os.open(self.root / "v2.lock", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+    def _read(self) -> dict:
+        try:
+            row = json.loads(self.path.read_text())
+        except FileNotFoundError:
+            row = {}
+        if not isinstance(row, dict):
+            raise PairingError("invalid_state")
+        row.setdefault("version", 1)
+        row.setdefault("generation", 0)
+        row.setdefault("requests", {})
+        row.setdefault("binding", None)
+        row.setdefault("failures", 0)
+        row.setdefault("locked_until", 0)
+        row.setdefault("revoked", [])
+        if "pepper" not in row:
+            row["pepper"] = secrets.token_hex(32)
+        return row
+
+    def _write(self, row: dict) -> None:
+        _atomic_write(self.path, json.dumps(row, sort_keys=True).encode(), 0o600)
+
+    def _code_hash(self, row: dict, request_id: str, code: str) -> str:
+        return hmac.new(bytes.fromhex(row["pepper"]), f"{request_id}:{code}".encode(), "sha256").hexdigest()
+
+    @staticmethod
+    def _prune(row: dict, now: float) -> None:
+        row["requests"] = {rid: req for rid, req in row["requests"].items()
+                           if req.get("seen_at", 0) + REQUEST_SECONDS > now}
+
+    # Listener side ---------------------------------------------------------------------------
+
+    def claim(self, *, fingerprint: str, request_id: str, public_key: str, device_id: str,
+              counter, signature: str, codes: dict, now: float | None = None) -> dict:
+        """Answer one signed device poll. ``codes`` is the listener's in-memory plaintext map."""
+        if not isinstance(request_id, str) or not _HEX32.fullmatch(request_id):
+            raise PairingError("invalid_request")
+        if not isinstance(device_id, str) or not _DEVICE_ID.fullmatch(device_id):
+            raise PairingError("invalid_request")
+        counter = parse_counter(counter)
+        verify(public_key, signature, message("claim", fingerprint, request_id, public_key, str(counter)))
+        now = time.time() if now is None else now
+        with self._locked():
+            row = self._read()
+            if _key_digest(public_key) in row["revoked"]:
+                raise PairingError("revoked")  # An unpaired key never comes back, even as a request.
+            binding = row["binding"]
+            if binding is not None:
+                if not hmac.compare_digest(binding["public_key"], public_key):
+                    raise PairingError("occupied")
+                if counter <= binding["counter"]:
+                    raise PairingError("unauthorized")
+                binding["counter"] = counter
+                self._write(row)
+                return {"state": "bound"}
+            self._prune(row, now)
+            request = row["requests"].get(request_id)
+            if request is None:
+                if len(row["requests"]) >= MAX_REQUESTS:
+                    raise PairingError("busy")
+                request = {"public_key": public_key, "device_id": device_id, "counter": 0,
+                           "created_at": now, "seen_at": now, "code_hash": None, "code_expires": 0}
+                row["requests"][request_id] = request
+            elif not hmac.compare_digest(request["public_key"], public_key):
+                raise PairingError("unauthorized")
+            if counter <= request["counter"]:
+                raise PairingError("unauthorized")
+            request.update(counter=counter, seen_at=now)
+            code = codes.get(request_id)
+            if (code is None or request["code_hash"] is None or request["code_expires"] <= now
+                    or not hmac.compare_digest(request["code_hash"], self._code_hash(row, request_id, code))):
+                live = {(rid, codes.get(rid)) for rid, req in row["requests"].items()
+                        if rid != request_id and req["code_expires"] > now}
+                while True:
+                    code = f"{secrets.randbelow(10**6):06d}"
+                    if all(other != code for _, other in live):
+                        break
+                codes[request_id] = code
+                request.update(code_hash=self._code_hash(row, request_id, code), code_expires=now + CODE_SECONDS)
+            self._write(row)
+            return {"state": "code", "code": code, "expires_in": max(1, int(request["code_expires"] - now))}
+
+    def admit(self, *, fingerprint: str, public_key: str, counter, signature: str,
+              now: float | None = None) -> dict:
+        """Authenticate a voice connection; the first success records confirmation."""
+        counter = parse_counter(counter)
+        verify(public_key, signature, message("ws", fingerprint, public_key, str(counter)))
+        now = time.time() if now is None else now
+        with self._locked():
+            row = self._read()
+            binding = row["binding"]
+            if binding is None or not hmac.compare_digest(binding["public_key"], public_key):
+                raise PairingError("unauthorized")
+            if counter <= binding["counter"]:
+                raise PairingError("unauthorized")
+            binding["counter"] = counter
+            if binding.get("confirmed_at") is None:
+                binding["confirmed_at"] = now
+            self._write(row)
+            return {"binding_id": binding["binding_id"], "generation": row["generation"], "bot": binding["bot"]}
+
+    def active(self, binding_id: str, generation: int) -> bool:
+        with self._locked():
+            row = self._read()
+        binding = row["binding"]
+        return bool(binding and binding["binding_id"] == binding_id and row["generation"] == generation)
+
+    # Owner side (called only after the host verified instance-Owner admission) ---------------
+
+    def redeem(self, code, bot, now: float | None = None) -> dict:
+        bot = validate_bot(bot)
+        if not isinstance(code, str) or not _CODE.fullmatch(code):
+            raise PairingError("wrong_or_expired")
+        now = time.time() if now is None else now
+        with self._locked():
+            row = self._read()
+            if row["binding"] is not None:
+                raise PairingError("occupied")
+            if row["locked_until"] > now:
+                raise PairingError("too_many_attempts", retry_after=int(row["locked_until"] - now) + 1)
+            self._prune(row, now)
+            candidate = None
+            matches = 0
+            for rid, request in row["requests"].items():
+                expected = request["code_hash"] if request["code_expires"] > now else None
+                if expected is not None and hmac.compare_digest(expected, self._code_hash(row, rid, code)):
+                    matches += 1
+                    candidate = rid
+            if matches != 1:
+                row["failures"] += 1
+                if row["failures"] >= FAILURE_LIMIT:
+                    # Every live code dies with the lockout; devices fetch fresh ones.
+                    for request in row["requests"].values():
+                        request.update(code_hash=None, code_expires=0)
+                    row.update(failures=0, locked_until=now + LOCKOUT_SECONDS)
+                self._write(row)
+                raise PairingError("wrong_or_expired")
+            request = row["requests"][candidate]
+            row["binding"] = {"binding_id": secrets.token_hex(16), "request_id": candidate,
+                              "public_key": request["public_key"], "device_id": request["device_id"],
+                              "bot": bot, "created_at": now, "confirmed_at": None,
+                              "counter": request["counter"]}
+            row.update(requests={}, failures=0, locked_until=0)
+            self._write(row)
+            return self._project(row)
+
+    def unpair(self, binding_id) -> None:
+        if not isinstance(binding_id, str) or not _HEX32.fullmatch(binding_id):
+            raise PairingError("binding_changed")
+        with self._locked():
+            row = self._read()
+            binding = row["binding"]
+            if binding is None or not hmac.compare_digest(binding["binding_id"], binding_id):
+                raise PairingError("binding_changed")
+            revoked = [*row["revoked"], _key_digest(binding["public_key"])][-32:]
+            row.update(binding=None, generation=row["generation"] + 1, revoked=revoked)
+            self._write(row)
+
+    def set_bot(self, bot, *, running: bool) -> dict:
+        bot = validate_bot(bot)
+        if running:
+            raise PairingError("stop_device_before_target_change")
+        with self._locked():
+            row = self._read()
+            if row["binding"] is None:
+                raise PairingError("pair_device_first")
+            row["binding"]["bot"] = bot
+            self._write(row)
+            return self._project(row)
+
+    def status(self) -> dict:
+        with self._locked():
+            return self._project(self._read())
+
+    @staticmethod
+    def _project(row: dict) -> dict:
+        """The only shape that leaves the plugin: no key, counter, hash, request or code."""
+        binding = row["binding"]
+        if binding is None:
+            return {"paired": False, "binding": None}
+        return {"paired": True, "binding": {
+            "binding_id": binding["binding_id"], "device_id": binding["device_id"], "bot": binding["bot"],
+            "created_at": binding["created_at"], "confirmed_at": binding["confirmed_at"]}}
+
+
+class BindingGate:
+    """Adapts one admitted binding to the existing voice ``ConnectionScope`` contract."""
+
+    def __init__(self, store: Store, admitted: dict):
+        self.store = store
+        self.binding_id = admitted["binding_id"]
+        self.generation = admitted["generation"]
+        self.bot = admitted["bot"]
+
+    def read(self) -> dict:
+        return {"bot": self.bot, "generation": self.generation}
+
+    def active(self, generation: int) -> bool:
+        return generation == self.generation and self.store.active(self.binding_id, generation)
+
+    def accepts(self, device_id: str, authorization: str, *, generation: int | None = None) -> bool:
+        return device_id == self.binding_id and self.active(self.generation if generation is None else generation)
