@@ -1,4 +1,4 @@
-// Proposed: Settings · General · Appearance gains text size — one card under the theme cards.
+// Proposed: Settings · General · Appearance gains text size — two cards under the theme cards.
 //
 // Two numbers, because the app has two kinds of text and they are read differently:
 //
@@ -45,7 +45,7 @@ export const TEXT_SIZE_DEFAULTS: TextSizeValues = {
   content: CONTENT_FONT_DEFAULT,
 };
 
-type RowProps = {
+type SettingProps = {
   title: string;
   description: string;
   value: number;
@@ -55,84 +55,79 @@ type RowProps = {
 };
 
 /**
- * One size. The field is the same CompactField + `px` the shipped Messaging page already uses for
- * this exact number, so moving the setting changes where it lives, not what it looks like.
+ * One size, as one preference card — the shape every other setting on this page already has
+ * (Language is this exact card: title, description, control on the right). Drawing the two sizes as
+ * two cards rather than two rows inside one card is what keeps this proposal free of invented
+ * layout: `SettingsPanel` owns the title size, the description size, and the gap between them, so
+ * the design proposes a setting rather than a new way to draw settings.
+ *
+ * The control is the CompactField + `px` the shipped Messaging page already uses for 内容字号, so
+ * moving that setting changes where it lives, not what it looks like.
  *
  * `恢复默认` stays mounted and disables itself at the default rather than appearing on first edit:
  * a button that materialises under the pointer moves the field you are still typing in. Disabled it
  * also answers "what was the default?" without being pressed — it is the only place that says so.
  */
-const TextSizeRow: React.FC<RowProps> = ({ title, description, value, min, max, atDefault }) => {
+const TextSizeSetting: React.FC<SettingProps> = ({ title, description, value, min, max, atDefault }) => {
   const d = useDraft();
-  return (
-    <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-[18px]">
-      <div className="flex min-w-0 flex-col gap-1">
-        <div className="text-[13px] font-medium text-foreground">{title}</div>
-        <p className="max-w-md text-[11px] leading-relaxed text-muted">{description}</p>
-      </div>
-      <div className="flex shrink-0 items-center gap-2">
-        <CompactField
-          type="number"
-          aria-label={title}
-          min={min}
-          max={max}
-          step={1}
-          inputMode="numeric"
-          readOnly
-          value={value}
-          className="w-16 text-center font-mono"
-        />
-        <span className="font-mono text-[11px] text-muted">px</span>
-        <Button variant="ghost" size="xs" className="h-9" disabled={atDefault}>
-          {d('恢复默认', 'Reset')}
-        </Button>
-      </div>
-    </div>
-  );
-};
-
-/**
- * The card, under the theme cards in Appearance. One card rather than two: the two numbers are read
- * as a pair ("how big is the text here"), and the page's quiet `preference` card already carries a
- * header plus its control — Language is drawn exactly this way.
- */
-export const TextSizeCard: React.FC<{ values?: TextSizeValues }> = ({ values = TEXT_SIZE_DEFAULTS }) => {
-  const d = useDraft();
-  useTranslation();
   return (
     <SettingsPanel
       variant="preference"
-      title={d('字号', 'Text size')}
-      description={d(
-        '界面和对话内容分别调整，改动立即生效，只保存在这台设备。',
-        'Set the interface and the conversation separately. Changes apply at once and are kept on this device.',
+      title={title}
+      description={description}
+      actions={(
+        <div className="flex items-center gap-2">
+          <CompactField
+            type="number"
+            aria-label={title}
+            min={min}
+            max={max}
+            step={1}
+            inputMode="numeric"
+            readOnly
+            value={value}
+            className="w-20 text-center font-mono"
+          />
+          {/* The px suffix exactly as SettingsMessagingPage draws it beside this same field. */}
+          <span className="font-mono text-[11px] text-muted">px</span>
+          <Button variant="ghost" size="xs" className="h-9" disabled={atDefault}>
+            {d('恢复默认', 'Reset')}
+          </Button>
+        </div>
       )}
-    >
-      <div className="flex flex-col gap-5">
-        <TextSizeRow
-          title={d('界面字号', 'Interface text size')}
-          description={d(
-            '侧栏、设置、按钮、菜单和输入框，文字和控件一起缩放。',
-            'The sidebar, settings, buttons, menus, and fields: text and controls scale together.',
-          )}
-          value={values.ui}
-          min={UI_FONT_MIN}
-          max={UI_FONT_MAX}
-          atDefault={values.ui === UI_FONT_DEFAULT}
-        />
-        <TextSizeRow
-          title={d('内容字号', 'Message text size')}
-          description={d(
-            '对话里 Agent 的回复和你自己的消息，代码块和行内代码同比例缩放。',
-            "The agent's replies and your own messages. Code scales with them.",
-          )}
-          value={values.content}
-          min={CONTENT_FONT_MIN}
-          max={CONTENT_FONT_MAX}
-          atDefault={values.content === CONTENT_FONT_DEFAULT}
-        />
-      </div>
-    </SettingsPanel>
+    />
+  );
+};
+
+/** The two cards, in order, under the theme cards in Appearance. */
+export const TextSizeCards: React.FC<{ values?: TextSizeValues }> = ({ values = TEXT_SIZE_DEFAULTS }) => {
+  const d = useDraft();
+  useTranslation();
+  return (
+    <>
+      <TextSizeSetting
+        title={d('界面字号', 'Interface text size')}
+        description={d(
+          '侧栏、设置、按钮、菜单和输入框，文字和控件一起缩放。',
+          'The sidebar, settings, buttons, menus, and fields: text and controls scale together.',
+        )}
+        value={values.ui}
+        min={UI_FONT_MIN}
+        max={UI_FONT_MAX}
+        atDefault={values.ui === UI_FONT_DEFAULT}
+      />
+      <TextSizeSetting
+        title={d('内容字号', 'Message text size')}
+        description={d(
+          '对话里 Agent 的回复和你自己的消息，代码块和行内代码同比例缩放。',
+          "The agent's replies and your own messages. Code scales with them.",
+        )}
+        value={values.content}
+        min={CONTENT_FONT_MIN}
+        max={CONTENT_FONT_MAX}
+        atDefault={values.content === CONTENT_FONT_DEFAULT}
+      />
+    </>
   );
 };
 

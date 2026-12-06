@@ -1,18 +1,18 @@
-// Settings · General with the proposed Text size card, in place: the shipped page renders for real
-// and the card sits directly under Appearance, where it ships.
+// Settings · General with the two proposed text size cards, in place: the shipped page renders for
+// real and the cards sit directly under Appearance, where they ship.
 //
 // Panels this design does not touch are hidden rather than redrawn, and how many are hidden follows
 // what a frame has to show. Nothing here replaces a shipped component — every panel on screen is the
 // shipped one, reading the shipped config.
 //
-//   `page`        Language, Appearance, and the card: where it lands among the preferences above it.
-//   `appearance`  Appearance and the card. At 18px the viewport holds less, so the frames that draw
-//                 the interface range spend their height on the two panels the range is about.
-//   `card`        The card alone, for a 390px phone, where the panels above it are a scroll away and
-//                 the question is how one row folds at that width.
+//   `page`        Language, Appearance, and the cards: where they land among the preferences above.
+//   `appearance`  Appearance and the cards. At 18px the viewport holds less, so the frames that draw
+//                 the interface range spend their height on the panels the range is about.
+//   `card`        The two cards alone, for a 390px phone, where the panels above them are a scroll
+//                 away and the question is how one card folds at that width.
 import { SettingsGeneralPage } from '@/components/settings/SettingsGeneralPage';
 
-import { TextSizeCard, type TextSizeValues } from '../../kit/text-size';
+import { TextSizeCards, type TextSizeValues } from '../../kit/text-size';
 
 export type TextSizeFocus = 'page' | 'appearance' | 'card';
 
@@ -30,9 +30,11 @@ export const GeneralWithTextSize: React.FC<{ values?: TextSizeValues; focus?: Te
   <div data-text-size-frame>
     <style>{hidden(focus)}</style>
     <SettingsGeneralPage />
-    {/* 24px, the gap the page keeps between its own panels. */}
-    <div className="mt-6">
-      <TextSizeCard values={values} />
+    {/* 24px, the gap the page keeps between its own panels, above and between the two cards.
+        `space-y-6` rather than `flex flex-col gap-6` on purpose: the rules above address the page's
+        own panel column by its `gap-6`, and a second one here would hide these cards too. */}
+    <div className="mt-6 space-y-6">
+      <TextSizeCards values={values} />
     </div>
   </div>
 );
