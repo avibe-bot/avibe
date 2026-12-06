@@ -10,7 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import sys
 
 if __name__ == "__main__":
@@ -54,13 +54,87 @@ KNOWN_ROOTS = {
 KNOWN_FILES = {"main.py", "AGENTS.md", "VISION.md", "VISION_ZH.md", "SECURITY.md"}
 # These can change dependency resolution, generated paths, or the runner itself.
 SHARED_INPUTS = (".github/", "scripts/", "npm/", "patches/")
-NATIVE_UI = ("ui/src/lib/native", "ui/src/lib/useNative", "ui/src/mobile/")
+# Shared UI bridge/hook prefixes consumed by Desktop WebView/Workbench paths
+# (excludes iOS-only `ui/src/mobile/` and Vitest `*.test.*` files via
+# `matches_desktop_contract`).
+NATIVE_UI = ("ui/src/lib/native", "ui/src/lib/useNative")
 # The page desktop-shell's composer caret probe loads, and the composer it guards.
 COMPOSER_CARET = (
     "ui/src/components/workbench/Composer.tsx", "ui/src/components/workbench/MentionEditor.tsx",
     "ui/src/components/voice/ComposerHold.tsx", "ui/e2e/voice-shortcut/fixture.",
 )
+# Exact paths outside `desktop/` that directly define `desktop-shell`, its
+# signing/updater scripts, its Rust/smoke fixtures, or directly-read desktop
+# catalogs/contracts. Any single edit to these triggers `desktop-shell` on PRs
+# (both standalone and in mixed diffs).
+DESKTOP_SHELL_DIRECT_PREFIXES = (
+    "desktop/",
+    "ui/src/i18n/desktop/",
+    "tests/e2e/drivers/loopback_guard_site/",
+)
+DESKTOP_SHELL_DIRECT_FILES = frozenset({
+    # Gate workflows and driver harness
+    ".github/workflows/desktop-shell.yml",
+    ".github/workflows/windows-driver.yml",
+    "tests/test_windows_driver_source_harness.py",
+    # Helper, cache, release, updater, and signing scripts bound to desktop-shell / #4973
+    "scripts/desktop_release.py",
+    "scripts/desktop_debug_cache.py",
+    "scripts/ci_desktop_debug_artifact.py",
+    "scripts/desktop_prep_lanes.py",
+    "scripts/certum_signing.py",
+    "scripts/desktop_updater.py",
+    # Product catalogs read directly by desktop/src-tauri (`include_str!`), Vite, and DSMOKE
+    "ui/src/i18n/en.json",
+    "ui/src/i18n/zh.json",
+    # Cross-root UI files read directly by desktop/src-tauri Rust boundary tests
+    "ui/src/pet/petBridge.ts",
+    "ui/src/lib/desktopShell.ts",
+    "ui/src/lib/applicationRoutes.ts",
+    "ui/src/apps/nativeWindowCloseGuard.ts",
+    "ui/index.html",
+    "ui/src/index.css",
+    # Cross-root fixtures read directly by desktop/runtime-host & notarization_preflight tests
+    "ios/Avibe/Resources/InfoPlist.xcstrings",
+    "tests/fixtures/desktop_startup_process.py",
+    "tests/fixtures/desktop_ready_external_controller_bundled_ui.json",
+    "tests/fixtures/desktop_endpoint_replace_runtime.json",
+    "tests/fixtures/desktop_update_control.json",
+    "tests/fixtures/desktop_update_status_available.json",
+})
 DESKTOP_CONTRACTS = ("desktop/", "ui/src/i18n/", *NATIVE_UI, *COMPOSER_CARET)
+
+
+def _is_ui_vitest_file(path: str) -> bool:
+    return ".test." in PurePosixPath(path).name
+
+
+def is_direct_desktop_shell_path(path: str) -> bool:
+    """Match paths that directly trigger `desktop-shell` standalone on PRs."""
+    if not well_formed(path):
+        return True
+    return path in DESKTOP_SHELL_DIRECT_FILES or path.startswith(DESKTOP_SHELL_DIRECT_PREFIXES)
+
+
+def matches_desktop_contract(path: str) -> bool:
+    """Match paths consumed by Desktop builds, native probes, or Rust tests.
+
+    Excludes iOS-only `ui/src/mobile/`, Vitest `*.test.*` files, and
+    `ui/src/i18n/tsconfig.guard.json`; fails closed on malformed paths.
+    """
+    if is_direct_desktop_shell_path(path):
+        return True
+    if path.startswith(COMPOSER_CARET):
+        return True
+    if path.startswith(NATIVE_UI) and not _is_ui_vitest_file(path):
+        return True
+    if (
+        path.startswith("ui/src/i18n/")
+        and not _is_ui_vitest_file(path)
+        and path != "ui/src/i18n/tsconfig.guard.json"
+    ):
+        return True
+    return False
 INSTALL_INPUTS = (
     "vibe/runtime", "vibe/install", "vibe/bootstrap", "vibe/upgrade",
     "vibe/restart_supervisor.py", "vibe/restart_state.py",
@@ -122,8 +196,7 @@ def heavy_routes(scope: Scope) -> dict[str, str]:
     installer = affected(INSTALL_INPUTS)
     return {
         "ui-browser-checks": scope.browser,
-        "desktop-shell": ("run" if "tests/test_windows_driver_source_harness.py" in scope.paths
-                          else affected(DESKTOP_CONTRACTS)),
+        "desktop-shell": ("run" if any(matches_desktop_contract(p) for p in scope.paths) else "skip"),
         "install-upgrade-shards": affected((*INSTALL_INPUTS, "vibe/ui_network_access.py", "tests/test_ui_listener_lifecycle.py")),
         "web-fetch-runtime": scope.platform,
         "web-fetch-macos": affected(MAC_FETCH_INPUTS),

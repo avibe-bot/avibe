@@ -73,7 +73,7 @@ def scope(*paths):
     ((".github/workflows/lint.yml",), HEAVY),
     (("unknown/new.py",), HEAVY),
     (("ui/new-config.ts",), HEAVY),
-    (("ui/src/mobile/bridge.ts",), {"ui-browser-checks", "desktop-shell"}),
+    (("ui/src/mobile/bridge.ts",), {"ui-browser-checks"}),
     (("ui/src/i18n/en.json",), {"ui-browser-checks", "desktop-shell"}),
     # desktop-shell's composer caret probe guards these.
     (("ui/src/components/workbench/Composer.tsx",), {"ui-browser-checks", "desktop-shell"}),
@@ -2233,3 +2233,264 @@ def test_4700_merge_diff_replay_now_dispatches_and_gates_both_windows_service_ch
     for bad_status in ("failure", "cancelled", "skipped"):
         with pytest.raises(ValueError, match="windows-model-hub"):
             verify("sensitive-proof", {**sens_needs, "windows-model-hub": {"result": bad_status}})
+
+
+def _trace_ui_entry_graph(repo_root: Path, entry_rels: tuple[str, ...]) -> set[str]:
+    """Trace transitive local UI imports for drift guards; reject non-node_modules globs."""
+    import re
+    from scripts.ci_desktop_bootstrap_paths import (
+        _CSS_IMPORT_RE,
+        _CSS_URL_RE,
+        _HTML_ATTR_RE,
+        _TRIPLE_SLASH_RE,
+        _TS_PATTERNS,
+        _resolve_local_spec,
+        _strip_comments,
+    )
+
+    root = repo_root.resolve()
+    aliases = {"@/": (root / "ui/src").resolve()}
+    glob_call_re = re.compile(r"""\bimport\.meta\.glob(?:\s*<[^>]*>)?\s*\(([\s\S]*?)\)""")
+    str_lit_re = re.compile(r"""(['"])([^'"]+)\1""")
+
+    visited: set[str] = set()
+    queue = [(root / rel).resolve() for rel in entry_rels]
+    while queue:
+        cur = queue.pop(0)
+        rel = cur.relative_to(root).as_posix()
+        if rel in visited:
+            continue
+        visited.add(rel)
+        text = cur.read_text(encoding="utf-8", errors="replace")
+        suffix = cur.suffix.lower()
+        specs: list[str] = []
+        if suffix in (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"):
+            for match in _TRIPLE_SLASH_RE.finditer(text):
+                specs.append(match.group("spec"))
+            cleaned = _strip_comments(text)
+            for gmatch in glob_call_re.finditer(cleaned):
+                first_arg = gmatch.group(1).split(",", 1)[0]
+                patterns = [m.group(2) for m in str_lit_re.finditer(first_arg)]
+                assert patterns, f"Unparseable import.meta.glob in {rel}"
+                for pat in patterns:
+                    clean_pat = pat.lstrip("!")
+                    assert clean_pat.startswith("/node_modules/"), (
+                        f"Non-node_modules import.meta.glob in {rel}: {pat!r} "
+                        "(review desktop-shell scope before adding dynamic UI globs)"
+                    )
+            for pattern in _TS_PATTERNS:
+                for match in pattern.finditer(cleaned):
+                    specs.append(match.group("spec"))
+        elif suffix == ".css":
+            cleaned = _strip_comments(text)
+            for match in _CSS_IMPORT_RE.finditer(cleaned):
+                specs.append(match.group("spec"))
+            for match in _CSS_URL_RE.finditer(cleaned):
+                spec = match.group("spec")
+                if not spec.startswith(("data:", "http:", "https:", "#")):
+                    specs.append(spec)
+        elif suffix == ".html":
+            cleaned = re.sub(r"<!--[\s\S]*?-->", "", text)
+            for match in _HTML_ATTR_RE.finditer(cleaned):
+                spec = match.group("spec")
+                if not spec.startswith(("http:", "https:", "mailto:", "data:", "#")):
+                    specs.append(spec)
+        for spec in dict.fromkeys(specs):
+            dst, _ = _resolve_local_spec(root, cur, spec, aliases)
+            if dst is not None:
+                try:
+                    drel = dst.relative_to(root).as_posix()
+                except ValueError:
+                    continue
+                if drel not in visited:
+                    queue.append(dst)
+    return visited
+
+
+def test_mobile_ui_remains_unreachable_from_desktop_bootstrap_workbench_and_probes():
+    """Drift guard: ui/src/mobile/ may stay off desktop-shell only while zero
+    desktop bootstrap, Workbench (ui/dist), composer probe, or desktop/ files
+    import or read it."""
+    from scripts.ci_desktop_bootstrap_paths import trace_desktop_bootstrap_build_graph
+
+    graphs = {
+        "desktop_bootstrap": trace_desktop_bootstrap_build_graph(ROOT),
+        "workbench": _trace_ui_entry_graph(ROOT, ("ui/index.html", "ui/src/main.tsx")),
+        "composer_caret_probe": _trace_ui_entry_graph(
+            ROOT, ("ui/e2e/voice-shortcut/fixture.html", "ui/e2e/voice-shortcut/fixture.tsx")
+        ),
+    }
+    for name, files in graphs.items():
+        mobile_hits = sorted(p for p in files if p.startswith("ui/src/mobile/"))
+        assert not mobile_hits, f"{name} now imports mobile-only files: {mobile_hits}"
+
+    # Verify desktop/ source/script/config files do not reference ui/src/mobile/ in executable lines.
+    for path in (ROOT / "desktop").rglob("*"):
+        if (
+            not path.is_file()
+            or path.suffix in {".md", ".png", ".icns", ".ico", ".patch", ".lock"}
+            or "node_modules" in path.parts
+            or "target" in path.parts
+        ):
+            continue
+        rel = path.relative_to(ROOT).as_posix()
+        for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            stripped = line.lstrip()
+            if stripped.startswith(("//", "#", "*", "/*")):
+                continue
+            assert "ui/src/mobile" not in line, f"{rel}:{lineno} references ui/src/mobile"
+
+
+def test_desktop_shell_pr_admission_narrowing_direct_inputs_and_edge_cases(tmp_path: Path):
+    from scripts.ci_desktop_bootstrap_paths import desktop_bootstrap_route
+    from scripts.ci_fast_pr import EXTRA, LINUX, PROOFS, selected
+    from scripts.ci_scope import (
+        DESKTOP_SHELL_DIRECT_FILES,
+        is_direct_desktop_shell_path,
+        matches_desktop_contract,
+    )
+    from tests.test_ci_docs_only import commit, make_repo, synthetic_pr, write
+
+    # Every declared direct desktop-shell file exists in the repository.
+    for rel in sorted(DESKTOP_SHELL_DIRECT_FILES):
+        assert (ROOT / rel).is_file(), f"stale DESKTOP_SHELL_DIRECT_FILES entry: {rel}"
+
+    # 1. Ruling 2: en.json, zh.json, and desktop-specific catalogs directly
+    # trigger desktop-shell BOTH standalone AND in mixed diffs (closing the
+    # prior single-file gap), while Linux desktop_bootstrap deduplicates to skip.
+    for i18n_path in (
+        "ui/src/i18n/en.json",
+        "ui/src/i18n/zh.json",
+        "ui/src/i18n/desktop/en.json",
+        "ui/src/i18n/desktop/zh.json",
+        "ui/src/i18n/desktop/index.ts",
+    ):
+        sc = scope(i18n_path)
+        assert selected(sc) == ({"desktop"}, LINUX | {"desktop-shell"}), i18n_path
+        assert desktop_bootstrap_route("PR", sc, desktop_shell_dispatched="run") == "skip"
+        mixed_groups, mixed_jobs = selected(scope(i18n_path, "vibe/binding_admission.py"))
+        assert {"desktop", "identity"} <= mixed_groups, i18n_path
+        assert (LINUX | IDENTITY_PRODUCERS | {"desktop-shell"}) <= mixed_jobs, i18n_path
+
+    # 2. Direct desktop-shell scripts, signing/updater boundaries (#4973),
+    # #4310 updater-ui, and direct Rust cross-root reads/fixtures trigger
+    # desktop-shell standalone.
+    for direct_path in (
+        "scripts/desktop_release.py",
+        "scripts/desktop_debug_cache.py",
+        "scripts/ci_desktop_debug_artifact.py",
+        "scripts/desktop_prep_lanes.py",
+        "scripts/certum_signing.py",
+        "scripts/desktop_updater.py",
+        "desktop/updater/public-key.txt",
+        "ui/src/components/update/versions.ts",
+        "ui/src/components/VersionBadge.tsx",
+        "ui/src/pet/petBridge.ts",
+        "ui/src/lib/desktopShell.ts",
+        "ui/src/lib/applicationRoutes.ts",
+        "ui/src/apps/nativeWindowCloseGuard.ts",
+        "ui/index.html",
+        "ui/src/index.css",
+        "ios/Avibe/Resources/InfoPlist.xcstrings",
+        "tests/fixtures/desktop_startup_process.py",
+        "tests/fixtures/desktop_ready_external_controller_bundled_ui.json",
+        "tests/fixtures/desktop_endpoint_replace_runtime.json",
+        "tests/fixtures/desktop_update_control.json",
+        "tests/fixtures/desktop_update_status_available.json",
+        "tests/e2e/drivers/loopback_guard_site/sitecustomize.py",
+    ):
+        groups, jobs = selected(scope(direct_path))
+        assert "desktop" in groups and "desktop-shell" in jobs, direct_path
+
+    # 3. Ruling 1 & narrowed run->skip classes: mobile-only files, Vault/engine
+    # signing paths, Linux-only updater/signing pytest files, desktop_gate text
+    # fixtures, and Vitest test files do NOT trigger desktop-shell (standalone
+    # OR mixed with unrelated sensitive boundaries), while preserving all
+    # applicable non-desktop proofs (identity, vault, windows-control-ipc,
+    # ui-browser-checks, manifest-consistency).
+    for paths, expected_groups, expected_extra in (
+        # Mobile-only UI (standalone + mixed with admission or ios workflow)
+        (("ui/src/mobile/bridge.ts",), set(), set()),
+        (("ui/src/mobile/MobileOnboarding.tsx", "vibe/binding_admission.py"), {"identity"}, IDENTITY_PRODUCERS),
+        (("ui/src/mobile/MobileOnboarding.tsx", ".github/workflows/ios-gate.yml"), {"identity", "shared"}, IDENTITY_PRODUCERS | {"manifest-consistency"}),
+        (("ui/src/mobile/InstanceList.tsx", ".github/workflows/ios-gate.yml"), {"shared"}, {"manifest-consistency"}),
+        # Vault crypto signing (no longer hijacked by 'signing' substring)
+        (("storage/vault_signing_input.py",), {"identity", "vault"}, {"ui-browser-checks", "windows-control-ipc"}),
+        (("storage/vault_policy.py", "tests/fixtures/vault_signing/bip340.csv", "tests/test_vault_signing_policy.py", "ui/src/lib/vaultSigningPolicy.ts"), {"identity", "vault"}, {"ui-browser-checks", "windows-control-ipc"}),
+        # Model Hub engine signing (exact 9226b3ed1c class)
+        (("scripts/model_hub_engine_signing_key.py", "tests/test_model_hub_engine_signing_key.py", "scripts/ci_targeted_paths.py"), {"identity", "shared"}, IDENTITY_PRODUCERS | {"manifest-consistency"}),
+        # Linux-only desktop updater/signing pytest files (exact e9419be08a class)
+        ((".github/workflows/desktop-package.yml", "tests/test_desktop_release.py", "tests/test_desktop_updater.py"), {"shared"}, {"manifest-consistency"}),
+        # desktop_gate text fixtures (exact 5fe190760a class)
+        (("scripts/desktop_gate/tests/fixtures/codesign_dvv_adhoc.txt", "scripts/desktop_gate/tests/fixtures/record_malformed.json"), {"shared"}, {"manifest-consistency"}),
+        # Vitest test files & i18n tsconfig guard mixed with unrelated sensitive file
+        (("ui/src/i18n/keyCoverage.test.ts", "ui/src/lib/native.test.ts", "ui/src/lib/useNativeOuterScrollLock.test.tsx", "vibe/binding_admission.py"), {"identity"}, IDENTITY_PRODUCERS),
+        (("ui/src/i18n/tsconfig.guard.json", "vibe/binding_admission.py"), {"identity", "shared"}, IDENTITY_PRODUCERS | {"manifest-consistency"}),
+    ):
+        groups, jobs = selected(scope(*paths))
+        assert (groups, jobs) == (expected_groups, LINUX | expected_extra), paths
+        assert "desktop-shell" not in jobs, paths
+
+    # 4. Explicit full-sensitive markers, malformed paths, and MASTER_FULL fail closed.
+    assert selected(scope(".github/request-sensitive-checks.md")) == (set(PROOFS), set(LINUX | EXTRA))
+    assert selected(scope(".github/sensitive-requests/pr-999.md")) == (set(PROOFS), set(LINUX | EXTRA))
+    assert is_direct_desktop_shell_path("../escape") is True
+    assert matches_desktop_contract("ui\\src\\mobile\\bridge.ts") is True
+    assert make_plan("MASTER_FULL")["jobs"]["desktop-shell"] == "run"
+    assert make_plan("MG_THIN")["jobs"]["desktop-shell"] == "skip"
+
+    # 5. End-to-end scripts/ci_scope.py (FAST_PR_ENABLED=true) on real Git PR
+    # diffs: single-file en.json/zh.json, two-tree rename/delete of en.json
+    # (must run desktop-shell), and two-tree rename of mobile bridge.ts (must skip).
+    def run_scope_cli(repo: Path, event: dict, sha: str, tag: str) -> dict[str, str]:
+        payload = tmp_path / f"{tag}-event.json"
+        output = tmp_path / f"{tag}-scope.out"
+        payload.write_text(json.dumps(event))
+        env = {
+            **os.environ,
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_REF": "refs/pull/4999/merge",
+            "GITHUB_EVENT_PATH": str(payload),
+            "GITHUB_SHA": sha,
+            "GITHUB_OUTPUT": str(output),
+            "FAST_PR_ENABLED": "true",
+        }
+        subprocess.run([sys.executable, str(ROOT / "scripts/ci_scope.py")], cwd=repo, env=env, check=True)
+        return dict(line.split("=", 1) for line in output.read_text().splitlines())
+
+    for tag, rel_path in (("en-only", "ui/src/i18n/en.json"), ("zh-only", "ui/src/i18n/zh.json")):
+        repo = make_repo(tmp_path / f"repo-{tag}")
+        write(repo, rel_path, '{"a": 1}\n')
+        commit(repo)
+        event, sha = synthetic_pr(repo, lambda r, p=rel_path: write(r, p, '{"a": 2}\n'))
+        outputs = run_scope_cli(repo, event, sha, tag)
+        dispatch = json.loads(outputs["dispatch_jobs"])
+        assert dispatch["desktop-shell"] == "run", tag
+        assert outputs["desktop_bootstrap"] == "skip", tag
+
+    # Two-tree rename/delete: deleting ui/src/i18n/en.json while adding docs/moved.md
+    # still triggers desktop-shell (--no-renames sees the deleted old path).
+    repo_ren = make_repo(tmp_path / "repo-rename-i18n")
+    write(repo_ren, "ui/src/i18n/en.json", '{"a": 1}\n')
+    commit(repo_ren)
+
+    def rename_i18n(r: Path) -> None:
+        subprocess.run(["git", "-C", str(r), "rm", "-q", "ui/src/i18n/en.json"], check=True)
+        write(r, "docs/moved.md", "# moved\n")
+
+    ev_ren, sha_ren = synthetic_pr(repo_ren, rename_i18n)
+    out_ren = run_scope_cli(repo_ren, ev_ren, sha_ren, "rename-i18n")
+    assert json.loads(out_ren["dispatch_jobs"])["desktop-shell"] == "run"
+
+    # Two-tree rename/delete of mobile-only bridge.ts stays off desktop-shell.
+    repo_mob = make_repo(tmp_path / "repo-rename-mobile")
+    write(repo_mob, "ui/src/mobile/bridge.ts", "export const x = 1;\n")
+    commit(repo_mob)
+
+    def rename_mobile(r: Path) -> None:
+        subprocess.run(["git", "-C", str(r), "rm", "-q", "ui/src/mobile/bridge.ts"], check=True)
+        write(r, "ui/src/mobile/bridge_v2.ts", "export const x = 1;\n")
+
+    ev_mob, sha_mob = synthetic_pr(repo_mob, rename_mobile)
+    out_mob = run_scope_cli(repo_mob, ev_mob, sha_mob, "rename-mobile")
+    assert json.loads(out_mob["dispatch_jobs"])["desktop-shell"] == "skip"
