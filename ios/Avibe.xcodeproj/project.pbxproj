@@ -156,6 +156,7 @@
 		91000000000000000000000E /* FixtureNativeBridgeSupport.swift in Fixture Sources */ = {isa = PBXBuildFile; fileRef = 920000000000000000000006 /* FixtureNativeBridgeSupport.swift */; };
 		3D0000000000000000000003 /* DirectPathPreference.swift in Fixture Sources */ = {isa = PBXBuildFile; fileRef = 3D0000000000000000000002 /* DirectPathPreference.swift */; };
 		3D0000000000000000000006 /* DirectPathSeams.swift in Fixture Sources */ = {isa = PBXBuildFile; fileRef = 3D0000000000000000000005 /* DirectPathSeams.swift */; };
+		91000000000000000000016C /* AwaitingUserDiagnostics.swift in Fixture Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000016C /* AwaitingUserDiagnostics.swift */; };
 		A11300000000000000000001 /* ShowHomeScreenUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11300000000000000000002 /* ShowHomeScreenUITests.swift */; };
 		91000000000000000000000C /* RealBundleCaptureUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 930000000000000000000003 /* RealBundleCaptureUITests.swift */; };
 		910000000000000000000009 /* InstanceSheetGestureUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 930000000000000000000001 /* InstanceSheetGestureUITests.swift */; };
@@ -1433,6 +1434,7 @@
 				91000000000000000000000E /* FixtureNativeBridgeSupport.swift in Fixture Sources */,
 				3D0000000000000000000003 /* DirectPathPreference.swift in Fixture Sources */,
 				3D0000000000000000000006 /* DirectPathSeams.swift in Fixture Sources */,
+				91000000000000000000016C /* AwaitingUserDiagnostics.swift in Fixture Sources */,
 				910000000000000000000002 /* FixtureKeyboardViewport.swift in Sources */,
 				910000000000000000000155 /* FixtureHoldPage.swift in Sources */,
 				910000000000000000000003 /* MobileAccount.swift in Fixture Sources */,
