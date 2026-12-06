@@ -1,0 +1,121 @@
+# Code owners for release, signing, publishing, mirroring, and install paths (and their trust inputs).
+# The master ruleset requires a code-owner review for changes matching these patterns.
+# Product code (incl. desktop/src-tauri/src/*.rs, desktop/runtime-host/src/*.rs), dependency manifests (pyproject.toml, uv.lock, vibe/dependency_constraints.txt), and docs are deliberately not owned.
+
+# GitHub workflows, actions, and CODEOWNERS itself
+/.github/ @cyhhao
+
+# Installers
+/install.sh @cyhhao
+/install.ps1 @cyhhao
+
+# Release, signing, publishing, mirroring, and engine scripts
+# absent today; executed on import of scripts.* if created
+/scripts/__init__.py @cyhhao
+/scripts/build_model_hub_engine.py @cyhhao
+/scripts/cargo_notices.py @cyhhao
+/scripts/certum_signing.py @cyhhao
+/scripts/ci_avault_verifier.py @cyhhao
+/scripts/ci_release_backstop.py @cyhhao
+/scripts/desktop_release.py @cyhhao
+# pre-created: file lands with PR #4973
+/scripts/desktop_sums_verify.py @cyhhao
+/scripts/desktop_updater.py @cyhhao
+/scripts/direct_transport_notices.py @cyhhao
+/scripts/direct_transport_release.py @cyhhao
+/scripts/generate_show_runtime_manifest.py @cyhhao
+/scripts/git_runtime_release_guard.py @cyhhao
+/scripts/github_release.py @cyhhao
+/scripts/ios_candidate_proof.py @cyhhao
+/scripts/model_hub_engine_channel.py @cyhhao
+/scripts/model_hub_engine_manifest_publish.py @cyhhao
+/scripts/model_hub_engine_qualification.py @cyhhao
+/scripts/model_hub_engine_rehearsal.py @cyhhao
+/scripts/model_hub_engine_release_guard.py @cyhhao
+/scripts/model_hub_engine_signing_key.py @cyhhao
+/scripts/model_hub_failure_signature.py @cyhhao
+/scripts/model_hub_hosted_wire_gate.py @cyhhao
+/scripts/model_hub_minimum_diagnostic.json @cyhhao
+/scripts/prepare_legacy_pypi_shim.py @cyhhao
+/scripts/prepare_local_show_runtime_manifest.py @cyhhao
+/scripts/release_asset_download.py @cyhhao
+/scripts/release_dependency_constraints.py @cyhhao
+/scripts/release_dist_manifest.py @cyhhao
+/scripts/release_mirror.py @cyhhao
+/scripts/release_package_version.py @cyhhao
+/scripts/release_workflow_artifacts.py @cyhhao
+/scripts/show_runtime_canonical.py @cyhhao
+/scripts/show_runtime_manifest_asset.py @cyhhao
+/scripts/sync_install_dependencies.py @cyhhao
+/scripts/testflight_source_gate.py @cyhhao
+/scripts/verify-certum.ps1 @cyhhao
+/scripts/verify_release_distributions.py @cyhhao
+/scripts/windows_bundle_receipt.py @cyhhao
+/direct-transport/scripts/package_artifact.py @cyhhao
+
+# Imported product modules used by release/signing/publishing jobs
+# empty today, executed on import
+/core/__init__.py @cyhhao
+/core/model_hub_engine_channel.py @cyhhao
+/core/model_hub_engine_manifest.py @cyhhao
+/core/web_fetch_worker/ @cyhhao
+/config/__init__.py @cyhhao
+/config/paths.py @cyhhao
+/config/atomic_io.py @cyhhao
+/storage/__init__.py @cyhhao
+/storage/lock.py @cyhhao
+/vibe/__init__.py @cyhhao
+
+# Runtime manifests, pins, and engine patches
+/vibe/model_hub_runtime/engine_channel_roots.json @cyhhao
+/vibe/model_hub_runtime/cliproxyapi_manifest.json @cyhhao
+/vibe/git_runtime_manifest.json @cyhhao
+/vibe/ripgrep_runtime_manifest.json @cyhhao
+/vibe/cloudflared_runtime_manifest.json @cyhhao
+# pre-created: generated trust input referenced by publish.yml, release_ai.yml, and build-runtime-bundle.py
+/vibe/show_runtime_manifest.json @cyhhao
+/vibe/release_dependencies.py @cyhhao
+# pre-created: engine channel switch, lands with the engine channel PR (referenced by model-hub-engine-manifest.yml)
+/patches/model-hub-engine-channel.json @cyhhao
+/patches/model-hub-engine-candidates/ @cyhhao
+/patches/model-hub-cpa-*/ @cyhhao
+
+# Packaging
+/packaging/iroh-apple/ @cyhhao
+/packaging/vibe-remote-shim/ @cyhhao
+/hatch_build.py @cyhhao
+
+# Desktop packaging, signing, entitlements, and scripts (also covers desktop/scripts/acceptance-pushers.json & acceptance_build_run.py from PR #4976)
+/desktop/scripts/ @cyhhao
+/desktop/entitlements/ @cyhhao
+/desktop/src-tauri/Entitlements.plist @cyhhao
+/desktop/src-tauri/Info.plist @cyhhao
+/desktop/src-tauri/capabilities/ @cyhhao
+/desktop/src-tauri/tauri.conf.json @cyhhao
+/desktop/src-tauri/windows/ @cyhhao
+# pre-created: generated trust input referenced by desktop-package.yml, desktop-release.yml, and desktop-signpath-test.yml
+/desktop/tauri.release.conf.json @cyhhao
+# pre-created: generated trust input referenced by desktop-package.yml and desktop-release.yml
+/desktop/bundle-receipt.json @cyhhao
+/desktop/runtime-sources.json @cyhhao
+/desktop/cua-driver/ @cyhhao
+# pre-created: file lands with PR #4973 (desktop/updater/public-key.txt)
+/desktop/updater/ @cyhhao
+
+# iOS packaging, signing, entitlements, and scripts
+/ios/scripts/ @cyhhao
+/ios/Avibe.xcodeproj/project.pbxproj @cyhhao
+/ios/Avibe.xcodeproj/xcshareddata/xcschemes/ @cyhhao
+/ios/**/*.entitlements @cyhhao
+/ios/Avibe/Resources/Info.plist @cyhhao
+/ios/NotificationService/Info.plist @cyhhao
+/ios/AvibeLiveActivity/Info.plist @cyhhao
+
+# npm publish package
+/npm/ @cyhhao
+
+# Unowned overrides (last match wins) for test/doc files inside owned directories
+/desktop/scripts/*.test.ts
+/ios/scripts/mask_recording.swift
+/ios/scripts/ocr_check.swift
+/npm/avibe/README.md
