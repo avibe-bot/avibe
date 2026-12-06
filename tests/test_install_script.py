@@ -26,6 +26,14 @@ def test_public_installer_urls_are_short_and_user_facing():
     assert "https://raw.githubusercontent.com/avibe-bot/avibe/master/install.ps1" not in powershell
 
 
+def test_uv_bootstrap_curl_requires_https_and_tls12():
+    commands = INSTALL_SCRIPT.read_text().replace("\\\n", " ").splitlines()
+    invocation, = (shlex.split(line) for line in commands if "https://astral.sh/uv/install.sh | sh" in line)
+    assert invocation[0] == "curl"
+    assert invocation[invocation.index("--proto") + 1] == "=https"
+    assert "--tlsv1.2" in invocation
+
+
 def _write_executable(path: Path, content: str) -> None:
     path.write_text(textwrap.dedent(content), encoding="utf-8")
     path.chmod(path.stat().st_mode | stat.S_IEXEC)

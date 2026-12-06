@@ -624,13 +624,20 @@ uv_tool_install() {
     return 1
 }
 
-prepare_release_candidate() {
+prepare_release_candidate() (
     local spec="$1"
-    local destination="$2"
+    # Anchor explicit local wheels before leaving the caller's directory.
+    if [[ "$spec" == *.whl && "$spec" != *://* && "$spec" != /* && -f "$spec" ]]; then
+        spec="$PWD/$spec"
+    fi
+    CDPATH= cd -- "$2" || return 1
+    # Stop uv's project config search here even if TMPDIR is under the caller.
+    # Unlike --no-config, this preserves user-level Python download settings.
+    : > uv.toml || return 1
     # The embedded stdlib-only helper is generated from vibe/release_dependencies.py.
     # uv supplies Python on machines that have no system interpreter yet.
     env ${UV_INSTALL_PYTHON_MIRROR:+"UV_PYTHON_INSTALL_MIRROR=$UV_INSTALL_PYTHON_MIRROR"} \
-        uv run --no-project --python '>=3.10' python - "$spec" "$destination" <<'AVIBE_RELEASE_DEPENDENCIES'
+        uv run --no-project --isolated --python '>=3.10' python -I - "$spec" "$PWD" <<'AVIBE_RELEASE_DEPENDENCIES'
 # BEGIN GENERATED RELEASE DEPENDENCIES
 """Resolve the *target* wheel and its release constraints before installation.
 
@@ -842,7 +849,7 @@ if __name__ == "__main__":
     main()
 # END GENERATED RELEASE DEPENDENCIES
 AVIBE_RELEASE_DEPENDENCIES
-}
+)
 
 install_package_candidate() {
     local package_spec="$1"
@@ -907,7 +914,7 @@ install_uv() {
             if curl --help all 2>/dev/null | grep -q -- '--retry-all-errors'; then
                 curl_retry_all_errors="--retry-all-errors"
             fi
-            curl -LsSf --retry 2 $curl_retry_all_errors --retry-delay 1 --connect-timeout 10 --max-time 120 \
+            curl -LsSf --proto '=https' --tlsv1.2 --retry 2 $curl_retry_all_errors --retry-delay 1 --connect-timeout 10 --max-time 120 \
                 https://astral.sh/uv/install.sh | sh
             # Add to PATH for current session
             export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"

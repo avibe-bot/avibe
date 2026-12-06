@@ -68,7 +68,7 @@ function Get-UvPythonInstallMirror {
 }
 function Invoke-NativeCommand {
     param([string]$FilePath, [string[]]$Arguments)
-    $record = @{ file = $FilePath; arguments = @($Arguments); mirror = $env:UV_PYTHON_INSTALL_MIRROR }
+    $record = @{ file = $FilePath; arguments = @($Arguments); mirror = $env:UV_PYTHON_INSTALL_MIRROR; cwd = $PWD.Path }
     if ($FilePath -eq "uv" -and $Arguments[0] -eq "tool") {
         $constraintAt = [array]::IndexOf($Arguments, "--constraints")
         if ($constraintAt -ge 0) {
@@ -113,7 +113,7 @@ Install-Vibe
     })
     if case not in {"download", "python-cdn-retry"}:
         environment["AVIBE_INSTALL_PACKAGE_SPEC"] = (
-            "git+https://github.com/example/explicit-development.git" if case == "custom-source" else str(wheel)
+            "git+https://github.com/example/explicit-development.git" if case == "custom-source" else wheel.name
         )
     result = subprocess.run(
         [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
@@ -135,6 +135,8 @@ Install-Vibe
     for item in preparation:
         assert item["arguments"][1] == "--no-project"
         assert "--no-config" not in item["arguments"]
+        assert item["arguments"][item["arguments"].index("python") + 1] == "-I"
+        assert Path(item["cwd"]) == Path(item["arguments"][-1])
         # All helper/snapshot output is temporary and removed even on failure.
         assert not Path(item["arguments"][-1]).exists()
     if case in {"download", "python-cdn-retry"}:
@@ -142,6 +144,7 @@ Install-Vibe
         assert all(item["arguments"][-2] == "avibe-os" for item in preparation)
     else:
         assert len(installs) == 1
+        assert Path(installs[0]["cwd"]).resolve() == tmp_path.resolve()
         if case == "custom-source":
             assert "--constraints" not in installs[0]["arguments"]
             assert "git+https://github.com/example/explicit-development.git" in installs[0]["arguments"]
