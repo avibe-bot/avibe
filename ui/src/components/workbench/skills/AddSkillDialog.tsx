@@ -7,6 +7,7 @@ import { useApi } from '../../../context/ApiContext';
 import type { SkillDiscovered, SkillScope } from '../../../context/ApiContext';
 import { useToast } from '../../../context/ToastContext';
 import { Button } from '../../ui/button';
+import { Input } from '../../ui/input';
 import { SegmentedRadio } from '../../ui/segmented';
 import { Checkbox } from '../../ui/checkbox';
 import { FileDropzone } from './FileDropzone';
@@ -284,12 +285,13 @@ export function AddSkillDialogView({
               <span className="font-mono text-[10px] font-bold uppercase tracking-[0.1em] text-muted">{t('skills.addDialog.urlLabel')}</span>
               <div className="flex min-w-0 items-center gap-2 rounded-lg border border-edge bg-surface px-2.5 py-2 shadow-elevation-0">
                 <GithubIcon className="size-3.5 shrink-0 text-muted" />
-                <input
+                <Input
+                  variant="bare"
                   value={url}
                   onChange={(e) => onUrlChange(e.target.value)}
                   onKeyDown={(e) => e.key === 'Enter' && onFetch()}
                   placeholder={t('skills.addDialog.urlPlaceholder')}
-                  className="min-w-0 flex-1 bg-transparent font-mono text-[12px] text-foreground outline-none placeholder:text-muted"
+                  className="min-w-0 flex-1 font-mono text-[12px]"
                 />
                 <button
                   type="button"

@@ -3,6 +3,7 @@ import type { KeyboardEvent, ClipboardEvent } from 'react';
 import { X } from 'lucide-react';
 
 import { cn } from '@/lib/utils';
+import { Input } from './input';
 
 export type TagInputProps = {
   values: string[];
@@ -213,7 +214,8 @@ export const TagInput: React.FC<TagInputProps> = ({
             </button>
           </span>
         )))}
-        <input
+        <Input
+          variant="bare"
           value={draft}
           onChange={(event) => setDraftSafe(event.target.value)}
           onKeyDown={onKeyDown}
@@ -247,7 +249,7 @@ export const TagInput: React.FC<TagInputProps> = ({
           autoComplete="off"
           spellCheck={false}
           className={cn(
-            'min-w-[8ch] flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground',
+            'min-w-[8ch] flex-1 text-sm placeholder:text-muted-foreground',
             inputClassName,
           )}
         />

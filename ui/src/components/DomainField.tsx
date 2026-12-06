@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 
 import { cn } from '@/lib/utils';
+import { Input } from './ui/input';
 import { domainNameProblem } from './domainName';
 
 /** What avibe.bot last said about the name in the field. */
@@ -51,9 +52,9 @@ export function DomainField({ name, check, readOnly = false, disabled = false, o
       check === 'taken' ? 'border-destructive' : 'border-edge')}>
       {readOnly
         ? <span className="min-w-0 break-all font-semibold">{name}</span>
-        : <input aria-label={label} aria-invalid={check === 'taken' || check === 'invalid' || undefined} value={name} disabled={disabled}
+        : <Input variant="bare" aria-label={label} aria-invalid={check === 'taken' || check === 'invalid' || undefined} value={name} disabled={disabled}
           size={Math.max(name.length, 1)} spellCheck={false} autoCapitalize="none" autoComplete="off"
-          className="min-w-0 max-w-full shrink bg-transparent font-semibold text-foreground outline-none disabled:opacity-60"
+          className="min-w-0 max-w-full shrink font-semibold disabled:opacity-60"
           onChange={(event) => onChange?.(event.target.value)} />}
       <span className="shrink-0 text-muted">{t('devices.claim.suffix')}</span>
     </label>
