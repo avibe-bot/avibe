@@ -72,25 +72,32 @@ export const AgentGraphNodeCard: React.FC<AgentGraphNodeCardProps> = ({
       <div className="flex min-w-0 items-center gap-1.5">
         <StatusGlyph node={node} />
         <span className="truncate text-[12px] font-semibold text-foreground">
-          {[node.agent_display_name, node.agent_name].find((value) => value && !isConfiguredAssistantId(value))
-            ?? (isConfiguredAssistantId(node.agent_name) || isConfiguredAssistantId(node.agent_backend)
+          {(node.agent_display_name && !isConfiguredAssistantId(node.agent_display_name)
+            ? node.agent_display_name
+            : node.agent_display_state === 'removed'
               ? t('common.removedAssistant')
-              : '—')}
+              : node.agent_name && !isConfiguredAssistantId(node.agent_name)
+                ? node.agent_name
+                : isConfiguredAssistantId(node.agent_name) || isConfiguredAssistantId(node.agent_backend)
+                  ? t('common.removedAssistant')
+                  : '—')}
         </span>
-        {node.agent_backend && (
+        {(node.backend_display_name || node.agent_backend) && (
           <span
             className={clsx(
               'shrink-0 rounded border border-edge bg-foreground/[0.04] px-1 py-0 font-mono text-[9px] font-bold shadow-elevation-0',
               backendClass,
             )}
           >
-            {isConfiguredAssistantId(node.agent_backend)
-              ? backendDisplayLabel(
-                  node.agent_backend,
-                  node.agent_name === node.agent_backend ? node.agent_display_name : null,
-                  t('common.removedAssistant'),
-                )
-              : node.agent_backend}
+            {node.backend_display_name && !isConfiguredAssistantId(node.backend_display_name)
+              ? node.backend_display_name
+              : node.agent_backend && isConfiguredAssistantId(node.agent_backend)
+                ? backendDisplayLabel(
+                    node.agent_backend,
+                    node.agent_name === node.agent_backend ? node.agent_display_name : null,
+                    t('common.removedAssistant'),
+                  )
+                : node.agent_backend}
           </span>
         )}
         <span className="flex-1" />

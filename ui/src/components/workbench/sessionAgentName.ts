@@ -43,29 +43,42 @@ export function sessionAgentBackend(
   return agent?.backend ?? null;
 }
 
-// Which Agent wrote one reply. A reply records that Agent's id and backend
-// (``author_agent_id``, ``author_backend`` in its metadata), so a session switched to
-// another Agent (say from Codex to Vibey) keeps its earlier replies under the Agent
-// that wrote them. The recorded identity is authoritative: the name comes from the
-// catalog by that id, else the name recorded with the reply, so neither a reused name
-// nor a missing catalog or route (a read-only viewer) can misattribute it. ``null``
-// for a reply that records neither (written before replies recorded it), which reads
-// as the session's Agent, as before.
+// Which Agent wrote one reply. Prefer authoritative backend fields (`author_id`,
+// `author_name`, `author_display_state`) over client metadata. When the server
+// marks `author_display_state === 'removed'` and `author_name` is empty, this
+// message has no preserved snapshot and MUST fall back to `removedFallback`
+// instead of borrowing the session's current or historical name.
 export function messageAuthorAgent(
-  message: Pick<WorkbenchMessage, 'author_name' | 'metadata'>,
+  message: Pick<WorkbenchMessage, 'author_name' | 'metadata'>
+    & Partial<Pick<WorkbenchMessage, 'author_id' | 'author_display_state'>>,
   agents: VibeAgentBrief[],
   removedFallback?: string,
 ): { displayName: string; backend: string | null } | null {
   const metadata = (message.metadata ?? {}) as Record<string, unknown>;
   const text = (value: unknown) => (typeof value === 'string' ? value.trim() : '');
-  const agentId = text(metadata.author_agent_id);
+  const backendAuthorId = text(message.author_id);
+  const metaAgentId = text(metadata.author_agent_id);
+  const agentId = backendAuthorId || metaAgentId;
   const backend = text(metadata.author_backend);
+  const displayState = text(message.author_display_state);
+  const authorName = text(message.author_name);
+
+  if (displayState === 'removed') {
+    if (authorName && !isConfiguredAssistantId(authorName)) {
+      return { displayName: authorName, backend: backend || null };
+    }
+    return removedFallback
+      ? { displayName: removedFallback, backend: backend || null }
+      : null;
+  }
+
   if (!agentId && !backend) return null;
-  const agent = agentId ? agents.find((candidate) => candidate.id === agentId) : undefined;
+  const agent =
+    (backendAuthorId ? agents.find((candidate) => candidate.id === backendAuthorId) : undefined)
+    ?? (metaAgentId ? agents.find((candidate) => candidate.id === metaAgentId) : undefined);
   if (agent) {
     return { displayName: agentDisplayLabel(agent, removedFallback), backend: backend || agent.backend || null };
   }
-  const authorName = text(message.author_name);
   if (authorName && !isConfiguredAssistantId(authorName)) {
     return { displayName: authorName, backend: backend || null };
   }

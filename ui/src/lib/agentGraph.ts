@@ -41,6 +41,8 @@ export type AgentGraphNode = {
   agent_name: string | null;
   agent_display_name?: string | null;
   agent_backend: string | null;
+  backend_display_name?: string | null;
+  agent_display_state?: string | null;
   model: string | null;
   reasoning_effort: string | null;
   status: AgentGraphStatus;

@@ -201,29 +201,41 @@ export const AgentGraphDetail: React.FC<AgentGraphDetailProps> = ({
         <div className="text-[16px] font-bold text-foreground">{nodeDisplayTitle(node)}</div>
         <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted">
           {(() => {
-            const label = [node.agent_display_name, node.agent_name].find(
-              (value) => value && !isConfiguredAssistantId(value),
-            ) ?? (isConfiguredAssistantId(node.agent_name) || isConfiguredAssistantId(node.agent_backend)
-              ? t('common.removedAssistant')
-              : null);
+            const label =
+              (node.agent_display_name && !isConfiguredAssistantId(node.agent_display_name)
+                ? node.agent_display_name
+                : node.agent_display_state === 'removed'
+                  ? t('common.removedAssistant')
+                  : node.agent_name && !isConfiguredAssistantId(node.agent_name)
+                    ? node.agent_name
+                    : isConfiguredAssistantId(node.agent_name) || isConfiguredAssistantId(node.agent_backend)
+                      ? t('common.removedAssistant')
+                      : null);
             return label ? <span className="font-medium text-foreground">{label}</span> : null;
           })()}
-          {node.agent_backend && (
-            <span
-              className={clsx(
-                'rounded border border-edge bg-foreground/[0.04] px-1 font-mono text-[9px] font-bold shadow-elevation-0',
-                !isConfiguredAssistantId(node.agent_backend) && 'uppercase',
-              )}
-            >
-              {isConfiguredAssistantId(node.agent_backend)
+          {(node.backend_display_name || node.agent_backend) && (() => {
+            const customBackend = node.backend_display_name?.trim() || null;
+            const hasCustomBackend = Boolean(customBackend && !isConfiguredAssistantId(customBackend));
+            const backendText = hasCustomBackend
+              ? customBackend
+              : node.agent_backend && isConfiguredAssistantId(node.agent_backend)
                 ? backendDisplayLabel(
                     node.agent_backend,
                     node.agent_name === node.agent_backend ? node.agent_display_name : null,
                     t('common.removedAssistant'),
                   )
-                : node.agent_backend}
-            </span>
-          )}
+                : node.agent_backend;
+            return backendText ? (
+              <span
+                className={clsx(
+                  'rounded border border-edge bg-foreground/[0.04] px-1 font-mono text-[9px] font-bold shadow-elevation-0',
+                  !hasCustomBackend && !isConfiguredAssistantId(node.agent_backend) && 'uppercase',
+                )}
+              >
+                {backendText}
+              </span>
+            ) : null;
+          })()}
           {node.model && <span className="font-mono">{node.model}</span>}
           {node.reasoning_effort && <span className="font-mono">· {node.reasoning_effort}</span>}
         </div>
