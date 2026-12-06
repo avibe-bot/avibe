@@ -32,6 +32,24 @@ def repository_workflows():
     }
 
 
+def test_r2_secrets_are_confined_to_the_two_release_mirror_jobs():
+    expected = {("release-mirror.yml", "mirror"), ("model-hub-engine-manifest.yml", "upload")}
+    references = re.compile(r"\bsecrets\s*(?:\.\s*|\[\s*')R2_", re.IGNORECASE)
+    consumers = set()
+    deployments = set()
+    for name, workflow in repository_workflows().items():
+        jobs = workflow.pop("jobs")
+        assert not references.search(json.dumps(workflow)), f"{name}: R2 credentials outside a job"
+        for job_id, job in jobs.items():
+            if references.search(json.dumps(job)):
+                consumers.add((name, job_id))
+            environment = job.get("environment")
+            if (environment.get("name") if isinstance(environment, dict) else environment) == "release-mirror":
+                deployments.add((name, job_id))
+    assert consumers == expected
+    assert deployments == expected
+
+
 def runner_errors(workflows):
     errors = []
     visited = set()
