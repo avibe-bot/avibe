@@ -80,6 +80,10 @@ def test_configured_message_admission(tmp_path, monkeypatch, state):
         route = registry.create(conn, name='Walk assistant', verified=registry.CheckedCommand('private-peer', False, []))
     store = VibeAgentStore()
     try:
+        if state in ('pinned-removed', 'removed-after-read'):
+            # Deleting the explicit default requires a replacement. The Session
+            # must still refuse its removed pin instead of sending to that Agent.
+            store.ensure_builtin_default_agent(backend='codex')
         store.set_default_agent_name(route, user_context=instance_owner_context())
     finally:
         store.close()
