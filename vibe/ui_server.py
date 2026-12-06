@@ -13489,7 +13489,7 @@ def sessions_create():
                 authorization_context=getattr(g, "authorization_context", None),
             )
     except ConfiguredAssistantRefusal as err:
-        return _assistant_refusal_response(err)
+        return _assistant_refusal_response(err, starting=True)
     except workbench_sessions_service.ProjectNotFoundError as err:
         return _coded_error_response(err.code, t("error.projectNotFound", _request_ui_language()), 404)
     except LookupError as err:
@@ -16701,8 +16701,10 @@ def _workbench_selected_identity(conn, project_id, agent_id, agent_name):
     return identity
 
 
-def _assistant_refusal_response(refusal):
-    return _coded_error_response(refusal.code, refusal.render(lambda key, **fields: t(key, _request_ui_language(), **fields)), 409)
+def _assistant_refusal_response(refusal, *, starting=False):
+    language = _request_ui_language()
+    message = refusal.render(lambda key, **fields: t(key, language, **fields), starting=starting)
+    return _coded_error_response(refusal.code, message, 409)
 
 
 def _load_workbench_send_target(engine, session_id: str, *, continuing: bool = False):
@@ -17281,6 +17283,7 @@ async def sessions_messages_create(session_id: str):
 @app.route("/api/sessions/<session_id>/reset", methods=["POST"])
 async def sessions_reset(session_id: str):
     """A Workbench user action, not a registered Agent or CLI operation."""
+    from storage.configured_assistants import ConfiguredAssistantRefusal
     from vibe import internal_client
 
     authority = getattr(g, "authorization_context", None)
@@ -17292,6 +17295,8 @@ async def sessions_reset(session_id: str):
         return jsonify({"ok": False, "code": "invalid_request"}), 400
     try:
         session, _ = await asyncio.to_thread(_load_workbench_send_target, _projects_engine(), session_id)
+    except ConfiguredAssistantRefusal as err:
+        return _assistant_refusal_response(err)
     except LookupError:
         return jsonify({"ok": False, "code": "not_found"}), 404
     except PermissionError as err:

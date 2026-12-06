@@ -78,14 +78,10 @@ class ConfiguredAssistantRefusal(Exception):
         super().__init__(code)
         self.code, self.key, self.name, self.agent = code, key, name, agent
 
-    def render(self, translate):
-        fields = {}
-        if self.agent is not None:
-            fields['agent'] = self.agent
-            fields['name'] = self.name or translate('error.configuredAssistant.removedName')
-        elif self.name is not None:
-            fields['name'] = self.name
-        return translate('error.configuredAssistant.' + self.key, **fields)
+    def render(self, translate, *, starting=False):
+        fields = {key: value for key, value in (("agent", self.agent), ("name", self.name)) if value is not None}
+        key = {"disabled": "startDisabled", "removed": "startRemoved"}.get(self.key, self.key) if starting else self.key
+        return translate("error.configuredAssistant." + key, **fields)
 
 
 def assistant_refusal(conn: Connection, backend: str | None, *, agent_name: str | None = None):
@@ -98,7 +94,8 @@ def assistant_refusal(conn: Connection, backend: str | None, *, agent_name: str 
         return None
     name = row.display_name if row is not None else None
     if agent_name and not configured_id(agent_name):
-        return ConfiguredAssistantRefusal('agent_assistant_unavailable', 'agentUnavailable', name=name, agent=agent_name)
+        key = "agentDisabled" if row is not None else "agentRemoved"
+        return ConfiguredAssistantRefusal("agent_assistant_unavailable", key, name=name, agent=agent_name)
     if name is None:
         return ConfiguredAssistantRefusal('assistant_removed', 'removed')
     return ConfiguredAssistantRefusal('assistant_disabled', 'disabled', name=name)

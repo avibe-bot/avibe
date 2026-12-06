@@ -1895,7 +1895,7 @@ class MessageHandler(BaseHandler):
             logger.error(f"Error handling inline stop: {e}", exc_info=True)
             return False
 
-    async def _configured_failure_reason(self, context, target):
+    async def _configured_failure_reason(self, context, target, *, backend_missing=False):
         """Render the admitted route, not the raw backend key or archive label."""
         from core.agent_session_context import resolve_context_agent_session_target
         from storage.configured_assistants import assistant_refusal, configured_id, picker_metadata
@@ -1912,6 +1912,9 @@ class MessageHandler(BaseHandler):
                 refusal = assistant_refusal(conn, backend, agent_name=name)
                 if refusal is not None:
                     return refusal.render(self._t)
+                if not backend_missing:
+                    # An unavailable named Agent can still have a healthy backend.
+                    return None
                 # Saved and enabled but not registered live. Do not say it was removed.
                 display = picker_metadata(conn, {backend})[backend]['backend_display_name']
                 return self._t('error.agentNotConfigured', agent=display if configured_id(name) else name,
@@ -1932,7 +1935,7 @@ class MessageHandler(BaseHandler):
         display_backend = display_name_for_backend(backend) if backend else str(target)
         hint_key = f"error.agentNotConfiguredHint.{backend}" if backend else "error.agentNotConfiguredHint.generic"
         hint = self._t(hint_key)
-        configured = await self._configured_failure_reason(context, target)
+        configured = await self._configured_failure_reason(context, target, backend_missing=True)
         reason = configured or self._t('error.agentNotConfigured', agent=target, backend=display_backend, hint=hint)
         msg = f"❌ {reason}"
         if request is not None:
