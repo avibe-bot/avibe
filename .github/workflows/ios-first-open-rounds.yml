@@ -382,6 +382,12 @@ jobs:
             rm -rf "$xcresult" "$raw_log"
           }
           trap cleanup EXIT INT TERM
+          list_reports() {
+            rm -f "$1"
+            if [ -d "$reports" ] && [ -r "$reports" ]; then
+              find "$reports" -maxdepth 1 -type f -print > "$1" 2>/dev/null || rm -f "$1"
+            fi
+          }
 
           # The round line's fields after `arm`; `other_view`, a closed name of what the App showed
           # when the open landed on `other` (`none` for any other landing) and `other_view_count`,
@@ -406,8 +412,10 @@ jobs:
             xcrun simctl keychain "$SIMULATOR_ID" reset >/dev/null 2>&1 || true
             xcrun simctl install "$SIMULATOR_ID" "$app"
             # Every report file of the host before and after the round (names stay in this directory;
-            # the report step reads only the start of each name, to say which process a new one is from).
-            find "$reports" -maxdepth 1 -type f -print > "$dir/before-$seq.txt" 2>/dev/null || true
+            # the report step reads only the start of each name, to say which process a new one is
+            # from). No list is left when the directory cannot be read (or the listing fails), so the
+            # report says `unknown`, not `none`.
+            list_reports "$dir/before-$seq.txt"
 
             # Every 0.5 s while the round runs: `<epoch> <mtime|none> <count>`, the newest modification
             # time and the number of WebKit's `*.binarycookies` files (under the App's
@@ -473,7 +481,7 @@ jobs:
             [[ "$other_files" =~ ^[0-9]{1,4}$ ]] || other_files=0
             echo "files $webkit_files $other_files" >> "$samples"
             sleep 5
-            find "$reports" -maxdepth 1 -type f -print > "$dir/after-$seq.txt" 2>/dev/null || true
+            list_reports "$dir/after-$seq.txt"
 
             landed=none
             second=none

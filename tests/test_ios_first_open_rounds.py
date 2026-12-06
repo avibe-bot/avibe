@@ -1274,14 +1274,87 @@ def test_new_report_kinds_are_distinct_in_vocabulary_order_and_never_a_name(tmp_
             "xctest-runner=0 simulator-system=0 other=0 unknown=0") in lines
 
 
+def test_a_networking_report_is_counted_by_its_name_anywhere_and_its_kind_by_its_start(tmp_path):
+    """The Networking counts keep their old meaning (the words anywhere in the name); only `crash_kinds`
+    reads the start, so a Networking report with another word in front is `other` there and is still in
+    `legacy_new` and `crash_offsets`."""
+    crash_dir = tmp_path / "DiagnosticReports"
+    names = tmp_path / "names"
+    crash_dir.mkdir()
+    names.mkdir()
+    start = 1_800_000_000
+    modern = "com.apple.WebKit.Networking-2026-12-06-210001.ips"
+    prefixed = "ExcUserFault_com.apple.WebKit.Networking-2026-12-06-210002.ips"
+    for name, at in ((modern, 10), (prefixed, 20)):
+        _write(crash_dir / name, "x", start + at)
+    (names / "before-1.txt").write_text("", encoding="utf-8")
+    (names / "after-1.txt").write_text(f"{crash_dir / modern}\n{crash_dir / prefixed}\n", encoding="utf-8")
+    found = rounds.new_reports(names, 1, crash_dir, start)
+    assert (found.modern, found.legacy, found.offsets) == (1, 1, [10, 20])
+    assert found.kinds == ["webkit-networking", "other"]
+    assert rounds.crash_kind(prefixed) == "other"
+
+
 def test_the_rounds_step_lists_every_report_file_and_the_script_reads_only_name_starts():
     run = _step("Run the rounds")["run"]
-    assert run.count('find "$reports" -maxdepth 1 -type f -print > ') == 2
+    assert run.count('find "$reports" -maxdepth 1 -type f -print > ') == 1
+    assert run.count('list_reports "$dir/') == 2
     assert "-name '*WebKit.Networking*'" not in run
     # The vocabulary is the script's one place; nothing of a name is ever printed.
     assert len(rounds.CRASH_KINDS) == len(set(rounds.CRASH_KINDS)) == 7
     assert [kind for kind, _ in rounds.CRASH_KIND_RULES] == [
         "xctest-runner", "avibe-app", "webkit-networking", "webkit-webcontent", "webkit-gpu", "simulator-system"]
+
+
+@pytest.mark.parametrize("how", ["missing", "unreadable", "readable"])
+def test_no_report_list_is_left_when_the_directory_cannot_be_read_so_the_kinds_are_unknown(tmp_path, how, capsys):
+    temp = tmp_path / "runner-temp"
+    home = tmp_path / "home"
+    bin_dir = tmp_path / "bin"
+    for d in (temp, home, bin_dir):
+        d.mkdir(parents=True)
+    reports = home / "Library/Logs/DiagnosticReports"
+    if how != "missing":
+        reports.mkdir(parents=True)
+        (reports / "Avibe-2026-12-06-210000.ips").write_text("x", encoding="utf-8")
+    if how == "unreadable":
+        reports.chmod(0)
+    try:
+        (temp / "first-open-rounds-plan.txt").write_text("1 probes_off\n", encoding="utf-8")
+        _executable(bin_dir / "xcrun", "exit 0\n")
+        _executable(bin_dir / "xcodebuild", "cat > /dev/null\n"
+                    'echo "[rounds] round=1 arm=probes_off first=workbench second=none fresh=true row_online_after=0 '
+                    'other_view=none other_view_count=0"\n')
+        run = _step("Run the rounds")["run"].replace("/usr/bin/xcodebuild", "xcodebuild").replace("sleep 5", ":")
+        env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(home), "RUNNER_TEMP": str(temp),
+               "SIMULATOR_ID": "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+               "TEST_RUNNER_GATE_EMAIL": "owner@example.com", "TEST_RUNNER_GATE_PASSWORD": "pw"}
+        done = subprocess.run(["bash", "-c", run], env=env, capture_output=True, text=True, cwd=tmp_path)
+        assert done.returncode == 0, done.stdout + done.stderr
+        names = temp / "first-open-rounds"
+        listed = [(names / f"before-1.txt").is_file(), (names / f"after-1.txt").is_file()]
+        if how == "readable" or os.geteuid() == 0:
+            # (root reads a mode-0 directory: the step cannot tell it from a readable one)
+            assert listed == [True, True] or how == "unreadable"
+        else:
+            assert listed == [False, False]
+        records, bad = rounds.parse_records((names / "records.txt").read_text(encoding="utf-8"))
+        assert bad == 0 and len(records) == 1
+        crash_dir = tmp_path / "crash-dir-for-the-report"
+        crash_dir.mkdir()
+        rounds.report(records, bad, "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE", crash_dir, names, 1, 2, run=lambda c: "")
+    finally:
+        if how == "unreadable":
+            reports.chmod(0o755)
+    lines = capsys.readouterr().out.splitlines()
+    kinds = next(line for line in lines if line.startswith("[rounds] crashes "))
+    if listed == [True, True]:
+        # Both lists exist (the same files before and after): nothing new, so `none`.
+        assert kinds.endswith("crash_kinds=none")
+    else:
+        assert kinds.endswith("crash_kinds=unknown")
+        assert "networking_crash_new=unknown legacy_new=unknown crash_offsets=unknown" in "\n".join(lines)
+        assert "unknown=1" in next(line for line in lines if line.startswith("[rounds] crash_kinds arm=probes_off"))
 
 
 def test_the_arm_summary_counts_crashes_as_named(tmp_path, capsys):

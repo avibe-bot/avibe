@@ -44,8 +44,10 @@ one script is everything that workflow prints about the rounds:
     time as integer seconds after the round's start, and the round's window as integer epoch seconds
     (``networking_crash_new`` counts the modern names and ``legacy_new`` any other name; the arm
     summary's ``networking_crash`` is the rounds with a modern one, ``legacy_crash`` the rounds with
-    only another name; the lists hold every report of the directory, so the Networking counts read
-    the WebKit Networking names only);
+    only another name; the lists hold every report of the directory, so the Networking counts read the names that
+    contain ``WebKit.Networking`` anywhere, as before, while ``crash_kinds`` reads the start of a name only: a
+    Networking report with another word in front is ``other`` there but still counted in ``networking_crash_new``,
+    ``legacy_new`` and ``crash_offsets``);
   - one ``crashes`` line per round: ``crash_kinds``, the distinct kinds of the reports new after the
     round, from the START of each file name only (``CRASH_KINDS``: ``avibe-app``, ``webkit-networking``,
     ``webkit-webcontent``, ``webkit-gpu``, ``xctest-runner``, ``simulator-system``, ``other``; in that
@@ -456,6 +458,7 @@ def _names(path: Path) -> set[str]:
 # only (never printed; nothing else of the name, no path, pid or content is read). The first rule that
 # matches wins, so the UI test runner (`AvibeRealGate...`) is not taken for the App (`Avibe`). A name
 # that matches none is `other`; hidden files are not reports and are ignored.
+NETWORKING_REPORT = "WebKit.Networking"
 CRASH_KIND_RULES = (
     ("xctest-runner", re.compile(r"(xctest|xctrunner|testmanagerd|AvibeRealGate)")),
     ("avibe-app", re.compile(r"Avibe(?![A-Za-z0-9])")),
@@ -487,7 +490,7 @@ class NewReports:
 
 def new_reports(names_dir: Path, seq: int, crash_dir: Path, start: int) -> NewReports | None:
     """The crash reports present after round `seq` and not before it (the lists hold every report of
-    the directory): of the WebKit Networking ones, modern names (`host_evidence.CRASH_NAME`, matched
+    the directory): of those whose name contains ``WebKit.Networking`` anywhere (as before the kinds), modern names (`host_evidence.CRASH_NAME`, matched
     whole) and others counted apart, each one's modification time as integer seconds after `start`
     (sorted); and the distinct kinds of all of them (`CRASH_KINDS`, in that order). `None` when a list
     is missing."""
@@ -495,7 +498,9 @@ def new_reports(names_dir: Path, seq: int, crash_dir: Path, start: int) -> NewRe
     if not before_path.is_file() or not after_path.is_file():
         return None
     new = _names(after_path) - _names(before_path)
-    networking = {name for name in new if crash_kind(name) == "webkit-networking"}
+    # As before this change, a Networking report is any name that contains the words anywhere (a
+    # prefixed `ExcUserFault_...` one too); only `crash_kinds` reads the start of a name.
+    networking = {name for name in new if NETWORKING_REPORT in name}
     modern = sum(1 for name in networking if host_evidence.CRASH_NAME.fullmatch(name))
     offsets: list[int] = []
     for name in networking:
