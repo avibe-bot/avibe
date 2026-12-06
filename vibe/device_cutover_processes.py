@@ -634,7 +634,7 @@ def _observe(pid: int, recorded: set[int], home: os.stat_result, user: str, *, r
                     key == 'page server' or key.startswith('module ') for key, _ in tokens):
                 return None  # Import spelling alone neither identifies Avibe nor places it in this home.
             if current_page is not None and page_shape and matches:
-                raise PagePublicationPending(Generation(pid, start, 'ui'))
+                raise PagePublicationPending(Generation(pid, start, 'ui', label))
             raise unknown('entry_unresolved' if tokens[0][0] in _SCRIPTS else 'origin_unresolved', read_race=read_failed)
         if not matches:
             raise unknown('home_unplaced', read_race=read_failed)
