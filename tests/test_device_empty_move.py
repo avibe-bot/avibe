@@ -12,6 +12,7 @@ from config.v2_config import V2Config
 from core import device_channel_release
 from storage import device_cutover as cut, device_empty_move, migrations, system_schedule_service
 from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
+from tests.fake_pid_helpers import fake_pid
 from tests.fixtures.device_test_helpers import measure_device_boundary, start_until_ready
 from tests.test_device_legacy_cut import released_home
 from vibe import device_cutover_handoff as handoff, runtime
@@ -79,7 +80,7 @@ def test_empty_move_or_guarded_start(tmp_path, monkeypatch, layout):
     with closing(sqlite3.connect(registry)) as db:
         assert db.execute('SELECT count(*) FROM system_schedule_operations').fetchone()[0] == int(layout == 'alarm')
         assert db.execute('SELECT 1 FROM remote_device_sessions').fetchone()
-    visible = handoff.processes.Generation(700000, '1234.5', 'ui')
+    visible = handoff.processes.Generation(fake_pid(), '1234.5', 'ui')
     # Inventory models a persistent serving predecessor. Answer the listener
     # question for that generation only; never resolve the invented PID on the host.
     real_listener = handoff.processes.has_listener
@@ -818,7 +819,6 @@ def test_guarded_health_store_visibility_and_first_start(tmp_path, monkeypatch, 
         assert grant and not restarts
         return
     role = 'ui' if layout.endswith('-ui') else 'service'
-    from tests.fake_pid_helpers import fake_pid
     visible = handoff.processes.Generation(fake_pid(), '1234.5', role)
     monkeypatch.setattr(handoff.processes, 'discover', lambda **_: {visible})
     if role == 'service':

@@ -15,6 +15,7 @@ import pytest
 from config import paths
 from core import device_channel_release
 from storage import device_cutover_admission as admission
+from tests.fake_pid_helpers import fake_pid
 from tests.fixtures.device_handoff_entry import fixture_birth, prior_install, runtime_overlay, settle_launch_files
 from tests.fixtures.device_test_helpers import measure_device_boundary, reap_child
 from vibe import device_cutover_handoff as handoff, runtime
@@ -387,10 +388,11 @@ def test_lost_physical_service_lock_waits_and_preserves_successor(monkeypatch, w
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
     lock = runtime.get_service_lock_path()
     pid = paths.get_runtime_pid_path()
+    successor_pid = str(fake_pid())
     def replace():
         lock.rename(lock.with_suffix('.displaced'))
         lock.write_text('successor-generation')
-        pid.write_text('900001')
+        pid.write_text(successor_pid)
     def observe_census(**_):
         if when == 'in-census':
             replace()
@@ -414,7 +416,7 @@ def test_lost_physical_service_lock_waits_and_preserves_successor(monkeypatch, w
         assert not getattr(prepare, 'device_staged_generation', None)
     finally:
         runtime.release_service_instance_lock(verify_owner=True)
-    assert pid.read_text() == '900001' and lock.read_text() == 'successor-generation'
+    assert pid.read_text() == successor_pid and lock.read_text() == 'successor-generation'
     assert private.read_bytes() == before_health
     assert not list(private.parent.glob('baseline-*'))
     if when == 'before-repair':
@@ -571,7 +573,7 @@ def test_candidate_restart_uses_exact_code_not_ambient_import_path(monkeypatch, 
     monkeypatch.setattr(supervisor, 'get_restart_environment', lambda **_: {'PYTHONPATH': '/not-the-checkout'})
     calls = []
     with monkeypatch.context() as m:
-        m.setattr(supervisor.subprocess, 'Popen', lambda argv, **kw: calls.append((argv, kw)) or SimpleNamespace(pid=24))
+        m.setattr(supervisor.subprocess, 'Popen', lambda argv, **kw: calls.append((argv, kw)) or SimpleNamespace(pid=fake_pid()))
         supervisor.schedule_restart(trigger='device-storage-handoff', scope='all', python_executable=sys.executable,
                                     source_checkout=checkout if source else None)
     (argv, kw), = calls
@@ -601,27 +603,37 @@ def test_unpublished_ui_never_turns_timeout_into_permission(monkeypatch, role, s
     private = path.parent / 'mobile' / 'mobile.sqlite3'
     before_health = private.read_bytes()
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
-    previous = handoff.processes.Generation(700000, 'old-generation', role)
-    restarts = []
-    monkeypatch.setattr(handoff, '_BUDGET', 0.4)
-    monkeypatch.setattr(handoff.processes, 'discover', lambda **_: {previous})
-    monkeypatch.setattr(handoff.processes, 'has_listener', lambda _: serving)
-    monkeypatch.setattr(supervisor, 'schedule_restart', lambda **kw: restarts.append(kw))
-    try:
-        with measure_device_boundary(label=f'handoff_startup[{role}-serving-{serving}]') as timing:
-            with main._shipping_preparation() as prepare:
-                prepare(config)
-                with runtime.ui_start_exclusion(timeout_seconds=0), pytest.raises(admission.CutoverNotReady):
-                    handoff.current_guard()
-        assert prepare.device_storage.state == 'waiting'
-        assert not getattr(prepare, 'device_staged_generation', None)
-        assert not restarts
-        assert private.read_bytes() == before_health
-        assert not list(private.parent.glob('baseline-*'))
-        if role == 'service':
-            assert timing.boundary_elapsed is not None and timing.boundary_elapsed >= 0.2
-    finally:
-        runtime.release_service_instance_lock()
+    with subprocess.Popen(
+        [sys.executable, '-I', '-c', 'import sys; print("live", flush=True); sys.stdin.readline()'],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as child:
+        try:
+            assert child.stdout.readline().strip() == 'live'
+            birth = runtime.process_start_token(child.pid)
+            assert birth
+            previous = handoff.processes.Generation(child.pid, birth, role)
+            restarts = []
+            monkeypatch.setattr(handoff, '_BUDGET', 0.4)
+            monkeypatch.setattr(handoff.processes, 'discover', lambda **_: {previous})
+            monkeypatch.setattr(handoff.processes, 'has_listener', lambda _: serving)
+            monkeypatch.setattr(supervisor, 'schedule_restart', lambda **kw: restarts.append(kw))
+            with measure_device_boundary(label=f'handoff_startup[{role}-serving-{serving}]') as timing:
+                with main._shipping_preparation() as prepare:
+                    prepare(config)
+                    with runtime.ui_start_exclusion(timeout_seconds=0), pytest.raises(admission.CutoverNotReady):
+                        handoff.current_guard()
+            assert prepare.device_storage.state == 'waiting'
+            assert not getattr(prepare, 'device_staged_generation', None)
+            assert not restarts
+            assert private.read_bytes() == before_health
+            assert not list(private.parent.glob('baseline-*'))
+            if role == 'service':
+                assert timing.boundary_elapsed is not None and timing.boundary_elapsed >= 0.2
+        finally:
+            runtime.release_service_instance_lock()
+            reap_child(child)
     # Never infer permission from a dead or non-owning service.
     with pytest.raises(admission.CutoverBusy):
         handoff._parent(time.monotonic() + 5.0)

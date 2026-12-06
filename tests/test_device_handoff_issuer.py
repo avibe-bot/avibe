@@ -16,6 +16,7 @@ from config import paths
 from storage import device_cutover as cut, migrations
 from storage.importer import ensure_sqlite_state
 from storage.mobile_store import mobile_store_path
+from tests.fake_pid_helpers import fake_pid
 from tests.test_device_cutover import released_empty_file  # noqa: F401
 from tests.fixtures.device_moved_home import copy_released_empty_file
 from tests.fixtures.device_handoff_entry import prior_install, settle_launch_files
@@ -742,7 +743,7 @@ raise AssertionError('did not die at the selected boundary')
 
     if fault == 'after-main':
         _check_partial_recovery_states(root, tmp_path, env)
-        blocker = handoff.processes.Blocker(72, '987.25', 'python module main', 'origin_unresolved')
+        blocker = handoff.processes.Blocker(fake_pid(), '987.25', 'python module main', 'origin_unresolved')
 
         def incomplete(**_):
             raise handoff.processes.CoverageUnknown(blocker)
