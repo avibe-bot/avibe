@@ -16,6 +16,8 @@
 /scripts/ci_avault_verifier.py @cyhhao
 /scripts/ci_release_backstop.py @cyhhao
 /scripts/desktop_release.py @cyhhao
+# pre-created: file lands with PR #4973
+/scripts/desktop_sums_verify.py @cyhhao
 /scripts/desktop_updater.py @cyhhao
 /scripts/direct_transport_notices.py @cyhhao
 /scripts/direct_transport_release.py @cyhhao
@@ -55,7 +57,11 @@
 /vibe/git_runtime_manifest.json @cyhhao
 /vibe/ripgrep_runtime_manifest.json @cyhhao
 /vibe/cloudflared_runtime_manifest.json @cyhhao
+# pre-created: generated trust input referenced by publish.yml, release_ai.yml, and build-runtime-bundle.py
+/vibe/show_runtime_manifest.json @cyhhao
 /vibe/release_dependencies.py @cyhhao
+# pre-created: engine channel switch, lands with the engine channel PR (referenced by model-hub-engine-manifest.yml)
+/patches/model-hub-engine-channel.json @cyhhao
 /patches/model-hub-engine-candidates/ @cyhhao
 /patches/model-hub-cpa-*/ @cyhhao
 
@@ -63,15 +69,21 @@
 /packaging/ @cyhhao
 /hatch_build.py @cyhhao
 
-# Desktop packaging, signing, entitlements, and scripts
+# Desktop packaging, signing, entitlements, and scripts (also covers desktop/scripts/acceptance-pushers.json & acceptance_build_run.py from PR #4976)
 /desktop/scripts/ @cyhhao
 /desktop/entitlements/ @cyhhao
 /desktop/src-tauri/Entitlements.plist @cyhhao
 /desktop/src-tauri/Info.plist @cyhhao
 /desktop/src-tauri/capabilities/ @cyhhao
 /desktop/src-tauri/tauri.conf.json @cyhhao
+# pre-created: generated trust input referenced by desktop-package.yml, desktop-release.yml, and desktop-signpath-test.yml
+/desktop/tauri.release.conf.json @cyhhao
+# pre-created: generated trust input referenced by desktop-package.yml and desktop-release.yml
+/desktop/bundle-receipt.json @cyhhao
 /desktop/runtime-sources.json @cyhhao
 /desktop/cua-driver/ @cyhhao
+# pre-created: file lands with PR #4973 (desktop/updater/public-key.txt)
+/desktop/updater/ @cyhhao
 
 # iOS packaging, signing, entitlements, and scripts
 /ios/scripts/ @cyhhao
