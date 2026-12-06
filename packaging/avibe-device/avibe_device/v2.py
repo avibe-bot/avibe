@@ -187,6 +187,22 @@ class Identity:
                                               serialization.PublicFormat.SubjectPublicKeyInfo)
         return b64url(hashlib.sha256(spki).digest())
 
+    def verified_fingerprint(self) -> str:
+        """Fingerprint of a usable identity: the private key must match the certificate.
+
+        Raises FileNotFoundError or ValueError for a missing or damaged identity (persistent) and
+        any other OSError for a transient read failure.
+        """
+        from cryptography.hazmat.primitives import serialization
+
+        key = serialization.load_pem_private_key(self.key_path.read_bytes(), password=None)
+        fingerprint = self.fingerprint()
+        spki = key.public_key().public_bytes(serialization.Encoding.DER,
+                                             serialization.PublicFormat.SubjectPublicKeyInfo)
+        if b64url(hashlib.sha256(spki).digest()) != fingerprint:
+            raise ValueError("identity_key_mismatch")
+        return fingerprint
+
     def ssl_context(self):
         import ssl
 
@@ -278,11 +294,17 @@ class Store:
             return self._fresh()  # Fresh: nothing created yet, nothing written by a read.
         recorded = row.get("identity_fingerprint")
         if recorded is None:
-            return row  # Creation interrupted before publication; the listener may finish it.
+            # Creation interrupted before publication: only a state that never held anything may
+            # adopt the identity the listener is about to finish; anything else is damage.
+            if row["binding"] is not None or row["requests"] or row["generation"] != 0:
+                raise PairingError("state_unavailable")
+            return row
         try:
-            current = identity.fingerprint() if identity.exists() else None
-        except (OSError, ValueError):
-            current = None
+            current = identity.verified_fingerprint()
+        except (FileNotFoundError, ValueError, TypeError):
+            current = None  # Missing or damaged (including a key that no longer fits the cert).
+        except OSError:
+            raise PairingError("state_io") from None  # Transient: never suggest a reset.
         if current is None or not hmac.compare_digest(current, recorded):
             raise PairingError("state_unavailable")  # Identity lost or replaced.
         return row
@@ -305,6 +327,7 @@ class Store:
                 row = self._fresh()
                 self._write(row)
             if row.get("identity_fingerprint") is None:
+                self._read()  # Only a state that never held anything may adopt the new identity.
                 identity.ensure()
                 row["identity_fingerprint"] = identity.fingerprint()
                 self._write(row)

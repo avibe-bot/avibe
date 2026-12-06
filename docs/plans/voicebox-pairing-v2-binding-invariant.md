@@ -54,8 +54,8 @@ afresh every time, under the state lock:
 | State file | Identity | Meaning |
 | --- | --- | --- |
 | absent | absent | Fresh: the next listener start creates both. |
-| present, fingerprint `null` | absent or partial | Creation interrupted before publication: the next start may finish creating the identity. |
-| present, fingerprint matches | present | Normal. |
+| present, fingerprint `null`, nothing ever held | absent or partial | Creation interrupted before publication: the next start may finish creating the identity. A `null` state that holds a binding, requests or a bumped generation is **unavailable**. |
+| present, fingerprint matches | key fits certificate | Normal. A key that no longer fits its certificate is **unavailable**. |
 | absent | present | **Unavailable** (state lost). |
 | present, fingerprint set | absent or different | **Unavailable** (identity lost or replaced). |
 | unreadable JSON | any | **Unavailable**. |

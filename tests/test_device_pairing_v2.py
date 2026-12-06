@@ -627,18 +627,21 @@ def test_concurrent_writers_never_bind_an_unredeemed_key(tmp_path):
 
     fingerprint = fingerprint_of(tmp_path)
     devices = [Device(fingerprint) for _ in range(4)]
+    bound_rounds = 0
     for round_ in range(5):
         codes, shown = {}, {}
         for index, device in enumerate(devices):
             device.request_id = secrets.token_hex(16)
             shown[device.public] = device.claim(Store(tmp_path), codes, peer=f"d{index}")["code"]
         target = devices[round_ % len(devices)]
+        redeemed = [0]
 
         def act(index):
             store = Store(tmp_path)
             try:
                 if index == 0:
                     store.redeem(shown[target.public], "main")
+                    redeemed[0] = 1
                 elif index == 1:
                     binding = store.status()["binding"]
                     if binding:
@@ -653,11 +656,14 @@ def test_concurrent_writers_never_bind_an_unredeemed_key(tmp_path):
             list(pool.map(act, range(6)))
         binding = Store(tmp_path)._read()["binding"]
         assert binding is None or binding["public_key"] == target.public
+        bound_rounds += redeemed[0]
         if binding:
             Store(tmp_path).unpair(binding["binding_id"])
+    assert bound_rounds > 0  # The race was real: redemptions did happen.
 
 
-@pytest.mark.parametrize("damage", ["state_deleted", "state_unreadable", "identity_deleted", "identity_replaced"])
+@pytest.mark.parametrize("damage", ["state_deleted", "state_unreadable", "identity_deleted", "identity_replaced",
+                                    "identity_key_damaged", "stale_null_fingerprint"])
 def test_a_damaged_pair_fails_closed_until_the_owner_resets(tmp_path, damage):
     from avibe_device import v2_service
     from avibe_device.v2 import Identity, PairingError, Store
@@ -673,6 +679,12 @@ def test_a_damaged_pair_fails_closed_until_the_owner_resets(tmp_path, damage):
     elif damage == "identity_deleted":
         (root / "service-key.pem").unlink()
         (root / "service-cert.pem").unlink()
+    elif damage == "identity_key_damaged":
+        (root / "service-key.pem").write_text("-----BEGIN PRIVATE KEY-----\ndamaged")
+    elif damage == "stale_null_fingerprint":
+        row = json.loads((root / "v2.json").read_text())
+        row["identity_fingerprint"] = None  # A state that held a binding cannot adopt an identity.
+        (root / "v2.json").write_text(json.dumps(row))
     else:
         donor = tmp_path / "donor"
         Store(donor).initialize(Identity(donor))
@@ -730,22 +742,34 @@ def test_a_transient_read_error_never_suggests_reset(tmp_path, monkeypatch):
     from avibe_device.v2 import PairingError, Store
 
     fingerprint_of(tmp_path)
-    real = Path.read_text
+    real, real_bytes = Path.read_text, Path.read_bytes
 
     def flaky(self, *args, **kwargs):
         if self.name == "v2.json":
             raise OSError(errno.EIO, "I/O error")
         return real(self, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_text", flaky)
-    with pytest.raises(PairingError, match="state_io"):
-        Store(tmp_path).status()
-    with pytest.raises(PairingError, match="state_io"):
-        v2_service.status(tmp_path)
-    with pytest.raises(PairingError, match="state_io"):
-        v2_service.reset(tmp_path)
-    monkeypatch.undo()
-    assert v2_service.status(tmp_path)["state"] == "ok"
+    for target in ("v2.json", "service-cert.pem", "service-key.pem"):
+        def flaky(self, *args, _target=target, **kwargs):
+            if self.name == _target:
+                raise OSError(errno.EIO, "I/O error")
+            return (real_bytes if kwargs.pop("_bytes", False) else real)(self, *args, **kwargs)
+
+        def flaky_bytes(self, *args, _target=target, **kwargs):
+            if self.name == _target:
+                raise OSError(errno.EIO, "I/O error")
+            return real_bytes(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", flaky)
+        monkeypatch.setattr(Path, "read_bytes", flaky_bytes)
+        with pytest.raises(PairingError, match="state_io"):
+            Store(tmp_path).status()
+        with pytest.raises(PairingError, match="state_io"):
+            v2_service.status(tmp_path)
+        with pytest.raises(PairingError, match="state_io"):
+            v2_service.reset(tmp_path)
+        monkeypatch.undo()
+        assert v2_service.status(tmp_path)["state"] == "ok"
 
 
 def test_rollback_restores_the_recorded_pairing_as_documented(tmp_path):
@@ -803,13 +827,18 @@ def test_cross_process_listener_claims_while_the_host_redeems_and_unpairs(short_
                 connection.close()
 
         devices = [Device(fingerprint) for _ in range(3)]
+        bound_rounds = 0
         for round_ in range(4):
+            # Every claim here comes from 127.0.0.1, so one request per peer: the last claim's
+            # code is the only live one; it is the target, and the others race against it.
             shown = {device.public: claim(device).get("code") for device in devices}
-            target = devices[round_ % len(devices)]
+            target = devices[-1]
+            redeemed = [0]
 
             def host_side():
                 try:
                     v2_service.bind(short_root, code=shown[target.public], bot="main")
+                    redeemed[0] = 1
                     v2_service.unpair(short_root, binding_id=v2_service.status(short_root)["binding"]["binding_id"])
                     v2_service.bind(short_root, code="000000", bot="main")
                 except PairingError:
@@ -820,7 +849,9 @@ def test_cross_process_listener_claims_while_the_host_redeems_and_unpairs(short_
                 [future.result() for future in futures]
             binding = Store(short_root)._read()["binding"]
             assert binding is None or binding["public_key"] == target.public
+            bound_rounds += redeemed[0]
             if binding:
                 v2_service.unpair(short_root, binding_id=binding["binding_id"])
+        assert bound_rounds > 0
     finally:
         v2_service.stop(short_root)
