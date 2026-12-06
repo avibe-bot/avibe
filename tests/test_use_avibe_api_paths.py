@@ -128,6 +128,7 @@ def test_the_helper_resolves_default_base_from_avibe_config(tmp_path: Path, monk
         ({"ui": {"setup_host": "0.0.0.0", "setup_port": 15100}}, "http://127.0.0.1:15100"),
         ({"ui": {"setup_host": "*", "setup_port": 15100}}, "http://127.0.0.1:15100"),
         ({"ui": {"setup_host": "::", "setup_port": 15100}}, "http://[::1]:15100"),
+        ({"ui": {"setup_host": "::0", "setup_port": 15100}}, "http://[::1]:15100"),
         ({"ui": {"setup_host": "::1", "setup_port": 15100}}, "http://[::1]:15100"),
         ({"ui": {"setup_host": "localhost", "setup_port": 15100}}, "http://localhost:15100"),
         (
@@ -135,6 +136,7 @@ def test_the_helper_resolves_default_base_from_avibe_config(tmp_path: Path, monk
                 "ui": {"setup_host": "10.0.0.5", "setup_port": 15100},
                 "remote_access": {
                     "vibe_cloud": {
+                        "enabled": True,
                         "instance_id": "inst-1",
                         "instance_secret": "sec-1",
                         "backend_url": "https://avibe.bot",
@@ -142,6 +144,27 @@ def test_the_helper_resolves_default_base_from_avibe_config(tmp_path: Path, monk
                 },
             },
             "http://127.0.0.1:15100",
+        ),
+        (
+            {
+                "ui": {"setup_host": "fd00::5", "setup_port": 15100},
+                "remote_access": {"vibe_cloud": {"enabled": True}},
+            },
+            "http://[::1]:15100",
+        ),
+        (
+            {
+                "ui": {"setup_host": "10.0.0.5", "setup_port": 15100},
+                "remote_access": {
+                    "vibe_cloud": {
+                        "enabled": False,
+                        "instance_id": "inst-1",
+                        "instance_secret": "sec-1",
+                        "backend_url": "https://avibe.bot",
+                    }
+                },
+            },
+            "http://10.0.0.5:15100",
         ),
         (
             {
@@ -199,36 +222,42 @@ def test_the_helper_falls_back_to_legacy_home_and_default_when_config_missing(tm
     assert helper.resolve_default_base(env={}, home=tmp_path) == helper.DEFAULT_BASE
 
 
-def test_the_helper_treats_dangling_reset_marker_or_stat_error_as_bound(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_the_helper_matches_runtime_effective_ui_bind_host(tmp_path: Path) -> None:
     import json
+    from urllib.parse import urlsplit
 
-    config_path = tmp_path / "config" / "config.json"
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    config_path.write_text(
-        json.dumps({"ui": {"setup_host": "10.0.0.5", "setup_port": 15100}}),
-        encoding="utf-8",
-    )
-    marker = tmp_path / "state" / "remote-binding-reset.json"
-    marker.parent.mkdir(parents=True, exist_ok=True)
-    marker.symlink_to(tmp_path / "missing-reset-target")
+    from config.v2_config import V2Config
+    from vibe import runtime
 
     helper = _load_helper()
-    # A dangling symlink at state/remote-binding-reset.json fails closed to loopback.
-    assert helper.resolve_default_base(env={"AVIBE_HOME": str(tmp_path)}) == "http://127.0.0.1:15100"
+    cases = [
+        ("127.0.0.1", False, False),
+        ("10.0.0.5", False, False),
+        ("10.0.0.5", False, True),
+        ("10.0.0.5", True, True),
+        ("fd00::5", False, True),
+        ("fd00::5", True, True),
+        ("0.0.0.0", False, False),
+        ("::", False, False),
+    ]
+    for setup_host, cloud_enabled, paired in cases:
+        cfg = V2Config.default()
+        cfg.ui.setup_host = setup_host
+        cfg.ui.setup_port = 15234
+        cfg.remote_access.vibe_cloud.enabled = cloud_enabled
+        if paired:
+            cfg.remote_access.vibe_cloud.instance_id = "inst-1"
+            cfg.remote_access.vibe_cloud.instance_secret = "sec-1"
+        bind_host = runtime.effective_ui_bind_host(cfg)
+        expected_host = "127.0.0.1" if bind_host in {"0.0.0.0", "*"} else ("::1" if bind_host in {"::", "::0"} else bind_host)
 
-    # An OSError (e.g. EACCES) probing the reset marker also fails closed instead of raising.
-    marker.unlink()
-    orig_lstat = Path.lstat
+        config_path = tmp_path / "config" / "config.json"
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg.save(config_path)
 
-    def failing_lstat(self: Path, *args, **kwargs):
-        if self == marker:
-            raise PermissionError("denied")
-        return orig_lstat(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "lstat", failing_lstat)
-    assert helper.resolve_default_base(env={"AVIBE_HOME": str(tmp_path)}) == "http://127.0.0.1:15100"
+        resolved = urlsplit(helper.resolve_default_base(env={"AVIBE_HOME": str(tmp_path)}))
+        assert resolved.hostname == expected_host, (setup_host, cloud_enabled, paired, bind_host, resolved)
+        assert resolved.port == 15234
 
 
 def test_the_helper_cli_calls_the_configured_port_without_explicit_base(

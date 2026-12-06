@@ -26,13 +26,6 @@ MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 5123
 DEFAULT_BASE = f"http://{DEFAULT_HOST}:{DEFAULT_PORT}"
-_BOUND_CLOUD_FIELDS = (
-    "instance_id",
-    "instance_secret",
-    "tunnel_token",
-    "client_id",
-    "session_secret",
-)
 
 
 def _resolve_avibe_home(env: Mapping[str, str], home: Path | None = None) -> Path:
@@ -49,35 +42,21 @@ def _resolve_avibe_home(env: Mapping[str, str], home: Path | None = None) -> Pat
     return avibe_dir
 
 
-def _reset_marker_present(avibe_dir: Path) -> bool:
-    """Mirror vibe/network_position.py:_reset_absent (fail closed on dangling symlinks or OSError)."""
-    try:
-        (avibe_dir / "state" / "remote-binding-reset.json").lstat()
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return True
-    return True
-
-
-def _is_bound_config(data: Mapping[str, Any], avibe_dir: Path) -> bool:
-    if _reset_marker_present(avibe_dir):
-        return True
+def _cloud_enabled(data: Mapping[str, Any]) -> bool:
+    """Mirror vibe/runtime.py::effective_ui_bind_host wildcard-bind condition."""
     remote_access = data.get("remote_access")
     if not isinstance(remote_access, Mapping):
         return False
     cloud = remote_access.get("vibe_cloud")
-    if not isinstance(cloud, Mapping):
-        return False
-    return any(isinstance(cloud.get(field), str) and cloud[field].strip() for field in _BOUND_CLOUD_FIELDS)
+    return isinstance(cloud, Mapping) and cloud.get("enabled") is True
 
 
-def _normalize_local_ui_host(raw_host: str, *, bound: bool) -> str:
+def _normalize_local_ui_host(raw_host: str, *, cloud_enabled: bool) -> str:
     host = raw_host.strip()
     bare = host[1:-1] if host.startswith("[") and host.endswith("]") else host
     if not bare or bare in {"0.0.0.0", "*"}:
         return DEFAULT_HOST
-    if bare == "::":
+    if bare in {"::", "::0"}:
         return "[::1]"
     if bare.lower() == "localhost":
         return "localhost"
@@ -86,8 +65,8 @@ def _normalize_local_ui_host(raw_host: str, *, bound: bool) -> str:
         parsed_ip = ipaddress.ip_address(bare)
     except ValueError:
         parsed_ip = None
-    if bound and (parsed_ip is None or not parsed_ip.is_loopback):
-        if isinstance(parsed_ip, ipaddress.IPv6Address):
+    if cloud_enabled and (parsed_ip is None or not parsed_ip.is_loopback):
+        if ":" in bare:
             return "[::1]"
         return DEFAULT_HOST
     if ":" in bare:
@@ -128,7 +107,7 @@ def resolve_default_base(
 
     raw_host = ui.get("setup_host")
     host_text = raw_host if isinstance(raw_host, str) and raw_host.strip() else DEFAULT_HOST
-    host = _normalize_local_ui_host(host_text, bound=_is_bound_config(data, avibe_dir))
+    host = _normalize_local_ui_host(host_text, cloud_enabled=_cloud_enabled(data))
     return f"http://{host}:{port}"
 
 
