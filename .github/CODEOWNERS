@@ -16,6 +16,7 @@
 /scripts/cargo_notices.py @cyhhao
 /scripts/certum_signing.py @cyhhao
 /scripts/ci_avault_verifier.py @cyhhao
+/scripts/ci_rc_candidate_full.py @cyhhao
 /scripts/ci_release_backstop.py @cyhhao
 /scripts/desktop_release.py @cyhhao
 # pre-created: file lands with PR #4973

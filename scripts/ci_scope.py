@@ -385,6 +385,52 @@ def check_gate(gate: str, needs: dict, *, event_name: str, ref: str) -> list[str
     return problems
 
 
+def _read_event_payload(env: dict[str, str]) -> dict:
+    try:
+        payload = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+    except (KeyError, OSError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def validate_rc_candidate_context(
+    env: dict[str, str],
+    *,
+    cwd: Path | None = None,
+    checkout_head: str | None = None,
+    root: Path | None = None,
+) -> str | None:
+    """Validate trusted RC candidate dispatch context before any heavy job runs.
+
+    Returns the verified canonical 40-hex SHA when ``RC_CANDIDATE_SHA`` is set,
+    or ``None`` for ordinary PR, merge_group, master push, and plain manual
+    workflow_dispatch runs. Performs no GitHub API calls and never interferes
+    with natural master pushes.
+    """
+    rc_candidate_sha = env.get("RC_CANDIDATE_SHA", "")
+    if rc_candidate_sha == "":
+        return None
+
+    from scripts import ci_rc_candidate_full as rc_full
+
+    repo_root = root if root is not None else Path(__file__).resolve().parents[1]
+    controllers = rc_full.load_trusted_controllers(repo_root)
+    actual_head = checkout_head if checkout_head is not None else rc_full.read_checkout_head(cwd)
+    return rc_full.verify_trusted_controller_env(
+        rc_candidate_sha=rc_candidate_sha,
+        repository=env.get("GITHUB_REPOSITORY", ""),
+        event_name=env.get("GITHUB_EVENT_NAME", ""),
+        ref=env.get("GITHUB_REF", ""),
+        github_sha=env.get("GITHUB_SHA", ""),
+        actual_checkout_sha=actual_head,
+        actor=env.get("GITHUB_ACTOR", ""),
+        actor_id=env.get("GITHUB_ACTOR_ID", ""),
+        triggering_actor=env.get("GITHUB_TRIGGERING_ACTOR", ""),
+        controllers=controllers,
+        event_payload=_read_event_payload(env),
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_mutually_exclusive_group()
@@ -398,6 +444,8 @@ def main() -> int:
             verify(args.portfolio_gate, json.loads(os.environ['NEEDS_JSON']))
             return 0
         if args.gate:
+            if args.gate == "master-full-backstop":
+                validate_rc_candidate_context(dict(os.environ), cwd=Path.cwd())
             needs = json.loads(os.environ.get("NEEDS_JSON", ""))
             problems = check_gate(args.gate, needs, event_name=event_name, ref=ref)
             for problem in problems:
@@ -405,13 +453,11 @@ def main() -> int:
             if not problems:
                 print(f"{args.gate}: every result matches the declared CI scope.")
             return int(bool(problems))
+        validate_rc_candidate_context(dict(os.environ), cwd=Path.cwd())
         mode = mode_for_event(event_name, ref)
         scope = None
         if mode != "MASTER_FULL":
-            try:
-                event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
-            except (KeyError, OSError, ValueError):
-                event = {}
+            event = _read_event_payload(dict(os.environ))
             scope = classify(event_name, event, os.environ.get("GITHUB_SHA", ""), Path.cwd())
         plan = make_plan(mode, scope)
         portfolio = mode == 'PR' and os.environ.get('FAST_PR_ENABLED') == 'true'
@@ -450,7 +496,7 @@ def main() -> int:
             with Path(output).open("a", encoding="utf-8") as stream:
                 stream.write(summary)
         return 0
-    except (KeyError, TypeError, ValueError) as exc:
+    except (KeyError, TypeError, ValueError, RuntimeError) as exc:
         print(f"::error::Invalid CI scope: {exc}")
         return 1
 

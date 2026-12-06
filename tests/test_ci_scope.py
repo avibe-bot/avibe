@@ -376,10 +376,13 @@ def test_full_master_workflow_batches_pending_runs():
     data = workflow()
     assert data[True]["push"] == {"branches": ["master"]}
     assert "workflow_dispatch" in data[True]
-    assert data["concurrency"] == {
-        "group": "${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && 'push' || github.event_name }}-${{ github.event.pull_request.number || github.ref }}",
-        "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
-    }
+    assert data["concurrency"]["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
+    group = data["concurrency"]["group"]
+    assert "github.event_name == 'workflow_dispatch' && inputs.rc_candidate_sha != ''" in group
+    assert "format('{0}-rc-candidate-{1}', github.workflow, github.sha)" in group
+    assert "format('{0}-rc-candidate-reject-{1}', github.workflow, github.run_id)" in group
+    assert "github.event_name == 'workflow_dispatch' && 'push' || github.event_name" in group
+    assert "github.event.pull_request.number || github.ref" in group
     for filename in ("desktop-shell.yml", "web-fetch-runtime.yml"):
         called = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text())
         assert set(called[True]) == {"workflow_call"}

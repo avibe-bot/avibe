@@ -129,12 +129,26 @@ def _job(
     status: str = "completed",
     name: str = gate.TERMINAL_JOB,
     job_id: int = 1,
+    run_id: int = 1,
+    run_attempt: int = 2,
+    head_sha: str = SOURCE_SHA,
 ) -> dict[str, Any]:
-    return {"id": job_id, "name": name, "status": status, "conclusion": conclusion}
+    return {
+        "id": job_id,
+        "name": name,
+        "status": status,
+        "conclusion": conclusion,
+        "run_id": run_id,
+        "run_attempt": run_attempt,
+        "head_sha": head_sha,
+    }
 
 
-def _green_jobs() -> list[dict[str, Any]]:
-    return [_job(job_id=1), _job(name=ios_proof.LEGACY_IOS_JOB, job_id=2)]
+def _green_jobs(*, run_id: int = 1, run_attempt: int = 2, head_sha: str = SOURCE_SHA) -> list[dict[str, Any]]:
+    return [
+        _job(job_id=1, run_id=run_id, run_attempt=run_attempt, head_sha=head_sha),
+        _job(name=ios_proof.LEGACY_IOS_JOB, job_id=2, run_id=run_id, run_attempt=run_attempt, head_sha=head_sha),
+    ]
 
 
 def _pull(**overrides: Any) -> dict[str, Any]:
@@ -366,7 +380,7 @@ def test_workflow_run_pagination_is_followed() -> None:
     api = FakeApi(
         runs=[_run(run_id=index, conclusion="failure") for index in range(1, 51)],
         pages={2: [_run(run_id=101)]},
-        jobs={101: _green_jobs()},
+        jobs={101: _green_jobs(run_id=101)},
     )
 
     proof = gate.prove_backstop(api, tag=TAG)
@@ -565,12 +579,13 @@ def test_gate_hands_the_exact_source_to_the_release_and_reports_a_red_rc_backsto
 
 
 @pytest.mark.parametrize("attempt", [None, 0, -1, True, "2"])
-def test_missing_attempt_disables_reuse_without_changing_gate_acceptance(attempt):
+def test_missing_or_invalid_attempt_fails_closed_for_backstop_and_reports_unknown_on_rc_pr_gate(attempt):
     api = _rc_api(runs=[_run(run_attempt=attempt)], jobs={1: _green_jobs()})
+    with pytest.raises(gate.ReleaseBackstopError, match="invalid run_attempt"):
+        gate.prove_backstop(api, tag=TAG)
     proof = gate.prove_release(api, tag=RC_TAG, rc_pull_request_gate=True)
-    assert proof.backstop == "success"
-    assert proof.full_backstop is not None
-    assert proof.full_backstop.run_attempt == 0
+    assert proof.backstop == "unknown"
+    assert proof.full_backstop is None
 
 
 @pytest.mark.parametrize("workflow", ["publish.yml", "release_ai.yml", "desktop-release.yml"])
