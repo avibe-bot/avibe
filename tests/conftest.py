@@ -75,6 +75,7 @@ import pytest
 
 from tests import network_guard, process_reaper
 from tests.fake_pid_helpers import PID_LIMIT
+from tests.fixtures.process_cleanup_api import cleanup as _cleanup_psutil
 
 pytest_plugins = ('tests.fixtures.guarded_device_home', 'tests.fixtures.device_moved_home')
 
@@ -1019,7 +1020,7 @@ _REAL_OS_GETPID = os.getpid
 _REAL_OS_GETPGID = getattr(os, "getpgid", None)
 _REAL_OS_GETSID = getattr(os, "getsid", None)
 _REAL_OS_GETPGRP = getattr(os, "getpgrp", None)
-_REAL_PSUTIL_PROCESS = psutil.Process
+_REAL_PSUTIL_PROCESS = _cleanup_psutil.Process
 _REAL_PSUTIL_PROCESS_INIT = psutil.Process.__init__
 _REAL_PSUTIL_PIDS = psutil.pids
 _REAL_POPEN_INIT = subprocess.Popen.__init__
@@ -1305,6 +1306,9 @@ if _SIGNAL_GUARD_SUPPORTED:
     subprocess.Popen.__init__ = _recording_popen_init
     psutil.Process.__init__ = _guarded_process_init
     psutil.pids = _listing_pids
+    # Private cleanup calls still go through the same ownership/lookup guards.
+    _cleanup_psutil.Process.__init__ = _guarded_process_init
+    _cleanup_psutil.pids = _listing_pids
 
 
 @pytest.fixture(autouse=True)
