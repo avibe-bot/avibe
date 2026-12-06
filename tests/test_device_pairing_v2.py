@@ -909,3 +909,141 @@ def test_a_start_that_times_out_ends_its_own_child(tmp_path, monkeypatch):
     with pytest.raises(PairingError, match="listener_failed"):
         v2_service.start(tmp_path, bind="127.0.0.1", port=_port(), timeout=0.2)
     assert children and children[0].terminated  # A failed start can never come up later.
+
+
+# Listener lifecycle and lease coherence: every member of the class, against real processes.
+def _spawned_pid(root):
+    return json.loads((root / "serve.lock").read_text())["pid"]
+
+
+@pytest.fixture
+def lifecycle_env(short_root, monkeypatch):
+    pytest.importorskip("audioop")
+    pytest.importorskip("opuslib_next")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(PACKAGE), os.environ.get("PYTHONPATH", "")]))
+    fingerprint_of(short_root)
+    return short_root
+
+
+def test_listener_lifecycle_matrix(lifecycle_env):
+    import signal
+    import threading
+    import time
+    from avibe_device import lifecycle, v2_service
+    from avibe_device.v2 import PairingError
+    from avibe_device.v2_server import lease_held, listener
+
+    root = lifecycle_env
+
+    class Lease:
+        pass
+
+    Lease.root = root
+
+    # (3)(4) A killed listener leaves its record; nothing reads it as ready, before or during a restart.
+    port = _port()
+    v2_service.start(root, bind="127.0.0.1", port=port)
+    record = (root / "listener.json").read_text()
+    os.kill(_spawned_pid(root), signal.SIGKILL)
+    for _ in range(100):
+        if not lease_held(root):
+            break
+        time.sleep(0.05)
+    assert (root / "listener.json").read_text() == record  # The stale record survived the crash.
+    assert listener(root) is None and v2_service.status(root)["descriptor"] is None
+    with lifecycle.locked(Lease):
+        held = lifecycle.claim(Lease)  # A target/reset-style holder that has not stamped yet.
+    try:
+        # The narrowest window: the lease taken over, not stamped yet, the record still present and
+        # naming the same (dead) owner. The owner's liveness check refuses it.
+        assert listener(root) is None
+        lifecycle.register(held)  # A new holder stamps its nonce: the old record never matches.
+        assert listener(root) is None
+    finally:
+        os.close(held)
+
+    # Port taken: the new listener holds the lease, never publishes, and start reports failure.
+    with socket.socket() as blocker:
+        blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
+        blocker.bind(("127.0.0.1", 0))
+        blocker.listen()
+        taken = blocker.getsockname()[1]
+        with pytest.raises(PairingError, match="listener_failed"):
+            v2_service.start(root, bind="127.0.0.1", port=taken, timeout=4)
+    assert listener(root) is None and not lease_held(root)
+
+    # (8) Concurrent starts: one listener, both callers see it ready or a clean failure.
+    port = _port()
+    results = []
+
+    def begin():
+        try:
+            results.append(v2_service.start(root, bind="127.0.0.1", port=port)["listener"])
+        except PairingError as error:
+            results.append(error.code)
+
+    threads = [threading.Thread(target=begin) for _ in range(3)]
+    [thread.start() for thread in threads]
+    [thread.join() for thread in threads]
+    assert results == [{"host": "127.0.0.1", "port": port}] * 3  # Every caller sees the one listener.
+    pid = _spawned_pid(root)
+
+    # (2) target and (6) reset need the lease: refused while a listener serves.
+    with pytest.raises(PairingError, match="stop_device_before_target_change"):
+        v2_service.target(root, bot="other")
+    with pytest.raises(PairingError, match="stop_listener_first"):
+        v2_service.reset(root)
+
+    # (5) stop racing start: afterwards either nothing runs, or exactly one ready listener.
+    def stopper():
+        v2_service.stop(root)
+
+    threads = [threading.Thread(target=stopper), threading.Thread(target=begin)]
+    [thread.start() for thread in threads]
+    [thread.join() for thread in threads]
+    ready = listener(root)
+    assert ready is None or ready == {"host": "127.0.0.1", "port": port}
+    assert lease_held(root) == (ready is not None)
+    v2_service.stop(root)
+    assert not lease_held(root) and listener(root) is None
+    import psutil
+
+    for _ in range(100):
+        if not psutil.pid_exists(pid):
+            break
+        time.sleep(0.05)
+    assert not psutil.pid_exists(pid)  # Gone and reaped: neither orphaned nor a zombie.
+
+    # (C) Readers never take the lease: hammering listener()/status() never makes a start fail.
+    stop_reading = threading.Event()
+
+    def reader():
+        while not stop_reading.is_set():
+            listener(root)
+            v2_service.status(root)
+
+    readers = [threading.Thread(target=reader) for _ in range(4)]
+    [thread.start() for thread in readers]
+    try:
+        for _ in range(10):
+            assert v2_service.start(root, bind="127.0.0.1", port=port)["listener"] == {
+                "host": "127.0.0.1", "port": port}
+            v2_service.stop(root)
+    finally:
+        stop_reading.set()
+        [thread.join() for thread in readers]
+
+    # A record whose protocol is not v2, or whose process is alive but is not the lease owner,
+    # is not ready either.
+    v2_service.start(root, bind="127.0.0.1", port=port)
+    good = json.loads((root / "listener.json").read_text())
+    for forged in ({**good, "protocol": "v1"}, {**good, "pid": os.getpid()}, {**good, "created": 0}):
+        (root / "listener.json").write_text(json.dumps(forged))
+        assert listener(root) is None
+    (root / "listener.json").write_text(json.dumps(good))
+    assert listener(root) == {"host": "127.0.0.1", "port": port}
+    v2_service.stop(root)
+
+    # (1) is test_a_start_that_times_out_ends_its_own_child; (7) bind against a stopped listener:
+    with pytest.raises(PairingError, match="wrong_or_expired"):
+        v2_service.bind(root, code="123456", bot="main")

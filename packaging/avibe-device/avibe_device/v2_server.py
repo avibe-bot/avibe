@@ -139,6 +139,8 @@ async def serve_v2(root, *, bind: str, port: int, stopped: asyncio.Event | None 
             raise PairingError("listener_already_running")
         try:
             owner = lifecycle.register(lock)
+            # Whatever readiness record exists belongs to an earlier holder: drop it before anything.
+            (root / "listener.json").unlink(missing_ok=True)
             # Under the lease: create or verify state and identity before anything is answered.
             fingerprint = store.initialize(identity)
             store.reset_requests()  # Requests and codes of a previous (possibly crashed) listener die.
@@ -176,20 +178,21 @@ async def serve_v2(root, *, bind: str, port: int, stopped: asyncio.Event | None 
         runner = web.AppRunner(create_v2_app(store, fingerprint, host), access_log=None, shutdown_timeout=5)
         await runner.setup()
         await web.TCPSite(runner, bind, port, ssl_context=identity.ssl_context()).start()
-        _write_listener(root, bind, port)
+        _write_listener(root, bind, port, owner)  # Only after the socket is bound.
         if ready is not None:
             ready.set()
         while not stopped.is_set() and not stop_requested.is_set():
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(stopped.wait(), 0.25)
     finally:
+        # Withdraw readiness first: no reader may see an address this listener is about to close.
+        (root / "listener.json").unlink(missing_ok=True)
         try:
             if runner is not None:
                 await runner.cleanup()
         finally:
             with contextlib.suppress(PairingError, OSError):
                 store.reset_requests()  # Before the lease is released: no window for a stale code.
-            (root / "listener.json").unlink(missing_ok=True)
             if control is not None:
                 control.close()
                 await control.wait_closed()
@@ -199,14 +202,17 @@ async def serve_v2(root, *, bind: str, port: int, stopped: asyncio.Event | None 
             os.close(lock)
 
 
-def _write_listener(root, bind: str, port: int) -> None:
+def _write_listener(root, bind: str, port: int, owner: dict) -> None:
     from .v2 import _atomic_write
 
-    _atomic_write(root / "listener.json", json.dumps({"host": bind, "port": port}).encode(), 0o600)
+    record = {"protocol": "v2", "pid": owner["pid"], "created": owner["created"], "nonce": owner["nonce"],
+              "host": bind, "port": port}
+    _atomic_write(root / "listener.json", json.dumps(record).encode(), 0o600)
 
 
-def listener(root) -> dict | None:
-    """The running listener's address, or None. Truth is the lease, not the file."""
+def lease_held(root) -> bool:
+    """Test and diagnostics helper only: probing takes the lock for an instant, so readers of
+    readiness (``listener``) never call it."""
     import fcntl
 
     try:
@@ -214,15 +220,42 @@ def listener(root) -> dict | None:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                try:
-                    value = json.loads((root / "listener.json").read_text())
-                    return {"host": str(value["host"]), "port": int(value["port"])}
-                except (OSError, ValueError, KeyError, TypeError):
-                    return {"host": None, "port": None}
+                return True
             fcntl.flock(lock, fcntl.LOCK_UN)
     except FileNotFoundError:
         pass
-    return None
+    return False
+
+
+def listener(root) -> dict | None:
+    """The address of a v2 listener serving right now, or None. Never touches the lease lock.
+
+    Readiness is proven by the live process, not by a file: the record (written only after the
+    socket is bound) must name a process that exists with the same creation time, and the same
+    nonce the current lease owner stamped into serve.lock. A record left by a crashed listener,
+    read while someone else holds the lease, or written by another protocol, never counts.
+    """
+    try:
+        owner = json.loads((root / "serve.lock").read_text())
+        record = json.loads((root / "listener.json").read_text())
+        if (not isinstance(owner, dict) or not isinstance(record, dict) or record.get("protocol") != "v2"
+                or record.get("nonce") != owner.get("nonce") or record.get("pid") != owner.get("pid")
+                or record.get("created") != owner.get("created") or not _alive(record)):
+            return None
+        return {"host": str(record["host"]), "port": int(record["port"])}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _alive(owner: dict) -> bool:
+    """That process exists and is the same one (creation time guards PID reuse)."""
+    import psutil
+
+    try:
+        process = psutil.Process(int(owner["pid"]))
+        return process.create_time() == owner.get("created") and process.status() != psutil.STATUS_ZOMBIE
+    except (psutil.Error, KeyError, TypeError, ValueError):
+        return False
 
 
 def stop_v2(root) -> None:
@@ -238,6 +271,7 @@ def stop_v2(root) -> None:
     with lifecycle.locked(lease):
         lock = lifecycle.claim(lease)
         if lock is not None:
+            (root / "listener.json").unlink(missing_ok=True)  # Hygiene: nobody serves.
             os.close(lock)
             return
         owner = json.loads((root / "serve.lock").read_text())

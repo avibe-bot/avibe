@@ -5,10 +5,12 @@ Results are allowlisted projections: never a key, counter, code, code hash or re
 """
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
 
 from .v2 import DEFAULT_PORT, Identity, PairingError, Store, descriptor
@@ -48,12 +50,13 @@ def start(root: Path, *, bind: str, port: int = DEFAULT_PORT, timeout: float = 8
          "--bind", bind, "--port", str(port)],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         start_new_session=True, close_fds=True, cwd=str(root), env=dict(os.environ))
+    # The host never leaves a zombie behind: reap this child whenever it exits.
+    threading.Thread(target=child.wait, name="avibe-device-reaper", daemon=True).start()
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        address = listener(root)
-        if address is not None and address.get("host"):
-            return status(root)
-        if child.poll() is not None:
+        if listener(root) is not None:
+            return status(root)  # Ours, or a concurrent start that won the lease.
+        if child.poll() is not None and not _another_listener_may_start(root):
             raise PairingError("listener_failed")
         time.sleep(0.05)
     # A start reported as failed must never come up later: end this invocation's own child.
@@ -64,6 +67,17 @@ def start(root: Path, *, bind: str, port: int = DEFAULT_PORT, timeout: float = 8
         child.kill()
         child.wait(timeout=5)
     raise PairingError("listener_failed")
+
+
+def _another_listener_may_start(root: Path) -> bool:
+    """Our child exited; a concurrent start may own the lease and still be binding."""
+    try:
+        owner = json.loads((root / "serve.lock").read_text())
+    except (OSError, ValueError):
+        return False
+    from .v2_server import _alive
+
+    return isinstance(owner, dict) and owner.get("pid") != os.getpid() and _alive(owner)
 
 
 def stop(root: Path) -> dict:
@@ -94,6 +108,7 @@ def _with_listener_lease(root: Path, busy: str, action) -> None:
         if lock is None:
             raise PairingError(busy)
         try:
+            (root / "listener.json").unlink(missing_ok=True)  # Hygiene; liveness decides readiness.
             action()
         finally:
             os.close(lock)
