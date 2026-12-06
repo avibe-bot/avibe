@@ -216,8 +216,8 @@ def vibe_container():
             pytest.fail(
                 f"Vibe container did not become healthy within 60s.\nSTDOUT:\n{logs.stdout}\nSTDERR:\n{logs.stderr}"
             )
-    except Exception:
-        # Always clean up on startup failure
+    except BaseException:
+        # Always clean up on startup failure or interruption
         _compose_down(compose_file, env)
         raise
 

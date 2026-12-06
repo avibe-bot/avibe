@@ -5,7 +5,6 @@ import os
 from pathlib import Path
 import select
 import shutil
-import signal
 import socket
 import sqlite3
 import subprocess
@@ -23,9 +22,13 @@ from tests.fixtures.device_test_helpers import (
     CHILD_KILL_WAIT_SECONDS,
     CHILD_READY_TIMEOUT_SECONDS,
     measure_device_boundary,
+    reap_child,
+    register_owned_process,
     start_until_ready,
 )
 from vibe import cli, device_cutover_handoff as handoff, restart_supervisor as supervisor, runtime
+
+pytestmark = pytest.mark.reap_processes
 
 _DOCKER_ENTRYPOINT = Path(__file__).resolve().parents[1] / 'scripts' / 'docker-entrypoint.sh'
 
@@ -121,6 +124,7 @@ def test_page_starts_without_waiting_for_service_on_quiet_home(tmp_path, monkeyp
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
+        register_owned_process(proc, founded_group=True)
         os.close(write_fd)
         try:
             ready_fds, _, _ = select.select([read_fd], [], [], CHILD_READY_TIMEOUT_SECONDS)
@@ -129,11 +133,7 @@ def test_page_starts_without_waiting_for_service_on_quiet_home(tmp_path, monkeyp
             still_running = proc.poll() is None
         finally:
             os.close(read_fd)
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            proc.wait(timeout=CHILD_KILL_WAIT_SECONDS)
+            reap_child(proc, close_stdin=False, grace=0.0, kill_wait=CHILD_KILL_WAIT_SECONDS, founded_group=True)
         calls = [line for line in calls_log.read_text(encoding='utf-8').splitlines() if line]
         assert signal_bytes == b'ui-started\n'
         assert still_running

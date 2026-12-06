@@ -27,9 +27,12 @@ from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
 from tests.fixtures.device_test_helpers import (
     measure_device_boundary,
     reap_child,
+    register_owned_process,
     start_until_ready,
 )
 from vibe import device_cutover_handoff as handoff, runtime
+
+pytestmark = pytest.mark.reap_processes
 
 
 _PRIOR_SERVICE_SCRIPT = """import sys
@@ -89,6 +92,7 @@ def _spawn_contender(variant: str, *, root: Path, home: Path, reg: Path, tmp_pat
         cmd = [sys.executable, '-IB', '-c', _LOCK_HOLDER_SCRIPT, str(root), str(lock_path), 'deferred']
         expected_line = None
 
+    posix = os.name != 'nt'
     proc = subprocess.Popen(
         cmd,
         cwd=tmp_path,
@@ -96,7 +100,9 @@ def _spawn_contender(variant: str, *, root: Path, home: Path, reg: Path, tmp_pat
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
+        start_new_session=posix,
     )
+    register_owned_process(proc, founded_group=posix)
     if expected_line is not None:
         try:
             assert proc.stdout.readline().strip() == expected_line

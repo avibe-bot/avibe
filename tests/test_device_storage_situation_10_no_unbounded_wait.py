@@ -27,11 +27,15 @@ from tests.fixtures.device_test_helpers import (
     BoundaryMeasurement,
     assert_boundary_within_budget,
     measure_device_boundary,
+    owned_process_group,
     reap_child,
     record_boundary_timing,
+    register_owned_process,
     start_until_ready,
 )
 from vibe import device_cutover_handoff as handoff, runtime
+
+pytestmark = pytest.mark.reap_processes
 
 
 def _clean_env(root: Path | None = None) -> dict[str, str]:
@@ -142,7 +146,7 @@ def test_s23_empty_move_migration_lock_wait_is_bounded(tmp_path, monkeypatch, va
         '    runtime.release_service_instance_lock()\n'
     )
     env = _clean_env()
-    with subprocess.Popen(
+    with owned_process_group(
         [sys.executable, '-IB', '-c', holder, str(root), str(reg)],
         cwd=tmp_path, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
     ) as lock:
@@ -265,16 +269,19 @@ def test_s27_page_server_answers_while_device_move_is_in_flight(tmp_path, monkey
     env = _clean_env(root)
     ui_proc = None
     service_proc = None
-    with subprocess.Popen(
+    with owned_process_group(
         [sys.executable, '-IB', '-c', prior_code, str(root)],
         cwd=tmp_path, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     ) as prior_proc:
         try:
             assert prior_proc.stdout.readline().strip() == 'retired'
+            posix = os.name != 'nt'
             service_proc = subprocess.Popen(
                 [sys.executable, '-IB', '-c', service_code, str(root), str(prior_proc.pid)],
                 cwd=tmp_path, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                start_new_session=posix,
             )
+            register_owned_process(service_proc, founded_group=posix)
             assert service_proc.stdout.readline().strip() == 'in-move'
             assert service_proc.poll() is None
             assert probe_lock_holder(migration_lock_path_for(reg)) == 'held'
@@ -286,7 +293,9 @@ def test_s27_page_server_answers_while_device_move_is_in_flight(tmp_path, monkey
             ui_proc = subprocess.Popen(
                 runtime.ui_server_argv(sys.executable, '127.0.0.1', port),
                 cwd=tmp_path, env=ui_env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                start_new_session=posix,
             )
+            register_owned_process(ui_proc, founded_group=posix)
             with monkeypatch.context() as bounded:
                 bounded.setattr(runtime, 'SERVICE_SLOW_START_TIMEOUT_SECONDS', CHILD_READY_TIMEOUT_SECONDS)
                 runtime._wait_for_ui_bind(ui_proc.pid, port, bind_result)
@@ -369,11 +378,11 @@ def test_s27_quiet_home_moves_when_current_page_server_is_already_serving(tmp_pa
     port = _free_port()
     bind_result = tmp_path / 'ui-bind-result'
     ui_env = {**env, runtime._UI_BIND_RESULT_ENV: str(bind_result)}
-    ui_proc = subprocess.Popen(
+    with owned_process_group(
         runtime.ui_server_argv(sys.executable, '127.0.0.1', port),
         cwd=tmp_path, env=ui_env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-    )
-    try:
+        close_stdin=False,
+    ) as ui_proc:
         with monkeypatch.context() as bounded:
             bounded.setattr(runtime, 'SERVICE_SLOW_START_TIMEOUT_SECONDS', CHILD_READY_TIMEOUT_SECONDS)
             runtime._wait_for_ui_bind(ui_proc.pid, port, bind_result)
@@ -411,5 +420,3 @@ def test_s27_quiet_home_moves_when_current_page_server_is_already_serving(tmp_pa
         assert payload['state'] == 'ready'
         with closing(SQLiteSessionsService(reg)) as sessions:
             assert sessions.classify_reserved_agent_session('missing') == RESERVATION_ABSENT
-    finally:
-        _terminate(ui_proc)

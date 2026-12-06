@@ -37,10 +37,13 @@ from tests.fixtures.device_test_helpers import (
     BoundaryMeasurement,
     measure_device_boundary,
     reap_child,
+    register_owned_process,
     start_until_ready,
 )
 from vibe import device_cutover_handoff as handoff, device_cutover_processes, runtime
 from vibe.device_storage_state import UNUSABLE_KEY
+
+pytestmark = pytest.mark.reap_processes
 
 _ROOT = Path(__file__).resolve().parents[1]
 
@@ -206,6 +209,7 @@ with MigrationFileLock(Path(sys.argv[2]), timeout_seconds=0):
     print('held', flush=True)
     sys.stdin.readline()
 '''
+    posix = os.name != 'nt'
     proc = subprocess.Popen(
         [sys.executable, '-IB', '-c', code, str(_ROOT), str(lock_path)],
         cwd=cwd,
@@ -213,7 +217,9 @@ with MigrationFileLock(Path(sys.argv[2]), timeout_seconds=0):
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
+        start_new_session=posix,
     )
+    register_owned_process(proc, founded_group=posix)
     assert proc.stdout.readline().strip() == 'held'
     return proc
 
@@ -223,6 +229,7 @@ def _spawn_unknown_process(tmp_path: Path) -> subprocess.Popen:
     prior_install(tree)
     entry = tree / 'main.py'
     entry.write_text('import sys\nprint("ready", flush=True)\nsys.stdin.readline()\n', encoding='utf-8')
+    posix = os.name != 'nt'
     proc = subprocess.Popen(
         [sys.executable, '-B', str(entry)],
         cwd=tree,
@@ -230,7 +237,9 @@ def _spawn_unknown_process(tmp_path: Path) -> subprocess.Popen:
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
+        start_new_session=posix,
     )
+    register_owned_process(proc, founded_group=posix)
     assert proc.stdout.readline().strip() == 'ready'
     entry.unlink()
     return proc
@@ -242,6 +251,7 @@ def _spawn_prior_ui_process() -> subprocess.Popen:
         'import sys; print("ready", flush=True); sys.stdin.readline(); sys.exit(); '
         'run_ui_server()'
     )
+    posix = os.name != 'nt'
     proc = subprocess.Popen(
         [sys.executable, '-B', '-c', code],
         cwd=_ROOT,
@@ -249,7 +259,9 @@ def _spawn_prior_ui_process() -> subprocess.Popen:
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
+        start_new_session=posix,
     )
+    register_owned_process(proc, founded_group=posix)
     assert proc.stdout.readline().strip() == 'ready'
     return proc
 
@@ -268,6 +280,7 @@ handle.close()
 print('released', flush=True)
 sys.stdin.readline()
 '''
+    posix = os.name != 'nt'
     proc = subprocess.Popen(
         [sys.executable, '-IB', '-c', code, str(_ROOT)],
         cwd=cwd,
@@ -275,7 +288,9 @@ sys.stdin.readline()
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
+        start_new_session=posix,
     )
+    register_owned_process(proc, founded_group=posix)
     assert proc.stdout.readline().strip() == 'released'
     return proc
 

@@ -34,6 +34,8 @@ from tests.e2e.drivers.browser_main_flow_harness import (
     BrowserMainFlowHarness,
 )
 
+pytestmark = pytest.mark.reap_processes
+
 
 def _insecure_ssl_context() -> ssl.SSLContext:
     ctx = ssl.create_default_context()

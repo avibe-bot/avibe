@@ -2,7 +2,6 @@ import inspect
 import json
 import os
 import shutil
-import signal
 import stat
 import subprocess
 import sys
@@ -13,7 +12,12 @@ import unittest
 from pathlib import Path
 
 
+import pytest
+
 from tests.fixtures.control_files import complete, publish
+from tests.fixtures.device_test_helpers import owned_process_group, reap_child, register_owned_process
+
+pytestmark = pytest.mark.reap_processes
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 ENTRYPOINT = REPO_ROOT / "scripts" / "docker-entrypoint.sh"
@@ -137,20 +141,14 @@ class Stage:
         self.proc = subprocess.Popen(
             ["bash", str(ENTRYPOINT), "full"], cwd=REPO_ROOT, env=self.env, stdout=subprocess.DEVNULL,
             stderr=self.stderr_file, start_new_session=True)
+        register_owned_process(self.proc, founded_group=True)
 
     def close(self):
         if self.proc is not None:
-            try:
-                os.killpg(self.proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            self.proc.wait(timeout=15)
+            reap_child(self.proc, close_stdin=False, grace=0.0, kill_wait=15.0, founded_group=True)
             self.stderr_file.close()
-        for pid in self.extra:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+        for process in self.extra:
+            reap_child(process, close_stdin=False, grace=0.0, kill_wait=15.0, founded_group=True)
 
     def until(self, what, condition, seconds=60):
         """Polls for an event that will happen, and fails with the script's stderr if it does not."""
@@ -201,7 +199,8 @@ class Stage:
         """A process of its own, named in the pid file as the service that replaced the old one."""
         process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"], start_new_session=True,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.extra.append(process.pid)
+        register_owned_process(process, founded_group=True)
+        self.extra.append(process)
         self.runtime.mkdir(parents=True, exist_ok=True)
         publish(self.runtime / "vibe.pid", str(process.pid))
         return process.pid
@@ -312,17 +311,20 @@ class DockerEntrypointSupervisorTests(unittest.TestCase):
             env["PATH"] = f"{tmp_path}{os.pathsep}{env.get('PATH', '')}"
             env["AVIBE_HOME"] = str(tmp_path / "home")
 
-            result = subprocess.run(
+            with owned_process_group(
                 ["bash", str(ENTRYPOINT), "full"],
                 cwd=REPO_ROOT,
                 env=env,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=10,
-            )
+                close_stdin=False,
+                grace=0.0,
+            ) as proc:
+                stdout, stderr = proc.communicate(timeout=10)
 
-            self.assertEqual(result.returncode, 42, result.stdout + result.stderr)
-            self.assertIn("Service exited unexpectedly", result.stderr)
+            self.assertEqual(proc.returncode, 42, stdout + stderr)
+            self.assertIn("Service exited unexpectedly", stderr)
 
     def test_the_service_that_died_before_the_first_pass_gives_its_own_exit_code(self):
         # The start-up status call is held until the service is dead, so the loop's first pass comes after it.
@@ -395,16 +397,17 @@ class DockerEntrypointSupervisorTests(unittest.TestCase):
             env["AVIBE_HOME"] = str(tmp_path / "avibe-home")
             env["VIBE_REMOTE_HOME"] = str(tmp_path / "legacy-home")
 
-            proc = subprocess.Popen(
+            with owned_process_group(
                 ["bash", str(ENTRYPOINT), "full"],
                 cwd=REPO_ROOT,
                 env=env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
-                start_new_session=True,
-            )
-            try:
+                close_stdin=False,
+                grace=5.0,
+                kill_wait=5.0,
+            ):
                 runtime_pid_path = Path(env["AVIBE_HOME"]) / "runtime" / "vibe.pid"
                 for _ in range(50):
                     if runtime_pid_path.exists():
@@ -413,13 +416,6 @@ class DockerEntrypointSupervisorTests(unittest.TestCase):
                 self.assertTrue(runtime_pid_path.exists())
                 legacy_pid_path = Path(env["VIBE_REMOTE_HOME"]) / "runtime" / "vibe.pid"
                 self.assertFalse(legacy_pid_path.exists())
-            finally:
-                os.killpg(proc.pid, signal.SIGTERM)
-                try:
-                    proc.communicate(timeout=5)
-                except subprocess.TimeoutExpired:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                    proc.communicate(timeout=5)
 
     def _replacement_is_adopted(self, stage, replacement_pid):
         stage.until("the replacement was recorded in the status",

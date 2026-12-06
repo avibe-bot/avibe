@@ -24,6 +24,8 @@ from vibe import restart_supervisor
 from vibe import runtime
 from vibe.macos_session_diagnostics import CommandResult, MacOSSessionProbe
 
+pytestmark = pytest.mark.reap_processes
+
 
 def _fake_start_runtime(calls, service_pid: int = 222, ui_pid: int = 333):
     calls.append("start_runtime")
@@ -548,41 +550,49 @@ def test_a_restart_relaunches_the_replaced_runtime_s_desktop_identity(
     # The fake successor service, 222, and the service lock's owner.
     alive, owners = {222}, {222}
 
+    from tests.fixtures.device_test_helpers import reap_child, register_owned_process
+
     def spawn(env, *argv):
         runtime_env = {key: value for key, value in os.environ.items() if not key.startswith(("PYTHON", "AVIBE_DESKTOP"))}
         runtime_env.update(env)
-        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", *argv], env=runtime_env)
+        posix = os.name != "nt"
+        process = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)", *argv],
+            env=runtime_env,
+            start_new_session=posix,
+        )
+        register_owned_process(process, founded_group=posix)
         processes.append(process)
         alive.add(process.pid)
         return process.pid
 
-    if replaced in ("tagged", "untagged"):
-        service = spawn(launch if replaced == "tagged" else terminal)
-        owners.add(service)
-        paths.get_runtime_pid_path().write_text(str(service), encoding="utf-8")
-    elif replaced == "tagged-ui":
-        paths.get_runtime_pid_path().write_text(str(spawn(terminal)), encoding="utf-8")
-        ui = spawn(launch, "vibe.ui_server", "run_ui_server")
-        paths.get_runtime_ui_pid_path().write_text(str(ui), encoding="utf-8")
-    python = bundle / "python" / "bin" / "python3" if executable == "bundle" else tmp_path / "other" / "python3"
-    monkeypatch.setattr(sys, "executable", str(python))
-    calls = []
-    relaunched = {}
-
-    def start(start_ui=True, **_kwargs):
-        relaunched.update(os.environ)
-        return _fake_start_runtime(calls)
-
-    monkeypatch.setattr(restart_supervisor, "_stop_runtime_for_restart", lambda stop_ui=True, **_kwargs: _fake_stop_runtime(calls))
-    monkeypatch.setattr(restart_supervisor, "_start_runtime_processes", start)
-    monkeypatch.setattr(restart_supervisor, "_wait_for_service_lock_release", lambda: True)
-    monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid in alive)
-    monkeypatch.setattr(runtime, "service_pid_recorded", lambda pid: pid == 222)
-    # Holding the service lock is what makes a live pid the service.
-    monkeypatch.setattr(runtime, "service_lock_held_by", lambda pid: pid in owners)
-    monkeypatch.setattr(runtime, "wait_for_service_ready", lambda *args, **kwargs: 222)
-    monkeypatch.setattr(install_generations, "collect_install_generations", lambda launcher: None)
     try:
+        if replaced in ("tagged", "untagged"):
+            service = spawn(launch if replaced == "tagged" else terminal)
+            owners.add(service)
+            paths.get_runtime_pid_path().write_text(str(service), encoding="utf-8")
+        elif replaced == "tagged-ui":
+            paths.get_runtime_pid_path().write_text(str(spawn(terminal)), encoding="utf-8")
+            ui = spawn(launch, "vibe.ui_server", "run_ui_server")
+            paths.get_runtime_ui_pid_path().write_text(str(ui), encoding="utf-8")
+        python = bundle / "python" / "bin" / "python3" if executable == "bundle" else tmp_path / "other" / "python3"
+        monkeypatch.setattr(sys, "executable", str(python))
+        calls = []
+        relaunched = {}
+
+        def start(start_ui=True, **_kwargs):
+            relaunched.update(os.environ)
+            return _fake_start_runtime(calls)
+
+        monkeypatch.setattr(restart_supervisor, "_stop_runtime_for_restart", lambda stop_ui=True, **_kwargs: _fake_stop_runtime(calls))
+        monkeypatch.setattr(restart_supervisor, "_start_runtime_processes", start)
+        monkeypatch.setattr(restart_supervisor, "_wait_for_service_lock_release", lambda: True)
+        monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid in alive)
+        monkeypatch.setattr(runtime, "service_pid_recorded", lambda pid: pid == 222)
+        # Holding the service lock is what makes a live pid the service.
+        monkeypatch.setattr(runtime, "service_lock_held_by", lambda pid: pid in owners)
+        monkeypatch.setattr(runtime, "wait_for_service_ready", lambda *args, **kwargs: 222)
+        monkeypatch.setattr(install_generations, "collect_install_generations", lambda launcher: None)
         with mock.patch.dict(os.environ):
             for key in (*_DESKTOP_IDENTITY, "PYTHONDONTWRITEBYTECODE"):
                 os.environ.pop(key, None)
@@ -590,8 +600,7 @@ def test_a_restart_relaunches_the_replaced_runtime_s_desktop_identity(
             rc = restart_supervisor._run_restart_job(job_id="jobidentity", delay_seconds=0, vibe_path=None, trigger="test")
     finally:
         for process in processes:
-            process.kill()
-            process.wait()
+            reap_child(process, close_stdin=False, grace=0.0, kill_wait=5.0)
 
     assert rc == 0
     assert calls == ["stop_runtime", "start_runtime"]

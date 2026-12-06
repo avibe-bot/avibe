@@ -212,3 +212,305 @@ def test_reap_psutil_process_accepts_zombie_grandchild():
     proc = _ZombieGrandchild()
     reap_psutil_process(proc, grace=0.5, kill_wait=0.5, allow_zombie=True)  # type: ignore[arg-type]
     assert proc.terminated is True and proc.killed is False
+
+
+_LISTENING_GRANDCHILD_LAUNCHER = """
+import json, socket, subprocess, sys, time
+import psutil
+
+grandchild_code = '''
+import socket, sys, time
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.bind(("127.0.0.1", 0))
+sock.listen(5)
+print(sock.getsockname()[1], flush=True)
+try:
+    time.sleep(120)
+finally:
+    sock.close()
+'''
+grandchild = subprocess.Popen(
+    [sys.executable, "-c", grandchild_code],
+    stdout=subprocess.PIPE,
+    text=True,
+)
+port = int(grandchild.stdout.readline().strip())
+print(json.dumps({
+    "child_pid": psutil.Process().pid,
+    "child_created": psutil.Process().create_time(),
+    "grandchild_pid": grandchild.pid,
+    "grandchild_created": psutil.Process(grandchild.pid).create_time(),
+    "port": port,
+}), flush=True)
+time.sleep(120)
+"""
+
+
+def _pid_still_matches(pid: int, created: float) -> bool:
+    import psutil
+
+    try:
+        proc = psutil.Process(pid)
+        return proc.create_time() == created and proc.status() != psutil.STATUS_ZOMBIE
+    except psutil.Error:
+        return False
+
+
+def _port_accepts_connection(port: int) -> bool:
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.5)
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
+def _cleanup_leaked_pid(pid: int, created: float) -> None:
+    import psutil
+
+    try:
+        proc = psutil.Process(pid)
+        if proc.create_time() == created:
+            proc.kill()
+            proc.wait(timeout=5)
+    except psutil.Error:
+        pass
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process-group ownership")
+@pytest.mark.parametrize("exc_type", [RuntimeError, KeyboardInterrupt], ids=["failure", "keyboard-interrupt"])
+def test_owned_page_reaps_listening_descendant_and_frees_port(exc_type: type[BaseException]):
+    import json
+    from tests.fixtures.device_handoff_entry import owned_page
+
+    info: dict[str, object] = {}
+    try:
+        with pytest.raises(exc_type, match="boom"):
+            with owned_page(
+                [sys.executable, "-c", _LISTENING_GRANDCHILD_LAUNCHER],
+                stdout=subprocess.PIPE,
+                text=True,
+            ) as proc:
+                assert proc.stdout is not None
+                info = json.loads(proc.stdout.readline())
+                assert _port_accepts_connection(int(info["port"]))
+                raise exc_type("boom")
+
+        assert not _pid_still_matches(int(info["child_pid"]), float(info["child_created"]))
+        assert not _pid_still_matches(int(info["grandchild_pid"]), float(info["grandchild_created"]))
+        assert not _port_accepts_connection(int(info["port"]))
+    finally:
+        if info:
+            _cleanup_leaked_pid(int(info["grandchild_pid"]), float(info["grandchild_created"]))
+            _cleanup_leaked_pid(int(info["child_pid"]), float(info["child_created"]))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX SIGTERM worker teardown")
+def test_owned_page_reaps_listener_when_pytest_worker_receives_sigterm(tmp_path: Path):
+    import json
+    import select
+    import signal
+
+    ready_r, ready_w = os.pipe()
+    worker_script = tmp_path / "test_worker_sigterm_inner.py"
+    worker_script.write_text(
+        "import os, subprocess, sys\n"
+        "from tests.fixtures.device_handoff_entry import owned_page\n"
+        f"LAUNCHER = {_LISTENING_GRANDCHILD_LAUNCHER!r}\n"
+        "def test_hold_listener():\n"
+        "    fd = int(os.environ['READY_FD'])\n"
+        "    with owned_page([sys.executable, '-c', LAUNCHER], stdout=subprocess.PIPE, text=True) as proc:\n"
+        "        line = proc.stdout.readline()\n"
+        "        os.write(fd, line.encode('utf-8'))\n"
+        "        os.close(fd)\n"
+        "        proc.wait(timeout=60)\n",
+        encoding="utf-8",
+    )
+    info: dict[str, object] = {}
+    worker = subprocess.Popen(
+        [sys.executable, "-m", "pytest", "-p", "tests.conftest", "-p", "no:cacheprovider", "-q", str(worker_script)],
+        cwd=Path(__file__).resolve().parents[1],
+        env={**os.environ, "READY_FD": str(ready_w)},
+        pass_fds=(ready_w,),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    os.close(ready_w)
+    try:
+        ready, _, _ = select.select([ready_r], [], [], 30.0)
+        assert ready, f"worker never published listener info: {worker.stderr.read() if worker.stderr else ''}"
+        raw = os.read(ready_r, 4096).decode("utf-8").strip()
+        info = json.loads(raw)
+        assert _port_accepts_connection(int(info["port"]))
+
+        worker.send_signal(signal.SIGTERM)
+        worker.wait(timeout=15)
+
+        assert not _pid_still_matches(int(info["child_pid"]), float(info["child_created"]))
+        assert not _pid_still_matches(int(info["grandchild_pid"]), float(info["grandchild_created"]))
+        assert not _port_accepts_connection(int(info["port"]))
+    finally:
+        os.close(ready_r)
+        if worker.poll() is None:
+            worker.kill()
+            worker.wait(timeout=5)
+        for stream in (worker.stdout, worker.stderr):
+            if stream is not None and not stream.closed:
+                stream.close()
+        if info:
+            _cleanup_leaked_pid(int(info["grandchild_pid"]), float(info["grandchild_created"]))
+            _cleanup_leaked_pid(int(info["child_pid"]), float(info["child_created"]))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process-group ownership")
+def test_owned_process_group_reaps_surviving_listener_after_leader_exits():
+    import json
+    from tests.fixtures.device_test_helpers import owned_process_group
+
+    leader_exits_early = _LISTENING_GRANDCHILD_LAUNCHER.removesuffix("time.sleep(120)\n")
+    info: dict[str, object] = {}
+    try:
+        with owned_process_group(
+            [sys.executable, "-c", leader_exits_early],
+            stdout=subprocess.PIPE,
+            text=True,
+            close_stdin=False,
+        ) as proc:
+            assert proc.stdout is not None
+            info = json.loads(proc.stdout.readline())
+            assert proc.wait(timeout=10) == 0
+            assert _port_accepts_connection(int(info["port"]))
+
+        assert not _pid_still_matches(int(info["grandchild_pid"]), float(info["grandchild_created"]))
+        assert not _port_accepts_connection(int(info["port"]))
+    finally:
+        if info:
+            _cleanup_leaked_pid(int(info["grandchild_pid"]), float(info["grandchild_created"]))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process-group ownership")
+def test_browser_main_flow_harness_reaps_listeners_on_keyboard_interrupt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import json
+    from tests.e2e.drivers.browser_main_flow_harness import BrowserMainFlowHarness
+
+    harness = BrowserMainFlowHarness(root_dir=tmp_path / "harness")
+    inst = harness.instances["a"]
+    info: dict[str, object] = {}
+
+    def fake_inst_start() -> None:
+        proc = subprocess.Popen(
+            [sys.executable, "-c", _LISTENING_GRANDCHILD_LAUNCHER],
+            stdout=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        from tests.fixtures.device_test_helpers import register_owned_process
+
+        register_owned_process(proc, founded_group=True)
+        inst._processes.append(proc)
+        assert proc.stdout is not None
+        info.update(json.loads(proc.stdout.readline()))
+        assert _port_accepts_connection(int(info["port"]))
+
+    monkeypatch.setattr(inst, "start", fake_inst_start)
+    monkeypatch.setattr(harness, "_start_control_server", lambda: (_ for _ in ()).throw(KeyboardInterrupt("ctrl-c")))
+    try:
+        with pytest.raises(KeyboardInterrupt, match="ctrl-c"):
+            harness.start()
+
+        assert not _pid_still_matches(int(info["child_pid"]), float(info["child_created"]))
+        assert not _pid_still_matches(int(info["grandchild_pid"]), float(info["grandchild_created"]))
+        assert not _port_accepts_connection(int(info["port"]))
+    finally:
+        harness.stop()
+        if info:
+            _cleanup_leaked_pid(int(info["grandchild_pid"]), float(info["grandchild_created"]))
+            _cleanup_leaked_pid(int(info["child_pid"]), float(info["child_created"]))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX SIGTERM reentrancy")
+def test_worker_sigterm_does_not_deadlock_while_registry_lock_is_held():
+    import json
+    import select
+    import signal
+
+    ready_r, ready_w = os.pipe()
+    probe_code = (
+        "import os, subprocess, sys, time\n"
+        "from tests.fixtures import device_test_helpers as h\n"
+        f"LAUNCHER = {_LISTENING_GRANDCHILD_LAUNCHER!r}\n"
+        "fd = int(os.environ['READY_FD'])\n"
+        "with h.owned_process_group([sys.executable, '-c', LAUNCHER], stdout=subprocess.PIPE, text=True, close_stdin=False) as proc:\n"
+        "    line = proc.stdout.readline()\n"
+        "    with h._OWNED_GROUPS_LOCK:\n"
+        "        os.write(fd, line.encode('utf-8'))\n"
+        "        os.close(fd)\n"
+        "        time.sleep(30)\n"
+    )
+    info: dict[str, object] = {}
+    worker = subprocess.Popen(
+        [sys.executable, "-c", probe_code],
+        cwd=Path(__file__).resolve().parents[1],
+        env={**os.environ, "READY_FD": str(ready_w)},
+        pass_fds=(ready_w,),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    os.close(ready_w)
+    try:
+        ready, _, _ = select.select([ready_r], [], [], 30.0)
+        assert ready, f"probe never signaled lock held: {worker.stderr.read() if worker.stderr else ''}"
+        info = json.loads(os.read(ready_r, 4096).decode("utf-8").strip())
+        assert _port_accepts_connection(int(info["port"]))
+
+        worker.send_signal(signal.SIGTERM)
+        code = worker.wait(timeout=10)
+        assert code == -signal.SIGTERM
+
+        assert not _pid_still_matches(int(info["child_pid"]), float(info["child_created"]))
+        assert not _pid_still_matches(int(info["grandchild_pid"]), float(info["grandchild_created"]))
+        assert not _port_accepts_connection(int(info["port"]))
+    finally:
+        os.close(ready_r)
+        if worker.poll() is None:
+            worker.kill()
+            worker.wait(timeout=5)
+        for stream in (worker.stdout, worker.stderr):
+            if stream is not None and not stream.closed:
+                stream.close()
+        if info:
+            _cleanup_leaked_pid(int(info["grandchild_pid"]), float(info["grandchild_created"]))
+            _cleanup_leaked_pid(int(info["child_pid"]), float(info["child_created"]))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process-group ownership")
+def test_reap_child_works_when_psutil_is_monkeypatched(monkeypatch: pytest.MonkeyPatch):
+    import json
+    from types import SimpleNamespace
+    import psutil
+    from tests.fixtures.device_test_helpers import owned_process_group
+
+    info: dict[str, object] = {}
+    try:
+        with owned_process_group(
+            [sys.executable, "-c", _LISTENING_GRANDCHILD_LAUNCHER],
+            stdout=subprocess.PIPE,
+            text=True,
+            close_stdin=False,
+        ) as proc:
+            assert proc.stdout is not None
+            info = json.loads(proc.stdout.readline())
+            assert _port_accepts_connection(int(info["port"]))
+            monkeypatch.setattr(psutil, "Process", lambda pid=None: SimpleNamespace(pid=pid))
+            monkeypatch.setattr(psutil, "pids", lambda: [os.getpid()])
+
+        monkeypatch.undo()
+        assert not _pid_still_matches(int(info["child_pid"]), float(info["child_created"]))
+        assert not _pid_still_matches(int(info["grandchild_pid"]), float(info["grandchild_created"]))
+        assert not _port_accepts_connection(int(info["port"]))
+    finally:
+        monkeypatch.undo()
+        if info:
+            _cleanup_leaked_pid(int(info["grandchild_pid"]), float(info["grandchild_created"]))
+            _cleanup_leaked_pid(int(info["child_pid"]), float(info["child_created"]))

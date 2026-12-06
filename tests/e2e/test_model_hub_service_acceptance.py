@@ -39,6 +39,8 @@ import pytest
 
 from tests.e2e import windows_install_observation as win_observation
 
+pytestmark = pytest.mark.reap_processes
+
 _MOCK_UPSTREAM = Path(__file__).resolve().parent / "drivers" / "mock_llm_upstream.py"
 _BACKEND_CATALOG = Path(__file__).resolve().parents[2] / "vibe" / "data" / "backend_models.json"
 _CHAT_KEY = "sk-acceptance-chat-not-real"

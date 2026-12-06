@@ -20,11 +20,14 @@ from tests.fixtures.device_serving_origin import serving_prepared_origin
 from tests.fixtures.device_test_helpers import (
     CHILD_READY_TIMEOUT_SECONDS,
     measure_device_boundary,
+    owned_process_group,
     reap_child,
     start_until_ready,
 )
 from tests.test_device_legacy_cut import released_home
 from vibe import cli, device_cutover_handoff as handoff, restart_supervisor as supervisor, runtime
+
+pytestmark = pytest.mark.reap_processes
 
 
 @pytest.mark.no_sqlite_template
@@ -44,8 +47,8 @@ def test_restart_reaches_ready_when_an_old_worker_becomes_unidentifiable_after_s
     entry = tree / 'main.py'
     entry.write_text('import sys\nprint("ready", flush=True)\nsys.stdin.readline()\n')
     env = {k: os.environ[k] for k in ('HOME', 'PATH', 'SYSTEMROOT', 'TMPDIR', 'AVIBE_HOME') if k in os.environ}
-    with subprocess.Popen([sys.executable, '-B', str(entry)], cwd=tree, env=env,
-                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as worker:
+    with owned_process_group([sys.executable, '-B', str(entry)], cwd=tree, env=env,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as worker:
         try:
             assert worker.stdout.readline().strip() == 'ready'
             monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid(), worker.pid])
@@ -112,7 +115,7 @@ def test_restart_with_visible_unknown_keeps_service_scope_and_reaches_ready(tmp_
     entry = tree / 'main.py'
     entry.write_text('import sys\nprint("pending", flush=True)\nsys.stdin.readline()\n')
     env = {k: os.environ[k] for k in ('HOME', 'PATH', 'SYSTEMROOT', 'TMPDIR', 'AVIBE_HOME') if k in os.environ}
-    with subprocess.Popen([sys.executable, '-B', str(entry)], cwd=tree, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env) as child:
+    with owned_process_group([sys.executable, '-B', str(entry)], cwd=tree, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env) as child:
         try:
             assert child.stdout.readline().strip() == 'pending'
             entry.unlink()
@@ -202,8 +205,8 @@ def test_seeded_service_start_with_unknown_process_keeps_released_health(tmp_pat
     entry = prior_install(tree) / 'service_main.py'
     entry.write_text('import sys\nprint("ready", flush=True)\nsys.stdin.readline()\n')
     env = {k: os.environ[k] for k in ('HOME', 'PATH', 'SYSTEMROOT', 'TMPDIR', 'AVIBE_HOME') if k in os.environ}
-    with subprocess.Popen([sys.executable, '-B', str(entry)], cwd=tree, env=env,
-                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
+    with owned_process_group([sys.executable, '-B', str(entry)], cwd=tree, env=env,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
         try:
             assert child.stdout.readline().strip() == 'ready'
             entry.unlink()
@@ -347,11 +350,10 @@ sys.modules['core.controller'] = types.SimpleNamespace(Controller=Controller)
 main.main()
 ''')
             from tests.test_device_health_release_compat import phone_env
-            old = resources.enter_context(subprocess.Popen(
+            old = resources.enter_context(owned_process_group(
                 [sys.executable, '-IB', str(actor), str(seed.parents[1] / 'release')], cwd=tree,
                 env=dict(phone_env(tmp_path), AVIBE_HOME=str(home), VIBE_DISABLE_STDOUT_LOGGING='1'),
-                stdout=subprocess.PIPE, text=True))
-            resources.callback(reap_child, old, close_stdin=False)
+                stdout=subprocess.PIPE, text=True, close_stdin=False))
             assert old.stdout.readline().strip() == 'tagged service ready'
             assert runtime.resolve_service_owner_pid() == old.pid
         extra = None
@@ -362,9 +364,8 @@ main.main()
             other.write_text('import sys\nprint("ready", flush=True)\nsys.stdin.readline()\n')
             env = {k: os.environ[k] for k in ('HOME', 'PATH', 'SYSTEMROOT', 'TMPDIR', 'AVIBE_HOME') if k in os.environ}
             env['AVIBE_HOME'] = str(tmp_path / 'other-instance')
-            extra = resources.enter_context(subprocess.Popen([sys.executable, '-B', str(other)], cwd=tree, env=env,
+            extra = resources.enter_context(owned_process_group([sys.executable, '-B', str(other)], cwd=tree, env=env,
                                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True))
-            resources.callback(reap_child, extra)
             assert extra.stdout.readline().strip() == 'ready'
         monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()] +
                             [p.pid for p in (old, extra) if p is not None and p.poll() is None])

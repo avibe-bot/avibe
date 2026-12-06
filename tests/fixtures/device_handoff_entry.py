@@ -1,7 +1,6 @@
 """Recognizable prior-install layout around inert service/UI test entries."""
 from contextlib import contextmanager
 from pathlib import Path
-import subprocess
 import time
 
 from vibe.device_cutover_processes import _PATH_BIRTH_MARGIN
@@ -47,14 +46,11 @@ def earlier_page(root: Path):
 
 @contextmanager
 def owned_page(*args, **kwargs):
-    """Reap this exact child even when it imports the wrong module or ignores EOF."""
-    from tests.fixtures.device_test_helpers import reap_child
+    """Reap this exact child and its process group on exit or worker SIGTERM."""
+    from tests.fixtures.device_test_helpers import owned_process_group
 
-    proc = subprocess.Popen(*args, **kwargs)
-    try:
+    with owned_process_group(*args, close_stdin=False, **kwargs) as proc:
         yield proc
-    finally:
-        reap_child(proc, close_stdin=False)
 
 
 def runtime_overlay(root: Path) -> Path:
