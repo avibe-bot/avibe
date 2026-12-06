@@ -1936,45 +1936,38 @@ def test_desktop_shell_moves_full_clippy_to_nightly_and_reuses_workspace_targets
     # No Clippy command remains in the PR desktop-shell workflow.
     assert not any(cmd[1] == "clippy" for _, _, cmd in all_shell_cargo)
 
-    # Both macOS and Windows keep lib/bin/integration tests, doctests, and the
-    # release-consumed `verify_update` example compiled and tested.
-    def _applies_to(step: dict, os_name: str) -> bool:
-        cond = str(step.get("if") or "")
-        if not cond:
-            return True
-        other = "Windows" if os_name == "macOS" else "macOS"
-        return f"runner.os == '{other}'" not in cond
+    # Cross-platform steps keep lib/bin/integration tests, doctests, and the
+    # release-consumed `verify_update` example compiled and tested on both OSes.
+    unconditional_cargo = [
+        _split_cargo_args(cmd)
+        for _, step, cmd in all_shell_cargo
+        if not step.get("if")
+    ]
+    assert any(
+        sub == "test"
+        and {"--locked", "--workspace", "--all-features", "--lib", "--bins", "--tests"}.issubset(args)
+        and "--no-run" not in args
+        for sub, args, _ in unconditional_cargo
+    )
+    assert any(
+        sub == "test"
+        and {"--locked", "--workspace", "--all-features", "--doc"}.issubset(args)
+        and "--no-run" not in args
+        for sub, args, _ in unconditional_cargo
+    )
+    assert any(
+        sub == "build"
+        and {"--locked", "--workspace", "--all-features"}.issubset(args)
+        and "verify_update" in _cargo_option_values(args, "--example")
+        for sub, args, _ in unconditional_cargo
+    )
 
-    for os_name in ("macOS", "Windows"):
-        os_cargo = [
-            _split_cargo_args(cmd)
-            for _, step, cmd in all_shell_cargo
-            if _applies_to(step, os_name)
-        ]
-        assert any(
-            sub == "test"
-            and {"--locked", "--workspace", "--all-features", "--lib", "--bins", "--tests"}.issubset(args)
-            and "--no-run" not in args
-            for sub, args, _ in os_cargo
-        ), os_name
-        assert any(
-            sub == "test"
-            and {"--locked", "--workspace", "--all-features", "--doc"}.issubset(args)
-            and "--no-run" not in args
-            for sub, args, _ in os_cargo
-        ), os_name
-        assert any(
-            sub == "build"
-            and {"--locked", "--workspace", "--all-features"}.issubset(args)
-            and "verify_update" in _cargo_option_values(args, "--example")
-            for sub, args, _ in os_cargo
-        ), os_name
-
-    # Windows Cargo test/build steps stay on pwsh (default or explicit) so
-    # Git Bash <-> pwsh env differences do not trigger duplicate avibe-desktop compiles.
-    for _, step, cmd in all_shell_cargo:
-        if _applies_to(step, "Windows") and cmd[1] in {"test", "build"}:
-            assert step.get("shell") != "bash", (step.get("name"), cmd)
+    # `Test Rust` keeps its own independent timeout rather than sharing a step
+    # timeout window with DSMOKE.
+    test_rust_step = next(step for step in steps if step.get("name") == "Test Rust")
+    assert test_rust_step.get("if") is None
+    assert test_rust_step.get("timeout-minutes") == 20
+    assert "run_desktop_main_flow_smoke.py" not in (test_rust_step.get("run") or "")
 
     # Every --all-features test/build invocation stays on the unified workspace
     # feature graph rather than recompiling a single `-p` package.
@@ -2273,46 +2266,36 @@ def test_desktop_shell_runs_main_flow_smoke_on_both_platforms_and_fails_closed(t
         (ROOT / ".github/workflows/desktop-shell.yml").read_text(encoding="utf-8")
     )
     steps = shell["jobs"]["shell"]["steps"]
-    def _applies_to(step: dict, os_name: str) -> bool:
-        cond = str(step.get("if") or "")
-        if not cond:
-            return True
-        other = "Windows" if os_name == "macOS" else "macOS"
-        return f"runner.os == '{other}'" not in cond
-
-    for os_name in ("macOS", "Windows"):
-        os_steps = [(idx, step) for idx, step in enumerate(steps) if _applies_to(step, os_name)]
-        os_cargo = [
-            _split_cargo_args(cmd)
-            for _, step in os_steps
-            for cmd in _extract_cargo_invocations(step.get("run") or "")
-        ]
-        assert any(
-            sub == "build"
-            and {"--locked", "--workspace", "--all-features"}.issubset(args)
-            and "dsmoke_fake_claude" in _cargo_option_values(args, "--example")
-            for sub, args, _ in os_cargo
-        ), os_name
-        dsmoke_entries = [
-            (idx, step)
-            for idx, step in os_steps
-            if "run_desktop_main_flow_smoke.py" in (step.get("run") or "")
-            and "--fixtures" in (step.get("run") or "")
-        ]
-        assert len(dsmoke_entries) == 1, (os_name, [s.get("name") for _, s in dsmoke_entries])
-        dsmoke_idx, _ = dsmoke_entries[0]
-        workbench_indices = [
-            idx
-            for idx, step in os_steps
-            if "vite.js build" in (step.get("run") or "")
-        ]
-        uv_sync_indices = [
-            idx
-            for idx, step in os_steps
-            if "uv sync --frozen --no-install-project --no-dev" in (step.get("run") or "")
-        ]
-        assert workbench_indices and min(workbench_indices) < dsmoke_idx, os_name
-        assert uv_sync_indices and min(uv_sync_indices) < dsmoke_idx, os_name
+    unconditional_cargo = [
+        _split_cargo_args(cmd)
+        for step in steps
+        if not step.get("if")
+        for cmd in _extract_cargo_invocations(step.get("run") or "")
+    ]
+    assert any(
+        sub == "build"
+        and {"--locked", "--workspace", "--all-features"}.issubset(args)
+        and "dsmoke_fake_claude" in _cargo_option_values(args, "--example")
+        for sub, args, _ in unconditional_cargo
+    )
+    dsmoke_step = next(
+        step
+        for step in steps
+        if step.get("name") == "Verify desktop main-flow smoke (DSMOKE-001..005) in a real WebView"
+    )
+    assert dsmoke_step.get("if") is None
+    assert "run_desktop_main_flow_smoke.py" in (dsmoke_step.get("run") or "")
+    step_names = [step.get("name") for step in steps]
+    deps_idx = step_names.index("Install bootstrap, shared UI, and startup fixture dependencies")
+    build_idx = step_names.index("Build bootstrap and Workbench UI bundles and run static checks")
+    dsmoke_idx = step_names.index(
+        "Verify desktop main-flow smoke (DSMOKE-001..005) in a real WebView"
+    )
+    assert steps[deps_idx].get("if") is None
+    assert steps[build_idx].get("if") is None
+    assert deps_idx < build_idx < dsmoke_idx
+    assert "'uv', 'sync', '--frozen', '--no-install-project', '--no-dev'" in (steps[deps_idx].get("run") or "")
+    assert "'node_modules/vite/bin/vite.js', 'build'" in (steps[build_idx].get("run") or "")
 
     runner_path = ROOT / "desktop/src-tauri/tests/run_desktop_main_flow_smoke.py"
     spec = importlib.util.spec_from_file_location("run_desktop_main_flow_smoke", runner_path)
@@ -2757,165 +2740,441 @@ def test_ci_checkout_installs_constrain_runtime_and_dev_dependencies(tmp_path: P
     } <= wheel_test_jobs
 
 
-@pytest.mark.parametrize("fail_side", ["none", "probe", "background", "sidecar_fixture", "missing_binary"])
-def test_desktop_shell_macos_overlapped_steps_keep_probes_serial_and_propagate_failures(
-    tmp_path: Path, fail_side: str
-) -> None:
+def _desktop_shell_step_runs_on_matrix(step: dict, *, runner_os: str, matrix_os: str) -> bool:
+    cond = step.get("if")
+    if cond is None:
+        return True
+    cond_s = str(cond).strip()
+    if cond_s == "runner.os == 'macOS'":
+        return runner_os == "macOS"
+    if cond_s == "runner.os == 'Windows'":
+        return runner_os == "Windows"
+    if cond_s == "runner.os == 'macOS' && matrix.os != 'xcode-27'":
+        return runner_os == "macOS" and matrix_os != "xcode-27"
+    if cond_s == "matrix.os != 'xcode-27'":
+        return matrix_os != "xcode-27"
+    # Master-only or cache-conditional steps are not required PR gate checks.
+    if any(tok in cond_s for tok in ("github.event_name", "steps.", "inputs.")):
+        return False
+    raise AssertionError(f"Unexpected desktop-shell step condition: {step.get('name')!r}: {cond_s!r}")
+
+
+def test_desktop_shell_matrix_parity_and_exclusive_timing_gates() -> None:
     shell = yaml.safe_load((ROOT / ".github/workflows/desktop-shell.yml").read_text(encoding="utf-8"))
     steps = shell["jobs"]["shell"]["steps"]
-    install_ui_idx, install_ui_step = next(
-        (i, s) for i, s in enumerate(steps) if s.get("name") == "Install bootstrap and shared account UI dependencies"
-    )
-    bootstrap_idx = next(i for i, s in enumerate(steps) if s.get("name") == "Build bootstrap UI")
-    assert install_ui_idx < bootstrap_idx
+    matrix_legs = [
+        ("macOS", "macos-26"),
+        ("macOS", "xcode-27"),
+        ("Windows", "windows-latest"),
+    ]
+    shared_needles = [
+        "'npm', 'ci'",
+        "'../ui'",
+        "'uv==0.13.7'",
+        "'uv', 'sync', '--frozen', '--no-install-project', '--no-dev'",
+        "PyYAML==6.0.3",
+        "prepare-cua-driver.py --check-manifest",
+        "'npm', 'run', 'build'",
+        "'node_modules/vite/bin/vite.js', 'build'",
+        "'npm', 'run', 'test:i18n'",
+        "'npm', 'run', 'test:bootstrap'",
+        "'cargo', 'fmt', '--all', '--', '--check'",
+        "cargo test --locked --workspace --all-features --lib --bins --tests",
+        "cargo test --locked --workspace --all-features --doc",
+        "cargo build --locked --workspace --all-features --example verify_update",
+        "direct_sidecar_fixture.py",
+        "desktop_direct_real_sidecar",
+        "direct_webview_probe",
+        "cmd_start_stdout_reaches_eof",
+        "cmd_start_receipt_timeout_override",
+        "run_desktop_main_flow_smoke.py",
+        "cargo build --locked --workspace",
+    ]
+    macos_needles = [
+        "vault_window_probe",
+        "retired_workbench_probe",
+        "show_window_probe",
+        "verify-macos-build-version",
+    ]
+    windows_needles = [
+        "windows_native_account_jar_lifecycle",
+        "elevated_shell_is_refused_before_process_creation",
+        "test-windows-computer-use-process.ps1",
+        "test-windows-update.ps1",
+    ]
 
-    # Every OS runs direct_sidecar_fixture.py in a strictly earlier step than
-    # desktop_direct_real_sidecar so GITHUB_ENV applies across the step boundary.
-    for os_name in ("macOS", "Windows"):
-        other = "Windows" if os_name == "macOS" else "macOS"
-        os_steps = [
-            (i, s) for i, s in enumerate(steps) if f"runner.os == '{other}'" not in str(s.get("if") or "")
+    for runner_os, matrix_os in matrix_legs:
+        leg_steps = [
+            step
+            for step in steps
+            if _desktop_shell_step_runs_on_matrix(step, runner_os=runner_os, matrix_os=matrix_os)
         ]
-        producer_indices = [i for i, s in os_steps if "direct_sidecar_fixture.py" in (s.get("run") or "")]
-        consumer_indices = [i for i, s in os_steps if "desktop_direct_real_sidecar" in (s.get("run") or "")]
-        assert len(producer_indices) == 1 and len(consumer_indices) == 1, os_name
-        assert producer_indices[0] < consumer_indices[0], os_name
+        leg_runs = "\n".join(str(step.get("run") or "") for step in leg_steps)
+        for needle in shared_needles:
+            assert needle in leg_runs, (matrix_os, needle)
+        for needle in macos_needles:
+            assert (needle in leg_runs) == (runner_os == "macOS"), (matrix_os, needle)
+        for needle in windows_needles:
+            assert (needle in leg_runs) == (runner_os == "Windows"), (matrix_os, needle)
+        assert (
+            "run_cookie_probe.py target/debug/examples/composer_caret_probe" in leg_runs
+        ) == (matrix_os == "macos-26"), matrix_os
 
-    prep_step = next(
-        s for s in steps if s.get("name") == "Verify direct, retired, and Show WebView probes while preparing Workbench and Runtime fixtures"
+    step_names = [step.get("name") for step in steps]
+    ordered_steps = [
+        "Install bootstrap, shared UI, and startup fixture dependencies",
+        "Install pinned driver validation dependency",
+        "Validate private Runtime build inputs",
+        "Build bootstrap and Workbench UI bundles and run static checks",
+        "Verify the Vault sandbox window boundary in a real WebView",
+        "Test Rust",
+        "Verify real Windows account credential storage (must run exactly once)",
+        "Verify released direct sidecar interop on loopback",
+        "Test authenticated Desktop CONNECT against the verified sidecar",
+        "Verify the direct path's WebView adapters in a real WebView",
+        "Verify elevated shell cannot start the Computer Use driver",
+        "Verify ordinary-user Computer Use process ownership",
+        "Verify launcher stdout closes while Runtime children stay alive",
+        "Verify shell timeout reaches the real startup producer",
+        "Verify desktop main-flow smoke (DSMOKE-001..005) in a real WebView",
+        "Verify Windows installer transaction with isolated native fixtures",
+        "Build the shell",
+        "Verify macOS SDK and deployment target ceiling",
+        "Verify retired Workbench web views stop in a real WebView",
+        "Verify a Show window opens through the shell launch path",
+        "Verify the composer draws its caret in a real WebView",
+    ]
+    indices = [step_names.index(name) for name in ordered_steps]
+    assert indices == sorted(indices), list(zip(ordered_steps, indices))
+
+    # Every timing-sensitive, WebView, account-credential, sidecar, and DSMOKE
+    # step runs exclusively (no concurrent background process or subshell).
+    exclusive_step_names = [
+        "Test Rust",
+        "Verify real Windows account credential storage (must run exactly once)",
+        "Verify released direct sidecar interop on loopback",
+        "Test authenticated Desktop CONNECT against the verified sidecar",
+        "Verify the direct path's WebView adapters in a real WebView",
+        "Verify elevated shell cannot start the Computer Use driver",
+        "Verify ordinary-user Computer Use process ownership",
+        "Verify launcher stdout closes while Runtime children stay alive",
+        "Verify shell timeout reaches the real startup producer",
+        "Verify desktop main-flow smoke (DSMOKE-001..005) in a real WebView",
+        "Verify Windows installer transaction with isolated native fixtures",
+        "Verify retired Workbench web views stop in a real WebView",
+        "Verify a Show window opens through the shell launch path",
+    ]
+    for name in exclusive_step_names:
+        step = next(s for s in steps if s.get("name") == name)
+        run = str(step.get("run") or "")
+        assert "Start-Process" not in run, name
+        assert "subprocess.Popen" not in run, name
+        assert "threading.Thread" not in run, name
+        assert not re.search(r"(?<!&)&\s*$", run, flags=re.MULTILINE), name
+
+    timeout_step = next(
+        s for s in steps if s.get("name") == "Verify shell timeout reaches the real startup producer"
     )
-    smoke_step = next(
-        s for s in steps if s.get("name") == "Verify desktop main-flow smoke (DSMOKE-001..005) while running Rust and Runtime tests"
-    )
+    assert timeout_step.get("if") is None
+    assert (timeout_step.get("env") or {}).get("AVIBE_DESKTOP_READY_TIMEOUT_SECONDS") == "1"
+
+
+@pytest.mark.parametrize(
+    ("step_name", "fail_target", "expected_code", "expected_lane"),
+    [
+        ("Install bootstrap, shared UI, and startup fixture dependencies", "none", 0, None),
+        ("Install bootstrap, shared UI, and startup fixture dependencies", "desktop_npm_ci", 11, "desktop-npm-ci"),
+        ("Install bootstrap, shared UI, and startup fixture dependencies", "ui_npm_ci", 12, "ui-npm-ci"),
+        ("Install bootstrap, shared UI, and startup fixture dependencies", "pip_uv", 13, "startup-venv"),
+        ("Install bootstrap, shared UI, and startup fixture dependencies", "uv_sync", 14, "startup-venv"),
+        ("Build bootstrap and Workbench UI bundles and run static checks", "none", 0, None),
+        ("Build bootstrap and Workbench UI bundles and run static checks", "bootstrap_build", 21, "bootstrap-build"),
+        ("Build bootstrap and Workbench UI bundles and run static checks", "workbench_build", 22, "workbench-build"),
+        ("Build bootstrap and Workbench UI bundles and run static checks", "test_i18n", 23, "bootstrap-checks"),
+        ("Build bootstrap and Workbench UI bundles and run static checks", "test_bootstrap", 24, "bootstrap-checks"),
+        ("Build bootstrap and Workbench UI bundles and run static checks", "cargo_fmt", 25, "rustfmt"),
+    ],
+)
+def test_desktop_shell_concurrent_prep_steps_propagate_every_command_failure_and_trace_logs(
+    tmp_path: Path,
+    step_name: str,
+    fail_target: str,
+    expected_code: int,
+    expected_lane: str | None,
+) -> None:
+    shell = yaml.safe_load((ROOT / ".github/workflows/desktop-shell.yml").read_text(encoding="utf-8"))
+    step = next(s for s in shell["jobs"]["shell"]["steps"] if s.get("name") == step_name)
+    assert step.get("if") is None
+    assert step.get("shell") == "python"
 
     ws = tmp_path / "ws"
     desktop = ws / "desktop"
-    examples = desktop / "target/debug/examples"
     ui_vite = ws / "ui/node_modules/vite/bin"
     runner_temp = tmp_path / "runner-temp"
     fake_bin = tmp_path / "bin"
-    github_env = tmp_path / "github.env"
-    for d in (examples, ui_vite, runner_temp, fake_bin):
-        d.mkdir(parents=True)
+    for directory in (desktop, ui_vite, runner_temp, fake_bin):
+        directory.mkdir(parents=True)
     (ui_vite / "vite.js").write_text("", encoding="utf-8")
-    github_env.write_text("", encoding="utf-8")
-
-    # Functional test of shared UI install step: both desktop and ui run `npm ci`,
-    # and a failing producer in either directory blocks `Build bootstrap UI`.
-    if fail_side == "none":
-        npm_trace = tmp_path / "npm-install.log"
-        npm_stub = fake_bin / "npm"
-        npm_stub.write_text(
-            '#!/bin/sh\n'
-            'echo "$(pwd):$*" >> "$NPM_TRACE"\n'
-            'if [ "${FAIL_UI_NPM:-0}" = "1" ] && [ "$(basename "$(pwd)")" = "ui" ]; then exit 41; fi\n'
-            'exit 0\n',
-            encoding="utf-8",
-        )
-        npm_stub.chmod(0o755)
-        install_env = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}", "NPM_TRACE": str(npm_trace)}
-        res_ok = subprocess.run(
-            [sys.executable, "-c", install_ui_step["run"]], cwd=desktop, env=install_env, capture_output=True, text=True
-        )
-        assert res_ok.returncode == 0, res_ok.stderr
-        recorded = set(npm_trace.read_text(encoding="utf-8").splitlines())
-        assert {f"{desktop.resolve()}:ci", f"{(ws / 'ui').resolve()}:ci"} == recorded
-
-        res_fail = subprocess.run(
-            [sys.executable, "-c", install_ui_step["run"]],
-            cwd=desktop,
-            env={**install_env, "FAIL_UI_NPM": "1"},
-            capture_output=True,
-            text=True,
-        )
-        assert res_fail.returncode == 41
 
     trace = tmp_path / "trace.log"
-    for name in ("direct_webview_probe", "retired_workbench_probe", "show_window_probe", "dsmoke_runner", "dsmoke_fake_claude"):
-        if fail_side == "missing_binary" and name in {"show_window_probe", "dsmoke_runner"}:
-            continue
-        p = examples / name
-        exit_code = 17 if (fail_side == "probe" and name == "direct_webview_probe") else 0
-        p.write_text(f"#!/bin/sh\necho {name} >> \"$TRACE\"\nexit {exit_code}\n", encoding="utf-8")
-        p.chmod(0o755)
 
     def write_stub(tool: str, body: str) -> None:
-        p = fake_bin / tool
-        p.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
-        p.chmod(0o755)
+        path = fake_bin / tool
+        path.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+        path.chmod(0o755)
 
-    write_stub("npm", 'echo "npm:$*" >> "$TRACE"; exit 0')
-    write_stub("node", 'echo "node:$*" >> "$TRACE"; exit 0')
-    write_stub("uv", f'echo "uv:$*" >> "$TRACE"; exit {23 if fail_side == "background" else 0}')
     write_stub(
-        "cargo",
-        f'''echo "cargo:$*" >> "$TRACE"
-case "$*" in
-  *desktop_direct_real_sidecar*)
-    [ -n "${{AVIBE_TEST_DIRECT_SIDECAR:-}}" ] || {{ echo "missing AVIBE_TEST_DIRECT_SIDECAR" >&2; exit 43; }}
-    echo "sidecar_env=$AVIBE_TEST_DIRECT_SIDECAR" >> "$TRACE"
+        "npm",
+        '''dir="$(basename "$(pwd)")"
+echo "npm:$dir:$*"
+echo "npm:$dir:$*" >> "$TRACE"
+case "$dir:$*" in
+  "desktop:ci")
+    [ "$FAIL_TARGET" = "desktop_npm_ci" ] && exit 11
+    ;;
+  "ui:ci")
+    [ "$FAIL_TARGET" = "ui_npm_ci" ] && exit 12
+    ;;
+  "desktop:run build")
+    [ "$FAIL_TARGET" = "bootstrap_build" ] && exit 21
+    ;;
+  "desktop:run test:i18n")
+    [ "$FAIL_TARGET" = "test_i18n" ] && exit 23
+    ;;
+  "desktop:run test:bootstrap")
+    [ "$FAIL_TARGET" = "test_bootstrap" ] && exit 24
     ;;
 esac
-exit {29 if fail_side == "background" else 0}''',
+exit 0''',
     )
     write_stub(
         "python",
-        f'''echo "python:$*" >> "$TRACE"
+        '''dir="$(basename "$(pwd)")"
+echo "python:$dir:$*"
+echo "python:$dir:$*" >> "$TRACE"
 case "$*" in
-  *direct_sidecar_fixture.py*)
-    if [ "{fail_side}" = "sidecar_fixture" ]; then exit 37; fi
-    echo "AVIBE_TEST_DIRECT_SIDECAR={runner_temp}/desktop-direct-interop/avibe-direct-transport" >> "$GITHUB_ENV"
-    exit 0
+  *"uv==0.13.7"*)
+    [ "$FAIL_TARGET" = "pip_uv" ] && exit 13
     ;;
-  *run_desktop_main_flow_smoke.py*) exit {19 if fail_side == "probe" else 0} ;;
-  *) exit 0 ;;
-esac''',
+esac
+exit 0''',
+    )
+    write_stub(
+        "uv",
+        '''dir="$(basename "$(pwd)")"
+echo "uv:$dir:$*"
+echo "uv:$dir:$*" >> "$TRACE"
+[ "$FAIL_TARGET" = "uv_sync" ] && exit 14
+exit 0''',
+    )
+    write_stub(
+        "node",
+        '''dir="$(basename "$(pwd)")"
+echo "node:$dir:$*"
+echo "node:$dir:$*" >> "$TRACE"
+[ "$FAIL_TARGET" = "workbench_build" ] && exit 22
+exit 0''',
+    )
+    write_stub(
+        "cargo",
+        '''dir="$(basename "$(pwd)")"
+echo "cargo:$dir:$*"
+echo "cargo:$dir:$*" >> "$TRACE"
+[ "$FAIL_TARGET" = "cargo_fmt" ] && exit 25
+exit 0''',
     )
 
     env = {
         **os.environ,
         "PATH": f"{fake_bin}:{os.environ['PATH']}",
         "RUNNER_TEMP": str(runner_temp),
-        "GITHUB_WORKSPACE": str(ws),
-        "GITHUB_ENV": str(github_env),
-        "AVIBE_DSMOKE_REPO_ROOT": str(ws),
-        "AVIBE_DSMOKE_RUNTIME_PYTHON": str(fake_bin / "python"),
         "TRACE": str(trace),
+        "FAIL_TARGET": fail_target,
+    }
+    res = subprocess.run(
+        [sys.executable, "-c", step["run"]],
+        cwd=desktop,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == expected_code, (res.returncode, res.stdout, res.stderr)
+    recorded = set(trace.read_text(encoding="utf-8").splitlines())
+
+    if step_name == "Install bootstrap, shared UI, and startup fixture dependencies":
+        all_lanes = ("desktop-npm-ci", "ui-npm-ci", "startup-venv")
+        if fail_target == "none":
+            assert {
+                "npm:desktop:ci",
+                "npm:ui:ci",
+                "python:ws:-m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7",
+                "uv:ws:sync --frozen --no-install-project --no-dev",
+            } == recorded
+        elif fail_target == "pip_uv":
+            assert "uv:ws:sync --frozen --no-install-project --no-dev" not in recorded
+            assert "npm:desktop:ci" in recorded and "npm:ui:ci" in recorded
+        elif fail_target == "uv_sync":
+            assert "uv:ws:sync --frozen --no-install-project --no-dev" in recorded
+            assert "npm:desktop:ci" in recorded and "npm:ui:ci" in recorded
+    else:
+        all_lanes = ("bootstrap-build", "workbench-build", "bootstrap-checks", "rustfmt")
+        if fail_target == "none":
+            assert {
+                "npm:desktop:run build",
+                "node:ui:node_modules/vite/bin/vite.js build",
+                "npm:desktop:run test:i18n",
+                "npm:desktop:run test:bootstrap",
+                "cargo:desktop:fmt --all -- --check",
+            } == recorded
+        elif fail_target == "test_i18n":
+            assert "npm:desktop:run test:bootstrap" not in recorded
+            assert "cargo:desktop:fmt --all -- --check" in recorded
+        elif fail_target == "test_bootstrap":
+            assert "npm:desktop:run test:bootstrap" in recorded
+            assert "cargo:desktop:fmt --all -- --check" in recorded
+
+    # Every lane writes both live prefixed stdout and a persisted RUNNER_TEMP log.
+    for lane in all_lanes:
+        log_file = runner_temp / f"desktop-prep-{lane}.log"
+        assert log_file.is_file() and log_file.read_text(encoding="utf-8").strip(), lane
+        assert f"[{lane}] " in res.stdout, (lane, res.stdout)
+    if expected_lane is not None:
+        assert f"[{expected_lane}] " in res.stdout
+
+
+def test_desktop_shell_serial_boundary_steps_fail_closed_and_handoff_env(tmp_path: Path) -> None:
+    shell = yaml.safe_load((ROOT / ".github/workflows/desktop-shell.yml").read_text(encoding="utf-8"))
+    steps = shell["jobs"]["shell"]["steps"]
+    sidecar_producer = next(
+        s for s in steps if s.get("name") == "Verify released direct sidecar interop on loopback"
+    )
+    sidecar_consumer = next(
+        s for s in steps if s.get("name") == "Test authenticated Desktop CONNECT against the verified sidecar"
+    )
+    direct_probe_step = next(
+        s for s in steps if s.get("name") == "Verify the direct path's WebView adapters in a real WebView"
+    )
+    timeout_override_step = next(
+        s for s in steps if s.get("name") == "Verify shell timeout reaches the real startup producer"
+    )
+
+    ws = tmp_path / "ws"
+    desktop = ws / "desktop"
+    examples = desktop / "target/debug/examples"
+    runner_temp = tmp_path / "runner-temp"
+    fake_bin = tmp_path / "bin"
+    github_env = tmp_path / "github.env"
+    for directory in (examples, runner_temp, fake_bin):
+        directory.mkdir(parents=True)
+    github_env.write_text("", encoding="utf-8")
+
+    def write_stub(path: Path, body: str) -> None:
+        path.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+        path.chmod(0o755)
+
+    write_stub(
+        fake_bin / "python",
+        f'''if [ "${{FAIL_SIDECAR:-0}}" = "1" ]; then exit 37; fi
+echo "AVIBE_TEST_DIRECT_SIDECAR={runner_temp}/desktop-direct-interop/avibe-direct-transport" >> "$GITHUB_ENV"
+exit 0''',
+    )
+    write_stub(
+        fake_bin / "cargo",
+        '''case "$*" in
+  *desktop_direct_real_sidecar*)
+    [ -n "${AVIBE_TEST_DIRECT_SIDECAR:-}" ] || exit 43
+    exit 0
+    ;;
+  *cmd_start_receipt_timeout_override*)
+    [ "${AVIBE_DESKTOP_READY_TIMEOUT_SECONDS:-}" = "1" ] || exit 44
+    [ "${FAIL_TIMEOUT_OVERRIDE:-0}" = "1" ] && exit 19
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac''',
+    )
+    for binary in ("direct_webview_probe", "direct_webview_probe.exe"):
+        write_stub(examples / binary, 'if [ "${FAIL_PROBE:-0}" = "1" ]; then exit 17; fi\nexit 0')
+
+    base_env = {
+        **os.environ,
+        "PATH": f"{fake_bin}:{os.environ['PATH']}",
+        "RUNNER_TEMP": str(runner_temp),
+        "GITHUB_ENV": str(github_env),
     }
 
-    res_prep = subprocess.run(["bash", "-c", prep_step["run"]], cwd=desktop, env=env, capture_output=True, text=True)
-    if fail_side == "none":
-        assert res_prep.returncode == 0, res_prep.stderr
-        lines = trace.read_text(encoding="utf-8").splitlines()
-        direct_idx = lines.index("direct_webview_probe")
-        retired_idx = next(i for i, l in enumerate(lines) if "retired_workbench_probe" in l)
-        show_idx = next(i for i, l in enumerate(lines) if "show_window_probe" in l)
-        assert direct_idx < retired_idx < show_idx
-        assert any("vite.js build" in l for l in lines)
-        assert any(l.startswith("uv:sync ") for l in lines)
-        assert any("direct_sidecar_fixture.py" in l for l in lines)
-    else:
-        assert res_prep.returncode != 0
-        if fail_side == "sidecar_fixture":
-            # A failed sidecar producer fails Step 19 and never exports GITHUB_ENV.
-            assert "AVIBE_TEST_DIRECT_SIDECAR=" not in github_env.read_text(encoding="utf-8")
-            return
+    # 1. Failing sidecar producer blocks the consumer and never exports GITHUB_ENV.
+    res_prod_fail = subprocess.run(
+        ["bash", "-c", sidecar_producer["run"]],
+        cwd=desktop,
+        env={**base_env, "FAIL_SIDECAR": "1"},
+        capture_output=True,
+        text=True,
+    )
+    assert res_prod_fail.returncode == 37
+    assert "AVIBE_TEST_DIRECT_SIDECAR=" not in github_env.read_text(encoding="utf-8")
 
-    # Apply GITHUB_ENV exports from Step 19 into Step 20, modeling GitHub Actions.
-    step20_env = dict(env)
+    # 2. Passing producer exports GITHUB_ENV across the step boundary to CONNECT.
+    res_prod_ok = subprocess.run(
+        ["bash", "-c", sidecar_producer["run"]],
+        cwd=desktop,
+        env=base_env,
+        capture_output=True,
+        text=True,
+    )
+    assert res_prod_ok.returncode == 0
+    consumer_env = dict(base_env)
     for line in github_env.read_text(encoding="utf-8").splitlines():
         if "=" in line:
             k, v = line.split("=", 1)
-            step20_env[k] = v
+            consumer_env[k] = v
+    res_cons_ok = subprocess.run(
+        ["bash", "-c", sidecar_consumer["run"]],
+        cwd=desktop,
+        env=consumer_env,
+        capture_output=True,
+        text=True,
+    )
+    assert res_cons_ok.returncode == 0
 
-    trace.unlink(missing_ok=True)
-    res_smoke = subprocess.run(["bash", "-c", smoke_step["run"]], cwd=desktop, env=step20_env, capture_output=True, text=True)
-    if fail_side == "none":
-        assert res_smoke.returncode == 0, res_smoke.stderr
-        lines = trace.read_text(encoding="utf-8").splitlines()
-        assert any("run_desktop_main_flow_smoke.py" in l for l in lines)
-        assert any("cargo:test --locked --workspace --all-features --lib --bins --tests" in l for l in lines)
-        assert any("cargo:test --locked --workspace --all-features --doc" in l for l in lines)
-        assert f"sidecar_env={runner_temp}/desktop-direct-interop/avibe-direct-transport" in lines
-    else:
-        assert res_smoke.returncode != 0
+    # 3. Direct WebView probe failure exits non-zero on both macOS and Windows
+    # (blocking subsequent serial steps: CU ownership, cmd_start_*, DSMOKE).
+    for runner_os in ("macOS", "Windows"):
+        res_probe_fail = subprocess.run(
+            ["bash", "-c", direct_probe_step["run"]],
+            cwd=desktop,
+            env={**base_env, "RUNNER_OS": runner_os, "FAIL_PROBE": "1"},
+            capture_output=True,
+            text=True,
+        )
+        assert res_probe_fail.returncode == 17, runner_os
+        res_probe_ok = subprocess.run(
+            ["bash", "-c", direct_probe_step["run"]],
+            cwd=desktop,
+            env={**base_env, "RUNNER_OS": runner_os},
+            capture_output=True,
+            text=True,
+        )
+        assert res_probe_ok.returncode == 0, runner_os
+
+    # 4. Standalone cmd_start_receipt_timeout_override passes READY_TIMEOUT=1 and
+    # propagates failures directly.
+    timeout_env = {**base_env, "AVIBE_DESKTOP_READY_TIMEOUT_SECONDS": "1"}
+    res_to_ok = subprocess.run(
+        ["bash", "-c", timeout_override_step["run"]],
+        cwd=desktop,
+        env=timeout_env,
+        capture_output=True,
+        text=True,
+    )
+    assert res_to_ok.returncode == 0
+    res_to_fail = subprocess.run(
+        ["bash", "-c", timeout_override_step["run"]],
+        cwd=desktop,
+        env={**timeout_env, "FAIL_TIMEOUT_OVERRIDE": "1"},
+        capture_output=True,
+        text=True,
+    )
+    assert res_to_fail.returncode == 19
