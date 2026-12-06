@@ -6059,8 +6059,14 @@ export const Transcript: React.FC<TranscriptProps> = ({
   // it (done/failed, hugging the reply from above) and 'after' it (interrupted, or
   // a Turn that did not reply, just below its trigger). A Harness group draws its
   // members through this too, so an opened member looks exactly as it would alone.
-  const renderTranscriptRow = (message: WorkbenchMessage, index: number) => {
-    const before = activity?.enabled ? activity.beforeAnchor.get(message.id) : undefined;
+  const renderTranscriptRow = (
+    message: WorkbenchMessage,
+    index: number,
+    options?: { omitBeforeActivity?: boolean },
+  ) => {
+    const before = activity?.enabled && !options?.omitBeforeActivity
+      ? activity.beforeAnchor.get(message.id)
+      : undefined;
     const after = activity?.enabled ? activity.afterAnchor.get(message.id) : undefined;
     // A reply keeps the Agent that wrote it, which a switch may have replaced.
     // Never borrow the session's name for a reply marked removed without a
@@ -7046,11 +7052,18 @@ export const Transcript: React.FC<TranscriptProps> = ({
               const open = memberIds.some((id) => openNoticeGroupIds.has(id));
               const key = noticeGroupKeys.get(memberIds[0]) ?? `notice-group:${memberIds[0]}`;
               const toggle = () => setNoticeGroupIdsOpen(memberIds, !open);
+              // Keep any Activity chip anchored before the run's first notice visible
+              // even while the earlier notices are folded, so collapsing notices never
+              // hides access to that turn's execution process.
+              const leadingBefore = activity?.enabled
+                ? activity.beforeAnchor.get(earlier[0].message.id)
+                : undefined;
               return [
+                ...(leadingBefore?.map((group) => renderActivityChip(group)) ?? []),
                 ...(open
-                  ? earlier.map(({ message, index }) => (
+                  ? earlier.map(({ message, index }, idx) => (
                       <Fragment key={transcriptRowKey(message)}>
-                        {renderTranscriptRow(message, index)}
+                        {renderTranscriptRow(message, index, { omitBeforeActivity: idx === 0 })}
                       </Fragment>
                     ))
                   : []),

@@ -26,6 +26,7 @@ vi.mock('./Composer', () => ({ Composer: () => null }));
 
 import { Transcript } from './ChatPage';
 import type { WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
+import type { ActivityGroup } from '../../lib/agentActivity';
 
 type Props = ComponentProps<typeof Transcript>;
 
@@ -342,5 +343,57 @@ describe('transcript consecutive notice folding', () => {
     expect(rendered('w1')).toBeTruthy();
     expect(rendered('w2')).toBeTruthy();
     expect(rendered('w3')).toBeTruthy();
+  });
+
+  it('keeps an Activity chip anchored before the first notice visible while folded and never duplicates it when opened', () => {
+    const leadingChip: ActivityGroup = {
+      id: 'act_failed_1',
+      anchorMessageId: 'n1',
+      anchorPosition: 'before',
+      open: false,
+      status: 'failed',
+      steps: 2,
+      durationMs: 1200,
+    };
+    const beforeAnchor = new Map<string, ActivityGroup[]>([['n1', [leadingChip]]]);
+    renderTranscript({
+      messages: [userMessage('u1'), failureNotice('n1'), plainNotice('n2', 'Repeated delivery')],
+      activity: {
+        enabled: true,
+        beforeAnchor,
+        afterAnchor: new Map(),
+        topGroups: [],
+        liveRows: [],
+        liveStartedAt: null,
+        cardExpanded: false,
+        onToggleCard: vi.fn(),
+        expanded: {},
+        loading: {},
+        error: {},
+        onToggleGroup: vi.fn(),
+        onRetryGroup: vi.fn(),
+        showToolCalls: false,
+        onToggleTools: vi.fn(),
+      },
+    });
+
+    // Folded: n1 is hidden, n2 is visible, and the leading Activity chip stays visible above the fold bar.
+    expect(rendered('n1')).toBeNull();
+    expect(rendered('n2')).toBeTruthy();
+    const chipFolded = document.querySelectorAll('[data-transcript-key="activity:act_failed_1"]');
+    expect(chipFolded).toHaveLength(1);
+    const chipEl = chipFolded[0];
+
+    // Opened: chip stays mounted once right above n1 (no duplicate, same element).
+    fireEvent.click(foldButton(1));
+    expect(rendered('n1')).toBeTruthy();
+    const chipOpened = document.querySelectorAll('[data-transcript-key="activity:act_failed_1"]');
+    expect(chipOpened).toHaveLength(1);
+    expect(chipOpened[0]).toBe(chipEl);
+
+    const order = [
+      ...document.querySelectorAll('[data-message-id], [data-notice-group], [data-transcript-key="activity:act_failed_1"]'),
+    ].map((el) => el.getAttribute('data-message-id') ?? el.getAttribute('data-transcript-key') ?? 'FOLD');
+    expect(order).toEqual(['u1', 'activity:act_failed_1', 'n1', 'notice-group:n1', 'n2']);
   });
 });

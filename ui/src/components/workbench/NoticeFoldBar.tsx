@@ -39,7 +39,7 @@ export function NoticeFoldBar({
         onClick={onToggle}
         aria-expanded={open}
         data-notice-fold=""
-        className="group/notice-fold -mx-1 flex min-h-7 w-full max-w-[min(92%,860px)] items-center gap-2 rounded-md px-1 py-1 text-left text-[11px] font-medium text-muted transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className="group/notice-fold relative -mx-1 flex min-h-7 w-full max-w-[min(92%,520px)] items-center gap-2 rounded-md px-1 py-1 text-left text-[11px] font-medium text-muted transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:before:absolute pointer-coarse:before:-inset-y-1.5 pointer-coarse:before:inset-x-0 pointer-coarse:before:content-['']"
       >
         <ChevronUp
           aria-hidden="true"
