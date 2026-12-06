@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "description": "Single source of truth for Desktop tests that already lock exact full-sentence or formatted copy from ui/src/i18n/{en,zh}.json. Test-only fixture; never bundled into shipping artifacts. Do not add substring, non-empty, shape, or fallback assertions here.",
+  "entries": [
+    {
+      "id": "tray.serving.en",
+      "locale": "en",
+      "key": "desktopBootstrap.tray.serving",
+      "params": {
+        "address": "127.0.0.1:6123"
+      },
+      "expected": "Runtime: serving on 127.0.0.1:6123",
+      "source": "desktop/src-tauri/src/lib.rs::tray_status_is_a_projection_of_bootstrap_and_the_proved_listener"
+    },
+    {
+      "id": "notifications.answerRequested.title.en",
+      "locale": "en",
+      "key": "desktopBootstrap.notifications.answerRequested.title",
+      "expected": "New reply",
+      "source": "desktop/src-tauri/src/notifications.rs::answerable_replies_keep_their_preview_with_neutral_catalog_titles"
+    },
+    {
+      "id": "notifications.answerRequested.body.en",
+      "locale": "en",
+      "key": "desktopBootstrap.notifications.answerRequested.body",
+      "expected": "An Agent is waiting for your answer.",
+      "source": "desktop/src-tauri/src/notifications.rs::answerable_replies_keep_their_preview_with_neutral_catalog_titles"
+    },
+    {
+      "id": "notifications.answerRequested.title.zh",
+      "locale": "zh",
+      "key": "desktopBootstrap.notifications.answerRequested.title",
+      "expected": "新回复",
+      "source": "desktop/src-tauri/src/notifications.rs::answerable_replies_keep_their_preview_with_neutral_catalog_titles"
+    },
+    {
+      "id": "notifications.answerRequested.body.zh",
+      "locale": "zh",
+      "key": "desktopBootstrap.notifications.answerRequested.body",
+      "expected": "Agent 在等你回复。",
+      "source": "desktop/src-tauri/src/notifications.rs::answerable_replies_keep_their_preview_with_neutral_catalog_titles"
+    },
+    {
+      "id": "desktopClient.auxiliaryIncomplete.en",
+      "locale": "en",
+      "key": "desktopClient.auxiliaryIncomplete",
+      "expected": "While connected to another computer, Desktop Mini and system notifications are off. Switch back to this Mac to use them.",
+      "source": "desktop/src-tauri/tests/shell_boundaries.rs::remote_auxiliary_menu_uses_plain_copy_and_preserves_availability_controls"
+    },
+    {
+      "id": "desktopClient.auxiliaryIncomplete.zh",
+      "locale": "zh",
+      "key": "desktopClient.auxiliaryIncomplete",
+      "expected": "连接到其他电脑时，桌面迷你窗和系统通知暂时关闭。切回本机即可使用。",
+      "source": "desktop/src-tauri/tests/shell_boundaries.rs::remote_auxiliary_menu_uses_plain_copy_and_preserves_availability_controls"
+    },
+    {
+      "id": "bootstrap.insufficient_disk_space.do.en",
+      "locale": "en",
+      "key": "desktopBootstrap.notices.insufficient_disk_space.do",
+      "params": {
+        "need": "2.2 GB"
+      },
+      "expected": "Free at least 2.2 GB on the disk that holds the location below, then choose Try again.",
+      "source": "desktop/scripts/bootstrap.test.ts::insufficient_disk_space"
+    },
+    {
+      "id": "bootstrap.insufficient_disk_space.why.en",
+      "locale": "en",
+      "key": "desktopBootstrap.notices.insufficient_disk_space.why",
+      "expected": "This update needs room for the database first, and there isn't enough. Avibe didn't start and nothing was changed.",
+      "source": "desktop/scripts/bootstrap.test.ts::insufficient_disk_space"
+    },
+    {
+      "id": "bootstrap.insufficient_disk_space.do.zh",
+      "locale": "zh",
+      "key": "desktopBootstrap.notices.insufficient_disk_space.do",
+      "params": {
+        "need": "0.1 GB"
+      },
+      "expected": "请在下面这个位置所在的磁盘上腾出至少 0.1 GB，然后点「重试」。",
+      "source": "desktop/scripts/bootstrap.test.ts::insufficient_disk_space"
+    },
+    {
+      "id": "bootstrap.insufficient_disk_space.whyUnconfirmed.zh",
+      "locale": "zh",
+      "key": "desktopBootstrap.notices.insufficient_disk_space.whyUnconfirmed",
+      "expected": "这次更新需要先给数据库留出空间，现在不够。Avibe 没有启动。",
+      "source": "desktop/scripts/bootstrap.test.ts::insufficient_disk_space"
+    }
+  ]
+}

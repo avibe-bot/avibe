@@ -107,6 +107,7 @@ DESKTOP_SHELL_DIRECT_FILES = frozenset({
     "tests/fixtures/desktop_endpoint_replace_runtime.json",
     "tests/fixtures/desktop_update_control.json",
     "tests/fixtures/desktop_update_status_available.json",
+    "tests/fixtures/desktop_i18n_locked_copy.json",
 })
 DESKTOP_CONTRACTS = ("desktop/", "ui/src/i18n/", *NATIVE_UI, *COMPOSER_CARET)
 

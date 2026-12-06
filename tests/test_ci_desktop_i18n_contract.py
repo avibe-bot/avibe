@@ -84,7 +84,7 @@ def test_deleting_consumed_key_in_both_catalogs_fails_red(tmp_path, key):
     _delete_dotted(en, key)
     _delete_dotted(zh, key)
     en_path, zh_path = _write_pair(tmp_path, en, zh)
-    errors, _ = validate_catalogs(ROOT, en_path=en_path, zh_path=zh_path, check_sources=False)
+    errors, _, _ = validate_catalogs(ROOT, en_path=en_path, zh_path=zh_path, check_sources=False)
     assert errors, f"expected failure when deleting {key} from both en.json and zh.json"
     assert any(key in err for err in errors), errors
 
@@ -131,20 +131,51 @@ def test_placeholder_and_semantic_drift_in_both_catalogs_fails_red(tmp_path, key
     _set_dotted(en, key, bad_value)
     _set_dotted(zh, key, bad_value)
     en_path, zh_path = _write_pair(tmp_path, en, zh)
-    errors, _ = validate_catalogs(ROOT, en_path=en_path, zh_path=zh_path, check_sources=False)
+    errors, _, _ = validate_catalogs(ROOT, en_path=en_path, zh_path=zh_path, check_sources=False)
     assert any(expected_fragment in err for err in errors), errors
+
+
+def test_locked_sentence_ordinary_word_change_fails_and_unlocked_word_change_passes(tmp_path):
+    # Positive locked-copy check: changing one ordinary word in a locked sentence
+    # while preserving the JSON key and placeholder fails with a distinguishable
+    # `locked copy mismatch` diagnostic, and restoring passes.
+    en, zh = _load_pair()
+    mutated_en = copy.deepcopy(en)
+    _set_dotted(mutated_en, "desktopBootstrap.tray.serving", "Runtime: listening on {{address}}")
+    en_path, zh_path = _write_pair(tmp_path, mutated_en, zh)
+
+    cmd = [sys.executable, str(SCRIPT), "--repo-root", str(ROOT), "--en", str(en_path), "--zh", str(zh_path)]
+    failed = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, check=False)
+    assert failed.returncode == 1
+    assert "locked copy mismatch [id=tray.serving.en]" in failed.stderr
+    assert "desktopBootstrap.tray.serving" in failed.stderr
+
+    _write_pair(tmp_path, en, zh)
+    restored = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, check=False)
+    assert restored.returncode == 0, restored.stderr
+
+    # Negative boundary: changing an ordinary word in an UNLOCKED Desktop-consumed
+    # key while preserving structure and placeholder validity MUST NOT fail.
+    unlocked_en = copy.deepcopy(en)
+    unlocked_zh = copy.deepcopy(zh)
+    _set_dotted(unlocked_en, "desktopBootstrap.tray.open", "Launch Avibe")
+    _set_dotted(unlocked_zh, "desktopBootstrap.tray.open", "启动 Avibe")
+    _set_dotted(unlocked_en, "desktopBootstrap.notices.ready_timeout", "Avibe Runtime timed out after {{seconds}}s.")
+    _write_pair(tmp_path, unlocked_en, unlocked_zh)
+    unlocked_res = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, check=False)
+    assert unlocked_res.returncode == 0, unlocked_res.stdout + unlocked_res.stderr
 
 
 def test_malformed_json_and_wrong_notice_shape_fail_red(tmp_path):
     en, zh = _load_pair()
     en_path, zh_path = _write_pair(tmp_path, en, zh)
     en_path.write_text("{not valid json", encoding="utf-8")
-    errors, _ = validate_catalogs(ROOT, en_path=en_path, zh_path=zh_path, check_sources=False)
+    errors, _, _ = validate_catalogs(ROOT, en_path=en_path, zh_path=zh_path, check_sources=False)
     assert any("failed to parse en.json" in err for err in errors), errors
 
     en, zh = _load_pair()
     _set_dotted(en, "desktopBootstrap.notices.registry_busy", "plain string instead of do/why")
     _set_dotted(zh, "desktopBootstrap.notices.registry_busy", "plain string instead of do/why")
     en_path, zh_path = _write_pair(tmp_path, en, zh)
-    errors, _ = validate_catalogs(ROOT, en_path=en_path, zh_path=zh_path, check_sources=False)
+    errors, _, _ = validate_catalogs(ROOT, en_path=en_path, zh_path=zh_path, check_sources=False)
     assert any("exact keys ['do', 'why']" in err for err in errors), errors

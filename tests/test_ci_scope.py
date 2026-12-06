@@ -2445,6 +2445,7 @@ def test_desktop_shell_pr_admission_narrowing_direct_inputs_and_edge_cases(tmp_p
         "tests/fixtures/desktop_endpoint_replace_runtime.json",
         "tests/fixtures/desktop_update_control.json",
         "tests/fixtures/desktop_update_status_available.json",
+        "tests/fixtures/desktop_i18n_locked_copy.json",
         "tests/e2e/drivers/loopback_guard_site/sitecustomize.py",
     ):
         groups, jobs = selected(scope(direct_path))

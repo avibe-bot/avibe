@@ -31,6 +31,7 @@ from typing import Any
 
 PLACEHOLDER_RE = re.compile(r"\{\{([a-zA-Z0-9_]+)\}\}")
 MAIL_SUPPORT_TOKEN = "<mail>{{support}}</mail>"
+LOCKED_COPY_MANIFEST_REL = "tests/fixtures/desktop_i18n_locked_copy.json"
 
 # Frozen bootstrap notice contract (cross-checked against desktop/scripts/verify-i18n.mjs
 # and ui/src/desktop/bootstrapView.ts).
@@ -531,7 +532,113 @@ def check_source_contract_drift(repo_root: Path) -> list[str]:
         if f'"{reason}"' not in cu_runtime_rs:
             errors.append(f"source drift: computerUse error reason {reason!r} not found in runtime-host/src/computer_use.rs")
 
+    # Verify the locked-copy test fixture never becomes a shipping runtime dependency.
+    fixture_name = Path(LOCKED_COPY_MANIFEST_REL).name
+    fixture_bytes = fixture_name.encode("utf-8")
+    for rel_dir in ("desktop/src", "ui/src"):
+        base = repo_root / rel_dir
+        if not base.is_dir():
+            continue
+        for src_file in sorted(base.rglob("*")):
+            if src_file.suffix not in {".ts", ".tsx", ".js", ".mjs", ".jsx", ".json"}:
+                continue
+            if src_file.is_file() and fixture_bytes in src_file.read_bytes():
+                errors.append(
+                    f"shipping boundary violation: {src_file.relative_to(repo_root)} must not reference {fixture_name}"
+                )
+    if fixture_name in vite_cfg:
+        errors.append(f"shipping boundary violation: desktop/vite.config.ts must not reference {fixture_name}")
+    # Inside desktop/src-tauri/src, only #[cfg(test)] code may reference the fixture.
+    for rs_path in sorted((repo_root / "desktop/src-tauri/src").rglob("*.rs")):
+        text = rs_path.read_text(encoding="utf-8")
+        if fixture_name not in text:
+            continue
+        cfg_idx = text.find("#[cfg(test)]")
+        ref_idx = text.find(fixture_name)
+        if cfg_idx < 0 or ref_idx < cfg_idx:
+            errors.append(
+                f"shipping boundary violation: {rs_path.relative_to(repo_root)} references {fixture_name} outside #[cfg(test)]"
+            )
+
     return errors
+
+
+def _validate_locked_copy_manifest(
+    errors: list[str],
+    en: dict[str, Any],
+    zh: dict[str, Any],
+    manifest_path: Path,
+) -> int:
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        errors.append(f"failed to parse locked copy manifest ({manifest_path}): {exc}")
+        return 0
+    if not isinstance(manifest, dict) or manifest.get("schema_version") != 1:
+        errors.append(f"locked copy manifest ({manifest_path}) must be a JSON object with schema_version=1")
+        return 0
+    entries = manifest.get("entries")
+    if not isinstance(entries, list) or not entries:
+        errors.append(f"locked copy manifest ({manifest_path}) must contain a non-empty 'entries' list")
+        return 0
+
+    catalogs = {"en": en, "zh": zh}
+    seen_ids: set[str] = set()
+    checked = 0
+    for idx, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            errors.append(f"locked copy manifest entry[{idx}] must be an object")
+            continue
+        entry_id = entry.get("id")
+        locale = entry.get("locale")
+        key = entry.get("key")
+        expected = entry.get("expected")
+        params = entry.get("params", {})
+        if not isinstance(entry_id, str) or not entry_id:
+            errors.append(f"locked copy manifest entry[{idx}] missing non-empty string 'id'")
+            continue
+        if entry_id in seen_ids:
+            errors.append(f"locked copy manifest duplicate entry id: {entry_id!r}")
+            continue
+        seen_ids.add(entry_id)
+        if locale not in catalogs:
+            errors.append(f"locked copy manifest [{entry_id}] invalid locale: {locale!r}")
+            continue
+        if not isinstance(key, str) or not key:
+            errors.append(f"locked copy manifest [{entry_id}] missing non-empty string 'key'")
+            continue
+        if not isinstance(expected, str) or not expected:
+            errors.append(f"locked copy manifest [{entry_id}] missing non-empty string 'expected'")
+            continue
+        if not isinstance(params, dict) or not all(
+            isinstance(pk, str) and isinstance(pv, str) for pk, pv in params.items()
+        ):
+            errors.append(f"locked copy manifest [{entry_id}] 'params' must be an object of string pairs")
+            continue
+
+        checked += 1
+        ok, raw_val = _get_dotted(catalogs[locale], key)
+        if not ok or not isinstance(raw_val, str):
+            errors.append(
+                f"locked copy missing [id={entry_id}] ({locale}.json:{key}): key not found or not a string"
+            )
+            continue
+        rendered = raw_val
+        for pk, pv in params.items():
+            token = f"{{{{{pk}}}}}"
+            if token not in rendered:
+                errors.append(
+                    f"locked copy placeholder missing [id={entry_id}] ({locale}.json:{key}): "
+                    f"expected token {token!r} in {raw_val!r}"
+                )
+                continue
+            rendered = rendered.replace(token, pv)
+        if rendered != expected:
+            errors.append(
+                f"locked copy mismatch [id={entry_id}] ({locale}.json:{key}): "
+                f"expected {expected!r}, got {rendered!r}"
+            )
+    return checked
 
 
 def _check_string_pair(
@@ -573,8 +680,9 @@ def validate_catalogs(
     *,
     en_path: Path | None = None,
     zh_path: Path | None = None,
+    locked_manifest_path: Path | None = None,
     check_sources: bool = True,
-) -> tuple[list[str], int]:
+) -> tuple[list[str], int, int]:
     """Validate both shared i18n catalogs against all Desktop contracts."""
     errors: list[str] = []
     if check_sources:
@@ -582,6 +690,7 @@ def validate_catalogs(
 
     en_file = en_path or (repo_root / "ui/src/i18n/en.json")
     zh_file = zh_path or (repo_root / "ui/src/i18n/zh.json")
+    manifest_file = locked_manifest_path or (repo_root / LOCKED_COPY_MANIFEST_REL)
 
     parsed: dict[str, dict[str, Any]] = {}
     for label, path in (("en.json", en_file), ("zh.json", zh_file)):
@@ -596,14 +705,14 @@ def validate_catalogs(
         parsed[label] = data
 
     if len(parsed) != 2:
-        return errors, 0
+        return errors, 0, 0
 
     en, zh = parsed["en.json"], parsed["zh.json"]
     en_db = en.get("desktopBootstrap")
     zh_db = zh.get("desktopBootstrap")
     if not isinstance(en_db, dict) or not isinstance(zh_db, dict):
         errors.append("both en.json and zh.json must contain a desktopBootstrap object")
-        return errors, 0
+        return errors, 0, 0
 
     # 1. verify-i18n.mjs parity across all desktopBootstrap leaves.
     en_leaves = _leaf_shape(en_db)
@@ -744,7 +853,10 @@ def validate_catalogs(
     if isinstance(en_done, str) and isinstance(zh_done, str) and en_done == zh_done:
         errors.append("desktopBootstrap.providerCallback.done must be localized (en != zh)")
 
-    return errors, len(checked_keys)
+    # 9. Single-source-of-truth exact locked-sentence manifest shared with Desktop tests.
+    locked_count = _validate_locked_copy_manifest(errors, en, zh, manifest_file)
+
+    return errors, len(checked_keys), locked_count
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -753,19 +865,26 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--en", type=Path, default=None)
     parser.add_argument("--zh", type=Path, default=None)
+    parser.add_argument("--locked-manifest", type=Path, default=None)
     args = parser.parse_args(argv)
 
-    errors, count = validate_catalogs(args.repo_root, en_path=args.en, zh_path=args.zh)
+    errors, count, locked_count = validate_catalogs(
+        args.repo_root,
+        en_path=args.en,
+        zh_path=args.zh,
+        locked_manifest_path=args.locked_manifest,
+    )
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     if errors:
         print(
-            f"desktop shared i18n contract FAILED ({len(errors)} error(s) across {count} checked keys in {elapsed_ms:.1f}ms):",
+            f"desktop shared i18n contract FAILED ({len(errors)} error(s) across {count} checked keys "
+            f"and {locked_count} locked entries in {elapsed_ms:.1f}ms):",
             file=sys.stderr,
         )
         for err in errors:
             print(f"  - {err}", file=sys.stderr)
         return 1
-    print(f"desktop shared i18n contract OK ({count} keys verified in {elapsed_ms:.1f}ms)")
+    print(f"desktop shared i18n contract OK ({count} keys + {locked_count} locked entries verified in {elapsed_ms:.1f}ms)")
     return 0
 
 

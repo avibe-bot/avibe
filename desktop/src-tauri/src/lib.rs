@@ -3375,6 +3375,21 @@ pub fn run() {
 }
 
 #[cfg(test)]
+pub(crate) fn locked_i18n_copy(id: &str) -> String {
+    let manifest: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/fixtures/desktop_i18n_locked_copy.json"))
+            .expect("desktop locked i18n copy manifest");
+    manifest["entries"]
+        .as_array()
+        .expect("locked copy entries")
+        .iter()
+        .find(|entry| entry["id"].as_str() == Some(id))
+        .and_then(|entry| entry["expected"].as_str())
+        .unwrap_or_else(|| panic!("missing locked copy entry {id:?}"))
+        .to_owned()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use async_trait::async_trait;
@@ -3709,7 +3724,7 @@ mod tests {
             let status = BootstrapStatus::ready(&origin, 1, code);
             let state = TrayRuntimeState::from_status(&status);
             assert_eq!(state, TrayRuntimeState::Serving(origin.clone()));
-            assert_eq!(state.label(&catalog), "Runtime: serving on 127.0.0.1:6123");
+            assert_eq!(state.label(&catalog), locked_i18n_copy("tray.serving.en"));
         }
         assert_eq!(
             TrayRuntimeState::from_status(&BootstrapStatus::probing(&origin, 1)),
