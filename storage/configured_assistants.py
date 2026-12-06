@@ -71,6 +71,15 @@ def settings_rows(conn: Connection, backend: str | None = None) -> list[dict]:
             for row in conn.execute(stmt)]
 
 
+def display_names(conn: Connection, backends: set[str]) -> dict[str, str]:
+    """Project only current labels, including disabled definitions; never read commands."""
+    ids = {key for key in backends if configured_id(key)}
+    if not ids:
+        return {}
+    c = definitions.c
+    return dict(conn.execute(select(c.id, c.display_name).where(c.id.in_(ids))).tuples().all())
+
+
 def picker_metadata(conn: Connection, backends: set[str]) -> dict[str, dict]:
     ids = [key for key in backends if configured_id(key)]
     if not ids:

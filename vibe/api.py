@@ -2209,6 +2209,26 @@ def set_workbench_prefs(
     return get_workbench_prefs()
 
 
+def _catalog_agent_payloads(store, agents, *, brief=False):
+    """Project human labels after the caller has filtered the exact Agent rows."""
+    from storage.configured_assistants import configured_id, display_names
+
+    keys = {agent.backend for agent in agents if configured_id(agent.backend)}
+    names = {}
+    if keys:
+        with store.engine.connect() as conn:
+            names = display_names(conn, keys)
+    rows = []
+    for agent in agents:
+        row = _vibe_agent_payload(agent, brief=brief)
+        if agent.backend in names:
+            row['backend_display_name'] = names[agent.backend]
+            if agent.id == agent.backend and agent.source == 'configured':
+                row['display_name'] = names[agent.backend]
+        rows.append(row)
+    return rows
+
+
 def _vibe_agent_payload(agent, *, brief: bool = False, remote_safe: bool = False) -> dict:
     payload = agent.to_dict()
     if brief or remote_safe:
@@ -2276,7 +2296,7 @@ def get_vibe_agents(
                 default_agent = None
         return {
             "ok": True,
-            "agents": [_vibe_agent_payload(agent, brief=True) for agent in agents],
+            "agents": _catalog_agent_payloads(store, agents, brief=True),
             "default_agent_name": default_agent.name if default_agent else None,
         }
     finally:
@@ -2387,10 +2407,7 @@ def get_vibe_agent(name: str, *, user_context: Any = None) -> dict:
                 default_agent = None
         return {
             "ok": True,
-            "agent": _vibe_agent_payload(
-                agent,
-                remote_safe=False,
-            ),
+            "agent": _catalog_agent_payloads(store, [agent])[0],
             "default_agent_name": default_agent.name if default_agent else None,
         }
     finally:
