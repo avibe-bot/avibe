@@ -1045,8 +1045,10 @@ def test_verdict_uses_git_authenticated_candidate_policy_when_source_differs_fro
                 executions[target] = {'exit': 0, 'report': sha(report)}
             receipt_body = dict(
                 index=i, plan=plan_sha, products='a' * 64, products_id='88',
-                build_attempt='2', identity=ident, toolchain=tools, executions=executions,
+                identity=ident, toolchain=tools, executions=executions,
             )
+            if mode == 'rc':
+                receipt_body['build_attempt'] = '2'
             write(folder / 'receipt.json', receipt_body)
         _write_toy_provenance(case_dir, ident)
         return gate.verdict(case_dir)
@@ -1910,7 +1912,7 @@ def test_optional_pr_mode_never_admits_stall_retry(toy, monkeypatch):
     rec = json.loads(rp.read_bytes())
     rec['plan'] = sha(plan_file)
     rec['identity'] = plan['identity']
-    rec['build_attempt'] = plan['identity']['attempt']
+    rec.pop('build_attempt', None)
     write(rp, rec)
     # With .log / -timing.json attached, optional-pr refuses extra target evidence; without them, refuses exit 65 directly.
     with pytest.raises(ValueError, match='missing or extra target evidence'):
@@ -3972,7 +3974,7 @@ def test_optional_pr_workflow_cross_attempt_failed_jobs_rerun_and_negative_contr
             rp = toy / 'gate-evidence' / str(idx) / 'receipt.json'
             rec = json.loads(rp.read_bytes())
             rec['plan'] = plan_sha
-            rec['build_attempt'] = build_att
+            rec.pop('build_attempt', None)  # optional-pr receipts stay compatible with pre-change PR heads
             rec['identity'] = {**plan['identity'], 'attempt': satt}
             write(rp, rec)
         return plan, plan_sha

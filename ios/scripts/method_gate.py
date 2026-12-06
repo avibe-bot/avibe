@@ -408,7 +408,7 @@ def binding(plan, index, *, shard_attempt: str | None = None):
         products=plan['products'],
         products_id=artifact_id,
     )
-    if plan['identity']['mode'] in SHARDS:
+    if plan['identity']['mode'] in RC_LIKE_MODES:
         result['build_attempt'] = build_attempt
     nf = plan.get('node_fixture')
     if nf is not None and index in nf['shards'] and nf['archive'] is not None:
