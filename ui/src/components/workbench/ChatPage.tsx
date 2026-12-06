@@ -239,7 +239,7 @@ import { errorMessage } from '@/lib/errorMessage';
 import { pendingInitialMessageHandoff } from '@/lib/chatInitialMessage';
 import { messageAuthorAgent, sessionAgentBackend, sessionAgentDisplayName } from './sessionAgentName';
 import { useModelHubRecovery } from '../../lib/modelHubRecovery';
-import { getBackendUiMeta } from '@/lib/agentBackends';
+import { agentDisplayLabel, backendDisplayLabel, isConfiguredAssistantId } from '@/lib/agentBackends';
 
 // While a turn is in flight, reconcile the working/Stop state against the
 // controller on this cadence (the backend ``GET /turn-state`` is authoritative).
@@ -3755,7 +3755,7 @@ export const ChatPage: React.FC = () => {
     failedBootstrapSessionId,
     snapshotSessionId: chatSnapshotView?.sessionId ?? null,
   });
-  const agentDisplayName = session ? sessionAgentDisplayName(session, agents) : '';
+  const agentDisplayName = session ? sessionAgentDisplayName(session, agents, t('common.removedAssistant')) : '';
   const conversationBot = botConversation ? botForSession(sessionId) : undefined;
   // A Bot's conversation reads like talking to a person while its "Hide details"
   // is on (docs/plans/bots.md D5): on unless the Bot turned it off, including
@@ -4505,7 +4505,7 @@ const ActivityRow: React.FC<{
   const returnKey = activityReturnI18nKey(item);
   const subtitle =
     kind === 'backend_activity' && item.backend
-      ? `${getBackendUiMeta(item.backend).label} · ${relative}`
+      ? `${backendDisplayLabel(item.backend, null, t('common.removedAssistant'))} · ${relative}`
       : returnKey
         ? `${relative} · ${t(`chat.activities.return.${returnKey}`)}`
         : relative;
@@ -5032,7 +5032,7 @@ const ChatRoutePicker: React.FC<ChatRoutePickerProps> = ({ session, agents, defa
       defaultLabel={
         canClearToDefault
           ? defaultAgent
-            ? t('newSession.defaultAgentNamed', { name: defaultAgent.name })
+            ? t('newSession.defaultAgentNamed', { name: agentDisplayLabel(defaultAgent, t('common.removedAssistant')) })
             : t('newSession.defaultAgent')
           : undefined
       }
@@ -5172,7 +5172,7 @@ export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, d
     || (typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent));
   const showCompactSessionActions = hasSessionActions && !(mobileDevice && showPageMode);
   const defaultAgent = defaultAgentName ? agents.find((agent) => agent.name === defaultAgentName) : null;
-  const sessionAgentLabel = sessionAgentDisplayName(session, agents);
+  const sessionAgentLabel = sessionAgentDisplayName(session, agents, t('common.removedAssistant'));
   const header = (
     // A single compact row (ui/design: chat/header/title-hover): back button + click-to-edit
     // title and the session menu on the left, page controls on the right. The
@@ -5233,7 +5233,7 @@ export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, d
           <div className="flex min-w-0 shrink-0 items-center gap-1.5">
             {readOnlyReason !== 'system' && (
               <span className="truncate text-[12px] font-medium text-muted">
-                {sessionAgentLabel || (defaultAgent ? defaultAgent.name : t('newSession.defaultAgent'))}
+                {sessionAgentLabel || (defaultAgent ? agentDisplayLabel(defaultAgent, t('common.removedAssistant')) : t('newSession.defaultAgent'))}
               </span>
             )}
             {readOnlyReason && (
@@ -5877,14 +5877,24 @@ export const Transcript: React.FC<TranscriptProps> = ({
     const before = activity?.enabled ? activity.beforeAnchor.get(message.id) : undefined;
     const after = activity?.enabled ? activity.afterAnchor.get(message.id) : undefined;
     // A reply keeps the Agent that wrote it, which a switch may have replaced.
-    const author = message.author === 'agent' ? messageAuthorAgent(message, agents) : null;
+    // Never borrow the session's name for a reply marked removed without a
+    // per-message snapshot: pass the localized removed-assistant fallback only.
+    const removedFallback = t('common.removedAssistant');
+    const author = message.author === 'agent'
+      ? messageAuthorAgent(message, agents, removedFallback)
+      : null;
+    const rowAgentDisplayName = author
+      ? author.displayName
+      : message.author_display_state === 'removed'
+        ? removedFallback
+        : agentDisplayName;
     return (
       <>
         {before?.map((group) => renderActivityChip(group))}
         <MessageRow
           message={message}
           session={session}
-          agentDisplayName={author ? author.displayName : agentDisplayName}
+          agentDisplayName={rowAgentDisplayName}
           agentBackend={author?.backend ?? agentBackend}
           messageFontSize={messageFontSize}
           onQuickReply={onQuickReply}
@@ -6979,7 +6989,18 @@ export const ThinkingBubble: React.FC<{
             <RoleAvatar tone="mint"><BackendAvatar backend={agentBackend ?? session.agent_backend ?? ''} /></RoleAvatar>
           )}
           <span className="text-[11px] font-medium text-muted">
-            {statusLabel || (replyBot ? botDisplayName(replyBot) : null) || agentDisplayName || session.agent_name || t('chat.thinking')}
+            {statusLabel
+              || (replyBot ? botDisplayName(replyBot) : null)
+              || agentDisplayName
+              || (session.agent_display_name && !isConfiguredAssistantId(session.agent_display_name)
+                ? session.agent_display_name
+                : null)
+              || (session.agent_name && !isConfiguredAssistantId(session.agent_name)
+                ? session.agent_name
+                : isConfiguredAssistantId(session.agent_name)
+                  ? t('common.removedAssistant')
+                  : null)
+              || t('chat.thinking')}
           </span>
         </div>
         {onShowActivity ? (
@@ -7514,9 +7535,32 @@ export const MessageRow = memo(function MessageRow({
 
   // ----- Agent / boundary / system: left-aligned bubble with identity header -----
   const agentIdentity = isAgent || isBoundary;
+  const isRemovedAuthor = message.author_display_state === 'removed';
+  const safeSessionSnapshot =
+    session.agent_display_name && !isConfiguredAssistantId(session.agent_display_name)
+      ? session.agent_display_name
+      : null;
+  const safeAuthorName =
+    message.author_name && !isConfiguredAssistantId(message.author_name)
+      ? message.author_name
+      : null;
+  const fallbackAgentLabel = isRemovedAuthor
+    ? (safeAuthorName || t('common.removedAssistant'))
+    : (
+        safeSessionSnapshot
+        || safeAuthorName
+        || (session.agent_name && !isConfiguredAssistantId(session.agent_name)
+          ? session.agent_name
+          : isConfiguredAssistantId(session.agent_name) || isConfiguredAssistantId(agentBackend) || isConfiguredAssistantId(session.agent_backend)
+            ? t('common.removedAssistant')
+            : null)
+      );
   const name = agentIdentity
-    ? (replyBot ? botDisplayName(replyBot) : null) || agentDisplayName || session.agent_name || message.author_name
-    : message.author_name;
+    ? (replyBot ? botDisplayName(replyBot) : null)
+      || (isRemovedAuthor
+        ? (safeAuthorName || agentDisplayName || t('common.removedAssistant'))
+        : (agentDisplayName || fallbackAgentLabel))
+    : safeAuthorName;
   // Temporary RC indicator: small plain muted tag beside the Bot name above the
   // bubble for stored mid-Turn reply tool results (metadata.output_id starting "reply:").
   const showMidTurnReplyTag = isAgent && isMidTurnReplyMessage(message);

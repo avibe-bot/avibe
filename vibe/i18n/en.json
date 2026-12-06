@@ -306,6 +306,7 @@
     }
   },
   "common": {
+    "removedAssistant": "Removed assistant",
     "save": "Save",
     "cancel": "Cancel",
     "submit": "Submit",

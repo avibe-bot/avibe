@@ -265,6 +265,37 @@ def _insert_agent_run(
     )
 
 
+def test_harness_trigger_source_uses_its_own_assistant_binding(isolated_state):
+    from storage import assistant_history, configured_assistants as registry
+
+    engine = create_sqlite_engine()
+    try:
+        with engine.begin() as conn:
+            scope = _seed_scope(conn)
+            route = registry.create(conn, name="At binding", verified=registry.CheckedCommand("unused", False, []))
+            _seed_session(conn, scope, "ses_target")
+            _seed_titled_agent_session(conn, scope, "ses_source", title=None, agent_name=route)
+            source = agent_sessions.update().where(agent_sessions.c.id == "ses_source")
+            conn.execute(source.values(agent_id=route, agent_backend=route))
+            assistant_history.remember_binding(conn, "ses_source")
+            _insert_agent_run(conn, "execAgent", session_id="ses_target", source_kind="agent", source_actor="ses_source")
+            _insert_harness_msg(conn, scope, "ses_target", author_name="agent_run", native_message_id="agent_run:execAgent",
+                                msg_id="msg_agent", created_at="2026-05-30T10:00:00Z")
+
+            def source_label():
+                row, = messages_service.list_session_messages(conn, session_id="ses_target")["messages"]
+                return row["source_session_agent_name"]
+
+            registry.change(conn, route, name="Later", enabled=False)
+            assert source_label() == "Later"
+            registry.remove(conn, route)
+            assert source_label() == "At binding"
+            conn.execute(source.values(metadata_json="{}"))
+            assert source_label() is None
+    finally:
+        engine.dispose()
+
+
 def test_agent_run_message_provenance_enrichment(isolated_state):
     # A9a read-side enrichment resolves the SOURCE session per run kind:
     #  - source_kind='agent'    → source_actor is the caller session.

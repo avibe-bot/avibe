@@ -70,18 +70,19 @@ export const modelMenusApi: Record<string, unknown> = {
 };
 
 /** The Agents page's reads: the list, the selected Agent in full, the gateway supply, and running work. */
-export function agentsApi(selected?: string): Record<string, unknown> {
+export function agentsApi(selected?: string, agents: VibeAgentBrief[] = demoAgents): Record<string, unknown> {
+  const catalog = { ok: true, agents, default_agent_name: agentCatalog.default_agent_name };
   const api: Record<string, unknown> = {
-    '/api/agents': agentCatalog,
+    '/api/agents': catalog,
     '/api/models/agents': { agents: [] },
     '/api/agent-onboarding': { ok: true, available: false, organization_id: null, agents: [], counts: { total: 0, system: 0, custom: 0, not_onboarded: 0, private: 0, published: 0, conflicts: 0 } },
     '/api/running-agents': { ok: true, agents: [], counts: { total: 0, active: 0, idle: 0, orphan: 0, by_backend: {} } },
     ...modelMenusApi,
   };
-  for (const agent of demoAgents) {
+  for (const agent of agents) {
     api[`/api/agents/${agent.name}`] = {
       ok: true,
-      default_agent_name: agentCatalog.default_agent_name,
+      default_agent_name: catalog.default_agent_name,
       agent: {
         ...agent,
         system_prompt: agent.name === selected ? SYSTEM_PROMPT : null,

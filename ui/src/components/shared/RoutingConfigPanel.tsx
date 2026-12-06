@@ -7,6 +7,7 @@ import { Input } from '@/components/ui/input';
 import { ToggleSwitch } from '../settings/SettingsPrimitives';
 import { AgentRoutePicker } from '../workbench/AgentRoutePicker';
 import type { VibeAgentBrief } from '../../context/ApiContext';
+import { agentDisplayLabel } from '../../lib/agentBackends';
 
 // ui/design: settings/direct-messages/expanded. Shared between groups (channels)
 // and users — same form, same fields, same styles. The only difference is whether
@@ -209,7 +210,9 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
               onChange({ routing: next });
             }}
             defaultLabel={
-              defaultVibeAgent ? `${t('common.default')} · ${defaultVibeAgent.name}` : t('common.default')
+              defaultVibeAgent
+                ? `${t('common.default')} · ${agentDisplayLabel(defaultVibeAgent, t('common.removedAssistant'))}`
+                : t('common.default')
             }
             defaultRoute={
               defaultVibeAgent

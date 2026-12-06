@@ -35,6 +35,7 @@ from core.notification_categories import (
     normalize_category,
     split_unread_counts,
 )
+from storage import assistant_history
 from storage.db import escape_sql_like
 from storage.models import (
     agent_runs,
@@ -330,11 +331,14 @@ def _attach_harness_provenance(
     if source_by_exec:
         from storage import project_access_service
 
+        visible_sources = []
         for row in conn.execute(
             select(
                 agent_sessions.c.id,
                 agent_sessions.c.scope_id,
                 agent_sessions.c.title,
+                agent_sessions.c.agent_id,
+                agent_sessions.c.metadata_json,
                 agent_sessions.c.agent_name,
                 agent_sessions.c.agent_backend,
                 agents.c.name.label("catalog_agent_name"),
@@ -366,10 +370,14 @@ def _attach_harness_provenance(
                 )
             ):
                 continue
-            meta_by_session[row["id"]] = {
-                "title": row["title"],
-                "agent_name": session_agent_display_label(row),
-            }
+            visible_sources.append(row)
+        names = assistant_history.binding_names(conn, visible_sources)
+        for row in visible_sources:
+            if assistant_history.assistant_route(row):
+                label = assistant_history.session_label(row, _parse_json_dict(row["metadata_json"]), names)["agent_display_name"]
+            else:
+                label = session_agent_display_label(row)
+            meta_by_session[row["id"]] = {"title": row["title"], "agent_name": label}
 
     for payload in payloads:
         exec_id = exec_by_msg.get(payload["id"], "")
@@ -417,7 +425,7 @@ def _attach_transcript_identity(
     enrich_message_rows_in_conn(
         conn, enriched, authorization_context=authorization_context
     )
-    return enriched
+    return assistant_history.present_message_authors(conn, enriched)
 
 
 def transcript_order_value(table: Any = messages) -> Any:
@@ -991,9 +999,8 @@ def get_message(
         return None
     # The ``message.new`` publisher loads the live row through here, so the
     # sender resolved on delivery is the one the following reload shows.
-    return attach_sender_labels(
-        conn, [_row_to_payload(dict(row), conn=conn, include_local_error_detail=include_local_error_detail)]
-    )[0]
+    row = _row_to_payload(dict(row), conn=conn, include_local_error_detail=include_local_error_detail)
+    return assistant_history.present_message_authors(conn, attach_sender_labels(conn, [row]))[0]
 
 
 def native_message_exists(
@@ -1041,7 +1048,10 @@ def get_native_message(
         .where(messages.c.native_message_id == native_message_id)
         .limit(1)
     ).mappings().first()
-    return _row_to_payload(dict(row), include_local_error_detail=include_local_error_detail) if row else None
+    if row is None:
+        return None
+    payload = _row_to_payload(dict(row), include_local_error_detail=include_local_error_detail)
+    return assistant_history.present_message_authors(conn, [payload])[0]
 
 
 def promote_suppressed_native_message(
@@ -2051,4 +2061,5 @@ def list_messages_for_inbox_scope(
         .order_by(transcript_order_value().desc(), messages.c.id.desc())
         .limit(min(max(int(limit), 1), 50))
     )
-    return [_row_to_payload(dict(row)) for row in conn.execute(query).mappings().all()]
+    rows = [_row_to_payload(dict(row)) for row in conn.execute(query).mappings().all()]
+    return assistant_history.present_message_authors(conn, rows)

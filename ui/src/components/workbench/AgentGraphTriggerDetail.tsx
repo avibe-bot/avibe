@@ -381,7 +381,9 @@ export const AgentGraphTriggerDetail: React.FC<AgentGraphTriggerDetailProps> = (
                   className="flex items-center gap-2 rounded-lg border border-edge px-2.5 py-1.5 text-left text-[11px] transition bg-field hover:bg-field-hover active:bg-field-hover"
                 >
                   <span className={clsx('size-1.5 shrink-0 rounded-full', statusMeta(node.status).dotClass)} />
-                  <span className="min-w-0 flex-1 truncate text-foreground">{nodeDisplayTitle(node)}</span>
+                  <span className="min-w-0 flex-1 truncate text-foreground">
+                    {nodeDisplayTitle(node, t('common.removedAssistant'))}
+                  </span>
                   <ChevronRight className="size-3.5 shrink-0 text-muted" />
                 </button>
               );

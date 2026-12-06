@@ -1882,6 +1882,8 @@ def _apply_session_meta(payloads: list[dict]) -> list[dict]:
         payload["title"] = info.get("title")
         payload["platform"] = info.get("platform")
         payload["agent"] = info.get("agent")
+        if "agent_display_state" in info:
+            payload["agent_display_state"] = info["agent_display_state"]
     return payloads
 
 
@@ -2209,6 +2211,30 @@ def set_workbench_prefs(
     return get_workbench_prefs()
 
 
+def _catalog_agent_payloads(store, agents, *, brief=False):
+    """Project human labels after the caller has filtered the exact Agent rows."""
+    rows = [_vibe_agent_payload(agent, brief=brief) for agent in agents]
+    _attach_catalog_assistant_labels(store, rows)
+    return rows
+
+
+def _attach_catalog_assistant_labels(store, rows):
+    """Add only presentation fields to rows already authorized for this response."""
+    from storage.configured_assistants import configured_id, display_names
+
+    keys = {row["backend"] for row in rows if configured_id(row.get("backend"))}
+    if not keys:
+        return
+    with store.engine.connect() as conn:
+        names = display_names(conn, keys)
+    for row in rows:
+        backend = row.get("backend")
+        if backend in names:
+            row["backend_display_name"] = names[backend]
+            if row.get("id") == backend and row.get("source") == "configured":
+                row["display_name"] = names[backend]
+
+
 def _vibe_agent_payload(agent, *, brief: bool = False, remote_safe: bool = False) -> dict:
     payload = agent.to_dict()
     if brief or remote_safe:
@@ -2276,7 +2302,7 @@ def get_vibe_agents(
                 default_agent = None
         return {
             "ok": True,
-            "agents": [_vibe_agent_payload(agent, brief=True) for agent in agents],
+            "agents": _catalog_agent_payloads(store, agents, brief=True),
             "default_agent_name": default_agent.name if default_agent else None,
         }
     finally:
@@ -2330,6 +2356,7 @@ def get_vibe_agent_onboarding(*, user_context: Any = None) -> dict:
         result = store.organization_onboarding_inventory(
             user_context=resolve_resource_access_context(user_context),
         )
+        _attach_catalog_assistant_labels(store, result["agents"])
     finally:
         store.close()
     result["ok"] = True
@@ -2387,10 +2414,7 @@ def get_vibe_agent(name: str, *, user_context: Any = None) -> dict:
                 default_agent = None
         return {
             "ok": True,
-            "agent": _vibe_agent_payload(
-                agent,
-                remote_safe=False,
-            ),
+            "agent": _catalog_agent_payloads(store, [agent])[0],
             "default_agent_name": default_agent.name if default_agent else None,
         }
     finally:

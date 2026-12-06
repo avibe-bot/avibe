@@ -151,6 +151,41 @@ def _insert_run(conn, run_id, *, session_id, status="succeeded", run_type="agent
     )
 
 
+def test_graph_uses_definition_then_each_visible_bindings_own_snapshot(isolated_state):
+    from storage import assistant_history, configured_assistants as registry
+
+    store = VibeAgentStore()
+    try:
+        with store.engine.begin() as conn:
+            route = registry.create(conn, name="At binding", verified=registry.CheckedCommand("peer", False, []))
+            for sid in ("ses_direct", "ses_worker", "ses_legacy"):
+                _insert_session(conn, sid, scope_id=None, backend=route)
+                _insert_run(conn, "run_" + sid, session_id=sid)
+            conn.execute(agent_sessions.update().where(agent_sessions.c.id == "ses_worker").values(agent_name="Worker"))
+            for sid in ("ses_direct", "ses_worker"):
+                assistant_history.remember_binding(conn, sid)
+            registry.change(conn, route, name="Renamed", enabled=False)
+
+        def graph():
+            return _nodes_by_id(agent_graph.build_graph(live_agents=[], now=NOW, engine=store.engine))
+
+        nodes = graph()
+        assert nodes["ses_direct"]["agent_display_name"] == "Renamed"
+        assert nodes["ses_worker"]["backend_display_name"] == "Renamed"
+        with store.engine.begin() as conn:
+            registry.remove(conn, route)
+        nodes = graph()
+        assert nodes["ses_direct"]["agent_display_name"] == "At binding"
+        assert nodes["ses_direct"]["agent_name"] == route
+        assert nodes["ses_worker"]["agent_display_name"] == "Worker"
+        assert nodes["ses_worker"]["backend_display_name"] == "At binding"
+        assert nodes["ses_legacy"]["agent_display_name"] is None
+        assert nodes["ses_legacy"]["agent_display_state"] == "removed"
+        assert all("metadata_json" not in node for node in nodes.values())
+    finally:
+        store.close()
+
+
 def test_graph_projects_archived_agent_display_name(isolated_state) -> None:
     store = VibeAgentStore()
     try:

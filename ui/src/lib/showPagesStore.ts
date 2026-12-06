@@ -12,6 +12,7 @@ export interface ShowPage {
   title: string | null;
   platform: string | null;
   agent: string | null;
+  agent_display_state?: string | null;
   path: string;
   /** Opaque cache token for the page's own HTML icon (§7.1f): non-null iff a
    *  servable icon exists, and it changes when the icon file changes. Doubles as

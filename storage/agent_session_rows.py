@@ -623,7 +623,11 @@ def create_agent_session_row(
     backend = str(agent_backend or "")
     variant = str(agent_variant or backend or "default")
     title_value = title.strip() if (title or "").strip() else None
+    from storage.assistant_history import SESSION_NAME, remember_binding
+    from storage.configured_assistants import configured_id
+
     metadata_value = dict(metadata or {})
+    metadata_value.pop(SESSION_NAME, None)  # Never inherit this server-owned fact from create/fork input.
     project_base = normalize_session_project_base(
         resolved_workdir,
         metadata_value.get(SESSION_PROJECT_BASE_METADATA_KEY),
@@ -654,6 +658,8 @@ def create_agent_session_row(
             last_active_at=now_value,
         )
     )
+    if any(configured_id(value) for value in (agent_id, agent_name, backend)):
+        remember_binding(conn, row_id)
     return row_id
 
 
@@ -795,7 +801,14 @@ def insert_superseded_native_snapshot(
 
     snapshot_id = new_session_id(conn)
     anchor = str(row["session_anchor"] or "")
+    from storage.assistant_history import SESSION_NAME, assistant_route, saved_label
+
     metadata_value = decode_metadata_object(row["metadata_json"])
+    route = assistant_route(row) or row.get("agent_backend")
+    name = saved_label(metadata_value, row["id"], route)
+    metadata_value.pop(SESSION_NAME, None)
+    if name:
+        metadata_value[SESSION_NAME] = {"session": snapshot_id, "id": route, "name": name}
     metadata_value["superseded_native_binding"] = dict(binding)
     snapshot = dict(row)
     snapshot.update(
@@ -1137,6 +1150,9 @@ def _claim_anchor_row(
             .values(**values)
         )
         if relabelled.rowcount:
+            from storage.assistant_history import remember_binding
+
+            remember_binding(conn, row_id)
             return row_id, False
         # LOST the race. Return the winner UNTOUCHED -- its backend identity, its
         # write-once native id, its model / reasoning_effort and its override marker

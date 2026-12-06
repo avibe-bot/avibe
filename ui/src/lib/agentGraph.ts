@@ -1,4 +1,5 @@
 import type { TFunction } from 'i18next';
+import { defaultRemovedAssistantLabel, isConfiguredAssistantId } from './agentBackends';
 import type { TranslationKey } from '@/i18n/types';
 // Shared types + pure helpers for the Agents · 运行图 (run graph).
 //
@@ -40,6 +41,8 @@ export type AgentGraphNode = {
   agent_name: string | null;
   agent_display_name?: string | null;
   agent_backend: string | null;
+  backend_display_name?: string | null;
+  agent_display_state?: string | null;
   model: string | null;
   reasoning_effort: string | null;
   status: AgentGraphStatus;
@@ -245,12 +248,24 @@ export function runElapsedSeconds(
 
 // Fallback label when a node has no title: display name + short session suffix.
 export function nodeDisplayTitle(
-  node: Pick<AgentGraphNode, 'title' | 'agent_name' | 'agent_display_name' | 'session_id'>,
+  node: Pick<AgentGraphNode, 'title' | 'agent_name' | 'agent_display_name' | 'session_id'>
+    & Partial<Pick<AgentGraphNode, 'agent_backend' | 'agent_display_state'>>,
+  removedFallback?: string,
 ): string {
   if (node.title && node.title.trim()) return node.title;
   const suffix = node.session_id.length > 6 ? node.session_id.slice(-6) : node.session_id;
-  const agentLabel = node.agent_display_name?.trim() || node.agent_name;
-  return agentLabel ? `${agentLabel} · ${suffix}` : suffix;
+  const agentLabel = [node.agent_display_name?.trim(), node.agent_name?.trim()].find(
+    (value) => value && !isConfiguredAssistantId(value),
+  );
+  if (agentLabel) return `${agentLabel} · ${suffix}`;
+  if (
+    node.agent_display_state === 'removed'
+    || isConfiguredAssistantId(node.agent_name)
+    || isConfiguredAssistantId(node.agent_backend)
+  ) {
+    return `${removedFallback || defaultRemovedAssistantLabel()} · ${suffix}`;
+  }
+  return suffix;
 }
 
 // Desktop run-graph fill height (ui/design: agents/run-graph/graph — canvas fills its container):

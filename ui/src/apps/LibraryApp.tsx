@@ -20,6 +20,7 @@ import { ShowPageAvatarTile } from './showPageAvatarTile';
 import { useDock } from '../context/DockContext';
 import { ShowPagesView } from '../components/ShowPagesPage';
 import { useShowPages, type ShowPage } from '../components/useShowPages';
+import { isConfiguredAssistantId } from '../lib/agentBackends';
 import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
 import { SearchField } from '../components/settings/SettingsPrimitives';
@@ -366,8 +367,15 @@ const AppsView: React.FC<{
         const sid = row.sessionId ?? '';
         const page = pageBySession.get(sid);
         const name = page?.title?.trim() || pinBySession.get(sid)?.title_snapshot?.trim() || sid;
+        const pageAgentLabel = page
+          ? page.agent && !isConfiguredAssistantId(page.agent)
+            ? page.agent
+            : page.agent_display_state === 'removed' || isConfiguredAssistantId(page.agent)
+              ? t('common.removedAssistant')
+              : null
+          : null;
         const subtitle = page
-          ? [page.platform ? t(`platform.${page.platform}.title`, { defaultValue: page.platform }) : null, page.agent]
+          ? [page.platform ? t(`platform.${page.platform}.title`, { defaultValue: page.platform }) : null, pageAgentLabel]
               .filter(Boolean)
               .join(' · ')
           : '';

@@ -8,12 +8,18 @@ import { describe, expect, it } from 'vitest';
 
 import en from '../../i18n/en.json';
 import zh from '../../i18n/zh.json';
+import defaultI18n from '../../i18n';
 import { selectApiErrorFields } from '../../context/apiErrorParse';
 import type { VaultRequest, VibeAgentBrief, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { ToastProvider } from '../../context/ToastProvider';
 import { isVoiceControlDisabled } from '../../lib/voiceRecording';
 import { ChatHeaderBar, MessageRow, ThinkingBubble } from './ChatPage';
 import { messageAuthorAgent, sessionAgentBackend, sessionAgentDisplayName } from './sessionAgentName';
+import { agentDisplayName, harnessBackendLabel } from './harnessAgents';
+import { AgentGraphNodeCard } from './AgentGraphNodeCard';
+import { agentDisplayLabel, backendDisplayLabel, getBackendUiMeta } from '../../lib/agentBackends';
+import type { AgentGraphNode } from '../../lib/agentGraph';
+import { scopeRouteSummary } from '../../lib/scopeRouteSummary';
 import { BACKEND_BRAND_MARKS } from '../visual/backendBrandMarks';
 import { Composer } from './Composer';
 import { QuickReplies } from './QuickReplies';
@@ -1084,5 +1090,339 @@ describe('a pending archive request belongs to one session', () => {
     // Nothing requested: an existing target never opens the dialog by itself.
     expect(archiveRequestIsLive(null, 'ses_a')).toBe(false);
     expect(archiveRequestIsLive(null, null)).toBe(false);
+  });
+});
+
+describe('configured-assistant display labels, snapshots, and removed fallback', () => {
+  const RAW_ID = 'assistant-0123456789abcdef';
+  const OTHER_RAW_ID = 'assistant-fedcba9876543210';
+  const configuredAgent: VibeAgentBrief = {
+    ...archivedPm,
+    id: RAW_ID,
+    name: RAW_ID,
+    display_name: 'Kimi 编程助手',
+    backend: RAW_ID,
+    backend_display_name: 'Kimi 编程助手',
+    enabled: true,
+    archived: false,
+    archived_at: null,
+    source: 'configured',
+  };
+
+  it('shows configured display_name for active/disabled, preserves historical snapshot after removal, and falls back only without snapshot', async () => {
+    const removedFallback = '已移除的助手';
+    const disabledConfigured: VibeAgentBrief = { ...configuredAgent, enabled: false };
+    expect(agentDisplayLabel(configuredAgent, removedFallback)).toBe('Kimi 编程助手');
+    expect(agentDisplayLabel(disabledConfigured, removedFallback)).toBe('Kimi 编程助手');
+    expect(backendDisplayLabel(RAW_ID, 'Kimi 编程助手', removedFallback)).toBe('Kimi 编程助手');
+    expect(backendDisplayLabel(RAW_ID, null, removedFallback)).toBe(removedFallback);
+    // Localized generic fallback follows active global i18next language (no hard-coded English "Assistant").
+    const prevLang = defaultI18n.language;
+    try {
+      await defaultI18n.changeLanguage('en');
+      expect(getBackendUiMeta(RAW_ID).label).toBe('Removed assistant');
+      await defaultI18n.changeLanguage('zh');
+      expect(getBackendUiMeta(RAW_ID).label).toBe('已移除的助手');
+      expect(agentDisplayLabel({ name: RAW_ID, backend: RAW_ID, display_name: null })).toBe('已移除的助手');
+      expect(backendDisplayLabel(RAW_ID, null)).toBe('已移除的助手');
+    } finally {
+      await defaultI18n.changeLanguage(prevLang);
+    }
+
+    // Built-in claude Agent keeps backend brand label ("Claude Code"), and ACP custom Agent keeps backend_display_name.
+    const builtinClaude: VibeAgentBrief = {
+      ...archivedPm,
+      id: 'agt_claude',
+      name: 'claude',
+      display_name: 'claude',
+      backend: 'claude',
+      backend_display_name: null,
+      enabled: true,
+      archived: false,
+      archived_at: null,
+      source: 'builtin',
+    };
+    expect(backendDisplayLabel(builtinClaude.backend, builtinClaude.backend_display_name, removedFallback)).toBe('Claude Code');
+    expect(harnessBackendLabel('claude', builtinClaude, removedFallback)).toBe('Claude Code');
+    expect(agentDisplayLabel({ name: 'acp_kimi', backend: 'acp_kimi', display_name: 'acp_kimi', backend_display_name: 'Kimi' })).toBe('Kimi');
+
+    // Archived direct configured catalog row carries deletion-time display_name (no backend_display_name):
+    // must prefer session.agent_display_name binding snapshot, or removed fallback when no snapshot exists.
+    const archivedConfiguredRow: VibeAgentBrief = {
+      ...configuredAgent,
+      display_name: '删除前最后名称',
+      backend_display_name: null,
+      archived: true,
+      archived_at: '2026-12-05T10:00:00Z',
+    };
+    // Archived named custom Agent backed by a configured assistant is NOT a direct assistant identity:
+    // it must keep its own archived display_name ("worker"), never "_worker-ab12" or removed fallback.
+    const archivedNamedWorker: VibeAgentBrief = {
+      ...archivedPm,
+      id: 'agt_worker',
+      name: '_worker-ab12',
+      display_name: 'worker',
+      backend: RAW_ID,
+      backend_display_name: null,
+      archived: true,
+      archived_at: '2026-12-05T10:00:00Z',
+      source: 'custom',
+    };
+
+    // Removed assistant with preserved session + message snapshots keeps snapshot names.
+    const snapshotSession = session({
+      agent_id: RAW_ID,
+      agent_name: RAW_ID,
+      agent_display_name: '旧版代码助手',
+      agent_backend: RAW_ID,
+    });
+    const snapshotReply = {
+      ...agentWithQuickReplies(),
+      author_name: '旧版代码助手',
+      metadata: { author_agent_id: RAW_ID, author_backend: RAW_ID },
+    } as WorkbenchMessage;
+    expect(sessionAgentDisplayName(snapshotSession, [], removedFallback)).toBe('旧版代码助手');
+    expect(sessionAgentDisplayName(snapshotSession, [archivedConfiguredRow], removedFallback)).toBe('旧版代码助手');
+    expect(
+      sessionAgentDisplayName(
+        session({ agent_id: RAW_ID, agent_name: RAW_ID, agent_display_name: null, agent_backend: RAW_ID }),
+        [archivedConfiguredRow],
+        removedFallback,
+      ),
+    ).toBe(removedFallback);
+    expect(
+      sessionAgentDisplayName(
+        session({ agent_id: 'agt_worker', agent_name: '_worker-ab12', agent_display_name: null, agent_backend: RAW_ID }),
+        [archivedNamedWorker],
+        removedFallback,
+      ),
+    ).toBe('worker');
+    expect(messageAuthorAgent(snapshotReply, [], removedFallback)).toEqual({
+      displayName: '旧版代码助手',
+      backend: RAW_ID,
+    });
+
+    // Removed assistant with NO snapshot falls back to localized removed label, never raw id.
+    const noSnapshotSession = session({
+      agent_id: OTHER_RAW_ID,
+      agent_name: OTHER_RAW_ID,
+      agent_display_name: null,
+      agent_backend: OTHER_RAW_ID,
+    });
+    const noSnapshotReply = {
+      ...agentWithQuickReplies(),
+      author_name: null,
+      metadata: { author_agent_id: OTHER_RAW_ID, author_backend: OTHER_RAW_ID },
+    } as WorkbenchMessage;
+    expect(sessionAgentDisplayName(noSnapshotSession, [], removedFallback)).toBe(removedFallback);
+    expect(messageAuthorAgent(noSnapshotReply, [], removedFallback)).toEqual({
+      displayName: removedFallback,
+      backend: OTHER_RAW_ID,
+    });
+    expect(agentDisplayName(RAW_ID, configuredAgent, removedFallback)).toBe('Kimi 编程助手');
+    expect(agentDisplayName(OTHER_RAW_ID, undefined, removedFallback)).toBe(removedFallback);
+    expect(scopeRouteSummary({ agent_name: RAW_ID }, { [RAW_ID]: configuredAgent }, null, i18n.t)).toBe('Kimi 编程助手');
+    expect(scopeRouteSummary({ agent_name: OTHER_RAW_ID }, {}, null, i18n.t)).toBe('Removed assistant');
+
+    const thinking = render(<ThinkingBubble session={noSnapshotSession} agentDisplayName={null} agentBackend={OTHER_RAW_ID} />);
+    const row = render(
+      <MessageRow
+        message={noSnapshotReply}
+        session={noSnapshotSession}
+        agentDisplayName={null}
+        agentBackend={OTHER_RAW_ID}
+        messageFontSize={13}
+      />,
+    );
+    expect(thinking).toContain('Removed assistant');
+    expect(row).toContain('Removed assistant');
+    expect(thinking).not.toContain(OTHER_RAW_ID);
+    expect(row).not.toContain(OTHER_RAW_ID);
+  });
+
+  it('keeps removed messages without snapshot as removedAssistant even on the same agent/session, using backend author_id', () => {
+    const removedFallback = '已移除的助手';
+    const sameSession = session({
+      id: 'sescfgrem0v3d',
+      agent_id: RAW_ID,
+      agent_name: RAW_ID,
+      agent_display_name: '旧版代码助手',
+      agent_backend: RAW_ID,
+    });
+
+    // Timestamp 1: same assistant/session, per-message snapshot preserved (backend author_id, empty metadata).
+    const turnWithSnapshot = {
+      ...agentWithQuickReplies(),
+      id: 'msg-t1',
+      created_at: '2026-12-05T08:00:00Z',
+      author_id: RAW_ID,
+      author_name: '旧版代码助手',
+      author_display_state: 'removed',
+      metadata: {},
+    } as WorkbenchMessage;
+
+    // Timestamp 2: EXACT SAME assistant/session, backend marks removed and author_name is empty -> NO snapshot.
+    const turnWithoutSnapshot = {
+      ...agentWithQuickReplies(),
+      id: 'msg-t2',
+      created_at: '2026-12-05T09:00:00Z',
+      author_id: RAW_ID,
+      author_name: null,
+      author_display_state: 'removed',
+      metadata: {},
+    } as WorkbenchMessage;
+
+    // Active reply resolves identity from backend author_id without relying on client metadata.
+    const activeTurn = {
+      ...agentWithQuickReplies(),
+      id: 'msg-live',
+      author_id: RAW_ID,
+      author_name: null,
+      metadata: {},
+    } as WorkbenchMessage;
+    expect(messageAuthorAgent(activeTurn, [configuredAgent], removedFallback)).toEqual({
+      displayName: 'Kimi 编程助手',
+      backend: RAW_ID,
+    });
+
+    // Even if the catalog still holds an entry, author_display_state === 'removed' respects record state.
+    expect(messageAuthorAgent(turnWithSnapshot, [configuredAgent], removedFallback)).toEqual({
+      displayName: '旧版代码助手',
+      backend: null,
+    });
+    expect(messageAuthorAgent(turnWithoutSnapshot, [configuredAgent], removedFallback)).toEqual({
+      displayName: removedFallback,
+      backend: null,
+    });
+
+    // MessageRow MUST NOT borrow session.agent_display_name when author_display_state === 'removed' and author_name is empty.
+    const snapshotHtml = render(
+      <MessageRow
+        message={turnWithSnapshot}
+        session={sameSession}
+        agentDisplayName={null}
+        agentBackend={RAW_ID}
+        messageFontSize={13}
+      />,
+    );
+    const noSnapshotHtml = render(
+      <MessageRow
+        message={turnWithoutSnapshot}
+        session={sameSession}
+        agentDisplayName={null}
+        agentBackend={RAW_ID}
+        messageFontSize={13}
+      />,
+    );
+    expect(snapshotHtml).toContain('旧版代码助手');
+    expect(noSnapshotHtml).toContain('Removed assistant');
+    expect(noSnapshotHtml).not.toContain('旧版代码助手');
+    expect(noSnapshotHtml).not.toContain(RAW_ID);
+  });
+
+  it('prefers record-level server labels and removed state in Graph and Harness over active catalog', () => {
+    const removedFallback = '已移除的助手';
+
+    // Harness record snapshot wins over active catalog; explicit removed without snapshot never borrows catalog.
+    expect(
+      agentDisplayName(RAW_ID, configuredAgent, removedFallback, {
+        agent_name: RAW_ID,
+        agent_display_name: '历史快照助手',
+        agent_display_state: 'removed',
+      }),
+    ).toBe('历史快照助手');
+    expect(
+      agentDisplayName(RAW_ID, configuredAgent, removedFallback, {
+        agent_name: RAW_ID,
+        agent_display_name: null,
+        agent_display_state: 'removed',
+      }),
+    ).toBe(removedFallback);
+    expect(
+      harnessBackendLabel(RAW_ID, configuredAgent, removedFallback, {
+        agent_name: 'reviewer',
+        agent_backend: RAW_ID,
+        backend_display_name: '历史 Kimi 后端',
+      }),
+    ).toBe('历史 Kimi 后端');
+    expect(
+      harnessBackendLabel(RAW_ID, configuredAgent, removedFallback, {
+        agent_name: RAW_ID,
+        agent_backend: RAW_ID,
+        backend_display_name: null,
+        agent_display_state: 'removed',
+      }),
+    ).toBe(removedFallback);
+
+    // Graph node card renders backend_display_name for named Agents and removed fallback when removed without snapshot.
+    const baseNode: AgentGraphNode = {
+      session_id: 'sesgraph001',
+      title: '评审任务',
+      agent_name: 'reviewer',
+      agent_display_name: '代码评审',
+      agent_backend: RAW_ID,
+      backend_display_name: 'Kimi 编程助手',
+      model: null,
+      reasoning_effort: null,
+      status: 'succeeded',
+      live: false,
+      scope_id: null,
+      project_id: null,
+      scope_label: 'avibe',
+      platform: 'avibe',
+      workdir: null,
+      openable_in_chat: true,
+      created_at: '2026-12-05T08:00:00Z',
+      last_active_at: '2026-12-05T08:05:00Z',
+      elapsed_seconds: null,
+      run_counts: { total: 1, running: 0 },
+    };
+    const namedCard = render(<AgentGraphNodeCard node={baseNode} />);
+    expect(namedCard).toContain('代码评审');
+    expect(namedCard).toContain('Kimi 编程助手');
+    expect(namedCard).not.toContain(RAW_ID);
+
+    const removedCard = render(
+      <AgentGraphNodeCard
+        node={{
+          ...baseNode,
+          title: null,
+          agent_name: RAW_ID,
+          agent_display_name: null,
+          backend_display_name: null,
+          agent_display_state: 'removed',
+        }}
+      />,
+    );
+    expect(removedCard).toContain('Removed assistant');
+    expect(removedCard).toContain('Removed assistant · aph001');
+    expect(removedCard).not.toContain(RAW_ID);
+
+    // Same-name configured assistant omits duplicate backend badge; ordinary builtin keeps its badge even when identical.
+    const sameNameCard = render(
+      <AgentGraphNodeCard
+        node={{
+          ...baseNode,
+          agent_name: RAW_ID,
+          agent_display_name: 'Kimi 编程助手',
+          backend_display_name: 'Kimi 编程助手',
+        }}
+      />,
+    );
+    expect(sameNameCard.match(/Kimi 编程助手/g)?.length).toBe(2); // title attr + visible text once (no duplicate badge)
+
+    const builtinClaudeCard = render(
+      <AgentGraphNodeCard
+        node={{
+          ...baseNode,
+          agent_name: 'claude',
+          agent_display_name: 'claude',
+          agent_backend: 'claude',
+          backend_display_name: null,
+        }}
+      />,
+    );
+    // Built-in claude keeps BOTH agent name span and backend badge span (each with title + text = 4 matches).
+    expect(builtinClaudeCard.match(/>claude</g)?.length).toBe(2);
   });
 });

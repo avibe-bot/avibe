@@ -571,6 +571,7 @@
     "disabled": "Disabled",
     "archived": "Archived",
     "systemSession": "System",
+    "removedAssistant": "Removed assistant",
     "default": "Default",
     "running": "Running",
     "stopped": "Stopped",

@@ -94,6 +94,16 @@ describe('nodeDisplayTitle', () => {
       agent_name: '_pm-8dd7',
       agent_display_name: 'pm',
     }))).toBe('pm · 123456');
+    expect(nodeDisplayTitle(
+      node('ses_123456', {
+        title: null,
+        agent_name: 'assistant-0123456789abcdef',
+        agent_display_name: null,
+        agent_backend: 'assistant-0123456789abcdef',
+        agent_display_state: 'removed',
+      }),
+      '已移除的助手',
+    )).toBe('已移除的助手 · 123456');
   });
 });
 

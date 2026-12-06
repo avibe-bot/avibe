@@ -665,6 +665,57 @@ describe('TaskDetail command task', () => {
     const pinned = detail(task({ shell_command: 'make test', agent_name: 'claude' }));
     expect(pinned).toContain(`>${i18n.t('harness.detail.agent')}<`);
 
+    // Ordinary built-in Agent keeps backend metadata alongside the Agent name even when identical;
+    // configured-assistant backend deduplicates the identical label.
+    const builtinClaudeAgent: VibeAgentBrief = {
+      id: 'agt_claude',
+      name: 'claude',
+      display_name: 'claude',
+      description: null,
+      backend: 'claude',
+      backend_display_name: null,
+      model: 'claude-sonnet',
+      reasoning_effort: null,
+      enabled: true,
+      archived: false,
+      archived_at: null,
+      source: 'builtin',
+      updated_at: '2026-12-05T00:00:00Z',
+    };
+    const builtinHtml = render(
+      <TaskDetail
+        task={task({ prompt: 'Summarize #ops', message: 'Summarize #ops', agent_name: 'claude' })}
+        agent={builtinClaudeAgent}
+        onToggleEnabled={() => undefined}
+        pending={false}
+      />,
+    );
+    expect(builtinHtml).toContain('claude · claude-sonnet');
+
+    const rawId = 'assistant-0123456789abcdef';
+    const configuredAgent: VibeAgentBrief = {
+      ...builtinClaudeAgent,
+      id: rawId,
+      name: rawId,
+      display_name: 'Kimi 编程助手',
+      backend: rawId,
+      backend_display_name: 'Kimi 编程助手',
+      model: 'kimi-k2',
+      source: 'configured',
+    };
+    const configuredHtml = render(
+      <TaskDetail
+        task={task({ prompt: 'Summarize #ops', message: 'Summarize #ops', agent_name: rawId })}
+        agent={configuredAgent}
+        onToggleEnabled={() => undefined}
+        pending={false}
+      />,
+    );
+    expect(configuredHtml).toContain('>Kimi 编程助手<');
+    expect(configuredHtml).not.toContain('Kimi 编程助手 · kimi-k2');
+    expect(configuredHtml).toContain('>kimi-k2<');
+    expect(configuredHtml).not.toContain(rawId);
+
     // And a message task is untouched: its null agent really is the inherited one.
     const message = detail(task({ prompt: 'Summarize #ops', message: 'Summarize #ops' }));
     expect(message).toContain(`>${i18n.t('harness.detail.agent')}<`);

@@ -571,6 +571,7 @@
     "disabled": "已禁用",
     "archived": "已归档",
     "systemSession": "系统",
+    "removedAssistant": "已移除的助手",
     "default": "默认",
     "running": "运行中",
     "stopped": "已停止",
