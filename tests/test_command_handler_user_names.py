@@ -681,6 +681,136 @@ class CommandHandlerUserNameTests(unittest.IsolatedAsyncioTestCase):
             other = MessageContext(user_id="U1", channel_id="D2", platform="slack", platform_specific={"is_dm": True})
             self.assertEqual(await handler._get_agent_display_name(other), "已移除的助手")
 
+    async def test_start_and_settings_keep_builtin_backend_brands_for_named_agents(self):
+        from core.handlers.settings_handler import SettingsHandler
+        from modules.im.formatters.slack_formatter import SlackFormatter
+        from modules.im.formatters.telegram_formatter import TelegramFormatter
+
+        for agent_name, backend, expected_brand in (
+            ("main", "vibey", "Vibey"),
+            ("reviewer", "codex", "Codex"),
+        ):
+            for platform, formatter in (("slack", SlackFormatter()), ("telegram", TelegramFormatter())):
+                controller = _StubController({"display_name": "Alex"})
+                setattr(controller.config, "platform", platform)
+                setattr(controller.config, "language", "en")
+                setattr(controller.config, "telegram", types.SimpleNamespace(require_mention=False))
+                controller.im_client.formatter = formatter
+                controller.settings_manager.get_user_settings = lambda _k: types.SimpleNamespace(show_message_types=[])
+                controller.settings_manager.get_available_message_types = lambda: ["assistant"]
+                controller.settings_manager.get_require_mention_override = lambda _k: None
+                resolved = types.SimpleNamespace(name=agent_name, backend=backend)
+                controller.resolve_vibe_agent_for_context = lambda _ctx, required=False, _r=resolved, **_kw: _r
+                controller.resolve_agent_for_context = lambda _ctx, _b=backend: _b
+
+                context = MessageContext(
+                    user_id="U1",
+                    channel_id="D1",
+                    platform=platform,
+                    platform_specific={"platform": platform, "is_dm": True},
+                )
+                await CommandHandlers(controller).handle_start(context)
+                await SettingsHandler(controller).handle_settings(context)
+                await SettingsHandler(controller).handle_info_how_it_works(context)
+
+                self.assertEqual(len(controller.im_client.sent_button_messages), 2)
+                self.assertEqual(len(controller.im_client.sent_messages), 1)
+                outputs = [text for _, text, _ in controller.im_client.sent_button_messages] + [
+                    text for _, text in controller.im_client.sent_messages
+                ]
+                for text in outputs:
+                    self.assertIn(expected_brand, text)
+                    self.assertNotIn(f"Agent: {agent_name}", text)
+                    self.assertNotIn(f"chatting with {agent_name}", text)
+
+    async def test_start_settings_and_how_it_works_escape_configured_name_once_with_real_formatters(self):
+        from core.handlers.settings_handler import SettingsHandler
+        from modules.im.formatters.slack_formatter import SlackFormatter
+        from modules.im.formatters.telegram_formatter import TelegramFormatter
+        from modules.im.formatters.wechat_formatter import WeChatFormatter
+        from storage import configured_assistants as registry
+        from storage.db import get_cached_sqlite_engine
+        from storage.importer import ensure_sqlite_state
+
+        raw_name = "*ops* _team_ `run` <!channel> [docs](https://example.com)"
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"AVIBE_HOME": home}):
+            ensure_sqlite_state()
+            with get_cached_sqlite_engine().begin() as conn:
+                route = registry.create(
+                    conn,
+                    name=raw_name,
+                    enabled=True,
+                    verified=registry.CheckedCommand("peer", False, []),
+                )
+
+            for platform, formatter in (
+                ("slack", SlackFormatter()),
+                ("telegram", TelegramFormatter()),
+            ):
+                controller = _StubController({"display_name": "Alex"})
+                setattr(controller.config, "platform", platform)
+                setattr(controller.config, "language", "en")
+                setattr(controller.config, "telegram", types.SimpleNamespace(require_mention=False))
+                controller.im_client.formatter = formatter
+                controller.settings_manager.get_user_settings = lambda _k: types.SimpleNamespace(show_message_types=[])
+                controller.settings_manager.get_available_message_types = lambda: ["assistant"]
+                controller.settings_manager.get_require_mention_override = lambda _k: None
+                controller.resolve_agent_for_context = lambda _ctx: route
+
+                context = MessageContext(
+                    user_id="U1",
+                    channel_id="D1",
+                    platform=platform,
+                    platform_specific={"platform": platform, "is_dm": True},
+                )
+                await CommandHandlers(controller).handle_start(context)
+                await SettingsHandler(controller).handle_settings(context)
+                await SettingsHandler(controller).handle_info_how_it_works(context)
+
+                expected_once = formatter.escape_special_chars(raw_name)
+                double_escaped = formatter.escape_special_chars(expected_once)
+                self.assertEqual(len(controller.im_client.sent_button_messages), 2)
+                self.assertEqual(len(controller.im_client.sent_messages), 1)
+                outputs = [text for _, text, _ in controller.im_client.sent_button_messages] + [
+                    text for _, text in controller.im_client.sent_messages
+                ]
+                for text in outputs:
+                    self.assertIn(expected_once, text)
+                    self.assertNotIn(raw_name, text)
+                    self.assertNotIn(double_escaped, text)
+                    self.assertNotIn(route, text)
+                    if isinstance(formatter, TelegramFormatter):
+                        rendered = formatter.render(text)
+                        self.assertIn("*ops*", rendered)
+                        self.assertIn("_team_", rendered)
+                        self.assertIn("`run`", rendered)
+                        self.assertIn("&lt;!channel&gt;", rendered)
+                        self.assertIn("[docs](https://example.com)", rendered)
+                        self.assertNotIn("<i>ops</i>", rendered)
+                        self.assertNotIn("<code>run</code>", rendered)
+                        self.assertNotIn('<a href="https://example.com">', rendered)
+
+            # Non-interactive /start (WeChat) also escapes via its platform formatter once.
+            wechat_formatter = WeChatFormatter()
+            wechat_controller = _StubController({"display_name": "Alex"})
+            setattr(wechat_controller.config, "platform", "wechat")
+            setattr(wechat_controller.config, "language", "en")
+            wechat_controller.im_client.formatter = wechat_formatter
+            wechat_controller.resolve_agent_for_context = lambda _ctx: route
+            wechat_ctx = MessageContext(
+                user_id="wx-u1",
+                channel_id="wx-c1",
+                platform="wechat",
+                platform_specific={"platform": "wechat", "is_dm": True},
+            )
+            await CommandHandlers(wechat_controller).handle_start(wechat_ctx)
+            self.assertEqual(len(wechat_controller.im_client.sent_messages), 1)
+            wechat_text = wechat_controller.im_client.sent_messages[0][1]
+            expected_wechat = wechat_formatter.escape_special_chars(raw_name)
+            self.assertIn(expected_wechat, wechat_text)
+            self.assertNotIn(raw_name, wechat_text)
+            self.assertNotIn(wechat_formatter.escape_special_chars(expected_wechat), wechat_text)
+
     async def test_slack_dm_start_skips_channel_info_lookup(self):
         controller = _StubController({"display_name": "Alex"})
         handler = CommandHandlers(controller)

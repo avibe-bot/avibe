@@ -486,7 +486,10 @@ class CommandHandlers(BaseHandler):
                     ),
                 }
 
-        agent_display_name = await self._get_agent_display_name(context, fallback="Unknown")
+        agent_display_name = self._escape_im_text(
+            context,
+            await self._get_agent_display_name(context, fallback="Unknown"),
+        )
 
         # Determine whether this conversation supports threads.
         # If it does, each new thread is already a fresh session, so the

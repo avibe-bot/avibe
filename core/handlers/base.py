@@ -52,6 +52,11 @@ class BaseHandler:
     def _get_formatter(self, context: MessageContext):
         return getattr(self._get_im_client(context), "formatter", self.formatter)
 
+    def _escape_im_text(self, context: MessageContext, text: str) -> str:
+        formatter = self._get_formatter(context)
+        escape = getattr(formatter, "escape_special_chars", None)
+        return escape(text) if callable(escape) else text
+
     def _get_lang(self) -> str:
         if hasattr(self.controller, "_get_lang"):
             return self.controller._get_lang()

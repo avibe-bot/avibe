@@ -185,8 +185,8 @@ class SettingsHandler(BaseHandler):
 
         keyboard = InlineKeyboard(buttons=buttons)
 
-        # Send settings message with escaped dash
-        agent_label = await self._get_agent_display_name(context)
+        # Send settings message with escaped agent label
+        agent_label = self._escape_im_text(context, await self._get_agent_display_name(context))
         await im_client.send_message_with_buttons(
             context,
             f"⚙️ *{self._t('settings.visibilityTitle')}*\n\n{self._t('settings.visibilityDesc', agent=agent_label)}",
@@ -236,9 +236,10 @@ class SettingsHandler(BaseHandler):
 
             keyboard = InlineKeyboard(buttons=buttons)
 
+            agent_label = self._escape_im_text(context, await self._get_agent_display_name(context))
             await im_client.send_message_with_buttons(
                 context,
-                f"⚙️ *{self._t('settings.personalizationTitle')}*\n\n{self._t('settings.personalizationDesc', agent=await self._get_agent_display_name(context))}",
+                f"⚙️ *{self._t('settings.personalizationTitle')}*\n\n{self._t('settings.personalizationDesc', agent=agent_label)}",
                 keyboard,
             )
 
@@ -421,6 +422,7 @@ class SettingsHandler(BaseHandler):
         """Show information about how the bot works"""
         try:
             formatter = self._get_formatter(context)
+            # Pass raw label: format_info_message escapes items and footer once via format_text.
             agent_label = await self._get_agent_display_name(context)
 
             # Use format_info_message for clean, platform-agnostic formatting
