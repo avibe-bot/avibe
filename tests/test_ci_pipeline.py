@@ -3474,14 +3474,31 @@ esac''',
     assert res_to_fail.returncode == 19
 
 
-def test_desktop_prep_lanes_utf8_reconfigure_sink_failure_drain_and_edge_cases(tmp_path: Path) -> None:
+def test_desktop_prep_lanes_utf8_reconfigure_sink_failure_drain_and_edge_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import io
     from scripts.desktop_prep_lanes import run_lanes
 
     # 1. Strict cp1252 output pipe with non-cp1252 character (U+2713) followed
-    # by a terminal marker: without reconfigure it reproduces UnicodeEncodeError
-    # (while still draining the child to EOF); with reconfigure (the fix) both
-    # stdout and stderr reconfigure to UTF-8/replace and the lane completes 0.
+    # by a terminal marker: a strict cp1252 stream that cannot be reconfigured
+    # reproduces UnicodeEncodeError (while run_lanes still drains the child to
+    # EOF); a real strict cp1252 TextIOWrapper is unconditionally reconfigured
+    # to UTF-8/replace on both stdout and stderr and completes with exit 0.
+    class StrictCp1252NoReconfigure:
+        def __init__(self) -> None:
+            self._inner = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict")
+
+        def write(self, text: str) -> int:
+            return self._inner.write(text)
+
+        def flush(self) -> None:
+            self._inner.flush()
+
+        def getvalue(self) -> str:
+            self._inner.flush()
+            return self._inner.buffer.getvalue().decode("cp1252", errors="replace")
+
     marker_before = tmp_path / "cp1252-before.done"
     marker_after = tmp_path / "cp1252-after.done"
     emitter = (
@@ -3492,28 +3509,25 @@ def test_desktop_prep_lanes_utf8_reconfigure_sink_failure_drain_and_edge_cases(t
         "pathlib.Path(sys.argv[1]).write_text('drained', encoding='utf-8')"
     )
 
-    strict_out_before = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict")
-    strict_err_before = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict")
+    strict_out_before = StrictCp1252NoReconfigure()
+    strict_err_before = StrictCp1252NoReconfigure()
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path / "logs-before"))
+    monkeypatch.setattr(sys, "stdout", strict_out_before)
+    monkeypatch.setattr(sys, "stderr", strict_err_before)
     code_before = run_lanes(
         [("cp1252-lane", [([sys.executable, "-c", emitter, str(marker_before)], str(tmp_path))])],
-        temp_dir=tmp_path / "logs-before",
-        stdout=strict_out_before,
-        stderr=strict_err_before,
-        reconfigure_streams=False,
     )
     assert code_before == 1
     assert marker_before.read_text(encoding="utf-8") == "drained"
-    strict_err_before.flush()
-    assert "UnicodeEncodeError" in strict_err_before.buffer.getvalue().decode("cp1252", errors="replace")
+    assert "UnicodeEncodeError" in strict_err_before.getvalue()
 
     strict_out_after = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict")
     strict_err_after = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict")
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path / "logs-after"))
+    monkeypatch.setattr(sys, "stdout", strict_out_after)
+    monkeypatch.setattr(sys, "stderr", strict_err_after)
     code_after = run_lanes(
         [("cp1252-lane", [([sys.executable, "-c", emitter, str(marker_after)], str(tmp_path))])],
-        temp_dir=tmp_path / "logs-after",
-        stdout=strict_out_after,
-        stderr=strict_err_after,
-        reconfigure_streams=True,
     )
     assert code_after == 0
     assert strict_out_after.encoding.lower() == "utf-8" and strict_out_after.errors == "replace"
@@ -3533,11 +3547,11 @@ def test_desktop_prep_lanes_utf8_reconfigure_sink_failure_drain_and_edge_cases(t
             self.calls = 0
             self.fail_after = fail_after
 
-        def write(self, _text: str) -> int:
+        def write(self, text: str) -> int:
             self.calls += 1
             if self.calls > self.fail_after:
                 raise OSError("simulated sink write failure")
-            return len(_text)
+            return len(text)
 
         def flush(self) -> None:
             pass
@@ -3551,14 +3565,15 @@ def test_desktop_prep_lanes_utf8_reconfigure_sink_failure_drain_and_edge_cases(t
         "pathlib.Path(sys.argv[1]).write_text('eof-reached', encoding='utf-8'); "
         "sys.exit(int(sys.argv[2]))"
     )
+    orig_path_open = Path.open
     for child_exit, expected_exit in ((0, 1), (23, 23)):
         eof_marker = tmp_path / f"drain-stdout-{child_exit}.done"
         err_buf = io.StringIO()
+        monkeypatch.setenv("RUNNER_TEMP", str(tmp_path / f"logs-drain-stdout-{child_exit}"))
+        monkeypatch.setattr(sys, "stdout", FailingWriter(fail_after=1))
+        monkeypatch.setattr(sys, "stderr", err_buf)
         code = run_lanes(
             [("drain-lane", [([sys.executable, "-c", multi_line_child, str(eof_marker), str(child_exit)], str(tmp_path))])],
-            temp_dir=tmp_path / f"logs-drain-stdout-{child_exit}",
-            stdout=FailingWriter(fail_after=1),
-            stderr=err_buf,
         )
         assert code == expected_exit
         assert eof_marker.read_text(encoding="utf-8") == "eof-reached"
@@ -3570,13 +3585,20 @@ def test_desktop_prep_lanes_utf8_reconfigure_sink_failure_drain_and_edge_cases(t
         eof_marker_log = tmp_path / f"drain-log-{child_exit}.done"
         out_buf = io.StringIO()
         err_buf_log = io.StringIO()
-        code_log = run_lanes(
-            [("drain-log-lane", [([sys.executable, "-c", multi_line_child, str(eof_marker_log), str(child_exit)], str(tmp_path))])],
-            temp_dir=tmp_path / f"logs-drain-log-{child_exit}",
-            stdout=out_buf,
-            stderr=err_buf_log,
-            log_opener=lambda _p: FailingWriter(fail_after=1),
-        )
+
+        def failing_log_open(self: Path, *args, **kwargs):
+            if self.name == "desktop-prep-drain-log-lane.log":
+                return FailingWriter(fail_after=1)
+            return orig_path_open(self, *args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setenv("RUNNER_TEMP", str(tmp_path / f"logs-drain-log-{child_exit}"))
+            mp.setattr(sys, "stdout", out_buf)
+            mp.setattr(sys, "stderr", err_buf_log)
+            mp.setattr(Path, "open", failing_log_open)
+            code_log = run_lanes(
+                [("drain-log-lane", [([sys.executable, "-c", multi_line_child, str(eof_marker_log), str(child_exit)], str(tmp_path))])],
+            )
         assert code_log == expected_exit
         assert eof_marker_log.read_text(encoding="utf-8") == "eof-reached"
         assert "line-39" in out_buf.getvalue()
@@ -3585,11 +3607,11 @@ def test_desktop_prep_lanes_utf8_reconfigure_sink_failure_drain_and_edge_cases(t
     # 3. Missing command returns 127 and records the missing executable.
     err_missing = io.StringIO()
     out_missing = io.StringIO()
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path / "logs-missing"))
+    monkeypatch.setattr(sys, "stdout", out_missing)
+    monkeypatch.setattr(sys, "stderr", err_missing)
     code_missing = run_lanes(
         [("missing-cmd", [(["definitely-nonexistent-avibe-tool-xyz", "--version"], str(tmp_path))])],
-        temp_dir=tmp_path / "logs-missing",
-        stdout=out_missing,
-        stderr=err_missing,
     )
     assert code_missing == 127
     assert "definitely-nonexistent-avibe-tool-xyz" in err_missing.getvalue()
@@ -3599,14 +3621,14 @@ def test_desktop_prep_lanes_utf8_reconfigure_sink_failure_drain_and_edge_cases(t
     # the thread and still joins sibling lanes.
     sibling_marker = tmp_path / "sibling-joined.done"
     err_cwd = io.StringIO()
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path / "logs-bad-cwd"))
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+    monkeypatch.setattr(sys, "stderr", err_cwd)
     code_cwd = run_lanes(
         [
             ("bad-cwd", [([sys.executable, "-c", "pass"], str(tmp_path / "does-not-exist"))]),
             ("good-sibling", [([sys.executable, "-c", "import pathlib, sys; pathlib.Path(sys.argv[1]).write_text('ok')", str(sibling_marker)], str(tmp_path))]),
         ],
-        temp_dir=tmp_path / "logs-bad-cwd",
-        stdout=io.StringIO(),
-        stderr=err_cwd,
     )
     assert code_cwd == 1
     assert sibling_marker.read_text(encoding="utf-8") == "ok"
@@ -3615,14 +3637,14 @@ def test_desktop_prep_lanes_utf8_reconfigure_sink_failure_drain_and_edge_cases(t
     # 5. Two lanes failing concurrently report deterministically in lane
     # declaration order while preserving both failure reasons in stderr.
     err_both = io.StringIO()
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path / "logs-both"))
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+    monkeypatch.setattr(sys, "stderr", err_both)
     code_both = run_lanes(
         [
             ("first-lane", [([sys.executable, "-c", "import time, sys; time.sleep(0.05); sys.exit(11)"], str(tmp_path))]),
             ("second-lane", [([sys.executable, "-c", "import sys; sys.exit(22)"], str(tmp_path))]),
         ],
-        temp_dir=tmp_path / "logs-both",
-        stdout=io.StringIO(),
-        stderr=err_both,
     )
     assert code_both == 11
     summary = err_both.getvalue()

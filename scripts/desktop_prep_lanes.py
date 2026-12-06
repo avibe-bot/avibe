@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import sys
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import IO
 
@@ -37,39 +37,28 @@ def _safe_write(stream: IO[str], text: str, lock: threading.Lock | None = None) 
         return f"{type(exc).__name__}: {exc}"
 
 
-def _open_log(path: pathlib.Path) -> IO[str]:
-    return path.open("w", encoding="utf-8", errors="replace")
-
-
-def run_lanes(
-    lanes: Sequence[LaneSpec],
-    *,
-    temp_dir: pathlib.Path | None = None,
-    stdout: IO[str] | None = None,
-    stderr: IO[str] | None = None,
-    log_opener: Callable[[pathlib.Path], IO[str]] = _open_log,
-    reconfigure_streams: bool = True,
-) -> int:
+def run_lanes(lanes: Sequence[LaneSpec]) -> int:
     """Execute independent command lanes concurrently with live UTF-8 logging.
 
-    Every lane streams child output to both ``stdout`` and
+    Reconfigures ``sys.stdout`` and ``sys.stderr`` to UTF-8 with
+    ``errors='replace'`` before spawning worker threads. Every lane streams
+    child output to both ``sys.stdout`` and
     ``$RUNNER_TEMP/desktop-prep-<lane>.log``. If either sink fails mid-stream,
     the error is latched while the consumer thread keeps draining the child's
     pipe to EOF and waits for its real exit code (hard OS-level cancellation
     such as SIGKILL/TerminateProcess cannot run post-cancel cleanup beyond
     already-flushed lines). When multiple lanes fail, all failures and reasons
-    are reported to ``stderr`` and the first failing lane's exit code in
+    are reported to ``sys.stderr`` and the first failing lane's exit code in
     ``lanes`` order is returned.
     """
-    out = sys.stdout if stdout is None else stdout
-    err = sys.stderr if stderr is None else stderr
-    if reconfigure_streams:
-        for stream in (out, err):
-            reconfigure = getattr(stream, "reconfigure", None)
-            if callable(reconfigure):
-                reconfigure(encoding="utf-8", errors="replace")
+    out = sys.stdout
+    err = sys.stderr
+    for stream in (out, err):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8", errors="replace")
 
-    log_dir = pathlib.Path(os.environ["RUNNER_TEMP"]) if temp_dir is None else pathlib.Path(temp_dir)
+    log_dir = pathlib.Path(os.environ["RUNNER_TEMP"])
     log_dir.mkdir(parents=True, exist_ok=True)
     lock = threading.Lock()
     results: dict[str, LaneResult] = {}
@@ -79,7 +68,7 @@ def run_lanes(
         log: IO[str] | None = None
         io_errors: list[str] = []
         try:
-            log = log_opener(log_path)
+            log = log_path.open("w", encoding="utf-8", errors="replace")
         except Exception as exc:  # noqa: BLE001
             io_errors.append(f"log open failed ({type(exc).__name__}: {exc})")
 
