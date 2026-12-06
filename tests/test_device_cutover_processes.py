@@ -12,6 +12,7 @@ import psutil
 import pytest
 
 from config import paths
+from tests.fake_pid_helpers import fake_pid
 from tests.fixtures.device_handoff_entry import after_fixture_birth, fixture_birth, prior_install, settle_launch_files
 from tests.fixtures.device_test_helpers import reap_child
 from vibe import device_cutover_processes as inventory
@@ -256,7 +257,7 @@ def test_windows_redirector_ui_uses_only_its_configured_base(tmp_path, monkeypat
     (pkg / '__init__.py').touch()
     (pkg / 'ui_server.py').touch()
     image = base if matching else other
-    proc = SimpleNamespace(pid=1, _proc=SimpleNamespace(exe=lambda: str(image)), environ=lambda: {},
+    proc = SimpleNamespace(pid=fake_pid(), _proc=SimpleNamespace(exe=lambda: str(image)), environ=lambda: {},
                            cwd=lambda: str(pkg), create_time=fixture_birth)
     monkeypatch.setattr(inventory, 'sys', SimpleNamespace(platform='win32'))
     if os.name != 'nt':
@@ -334,8 +335,9 @@ def test_inaccessible_argv_is_unknown_without_a_name_exemption(monkeypatch, tmp_
     home = paths.get_vibe_remote_dir()
     home.mkdir(exist_ok=True, parents=True)
     user = psutil.Process().username()
+    target_pid = fake_pid()
     class Process:
-        pid = 37
+        pid = target_pid
 
         def username(self):
             return user
@@ -358,15 +360,15 @@ def test_inaccessible_argv_is_unknown_without_a_name_exemption(monkeypatch, tmp_
         def status(self):
             return psutil.STATUS_SLEEPING
 
-    monkeypatch.setattr(psutil, 'pids', lambda: [os.getpid(), 37])
+    monkeypatch.setattr(psutil, 'pids', lambda: [os.getpid(), target_pid])
     monkeypatch.setattr(psutil, 'Process', lambda pid=None: Process())
     monkeypatch.setattr(runtime, 'process_start_token', lambda pid: '1234.5')
     with pytest.raises(inventory.CoverageUnknown) as refused:
         inventory.discover(retained=set(), recorded=set())
-    assert refused.value.blocker.fields() == dict(pid=37, start='1234.5', label='process command unreadable',
+    assert refused.value.blocker.fields() == dict(pid=target_pid, start='1234.5', label='process command unreadable',
                                                   reason='argv_unavailable')
     with pytest.raises(inventory.CoverageUnknown):
-        inventory.discover(retained=set(), recorded={37})
+        inventory.discover(retained=set(), recorded={target_pid})
     monkeypatch.setattr(Process, 'cmdline', lambda self: [])
     with pytest.raises(inventory.CoverageUnknown):
         inventory.discover(retained=set(), recorded=set())
@@ -381,10 +383,10 @@ def test_inaccessible_argv_is_unknown_without_a_name_exemption(monkeypatch, tmp_
 
         def cmdline(self):
             pytest.fail('different effective UID must be excluded before argv')
-    assert not inventory.discover(retained=set(), recorded={37})
+    assert not inventory.discover(retained=set(), recorded={target_pid})
     if os.name == 'posix':
         def unreadable(_):
-            raise psutil.AccessDenied(37)
+            raise psutil.AccessDenied(target_pid)
         monkeypatch.setattr(Foreign, 'uids', unreadable)
         monkeypatch.setattr(Foreign, 'cmdline', unreadable)
         with pytest.raises(inventory.CoverageUnknown) as refused:
@@ -405,7 +407,8 @@ def test_unrelated_complete_argv_does_not_inspect_the_filesystem(monkeypatch, ar
     for name in ('_target_path', '_observed_path', '_same_home', '_python_entry', '_role'):
         monkeypatch.setattr(inventory, name, forbidden)
     monkeypatch.setattr(runtime, 'process_start_token', forbidden)
-    assert inventory._observe(37, {37}, None, 'user') is None
+    pid = fake_pid()
+    assert inventory._observe(pid, {pid}, None, 'user') is None
 
 
 @pytest.mark.parametrize('age, recent', [(1, True), (10, False)])

@@ -2,6 +2,7 @@
 import subprocess
 import sys
 
+from tests.fake_pid_helpers import fake_pid
 from vibe import device_cutover_handoff as handoff
 
 
@@ -17,7 +18,7 @@ print('quiet', flush=True)
     spawn = subprocess.Popen
     monkeypatch.setattr(handoff.subprocess, 'Popen', lambda cmd, **kw: spawn([sys.executable, '-I', '-c', program], **kw))
     monkeypatch.setattr(handoff.runtime, 'current_process_owns_service_instance', lambda: True)
-    blocker = handoff.processes.Generation(1001, '1000.0', 'service')
+    blocker = handoff.processes.Generation(fake_pid(), '1000.0', 'service')
     monkeypatch.setattr(handoff.processes, 'recorded_pids', set)
     monkeypatch.setattr(handoff.processes, 'discover', lambda **kw: {blocker})
     monkeypatch.setattr(handoff, '_BUDGET', 3.)

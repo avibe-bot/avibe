@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from core import device_channel_release
+from tests.fake_pid_helpers import fake_pid
 from vibe import cli, desktop_startup, device_cutover_processes, device_start_messages
 from vibe import device_storage_state, restart_supervisor, runtime
 
@@ -174,15 +175,17 @@ def test_cmd_start_ordinary_exit_rolls_back_and_emits_v1_receipt(monkeypatch, ca
     monkeypatch.setattr(runtime, "_SERVICE_START_PROCESSES", {})
     monkeypatch.setattr(device_channel_release, "SHIPS_V1", shipping)
 
+    child_pid = fake_pid()
+
     def failing_spawn(*args, hand_over, **kwargs):
-        child = SimpleNamespace(pid=1234, poll=lambda: 1)
+        child = SimpleNamespace(pid=child_pid, poll=lambda: 1)
         hand_over(child)
         return child
 
     monkeypatch.setattr(runtime, "process_start_token", lambda pid: "child")
     monkeypatch.setattr(runtime, "spawn_service_background_process", failing_spawn)
 
-    with pytest.raises(RuntimeError, match="Vibe service process pid=1234 exited"):
+    with pytest.raises(RuntimeError, match=f"Vibe service process pid={child_pid} exited"):
         cli.cmd_start(open_browser=False, desktop_receipt=True, desktop_receipt_version=2)
     assert len(rollback_calls) == 1
     frame = json.loads(capsys.readouterr().out.strip().removeprefix(desktop_startup.DESKTOP_START_RECEIPT_PREFIX))
@@ -193,7 +196,7 @@ def test_cmd_start_ordinary_exit_rolls_back_and_emits_v1_receipt(monkeypatch, ca
         "reason": "runtime_not_ready",
     }
 
-    with pytest.raises(RuntimeError, match="Vibe service process pid=1234 exited"):
+    with pytest.raises(RuntimeError, match=f"Vibe service process pid={child_pid} exited"):
         cli.cmd_start(open_browser=False)
     assert len(rollback_calls) == 2
 
