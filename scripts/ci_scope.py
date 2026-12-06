@@ -63,9 +63,18 @@ COMPOSER_CARET = (
     "ui/src/components/workbench/Composer.tsx", "ui/src/components/workbench/MentionEditor.tsx",
     "ui/src/components/voice/ComposerHold.tsx", "ui/e2e/voice-shortcut/fixture.",
 )
+# Shared UI catalogs validated on every PR by the fast Linux contract gate
+# (`scripts/ci_desktop_i18n_contract.py` in `changes`) plus `ui-checks`
+# (`desktop` Vite/TS build) and `ui-tests` (Vitest), with native Rust/WebView
+# backstop on `master`. Desktop-dedicated catalogs under `ui/src/i18n/desktop/`
+# remain direct `desktop-shell` triggers.
+SHARED_I18N_CATALOGS = frozenset({
+    "ui/src/i18n/en.json",
+    "ui/src/i18n/zh.json",
+})
 # Exact paths outside `desktop/` that directly define `desktop-shell`, its
 # signing/updater scripts, its Rust/smoke fixtures, or directly-read desktop
-# catalogs/contracts. Any single edit to these triggers `desktop-shell` on PRs
+# contracts. Any single edit to these triggers `desktop-shell` on PRs
 # (both standalone and in mixed diffs).
 DESKTOP_SHELL_DIRECT_PREFIXES = (
     "desktop/",
@@ -84,9 +93,6 @@ DESKTOP_SHELL_DIRECT_FILES = frozenset({
     "scripts/desktop_prep_lanes.py",
     "scripts/certum_signing.py",
     "scripts/desktop_updater.py",
-    # Product catalogs read directly by desktop/src-tauri (`include_str!`), Vite, and DSMOKE
-    "ui/src/i18n/en.json",
-    "ui/src/i18n/zh.json",
     # Cross-root UI files read directly by desktop/src-tauri Rust boundary tests
     "ui/src/pet/petBridge.ts",
     "ui/src/lib/desktopShell.ts",
@@ -119,7 +125,9 @@ def is_direct_desktop_shell_path(path: str) -> bool:
 def matches_desktop_contract(path: str) -> bool:
     """Match paths consumed by Desktop builds, native probes, or Rust tests.
 
-    Excludes iOS-only `ui/src/mobile/`, Vitest `*.test.*` files, and
+    Excludes iOS-only `ui/src/mobile/`, shared `ui/src/i18n/{en,zh}.json`
+    (verified on every PR by `scripts/ci_desktop_i18n_contract.py` + Linux
+    `ui-checks` desktop bootstrap build), Vitest `*.test.*` files, and
     `ui/src/i18n/tsconfig.guard.json`; fails closed on malformed paths.
     """
     if is_direct_desktop_shell_path(path):
@@ -130,6 +138,7 @@ def matches_desktop_contract(path: str) -> bool:
         return True
     if (
         path.startswith("ui/src/i18n/")
+        and path not in SHARED_I18N_CATALOGS
         and not _is_ui_vitest_file(path)
         and path != "ui/src/i18n/tsconfig.guard.json"
     ):

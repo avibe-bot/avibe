@@ -74,7 +74,9 @@ def scope(*paths):
     (("unknown/new.py",), HEAVY),
     (("ui/new-config.ts",), HEAVY),
     (("ui/src/mobile/bridge.ts",), {"ui-browser-checks"}),
-    (("ui/src/i18n/en.json",), {"ui-browser-checks", "desktop-shell"}),
+    (("ui/src/i18n/en.json",), {"ui-browser-checks"}),
+    (("ui/src/i18n/zh.json",), {"ui-browser-checks"}),
+    (("ui/src/i18n/desktop/en.json",), {"ui-browser-checks", "desktop-shell"}),
     # desktop-shell's composer caret probe guards these.
     (("ui/src/components/workbench/Composer.tsx",), {"ui-browser-checks", "desktop-shell"}),
     (("ui/e2e/voice-shortcut/fixture.tsx",), {"ui-browser-checks", "desktop-shell"}),
@@ -2355,12 +2357,48 @@ def test_desktop_shell_pr_admission_narrowing_direct_inputs_and_edge_cases(tmp_p
     for rel in sorted(DESKTOP_SHELL_DIRECT_FILES):
         assert (ROOT / rel).is_file(), f"stale DESKTOP_SHELL_DIRECT_FILES entry: {rel}"
 
-    # 1. Ruling 2: en.json, zh.json, and desktop-specific catalogs directly
-    # trigger desktop-shell BOTH standalone AND in mixed diffs (closing the
-    # prior single-file gap), while Linux desktop_bootstrap deduplicates to skip.
+    # 1. Latest Product ruling (superseding 2B): shared ui/src/i18n/{en,zh}.json
+    # do NOT dispatch macOS/Windows desktop-shell alone, together, or when mixed
+    # with unrelated sensitive backend/UI files — instead they are guarded on
+    # every PR by `changes` (`scripts/ci_desktop_i18n_contract.py`), `ui-checks`
+    # (`desktop_bootstrap == "run"`), and `ui-tests` (Vitest).
+    for shared_paths in (
+        ("ui/src/i18n/en.json",),
+        ("ui/src/i18n/zh.json",),
+        ("ui/src/i18n/en.json", "ui/src/i18n/zh.json"),
+    ):
+        sc = scope(*shared_paths)
+        assert selected(sc) == (set(), LINUX), shared_paths
+        assert desktop_bootstrap_route("PR", sc, desktop_shell_dispatched="skip") == "run", shared_paths
+
+    # Shared en/zh mixed with unrelated sensitive boundaries keeps those proofs
+    # without adding desktop-shell.
+    for paths, expected_groups, expected_extra in (
+        (("ui/src/i18n/en.json", "vibe/binding_admission.py"), {"identity"}, IDENTITY_PRODUCERS),
+        (("ui/src/i18n/zh.json", "storage/vault_policy.py"), {"vault"}, {"ui-browser-checks", "windows-control-ipc"}),
+        (("ui/src/i18n/en.json", "ui/src/i18n/zh.json", "vibe/upgrade.py"), {"install", "windows-service-start"}, {"install-upgrade-shards", "windows-install-smoke-runners", "windows-model-hub"}),
+        (("ui/src/i18n/en.json", "scripts/ci_scope.py"), {"shared"}, {"manifest-consistency"}),
+    ):
+        groups, jobs = selected(scope(*paths))
+        assert (groups, jobs) == (expected_groups, LINUX | expected_extra), paths
+        assert "desktop-shell" not in jobs, paths
+
+    # Shared en/zh mixed with real desktop inputs or explicit full-sensitive
+    # markers STILL dispatch desktop-shell.
+    for paths in (
+        ("ui/src/i18n/en.json", "desktop/src-tauri/src/lib.rs"),
+        ("ui/src/i18n/zh.json", "ui/src/i18n/desktop/zh.json"),
+        ("ui/src/i18n/en.json", "ui/src/components/update/versions.ts"),
+        ("ui/src/i18n/en.json", "scripts/desktop_release.py"),
+        ("ui/src/i18n/en.json", ".github/sensitive-requests/pr-4980.md"),
+        ("ui/src/i18n/zh.json", ".github/request-sensitive-checks.md"),
+    ):
+        groups, jobs = selected(scope(*paths))
+        assert "desktop" in groups and "desktop-shell" in jobs, paths
+
+    # Desktop-dedicated catalogs under ui/src/i18n/desktop/ are NOT exempted:
+    # they still trigger desktop-shell standalone and mixed.
     for i18n_path in (
-        "ui/src/i18n/en.json",
-        "ui/src/i18n/zh.json",
         "ui/src/i18n/desktop/en.json",
         "ui/src/i18n/desktop/zh.json",
         "ui/src/i18n/desktop/index.ts",
@@ -2371,6 +2409,16 @@ def test_desktop_shell_pr_admission_narrowing_direct_inputs_and_edge_cases(tmp_p
         mixed_groups, mixed_jobs = selected(scope(i18n_path, "vibe/binding_admission.py"))
         assert {"desktop", "identity"} <= mixed_groups, i18n_path
         assert (LINUX | IDENTITY_PRODUCERS | {"desktop-shell"}) <= mixed_jobs, i18n_path
+
+    # Existing fast Linux `changes` job runs `scripts/ci_desktop_i18n_contract.py`
+    # unconditionally on all PRs (including docs-only), merge groups, and master.
+    changes_steps = workflow()["jobs"]["changes"]["steps"]
+    i18n_steps = [
+        s for s in changes_steps
+        if "python3 scripts/ci_desktop_i18n_contract.py" in s.get("run", "")
+    ]
+    assert len(i18n_steps) == 1
+    assert "if" not in i18n_steps[0]
 
     # 2. Direct desktop-shell scripts, signing/updater boundaries (#4973),
     # #4310 updater-ui, and direct Rust cross-root reads/fixtures trigger
@@ -2440,8 +2488,9 @@ def test_desktop_shell_pr_admission_narrowing_direct_inputs_and_edge_cases(tmp_p
     assert make_plan("MG_THIN")["jobs"]["desktop-shell"] == "skip"
 
     # 5. End-to-end scripts/ci_scope.py (FAST_PR_ENABLED=true) on real Git PR
-    # diffs: single-file en.json/zh.json, two-tree rename/delete of en.json
-    # (must run desktop-shell), and two-tree rename of mobile bridge.ts (must skip).
+    # diffs: shared en.json/zh.json skip desktop-shell while running Linux
+    # desktop_bootstrap; desktop-dedicated ui/src/i18n/desktop/en.json (and its
+    # two-tree rename/delete) still run desktop-shell; mobile-only rename skips.
     def run_scope_cli(repo: Path, event: dict, sha: str, tag: str) -> dict[str, str]:
         payload = tmp_path / f"{tag}-event.json"
         output = tmp_path / f"{tag}-scope.out"
@@ -2465,21 +2514,21 @@ def test_desktop_shell_pr_admission_narrowing_direct_inputs_and_edge_cases(tmp_p
         event, sha = synthetic_pr(repo, lambda r, p=rel_path: write(r, p, '{"a": 2}\n'))
         outputs = run_scope_cli(repo, event, sha, tag)
         dispatch = json.loads(outputs["dispatch_jobs"])
-        assert dispatch["desktop-shell"] == "run", tag
-        assert outputs["desktop_bootstrap"] == "skip", tag
+        assert dispatch["desktop-shell"] == "skip", tag
+        assert outputs["desktop_bootstrap"] == "run", tag
 
-    # Two-tree rename/delete: deleting ui/src/i18n/en.json while adding docs/moved.md
+    # Two-tree rename/delete of desktop-dedicated ui/src/i18n/desktop/en.json
     # still triggers desktop-shell (--no-renames sees the deleted old path).
-    repo_ren = make_repo(tmp_path / "repo-rename-i18n")
-    write(repo_ren, "ui/src/i18n/en.json", '{"a": 1}\n')
+    repo_ren = make_repo(tmp_path / "repo-rename-desktop-i18n")
+    write(repo_ren, "ui/src/i18n/desktop/en.json", '{"a": 1}\n')
     commit(repo_ren)
 
-    def rename_i18n(r: Path) -> None:
-        subprocess.run(["git", "-C", str(r), "rm", "-q", "ui/src/i18n/en.json"], check=True)
+    def rename_desktop_i18n(r: Path) -> None:
+        subprocess.run(["git", "-C", str(r), "rm", "-q", "ui/src/i18n/desktop/en.json"], check=True)
         write(r, "docs/moved.md", "# moved\n")
 
-    ev_ren, sha_ren = synthetic_pr(repo_ren, rename_i18n)
-    out_ren = run_scope_cli(repo_ren, ev_ren, sha_ren, "rename-i18n")
+    ev_ren, sha_ren = synthetic_pr(repo_ren, rename_desktop_i18n)
+    out_ren = run_scope_cli(repo_ren, ev_ren, sha_ren, "rename-desktop-i18n")
     assert json.loads(out_ren["dispatch_jobs"])["desktop-shell"] == "run"
 
     # Two-tree rename/delete of mobile-only bridge.ts stays off desktop-shell.
