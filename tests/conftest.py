@@ -460,6 +460,24 @@ def _has_sqlite_sidecars(db_path: Path) -> bool:
     )
 
 
+def _seed_absent_sqlite_database(template: Path, target: Path) -> None:
+    """Publish a complete clone without replacing an opener's DB or its WAL."""
+    if _path_present(target) or _has_sqlite_sidecars(target):
+        return
+    with tempfile.NamedTemporaryFile(dir=target.parent, prefix=f".{target.name}.", delete=False) as tmp:
+        staged = Path(tmp.name)
+    try:
+        shutil.copy2(template, staged)
+        # Other openers don't take the fixture's lock. Even an atomic rename
+        # can replace their live DB with a different inode under the same WAL.
+        try:
+            os.link(staged, target)
+        except FileExistsError:
+            pass  # Normal ensure handles the winner; never remove its sidecars.
+    finally:
+        staged.unlink()
+
+
 def _unwrap_template_seeder(func: object) -> object:
     while getattr(func, "_avibe_template_seeder", False) and hasattr(func, "__wrapped__"):
         func = func.__wrapped__
@@ -735,7 +753,8 @@ def _no_background_web_push(request: pytest.FixtureRequest, monkeypatch):
     developer's real home and migrated its database. Scheduling still runs, and
     the payloads that would have been pushed are returned, so a test that asserts
     on them requests this fixture. ``real_web_push_sender`` opts out a test that
-    drives the sender itself.
+    drives the sender itself. Badge reconciliation uses a separate delayed
+    worker that opens the then-current home; don't start it in unrelated tests.
     """
 
     if request.node.get_closest_marker("real_web_push_sender"):
@@ -745,6 +764,7 @@ def _no_background_web_push(request: pytest.FixtureRequest, monkeypatch):
 
     def stub(web_push_notifications) -> None:
         monkeypatch.setattr(web_push_notifications, "_send_to_enabled_subscriptions", pushed.append)
+        monkeypatch.setattr(web_push_notifications, "schedule_badge_reconciliation", lambda user_key, context: None)
 
     with _stubbed_for_this_test("core.web_push_notifications", stub):
         yield pushed
@@ -879,7 +899,7 @@ def _seed_sqlite_state_template(
 
         target = paths.get_sqlite_state_path()
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(template_factory(), target)
+        _seed_absent_sqlite_database(template_factory(), target)
 
     allowed_root = tmp_path.resolve()
     active = True
@@ -940,15 +960,7 @@ def _seed_sqlite_state_template(
                                 else:
                                     resolved_state_dir.mkdir(parents=True, exist_ok=True)
                                     resolved_db.parent.mkdir(parents=True, exist_ok=True)
-                                tmp_copy = resolved_db.with_name(
-                                    f".{resolved_db.name}.{threading.get_ident()}.template.tmp"
-                                )
-                                shutil.copy2(template, tmp_copy)
-                                try:
-                                    os.replace(tmp_copy, resolved_db)
-                                except BaseException:
-                                    tmp_copy.unlink(missing_ok=True)
-                                    raise
+                                _seed_absent_sqlite_database(template, resolved_db)
             return raw_ensure(
                 db_path=db_path,
                 state_dir=state_dir,
