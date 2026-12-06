@@ -367,8 +367,6 @@ def check_gate(gate: str, needs: dict, *, event_name: str, ref: str) -> list[str
     if gate == "master-full-backstop":
         if plan["mode"] != "MASTER_FULL":
             raise ValueError("Only MASTER_FULL can certify the release backstop")
-        if needs["changes"].get("outputs", {}).get("dedup_suppressed") == "true":
-            raise ValueError("Cannot certify master-full-backstop on a dedup-suppressed run")
         jobs = (*PRODUCERS, *GATES)
     else:
         jobs = GATES[gate]
@@ -395,102 +393,42 @@ def _read_event_payload(env: dict[str, str]) -> dict:
     return payload if isinstance(payload, dict) else {}
 
 
-def _parse_positive_int(raw: str) -> int | None:
-    if raw and raw.isdigit() and int(raw) > 0:
-        return int(raw)
-    return None
-
-
-def resolve_master_candidate_and_dedup(
+def validate_rc_candidate_context(
     env: dict[str, str],
     *,
     cwd: Path | None = None,
-    api: object | None = None,
     checkout_head: str | None = None,
     root: Path | None = None,
-    overlap_wait_seconds: float = 15.0,
-    poll_interval: float = 3.0,
-) -> tuple[bool, str, int | None]:
-    """Enforce RC candidate trust/head binding and evaluate same-SHA master dedup.
+) -> str | None:
+    """Validate trusted RC candidate dispatch context before any heavy job runs.
 
-    Returns ``(dedup_suppressed, dedup_reason, dedup_run_id)``.
-    Raises ``ValueError`` / ``CandidateGateError`` when a candidate dispatch
-    fails authorization, head-match, checkout-match, actual-red, or fail-closed
-    API checks.
+    Returns the verified canonical 40-hex SHA when ``RC_CANDIDATE_SHA`` is set,
+    or ``None`` for ordinary PR, merge_group, master push, and plain manual
+    workflow_dispatch runs. Performs no GitHub API calls and never interferes
+    with natural master pushes.
     """
     rc_candidate_sha = env.get("RC_CANDIDATE_SHA", "")
-    event_name = env.get("GITHUB_EVENT_NAME", "")
-    ref = env.get("GITHUB_REF", "")
-    repository = env.get("GITHUB_REPOSITORY", "")
-
-    if rc_candidate_sha == "" and not (
-        event_name == "push" and ref == "refs/heads/master" and repository == "avibe-bot/avibe"
-    ):
-        return False, "", None
+    if rc_candidate_sha == "":
+        return None
 
     from scripts import ci_rc_candidate_full as rc_full
-    from scripts import ci_release_backstop as backstop
 
     repo_root = root if root is not None else Path(__file__).resolve().parents[1]
     controllers = rc_full.load_trusted_controllers(repo_root)
-
-    if rc_candidate_sha != "":
-        actual_head = checkout_head if checkout_head is not None else rc_full.read_checkout_head(cwd)
-        canonical_sha = rc_full.verify_trusted_controller_env(
-            rc_candidate_sha=rc_candidate_sha,
-            repository=repository,
-            event_name=event_name,
-            ref=ref,
-            github_sha=env.get("GITHUB_SHA", ""),
-            actual_checkout_sha=actual_head,
-            actor=env.get("GITHUB_ACTOR", ""),
-            actor_id=env.get("GITHUB_ACTOR_ID", ""),
-            triggering_actor=env.get("GITHUB_TRIGGERING_ACTOR", ""),
-            controllers=controllers,
-            event_payload=_read_event_payload(env),
-        )
-        run_id = _parse_positive_int(env.get("GITHUB_RUN_ID", ""))
-        if run_id is None:
-            raise rc_full.UnverifiedCandidateError("Missing or invalid GITHUB_RUN_ID for RC candidate dedup")
-        client = api
-        if client is None:
-            token = env.get("GH_TOKEN") or env.get("GITHUB_TOKEN", "")
-            if not token:
-                raise rc_full.UnverifiedCandidateError("Missing GH_TOKEN for RC candidate dedup verification")
-            client = backstop.GitHubApi(repository, token)
-        decision = rc_full.evaluate_workflow_dedup(
-            client,
-            event_name="workflow_dispatch",
-            sha=canonical_sha,
-            current_run_id=run_id,
-            controllers=controllers,
-            overlap_wait_seconds=overlap_wait_seconds,
-            poll_interval=poll_interval,
-        )
-        return decision.suppress, decision.reason, decision.existing_run_id
-
-    # Ordinary master push on avibe-bot/avibe: suppress only if a trusted RC
-    # candidate run for this exact SHA already committed or completed green.
-    sha = env.get("GITHUB_SHA", "").strip().lower()
-    run_id = _parse_positive_int(env.get("GITHUB_RUN_ID", ""))
-    token = env.get("GH_TOKEN") or env.get("GITHUB_TOKEN", "")
-    if not rc_full.CANONICAL_SHA_RE.fullmatch(sha) or run_id is None or (api is None and not token):
-        return False, "", None
-    client = api if api is not None else backstop.GitHubApi(repository, token)
-    try:
-        decision = rc_full.evaluate_workflow_dedup(
-            client,
-            event_name="push",
-            sha=sha,
-            current_run_id=run_id,
-            controllers=controllers,
-            overlap_wait_seconds=overlap_wait_seconds,
-            poll_interval=poll_interval,
-        )
-    except (rc_full.CandidateGateError, backstop.ReleaseBackstopError) as exc:
-        print(f"::warning::Could not verify RC candidate dedup state on master push ({exc}); continuing normal MASTER_FULL.")
-        return False, "", None
-    return decision.suppress, decision.reason, decision.existing_run_id
+    actual_head = checkout_head if checkout_head is not None else rc_full.read_checkout_head(cwd)
+    return rc_full.verify_trusted_controller_env(
+        rc_candidate_sha=rc_candidate_sha,
+        repository=env.get("GITHUB_REPOSITORY", ""),
+        event_name=env.get("GITHUB_EVENT_NAME", ""),
+        ref=env.get("GITHUB_REF", ""),
+        github_sha=env.get("GITHUB_SHA", ""),
+        actual_checkout_sha=actual_head,
+        actor=env.get("GITHUB_ACTOR", ""),
+        actor_id=env.get("GITHUB_ACTOR_ID", ""),
+        triggering_actor=env.get("GITHUB_TRIGGERING_ACTOR", ""),
+        controllers=controllers,
+        event_payload=_read_event_payload(env),
+    )
 
 
 def main() -> int:
@@ -506,22 +444,8 @@ def main() -> int:
             verify(args.portfolio_gate, json.loads(os.environ['NEEDS_JSON']))
             return 0
         if args.gate:
-            if args.gate == "master-full-backstop" and os.environ.get("RC_CANDIDATE_SHA", "") != "":
-                from scripts import ci_rc_candidate_full as rc_full
-                controllers = rc_full.load_trusted_controllers(Path(__file__).resolve().parents[1])
-                rc_full.verify_trusted_controller_env(
-                    rc_candidate_sha=os.environ.get("RC_CANDIDATE_SHA", ""),
-                    repository=os.environ.get("GITHUB_REPOSITORY", ""),
-                    event_name=event_name,
-                    ref=ref,
-                    github_sha=os.environ.get("GITHUB_SHA", ""),
-                    actual_checkout_sha=rc_full.read_checkout_head(Path.cwd()),
-                    actor=os.environ.get("GITHUB_ACTOR", ""),
-                    actor_id=os.environ.get("GITHUB_ACTOR_ID", ""),
-                    triggering_actor=os.environ.get("GITHUB_TRIGGERING_ACTOR", ""),
-                    controllers=controllers,
-                    event_payload=_read_event_payload(dict(os.environ)),
-                )
+            if args.gate == "master-full-backstop":
+                validate_rc_candidate_context(dict(os.environ), cwd=Path.cwd())
             needs = json.loads(os.environ.get("NEEDS_JSON", ""))
             problems = check_gate(args.gate, needs, event_name=event_name, ref=ref)
             for problem in problems:
@@ -529,9 +453,7 @@ def main() -> int:
             if not problems:
                 print(f"{args.gate}: every result matches the declared CI scope.")
             return int(bool(problems))
-        dedup_suppressed, dedup_reason, dedup_run_id = resolve_master_candidate_and_dedup(
-            dict(os.environ), cwd=Path.cwd(),
-        )
+        validate_rc_candidate_context(dict(os.environ), cwd=Path.cwd())
         mode = mode_for_event(event_name, ref)
         scope = None
         if mode != "MASTER_FULL":
@@ -541,16 +463,12 @@ def main() -> int:
         portfolio = mode == 'PR' and os.environ.get('FAST_PR_ENABLED') == 'true'
         dispatch = plan['jobs']
         groups = set()
-        if dedup_suppressed:
-            dispatch = dict.fromkeys(PRODUCERS, "skip")
-        elif portfolio and not plan['docs_only']:
+        if portfolio and not plan['docs_only']:
             from scripts.ci_fast_pr import selected
             groups, chosen = selected(scope)
             dispatch = {job: 'run' if job in chosen else 'skip' for job in PRODUCERS}
-        desktop_bootstrap = (
-            "skip"
-            if dedup_suppressed
-            else desktop_bootstrap_route(mode, scope, desktop_shell_dispatched=dispatch['desktop-shell'])
+        desktop_bootstrap = desktop_bootstrap_route(
+            mode, scope, desktop_shell_dispatched=dispatch['desktop-shell'],
         )
         shards = unit_shards(portfolio, mode=mode)
         serialized = json.dumps(plan, separators=(",", ":"))
@@ -562,18 +480,9 @@ def main() -> int:
                 stream.write(f"dispatch_jobs={json.dumps(dispatch)}\n")
                 stream.write(f"unit_python={json.dumps(unit_python_versions(mode))}\n")
                 stream.write(f"mode={mode}\ndocs_only={str(plan['docs_only']).lower()}\nplan={serialized}\n")
-                stream.write(
-                    f"dedup_suppressed={str(dedup_suppressed).lower()}\n"
-                    f"dedup_reason={dedup_reason}\n"
-                    f"dedup_run_id={dedup_run_id if dedup_run_id is not None else ''}\n"
-                )
         scope_label = (
-            f"dedup-suppressed: {dedup_reason} -> run {dedup_run_id}"
-            if dedup_suppressed
-            else (
-                'docs-only' if plan['docs_only']
-                else (', '.join(sorted(groups)) or ('ordinary' if portfolio else 'legacy'))
-            )
+            'docs-only' if plan['docs_only']
+            else (', '.join(sorted(groups)) or ('ordinary' if portfolio else 'legacy'))
         )
         summary = (
             f"## CI scope: {mode} ({scope_label})\n\n"

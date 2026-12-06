@@ -1,41 +1,43 @@
 #!/usr/bin/env python3
-"""Idempotent RC master-candidate full-CI controller and workflow dedup verifier.
+"""Read-only-preflight RC master-candidate full-CI entry point.
 
-Only trusted release controllers (pinned in CODEOWNERS-protected
-``.github/rc-candidate-controllers.json``) may dispatch an RC candidate
+Only trusted release controllers pinned in CODEOWNERS-protected
+``.github/rc-candidate-controllers.json`` may dispatch an RC candidate
 ``lint.yml`` full run on ``refs/heads/master`` in its independent per-SHA
 concurrency channel (``lint-rc-candidate-<sha>``).
 
 Core invariants:
-- ``sha`` must be a canonical 40-char lowercase commit SHA bound to GitHub's
-  server-side ``refs/heads/master`` ref, ``run.head_sha``, and the actual git
-  checkout. Head movement between selection and dispatch is rejected before any
-  heavy job runs; neither a later tip nor an arbitrary ancestor is substituted.
-- Per-SHA idempotency:
-  1. Reuse an existing verified green full+``master-full-backstop`` run at the
-     exact SHA (reporting confirmation latency separately from historical
-     execution).
-  2. Follow an existing actually-started full run at the exact SHA (determined
-     from exact-attempt jobs, never from ``run.status`` or ``run_started_at``
-     alone because concurrency-queued runs can report ``in_progress`` with zero
-     jobs).
+- ``sha`` must be an exact canonical 40-character lowercase hex SHA bound to
+  GitHub's server-side ``refs/heads/master`` ref, ``run.head_sha``, and the
+  actual git checkout. Head movement between selection and dispatch is rejected
+  before any heavy job runs; neither a later tip nor an arbitrary ancestor is
+  substituted.
+- Read-only pre-dispatch inspection at exact ``sha``:
+  1. Reuse an existing verified green full+``master-full-backstop`` run
+     (reporting confirmation latency separately from historical execution and
+     recording any earlier non-green attempts of that run).
+  2. Follow an existing actually-started full run (determined from exact-attempt
+     jobs, never from ``run.status`` or ``run_started_at`` alone because
+     concurrency-queued runs can report ``in_progress`` with zero jobs).
   3. Follow an already-dispatched same-SHA RC candidate run even before its
      first job appears.
   4. Refuse to re-dispatch when an existing full run at the exact SHA actually
-     failed.
-  5. Handle duplicate same-SHA requests, query/dispatch races, lost dispatch
-     HTTP receipts, and waiting natural ``push`` runs that later wake up without
-     running duplicate heavy matrices, without cancelling unrelated SHAs or
-     already-executing natural work, and without producing a skipped-matrix
-     green shell.
-- Fail closed (explicit ``unverified`` verdict) on API pagination anomalies,
-  ambiguous run identity, or missing dispatch receipts.
+     failed (never wash out a real red run with a fresh dispatch).
+- No cross-run locking, ref writes, or cancellation: if a zero-job pending
+  natural ``push`` run wakes up after the pre-dispatch query and starts while
+  the candidate run is also starting/running, both runs are allowed to finish
+  without cancelling each other (accepted cost trade-off; zero interference
+  with natural master runs and zero extra workflow write permissions).
+- Fail closed (explicit ``unverified`` verdict, exit 2) on API pagination
+  anomalies, ambiguous identity, missing dispatch receipts, or skipped-matrix
+  shells. Never blind-retry ``POST /dispatches`` after an uncertain transport
+  error; discover whether GitHub created the run first.
 """
 
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import http.client
 import json
@@ -61,7 +63,6 @@ CONTROLLERS_RELPATH = ".github/rc-candidate-controllers.json"
 MASTER_REF = "refs/heads/master"
 CANONICAL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 ACTUAL_RED_CONCLUSIONS = frozenset({"failure", "timed_out", "startup_failure", "action_required"})
-NON_PRODUCER_JOBS = frozenset({"changes", backstop.DEDUP_CANCEL_JOB, "desktop-cache-maintenance"})
 
 
 class CandidateGateError(RuntimeError):
@@ -72,19 +73,8 @@ class UnverifiedCandidateError(CandidateGateError):
     """Raised when API state, pagination, identity, or receipt cannot be verified."""
 
 
-class ActualRedRunError(CandidateGateError):
-    """Raised when an existing full run at the exact SHA actually failed."""
-
-
 class DispatchUncertainError(CandidateGateError):
     """Raised when the dispatch POST outcome is unknown (possible lost receipt)."""
-
-
-@dataclass(frozen=True)
-class DedupDecision:
-    suppress: bool
-    reason: str = ""
-    existing_run_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -108,7 +98,8 @@ class CandidateRecord:
     historical_execution_seconds: float | None = None
     historical_runner_wall_seconds: float | None = None
     master_head_sha: str | None = None
-    handoff_from_run_id: int | None = None
+    prior_non_green_attempts: list[str] = field(default_factory=list)
+    prior_non_green_runs: list[str] = field(default_factory=list)
     reason: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -309,45 +300,13 @@ def is_job_actually_started(job: dict[str, Any]) -> bool:
     if status == "completed":
         return True
     if status == "in_progress":
-        # A real in_progress job has a runner or started_at timestamp.
         return bool(job.get("started_at")) or job.get("runner_id") is not None
     return False
 
 
 def run_has_actually_started(jobs: list[dict[str, Any]]) -> bool:
     """True when an active run has real started/completed jobs (never zero-job fake in_progress)."""
-    if backstop.has_executed_dedup_cancel(jobs):
-        return False
     return any(is_job_actually_started(job) for job in jobs)
-
-
-def run_has_created_non_waiting_job(jobs: list[dict[str, Any]]) -> bool:
-    """True once a run has exited workflow concurrency and created a non-waiting job."""
-    if backstop.has_executed_dedup_cancel(jobs):
-        return False
-    return any(
-        job.get("status") in {"queued", "in_progress", "completed"}
-        and job.get("conclusion") != "skipped"
-        for job in jobs
-    )
-
-
-def candidate_run_has_committed_matrix(jobs: list[dict[str, Any]]) -> bool:
-    """True only when a candidate run moved past `changes` into real matrix/producer jobs.
-
-    A candidate run that yields via ``dedup_suppressed=true`` sets all producer
-    jobs to ``skip`` and starts ``dedup-cancel``, so it can never satisfy this
-    predicate. This guarantees zero mutual-yield deadlock between ``push`` and
-    ``workflow_dispatch``.
-    """
-    if backstop.has_executed_dedup_cancel(jobs):
-        return False
-    return any(
-        isinstance(job.get("name"), str)
-        and job["name"] not in NON_PRODUCER_JOBS
-        and job.get("conclusion") != "skipped"
-        for job in jobs
-    )
 
 
 def first_runner_acquired_utc(jobs: list[dict[str, Any]]) -> datetime | None:
@@ -565,6 +524,29 @@ def fetch_single_run(api: backstop.GitHubApi, run_id: int) -> dict[str, Any]:
     return payload
 
 
+def fetch_prior_non_green_attempts(api: backstop.GitHubApi, run_id: int, current_attempt: int) -> tuple[str, ...]:
+    """Record any earlier non-green attempts of the same run so first red is never hidden."""
+    if current_attempt <= 1:
+        return ()
+    notes: list[str] = []
+    get_opt = getattr(api, "get_optional", None)
+    if not callable(get_opt):
+        return ()
+    for attempt in range(1, current_attempt):
+        try:
+            payload = get_opt(f"actions/runs/{run_id}/attempts/{attempt}")
+        except backstop.ReleaseBackstopError:
+            notes.append(f"attempt {attempt}: unreadable")
+            continue
+        if not isinstance(payload, dict):
+            notes.append(f"attempt {attempt}: unknown")
+            continue
+        conclusion = payload.get("conclusion") or payload.get("status")
+        if conclusion != "success":
+            notes.append(f"attempt {attempt}: {conclusion}")
+    return tuple(notes)
+
+
 @dataclass(frozen=True)
 class ClassifiedRun:
     run: dict[str, Any]
@@ -592,12 +574,9 @@ def classify_run(
     if backstop.is_rejected_or_mismatched_candidate_run(run, sha):
         return ClassifiedRun(run, jobs, "rejected_candidate", run_id, attempt, event)
 
-    if backstop.has_executed_dedup_cancel(jobs):
-        return ClassifiedRun(run, jobs, "suppressed_or_cancelled", run_id, attempt, event)
-
     if status == "completed":
         if conclusion in {"cancelled", "skipped"}:
-            return ClassifiedRun(run, jobs, "suppressed_or_cancelled", run_id, attempt, event)
+            return ClassifiedRun(run, jobs, "cancelled_or_skipped", run_id, attempt, event)
         if conclusion == "success":
             try:
                 terminal = backstop.verify_backstop_terminal_job(
@@ -609,12 +588,17 @@ def classify_run(
                 return ClassifiedRun(run, jobs, "green_backstop", run_id, attempt, event, terminal_job=terminal)
             return ClassifiedRun(run, jobs, "shell_non_proof", run_id, attempt, event)
         if conclusion in ACTUAL_RED_CONCLUSIONS:
-            # Ignore unauthorized workflow_dispatch rejections that never left `changes`.
+            has_matrix_job = any(
+                isinstance(job.get("name"), str)
+                and job["name"] not in {"changes", "desktop-cache-maintenance"}
+                and job.get("conclusion") != "skipped"
+                for job in jobs
+            )
             if (
                 event == "workflow_dispatch"
                 and run.get("actor") is not None
                 and not is_trusted_actor(run.get("actor"), controllers)
-                and not candidate_run_has_committed_matrix(jobs)
+                and not has_matrix_job
             ):
                 return ClassifiedRun(run, jobs, "rejected_candidate", run_id, attempt, event)
             return ClassifiedRun(run, jobs, "actual_red", run_id, attempt, event)
@@ -648,93 +632,22 @@ def inspect_sha_runs(
     return classified
 
 
-def evaluate_workflow_dedup(
-    api: backstop.GitHubApi,
-    *,
-    event_name: str,
-    sha: str,
-    current_run_id: int,
-    controllers: dict[str, int],
-    overlap_wait_seconds: float = 15.0,
-    poll_interval: float = 3.0,
-    sleep_fn: Callable[[float], None] = time.sleep,
-) -> DedupDecision:
-    """Server-side same-SHA dedup decision executed inside ``lint.yml`` ``changes``."""
-    if event_name == "workflow_dispatch":
-        others = inspect_sha_runs(api, sha, controllers=controllers, exclude_run_id=current_run_id)
-        for item in others:
-            if item.state == "green_backstop":
-                return DedupDecision(True, "already_green", item.run_id)
-        for item in others:
-            if item.state == "actual_red":
-                raise ActualRedRunError(
-                    f"Actual red full run {item.run_id} attempt {item.run_attempt} already exists for {sha}; "
-                    "refusing to run a duplicate candidate hoping for green."
-                )
-        # Natural push wins ties as soon as it has any non-waiting job created.
-        for item in others:
-            if (
-                item.event == "push"
-                and item.run.get("status") != "completed"
-                and run_has_created_non_waiting_job(item.jobs)
-            ):
-                return DedupDecision(True, "natural_push_started", item.run_id)
-        # An earlier trusted candidate run for the exact same SHA keeps ownership.
-        for item in others:
-            if (
-                item.run_id < current_run_id
-                and item.run.get("status") != "completed"
-                and is_trusted_candidate_run(item.run, sha, controllers)
-                and not backstop.has_executed_dedup_cancel(item.jobs)
-            ):
-                return DedupDecision(True, "earlier_candidate_active", item.run_id)
-        return DedupDecision(False)
-
-    if event_name == "push":
-        deadline = time.monotonic() + max(0.0, overlap_wait_seconds)
-        while True:
-            candidates = [
-                item
-                for item in inspect_sha_runs(
-                    api, sha, controllers=controllers, exclude_run_id=current_run_id, events=("workflow_dispatch",),
-                )
-                if is_trusted_candidate_run(item.run, sha, controllers)
-            ]
-            for item in candidates:
-                if item.state == "green_backstop":
-                    return DedupDecision(True, "candidate_already_green", item.run_id)
-            for item in candidates:
-                if (
-                    item.run.get("status") != "completed"
-                    and candidate_run_has_committed_matrix(item.jobs)
-                ):
-                    return DedupDecision(True, "candidate_already_running", item.run_id)
-            overlapping = [
-                item
-                for item in candidates
-                if item.run.get("status") != "completed"
-                and not backstop.has_executed_dedup_cancel(item.jobs)
-            ]
-            if not overlapping or time.monotonic() >= deadline:
-                return DedupDecision(False)
-            sleep_fn(min(poll_interval, max(0.0, deadline - time.monotonic())))
-
-    return DedupDecision(False)
-
-
 def _green_reuse_record(
+    api: backstop.GitHubApi,
     *,
     repository: str,
     sha: str,
     selection_dt: datetime,
     item: ClassifiedRun,
     confirm_dt: datetime,
+    prior_non_green_runs: list[str] | None = None,
     reason: str = "reused existing verified green full master backstop",
 ) -> CandidateRecord:
     created_dt = _parse_utc(item.run.get("created_at"), context="run created_at") if item.run.get("created_at") else None
     first_runner_dt = first_runner_acquired_utc(item.jobs)
     hist_verdict_raw = (item.terminal_job or {}).get("completed_at") or item.run.get("updated_at")
     hist_verdict_dt = _parse_utc(hist_verdict_raw, context="historical verdict time") if hist_verdict_raw else None
+    prior_notes = list(fetch_prior_non_green_attempts(api, item.run_id, item.run_attempt))
     return CandidateRecord(
         schema_version=1,
         repository=repository,
@@ -754,6 +667,8 @@ def _green_reuse_record(
         historical_verdict_utc=_format_utc(hist_verdict_dt),
         historical_execution_seconds=_elapsed_seconds(created_dt, hist_verdict_dt),
         historical_runner_wall_seconds=_elapsed_seconds(first_runner_dt, hist_verdict_dt),
+        prior_non_green_attempts=prior_notes,
+        prior_non_green_runs=list(prior_non_green_runs or ()),
         reason=reason,
     )
 
@@ -774,7 +689,6 @@ def _wait_for_verdict(
     sleep_fn: Callable[[float], None],
 ) -> CandidateRecord:
     tracked_id = initial_run.run_id
-    handoff_from: int | None = None
     deadline = time.monotonic() + max(0.0, wait_timeout)
 
     while True:
@@ -794,6 +708,7 @@ def _wait_for_verdict(
 
         if item.state == "green_backstop":
             verdict_dt = now_fn()
+            prior_notes = list(fetch_prior_non_green_attempts(api, item.run_id, item.run_attempt))
             return CandidateRecord(
                 schema_version=1,
                 repository=repository,
@@ -808,7 +723,7 @@ def _wait_for_verdict(
                 verdict="success",
                 verdict_utc=_format_utc(verdict_dt) or "",
                 selection_to_verdict_seconds=_elapsed_seconds(selection_dt, verdict_dt),
-                handoff_from_run_id=handoff_from,
+                prior_non_green_attempts=prior_notes,
                 reason="verified exact-attempt master-full-backstop green",
             )
 
@@ -834,65 +749,14 @@ def _wait_for_verdict(
                 verdict="failure",
                 verdict_utc=_format_utc(verdict_dt) or "",
                 selection_to_verdict_seconds=_elapsed_seconds(selection_dt, verdict_dt),
-                handoff_from_run_id=handoff_from,
                 reason=f"run {item.run_id} attempt {item.run_attempt} concluded {run.get('conclusion')}",
             )
 
-        if item.state == "suppressed_or_cancelled":
-            # A dedup-suppressed run hands off to the actually-producing run for the exact same SHA.
-            peers = inspect_sha_runs(api, sha, controllers=controllers, exclude_run_id=tracked_id)
-            for peer in peers:
-                if peer.state == "green_backstop":
-                    verdict_dt = now_fn()
-                    return CandidateRecord(
-                        schema_version=1,
-                        repository=repository,
-                        sha=sha,
-                        selection_utc=_format_utc(selection_dt) or "",
-                        action="reuse_handoff",
-                        mode="reuse",
-                        run_id=peer.run_id,
-                        run_attempt=peer.run_attempt,
-                        run_event=peer.event,
-                        first_runner_acquired_utc=_format_utc(first_runner_acquired_utc(peer.jobs)),
-                        verdict="success",
-                        verdict_utc=_format_utc(verdict_dt) or "",
-                        selection_to_verdict_seconds=_elapsed_seconds(selection_dt, verdict_dt),
-                        handoff_from_run_id=tracked_id,
-                        reason=f"run {tracked_id} yielded via dedup; producing run {peer.run_id} is green",
-                    )
-            for peer in peers:
-                if peer.state in {"active_started", "active_candidate_pending"}:
-                    handoff_from = tracked_id
-                    tracked_id = peer.run_id
-                    action = "reuse_handoff"
-                    mode = "reuse"
-                    break
-            else:
-                for peer in peers:
-                    if peer.state == "actual_red":
-                        verdict_dt = now_fn()
-                        return CandidateRecord(
-                            schema_version=1,
-                            repository=repository,
-                            sha=sha,
-                            selection_utc=_format_utc(selection_dt) or "",
-                            action="reuse_handoff",
-                            mode="reuse",
-                            run_id=peer.run_id,
-                            run_attempt=peer.run_attempt,
-                            run_event=peer.event,
-                            first_runner_acquired_utc=_format_utc(first_runner_acquired_utc(peer.jobs)),
-                            verdict="failure",
-                            verdict_utc=_format_utc(verdict_dt) or "",
-                            selection_to_verdict_seconds=_elapsed_seconds(selection_dt, verdict_dt),
-                            handoff_from_run_id=tracked_id,
-                            reason=f"run {tracked_id} yielded; producing run {peer.run_id} failed",
-                        )
-                raise UnverifiedCandidateError(
-                    f"Tracked run {tracked_id} was cancelled/suppressed and no producing run for {sha} exists"
-                )
-            continue
+        if item.state == "cancelled_or_skipped":
+            raise UnverifiedCandidateError(
+                f"Tracked run {item.run_id} attempt {item.run_attempt} concluded {run.get('conclusion')!r}; "
+                "not verified."
+            )
 
         if item.state == "rejected_candidate":
             verdict_dt = now_fn()
@@ -910,7 +774,6 @@ def _wait_for_verdict(
                 verdict="rejected",
                 verdict_utc=_format_utc(verdict_dt) or "",
                 selection_to_verdict_seconds=_elapsed_seconds(selection_dt, verdict_dt),
-                handoff_from_run_id=handoff_from,
                 reason=f"candidate run {item.run_id} was rejected before heavy jobs",
             )
 
@@ -932,11 +795,7 @@ def _discover_dispatched_run(
     poll_interval: float,
     sleep_fn: Callable[[float], None],
 ) -> tuple[str, ClassifiedRun | None, str | None]:
-    """Bind the newly created workflow_dispatch run without blind re-dispatch.
-
-    Returns ``(status, classified_run, master_head_sha)`` where status is one of
-    ``"bound"``, ``"head_moved"``, ``"ambiguous"``, or ``"missing"``.
-    """
+    """Bind the newly created workflow_dispatch run without blind re-dispatch."""
     deadline = time.monotonic() + max(0.0, receipt_timeout)
     while True:
         sha_dispatches = fetch_exact_sha_runs(api, sha, events=("workflow_dispatch",))
@@ -955,7 +814,6 @@ def _discover_dispatched_run(
         if len(new_matching) > 1:
             return "ambiguous", None, None
 
-        # Check if master moved between our pre-dispatch ref check and GitHub's dispatch resolution.
         recent = fetch_recent_master_dispatches(api)
         rejected_new = [
             run
@@ -994,7 +852,7 @@ def ensure_candidate_full(
     now_fn: Callable[[], datetime] = _utc_now,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> CandidateRecord:
-    """Ensure exact master ``sha`` has a single full-backstop verification run."""
+    """Reuse an already-green/started run at ``sha`` or dispatch one candidate run."""
     selection_dt = now_fn()
     canonical_sha = validate_candidate_sha(sha)
     if repository != CANONICAL_REPOSITORY:
@@ -1003,22 +861,28 @@ def ensure_candidate_full(
         )
     controllers = load_trusted_controllers(root)
 
-    # Confirm exact SHA is on master (either current head or already an ancestor of master).
     master_head_sha = fetch_master_head_sha(api)
     if master_head_sha != canonical_sha:
         require_on_master(api, canonical_sha)
 
     existing = inspect_sha_runs(api, canonical_sha, controllers=controllers)
 
-    # 1. Reuse existing verified green full+backstop (never conflating confirm latency with history).
+    # 1. Reuse existing verified green full+backstop (recording any failed sibling runs on this SHA).
+    red_notes = [
+        f"run {other.run_id}/{other.run_attempt} ({other.event}): {other.run.get('conclusion')}"
+        for other in existing
+        if other.state == "actual_red"
+    ]
     for item in existing:
         if item.state == "green_backstop":
             return _green_reuse_record(
+                api,
                 repository=repository,
                 sha=canonical_sha,
                 selection_dt=selection_dt,
                 item=item,
                 confirm_dt=now_fn(),
+                prior_non_green_runs=red_notes,
             )
 
     # 2. Follow an already actually-started natural or candidate run.
@@ -1151,11 +1015,9 @@ def ensure_candidate_full(
             reason=f"authenticated GitHub caller {caller.get('login')!r} is not an authorized RC controller",
         )
 
-    # Snapshot pre-dispatch workflow_dispatch IDs so receipt discovery is unambiguous.
     pre_sha_ids = {item.run_id for item in existing if item.event == "workflow_dispatch"}
     pre_recent_ids = {_strict_run_id(run) for run in fetch_recent_master_dispatches(api)}
 
-    # Final pre-dispatch server master-ref check to narrow selection->dispatch race.
     master_head_sha = fetch_master_head_sha(api)
     if master_head_sha != canonical_sha:
         now_dt = now_fn()
@@ -1184,7 +1046,6 @@ def ensure_candidate_full(
             inputs={"rc_candidate_sha": canonical_sha},
         )
     except DispatchUncertainError as exc:
-        # Do NOT blind-retry POST; inspect GitHub to see whether the run was created.
         uncertain_error = str(exc)
 
     status, bound_run, observed_master = _discover_dispatched_run(
@@ -1244,38 +1105,6 @@ def ensure_candidate_full(
             sleep_fn=sleep_fn,
         )
 
-    if bound_run.state == "suppressed_or_cancelled":
-        peers = inspect_sha_runs(api, canonical_sha, controllers=controllers, exclude_run_id=bound_run.run_id)
-        for peer in peers:
-            if peer.state == "green_backstop":
-                return _green_reuse_record(
-                    repository=repository,
-                    sha=canonical_sha,
-                    selection_dt=selection_dt,
-                    item=peer,
-                    confirm_dt=now_fn(),
-                    reason=f"dispatched run {bound_run.run_id} yielded via dedup; producing run {peer.run_id} is green",
-                )
-        for peer in peers:
-            if peer.state in {"active_started", "active_candidate_pending"}:
-                now_dt = now_fn()
-                return CandidateRecord(
-                    schema_version=1,
-                    repository=repository,
-                    sha=canonical_sha,
-                    selection_utc=_format_utc(selection_dt) or "",
-                    action="reuse_handoff",
-                    mode="reuse",
-                    run_id=peer.run_id,
-                    run_attempt=peer.run_attempt,
-                    run_event=peer.event,
-                    first_runner_acquired_utc=_format_utc(first_runner_acquired_utc(peer.jobs)),
-                    verdict="pending",
-                    verdict_utc=_format_utc(now_dt) or "",
-                    handoff_from_run_id=bound_run.run_id,
-                    reason=f"dispatched run {bound_run.run_id} yielded via dedup; following producing run {peer.run_id}",
-                )
-
     now_dt = now_fn()
     return CandidateRecord(
         schema_version=1,
@@ -1290,7 +1119,8 @@ def ensure_candidate_full(
         first_runner_acquired_utc=_format_utc(first_runner_acquired_utc(bound_run.jobs)),
         verdict="pending",
         verdict_utc=_format_utc(now_dt) or "",
-        reason="dispatched independent RC candidate full run" + (f" (recovered after {uncertain_error})" if uncertain_error else ""),
+        reason="dispatched independent RC candidate full run"
+        + (f" (recovered after {uncertain_error})" if uncertain_error else ""),
     )
 
 
@@ -1313,8 +1143,10 @@ def _format_summary(record: CandidateRecord) -> str:
         parts.append(f"historical_execution_s={record.historical_execution_seconds}")
     if record.selection_to_verdict_seconds is not None:
         parts.append(f"selection_to_verdict_s={record.selection_to_verdict_seconds}")
-    if record.handoff_from_run_id is not None:
-        parts.append(f"handoff_from={record.handoff_from_run_id}")
+    if record.prior_non_green_attempts:
+        parts.append(f"prior_non_green_attempts={','.join(record.prior_non_green_attempts)}")
+    if record.prior_non_green_runs:
+        parts.append(f"prior_non_green_runs={','.join(record.prior_non_green_runs)}")
     if record.reason:
         parts.append(f"reason={record.reason}")
     return " | ".join(parts)

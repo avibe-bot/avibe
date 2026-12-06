@@ -123,21 +123,40 @@ GH_TOKEN="$(gh auth token)" python3 scripts/ci_rc_candidate_full.py \
   --json-out _tmp/rc-candidate-<sha>.json
 ```
 
-Only trusted release controllers pinned in CODEOWNERS-protected
+Only the trusted release controller pinned in CODEOWNERS-protected
 `.github/rc-candidate-controllers.json` may enter the independent per-SHA
-channel (`lint-rc-candidate-<sha>`). Both the entry point and `lint.yml` bind
+channel (`lint-rc-candidate-<sha>`), and only for the current `master` tip
+(one candidate SHA at a time). Both the entry point and `lint.yml` bind
 `rc_candidate_sha` to GitHub's server-side `refs/heads/master` ref,
 `run.head_sha`, and the real git checkout, rejecting head movement or
-unauthorized callers before any heavy job runs. Existing green full backstops
-are reused (with confirmation latency reported separately from historical
-execution), already-started natural full runs are followed rather than
-duplicated (checking exact-attempt jobs rather than `run.status` /
-`run_started_at`), actually failed runs are refused rather than re-dispatched,
-and superseded same-SHA runs self-cancel via `dedup-cancel` before heavy jobs
-without producing a passing shell or cancelling unrelated commits. Both
-`scripts/ci_release_backstop.py` and `scripts/testflight_source_gate.py`
-continue to verify the exact-attempt `master-full-backstop` proof and the
-trusted 4-shard `ios-gate.yml` RC proof at that exact SHA.
+unauthorized callers before any heavy job runs.
+
+Before dispatching, `scripts/ci_rc_candidate_full.py` performs a read-only
+check at that exact SHA:
+
+- An existing verified green full backstop is reused (reporting confirmation
+  latency separately from historical execution).
+- An existing natural full run that has actually started (determined from
+  exact-attempt jobs, never from `run.status` or `run_started_at` alone because
+  concurrency-queued runs can report `in_progress` with zero jobs) is followed
+  without dispatching a second run.
+- An already-dispatched same-SHA candidate run is followed without dispatching
+  a duplicate.
+- An actually failed run is refused rather than re-dispatched (note: GitHub's
+  pre-existing UI "Re-run failed jobs" on a red run can still produce a green
+  later attempt; consumers bind to the exact producing `run_attempt` and the
+  telemetry records any earlier non-green attempts).
+- If a zero-job pending natural `push` run wakes up after the pre-dispatch
+  query and starts while the candidate run is also running, **both runs are
+  allowed to finish without cancelling each other** (an accepted cost
+  trade-off—roughly one extra full pass, around 6–7 runner-hours based on
+  observed samples, not a fixed cap—so `lint.yml` needs no extra write
+  permissions, locks, or interference with natural `master` runs).
+
+Both `scripts/ci_release_backstop.py` and `scripts/testflight_source_gate.py`
+continue to verify the exact producing `run_id`, `run_attempt`, `head_sha`,
+workflow path, event, conclusion, unique `master-full-backstop`, and trusted
+4-shard `ios-gate.yml` RC proof at that exact SHA.
 
 **The one RC exception (Product's plain override).** It is an accepted risk,
 not evidence. When exactly one non-iOS `master-full-backstop` job never got a

@@ -4,7 +4,10 @@ import base64
 from datetime import datetime, timedelta, timezone
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 from typing import Any
 import zipfile
 
@@ -26,7 +29,6 @@ TRUSTED_ACTOR = {"login": TRUSTED_LOGIN, "id": TRUSTED_ID}
 
 SHA_A = "a" * 40
 SHA_B = "b" * 40
-SHA_C = "c" * 40
 WORKFLOW_SHA = "e" * 40
 RC_TSV_TEXT = (ROOT / "ios/ci/rc-candidate-set.tsv").read_text(encoding="utf-8")
 RC_COUNT, RC_DIGEST = ios_proof.compute_rc_set_digest(RC_TSV_TEXT)
@@ -40,7 +42,6 @@ def _eval_lint_concurrency_group(ctx: dict[str, Any]) -> str:
     """Evaluate lint.yml's exact concurrency.group semantics against an event context."""
     workflow = _load_lint()
     group_expr = workflow["concurrency"]["group"]
-    # Verify the checked-in expression structure stays pinned to the evaluated contract.
     assert "inputs.rc_candidate_sha != ''" in group_expr
     assert f"github.actor_id == '{TRUSTED_ID}'" in group_expr
     assert f"github.actor == '{TRUSTED_LOGIN}'" in group_expr
@@ -137,17 +138,15 @@ def _green_full_jobs(run_id: int, *, attempt: int = 1, sha: str = SHA_A) -> list
     return [
         _job("changes", job_id=1, run_id=run_id, run_attempt=attempt, head_sha=sha,
              started_at="2026-12-06T09:00:30Z", completed_at="2026-12-06T09:00:45Z"),
-        _job("dedup-cancel", job_id=2, run_id=run_id, run_attempt=attempt, head_sha=sha,
-             status="completed", conclusion="skipped", started_at=None, completed_at=None, runner_id=None),
-        _job("ruff", job_id=3, run_id=run_id, run_attempt=attempt, head_sha=sha,
+        _job("ruff", job_id=2, run_id=run_id, run_attempt=attempt, head_sha=sha,
              started_at="2026-12-06T09:00:50Z", completed_at="2026-12-06T09:01:10Z"),
-        _job("master-full-backstop", job_id=4, run_id=run_id, run_attempt=attempt, head_sha=sha,
+        _job("master-full-backstop", job_id=3, run_id=run_id, run_attempt=attempt, head_sha=sha,
              started_at="2026-12-06T09:14:50Z", completed_at="2026-12-06T09:15:00Z"),
     ]
 
 
 class FakeCandidateApi:
-    """Offline stateful GitHub REST fixture for RC candidate controller and dedup tests."""
+    """Offline stateful GitHub REST fixture for RC candidate controller tests."""
 
     def __init__(
         self,
@@ -155,9 +154,9 @@ class FakeCandidateApi:
         master_head: str = SHA_A,
         runs: list[dict[str, Any]] | None = None,
         attempt_jobs: dict[tuple[int, int], list[dict[str, Any]]] | None = None,
+        prior_attempts: dict[tuple[int, int], dict[str, Any]] | None = None,
         caller: dict[str, Any] | None = None,
         on_dispatch: Any = None,
-        on_get_runs: Any = None,
         compare_status: str = "ahead",
         compare_merge_base: str | None = None,
         broken_total_count: bool = False,
@@ -166,9 +165,9 @@ class FakeCandidateApi:
         self.master_head = master_head
         self.runs = list(runs or [])
         self.attempt_jobs = dict(attempt_jobs or {})
+        self.prior_attempts = dict(prior_attempts or {})
         self.caller = caller if caller is not None else dict(TRUSTED_ACTOR)
         self.on_dispatch = on_dispatch
-        self.on_get_runs = on_get_runs
         self.compare_status = compare_status
         self.compare_merge_base = compare_merge_base
         self.broken_total_count = broken_total_count
@@ -184,6 +183,13 @@ class FakeCandidateApi:
         if self.on_dispatch is not None:
             self.on_dispatch(self, workflow, ref, inputs)
 
+    def get_optional(self, path: str, *, query: dict[str, Any] | None = None) -> Any | None:
+        self.calls.append((path, query))
+        if path.startswith("actions/runs/") and "/attempts/" in path and not path.endswith("/jobs"):
+            parts = path.split("/")
+            return self.prior_attempts.get((int(parts[2]), int(parts[4])))
+        return self.get(path, query=query)
+
     def get(self, path: str, *, query: dict[str, Any] | None = None) -> Any:
         self.calls.append((path, query))
         if path == "git/ref/heads/master":
@@ -193,8 +199,6 @@ class FakeCandidateApi:
             base = sha if self.compare_merge_base is None else self.compare_merge_base
             return {"status": self.compare_status, "merge_base_commit": {"sha": base}}
         if path == "actions/workflows/lint.yml/runs":
-            if self.on_get_runs is not None:
-                self.on_get_runs(self, query)
             q = query or {}
             rows = [
                 r
@@ -234,10 +238,10 @@ class FakeClock:
 
 
 # ---------------------------------------------------------------------------
-# 1. Concurrency isolation, run-name, and controller trust boundary contracts
+# 1. Concurrency isolation, minimal permissions, and controller trust boundary
 # ---------------------------------------------------------------------------
 
-def test_lint_concurrency_isolates_trusted_rc_candidate_from_unrelated_pushes_and_prs() -> None:
+def test_lint_concurrency_isolates_trusted_rc_candidate_with_no_extra_write_permissions() -> None:
     push_group = _eval_lint_concurrency_group({"event_name": "push", "ref": "refs/heads/master", "sha": SHA_A})
     manual_plain = _eval_lint_concurrency_group({"event_name": "workflow_dispatch", "ref": "refs/heads/master", "sha": SHA_A})
     pr_group = _eval_lint_concurrency_group({"event_name": "pull_request", "ref": "refs/pull/99/merge", "pr_number": 99, "sha": SHA_A})
@@ -287,13 +291,14 @@ def test_lint_concurrency_isolates_trusted_rc_candidate_from_unrelated_pushes_an
 
     workflow = _load_lint()
     assert workflow["concurrency"]["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
-    # dedup-cancel only self-cancels GITHUB_RUN_ID and never touches PRs or other runs.
-    dedup_job = workflow["jobs"]["dedup-cancel"]
-    assert dedup_job["permissions"] == {"actions": "write"}
-    assert "actions/runs/${GITHUB_RUN_ID}/cancel" in dedup_job["steps"][0]["run"]
-    assert "exit 1" in dedup_job["steps"][0]["run"]
-    assert "github.ref == 'refs/heads/master'" in dedup_job["if"]
-    assert "needs.changes.outputs.dedup_suppressed == 'true'" in dedup_job["if"]
+    assert workflow["permissions"] == {"contents": "read"}
+    assert workflow["jobs"]["changes"]["permissions"] == {"contents": "read"}
+    assert "dedup-cancel" not in workflow["jobs"]
+    assert "claim" not in workflow["jobs"]
+    for job_name, job in workflow["jobs"].items():
+        perms = job.get("permissions") or {}
+        if isinstance(perms, dict):
+            assert perms.get("contents") != "write", f"lint.yml/{job_name} must not acquire contents: write"
 
 
 def test_ci_scope_rejects_head_move_checkout_mismatch_and_untrusted_actor_before_heavy_jobs() -> None:
@@ -306,29 +311,27 @@ def test_ci_scope_rejects_head_move_checkout_mismatch_and_untrusted_actor_before
         "GITHUB_ACTOR": TRUSTED_LOGIN,
         "GITHUB_ACTOR_ID": str(TRUSTED_ID),
         "GITHUB_TRIGGERING_ACTOR": TRUSTED_LOGIN,
-        "GITHUB_RUN_ID": "5001",
     }
-    api = FakeCandidateApi(master_head=SHA_A)
 
     # Valid trusted candidate at matching head and checkout proceeds cleanly.
-    suppressed, reason, run_id = ci_scope.resolve_master_candidate_and_dedup(
-        base_env, api=api, checkout_head=SHA_A, root=ROOT,
-    )
-    assert (suppressed, reason, run_id) == (False, "", None)
+    assert ci_scope.validate_rc_candidate_context(base_env, checkout_head=SHA_A, root=ROOT) == SHA_A
+
+    # Ordinary push / plain manual dispatch passes with zero candidate checks and no interference.
+    assert ci_scope.validate_rc_candidate_context(
+        {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": rc.MASTER_REF, "GITHUB_SHA": SHA_A},
+        checkout_head=SHA_A,
+        root=ROOT,
+    ) is None
 
     # Head moved between selection and dispatch -> rejected before any heavy job.
     with pytest.raises(rc.CandidateGateError, match="Master head moved"):
-        ci_scope.resolve_master_candidate_and_dedup(
-            {**base_env, "GITHUB_SHA": SHA_B}, api=api, checkout_head=SHA_B, root=ROOT,
-        )
+        ci_scope.validate_rc_candidate_context({**base_env, "GITHUB_SHA": SHA_B}, checkout_head=SHA_B, root=ROOT)
 
     # Checkout HEAD mismatch -> rejected before any heavy job.
     with pytest.raises(rc.CandidateGateError, match="Actual git checkout HEAD"):
-        ci_scope.resolve_master_candidate_and_dedup(
-            base_env, api=api, checkout_head=SHA_B, root=ROOT,
-        )
+        ci_scope.validate_rc_candidate_context(base_env, checkout_head=SHA_B, root=ROOT)
 
-    # Untrusted actor or spoofed actor_id or untrusted triggering_actor -> rejected.
+    # Untrusted actor, spoofed actor_id, untrusted triggering_actor, wrong ref/repo, bad SHA -> rejected.
     for bad_fields, pattern in (
         ({"GITHUB_ACTOR": "maxvint", "GITHUB_ACTOR_ID": "1715211", "GITHUB_TRIGGERING_ACTOR": "maxvint"}, "not an authorized"),
         ({"GITHUB_ACTOR_ID": "999999"}, "Server actor_id"),
@@ -340,48 +343,33 @@ def test_ci_scope_rejects_head_move_checkout_mismatch_and_untrusted_actor_before
         ({"RC_CANDIDATE_SHA": SHA_A[:12]}, "canonical 40-character lowercase"),
     ):
         with pytest.raises(rc.CandidateGateError, match=pattern):
-            ci_scope.resolve_master_candidate_and_dedup(
-                {**base_env, **bad_fields}, api=api, checkout_head=SHA_A, root=ROOT,
-            )
-
-    # master-full-backstop gate itself refuses to certify a dedup-suppressed run.
-    plan = ci_scope.make_plan("MASTER_FULL")
-    outputs = {
-        "mode": "MASTER_FULL",
-        "plan": json.dumps(plan),
-        "dedup_suppressed": "true",
-        "unit_shards": json.dumps(ci_scope.unit_shards(mode="MASTER_FULL")),
-        "unit_total": json.dumps([len(ci_scope.unit_shards(mode="MASTER_FULL"))]),
-        "unit_python": json.dumps(ci_scope.unit_python_versions("MASTER_FULL")),
-    }
-    needs = {"changes": {"result": "success", "outputs": outputs}}
-    for name in (*ci_scope.PRODUCERS, *ci_scope.GATES):
-        needs[name] = {"result": "success"}
-    with pytest.raises(ValueError, match="dedup-suppressed"):
-        ci_scope.check_gate("master-full-backstop", needs, event_name="workflow_dispatch", ref=rc.MASTER_REF)
+            ci_scope.validate_rc_candidate_context({**base_env, **bad_fields}, checkout_head=SHA_A, root=ROOT)
 
 
 # ---------------------------------------------------------------------------
-# 2. Idempotency: green reuse, actually-started natural run, zero-job pending, red
+# 2. Pre-dispatch query-time reuse vs post-query dual start allowed
 # ---------------------------------------------------------------------------
 
-def test_green_reuse_separates_confirm_latency_from_historical_execution() -> None:
+def test_visible_green_run_at_query_reuses_and_separates_confirm_latency_and_prior_failures() -> None:
     clock = FakeClock(datetime(2026, 12, 6, 10, 0, 0, tzinfo=timezone.utc))
     green_run = _run(
-        201, event="push", sha=SHA_A, status="completed", conclusion="success", attempt=1,
+        201, event="push", sha=SHA_A, status="completed", conclusion="success", attempt=2,
         created_at="2026-12-06T09:00:00Z", updated_at="2026-12-06T09:15:00Z",
     )
+    earlier_red_run = _run(200, event="push", sha=SHA_A, status="completed", conclusion="failure", attempt=1)
     api = FakeCandidateApi(
-        master_head=SHA_B,  # Even if master advanced since SHA_A went green, reuse existing green proof.
-        runs=[green_run],
-        attempt_jobs={(201, 1): _green_full_jobs(201, attempt=1, sha=SHA_A)},
+        master_head=SHA_B,
+        runs=[green_run, earlier_red_run],
+        attempt_jobs={
+            (201, 2): _green_full_jobs(201, attempt=2, sha=SHA_A),
+            (200, 1): [_job("unit-tests", job_id=9, run_id=200, run_attempt=1, head_sha=SHA_A, conclusion="failure")],
+        },
+        prior_attempts={(201, 1): {"id": 201, "run_attempt": 1, "status": "completed", "conclusion": "failure"}},
     )
     rec = rc.ensure_candidate_full(api, repository=rc.CANONICAL_REPOSITORY, sha=SHA_A, root=ROOT, now_fn=clock.now)
     assert api.dispatches == []
-    assert rec.action == "reuse_green"
-    assert rec.mode == "reuse"
-    assert rec.verdict == "success"
-    assert rec.run_id == 201 and rec.run_attempt == 1 and rec.run_event == "push"
+    assert rec.action == "reuse_green" and rec.mode == "reuse" and rec.verdict == "success"
+    assert rec.run_id == 201 and rec.run_attempt == 2 and rec.run_event == "push"
     assert rec.selection_utc == "2026-12-06T10:00:00Z"
     assert rec.verdict_utc == "2026-12-06T10:00:01Z"
     assert rec.confirm_latency_seconds == 1.0
@@ -391,9 +379,12 @@ def test_green_reuse_separates_confirm_latency_from_historical_execution() -> No
     assert rec.historical_verdict_utc == "2026-12-06T09:15:00Z"
     assert rec.historical_execution_seconds == 900.0
     assert rec.historical_runner_wall_seconds == 870.0
+    # Prior non-green attempt and earlier failed sibling run remain explicitly visible (never erased).
+    assert rec.prior_non_green_attempts == ["attempt 1: failure"]
+    assert rec.prior_non_green_runs == ["run 200/1 (push): failure"]
 
 
-def test_actually_started_natural_push_is_followed_without_duplicate_dispatch() -> None:
+def test_visible_started_natural_push_at_query_is_reused_without_dispatch() -> None:
     clock = FakeClock()
     running_push = _run(301, event="push", sha=SHA_A, status="in_progress", conclusion=None, attempt=1)
     running_jobs = [
@@ -405,14 +396,13 @@ def test_actually_started_natural_push_is_followed_without_duplicate_dispatch() 
     api = FakeCandidateApi(master_head=SHA_A, runs=[running_push], attempt_jobs={(301, 1): running_jobs})
     rec = rc.ensure_candidate_full(api, repository=rc.CANONICAL_REPOSITORY, sha=SHA_A, root=ROOT, now_fn=clock.now)
     assert api.dispatches == []
-    assert rec.action == "reuse_running"
-    assert rec.mode == "reuse"
+    assert rec.action == "reuse_running" and rec.mode == "reuse"
     assert rec.run_id == 301 and rec.run_attempt == 1 and rec.run_event == "push"
     assert rec.first_runner_acquired_utc == "2026-12-06T09:30:05Z"
     assert rec.verdict == "pending"
 
 
-def test_zero_job_fake_in_progress_natural_push_dispatches_independent_candidate_and_second_selection_reuses() -> None:
+def test_zero_job_fake_in_progress_push_dispatches_candidate_and_post_query_dual_start_is_allowed() -> None:
     clock = FakeClock()
     # Real GitHub concurrency-queue artifact: status=in_progress and run_started_at set, but 0 jobs.
     fake_running_push = _run(
@@ -441,7 +431,7 @@ def test_zero_job_fake_in_progress_natural_push_dispatches_independent_candidate
     assert first.action == "dispatched" and first.mode == "dispatch"
     assert first.run_id == 402 and first.run_attempt == 1 and first.run_event == "workflow_dispatch"
 
-    # Second selection for the exact same SHA while candidate 402 still has 0 jobs reuses 402 (no second dispatch).
+    # Second selection for the exact same SHA while candidate 402 is visible reuses 402 (no second dispatch).
     second = rc.ensure_candidate_full(
         api, repository=rc.CANONICAL_REPOSITORY, sha=SHA_A, root=ROOT, now_fn=clock.now, sleep_fn=lambda _: None,
     )
@@ -449,8 +439,27 @@ def test_zero_job_fake_in_progress_natural_push_dispatches_independent_candidate
     assert second.action == "reuse_candidate_pending" and second.mode == "reuse"
     assert second.run_id == 402 and second.run_attempt == 1
 
+    # Post-query dual start: if the waiting natural push 401 later wakes up while candidate 402 is also
+    # starting, BOTH runs are allowed to execute full MASTER_FULL without cancelling or suppressing each other.
+    push_plan = ci_scope.make_plan(ci_scope.mode_for_event("push", rc.MASTER_REF))
+    cand_plan = ci_scope.make_plan(ci_scope.mode_for_event("workflow_dispatch", rc.MASTER_REF))
+    assert set(push_plan["jobs"].values()) == {"run"}
+    assert set(cand_plan["jobs"].values()) == {"run"}
+    assert ci_scope.validate_rc_candidate_context(
+        {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": rc.MASTER_REF, "GITHUB_SHA": SHA_A},
+        checkout_head=SHA_A, root=ROOT,
+    ) is None
+    assert ci_scope.validate_rc_candidate_context(
+        {
+            "RC_CANDIDATE_SHA": SHA_A, "GITHUB_REPOSITORY": rc.CANONICAL_REPOSITORY,
+            "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": rc.MASTER_REF, "GITHUB_SHA": SHA_A,
+            "GITHUB_ACTOR": TRUSTED_LOGIN, "GITHUB_ACTOR_ID": str(TRUSTED_ID), "GITHUB_TRIGGERING_ACTOR": TRUSTED_LOGIN,
+        },
+        checkout_head=SHA_A, root=ROOT,
+    ) == SHA_A
 
-def test_actual_red_run_refuses_redispatch_in_both_controller_and_workflow_dedup() -> None:
+
+def test_actual_red_run_refuses_redispatch_and_cannot_wash_red_to_green() -> None:
     red_push = _run(501, event="push", sha=SHA_A, status="completed", conclusion="failure", attempt=1)
     red_jobs = [
         _job("changes", job_id=1, run_id=501, run_attempt=1, head_sha=SHA_A, status="completed", conclusion="success"),
@@ -463,27 +472,18 @@ def test_actual_red_run_refuses_redispatch_in_both_controller_and_workflow_dedup
     assert rec.action == "refused_red" and rec.mode == "refused" and rec.verdict == "failure"
     assert rec.run_id == 501 and rec.run_attempt == 1
 
-    # Server-side changes dedup also refuses if someone dispatches anyway.
-    with pytest.raises(rc.ActualRedRunError, match="Actual red full run 501"):
-        rc.evaluate_workflow_dedup(
-            api, event_name="workflow_dispatch", sha=SHA_A, current_run_id=502, controllers=CONTROLLERS,
-        )
-
 
 # ---------------------------------------------------------------------------
-# 3. Races: head-move, lost receipt, API missing page, ambiguous identity,
-#    waiting natural push waking up, and zero-mutual-yield dedup handoff
+# 3. Head-move, unauthorized caller, lost receipt, API anomalies, and shell
 # ---------------------------------------------------------------------------
 
 def test_head_move_before_and_during_dispatch_is_rejected_without_substituting_new_tip() -> None:
-    # Before dispatch: master already moved to SHA_B -> zero dispatch calls.
     api_before = FakeCandidateApi(master_head=SHA_B, runs=[], attempt_jobs={})
     rec_before = rc.ensure_candidate_full(api_before, repository=rc.CANONICAL_REPOSITORY, sha=SHA_A, root=ROOT)
     assert api_before.dispatches == []
     assert rec_before.action == "rejected_head_moved" and rec_before.verdict == "rejected"
     assert rec_before.master_head_sha == SHA_B
 
-    # During dispatch: master moves to SHA_B right as POST lands -> GitHub spawns rejected run on SHA_B.
     def _spawn_moved(fake: FakeCandidateApi, _wf: str, _ref: str, _inputs: dict[str, str]) -> None:
         fake.master_head = SHA_B
         fake.runs.append(
@@ -512,7 +512,6 @@ def test_unauthorized_caller_refused_before_dispatch() -> None:
 
 
 def test_lost_receipt_recovers_if_run_appeared_and_fails_unverified_if_missing() -> None:
-    # Case 1: POST raises DispatchUncertainError (e.g. timeout), but GitHub did create run 701.
     def _timeout_but_created(fake: FakeCandidateApi, _wf: str, _ref: str, inputs: dict[str, str]) -> None:
         sha = inputs["rc_candidate_sha"]
         fake.runs.append(
@@ -527,10 +526,9 @@ def test_lost_receipt_recovers_if_run_appeared_and_fails_unverified_if_missing()
         api_recovered, repository=rc.CANONICAL_REPOSITORY, sha=SHA_A, root=ROOT,
         receipt_timeout=1.0, sleep_fn=lambda _: None,
     )
-    assert len(api_recovered.dispatches) == 1  # Never blind-retried POST.
+    assert len(api_recovered.dispatches) == 1
     assert rec.action == "dispatched" and rec.run_id == 701 and "recovered after" in rec.reason
 
-    # Case 2: POST raises DispatchUncertainError and NO run ever appears -> explicit unverified.
     def _timeout_no_run(_fake: FakeCandidateApi, _wf: str, _ref: str, _inputs: dict[str, str]) -> None:
         raise rc.DispatchUncertainError("Dispatch HTTP 502; receipt uncertain")
 
@@ -543,13 +541,11 @@ def test_lost_receipt_recovers_if_run_appeared_and_fails_unverified_if_missing()
     assert len(api_missing.dispatches) == 1
 
 
-def test_api_missing_page_and_ambiguous_receipt_fail_closed_unverified() -> None:
-    # Truncated pagination / total_count mismatch -> explicit UnverifiedCandidateError.
+def test_api_missing_page_ambiguous_receipt_and_wait_shell_fail_closed_unverified() -> None:
     api_broken = FakeCandidateApi(master_head=SHA_A, runs=[_run(801, sha=SHA_A)], broken_total_count=True)
     with pytest.raises(rc.UnverifiedCandidateError, match="Could not read"):
         rc.ensure_candidate_full(api_broken, repository=rc.CANONICAL_REPOSITORY, sha=SHA_A, root=ROOT)
 
-    # Ambiguous receipt (two new candidate runs appear) -> explicit UnverifiedCandidateError.
     def _spawn_two(fake: FakeCandidateApi, _wf: str, _ref: str, inputs: dict[str, str]) -> None:
         sha = inputs["rc_candidate_sha"]
         for rid in (802, 803):
@@ -566,96 +562,34 @@ def test_api_missing_page_and_ambiguous_receipt_fail_closed_unverified() -> None
             receipt_timeout=0.0, sleep_fn=lambda _: None,
         )
 
-
-def test_waiting_natural_push_and_candidate_dedup_never_duplicate_or_mutually_yield() -> None:
-    # Case A: Candidate already committed (producer job `ruff` created) when waiting natural push wakes up.
-    cand_committed = _run(
-        901, event="workflow_dispatch", sha=SHA_A, status="in_progress", conclusion=None, attempt=1,
+    # A completed success shell without master-full-backstop fails closed in --wait.
+    shell_run = _run(
+        804, event="workflow_dispatch", sha=SHA_A, status="completed", conclusion="success", attempt=1,
         display_title=rc.expected_candidate_title(SHA_A), actor=TRUSTED_ACTOR,
     )
-    cand_jobs = [
-        _job("changes", job_id=1, run_id=901, run_attempt=1, head_sha=SHA_A, status="completed", conclusion="success"),
-        _job("dedup-cancel", job_id=2, run_id=901, run_attempt=1, head_sha=SHA_A, status="completed", conclusion="skipped",
-             started_at=None, completed_at=None, runner_id=None),
-        _job("ruff", job_id=3, run_id=901, run_attempt=1, head_sha=SHA_A, status="in_progress", conclusion=None),
-    ]
-    api_a = FakeCandidateApi(master_head=SHA_A, runs=[cand_committed], attempt_jobs={(901, 1): cand_jobs})
-    dec_push = rc.evaluate_workflow_dedup(
-        api_a, event_name="push", sha=SHA_A, current_run_id=900, controllers=CONTROLLERS,
-        overlap_wait_seconds=0.0, sleep_fn=lambda _: None,
-    )
-    assert dec_push == rc.DedupDecision(True, "candidate_already_running", 901)
-
-    # Case B: Candidate yielded to natural push (only changes + dedup-cancel, ZERO non-skipped producers) -> push MUST NOT yield!
-    cand_yielding = _run(
-        902, event="workflow_dispatch", sha=SHA_A, status="in_progress", conclusion=None, attempt=1,
-        display_title=rc.expected_candidate_title(SHA_A), actor=TRUSTED_ACTOR,
-    )
-    yielding_jobs = [
-        _job("changes", job_id=1, run_id=902, run_attempt=1, head_sha=SHA_A, status="completed", conclusion="success"),
-        _job("dedup-cancel", job_id=2, run_id=902, run_attempt=1, head_sha=SHA_A, status="in_progress", conclusion=None),
-    ]
-    api_b = FakeCandidateApi(master_head=SHA_A, runs=[cand_yielding], attempt_jobs={(902, 1): yielding_jobs})
-    dec_push_b = rc.evaluate_workflow_dedup(
-        api_b, event_name="push", sha=SHA_A, current_run_id=900, controllers=CONTROLLERS,
-        overlap_wait_seconds=0.0, sleep_fn=lambda _: None,
-    )
-    assert dec_push_b == rc.DedupDecision(False)
-
-    # Case C: Query-vs-dispatch race — natural push starts `changes` before candidate finishes `changes` -> candidate yields,
-    # and CLI --wait hands off cleanly to the producing natural push run until green verdict.
-    push_started = _run(910, event="push", sha=SHA_A, status="completed", conclusion="success", attempt=1)
-    cand_cancelled = _run(
-        911, event="workflow_dispatch", sha=SHA_A, status="completed", conclusion="cancelled", attempt=1,
-        display_title=rc.expected_candidate_title(SHA_A), actor=TRUSTED_ACTOR,
-    )
-    api_c = FakeCandidateApi(
-        master_head=SHA_A,
-        runs=[push_started, cand_cancelled],
-        attempt_jobs={
-            (910, 1): _green_full_jobs(910, attempt=1, sha=SHA_A),
-            (911, 1): [
-                _job("changes", job_id=1, run_id=911, run_attempt=1, head_sha=SHA_A, status="completed", conclusion="success"),
-                _job("dedup-cancel", job_id=2, run_id=911, run_attempt=1, head_sha=SHA_A, status="completed", conclusion="cancelled"),
-            ],
-        },
-    )
-    # Verify candidate changes yields to a started push run.
-    push_running = _run(910, event="push", sha=SHA_A, status="in_progress", conclusion=None, attempt=1)
-    api_c_live = FakeCandidateApi(
-        master_head=SHA_A,
-        runs=[push_running],
-        attempt_jobs={(910, 1): [_job("changes", job_id=1, run_id=910, run_attempt=1, head_sha=SHA_A, status="queued", conclusion=None, started_at=None, runner_id=None)]},
-    )
-    dec_cand = rc.evaluate_workflow_dedup(
-        api_c_live, event_name="workflow_dispatch", sha=SHA_A, current_run_id=911, controllers=CONTROLLERS,
-    )
-    assert dec_cand == rc.DedupDecision(True, "natural_push_started", 910)
-
-    # And when waiting on 911 after it self-cancelled, CLI hands off to producing push run 910!
+    shell_jobs = [_job("changes", job_id=1, run_id=804, run_attempt=1, head_sha=SHA_A)]
+    api_shell = FakeCandidateApi(master_head=SHA_A, runs=[shell_run], attempt_jobs={(804, 1): shell_jobs})
     clock = FakeClock()
-    rec = rc._wait_for_verdict(
-        api_c,
-        repository=rc.CANONICAL_REPOSITORY,
-        sha=SHA_A,
-        selection_dt=clock.now(),
-        action="dispatched",
-        mode="dispatch",
-        initial_run=rc.classify_run(cand_cancelled, api_c.attempt_jobs[(911, 1)], sha=SHA_A, controllers=CONTROLLERS),
-        controllers=CONTROLLERS,
-        poll_interval=0.0,
-        wait_timeout=10.0,
-        now_fn=clock.now,
-        sleep_fn=lambda _: None,
-    )
-    assert rec.action == "reuse_handoff" and rec.mode == "reuse"
-    assert rec.verdict == "success" and rec.run_id == 910 and rec.run_attempt == 1 and rec.run_event == "push"
-    assert rec.handoff_from_run_id == 911
+    with pytest.raises(rc.UnverifiedCandidateError, match="skipped-matrix shell"):
+        rc._wait_for_verdict(
+            api_shell,
+            repository=rc.CANONICAL_REPOSITORY,
+            sha=SHA_A,
+            selection_dt=clock.now(),
+            action="dispatched",
+            mode="dispatch",
+            initial_run=rc.classify_run(shell_run, shell_jobs, sha=SHA_A, controllers=CONTROLLERS),
+            controllers=CONTROLLERS,
+            poll_interval=0.0,
+            wait_timeout=1.0,
+            now_fn=clock.now,
+            sleep_fn=lambda _: None,
+        )
 
 
 # ---------------------------------------------------------------------------
 # 4. Both consumers (ci_release_backstop + testflight_source_gate):
-#    accept genuine push & candidate runs; reject wrong SHA and skipped shells
+#    accept genuine push & candidate runs; reject wrong SHA, attempt, path, shells
 # ---------------------------------------------------------------------------
 
 def _content(text: str) -> dict[str, Any]:
@@ -778,6 +712,11 @@ def test_both_consumers_accept_genuine_push_and_candidate_runs_with_full_ios_pro
         None,
     ),
     (
+        "wrong-workflow-path",
+        {"event": "workflow_dispatch", "sha": SHA_A, "path": ".github/workflows/other.yml", "display_title": rc.expected_candidate_title(SHA_A)},
+        None,
+    ),
+    (
         "mismatched-candidate-title",
         {"event": "workflow_dispatch", "sha": SHA_A, "display_title": rc.expected_candidate_title(SHA_B)},
         None,
@@ -801,15 +740,6 @@ def test_both_consumers_accept_genuine_push_and_candidate_runs_with_full_ios_pro
         ],
     ),
     (
-        "dedup-cancel-shell",
-        {"event": "workflow_dispatch", "sha": SHA_A, "display_title": rc.expected_candidate_title(SHA_A)},
-        [
-            _job("changes", job_id=1, run_id=1300, run_attempt=1, head_sha=SHA_A),
-            _job("dedup-cancel", job_id=2, run_id=1300, run_attempt=1, head_sha=SHA_A, status="completed", conclusion="cancelled"),
-            _job("master-full-backstop", job_id=3, run_id=1300, run_attempt=1, head_sha=SHA_A),
-        ],
-    ),
-    (
         "wrong-job-head-sha",
         {"event": "workflow_dispatch", "sha": SHA_A, "display_title": rc.expected_candidate_title(SHA_A)},
         [_job("master-full-backstop", job_id=1, run_id=1300, run_attempt=1, head_sha=SHA_B)],
@@ -819,8 +749,13 @@ def test_both_consumers_accept_genuine_push_and_candidate_runs_with_full_ios_pro
         {"event": "workflow_dispatch", "sha": SHA_A, "display_title": rc.expected_candidate_title(SHA_A), "attempt": 2},
         [_job("master-full-backstop", job_id=1, run_id=1300, run_attempt=1, head_sha=SHA_A)],
     ),
+    (
+        "wrong-job-run-id",
+        {"event": "workflow_dispatch", "sha": SHA_A, "display_title": rc.expected_candidate_title(SHA_A)},
+        [_job("master-full-backstop", job_id=1, run_id=9999, run_attempt=1, head_sha=SHA_A)],
+    ),
 ])
-def test_both_consumers_reject_wrong_sha_and_shell_runs(
+def test_both_consumers_reject_wrong_identity_and_shell_runs(
     case: str, run_overrides: dict[str, Any], jobs_override: list[dict[str, Any]] | None,
 ) -> None:
     run = _run(1300, status="completed", conclusion="success", **run_overrides)
@@ -837,10 +772,6 @@ def test_both_consumers_reject_wrong_sha_and_shell_runs(
 def test_ci_scope_subprocess_rejects_head_move_with_zero_outputs_and_cli_writes_telemetry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import os
-    import subprocess
-    import sys
-
     out_file = tmp_path / "github_output.txt"
     env = {
         **os.environ,
@@ -852,7 +783,6 @@ def test_ci_scope_subprocess_rejects_head_move_with_zero_outputs_and_cli_writes_
         "GITHUB_ACTOR": TRUSTED_LOGIN,
         "GITHUB_ACTOR_ID": str(TRUSTED_ID),
         "GITHUB_TRIGGERING_ACTOR": TRUSTED_LOGIN,
-        "GITHUB_RUN_ID": "9999",
         "GITHUB_OUTPUT": str(out_file),
     }
     proc = subprocess.run(
@@ -866,7 +796,6 @@ def test_ci_scope_subprocess_rejects_head_move_with_zero_outputs_and_cli_writes_
     assert "Master head moved" in proc.stdout
     assert not out_file.exists() or out_file.read_text(encoding="utf-8") == ""
 
-    # CLI main() writes structured telemetry JSON and returns exit code 2 on explicit unverified.
     json_out = tmp_path / "telemetry.json"
     fake_broken = FakeCandidateApi(master_head=SHA_A, runs=[_run(1400, sha=SHA_A)], broken_total_count=True)
     monkeypatch.setattr(rc, "DispatchGitHubApi", lambda repo, token: fake_broken)
@@ -875,4 +804,3 @@ def test_ci_scope_subprocess_rejects_head_move_with_zero_outputs_and_cli_writes_
     data = json.loads(json_out.read_text(encoding="utf-8"))
     assert data["sha"] == SHA_A and data["verdict"] == "unverified" and data["action"] == "unverified"
     assert data["selection_utc"] and data["verdict_utc"]
-

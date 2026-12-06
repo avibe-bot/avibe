@@ -232,8 +232,6 @@ def _verify_master_backstop_run(api: backstop.GitHubApi, sha: str) -> tuple[int,
                 f"full master backstop run {run_id} has invalid run_attempt={run.get('run_attempt')!r}"
             )
         jobs = _attempt_jobs(api, run_id, attempt)
-        if backstop.has_executed_dedup_cancel(jobs):
-            continue
         if _succeeded_unique_job(
             jobs, backstop.TERMINAL_JOB, run_id=run_id, run_attempt=attempt, head_sha=sha,
         ) is None:

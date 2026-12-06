@@ -35,7 +35,6 @@ WORKFLOW = "lint.yml"
 WORKFLOW_PATH = ".github/workflows/lint.yml"
 MASTER_BRANCH = "master"
 TERMINAL_JOB = "master-full-backstop"
-DEDUP_CANCEL_JOB = "dedup-cancel"
 RC_CANDIDATE_TITLE_PREFIX = "lint rc-candidate "
 RC_CANDIDATE_REJECTED_PREFIX = "lint rc-candidate-rejected "
 SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
@@ -311,15 +310,6 @@ def is_rejected_or_mismatched_candidate_run(run: dict[str, Any], source_sha: str
     return False
 
 
-def has_executed_dedup_cancel(jobs: list[dict[str, Any]]) -> bool:
-    """Return True when a dedup-cancel job actually ran (not merely skipped)."""
-    return any(
-        job.get("name") == DEDUP_CANCEL_JOB
-        and not (job.get("status") == "completed" and job.get("conclusion") == "skipped")
-        for job in jobs
-    )
-
-
 def verify_backstop_terminal_job(
     jobs: list[dict[str, Any]],
     *,
@@ -329,11 +319,9 @@ def verify_backstop_terminal_job(
 ) -> dict[str, Any] | None:
     """Return the unique completed/success master-full-backstop job bound to run/attempt/SHA.
 
-    Rejects dedup-suppressed shells, missing or duplicate terminal jobs, skipped
-    shells, and fails closed on explicit run/attempt/SHA mismatches.
+    Rejects missing or duplicate terminal jobs, skipped shells, and fails closed
+    on explicit run/attempt/SHA mismatches.
     """
-    if has_executed_dedup_cancel(jobs):
-        return None
     terminal = [job for job in jobs if job.get("name") == TERMINAL_JOB]
     if len(terminal) != 1:
         return None
