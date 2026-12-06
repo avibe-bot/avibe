@@ -17,8 +17,7 @@ import { phoneShell, workbenchFixtures } from '../workbench/fixtures';
 
 const ACTIVE_ID = 'assistant-a1b2c3d4e5f60708';
 const DISABLED_ID = 'assistant-1122334455667788';
-const REMOVED_WITH_SNAPSHOT_ID = 'assistant-deadbeef12345678';
-const REMOVED_NO_SNAPSHOT_ID = 'assistant-9988776655443322';
+const REMOVED_ID = 'assistant-deadbeef12345678';
 
 const baseMobileAgents = demoAgents.filter((agent) =>
   agent.name === 'main' || agent.name === 'vibey' || agent.name === 'claude',
@@ -52,29 +51,38 @@ const activeChatMessages = [
     '已核对完公共显示标签链路：活跃与停用助手统一读后端显示名称，稳定 ID 与路由键保持不变，界面上不会露出内部标识。',
     12,
     {
+      author_id: ACTIVE_ID,
       author_name: 'Kimi 编程助手',
-      metadata: { author_agent_id: ACTIVE_ID, author_backend: ACTIVE_ID },
+      metadata: {},
     },
   ),
 ];
 
+// Two timestamps in the SAME session on the SAME removed assistant (`REMOVED_ID`):
+// - Turn 1 preserved a per-message snapshot (`author_name: '旧版代码助手'`), so it displays that snapshot.
+// - Turn 2 has `author_display_state: 'removed'` with `author_name: null` (no snapshot for this turn),
+//   so it MUST render localized `已移除的助手` instead of borrowing the session's `旧版代码助手`.
 const removedHistoryMessages = [
   userSays('先核对一下旧版发布脚本的兼容性。', 60 * 28),
   agentSays(
-    '这条回复记录了当时的助手快照名「旧版代码助手」，所以助手被移除后历史里仍保留当时名称。',
+    '这条较早回复保留了当时的发言快照名「旧版代码助手」，因此助手移除后仍展示该快照。',
     60 * 27,
     {
+      author_id: REMOVED_ID,
       author_name: '旧版代码助手',
-      metadata: { author_agent_id: REMOVED_WITH_SNAPSHOT_ID, author_backend: REMOVED_WITH_SNAPSHOT_ID },
+      author_display_state: 'removed',
+      metadata: {},
     },
   ),
-  userSays('再对照一下没有保留快照名的早期历史回复。', 60 * 26),
+  userSays('再看同一会话、同一助手在另一时间点缺少消息快照时的显示。', 60 * 26),
   agentSays(
-    '这条早期回复既没有消息快照，所属助手也不在当前目录中，因此回退为本地化的「已移除的助手」，不会露出原始内部 ID。',
+    '这条回复同样属于本会话与同一已移除助手，但服务端标记为已移除且缺少该次发言快照，因此只显示「已移除的助手」，不沿用会话名。',
     60 * 25,
     {
+      author_id: REMOVED_ID,
       author_name: null,
-      metadata: { author_agent_id: REMOVED_NO_SNAPSHOT_ID, author_backend: REMOVED_NO_SNAPSHOT_ID },
+      author_display_state: 'removed',
+      metadata: {},
     },
   ),
 ];
@@ -137,19 +145,19 @@ const designFrames = frames([
         title: '旧版发布脚本排查',
         status: 'archived',
         updated_at: at(60 * 25),
-        agent_id: REMOVED_WITH_SNAPSHOT_ID,
-        agent_name: REMOVED_WITH_SNAPSHOT_ID,
+        agent_id: REMOVED_ID,
+        agent_name: REMOVED_ID,
         agent_display_name: '旧版代码助手',
-        agent_backend: REMOVED_WITH_SNAPSHOT_ID,
-        agent_variant: REMOVED_WITH_SNAPSHOT_ID,
+        agent_backend: REMOVED_ID,
+        agent_variant: REMOVED_ID,
         model: null,
         reasoning_effort: null,
       },
       messages: removedHistoryMessages,
       api: {
-        [`/api/models/agents/${REMOVED_WITH_SNAPSHOT_ID}/models`]: {
+        [`/api/models/agents/${REMOVED_ID}/models`]: {
           ok: true,
-          agent: { backend: REMOVED_WITH_SNAPSHOT_ID, mode: 'direct' },
+          agent: { backend: REMOVED_ID, mode: 'direct' },
         },
       },
     }),

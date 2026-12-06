@@ -5862,25 +5862,24 @@ export const Transcript: React.FC<TranscriptProps> = ({
     const before = activity?.enabled ? activity.beforeAnchor.get(message.id) : undefined;
     const after = activity?.enabled ? activity.afterAnchor.get(message.id) : undefined;
     // A reply keeps the Agent that wrote it, which a switch may have replaced.
-    // For a removed configured assistant without a per-message snapshot, prefer
-    // the session's preserved snapshot when it matches this reply's assistant;
-    // otherwise fall back to the localized removed-assistant label.
+    // Never borrow the session's name for a reply marked removed without a
+    // per-message snapshot: pass the localized removed-assistant fallback only.
     const removedFallback = t('common.removedAssistant');
-    const meta = (message.metadata ?? {}) as Record<string, unknown>;
-    const replyAgentId = typeof meta.author_agent_id === 'string' ? meta.author_agent_id.trim() : '';
-    const replyBackend = typeof meta.author_backend === 'string' ? meta.author_backend.trim() : '';
-    const sameAssistantAsSession =
-      (replyAgentId !== '' && replyAgentId === (session.agent_id?.trim() || ''))
-      || (!replyAgentId && replyBackend !== '' && replyBackend === (session.agent_backend?.trim() || ''));
-    const authorFallback = sameAssistantAsSession ? (agentDisplayName || removedFallback) : removedFallback;
-    const author = message.author === 'agent' ? messageAuthorAgent(message, agents, authorFallback) : null;
+    const author = message.author === 'agent'
+      ? messageAuthorAgent(message, agents, removedFallback)
+      : null;
+    const rowAgentDisplayName = author
+      ? author.displayName
+      : message.author_display_state === 'removed'
+        ? removedFallback
+        : agentDisplayName;
     return (
       <>
         {before?.map((group) => renderActivityChip(group))}
         <MessageRow
           message={message}
           session={session}
-          agentDisplayName={author ? author.displayName : agentDisplayName}
+          agentDisplayName={rowAgentDisplayName}
           agentBackend={author?.backend ?? agentBackend}
           messageFontSize={messageFontSize}
           onQuickReply={onQuickReply}
@@ -7521,6 +7520,7 @@ export const MessageRow = memo(function MessageRow({
 
   // ----- Agent / boundary / system: left-aligned bubble with identity header -----
   const agentIdentity = isAgent || isBoundary;
+  const isRemovedAuthor = message.author_display_state === 'removed';
   const safeSessionSnapshot =
     session.agent_display_name && !isConfiguredAssistantId(session.agent_display_name)
       ? session.agent_display_name
@@ -7529,16 +7529,22 @@ export const MessageRow = memo(function MessageRow({
     message.author_name && !isConfiguredAssistantId(message.author_name)
       ? message.author_name
       : null;
-  const fallbackAgentLabel =
-    safeSessionSnapshot
-    || safeAuthorName
-    || (session.agent_name && !isConfiguredAssistantId(session.agent_name)
-      ? session.agent_name
-      : isConfiguredAssistantId(session.agent_name) || isConfiguredAssistantId(agentBackend) || isConfiguredAssistantId(session.agent_backend)
-        ? t('common.removedAssistant')
-        : null);
+  const fallbackAgentLabel = isRemovedAuthor
+    ? (safeAuthorName || t('common.removedAssistant'))
+    : (
+        safeSessionSnapshot
+        || safeAuthorName
+        || (session.agent_name && !isConfiguredAssistantId(session.agent_name)
+          ? session.agent_name
+          : isConfiguredAssistantId(session.agent_name) || isConfiguredAssistantId(agentBackend) || isConfiguredAssistantId(session.agent_backend)
+            ? t('common.removedAssistant')
+            : null)
+      );
   const name = agentIdentity
-    ? (replyBot ? botDisplayName(replyBot) : null) || agentDisplayName || fallbackAgentLabel
+    ? (replyBot ? botDisplayName(replyBot) : null)
+      || (isRemovedAuthor
+        ? (safeAuthorName || agentDisplayName || t('common.removedAssistant'))
+        : (agentDisplayName || fallbackAgentLabel))
     : safeAuthorName;
   // Temporary RC indicator: small plain muted tag beside the Bot name above the
   // bubble for stored mid-Turn reply tool results (metadata.output_id starting "reply:").

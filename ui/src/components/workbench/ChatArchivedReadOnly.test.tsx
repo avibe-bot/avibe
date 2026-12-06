@@ -14,8 +14,10 @@ import { ToastProvider } from '../../context/ToastProvider';
 import { isVoiceControlDisabled } from '../../lib/voiceRecording';
 import { ChatHeaderBar, MessageRow, ThinkingBubble } from './ChatPage';
 import { messageAuthorAgent, sessionAgentBackend, sessionAgentDisplayName } from './sessionAgentName';
-import { agentDisplayName } from './harnessAgents';
+import { agentDisplayName, harnessBackendLabel } from './harnessAgents';
+import { AgentGraphNodeCard } from './AgentGraphNodeCard';
 import { agentDisplayLabel, backendDisplayLabel, getBackendUiMeta } from '../../lib/agentBackends';
+import type { AgentGraphNode } from '../../lib/agentGraph';
 import { scopeRouteSummary } from '../../lib/scopeRouteSummary';
 import { BACKEND_BRAND_MARKS } from '../visual/backendBrandMarks';
 import { Composer } from './Composer';
@@ -1169,5 +1171,162 @@ describe('configured-assistant display labels, snapshots, and removed fallback',
     expect(row).toContain('Removed assistant');
     expect(thinking).not.toContain(OTHER_RAW_ID);
     expect(row).not.toContain(OTHER_RAW_ID);
+  });
+
+  it('keeps removed messages without snapshot as removedAssistant even on the same agent/session, using backend author_id', () => {
+    const removedFallback = '已移除的助手';
+    const sameSession = session({
+      id: 'sescfgrem0v3d',
+      agent_id: RAW_ID,
+      agent_name: RAW_ID,
+      agent_display_name: '旧版代码助手',
+      agent_backend: RAW_ID,
+    });
+
+    // Timestamp 1: same assistant/session, per-message snapshot preserved (backend author_id, empty metadata).
+    const turnWithSnapshot = {
+      ...agentWithQuickReplies(),
+      id: 'msg-t1',
+      created_at: '2026-12-05T08:00:00Z',
+      author_id: RAW_ID,
+      author_name: '旧版代码助手',
+      author_display_state: 'removed',
+      metadata: {},
+    } as WorkbenchMessage;
+
+    // Timestamp 2: EXACT SAME assistant/session, backend marks removed and author_name is empty -> NO snapshot.
+    const turnWithoutSnapshot = {
+      ...agentWithQuickReplies(),
+      id: 'msg-t2',
+      created_at: '2026-12-05T09:00:00Z',
+      author_id: RAW_ID,
+      author_name: null,
+      author_display_state: 'removed',
+      metadata: {},
+    } as WorkbenchMessage;
+
+    // Active reply resolves identity from backend author_id without relying on client metadata.
+    const activeTurn = {
+      ...agentWithQuickReplies(),
+      id: 'msg-live',
+      author_id: RAW_ID,
+      author_name: null,
+      metadata: {},
+    } as WorkbenchMessage;
+    expect(messageAuthorAgent(activeTurn, [configuredAgent], removedFallback)).toEqual({
+      displayName: 'Kimi 编程助手',
+      backend: RAW_ID,
+    });
+
+    // Even if the catalog still holds an entry, author_display_state === 'removed' respects record state.
+    expect(messageAuthorAgent(turnWithSnapshot, [configuredAgent], removedFallback)).toEqual({
+      displayName: '旧版代码助手',
+      backend: null,
+    });
+    expect(messageAuthorAgent(turnWithoutSnapshot, [configuredAgent], removedFallback)).toEqual({
+      displayName: removedFallback,
+      backend: null,
+    });
+
+    // MessageRow MUST NOT borrow session.agent_display_name when author_display_state === 'removed' and author_name is empty.
+    const snapshotHtml = render(
+      <MessageRow
+        message={turnWithSnapshot}
+        session={sameSession}
+        agentDisplayName={null}
+        agentBackend={RAW_ID}
+        messageFontSize={13}
+      />,
+    );
+    const noSnapshotHtml = render(
+      <MessageRow
+        message={turnWithoutSnapshot}
+        session={sameSession}
+        agentDisplayName={null}
+        agentBackend={RAW_ID}
+        messageFontSize={13}
+      />,
+    );
+    expect(snapshotHtml).toContain('旧版代码助手');
+    expect(noSnapshotHtml).toContain('Removed assistant');
+    expect(noSnapshotHtml).not.toContain('旧版代码助手');
+    expect(noSnapshotHtml).not.toContain(RAW_ID);
+  });
+
+  it('prefers record-level server labels and removed state in Graph and Harness over active catalog', () => {
+    const removedFallback = '已移除的助手';
+
+    // Harness record snapshot wins over active catalog; explicit removed without snapshot never borrows catalog.
+    expect(
+      agentDisplayName(RAW_ID, configuredAgent, removedFallback, {
+        agent_name: RAW_ID,
+        agent_display_name: '历史快照助手',
+        agent_display_state: 'removed',
+      }),
+    ).toBe('历史快照助手');
+    expect(
+      agentDisplayName(RAW_ID, configuredAgent, removedFallback, {
+        agent_name: RAW_ID,
+        agent_display_name: null,
+        agent_display_state: 'removed',
+      }),
+    ).toBe(removedFallback);
+    expect(
+      harnessBackendLabel(RAW_ID, configuredAgent, removedFallback, {
+        agent_name: 'reviewer',
+        agent_backend: RAW_ID,
+        backend_display_name: '历史 Kimi 后端',
+      }),
+    ).toBe('历史 Kimi 后端');
+    expect(
+      harnessBackendLabel(RAW_ID, configuredAgent, removedFallback, {
+        agent_name: RAW_ID,
+        agent_backend: RAW_ID,
+        backend_display_name: null,
+        agent_display_state: 'removed',
+      }),
+    ).toBe(removedFallback);
+
+    // Graph node card renders backend_display_name for named Agents and removed fallback when removed without snapshot.
+    const baseNode: AgentGraphNode = {
+      session_id: 'sesgraph001',
+      title: '评审任务',
+      agent_name: 'reviewer',
+      agent_display_name: '代码评审',
+      agent_backend: RAW_ID,
+      backend_display_name: 'Kimi 编程助手',
+      model: null,
+      reasoning_effort: null,
+      status: 'succeeded',
+      live: false,
+      scope_id: null,
+      project_id: null,
+      scope_label: 'avibe',
+      platform: 'avibe',
+      workdir: null,
+      openable_in_chat: true,
+      created_at: '2026-12-05T08:00:00Z',
+      last_active_at: '2026-12-05T08:05:00Z',
+      elapsed_seconds: null,
+      run_counts: { total: 1, running: 0 },
+    };
+    const namedCard = render(<AgentGraphNodeCard node={baseNode} />);
+    expect(namedCard).toContain('代码评审');
+    expect(namedCard).toContain('Kimi 编程助手');
+    expect(namedCard).not.toContain(RAW_ID);
+
+    const removedCard = render(
+      <AgentGraphNodeCard
+        node={{
+          ...baseNode,
+          agent_name: RAW_ID,
+          agent_display_name: null,
+          backend_display_name: null,
+          agent_display_state: 'removed',
+        }}
+      />,
+    );
+    expect(removedCard).toContain('Removed assistant');
+    expect(removedCard).not.toContain(RAW_ID);
   });
 });
