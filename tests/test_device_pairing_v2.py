@@ -426,3 +426,102 @@ def test_shared_vectors_verify():
         data = message(purpose, vectors["fingerprint"], *fields, str(case["counter"]))
         assert data.decode() == case["message"]
         verify(vectors["public_key"], case["signature"], data)
+
+
+def test_every_key_and_signature_has_exactly_one_spelling(tmp_path):
+    from avibe_device.v2 import PairingError, Store, b64url, unb64url
+
+    store = Store(tmp_path)
+    fingerprint = fingerprint_of(tmp_path)
+    board = Device(fingerprint)
+    raw = unb64url(board.public, limit=88)
+    # 65 bytes leave two unused bits in the last character; set them to spell the same point.
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    alias = board.public[:-1] + alphabet[alphabet.index(board.public[-1]) | 1]
+    assert alias != board.public and b64url(raw) == board.public
+    with pytest.raises(PairingError, match="invalid_request"):
+        unb64url(alias, limit=88)
+    store.redeem(board.claim(store, {})["code"], "main")
+    store.unpair(store.status()["binding"]["binding_id"])
+    spoof = Device(fingerprint)
+    spoof.key, spoof.public = board.key, alias  # Same private key, second spelling.
+    with pytest.raises(PairingError, match="invalid_request"):
+        spoof.claim(store, {})
+    with pytest.raises(PairingError, match="revoked"):
+        board.claim(store, {})
+
+
+def test_codes_die_at_the_listener_lifecycle_boundary(tmp_path):
+    from avibe_device.v2 import PairingError, Store
+
+    store, codes = Store(tmp_path), {}
+    board = Device(fingerprint_of(tmp_path))
+    old = board.claim(store, codes)["code"]
+    store.invalidate_codes()  # What serve_v2 does when it starts and when it stops.
+    codes.clear()
+    with pytest.raises(PairingError, match="wrong_or_expired"):
+        store.redeem(old, "main")
+    new = board.claim(store, codes)["code"]  # The request, key and counter survive.
+    assert store.redeem(new, "main")["paired"]
+
+
+def test_identity_survives_a_crash_between_key_and_certificate(tmp_path):
+    from avibe_device.v2 import Identity
+
+    identity = Identity(tmp_path)
+    key = identity._create_key()  # Crash here: key on disk, no certificate.
+    assert not identity.exists()
+    identity.ensure()
+    from cryptography.hazmat.primitives import serialization
+    from cryptography import x509
+
+    cert = x509.load_pem_x509_certificate(identity.cert_path.read_bytes())
+    spki = serialization.PublicFormat.SubjectPublicKeyInfo
+    assert cert.public_key().public_bytes(serialization.Encoding.DER, spki) == key.public_key().public_bytes(
+        serialization.Encoding.DER, spki)
+    other = Identity(tmp_path / "torn")
+    other.key_path.parent.mkdir()
+    other.key_path.write_bytes(b"-----BEGIN PRIVATE KEY-----\ntorn")  # Interrupted write.
+    other.ensure()
+    assert other.exists() and len(other.fingerprint()) == 43
+    assert oct(other.key_path.stat().st_mode & 0o777) == "0o600"
+
+
+@pytest.mark.asyncio
+async def test_a_restarted_listener_never_honors_an_earlier_code(short_root):
+    pytest.importorskip("audioop")
+    import aiohttp
+    from avibe_device import v2_service
+    from avibe_device.v2 import Identity, PairingError
+    from avibe_device.v2_server import serve_v2
+
+    port = _port()
+
+    async def listen():
+        stopped, ready = asyncio.Event(), asyncio.Event()
+        task = asyncio.create_task(serve_v2(short_root, bind="127.0.0.1", port=port, stopped=stopped,
+                                            host=object(), ready=ready))
+        await asyncio.wait_for(ready.wait(), 10)
+        return stopped, task
+
+    stopped, task = await listen()
+    fingerprint = Identity(short_root).fingerprint()
+    board = Device(fingerprint)
+    url = f"https://127.0.0.1:{port}/device/v2/claim"
+    async with aiohttp.ClientSession() as client:
+        async with client.post(url, json=board.claim_body(), ssl=_pinned_context(short_root)) as reply:
+            old = (await reply.json())["code"]
+        stopped.set()
+        await task
+        with pytest.raises(PairingError, match="wrong_or_expired"):
+            v2_service.bind(short_root, code=old, bot="main")  # Listener off: nothing is redeemable.
+        stopped, task = await listen()
+        try:
+            with pytest.raises(PairingError, match="wrong_or_expired"):
+                v2_service.bind(short_root, code=old, bot="main")
+            async with client.post(url, json=board.claim_body(), ssl=_pinned_context(short_root)) as reply:
+                fresh = (await reply.json())["code"]
+            assert v2_service.bind(short_root, code=fresh, bot="main")["paired"]
+        finally:
+            stopped.set()
+            await task

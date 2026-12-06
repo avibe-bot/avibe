@@ -36,7 +36,8 @@ verifies the pin during the handshake, before sending any application byte, igno
 names and validity dates (the pin replaces them), never follows redirects, and never falls back to
 `http`/`ws` or to any other origin.
 
-Encodings: `public_key` = base64url of the 65-byte uncompressed SEC1 P-256 point; `signature` =
+Every base64url value must be in its single canonical form (unused trailing bits zero); a
+second spelling of a key or signature is refused. Encodings: `public_key` = base64url of the 65-byte uncompressed SEC1 P-256 point; `signature` =
 base64url of the 64-byte raw `r||s` (IEEE P1363) ECDSA-SHA256 signature; `counter` = decimal integer, `0 < counter < 2^53`,
 strictly increasing per device key across every purpose (persist a reserved high-water mark).
 
@@ -80,9 +81,10 @@ request. An unpaired key is refused even as a new request; nothing old is ever r
 
 Six ASCII digits, issued only by the running listener, kept in its memory; the state file holds
 `HMAC-SHA256(pepper, request_id ":" code)` and an expiry (300 s). Live codes are unique within the
-instance. A code dies when redeemed, when it expires, when the listener restarts (memory is
-lost; the device gets a new code on its next poll), or when five consecutive wrong redemptions
-lock redemption for 60 s. Codes never appear in an API response, log, URL or persistent record.
+instance. A code dies when redeemed, when it expires, when the listener starts or stops (the
+store drops every code hash at both boundaries, so a crashed listener's codes die on the next
+start; the device gets a new code on its next poll), or when five consecutive wrong redemptions
+lock redemption for 60 s. Redemption also requires a running listener. Codes never appear in an API response, log, URL or persistent record.
 
 ## Owner side
 
@@ -110,5 +112,6 @@ the listener address and the descriptor.
 `tests/test_device_pairing_v2.py`: synthetic devices, isolated state, loopback TLS listener (code
 → Owner redemption → `bound` → authenticated voice upgrade → `confirmed_at`), wrong pin, plain
 HTTP, replay, cross-instance signature and code, takeover attempts, rotation and lockout,
-concurrent redemption, lost responses with restarts, conditional Unpair, and secret-free
-projections. Firmware evidence lives with the firmware change.
+concurrent redemption, lost responses with restarts, conditional Unpair, canonical encodings,
+code invalidation at listener boundaries, identity recovery after a torn write, and secret-free
+projections. Scenario catalog: AUTH-SETUP-937/938. Firmware evidence lives with the firmware change.

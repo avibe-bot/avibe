@@ -57,7 +57,11 @@ def stop(root: Path) -> dict:
 
 
 def bind(root: Path, *, code: str, bot: str) -> dict:
-    Store(Path(root)).redeem(code, bot)
+    root = Path(root)
+    if listener(root) is None:
+        # Only the running listener can have shown a live code; see Store.invalidate_codes.
+        raise PairingError("wrong_or_expired")
+    Store(root).redeem(code, bot)
     return status(root)
 
 

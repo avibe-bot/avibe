@@ -7431,3 +7431,117 @@ async def test_abandoned_web_login_can_restart_and_complete(monkeypatch):
         service._invoke_post_web_success_hook.assert_awaited_once_with("codex", persist=False)
     finally:
         await service.cancel_web_flow(new.flow_id)
+
+
+def _voice_hardware_plugin(monkeypatch):
+    pytest.importorskip("audioop")
+    pytest.importorskip("opuslib_next")
+    monkeypatch.syspath_prepend(str(ROOT / "packaging" / "avibe-device"))
+    from tests.test_device_pairing_v2 import Device, _pinned_context, _port
+
+    return Device, _pinned_context, _port
+
+
+async def _voice_hardware_listener(root, port):
+    from avibe_device.v2_server import serve_v2
+
+    stopped, ready = asyncio.Event(), asyncio.Event()
+    task = asyncio.create_task(serve_v2(root, bind="127.0.0.1", port=port, stopped=stopped, host=object(),
+                                        ready=ready))
+    await asyncio.wait_for(ready.wait(), 10)
+    return stopped, task
+
+
+def test_voice_hardware_code_pairing_closed_loop(monkeypatch):
+    """AUTH-SETUP-937."""
+    Device, pinned, free_port = _voice_hardware_plugin(monkeypatch)
+    import aiohttp
+    from avibe_device import v2_service
+    from avibe_device.v2 import Identity
+
+    async def scenario(root: Path):
+        port = free_port()
+        stopped, task = await _voice_hardware_listener(root, port)
+        board = Device(Identity(root).fingerprint())
+        base = f"https://127.0.0.1:{port}/device/v2"
+        async with aiohttp.ClientSession() as client:
+            async with client.post(base + "/claim", json=board.claim_body(), ssl=pinned(root)) as reply:
+                shown = await reply.json()
+            assert shown["state"] == "code" and v2_service.status(root)["paired"] is False
+            assert v2_service.bind(root, code=shown["code"], bot="main")["binding"]["device_id"] == board.device_id
+            stopped.set()
+            await task
+            stopped, task = await _voice_hardware_listener(root, port)  # The device never saw "bound".
+            try:
+                async with client.post(base + "/claim", json=board.claim_body(), ssl=pinned(root)) as reply:
+                    assert await reply.json() == {"state": "bound"}
+                async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pinned(root)) as ws:
+                    await ws.close()
+                status = v2_service.status(root)
+                assert status["binding"]["confirmed_at"] is not None
+                assert shown["code"] not in json.dumps(status) and board.public not in json.dumps(status)
+            finally:
+                stopped.set()
+                await task
+
+    with tempfile.TemporaryDirectory(prefix="avsc-", dir="/tmp") as root:
+        asyncio.run(scenario(Path(root)))
+
+
+def test_voice_hardware_pairing_refusals_closed_loop(monkeypatch):
+    """AUTH-SETUP-938."""
+    Device, pinned, free_port = _voice_hardware_plugin(monkeypatch)
+    import aiohttp
+    from avibe_device import v2_service
+    from avibe_device.v2 import FAILURE_LIMIT, Identity, PairingError
+
+    async def scenario(root: Path):
+        other = root / "other"
+        Identity(other).ensure()
+        port = free_port()
+        stopped, task = await _voice_hardware_listener(root, port)
+        board = Device(Identity(root).fingerprint())
+        base = f"https://127.0.0.1:{port}/device/v2"
+        try:
+            async with aiohttp.ClientSession() as client:
+                with pytest.raises(aiohttp.ClientConnectorCertificateError):
+                    await client.post(base + "/claim", json=board.claim_body(), ssl=pinned(other))
+                async with client.post(base + "/claim", json=board.claim_body(), ssl=pinned(root)) as reply:
+                    code = (await reply.json())["code"]
+                with pytest.raises(PairingError, match="wrong_or_expired"):
+                    v2_service.bind(other, code=code, bot="main")  # Another instance knows nothing of it.
+                wrong = f"{(int(code) + 1) % 10**6:06d}"
+                for _ in range(FAILURE_LIMIT):
+                    with pytest.raises(PairingError, match="wrong_or_expired"):
+                        v2_service.bind(root, code=wrong, bot="main")
+                with pytest.raises(PairingError, match="too_many_attempts"):
+                    v2_service.bind(root, code=code, bot="main")
+                # The lockout ends with time (simulated here); the live code died with it.
+                row_path = root / "v2.json"
+                row = json.loads(row_path.read_text())
+                row["locked_until"] = 0
+                row_path.write_text(json.dumps(row))
+                with pytest.raises(PairingError, match="wrong_or_expired"):
+                    v2_service.bind(root, code=code, bot="main")
+                async with client.post(base + "/claim", json=board.claim_body(), ssl=pinned(root)) as reply:
+                    fresh = (await reply.json())["code"]
+                v2_service.bind(root, code=fresh, bot="main")
+                headers = board.ws_headers()
+                async with client.ws_connect(base + "/ws", headers=headers, ssl=pinned(root)) as ws:
+                    await ws.close()
+                with pytest.raises(aiohttp.WSServerHandshakeError):
+                    await client.ws_connect(base + "/ws", headers=headers, ssl=pinned(root))
+                intruder = Device(board.fingerprint)
+                async with client.post(base + "/claim", json=intruder.claim_body(), ssl=pinned(root)) as reply:
+                    assert reply.status == 409
+                v2_service.unpair(root, binding_id=v2_service.status(root)["binding"]["binding_id"])
+                async with client.post(base + "/claim", json=board.claim_body(), ssl=pinned(root)) as reply:
+                    assert reply.status == 410
+                with pytest.raises(PairingError, match="binding_changed"):
+                    v2_service.unpair(root, binding_id="0" * 32)
+        finally:
+            stopped.set()
+            await task
+
+    with tempfile.TemporaryDirectory(prefix="avsc-", dir="/tmp") as root:
+        asyncio.run(scenario(Path(root)))

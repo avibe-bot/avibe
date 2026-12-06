@@ -61,9 +61,14 @@ def unb64url(value: str, *, limit: int) -> bytes:
     if not isinstance(value, str) or not 0 < len(value) <= limit or not _B64URL.fullmatch(value):
         raise PairingError("invalid_request")
     try:
-        return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+        raw = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
     except ValueError:
         raise PairingError("invalid_request") from None
+    # One encoding per value: unused trailing bits must be zero, so a key or signature never
+    # has a second spelling that slips past identity, revocation or replay checks.
+    if b64url(raw) != value:
+        raise PairingError("invalid_request")
+    return raw
 
 
 def message(purpose: str, fingerprint: str, *fields: str) -> bytes:
@@ -132,6 +137,7 @@ class Identity:
         return self.key_path.is_file() and self.cert_path.is_file()
 
     def ensure(self) -> None:
+        """Create the identity once; resume after a crash between writing the key and the cert."""
         if self.exists():
             return
         import datetime as dt
@@ -140,7 +146,20 @@ class Identity:
         from cryptography.hazmat.primitives.asymmetric import ec
         from cryptography.x509.oid import NameOID
 
-        key = ec.generate_private_key(ec.SECP256R1())
+        key = None
+        if self.key_path.exists():
+            try:
+                key = serialization.load_pem_private_key(self.key_path.read_bytes(), password=None)
+                if not isinstance(key, ec.EllipticCurvePrivateKey) or key.curve.name != "secp256r1":
+                    key = None
+            except (ValueError, TypeError):
+                key = None
+            if key is None:
+                # An incomplete key was never published (no certificate exists), so no device can
+                # have pinned it: replacing it changes nothing anyone relies on.
+                self.key_path.unlink()
+        if key is None:
+            key = self._create_key()
         name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Avibe voice hardware")])
         now = dt.datetime.now(dt.timezone.utc)
         cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
@@ -148,16 +167,20 @@ class Identity:
                 .not_valid_before(now - dt.timedelta(days=1))
                 .not_valid_after(now + dt.timedelta(days=36500))
                 .sign(key, hashes.SHA256()))
-        self.key_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        # Write the key first, exclusively and private; publish the certificate last so a crash
-        # never leaves a certificate without its key.
-        fd = os.open(self.key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "wb") as out:
-            out.write(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
-                                        serialization.NoEncryption()))
-            out.flush()
-            os.fsync(out.fileno())
+        # The certificate is published last, so a certificate never exists without its key.
         _atomic_write(self.cert_path, cert.public_bytes(serialization.Encoding.PEM), 0o644)
+
+    def _create_key(self):
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+
+        key = ec.generate_private_key(ec.SECP256R1())
+        self.key_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Private from the first byte and published atomically: no partially written key.
+        _atomic_write(self.key_path, key.private_bytes(serialization.Encoding.PEM,
+                                                       serialization.PrivateFormat.PKCS8,
+                                                       serialization.NoEncryption()), 0o600)
+        return key
 
     def fingerprint(self) -> str:
         from cryptography import x509
@@ -254,6 +277,18 @@ class Store:
                            if req.get("seen_at", 0) + REQUEST_SECONDS > now}
 
     # Listener side ---------------------------------------------------------------------------
+
+    def invalidate_codes(self) -> None:
+        """Listener lifecycle boundary: a code lives only as long as the listener that issued it.
+
+        Pending requests, their keys and counters are kept (replay protection); only the codes die,
+        so redemption cannot match a code whose plaintext the running listener no longer holds.
+        """
+        with self._locked():
+            row = self._read()
+            for request in row["requests"].values():
+                request.update(code_hash=None, code_expires=0)
+            self._write(row)
 
     def claim(self, *, fingerprint: str, request_id: str, public_key: str, device_id: str,
               counter, signature: str, codes: dict, now: float | None = None) -> dict:

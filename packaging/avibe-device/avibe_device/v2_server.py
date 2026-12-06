@@ -140,6 +140,7 @@ async def serve_v2(root, *, bind: str, port: int, stopped: asyncio.Event | None 
             raise PairingError("listener_already_running")
         try:
             owner = lifecycle.register(lock)
+            store.invalidate_codes()  # Codes from a previous (possibly crashed) listener die here.
         except BaseException:
             os.close(lock)
             raise
@@ -185,6 +186,8 @@ async def serve_v2(root, *, bind: str, port: int, stopped: asyncio.Event | None 
             if runner is not None:
                 await runner.cleanup()
         finally:
+            with contextlib.suppress(PairingError, OSError):
+                store.invalidate_codes()  # Before the lease is released: no window for a stale code.
             (root / "listener.json").unlink(missing_ok=True)
             if control is not None:
                 control.close()
