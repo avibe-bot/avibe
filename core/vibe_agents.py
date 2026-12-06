@@ -588,13 +588,15 @@ def resolve_effective_default_agent(connection, *, enabled_only: bool = True, fo
 
     configured_name = _json_loads(raw_name, None)
     if configured_id(configured_name):
-        # This explicit choice may separate a local provider from a remote one.
-        # Never silently substitute the implicit default when the choice is unavailable.
-        row = connection.execute(select(agents).where(agents.c.id == configured_name)).mappings().first()
-        if row is None or row["archived_at"] is not None:
+        # Defaults store a name. An ordinary Agent can already have a name in
+        # this namespace; only a Settings-owned row gets strict admission.
+        row = connection.execute(select(agents).where(agents.c.normalized_name == configured_name)).mappings().first()
+        if row is None or (row["source"] == "configured" and
+                           (row["id"] != configured_name or row["archived_at"] is not None)):
             raise AgentUnavailableError("assistant_not_found", agent_name=configured_name, reason="missing")
-        agent = VibeAgentStore._from_row(row)
-        return VibeAgentStore._require_reference_agent(agent) if enabled_only and not for_projection else agent
+        if row["source"] == "configured":
+            agent = VibeAgentStore._from_row(row)
+            return VibeAgentStore._require_reference_agent(agent) if enabled_only and not for_projection else agent
     candidates = [configured_name, DEFAULT_AGENT_NAME]
     seen: set[str] = set()
     for candidate in candidates:
@@ -1926,7 +1928,8 @@ class VibeAgentStore:
         # recorded is kept; only one that can no longer be used is replaced, by the replacement rank.
         if default_name is None:
             chosen = _first_default(enabled_ensured)
-        elif default_agent is not None and configured_id(default_name) and default_agent.archived_at is None:
+        elif (default_agent is not None and default_agent.source == "configured" and default_agent.id == default_name
+              and configured_id(default_name) and default_agent.archived_at is None):
             # Settings owns this choice even while disabled. Neither listing
             # Agents nor starting the controller may rewrite it.
             chosen = None
