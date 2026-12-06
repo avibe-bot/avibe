@@ -1,10 +1,11 @@
-// A large attachment starts downloading from the shipped FileCard in a conversation. The proposed
+// A large attachment starts downloading from the shipped FileCard in a conversation. The
 // toast appears immediately, remains out of the composer's way, and reports only progress the save
 // path actually knows: bytes + percentage with Content-Length, bytes alone without it, and a terminal
 // success or failure only after the platform reports the save result.
 import type { ReactNode } from 'react';
 
-import { DownloadProgressToast, type DownloadToastState } from '../../kit/download-progress-toast';
+import { DownloadProgressToast, DownloadToastStack } from '@/components/ui/download-progress-toast';
+import type { DownloadState } from '@/lib/attachmentDownload';
 import { frames } from '../../frame';
 import { agentSays, chatDesktop, chatFixtures, chatPhone, chatRoute, userSays } from './fixtures';
 
@@ -32,12 +33,14 @@ const fixtures = chatFixtures({
   api,
 });
 
-function withToast(page: ReactNode, state: DownloadToastState) {
+function withToast(page: ReactNode, state: DownloadState) {
   return () => (
     <div className="relative h-full">
       {page}
-      <div className="pointer-events-none fixed right-3 bottom-32 left-3 z-[100] md:right-4 md:bottom-24 md:left-auto md:w-96">
-        <DownloadProgressToast filename={filename} state={state} />
+      <div className="pointer-events-none fixed inset-x-0 bottom-32 z-[100] md:bottom-28">
+        <DownloadToastStack>
+          <DownloadProgressToast filename={filename} state={state} />
+        </DownloadToastStack>
       </div>
     </div>
   );
@@ -46,36 +49,37 @@ function withToast(page: ReactNode, state: DownloadToastState) {
 const desktop = chatDesktop();
 const phone = chatPhone();
 
-const states: { name: string; title: string; state: DownloadToastState }[] = [
+const received = 700 * 1024 * 1024;
+const states: { name: string; title: string; state: DownloadState }[] = [
   {
     name: 'known',
     title: '下载 Toast · 已知总量：已下 / 总量与百分比',
-    state: { kind: 'known', downloaded: '700 MB', total: '1.7 GB', percent: 40 },
+    state: { kind: 'downloading', received, total: api['/api/media/tok_interviews/meta'].size },
   },
   {
     name: 'unknown',
     title: '下载 Toast · 未知总量：只报真实已下载字节',
-    state: { kind: 'unknown', downloaded: '700 MB' },
+    state: { kind: 'downloading', received },
   },
   {
     name: 'saved',
     title: '下载 Toast · 保存成功后才报完成',
-    state: { kind: 'saved' },
+    state: { kind: 'saved', inDownloads: true },
   },
   {
     name: 'failed',
     title: '下载 Toast · 保存失败，可重试',
-    state: { kind: 'failed', reason: '连接中断，文件没有完整保存。' },
+    state: { kind: 'failed', reason: 'connection' },
   },
 ];
 
-export default frames([
+const designFrames = frames([
   ...states.map(({ name, title, state }) => ({
     name,
     title,
     width: 1192,
     height: 900,
-    status: 'proposed' as const,
+    status: 'shipped' as const,
     route: chatRoute(),
     fixtures,
     render: withToast(desktop, state),
@@ -85,9 +89,11 @@ export default frames([
     title: `${title} · iPhone 窄屏`,
     width: 390,
     height: 844,
-    status: 'proposed' as const,
+    status: 'shipped' as const,
     route: chatRoute(),
     fixtures,
     render: withToast(phone, state),
   })),
 ]);
+
+export default designFrames;

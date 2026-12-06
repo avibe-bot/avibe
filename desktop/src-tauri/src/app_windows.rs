@@ -442,6 +442,30 @@ pub(crate) fn document_load(view: &Webview, doc: &Arc<Document>, started: bool) 
         doc.outcomes.lock().expect("outcomes").clear();
     }
 }
+
+/// Non-authorizing snapshot: download policy is decided by each native observer.
+#[cfg(any(windows, target_os = "macos"))]
+#[derive(Clone)]
+pub(crate) struct DownloadDocument {
+    view: Webview,
+    doc: Arc<Document>,
+    generation: u64,
+}
+#[cfg(any(windows, target_os = "macos"))]
+impl DownloadDocument {
+    pub(crate) fn capture(view: &Webview) -> Option<Self> {
+        let reg = registry(view.app_handle());
+        let doc = reg.0.lock().ok()?.documents.get(view.label())?.clone();
+        doc.owns(view).then(|| Self {
+            view: view.clone(),
+            generation: doc.generation.load(Ordering::SeqCst),
+            doc,
+        })
+    }
+    pub(crate) fn current(&self) -> bool {
+        self.doc.owns(&self.view) && self.doc.generation.load(Ordering::SeqCst) == self.generation
+    }
+}
 struct AppWindow {
     destination: Mutex<Url>,
     runtime: AppRuntime,

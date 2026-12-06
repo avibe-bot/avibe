@@ -45,7 +45,7 @@ const MIME_EXT: Record<string, string> = {
 // A name for the shared File. Prefer the caller's known filename; otherwise
 // synthesize ``media.<ext>`` from the blob's MIME so the share sheet still has a
 // sensible name + extension to save under.
-function inferFilename(mime: string, fallback?: string): string {
+export function inferFilename(mime: string, fallback?: string): string {
   const base = (mime || '').split(';')[0].trim().toLowerCase();
   const ext = MIME_EXT[base] || base.split('/')[1] || '';
   const named = (fallback || '').trim();
@@ -53,7 +53,7 @@ function inferFilename(mime: string, fallback?: string): string {
   return `media.${ext || 'bin'}`;
 }
 
-function serverFilename(response: Response): string | undefined {
+export function serverFilename(response: Response): string | undefined {
   // The media proxy emits an RFC 5987 UTF-8 filename for both preview and download.
   const encoded = response.headers.get('Content-Disposition')?.match(/(?:^|;)\s*filename\*=UTF-8''([^;]*)/i)?.[1];
   if (!encoded) return undefined;
@@ -67,7 +67,7 @@ function serverFilename(response: Response): string | undefined {
 
 // Reload the current page so the server re-runs its auth gate and 302s to the
 // cloud login (mirrors apiFetch's 401 recovery / RemoteLoginRedirect).
-function recoverFromExpiredSession(): void {
+export function recoverFromExpiredSession(): void {
   if (typeof window !== 'undefined') window.location.assign(window.location.href);
 }
 

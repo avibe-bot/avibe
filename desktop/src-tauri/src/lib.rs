@@ -2131,6 +2131,12 @@ fn build_main_window(
     } else {
         builder
     };
+    #[cfg(any(windows, target_os = "macos"))]
+    let builder = if instance_client::enabled(app) {
+        builder.initialization_script(instance_downloads::MARKER)
+    } else {
+        builder
+    };
     let builder = builder
         .initialization_script(pet::DESKTOP_PET_MARKER)
         .initialization_script(pet::DESKTOP_PET_SETTINGS_MARKER)
@@ -2298,6 +2304,10 @@ fn build_main_child(
     #[cfg(any(target_os = "macos", all(target_os = "windows", target_arch = "x86_64")))]
     {
         builder = builder.initialization_script(DESKTOP_COMPUTER_USE_MARKER);
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        builder = builder.initialization_script(instance_downloads::MARKER);
     }
     let size = physical
         .inner_size()

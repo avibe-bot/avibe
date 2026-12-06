@@ -6,6 +6,9 @@ import { MessageRow } from '../../src/components/workbench/ChatPage';
 import { Composer } from '../../src/components/workbench/Composer';
 import { HARNESS_GROUP_RAIL, HarnessGroup } from '../../src/components/workbench/HarnessGroup';
 import { SelectionQuoteToolbar } from '../../src/components/workbench/SelectionQuoteToolbar';
+import { AttachmentDownloadAnchor, AttachmentDownloads } from '../../src/components/ui/attachment-downloads';
+import { FileCard } from '../../src/components/ui/file-card';
+import { ChatImage } from '../../src/components/ui/chat-image';
 import type { WorkbenchMessage, WorkbenchSession } from '../../src/context/ApiContext';
 import { BotsContext, type BotsState } from '../../src/context/BotsContext';
 import { InstanceAuthorizationContext } from '../../src/context/InstanceAuthorizationContext';
@@ -143,6 +146,23 @@ export function Fixture() {
   const containerRef = useRef<HTMLDivElement>(null);
   const params = new URLSearchParams(location.search);
   const failure = params.has('failure');
+  if (params.has('downloads')) return (
+    <AttachmentDownloads>{(stack) => (
+      <div className="flex h-dvh flex-col bg-background text-foreground">
+        <div className="flex flex-1 flex-col items-start gap-2 p-4">
+          <FileCard href="/api/media/known">known.zip</FileCard>
+          <FileCard href="/api/media/unknown">unknown.zip</FileCard>
+          <FileCard href="/api/media/large">large.zip</FileCard>
+          <ChatImage src="/api/media/image" alt="An image" />
+        </div>
+        <AttachmentDownloadAnchor stack={stack}>
+          <div className="p-4" data-fixture-composer>
+            <Composer sessionId={session.id} layout="stacked" onSend={noop} />
+          </div>
+        </AttachmentDownloadAnchor>
+      </div>
+    )}</AttachmentDownloads>
+  );
   if (params.has('composer')) return <ComposerCase refuse={params.get('composer') === 'refuse'} />;
   return (
     <div ref={containerRef} className="h-dvh overflow-y-auto bg-background px-4 py-32 text-foreground">

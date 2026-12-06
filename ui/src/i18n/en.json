@@ -6431,7 +6431,33 @@
       "preview": "Preview",
       "download": "Download",
       "savedToDownloads": "Saved “{{name}}” to Downloads.",
-      "saveFailed": "Couldn’t save the attachment. Try downloading it again."
+      "saveFailed": "Couldn’t save the attachment. Try downloading it again.",
+      "attachment": "Attachment",
+      "progress": {
+        "label": "Download progress",
+        "downloading": "Downloading",
+        "handoff": "Handed off to the browser",
+        "knownTotal": "{{downloaded}} / {{total}}",
+        "percent": "{{percent}}%",
+        "unknownTotal": "{{downloaded}} downloaded · Total size unknown",
+        "saved": "Download complete",
+        "savedInDownloads": "Saved to Downloads",
+        "failed": "Download failed",
+        "retry": "Retry",
+        "exportReady": "Ready to export",
+        "shareReady": "Ready to share",
+        "shareHint": "Open the share sheet to save or share this file.",
+        "shareAction": "Open share sheet",
+        "shared": "Handed off to the share sheet",
+        "cancelled": "Cancelled",
+        "reason": {
+          "connection": "The connection was interrupted. The file did not finish downloading.",
+          "unavailable": "The attachment couldn’t be opened. It may no longer be available.",
+          "save": "The device couldn’t save this file.",
+          "interrupted": "The download stopped before the file was saved.",
+          "share": "The device couldn’t share this file."
+        }
+      }
     },
     "viewer": {
       "close": "Close",

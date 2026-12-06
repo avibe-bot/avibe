@@ -6431,7 +6431,33 @@
       "preview": "预览",
       "download": "下载",
       "savedToDownloads": "已将“{{name}}”存到“下载”文件夹。",
-      "saveFailed": "未能保存附件，请重新下载。"
+      "saveFailed": "未能保存附件，请重新下载。",
+      "attachment": "附件",
+      "progress": {
+        "label": "下载进度",
+        "downloading": "正在下载",
+        "handoff": "已交给浏览器下载",
+        "knownTotal": "{{downloaded}} / {{total}}",
+        "percent": "{{percent}}%",
+        "unknownTotal": "{{downloaded}} 已下载 · 总大小未知",
+        "saved": "下载完成",
+        "savedInDownloads": "已保存到“下载”",
+        "failed": "下载失败",
+        "retry": "重试",
+        "exportReady": "文件可导出",
+        "shareReady": "文件可分享",
+        "shareHint": "打开分享面板，即可保存或分享文件。",
+        "shareAction": "打开分享面板",
+        "shared": "已交给分享面板",
+        "cancelled": "已取消",
+        "reason": {
+          "connection": "连接中断，文件没有完整保存。",
+          "unavailable": "无法打开附件，文件可能已不可用。",
+          "save": "设备未能保存此文件。",
+          "interrupted": "文件尚未保存，下载已中断。",
+          "share": "设备未能分享此文件。"
+        }
+      }
     },
     "viewer": {
       "close": "关闭",
