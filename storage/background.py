@@ -671,6 +671,34 @@ def _present_harness_agents(conn, rows, *, definition_type=None):
         else:
             row["agent_display_name"] = row.get("agent_name")
 
+    # A named Agent's archive key is a routing reference, not its title.
+    # Inherited definitions use only their target Session, never a callback.
+    targets = [(row, row) for row in rows if row.get("agent_name")]
+    targets.extend((row, bindings[row["session_id"]]) for row in inherited if row["session_id"] in bindings)
+    _present_archived_agent_titles(conn, targets)
+
+
+def _present_archived_agent_titles(conn, targets):
+    from core.vibe_agents import AGENT_ARCHIVE_METADATA_KEY, ARCHIVED_AGENT_NAME_PREFIX
+
+    candidates = [(row, target) for row, target in targets
+                  if (target.get("agent_name") or "").startswith(ARCHIVED_AGENT_NAME_PREFIX)]
+    archived = {}
+    c = agents.c
+    for batch in _id_batches(target["agent_name"] for _, target in candidates):
+        for agent_id, name, metadata in conn.execute(
+            select(c.id, c.name, c.metadata_json).where(c.name.in_(batch), c.archived_at.is_not(None),
+                                                       c.source != "configured")
+        ):
+            archive = _json_loads(metadata, {}).get(AGENT_ARCHIVE_METADATA_KEY)
+            title = archive.get("original_name") if isinstance(archive, dict) else None
+            if isinstance(title, str) and title.strip():
+                archived[name] = agent_id, title
+    for row, target in candidates:
+        match = archived.get(target["agent_name"])
+        if match and target.get("agent_id") in (None, "", match[0]):
+            row["agent_display_name"] = match[1]
+
 
 class DefinitionWriteConflict(RuntimeError):
     """A full-row definition write lost to a concurrent lifecycle/binding change.
