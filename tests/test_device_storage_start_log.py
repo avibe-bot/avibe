@@ -25,8 +25,10 @@ def child_reply(monkeypatch, program):
 
 @pytest.mark.parametrize(('program', 'state', 'why'), [
     ('print("quiet")', 'quiet', 'unknown'),  # Old or missing detail.
-    ('print("quiet private@example.invalid")', 'quiet', 'unknown'),
-    ('import sys;sys.stdout.buffer.write(b"quiet "+b"\\xff"*200000+b"\\n")', 'quiet', 'unknown'),
+    ('print("quiet private@example.invalid")', 'waiting', 'unknown'),
+    ('print("ready junk")', 'waiting', 'unknown'),
+    ('print("waiting low_space")', 'waiting', 'low_space'),
+    ('import sys;sys.stdout.buffer.write(b"quiet "+b"\\xff"*200000+b"\\n")', 'waiting', 'unknown'),
     ('print("not-a-state")', 'waiting', 'unknown'),
     ('pass', 'waiting', 'unknown'),
     ('import os;os._exit(12)', 'waiting', 'unknown'),
@@ -43,6 +45,19 @@ def test_untrusted_worker_reply(monkeypatch, caplog, program, state, why):
     timing.assert_within_budget()
     assert ('quiet' if result.quiet else result.state) == state
     logged(caplog, state, ' reason=' + why if why else '')
+
+
+def test_broken_logger_cannot_change_the_result(monkeypatch):
+    child_reply(monkeypatch, 'print("ready")')
+    calls = []
+    def broken(*_):
+        calls.append(True)
+        raise OSError('log unavailable')
+    monkeypatch.setattr(handoff.logging.getLogger(handoff.__name__), 'info', broken)
+    with measure_device_boundary() as timing:
+        state = handoff.prepare_device_storage()
+    timing.assert_within_budget()
+    assert state == handoff.READY and calls == [True]
 
 
 def test_without_preparing_owner(monkeypatch, caplog):

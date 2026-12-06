@@ -244,11 +244,13 @@ def _bounded_prepare(previous, missing_main, deadline):
                 reply = process.stdout.readline(64)
             word, _, detail = reply.strip().partition(' ')
             if len(reply) == 64 and not reply.endswith('\n'):
-                # Keep the state word, reject the entire oversized detail. Drain
-                # bounded chunks so a full pipe does not prevent worker exit.
-                detail = ''
+                # Reject the entire frame. Drain bounded chunks so a full pipe
+                # does not prevent worker exit.
+                word, detail = '', ''
                 while not cancelled.is_set() and process.stdout.read(4096):
                     pass
+            if detail and not (word in ('waiting', 'quiet') and detail in _WORKER_REASONS):
+                word, detail = '', ''  # Junk after a valid prefix is not a valid state reply.
             code = process.wait(timeout=max(0, deadline - time.monotonic()))
             if not code and not cancelled.is_set():
                 state = {'ready': READY, 'quiet': QUIET, 'unusable': UNUSABLE}.get(word, WAITING)
