@@ -107,6 +107,22 @@ def test_enabled_channel_requires_both_signing_key_and_pinned_public_key(enabled
             desktop_updater.configuration(enabled, public, private)
 
 
+@pytest.mark.parametrize('event', ['pull_request', 'push', 'merge_group', 'workflow_dispatch'])
+@pytest.mark.parametrize('public', ['', 'different-test-public-key'])
+def test_ci_public_key_guard_skips_only_prs_without_a_variable(event, public):
+    steps = workflow('lint.yml')['manifest-consistency']['steps']
+    step = next(s for s in steps if 'check-key' in s.get('run', ''))
+    assert step['env']['AVIBE_DESKTOP_UPDATER_PUBLIC_KEY'] == '${{ vars.DESKTOP_UPDATER_PUBLIC_KEY }}'
+    result = subprocess.run(['bash', '-ec', step['run']], cwd=ROOT, capture_output=True, text=True,
+                            env={'PATH': str(Path(sys.executable).parent) + os.pathsep + os.environ['PATH'],
+                                 'GITHUB_EVENT_NAME': event, 'AVIBE_DESKTOP_UPDATER_PUBLIC_KEY': public})
+    skipped = event == 'pull_request' and not public
+    assert (result.returncode == 0) == skipped
+    assert ('::notice::' in result.stdout) == skipped
+    if not skipped:
+        assert 'does not match desktop/updater/public-key.txt' in result.stderr
+
+
 def test_disabled_build_explicitly_erases_the_embedded_public_key(tmp_path, monkeypatch):
     config = tmp_path / 'config.json'
     config.write_text(json.dumps({'version': '3.1.2-rc.15'}))

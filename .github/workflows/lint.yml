@@ -121,7 +121,12 @@ jobs:
         if: github.repository == 'avibe-bot/avibe'
         env:
           AVIBE_DESKTOP_UPDATER_PUBLIC_KEY: ${{ vars.DESKTOP_UPDATER_PUBLIC_KEY }}
-        run: python scripts/desktop_updater.py check-key
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ -z "$AVIBE_DESKTOP_UPDATER_PUBLIC_KEY" ]; then
+            echo '::notice::Desktop updater public key unavailable in this PR; skipping pin comparison.'
+            exit 0
+          fi
+          python scripts/desktop_updater.py check-key
       - name: Install locked Python test dependencies and pinned workflow validator
         shell: bash
         run: |
