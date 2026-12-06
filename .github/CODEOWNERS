@@ -10,6 +10,8 @@
 /install.ps1 @cyhhao
 
 # Release, signing, publishing, mirroring, and engine scripts
+# absent today; executed on import of scripts.* if created
+/scripts/__init__.py @cyhhao
 /scripts/build_model_hub_engine.py @cyhhao
 /scripts/cargo_notices.py @cyhhao
 /scripts/certum_signing.py @cyhhao
@@ -24,13 +26,16 @@
 /scripts/generate_show_runtime_manifest.py @cyhhao
 /scripts/git_runtime_release_guard.py @cyhhao
 /scripts/github_release.py @cyhhao
+/scripts/ios_candidate_proof.py @cyhhao
 /scripts/model_hub_engine_channel.py @cyhhao
 /scripts/model_hub_engine_manifest_publish.py @cyhhao
 /scripts/model_hub_engine_qualification.py @cyhhao
 /scripts/model_hub_engine_rehearsal.py @cyhhao
 /scripts/model_hub_engine_release_guard.py @cyhhao
 /scripts/model_hub_engine_signing_key.py @cyhhao
+/scripts/model_hub_failure_signature.py @cyhhao
 /scripts/model_hub_hosted_wire_gate.py @cyhhao
+/scripts/model_hub_minimum_diagnostic.json @cyhhao
 /scripts/prepare_legacy_pypi_shim.py @cyhhao
 /scripts/prepare_local_show_runtime_manifest.py @cyhhao
 /scripts/release_asset_download.py @cyhhao
@@ -48,13 +53,22 @@
 /scripts/windows_bundle_receipt.py @cyhhao
 /direct-transport/scripts/package_artifact.py @cyhhao
 
-# Imported product modules used by release/engine/runtime jobs
+# Imported product modules used by release/signing/publishing jobs
+# empty today, executed on import
+/core/__init__.py @cyhhao
 /core/model_hub_engine_channel.py @cyhhao
 /core/model_hub_engine_manifest.py @cyhhao
 /core/web_fetch_worker/ @cyhhao
+/config/__init__.py @cyhhao
+/config/paths.py @cyhhao
+/config/atomic_io.py @cyhhao
+/storage/__init__.py @cyhhao
+/storage/lock.py @cyhhao
+/vibe/__init__.py @cyhhao
 
 # Runtime manifests, pins, and engine patches
-/vibe/model_hub_runtime/ @cyhhao
+/vibe/model_hub_runtime/engine_channel_roots.json @cyhhao
+/vibe/model_hub_runtime/cliproxyapi_manifest.json @cyhhao
 /vibe/git_runtime_manifest.json @cyhhao
 /vibe/ripgrep_runtime_manifest.json @cyhhao
 /vibe/cloudflared_runtime_manifest.json @cyhhao
@@ -67,7 +81,8 @@
 /patches/model-hub-cpa-*/ @cyhhao
 
 # Packaging
-/packaging/ @cyhhao
+/packaging/iroh-apple/ @cyhhao
+/packaging/vibe-remote-shim/ @cyhhao
 /hatch_build.py @cyhhao
 
 # Desktop packaging, signing, entitlements, and scripts (also covers desktop/scripts/acceptance-pushers.json & acceptance_build_run.py from PR #4976)
@@ -77,6 +92,7 @@
 /desktop/src-tauri/Info.plist @cyhhao
 /desktop/src-tauri/capabilities/ @cyhhao
 /desktop/src-tauri/tauri.conf.json @cyhhao
+/desktop/src-tauri/windows/ @cyhhao
 # pre-created: generated trust input referenced by desktop-package.yml, desktop-release.yml, and desktop-signpath-test.yml
 /desktop/tauri.release.conf.json @cyhhao
 # pre-created: generated trust input referenced by desktop-package.yml and desktop-release.yml
@@ -89,6 +105,7 @@
 # iOS packaging, signing, entitlements, and scripts
 /ios/scripts/ @cyhhao
 /ios/Avibe.xcodeproj/project.pbxproj @cyhhao
+/ios/Avibe.xcodeproj/xcshareddata/xcschemes/ @cyhhao
 /ios/**/*.entitlements @cyhhao
 /ios/Avibe/Resources/Info.plist @cyhhao
 /ios/NotificationService/Info.plist @cyhhao
