@@ -55,14 +55,17 @@ only the releases that `vibe/ripgrep_runtime_manifest.json` and
 - Release objects are immutable:
   `Cache-Control: public, max-age=31536000, immutable`. Published assets are
   upload-once (release workflows replace assets only on drafts), so a tag and
-  asset name never change bytes.
+  asset name never change bytes. New versioned objects use `Content-Disposition:
+  attachment`; their content type comes from the mirror's extension allowlist
+  (otherwise `application/octet-stream`), not the GitHub upload headers.
 - `https://dl.avibe.bot/<root>index/releases.json` is the repository's release
   index: `Cache-Control: public, max-age=60`.
 - `https://dl.avibe.bot/latest/Avibe_<target>.<ext>` is a stable download
   link for people, not clients: a copy of `Avibe_<version>_<target>.<ext>`
   (`.dmg` and `.exe` installers) from the highest-SemVer stable `vX.Y.Z`
-  release that ships installers, the release the desktop updater's stable
-  channel offers. Its bytes change when that release changes, so it carries
+  release that is visible in the index and ships all three supported installer
+  names. Extra installer-like names never get aliases. Its bytes change when
+  that release changes, so it carries
   `Cache-Control: public, max-age=60` and
   `Content-Disposition: attachment; filename="Avibe_<version>_<target>.<ext>"`.
   Only Avibe's root has `latest/`; clients keep using versioned URLs.
@@ -164,7 +167,7 @@ reconciles each mirrored repository against its own root:
    use the SHA-256 metadata the mirror wrote with the verified object. Never
    replace an existing object to learn its digest. Missing or malformed release
    digests, or existing objects with no trustworthy digest, fail closed.
-3. A mismatch emits `AssetDigestMismatch: <tag>/<name> <mirrored hex> <GitHub hex>`
+3. A mismatch emits `<repository>: AssetDigestMismatch: <tag>/<name> <mirrored hex> <GitHub hex>`
    and leaves this root untouched, including its index and aliases. The lead
    investigates; the hourly job never heals a changed URL. Upload missing assets
    only after verifying downloaded size and SHA-256. New names may be attached

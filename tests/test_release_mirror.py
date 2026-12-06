@@ -542,6 +542,53 @@ def test_a_completed_reconcile_is_a_no_op_on_the_next_run():
     assert again.index == first.index
 
 
+@pytest.mark.parametrize("complete", [False, True])
+def test_latest_aliases_require_an_index_visible_stable_and_exact_target_names(complete):
+    targets = ("aarch64-apple-darwin.dmg", "x86_64-apple-darwin.dmg", "x86_64-pc-windows-msvc.exe")
+    extra = "aarch64-apple-darwin-fixed.dmg"
+    assets = {f"Avibe_3.2.11_{suffix}" for suffix in (*targets, extra)}
+    if complete:
+        assets.update(updater_assets("3.2.11"))
+    prior = github_release("v1.0.0", published_at="2026-01-01", assets=[f"Avibe_1.0.0_{s}" for s in targets])
+    current = github_release("v3.2.11", published_at="2026-01-02", assets=assets)
+    stale = f"latest/Avibe_{extra}"
+    result = mirror.plan(REPOSITORY, releases(prior, current), {}, None, {stale: "0" * 64})
+    chosen = "3.2.11" if complete else "1.0.0"
+    assert {(key, source) for key, source, _ in result.aliases} == {
+        (f"latest/Avibe_{target}", f"releases/v{chosen}/Avibe_{chosen}_{target}") for target in targets
+    }
+    assert result.deletions == (stale,)
+
+
+def test_bucket_puts_release_assets_as_attachments_with_mirror_chosen_mime_types(monkeypatch):
+    types = {"x.html": "application/octet-stream", "x.svg": "application/octet-stream",
+             "signed.json": "application/json", "archive.tar.gz": "application/gzip", "a.whl": "application/zip"}
+    item = github_release("v1.0.0", published_at="2026-01-01", assets=types)
+    for raw in item["assets"]:
+        raw["content_type"] = "text/html"
+    monkeypatch.setattr(mirror, "github_releases", lambda repo: [item])
+    monkeypatch.setattr(mirror, "tag_commits", lambda repo: {"v1.0.0": "0" * 40})
+    monkeypatch.setattr(mirror, "download", lambda asset, dest: dest.write_bytes(asset.name.encode()))
+    puts = {}
+
+    def s3api(*args):
+        if args[0] == "list-objects-v2":
+            return "{}"
+        assert args[0] == "put-object"
+        puts[args[args.index("--key") + 1]] = args
+        return ""
+
+    # Exercise the actual CLI arguments, not just an intermediate Asset or fake bucket's defaults.
+    bucket = mirror.Bucket("test", "https://r2.invalid")
+    monkeypatch.setattr(bucket, "_s3api", s3api)
+    assert mirror.reconcile(REPOSITORY, bucket, keep_prereleases=20, dry_run=False) == 0
+    for name, expected in types.items():
+        args = puts[f"releases/v1.0.0/{name}"]
+        assert args[args.index("--content-type") + 1] == expected
+        assert args[args.index("--content-disposition") + 1] == "attachment"
+    assert "--content-disposition" not in puts[mirror.INDEX_KEY]
+
+
 def test_latest_installers_follow_the_highest_stable_release_that_ships_them():
     installers = (
         "aarch64-apple-darwin.dmg", "x86_64-apple-darwin.dmg", "x86_64-pc-windows-msvc.exe",
@@ -697,7 +744,7 @@ def test_published_bytes_changing_upstream_fails_the_run_even_as_a_dry_run(monke
     monkeypatch.setattr(mirror, "download", download)
     args = ["--repository", REPOSITORY, "--repository", other, "--bucket", "test", "--endpoint-url", "https://r2.invalid"]
     assert mirror.main([*args, *(["--dry-run"] if dry_run else [])]) == 1
-    assert capsys.readouterr().err == f"AssetDigestMismatch: v1.0.0/z.tgz {'f' * 64} {asset.sha256}\n"
+    assert capsys.readouterr().err == f"{REPOSITORY}: AssetDigestMismatch: v1.0.0/z.tgz {'f' * 64} {asset.sha256}\n"
     assert downloaded == ([] if dry_run else ["a.tgz"])
     assert bucket.writes == ([] if dry_run else ["askill/releases/v0.1/a.tgz", "askill/index/releases.json"])
 
@@ -778,7 +825,7 @@ def test_engine_objects_are_immutable_but_never_update_candidates(mirror_cycle, 
     assert [r["tag"] for r in json.loads(blobs[mirror.INDEX_KEY])["releases"]] == [rc, stable]
     engine_item["assets"][-1]["digest"] = "sha256:" + "1" * 64
     assert run() == 1 and writes == []
-    assert capsys.readouterr().err == f"AssetDigestMismatch: {engine}/{wheel} {hashlib.sha256(wheel.encode()).hexdigest()} {'1' * 64}\n"
+    assert capsys.readouterr().err == f"{REPOSITORY}: AssetDigestMismatch: {engine}/{wheel} {hashlib.sha256(wheel.encode()).hexdigest()} {'1' * 64}\n"
     assert blobs[f"releases/{engine}/{wheel}"] == wheel.encode()
 
 
@@ -815,7 +862,7 @@ def test_pruning_bytes_does_not_reset_a_recreated_tags_digest(mirror_cycle, caps
     old = hashlib.sha256(b"a.tgz").hexdigest()
     item["assets"][0]["digest"] = "sha256:" + "1" * 64
     assert run() == 1 and writes == []
-    assert capsys.readouterr().err == f"AssetDigestMismatch: v1.0.0/a.tgz {old} {'1' * 64}\n"
+    assert capsys.readouterr().err == f"{REPOSITORY}: AssetDigestMismatch: v1.0.0/a.tgz {old} {'1' * 64}\n"
 
 
 @pytest.mark.parametrize("bad", [None, "sha256:not-hex"])

@@ -68,7 +68,17 @@ MUTABLE_CACHE_CONTROL = "public, max-age=60"
 # the highest stable release that ships installers. Only Avibe's root has them.
 LATEST_REPOSITORY = "avibe-bot/avibe"
 LATEST_PREFIX = "latest/"
-INSTALLER_SUFFIXES = (".dmg", ".exe")
+# Bucket response headers are mirror policy, never publisher input. Unknown
+# suffixes (including active web formats) and opaque binaries are downloads.
+_BINARY_TYPE = "application/octet-stream"
+_ASSET_TYPES = {
+    ".json": "application/json", ".txt": "text/plain", ".sha256": "text/plain",
+    ".zip": "application/zip", ".whl": "application/zip",
+    ".gz": "application/gzip", ".tgz": "application/gzip",  # includes .tar.gz
+    ".xz": "application/x-xz", ".bz2": "application/x-bzip2", ".zst": "application/zstd",
+    ".dmg": "application/x-apple-diskimage", ".deb": "application/vnd.debian.binary-package",
+    ".sig": _BINARY_TYPE, ".exe": _BINARY_TYPE, ".msi": _BINARY_TYPE,
+}
 DEFAULT_KEEP_PRERELEASES = 20
 INDEX_SCHEMA_VERSION = 1
 
@@ -99,6 +109,9 @@ class MirrorError(RuntimeError):
 
 class AssetIntegrityError(MirrorError):
     """An immutable asset failed verification; the message is safe to log verbatim."""
+
+    def __init__(self, repository: str, *reasons: str) -> None:
+        super().__init__("\n".join(f"{repository}: {reason}" for reason in reasons))
 
 
 def release_prefix(repository: str) -> str:
@@ -148,6 +161,10 @@ class Plan:
     index: bytes
 
 
+def asset_content_type(name: str) -> str:
+    return _ASSET_TYPES.get(Path(name).suffix.lower(), _BINARY_TYPE)
+
+
 def avibe_asset_tag(tag: str) -> bool:
     return any(pattern.fullmatch(tag) for pattern in (_STABLE_TAG_RE, _RC_TAG_RE, _ENGINE_TAG_RE))
 
@@ -187,7 +204,7 @@ def parse_releases(
                     size=int(raw["size"]),
                     sha256=digest,
                     url=expected,
-                    content_type=raw.get("content_type") or "application/octet-stream",
+                    content_type=asset_content_type(name),
                     api_id=raw.get("id"),
                 )
             )
@@ -247,19 +264,16 @@ def latest_installers(releases: Sequence[Release]) -> dict[str, tuple[str, Asset
     stable = [
         (tuple(int(part) for part in match.groups()), release)
         for release in releases
-        if not release.prerelease and (match := _STABLE_TAG_RE.fullmatch(release.tag))
+        if not release.prerelease and index_visible(release) and (match := _STABLE_TAG_RE.fullmatch(release.tag))
     ]
     for _, release in sorted(stable, key=lambda item: item[0], reverse=True):
         prefix = f"Avibe_{release.tag.removeprefix('v')}_"
         installers = {
             f"{LATEST_PREFIX}Avibe_{asset.name.removeprefix(prefix)}": (release.key(asset), asset)
             for asset in release.assets
-            if asset.name.startswith(prefix) and asset.name.endswith(INSTALLER_SUFFIXES)
+            if asset.name.startswith(prefix) and asset.name.removeprefix(prefix) in _LATEST_INSTALLER_TARGETS
         }
-        installer_targets = {
-            key.removeprefix(f"{LATEST_PREFIX}Avibe_") for key in installers
-        }
-        if installer_targets >= _LATEST_INSTALLER_TARGETS:
+        if len(installers) == len(_LATEST_INSTALLER_TARGETS):
             return installers
     return {}
 
@@ -365,7 +379,7 @@ def with_earlier_pins(repository: str, releases: Sequence[Release], index: bytes
                         size=int(asset["size"]),
                         sha256=asset["sha256"],
                         url=f"https://github.com/{repository}/releases/download/{quote(item['tag'])}/{quote(asset['name'])}",
-                        content_type="application/octet-stream",
+                        content_type=asset_content_type(asset["name"]),
                     )
                     for asset in item["assets"]
                 ),
@@ -534,6 +548,7 @@ class Bucket:
             "put-object", "--key", self._writable(key), "--body", str(path),
             "--content-type", content_type, "--cache-control", cache_control,
             "--metadata", f"sha256={sha256}",
+            *(["--content-disposition", "attachment"] if cache_control == IMMUTABLE_CACHE_CONTROL else []),
         )
 
     def copy(
@@ -592,7 +607,7 @@ def reconcile(repository: str, bucket: Bucket, *, keep_prereleases: int, dry_run
     retired = read_retired(bucket, history_key) if history_key in objects else {}
     result = plan(repository, releases, objects, previous_index, latest, retired, ignored_only=ignored_only)
     if result.changed:
-        raise AssetIntegrityError("\n".join(result.changed))
+        raise AssetIntegrityError(repository, *result.changed)
 
     # Preflight the whole root before ANY download, write, alias, index or prune.
     # The active index attests indexed objects; a gated stable or interrupted
@@ -603,7 +618,7 @@ def reconcile(repository: str, bucket: Bucket, *, keep_prereleases: int, dry_run
             uploads.append((name, asset))
             continue
         if error := pin_error(name, bucket.sha256(name), asset.sha256):
-            raise AssetIntegrityError(error)
+            raise AssetIntegrityError(repository, error)
         if objects[name] != asset.size:
             raise MirrorError(f"MirroredSizeMismatch: {name}")
 
