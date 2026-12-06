@@ -1414,6 +1414,9 @@ fn begin_retirement(app: &AppHandle, label: &str, entry: &Arc<AppWindow>) -> Cle
         let mut reg = reg.0.lock().expect("app windows");
         reg.retired_work.register(label, entry, &entry.retired, &entry.cleanup);
     }
+    // Retirement hides the window before its store completes and it is
+    // destroyed; its Mac App launcher stops standing for it now.
+    crate::show_entry::detach(app, label);
     let app_owned = app.clone();
     let label_owned = label.to_owned();
     let owned = entry.clone();

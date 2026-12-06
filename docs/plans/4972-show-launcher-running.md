@@ -20,10 +20,12 @@ The launcher (`desktop/show-entry/main.swift`) still opens only
 - **Avibe ends the launcher.** Avibe records which windows each entry's
   launcher follows (`show_entry::Followed`). A launcher for key K is wanted only
   while K has a followed window or K's delivery is still pending. When neither
-  holds (last window destroyed, open failed or expired, delivery replaced or
-  cleared), Avibe force-terminates that launcher, matched by bundle identity
-  `bot.avibe.show.<key>` and its recorded host. A same-user process signal needs
-  no permission prompt.
+  holds (last window retired or destroyed, open failed or expired, delivery
+  replaced or cleared, window taken over by another entry), Avibe
+  force-terminates that launcher, matched by bundle identity
+  `bot.avibe.show.<key>` and its recorded host. The decision is re-checked on
+  the main thread right before the signal, so a key re-sent in between keeps its
+  launcher. A same-user process signal needs no permission prompt.
 - **Focus hand-off.** On a Dock click or ⌘Tab the launcher yields activation to
   Avibe (macOS 14+) and re-sends its key without activating. Avibe brings the
   followed window forward and activates itself in one step, without first
@@ -35,6 +37,15 @@ The launcher (`desktop/show-entry/main.swift`) still opens only
   program and reseals the entry the same ad-hoc way. Key, name, icon, receipt,
   and bundle identity stay the same. It never creates an entry. An entry made by
   an earlier Avibe works as before until this first refresh.
+- **App Management.** Entries are ad-hoc signed, so macOS App Management does
+  not protect them. On 2026-12-06 (macOS 27.2.1), a probe wrote to a launched,
+  ad-hoc-signed bundle with no prompt and no EPERM. The real-install smoke still
+  watches for a "prevented from modifying apps" notice. If a refresh is refused,
+  it fails quietly and the entry keeps its old behavior.
+- **Downgrade (known).** A refreshed entry carries the new launcher. Under an
+  older Avibe, nothing ends that launcher when the window closes, so its dot
+  stays until that Avibe quits (the host watch still works). Opening and
+  focusing are unaffected.
 
 ## Rules
 
@@ -66,8 +77,9 @@ The launcher (`desktop/show-entry/main.swift`) still opens only
    launcher follows it from then on.
 5. **Pending open.** While Avibe is still preparing the window (startup,
    sign-in, App Lock), the launcher keeps running: the user asked for that Show.
-   If the delivery fails, expires, or is replaced by another entry, the launcher
-   quits.
+   If the delivery fails, expires (5 minutes, enforced by a timer even when
+   nothing else wakes the delivery; App Lock defers it), or is replaced by
+   another entry, the launcher quits.
 
 ## Validation
 

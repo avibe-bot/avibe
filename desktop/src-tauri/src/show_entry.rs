@@ -22,16 +22,25 @@ struct Installed {
     application: PathBuf,
 }
 
-struct Delivery {
+/// The key sits outside the delivery lock: `advance` holds that lock across
+/// coordinator calls that wake this module, which takes the state lock.
+struct Pending {
     key: String,
+    delivery: Mutex<Delivery>,
+}
+
+struct Delivery {
     installed: Installed,
     received: Instant,
     serial: Option<u64>,
 }
 
+/// How long a received entry may wait for Avibe to open its window.
+const EXPIRY: Duration = Duration::from_secs(5 * 60);
+
 #[derive(Default)]
 struct State {
-    pending: Option<Arc<Mutex<Delivery>>>,
+    pending: Option<Arc<Pending>>,
     running: bool,
     dirty: bool,
     followed: Followed,
@@ -39,9 +48,7 @@ struct State {
 
 impl State {
     fn pending_key(&self) -> Option<String> {
-        self.pending
-            .as_ref()
-            .map(|pending| pending.lock().expect("delivery").key.clone())
+        self.pending.as_ref().map(|pending| pending.key.clone())
     }
 
     /// A launcher for `key` is wanted only while a window follows it or its
@@ -62,10 +69,14 @@ struct Followed {
 }
 
 impl Followed {
-    fn follow(&mut self, key: &str, label: &str) {
-        // A window shows one Show; it follows only the entry that last claimed it.
-        self.detach(label);
+    /// Returns the entries left without a window: a window shows one Show,
+    /// so it follows only the entry that last claimed it.
+    #[must_use]
+    fn follow(&mut self, key: &str, label: &str) -> Vec<String> {
+        let mut emptied = self.detach(label);
+        emptied.retain(|other| other != key);
         self.windows.entry(key.to_owned()).or_default().push(label.to_owned());
+        emptied
     }
 
     /// Returns the entries left without a window.
@@ -153,17 +164,26 @@ pub(crate) fn receive(app: &AppHandle, raw: &str) -> bool {
             let replaced = {
                 let mut state = entries.state.lock().expect("entries");
                 let replaced = state.pending_key();
-                state.pending = Some(Arc::new(Mutex::new(Delivery {
+                state.pending = Some(Arc::new(Pending {
                     key: key.to_owned(),
-                    installed,
-                    received: Instant::now(),
-                    serial,
-                })));
+                    delivery: Mutex::new(Delivery {
+                        installed,
+                        received: Instant::now(),
+                        serial,
+                    }),
+                }));
                 replaced
             };
             if let Some(replaced) = replaced {
                 release(app, &replaced);
             }
+            // Expiry is checked when a delivery advances; make sure one that is
+            // never woken again still expires and ends its launcher.
+            let handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(EXPIRY + Duration::from_secs(1)).await;
+                wake(&handle);
+            });
             wake(app);
         }
         Err(error) => {
@@ -202,8 +222,23 @@ pub(crate) fn focus(app: &AppHandle, raw: &str) -> bool {
         }
     }
     clear(app);
-    entries.state.lock().expect("entries").followed.follow(key, &label);
+    follow(app, key, &label);
     true
+}
+
+/// Record that `label` now stands for entry `key`, ending any launcher the
+/// window was taken from. A window destroyed before this sends no later detach.
+fn follow(app: &AppHandle, key: &str, label: &str) {
+    let Some(entries) = app.try_state::<Entries>() else {
+        return;
+    };
+    let emptied = entries.state.lock().expect("entries").followed.follow(key, label);
+    for other in emptied {
+        release(app, &other);
+    }
+    if app.get_webview_window(label).is_none() {
+        detach(app, label);
+    }
 }
 
 /// A window this entry's launcher followed is gone.
@@ -245,6 +280,13 @@ fn release(app: &AppHandle, key: &str) {
     }
 }
 
+/// Decided again where the signal is sent: a re-sent key or a newly followed
+/// window between the decision and the main thread keeps the launcher.
+fn still_unwanted(app: &AppHandle, key: &str) -> bool {
+    app.try_state::<Entries>()
+        .is_some_and(|entries| entries.state.lock().expect("entries").unwanted(key))
+}
+
 /// Signals only this Avibe's launchers for the key, by their own bundle
 /// identity. Same-user process signals need no permission prompt.
 #[cfg(target_os = "macos")]
@@ -252,7 +294,11 @@ fn terminate_launchers(app: &AppHandle, key: String) {
     let Ok(host) = host_application() else {
         return;
     };
+    let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
+        if !still_unwanted(&handle, &key) {
+            return;
+        }
         use objc2_app_kit::NSRunningApplication;
         use objc2_foundation::{NSBundle, NSString};
         let identifier = NSString::from_str(&format!("bot.avibe.show.{key}"));
@@ -319,10 +365,9 @@ pub(crate) fn wake(app: &AppHandle) {
         drop(state);
         if current {
             if !matches!(outcome, Ok(false)) {
-                let key = delivery.lock().expect("delivery").key.clone();
-                release(&app, &key);
+                release(&app, &delivery.key);
                 if let (Some(serial), Some(client)) = (
-                    delivery.lock().expect("delivery").serial,
+                    delivery.delivery.lock().expect("delivery").serial,
                     app.try_state::<crate::instance_client::Client>(),
                 ) {
                     client.coordinator.discard_show(serial);
@@ -338,13 +383,13 @@ pub(crate) fn wake(app: &AppHandle) {
     });
 }
 
-async fn advance(app: &AppHandle, delivery: &Arc<Mutex<Delivery>>) -> Result<bool, String> {
+async fn advance(app: &AppHandle, pending: &Arc<Pending>) -> Result<bool, String> {
     let Some(client) = app.try_state::<crate::instance_client::Client>() else {
         return Ok(false);
     };
     let (entry, serial) = {
-        let mut d = delivery.lock().expect("delivery");
-        if d.received.elapsed() > Duration::from_secs(5 * 60) {
+        let mut d = pending.delivery.lock().expect("delivery");
+        if d.received.elapsed() > EXPIRY {
             return Err("entry_expired".into());
         }
         if d.serial.is_none() {
@@ -424,21 +469,12 @@ async fn advance(app: &AppHandle, delivery: &Arc<Mutex<Delivery>>) -> Result<boo
         request_id: None,
         params: None,
     };
-    let key = delivery.lock().expect("delivery").key.clone();
+    let key = pending.key.clone();
     match crate::app_windows::open_system_entry(&view, request, opened.receipt).await {
         (crate::app_windows::Status::Opened, label) => {
             client.coordinator.finish_show(opened.receipt);
             if let Some(label) = label {
-                app.state::<Entries>()
-                    .state
-                    .lock()
-                    .expect("entries")
-                    .followed
-                    .follow(&key, &label);
-                // A window destroyed before it was followed sends no later detach.
-                if app.get_webview_window(&label).is_none() {
-                    detach(app, &label);
-                }
+                follow(app, &key, &label);
             }
             Ok(true)
         }
@@ -908,7 +944,7 @@ mod tests {
 mod launcher_lifetime {
     use super::*;
 
-    fn pending(key: &str) -> Arc<Mutex<Delivery>> {
+    fn pending(key: &str) -> Arc<Pending> {
         let entry = Entry {
             version: 1,
             instance: Instance::Local { instance_id: None },
@@ -918,22 +954,24 @@ mod launcher_lifetime {
             },
             title: "Synthetic".into(),
         };
-        Arc::new(Mutex::new(Delivery {
+        Arc::new(Pending {
             key: key.into(),
-            installed: Installed {
-                entry,
-                application: PathBuf::from("/synthetic/Show.app"),
-            },
-            received: Instant::now(),
-            serial: None,
-        }))
+            delivery: Mutex::new(Delivery {
+                installed: Installed {
+                    entry,
+                    application: PathBuf::from("/synthetic/Show.app"),
+                },
+                received: Instant::now(),
+                serial: None,
+            }),
+        })
     }
 
     #[test]
     fn two_windows_of_one_show_keep_the_launcher_until_the_last_closes() {
         let mut followed = Followed::default();
-        followed.follow("k", "showpage-a");
-        followed.follow("k", "showpage-b");
+        assert!(followed.follow("k", "showpage-a").is_empty());
+        assert!(followed.follow("k", "showpage-b").is_empty());
         assert!(followed.detach("showpage-a").is_empty());
         assert!(followed.has("k"));
         assert_eq!(followed.detach("showpage-b"), vec!["k".to_owned()]);
@@ -945,8 +983,8 @@ mod launcher_lifetime {
     #[test]
     fn an_instance_switch_that_closes_every_window_ends_every_launcher() {
         let mut followed = Followed::default();
-        followed.follow("one", "showpage-a");
-        followed.follow("two", "showpage-b");
+        assert!(followed.follow("one", "showpage-a").is_empty());
+        assert!(followed.follow("two", "showpage-b").is_empty());
         let mut emptied: Vec<_> = ["showpage-a", "showpage-b"]
             .into_iter()
             .flat_map(|label| followed.detach(label))
@@ -962,16 +1000,19 @@ mod launcher_lifetime {
             followed.candidates("k").is_empty(),
             "no window: ordinary delivery opens one"
         );
-        followed.follow("k", "showpage-a");
-        followed.follow("k", "showpage-b");
+        assert!(followed.follow("k", "showpage-a").is_empty());
+        assert!(followed.follow("k", "showpage-b").is_empty());
         assert_eq!(followed.candidates("k"), vec!["showpage-b", "showpage-a"]);
         // Bringing a window forward makes it the next activation's target.
-        followed.follow("k", "showpage-a");
+        assert!(followed.follow("k", "showpage-a").is_empty());
         assert_eq!(followed.candidates("k"), vec!["showpage-a", "showpage-b"]);
         // A window shows one Show: another entry claiming it takes it over.
-        followed.follow("other", "showpage-a");
+        assert!(followed.follow("other", "showpage-a").is_empty());
         assert_eq!(followed.candidates("k"), vec!["showpage-b"]);
-        assert_eq!(followed.detach("showpage-b"), vec!["k".to_owned()]);
+        // Taking an entry's last window leaves that entry's launcher unwanted,
+        // e.g. an old and a new receipt with different keys for one Show.
+        assert_eq!(followed.follow("other", "showpage-b"), vec!["k".to_owned()]);
+        assert!(!followed.has("k"));
     }
 
     #[test]
@@ -982,7 +1023,7 @@ mod launcher_lifetime {
         assert!(!state.unwanted("k"), "still opening: keep");
         assert!(state.unwanted("other"));
         state.pending = None;
-        state.followed.follow("k", "showpage-a");
+        assert!(state.followed.follow("k", "showpage-a").is_empty());
         assert!(!state.unwanted("k"), "window open: keep");
         // Quitting the launcher from the Dock detaches it only: Avibe's window
         // and its following stay, so the next Dock click focuses that window.
