@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 from typing import Any, Iterable, Mapping
 
-from sqlalchemy import literal, select, union_all
+from sqlalchemy import bindparam, literal, select, text, union_all
 
 from core.tool_activity import PROJECTION_KEY, capability, linked_step, object_value, project_response
 from storage.agent_transcript import RESPONSE_TYPES
@@ -107,9 +107,13 @@ def response_steps(conn, *, session_id: str, response_ids: Iterable[str]) -> lis
     ids = tuple(response_ids)
     if not ids:
         return []
-    rows = [dict(row) for row in conn.execute(select(messages).where(
-        messages.c.session_id == session_id, messages.c.id.in_(ids), messages.c.context_seq.is_not(None),
-    )).mappings()]
+    # Seek the retained IDs; the session/context index otherwise visits historical
+    # rows to filter by ID. Keep both eligibility checks in the database.
+    retained = text("""
+        SELECT * FROM messages INDEXED BY sqlite_autoindex_messages_1
+        WHERE id IN :ids AND session_id = :session AND context_seq IS NOT NULL
+    """).bindparams(bindparam("ids", expanding=True))
+    rows = [dict(row) for row in conn.execute(retained, {"ids": ids, "session": session_id}).mappings()]
     # These caches belong to this projection only: no connection/global cache can
     # safely retain a pending result, a Turn state, or a revoked media capability.
     for row in rows:

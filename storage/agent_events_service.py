@@ -17,7 +17,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.engine import Connection
 
 from storage.models import agent_events
@@ -130,20 +130,32 @@ def list_session_events(
 ) -> list[dict[str, Any]]:
     """Return this session's ``agent_events`` as payload dicts, oldest first.
 
-    Backed by the ``ix_agent_events_session_created_id`` index. ``event_types``
-    filters by ``event_type`` (e.g. ``("tool_call",)``). ``newest_first`` fetches
-    the most-recent ``limit`` rows (then returns them oldest-first), so a bounded
-    scan still yields the recent tail — the result order is always chronological.
+    ``event_types`` filters by ``event_type`` (e.g. ``("tool_call",)``).
+    ``newest_first`` fetches the most-recent ``limit`` rows (then returns them
+    oldest-first), so the result order is always chronological.
     """
-    stmt = select(agent_events).where(agent_events.c.session_id == session_id)
-    if event_types:
-        stmt = stmt.where(agent_events.c.event_type.in_(tuple(event_types)))
-    if newest_first:
-        stmt = stmt.order_by(agent_events.c.created_at.desc(), agent_events.c.id.desc())
+    if (newest_first and limit is not None and event_types is not None
+            and len(event_types) == 2 and event_types[0] != event_types[1]):
+        # Activity's two disjoint tails: SQLite pushes LIMIT into both ordered
+        # index cursors and merges them without sorting or reading unrelated types.
+        stmt = text("""
+            SELECT * FROM agent_events INDEXED BY ix_agent_events_session_type_created_id
+            WHERE session_id = :sid AND event_type = :first_type
+            UNION ALL
+            SELECT * FROM agent_events INDEXED BY ix_agent_events_session_type_created_id
+            WHERE session_id = :sid AND event_type = :second_type
+            ORDER BY created_at DESC, id DESC LIMIT :limit
+        """).bindparams(sid=session_id, first_type=event_types[0], second_type=event_types[1], limit=limit)
     else:
-        stmt = stmt.order_by(agent_events.c.created_at, agent_events.c.id)
-    if limit is not None:
-        stmt = stmt.limit(limit)
+        stmt = select(agent_events).where(agent_events.c.session_id == session_id)
+        if event_types:
+            stmt = stmt.where(agent_events.c.event_type.in_(tuple(event_types)))
+        if newest_first:
+            stmt = stmt.order_by(agent_events.c.created_at.desc(), agent_events.c.id.desc())
+        else:
+            stmt = stmt.order_by(agent_events.c.created_at, agent_events.c.id)
+        if limit is not None:
+            stmt = stmt.limit(limit)
     # sqlite3's legacy transaction mode does not BEGIN for SELECT. A savepoint
     # pins event rows and their catalogs to one snapshot even when the caller
     # only used engine.connect(); releasing it never commits caller-owned work.

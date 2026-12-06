@@ -7,11 +7,11 @@ import pytest
 from sqlalchemy import event, select
 
 from core.agent_core.messages import ToolCallBlock, ToolResultMessage, text
-from storage import agent_activity_service, tool_activity_service
+from storage import agent_activity_service, agent_events_service, tool_activity_service
 from storage.models import agent_events, media_objects, messages
 from tests.agent_core.fakes import assistant
 from tests.test_tool_activity_projection import _mark, _store
-from tests.test_vibey_agent import SESSION, engine, session  # noqa: F401 -- isolated store fixtures
+from tests.test_vibey_agent import SESSION, _insert_session, engine, session  # noqa: F401 -- isolated store fixtures
 
 
 async def test_many_responses_batch_seeks_without_changing_per_response_limits(engine, session, monkeypatch):
@@ -33,6 +33,17 @@ async def test_many_responses_batch_seeks_without_changing_per_response_limits(e
             {**source, "id": row_id, "context_seq": response.context_seq + 3 * i}
             for i, row_id in enumerate(ids)
         ])
+        _insert_session(conn, "other", source["scope_id"])
+        conn.execute(messages.insert(), [
+            {**source, "id": "foreign-response", "session_id": "other"},
+            {**source, "id": "not-in-context", "context_seq": None},
+        ])
+        requested = [*ids, "foreign-response", "not-in-context"]
+        old_read = select(messages.c.id).where(
+            messages.c.id.in_(requested), messages.c.session_id == SESSION, messages.c.context_seq.is_not(None),
+        )
+        eligible = set(conn.scalars(old_read))
+        assert eligible == set(ids)
         conn.execute(agent_events.insert(), [
             {**result, "id": f"result-{i:04d}-{offset}", "context_seq": response.context_seq + 3 * i + offset}
             for i in range(size) for offset in (1, 2)
@@ -52,9 +63,9 @@ async def test_many_responses_batch_seeks_without_changing_per_response_limits(e
     event.listen(engine, "before_cursor_execute", capture)
     try:
         with engine.connect() as conn:
-            steps = tool_activity_service.response_steps(conn, session_id=SESSION, response_ids=ids)
+            steps = tool_activity_service.response_steps(conn, session_id=SESSION, response_ids=requested)
             assert len(steps) == size
-            assert {step["response_id"] for step in steps} == set(ids)
+            assert {step["response_id"] for step in steps} == eligible
             assert all(step["status"] == "completed" for step in steps)
             # Messages + Turns + two bounded statements per batch, not 2*N.
             assert len(statements) == 8
@@ -69,6 +80,10 @@ async def test_many_responses_batch_seeks_without_changing_per_response_limits(e
                        or "SCAN next_response" in plan or "TEMP B-TREE" in plan for plan in plans), plans
         assert any("SEARCH next_response" in plan and "context_seq" in plan for plan in plans), plans
         assert any("SEARCH agent_events" in plan and "context_seq" in plan for plan in plans), plans
+        sql, parameters = statements[0]  # retained messages, not the later boundary seeks
+        assert {row.id for row in conn.exec_driver_sql(sql, parameters)} == eligible
+        read_plan = [row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, parameters)]
+        assert any("sqlite_autoindex_messages_1 (id=?)" in step for step in read_plan), read_plan
         retained = [dict(row) for row in conn.execute(select(messages).where(messages.c.id.in_(ids))).mappings()]
         result_map = tool_activity_service._response_results(conn, retained)
         assert all([value["id"] for value in result_map[row_id]] == [f"result-{i:04d}-1"]
@@ -81,6 +96,40 @@ async def test_many_responses_batch_seeks_without_changing_per_response_limits(e
         detail = [agent_activity_service.get_turn_group(conn, session_id=SESSION, group_id=group["id"])
                   for group in summary["groups"]]
         assert sum(len(group["rows"]) for group in detail) == size
+
+
+def test_sparse_typed_tail_merges_two_ordered_seeks(engine, session):
+    types = ("tool_call", "silent_terminal")
+    with engine.begin() as conn:
+        # Tied timestamps across types straddle the cutoff. Most of the session
+        # is unrelated, including rows newer than all the qualifying events.
+        conn.execute(agent_events.insert(), [
+            {"id": f"event-{i:03d}", "event_type": types[i % 2] if i < 8 else "other",
+             "session_id": SESSION, "platform": "avibe", "created_at": f"t{i // 4:03d}",
+             "updated_at": "now", "content_json": "{}", "metadata_json": "{}"}
+            for i in range(256)
+        ])
+        for limit in (3, 2000):
+            old_tail = select(agent_events.c.id).where(
+                agent_events.c.session_id == SESSION, agent_events.c.event_type.in_(types),
+            ).order_by(agent_events.c.created_at.desc(), agent_events.c.id.desc()).limit(limit)
+            expected = list(reversed(conn.scalars(old_tail).all()))
+            statements = []
+            def capture(_conn, _cursor, sql, parameters, _context, _many):
+                if sql.lstrip().upper().startswith("SELECT"):
+                    statements.append((sql, parameters))
+            event.listen(conn, "before_cursor_execute", capture)
+            try:
+                rows = agent_events_service.list_session_events(
+                    conn, session_id=SESSION, event_types=types, limit=limit, newest_first=True,
+                )
+            finally:
+                event.remove(conn, "before_cursor_execute", capture)
+            assert [row["id"] for row in rows] == expected
+            [(sql, parameters)] = statements
+            plan = [row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, parameters)]
+            assert sum("ix_agent_events_session_type_created_id (session_id=? AND event_type=?)" in s for s in plan) == 2, plan
+            assert not any("TEMP B-TREE" in step or "SCAN agent_events" in step for step in plan), plan
 
 
 async def test_batch_boundary_outside_retained_ids_and_same_connection_refresh(engine, session):
