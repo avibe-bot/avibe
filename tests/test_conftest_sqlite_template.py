@@ -65,6 +65,46 @@ def test_second_indirect_store_test_is_isolated_from_first(tmp_path):
         store.close()
 
 
+def test_lazy_seed_preserves_database_created_during_copy(monkeypatch):
+    from contextlib import closing
+    import shutil
+    import sqlite3
+    from config import paths
+    from storage import importer
+
+    target = paths.get_state_dir() / "vibe.sqlite"
+    copy = shutil.copy2
+    winner = None
+    inode = None
+
+    def copy_while_another_opener_wins(source, staging):
+        nonlocal winner, inode
+        result = copy(source, staging)
+        if Path(staging).parent != target.parent or Path(source).name != target.name:
+            return result
+        # Force the interleaving without sleeps. A real connection owns the
+        # destination (and its WAL) before the finished clone is published.
+        copy(source, target)
+        winner = sqlite3.connect(target)
+        assert winner.execute("pragma journal_mode=WAL").fetchone() == ("wal",)
+        winner.execute("create table competing_writer(value)")
+        winner.execute("insert into competing_writer values ('winner')")
+        winner.commit()
+        inode = target.stat().st_ino
+        return result
+
+    monkeypatch.setattr(shutil, "copy2", copy_while_another_opener_wins)
+    try:
+        importer.ensure_sqlite_state(db_path=target)
+        assert target.stat().st_ino == inode
+        with closing(sqlite3.connect(target)) as reader:
+            assert reader.execute("select value from competing_writer").fetchone() == ("winner",)
+            assert reader.execute("pragma integrity_check").fetchall() == [("ok",)]
+    finally:
+        if winner is not None:
+            winner.close()
+
+
 def test_legacy_json_in_default_state_dir_bypasses_template_and_imports():
     from config import paths
     from config.v2_settings import SettingsStore
@@ -221,4 +261,4 @@ def test_indirect_sqlite_template_contracts(pytester: pytest.Pytester, monkeypat
         "-p",
         "no:randomly",
     )
-    result.assert_outcomes(passed=7)
+    result.assert_outcomes(passed=8)
