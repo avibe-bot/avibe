@@ -269,15 +269,27 @@ const emptyRuntimeState = (): SessionRuntimeState => ({
   connection: 'unknown',
 });
 
+const backgroundActivitySignature = (
+  state: Pick<SessionRuntimeState, 'background_activities' | 'pending_activity_output_count'>,
+): string => {
+  const items = (state.background_activities ?? [])
+    .map((item) => JSON.stringify([item.id, item.status, item.updated_at]))
+    .sort()
+    .join(',');
+  return `${state.pending_activity_output_count ?? 0}|${items}`;
+};
+
 // Client-side marker for the last successful (or in-flight) idle activity
 // summary read. ``GET /api/sessions/<id>/turn-state`` carries no server-side
 // activity version/sequence marker today, so steady idle ticks compare the
-// session id, turn epoch, live generation, and recovery invalidation sequence.
+// session id, turn epoch, live generation, recovery invalidation sequence,
+// and background-activity signature.
 type IdleActivitySummaryMarker = {
   sessionId: string;
   turnEpoch: number;
   liveGen: number;
   recoverySeq: number;
+  backgroundSig: string;
 };
 
 const sameIdleActivitySummaryMarker = (
@@ -289,6 +301,7 @@ const sameIdleActivitySummaryMarker = (
   && a.turnEpoch === b.turnEpoch
   && a.liveGen === b.liveGen
   && a.recoverySeq === b.recoverySeq
+  && a.backgroundSig === b.backgroundSig
 );
 
 // Bounded retained transcript window: cap how many message rows stay mounted so a
@@ -900,6 +913,7 @@ export const ChatPage: React.FC = () => {
   const activityRefreshPendingRef = useRef(false);
   // Cross-cycle dedup state for repeated idle turn-state reconciliation ticks.
   const activityRecoverySeqRef = useRef(0);
+  const backgroundActivitySigRef = useRef(backgroundActivitySignature(emptyRuntimeState()));
   const lastIdleActivitySummaryRef = useRef<IdleActivitySummaryMarker | null>(null);
   const inFlightIdleActivitySummaryRef = useRef<IdleActivitySummaryMarker | null>(null);
   // The controller-owned state used to interpret an open durable group. This is
@@ -986,6 +1000,7 @@ export const ChatPage: React.FC = () => {
       if (!sid || !showAgentActivityRef.current) return true;
       const epochAtRequest = turnEpochRef.current;
       const recoverySeqAtRequest = activityRecoverySeqRef.current;
+      const backgroundSigAtRequest = backgroundActivitySigRef.current;
       const idleMarkerAtRequest: IdleActivitySummaryMarker | null =
         activityForegroundRef.current === 'idle'
           ? {
@@ -993,6 +1008,7 @@ export const ChatPage: React.FC = () => {
               turnEpoch: epochAtRequest,
               liveGen: issuedGen,
               recoverySeq: recoverySeqAtRequest,
+              backgroundSig: backgroundSigAtRequest,
             }
           : null;
       inFlightIdleActivitySummaryRef.current = idleMarkerAtRequest;
@@ -1057,6 +1073,7 @@ export const ChatPage: React.FC = () => {
           idleMarkerAtRequest !== null
           && turnEpochRef.current === epochAtRequest
           && activityRecoverySeqRef.current === recoverySeqAtRequest
+          && backgroundActivitySigRef.current === backgroundSigAtRequest
           && liveStateRef.current.gen === issuedGen
           && liveStateRef.current.rows.length === 0
         ) {
@@ -2143,6 +2160,7 @@ export const ChatPage: React.FC = () => {
         // overlapping sync whose idle response lands AFTER this one can't clear
         // the Stop we just confirmed live — its captured epoch is now stale (P2).
         markWorking();
+        backgroundActivitySigRef.current = backgroundActivitySignature(res);
         setRuntimeState(res);
         scheduleActivityRefresh();
         return;
@@ -2155,6 +2173,7 @@ export const ChatPage: React.FC = () => {
       //      false negative.
       const sinceSet = Date.now() - workingSetAtRef.current;
       // Idle cannot carry live recovery, even inside the optimistic send grace.
+      backgroundActivitySigRef.current = backgroundActivitySignature(res);
       setRuntimeState({ ...res, model_recovery: [] });
       if (sinceSet > WORKING_SETTLE_GRACE_MS) {
         const previousForeground = activityForegroundRef.current;
@@ -2175,6 +2194,7 @@ export const ChatPage: React.FC = () => {
             turnEpoch: turnEpochRef.current,
             liveGen: liveStateRef.current.gen,
             recoverySeq: activityRecoverySeqRef.current,
+            backgroundSig: backgroundActivitySigRef.current,
           };
           const unchangedIdle =
             eventStreamConnectedRef.current
@@ -2325,6 +2345,7 @@ export const ChatPage: React.FC = () => {
           workingRef.current = false;
           setWorking(false);
         }
+        backgroundActivitySigRef.current = backgroundActivitySignature(bootstrap.turn_state);
         setRuntimeState({
           ...bootstrap.turn_state,
           model_recovery: bootstrap.turn_state.foreground === 'running'
@@ -2443,7 +2464,9 @@ export const ChatPage: React.FC = () => {
     turnKnownRef.current = false;
     workingRef.current = false;
     setWorking(false);
-    setRuntimeState(emptyRuntimeState());
+    const resetRuntime = emptyRuntimeState();
+    backgroundActivitySigRef.current = backgroundActivitySignature(resetRuntime);
+    setRuntimeState(resetRuntime);
     setQueue([]);
     setSendingQueueNow(false);
     setInitialDraft(sessionId ? api.getCachedSessionDraft(sessionId) : null);
@@ -2689,15 +2712,6 @@ export const ChatPage: React.FC = () => {
     setRuntimeState((current) => ({ ...current, pending_input_count: queue.length }));
   }, [queue.length]);
 
-  // Reconcile (don't kill) while foreground or background work is present: there is no turn-duration
-  // timeout, so a long agent can run for hours and must keep Stop + the indicator
-  // the whole time. Instead of a force-clear timer, poll the controller's
-  // authoritative ``GET /turn-state`` on an interval while ``working`` is true AND
-  // the page is visible. ``syncTurnState``'s grace-guarded logic clears ``working``
-  // only when the backend reports ``in_flight:false`` — so a dropped ``turn.end``
-  // is recovered, while a still-running turn keeps Stop. Cleared when ``working``
-  // flips false / on unmount; skipped while hidden (visibilitychange already
-  // reconciles on resume).
   // Returning to visible after being hidden invalidates the idle-reconcile
   // dedup marker so the next reconciliation read re-verifies durable activity
   // without issuing an unsolicited fetch on a healthy idle tab with no timer.
@@ -2717,6 +2731,15 @@ export const ChatPage: React.FC = () => {
     return () => document.removeEventListener('visibilitychange', onVisibilityChange);
   }, []);
 
+  // Reconcile (don't kill) while foreground or background work is present: there is no turn-duration
+  // timeout, so a long agent can run for hours and must keep Stop + the indicator
+  // the whole time. Instead of a force-clear timer, poll the controller's
+  // authoritative ``GET /turn-state`` on an interval while ``working`` is true AND
+  // the page is visible. ``syncTurnState``'s grace-guarded logic clears ``working``
+  // only when the backend reports ``in_flight:false`` — so a dropped ``turn.end``
+  // is recovered, while a still-running turn keeps Stop. Cleared when ``working``
+  // flips false / on unmount; skipped while hidden (visibilitychange already
+  // reconciles on resume).
   useEffect(() => {
     const hasBackgroundState =
       runtimeState.background_activities.length > 0 ||
