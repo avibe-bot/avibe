@@ -1587,7 +1587,58 @@ describe('AgentRoutePicker direct assistant_trial catalog', () => {
     );
     expect(activeView.container.textContent).toContain('Kimi 编程助手');
     expect(activeView.container.textContent).not.toContain(rawId);
+    // Do not repeat identical name twice side by side (backend badge omitted when equal to triggerLabel).
+    expect(activeView.container.textContent?.match(/Kimi 编程助手/g)?.length).toBe(1);
     activeView.unmount();
+
+    // Archived configured catalog row must not steal the session's preserved binding snapshot.
+    const archivedConfigured = agent({
+      ...configured,
+      display_name: '删除前最后名称',
+      backend_display_name: '删除前最后名称',
+      archived: true,
+      archived_at: '2026-12-05T00:00:00Z',
+    });
+    const archivedSnapshotView = render(
+      <MemoryRouter>
+        <AgentRoutePicker
+          presentation="default"
+          value={{ ...baseValue, agent_display_name: '旧版代码助手' }}
+          agents={[archivedConfigured]}
+          onChange={vi.fn()}
+        />
+      </MemoryRouter>,
+    );
+    expect(archivedSnapshotView.container.textContent).toContain('旧版代码助手');
+    expect(archivedSnapshotView.container.textContent).not.toContain('删除前最后名称');
+    expect(archivedSnapshotView.container.textContent).not.toContain(rawId);
+    archivedSnapshotView.unmount();
+
+    // Built-in claude Agent keeps its uppercase backend brand badge ("Claude Code"), not lowercase "claude".
+    const builtinClaude = agent({
+      id: 'agt_claude',
+      name: 'claude',
+      display_name: 'claude',
+      backend: 'claude',
+      backend_display_name: null,
+      source: 'builtin',
+      model: null,
+      reasoning_effort: null,
+    });
+    const claudeView = render(
+      <MemoryRouter>
+        <AgentRoutePicker
+          presentation="default"
+          value={{ agent_name: 'claude', agent_id: 'agt_claude', agent_backend: 'claude', model: null, reasoning_effort: null }}
+          agents={[builtinClaude]}
+          onChange={vi.fn()}
+        />
+      </MemoryRouter>,
+    );
+    const claudeBadge = claudeView.getByText('Claude Code');
+    expect(claudeBadge).toBeTruthy();
+    expect(claudeBadge.parentElement?.className).toContain('uppercase');
+    claudeView.unmount();
 
     const snapshotView = render(
       <MemoryRouter>

@@ -1108,14 +1108,51 @@ describe('configured-assistant display labels, snapshots, and removed fallback',
     source: 'configured',
   };
 
-  it('shows configured display_name for active/disabled, preserves historical snapshot after removal, and falls back only without snapshot', () => {
+  it('shows configured display_name for active/disabled, preserves historical snapshot after removal, and falls back only without snapshot', async () => {
     const removedFallback = '已移除的助手';
     const disabledConfigured: VibeAgentBrief = { ...configuredAgent, enabled: false };
     expect(agentDisplayLabel(configuredAgent, removedFallback)).toBe('Kimi 编程助手');
     expect(agentDisplayLabel(disabledConfigured, removedFallback)).toBe('Kimi 编程助手');
     expect(backendDisplayLabel(RAW_ID, 'Kimi 编程助手', removedFallback)).toBe('Kimi 编程助手');
     expect(backendDisplayLabel(RAW_ID, null, removedFallback)).toBe(removedFallback);
-    expect(getBackendUiMeta(RAW_ID).label).toBe('Assistant');
+    expect(getBackendUiMeta(RAW_ID).label).toBe('Removed assistant');
+
+    // Localized generic fallback follows active i18next language (no hard-coded English "Assistant").
+    const prevLang = i18n.language;
+    try {
+      await i18n.changeLanguage('zh');
+      expect(getBackendUiMeta(RAW_ID).label).toBe('已移除的助手');
+      expect(agentDisplayLabel({ name: RAW_ID, backend: RAW_ID, display_name: null })).toBe('已移除的助手');
+      expect(backendDisplayLabel(RAW_ID, null)).toBe('已移除的助手');
+    } finally {
+      await i18n.changeLanguage(prevLang);
+    }
+
+    // Built-in claude Agent keeps backend brand label ("Claude Code"), and ACP custom Agent keeps backend_display_name.
+    const builtinClaude: VibeAgentBrief = {
+      ...archivedPm,
+      id: 'agt_claude',
+      name: 'claude',
+      display_name: 'claude',
+      backend: 'claude',
+      backend_display_name: null,
+      enabled: true,
+      archived: false,
+      archived_at: null,
+      source: 'builtin',
+    };
+    expect(backendDisplayLabel(builtinClaude.backend, builtinClaude.backend_display_name, removedFallback)).toBe('Claude Code');
+    expect(harnessBackendLabel('claude', builtinClaude, removedFallback)).toBe('Claude Code');
+    expect(agentDisplayLabel({ name: 'acp_kimi', backend: 'acp_kimi', display_name: 'acp_kimi', backend_display_name: 'Kimi' })).toBe('Kimi');
+
+    // Archived configured catalog row must not steal session.agent_display_name binding snapshot.
+    const archivedConfiguredRow: VibeAgentBrief = {
+      ...configuredAgent,
+      display_name: '删除前最后名称',
+      backend_display_name: '删除前最后名称',
+      archived: true,
+      archived_at: '2026-12-05T10:00:00Z',
+    };
 
     // Removed assistant with preserved session + message snapshots keeps snapshot names.
     const snapshotSession = session({
@@ -1130,6 +1167,7 @@ describe('configured-assistant display labels, snapshots, and removed fallback',
       metadata: { author_agent_id: RAW_ID, author_backend: RAW_ID },
     } as WorkbenchMessage;
     expect(sessionAgentDisplayName(snapshotSession, [], removedFallback)).toBe('旧版代码助手');
+    expect(sessionAgentDisplayName(snapshotSession, [archivedConfiguredRow], removedFallback)).toBe('旧版代码助手');
     expect(messageAuthorAgent(snapshotReply, [], removedFallback)).toEqual({
       displayName: '旧版代码助手',
       backend: RAW_ID,
@@ -1319,6 +1357,7 @@ describe('configured-assistant display labels, snapshots, and removed fallback',
       <AgentGraphNodeCard
         node={{
           ...baseNode,
+          title: null,
           agent_name: RAW_ID,
           agent_display_name: null,
           backend_display_name: null,
@@ -1327,6 +1366,20 @@ describe('configured-assistant display labels, snapshots, and removed fallback',
       />,
     );
     expect(removedCard).toContain('Removed assistant');
+    expect(removedCard).toContain('Removed assistant · aph001');
     expect(removedCard).not.toContain(RAW_ID);
+
+    // Same-name configured assistant does not repeat its label twice as name + backend badge.
+    const sameNameCard = render(
+      <AgentGraphNodeCard
+        node={{
+          ...baseNode,
+          agent_name: RAW_ID,
+          agent_display_name: 'Kimi 编程助手',
+          backend_display_name: 'Kimi 编程助手',
+        }}
+      />,
+    );
+    expect(sameNameCard.match(/Kimi 编程助手/g)?.length).toBe(2); // title attr + visible text once (no duplicate badge)
   });
 });

@@ -91,10 +91,10 @@ const backendRank = (backend: string) => {
 const isSystemAgent = (agent: { source: string }) => agent.source === 'builtin' || agent.source === 'system';
 
 /** The Agents list order: by backend, the built-in Agent of each backend first, then by display name. */
-function agentsListOrder(agents: VibeAgentBrief[]): VibeAgentBrief[] {
+function agentsListOrder(agents: VibeAgentBrief[], removedFallback?: string): VibeAgentBrief[] {
   return [...agents].sort((a, b) => {
-    const aLabel = agentDisplayLabel(a);
-    const bLabel = agentDisplayLabel(b);
+    const aLabel = agentDisplayLabel(a, removedFallback);
+    const bLabel = agentDisplayLabel(b, removedFallback);
     return (
       backendRank(a.backend) - backendRank(b.backend) ||
       Number(isSystemAgent(b)) - Number(isSystemAgent(a)) ||
@@ -140,7 +140,7 @@ export const AgentsPageView: React.FC<AgentsPageViewProps> = ({
   const { t } = useTranslation();
   const searching = search.trim() !== '' || backendFilter !== 'all';
   const showBots = bots !== null && (bots.length > 0 || !searching);
-  const listed = agentsListOrder(agents);
+  const listed = agentsListOrder(agents, t('common.removedAssistant'));
   const showAgents = listed.length > 0 || !searching;
   const definitions = activeTab === 'definitions';
   return (
@@ -426,7 +426,9 @@ function AgentListRow({
       <AgentGlyph backend={agent.backend} muted={!agent.enabled} />
       <span className={clsx('flex min-w-0 flex-1 flex-col gap-0.5', !agent.enabled && 'opacity-60')}>
         <span className="flex items-center gap-1.5">
-          <span className="truncate text-sm font-semibold text-foreground">{agentDisplayLabel(agent)}</span>
+          <span className="truncate text-sm font-semibold text-foreground">
+            {agentDisplayLabel(agent, t('common.removedAssistant'))}
+          </span>
           {isDefault && (
             <Badge variant="success" className="shrink-0 px-1.5 py-0">
               {t('common.default')}

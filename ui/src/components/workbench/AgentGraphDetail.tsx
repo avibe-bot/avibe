@@ -96,9 +96,10 @@ export const AgentGraphDetail: React.FC<AgentGraphDetailProps> = ({
     ? formatElapsed(node.elapsed_seconds, t)
     : formatRelativeTime(node.last_active_at ?? node.created_at, t);
 
+  const removedFallback = t('common.removedAssistant');
   const callerTitle = (sessionId: string): string => {
     const caller = nodesById.get(sessionId);
-    return caller ? nodeDisplayTitle(caller) : sessionId;
+    return caller ? nodeDisplayTitle(caller, removedFallback) : sessionId;
   };
 
   // 触发 (trigger source): a Task/Watch definition, else an agent-initiated run,
@@ -197,23 +198,20 @@ export const AgentGraphDetail: React.FC<AgentGraphDetailProps> = ({
       </div>
 
       {/* Title + agent line */}
-      <div className="flex flex-col gap-1">
-        <div className="text-[16px] font-bold text-foreground">{nodeDisplayTitle(node)}</div>
-        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted">
+      <div className="flex min-w-0 flex-col gap-1">
+        <div className="text-[16px] font-bold text-foreground">{nodeDisplayTitle(node, removedFallback)}</div>
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[11px] text-muted">
           {(() => {
             const label =
-              (node.agent_display_name && !isConfiguredAssistantId(node.agent_display_name)
+              node.agent_display_name && !isConfiguredAssistantId(node.agent_display_name)
                 ? node.agent_display_name
                 : node.agent_display_state === 'removed'
-                  ? t('common.removedAssistant')
+                  ? removedFallback
                   : node.agent_name && !isConfiguredAssistantId(node.agent_name)
                     ? node.agent_name
                     : isConfiguredAssistantId(node.agent_name) || isConfiguredAssistantId(node.agent_backend)
-                      ? t('common.removedAssistant')
-                      : null);
-            return label ? <span className="font-medium text-foreground">{label}</span> : null;
-          })()}
-          {(node.backend_display_name || node.agent_backend) && (() => {
+                      ? removedFallback
+                      : null;
             const customBackend = node.backend_display_name?.trim() || null;
             const hasCustomBackend = Boolean(customBackend && !isConfiguredAssistantId(customBackend));
             const backendText = hasCustomBackend
@@ -222,19 +220,30 @@ export const AgentGraphDetail: React.FC<AgentGraphDetailProps> = ({
                 ? backendDisplayLabel(
                     node.agent_backend,
                     node.agent_name === node.agent_backend ? node.agent_display_name : null,
-                    t('common.removedAssistant'),
+                    removedFallback,
                   )
-                : node.agent_backend;
-            return backendText ? (
-              <span
-                className={clsx(
-                  'rounded border border-edge bg-foreground/[0.04] px-1 font-mono text-[9px] font-bold shadow-elevation-0',
-                  !hasCustomBackend && !isConfiguredAssistantId(node.agent_backend) && 'uppercase',
+                : node.agent_backend || null;
+            const showBackendBadge = Boolean(backendText && backendText !== label);
+            return (
+              <>
+                {label && (
+                  <span className="min-w-0 max-w-full truncate font-medium text-foreground" title={label}>
+                    {label}
+                  </span>
                 )}
-              >
-                {backendText}
-              </span>
-            ) : null;
+                {showBackendBadge && backendText && (
+                  <span
+                    title={backendText}
+                    className={clsx(
+                      'max-w-[180px] truncate rounded border border-edge bg-foreground/[0.04] px-1 font-mono text-[9px] font-bold shadow-elevation-0',
+                      !hasCustomBackend && !isConfiguredAssistantId(node.agent_backend) && 'uppercase',
+                    )}
+                  >
+                    {backendText}
+                  </span>
+                )}
+              </>
+            );
           })()}
           {node.model && <span className="font-mono">{node.model}</span>}
           {node.reasoning_effort && <span className="font-mono">· {node.reasoning_effort}</span>}

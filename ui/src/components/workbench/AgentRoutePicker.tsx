@@ -286,8 +286,17 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
   const lockedModel = agentLocked ? effectiveModel : null;
   const lockedModelLabel = useRememberedModelLabel(backend, lockedModel) ?? lockedModel;
   const snapshotAgentLabel = displayValue.agent_display_name?.trim() || null;
+  const displayedAgentIsArchivedConfigured = Boolean(
+    displayedAgent?.archived && (
+      isConfiguredAssistantId(displayedAgent.name)
+      || isConfiguredAssistantId(displayedAgent.backend)
+      || isConfiguredAssistantId(displayedAgent.id)
+    ),
+  );
   const currentAgentLabel = displayedAgent
-    ? agentDisplayLabel(displayedAgent, t('common.removedAssistant'))
+    ? displayedAgentIsArchivedConfigured && snapshotAgentLabel && !isConfiguredAssistantId(snapshotAgentLabel)
+      ? snapshotAgentLabel
+      : agentDisplayLabel(displayedAgent, t('common.removedAssistant'))
     : snapshotAgentLabel && !isConfiguredAssistantId(snapshotAgentLabel)
       ? snapshotAgentLabel
       : currentAgent && !isConfiguredAssistantId(currentAgent)
@@ -1035,18 +1044,21 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
           {backend && !compact && (() => {
             const customBackendLabel =
               displayedAgent?.backend_display_name
-              ?? (displayedAgent && displayedAgent.name === backend ? displayedAgent.display_name : null)
-              ?? (displayValue.agent_name === backend ? displayValue.agent_display_name : null);
+              ?? (isConfiguredAssistantId(backend) && displayedAgent && displayedAgent.name === backend ? displayedAgent.display_name : null)
+              ?? (isConfiguredAssistantId(backend) && displayValue.agent_name === backend ? displayValue.agent_display_name : null);
             const hasCustomLabel = Boolean(customBackendLabel?.trim() && !isConfiguredAssistantId(customBackendLabel));
+            const backendLabel = backendDisplayLabel(backend, customBackendLabel, t('common.removedAssistant'));
+            if (backendLabel === triggerLabel) return null;
             return (
               <span
+                title={backendLabel}
                 className={clsx(
-                  'inline-flex shrink-0 items-center gap-1 rounded border border-cyan/30 bg-cyan/[0.08] px-1.5 py-0.5 font-mono text-[9px] font-bold text-cyan-ink',
+                  'inline-flex max-w-[120px] shrink-0 items-center gap-1 rounded border border-cyan/30 bg-cyan/[0.08] px-1.5 py-0.5 font-mono text-[9px] font-bold text-cyan-ink',
                   !hasCustomLabel && !isConfiguredAssistantId(backend) && 'uppercase',
                 )}
               >
-                <BackendAvatar backend={backend} className="size-3" />
-                {backendDisplayLabel(backend, customBackendLabel, t('common.removedAssistant'))}
+                <BackendAvatar backend={backend} className="size-3 shrink-0" />
+                <span className="truncate">{backendLabel}</span>
               </span>
             );
           })()}
@@ -1172,16 +1184,17 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
             <div className="px-2 py-3 text-center text-[11px] text-muted">{t('chat.noAgents')}</div>
           )}
           {Object.entries(grouped).map(([be, list]) => {
-            const customHeading = list.find((a) => a.backend_display_name)?.backend_display_name || null;
+            const customHeading = list.find((a) => a.backend_display_name && !isConfiguredAssistantId(a.backend_display_name))?.backend_display_name || null;
+            const headingLabel = customHeading ?? (isConfiguredAssistantId(be) ? t('common.removedAssistant') : be);
             return (
               <div key={be} className="flex flex-col gap-0.5 pb-1">
-                {customHeading ? (
-                  <div className="px-2 pt-1.5 text-[10px] font-semibold tracking-[0.01em] text-muted">
-                    {customHeading}
+                {customHeading || isConfiguredAssistantId(be) ? (
+                  <div className="truncate px-2 pt-1.5 text-[10px] font-semibold tracking-[0.01em] text-muted" title={headingLabel}>
+                    {headingLabel}
                   </div>
                 ) : (
                   <div className="px-2 pt-1.5 font-mono text-[9px] font-bold uppercase tracking-[0.12em] text-muted">
-                    {be}
+                    {headingLabel}
                   </div>
                 )}
                 {list.map((agent) => {
@@ -1196,7 +1209,9 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
                       }}
                     >
                       <BackendAvatar backend={agent.backend} className="size-3.5 shrink-0" />
-                      <span className="flex-1 truncate font-semibold">{agentDisplayLabel(agent)}</span>
+                      <span className="flex-1 truncate font-semibold">
+                        {agentDisplayLabel(agent, t('common.removedAssistant'))}
+                      </span>
                       {agent.model && <span className="truncate font-mono text-[9px] text-muted">{agent.model}</span>}
                       {active && <Check className="size-3.5 shrink-0" />}
                     </RouteItem>
@@ -1485,16 +1500,17 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
                 <div className="px-2 py-3 text-center text-[11px] text-muted">{t('chat.noAgents')}</div>
               )}
               {Object.entries(grouped).map(([be, list]) => {
-                const customHeading = list.find((a) => a.backend_display_name)?.backend_display_name || null;
+                const customHeading = list.find((a) => a.backend_display_name && !isConfiguredAssistantId(a.backend_display_name))?.backend_display_name || null;
+                const headingLabel = customHeading ?? (isConfiguredAssistantId(be) ? t('common.removedAssistant') : be);
                 return (
                   <div key={be} className="flex flex-col gap-0.5 pb-1">
-                    {customHeading ? (
-                      <div className="px-2 pt-1.5 text-[10px] font-semibold tracking-[0.01em] text-muted">
-                        {customHeading}
+                    {customHeading || isConfiguredAssistantId(be) ? (
+                      <div className="truncate px-2 pt-1.5 text-[10px] font-semibold tracking-[0.01em] text-muted" title={headingLabel}>
+                        {headingLabel}
                       </div>
                     ) : (
                       <div className="px-2 pt-1.5 font-mono text-[9px] font-bold uppercase tracking-[0.12em] text-muted">
-                        {be}
+                        {headingLabel}
                       </div>
                     )}
                     {list.map((agent) => (
@@ -1503,7 +1519,9 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
                         active={!routeIsDefault && agent.name === currentAgent}
                         onClick={() => pickAgent(agent)}
                       >
-                        <span className="flex-1 truncate font-semibold">{agentDisplayLabel(agent)}</span>
+                        <span className="flex-1 truncate font-semibold">
+                          {agentDisplayLabel(agent, t('common.removedAssistant'))}
+                        </span>
                         {agent.model && <span className="truncate font-mono text-[9px] text-muted">{agent.model}</span>}
                       </RouteItem>
                     ))}

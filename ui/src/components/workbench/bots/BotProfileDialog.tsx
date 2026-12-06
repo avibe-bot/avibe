@@ -8,6 +8,7 @@ import { ApiError, useApi, type VibeAgentBrief } from '../../../context/ApiConte
 import { useBots, type BotProfileRequest } from '../../../context/BotsContext';
 import { useToast } from '../../../context/ToastContext';
 import { errorMessage } from '@/lib/errorMessage';
+import { agentDisplayLabel } from '@/lib/agentBackends';
 import { BOT_HANDLE_RE, botRole, botSessionPath, eligibleForBot, type Bot, type BotEmojiAvatarInput, type BotLimit } from '@/lib/bots';
 import { Button } from '../../ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '../../ui/dialog';
@@ -478,7 +479,9 @@ const BotProfileForm: React.FC<{ request: BotProfileRequest; onClose: () => void
                     </span>
                     <BotIcon className="size-4 shrink-0 text-muted" />
                     <span className="min-w-0 flex-1 leading-tight">
-                      <span className="block truncate font-mono text-[12px] font-semibold text-foreground">{agent.name}</span>
+                      <span className="block truncate font-mono text-[12px] font-semibold text-foreground">
+                        {agentDisplayLabel(agent, t('common.removedAssistant'))}
+                      </span>
                       {note && <span className={clsx('block text-[11px] text-muted', !unavailable && 'truncate')}>{note}</span>}
                     </span>
                   </button>

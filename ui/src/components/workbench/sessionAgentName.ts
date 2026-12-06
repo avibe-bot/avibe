@@ -6,6 +6,14 @@
 import type { VibeAgentBrief, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { agentDisplayLabel, isConfiguredAssistantId } from '../../lib/agentBackends';
 
+const isConfiguredAgentRow = (
+  agent: Pick<VibeAgentBrief, 'id' | 'name' | 'backend'>,
+): boolean => (
+  isConfiguredAssistantId(agent.name)
+  || isConfiguredAssistantId(agent.backend)
+  || isConfiguredAssistantId(agent.id)
+);
+
 export function sessionAgentDisplayName(
   session: Pick<WorkbenchSession, 'agent_id' | 'agent_name' | 'agent_display_name'>,
   agents: VibeAgentBrief[],
@@ -19,7 +27,14 @@ export function sessionAgentDisplayName(
   const agent =
     (session.agent_id ? agents.find((candidate) => candidate.id === session.agent_id) : undefined) ??
     agents.find((candidate) => candidate.name === agentName);
-  if (agent) return agentDisplayLabel(agent, removedFallback);
+  if (agent) {
+    // An archived configured-assistant row carries the deletion-time name; never let it
+    // steal the Session's preserved binding snapshot.
+    if (agent.archived && isConfiguredAgentRow(agent) && snapshot && !isConfiguredAssistantId(snapshot)) {
+      return snapshot;
+    }
+    return agentDisplayLabel(agent, removedFallback);
+  }
   if (snapshot && !isConfiguredAssistantId(snapshot)) return snapshot;
   if (isConfiguredAssistantId(agentName)) return removedFallback ?? null;
   return agentName;
@@ -77,6 +92,9 @@ export function messageAuthorAgent(
     (backendAuthorId ? agents.find((candidate) => candidate.id === backendAuthorId) : undefined)
     ?? (metaAgentId ? agents.find((candidate) => candidate.id === metaAgentId) : undefined);
   if (agent) {
+    if (agent.archived && isConfiguredAgentRow(agent) && authorName && !isConfiguredAssistantId(authorName)) {
+      return { displayName: authorName, backend: backend || agent.backend || null };
+    }
     return { displayName: agentDisplayLabel(agent, removedFallback), backend: backend || agent.backend || null };
   }
   if (authorName && !isConfiguredAssistantId(authorName)) {

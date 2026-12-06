@@ -1,12 +1,14 @@
 // Configured-assistant display names on phone width (390px, zh):
-// 1. Agents list: active and disabled configured assistants render their display names
-//    (sorted by display name), never opaque `assistant-<16hex>` routing ids.
-// 2. Chat header & assistant message: active configured assistant renders its display name
-//    in the message author head and composer route trigger.
-// 3. Removed assistant history: archived historical session shows the preserved session/message
-//    snapshot (`旧版代码助手`) where recorded, and falls back to localized `已移除的助手` where no
-//    snapshot was stored.
-// All frames render shipped product components with fixture data only (not a live runtime proof).
+// 1. Agents list: ordinary built-in Agents alongside active and disabled configured
+//    assistants (display names only, no raw `assistant-<16hex>` routing ids, no synthetic
+//    meta descriptions).
+// 2. Disabled assistant session: a disabled configured assistant keeps its saved display
+//    name in the session header, assistant author byline, and composer route trigger.
+// 3. Removed assistant history: real archived catalog row present in bootstrap does not
+//    override the session's binding snapshot; three timestamps on the same removed
+//    assistant cover missing snapshot (`已移除的助手`), pre-rename snapshot (`旧版代码助手`),
+//    and post-rename snapshot (`代码评审 v2`).
+// All frames render shipped product components with static fixture data only (not a live runtime proof).
 import { AgentsPage } from '@/components/workbench/AgentsPage';
 
 import { frames } from '../../frame';
@@ -30,7 +32,8 @@ const configuredAgents = [
     display_name: 'Kimi 编程助手',
     backend_display_name: 'Kimi 编程助手',
     backend_capabilities: { can_resume: true, offers_models: false },
-    description: '通过 ACP 接入的本地配置助手',
+    description: null,
+    model: 'kimi-k2',
     source: 'configured',
     enabled: true,
   }),
@@ -39,34 +42,71 @@ const configuredAgents = [
     display_name: '本地 Qwen 助手',
     backend_display_name: '本地 Qwen 助手',
     backend_capabilities: { can_resume: true, offers_models: false },
-    description: '当前已停用，保留设置名称展示',
+    description: null,
+    model: 'qwen-3-coder',
     source: 'configured',
     enabled: false,
   }),
 ];
 
-const activeChatMessages = [
-  userSays('帮我看下工作台移动端的会话路由显示逻辑，确保配置型助手只显示设置名。', 14),
+// Real archived catalog row as returned by `/api/sessions/<id>/bootstrap` after removal:
+// carries deletion-time name (`代码评审 Pro`), which must NOT override the session's binding snapshot.
+const archivedRemovedAssistant = agentBrief(REMOVED_ID, REMOVED_ID, {
+  id: REMOVED_ID,
+  display_name: '代码评审 Pro',
+  backend_display_name: '代码评审 Pro',
+  backend_capabilities: { can_resume: true, offers_models: false },
+  description: null,
+  model: null,
+  source: 'configured',
+  enabled: false,
+  archived: true,
+  archived_at: at(60 * 12),
+});
+
+const disabledSessionMessages = [
+  userSays('帮我看一下结账表单在手机端提交慢的原因，特别是校验这一段。', 18),
   agentSays(
-    '已核对完公共显示标签链路：活跃与停用助手统一读后端显示名称，稳定 ID 与路由键保持不变，界面上不会露出内部标识。',
-    12,
+    '看了一遍提交流程：点击提交时重复触发了整张表单的同步校验，把防抖后的字段结果缓存下来、只重算改动项就能明显提速。',
+    16,
     {
-      author_id: ACTIVE_ID,
-      author_name: 'Kimi 编程助手',
+      author_id: DISABLED_ID,
+      author_name: '本地 Qwen 助手',
+      metadata: {},
+    },
+  ),
+  userSays('好，顺便确认一下错误提示滚回可视区时键盘会不会挡住。', 12),
+  agentSays(
+    '把第一个失败字段滚到居中位置再聚焦即可，iOS 软键盘弹起后也能看到完整提示。',
+    10,
+    {
+      author_id: DISABLED_ID,
+      author_name: '本地 Qwen 助手',
       metadata: {},
     },
   ),
 ];
 
-// Two timestamps in the SAME session on the SAME removed assistant (`REMOVED_ID`):
-// - Turn 1 preserved a per-message snapshot (`author_name: '旧版代码助手'`), so it displays that snapshot.
-// - Turn 2 has `author_display_state: 'removed'` with `author_name: null` (no snapshot for this turn),
-//   so it MUST render localized `已移除的助手` instead of borrowing the session's `旧版代码助手`.
+// Three natural turns in the SAME session on the SAME removed assistant (`REMOVED_ID`):
+// 1. Early turn without per-message snapshot (`author_name: null`, `author_display_state: 'removed'`) -> `已移除的助手`
+// 2. Turn recorded before rename (`author_name: '旧版代码助手'`) -> `旧版代码助手`
+// 3. Turn recorded after rename (`author_name: '代码评审 v2'`) -> `代码评审 v2`
 const removedHistoryMessages = [
-  userSays('先核对一下旧版发布脚本的兼容性。', 60 * 28),
+  userSays('先帮我拉一下上周发布脚本的超时日志。', 60 * 30),
   agentSays(
-    '这条较早回复保留了当时的发言快照名「旧版代码助手」，因此助手移除后仍展示该快照。',
-    60 * 27,
+    '看过了，主要是构建缓存目录偶发锁冲突，重试后都恢复正常。',
+    60 * 29,
+    {
+      author_id: REMOVED_ID,
+      author_name: null,
+      author_display_state: 'removed',
+      metadata: {},
+    },
+  ),
+  userSays('把缓存键改成按分支隔离，再跑一遍核对。', 60 * 26),
+  agentSays(
+    '已按分支拆分缓存键，连续跑了三次构建都没有再出现锁冲突。',
+    60 * 25,
     {
       author_id: REMOVED_ID,
       author_name: '旧版代码助手',
@@ -74,13 +114,13 @@ const removedHistoryMessages = [
       metadata: {},
     },
   ),
-  userSays('再看同一会话、同一助手在另一时间点缺少消息快照时的显示。', 60 * 26),
+  userSays('顺手确认一下回滚脚本有没有受影响。', 60 * 20),
   agentSays(
-    '这条回复同样属于本会话与同一已移除助手，但服务端标记为已移除且缺少该次发言快照，因此只显示「已移除的助手」，不沿用会话名。',
-    60 * 25,
+    '回滚脚本走的是独立归档路径，这次缓存键调整没有影响到它。',
+    60 * 19,
     {
       author_id: REMOVED_ID,
-      author_name: null,
+      author_name: '代码评审 v2',
       author_display_state: 'removed',
       metadata: {},
     },
@@ -103,7 +143,7 @@ const designFrames = frames([
   },
   {
     name: 'chat-active',
-    title: '配置型助手显示名 · 对话头部与助手消息（手机）',
+    title: '配置型助手显示名 · 停用助手会话头部与消息（手机）',
     width: 390,
     height: 844,
     themes: ['light'],
@@ -113,38 +153,38 @@ const designFrames = frames([
       agents: configuredAgents,
       session: {
         id: 'sescfgact1v3a',
-        title: '工作台重构排查',
-        agent_id: ACTIVE_ID,
-        agent_name: ACTIVE_ID,
-        agent_display_name: 'Kimi 编程助手',
-        agent_backend: ACTIVE_ID,
-        agent_variant: ACTIVE_ID,
+        title: '结账表单优化',
+        agent_id: DISABLED_ID,
+        agent_name: DISABLED_ID,
+        agent_display_name: '本地 Qwen 助手',
+        agent_backend: DISABLED_ID,
+        agent_variant: DISABLED_ID,
         native_session_id: null,
         model: null,
         reasoning_effort: null,
       },
-      messages: activeChatMessages,
+      messages: disabledSessionMessages,
       api: {
-        [`/api/models/agents/${ACTIVE_ID}/models`]: { ok: true, agent: { backend: ACTIVE_ID, mode: 'direct' } },
+        [`/api/models/agents/${DISABLED_ID}/models`]: { ok: true, agent: { backend: DISABLED_ID, mode: 'direct' } },
       },
     }),
     render: chatPhone,
   },
   {
     name: 'chat-removed-history',
-    title: '配置型助手显示名 · 已移除助手的历史会话（快照与回退）',
+    title: '配置型助手显示名 · 已移除助手的历史会话（手机）',
     width: 390,
-    height: 844,
+    height: 980,
     themes: ['light'],
     status: 'shipped',
     route: chatRoute('sescfgrem0v3d'),
     fixtures: chatFixtures({
-      agents: demoAgents,
+      agents: [...demoAgents, archivedRemovedAssistant],
       session: {
         id: 'sescfgrem0v3d',
-        title: '旧版发布脚本排查',
+        title: '发布脚本锁冲突排查',
         status: 'archived',
-        updated_at: at(60 * 25),
+        updated_at: at(60 * 19),
         agent_id: REMOVED_ID,
         agent_name: REMOVED_ID,
         agent_display_name: '旧版代码助手',

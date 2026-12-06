@@ -1878,13 +1878,26 @@ export const RunDetail: React.FC<RunDetailProps> = ({ run, agent }) => {
         <span className="text-[12px] text-foreground">{typeLabel}</span>
       </DetailField>
       <DetailField label={t('harness.detail.agent')}>
-        <span className="text-[12px] text-foreground">{agentDisplayName(run.agent_name, agent, t('common.removedAssistant'), run)}</span>
-        {(run.backend_display_name || run.agent_backend) && (
-          <span className="ml-2 font-mono text-[10px] text-muted">
-            {harnessBackendLabel(run.agent_backend, agent, t('common.removedAssistant'), run)}
-          </span>
-        )}
-        {run.model && <span className="ml-2 font-mono text-[10px] text-muted">{run.model}</span>}
+        {(() => {
+          const displayName = agentDisplayName(run.agent_name, agent, t('common.removedAssistant'), run);
+          const backendLabel = (run.backend_display_name || run.agent_backend)
+            ? harnessBackendLabel(run.agent_backend, agent, t('common.removedAssistant'), run)
+            : null;
+          const showBackend = Boolean(backendLabel && backendLabel !== displayName);
+          return (
+            <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+              <span className="min-w-0 max-w-full truncate text-[12px] text-foreground" title={displayName}>
+                {displayName}
+              </span>
+              {showBackend && backendLabel && (
+                <span className="min-w-0 max-w-[180px] truncate font-mono text-[10px] text-muted" title={backendLabel}>
+                  {backendLabel}
+                </span>
+              )}
+              {run.model && <span className="font-mono text-[10px] text-muted">{run.model}</span>}
+            </div>
+          );
+        })()}
       </DetailField>
       {(run.definition_name || run.definition_id) && (
         <DetailField label={t('harness.detail.triggeredBy')}>
@@ -2085,6 +2098,7 @@ const DetailAgent: React.FC<{
     return <span className="text-[12px] text-muted">{t('harness.detail.agentInherit')}</span>;
   }
   const removed = isHarnessAgentRemoved(record);
+  const displayName = agentDisplayName(agentName, agent, t('common.removedAssistant'), record);
   const backendLabel = record?.backend_display_name?.trim() && !isConfiguredAssistantId(record.backend_display_name)
     ? record.backend_display_name.trim()
     : agent
@@ -2094,8 +2108,9 @@ const DetailAgent: React.FC<{
       : record?.agent_backend
         ? harnessBackendLabel(record.agent_backend, undefined, t('common.removedAssistant'), record)
         : null;
+  const distinctBackendLabel = backendLabel && backendLabel !== displayName ? backendLabel : null;
   const meta = [
-    backendLabel,
+    distinctBackendLabel,
     agent?.model,
     agent?.reasoning_effort ? t('harness.detail.effort', { value: agent.reasoning_effort }) : null,
   ]
@@ -2104,10 +2119,14 @@ const DetailAgent: React.FC<{
   return (
     <div className="flex min-w-0 items-center gap-2">
       <Bot className="size-3.5 shrink-0 text-violet-ink" />
-      <span className="shrink-0 text-[12px] font-medium text-foreground">
-        {agentDisplayName(agentName, agent, t('common.removedAssistant'), record)}
+      <span className="min-w-0 max-w-[55%] truncate text-[12px] font-medium text-foreground" title={displayName}>
+        {displayName}
       </span>
-      {meta && <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-muted">{meta}</span>}
+      {meta && (
+        <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-muted" title={meta}>
+          {meta}
+        </span>
+      )}
       {!agent?.archived && !removed && (
         <Link
           // This opens the agent's definition, so it asks for the Definitions tab

@@ -348,11 +348,14 @@ export function useNewSession({ active = true, loadErrorText, createFailedText, 
   const effectiveDefaultAgent = rawEffectiveDefaultAgentName
     ? agents.find((agent) => agent.name === rawEffectiveDefaultAgentName) || null
     : null;
+  const removedAssistantLabel = errorText ? errorText('common.removedAssistant') : undefined;
   const effectiveDefaultAgentName = effectiveDefaultAgent
-    ? agentDisplayLabel(effectiveDefaultAgent)
+    ? agentDisplayLabel(effectiveDefaultAgent, removedAssistantLabel)
     : rawEffectiveDefaultAgentName && !isConfiguredAssistantId(rawEffectiveDefaultAgentName)
       ? rawEffectiveDefaultAgentName
-      : null;
+      : isConfiguredAssistantId(rawEffectiveDefaultAgentName)
+        ? (removedAssistantLabel ?? null)
+        : null;
 
   const send = useCallback(
     async (text: string, attachments: ComposerAttachment[] = [], metadata?: Record<string, unknown>): Promise<{ sessionId: string } | null> => {

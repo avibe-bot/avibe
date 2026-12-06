@@ -71,15 +71,18 @@ export function harnessBackendLabel(
   const rawBackend = backend?.trim() || '';
   if (!rawBackend) return null;
   if (isHarnessAgentRemoved(record)) {
-    if (record?.agent_name === rawBackend && record?.agent_display_name?.trim() && !isConfiguredAssistantId(record.agent_display_name)) {
+    if (
+      isConfiguredAssistantId(rawBackend) &&
+      record?.agent_name === rawBackend &&
+      record?.agent_display_name?.trim() &&
+      !isConfiguredAssistantId(record.agent_display_name)
+    ) {
       return record.agent_display_name.trim();
     }
-    return isConfiguredAssistantId(rawBackend)
-      ? (removedFallback || 'Assistant')
-      : backendDisplayLabel(rawBackend, null, removedFallback);
+    return backendDisplayLabel(rawBackend, null, removedFallback);
   }
   const catalogDisplay =
     agent?.backend_display_name
-    ?? (agent && agent.name === rawBackend ? agent.display_name : null);
+    ?? (isConfiguredAssistantId(rawBackend) && agent && agent.name === rawBackend ? agent.display_name : null);
   return backendDisplayLabel(rawBackend, catalogDisplay, removedFallback);
 }

@@ -239,7 +239,7 @@ import { errorMessage } from '@/lib/errorMessage';
 import { pendingInitialMessageHandoff } from '@/lib/chatInitialMessage';
 import { messageAuthorAgent, sessionAgentBackend, sessionAgentDisplayName } from './sessionAgentName';
 import { useModelHubRecovery } from '../../lib/modelHubRecovery';
-import { agentDisplayLabel, getBackendUiMeta, isConfiguredAssistantId } from '@/lib/agentBackends';
+import { agentDisplayLabel, backendDisplayLabel, isConfiguredAssistantId } from '@/lib/agentBackends';
 
 // While a turn is in flight, reconcile the working/Stop state against the
 // controller on this cadence (the backend ``GET /turn-state`` is authoritative).
@@ -4490,7 +4490,7 @@ const ActivityRow: React.FC<{
   const returnKey = activityReturnI18nKey(item);
   const subtitle =
     kind === 'backend_activity' && item.backend
-      ? `${getBackendUiMeta(item.backend).label} · ${relative}`
+      ? `${backendDisplayLabel(item.backend, null, t('common.removedAssistant'))} · ${relative}`
       : returnKey
         ? `${relative} · ${t(`chat.activities.return.${returnKey}`)}`
         : relative;
@@ -5017,7 +5017,7 @@ const ChatRoutePicker: React.FC<ChatRoutePickerProps> = ({ session, agents, defa
       defaultLabel={
         canClearToDefault
           ? defaultAgent
-            ? t('newSession.defaultAgentNamed', { name: agentDisplayLabel(defaultAgent) })
+            ? t('newSession.defaultAgentNamed', { name: agentDisplayLabel(defaultAgent, t('common.removedAssistant')) })
             : t('newSession.defaultAgent')
           : undefined
       }
@@ -5218,7 +5218,7 @@ export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, d
           <div className="flex min-w-0 shrink-0 items-center gap-1.5">
             {readOnlyReason !== 'system' && (
               <span className="truncate text-[12px] font-medium text-muted">
-                {sessionAgentLabel || (defaultAgent ? agentDisplayLabel(defaultAgent) : t('newSession.defaultAgent'))}
+                {sessionAgentLabel || (defaultAgent ? agentDisplayLabel(defaultAgent, t('common.removedAssistant')) : t('newSession.defaultAgent'))}
               </span>
             )}
             {readOnlyReason && (

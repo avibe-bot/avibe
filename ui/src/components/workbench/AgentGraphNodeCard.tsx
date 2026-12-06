@@ -53,12 +53,36 @@ export const AgentGraphNodeCard: React.FC<AgentGraphNodeCardProps> = ({
     ? formatElapsed(node.elapsed_seconds, t)
     : formatRelativeTime(node.last_active_at ?? node.created_at, t);
 
+  const removedFallback = t('common.removedAssistant');
+  const displayTitle = nodeDisplayTitle(node, removedFallback);
+  const agentLabel =
+    node.agent_display_name && !isConfiguredAssistantId(node.agent_display_name)
+      ? node.agent_display_name
+      : node.agent_display_state === 'removed'
+        ? removedFallback
+        : node.agent_name && !isConfiguredAssistantId(node.agent_name)
+          ? node.agent_name
+          : isConfiguredAssistantId(node.agent_name) || isConfiguredAssistantId(node.agent_backend)
+            ? removedFallback
+            : '—';
+  const backendText =
+    node.backend_display_name && !isConfiguredAssistantId(node.backend_display_name)
+      ? node.backend_display_name
+      : node.agent_backend && isConfiguredAssistantId(node.agent_backend)
+        ? backendDisplayLabel(
+            node.agent_backend,
+            node.agent_name === node.agent_backend ? node.agent_display_name : null,
+            removedFallback,
+          )
+        : node.agent_backend || null;
+  const showBackendBadge = Boolean(backendText && backendText !== agentLabel);
+
   return (
     <button
       type="button"
       onClick={onClick}
       onDoubleClick={onDoubleClick}
-      title={nodeDisplayTitle(node)}
+      title={displayTitle}
       className={clsx(
         'flex h-full w-full flex-col gap-1.5 rounded-xl border px-3 py-2.5 text-left transition',
         shellClass(node, selected),
@@ -71,33 +95,18 @@ export const AgentGraphNodeCard: React.FC<AgentGraphNodeCardProps> = ({
       {/* Header: status glyph · agent · backend badge · visibility eye */}
       <div className="flex min-w-0 items-center gap-1.5">
         <StatusGlyph node={node} />
-        <span className="truncate text-[12px] font-semibold text-foreground">
-          {(node.agent_display_name && !isConfiguredAssistantId(node.agent_display_name)
-            ? node.agent_display_name
-            : node.agent_display_state === 'removed'
-              ? t('common.removedAssistant')
-              : node.agent_name && !isConfiguredAssistantId(node.agent_name)
-                ? node.agent_name
-                : isConfiguredAssistantId(node.agent_name) || isConfiguredAssistantId(node.agent_backend)
-                  ? t('common.removedAssistant')
-                  : '—')}
+        <span className="min-w-0 truncate text-[12px] font-semibold text-foreground" title={agentLabel}>
+          {agentLabel}
         </span>
-        {(node.backend_display_name || node.agent_backend) && (
+        {showBackendBadge && backendText && (
           <span
+            title={backendText}
             className={clsx(
-              'shrink-0 rounded border border-edge bg-foreground/[0.04] px-1 py-0 font-mono text-[9px] font-bold shadow-elevation-0',
+              'max-w-[96px] shrink-0 truncate rounded border border-edge bg-foreground/[0.04] px-1 py-0 font-mono text-[9px] font-bold shadow-elevation-0',
               backendClass,
             )}
           >
-            {node.backend_display_name && !isConfiguredAssistantId(node.backend_display_name)
-              ? node.backend_display_name
-              : node.agent_backend && isConfiguredAssistantId(node.agent_backend)
-                ? backendDisplayLabel(
-                    node.agent_backend,
-                    node.agent_name === node.agent_backend ? node.agent_display_name : null,
-                    t('common.removedAssistant'),
-                  )
-                : node.agent_backend}
+            {backendText}
           </span>
         )}
         <span className="flex-1" />
@@ -106,7 +115,7 @@ export const AgentGraphNodeCard: React.FC<AgentGraphNodeCardProps> = ({
 
       {/* Title */}
       <div className="min-w-0 truncate text-[13px] font-semibold text-foreground">
-        {nodeDisplayTitle(node)}
+        {displayTitle}
       </div>
 
       {/* Footer: scope (or 独立) · elapsed / relative time */}

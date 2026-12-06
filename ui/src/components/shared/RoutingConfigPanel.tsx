@@ -210,7 +210,9 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
               onChange({ routing: next });
             }}
             defaultLabel={
-              defaultVibeAgent ? `${t('common.default')} · ${agentDisplayLabel(defaultVibeAgent)}` : t('common.default')
+              defaultVibeAgent
+                ? `${t('common.default')} · ${agentDisplayLabel(defaultVibeAgent, t('common.removedAssistant'))}`
+                : t('common.default')
             }
             defaultRoute={
               defaultVibeAgent
