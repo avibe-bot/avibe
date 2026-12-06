@@ -1882,6 +1882,8 @@ def _apply_session_meta(payloads: list[dict]) -> list[dict]:
         payload["title"] = info.get("title")
         payload["platform"] = info.get("platform")
         payload["agent"] = info.get("agent")
+        if "agent_display_state" in info:
+            payload["agent_display_state"] = info["agent_display_state"]
     return payloads
 
 

@@ -331,11 +331,14 @@ def _attach_harness_provenance(
     if source_by_exec:
         from storage import project_access_service
 
+        visible_sources = []
         for row in conn.execute(
             select(
                 agent_sessions.c.id,
                 agent_sessions.c.scope_id,
                 agent_sessions.c.title,
+                agent_sessions.c.agent_id,
+                agent_sessions.c.metadata_json,
                 agent_sessions.c.agent_name,
                 agent_sessions.c.agent_backend,
                 agents.c.name.label("catalog_agent_name"),
@@ -367,10 +370,14 @@ def _attach_harness_provenance(
                 )
             ):
                 continue
-            meta_by_session[row["id"]] = {
-                "title": row["title"],
-                "agent_name": session_agent_display_label(row),
-            }
+            visible_sources.append(row)
+        names = assistant_history.binding_names(conn, visible_sources)
+        for row in visible_sources:
+            if assistant_history.assistant_route(row):
+                label = assistant_history.session_label(row, _parse_json_dict(row["metadata_json"]), names)["agent_display_name"]
+            else:
+                label = session_agent_display_label(row)
+            meta_by_session[row["id"]] = {"title": row["title"], "agent_name": label}
 
     for payload in payloads:
         exec_id = exec_by_msg.get(payload["id"], "")
