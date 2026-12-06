@@ -896,15 +896,15 @@ describe('the chat row under an optimistic write', () => {
   it.each([
     [
       'assistant_disabled',
-      "Local {{Qwen}} is turned off, so this session can't continue on it.",
+      "Local {{Qwen}} is turned off, so this session can't continue on it. Start a new session with another assistant.",
     ],
     [
       'assistant_removed',
-      '这个会话用的助手已被移除，没法继续。可以新开一个会话，或换一个助手。',
+      '这个会话的助手已被移除，没法继续。可以新开一个会话，换一个助手。',
     ],
     [
       'agent_assistant_unavailable',
-      'Reviewer runs on an assistant that was removed, which is turned off or was removed. Turn it back on or choose another Agent.',
+      'Reviewer runs on an assistant that was removed. Choose another Agent.',
     ],
   ] as const)(
     'shows the server-localized 409 %s rejection verbatim, withdraws the optimistic row, and keeps the draft editable',
@@ -928,7 +928,9 @@ describe('the chat row under an optimistic write', () => {
       await settle();
 
       expect(accepted).toBe(false);
-      expect(screen.getByRole('alert').textContent).toBe(message);
+      const alert = screen.getByRole('alert');
+      expect(alert.textContent).toBe(message);
+      expect(alert.className).toContain('break-words');
       expect(screen.queryByText('Draft that must stay editable')).toBeNull();
       expect(mocks.api.recoverSessionDraftAfterRejectedSend).toHaveBeenCalledWith(SESSION_ID);
       expect(mocks.api.convergeSessionArchived).not.toHaveBeenCalled();
@@ -961,7 +963,7 @@ describe('the chat row under an optimistic write', () => {
     } as WorkbenchMessage;
     act(() => mocks.events?.onMessageNew?.(failure));
 
-    const message = 'Local Qwen 已停用，这个会话没法继续用它。';
+    const message = 'Local Qwen 已停用，这个会话没法继续。可以新开一个会话，换一个助手。';
     mocks.apiFetch.mockResolvedValueOnce({
       ok: false,
       status: 409,

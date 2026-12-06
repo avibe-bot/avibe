@@ -4059,7 +4059,7 @@ export const ChatPage: React.FC = () => {
           />
         )}
         {error && (
-          <div role="alert" className="motion-appear mx-auto mt-3 w-full max-w-[1080px] rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink">
+          <div role="alert" className="motion-appear mx-auto mt-3 w-full max-w-[1080px] break-words rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink">
             {error}
           </div>
         )}

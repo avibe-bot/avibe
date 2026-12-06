@@ -170,7 +170,7 @@ export function MainBotHome() {
           )}
         />
         {error && (
-          <div role="alert" className="rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink">
+          <div role="alert" className="break-words rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink">
             {error}
             {uncertain && (
               <Link className="ml-2 underline underline-offset-2" to={MAIN_BOT_PATH}>

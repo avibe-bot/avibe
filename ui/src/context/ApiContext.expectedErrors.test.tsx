@@ -174,9 +174,9 @@ describe('ApiProvider expected error codes', () => {
   });
 
   it.each([
-    ['assistant_disabled', "Local {{Qwen}} is turned off, so this session can't continue on it."],
-    ['assistant_removed', '这个会话用的助手已被移除，没法继续。可以新开一个会话，或换一个助手。'],
-    ['agent_assistant_unavailable', 'Reviewer runs on an assistant that was removed, which is turned off or was removed. Turn it back on or choose another Agent.'],
+    ['assistant_disabled', "Local {{Qwen}} is turned off, so this session can't continue on it. Start a new session with another assistant."],
+    ['assistant_removed', '这个会话的助手已被移除，没法继续。可以新开一个会话，换一个助手。'],
+    ['agent_assistant_unavailable', 'Reviewer runs on an assistant that was removed. Choose another Agent.'],
   ] as const)('surfaces HTTP 409 _coded_error_response %s through real ApiError and toast verbatim', async (code, message) => {
     const api = await mountApi();
     apiFetch.mockResolvedValueOnce(new Response(

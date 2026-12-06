@@ -11,13 +11,15 @@ import type { WorkbenchMessage } from '../../context/ApiContext';
 import { WorkspaceNoticeActions } from './WorkspaceNoticeActions';
 
 const apiFetch = vi.hoisted(() => vi.fn());
+const showToast = vi.hoisted(() => vi.fn());
 vi.mock('../../lib/apiFetch', () => ({ apiFetch }));
-vi.mock('../../context/ToastContext', () => ({ useToast: () => ({ showToast: vi.fn() }) }));
+vi.mock('../../context/ToastContext', () => ({ useToast: () => ({ showToast }) }));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 
 afterEach(() => {
   cleanup();
   apiFetch.mockReset();
+  showToast.mockReset();
 });
 
 const notice = (content: Record<string, unknown> = {}) => ({
@@ -59,4 +61,21 @@ it('shows a retry already started as started', () => {
 it('draws no Retry for a retry that was retired: it would be refused', () => {
   draw(notice({ failure_retry: { delivery_id: 'dlv_1', state: 'retired' } }), false);
   expect(screen.queryByRole('button')).toBeNull();
+});
+
+it.each([
+  ['assistant_disabled', 'Local {{Qwen}} 已停用，这个会话没法继续。可以新开一个会话，换一个助手。'],
+  ['assistant_removed', "The assistant for this session was removed, so it can't continue. Start a new session with another assistant."],
+  ['agent_assistant_unavailable', 'Reviewer 用的助手已被移除。请换一个 Agent。'],
+] as const)('toasts HTTP 409 _coded_error_response %s verbatim without passing dynamic names through t()', async (code, message) => {
+  apiFetch.mockResolvedValueOnce(
+    new Response(
+      JSON.stringify({ ok: false, code, message, error: { code, message } }),
+      { status: 409, headers: { 'Content-Type': 'application/json' } },
+    ),
+  );
+  draw(notice(), true);
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: /common.retry/ })); });
+  expect(showToast).toHaveBeenCalledExactlyOnceWith(message, 'warning');
+  expect(screen.queryByRole('button', { name: /chat.retryRequested/ })).toBeNull();
 });

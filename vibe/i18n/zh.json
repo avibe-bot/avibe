@@ -447,10 +447,12 @@
     "sessionArchived": "该会话已归档，无法再修改。",
     "sessionArchiveUnavailable": "Avibe 控制器当前不可用，暂时无法归档该会话。请稍后重试。",
     "configuredAssistant": {
-      "disabled": "{name} 已停用，这个会话没法继续用它。",
-      "removed": "这个会话用的助手已被移除，没法继续。可以新开一个会话，或换一个助手。",
-      "agentUnavailable": "{agent} 用的是 {name}，它已停用或被移除。请重新启用，或换一个 Agent。",
-      "removedName": "一个已被移除的助手"
+      "agentRemoved": "{agent} 用的助手已被移除。请换一个 Agent。",
+      "agentDisabled": "{agent} 用的助手「{name}」已停用。请换一个 Agent。",
+      "startDisabled": "{name} 已停用，请换一个助手。",
+      "startRemoved": "这个助手已被移除，请换一个助手。",
+      "disabled": "{name} 已停用，这个会话没法继续。可以新开一个会话，换一个助手。",
+      "removed": "这个会话的助手已被移除，没法继续。可以新开一个会话，换一个助手。"
     },
     "projectAccessDenied": "你没有权限在这个项目中创建会话。",
     "projectArchived": "这个项目已归档，无法在其中新建会话。",
