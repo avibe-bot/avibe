@@ -1747,11 +1747,12 @@ def test_harness_assistant_labels_follow_current_definition_then_matching_bindin
             sid = create_agent_session_row(conn, scope_id=None, session_anchor=None, agent_id=route, agent_name=route,
                                           agent_backend=route, workdir=str(tmp_path))
             registry.change(conn, route, name="Current label", enabled=False)
-        store.upsert_scheduled_task({"id": "named-task", "agent_name": route, "session_id": sid,
+        timestamps = {"created_at": "2026-06-04T00:00:00+00:00", "updated_at": "2026-06-04T00:00:00+00:00"}
+        store.upsert_scheduled_task({**timestamps, "id": "named-task", "agent_name": route, "session_id": sid,
                                      "message": "hello", "schedule_type": "cron", "cron": "0 * * * *"})
-        store.upsert_watch({"id": "named-watch", "agent_name": route, "command": ["wait"]})
+        store.upsert_watch({**timestamps, "id": "named-watch", "agent_name": route, "command": ["wait"]})
         for run_id, backend in (("bound", route), ("other", unrelated)):
-            store.enqueue_run({"id": run_id, "request_type": "agent_run", "agent_backend": backend,
+            store.enqueue_run({**timestamps, "id": run_id, "request_type": "agent_run", "agent_backend": backend,
                                "agent_name": backend, "agent_id": backend, "session_id": sid, "message": "hello"})
         client = app.test_client()
         for tab in ("tasks", "watches", "runs"):
