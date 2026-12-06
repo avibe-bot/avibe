@@ -2233,6 +2233,8 @@ def _attach_catalog_assistant_labels(store, rows):
             row["backend_display_name"] = names[backend]
             if row.get("id") == backend and row.get("source") == "configured":
                 row["display_name"] = names[backend]
+            else:
+                row.setdefault("display_name", row["name"])
 
 
 def _vibe_agent_payload(agent, *, brief: bool = False, remote_safe: bool = False) -> dict:

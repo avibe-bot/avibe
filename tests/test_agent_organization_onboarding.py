@@ -305,10 +305,13 @@ def test_owner_http_workflow_lists_and_onboards_agents_and_editor_is_admitted(mo
     try:
         store.create(name="legacy-http", backend="codex", system_prompt="must-not-appear")
         from storage import configured_assistants as registry
+        from storage.models import agents
 
+        reviewers = [store.create(name=name, backend="codex") for name in ("Reviewer", "Writer")]
         with store.engine.begin() as conn:
             route = registry.create(conn, name="Saved label", enabled=False,
                                     verified=registry.CheckedCommand("private-fixture-command", False, []))
+            conn.execute(agents.update().where(agents.c.id.in_([a.id for a in reviewers])).values(backend=route))
     finally:
         store.close()
     sync_requests: list[dict[str, object]] = []
@@ -343,6 +346,9 @@ def test_owner_http_workflow_lists_and_onboards_agents_and_editor_is_admitted(mo
     inventory_rows = {item["name"]: item for item in inventory.get_json()["agents"]}
     assert inventory_rows[route]["display_name"] == inventory_rows[route]["backend_display_name"] == "Saved label"
     assert inventory_rows[route]["enabled"] is False
+    for agent in reviewers:
+        row = inventory_rows[agent.name]
+        assert (row["id"], row["display_name"], row["backend_display_name"]) == (agent.id, agent.name, "Saved label")
     assert "private-fixture-command" not in repr(inventory.get_json())
     assert "legacy-http" in inventory_rows and "backend_display_name" not in inventory_rows["legacy-http"]
     assert all(

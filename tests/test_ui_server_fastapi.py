@@ -1775,6 +1775,48 @@ def test_harness_assistant_labels_follow_current_definition_then_matching_bindin
         store.close()
 
 
+def test_harness_archived_named_agent_keeps_title_not_route_key(monkeypatch, tmp_path):
+    from core.vibe_agents import VibeAgentStore
+    from storage import configured_assistants as registry
+    from storage.agent_session_rows import create_agent_session_row
+    from storage.background import SQLiteBackgroundTaskStore
+    from storage.models import agents
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    ensure_sqlite_state()
+    catalog = VibeAgentStore()
+    store = SQLiteBackgroundTaskStore()
+    try:
+        member = catalog.create(name="Review Worker", backend="codex")
+        with store.engine.begin() as conn:
+            backend = registry.create(conn, name="Shared assistant", verified=registry.CheckedCommand("peer", False, []))
+            conn.execute(agents.update().where(agents.c.id == member.id).values(backend=backend))
+            sid = create_agent_session_row(conn, scope_id=None, session_anchor=None, agent_id=member.id,
+                                           agent_name=member.name, agent_backend=backend, workdir=str(tmp_path))
+        times = dict.fromkeys(("created_at", "updated_at"), "2026-06-04T00:00:00+00:00")
+        task = {**times, "message": "work", "schedule_type": "cron", "cron": "0 * * * *"}
+        store.upsert_scheduled_task({**task, "id": "explicit", "agent_name": member.name})
+        store.upsert_scheduled_task({**task, "id": "inherited", "session_id": sid})
+        store.upsert_watch({**times, "id": "watch", "agent_name": member.name, "command": ["wait"]})
+        store.enqueue_run({**times, "id": "run", "request_type": "agent_run", "agent_id": member.id,
+                           "agent_name": member.name, "agent_backend": backend, "session_id": sid, "message": "work"})
+        archived = catalog.archive(member.name)
+        assert archived and archived.archived_name != member.name
+        client = app.test_client()
+        for tab, key in (("tasks", "explicit"), ("tasks", "inherited"), ("watches", "watch"), ("runs", "run")):
+            items = client.get(f"/api/harness/{tab}").get_json()[tab]
+            row = next(item for item in items if item["id"] == key)
+            assert row["agent_display_name"] == "Review Worker"
+            assert row["backend_display_name"] == "Shared assistant"
+            if key != "inherited":
+                assert row["agent_name"] == archived.archived_name
+            if tab == "runs":
+                assert (row["agent_id"], row["agent_backend"]) == (member.id, backend)
+    finally:
+        store.close()
+        catalog.close()
+
+
 def test_harness_routes_page_filter_and_return_counts(monkeypatch, tmp_path):
     from storage.background import SQLiteBackgroundTaskStore
 
