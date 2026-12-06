@@ -2,12 +2,6 @@ name: Publish npm package
 
 on:
   workflow_dispatch:
-    inputs:
-      ref:
-        description: "Git ref to publish from"
-        required: true
-        default: "master"
-        type: string
 
 permissions:
   contents: read
@@ -18,10 +12,18 @@ jobs:
     runs-on: ubuntu-latest
     environment: npm
     steps:
+      - name: Validate npm publish ref
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/master && ! "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo '::error::npm publish requires master or a vX.Y.Z release tag.'
+            exit 1
+          fi
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ github.sha }}
 
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
