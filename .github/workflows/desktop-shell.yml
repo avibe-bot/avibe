@@ -39,6 +39,12 @@ jobs:
         include:
           - os: macos-26
             developer_dir: /Applications/Xcode_26.6.app/Contents/Developer
+            macos_major: '26'
+            xcode: '26.6'
+          - os: xcode-27
+            developer_dir: /Applications/Xcode_27.2.app/Contents/Developer
+            macos_major: '27'
+            xcode: '27.2'
           - os: windows-latest
             developer_dir: ""
     defaults:
@@ -49,15 +55,22 @@ jobs:
 
       - name: Report pinned Apple toolchain
         if: runner.os == 'macOS'
+        env:
+          EXPECTED_MAJOR: ${{ matrix.macos_major }}
+          EXPECTED_XCODE: ${{ matrix.xcode }}
         run: |
           set -euo pipefail
+          sw_vers
+          uname -m
+          version=$(sw_vers -productVersion)
+          test "${version%%.*}" = "$EXPECTED_MAJOR"
           [ -d "$DEVELOPER_DIR" ] || {
             echo "Pinned Xcode is missing: $DEVELOPER_DIR" >&2
             exit 1
           }
           xcodebuild -version
-          [ "$(xcodebuild -version | sed -n '1p')" = "Xcode 26.6" ] || {
-            echo "Expected Xcode 26.6 from $DEVELOPER_DIR" >&2
+          [ "$(xcodebuild -version | sed -n '1p')" = "Xcode $EXPECTED_XCODE" ] || {
+            echo "Expected Xcode $EXPECTED_XCODE from $DEVELOPER_DIR" >&2
             exit 1
           }
           xcrun --sdk macosx --show-sdk-version
@@ -106,7 +119,7 @@ jobs:
       # PRs keep the existing restore-only Actions cache strategy unchanged.
       - name: Find a fresh trusted master debug artifact
         id: trusted-artifact
-        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        if: matrix.os != 'xcode-27' && github.event_name == 'push' && github.ref == 'refs/heads/master'
         continue-on-error: true
         timeout-minutes: 2
         shell: bash
@@ -149,7 +162,7 @@ jobs:
 
       - name: Find an exact debug-profile entry on master
         id: trusted
-        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        if: matrix.os != 'xcode-27' && (github.event_name == 'push' || github.event_name == 'pull_request')
         continue-on-error: true
         shell: python
         env:
@@ -470,8 +483,12 @@ jobs:
       # capture: the empty chat composer below a scrolled conversation must
       # draw its caret after a click. WebKit can keep the caret's state and not
       # draw it, which neither the DOM nor Playwright's WebKit shows.
+      # Not on xcode-27: on its 27.0.1 (26A434) image the capture is blank before
+      # the click (darkest 247; macos-26 reads 103 for the placeholder text), so
+      # the measurement is invalid there. macos-26 keeps this gate. Follow-up:
+      # restore it on xcode-27 once the capture shows the placeholder.
       - name: Verify the composer draws its caret in a real WebView
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && matrix.os != 'xcode-27'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -495,8 +512,9 @@ jobs:
       # A cache or artifact failure is never a product failure.
       - name: Measure trusted debug dependency cache
         id: cargo-size
+        # No second macOS cache producer or budget: the candidate host builds cold.
         if: >-
-          github.event_name == 'push' && github.ref == 'refs/heads/master' &&
+          matrix.os != 'xcode-27' && github.event_name == 'push' && github.ref == 'refs/heads/master' &&
           (steps.trusted-artifact.outputs.fresh != 'true' || steps.artifact-unpack.outputs.ready != 'true' || steps.reuse.outcome != 'success' ||
            (steps.trusted.outputs.fresh != 'true' && inputs.cache-maintained))
         continue-on-error: true

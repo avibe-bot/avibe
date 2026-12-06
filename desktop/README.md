@@ -337,8 +337,8 @@ the sandbox unmodified.
 The Workbench learns that passkey steps can stay in the app from
 `window.__AVIBE_DESKTOP_VAULT_PASSKEY__`, which the same code defines on the
 top-level document only when all of this holds: the hooks above are installed
-on that webview; the system is a macOS version on which the probe below has
-passed in CI, today only 26; and the running
+on that webview; the system's macOS major version is
+listed in `PROBED_MACOS` (26 and 27, not a minimum version); and the running
 app's own code signature carries
 `com.apple.developer.associated-domains` with
 `webcredentials:sandbox.avibe.bot`, read from the process with `SecTask`. A
@@ -362,7 +362,7 @@ Until that is understood, macOS 15 to 25 keep the browser hand-off.
 
 The pure rules are unit-tested in the module. The behavior is checked with
 real WebKit windows by `src-tauri/examples/vault_window_probe.rs`, which CI runs
-on macOS 26. The probe plays the Workbench and the sandbox from two loopback
+on the macOS 26 and 27 hosts. The probe plays the Workbench and the sandbox from two loopback
 origins with a disposable data store. It reads back what a window's own views
 draw to check that an opener's page is never displayed, and it delivers clicks
 and keys to the window through the application's own event dispatch to check
