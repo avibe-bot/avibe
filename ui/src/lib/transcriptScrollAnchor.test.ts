@@ -217,6 +217,24 @@ describe('resolveScrollAnchor', () => {
     expect(resolveScrollAnchor(anchor, content(standalone))).toMatchObject({ el: standalone, top: -20 });
   });
 
+  it('follows a notice folded into a notice fold bar and falls back to the newest notice if the run dissolves', () => {
+    const anchored = row({ top: 40, height: 60, id: 'n2' });
+    const anchor = pick([anchored], VIEWPORT, 0)!;
+
+    // A newer notice n3 folds n2 into the bar; the anchor resolves to the bar.
+    const foldBar = chrome({ top: 120, height: 28 });
+    foldBar.dataset.transcriptRow = '';
+    foldBar.dataset.noticeMembers = 'n1 n2 n3';
+    expect(resolveScrollAnchor(anchor, content(foldBar))).toMatchObject({ el: foldBar, top: 40 });
+
+    // Conversely, anchoring on the fold bar falls back to its newest member when dissolved.
+    const barAnchor = pick([foldBar], VIEWPORT, 0)!;
+    expect(barAnchor).toMatchObject({ el: foldBar, rowId: 'n3', rowTop: 120 });
+    foldBar.remove();
+    const newest = row({ top: 150, height: 60, id: 'n3' });
+    expect(resolveScrollAnchor(barAnchor, content(newest))).toMatchObject({ el: newest, top: 120 });
+  });
+
   it('keeps the anchored element while it is still mounted', () => {
     const anchored = row({ top: 30, height: 60, id: 'm1' });
     const anchor = pick([anchored], VIEWPORT, 0)!;
