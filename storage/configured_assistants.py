@@ -80,6 +80,20 @@ def display_names(conn: Connection, backends: set[str]) -> dict[str, str]:
     return dict(conn.execute(select(c.id, c.display_name).where(c.id.in_(ids))).tuples().all())
 
 
+def interruption_name(conn: Connection, backend: str) -> tuple[bool, str | None]:
+    """Resolve a configured backend's stop notice; the bool means removed."""
+    from core.vibe_agents import VibeAgentStore, archived_agent_original_name
+
+    live = display_names(conn, {backend}).get(backend)
+    if live is not None:
+        return False, live
+    row = conn.execute(select(agents).where(
+        agents.c.id == backend, agents.c.backend == backend,
+        agents.c.source == "configured", agents.c.archived_at.is_not(None),
+    )).mappings().one_or_none()
+    return True, archived_agent_original_name(VibeAgentStore._from_row(row)) if row is not None else None
+
+
 class ConfiguredAssistantRefusal(Exception):
     """Public reason and authorized display labels; never execution parameters."""
 

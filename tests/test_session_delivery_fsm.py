@@ -4850,7 +4850,7 @@ def test_retained_lost_turn_report_is_retried_on_its_own_clock(managers) -> None
     _first, restarted, _engine, _engine_b, _starts = managers
     emitted, _stamped = _capture_lost_turn_report(restarted)
     restarted.LOST_TURN_RETRY_DELAYS = (0.0, 0.0)
-    restarted._pending_lost_turn_reports["slack"] = [("ses_fsm", "m-origin", "trn-origin", "codex", "turn.interrupted.serviceRestart")]
+    restarted._pending_lost_turn_reports["slack"] = [("ses_fsm", "m-origin", "trn-origin", "codex", "turn.interrupted.serviceRestart", None)]
     failures = 1
 
     async def _emit(_context, kind, text, **_kwargs):
@@ -4884,7 +4884,7 @@ def test_lost_turn_retry_gives_up_instead_of_spinning(managers) -> None:
     _first, restarted, _engine, _engine_b, _starts = managers
     emitted, _stamped = _capture_lost_turn_report(restarted)
     restarted.LOST_TURN_RETRY_DELAYS = (0.0, 0.0)
-    restarted._pending_lost_turn_reports["slack"] = [("ses_fsm", "m-origin", "trn-origin", "codex", "turn.interrupted.serviceRestart")]
+    restarted._pending_lost_turn_reports["slack"] = [("ses_fsm", "m-origin", "trn-origin", "codex", "turn.interrupted.serviceRestart", None)]
 
     async def _emit(_context, kind, text, **_kwargs):
         emitted.append((kind, text))
@@ -4901,7 +4901,7 @@ def test_lost_turn_retry_gives_up_instead_of_spinning(managers) -> None:
 
     # One initial attempt plus one per configured delay, then it stops.
     assert len(emitted) == 3
-    assert restarted._pending_lost_turn_reports["slack"] == [("ses_fsm", "m-origin", "trn-origin", "codex", "turn.interrupted.serviceRestart")]
+    assert restarted._pending_lost_turn_reports["slack"] == [("ses_fsm", "m-origin", "trn-origin", "codex", "turn.interrupted.serviceRestart", None)]
 
 
 def test_lost_turn_owning_a_run_leaves_the_notice_to_the_harness_lane(managers) -> None:
