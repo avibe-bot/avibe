@@ -11,7 +11,7 @@ Mutating API calls require:
 Use this local curl pattern:
 
 ```bash
-BASE="http://127.0.0.1:5123"
+BASE="http://127.0.0.1:5123"  # or ui.setup_port
 COOKIE_JAR="$(mktemp)"
 CSRF="$(
   curl -fsS -c "$COOKIE_JAR" "$BASE/api/csrf-token" \
@@ -28,7 +28,7 @@ curl -fsS -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
 
 For `DELETE`, use the same cookie jar, `Origin`, and CSRF header.
 
-When the Web UI is served through Avibe Cloud, the same calls require an authenticated OIDC session cookie issued by `/auth/callback`. Prefer hitting `127.0.0.1:5123` directly from the local machine for maintenance work.
+Via Avibe Cloud, these calls need an OIDC session cookie from `/auth/callback`; prefer the local loopback origin (`ui.setup_port`, default `5123`) on the host.
 
 Do not log full request bodies when they contain tokens or secrets.
 
@@ -41,8 +41,7 @@ Resolve paths relative to this skill directory. If the skill is installed at `sk
 Usage examples:
 
 ```bash
-export VIBE_UI_BASE="http://127.0.0.1:5123"
-
+# Resolves base from config.json; pass --base or VIBE_UI_BASE to override.
 python3 skills/use-avibe/scripts/vibe_api.py GET /health
 python3 skills/use-avibe/scripts/vibe_api.py GET '/api/settings?platform=slack'
 python3 skills/use-avibe/scripts/vibe_api.py POST /api/doctor '{}'

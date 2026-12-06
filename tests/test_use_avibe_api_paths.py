@@ -199,6 +199,38 @@ def test_the_helper_falls_back_to_legacy_home_and_default_when_config_missing(tm
     assert helper.resolve_default_base(env={}, home=tmp_path) == helper.DEFAULT_BASE
 
 
+def test_the_helper_treats_dangling_reset_marker_or_stat_error_as_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    config_path = tmp_path / "config" / "config.json"
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(
+        json.dumps({"ui": {"setup_host": "10.0.0.5", "setup_port": 15100}}),
+        encoding="utf-8",
+    )
+    marker = tmp_path / "state" / "remote-binding-reset.json"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.symlink_to(tmp_path / "missing-reset-target")
+
+    helper = _load_helper()
+    # A dangling symlink at state/remote-binding-reset.json fails closed to loopback.
+    assert helper.resolve_default_base(env={"AVIBE_HOME": str(tmp_path)}) == "http://127.0.0.1:15100"
+
+    # An OSError (e.g. EACCES) probing the reset marker also fails closed instead of raising.
+    marker.unlink()
+    orig_lstat = Path.lstat
+
+    def failing_lstat(self: Path, *args, **kwargs):
+        if self == marker:
+            raise PermissionError("denied")
+        return orig_lstat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "lstat", failing_lstat)
+    assert helper.resolve_default_base(env={"AVIBE_HOME": str(tmp_path)}) == "http://127.0.0.1:15100"
+
+
 def test_the_helper_cli_calls_the_configured_port_without_explicit_base(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

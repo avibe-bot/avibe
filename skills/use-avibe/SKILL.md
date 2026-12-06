@@ -51,10 +51,8 @@ Follow this skill as an operations playbook for agents, not as end-user marketin
 Use this order when changing Avibe configuration:
 
 1. Determine the Web UI base URL.
-   - Default is `http://127.0.0.1:5123`.
-   - If the user has a custom UI host or port (from `ui.setup_host` / `ui.setup_port`), use that exact origin.
-   - When Avibe Cloud remote access is active, the public origin (e.g. `https://<slug>.avibe.bot`) also speaks the same API and requires OIDC session cookies — prefer the local origin from the host running Avibe.
-   - Check liveness with `GET /health` or `GET /status`.
+   - `scripts/vibe_api.py` resolves it automatically: `--base` > `VIBE_UI_BASE` > `ui.setup_host`/`ui.setup_port` in `config.json` (wildcards/bound hosts -> loopback) > `http://127.0.0.1:5123`.
+   - For hand-written curl or active Avibe Cloud access, prefer that local loopback origin over `https://<slug>.avibe.bot` (needs OIDC cookies); check liveness with `GET /health` or `GET /status`.
 2. Decide whether the request belongs in:
    - `POST /api/config` for global defaults, platform credentials, runtime config, agent defaults, UI config, remote-access provider settings, update policy, or global display toggles
    - `PATCH /api/settings/scope` for one channel's, topic's, or DM user's routing, working directory, visibility, enablement, and mention policy

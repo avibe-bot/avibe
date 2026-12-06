@@ -49,8 +49,19 @@ def _resolve_avibe_home(env: Mapping[str, str], home: Path | None = None) -> Pat
     return avibe_dir
 
 
+def _reset_marker_present(avibe_dir: Path) -> bool:
+    """Mirror vibe/network_position.py:_reset_absent (fail closed on dangling symlinks or OSError)."""
+    try:
+        (avibe_dir / "state" / "remote-binding-reset.json").lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
 def _is_bound_config(data: Mapping[str, Any], avibe_dir: Path) -> bool:
-    if (avibe_dir / "state" / "remote-binding-reset.json").exists():
+    if _reset_marker_present(avibe_dir):
         return True
     remote_access = data.get("remote_access")
     if not isinstance(remote_access, Mapping):
