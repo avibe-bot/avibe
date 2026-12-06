@@ -381,22 +381,29 @@ function BotCard({
   const name = botDisplayName(bot, t('bots.mainDefaultName'));
   const role = botRole(bot, t('bots.mainRole'));
   return (
-    <button type="button" aria-current={selected ? 'true' : undefined} onClick={onSelect} className={clsx(rowClass(selected), 'py-3')}>
-      <BotAvatar avatar={bot.avatar} name={name} size={40} inList />
-      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-        <span className="flex items-center gap-1.5">
-          <span className="truncate text-sm font-semibold text-foreground">{name}</span>
-          {bot.builtin && (
-            <Badge variant="success" className="shrink-0 px-1.5 py-0">
-              {t('bots.mainBadge')}
-            </Badge>
-          )}
+    <button
+      type="button"
+      aria-current={selected ? 'true' : undefined}
+      onClick={onSelect}
+      className={clsx(rowClass(selected), 'min-w-0 flex-wrap content-center gap-y-2 py-3')}
+    >
+      <span className="flex min-w-0 flex-1 basis-40 items-center gap-3">
+        <BotAvatar avatar={bot.avatar} name={name} size={40} inList />
+        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
+            <span className="min-w-0 truncate text-sm font-semibold text-foreground">{name}</span>
+            {bot.builtin && (
+              <Badge variant="success" className="max-w-full shrink-0 px-1.5 py-0">
+                <span className="truncate">{t('bots.mainBadge')}</span>
+              </Badge>
+            )}
+          </span>
+          {role && <span className="truncate text-xs text-muted">{role}</span>}
         </span>
-        {role && <span className="truncate text-xs text-muted">{role}</span>}
       </span>
       {modelMissing && (
-        <Badge variant="warning" className="shrink-0">
-          {t('settings.models.gateway.agentIssues.modelMissing')}
+        <Badge variant="warning" className="max-w-full shrink-0">
+          <span className="truncate">{t('settings.models.gateway.agentIssues.modelMissing')}</span>
         </Badge>
       )}
     </button>
