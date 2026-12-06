@@ -271,6 +271,7 @@ AvibeTests	MobileOnboardingTests	testASignOutDoesNotWaitForAStoreRemovalWebKitHa
 AvibeTests	MobileOnboardingTests	testASignOutsSweepStillRemovesTheStoreAfterALaterSignIn	BOUNDARY_CONFIRMED	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testASignedOutPushRequestDoesNotHoldUpASignIn	BOUNDARY_CONFIRMED	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testASlowStoreRemovalIsKeptForTheNextRendezvous	BOUNDARY_CONFIRMED	1.2	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testATransportAskedForWhileTheStoreRotatesIsMadeOnTheNewStore	BOUNDARY_CONFIRMED	1.1	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testAccountDeletionPageSharesTheSignedInStoreAndHoldsItsCleanup	BOUNDARY_CONFIRMED	1.1	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testAccountOverARuntimeKeepsRefreshAndReleasesForLogout	BOUNDARY_CONFIRMED	0.1	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testAccountSwitchInvalidatesADelayedRuntimeOpen	BOUNDARY_CONFIRMED	0.0	sign-in / account / store-removal boundary
@@ -318,6 +319,7 @@ AvibeTests	MobileOnboardingTests	testPasskeyOptionsAndAssertionUseWebAuthnJSON	B
 AvibeTests	MobileOnboardingTests	testPasskeySignInIsDiscoverableAndKeepsOneStoreThroughVerify	BOUNDARY_CONFIRMED	0.1	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testPasskeySignInThatDoesNotSignInCancelsItsFlowAndRotatesTheStore	BOUNDARY_CONFIRMED	0.1	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testPasskeySignInThatIsOffSaysSoWithoutOpeningTheSheet	BOUNDARY_CONFIRMED	0.0	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testPasswordSignInIsPublishedOnlyWhenTheCurrentStoreHoldsTheSession	BOUNDARY_CONFIRMED	0.1	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testPasswordSignInRotatesTheStoreAfterEveryFailureAndKeepsItOnSuccess	BOUNDARY_CONFIRMED	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testProviderSecretsAreRandomUnpaddedBase64URLWithAnS256Challenge	BOUNDARY_CONFIRMED	0.0	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	MobileOnboardingTests	testProviderSignInExchangesTheCallbackCodeWithThisAttemptsVerifier	BOUNDARY_CONFIRMED	0.0	sign-in / account / store-removal boundary
@@ -340,6 +342,7 @@ AvibeTests	MobileOnboardingTests	testSecondFactorSignedOutAnswerReplacesTheStore
 AvibeTests	MobileOnboardingTests	testSelectionRestoresOnlyForTheSameAuthorizedAccount	BOUNDARY_CONFIRMED	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testSheetRejectsAuthMethodsWithoutMutatingTheRuntime	BOUNDARY_CONFIRMED	9.8	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testSignInWithProviderAcceptsOnlyGoogleGitHubOrApple	BOUNDARY_CONFIRMED	1.7	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testSignInsThatCannotRepeatFailClosedWhenTheStoreDoesNotHoldTheSession	BOUNDARY_CONFIRMED	0.2	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testSignedOutBootstrapPreparesPushLogoutBeforeStoreReplacement	BOUNDARY_CONFIRMED	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testSigningOutWhileTheSignInWindowIsOpenClosesItAndDropsTheAttempt	BOUNDARY_CONFIRMED	0.1	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testSingleFlightRejectsDuplicateOTPRequests	BOUNDARY_CONFIRMED	0.0	sign-in / account / store-removal boundary

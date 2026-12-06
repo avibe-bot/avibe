@@ -9,18 +9,16 @@ import XCTest
 /// new website data store, as a new user does. The first open's row is tapped as soon as it is seen
 /// online in the list (the round says how long it was listed offline first, `row_online_after`).
 /// The arm is `ROUND_ARM` (`TEST_RUNNER_ROUND_ARM`), and it is the only difference between rounds:
-/// `baseline` launches the App with no flush argument, `flush1` with the DEBUG-only
-/// `-AvibeCookieFlushBeforeSignedIn 1` (the store's cookies are written to disk before the sign-in
-/// is published), `flush2` with `... 2` (also at the tap and before the first load). Every arm
-/// passes the DEBUG-only `-AvibeSessionProbe 1` (one read of avibe.bot's session when an open
-/// reaches an authentication page).
+/// `probes_off` launches the App with no argument, `probes_on` with the DEBUG-only
+/// `-AvibeCookieProbes 1` (the App's cookie probes at the sign-in, the tap and before the first
+/// load).
 ///
 /// The second open, once, only after a first open that landed on sign-in: Cancel
 /// on the sign-in banner (or, with no banner, the toolbar's Switch Instance), the instance list, the
 /// same row again, and the same 60 s classification. After a first open that reached anything else
 /// the second is `none`.
 ///
-/// The round prints one closed line, `[rounds] round=<k> arm=<baseline|flush1|flush2>
+/// The round prints one closed line, `[rounds] round=<k> arm=<probes_off|probes_on>
 /// first=<workbench|signin|other> second=<workbench|signin|other|none> fresh=<true|false>
 /// row_online_after=<whole seconds from the row first listed to first seen online>`, and,
 /// only when the first open landed on sign-in, each step of the second open after it:
@@ -46,8 +44,8 @@ import XCTest
 /// A second closed line follows it, `[rounds] marks round=<k> arm=<arm> list_at=<epoch seconds>
 /// tap_at=<epoch seconds> landed_at=<epoch seconds>`: when the instance row was first seen online,
 /// when the first open's tap was made, and when the screen it landed on was first seen (before the
-/// hold that decides it; the report also cuts at the App's session probe's own start, which can come
-/// a poll earlier; the workflow reads the store's cookie file's modification time at those moments).
+/// hold that decides it; the workflow reads the App's cookie files' modification time and count at
+/// those moments).
 /// It never fails for where it landed: that is the measurement. It fails only when
 /// it could not measure (configuration, sign-in, the instance row of the first open). No
 /// screenshots, no attachments, no label text, host or address in any line.
@@ -62,9 +60,8 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
     static let backToListSeconds: TimeInterval = GateEvidence.reopenListSeconds
     /// The arms and the DEBUG-only launch arguments each adds to every round's.
     static let armArguments: [String: [String]] = [
-        "baseline": [],
-        "flush1": ["-AvibeCookieFlushBeforeSignedIn", "1"],
-        "flush2": ["-AvibeCookieFlushBeforeSignedIn", "2"],
+        "probes_off": [],
+        "probes_on": ["-AvibeCookieProbes", "1"],
     ]
     /// The most the controls read may take (checked between reads; one read is bounded by XCTest).
     static let reachableSeconds: TimeInterval = 20
@@ -130,14 +127,14 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
         let roundIndex = Int(env["ROUND_INDEX"] ?? env["TEST_RUNNER_ROUND_INDEX"] ?? "") ?? 0
         let arm = env["ROUND_ARM"] ?? env["TEST_RUNNER_ROUND_ARM"] ?? ""
         guard (1...10).contains(roundIndex), let armArguments = Self.armArguments[arm] else {
-            XCTFail("Stage 0 (config): ROUND_INDEX must be 1-10 and ROUND_ARM baseline, flush1 or flush2")
+            XCTFail("Stage 0 (config): ROUND_INDEX must be 1-10 and ROUND_ARM probes_off or probes_on")
             return
         }
         let config = loadConfigOrFail()
         let deadline = Date().addingTimeInterval(8 * 60)
 
         let avibe = XCUIApplication(bundleIdentifier: avibeBundleID)
-        avibe.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US", "-AvibeSessionProbe", "1"]
+        avibe.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
             + armArguments
         avibe.launch()
         defer { avibe.terminate() }

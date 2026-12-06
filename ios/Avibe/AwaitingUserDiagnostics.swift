@@ -84,58 +84,111 @@ final class LiveAwaitingUserReporting: AwaitingUserReporting {
     }
 }
 
+/// The sign-in guard's read and its one log line. Before a sign-in is published as signed in, the
+/// account's current store must hold avibe.bot's session (`avibe_session` on the control plane's
+/// host and Supabase's `sb-*-auth-token*`, read by name and domain only, never a value), and the
+/// transport that signed in must be bound to that store (`MobileSessionCoordinator`).
+enum SignInGuard {
+    private static let logger = Logger(subsystem: "bot.avibe.ios", category: "SignInGuard")
+
+    /// The read's bound. It is a deadline, not a wait: the read answers in milliseconds from a store
+    /// whose page is loaded, which the transport that just signed in guarantees. A store that has not
+    /// answered by then fails closed.
+    static let readBound: Duration = .seconds(2)
+
+    /// The hosts whose `sb-*-auth-token*` cookies count, as for the awaiting-the-user line.
+    static func authenticationHosts(controlPlaneHost: String?) -> Set<String> {
+        Set(NavigationPolicy.productionAuthenticationOrigins.map(\.host) + [controlPlaneHost?.lowercased()].compactMap { $0 })
+    }
+
+    /// Whether `cookies` hold avibe.bot's session: both cookies, by name and domain.
+    static func holdsSession(_ cookies: [HTTPCookie], controlPlaneHost: String?) -> Bool {
+        AwaitingUserCookieCheck.hasAvibeSession(cookies, controlPlaneHost: controlPlaneHost)
+            && AwaitingUserCookieCheck.hasSupabaseAuth(
+                cookies, authenticationHosts: authenticationHosts(controlPlaneHost: controlPlaneHost)
+            )
+    }
+
+    /// The store's cookies through WebKit's public cookie store, or `nil` when it has not answered
+    /// within `readBound`. Nothing is kept: the caller reads names and domains and lets them go.
+    @MainActor
+    static func liveCookies(in store: WKWebsiteDataStore) async -> [HTTPCookie]? {
+        final class Once { var settled = false }
+        let once = Once()
+        let cookieStore = store.httpCookieStore
+        return await withCheckedContinuation { continuation in
+            let deadline = Task { @MainActor in
+                try? await Task.sleep(for: readBound)
+                guard !Task.isCancelled, !once.settled else { return }
+                once.settled = true
+                continuation.resume(returning: nil)
+            }
+            Task { @MainActor in
+                let cookies: [HTTPCookie] = await withCheckedContinuation { read in
+                    cookieStore.getAllCookies { read.resume(returning: $0) }
+                }
+                guard !once.settled else { return }
+                once.settled = true
+                deadline.cancel()
+                continuation.resume(returning: cookies)
+            }
+        }
+    }
+
+    /// `Sign-in guard: verified=<bool> repeated=<bool> ms=<0...9999>`: closed fields only, so it can
+    /// be public in the log (Release builds included). `ms` is the time of the read-backs alone.
+    static func line(verified: Bool, repeated: Bool, took: Duration) -> String {
+        let ms = milliseconds(took)
+        return "Sign-in guard: verified=\(verified) repeated=\(repeated) ms=\(ms)"
+    }
+
+    static func emit(verified: Bool, repeated: Bool, took: Duration) {
+        let text = line(verified: verified, repeated: repeated, took: took)
+        logger.notice("\(text, privacy: .public)")
+    }
+
+    static func milliseconds(_ took: Duration) -> Int {
+        let (seconds, attoseconds) = took.components
+        return min(max(0, Int(clamping: seconds) &* 1_000 &+ Int(attoseconds / 1_000_000_000_000_000)), 9_999)
+    }
+}
+
 #if DEBUG
-/// DEBUG builds only, for the cookie experiment of `ios-first-open-rounds.yml`:
-/// where between the sign-in and the instance's first load the account's
-/// store loses avibe.bot's cookies, and whether writing the cookies to disk
-/// first keeps them. Every line is closed (a point name, 0/1, integers):
-/// cookie names and domains are read, values never. None of this, its
-/// launch arguments or WebKit's private selector is in a Release build.
+/// DEBUG builds only, and only under `-AvibeCookieProbes 1` (off by default): where between the
+/// sign-in and the instance's first load the account's store holds avibe.bot's cookies, for
+/// `ios-first-open-rounds.yml`. Every line is closed (a point name, 0/1, an integer): cookie names
+/// and domains are read, values never. Neither this nor its launch argument is in a Release build.
 @MainActor
-enum CookieExperiment {
+enum CookieProbes {
     enum Point: String {
         case signin
         case tap
         case beforeFirstLoad = "before_first_load"
     }
 
-    private static let logger = Logger(subsystem: "bot.avibe.ios", category: "CookieExperiment")
+    private static let logger = Logger(subsystem: "bot.avibe.ios", category: "CookieProbes")
 
-    /// `-AvibeCookieFlushBeforeSignedIn 1` flushes before the sign-in is
-    /// published; `2` also at the tap and before the first load.
-    static func flushes(at point: Point) -> Bool {
-        switch UserDefaults.standard.integer(forKey: "AvibeCookieFlushBeforeSignedIn") {
-        case 1: return point == .signin
-        case 2: return true
-        default: return false
-        }
+    /// `-AvibeCookieProbes 1`.
+    static var enabled: Bool {
+        UserDefaults.standard.integer(forKey: "AvibeCookieProbes") == 1
     }
 
-    /// `-AvibeSessionProbe 1`: read avibe.bot's session once from the
-    /// account's store when an open reaches an authentication page.
-    static var probesSession: Bool {
-        UserDefaults.standard.integer(forKey: "AvibeSessionProbe") == 1
-    }
-
-    /// One `Cookie probe:` line from the store's cookie names and domains.
-    /// The read is asked for at the point itself, so it is ordered before
-    /// whatever the caller does next (the hidden sign-in view's teardown),
-    /// and answered later: the caller is never kept waiting. `store` answers
-    /// the store only while the point's account or attempt is current; it is
-    /// asked at the point and again before the line, which is dropped when
-    /// either answer is `nil`.
+    /// One `Cookie probe:` line from the store's cookie names and domains, when `enabled`.
+    /// The read is asked for at the point itself, so it is ordered before whatever the caller does
+    /// next (the hidden sign-in view's teardown), and answered later: the caller is never kept
+    /// waiting. `store` answers the store only while the point's account or attempt is current; it
+    /// is asked at the point and again before the line, which is dropped when either answer is
+    /// `nil`.
     static func probe(
         _ point: Point,
         controlPlaneHost: String?,
         store: @escaping @MainActor () -> WKWebsiteDataStore?
     ) {
-        guard let cookieStore = store()?.httpCookieStore else {
+        guard enabled, let cookieStore = store()?.httpCookieStore else {
             return
         }
         let host = controlPlaneHost?.lowercased()
-        let authenticationHosts = Set(
-            NavigationPolicy.productionAuthenticationOrigins.map(\.host) + [host].compactMap { $0 }
-        )
+        let authenticationHosts = SignInGuard.authenticationHosts(controlPlaneHost: host)
         cookieStore.getAllCookies { cookies in
             Task { @MainActor in
                 guard store() != nil else {
@@ -157,78 +210,6 @@ enum CookieExperiment {
                 )
             }
         }
-    }
-
-    /// Asks WebKit (private SPI, DEBUG only) to write the store's cookies to
-    /// disk. The request is sent now, before the caller's next step; the
-    /// returned flush is what to wait on (`nil` when WebKit does not answer
-    /// to the selector) and holds no reference to the store. One `Cookie
-    /// flush:` line when the answer or the 3 s bound comes, whether or not
-    /// anyone waits.
-    static func startFlush(_ point: Point, store: WKWebsiteDataStore) -> CookieFlush? {
-        let cookieStore = store.httpCookieStore
-        let selector = NSSelectorFromString("_flushCookiesToDiskWithCompletionHandler:")
-        guard cookieStore.responds(to: selector) else {
-            logger.notice("Cookie flush: point=\(point.rawValue, privacy: .public) unavailable")
-            return nil
-        }
-        let flush = CookieFlush(point: point)
-        let completion: @convention(block) () -> Void = {
-            Task { @MainActor in flush.finish(done: true) }
-        }
-        _ = cookieStore.perform(selector, with: unsafeBitCast(completion, to: AnyObject.self))
-        Task { @MainActor in
-            try? await Task.sleep(for: .seconds(3))
-            flush.finish(done: false)
-        }
-        return flush
-    }
-
-    /// One flush request: its answer or its timeout, whichever comes first.
-    @MainActor
-    final class CookieFlush {
-        private let point: Point
-        private let started = ContinuousClock.now
-        private var finished = false
-        private var waiters: [CheckedContinuation<Void, Never>] = []
-
-        init(point: Point) {
-            self.point = point
-        }
-
-        func finish(done: Bool) {
-            guard !finished else {
-                return
-            }
-            finished = true
-            if done {
-                let ms = CookieExperiment.milliseconds(since: started)
-                logger.notice("Cookie flush: point=\(self.point.rawValue, privacy: .public) done ms=\(ms, privacy: .public)")
-            } else {
-                logger.notice("Cookie flush: point=\(self.point.rawValue, privacy: .public) timeout")
-            }
-            waiters.forEach { $0.resume() }
-            waiters.removeAll()
-        }
-
-        func wait() async {
-            guard !finished else {
-                return
-            }
-            await withCheckedContinuation { waiters.append($0) }
-        }
-    }
-
-    /// One `Session probe:` line: 200 (a signed-in session), 401 (signed
-    /// out) or other (anything else, the second factor included).
-    static func sessionProbe(status: String, since started: ContinuousClock.Instant) {
-        let ms = milliseconds(since: started)
-        logger.notice("Session probe: status=\(status, privacy: .public) ms=\(ms, privacy: .public)")
-    }
-
-    static func milliseconds(since started: ContinuousClock.Instant) -> Int {
-        let (seconds, attoseconds) = started.duration(to: .now).components
-        return min(max(0, Int(clamping: seconds) &* 1_000 &+ Int(attoseconds / 1_000_000_000_000_000)), 999_999)
     }
 }
 #endif

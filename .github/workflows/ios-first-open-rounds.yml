@@ -1,33 +1,29 @@
 name: ios-first-open-rounds
 run-name: ios-first-open-rounds ${{ inputs.source_sha }} rounds=${{ inputs.rounds }}
 
-# Manually dispatched measurement: where between a fresh password sign-in and the first open of an
-# instance does the account's store lose avibe.bot's cookies, does writing them to disk first keep
-# them, and where does a second open land, step by step, after a person's Cancel and tap?
+# Manually dispatched measurement, the proof rounds of the one-store fix: after a fresh password
+# sign-in, does the first open of an instance land on the instance or on avibe.bot's sign-in, and
+# what did the App's sign-in guard say?
 #
 # Each round uninstalls the App, resets the simulator keychain, installs the App again (a new
 # website data store, as for a new user), signs in with the CI account and opens the instance
-# (`FirstOpenRoundUITests`); when that first open lands on avibe.bot's sign-in, it records which
-# controls the page offers (booleans and counts), then cancels and opens the same instance once
-# more, recording each step. The report also reads, per round, the App's awaiting-the-user log
-# line (its closed fields only: whether the store held the session cookies, by name and domain,
-# when the sign-in page had come) and, when it is missing, counts why. The row is tapped as soon
-# as it is seen online. The arm is the App's DEBUG-only cookie flush: `baseline` (no argument),
-# `flush1` (`-AvibeCookieFlushBeforeSignedIn 1`: the store's cookies are written to disk before the
-# sign-in is published) and `flush2` (`... 2`: also at the tap and before the first load); every
-# arm passes `-AvibeSessionProbe 1` (one read of avibe.bot's session from the store when an open
-# reaches an authentication page). The App's DEBUG-only `Cookie probe:` lines say, at the sign-in,
-# the tap and before the first load, whether the store held the cookies (names and domains only).
-# Per round the rounds step also samples the modification time of the store's cookie file in the
-# App's data container every 0.5 s (integers only, kept for the report), and the report reads
-# WebKit Networking's process ids and three counts from the simulator's log. The arms rotate
-# (baseline, flush1, flush2, ...) for `rounds` rounds each (1-10). Rounds take about 2-3.5 minutes
-# each, a round that lands on sign-in up to about 20 s more for reading its controls (bounded) and
-# a flush arm at most 3 s per flush, and the builds about 10-25 minutes, so the default 3 x 8 rounds
-# take about 100-120 minutes, and the maximum 3 x 10 (at most about 115 minutes of rounds) still
-# fits the rounds step's 120 minutes and the job's 180, which are unchanged, but with little to
-# spare. (The DEBUG-only hooks `-AvibeDirectPathMode` and
-# `-AvibeDirectBindDelayMs` stay in the App unused here; every hook's Release exclusion is proved.)
+# (`FirstOpenRoundUITests`), tapping the row as soon as it is seen online (no delay); when that
+# first open lands on avibe.bot's sign-in, it records which controls the page offers (booleans and
+# counts), then cancels and opens the same instance once more, recording each step. The report
+# reads, per round, the App's awaiting-the-user line and its sign-in guard line (`Sign-in guard:
+# verified=<bool> repeated=<bool> ms=<n>`, written in every build), closed fields only. The arms
+# alternate: `probes_off` (no argument) and `probes_on` (the DEBUG-only `-AvibeCookieProbes 1`: the
+# App's `Cookie probe:` lines say, at the sign-in, the tap and before the first load, whether the
+# store held the session cookies, by name and domain), `rounds` rounds each (1-10, default 8). Per
+# round the rounds step also samples, every 0.5 s, how many WebKit `*.binarycookies` files the App's
+# `Library/WebKit` holds and the newest one's modification time, and at the end how many other
+# cookie files `Library` holds (integers only), and the report reads
+# WebKit Networking's process ids and three counts from the simulator's log. The target: at most
+# one sign-in landing in 8 rounds per arm. Rounds take about 2-3.5 minutes each (a round that lands
+# on sign-in up to about 20 s more for reading its controls) and the builds about 10-25 minutes, so
+# the default 2 x 8 rounds take about 60-80 minutes. (The DEBUG-only hooks `-AvibeDirectPathMode`
+# and `-AvibeDirectBindDelayMs` stay in the App unused here; every hook's Release exclusion is
+# proved.)
 #
 # Security boundaries (the same as ios-real-instance-gate.yml):
 # - workflow_dispatch only, from master, under the master-only environment `ios-real-pairing`.
@@ -42,8 +38,9 @@ run-name: ios-first-open-rounds ${{ inputs.source_sha }} rounds=${{ inputs.round
 #   taken from this workflow's own revision, in a closed alphabet: no log text, cookie, URL,
 #   host, address, path, token or crash report name. Nothing is uploaded.
 # - The Release configuration of the App is built too (unsigned, before any secret), and must not
-#   contain any DEBUG-only hook, WebKit's private flush selector or the experiment's log texts; the
-#   job stops there if it does.
+#   contain any DEBUG-only hook or the probes' log text; the job stops there if it does. The same
+#   step proves the retired cookie experiment (its flush and session-probe launch arguments, its log
+#   texts and WebKit's private flush selector) is gone from every tracked file.
 # - At the end the App is uninstalled and the simulator keychain reset, so the CI account does
 #   not stay signed in on the host.
 # The job fails only when it could not measure (build, sign-in, simulator), never for where a
@@ -60,7 +57,7 @@ on:
         required: true
         type: string
       rounds:
-        description: "Rounds per arm (integer 1-10, default 8); about 2-3.5 minutes each, three arms"
+        description: "Rounds per arm (integer 1-10, default 8); about 2-3.5 minutes each, two arms"
         required: false
         default: "8"
         type: string
@@ -143,8 +140,7 @@ jobs:
           grep -qF 'ROUND_ARM' ios/AvibeRealGateUITests/FirstOpenRoundUITests.swift
           grep -qF 'AvibeDirectBindDelayMs' ios/Avibe/DirectPathController.swift
           grep -qF 'AvibeDirectPathMode' ios/Avibe/DirectPathController.swift
-          for hook in AvibeCookieFlushBeforeSignedIn AvibeSessionProbe _flushCookiesToDiskWithCompletionHandler \
-            "Cookie probe:" "Cookie flush:" "Session probe:"; do
+          for hook in AvibeCookieProbes "Cookie probe:" "Sign-in guard:"; do
             grep -qF "$hook" ios/Avibe/AwaitingUserDiagnostics.swift
           done
 
@@ -242,8 +238,7 @@ jobs:
         id: debug-build
         run: |
           set -euo pipefail
-          DEBUG_ONLY_HOOKS=(AvibeDirectBindDelayMs AvibeDirectPathMode AvibeCookieFlushBeforeSignedIn AvibeSessionProbe
-            _flushCookiesToDiskWithCompletionHandler "Cookie probe:" "Cookie flush:" "Session probe:")
+          DEBUG_ONLY_HOOKS=(AvibeDirectBindDelayMs AvibeDirectPathMode AvibeCookieProbes "Cookie probe:")
           xcodebuild \
             -project ios/Avibe.xcodeproj \
             -scheme AvibeRealGate \
@@ -278,8 +273,28 @@ jobs:
       - name: Build the Release App (unsigned) and prove it excludes the hooks
         run: |
           set -euo pipefail
-          DEBUG_ONLY_HOOKS=(AvibeDirectBindDelayMs AvibeDirectPathMode AvibeCookieFlushBeforeSignedIn AvibeSessionProbe
-            _flushCookiesToDiskWithCompletionHandler "Cookie probe:" "Cookie flush:" "Session probe:")
+          # The retired cookie experiment is gone from every tracked file, tests and docs included.
+          # Each string is spelled in two pieces here, so this file does not carry it either.
+          RETIRED=("_flush""CookiesToDiskWithCompletionHandler" "AvibeCookie""FlushBeforeSignedIn"
+            "AvibeSession""Probe" "Cookie"" flush:" "Session"" probe:")
+          retired_found=0
+          for retired in "${RETIRED[@]}"; do
+            code=0
+            git grep -a -q -F -e "$retired" -- . || code=$?
+            if [ "$code" = 0 ]; then
+              retired_found=1
+            elif [ "$code" != 1 ]; then
+              echo "::error::The tree could not be searched for the retired experiment"
+              exit 1
+            fi
+          done
+          if [ "$retired_found" = 1 ]; then
+            echo "[rounds] tree excludes the retired experiment=false"
+            echo "::error::A tracked file still carries the retired cookie experiment"
+            exit 1
+          fi
+          echo "[rounds] tree excludes the retired experiment=true"
+          DEBUG_ONLY_HOOKS=(AvibeDirectBindDelayMs AvibeDirectPathMode AvibeCookieProbes "Cookie probe:")
           xcodebuild \
             -project ios/Avibe.xcodeproj \
             -scheme Avibe \
@@ -318,7 +333,7 @@ jobs:
           rm -f "$RUNNER_TEMP/release-strings.txt"
           if [ "$found" = 1 ]; then
             echo "[rounds] release build excludes the hooks=false"
-            echo "::error::The Release App contains a DEBUG-only hook, the private selector or an experiment log text"
+            echo "::error::The Release App contains a DEBUG-only hook or the probes' log text"
             exit 1
           elif [ "$unreadable" = 1 ]; then
             echo "::error::The Release App could not be searched for the hooks"
@@ -376,7 +391,7 @@ jobs:
           in_a_row=0
           # The plan is read on descriptor 3, so nothing in the loop can consume it from stdin.
           while read -r k arm <&3; do
-            if ! [[ "$k" =~ ^[0-9]{1,2}$ && "$arm" =~ ^(baseline|flush1|flush2)$ ]]; then
+            if ! [[ "$k" =~ ^[0-9]{1,2}$ && "$arm" =~ ^(probes_off|probes_on)$ ]]; then
               echo "::error::The round plan has an unexpected line."
               exit 1
             fi
@@ -388,9 +403,11 @@ jobs:
             xcrun simctl install "$SIMULATOR_ID" "$app"
             find "$reports" -maxdepth 1 -name '*WebKit.Networking*' -print > "$dir/before-$seq.txt" 2>/dev/null || true
 
-            # Every 0.5 s while the round runs: `<epoch> <mtime|none>`, the newest modification time
-            # of the store's cookie file in the App's data container (integers only; the container's
-            # path and the store's identifier stay in this shell). One `files <n>` line at the end.
+            # Every 0.5 s while the round runs: `<epoch> <mtime|none> <count>`, the newest modification
+            # time and the number of WebKit's `*.binarycookies` files (under the App's
+            # `Library/WebKit`; integers only: the container's path and the files' paths stay in this
+            # shell, `stat` prints only times). One `files <webkit> <other>` line at the end, `other`
+            # counting the rest under `Library` (Foundation's own cookie file among them).
             samples="$dir/cookie-$seq.txt"
             : > "$samples"
             (
@@ -400,15 +417,17 @@ jobs:
                   container="$(xcrun simctl get_app_container "$SIMULATOR_ID" bot.avibe.ios data 2>/dev/null || true)"
                 fi
                 mtime=none
-                if [ -n "$container" ]; then
-                  for file in "$container"/Library/WebKit/WebsiteDataStore/*/Cookies/Cookies.binarycookies; do
-                    seen="$(stat -f %m "$file" 2>/dev/null || true)"
-                    if [[ "$seen" =~ ^[0-9]{9,11}$ ]] && { [ "$mtime" = none ] || [ "$seen" -gt "$mtime" ]; }; then
+                count=0
+                if [ -n "$container" ] && [ -d "$container/Library/WebKit" ]; then
+                  for seen in $(find "$container/Library/WebKit" -name '*.binarycookies' -exec stat -f %m {} + 2>/dev/null || true); do
+                    [[ "$seen" =~ ^[0-9]{9,11}$ ]] || continue
+                    count=$((count + 1))
+                    if [ "$mtime" = none ] || [ "$seen" -gt "$mtime" ]; then
                       mtime="$seen"
                     fi
                   done
                 fi
-                echo "$(date +%s) $mtime" >> "$samples"
+                echo "$(date +%s) $mtime $count" >> "$samples"
                 sleep 0.5
               done
             ) &
@@ -438,12 +457,15 @@ jobs:
             wait "$sampler" 2>/dev/null || true
             sampler=""
             container="$(xcrun simctl get_app_container "$SIMULATOR_ID" bot.avibe.ios data 2>/dev/null || true)"
-            files=0
+            webkit_files=0
+            other_files=0
             if [ -n "$container" ] && [ -d "$container/Library" ]; then
-              files="$(find "$container/Library" -name '*.binarycookies' 2>/dev/null | wc -l | tr -d ' ' || true)"
+              webkit_files="$(find "$container/Library/WebKit" -name '*.binarycookies' 2>/dev/null | wc -l | tr -d ' ' || true)"
+              other_files="$(find "$container/Library" -name '*.binarycookies' -not -path "$container/Library/WebKit/*" 2>/dev/null | wc -l | tr -d ' ' || true)"
             fi
-            [[ "$files" =~ ^[0-9]{1,4}$ ]] || files=0
-            echo "files $files" >> "$samples"
+            [[ "$webkit_files" =~ ^[0-9]{1,4}$ ]] || webkit_files=0
+            [[ "$other_files" =~ ^[0-9]{1,4}$ ]] || other_files=0
+            echo "files $webkit_files $other_files" >> "$samples"
             sleep 5
             find "$reports" -maxdepth 1 -name '*WebKit.Networking*' -print > "$dir/after-$seq.txt" 2>/dev/null || true
 

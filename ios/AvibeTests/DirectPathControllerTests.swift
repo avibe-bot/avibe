@@ -3166,8 +3166,9 @@ private final class Harness {
             testBaseURL: URL(string: "http://127.0.0.1:43127")!
         ),
         websiteDataStore: websiteDataStore,
-        transportFactory: { [account] _, _ in
-            account
+        transportFactory: { [account] _, _, identifier in
+            account.storeIdentifier = identifier
+            return account
         },
         onOpenRuntime: { [unowned self] in
             self.lastOpened = $0
@@ -3425,6 +3426,7 @@ private final class InMemoryAccountStores {
 /// The account transport, reduced to the session it answers with.
 @MainActor
 private final class StandInAccountTransport: MobileAuthTransporting {
+    var storeIdentifier = UUID()
     var session: MobileSessionSnapshot?
 
     func requestOTP(email: String) async throws -> Int {

@@ -53,13 +53,13 @@ MAX_CRASH_NAMES = 5
 #                         switches to awaiting the user (cookie presence read by name and domain only)
 #                         "Runtime open: awaiting the user: store_current=<bool> b_has_avibe_session=<bool>
 #                          b_has_sb_auth=<bool> route_writes_during_open=<n> late_route=<bool>"
-#   cookie probe:         AwaitingUserDiagnostics.swift `CookieExperiment.probe`, notice, DEBUG builds only
+#   cookie probe:         AwaitingUserDiagnostics.swift `CookieProbes.probe`, notice, DEBUG builds only and
+#                         only under `-AvibeCookieProbes 1`
 #                         "Cookie probe: point=<signin|tap|before_first_load> b_has_avibe_session=<0|1>
 #                          b_has_sb_auth=<0|1> cp_cookies=<0..99>"
-#   cookie flush_done / flush_missed: `CookieExperiment.flush`, notice, DEBUG builds only
-#                         "Cookie flush: point=<point> done ms=<n>", "Cookie flush: point=<point> <timeout|unavailable>"
-#   session probe:        `CookieExperiment.sessionProbe`, notice, DEBUG builds only
-#                         "Session probe: status=<200|401|other> ms=<n>"
+#   sign_in guard:        AwaitingUserDiagnostics.swift `SignInGuard.line`, notice, every build, once per
+#                         sign-in the guard checked
+#                         "Sign-in guard: verified=<bool> repeated=<bool> ms=<0..9999>"
 # Not added (their text can carry free text): `Direct path: listener failure: <reason>; ...`, the
 # `Direct connection:` and `Direct relays closed` lines, and every other logger call.
 TEMPLATES: dict[str, re.Pattern[str]] = {
@@ -82,17 +82,13 @@ TEMPLATES: dict[str, re.Pattern[str]] = {
         r"Cookie probe: point=(?P<point>signin|tap|before_first_load) b_has_avibe_session=(?P<b_has_avibe_session>[01]) "
         r"b_has_sb_auth=(?P<b_has_sb_auth>[01]) cp_cookies=(?P<cp_cookies>[0-9]{1,2})"
     ),
-    "cookie flush_done": re.compile(
-        r"Cookie flush: point=(?P<point>signin|tap|before_first_load) done ms=(?P<ms>[0-9]{1,6})"
+    "sign_in guard": re.compile(
+        r"Sign-in guard: verified=(?P<verified>true|false) repeated=(?P<repeated>true|false) ms=(?P<ms>[0-9]{1,4})"
     ),
-    "cookie flush_missed": re.compile(
-        r"Cookie flush: point=(?P<point>signin|tap|before_first_load) (?P<outcome>timeout|unavailable)"
-    ),
-    "session probe": re.compile(r"Session probe: status=(?P<status>200|401|other) ms=(?P<ms>[0-9]{1,6})"),
 }
 BOOLEANS = ("true", "false")
 # The words a template's closed alternatives may capture; every other value is an integer.
-WORDS = ("signin", "tap", "before_first_load", "timeout", "unavailable", "other")
+WORDS = ("signin", "tap", "before_first_load")
 
 # `log show --style compact`: "<date> <time>[<zone>] <type> <process>[<pid>:<tid>] [<subsystem>:<category>] <message>".
 # The subsystem group is required and must be the App's: a line from anything else prints nothing.
