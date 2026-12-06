@@ -6,7 +6,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from threading import RLock
-from typing import Callable, TypeVar
+from typing import Callable, Iterator, TypeVar
 
 from sqlalchemy import Engine, create_engine, event
 from sqlalchemy.engine import URL
@@ -23,6 +23,17 @@ _T = TypeVar("_T")
 #: Pauses between the attempts of ``retry_sqlite_write``: three attempts in all.
 SQLITE_WRITE_RETRY_DELAYS = (0.05, 0.1)
 _SQLITE_BUSY = 5
+
+
+@contextmanager
+def try_read_index(index_name: str) -> Iterator[None]:
+    """Ignore only a missing INDEXED BY hint; the caller then reads unhinted."""
+    try:
+        yield
+    except OperationalError as exc:
+        if not isinstance(exc.orig, sqlite3.OperationalError) or str(exc.orig) != f"no such index: {index_name}":
+            raise
+        logger.warning("Missing SQLite index %s; using unhinted read", index_name)
 
 
 def escape_sql_like(value: str) -> str:
