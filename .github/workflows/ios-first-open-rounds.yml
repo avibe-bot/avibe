@@ -1,9 +1,9 @@
 name: ios-first-open-rounds
 run-name: ios-first-open-rounds ${{ inputs.source_sha }} rounds=${{ inputs.rounds }}
 
-# Manually dispatched measurement: where does the first open of an instance land after a fresh
-# password sign-in, by how long the round waits between the instance row appearing and the tap,
-# and where does a second open land, step by step, after a person's Cancel and tap?
+# Manually dispatched measurement: where between a fresh password sign-in and the first open of an
+# instance does the account's store lose avibe.bot's cookies, does writing them to disk first keep
+# them, and where does a second open land, step by step, after a person's Cancel and tap?
 #
 # Each round uninstalls the App, resets the simulator keychain, installs the App again (a new
 # website data store, as for a new user), signs in with the CI account and opens the instance
@@ -11,16 +11,23 @@ run-name: ios-first-open-rounds ${{ inputs.source_sha }} rounds=${{ inputs.round
 # controls the page offers (booleans and counts), then cancels and opens the same instance once
 # more, recording each step. The report also reads, per round, the App's awaiting-the-user log
 # line (its closed fields only: whether the store held the session cookies, by name and domain,
-# when the sign-in page had come) and, when it is missing, counts why. The arm is `tap_delay`,
-# 0, 3 or 8 seconds between the instance row first seen online in the list and the first open's
-# tap; nothing else differs, and the App launches with no DEBUG argument. The arms rotate (0, 3, 8, 0, 3, 8, ...)
-# for `rounds` rounds each (1-10). Rounds take about 2-3.5 minutes each (v2 took 1.8 on average),
-# a round that lands on sign-in up to about 20 s more for reading its controls (bounded), and the
-# builds about 10-25 minutes, so the default 3 x 8 rounds take about 110-120 minutes at most, and
-# the maximum 3 x 10 (at most about 115 minutes of rounds) still fits the rounds step's 120 minutes
-# and the job's 180, which are unchanged, but with little to spare. (The DEBUG-only hooks
-# `-AvibeDirectPathMode` and `-AvibeDirectBindDelayMs` stay in the App unused here; their Release
-# exclusion is still proved.)
+# when the sign-in page had come) and, when it is missing, counts why. The row is tapped as soon
+# as it is seen online. The arm is the App's DEBUG-only cookie flush: `baseline` (no argument),
+# `flush1` (`-AvibeCookieFlushBeforeSignedIn 1`: the store's cookies are written to disk before the
+# sign-in is published) and `flush2` (`... 2`: also at the tap and before the first load); every
+# arm passes `-AvibeSessionProbe 1` (one read of avibe.bot's session from the store when an open
+# reaches an authentication page). The App's DEBUG-only `Cookie probe:` lines say, at the sign-in,
+# the tap and before the first load, whether the store held the cookies (names and domains only).
+# Per round the rounds step also samples the modification time of the store's cookie file in the
+# App's data container every 0.5 s (integers only, kept for the report), and the report reads
+# WebKit Networking's process ids and three counts from the simulator's log. The arms rotate
+# (baseline, flush1, flush2, ...) for `rounds` rounds each (1-10). Rounds take about 2-3.5 minutes
+# each, a round that lands on sign-in up to about 20 s more for reading its controls (bounded) and
+# a flush arm at most 3 s per flush, and the builds about 10-25 minutes, so the default 3 x 8 rounds
+# take about 100-120 minutes, and the maximum 3 x 10 (at most about 115 minutes of rounds) still
+# fits the rounds step's 120 minutes and the job's 180, which are unchanged, but with little to
+# spare. (The DEBUG-only hooks `-AvibeDirectPathMode` and
+# `-AvibeDirectBindDelayMs` stay in the App unused here; every hook's Release exclusion is proved.)
 #
 # Security boundaries (the same as ios-real-instance-gate.yml):
 # - workflow_dispatch only, from master, under the master-only environment `ios-real-pairing`.
@@ -28,12 +35,15 @@ run-name: ios-first-open-rounds ${{ inputs.source_sha }} rounds=${{ inputs.round
 #   before any code from the checkout executes.
 # - Builds everything before any secret is loaded. `AVIBE_CI_PAIRING_EMAIL` and
 #   `AVIBE_CI_PAIRING_PASSWORD` reach ONLY the rounds step, which runs the prebuilt UI test and
-#   `simctl`/`find`; no repository script runs in it and it prints nothing from the test's log.
+#   `simctl`/`find`/`stat`; no repository script runs in it and it prints nothing from the test's
+#   log or the App's data container (the container path and the store's identifier are never
+#   printed or recorded).
 # - Everything about the rounds is printed by one script, `ios/scripts/first_open_rounds.py`,
 #   taken from this workflow's own revision, in a closed alphabet: no log text, cookie, URL,
 #   host, address, path, token or crash report name. Nothing is uploaded.
 # - The Release configuration of the App is built too (unsigned, before any secret), and must not
-#   contain either DEBUG-only hook; the job stops there if it does.
+#   contain any DEBUG-only hook, WebKit's private flush selector or the experiment's log texts; the
+#   job stops there if it does.
 # - At the end the App is uninstalled and the simulator keychain reset, so the CI account does
 #   not stay signed in on the host.
 # The job fails only when it could not measure (build, sign-in, simulator), never for where a
@@ -50,7 +60,7 @@ on:
         required: true
         type: string
       rounds:
-        description: "Rounds per tap_delay arm (integer 1-10, default 8); about 2-3.5 minutes each, three arms"
+        description: "Rounds per arm (integer 1-10, default 8); about 2-3.5 minutes each, three arms"
         required: false
         default: "8"
         type: string
@@ -127,12 +137,16 @@ jobs:
               env_file.write(f"ROUNDS_PER_ARM={int(raw_rounds)}\n")
           PY
 
-          # The source must carry the tap-delay round test and the hooks the Release check looks
-          # for; an older one would measure nothing.
+          # The source must carry the arm round test and the hooks the Release check looks for; an
+          # older one would measure nothing.
           [ -f ios/AvibeRealGateUITests/FirstOpenRoundUITests.swift ]
-          grep -qF 'ROUND_TAP_DELAY' ios/AvibeRealGateUITests/FirstOpenRoundUITests.swift
+          grep -qF 'ROUND_ARM' ios/AvibeRealGateUITests/FirstOpenRoundUITests.swift
           grep -qF 'AvibeDirectBindDelayMs' ios/Avibe/DirectPathController.swift
           grep -qF 'AvibeDirectPathMode' ios/Avibe/DirectPathController.swift
+          for hook in AvibeCookieFlushBeforeSignedIn AvibeSessionProbe _flushCookiesToDiskWithCompletionHandler \
+            "Cookie probe:" "Cookie flush:" "Session probe:"; do
+            grep -qF "$hook" ios/Avibe/AwaitingUserDiagnostics.swift
+          done
 
           [ -d "$DEVELOPER_DIR" ]
           xcodebuild -version
@@ -228,6 +242,8 @@ jobs:
         id: debug-build
         run: |
           set -euo pipefail
+          DEBUG_ONLY_HOOKS=(AvibeDirectBindDelayMs AvibeDirectPathMode AvibeCookieFlushBeforeSignedIn AvibeSessionProbe
+            _flushCookiesToDiskWithCompletionHandler "Cookie probe:" "Cookie flush:" "Session probe:")
           xcodebuild \
             -project ios/Avibe.xcodeproj \
             -scheme AvibeRealGate \
@@ -247,20 +263,23 @@ jobs:
             "$RUNNER_TEMP/RealGateDerivedData/Build/Products/Debug-iphonesimulator/Avibe.app/Avibe" \
             "$RUNNER_TEMP/RealGateDerivedData/Build/Products/Debug-iphonesimulator/Avibe.app/Avibe.debug.dylib" \
             YES
-          # Positive control for the Release check below: the Debug App does carry both hooks.
+          # Positive control for the Release check below: the Debug App carries every hook.
           debug_app="$RUNNER_TEMP/RealGateDerivedData/Build/Products/Debug-iphonesimulator/Avibe.app"
-          if grep -r -a -F -l "AvibeDirectBindDelayMs" "$debug_app" >/dev/null \
-            && grep -r -a -F -l "AvibeDirectPathMode" "$debug_app" >/dev/null; then
-            echo "[rounds] debug build carries the hooks=true"
-          else
-            echo "[rounds] debug build carries the hooks=false"
-            echo "::error::The Debug App does not contain both DEBUG-only hooks; the Release check below would prove nothing"
+          carries=true
+          for hook in "${DEBUG_ONLY_HOOKS[@]}"; do
+            grep -r -a -F -l "$hook" "$debug_app" >/dev/null || carries=false
+          done
+          echo "[rounds] debug build carries the hooks=$carries"
+          if [ "$carries" != true ]; then
+            echo "::error::The Debug App does not contain every DEBUG-only hook; the Release check below would prove nothing"
             exit 1
           fi
 
       - name: Build the Release App (unsigned) and prove it excludes the hooks
         run: |
           set -euo pipefail
+          DEBUG_ONLY_HOOKS=(AvibeDirectBindDelayMs AvibeDirectPathMode AvibeCookieFlushBeforeSignedIn AvibeSessionProbe
+            _flushCookiesToDiskWithCompletionHandler "Cookie probe:" "Cookie flush:" "Session probe:")
           xcodebuild \
             -project ios/Avibe.xcodeproj \
             -scheme Avibe \
@@ -280,10 +299,10 @@ jobs:
           # Each search on its own, by exit status: 0 found, 1 not found, anything else is an error
           # (an unreadable file must not read as "not found").
           strings -a "$app/Avibe" > "$RUNNER_TEMP/release-strings.txt"
-          # Every search for both hooks must say "not found" (1); a 0 is a hook, anything else an error.
+          # Every search for every hook must say "not found" (1); a 0 is a hook, anything else an error.
           found=0
           unreadable=0
-          for hook in AvibeDirectBindDelayMs AvibeDirectPathMode; do
+          for hook in "${DEBUG_ONLY_HOOKS[@]}"; do
             binary=0
             grep -F -q "$hook" "$RUNNER_TEMP/release-strings.txt" || binary=$?
             bundle=0
@@ -299,7 +318,7 @@ jobs:
           rm -f "$RUNNER_TEMP/release-strings.txt"
           if [ "$found" = 1 ]; then
             echo "[rounds] release build excludes the hooks=false"
-            echo "::error::The Release App contains a DEBUG-only hook"
+            echo "::error::The Release App contains a DEBUG-only hook, the private selector or an experiment log text"
             exit 1
           elif [ "$unreadable" = 1 ]; then
             echo "::error::The Release App could not be searched for the hooks"
@@ -338,12 +357,16 @@ jobs:
           xcresult="$RUNNER_TEMP/FirstOpenRound.xcresult"
           mkdir -p "$dir"
           : > "$records"
+          sampler=""
           cleanup() {
+            if [ -n "$sampler" ]; then
+              kill "$sampler" 2>/dev/null || true
+            fi
             rm -rf "$xcresult" "$raw_log"
           }
           trap cleanup EXIT INT TERM
 
-          # The round line's fields after `tap_delay`; the steps of the second open, the epoch
+          # The round line's fields after `arm`; the steps of the second open, the epoch
           # second it began (which bounds the first open's App log for the report), and which
           # controls the sign-in page offered (booleans and counts, `none` when not read in time)
           # follow only a first open that landed on sign-in.
@@ -352,8 +375,8 @@ jobs:
           failed=0
           in_a_row=0
           # The plan is read on descriptor 3, so nothing in the loop can consume it from stdin.
-          while read -r k delay <&3; do
-            if ! [[ "$k" =~ ^[0-9]{1,2}$ && "$delay" =~ ^(0|3|8)$ ]]; then
+          while read -r k arm <&3; do
+            if ! [[ "$k" =~ ^[0-9]{1,2}$ && "$arm" =~ ^(baseline|flush1|flush2)$ ]]; then
               echo "::error::The round plan has an unexpected line."
               exit 1
             fi
@@ -365,9 +388,35 @@ jobs:
             xcrun simctl install "$SIMULATOR_ID" "$app"
             find "$reports" -maxdepth 1 -name '*WebKit.Networking*' -print > "$dir/before-$seq.txt" 2>/dev/null || true
 
+            # Every 0.5 s while the round runs: `<epoch> <mtime|none>`, the newest modification time
+            # of the store's cookie file in the App's data container (integers only; the container's
+            # path and the store's identifier stay in this shell). One `files <n>` line at the end.
+            samples="$dir/cookie-$seq.txt"
+            : > "$samples"
+            (
+              container=""
+              while :; do
+                if [ -z "$container" ]; then
+                  container="$(xcrun simctl get_app_container "$SIMULATOR_ID" bot.avibe.ios data 2>/dev/null || true)"
+                fi
+                mtime=none
+                if [ -n "$container" ]; then
+                  for file in "$container"/Library/WebKit/WebsiteDataStore/*/Cookies/Cookies.binarycookies; do
+                    seen="$(stat -f %m "$file" 2>/dev/null || true)"
+                    if [[ "$seen" =~ ^[0-9]{9,11}$ ]] && { [ "$mtime" = none ] || [ "$seen" -gt "$mtime" ]; }; then
+                      mtime="$seen"
+                    fi
+                  done
+                fi
+                echo "$(date +%s) $mtime" >> "$samples"
+                sleep 0.5
+              done
+            ) &
+            sampler=$!
+
             start="$(date +%s)"
             status=0
-            TEST_RUNNER_ROUND_INDEX="$k" TEST_RUNNER_ROUND_TAP_DELAY="$delay" /usr/bin/xcodebuild \
+            TEST_RUNNER_ROUND_INDEX="$k" TEST_RUNNER_ROUND_ARM="$arm" /usr/bin/xcodebuild \
               -project ios/Avibe.xcodeproj \
               -scheme AvibeRealGate \
               -configuration Debug \
@@ -385,6 +434,16 @@ jobs:
               test-without-building \
               < /dev/null > "$raw_log" 2>&1 || status=$?
             end="$(date +%s)"
+            kill "$sampler" 2>/dev/null || true
+            wait "$sampler" 2>/dev/null || true
+            sampler=""
+            container="$(xcrun simctl get_app_container "$SIMULATOR_ID" bot.avibe.ios data 2>/dev/null || true)"
+            files=0
+            if [ -n "$container" ] && [ -d "$container/Library" ]; then
+              files="$(find "$container/Library" -name '*.binarycookies' 2>/dev/null | wc -l | tr -d ' ' || true)"
+            fi
+            [[ "$files" =~ ^[0-9]{1,4}$ ]] || files=0
+            echo "files $files" >> "$samples"
             sleep 5
             find "$reports" -maxdepth 1 -name '*WebKit.Networking*' -print > "$dir/after-$seq.txt" 2>/dev/null || true
 
@@ -394,7 +453,12 @@ jobs:
             online_after=none
             steps="none none none none none none none"
             controls="none none none none none none none none none none none none none none"
-            line="$(grep -aoE "\[rounds\] round=$k tap_delay=$delay $fields" "$raw_log" | tail -n 1 || true)"
+            line="$(grep -aoE "\[rounds\] round=$k arm=$arm $fields" "$raw_log" | tail -n 1 || true)"
+            # The round's marks, epoch seconds only, for the cookie file's samples.
+            marks="$(grep -aoE "\[rounds\] marks round=$k arm=$arm list_at=[0-9]{9,11} tap_at=[0-9]{9,11} landed_at=[0-9]{9,11}$" "$raw_log" | tail -n 1 || true)"
+            if [[ "$marks" =~ list_at=([0-9]{9,11})\ tap_at=([0-9]{9,11})\ landed_at=([0-9]{9,11})$ ]]; then
+              echo "${BASH_REMATCH[1]} ${BASH_REMATCH[2]} ${BASH_REMATCH[3]}" > "$dir/marks-$seq.txt"
+            fi
             if [[ "$line" =~ $fields ]]; then
               landed="${BASH_REMATCH[1]}"
               second="${BASH_REMATCH[2]}"
@@ -418,7 +482,7 @@ jobs:
             if [ "$status" = 0 ] && [ "$landed" != none ]; then
               ok=1
             fi
-            echo "$seq $k $delay $landed $second $steps $controls $fresh $online_after $stage $start $end $ok" >> "$records"
+            echo "$seq $k $arm $landed $second $steps $controls $fresh $online_after $stage $start $end $ok" >> "$records"
             rm -rf "$xcresult" "$raw_log"
 
             if [ "$ok" = 1 ]; then

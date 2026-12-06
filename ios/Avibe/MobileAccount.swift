@@ -1089,6 +1089,10 @@ final class MobileSessionCoordinator {
                     code: code
                 )
                 try self.requireCurrentGeneration(loginGeneration)
+                #if DEBUG
+                await self.cookieExperimentAfterSessionRead(verification.discovery, generation: loginGeneration)
+                try self.requireCurrentGeneration(loginGeneration)
+                #endif
                 try await self.settleKeptPush(
                     for: verification.discovery, generation: loginGeneration
                 )
@@ -1319,6 +1323,10 @@ final class MobileSessionCoordinator {
                     password: password
                 )
                 try self.requireCurrentGeneration(loginGeneration)
+                #if DEBUG
+                await self.cookieExperimentAfterSessionRead(result.discovery, generation: loginGeneration)
+                try self.requireCurrentGeneration(loginGeneration)
+                #endif
                 try await self.settleKeptPush(
                     for: result.discovery, generation: loginGeneration
                 )
@@ -1691,6 +1699,9 @@ final class MobileSessionCoordinator {
             )
         )
         recordInstanceUse(accountID: snapshot.account.id, instanceID: instance.id)
+        #if DEBUG
+        cookieExperimentAtTap()
+        #endif
         deactivateAccountSurface()
         onOpenRuntime(
             MobileRuntimeContext(
@@ -2710,3 +2721,46 @@ final class ColdStartTimings {
         return min(max(0, Int(clamping: seconds) &* 1_000 &+ Int(attoseconds / 1_000_000_000_000_000)), Int(Int32.max))
     }
 }
+
+#if DEBUG
+/// The cookie experiment's sign-in and tap points (`CookieExperiment`).
+extension MobileSessionCoordinator {
+    /// After `/api/mobile/session` answered a signed-in session, before the
+    /// sign-in is published: a probe, and under the flush arms a flush the
+    /// sign-in waits for (at most 3 s).
+    fileprivate func cookieExperimentAfterSessionRead(
+        _ discovery: MobileSessionDiscovery,
+        generation loginGeneration: Int
+    ) async {
+        guard case .signedIn = discovery else {
+            return
+        }
+        CookieExperiment.probe(.signin, controlPlaneHost: controlPlane.baseURL.host) { [weak self] in
+            guard let self, self.generation == loginGeneration else {
+                return nil
+            }
+            return self.websiteDataStore.dataStore
+        }
+        if CookieExperiment.flushes(at: .signin) {
+            await CookieExperiment.startFlush(.signin, store: websiteDataStore.dataStore)?.wait()
+        }
+    }
+
+    /// The tap on an instance, before the hidden sign-in view is torn down: a
+    /// probe, and under `-AvibeCookieFlushBeforeSignedIn 2` a flush that is
+    /// sent here, before the teardown, and not waited for (the selection is
+    /// synchronous).
+    fileprivate func cookieExperimentAtTap() {
+        let tapGeneration = generation
+        CookieExperiment.probe(.tap, controlPlaneHost: controlPlane.baseURL.host) { [weak self] in
+            guard let self, self.generation == tapGeneration else {
+                return nil
+            }
+            return self.websiteDataStore.dataStore
+        }
+        if CookieExperiment.flushes(at: .tap) {
+            _ = CookieExperiment.startFlush(.tap, store: websiteDataStore.dataStore)
+        }
+    }
+}
+#endif

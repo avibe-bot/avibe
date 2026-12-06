@@ -3065,6 +3065,9 @@ final class AppModel: ObservableObject {
                 )
                 if entersAwaitingUser {
                     reportAwaitingUser(attemptID: attemptID, runtime: attempt.runtime)
+                    #if DEBUG
+                    cookieExperimentSessionProbe(runtime: attempt.runtime)
+                    #endif
                 }
             } else {
                 finishRuntimeOpenAutomaticBudget(
@@ -3980,6 +3983,9 @@ final class AppModel: ObservableObject {
                 for: runtime,
                 stillWanted: stillWanted
             )
+            #if DEBUG
+            await self?.cookieExperimentBeforeFirstLoad(attemptID: identity, runtime: runtime)
+            #endif
             guard let self,
                   self.runtimeIdentity == identity,
                   self.runtimeOpenAttempt?.id == identity,
@@ -4866,3 +4872,60 @@ extension DirectMeasureLeg {
         )
     }
 }
+
+#if DEBUG
+/// The cookie experiment's first-load point and session probe
+/// (`CookieExperiment`).
+extension AppModel {
+    /// After the route is prepared, before the instance's view is made: a
+    /// probe, and under `-AvibeCookieFlushBeforeSignedIn 2` a flush the open
+    /// waits for (at most 3 s; the open's own checks follow it).
+    fileprivate func cookieExperimentBeforeFirstLoad(attemptID: Int, runtime: MobileRuntimeContext) async {
+        let store = runtime.websiteDataStoreID
+        CookieExperiment.probe(.beforeFirstLoad, controlPlaneHost: controlPlane.baseURL.host) { [weak self] in
+            guard let self, self.runtimeOpenAttempt?.id == attemptID, self.websiteDataStore.identifier == store else {
+                return nil
+            }
+            return self.websiteDataStore.dataStore
+        }
+        if CookieExperiment.flushes(at: .beforeFirstLoad), websiteDataStore.identifier == store {
+            await CookieExperiment.startFlush(.beforeFirstLoad, store: websiteDataStore.dataStore)?.wait()
+        }
+    }
+
+    /// Under `-AvibeSessionProbe 1`, when an open reaches an authentication
+    /// page: one read of `/api/mobile/session` from the account's store by
+    /// the sign-in transport's own hidden view, made for it and let go after.
+    /// It adds no credential of its own and reads no cookie. Its hidden view
+    /// holds the store for the read (a sign-out meanwhile leaves the old
+    /// store for a later sweep); the line is dropped when the store is no
+    /// longer the account's by then.
+    fileprivate func cookieExperimentSessionProbe(runtime: MobileRuntimeContext) {
+        guard CookieExperiment.probesSession, runtime.websiteDataStoreID == websiteDataStore.identifier else {
+            return
+        }
+        let transport = MobileAuthTransport(
+            controlPlaneURL: controlPlane.baseURL,
+            websiteDataStore: websiteDataStore.dataStore
+        )
+        let started = ContinuousClock.now
+        Task { @MainActor [weak self] in
+            let status: String
+            do {
+                switch try await transport.fetchSession() {
+                case nil: status = "401"
+                case .signedIn?: status = "200"
+                case .secondFactorRequired?: status = "other"
+                }
+            } catch {
+                status = "other"
+            }
+            _ = transport.invalidate()
+            guard let self, self.websiteDataStore.identifier == runtime.websiteDataStoreID else {
+                return
+            }
+            CookieExperiment.sessionProbe(status: status, since: started)
+        }
+    }
+}
+#endif

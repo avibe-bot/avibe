@@ -6,20 +6,21 @@ import XCTest
 /// sign-in, where a second open lands after what a person does about it, step by step.
 ///
 /// The workflow uninstalls and reinstalls the App before every round, so each round starts from a
-/// new website data store, as a new user does. The App launches with no DEBUG argument. The arm is
-/// `ROUND_TAP_DELAY` (`TEST_RUNNER_ROUND_TAP_DELAY`), 0, 3 or 8: the first open's row is tapped no
-/// sooner than that many seconds after the instance row was first seen online in the list (a person
-/// reads the list before tapping; the test otherwise taps within a second). Nothing else differs
-/// between the arms. A row listed offline at first does not count towards the delay, and the round
-/// says for how long it was (`row_online_after`), so an arm whose delay ran out while the row was
-/// offline shows.
+/// new website data store, as a new user does. The first open's row is tapped as soon as it is seen
+/// online in the list (the round says how long it was listed offline first, `row_online_after`).
+/// The arm is `ROUND_ARM` (`TEST_RUNNER_ROUND_ARM`), and it is the only difference between rounds:
+/// `baseline` launches the App with no flush argument, `flush1` with the DEBUG-only
+/// `-AvibeCookieFlushBeforeSignedIn 1` (the store's cookies are written to disk before the sign-in
+/// is published), `flush2` with `... 2` (also at the tap and before the first load). Every arm
+/// passes the DEBUG-only `-AvibeSessionProbe 1` (one read of avibe.bot's session when an open
+/// reaches an authentication page).
 ///
-/// The second open, once, only after a first open that landed on sign-in, with no tap delay: Cancel
+/// The second open, once, only after a first open that landed on sign-in: Cancel
 /// on the sign-in banner (or, with no banner, the toolbar's Switch Instance), the instance list, the
 /// same row again, and the same 60 s classification. After a first open that reached anything else
 /// the second is `none`.
 ///
-/// The round prints ONE closed line, `[rounds] round=<k> tap_delay=<0|3|8>
+/// The round prints one closed line, `[rounds] round=<k> arm=<baseline|flush1|flush2>
 /// first=<workbench|signin|other> second=<workbench|signin|other|none> fresh=<true|false>
 /// row_online_after=<whole seconds from the row first listed to first seen online>`, and,
 /// only when the first open landed on sign-in, each step of the second open after it:
@@ -42,6 +43,11 @@ import XCTest
 /// instance list or empty page, as the gate reads it) and `web_login=<bool>` (a control only
 /// avibe.bot's own login page has: its header's "Back to avibe.bot" or its "Sign up with email +
 /// password" link; "Continue with email" and "Sign in with password" are on both pages).
+/// A second closed line follows it, `[rounds] marks round=<k> arm=<arm> list_at=<epoch seconds>
+/// tap_at=<epoch seconds> landed_at=<epoch seconds>`: when the instance row was first seen online,
+/// when the first open's tap was made, and when the screen it landed on was first seen (before the
+/// hold that decides it; the report also cuts at the App's session probe's own start, which can come
+/// a poll earlier; the workflow reads the store's cookie file's modification time at those moments).
 /// It never fails for where it landed: that is the measurement. It fails only when
 /// it could not measure (configuration, sign-in, the instance row of the first open). No
 /// screenshots, no attachments, no label text, host or address in any line.
@@ -54,10 +60,17 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
     static let signInHoldSeconds: TimeInterval = GateEvidence.awaitingUserSeconds
     /// After the way back from the sign-in page: how long to wait for the instance list and its row.
     static let backToListSeconds: TimeInterval = GateEvidence.reopenListSeconds
-    /// The arms: seconds between the instance row first seen online and the first open's tap.
-    static let tapDelays = [0, 3, 8]
+    /// The arms and the DEBUG-only launch arguments each adds to every round's.
+    static let armArguments: [String: [String]] = [
+        "baseline": [],
+        "flush1": ["-AvibeCookieFlushBeforeSignedIn", "1"],
+        "flush2": ["-AvibeCookieFlushBeforeSignedIn", "2"],
+    ]
     /// The most the controls read may take (checked between reads; one read is bounded by XCTest).
     static let reachableSeconds: TimeInterval = 20
+
+    /// Epoch seconds: when the screen the last `waitForLanding` returned was first seen.
+    private var landingSeenAt = 0
 
     enum Landed: String {
         case workbench
@@ -72,6 +85,9 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
         var tapped = false
         /// Whole seconds from the row first listed to first seen online.
         var onlineAfter = 0
+        /// Epoch seconds: the row first seen online, and the tap.
+        var onlineAt = 0
+        var tappedAt = 0
     }
 
     /// The second open, step by step; the strings are the printed values.
@@ -112,16 +128,17 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
     func testOneRound() {
         let env = ProcessInfo.processInfo.environment
         let roundIndex = Int(env["ROUND_INDEX"] ?? env["TEST_RUNNER_ROUND_INDEX"] ?? "") ?? 0
-        let tapDelay = Int(env["ROUND_TAP_DELAY"] ?? env["TEST_RUNNER_ROUND_TAP_DELAY"] ?? "") ?? -1
-        guard (1...10).contains(roundIndex), Self.tapDelays.contains(tapDelay) else {
-            XCTFail("Stage 0 (config): ROUND_INDEX must be 1-10 and ROUND_TAP_DELAY 0, 3 or 8")
+        let arm = env["ROUND_ARM"] ?? env["TEST_RUNNER_ROUND_ARM"] ?? ""
+        guard (1...10).contains(roundIndex), let armArguments = Self.armArguments[arm] else {
+            XCTFail("Stage 0 (config): ROUND_INDEX must be 1-10 and ROUND_ARM baseline, flush1 or flush2")
             return
         }
         let config = loadConfigOrFail()
         let deadline = Date().addingTimeInterval(8 * 60)
 
         let avibe = XCUIApplication(bundleIdentifier: avibeBundleID)
-        avibe.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        avibe.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US", "-AvibeSessionProbe", "1"]
+            + armArguments
         avibe.launch()
         defer { avibe.terminate() }
         guard avibe.wait(for: .runningForeground, timeout: 30) else {
@@ -135,23 +152,25 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
         }
         let fresh = (signIn["alreadySignedIn"] as? Bool) == false
 
-        let firstRow = tapInstanceRow(in: avibe, host: config.instanceHost, deadline: deadline,
-                                      tapDelay: TimeInterval(tapDelay))
+        let firstRow = tapInstanceRow(in: avibe, host: config.instanceHost, deadline: deadline)
         guard firstRow.tapped else {
             XCTFail("Stage 3 (open-instance): the instance row did not appear online within 90s")
             return
         }
         let first = waitForLanding(in: avibe, host: config.instanceHost)
+        // An open that settled on neither screen: when its wait ended.
+        let landedAt = landingSeenAt > 0 ? landingSeenAt : Int(Date().timeIntervalSince1970)
         // Read before the second open's first tap, while the page is the one the round held.
         let reach: Reachable? = first == .signin ? reachable(in: avibe) : nil
         let second: SecondOpen? = first == .signin ? secondOpen(in: avibe, host: config.instanceHost, deadline: deadline) : nil
-        var line = "[rounds] round=\(roundIndex) tap_delay=\(tapDelay) first=\(first.rawValue) second=\(second?.landed.rawValue ?? "none") fresh=\(fresh) row_online_after=\(firstRow.onlineAfter)"
+        var line = "[rounds] round=\(roundIndex) arm=\(arm) first=\(first.rawValue) second=\(second?.landed.rawValue ?? "none") fresh=\(fresh) row_online_after=\(firstRow.onlineAfter)"
         if let second {
             line += " cancel_found=\(second.cancelFound) back_via=\(second.backVia) back_at_list=\(second.backAtList) row_found=\(second.rowFound) row_tapped=\(second.rowTapped) second_class=\(second.screenClass) second_from=\(second.startedAt)"
         }
         if let reach {
             line += " " + reach.text
         }
+        line += "\n[rounds] marks round=\(roundIndex) arm=\(arm) list_at=\(firstRow.onlineAt) tap_at=\(firstRow.tappedAt) landed_at=\(landedAt)"
         print(line)
     }
 
@@ -276,16 +295,14 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
     }
 
     /// Taps the instance's row once it is listed and not offline, refreshing the list every 6 s
-    /// while the row is missing or offline, and no sooner than `tapDelay` seconds after the row was
-    /// first seen online (while it waits out the delay nothing is tapped). With `watchList`, it also
-    /// records whether the instance list's own markers showed.
+    /// while the row is missing or offline. With `watchList`, it also records whether the instance
+    /// list's own markers showed.
     private func tapInstanceRow(in app: XCUIApplication, host: String, deadline: Date, budget: TimeInterval = 90,
-                                tapDelay: TimeInterval = 0, watchList: Bool = false) -> RowWait {
+                                watchList: Bool = false) -> RowWait {
         let webView = app.webViews.firstMatch
         let end = min(deadline, Date().addingTimeInterval(budget))
         var result = RowWait()
         var firstFound: Date?
-        var firstOnline: Date?
         var lastRefreshAt = Date.distantPast
         while Date() < end {
             _ = dismissSystemAlertsIfPresent()
@@ -298,22 +315,15 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
                 firstFound = found
                 let label = row.label
                 if !label.localizedCaseInsensitiveContains("Offline ·") && !label.localizedCaseInsensitiveContains("is offline") {
-                    let online = firstOnline ?? Date()
-                    if firstOnline == nil {
-                        firstOnline = online
-                        result.onlineAfter = Int(online.timeIntervalSince(found))
-                    }
-                    let wait = tapDelay - Date().timeIntervalSince(online)
-                    if wait > 0 {
-                        Thread.sleep(forTimeInterval: max(0, min(wait, end.timeIntervalSinceNow)))
-                        continue
-                    }
+                    result.onlineAfter = Int(Date().timeIntervalSince(found))
+                    result.onlineAt = Int(Date().timeIntervalSince1970)
                     if !row.isHittable {
                         webView.swipeUp(velocity: .slow)
                         Thread.sleep(forTimeInterval: 0.3)
                     }
                     row.tap()
                     result.tapped = true
+                    result.tappedAt = Int(Date().timeIntervalSince1970)
                     return result
                 }
             }
@@ -335,6 +345,7 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
     /// that showed too late to be held before the time ran out). The consent
     /// page of an instance the account does not own gets one Continue, as in the gate.
     private func waitForLanding(in app: XCUIApplication, host: String) -> Landed {
+        landingSeenAt = 0
         let webView = app.webViews.firstMatch
         let end = Date().addingTimeInterval(Self.outcomeSeconds)
         var workbenchSince: Date?
@@ -371,6 +382,7 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
                 let since = signInSince ?? Date()
                 signInSince = since
                 if Date().timeIntervalSince(since) >= Self.signInHoldSeconds {
+                    landingSeenAt = Int(since.timeIntervalSince1970)
                     return .signin
                 }
             } else {
@@ -387,6 +399,7 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
                 workbenchObservations += 1
                 if workbenchObservations >= GateEvidence.minStableObservations
                     && Date().timeIntervalSince(since) >= GateEvidence.stableWorkbenchSeconds {
+                    landingSeenAt = Int(since.timeIntervalSince1970)
                     return .workbench
                 }
             } else {
