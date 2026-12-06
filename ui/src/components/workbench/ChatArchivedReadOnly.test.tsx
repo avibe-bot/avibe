@@ -14,6 +14,9 @@ import { ToastProvider } from '../../context/ToastProvider';
 import { isVoiceControlDisabled } from '../../lib/voiceRecording';
 import { ChatHeaderBar, MessageRow, ThinkingBubble } from './ChatPage';
 import { messageAuthorAgent, sessionAgentBackend, sessionAgentDisplayName } from './sessionAgentName';
+import { agentDisplayName } from './harnessAgents';
+import { agentDisplayLabel, backendDisplayLabel, getBackendUiMeta } from '../../lib/agentBackends';
+import { scopeRouteSummary } from '../../lib/scopeRouteSummary';
 import { BACKEND_BRAND_MARKS } from '../visual/backendBrandMarks';
 import { Composer } from './Composer';
 import { QuickReplies } from './QuickReplies';
@@ -1084,5 +1087,87 @@ describe('a pending archive request belongs to one session', () => {
     // Nothing requested: an existing target never opens the dialog by itself.
     expect(archiveRequestIsLive(null, 'ses_a')).toBe(false);
     expect(archiveRequestIsLive(null, null)).toBe(false);
+  });
+});
+
+describe('configured-assistant display labels, snapshots, and removed fallback', () => {
+  const RAW_ID = 'assistant-0123456789abcdef';
+  const OTHER_RAW_ID = 'assistant-fedcba9876543210';
+  const configuredAgent: VibeAgentBrief = {
+    ...archivedPm,
+    id: RAW_ID,
+    name: RAW_ID,
+    display_name: 'Kimi 编程助手',
+    backend: RAW_ID,
+    backend_display_name: 'Kimi 编程助手',
+    enabled: true,
+    archived: false,
+    archived_at: null,
+    source: 'configured',
+  };
+
+  it('shows configured display_name for active/disabled, preserves historical snapshot after removal, and falls back only without snapshot', () => {
+    const removedFallback = '已移除的助手';
+    const disabledConfigured: VibeAgentBrief = { ...configuredAgent, enabled: false };
+    expect(agentDisplayLabel(configuredAgent, removedFallback)).toBe('Kimi 编程助手');
+    expect(agentDisplayLabel(disabledConfigured, removedFallback)).toBe('Kimi 编程助手');
+    expect(backendDisplayLabel(RAW_ID, 'Kimi 编程助手', removedFallback)).toBe('Kimi 编程助手');
+    expect(backendDisplayLabel(RAW_ID, null, removedFallback)).toBe(removedFallback);
+    expect(getBackendUiMeta(RAW_ID).label).toBe('Assistant');
+
+    // Removed assistant with preserved session + message snapshots keeps snapshot names.
+    const snapshotSession = session({
+      agent_id: RAW_ID,
+      agent_name: RAW_ID,
+      agent_display_name: '旧版代码助手',
+      agent_backend: RAW_ID,
+    });
+    const snapshotReply = {
+      ...agentWithQuickReplies(),
+      author_name: '旧版代码助手',
+      metadata: { author_agent_id: RAW_ID, author_backend: RAW_ID },
+    } as WorkbenchMessage;
+    expect(sessionAgentDisplayName(snapshotSession, [], removedFallback)).toBe('旧版代码助手');
+    expect(messageAuthorAgent(snapshotReply, [], removedFallback)).toEqual({
+      displayName: '旧版代码助手',
+      backend: RAW_ID,
+    });
+
+    // Removed assistant with NO snapshot falls back to localized removed label, never raw id.
+    const noSnapshotSession = session({
+      agent_id: OTHER_RAW_ID,
+      agent_name: OTHER_RAW_ID,
+      agent_display_name: null,
+      agent_backend: OTHER_RAW_ID,
+    });
+    const noSnapshotReply = {
+      ...agentWithQuickReplies(),
+      author_name: null,
+      metadata: { author_agent_id: OTHER_RAW_ID, author_backend: OTHER_RAW_ID },
+    } as WorkbenchMessage;
+    expect(sessionAgentDisplayName(noSnapshotSession, [], removedFallback)).toBe(removedFallback);
+    expect(messageAuthorAgent(noSnapshotReply, [], removedFallback)).toEqual({
+      displayName: removedFallback,
+      backend: OTHER_RAW_ID,
+    });
+    expect(agentDisplayName(RAW_ID, configuredAgent, removedFallback)).toBe('Kimi 编程助手');
+    expect(agentDisplayName(OTHER_RAW_ID, undefined, removedFallback)).toBe(removedFallback);
+    expect(scopeRouteSummary({ agent_name: RAW_ID }, { [RAW_ID]: configuredAgent }, null, i18n.t)).toBe('Kimi 编程助手');
+    expect(scopeRouteSummary({ agent_name: OTHER_RAW_ID }, {}, null, i18n.t)).toBe('Removed assistant');
+
+    const thinking = render(<ThinkingBubble session={noSnapshotSession} agentDisplayName={null} agentBackend={OTHER_RAW_ID} />);
+    const row = render(
+      <MessageRow
+        message={noSnapshotReply}
+        session={noSnapshotSession}
+        agentDisplayName={null}
+        agentBackend={OTHER_RAW_ID}
+        messageFontSize={13}
+      />,
+    );
+    expect(thinking).toContain('Removed assistant');
+    expect(row).toContain('Removed assistant');
+    expect(thinking).not.toContain(OTHER_RAW_ID);
+    expect(row).not.toContain(OTHER_RAW_ID);
   });
 });

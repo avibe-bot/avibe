@@ -25,7 +25,7 @@ import clsx from 'clsx';
 import type { VibeAgentBrief } from '../../context/ApiContext';
 import type { AgentsTabKey } from '../../lib/agentsViewMemory';
 import { BACKEND_LABEL, BACKEND_ORDER, BACKEND_TEXT as BACKEND_ICON_CLASS, NATIVE_BACKEND_ORDER, isBackend, type Backend } from '../../lib/backendAccent';
-import type { NativeCliBackend } from '../../lib/agentBackends';
+import { agentDisplayLabel, type NativeCliBackend } from '../../lib/agentBackends';
 import { botDisplayName, botLimitReached, botRole, type Bot, type BotLimit } from '../../lib/bots';
 import { Badge } from '../ui/badge';
 import { BotAvatar } from '../ui/bot-avatar';
@@ -90,14 +90,18 @@ const backendRank = (backend: string) => {
 
 const isSystemAgent = (agent: { source: string }) => agent.source === 'builtin' || agent.source === 'system';
 
-/** The Agents list order: by backend, the built-in Agent of each backend first, then by name. */
+/** The Agents list order: by backend, the built-in Agent of each backend first, then by display name. */
 function agentsListOrder(agents: VibeAgentBrief[]): VibeAgentBrief[] {
-  return [...agents].sort(
-    (a, b) =>
+  return [...agents].sort((a, b) => {
+    const aLabel = agentDisplayLabel(a);
+    const bLabel = agentDisplayLabel(b);
+    return (
       backendRank(a.backend) - backendRank(b.backend) ||
       Number(isSystemAgent(b)) - Number(isSystemAgent(a)) ||
-      (a.name < b.name ? -1 : a.name > b.name ? 1 : 0),
-  );
+      aLabel.localeCompare(bLabel) ||
+      (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+    );
+  });
 }
 
 export const AgentsPageView: React.FC<AgentsPageViewProps> = ({
@@ -422,7 +426,7 @@ function AgentListRow({
       <AgentGlyph backend={agent.backend} muted={!agent.enabled} />
       <span className={clsx('flex min-w-0 flex-1 flex-col gap-0.5', !agent.enabled && 'opacity-60')}>
         <span className="flex items-center gap-1.5">
-          <span className="truncate text-sm font-semibold text-foreground">{agent.name}</span>
+          <span className="truncate text-sm font-semibold text-foreground">{agentDisplayLabel(agent)}</span>
           {isDefault && (
             <Badge variant="success" className="shrink-0 px-1.5 py-0">
               {t('common.default')}

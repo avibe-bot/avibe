@@ -5,7 +5,7 @@ import type { ReactNode } from 'react';
 import { Route, Routes } from 'react-router-dom';
 
 import { ChatPage } from '@/components/workbench/ChatPage';
-import type { SessionRuntimeState, WorkbenchMessage, WorkbenchSession } from '@/context/ApiContext';
+import type { SessionRuntimeState, VibeAgentBrief, WorkbenchMessage, WorkbenchSession } from '@/context/ApiContext';
 import { DockProvider } from '@/context/DockProvider';
 import { ShowPageDragProvider } from '@/context/ShowPageDragProvider';
 import type { TurnActivityGroupWire } from '@/lib/agentActivity';
@@ -172,6 +172,8 @@ export function activityGroup(
 export interface ChatFixture {
   /** The Session row; a Vibey chat in the avibe project unless the frame says otherwise. */
   session?: Partial<WorkbenchSession>;
+  /** Override the Agent catalog served by bootstrap (defaults to demoAgents). */
+  agents?: VibeAgentBrief[];
   messages?: WorkbenchMessage[];
   /** Messages sent while the agent was busy, waiting their turn. */
   queued?: WorkbenchMessage[];
@@ -225,7 +227,7 @@ export function chatFixtures(chat: ChatFixture = {}): WorkbenchFixtures {
       [`${base}/bootstrap`]: {
         session: row,
         capabilities: { can_chat: true },
-        agents: demoAgents,
+        agents: chat.agents ?? demoAgents,
         default_agent_name: 'vibey',
         config: { ...settingsConfig, ui: { ...settingsConfig.ui, ...chat.ui } },
         messages: ofSession(chat.messages),

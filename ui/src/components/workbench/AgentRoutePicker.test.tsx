@@ -1558,4 +1558,62 @@ describe('AgentRoutePicker direct assistant_trial catalog', () => {
     dialog = await screen.findByRole('dialog');
     expect(await within(dialog).findByRole('button', { name: /Kimi K3/ })).toBeTruthy();
   });
+
+  it('uses configured display_name, preserved session snapshot, or removed fallback on the closed trigger', () => {
+    const rawId = 'assistant-0123456789abcdef';
+    const configured = agent({
+      id: rawId,
+      name: rawId,
+      display_name: 'Kimi 编程助手',
+      backend: rawId,
+      backend_display_name: 'Kimi 编程助手',
+      source: 'configured',
+      model: null,
+      reasoning_effort: null,
+    });
+    const baseValue = {
+      agent_name: rawId,
+      agent_id: rawId,
+      agent_backend: rawId,
+      agent_variant: rawId,
+      model: null,
+      reasoning_effort: null,
+    };
+
+    const activeView = render(
+      <MemoryRouter>
+        <AgentRoutePicker presentation="default" value={baseValue} agents={[configured]} onChange={vi.fn()} />
+      </MemoryRouter>,
+    );
+    expect(activeView.container.textContent).toContain('Kimi 编程助手');
+    expect(activeView.container.textContent).not.toContain(rawId);
+    activeView.unmount();
+
+    const snapshotView = render(
+      <MemoryRouter>
+        <AgentRoutePicker
+          presentation="default"
+          value={{ ...baseValue, agent_display_name: '旧版代码助手' }}
+          agents={[]}
+          onChange={vi.fn()}
+        />
+      </MemoryRouter>,
+    );
+    expect(snapshotView.container.textContent).toContain('旧版代码助手');
+    expect(snapshotView.container.textContent).not.toContain(rawId);
+    snapshotView.unmount();
+
+    const fallbackView = render(
+      <MemoryRouter>
+        <AgentRoutePicker
+          presentation="default"
+          value={{ ...baseValue, agent_display_name: null }}
+          agents={[]}
+          onChange={vi.fn()}
+        />
+      </MemoryRouter>,
+    );
+    expect(fallbackView.container.textContent).toContain('common.removedAssistant');
+    expect(fallbackView.container.textContent).not.toContain(rawId);
+  });
 });

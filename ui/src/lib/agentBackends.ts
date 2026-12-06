@@ -168,13 +168,57 @@ export function defaultCliForBackend(id: string): string {
   return getBackendUiMeta(id).defaultCli || id;
 }
 
+const CONFIGURED_ASSISTANT_ID_RE = /^assistant-[0-9a-f]{16}$/;
+
+/** True for an opaque generated configured-assistant identifier (``assistant-<16hex>``).
+ *  These identifiers are stable storage/routing keys and must not surface as user-facing titles. */
+export function isConfiguredAssistantId(value: string | null | undefined): boolean {
+  return typeof value === 'string' && CONFIGURED_ASSISTANT_ID_RE.test(value.trim());
+}
+
+/** Human-facing display label for an Agent row, preferring the backend-provided
+ *  ``display_name`` (or ``backend_display_name`` fallback) over opaque configured-assistant
+ *  routing names, and falling back to ``removedFallback`` when only a raw id remains. */
+export function agentDisplayLabel(
+  agent: {
+    name: string;
+    backend?: string | null;
+    display_name?: string | null;
+    backend_display_name?: string | null;
+  },
+  removedFallback?: string,
+): string {
+  const displayName = agent.display_name?.trim() || '';
+  if (displayName && !isConfiguredAssistantId(displayName)) return displayName;
+  const backendDisplayName = agent.backend_display_name?.trim() || '';
+  if (backendDisplayName && !isConfiguredAssistantId(backendDisplayName)) return backendDisplayName;
+  const name = agent.name.trim();
+  if (name && !isConfiguredAssistantId(name)) return name;
+  return removedFallback || 'Assistant';
+}
+
+/** Human-facing label for a backend id, preferring a display name and never formatting
+ *  an opaque ``assistant-<16hex>`` id into ``Assistant-<16hex>``. */
+export function backendDisplayLabel(
+  backend: string,
+  displayName?: string | null,
+  removedFallback?: string,
+): string {
+  const custom = displayName?.trim() || '';
+  if (custom && !isConfiguredAssistantId(custom)) return custom;
+  if (isConfiguredAssistantId(backend)) return removedFallback || 'Assistant';
+  return getBackendUiMeta(backend).label;
+}
+
 export function getBackendUiMeta(id: AgentBackendId): (typeof AGENT_BACKENDS)[number];
 export function getBackendUiMeta(id: string): BackendUiMeta;
 export function getBackendUiMeta(id: string): BackendUiMeta {
   return (
     AGENT_BACKEND_BY_ID[id] || {
       id,
-      label: id.replace(/_/g, ' ').replace(/\b\w/g, (char) => char.toUpperCase()),
+      label: isConfiguredAssistantId(id)
+        ? 'Assistant'
+        : id.replace(/_/g, ' ').replace(/\b\w/g, (char) => char.toUpperCase()),
       defaultCli: null,
       defaultEnabled: false,
       builtin: false,

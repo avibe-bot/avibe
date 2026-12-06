@@ -4,17 +4,25 @@
 // Pure so the precedence is asserted without mounting the page
 // (see ChatArchivedReadOnly.test.tsx).
 import type { VibeAgentBrief, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
+import { agentDisplayLabel, isConfiguredAssistantId } from '../../lib/agentBackends';
 
 export function sessionAgentDisplayName(
-  session: Pick<WorkbenchSession, 'agent_id' | 'agent_name'>,
+  session: Pick<WorkbenchSession, 'agent_id' | 'agent_name' | 'agent_display_name'>,
   agents: VibeAgentBrief[],
+  removedFallback?: string,
 ): string | null {
   const agentName = session.agent_name?.trim() || null;
-  if (!agentName) return null;
+  const snapshot = session.agent_display_name?.trim() || null;
+  if (!agentName) {
+    return snapshot && !isConfiguredAssistantId(snapshot) ? snapshot : null;
+  }
   const agent =
     (session.agent_id ? agents.find((candidate) => candidate.id === session.agent_id) : undefined) ??
     agents.find((candidate) => candidate.name === agentName);
-  return agent?.display_name?.trim() || agentName;
+  if (agent) return agentDisplayLabel(agent, removedFallback);
+  if (snapshot && !isConfiguredAssistantId(snapshot)) return snapshot;
+  if (isConfiguredAssistantId(agentName)) return removedFallback ?? null;
+  return agentName;
 }
 
 // Which backend a chat session's replies come from, for their avatar: the session's
@@ -46,6 +54,7 @@ export function sessionAgentBackend(
 export function messageAuthorAgent(
   message: Pick<WorkbenchMessage, 'author_name' | 'metadata'>,
   agents: VibeAgentBrief[],
+  removedFallback?: string,
 ): { displayName: string; backend: string | null } | null {
   const metadata = (message.metadata ?? {}) as Record<string, unknown>;
   const text = (value: unknown) => (typeof value === 'string' ? value.trim() : '');
@@ -53,7 +62,16 @@ export function messageAuthorAgent(
   const backend = text(metadata.author_backend);
   if (!agentId && !backend) return null;
   const agent = agentId ? agents.find((candidate) => candidate.id === agentId) : undefined;
-  const displayName = agent?.display_name?.trim() || text(message.author_name) || agent?.name || backend;
-  if (!displayName) return null;
-  return { displayName, backend: backend || agent?.backend || null };
+  if (agent) {
+    return { displayName: agentDisplayLabel(agent, removedFallback), backend: backend || agent.backend || null };
+  }
+  const authorName = text(message.author_name);
+  if (authorName && !isConfiguredAssistantId(authorName)) {
+    return { displayName: authorName, backend: backend || null };
+  }
+  if (isConfiguredAssistantId(agentId) || isConfiguredAssistantId(backend)) {
+    return removedFallback ? { displayName: removedFallback, backend: backend || null } : null;
+  }
+  if (!backend) return null;
+  return { displayName: backend, backend };
 }

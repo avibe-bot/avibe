@@ -22,6 +22,7 @@ import { useApi } from '../../context/ApiContext';
 import { useToast } from '../../context/ToastContext';
 import { Button } from '../ui/button';
 import { formatRelativeTime } from '../../lib/relativeTime';
+import { backendDisplayLabel, isConfiguredAssistantId } from '../../lib/agentBackends';
 import {
   type AgentGraphEdge,
   type AgentGraphNode,
@@ -199,14 +200,28 @@ export const AgentGraphDetail: React.FC<AgentGraphDetailProps> = ({
       <div className="flex flex-col gap-1">
         <div className="text-[16px] font-bold text-foreground">{nodeDisplayTitle(node)}</div>
         <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted">
-          {(node.agent_display_name || node.agent_name) && (
-            <span className="font-medium text-foreground">
-              {node.agent_display_name || node.agent_name}
-            </span>
-          )}
+          {(() => {
+            const label = [node.agent_display_name, node.agent_name].find(
+              (value) => value && !isConfiguredAssistantId(value),
+            ) ?? (isConfiguredAssistantId(node.agent_name) || isConfiguredAssistantId(node.agent_backend)
+              ? t('common.removedAssistant')
+              : null);
+            return label ? <span className="font-medium text-foreground">{label}</span> : null;
+          })()}
           {node.agent_backend && (
-            <span className="rounded border border-edge bg-foreground/[0.04] px-1 font-mono text-[9px] font-bold uppercase shadow-elevation-0">
-              {node.agent_backend}
+            <span
+              className={clsx(
+                'rounded border border-edge bg-foreground/[0.04] px-1 font-mono text-[9px] font-bold shadow-elevation-0',
+                !isConfiguredAssistantId(node.agent_backend) && 'uppercase',
+              )}
+            >
+              {isConfiguredAssistantId(node.agent_backend)
+                ? backendDisplayLabel(
+                    node.agent_backend,
+                    node.agent_name === node.agent_backend ? node.agent_display_name : null,
+                    t('common.removedAssistant'),
+                  )
+                : node.agent_backend}
             </span>
           )}
           {node.model && <span className="font-mono">{node.model}</span>}
