@@ -173,3 +173,22 @@ def test_runner_guard_accepts_hosted_reusable_inputs_and_dispatch_only_signer():
         SIGNER[0]: {"on": "workflow_dispatch", "jobs": {SIGNER[1]: {"runs-on": "self-hosted"}}},
     }
     assert runner_errors(workflows) == []
+
+
+def test_only_testflight_can_use_ios_release_credentials():
+    workflows = repository_workflows()
+    testflight = workflows["ios-testflight.yml"]["jobs"]
+    assert "environment" not in testflight["source"]
+    assert testflight["testflight"]["needs"] == "source"
+    references = re.compile(r"\bsecrets\s*(?:\.\s*|\[\s*')IOS_", re.IGNORECASE)
+    for name, workflow in workflows.items():
+        jobs = workflow.pop("jobs")
+        assert not references.search(json.dumps(workflow)), f"{name}: iOS credentials outside a job"
+        for job_id, job in jobs.items():
+            location = (name, job_id)
+            approved_job = location == ("ios-testflight.yml", "testflight")
+            assert bool(references.search(json.dumps(job))) == approved_job, location
+            environment = job.get("environment")
+            if isinstance(environment, dict):
+                environment = environment.get("name")
+            assert (environment == "ios-release") == approved_job, location
