@@ -705,6 +705,8 @@ def expected_asset_names(tag: str, *, updater_enabled: bool) -> set[str]:
         updater = run_path(str(Path(__file__).with_name("desktop_updater.py")))
         for target in targets:
             expected.update(updater["names"](version, target))
+            # Release evidence for the manual installer, not an updater client input.
+            expected.add(f"Avibe_{version}_{target}.SHA256SUMS.sig")
     return expected
 
 

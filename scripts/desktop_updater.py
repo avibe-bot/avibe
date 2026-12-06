@@ -24,8 +24,7 @@ verify_minisign = run_path(str(Path(__file__).with_name('desktop_sums_verify.py'
 
 def names(version: str, target: str) -> set[str]:
     manifest = f'desktop-update-{target}.json'
-    return {f'Avibe_{version}_{target}{TARGETS[target][1]}', manifest, manifest + '.sig',
-            f'Avibe_{version}_{target}.SHA256SUMS.sig'}
+    return {f'Avibe_{version}_{target}{TARGETS[target][1]}', manifest, manifest + '.sig'}
 
 
 def configuration(enabled: bool, public_key: str, private_key: str) -> None:
