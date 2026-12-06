@@ -114,10 +114,6 @@ def parse_counter(value) -> int:
     return value
 
 
-def _key_digest(public_key: str) -> str:
-    return hashlib.sha256(public_key.encode("ascii")).hexdigest()
-
-
 def validate_bot(bot) -> str:
     if not isinstance(bot, str) or not _BOT.fullmatch(bot):
         raise PairingError("invalid_bot")
@@ -247,41 +243,87 @@ class Store:
         finally:
             os.close(fd)
 
-    def _read(self) -> dict:
+    @staticmethod
+    def _fresh() -> dict:
+        return {"version": 1, "identity_fingerprint": None, "generation": 0, "requests": {}, "binding": None,
+                "failures": 0, "locked_until": 0, "pepper": secrets.token_hex(32)}
+
+    def _raw(self) -> dict | None:
+        """The state file as stored, None if absent. A transient error is not a lost state."""
         try:
-            row = json.loads(self.path.read_text())
+            text = self.path.read_text()
         except FileNotFoundError:
-            row = {}
-        if not isinstance(row, dict):
-            raise PairingError("invalid_state")
-        row.setdefault("version", 1)
-        row.setdefault("generation", 0)
-        row.setdefault("requests", {})
-        row.setdefault("binding", None)
-        row.setdefault("failures", 0)
-        row.setdefault("locked_until", 0)
-        row.setdefault("revoked", [])
-        if "pepper" not in row:
-            row["pepper"] = secrets.token_hex(32)
+            return None
+        except OSError:
+            raise PairingError("state_io") from None
+        try:
+            row = json.loads(text)
+        except ValueError:
+            raise PairingError("state_unavailable") from None
+        if not isinstance(row, dict) or not isinstance(row.get("pepper"), str):
+            raise PairingError("state_unavailable")
+        return {**self._fresh(), **row}
+
+    def _read(self) -> dict:
+        """The checked state: the state file is the authority over the identity it names.
+
+        Classified afresh on every call (voicebox-pairing-v2-binding-invariant.md): nothing ever
+        starts from an empty state or rebuilds an identity that was published.
+        """
+        identity = Identity(self.root)
+        row = self._raw()
+        if row is None:
+            if identity.key_path.exists() or identity.cert_path.exists():
+                raise PairingError("state_unavailable")  # State lost, identity kept.
+            return self._fresh()  # Fresh: nothing created yet, nothing written by a read.
+        recorded = row.get("identity_fingerprint")
+        if recorded is None:
+            return row  # Creation interrupted before publication; the listener may finish it.
+        try:
+            current = identity.fingerprint() if identity.exists() else None
+        except (OSError, ValueError):
+            current = None
+        if current is None or not hmac.compare_digest(current, recorded):
+            raise PairingError("state_unavailable")  # Identity lost or replaced.
         return row
 
     def _write(self, row: dict) -> None:
         _atomic_write(self.path, json.dumps(row, sort_keys=True).encode(), 0o600)
 
-    def prepare_identity(self, identity: "Identity") -> None:
-        """Bind the identity to this state file before any device can be answered.
+    def initialize(self, identity: "Identity") -> str:
+        """Listener start, under its lease: create or verify state and identity, crash-consistently.
 
-        Revocations live in the state file. If it is gone while the identity survives, the
-        identity is rotated too, so a device key revoked under the old identity can never be
-        answered under it again (its pin and every signature it made name the old key).
+        Order: state with a null fingerprint, then the identity, then the fingerprint. A crash
+        anywhere leaves either a fresh pair or one this method can finish; never a published
+        identity without a state that names it.
         """
         with self._locked():
-            if not self.path.exists() and identity.exists():
-                identity.key_path.unlink(missing_ok=True)
-                identity.cert_path.unlink(missing_ok=True)
-            identity.ensure()
-            if not self.path.exists():
-                self._write(self._read())
+            row = self._raw()
+            if row is None:
+                if identity.key_path.exists() or identity.cert_path.exists():
+                    raise PairingError("state_unavailable")
+                row = self._fresh()
+                self._write(row)
+            if row.get("identity_fingerprint") is None:
+                identity.ensure()
+                row["identity_fingerprint"] = identity.fingerprint()
+                self._write(row)
+            return self._read()["identity_fingerprint"]
+
+    def reset_unavailable(self, identity: "Identity") -> None:
+        """Owner reset; the caller holds the listener lease. Only for an unavailable pair."""
+        with self._locked():
+            try:
+                self._read()
+            except PairingError as error:
+                if error.code != "state_unavailable":
+                    raise
+            else:
+                raise PairingError("state_available")
+            # Identity first, then state: an interrupted reset is still unavailable and repeatable.
+            identity.key_path.unlink(missing_ok=True)
+            identity.cert_path.unlink(missing_ok=True)
+            self.path.unlink(missing_ok=True)
 
     def _code_hash(self, row: dict, request_id: str, code: str) -> str:
         return hmac.new(bytes.fromhex(row["pepper"]), f"{request_id}:{code}".encode(), "sha256").hexdigest()
@@ -319,8 +361,6 @@ class Store:
         now = time.time() if now is None else now
         with self._locked():
             row = self._read()
-            if _key_digest(public_key) in row["revoked"]:
-                raise PairingError("revoked")  # An unpaired key never comes back, even as a request.
             binding = row["binding"]
             if binding is not None:
                 if not hmac.compare_digest(binding["public_key"], public_key):
@@ -434,9 +474,9 @@ class Store:
             binding = row["binding"]
             if binding is None or not hmac.compare_digest(binding["binding_id"], binding_id):
                 raise PairingError("binding_changed")
-            # Never truncated: forgetting a revocation would let that key come back (32 bytes each).
-            revoked = [*row["revoked"], _key_digest(binding["public_key"])]
-            row.update(binding=None, generation=row["generation"] + 1, revoked=revoked)
+            # Nothing is remembered about the old key: like any key, it may only ask for a code,
+            # and only the Owner typing that code can bind it again.
+            row.update(binding=None, generation=row["generation"] + 1)
             self._write(row)
 
     def set_bot(self, bot, *, running: bool) -> dict:

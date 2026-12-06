@@ -129,10 +129,14 @@ in this instance's private state directory), copies the shown address
 digits the device then shows. The listener speaks only TLS with this instance's own service key
 (`service-key.pem`, created once, 0600); the device pins that key. The device's own P-256 key is
 the binding: no bearer exists, every request is signed with a strictly increasing counter, and
-an unpaired key is never accepted again. Codes are single-use, rotate every five minutes, are
-attempt-limited, and exist in plaintext only in the listener's memory.
+a binding exists only for the key whose code the Owner typed (an unpaired device simply asks for
+a new code). Codes are single-use, rotate every five minutes, are attempt-limited, and exist in
+plaintext only in the listener's memory. If the pairing directory's state and key no longer
+match (a file was deleted or replaced), everything refuses until the Owner presses Reset pairing
+in Settings. Restoring a backup of that directory restores the pairing it recorded: afterwards,
+review the paired device in Settings and Unpair it if needed.
 
-Hosts call `avibe_device.v2_service` (`status`, `start`, `stop`, `bind`, `target`, `unpair`)
+Hosts call `avibe_device.v2_service` (`status`, `start`, `stop`, `bind`, `target`, `unpair`, `reset`)
 only after verifying instance-Owner admission; results never include keys, counters or codes.
 `avibe-device --state-dir <dir> v2-status` and `stop-v2` are the CLI views. Contract and evidence:
 [`docs/plans/voicebox-pairing-v2.md`](../../docs/plans/voicebox-pairing-v2.md).

@@ -65,7 +65,6 @@ avibe-device-v2
 | 200 | `{"state":"code","code":"012345","expires_in":300}` | Show these digits. Same code while it lives; a new one after expiry or lockout. |
 | 200 | `{"state":"bound"}` | The Owner bound this key. Stop showing digits; connect `ws`. |
 | 409 | `{"state":"occupied"}` | Another device is bound here. Never overwritten; Unpair first. |
-| 410 | `{"state":"revoked"}` | This key was unpaired. Discard it; start again with a new key and request. |
 | 401 | `{"state":"unauthorized"}` | Bad signature, replayed counter, or a request ID owned by another key. |
 | 429 | `{"state":"busy"}` | Pending-request capacity (8; one per network peer) or per-peer rate limit. |
 | 403 | `{"state":"closed"}` | Listener shutting down. |
@@ -73,9 +72,10 @@ avibe-device-v2
 The `ws` endpoint answers 401 for any unauthenticated, replayed or unbound key, 409 if a voice
 connection is already active, and otherwise speaks the unchanged local voice protocol v1.
 
-A device whose `ws` is refused asks `claim` with its key: `bound` means retry later; `revoked`
-means its binding was removed (Unpair), so it starts a fresh pairing with a **new** key and
-request. An unpaired key is refused even as a new request; nothing old is ever revived.
+A device whose `ws` is refused asks `claim` with its key: `bound` means retry later; `code` means
+it is not (or no longer) bound, so it shows the digits like a new device. The single invariant is
+in [`voicebox-pairing-v2-binding-invariant.md`](voicebox-pairing-v2-binding-invariant.md): a
+binding exists only for the key whose code the Owner redeemed; no other path creates one.
 
 ## Codes
 
@@ -91,7 +91,8 @@ lock redemption for 60 s. Redemption also requires a running listener. Codes nev
 
 Only after the host verified instance-Owner admission, it calls `avibe_device.v2_service`
 (`API_VERSION = 2`): `status`, `start(bind, port)`, `stop`, `bind(code, bot)`, `target(bot)`
-(stopped listener only), `unpair(binding_id)` (conditional on the binding the Owner saw). A host
+(stopped listener only), `unpair(binding_id)` (conditional on the binding the Owner saw) and
+`reset` (only for an unavailable pair, listener stopped). A host
 that cannot import it treats code pairing as unsupported. Redemption is atomic: one binding per
 instance, never overwritten, the matching request's key becomes the binding, every other pending
 request is dropped. Projections carry only `binding_id, device_id, bot, created_at, confirmed_at`,
@@ -104,12 +105,12 @@ the listener address and the descriptor.
   persisted before its first request; there is no secret to redeliver and no second binding.
 - Another instance, wrong fingerprint or downgraded transport: the TLS pin fails on the device;
   a signature made for one fingerprint fails verification at any other instance.
-- Unpair removes the binding and fences live voice connections; the old key cannot return to
-  this instance. Revocations are kept without limit and compared on the canonical key encoding.
-  They live in the state file, so if that file is lost while the identity survives, the listener
-  rotates the identity before answering anyone: every existing device (revoked or not) then fails
-  its pin and its signatures, and only a device given the new address by the Owner can start over.
-  `test_an_unpaired_key_never_returns` covers each member of this class.
+- Unpair removes the binding and fences live voice connections. The old key can only ask for a
+  new code, which binds nothing until the Owner types it.
+- The state file is the authority over the identity it names. A missing, unreadable or mismatched
+  pair fails closed (`state_unavailable`) until the Owner presses **Reset pairing**, which takes
+  the listener lease and recreates both; every device then pairs again. A transient read error
+  fails one operation only. Restoring a backup restores the pairing it recorded.
 - Physical extraction of the device key from unencrypted flash is out of scope; Unpair is the
   remedy.
 

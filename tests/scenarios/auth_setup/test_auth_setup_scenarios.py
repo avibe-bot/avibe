@@ -7546,7 +7546,8 @@ def test_voice_hardware_pairing_refusals_closed_loop(monkeypatch):
                     assert reply.status == 409
                 v2_service.unpair(root, binding_id=v2_service.status(root)["binding"]["binding_id"])
                 async with client.post(base + "/claim", json=board.claim_body(), ssl=pinned(root)) as reply:
-                    assert reply.status == 410
+                    assert (await reply.json())["state"] == "code"  # Asks again; only a new code.
+                assert v2_service.status(root)["paired"] is False
                 with pytest.raises(PairingError, match="binding_changed"):
                     v2_service.unpair(root, binding_id="0" * 32)
         finally:

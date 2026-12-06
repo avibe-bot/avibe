@@ -11,7 +11,7 @@ import time
 
 from .v2 import BindingGate, Identity, PairingError, Store
 
-STATUS = {"invalid_request": 400, "unauthorized": 401, "occupied": 409, "revoked": 410, "busy": 429}
+STATUS = {"invalid_request": 400, "unauthorized": 401, "occupied": 409, "busy": 429}
 _RATE_WINDOW, _RATE_LIMIT, _RATE_PEERS = 10.0, 12, 256
 
 
@@ -56,7 +56,8 @@ def create_v2_app(store: Store, fingerprint: str, host=None, *, inactivity=20, t
                 counter=body.get("counter"), signature=body.get("signature"), codes=codes,
                 peer=request.remote or "")
         except PairingError as error:
-            return refuse(error.code)
+            # An unavailable or unreadable store answers nobody; the device just sees "closed".
+            return refuse(error.code if error.code in STATUS else "closed")
         except (ValueError, UnicodeDecodeError):
             return refuse("invalid_request")
         return web.json_response(result, headers={"Cache-Control": "no-store"})
@@ -126,8 +127,6 @@ async def serve_v2(root, *, bind: str, port: int, stopped: asyncio.Event | None 
     check_bind(bind, port)
     store = Store(root)
     identity = Identity(root)
-    store.prepare_identity(identity)
-    fingerprint = identity.fingerprint()
 
     class _Lease:  # lifecycle helpers take an object with a ``root``.
         pass
@@ -140,6 +139,8 @@ async def serve_v2(root, *, bind: str, port: int, stopped: asyncio.Event | None 
             raise PairingError("listener_already_running")
         try:
             owner = lifecycle.register(lock)
+            # Under the lease: create or verify state and identity before anything is answered.
+            fingerprint = store.initialize(identity)
             store.reset_requests()  # Requests and codes of a previous (possibly crashed) listener die.
         except BaseException:
             os.close(lock)

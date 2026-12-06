@@ -15,17 +15,23 @@ from .v2 import DEFAULT_PORT, Identity, PairingError, Store, descriptor
 from .v2_server import check_bind, listener, stop_v2
 
 API_VERSION = 2
-OPERATIONS = ("status", "start", "stop", "bind", "target", "unpair")
+OPERATIONS = ("status", "start", "stop", "bind", "target", "unpair", "reset")
 
 
 def status(root: Path) -> dict:
     root = Path(root)
-    projection = Store(root).status()
     address = listener(root)
+    try:
+        projection = Store(root).status()
+    except PairingError as error:
+        if error.code != "state_unavailable":
+            raise  # Transient (state_io): this read fails, nothing suggests a reset.
+        return {"version": API_VERSION, "state": "unavailable", "paired": False, "binding": None,
+                "listener": address, "descriptor": None}
     link = None
     if address and address.get("host") and Identity(root).exists():
         link = descriptor(address["host"], address["port"], Identity(root).fingerprint())
-    return {"version": API_VERSION, **projection, "listener": address, "descriptor": link}
+    return {"version": API_VERSION, "state": "ok", **projection, "listener": address, "descriptor": link}
 
 
 def start(root: Path, *, bind: str, port: int = DEFAULT_PORT, timeout: float = 8.0) -> dict:
@@ -33,6 +39,8 @@ def start(root: Path, *, bind: str, port: int = DEFAULT_PORT, timeout: float = 8
     check_bind(bind, port)
     if listener(root) is not None:
         return status(root)
+    if status(root).get("state") == "unavailable":
+        raise PairingError("state_unavailable")  # Only an explicit reset gets out of this.
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     # A fixed argv: no shell, no caller-supplied program, no secret in the process list.
     child = subprocess.Popen(
@@ -68,6 +76,28 @@ def bind(root: Path, *, code: str, bot: str) -> dict:
 def target(root: Path, *, bot: str) -> dict:
     root = Path(root)
     Store(root).set_bot(bot, running=listener(root) is not None)
+    return status(root)
+
+
+def reset(root: Path) -> dict:
+    """Owner reset of an unavailable pair. Takes the listener lease so it cannot race a start."""
+    from . import lifecycle
+
+    root = Path(root).absolute()
+
+    class _Lease:
+        pass
+
+    lease = _Lease()
+    lease.root = root
+    with lifecycle.locked(lease):
+        lock = lifecycle.claim(lease)
+        if lock is None:
+            raise PairingError("stop_listener_first")
+        try:
+            Store(root).reset_unavailable(Identity(root))
+        finally:
+            os.close(lock)
     return status(root)
 
 

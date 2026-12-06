@@ -63,9 +63,9 @@ class Device:
         return {"request_id": self.request_id, "public_key": self.public, "device_id": self.device_id,
                 "counter": counter, "signature": signature}
 
-    def claim(self, store, codes, now=None):
+    def claim(self, store, codes, now=None, peer=""):
         body = self.claim_body()
-        return store.claim(fingerprint=self.fingerprint, codes=codes, now=now, **body)
+        return store.claim(fingerprint=self.fingerprint, codes=codes, now=now, peer=peer, **body)
 
     def ws_headers(self) -> dict:
         counter, signature = self.sign("ws", self.public)
@@ -73,11 +73,10 @@ class Device:
 
 
 def fingerprint_of(root: Path) -> str:
-    from avibe_device.v2 import Identity
+    """Create state and identity the way the listener does, and return the fingerprint."""
+    from avibe_device.v2 import Identity, Store
 
-    identity = Identity(root)
-    identity.ensure()
-    return identity.fingerprint()
+    return Store(root).initialize(Identity(root))
 
 
 def test_owner_code_binds_exactly_the_device_that_showed_it(tmp_path):
@@ -229,11 +228,9 @@ def test_unpair_is_conditional_and_then_allows_a_fresh_pairing(tmp_path):
     with pytest.raises(PairingError, match="unauthorized"):  # The old key is never revived.
         store.admit(fingerprint=fingerprint, public_key=headers["Device-Key"],
                     counter=headers["Device-Counter"], signature=headers["Device-Signature"])
-    with pytest.raises(PairingError, match="revoked"):
-        board.claim(store, {})  # Not even as a fresh pending request.
-    board.request_id = secrets.token_hex(16)
-    with pytest.raises(PairingError, match="revoked"):
-        board.claim(store, {})
+    # The unpaired key may ask again like any device; it gets a code, never the binding back.
+    assert board.claim(store, {})["state"] == "code"
+    assert store.status()["paired"] is False
     successor = Device(fingerprint)
     store.redeem(successor.claim(store, {})["code"], "main")
     with pytest.raises(PairingError, match="binding_changed"):
@@ -341,7 +338,7 @@ async def test_loopback_listener_end_to_end(short_root, caplog):
                 await client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin)
             assert revoked.value.status == 401
             async with client.post(base + "/claim", json=board.claim_body(), ssl=pin) as reply:
-                assert reply.status == 410 and await reply.json() == {"state": "revoked"}
+                assert (await reply.json())["state"] == "code"  # Asks again; only a new code.
             async with client.post(base + "/claim", json=Device(fingerprint).claim_body(), ssl=pin) as reply:
                 assert (await reply.json())["state"] == "code"  # A fresh request after Unpair.
         transcript = caplog.text + json.dumps(v2_service.status(short_root))
@@ -447,8 +444,6 @@ def test_every_key_and_signature_has_exactly_one_spelling(tmp_path):
     spoof.key, spoof.public = board.key, alias  # Same private key, second spelling.
     with pytest.raises(PairingError, match="invalid_request"):
         spoof.claim(store, {})
-    with pytest.raises(PairingError, match="revoked"):
-        board.claim(store, {})
 
 
 def test_codes_die_at_the_listener_lifecycle_boundary(tmp_path):
@@ -548,63 +543,223 @@ async def test_a_restarted_listener_never_honors_an_earlier_code(short_root):
             await task
 
 
-# The invariant "an unpaired key never comes back to this instance", over every member of that
-# class: another spelling of the key, a bounded memory of revocations, another instance's state,
-# and loss of the state file that holds the revocations.
-@pytest.mark.parametrize("member", ["noncanonical_spelling", "many_cycles", "other_instance", "state_loss"])
-def test_an_unpaired_key_never_returns(tmp_path, member):
+# The one invariant (voicebox-pairing-v2-binding-invariant.md): a binding exists only for the key
+# whose code the Owner redeemed. Each case states the member it exercises.
+def _assert_bound_only_to(store, device=None):
+    status = store.status()
+    if device is None:
+        assert status == {"paired": False, "binding": None}
+    else:
+        assert status["paired"] and store._read()["binding"]["public_key"] == device.public
+
+
+def _redeemed(store, device):
+    store.redeem(device.claim(store, {})["code"], "main")
+    return device
+
+
+def test_binding_only_through_owner_redemption_matrix(tmp_path):
     from avibe_device.v2 import Identity, PairingError, Store
 
     root = tmp_path / "instance"
     store = Store(root)
-    identity = Identity(root)
-    store.prepare_identity(identity)
-    fingerprint = identity.fingerprint()
-    revoked = Device(fingerprint)
-    store.redeem(revoked.claim(store, {})["code"], "main")
+    fingerprint = store.initialize(Identity(root))
+    first = _redeemed(store, Device(fingerprint))
+    _assert_bound_only_to(store, first)
+
+    # unpair then ask (same and new request ID): a code, never bound, voice refused.
     store.unpair(store.status()["binding"]["binding_id"])
+    for request_id in (first.request_id, secrets.token_hex(16)):
+        first.request_id = request_id
+        assert first.claim(store, {})["state"] == "code"
+        headers = first.ws_headers()
+        with pytest.raises(PairingError, match="unauthorized"):
+            store.admit(fingerprint=fingerprint, public_key=headers["Device-Key"],
+                        counter=headers["Device-Counter"], signature=headers["Device-Signature"])
+        _assert_bound_only_to(store)
 
-    def refused(device, target=store):
-        with pytest.raises(PairingError, match="revoked|invalid_request|unauthorized"):
-            device.claim(target, {})
+    # request/binding interleaving: another key's pending request dies with the redemption.
+    loser, winner = Device(fingerprint), Device(fingerprint)
+    loser_code = loser.claim(Store(root), {})["code"]
+    _redeemed(store, winner)
+    assert store._read()["requests"] == {}
+    with pytest.raises(PairingError, match="occupied"):
+        store.redeem(loser_code, "main")
+    with pytest.raises(PairingError, match="occupied"):
+        loser.claim(store, {})
+    _assert_bound_only_to(store, winner)
 
-    if member == "noncanonical_spelling":
-        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-        alias = Device(fingerprint)
-        alias.key = revoked.key
-        alias.public = revoked.public[:-1] + alphabet[alphabet.index(revoked.public[-1]) | 1]
-        refused(alias)
-    elif member == "many_cycles":
-        for _ in range(300):
-            other = Device(fingerprint)
-            store.redeem(other.claim(store, {})["code"], "main")
-            store.unpair(store.status()["binding"]["binding_id"])
-            refused(other)
-    elif member == "other_instance":
-        elsewhere = Store(tmp_path / "elsewhere")
-        other_identity = Identity(tmp_path / "elsewhere")
-        elsewhere.prepare_identity(other_identity)
-        guest = Device(other_identity.fingerprint())
-        guest.key, guest.public = revoked.key, revoked.public
-        elsewhere.redeem(guest.claim(elsewhere, {})["code"], "main")  # A separate Owner may pair it.
-        elsewhere.unpair(elsewhere.status()["binding"]["binding_id"])
-        assert elsewhere.status() == {"paired": False, "binding": None}
+    # noncanonical spelling and counter regression for the bound key.
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    alias = Device(fingerprint)
+    alias.key = winner.key
+    alias.public = winner.public[:-1] + alphabet[alphabet.index(winner.public[-1]) | 1]
+    with pytest.raises(PairingError, match="invalid_request"):
+        alias.claim(store, {})
+    stale = winner.claim_body()
+    winner.claim(store, {})
+    with pytest.raises(PairingError, match="unauthorized"):
+        store.claim(fingerprint=fingerprint, codes={}, **stale)
+
+    # restart: a fresh store object and listener memory reach the same conclusions.
+    store.reset_requests()
+    assert winner.claim(Store(root), {}) == {"state": "bound"}
+    _assert_bound_only_to(Store(root), winner)
+
+    # other instance: A's code and signatures mean nothing in B.
+    other_root = tmp_path / "other"
+    other = Store(other_root)
+    other_fingerprint = other.initialize(Identity(other_root))
+    neighbor = Device(other_fingerprint)
+    neighbor_code = neighbor.claim(other, {})["code"]
+    store.unpair(store.status()["binding"]["binding_id"])
+    own_code = Device(fingerprint).claim(store, {})["code"]
+    if own_code != neighbor_code:
+        with pytest.raises(PairingError, match="wrong_or_expired"):
+            other.redeem(own_code, "main")
+    with pytest.raises(PairingError, match="unauthorized"):
+        other.claim(fingerprint=other_fingerprint, codes={}, **winner.claim_body())
+    _assert_bound_only_to(other)
+
+
+def test_concurrent_writers_never_bind_an_unredeemed_key(tmp_path):
+    from avibe_device.v2 import PairingError, Store
+
+    fingerprint = fingerprint_of(tmp_path)
+    devices = [Device(fingerprint) for _ in range(4)]
+    for round_ in range(5):
+        codes, shown = {}, {}
+        for index, device in enumerate(devices):
+            device.request_id = secrets.token_hex(16)
+            shown[device.public] = device.claim(Store(tmp_path), codes, peer=f"d{index}")["code"]
+        target = devices[round_ % len(devices)]
+
+        def act(index):
+            store = Store(tmp_path)
+            try:
+                if index == 0:
+                    store.redeem(shown[target.public], "main")
+                elif index == 1:
+                    binding = store.status()["binding"]
+                    if binding:
+                        store.unpair(binding["binding_id"])
+                else:
+                    device = devices[index % len(devices)]
+                    device.claim(store, codes, peer=f"d{devices.index(device)}")
+            except PairingError:
+                pass
+
+        with ThreadPoolExecutor(6) as pool:
+            list(pool.map(act, range(6)))
+        binding = Store(tmp_path)._read()["binding"]
+        assert binding is None or binding["public_key"] == target.public
+        if binding:
+            Store(tmp_path).unpair(binding["binding_id"])
+
+
+@pytest.mark.parametrize("damage", ["state_deleted", "state_unreadable", "identity_deleted", "identity_replaced"])
+def test_a_damaged_pair_fails_closed_until_the_owner_resets(tmp_path, damage):
+    from avibe_device import v2_service
+    from avibe_device.v2 import Identity, PairingError, Store
+
+    root = tmp_path / "instance"
+    store = Store(root)
+    fingerprint = store.initialize(Identity(root))
+    board = _redeemed(store, Device(fingerprint))
+    if damage == "state_deleted":
+        (root / "v2.json").unlink()
+    elif damage == "state_unreadable":
+        (root / "v2.json").write_text("{torn")
+    elif damage == "identity_deleted":
+        (root / "service-key.pem").unlink()
+        (root / "service-cert.pem").unlink()
     else:
-        (root / "v2.json").unlink()  # Revocations lost: the identity they protected must go too.
-        store.prepare_identity(identity)
-        current = identity.fingerprint()
-        assert current != fingerprint
-        # Every device, the revoked one included, pinned and signed for the old identity: the
-        # listener (which answers with the current identity) refuses all of them, and a device
-        # can only start over after the Owner shares the new address.
-        for request_id in (revoked.request_id, secrets.token_hex(16)):
-            revoked.request_id = request_id
-            with pytest.raises(PairingError, match="unauthorized"):
-                store.claim(fingerprint=current, codes={}, **revoked.claim_body())
-        return
-    refused(revoked)
-    revoked.request_id = secrets.token_hex(16)
-    refused(revoked)
+        donor = tmp_path / "donor"
+        Store(donor).initialize(Identity(donor))
+        for name in ("service-key.pem", "service-cert.pem"):
+            (root / name).write_bytes((donor / name).read_bytes())
+    headers = board.ws_headers()
+    for operation in (
+        lambda: board.claim(Store(root), {}),
+        lambda: Store(root).redeem("123456", "main"),
+        lambda: Store(root).unpair("0" * 32),
+        lambda: Store(root).set_bot("main", running=False),
+        lambda: Store(root).admit(fingerprint=fingerprint, public_key=headers["Device-Key"],
+                                  counter=headers["Device-Counter"], signature=headers["Device-Signature"]),
+        lambda: Store(root).initialize(Identity(root)),  # A listener start refuses too.
+        lambda: v2_service.start(root, bind="127.0.0.1", port=_port()),
+    ):
+        with pytest.raises(PairingError, match="state_unavailable"):
+            operation()
+    assert v2_service.status(root)["state"] == "unavailable"
+    assert not (root / "service-cert.pem").exists() or damage != "identity_deleted"  # No silent rebuild.
+    v2_service.reset(root)
+    with pytest.raises(PairingError, match="state_available"):
+        v2_service.reset(root)  # Only an unavailable pair can be reset.
+    fresh = Store(root).initialize(Identity(root))
+    assert fresh != fingerprint
+    _assert_bound_only_to(Store(root))
+    with pytest.raises(PairingError, match="unauthorized"):  # Old signatures name the old key.
+        Store(root).claim(fingerprint=fresh, codes={}, **board.claim_body())
+    again = _redeemed(Store(root), Device(fresh))
+    _assert_bound_only_to(Store(root), again)
+
+
+def test_first_creation_survives_a_crash_between_state_and_identity(tmp_path, monkeypatch):
+    from avibe_device.v2 import Identity, Store
+
+    store, identity = Store(tmp_path), Identity(tmp_path)
+
+    def crash():
+        raise KeyboardInterrupt  # Dies after the state (null fingerprint) was written.
+
+    monkeypatch.setattr(identity, "ensure", crash)
+    with pytest.raises(KeyboardInterrupt):
+        store.initialize(identity)
+    assert json.loads((tmp_path / "v2.json").read_text())["identity_fingerprint"] is None
+    assert store.status() == {"paired": False, "binding": None}  # Not "unavailable".
+    monkeypatch.undo()
+    identity._create_key()  # Even a key written before the crash is resumed, not rejected.
+    fingerprint = Store(tmp_path).initialize(Identity(tmp_path))
+    assert fingerprint == Identity(tmp_path).fingerprint()
+
+
+def test_a_transient_read_error_never_suggests_reset(tmp_path, monkeypatch):
+    import errno
+    from avibe_device import v2_service
+    from avibe_device.v2 import PairingError, Store
+
+    fingerprint_of(tmp_path)
+    real = Path.read_text
+
+    def flaky(self, *args, **kwargs):
+        if self.name == "v2.json":
+            raise OSError(errno.EIO, "I/O error")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", flaky)
+    with pytest.raises(PairingError, match="state_io"):
+        Store(tmp_path).status()
+    with pytest.raises(PairingError, match="state_io"):
+        v2_service.status(tmp_path)
+    with pytest.raises(PairingError, match="state_io"):
+        v2_service.reset(tmp_path)
+    monkeypatch.undo()
+    assert v2_service.status(tmp_path)["state"] == "ok"
+
+
+def test_rollback_restores_the_recorded_pairing_as_documented(tmp_path):
+    import shutil
+    from avibe_device.v2 import Store
+
+    fingerprint = fingerprint_of(tmp_path / "live")
+    board = _redeemed(Store(tmp_path / "live"), Device(fingerprint))
+    shutil.copytree(tmp_path / "live", tmp_path / "backup")
+    Store(tmp_path / "live").unpair(Store(tmp_path / "live").status()["binding"]["binding_id"])
+    shutil.rmtree(tmp_path / "live")
+    shutil.copytree(tmp_path / "backup", tmp_path / "live")
+    # Stated boundary: restoring a backup restores its pairing; review and Unpair in Settings.
+    _assert_bound_only_to(Store(tmp_path / "live"), board)
 
 
 def test_service_start_resolves_a_relative_root(short_root, monkeypatch):
@@ -621,3 +776,51 @@ def test_service_start_resolves_a_relative_root(short_root, monkeypatch):
         assert not (short_root / "relative" / "relative").exists()
     finally:
         assert v2_service.stop(Path("relative"))["listener"] is None
+
+
+def test_cross_process_listener_claims_while_the_host_redeems_and_unpairs(short_root, monkeypatch):
+    """The listener process writes requests while the host process redeems and unpairs."""
+    pytest.importorskip("audioop")
+    pytest.importorskip("opuslib_next")
+    import http.client
+    from avibe_device import v2_service
+    from avibe_device.v2 import Identity, PairingError, Store
+
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(PACKAGE), os.environ.get("PYTHONPATH", "")]))
+    port = _port()
+    v2_service.start(short_root, bind="127.0.0.1", port=port)
+    try:
+        fingerprint = Identity(short_root).fingerprint()
+        context = _pinned_context(short_root)
+
+        def claim(device):
+            connection = http.client.HTTPSConnection("127.0.0.1", port, context=context, timeout=10)
+            try:
+                connection.request("POST", "/device/v2/claim", body=json.dumps(device.claim_body()),
+                                   headers={"Content-Type": "application/json"})
+                return json.loads(connection.getresponse().read() or b"{}")
+            finally:
+                connection.close()
+
+        devices = [Device(fingerprint) for _ in range(3)]
+        for round_ in range(4):
+            shown = {device.public: claim(device).get("code") for device in devices}
+            target = devices[round_ % len(devices)]
+
+            def host_side():
+                try:
+                    v2_service.bind(short_root, code=shown[target.public], bot="main")
+                    v2_service.unpair(short_root, binding_id=v2_service.status(short_root)["binding"]["binding_id"])
+                    v2_service.bind(short_root, code="000000", bot="main")
+                except PairingError:
+                    pass
+
+            with ThreadPoolExecutor(4) as pool:
+                futures = [pool.submit(host_side)] + [pool.submit(claim, d) for d in devices]
+                [future.result() for future in futures]
+            binding = Store(short_root)._read()["binding"]
+            assert binding is None or binding["public_key"] == target.public
+            if binding:
+                v2_service.unpair(short_root, binding_id=binding["binding_id"])
+    finally:
+        v2_service.stop(short_root)
