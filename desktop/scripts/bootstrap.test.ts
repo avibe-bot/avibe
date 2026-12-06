@@ -10,6 +10,12 @@ async function loadCatalog(locale: 'en' | 'zh'): Promise<BootstrapCatalog> {
   return JSON.parse(source).desktopBootstrap as BootstrapCatalog
 }
 
+async function loadLockedCopy(): Promise<Map<string, string>> {
+  const source = await readFile(new URL('../../tests/fixtures/desktop_i18n_locked_copy.json', import.meta.url), 'utf8')
+  const manifest = JSON.parse(source) as { entries: Array<{ id: string; expected: string }> }
+  return new Map(manifest.entries.map((entry) => [entry.id, entry.expected]))
+}
+
 test('desktop/index.html matches the shared shipped bootstrap markup and starts with origin hidden', async () => {
   const html = (await readFile(new URL('../index.html', import.meta.url), 'utf8')).replaceAll('\r\n', '\n')
   const expectedMain = bootstrapCardMarkup('/src-tauri/icons/128x128.png')
@@ -42,7 +48,7 @@ test('starting and ready statuses never expose the local address, while failures
 })
 
 test('insufficient_disk_space projects rounded GB, nothing_changed clause, and mono path without altering older notices', async () => {
-  const [en, zh] = await Promise.all([loadCatalog('en'), loadCatalog('zh')])
+  const [en, zh, locked] = await Promise.all([loadCatalog('en'), loadCatalog('zh'), loadLockedCopy()])
   const origin = 'http://127.0.0.1:5123'
   const path = '/Volumes/Data/Avibe/state'
 
@@ -56,8 +62,8 @@ test('insufficient_disk_space projects rounded GB, nothing_changed clause, and m
     },
     en,
   )
-  assert.equal(unchanged.message, 'Free at least 2.2 GB on the disk that holds the location below, then choose Try again.')
-  assert.equal(unchanged.hint, "This update needs room for the database first, and there isn't enough. Avibe didn't start and nothing was changed.")
+  assert.equal(unchanged.message, locked.get('bootstrap.insufficient_disk_space.do.en'))
+  assert.equal(unchanged.hint, locked.get('bootstrap.insufficient_disk_space.why.en'))
   assert.equal(unchanged.origin, path)
 
   const recovered = projectBootstrapCard(
@@ -70,8 +76,8 @@ test('insufficient_disk_space projects rounded GB, nothing_changed clause, and m
     },
     zh,
   )
-  assert.equal(recovered.message, '请在下面这个位置所在的磁盘上腾出至少 0.1 GB，然后点「重试」。')
-  assert.equal(recovered.hint, '这次更新需要先给数据库留出空间，现在不够。Avibe 没有启动。')
+  assert.equal(recovered.message, locked.get('bootstrap.insufficient_disk_space.do.zh'))
+  assert.equal(recovered.hint, locked.get('bootstrap.insufficient_disk_space.whyUnconfirmed.zh'))
   assert.equal(recovered.origin, path)
 
   const legacy = projectBootstrapCard(

@@ -5,7 +5,7 @@ import hashlib
 import re
 
 from scripts.ci_docs_only import Scope, WINDOWS_CONTROL_IPC_PATHS, well_formed
-from scripts.ci_scope import DESKTOP_CONTRACTS
+from scripts.ci_scope import is_direct_desktop_shell_path, matches_desktop_contract
 from scripts.ci_targeted_paths import matched_proofs
 
 LINUX = frozenset(('ruff', 'unit-test-shards', 'ui-checks', 'ui-tests', 'show-router-integration',
@@ -123,8 +123,6 @@ def path_groups(path: str) -> set[str]:
     groups = set()
     if p == 'vibe/model_hub_runtime/cliproxyapi_manifest.json':
         groups.add('engine-wire')
-    if p in {'scripts/desktop_release.py', 'scripts/check-restricted-entitlement-refusal.sh'}:
-        groups.add('desktop')
     if IDENTITY.search(p) or p in WINDOWS_CONTROL_IPC_PATHS or p in {
         'core/control_ipc.py', 'core/private_fs.py', 'tests/test_control_ipc.py',
     }:
@@ -135,7 +133,7 @@ def path_groups(path: str) -> set[str]:
         groups.add('install')
     if 'alembic' in p or 'migrat' in p or p == 'storage/compatibility.py':
         groups.add('migration')
-    if path.startswith(DESKTOP_CONTRACTS) or any(s in p for s in ('updater', 'auto_update', 'signing', 'codesign', 'notariz')):
+    if matches_desktop_contract(path):
         groups.add('desktop')
     if SHARED.search(p) or p.startswith(('.github/', 'patches/', 'scripts/ci_')) or 'release' in p or p in ('hatch_build.py', 'hatch_exact_peer.py'):
         groups.add('shared')
@@ -175,10 +173,7 @@ def _standard_portfolio(paths: tuple[str, ...]) -> tuple[set[str], set[str]]:
     if any(is_sensitive_request_marker(p) for p in paths):
         return set(PROOFS), set(LINUX | EXTRA)
     named = set().union(*(matched_proofs(p) for p in paths))
-    desktop = any(p.startswith('desktop/') or p in {
-        '.github/workflows/desktop-shell.yml', '.github/workflows/windows-driver.yml',
-        'tests/test_windows_driver_source_harness.py',
-    } for p in paths)
+    desktop = any(is_direct_desktop_shell_path(p) for p in paths)
     if not named:
         return ({'desktop'}, set(LINUX | PROOFS['desktop'])) if desktop else (set(), set(LINUX))
     groups = set().union(*(path_groups(p) for p in paths))

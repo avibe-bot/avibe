@@ -50,6 +50,8 @@ jobs:
         env:
           FAST_PR_ENABLED: ${{ vars.FAST_PR_ENABLED }}
         run: python3 scripts/ci_scope.py
+      - name: Verify desktop shared i18n catalog contract
+        run: python3 scripts/ci_desktop_i18n_contract.py
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         if: steps.scope.outputs.docs_only == 'true'
         with:
