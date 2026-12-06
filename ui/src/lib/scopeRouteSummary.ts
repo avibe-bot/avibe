@@ -1,6 +1,14 @@
 import type { TFunction } from 'i18next';
+import { agentDisplayLabel, isConfiguredAssistantId } from './agentBackends';
 
-type AgentLike = { name: string; display_name?: string | null; model?: string | null; reasoning_effort?: string | null };
+type AgentLike = {
+  name: string;
+  backend?: string | null;
+  display_name?: string | null;
+  backend_display_name?: string | null;
+  model?: string | null;
+  reasoning_effort?: string | null;
+};
 type ScopeRouting = { agent_name?: string | null; model?: string | null; reasoning_effort?: string | null } | null | undefined;
 
 /**
@@ -21,7 +29,12 @@ export function scopeRouteSummary(
   const agent = agentsByName[agentName];
   const model = routing?.model || agent?.model || '';
   const effort = routing?.reasoning_effort || agent?.reasoning_effort || '';
-  const route = [agent?.display_name || agentName, model].filter(Boolean).join('/');
+  const agentLabel = agent
+    ? agentDisplayLabel(agent, t('common.removedAssistant'))
+    : isConfiguredAssistantId(agentName)
+      ? t('common.removedAssistant')
+      : agentName;
+  const route = [agentLabel, model].filter(Boolean).join('/');
   const parts = [
     inherited ? t('common.default') : '',
     route,

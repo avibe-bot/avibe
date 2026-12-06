@@ -1408,6 +1408,8 @@ export type WorkbenchSession = {
   title: string | null;
   agent_id: string | null;
   agent_name: string | null;
+  /** Live display name or preserved historical snapshot for configured assistants. */
+  agent_display_name?: string | null;
   agent_backend: string | null;
   agent_variant: string | null;
   model: string | null;

@@ -40,7 +40,7 @@ import { ResponsiveMenu } from '../ui/responsive-menu';
 import { Button } from '../ui/button';
 import { Input } from '../ui/input';
 import { BackendAvatar } from '../visual';
-import { getBackendUiMeta } from '@/lib/agentBackends';
+import { agentDisplayLabel, backendDisplayLabel, isConfiguredAssistantId } from '@/lib/agentBackends';
 import { isConversationShortcutBlocked } from './chatShortcuts';
 import { NewModelsLine, NewModelsOpened } from './VibeyNewModelsHint';
 
@@ -49,6 +49,7 @@ import { NewModelsLine, NewModelsOpened } from './VibeyNewModelsHint';
 export interface AgentRouteValue {
   agent_backend?: string | null;
   agent_name?: string | null;
+  agent_display_name?: string | null;
   agent_id?: string | null;
   agent_variant?: string | null;
   model?: string | null;
@@ -284,17 +285,16 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
   // else its Agent's default.
   const lockedModel = agentLocked ? effectiveModel : null;
   const lockedModelLabel = useRememberedModelLabel(backend, lockedModel) ?? lockedModel;
-  const agentDisplayLabel = (agent: VibeAgentBrief): string => {
-    if (
-      agent.backend_display_name &&
-      agent.name === agent.backend &&
-      (!agent.display_name || agent.display_name === agent.name)
-    ) {
-      return agent.backend_display_name;
-    }
-    return agent.display_name || agent.name;
-  };
-  const currentAgentLabel = displayedAgent ? agentDisplayLabel(displayedAgent) : currentAgent;
+  const snapshotAgentLabel = displayValue.agent_display_name?.trim() || null;
+  const currentAgentLabel = displayedAgent
+    ? agentDisplayLabel(displayedAgent, t('common.removedAssistant'))
+    : snapshotAgentLabel && !isConfiguredAssistantId(snapshotAgentLabel)
+      ? snapshotAgentLabel
+      : currentAgent && !isConfiguredAssistantId(currentAgent)
+        ? currentAgent
+        : isConfiguredAssistantId(currentAgent)
+          ? t('common.removedAssistant')
+          : null;
   const triggerLabel = (routeIsDefault && defaultLabel) || currentAgentLabel || defaultLabel || t('chat.pickAgent');
   const agentLabel = currentAgentLabel || defaultLabel || t('chat.pickAgent');
 
@@ -1032,12 +1032,24 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
         >
           {/* The composer's quiet trigger names the route without the backend
               badge: the Agent name already implies it, and the menu shows it. */}
-          {backend && !compact && (
-            <span className="inline-flex shrink-0 items-center gap-1 rounded border border-cyan/30 bg-cyan/[0.08] px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase text-cyan-ink">
-              <BackendAvatar backend={backend} className="size-3" />
-              {getBackendUiMeta(backend).label}
-            </span>
-          )}
+          {backend && !compact && (() => {
+            const customBackendLabel =
+              displayedAgent?.backend_display_name
+              ?? (displayedAgent && displayedAgent.name === backend ? displayedAgent.display_name : null)
+              ?? (displayValue.agent_name === backend ? displayValue.agent_display_name : null);
+            const hasCustomLabel = Boolean(customBackendLabel?.trim() && !isConfiguredAssistantId(customBackendLabel));
+            return (
+              <span
+                className={clsx(
+                  'inline-flex shrink-0 items-center gap-1 rounded border border-cyan/30 bg-cyan/[0.08] px-1.5 py-0.5 font-mono text-[9px] font-bold text-cyan-ink',
+                  !hasCustomLabel && !isConfiguredAssistantId(backend) && 'uppercase',
+                )}
+              >
+                <BackendAvatar backend={backend} className="size-3" />
+                {backendDisplayLabel(backend, customBackendLabel, t('common.removedAssistant'))}
+              </span>
+            );
+          })()}
           {compact ? (
             /* The composer's quiet trigger names who answers; whether that Agent is
                inherited from the default is the menu's Agent row to say. When the

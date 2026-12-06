@@ -99,7 +99,7 @@ import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
 import { Switch } from '../ui/switch';
 import { errorMessage } from '@/lib/errorMessage';
-import { getBackendUiMeta } from '@/lib/agentBackends';
+import { backendDisplayLabel, isConfiguredAssistantId } from '@/lib/agentBackends';
 
 // Detail-panel schedule, in words. The literal it was derived from is printed
 // beside it by the caller — humanizing must never be the only copy of a value
@@ -1750,7 +1750,7 @@ const RunsList: React.FC<RunsListProps> = ({
                     <span className="inline-flex min-w-0 items-center gap-1">
                       <Bot className="size-3 shrink-0" />
                       <span className="truncate">
-                        {agentDisplayName(run.agent_name, agentsByName[run.agent_name])}
+                        {agentDisplayName(run.agent_name, agentsByName[run.agent_name], t('common.removedAssistant'))}
                       </span>
                     </span>
                   )}
@@ -1872,8 +1872,16 @@ export const RunDetail: React.FC<RunDetailProps> = ({ run, agent }) => {
         <span className="text-[12px] text-foreground">{typeLabel}</span>
       </DetailField>
       <DetailField label={t('harness.detail.agent')}>
-        <span className="text-[12px] text-foreground">{agentDisplayName(run.agent_name, agent)}</span>
-        {run.agent_backend && <span className="ml-2 font-mono text-[10px] text-muted">{getBackendUiMeta(run.agent_backend).label}</span>}
+        <span className="text-[12px] text-foreground">{agentDisplayName(run.agent_name, agent, t('common.removedAssistant'))}</span>
+        {run.agent_backend && (
+          <span className="ml-2 font-mono text-[10px] text-muted">
+            {backendDisplayLabel(
+              run.agent_backend,
+              agent?.backend_display_name ?? (agent && agent.name === run.agent_backend ? agent.display_name : null),
+              t('common.removedAssistant'),
+            )}
+          </span>
+        )}
         {run.model && <span className="ml-2 font-mono text-[10px] text-muted">{run.model}</span>}
       </DetailField>
       {(run.definition_name || run.definition_id) && (
@@ -2072,7 +2080,13 @@ const DetailAgent: React.FC<{ agentName: string | null; agent?: VibeAgentBrief }
   }
   const meta = agent
     ? [
-        agent.backend,
+        isConfiguredAssistantId(agent.backend)
+          ? backendDisplayLabel(
+              agent.backend,
+              agent.backend_display_name ?? (agent.name === agent.backend ? agent.display_name : null),
+              t('common.removedAssistant'),
+            )
+          : agent.backend,
         agent.model,
         agent.reasoning_effort ? t('harness.detail.effort', { value: agent.reasoning_effort }) : null,
       ]
@@ -2082,7 +2096,9 @@ const DetailAgent: React.FC<{ agentName: string | null; agent?: VibeAgentBrief }
   return (
     <div className="flex min-w-0 items-center gap-2">
       <Bot className="size-3.5 shrink-0 text-violet-ink" />
-      <span className="shrink-0 text-[12px] font-medium text-foreground">{agent?.display_name || agentName}</span>
+      <span className="shrink-0 text-[12px] font-medium text-foreground">
+        {agentDisplayName(agentName, agent, t('common.removedAssistant'))}
+      </span>
       {meta && <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-muted">{meta}</span>}
       {!agent?.archived && (
         <Link

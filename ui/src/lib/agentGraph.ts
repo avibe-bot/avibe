@@ -1,4 +1,5 @@
 import type { TFunction } from 'i18next';
+import { isConfiguredAssistantId } from './agentBackends';
 import type { TranslationKey } from '@/i18n/types';
 // Shared types + pure helpers for the Agents · 运行图 (run graph).
 //
@@ -249,7 +250,9 @@ export function nodeDisplayTitle(
 ): string {
   if (node.title && node.title.trim()) return node.title;
   const suffix = node.session_id.length > 6 ? node.session_id.slice(-6) : node.session_id;
-  const agentLabel = node.agent_display_name?.trim() || node.agent_name;
+  const agentLabel = [node.agent_display_name?.trim(), node.agent_name?.trim()].find(
+    (value) => value && !isConfiguredAssistantId(value),
+  );
   return agentLabel ? `${agentLabel} · ${suffix}` : suffix;
 }
 

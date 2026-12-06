@@ -3,6 +3,7 @@ import { Check, EyeOff, FolderClosed, X } from 'lucide-react';
 import clsx from 'clsx';
 
 import { BACKEND_TEXT, type Backend } from '../../lib/backendAccent';
+import { backendDisplayLabel, isConfiguredAssistantId } from '../../lib/agentBackends';
 import { formatRelativeTime } from '../../lib/relativeTime';
 import {
   type AgentGraphNode,
@@ -71,7 +72,10 @@ export const AgentGraphNodeCard: React.FC<AgentGraphNodeCardProps> = ({
       <div className="flex min-w-0 items-center gap-1.5">
         <StatusGlyph node={node} />
         <span className="truncate text-[12px] font-semibold text-foreground">
-          {node.agent_display_name ?? node.agent_name ?? '—'}
+          {[node.agent_display_name, node.agent_name].find((value) => value && !isConfiguredAssistantId(value))
+            ?? (isConfiguredAssistantId(node.agent_name) || isConfiguredAssistantId(node.agent_backend)
+              ? t('common.removedAssistant')
+              : '—')}
         </span>
         {node.agent_backend && (
           <span
@@ -80,7 +84,13 @@ export const AgentGraphNodeCard: React.FC<AgentGraphNodeCardProps> = ({
               backendClass,
             )}
           >
-            {node.agent_backend}
+            {isConfiguredAssistantId(node.agent_backend)
+              ? backendDisplayLabel(
+                  node.agent_backend,
+                  node.agent_name === node.agent_backend ? node.agent_display_name : null,
+                  t('common.removedAssistant'),
+                )
+              : node.agent_backend}
           </span>
         )}
         <span className="flex-1" />
