@@ -27,6 +27,11 @@ def names(version: str, target: str) -> set[str]:
     return {f'Avibe_{version}_{target}{TARGETS[target][1]}', manifest, manifest + '.sig'}
 
 
+def checksum_entries(version: str, target: str) -> set[str]:
+    # Windows uses the same .exe for manual installation and updating.
+    return set(release['asset_names'](version, target)[:4]) | names(version, target)
+
+
 def configuration(enabled: bool, public_key: str, private_key: str) -> None:
     if enabled and (not public_key.strip() or not private_key.strip()):
         raise ValueError('Enabled updater requires DESKTOP_UPDATER_PUBLIC_KEY and TAURI_SIGNING_PRIVATE_KEY')
@@ -56,13 +61,17 @@ def verify(directory: Path, tag: str, source_sha: str, public_key: Path, targets
         ], check=True)
 
 
-def verify_sums(path: Path, public: str) -> None:
+def verify_sums(directory: Path, version: str, target: str, public: str) -> None:
+    path = directory / release['asset_names'](version, target)[4]
+    data = path.read_bytes()
     sig = Path(str(path) + '.sig')
     if sig.is_symlink() or not sig.is_file():
         raise ValueError(f'Missing/non-regular checksum signature: {sig.name}')
-    comment = verify_minisign(path.read_bytes(), sig.read_text(encoding='ascii'), public)
+    comment = verify_minisign(data, sig.read_text(encoding='ascii'), public)
     if not re.fullmatch(r'timestamp:[0-9]+\tfile:' + re.escape(path.name), comment):
         raise ValueError('Checksum signature has the wrong trusted filename/comment')
+    if data != release['checksum_text'](directory, checksum_entries(version, target)).encode('ascii'):
+        raise ValueError('Signed Desktop checksums differ from the final target files')
 
 
 def produce(directory: Path, tag: str, source_sha: str, target: str, app: Path | None) -> None:
@@ -105,9 +114,12 @@ def produce(directory: Path, tag: str, source_sha: str, target: str, app: Path |
         }},
     }, indent=2, sort_keys=True) + '\n', encoding='utf-8')
     sign(manifest)
-    sign(sums)
-    verify_sums(sums, public)
     verify(directory, tag, source_sha, release['PINNED_KEY'], [target])
+    # Seal only after the updater payload, manifest and detached manifest signature
+    # are final. Use LF on every runner, and never list the sums or their signature.
+    sums.write_bytes(release['checksum_text'](directory, checksum_entries(version, target)).encode('ascii'))
+    sign(sums)
+    verify_sums(directory, version, target, public)
 
 
 def stage(directory: Path, tag: str, source_sha: str, repo: str, enabled: bool) -> None:

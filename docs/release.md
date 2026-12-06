@@ -274,13 +274,16 @@ Stage 2 completes.
 | --- | --- |
 | `P.dmg` (macOS) or `P.exe` (Windows) | Manual installer |
 | `P.runtime-manifest.json`, `P.SOURCE.json`, `P.SIGNATURE` | Runtime metadata, source identity (`tag`, `version`, `target`, `source_sha`), and OS-signing **label**, respectively |
-| `P.SHA256SUMS` | SHA-256 and versioned filename for the installer and each of those three metadata files |
+| `P.SHA256SUMS` | Sorted SHA-256 entries for the installer and its three metadata files. When the updater is enabled, also covers the updater payload, `desktop-update-<target>.json`, and its `.json.sig`; the Windows EXE appears only once. |
 | `P.SHA256SUMS.sig` (updater enabled) | Tauri/minisign signature of the exact checksum file bytes; authenticates the filename as well |
 | `desktop-update-<target>.json` and `.json.sig` (updater enabled) | Existing signed updater manifest; identifies and authenticates `P.app.tar.gz` on macOS or `P.exe` on Windows |
 
 For updater-enabled builds Stage 2 checks the compiled-in repository variable
 against `desktop/updater/public-key.txt` and verifies the checksum signature
-with that pin. It uploads missing files only, rejects changed existing bytes,
+with that pin. The signed listing is written after the updater files are final:
+seven distinct files on macOS, six on Windows. Neither the checksum file nor
+its detached signature is listed; those two are verified directly. Stage 2
+uploads missing files only, rejects changed existing bytes,
 then downloads and compares the complete set, including each `.SHA256SUMS.sig`.
 Do not regenerate signatures to repair a partial upload: retry with the same
 verified artifacts. The signed comment is `timestamp:<seconds><TAB>file:P.SHA256SUMS`.

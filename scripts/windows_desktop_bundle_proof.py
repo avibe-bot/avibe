@@ -349,6 +349,12 @@ def verify(
         f"{prefix}.SIGNATURE",
     }
 
+    # Older updater packages and manual builds have only the four installer
+    # entries. Signed sums also cover both final updater manifest files; the
+    # Windows payload is already the .exe. This CI proof checks hashes, not trust.
+    if (package_dir / f"{prefix}.SHA256SUMS.sig").exists():
+        expected_names.update({f"desktop-update-{TARGET}.json", f"desktop-update-{TARGET}.json.sig"})
+
     parsed_sums: dict[str, str] = {}
     for raw_line in sums_path.read_text(encoding="utf-8").splitlines():
         if not raw_line.strip():

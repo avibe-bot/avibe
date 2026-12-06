@@ -39,6 +39,7 @@ def _write_desktop_package(
     tag: str | None = None,
     installer_bytes: bytes = b"MZ-installer-bytes",
     tamper_installer: bool = False,
+    final_updater: bool = False,
 ) -> dict[str, Path]:
     directory.mkdir(parents=True, exist_ok=True)
     prefix = f"Avibe_{version}_x86_64-pc-windows-msvc"
@@ -86,7 +87,14 @@ def _write_desktop_package(
     signature.write_text("installer-unsigned\n", encoding="utf-8")
 
     lines = []
-    for path in sorted([installer, manifest, source, signature], key=lambda p: p.name):
+    entries = [installer, manifest, source, signature]
+    if final_updater:
+        Path(str(sums) + '.sig').write_text('fixture')  # CI bundle proof checks hashes only.
+        for suffix in ('.json', '.json.sig'):
+            path = directory / ('desktop-update-x86_64-pc-windows-msvc' + suffix)
+            path.write_text('final updater bytes' + suffix)
+            entries.append(path)
+    for path in sorted(entries, key=lambda p: p.name):
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         lines.append(f"{digest}  {path.name}\n")
     sums.write_text("".join(lines), encoding="utf-8")
@@ -398,7 +406,7 @@ def test_verify_truthful_labels_and_unmodified_vs_overlay(tmp_path):
 
     # Release tag package names the tag truthfully (never "master").
     rc_dir = tmp_path / "rc-pkg"
-    _write_desktop_package(rc_dir, version="3.2.12-rc.1", source_sha=rc_commit)
+    _write_desktop_package(rc_dir, version="3.2.12-rc.1", source_sha=rc_commit, final_updater=True)
     unmodified = proof.verify(api, rc_commit, rc_commit, rc_dir, overlay=False)
     assert unmodified["banner"] == f"bundle of gh-v3.2.12rc1 {rc_commit}, unmodified"
 
@@ -427,6 +435,10 @@ def test_verify_truthful_labels_and_unmodified_vs_overlay(tmp_path):
     # Unmodified mode refuses mismatched tree (even for a merge commit).
     with pytest.raises(RuntimeError, match="same source tree"):
         proof.verify(api, rc_commit, pr_head, rc_dir, overlay=False)
+
+    (rc_dir / 'desktop-update-x86_64-pc-windows-msvc.json.sig').write_bytes(b'changed')
+    with pytest.raises(RuntimeError, match='digest mismatch'):
+        proof.verify(api, rc_commit, rc_commit, rc_dir)
 
     # Tampered Desktop installer is refused.
     bad_dir = tmp_path / "tampered"

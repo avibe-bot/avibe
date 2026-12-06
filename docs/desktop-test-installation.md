@@ -8,8 +8,10 @@ your machine: `aarch64-apple-darwin.dmg` for Apple silicon,
 Windows x64. Each filename starts with `Avibe_<version>_`.
 
 Download the matching `.SHA256SUMS`, `.SIGNATURE`, `.SOURCE.json`, and
-`.runtime-manifest.json` files too. On macOS, run `shasum -a 256 -c` with the
-downloaded `.SHA256SUMS` filename in the directory containing all five files.
+`.runtime-manifest.json` files too. On macOS, download every file named in the
+matching `.SHA256SUMS` into one directory before running `shasum -a 256 -c`
+with that checksum filename. Updater-enabled releases also list the `.app.tar.gz`
+and the target's updater JSON and `.json.sig`.
 On Windows, use `Get-FileHash -Algorithm SHA256 <installer.exe>` and compare it
 with the installer entry in `.SHA256SUMS`. The source record identifies the tag,
 commit, desktop version, and bundled Avibe package version; the Runtime manifest

@@ -679,9 +679,7 @@ def record(*, version: str, target: str, tag: str, source_sha: str,
     shutil.copyfile(manifest_path, output / names[1])
     (output / names[2]).write_text(json.dumps(source, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     (output / names[3]).write_text(signature_text, encoding="utf-8")
-    (output / names[4]).write_text(
-        "".join(f"{digest(output / name)}  {name}\n" for name in sorted(names[:4])), encoding="utf-8",
-    )
+    (output / names[4]).write_text(checksum_text(output, set(names[:4])), encoding="utf-8")
 
 
 def require_pinned_key(public: str, key_file: Path) -> None:
@@ -689,10 +687,20 @@ def require_pinned_key(public: str, key_file: Path) -> None:
         raise ValueError('Updater public key does not match desktop/updater/public-key.txt')
 
 
+def checksum_text(directory: Path, entries: set[str]) -> str:
+    lines = []
+    for name in sorted(entries):
+        path = directory / name
+        if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+            raise ValueError(f"Missing/empty/non-regular desktop asset: {name}")
+        lines.append(f"{digest(path)}  {name}\n")
+    return "".join(lines)
+
+
 def verify_checksums(directory: Path, names: list[str]) -> Path:
+    # Manual/pre-updater bundles use the producing OS's native line endings.
     sums = directory / names[4]
-    checksums = ''.join(f'{digest(directory / name)}  {name}\n' for name in sorted(names[:4]))
-    if sums.read_text(encoding='utf-8') != checksums:
+    if sums.read_text(encoding='utf-8') != checksum_text(directory, set(names[:4])):
         raise ValueError('Desktop asset hash mismatch')
     return sums
 
@@ -704,7 +712,7 @@ def expected_asset_names(tag: str, *, updater_enabled: bool) -> set[str]:
     if updater_enabled:
         updater = run_path(str(Path(__file__).with_name("desktop_updater.py")))
         for target in targets:
-            expected.update(updater["names"](version, target))
+            expected.update(updater["checksum_entries"](version, target))
             # Release evidence for the manual installer, not an updater client input.
             expected.add(f"Avibe_{version}_{target}.SHA256SUMS.sig")
     return expected
@@ -730,9 +738,10 @@ def verify(directory: Path, tag: str, source_sha: str, *, updater_enabled: bool 
             path = directory / name
             if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
                 raise ValueError(f"Missing/empty/non-regular desktop asset: {name}")
-        sums = verify_checksums(directory, names)
         if updater_enabled:
-            updater['verify_sums'](sums, public)
+            updater['verify_sums'](directory, version, target, public)
+        else:
+            verify_checksums(directory, names)
         # Select the parser from the admitted tag and target, never a field in
         # the evidence. Other records keep the original UTF-8 JSON decoder
         # (no BOM, last duplicate wins) and numeric schema comparisons.
