@@ -630,7 +630,7 @@ def _observe(pid: int, recorded: set[int], home: os.stat_result, user: str, *, r
                 raise unknown('record_conflict')
             return None
         if role not in ('service', 'ui'):
-            if current_page is not None and matches is None and pid not in recorded and not history_role and all(
+            if current_page is not None and matches is None and not read_failed and pid not in recorded and not history_role and all(
                     key == 'page server' or key.startswith('module ') for key, _ in tokens):
                 return None  # Import spelling alone neither identifies Avibe nor places it in this home.
             if current_page is not None and page_shape and matches:

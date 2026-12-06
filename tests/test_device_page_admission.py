@@ -11,6 +11,7 @@ import pytest
 
 from config import paths
 from tests.fake_pid_helpers import fake_pid
+from tests.fixtures.device_handoff_entry import fixture_birth
 from tests.fixtures.device_test_helpers import reap_child
 from tests.test_device_storage_situation_04_interrupted_move import _init_precut_home
 from tests.test_device_storage_situation_05_moved_home_bad_device_side import (
@@ -151,8 +152,9 @@ def test_never_published_page_returns_quiet_with_time_to_spare(tmp_path, monkeyp
 
 
 @pytest.mark.no_sqlite_template
-def test_unrelated_shadow_does_not_hold_the_private_move(tmp_path, monkeypatch, released_device_data):
-    """The actual import and argv match the page spelling, but the child is not an Avibe page."""
+@pytest.mark.parametrize('placement', ['bare-shadow', 'other-home', 'this-home', 'unreadable'])
+def test_unrecorded_page_home_evidence(tmp_path, monkeypatch, released_device_data, placement):
+    """A readable shadow is not a predecessor. A failed home read is not a negative."""
     cfg, registry, _ = _init_precut_home(tmp_path, monkeypatch, released_device_data)
     other = tmp_path / 'other-program'
     pkg = other / 'vibe'
@@ -163,14 +165,36 @@ def test_unrelated_shadow_does_not_hold_the_private_move(tmp_path, monkeypatch, 
     )
     env = {k: os.environ[k] for k in ('PATH', 'SYSTEMROOT', 'TMPDIR') if k in os.environ}
     env.update(HOME=str(other), USERPROFILE=str(other))
+    if placement != 'bare-shadow':
+        env['AVIBE_HOME'] = str(other if placement == 'other-home' else paths.get_vibe_remote_dir())
     argv = runtime.ui_server_argv(sys.executable, '127.0.0.1', 5123)
     with subprocess.Popen(argv, cwd=other, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
         try:
             assert child.stdout.readline().strip() == 'unrelated'
+            assert child.pid not in inventory.recorded_pids()
             monkeypatch.setattr(psutil, 'pids', lambda: [os.getpid(), child.pid])
-            prep, _ = _cold_start_until_ready(cfg, label='page_admission[unrelated-shadow]', reg=registry)
-            assert prep.device_storage.state == 'ready'
-            assert _phase_record(registry)['phase'] == 'paired'
+            if placement == 'other-home':
+                # Model an established install without sleeping for filesystem timestamp granularity.
+                real_birth, staged_birth = psutil.Process.create_time, fixture_birth()
+                monkeypatch.setattr(psutil.Process, 'create_time', lambda p: staged_birth if p.pid == child.pid else real_birth(p))
+                assert inventory._same_home(psutil.Process(child.pid), paths.get_vibe_remote_dir().stat()) is False
+            denied_reads = []
+            if placement == 'unreadable':
+                environ = psutil.Process.environ
+                def read_environ(proc):
+                    if proc.pid == child.pid:
+                        denied_reads.append(time.monotonic())
+                        raise psutil.AccessDenied(proc.pid)
+                    return environ(proc)
+                monkeypatch.setattr(psutil.Process, 'environ', read_environ)
+            prep, timing = _cold_start(cfg, label=f'page_admission[{placement}]')
+            timing.assert_within_budget()
+            blocked = placement in ('this-home', 'unreadable')
+            assert prep.device_storage.state == ('waiting' if blocked else 'ready')
+            assert _phase_record(registry)['phase'] == ('uninspected' if blocked else 'paired')
+            if placement == 'unreadable':
+                assert len(denied_reads) > 2
+                assert handoff._EXIT_SETTLE <= time.monotonic() - denied_reads[0] < 2 * handoff._EXIT_SETTLE
             assert child.poll() is None
         finally:
             if runtime.current_process_owns_service_instance():
