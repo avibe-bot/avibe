@@ -93,7 +93,7 @@ import {
 } from '../lib/workbenchEventConnection';
 import { latestRequestVia, liveStreamVia, pageVia, setLiveStreamVia, subscribePageVia } from '../lib/liveStreamVia';
 import type { DockDoc } from './dockDoc';
-import { archivedConflictSessionId, selectApiErrorFields } from './apiErrorParse';
+import { archivedConflictSessionId, parseServerLocalizedRejection, selectApiErrorFields } from './apiErrorParse';
 import {
   SessionDraftPersistence,
   type SessionDraftSaveResult,
@@ -3187,14 +3187,20 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     try {
       const data = await res.json();
-      const parsed = selectApiErrorFields(data, errorMessage);
-      if (parsed) {
-        // Localize by code, falling back to the server-provided message so we never render a
-        // key like ``errors.[object Object]``.
-        errorCode = parsed.code;
-        errorMessage = parsed.code
-          ? tRef.current(`errors.${parsed.code}`, { defaultValue: parsed.fallback })
-          : parsed.fallback;
+      const localized = parseServerLocalizedRejection(data);
+      if (localized) {
+        errorCode = localized.code;
+        errorMessage = localized.message;
+      } else {
+        const parsed = selectApiErrorFields(data, errorMessage);
+        if (parsed) {
+          // Localize by code, falling back to the server-provided message so we never render a
+          // key like ``errors.[object Object]``.
+          errorCode = parsed.code;
+          errorMessage = parsed.code
+            ? tRef.current(`errors.${parsed.code}`, { defaultValue: parsed.fallback })
+            : parsed.fallback;
+        }
       }
     } catch {
       // Response is not JSON, use status text

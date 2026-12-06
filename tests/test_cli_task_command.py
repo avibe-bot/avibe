@@ -2617,6 +2617,66 @@ def test_agent_run_standalone_does_not_create_platform_pseudo_scope(tmp_path: Pa
     assert row == (None, "background")
 
 
+@pytest.fixture
+def configured_cli_route():
+    from storage import configured_assistants as registry
+
+    ensure_sqlite_state()
+    engine = storage.db.get_cached_sqlite_engine()
+    with engine.begin() as conn:
+        route = registry.create(conn, name="Walk assistant", verified=registry.CheckedCommand("peer", False, []))
+    return engine, route
+
+
+@pytest.mark.parametrize("scoped", [False, True], ids=["standalone", "scoped"])
+def test_agent_run_persists_configured_agent_identity(configured_cli_route, scoped, capsys) -> None:
+    from sqlalchemy import select
+    from storage.models import agent_sessions
+    from storage.settings_service import upsert_scope
+
+    engine, route = configured_cli_route
+    scope_id = None
+    placement = []
+    if scoped:
+        with engine.begin() as conn:
+            scope_id = upsert_scope(conn, "avibe", "project", "proj_walk", now="2026-12-01T00:00:00Z")
+        placement = ["--scope-id", scope_id]
+    # Exercise sync admission and the persisted Run without waiting for a peer.
+    args = _parse_agent_run(["--agent", route, "--message", "hello", "--sync", "--wait-timeout", "0", *placement])
+    result = cli.cmd_agent_run(args)
+    captured = capsys.readouterr()
+    assert result == 0, captured.err
+    run = json.loads(captured.out)["run"]
+    assert run["agent_name"] == route
+    with engine.connect() as conn:
+        c = agent_sessions.c
+        row = conn.execute(
+            select(c.scope_id, c.agent_id, c.agent_name, c.agent_backend, c.agent_variant)
+            .where(c.id == run["session_id"])
+        ).one()
+    assert tuple(row) == (scope_id, route, route, route, route)
+
+
+@pytest.mark.parametrize("stored_backend", ["claude", "unknown"])
+def test_agent_run_rejects_configured_agent_for_mismatched_session(configured_cli_route, tmp_path, stored_backend) -> None:
+    from storage.agent_session_rows import create_agent_session_row
+
+    engine, route = configured_cli_route
+    with engine.begin() as conn:
+        session_id = create_agent_session_row(
+            conn, scope_id=None, session_anchor=None, agent_id=route, agent_name=route,
+            agent_backend=stored_backend, agent_variant=route, workdir=str(tmp_path),
+        )
+    args = _parse_agent_run(
+        ["--agent", route, "--session-id", session_id, "--message", "hello", "--sync", "--wait-timeout", "0"]
+    )
+    result, payload = _capture_stderr_json(cli.cmd_agent_run, args)
+    assert result == 1
+    assert payload["code"] == "agent_session_backend_mismatch"
+    assert payload["details"]["agent"] == route
+    assert payload["details"]["session_backend"] == stored_backend
+
+
 def test_agent_run_rejects_cross_backend_agent_for_existing_session(tmp_path: Path, sqlite_schema_db_factory) -> None:
     db_path = sqlite_schema_db_factory(tmp_path / "state" / "vibe.sqlite")
     agent_store = vibe_agents.VibeAgentStore(db_path)

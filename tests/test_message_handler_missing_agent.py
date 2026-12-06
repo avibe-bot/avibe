@@ -46,6 +46,36 @@ class _StubController:
         return None
 
 
+def test_unavailable_named_agent_does_not_blame_its_healthy_configured_backend(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from core.vibe_agents import AgentUnavailableError
+    from storage import configured_assistants as registry
+    from storage.db import create_sqlite_engine
+    from storage.importer import ensure_sqlite_state
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    ensure_sqlite_state()
+    engine = create_sqlite_engine()
+    try:
+        with engine.begin() as conn:
+            route = registry.create(conn, name="Healthy peer", verified=registry.CheckedCommand("unused", False, []))
+        controller = _StubController()
+        controller.vibe_agent_store.engine = engine
+        handler = MessageHandler(controller)
+        notice = AsyncMock()
+        monkeypatch.setattr(handler, "_emit_agent_cannot_run", notice)
+        ctx = MessageContext(user_id="U", channel_id="C", platform="avibe", platform_specific={
+            "resolved_vibe_agent": {"name": "Reviewer", "backend": route},
+        })
+        for reason in ("disabled", "missing"):
+            error = AgentUnavailableError("unused", agent_name="Reviewer", reason=reason)
+            anyio.run(handler._emit_agent_dispatch_failure, ctx, None, error)
+            assert notice.await_args.args[2] == handler._t(f"error.agentUnavailable.{reason}", agent="Reviewer")
+    finally:
+        engine.dispose()
+
+
 def test_missing_opencode_agent_hint_does_not_mention_codex():
     controller = _StubController()
     handler = MessageHandler(controller)

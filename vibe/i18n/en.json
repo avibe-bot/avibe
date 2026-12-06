@@ -446,6 +446,14 @@
     },
     "sessionArchived": "This session is archived and can no longer be changed.",
     "sessionArchiveUnavailable": "This session cannot be archived while the Avibe controller is unavailable. Please try again shortly.",
+    "configuredAssistant": {
+      "agentRemoved": "{agent} runs on an assistant that was removed. Choose another Agent.",
+      "agentDisabled": "{agent} runs on {name}, which is turned off. Choose another Agent.",
+      "startDisabled": "{name} is turned off. Choose another assistant.",
+      "startRemoved": "That assistant was removed. Choose another assistant.",
+      "disabled": "{name} is turned off, so this session can't continue on it. Start a new session with another assistant.",
+      "removed": "The assistant for this session was removed, so it can't continue. Start a new session with another assistant."
+    },
     "projectAccessDenied": "You do not have permission to create a session in this project.",
     "projectArchived": "This project was archived, so no new session can start in it.",
     "projectNotFound": "Project not found.",

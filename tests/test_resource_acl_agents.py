@@ -148,6 +148,35 @@ def _set_default_agent_row(store: VibeAgentStore, agent_name: str) -> None:
         )
 
 
+def test_configured_default_admission_respects_the_callers_agent_acl(monkeypatch, tmp_path):
+    from storage import configured_assistants as registry
+    from vibe.ui_server import _require_workbench_send_target
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    store, seeded = _seed_agents_with_policies()
+    member = _organization_context("other", group_ids=None)
+    try:
+        with store.engine.begin() as conn:
+            key = registry.create(conn, name="Private assistant", verified=registry.CheckedCommand("peer", False, []))
+            resource_access_service.ensure_resource_policy(
+                conn, resource_kind="agent", resource_id=key, organization_id="org-1",
+                owner_user_id="owner-1", access_level="private",
+            )
+        _set_default_agent_row(store, key)
+        with store.engine.begin() as conn:
+            assert ensure_session_agent_access(conn, {}, user_context=member).id == seeded["public"].id
+            _require_workbench_send_target(conn, {}, member)
+            with pytest.raises(VibeAgentAccessError):
+                _require_workbench_send_target(conn, {"agent_id": key}, member)
+            registry.change(conn, key, enabled=False)
+            # A disabled explicit default fails closed without disclosing its label.
+            with pytest.raises(VibeAgentAccessError) as denied:
+                _require_workbench_send_target(conn, {}, member)
+            assert "Private assistant" not in str(denied.value)
+    finally:
+        store.close()
+
+
 def test_active_org_agent_catalog_includes_every_builtin_and_acl_shape(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     store, _agents = _seed_agents_with_policies()
