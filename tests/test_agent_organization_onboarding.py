@@ -304,6 +304,11 @@ def test_owner_http_workflow_lists_and_onboards_agents_and_editor_is_admitted(mo
     store = VibeAgentStore()
     try:
         store.create(name="legacy-http", backend="codex", system_prompt="must-not-appear")
+        from storage import configured_assistants as registry
+
+        with store.engine.begin() as conn:
+            route = registry.create(conn, name="Saved label", enabled=False,
+                                    verified=registry.CheckedCommand("private-fixture-command", False, []))
     finally:
         store.close()
     sync_requests: list[dict[str, object]] = []
@@ -335,10 +340,16 @@ def test_owner_http_workflow_lists_and_onboards_agents_and_editor_is_admitted(mo
 
     assert inventory.status_code == 200
     assert inventory.get_json()["available"] is True
-    assert {item["name"] for item in inventory.get_json()["agents"]} >= {"legacy-http"}
+    inventory_rows = {item["name"]: item for item in inventory.get_json()["agents"]}
+    assert inventory_rows[route]["display_name"] == inventory_rows[route]["backend_display_name"] == "Saved label"
+    assert inventory_rows[route]["enabled"] is False
+    assert "private-fixture-command" not in repr(inventory.get_json())
+    assert "legacy-http" in inventory_rows and "backend_display_name" not in inventory_rows["legacy-http"]
     assert all(
         set(item)
         <= {
+            "display_name",
+            "backend_display_name",
             "id",
             "name",
             "backend",

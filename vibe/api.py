@@ -2213,22 +2213,26 @@ def set_workbench_prefs(
 
 def _catalog_agent_payloads(store, agents, *, brief=False):
     """Project human labels after the caller has filtered the exact Agent rows."""
+    rows = [_vibe_agent_payload(agent, brief=brief) for agent in agents]
+    _attach_catalog_assistant_labels(store, rows)
+    return rows
+
+
+def _attach_catalog_assistant_labels(store, rows):
+    """Add only presentation fields to rows already authorized for this response."""
     from storage.configured_assistants import configured_id, display_names
 
-    keys = {agent.backend for agent in agents if configured_id(agent.backend)}
-    names = {}
-    if keys:
-        with store.engine.connect() as conn:
-            names = display_names(conn, keys)
-    rows = []
-    for agent in agents:
-        row = _vibe_agent_payload(agent, brief=brief)
-        if agent.backend in names:
-            row["backend_display_name"] = names[agent.backend]
-            if agent.id == agent.backend and agent.source == "configured":
-                row["display_name"] = names[agent.backend]
-        rows.append(row)
-    return rows
+    keys = {row["backend"] for row in rows if configured_id(row.get("backend"))}
+    if not keys:
+        return
+    with store.engine.connect() as conn:
+        names = display_names(conn, keys)
+    for row in rows:
+        backend = row.get("backend")
+        if backend in names:
+            row["backend_display_name"] = names[backend]
+            if row.get("id") == backend and row.get("source") == "configured":
+                row["display_name"] = names[backend]
 
 
 def _vibe_agent_payload(agent, *, brief: bool = False, remote_safe: bool = False) -> dict:
@@ -2352,6 +2356,7 @@ def get_vibe_agent_onboarding(*, user_context: Any = None) -> dict:
         result = store.organization_onboarding_inventory(
             user_context=resolve_resource_access_context(user_context),
         )
+        _attach_catalog_assistant_labels(store, result["agents"])
     finally:
         store.close()
     result["ok"] = True
