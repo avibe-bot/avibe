@@ -2294,8 +2294,6 @@ def test_desktop_shell_runs_main_flow_smoke_on_both_platforms_and_fails_closed(t
     assert steps[deps_idx].get("if") is None
     assert steps[build_idx].get("if") is None
     assert deps_idx < build_idx < dsmoke_idx
-    assert "'uv', 'sync', '--frozen', '--no-install-project', '--no-dev'" in (steps[deps_idx].get("run") or "")
-    assert "'node_modules/vite/bin/vite.js', 'build'" in (steps[build_idx].get("run") or "")
 
     runner_path = ROOT / "desktop/src-tauri/tests/run_desktop_main_flow_smoke.py"
     spec = importlib.util.spec_from_file_location("run_desktop_main_flow_smoke", runner_path)
@@ -2759,93 +2757,384 @@ def _desktop_shell_step_runs_on_matrix(step: dict, *, runner_os: str, matrix_os:
     raise AssertionError(f"Unexpected desktop-shell step condition: {step.get('name')!r}: {cond_s!r}")
 
 
-def test_desktop_shell_matrix_parity_and_exclusive_timing_gates() -> None:
-    shell = yaml.safe_load((ROOT / ".github/workflows/desktop-shell.yml").read_text(encoding="utf-8"))
-    steps = shell["jobs"]["shell"]["steps"]
-    matrix_legs = [
+def _run_desktop_shell_matrix_leg(
+    steps: list[dict],
+    base_dir: Path,
+    *,
+    runner_os: str,
+    matrix_os: str,
+) -> list[dict]:
+    import shutil
+
+    ws = base_dir / matrix_os / "ws"
+    desktop = ws / "desktop"
+    examples = desktop / "target/debug/examples"
+    scripts_dir = desktop / "scripts"
+    ws_scripts = ws / "scripts"
+    ui_vite = ws / "ui/node_modules/vite/bin"
+    runner_temp = base_dir / matrix_os / "runner-temp"
+    fake_bin = base_dir / matrix_os / "bin"
+    github_env = base_dir / matrix_os / "github.env"
+    trace_file = base_dir / matrix_os / "trace.jsonl"
+    for directory in (examples, scripts_dir, ws_scripts, ui_vite, runner_temp, fake_bin):
+        directory.mkdir(parents=True, exist_ok=True)
+    (ws_scripts / "desktop_prep_lanes.py").symlink_to(ROOT / "scripts/desktop_prep_lanes.py")
+    (ui_vite / "vite.js").write_text("", encoding="utf-8")
+    github_env.write_text("", encoding="utf-8")
+    trace_file.write_text("", encoding="utf-8")
+
+    recorder = fake_bin / "_record.py"
+    recorder.write_text(
+        """import json, os, pathlib, sys
+tool = sys.argv[1]
+argv = sys.argv[2:]
+record = {
+    "step": os.environ.get("HARNESS_STEP", ""),
+    "matrix": os.environ.get("HARNESS_MATRIX", ""),
+    "cwd": pathlib.Path.cwd().name,
+    "tool": tool,
+    "argv": argv,
+    "env": {
+        k: os.environ[k]
+        for k in ("AVIBE_TEST_DIRECT_SIDECAR", "AVIBE_TEST_PYTHON", "AVIBE_DESKTOP_READY_TIMEOUT_SECONDS")
+        if k in os.environ
+    },
+}
+with open(os.environ["HARNESS_TRACE"], "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(record) + "\\n")
+""",
+        encoding="utf-8",
+    )
+
+    real_python = sys.executable
+
+    def write_stub(path: Path, body: str) -> None:
+        path.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+        path.chmod(0o755)
+
+    for simple_tool in ("npm", "node", "uv", "curl"):
+        write_stub(
+            fake_bin / simple_tool,
+            f'"{real_python}" "{recorder}" "{simple_tool}" "$@"\nexit 0',
+        )
+
+    write_stub(
+        fake_bin / "nm",
+        f'"{real_python}" "{recorder}" "nm" "$@"\nexit 0',
+    )
+
+    write_stub(
+        fake_bin / "python",
+        f'''"{real_python}" "{recorder}" "python" "$@"
+case "$*" in
+  *direct_sidecar_fixture.py*)
+    echo "AVIBE_TEST_DIRECT_SIDECAR={runner_temp}/desktop-direct-interop/avibe-direct-transport" >> "$GITHUB_ENV"
+    ;;
+  *run_desktop_main_flow_smoke.py*--build-only*)
+    ext=""
+    if [ "${{RUNNER_OS:-}}" = "Windows" ]; then ext=".exe"; fi
+    printf '#!/bin/sh\\nexit 0\\n' > "{examples}/dsmoke_runner$ext"
+    chmod +x "{examples}/dsmoke_runner$ext"
+    ;;
+esac
+exit 0''',
+    )
+
+    write_stub(
+        fake_bin / "cargo",
+        f'''"{real_python}" "{recorder}" "cargo" "$@"
+ext=""
+if [ "${{RUNNER_OS:-}}" = "Windows" ]; then ext=".exe"; fi
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--example" ]; then
+    printf '#!/bin/sh\\n"%s" "%s" "%s" "$@"\\nexit 0\\n' "{real_python}" "{recorder}" "$arg$ext" > "{examples}/$arg$ext"
+    chmod +x "{examples}/$arg$ext"
+  fi
+  prev="$arg"
+done
+case "$*" in
+  *windows_native_account_jar_lifecycle*)
+    echo "test instance_credentials::windows::tests::windows_native_account_jar_lifecycle ... ok"
+    echo "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 388 filtered out; finished in 0.01s"
+    ;;
+esac
+exit 0''',
+    )
+
+    for ps1_name in ("test-windows-computer-use-process.ps1", "test-windows-update.ps1"):
+        write_stub(
+            scripts_dir / ps1_name,
+            f'"{real_python}" "{recorder}" "{ps1_name}" "$@"\nexit 0',
+        )
+
+    start_idx = next(
+        i
+        for i, s in enumerate(steps)
+        if s.get("name") == "Install bootstrap, shared UI, and startup fixture dependencies"
+    )
+    end_idx = next(
+        i
+        for i, s in enumerate(steps)
+        if s.get("name") == "Verify the composer draws its caret in a real WebView"
+    )
+
+    leg_env = {
+        **os.environ,
+        "PATH": f"{fake_bin}:{os.environ['PATH']}",
+        "RUNNER_OS": runner_os,
+        "RUNNER_TEMP": str(runner_temp),
+        "GITHUB_WORKSPACE": str(ws),
+        "GITHUB_ENV": str(github_env),
+        "HARNESS_TRACE": str(trace_file),
+        "HARNESS_MATRIX": matrix_os,
+    }
+    pwsh_bin = shutil.which("pwsh")
+
+    for step in steps[start_idx : end_idx + 1]:
+        if not _desktop_shell_step_runs_on_matrix(step, runner_os=runner_os, matrix_os=matrix_os):
+            continue
+        run = str(step.get("run") or "")
+        step_name = str(step.get("name") or "")
+        wd_spec = step.get("working-directory")
+        if wd_spec == ".":
+            cwd = ws
+        elif wd_spec == "ui":
+            cwd = ws / "ui"
+        else:
+            cwd = desktop
+
+        step_env = {**leg_env, "HARNESS_STEP": step_name}
+        for key, raw_val in (step.get("env") or {}).items():
+            val = str(raw_val).replace("${{ github.workspace }}", str(ws))
+            py_rel = "Scripts/python.exe" if runner_os == "Windows" else "bin/python"
+            val = val.replace(
+                "${{ runner.os == 'Windows' && 'Scripts/python.exe' || 'bin/python' }}",
+                py_rel,
+            )
+            step_env[key] = val
+
+        shell_name = step.get("shell")
+        if shell_name == "python":
+            cmd = [real_python, "-c", run]
+        elif shell_name in ("pwsh", "powershell"):
+            if pwsh_bin:
+                # On Linux CI, run PowerShell steps through real pwsh; wrap `.ps1`
+                # invocations with matching pwsh stubs when invoking local scripts.
+                for ps1_name in ("test-windows-computer-use-process.ps1", "test-windows-update.ps1"):
+                    (scripts_dir / ps1_name).write_text(
+                        f'& "{real_python}" "{recorder}" "{ps1_name}" @args\nexit 0\n',
+                        encoding="utf-8",
+                    )
+                cmd = [pwsh_bin, "-NoProfile", "-NonInteractive", "-Command", run]
+            else:
+                active_lines = [
+                    line.strip()
+                    for line in run.splitlines()
+                    if line.strip() and not line.strip().startswith("#")
+                ]
+                if len(active_lines) == 1 and active_lines[0].endswith(".ps1"):
+                    cmd = ["bash", "-c", active_lines[0]]
+                else:
+                    case_vars: dict[str, str] = {}
+                    cargo_line = ""
+                    for line in active_lines:
+                        m = re.match(r"^\$(\w+)\s*=\s*(['\"])(.*?)\2$", line)
+                        if m:
+                            case_vars[m.group(1)] = m.group(3)
+                        elif "cargo test " in line:
+                            cargo_line = line.split("=", 1)[-1].strip()
+                            for var_name, var_val in case_vars.items():
+                                cargo_line = cargo_line.replace(f"${var_name}", var_val)
+                    assert cargo_line, f"Unhandled PowerShell step without pwsh: {step_name}"
+                    cmd = ["bash", "-c", cargo_line]
+        else:
+            cmd = ["bash", "-c", run]
+
+        res = subprocess.run(cmd, cwd=cwd, env=step_env, capture_output=True, text=True)
+        assert res.returncode == 0, (matrix_os, step_name, res.returncode, res.stdout, res.stderr)
+
+        for env_line in github_env.read_text(encoding="utf-8").splitlines():
+            if "=" in env_line:
+                k, v = env_line.split("=", 1)
+                leg_env[k] = v
+
+    return [
+        json.loads(line)
+        for line in trace_file.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+def _assert_desktop_shell_matrix_behavior(steps: list[dict], base_dir: Path) -> None:
+    def find_indices(records: list[dict], pred) -> list[int]:
+        return [i for i, rec in enumerate(records) if pred(rec)]
+
+    for runner_os, matrix_os in (
         ("macOS", "macos-26"),
         ("macOS", "xcode-27"),
         ("Windows", "windows-latest"),
-    ]
-    shared_needles = [
-        "'npm', 'ci'",
-        "'../ui'",
-        "'uv==0.13.7'",
-        "'uv', 'sync', '--frozen', '--no-install-project', '--no-dev'",
-        "PyYAML==6.0.3",
-        "prepare-cua-driver.py --check-manifest",
-        "'npm', 'run', 'build'",
-        "'node_modules/vite/bin/vite.js', 'build'",
-        "'npm', 'run', 'test:i18n'",
-        "'npm', 'run', 'test:bootstrap'",
-        "'cargo', 'fmt', '--all', '--', '--check'",
-        "cargo test --locked --workspace --all-features --lib --bins --tests",
-        "cargo test --locked --workspace --all-features --doc",
-        "cargo build --locked --workspace --all-features --example verify_update",
-        "direct_sidecar_fixture.py",
-        "desktop_direct_real_sidecar",
-        "direct_webview_probe",
-        "cmd_start_stdout_reaches_eof",
-        "cmd_start_receipt_timeout_override",
-        "run_desktop_main_flow_smoke.py",
-        "cargo build --locked --workspace",
-    ]
-    macos_needles = [
-        "vault_window_probe",
-        "retired_workbench_probe",
-        "show_window_probe",
-        "verify-macos-build-version",
-    ]
-    windows_needles = [
-        "windows_native_account_jar_lifecycle",
-        "elevated_shell_is_refused_before_process_creation",
-        "test-windows-computer-use-process.ps1",
-        "test-windows-update.ps1",
-    ]
+    ):
+        records = _run_desktop_shell_matrix_leg(
+            steps, base_dir, runner_os=runner_os, matrix_os=matrix_os
+        )
 
-    for runner_os, matrix_os in matrix_legs:
-        leg_steps = [
-            step
-            for step in steps
-            if _desktop_shell_step_runs_on_matrix(step, runner_os=runner_os, matrix_os=matrix_os)
-        ]
-        leg_runs = "\n".join(str(step.get("run") or "") for step in leg_steps)
-        for needle in shared_needles:
-            assert needle in leg_runs, (matrix_os, needle)
-        for needle in macos_needles:
-            assert (needle in leg_runs) == (runner_os == "macOS"), (matrix_os, needle)
-        for needle in windows_needles:
-            assert (needle in leg_runs) == (runner_os == "Windows"), (matrix_os, needle)
-        assert (
-            "run_cookie_probe.py target/debug/examples/composer_caret_probe" in leg_runs
-        ) == (matrix_os == "macos-26"), matrix_os
+        # Shared checks executed on every matrix leg.
+        desktop_npm_ci = find_indices(records, lambda r: r["tool"] == "npm" and r["cwd"] == "desktop" and r["argv"] == ["ci"])
+        ui_npm_ci = find_indices(records, lambda r: r["tool"] == "npm" and r["cwd"] == "ui" and r["argv"] == ["ci"])
+        pip_uv = find_indices(records, lambda r: r["tool"] == "python" and r["cwd"] == "ws" and "uv==0.13.7" in r["argv"])
+        uv_sync = find_indices(records, lambda r: r["tool"] == "uv" and r["cwd"] == "ws" and r["argv"] == ["sync", "--frozen", "--no-install-project", "--no-dev"])
+        pip_yaml = find_indices(records, lambda r: r["tool"] == "python" and r["cwd"] == "ws" and "PyYAML==6.0.3" in r["argv"])
+        check_manifest = find_indices(records, lambda r: r["tool"] == "python" and r["cwd"] == "ws" and r["argv"] == ["desktop/scripts/prepare-cua-driver.py", "--check-manifest"])
+        bootstrap_build = find_indices(records, lambda r: r["tool"] == "npm" and r["cwd"] == "desktop" and r["argv"] == ["run", "build"])
+        workbench_build = find_indices(records, lambda r: r["tool"] == "node" and r["cwd"] == "ui" and r["argv"] == ["node_modules/vite/bin/vite.js", "build"])
+        test_i18n = find_indices(records, lambda r: r["tool"] == "npm" and r["cwd"] == "desktop" and r["argv"] == ["run", "test:i18n"])
+        test_bootstrap = find_indices(records, lambda r: r["tool"] == "npm" and r["cwd"] == "desktop" and r["argv"] == ["run", "test:bootstrap"])
+        cargo_fmt = find_indices(records, lambda r: r["tool"] == "cargo" and r["cwd"] == "desktop" and r["argv"] == ["fmt", "--all", "--", "--check"])
+        test_lib_bins_tests = find_indices(records, lambda r: r["tool"] == "cargo" and r["argv"] == ["test", "--locked", "--workspace", "--all-features", "--lib", "--bins", "--tests"])
+        test_doc = find_indices(records, lambda r: r["tool"] == "cargo" and r["argv"] == ["test", "--locked", "--workspace", "--all-features", "--doc"])
+        build_verify_update = find_indices(records, lambda r: r["tool"] == "cargo" and r["argv"] == ["build", "--locked", "--workspace", "--all-features", "--example", "verify_update"])
+        sidecar_fixture = find_indices(records, lambda r: r["tool"] == "python" and r["argv"] == ["src-tauri/tests/direct_sidecar_fixture.py"])
+        sidecar_connect = find_indices(records, lambda r: r["tool"] == "cargo" and "direct::interop::desktop_direct_real_sidecar" in r["argv"])
+        probe_bin = "direct_webview_probe.exe" if runner_os == "Windows" else "direct_webview_probe"
+        direct_probe = find_indices(records, lambda r: r["tool"] == probe_bin)
+        cmd_eof = find_indices(records, lambda r: r["tool"] == "cargo" and "cmd_start_stdout_reaches_eof" in r["argv"])
+        cmd_timeout = find_indices(records, lambda r: r["tool"] == "cargo" and "cmd_start_receipt_timeout_override" in r["argv"])
+        dsmoke_run = find_indices(records, lambda r: r["tool"] == "python" and r["argv"][:1] == ["src-tauri/tests/run_desktop_main_flow_smoke.py"] and "--fixtures" in r["argv"] and "--timeout" in r["argv"])
+        build_shell = find_indices(records, lambda r: r["tool"] == "cargo" and r["argv"] == ["build", "--locked", "--workspace"])
 
-    step_names = [step.get("name") for step in steps]
-    ordered_steps = [
+        for label, idxs in (
+            ("desktop npm ci", desktop_npm_ci),
+            ("ui npm ci", ui_npm_ci),
+            ("pip uv", pip_uv),
+            ("uv sync", uv_sync),
+            ("pip PyYAML", pip_yaml),
+            ("check-manifest", check_manifest),
+            ("bootstrap build", bootstrap_build),
+            ("workbench build", workbench_build),
+            ("test:i18n", test_i18n),
+            ("test:bootstrap", test_bootstrap),
+            ("cargo fmt", cargo_fmt),
+            ("cargo test --lib --bins --tests", test_lib_bins_tests),
+            ("cargo test --doc", test_doc),
+            ("verify_update", build_verify_update),
+            ("direct_sidecar_fixture", sidecar_fixture),
+            ("desktop_direct_real_sidecar", sidecar_connect),
+            ("direct_webview_probe", direct_probe),
+            ("cmd_start_stdout_reaches_eof", cmd_eof),
+            ("cmd_start_receipt_timeout_override", cmd_timeout),
+            ("DSMOKE", dsmoke_run),
+            ("build shell", build_shell),
+        ):
+            assert idxs, (matrix_os, label)
+
+        # Runtime env handoff and ordering invariants from real execution trace.
+        assert records[sidecar_connect[0]]["env"].get("AVIBE_TEST_DIRECT_SIDECAR"), matrix_os
+        assert records[cmd_eof[0]]["env"].get("AVIBE_TEST_PYTHON"), matrix_os
+        assert records[cmd_timeout[0]]["env"].get("AVIBE_DESKTOP_READY_TIMEOUT_SECONDS") == "1", matrix_os
+        assert max(desktop_npm_ci[0], ui_npm_ci[0]) < min(bootstrap_build[0], workbench_build[0]), matrix_os
+        assert pip_uv[0] < uv_sync[0], matrix_os
+        assert pip_yaml[0] < check_manifest[0], matrix_os
+        assert max(bootstrap_build[0], workbench_build[0]) < test_lib_bins_tests[0], matrix_os
+        assert sidecar_fixture[0] < sidecar_connect[0], matrix_os
+        assert uv_sync[0] < cmd_eof[0] < cmd_timeout[0] < dsmoke_run[0], matrix_os
+        assert workbench_build[0] < dsmoke_run[0], matrix_os
+
+        # Platform-specific checks.
+        vault_probes = find_indices(records, lambda r: r["tool"] == "python" and r["argv"][:1] == ["src-tauri/tests/run_cookie_probe.py"] and any("vault_window_probe" in a for a in r["argv"]))
+        sdk_check = find_indices(records, lambda r: r["tool"] == "python" and r["argv"][:2] == ["../scripts/desktop_release.py", "verify-macos-build-version"])
+        retired_probe = find_indices(records, lambda r: r["tool"] == "python" and r["argv"][:2] == ["src-tauri/tests/run_cookie_probe.py", "target/debug/examples/retired_workbench_probe"])
+        show_probe = find_indices(records, lambda r: r["tool"] == "python" and r["argv"][:2] == ["src-tauri/tests/run_cookie_probe.py", "target/debug/examples/show_window_probe"])
+        composer_probe = find_indices(records, lambda r: r["tool"] == "python" and r["argv"][:2] == ["src-tauri/tests/run_cookie_probe.py", "target/debug/examples/composer_caret_probe"])
+
+        win_cred = find_indices(records, lambda r: r["tool"] == "cargo" and "instance_credentials::windows::tests::windows_native_account_jar_lifecycle" in r["argv"])
+        win_elevated = find_indices(records, lambda r: r["tool"] == "cargo" and "computer_use_process::tests::elevated_shell_is_refused_before_process_creation" in r["argv"])
+        win_cu = find_indices(records, lambda r: r["tool"] == "test-windows-computer-use-process.ps1")
+        win_update = find_indices(records, lambda r: r["tool"] == "test-windows-update.ps1")
+
+        if runner_os == "macOS":
+            assert len(vault_probes) == 3, matrix_os
+            assert sdk_check and retired_probe and show_probe, matrix_os
+            assert (bool(composer_probe)) == (matrix_os == "macos-26"), matrix_os
+            assert not (win_cred or win_elevated or win_cu or win_update), matrix_os
+        else:
+            assert win_cred and win_elevated and win_cu and win_update, matrix_os
+            assert not (vault_probes or sdk_check or retired_probe or show_probe or composer_probe), matrix_os
+
+
+def test_desktop_shell_matrix_parity_and_exclusive_timing_gates(tmp_path: Path) -> None:
+    import copy
+
+    shell = yaml.safe_load((ROOT / ".github/workflows/desktop-shell.yml").read_text(encoding="utf-8"))
+    steps = shell["jobs"]["shell"]["steps"]
+
+    # Pin exact `if` / unconditional OS binding for every named gate step.
+    expected_step_ifs: dict[str, str | None] = {
+        "Install bootstrap, shared UI, and startup fixture dependencies": None,
+        "Install pinned driver validation dependency": None,
+        "Validate private Runtime build inputs": None,
+        "Build bootstrap and Workbench UI bundles and run static checks": None,
+        "Verify the Vault sandbox window boundary in a real WebView": "runner.os == 'macOS'",
+        "Test Rust": None,
+        "Verify real Windows account credential storage (must run exactly once)": "runner.os == 'Windows'",
+        "Verify released direct sidecar interop on loopback": None,
+        "Test authenticated Desktop CONNECT against the verified sidecar": None,
+        "Verify the direct path's WebView adapters in a real WebView": None,
+        "Verify elevated shell cannot start the Computer Use driver": "runner.os == 'Windows'",
+        "Verify ordinary-user Computer Use process ownership": "runner.os == 'Windows'",
+        "Verify launcher stdout closes while Runtime children stay alive": None,
+        "Verify shell timeout reaches the real startup producer": None,
+        "Verify desktop main-flow smoke (DSMOKE-001..005) in a real WebView": None,
+        "Verify Windows installer transaction with isolated native fixtures": "runner.os == 'Windows'",
+        "Build the shell": None,
+        "Verify macOS SDK and deployment target ceiling": "runner.os == 'macOS'",
+        "Verify retired Workbench web views stop in a real WebView": "runner.os == 'macOS'",
+        "Verify a Show window opens through the shell launch path": "runner.os == 'macOS'",
+        "Verify the composer draws its caret in a real WebView": "runner.os == 'macOS' && matrix.os != 'xcode-27'",
+    }
+    by_name = {step.get("name"): step for step in steps}
+    for name, expected_if in expected_step_ifs.items():
+        assert name in by_name, f"missing desktop-shell step: {name}"
+        assert by_name[name].get("if") == expected_if, (name, by_name[name].get("if"), expected_if)
+
+    # Behavioral matrix-parity proof: execute every step across macos-26,
+    # xcode-27, and windows-latest and verify recorded argv, env, and ordering.
+    _assert_desktop_shell_matrix_behavior(steps, tmp_path / "real")
+
+    # Negative control 1: commenting out a command while keeping identical text
+    # in a comment must fail (proving the check tests execution, not grep).
+    commented_uv = copy.deepcopy(steps)
+    deps_step = next(
+        s for s in commented_uv if s.get("name") == "Install bootstrap, shared UI, and startup fixture dependencies"
+    )
+    deps_step["run"] = deps_step["run"].replace(
+        "(['uv', 'sync', '--frozen', '--no-install-project', '--no-dev'], '..'),",
+        "# (['uv', 'sync', '--frozen', '--no-install-project', '--no-dev'], '..'),",
+    )
+    with pytest.raises(AssertionError):
+        _assert_desktop_shell_matrix_behavior(commented_uv, tmp_path / "neg-comment-uv")
+
+    commented_retired = copy.deepcopy(steps)
+    retired_step = next(
+        s for s in commented_retired if s.get("name") == "Verify retired Workbench web views stop in a real WebView"
+    )
+    retired_step["run"] = retired_step["run"].replace(
+        "python src-tauri/tests/run_cookie_probe.py",
+        "# python src-tauri/tests/run_cookie_probe.py",
+    )
+    with pytest.raises(AssertionError):
+        _assert_desktop_shell_matrix_behavior(commented_retired, tmp_path / "neg-comment-retired")
+
+    # Negative control 2: changing quote style in the Python prep scripts
+    # (single -> double quotes) preserves runtime behavior and must stay green.
+    re_quoted = copy.deepcopy(steps)
+    for name in (
         "Install bootstrap, shared UI, and startup fixture dependencies",
-        "Install pinned driver validation dependency",
-        "Validate private Runtime build inputs",
         "Build bootstrap and Workbench UI bundles and run static checks",
-        "Verify the Vault sandbox window boundary in a real WebView",
-        "Test Rust",
-        "Verify real Windows account credential storage (must run exactly once)",
-        "Verify released direct sidecar interop on loopback",
-        "Test authenticated Desktop CONNECT against the verified sidecar",
-        "Verify the direct path's WebView adapters in a real WebView",
-        "Verify elevated shell cannot start the Computer Use driver",
-        "Verify ordinary-user Computer Use process ownership",
-        "Verify launcher stdout closes while Runtime children stay alive",
-        "Verify shell timeout reaches the real startup producer",
-        "Verify desktop main-flow smoke (DSMOKE-001..005) in a real WebView",
-        "Verify Windows installer transaction with isolated native fixtures",
-        "Build the shell",
-        "Verify macOS SDK and deployment target ceiling",
-        "Verify retired Workbench web views stop in a real WebView",
-        "Verify a Show window opens through the shell launch path",
-        "Verify the composer draws its caret in a real WebView",
-    ]
-    indices = [step_names.index(name) for name in ordered_steps]
-    assert indices == sorted(indices), list(zip(ordered_steps, indices))
+    ):
+        target_step = next(s for s in re_quoted if s.get("name") == name)
+        target_step["run"] = re.sub(r"'([^'\n]*)'", r'"\1"', target_step["run"])
+    _assert_desktop_shell_matrix_behavior(re_quoted, tmp_path / "neg-quote-style")
 
     # Every timing-sensitive, WebView, account-credential, sidecar, and DSMOKE
     # step runs exclusively (no concurrent background process or subshell).
@@ -2909,11 +3198,13 @@ def test_desktop_shell_concurrent_prep_steps_propagate_every_command_failure_and
 
     ws = tmp_path / "ws"
     desktop = ws / "desktop"
+    ws_scripts = ws / "scripts"
     ui_vite = ws / "ui/node_modules/vite/bin"
     runner_temp = tmp_path / "runner-temp"
     fake_bin = tmp_path / "bin"
-    for directory in (desktop, ui_vite, runner_temp, fake_bin):
+    for directory in (desktop, ws_scripts, ui_vite, runner_temp, fake_bin):
         directory.mkdir(parents=True)
+    (ws_scripts / "desktop_prep_lanes.py").symlink_to(ROOT / "scripts/desktop_prep_lanes.py")
     (ui_vite / "vite.js").write_text("", encoding="utf-8")
 
     trace = tmp_path / "trace.log"
@@ -2970,7 +3261,7 @@ exit 0''',
     write_stub(
         "node",
         '''dir="$(basename "$(pwd)")"
-echo "node:$dir:$*"
+printf 'node:%s:%s \\342\\234\\223 built\\n' "$dir" "$*"
 echo "node:$dir:$*" >> "$TRACE"
 [ "$FAIL_TARGET" = "workbench_build" ] && exit 22
 exit 0''',
@@ -2990,6 +3281,9 @@ exit 0''',
         "RUNNER_TEMP": str(runner_temp),
         "TRACE": str(trace),
         "FAIL_TARGET": fail_target,
+        # Simulate Windows cp1252 console default so non-ASCII tool output
+        # (such as Vite's U+2713 checkmark) proves UTF-8 stdout reconfiguration.
+        "PYTHONIOENCODING": "cp1252",
     }
     res = subprocess.run(
         [sys.executable, "-c", step["run"]],
@@ -3178,3 +3472,160 @@ esac''',
         text=True,
     )
     assert res_to_fail.returncode == 19
+
+
+def test_desktop_prep_lanes_utf8_reconfigure_sink_failure_drain_and_edge_cases(tmp_path: Path) -> None:
+    import io
+    from scripts.desktop_prep_lanes import run_lanes
+
+    # 1. Strict cp1252 output pipe with non-cp1252 character (U+2713) followed
+    # by a terminal marker: without reconfigure it reproduces UnicodeEncodeError
+    # (while still draining the child to EOF); with reconfigure (the fix) both
+    # stdout and stderr reconfigure to UTF-8/replace and the lane completes 0.
+    marker_before = tmp_path / "cp1252-before.done"
+    marker_after = tmp_path / "cp1252-after.done"
+    emitter = (
+        "import pathlib, sys; "
+        "sys.stdout.reconfigure(encoding='utf-8'); "
+        "print('\\u2713 built in 0.5s', flush=True); "
+        "print('TERMINAL_MARKER', flush=True); "
+        "pathlib.Path(sys.argv[1]).write_text('drained', encoding='utf-8')"
+    )
+
+    strict_out_before = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict")
+    strict_err_before = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict")
+    code_before = run_lanes(
+        [("cp1252-lane", [([sys.executable, "-c", emitter, str(marker_before)], str(tmp_path))])],
+        temp_dir=tmp_path / "logs-before",
+        stdout=strict_out_before,
+        stderr=strict_err_before,
+        reconfigure_streams=False,
+    )
+    assert code_before == 1
+    assert marker_before.read_text(encoding="utf-8") == "drained"
+    strict_err_before.flush()
+    assert "UnicodeEncodeError" in strict_err_before.buffer.getvalue().decode("cp1252", errors="replace")
+
+    strict_out_after = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict")
+    strict_err_after = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict")
+    code_after = run_lanes(
+        [("cp1252-lane", [([sys.executable, "-c", emitter, str(marker_after)], str(tmp_path))])],
+        temp_dir=tmp_path / "logs-after",
+        stdout=strict_out_after,
+        stderr=strict_err_after,
+        reconfigure_streams=True,
+    )
+    assert code_after == 0
+    assert strict_out_after.encoding.lower() == "utf-8" and strict_out_after.errors == "replace"
+    assert strict_err_after.encoding.lower() == "utf-8" and strict_err_after.errors == "replace"
+    assert marker_after.read_text(encoding="utf-8") == "drained"
+    strict_out_after.flush()
+    out_text = strict_out_after.buffer.getvalue().decode("utf-8")
+    assert "\u2713 built in 0.5s" in out_text and "TERMINAL_MARKER" in out_text
+    log_text = (tmp_path / "logs-after/desktop-prep-cp1252-lane.log").read_text(encoding="utf-8")
+    assert "\u2713 built in 0.5s" in log_text and "TERMINAL_MARKER" in log_text
+
+    # 2. Mid-stream failure on a single sink (stdout or log) must latch the
+    # error, keep draining the child pipe to EOF, wait for the child, and never
+    # swallow a real non-zero child exit code.
+    class FailingWriter:
+        def __init__(self, fail_after: int = 0) -> None:
+            self.calls = 0
+            self.fail_after = fail_after
+
+        def write(self, _text: str) -> int:
+            self.calls += 1
+            if self.calls > self.fail_after:
+                raise OSError("simulated sink write failure")
+            return len(_text)
+
+        def flush(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    multi_line_child = (
+        "import pathlib, sys; "
+        "[print(f'line-{i}', flush=True) for i in range(40)]; "
+        "pathlib.Path(sys.argv[1]).write_text('eof-reached', encoding='utf-8'); "
+        "sys.exit(int(sys.argv[2]))"
+    )
+    for child_exit, expected_exit in ((0, 1), (23, 23)):
+        eof_marker = tmp_path / f"drain-stdout-{child_exit}.done"
+        err_buf = io.StringIO()
+        code = run_lanes(
+            [("drain-lane", [([sys.executable, "-c", multi_line_child, str(eof_marker), str(child_exit)], str(tmp_path))])],
+            temp_dir=tmp_path / f"logs-drain-stdout-{child_exit}",
+            stdout=FailingWriter(fail_after=1),
+            stderr=err_buf,
+        )
+        assert code == expected_exit
+        assert eof_marker.read_text(encoding="utf-8") == "eof-reached"
+        # Healthy log sink still received all lines up to EOF.
+        persisted = (tmp_path / f"logs-drain-stdout-{child_exit}/desktop-prep-drain-lane.log").read_text(encoding="utf-8")
+        assert "line-39" in persisted
+        assert "stdout write failed" in err_buf.getvalue()
+
+        eof_marker_log = tmp_path / f"drain-log-{child_exit}.done"
+        out_buf = io.StringIO()
+        err_buf_log = io.StringIO()
+        code_log = run_lanes(
+            [("drain-log-lane", [([sys.executable, "-c", multi_line_child, str(eof_marker_log), str(child_exit)], str(tmp_path))])],
+            temp_dir=tmp_path / f"logs-drain-log-{child_exit}",
+            stdout=out_buf,
+            stderr=err_buf_log,
+            log_opener=lambda _p: FailingWriter(fail_after=1),
+        )
+        assert code_log == expected_exit
+        assert eof_marker_log.read_text(encoding="utf-8") == "eof-reached"
+        assert "line-39" in out_buf.getvalue()
+        assert "log write failed" in err_buf_log.getvalue()
+
+    # 3. Missing command returns 127 and records the missing executable.
+    err_missing = io.StringIO()
+    out_missing = io.StringIO()
+    code_missing = run_lanes(
+        [("missing-cmd", [(["definitely-nonexistent-avibe-tool-xyz", "--version"], str(tmp_path))])],
+        temp_dir=tmp_path / "logs-missing",
+        stdout=out_missing,
+        stderr=err_missing,
+    )
+    assert code_missing == 127
+    assert "definitely-nonexistent-avibe-tool-xyz" in err_missing.getvalue()
+    assert "executable not found on PATH" in (tmp_path / "logs-missing/desktop-prep-missing-cmd.log").read_text(encoding="utf-8")
+
+    # 4. Popen launch error (e.g., missing cwd) returns non-zero without crashing
+    # the thread and still joins sibling lanes.
+    sibling_marker = tmp_path / "sibling-joined.done"
+    err_cwd = io.StringIO()
+    code_cwd = run_lanes(
+        [
+            ("bad-cwd", [([sys.executable, "-c", "pass"], str(tmp_path / "does-not-exist"))]),
+            ("good-sibling", [([sys.executable, "-c", "import pathlib, sys; pathlib.Path(sys.argv[1]).write_text('ok')", str(sibling_marker)], str(tmp_path))]),
+        ],
+        temp_dir=tmp_path / "logs-bad-cwd",
+        stdout=io.StringIO(),
+        stderr=err_cwd,
+    )
+    assert code_cwd == 1
+    assert sibling_marker.read_text(encoding="utf-8") == "ok"
+    assert "bad-cwd" in err_cwd.getvalue() and "launch error" in err_cwd.getvalue()
+
+    # 5. Two lanes failing concurrently report deterministically in lane
+    # declaration order while preserving both failure reasons in stderr.
+    err_both = io.StringIO()
+    code_both = run_lanes(
+        [
+            ("first-lane", [([sys.executable, "-c", "import time, sys; time.sleep(0.05); sys.exit(11)"], str(tmp_path))]),
+            ("second-lane", [([sys.executable, "-c", "import sys; sys.exit(22)"], str(tmp_path))]),
+        ],
+        temp_dir=tmp_path / "logs-both",
+        stdout=io.StringIO(),
+        stderr=err_both,
+    )
+    assert code_both == 11
+    summary = err_both.getvalue()
+    assert "first-lane" in summary and "exit=11" in summary
+    assert "second-lane" in summary and "exit=22" in summary
+    assert "reporting first failure in lane order: first-lane exit=11" in summary

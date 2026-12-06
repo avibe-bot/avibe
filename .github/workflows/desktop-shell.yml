@@ -234,66 +234,18 @@ jobs:
         timeout-minutes: 10
         shell: python
         run: |
-          import os, pathlib, shutil, subprocess, sys, threading
+          import pathlib, sys
+          sys.path.insert(0, str(pathlib.Path('..').resolve()))
+          from scripts.desktop_prep_lanes import run_lanes
 
-          lock = threading.Lock()
-          temp_dir = pathlib.Path(os.environ['RUNNER_TEMP'])
-          temp_dir.mkdir(parents=True, exist_ok=True)
-          lanes = [
+          sys.exit(run_lanes([
               ('desktop-npm-ci', [(['npm', 'ci'], '.')]),
               ('ui-npm-ci', [(['npm', 'ci'], '../ui')]),
               ('startup-venv', [
                   (['python', '-m', 'pip', 'install', '--disable-pip-version-check', '--only-binary=:all:', '--no-deps', 'uv==0.13.7'], '..'),
                   (['uv', 'sync', '--frozen', '--no-install-project', '--no-dev'], '..'),
               ]),
-          ]
-          results = {}
-
-          def run_lane(name, steps):
-              log_path = temp_dir / f'desktop-prep-{name}.log'
-              with log_path.open('w', encoding='utf-8') as log:
-                  for cmd, cwd in steps:
-                      exe = shutil.which(cmd[0]) or (sys.executable if cmd[0] == 'python' else None)
-                      if not exe:
-                          msg = f'executable not found on PATH: {cmd[0]}\n'
-                          log.write(msg)
-                          log.flush()
-                          with lock:
-                              sys.stdout.write(f'[{name}] {msg}')
-                              sys.stdout.flush()
-                          results[name] = 127
-                          return
-                      proc = subprocess.Popen(
-                          [exe, *cmd[1:]],
-                          cwd=cwd,
-                          stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT,
-                          text=True,
-                          encoding='utf-8',
-                          errors='replace',
-                      )
-                      assert proc.stdout is not None
-                      for line in proc.stdout:
-                          text = line if line.endswith('\n') else f'{line}\n'
-                          log.write(text)
-                          log.flush()
-                          with lock:
-                              sys.stdout.write(f'[{name}] {text}')
-                              sys.stdout.flush()
-                      code = proc.wait()
-                      if code != 0:
-                          results[name] = code
-                          return
-              results[name] = 0
-
-          threads = [threading.Thread(target=run_lane, args=(name, steps)) for name, steps in lanes]
-          for t in threads:
-              t.start()
-          for t in threads:
-              t.join()
-          for name, _ in lanes:
-              if results.get(name, 1) != 0:
-                  sys.exit(results.get(name, 1))
+          ]))
 
       - name: Install pinned driver validation dependency
         working-directory: .
@@ -318,12 +270,11 @@ jobs:
         timeout-minutes: 10
         shell: python
         run: |
-          import os, pathlib, shutil, subprocess, sys, threading
+          import pathlib, sys
+          sys.path.insert(0, str(pathlib.Path('..').resolve()))
+          from scripts.desktop_prep_lanes import run_lanes
 
-          lock = threading.Lock()
-          temp_dir = pathlib.Path(os.environ['RUNNER_TEMP'])
-          temp_dir.mkdir(parents=True, exist_ok=True)
-          lanes = [
+          sys.exit(run_lanes([
               ('bootstrap-build', [(['npm', 'run', 'build'], '.')]),
               ('workbench-build', [(['node', 'node_modules/vite/bin/vite.js', 'build'], '../ui')]),
               ('bootstrap-checks', [
@@ -331,54 +282,7 @@ jobs:
                   (['npm', 'run', 'test:bootstrap'], '.'),
               ]),
               ('rustfmt', [(['cargo', 'fmt', '--all', '--', '--check'], '.')]),
-          ]
-          results = {}
-
-          def run_lane(name, steps):
-              log_path = temp_dir / f'desktop-prep-{name}.log'
-              with log_path.open('w', encoding='utf-8') as log:
-                  for cmd, cwd in steps:
-                      exe = shutil.which(cmd[0])
-                      if not exe:
-                          msg = f'executable not found on PATH: {cmd[0]}\n'
-                          log.write(msg)
-                          log.flush()
-                          with lock:
-                              sys.stdout.write(f'[{name}] {msg}')
-                              sys.stdout.flush()
-                          results[name] = 127
-                          return
-                      proc = subprocess.Popen(
-                          [exe, *cmd[1:]],
-                          cwd=cwd,
-                          stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT,
-                          text=True,
-                          encoding='utf-8',
-                          errors='replace',
-                      )
-                      assert proc.stdout is not None
-                      for line in proc.stdout:
-                          text = line if line.endswith('\n') else f'{line}\n'
-                          log.write(text)
-                          log.flush()
-                          with lock:
-                              sys.stdout.write(f'[{name}] {text}')
-                              sys.stdout.flush()
-                      code = proc.wait()
-                      if code != 0:
-                          results[name] = code
-                          return
-              results[name] = 0
-
-          threads = [threading.Thread(target=run_lane, args=(name, steps)) for name, steps in lanes]
-          for t in threads:
-              t.start()
-          for t in threads:
-              t.join()
-          for name, _ in lanes:
-              if results.get(name, 1) != 0:
-                  sys.exit(results.get(name, 1))
+          ]))
 
       # Every cargo step that resolves dependencies passes --locked, as the
       # release's updater step does: a Cargo.lock that no longer matches the
