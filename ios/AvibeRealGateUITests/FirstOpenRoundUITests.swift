@@ -27,7 +27,20 @@ import XCTest
 /// row_tapped=<bool> second_class=<workbench|signin|instance-list|consent|error|unknown|none>`
 /// (`second_class` is the screen class at the end of the second open's wait, `none` when no way
 /// back was found), and `second_from=<epoch seconds>`, when the second open began (the report reads
-/// the first open's App log lines only before it). It never fails for where it landed: that is the measurement. It fails only when
+/// the first open's App log lines only before it), then what a person could reach on that sign-in
+/// page, read once before the second open's first tap (booleans and counts clamped to 0...99, no
+/// tap, no label text): `banner=<bool>` (the banner's identifier anywhere in the App),
+/// `banner_button=<bool>` (a button that itself carries that identifier: SwiftUI hands a parent's
+/// identifier to each child, so the banner may be no container), `cancel_any=<bool>` (a button
+/// labelled Cancel anywhere), `cancel_in_web=<bool>`, `instance_options=<bool>`,
+/// `refresh_instances=<bool>`, `back_button=<bool>` (a navigation bar back button or a button
+/// labelled Back), `keyboard=<bool>`, `webview_count=<n>`, `signin_web_buttons=<n>`,
+/// `signin_web_statics=<n>`, `onboarding_welcome=<bool>` (a text only the App's own onboarding
+/// shows: its welcome greeting or title, or its email step's title), `app_list=<bool>` (the App's
+/// instance list or empty page, as the gate reads it) and `web_login=<bool>` (a control only
+/// avibe.bot's own login page has: its header's "Back to avibe.bot" or its "Sign up with email +
+/// password" link; "Continue with email" and "Sign in with password" are on both pages).
+/// It never fails for where it landed: that is the measurement. It fails only when
 /// it could not measure (configuration, sign-in, the instance row of the first open). No
 /// screenshots, no attachments, no label text, host or address in any line.
 final class FirstOpenRoundUITests: RealGateUITestCase {
@@ -69,6 +82,28 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
         var startedAt = 0
     }
 
+    /// What a person could reach when a round landed on sign-in; the round line prints `text`.
+    struct Reachable {
+        var banner = false
+        var bannerButton = false
+        var cancelAny = false
+        var cancelInWeb = false
+        var instanceOptions = false
+        var refreshInstances = false
+        var backButton = false
+        var keyboard = false
+        var webViewCount = 0
+        var webButtons = 0
+        var webStatics = 0
+        var onboardingWelcome = false
+        var appList = false
+        var webLogin = false
+
+        var text: String {
+            "banner=\(banner) banner_button=\(bannerButton) cancel_any=\(cancelAny) cancel_in_web=\(cancelInWeb) instance_options=\(instanceOptions) refresh_instances=\(refreshInstances) back_button=\(backButton) keyboard=\(keyboard) webview_count=\(webViewCount) signin_web_buttons=\(webButtons) signin_web_statics=\(webStatics) onboarding_welcome=\(onboardingWelcome) app_list=\(appList) web_login=\(webLogin)"
+        }
+    }
+
     func testOneRound() {
         let env = ProcessInfo.processInfo.environment
         let roundIndex = Int(env["ROUND_INDEX"] ?? env["TEST_RUNNER_ROUND_INDEX"] ?? "") ?? 0
@@ -102,12 +137,57 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
             return
         }
         let first = waitForLanding(in: avibe, host: config.instanceHost)
+        // Read before the second open's first tap, while the page is the one the round held.
+        let reach: Reachable? = first == .signin ? reachable(in: avibe) : nil
         let second: SecondOpen? = first == .signin ? secondOpen(in: avibe, host: config.instanceHost, deadline: deadline) : nil
         var line = "[rounds] round=\(roundIndex) tap_delay=\(tapDelay) first=\(first.rawValue) second=\(second?.landed.rawValue ?? "none") fresh=\(fresh) row_online_after=\(firstRow.onlineAfter)"
         if let second {
             line += " cancel_found=\(second.cancelFound) back_via=\(second.backVia) back_at_list=\(second.backAtList) row_found=\(second.rowFound) row_tapped=\(second.rowTapped) second_class=\(second.screenClass) second_from=\(second.startedAt)"
         }
+        if let reach {
+            line += " " + reach.text
+        }
         print(line)
+    }
+
+    /// Which controls exist on the page a round landed on as sign-in, by closed predicates only:
+    /// nothing is tapped, no label is read out, every count is clamped to 0...99.
+    private func reachable(in app: XCUIApplication) -> Reachable {
+        var result = Reachable()
+        let bannerID = "runtime-open-awaiting-user"
+        result.banner = app.descendants(matching: .any)[bannerID].firstMatch.exists
+        result.bannerButton = app.buttons.matching(identifier: bannerID).firstMatch.exists
+        let cancel = NSPredicate(format: "label ==[c] %@", "Cancel")
+        result.cancelAny = app.buttons.matching(cancel).firstMatch.exists
+        result.instanceOptions = app.buttons.matching(
+            NSPredicate(format: "identifier == %@ OR label == %@", "Instance options", "Instance options")
+        ).firstMatch.exists
+        result.refreshInstances = app.buttons.matching(
+            NSPredicate(format: "identifier == %@ OR label == %@", "Refresh instances", "Refresh instances")
+        ).firstMatch.exists
+        result.backButton = app.navigationBars.buttons.matching(identifier: "BackButton").firstMatch.exists
+            || app.buttons.matching(NSPredicate(format: "label ==[c] %@", "Back")).firstMatch.exists
+        result.keyboard = app.keyboards.firstMatch.exists
+        result.webViewCount = min(max(app.webViews.count, 0), 99)
+        let webView = app.webViews.firstMatch
+        guard webView.exists else {
+            return result
+        }
+        result.cancelInWeb = webView.buttons.matching(cancel).firstMatch.exists
+        result.webButtons = min(max(webView.buttons.count, 0), 99)
+        result.webStatics = min(max(webView.staticTexts.count, 0), 99)
+        // The App's own onboarding: the welcome greeting and title, the email step's title.
+        result.onboardingWelcome = webView.staticTexts.matching(
+            NSPredicate(format: "label CONTAINS %@ OR label BEGINSWITH %@ OR label == %@",
+                        "I’m Vibey", "Your AI partner", "It starts with an email.")
+        ).firstMatch.exists
+        result.appList = isOnInstancesOrEmptyScreen(in: webView)
+        // avibe.bot's own login page: its header link and its sign-up link (not in the App).
+        result.webLogin = webView.descendants(matching: .any).matching(
+            NSPredicate(format: "label CONTAINS[c] %@", "Back to avibe.bot")
+        ).firstMatch.exists
+            || webView.buttons.matching(NSPredicate(format: "label == %@", "Sign up with email + password")).firstMatch.exists
+        return result
     }
 
     /// What a person does on avibe.bot's sign-in page, once: Cancel on the banner (the button inside

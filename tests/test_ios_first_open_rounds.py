@@ -8,8 +8,9 @@ Contracts guarded here, all with public values only:
   `host_evidence.py`'s template reads;
 * `ios/scripts/first_open_rounds.py` is the one place the rounds' public output is made: its round,
   shape and summary lines keep a closed form whatever the log, record or crash-report names hold;
-* the rounds step writes records the script reads, the second open's steps included (driven here
-  with stub `xcrun`/`xcodebuild`);
+* the rounds step writes records the script reads, the second open's steps and the sign-in page's
+  controls included (driven here with stub `xcrun`/`xcodebuild`);
+* a missing awaiting line is explained by counts and one structural signature only;
 * the workflow is dispatch-only from master, its secrets reach the rounds step only, nothing is
   uploaded, and the Release build is checked for both hooks.
 """
@@ -80,11 +81,25 @@ AWAITING_LINE = re.compile(
     r"|awaiting_line=(absent|unknown) store_current=none b_has_avibe_session=none b_has_sb_auth=none "
     r"route_writes=none late_route=none)"
 )
+CONTROLS_LINE = re.compile(
+    r"\[rounds\] controls round=[0-9]{1,2} tap_delay=(0|3|8) "
+    r"banner=(true|false) banner_button=(true|false) cancel_any=(true|false) cancel_in_web=(true|false) "
+    r"instance_options=(true|false) refresh_instances=(true|false) back_button=(true|false) keyboard=(true|false) "
+    r"webview_count=[0-9]{1,2} signin_web_buttons=[0-9]{1,2} signin_web_statics=[0-9]{1,2} "
+    r"onboarding_welcome=(true|false) app_list=(true|false) web_login=(true|false)"
+)
+SIGNATURE = r"(A[0-9]{1,4}|N[0-9]{1,4}|[_.:;()+-]){1,200}"
+AWAITING_LOG_LINE = re.compile(
+    r"\[rounds\] awaiting_log round=[0-9]{1,2} tap_delay=(0|3|8) log_window_s=[0-9]{1,4} "
+    r"(app_log_lines_in_window=[0-9]{1,4} awaiting_keyword_lines=[0-9]{1,3} awaiting_keyword_after_cut=[0-9]{1,3} "
+    r"(awaiting_template_miss=false signature=none|awaiting_template_miss=true signature=(none|" + SIGNATURE + r"))"
+    r"|unified log unavailable)"
+)
 OTHER_LINES = re.compile(
     r"\[rounds\] (crash_outside_rounds=([0-9]{1,4}|unknown)|unmatched record lines=[0-9]{1,3}"
     r"|no rounds recorded|report unavailable)"
 )
-LINE_PATTERNS = (ROUND_LINE, AWAITING_LINE, SHAPE_LINE, SUMMARY_LINE, OTHER_LINES)
+LINE_PATTERNS = (ROUND_LINE, AWAITING_LINE, CONTROLS_LINE, AWAITING_LOG_LINE, SHAPE_LINE, SUMMARY_LINE, OTHER_LINES)
 
 LATE = (
     "2026-12-05 08:00:{s:02d}.123 Df Avibe[4321:1f2e] [bot.avibe.ios:DirectPath] "
@@ -260,6 +275,17 @@ NO_STEPS = "none none none none none none none"
 STEPS_OK = "false menu true true true signin 1800000050"
 SIX_NONE = "none none none none none none"
 WINDOW = "1800000000 1800000100"
+# The fourteen controls of the sign-in page, as a sign-in round records them, and as any other does.
+CONTROLS_OK = "true true true false false false false false 1 12 30 false false true"
+NO_CONTROLS = " ".join(["none"] * 14)
+
+
+def with_controls(line: str) -> str:
+    """The record with the page's controls after the second open's start (the 12th field): a
+    sign-in round's values, `none` for any other."""
+    fields = line.split(" ")
+    landed = fields[3] if len(fields) > 3 else ""
+    return " ".join([*fields[:12], CONTROLS_OK if landed == "signin" else NO_CONTROLS, *fields[12:]])
 
 
 def test_records_are_matched_whole():
@@ -320,6 +346,26 @@ def test_records_are_matched_whole():
             bad_steps = [*steps]
             bad_steps[index] = value
             hostile.append(f"5 1 0 signin other {' '.join(bad_steps)} true 0 none {WINDOW} 1")
+    hostile = [with_controls(line) for line in hostile]
+    # The page's controls: on a round not on sign-in, missing or half there on one that was, a count
+    # outside 0..99, the v3 record (no controls); and each position poisoned.
+    signin = f"5 1 0 signin other {STEPS_OK}"
+    hostile += [
+        f"5 1 3 workbench none {NO_STEPS} {CONTROLS_OK} true 0 none {WINDOW} 1",
+        f"{signin} {NO_CONTROLS} true 0 none {WINDOW} 1",
+        f"{signin} {CONTROLS_OK.replace('true', 'none', 1)} true 0 none {WINDOW} 1",
+        f"{signin} {CONTROLS_OK.replace(' 12 ', ' 100 ')} true 0 none {WINDOW} 1",
+        f"{signin} {CONTROLS_OK.replace(' 12 ', ' -1 ')} true 0 none {WINDOW} 1",
+        f"{signin} true 0 none {WINDOW} 1",
+    ]
+    controls = CONTROLS_OK.split()
+    for index, name in enumerate(rounds.CONTROLS):
+        # A count where a boolean belongs and the other way round, `none` alone, and the poison.
+        for value in (*poison, "true" if name in rounds.COUNTS else "1", "none"):
+            bad_controls = [*controls]
+            bad_controls[index] = value
+            hostile.append(f"{signin} {' '.join(bad_controls)} true 0 none {WINDOW} 1")
+    good = [with_controls(line) for line in good]
     records, bad = rounds.parse_records("\n".join([*good, *hostile, ""]))
     six = tuple(NO_STEPS.split()[:6])
     assert [(r.seq, r.k, r.tap_delay, r.landed, r.second, tuple(r.steps.values()), r.second_from, r.ok)
@@ -330,6 +376,8 @@ def test_records_are_matched_whole():
         (4, 2, "0", "none", "none", six, None, False),
     ]
     assert bad == len(hostile)
+    assert [tuple(r.controls.values()) for r in records] == [
+        tuple(controls), tuple(["none"] * 14), tuple(controls), tuple(["none"] * 14)]
 
 
 def test_the_awaiting_line_comes_only_from_the_apps_own_line():
@@ -363,6 +411,93 @@ def test_the_awaiting_line_is_the_first_opens_only():
     assert rounds.analyze_log(both, began).awaiting["b_has_avibe_session"] == "false"
     # Without a second open the whole window is the first open's.
     assert rounds.analyze_log(second_only, None).awaiting["b_has_avibe_session"] == "true"
+
+
+AWAITING_MESSAGE = (
+    "Runtime open: awaiting the user: store_current=true b_has_avibe_session=false b_has_sb_auth=false "
+    "route_writes_during_open=1 late_route=false"
+)
+
+
+def _app_line(epoch: int, message: str, subsystem: str = "bot.avibe.ios:RuntimeOpen") -> str:
+    return f"{rounds._local(epoch)}.200 Df Avibe[4321:1f2e] [{subsystem}] {message}"
+
+
+def _why(text: str, began: int) -> tuple:
+    log = rounds.analyze_log(text, began).awaiting_log
+    return log.app_lines, log.keyword_lines, log.keyword_after_cut, log.template_miss, log.miss_signature
+
+
+def test_a_missing_awaiting_line_says_why():
+    began = 1_800_000_040
+    other = _app_line(began - 30, "Direct path: route ready", "bot.avibe.ios:DirectPath")
+    # The App never wrote it: App lines in the window, no keyword line.
+    assert _why("\n".join([other, _app_line(began - 20, "Web: page loaded", "bot.avibe.ios:Web")]), began) == (
+        2, 0, 0, False, None)
+    # Written only after the cut (the second open had begun): the window missed it.
+    assert _why("\n".join([other, _app_line(began + 5, AWAITING_MESSAGE)]), began) == (1, 0, 1, False, None)
+    # Written and matched before the cut.
+    found = rounds.analyze_log("\n".join([other, _app_line(began - 5, AWAITING_MESSAGE)]), began)
+    assert found.awaiting is not None and _why("\n".join([other, _app_line(began - 5, AWAITING_MESSAGE)]), began) == (
+        2, 1, 0, False, None)
+    # Its message drifted (one more field): written, not matched, and its shape shows.
+    drift = _app_line(began - 10, AWAITING_MESSAGE + " attempt=2")
+    assert _why("\n".join([other, drift]), began) == (
+        2, 1, 0, True,
+        "N4-N2-N2_N2:N2:N2.N3_A2_A5N4:N1A1N1A1_A3.A5.A3:A11_A7_A4:_A8_A3_A4:_A5A7A4_A1A3A5A7A5_A1A3A2A4A5_"
+        "A5A6A6A4N1_A4A5A5_A7N1",
+    )
+    # Its prefix drifted (no process id): not an App line by the template's line form, still a
+    # keyword line, so the miss and its shape show.
+    bare = f"{rounds._local(began - 10)}.200 Df Avibe [bot.avibe.ios:RuntimeOpen] {AWAITING_MESSAGE}"
+    assert _why("\n".join([other, bare]), began) == (
+        1, 1, 0, True,
+        "N4-N2-N2_N2:N2:N2.N3_A2_A5_A3.A5.A3:A11_A7_A4:_A8_A3_A4:_A5A7A4_A1A3A5A7A5_A1A3A2A4A5_A5A6A6A4N1_A4A5A5",
+    )
+    # A matched line wins over a lookalike before it: no miss.
+    assert _why("\n".join([drift, _app_line(began - 5, AWAITING_MESSAGE)]), began)[3] is False
+    # The counts are clamped.
+    many = "\n".join(_app_line(began - 30, "Runtime open: step") for _ in range(1200))
+    assert _why(many, began)[:3] == (1200, 999, 0)
+
+
+def test_the_why_of_a_missing_awaiting_line_prints_no_text(tmp_path, capsys):
+    """Poisoned keyword lines (a cookie value, a URL, an email, a path, another subsystem's) reach
+    the report only as counts and the closed signature; the summary still counts the round's
+    awaiting line as absent."""
+    began = 1_800_000_040
+    poison = [
+        _app_line(began - 9, "Runtime open: awaiting the user: avibe_session=abc123 Bearer eyJhbGciOi"),
+        _app_line(began - 8, "Runtime open: GET https://health-demo-app.avibe.bot/oauth/authorize?token=s3cr3t"),
+        _app_line(began - 7, "Runtime open: awaiting the user for owner@example.com /Users/runner/Library/x"),
+        _app_line(began - 6, AWAITING_MESSAGE, "com.apple.WebKit:Net"),
+        "Runtime open: awaiting the user \x1b[31m\r\x00 \u0430vibe_session=\uff11\uff12 \u202e",
+    ]
+    # Three App lines carry the words; the other subsystem's does not count, nor does an unstamped
+    # line (on neither side of the cut).
+    assert _why("\n".join(poison), began)[:4] == (3, 3, 0, True)
+    record = rounds.parse_records(
+        f"1 1 0 signin other false none false false false none {began} {CONTROLS_OK} true 0 none "
+        f"{began - 40} {began + 100} 1"
+    )[0]
+    assert len(record) == 1
+    rounds.report(record, 0, "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE", tmp_path, tmp_path, began - 100, began + 200,
+                  run=lambda command: "\n".join(poison))
+    lines = capsys.readouterr().out.splitlines()
+    why = [line for line in lines if line.startswith("[rounds] awaiting_log ")]
+    assert len(why) == 1 and AWAITING_LOG_LINE.fullmatch(why[0]), why
+    assert why[0].startswith(
+        "[rounds] awaiting_log round=1 tap_delay=0 log_window_s=40 app_log_lines_in_window=3 awaiting_keyword_lines=3 "
+        "awaiting_keyword_after_cut=0 awaiting_template_miss=true signature=N4-N2-N2_N2:N2:N2.N3_A2_A5N4:N1A1N1A1_"
+    )
+    for line in lines:
+        assert any(p.fullmatch(line) for p in LINE_PATTERNS), line
+        public = re.sub(r" (b_has_avibe_session|awaiting_cookie_(true|false))=", " ", line)
+        for token in (*POISON_TOKENS, "WebKit", "apple", "Runtime", "awaiting the user"):
+            assert token not in public, (token, line)
+    assert ("[rounds] tap_delay=0 n=1 signin=1 workbench=0 other=0 late_route=0 networking_crash=0 no_result=0 "
+            "second_workbench=0 second_signin=0 second_other=1 first_load_direct=0 first_load_webkit=0 "
+            "awaiting_cookie_false=0 awaiting_cookie_true=0 awaiting_absent=1") in lines
 
 
 def test_the_first_load_path_comes_only_from_the_apps_own_line():
@@ -401,9 +536,10 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path, int]:
     (names_dir / "after-2.txt").write_text((names_dir / "after-1.txt").read_text(encoding="utf-8"), encoding="utf-8")
     (names_dir / "records.txt").write_text(
         "\n".join([
-            f"1 1 0 signin workbench true cancel true true true workbench {start + 30} true 0 none {start} {start + 150} 1",
-            f"2 1 3 workbench none {NO_STEPS} true 12 none {start + 160} {start + 300} 1",
-            f"3 1 8 none none {NO_STEPS} none none sign-in {start + 310} {start + 400} 0",
+            f"1 1 0 signin workbench true cancel true true true workbench {start + 30} {CONTROLS_OK} true 0 none {start} "
+            f"{start + 150} 1",
+            f"2 1 3 workbench none {NO_STEPS} {NO_CONTROLS} true 12 none {start + 160} {start + 300} 1",
+            f"3 1 8 none none {NO_STEPS} {NO_CONTROLS} none none sign-in {start + 310} {start + 400} 0",
             "4 2 0 https://leak owner@example.com",
         ]) + "\n",
         encoding="utf-8",
@@ -461,13 +597,26 @@ def test_the_report_prints_closed_lines_only(tmp_path, capsys):
     )
     assert lines[1] == ("[rounds] awaiting round=1 tap_delay=0 awaiting_line=present store_current=true "
                         "b_has_avibe_session=false b_has_sb_auth=true route_writes=1 late_route=false")
-    assert lines[2] == "[rounds] shape round=1 tap_delay=0 keyword_lines=6 template_matches=1"
+    # The page's controls as the round recorded them, and why an awaiting line would be missing:
+    # every App line of the window is before the cut (the second open began 30 s in), and the
+    # awaiting lines and their stamped lookalikes (not the other subsystem's; an unstamped line is
+    # on neither side of the cut) are counted, never printed.
+    assert lines[2] == (
+        "[rounds] controls round=1 tap_delay=0 banner=true banner_button=true cancel_any=true cancel_in_web=false "
+        "instance_options=false refresh_instances=false back_button=false keyboard=false webview_count=1 "
+        "signin_web_buttons=12 signin_web_statics=30 onboarding_welcome=false app_list=false web_login=true"
+    )
+    assert lines[3] == (
+        "[rounds] awaiting_log round=1 tap_delay=0 log_window_s=30 app_log_lines_in_window=16 "
+        "awaiting_keyword_lines=6 awaiting_keyword_after_cut=0 awaiting_template_miss=false signature=none"
+    )
+    assert lines[4] == "[rounds] shape round=1 tap_delay=0 keyword_lines=6 template_matches=1"
     assert ("[rounds] awaiting round=1 tap_delay=3 awaiting_line=absent store_current=none b_has_avibe_session=none "
             "b_has_sb_auth=none route_writes=none late_route=none") in lines
     assert ("[rounds] awaiting round=1 tap_delay=8 awaiting_line=unknown store_current=none "
             "b_has_avibe_session=none b_has_sb_auth=none route_writes=none late_route=none") in lines
     # The steps are printed only after a first open that landed on sign-in.
-    assert lines[3].startswith("[rounds] round=1 tap_delay=3 row_online_after=12 landed=workbench second=none path_first_load=webkit "
+    assert lines[5].startswith("[rounds] round=1 tap_delay=3 row_online_after=12 landed=workbench second=none path_first_load=webkit "
                                "mode_seen=webkit late_route=false ms=none "
                                "networking_crash_new=0 legacy_new=0 crash_offsets=none")
     assert "[rounds] shape round=1 tap_delay=8 unified log unavailable" in lines
@@ -475,6 +624,8 @@ def test_the_report_prints_closed_lines_only(tmp_path, capsys):
                                "mode_seen=unknown late_route=unknown ms=none networking_crash_new=unknown")
                and "test=failed stage=sign-in" in line for line in lines)
     assert sum("cancel_found=" in line for line in lines) == 1
+    assert sum(line.startswith("[rounds] controls ") for line in lines) == 1
+    assert sum(line.startswith("[rounds] awaiting_log ") for line in lines) == 1
     assert "[rounds] shape job keyword_lines=7 template_matches=2" in lines
     summaries = [line for line in lines if SUMMARY_LINE.fullmatch(line)]
     assert summaries == [
@@ -507,6 +658,7 @@ def test_a_wedged_unified_log_is_asked_once(tmp_path, capsys):
     lines = capsys.readouterr().out.splitlines()
     assert len(calls) == 1
     assert [line for line in lines if "unified log unavailable" in line] == [
+        "[rounds] awaiting_log round=1 tap_delay=0 log_window_s=30 unified log unavailable",
         "[rounds] shape round=1 tap_delay=0 unified log unavailable",
         "[rounds] shape round=1 tap_delay=3 unified log unavailable",
         "[rounds] shape round=1 tap_delay=8 unified log unavailable",
@@ -552,23 +704,29 @@ def test_the_rounds_step_records_what_the_report_reads(tmp_path):
     bin_dir = tmp_path / "bin"
     for d in (temp, home / "Library/Logs/DiagnosticReports", bin_dir):
         d.mkdir(parents=True)
-    (temp / "first-open-rounds-plan.txt").write_text("1 0\n1 3\n1 8\n2 0\n2 3\n2 8\n", encoding="utf-8")
+    (temp / "first-open-rounds-plan.txt").write_text("1 0\n1 3\n1 8\n2 0\n2 3\n2 8\n3 0\n3 3\n", encoding="utf-8")
     _executable(bin_dir / "xcrun", "exit 0\n")
     # A stub test run: round 1/0 lands on sign-in and its second open, back by Cancel, on the
     # workbench; 1/3 prints steps with a poisoned value (the line does not count); 1/8 lands on
-    # sign-in with no way back; 2/0 prints another round's line; 2/3 fails at sign-in (no line), the
-    # second failure in a row, so 2/8 never runs. Each echoes a credential-like line that must never
+    # sign-in with no way back; 2/0 prints another round's line; 2/3 lands on the workbench; 2/8
+    # prints a poisoned control (the line does not count); 3/0 fails at sign-in (no line), the
+    # second failure in a row, so 3/3 never runs. Each echoes a credential-like line that must never
     # reach a record.
-    _executable(bin_dir / "xcodebuild", r'''
+    reach = ("banner=false banner_button=true cancel_any=true cancel_in_web=false instance_options=false "
+             "refresh_instances=false back_button=false keyboard=false webview_count=1 signin_web_buttons=9 "
+             "signin_web_statics=21 onboarding_welcome=false app_list=false web_login=true")
+    _executable(bin_dir / "xcodebuild", f"REACH='{reach}'\n" + r'''
 cat > /dev/null
 echo "Type 'owner@example.com' into TextField"
 case "$TEST_RUNNER_ROUND_INDEX $TEST_RUNNER_ROUND_TAP_DELAY" in
-  "1 0") echo "2026-12-05 08:00:00.000 [rounds] round=1 tap_delay=0 first=signin second=workbench fresh=true row_online_after=0 cancel_found=true back_via=cancel back_at_list=true row_found=true row_tapped=true second_class=workbench second_from=$(date +%s)";;
-  "1 3") echo "[rounds] round=1 tap_delay=3 first=signin second=other fresh=true row_online_after=2 cancel_found=false back_via=menu back_at_list=true row_found=true row_tapped=false second_class=owner@example.com second_from=$(date +%s)";;
-  "1 8") echo "[rounds] round=1 tap_delay=8 first=signin second=other fresh=true row_online_after=11 cancel_found=false back_via=none back_at_list=false row_found=false row_tapped=false second_class=none second_from=$(date +%s)";;
+  "1 0") echo "2026-12-05 08:00:00.000 [rounds] round=1 tap_delay=0 first=signin second=workbench fresh=true row_online_after=0 cancel_found=true back_via=cancel back_at_list=true row_found=true row_tapped=true second_class=workbench second_from=$(date +%s) $REACH";;
+  "1 3") echo "[rounds] round=1 tap_delay=3 first=signin second=other fresh=true row_online_after=2 cancel_found=false back_via=menu back_at_list=true row_found=true row_tapped=false second_class=owner@example.com second_from=$(date +%s) $REACH";;
+  "1 8") echo "[rounds] round=1 tap_delay=8 first=signin second=other fresh=true row_online_after=11 cancel_found=false back_via=none back_at_list=false row_found=false row_tapped=false second_class=none second_from=$(date +%s) $REACH";;
   "2 0") echo "[rounds] round=9 tap_delay=0 first=workbench second=none fresh=true row_online_after=0";;
-  "2 3") echo "error: -[AvibeRealGateUITests.FirstOpenRoundUITests testOneRound] : failed - Stage 2 (sign-in): password sign-in rejected by avibe.bot (rate_limited)"; exit 65;;
-  *) echo "[rounds] round=2 tap_delay=8 first=workbench second=none fresh=true row_online_after=0";;
+  "2 3") echo "[rounds] round=2 tap_delay=3 first=workbench second=none fresh=true row_online_after=0";;
+  "2 8") echo "[rounds] round=2 tap_delay=8 first=signin second=other fresh=true row_online_after=0 cancel_found=false back_via=none back_at_list=false row_found=false row_tapped=false second_class=none second_from=$(date +%s) ${REACH/web_login=true/web_login=owner@example.com}";;
+  "3 0") echo "error: -[AvibeRealGateUITests.FirstOpenRoundUITests testOneRound] : failed - Stage 2 (sign-in): password sign-in rejected by avibe.bot (rate_limited)"; exit 65;;
+  *) echo "[rounds] round=3 tap_delay=3 first=workbench second=none fresh=true row_online_after=0";;
 esac
 ''')
     run = _step("Run the rounds")["run"].replace("/usr/bin/xcodebuild", "xcodebuild").replace("sleep 5", ":")
@@ -582,14 +740,17 @@ esac
     assert "owner@example.com" not in done.stdout + done.stderr
     assert done.stdout.splitlines() == [
         "::error::Two rounds in a row could not measure; the remaining rounds were not run.",
-        "::error::3 round(s) could not measure (see the report step).",
+        "::error::4 round(s) could not measure (see the report step).",
     ]
     text = (temp / "first-open-rounds/records.txt").read_text(encoding="utf-8")
     assert "owner" not in text and "avibe.bot" not in text
     records, bad = rounds.parse_records(text)
     assert bad == 0
-    assert [r.second_from is None for r in records] == [False, True, False, True, True]
-    assert [r.row_online_after for r in records] == ["0", "none", "11", "none", "none"]
+    assert [r.second_from is None for r in records] == [False, True, False, True, True, True, True]
+    assert [r.row_online_after for r in records] == ["0", "none", "11", "none", "0", "none", "none"]
+    reached = tuple(value.split("=", 1)[1] for value in reach.split())
+    assert [tuple(r.controls.values()) for r in records] == [
+        reached, tuple(["none"] * 14), reached, *[tuple(["none"] * 14)] * 4]
     assert [(r.seq, r.k, r.tap_delay, r.landed, r.second, " ".join(r.steps.values()), r.fresh, r.stage, r.ok)
             for r in records] == [
         (1, 1, "0", "signin", "workbench", "true cancel true true true workbench", "true", "none", True),
@@ -598,9 +759,12 @@ esac
         (3, 1, "8", "signin", "other", "false none false false false none", "true", "none", True),
         # A line naming another round is not this round's.
         (4, 2, "0", "none", "none", SIX_NONE, "none", "none", False),
-        (5, 2, "3", "none", "none", SIX_NONE, "none", "sign-in", False),
+        (5, 2, "3", "workbench", "none", SIX_NONE, "true", "none", True),
+        # A poisoned control: the line is not read at all.
+        (6, 2, "8", "none", "none", SIX_NONE, "none", "none", False),
+        (7, 3, "0", "none", "none", SIX_NONE, "none", "sign-in", False),
     ]
-    for seq in range(1, 6):
+    for seq in range(1, 8):
         assert (temp / f"first-open-rounds/before-{seq}.txt").is_file()
         assert (temp / f"first-open-rounds/after-{seq}.txt").is_file()
     assert not (temp / "raw-round.log").exists() and not (temp / "FirstOpenRound.xcresult").exists()
@@ -615,6 +779,12 @@ def test_the_round_test_prints_the_line_the_step_reads():
     assert len(re.findall(rf'" cancel_found={hole} back_via={hole} back_at_list={hole} row_found={hole} '
                           rf'row_tapped={hole} second_class={hole} second_from={hole}"', test)) == 1
     assert test.count("print(") == 1
+    # The sign-in page's controls: one literal, the report's names in its order, each value a hole,
+    # appended to the round line only when the first open landed on sign-in.
+    reach = re.findall(r'^\s+"(banner=[^"\n]*)"$', test, re.M)
+    assert len(reach) == 1
+    assert re.findall(r"(\w+)=\\\(", reach[0]) == list(rounds.CONTROLS)
+    assert re.fullmatch(r"(\w+=\\\(\w+\) ?)+", reach[0]), reach[0]
     assert re.findall(r"^\s+case (\w+)$", test, re.M) == ["workbench", "signin", "other"]
     # The printed step values the test spells itself (the ways back, the sign-in screen class as
     # the line spells it); the other classes are the gate's own printed values.
@@ -630,7 +800,12 @@ def test_the_round_test_prints_the_line_the_step_reads():
             "row_online_after=([0-9]{1,3})"
             "( cancel_found=(true|false) back_via=(cancel|menu|none) back_at_list=(true|false) row_found=(true|false) "
             "row_tapped=(true|false) second_class=(workbench|signin|instance-list|consent|error|unknown|none) "
-            "second_from=([0-9]{9,11}))?$'") in run
+            "second_from=([0-9]{9,11}) "
+            + " ".join(f"{name}=([0-9]{{1,2}})" if name in rounds.COUNTS else f"{name}=(true|false)"
+                       for name in rounds.CONTROLS)
+            + ")?$'") in run
+    assert 'controls="${BASH_REMATCH[*]:13:14}"' in run
+    assert 'echo "$seq $k $delay $landed $second $steps $controls $fresh $online_after $stage $start $end $ok"' in run
     assert "-only-testing:AvibeRealGateUITests/FirstOpenRoundUITests/testOneRound" in run
 
 

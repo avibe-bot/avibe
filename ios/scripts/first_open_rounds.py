@@ -12,8 +12,9 @@ by step. This one script is everything that workflow prints about the rounds:
   per arm, 1..10.
 * ``report --records FILE --names DIR`` reads the records the rounds step wrote (``<seq> <k>
   <tap_delay> <landed> <second> <cancel_found> <back_via> <back_at_list> <row_found> <row_tapped>
-  <second_class> <second_from> <fresh> <row_online_after> <stage> <start> <end> <ok>`` per line (``second_from``: the
-  integer epoch second the second open began, never printed), every field matched whole; any
+  <second_class> <second_from> <controls...> <fresh> <row_online_after> <stage> <start> <end> <ok>`` per line
+  (``second_from``: the integer epoch second the second open began, never printed; ``controls``: the
+  fourteen ``CONTROLS`` values, booleans and counts 0..99), every field matched whole; any
   other line is only counted) and the lists of WebKit Networking crash report names the rounds step
   took before and after each round (``before-<seq>.txt``, ``after-<seq>.txt``; never printed), and
   prints, prefixed ``[rounds] ``:
@@ -30,11 +31,24 @@ by step. This one script is everything that workflow prints about the rounds:
     allowlisted templates - the crash reports that are new after the round (modern names counted as
     ``networking_crash_new``, any other name only as ``legacy_new``) with each one's modification
     time as integer seconds after the round's start, and the round's window as integer epoch seconds;
+  - one ``controls`` line per round whose first open landed on sign-in: which controls a person
+    could reach on that page, read by the round before the second open's first tap (``CONTROLS``:
+    the banner, a button carrying the banner's identifier, Cancel anywhere and in the web view,
+    Instance options, Refresh instances, a back button, the keyboard, the web view count, the web
+    view's buttons and texts, a text only the App's onboarding shows, the App's instance list, a
+    control only avibe.bot's login page has);
   - one ``awaiting`` line per round: the first open's ``runtime awaiting_user`` App log line (the
     first one in the round's window that is stamped before the second open began; the
     App writes it when an open switches to awaiting the user, reading the store's cookies by name
     and domain only, after the sign-in page has come): ``awaiting_line=present`` with its five
     closed fields, ``absent`` with the fields ``none``, or ``unknown`` when the log was unavailable;
+  - one ``awaiting_log`` line per round whose first open landed on sign-in, so a missing awaiting
+    line says why: the seconds from the round's start to the cut (``log_window_s``, when the second
+    open began), the App-subsystem lines before the cut, the lines before it and after it that
+    contain ``awaiting the user`` or ``Runtime open`` (counts only), and, when such a line came
+    before the cut but none matched the template, ``awaiting_template_miss=true`` and the
+    STRUCTURAL SIGNATURE of the first one (``signature``: letters as ``A<n>``, digits as ``N<n>``,
+    a space as ``_``, only ``.:;()+-`` kept) so a drift of its shape shows without its text;
   - one ``shape`` line per round: how many App log lines in the window contain the words ``first
     bind was confirmed`` and how many of them matched the template;
   - one ``shape job`` line with the same two counts over the whole job (``--last``), so a per-round
@@ -78,10 +92,22 @@ SECOND = ("workbench", "signin", "other")
 # Each step of the second open, in the order the round line prints them; `none` in a record means
 # there was no second open.
 STEPS = ("cancel_found", "back_via", "back_at_list", "row_found", "row_tapped", "second_class")
+# What the sign-in page offered, in the order the round line prints them: booleans, and the three
+# counts (`COUNTS`) clamped to 0..99 by the round; all `none` when the first open was not on sign-in.
+CONTROLS = ("banner", "banner_button", "cancel_any", "cancel_in_web", "instance_options", "refresh_instances",
+            "back_button", "keyboard", "webview_count", "signin_web_buttons", "signin_web_statics",
+            "onboarding_welcome", "app_list", "web_login")
+COUNTS = ("webview_count", "signin_web_buttons", "signin_web_statics")
 # The final filter every printed line passes, after the prefix: letters, digits and `_=;:.()+ -`.
 PUBLIC_UNSAFE = re.compile(r"[^A-Za-z0-9_=;:.()+ -]")
 LINE_LIMIT = 520
 KEYWORD = "first bind was confirmed"
+# Words of the App's awaiting line, counted (never printed) to tell a line never written from one
+# the template or the window missed.
+AWAITING_KEYWORDS = ("awaiting the user", "Runtime open")
+SIGNATURE_LIMIT = 200
+# The stamp `log show --style compact` starts a line with (the runner's local time, as `_local`).
+STAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}")
 # A crash report written just after a round ended (ReportCrash takes a moment) still belongs to it.
 CRASH_GRACE_SECONDS = 15
 STAGES = ("none", "config", "sign-in", "open-instance", "other")
@@ -92,6 +118,8 @@ RECORD = re.compile(
     r"(?P<row_found>true|false|none) (?P<row_tapped>true|false|none) "
     r"(?P<second_class>workbench|signin|instance-list|consent|error|unknown|none) "
     r"(?P<second_from>[0-9]{9,11}|none) "
+    + "".join(f"(?P<{name}>[0-9]{{1,2}}|none) " if name in COUNTS else f"(?P<{name}>true|false|none) "
+              for name in CONTROLS) +
     r"(?P<fresh>true|false|none) (?P<row_online_after>[0-9]{1,3}|none) (?P<stage>none|config|sign-in|open-instance|other) "
     r"(?P<start>[0-9]{9,11}) (?P<end>[0-9]{9,11}) (?P<ok>[01])"
 )
@@ -117,8 +145,9 @@ def round_order(rounds: int) -> list[tuple[int, str]]:
 class Record:
     def __init__(self, seq: int, k: int, tap_delay: str, landed: str, second: str, steps: dict[str, str], fresh: str,
                  stage: str, start: int, end: int, ok: bool, second_from: int | None = None,
-                 row_online_after: str = "none") -> None:
+                 row_online_after: str = "none", controls: dict[str, str] | None = None) -> None:
         self.seq, self.k, self.tap_delay, self.landed, self.second = seq, k, tap_delay, landed, second
+        self.controls = controls or {name: "none" for name in CONTROLS}
         self.steps, self.fresh, self.stage, self.second_from = steps, fresh, stage, second_from
         self.row_online_after = row_online_after
         self.start, self.end, self.ok = start, end, ok
@@ -151,6 +180,8 @@ def parse_records(text: str) -> tuple[list[Record], int]:
             # A second open follows only a first that landed on sign-in.
             or (match["second"] != "none" and match["landed"] != "signin")
             or not _steps_consistent(match["landed"], {name: match[name] for name in STEPS})
+            # The page's controls are there exactly when the first open landed on sign-in, all of them.
+            or any((match[name] == "none") != (match["landed"] != "signin") for name in CONTROLS)
             # The row's offline time is there exactly when the round printed its line.
             or (match["row_online_after"] == "none") != (match["landed"] == "none")
             # The second open's start is there exactly when there was one, inside the round.
@@ -165,19 +196,47 @@ def parse_records(text: str) -> tuple[list[Record], int]:
             {name: match[name] for name in STEPS}, match["fresh"], match["stage"],
             int(match["start"]), int(match["end"]), match["ok"] == "1",
             None if match["second_from"] == "none" else int(match["second_from"]),
-            match["row_online_after"],
+            match["row_online_after"], {name: match[name] for name in CONTROLS},
         ))
     return records[:MAX_RECORDS], min(bad, 999)
+
+
+def signature(line: str) -> str:
+    """The structure of a line: ASCII letter runs as `A<n>`, ASCII digit runs as `N<n>`, a space as
+    `_`, the characters `.:;()+-` kept, everything else dropped."""
+    parts: list[str] = []
+    for match in re.finditer(r"[A-Za-z]+|[0-9]+|.", line, re.S):
+        token = match.group(0)
+        if token[0] in "0123456789":
+            parts.append(f"N{len(token)}")
+        elif "A" <= token[0] <= "Z" or "a" <= token[0] <= "z":
+            parts.append(f"A{len(token)}")
+        elif token == " ":
+            parts.append("_")
+        elif token in ".:;()+-":
+            parts.append(token)
+    return "".join(parts)[:SIGNATURE_LIMIT]
+
+
+class AwaitingLog:
+    """Counts only: the App-subsystem lines before the cut, the awaiting-keyword lines before and
+    after it, and, when a keyword line came before the cut but no awaiting line matched, the
+    signature of the first such line."""
+
+    def __init__(self, app_lines: int, keyword_lines: int, keyword_after_cut: int, template_miss: bool,
+                 miss_signature: str | None) -> None:
+        self.app_lines, self.keyword_lines, self.keyword_after_cut = app_lines, keyword_lines, keyword_after_cut
+        self.template_miss, self.miss_signature = template_miss, miss_signature
 
 
 class LogFindings:
     def __init__(self, late: bool | None, ms: int | None, keyword_lines: int, template_matches: int,
                  path_first_load: str = "unknown", mode_seen: str = "unknown",
-                 awaiting: dict[str, str] | None = None) -> None:
+                 awaiting: dict[str, str] | None = None, awaiting_log: AwaitingLog | None = None) -> None:
         self.late, self.ms = late, ms
         self.keyword_lines, self.template_matches = keyword_lines, template_matches
         self.path_first_load, self.mode_seen = path_first_load, mode_seen
-        self.awaiting = awaiting
+        self.awaiting, self.awaiting_log = awaiting, awaiting_log
 
 
 DEBUG_OPEN = re.compile(r"direct debug_open route_before_first_load=([01]) webkit_mode=([01])")
@@ -195,7 +254,8 @@ def analyze_log(text: str, awaiting_before: int | None = None) -> LogFindings:
     (the first open's route preparation: a route before the first load is ``direct``, none is
     ``webkit``) and the first open's awaiting_user line: the first one stamped before
     ``awaiting_before`` (epoch seconds, when the second open began), so a line only the second open
-    wrote is not taken for the first's; and the keyword and late-template counts."""
+    wrote is not taken for the first's; the keyword and late-template counts; and the counts that
+    say why an awaiting line is missing (``AwaitingLog``)."""
     keyword = [line for line in text.splitlines() if KEYWORD in line]
     templates = host_evidence.template_lines(text, limit=None)
     late = [line for line in templates if line.startswith("direct late_route")]
@@ -209,6 +269,7 @@ def analyze_log(text: str, awaiting_before: int | None = None) -> LogFindings:
         path = "direct" if opens[0].group(1) == "1" else "webkit"
         mode = "webkit" if opens[0].group(2) == "1" else "automatic"
     first_open = text
+    cut = None
     if awaiting_before is not None:
         # `log show --style compact` stamps each line with the runner's local time, as `_local`
         # writes it; the same fixed-width form compares in time order.
@@ -217,7 +278,43 @@ def analyze_log(text: str, awaiting_before: int | None = None) -> LogFindings:
     awaiting = [found.groupdict() for found in map(AWAITING.fullmatch, host_evidence.template_lines(first_open, limit=None))
                 if found]
     return LogFindings(bool(late), ms, min(len(keyword), 999), min(len(late), 999), path, mode,
-                       awaiting[0] if awaiting else None)
+                       awaiting[0] if awaiting else None, _awaiting_log(text, first_open, cut, bool(awaiting)))
+
+
+def _is_awaiting_template(line: str) -> bool:
+    return any(AWAITING.fullmatch(found) for found in host_evidence.template_lines(line, limit=None))
+
+
+def _awaiting_log(text: str, first_open: str, cut: str | None, matched: bool) -> AwaitingLog:
+    """App-subsystem lines are those `host_evidence.LINE` reads as the App's; a keyword line is a
+    line that contains one of `AWAITING_KEYWORDS` and that `LINE` does not read as another
+    subsystem's, so a prefix the template's line form does not read still counts; after the cut
+    means stamped at or after it (a line with no stamp is in neither). The signature is
+    of the first keyword line before the cut that is not an awaiting template line (one with
+    `awaiting the user` first)."""
+
+    def app_line(raw: str) -> bool:
+        found = host_evidence.LINE.match(raw)
+        return bool(found) and found.group("subsystem") == host_evidence.APP_SUBSYSTEM
+
+    def keyword_line(raw: str) -> bool:
+        found = host_evidence.LINE.match(raw)
+        return (any(word in raw for word in AWAITING_KEYWORDS)
+                and (not found or found.group("subsystem") == host_evidence.APP_SUBSYSTEM))
+
+    lines = first_open.splitlines()
+    app_lines = sum(1 for raw in lines if app_line(raw))
+    keyword = [raw for raw in lines if keyword_line(raw)]
+    after = 0 if cut is None else sum(
+        1 for raw in text.splitlines() if keyword_line(raw) and STAMP.match(raw) and raw[:19] >= cut)
+    miss = bool(keyword) and not matched
+    miss_signature = None
+    if miss:
+        unmatched = [raw for raw in keyword if not _is_awaiting_template(raw)]
+        preferred = [raw for raw in unmatched if AWAITING_KEYWORDS[0] in raw] or unmatched
+        miss_signature = signature(preferred[0]) if preferred else None
+    return AwaitingLog(min(app_lines, 9999), min(len(keyword), 999), min(after, 999), miss,
+                       miss_signature)
 
 
 def crash_reports(directory: Path, since: float, until: float) -> list[int]:
@@ -360,6 +457,18 @@ def report(records: list[Record], bad: int, simulator: str, crash_dir: Path, nam
             awaiting_state = "present"
             awaiting_text = " ".join(f"{name}={findings.awaiting[name]}" for name in AWAITING_FIELDS)
         out(f"awaiting round={record.k} tap_delay={record.tap_delay} awaiting_line={awaiting_state} {awaiting_text}")
+        if record.landed == "signin":
+            out(f"controls round={record.k} tap_delay={record.tap_delay} "
+                + " ".join(f"{name}={record.controls[name]}" for name in CONTROLS))
+            window = min(max((record.second_from or record.end) - record.start, 0), 9999)
+            head = f"awaiting_log round={record.k} tap_delay={record.tap_delay} log_window_s={window}"
+            if findings is None or findings.awaiting_log is None:
+                out(f"{head} unified log unavailable")
+            else:
+                log = findings.awaiting_log
+                out(f"{head} app_log_lines_in_window={log.app_lines} awaiting_keyword_lines={log.keyword_lines} "
+                    f"awaiting_keyword_after_cut={log.keyword_after_cut} "
+                    f"awaiting_template_miss={str(log.template_miss).lower()} signature={log.miss_signature or 'none'}")
         if findings is None:
             out(f"shape round={record.k} tap_delay={record.tap_delay} unified log unavailable")
         else:
