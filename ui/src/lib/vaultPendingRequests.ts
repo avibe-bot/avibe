@@ -19,11 +19,23 @@ export function liveVaultRequests(requests: VaultRequest[], now: number): VaultR
   });
 }
 
-// Remembers whether the pending Vault requests list (shared by the Inbox and the Vaults page)
-// was left unfolded on this device and instance. Folded by default so a burst of pending requests
-// does not push the Inbox or Vault inventory off screen; a new request arriving while folded
-// updates the header count without unfolding it.
-export const VAULT_PENDING_REQUESTS_OPEN_STORAGE_KEY = 'avibe.vault.pending-requests-open.v1';
+// Per-surface fold memory for the pending Vault requests list.
+// - First visit with nothing stored: Inbox starts folded (so a burst of requests does not push
+//   the Inbox feed off screen), while the Vaults page starts unfolded.
+// - Folding records the request IDs present at that moment ("I have seen these"). The section
+//   stays folded only while every pending request is one of those; any newer request unfolds it
+//   automatically, both live and after a reload, until folded again.
+// - The two surfaces use separate keys so folding one never affects the other.
+export type VaultPendingRequestsSurface = 'inbox' | 'vaults';
+
+export const VAULT_PENDING_REQUESTS_FOLD_STORAGE_KEYS: Record<VaultPendingRequestsSurface, string> = {
+  inbox: 'avibe.inbox.pending-requests-fold.v1',
+  vaults: 'avibe.vaults.pending-requests-fold.v1',
+};
+
+export type StoredPendingRequestsFold =
+  | { state: 'open' }
+  | { state: 'folded'; seenIds: string[] };
 
 type PendingRequestsStorage = Pick<Storage, 'getItem' | 'setItem'>;
 
@@ -31,29 +43,95 @@ function browserStorage(storage?: PendingRequestsStorage): PendingRequestsStorag
   return storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
 }
 
-/** Folded unless this device recorded the list open; blocked or corrupt storage stays folded. */
-export function readVaultPendingRequestsOpen(storage?: PendingRequestsStorage): boolean {
+export function defaultVaultPendingRequestsOpen(surface: VaultPendingRequestsSurface): boolean {
+  return surface === 'vaults';
+}
+
+export function readVaultPendingRequestsFold(
+  surface: VaultPendingRequestsSurface,
+  storage?: PendingRequestsStorage,
+): StoredPendingRequestsFold | null {
   try {
-    return browserStorage(storage)?.getItem(VAULT_PENDING_REQUESTS_OPEN_STORAGE_KEY) === 'true';
+    const raw = browserStorage(storage)?.getItem(VAULT_PENDING_REQUESTS_FOLD_STORAGE_KEYS[surface]);
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const record = parsed as Record<string, unknown>;
+    if (record.state === 'open') return { state: 'open' };
+    if (record.state === 'folded' && Array.isArray(record.seenIds)) {
+      return {
+        state: 'folded',
+        seenIds: record.seenIds.filter((id): id is string => typeof id === 'string' && id.length > 0),
+      };
+    }
+    return null;
   } catch {
-    return false;
+    return null;
   }
 }
 
-export function writeVaultPendingRequestsOpen(open: boolean, storage?: PendingRequestsStorage): void {
+export function writeVaultPendingRequestsFold(
+  surface: VaultPendingRequestsSurface,
+  value: StoredPendingRequestsFold,
+  storage?: PendingRequestsStorage,
+): void {
   try {
-    browserStorage(storage)?.setItem(VAULT_PENDING_REQUESTS_OPEN_STORAGE_KEY, open ? 'true' : 'false');
+    browserStorage(storage)?.setItem(
+      VAULT_PENDING_REQUESTS_FOLD_STORAGE_KEYS[surface],
+      JSON.stringify(value),
+    );
   } catch {
     // View memory is best-effort in private browsing and restricted storage contexts.
   }
 }
 
-/** Remembered open state for the pending Vault requests list, read on mount and saved on change. */
-export function useVaultPendingRequestsOpen(): readonly [boolean, (open: boolean) => void] {
-  const [open, setOpenState] = useState(() => readVaultPendingRequestsOpen());
-  const setOpen = useCallback((next: boolean) => {
-    setOpenState(next);
-    writeVaultPendingRequestsOpen(next);
-  }, []);
-  return [open, setOpen] as const;
+function hasUnseenRequest(requestIds: readonly string[], seenIds: readonly string[]): boolean {
+  if (requestIds.length === 0) return false;
+  const seen = new Set(seenIds);
+  return requestIds.some((id) => !seen.has(id));
+}
+
+export function resolveVaultPendingRequestsOpen(
+  surface: VaultPendingRequestsSurface,
+  fold: StoredPendingRequestsFold | null,
+  requestIds: readonly string[],
+  defaultFoldSeenIds: readonly string[] | null = null,
+): boolean {
+  if (fold === null) {
+    if (defaultVaultPendingRequestsOpen(surface)) return true;
+    return defaultFoldSeenIds !== null && hasUnseenRequest(requestIds, defaultFoldSeenIds);
+  }
+  if (fold.state === 'open') return true;
+  return hasUnseenRequest(requestIds, fold.seenIds);
+}
+
+/**
+ * Fold state for the pending Vault requests list on one surface: reads storage on mount,
+ * auto-unfolds when an unseen request arrives (live or after reload), and persists manual toggles.
+ */
+export function useVaultPendingRequestsOpen(
+  surface: VaultPendingRequestsSurface,
+  requests: readonly VaultRequest[],
+): readonly [boolean, () => void] {
+  const [fold, setFold] = useState<StoredPendingRequestsFold | null>(() => readVaultPendingRequestsFold(surface));
+  const [defaultFoldSeenIds, setDefaultFoldSeenIds] = useState<string[] | null>(() =>
+    fold === null && !defaultVaultPendingRequestsOpen(surface) && requests.length > 0
+      ? requests.map((r) => r.id)
+      : null,
+  );
+  const requestIds = requests.map((r) => r.id);
+  // If mounted with requests empty (e.g. a focusRequestId hand-off before the list arrives) on a
+  // default-folded surface, capture the first non-empty batch as the baseline so later arrivals unfold.
+  if (fold === null && !defaultVaultPendingRequestsOpen(surface) && defaultFoldSeenIds === null && requestIds.length > 0) {
+    setDefaultFoldSeenIds(requestIds);
+  }
+  const expanded = resolveVaultPendingRequestsOpen(surface, fold, requestIds, defaultFoldSeenIds);
+  const toggle = useCallback(() => {
+    const next: StoredPendingRequestsFold = expanded
+      ? { state: 'folded', seenIds: requestIds }
+      : { state: 'open' };
+    setFold(next);
+    writeVaultPendingRequestsFold(surface, next);
+  }, [expanded, requestIds, surface]);
+  return [expanded, toggle] as const;
 }

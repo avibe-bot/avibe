@@ -420,6 +420,7 @@ const PendingRequestsSection: React.FC<{
 
   return (
     <VaultPendingRequests
+      surface="vaults"
       requests={requests}
       onSettled={onSettled}
       focusRequestId={focusRequestId}

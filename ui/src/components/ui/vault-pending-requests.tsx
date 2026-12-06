@@ -9,7 +9,11 @@ import { cn } from '@/lib/utils';
 import { openVaultsInBrowser, useVaultPasskeyHandoff } from '@/lib/vaultBrowserHandoff';
 import { vaultErrorMessage } from '@/lib/vaultErrors';
 import { readFullVaultRequest, vaultRequestNeedsFullRead } from '@/lib/vaultFullRequest';
-import { useVaultPendingRequestsOpen, vaultRequestReviewType } from '@/lib/vaultPendingRequests';
+import {
+  useVaultPendingRequestsOpen,
+  vaultRequestReviewType,
+  type VaultPendingRequestsSurface,
+} from '@/lib/vaultPendingRequests';
 import { vaultApprovalNeedsPasskey } from '@/lib/vaultRequestPlacement';
 
 import { Badge } from './badge';
@@ -82,6 +86,8 @@ const RequestRow: React.FC<{ request: VaultRequest; onReview: (request: VaultReq
  * was answered so it can drop that row and read the list again.
  */
 type PendingRequestsProps = {
+  /** Which page hosts this section: sets the default fold state and its separate storage key. */
+  surface: VaultPendingRequestsSurface;
   requests: VaultRequest[];
   onSettled: (requestId: string) => void;
   /** A request to open on arrival, read in full by its id (an IM link or the desktop app's hand-off). */
@@ -107,30 +113,24 @@ export const VaultPendingRequests: React.FC<PendingRequestsProps> = (props) => {
   const [reviewing, setReviewing] = useState<VaultRequest | null>(null);
   const [provisioning, setProvisioning] = useState<VaultRequest | null>(null);
   const [provisionStartsProtected, setProvisionStartsProtected] = useState(false);
-  const [expanded, setExpanded] = useVaultPendingRequestsOpen();
   // Nothing listed, open or to open: no section.
   if (props.requests.length === 0 && !reviewing && !provisioning && !props.focusRequestId) return null;
   return (
     <PendingRequestsBody
       {...props}
-      expanded={expanded}
-      onToggleExpanded={() => setExpanded(!expanded)}
       open={{ reviewing, setReviewing, provisioning, setProvisioning, provisionStartsProtected, setProvisionStartsProtected }}
     />
   );
 };
 
-const PendingRequestsBody: React.FC<PendingRequestsProps & {
-  expanded: boolean;
-  onToggleExpanded: () => void;
-  open: OpenDialogs;
-}> = ({
-  requests, onSettled, focusRequestId, focusStartProtected = false, onFocusRequestOpened, className, expanded, onToggleExpanded, open,
+const PendingRequestsBody: React.FC<PendingRequestsProps & { open: OpenDialogs }> = ({
+  surface, requests, onSettled, focusRequestId, focusStartProtected = false, onFocusRequestOpened, className, open,
 }) => {
   const { t } = useTranslation();
   const api = useApi();
   const { showToast } = useToast();
   const listId = useId();
+  const [expanded, toggleExpanded] = useVaultPendingRequestsOpen(surface, requests);
   const { reviewing, setReviewing, provisioning, setProvisioning, provisionStartsProtected, setProvisionStartsProtected } = open;
 
   useEffect(() => {
@@ -233,7 +233,7 @@ const PendingRequestsBody: React.FC<PendingRequestsProps & {
           aria-expanded={expanded}
           aria-controls={expanded ? listId : undefined}
           aria-label={t(expanded ? 'vaults.requests.collapse' : 'vaults.requests.expand', { count: requests.length })}
-          onClick={onToggleExpanded}
+          onClick={toggleExpanded}
           className="group flex min-h-9 w-full cursor-pointer items-center gap-2 rounded-lg px-1 py-1.5 text-left transition-colors hover:bg-wash active:bg-wash-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <Inbox className="size-4 shrink-0 text-gold-ink" aria-hidden="true" />

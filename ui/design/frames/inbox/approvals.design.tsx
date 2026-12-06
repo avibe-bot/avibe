@@ -5,6 +5,10 @@
 import type { VaultRequest } from '@/context/ApiContext';
 import { InboxPage } from '@/components/workbench/InboxPage';
 import { VaultsPage } from '@/components/workbench/VaultsPage';
+import {
+  VAULT_PENDING_REQUESTS_FOLD_STORAGE_KEYS,
+  type VaultPendingRequestsSurface,
+} from '@/lib/vaultPendingRequests';
 
 import { frames } from '../../frame';
 import { DesktopScreen } from '../../shell/DesktopScreen';
@@ -14,7 +18,6 @@ import { phoneShell } from '../workbench/fixtures';
 import {
   accessRequest,
   deleteRequest,
-  pendingRequestsUnfoldedStorage,
   provisionRequest,
   signRequest,
   vaultApi,
@@ -25,6 +28,16 @@ const page = <InboxPage onOpenSearch={() => {}} />;
 const desktop = () => <DesktopScreen page={page} />;
 const phone = phoneShell('/inbox', page);
 const vaultsPhone = phoneShell('/vaults', <VaultsPage />);
+
+const openStorage = (surface: VaultPendingRequestsSurface): Record<string, string> => ({
+  [VAULT_PENDING_REQUESTS_FOLD_STORAGE_KEYS[surface]]: JSON.stringify({ state: 'open' }),
+});
+const foldedStorage = (surface: VaultPendingRequestsSurface, seen: readonly VaultRequest[]): Record<string, string> => ({
+  [VAULT_PENDING_REQUESTS_FOLD_STORAGE_KEYS[surface]]: JSON.stringify({
+    state: 'folded',
+    seenIds: seen.map((r) => r.id),
+  }),
+});
 
 const projectSession = (id: string, title: string) => ({ id, title, label: null, platform: 'avibe', scope_kind: 'project', is_workbench: true });
 
@@ -58,8 +71,23 @@ const awsDeploy: VaultRequest = {
   },
   session: projectSession('ses_deploy', '上线 v3.2.5'),
 };
+const cloudflareToken: VaultRequest = {
+  ...accessRequest,
+  id: 'vrq_cf_purge',
+  secret_name: 'CLOUDFLARE_API_TOKEN',
+  card: {
+    ...(accessRequest.card as Record<string, unknown>),
+    secret_name: 'CLOUDFLARE_API_TOKEN',
+    protection: 'standard',
+    command: 'curl -X POST https://api.cloudflare.com/client/v4/zones/.../purge_cache',
+    egress: 'api.cloudflare.com',
+    source_selector: { env: ['CLOUDFLARE_API_TOKEN'] },
+  },
+  session: projectSession('ses_cdn', '刷新线上 CDN 缓存'),
+};
 const requests = [promote, accessRequest];
 const sixRequests = [promote, accessRequest, provisionRequest, signRequest, deleteRequest, awsDeploy];
+const sevenRequests = [cloudflareToken, ...sixRequests];
 
 const rows = [
   inboxRow('ses_cso', null, '首席安全官', 'avault 依赖里发现 2 个高危漏洞，**升级到 0.7.0** 可以修复，要我开 PR 吗？', 6, 2),
@@ -84,7 +112,7 @@ const inboxWithPending = (
 );
 const withRequests = (extra: Parameters<typeof vaultFixtures>[1] = {}) => inboxWithPending(requests, {
   ...extra,
-  storage: { ...pendingRequestsUnfoldedStorage, ...extra.storage },
+  storage: { ...openStorage('inbox'), ...extra.storage },
 });
 const fixtures = withRequests();
 // Nothing unread: the requests still show, above "all caught up", and the badge still counts them.
@@ -96,13 +124,19 @@ const btcSummary = (id: string, secret_name: string | null): VaultRequest => ({
 });
 const btcFixtures = vaultFixtures(
   { ...vaultApi({ grants: [], requests: [promote, btcSummary('vrq_btc_1', 'R9_PROT_KEY'), btcSummary('vrq_btc_2', null)] }), '/api/config': { ...settingsConfig, language: undefined } },
-  { inboxSessions: rows, unreadBySession: unread, storage: pendingRequestsUnfoldedStorage },
+  { inboxSessions: rows, unreadBySession: unread, storage: openStorage('inbox') },
 );
 const caughtUp = withRequests({ inboxSessions: rows.map((row) => ({ ...row, unread: false, unread_count: 0 })), unreadBySession: {} });
-const vaultsPhoneFoldedFixtures = vaultFixtures({
-  ...vaultApi({ requests: sixRequests }),
-  '/api/config': { ...settingsConfig, language: undefined },
-});
+const vaultsPhoneWithPending = (
+  pending: VaultRequest[],
+  extra: Parameters<typeof vaultFixtures>[1] = {},
+) => vaultFixtures(
+  {
+    ...vaultApi({ requests: pending }),
+    '/api/config': { ...settingsConfig, language: undefined },
+  },
+  extra,
+);
 // The second row is the standard request; its dialog is the one a browser and the desktop app both show.
 const reviewStandard = ['role=button[name="{t:vaults.requests.review}"] >> nth=1'];
 
@@ -119,26 +153,38 @@ const designFrames = frames([
     render: phone,
   },
   {
-    name: 'phone-six-unfolded',
-    title: '收件箱 · 手机 · 6 个待处理请求展开',
+    name: 'phone-seven-new-request',
+    title: '收件箱 · 手机 · 来了一条新请求后自动展开（7 个）',
     width: 390,
     height: 844,
     status: 'shipped',
     themes: ['light', 'dark'],
     route: '/inbox',
-    fixtures: inboxWithPending(sixRequests, { storage: pendingRequestsUnfoldedStorage }),
+    // Seeded as folded on the previous 6 IDs; the 7th unseen request auto-unfolds it.
+    fixtures: inboxWithPending(sevenRequests, { storage: foldedStorage('inbox', sixRequests) }),
     render: phone,
   },
   {
-    name: 'phone-one-folded',
-    title: '收件箱 · 手机 · 1 个待处理请求默认收起',
+    name: 'vaults-phone-unfolded',
+    title: '保险库 · 手机 · 6 个待处理请求默认展开',
     width: 390,
     height: 844,
     status: 'shipped',
     themes: ['light', 'dark'],
-    route: '/inbox',
-    fixtures: inboxWithPending([promote]),
-    render: phone,
+    route: '/vaults',
+    fixtures: vaultsPhoneWithPending(sixRequests),
+    render: vaultsPhone,
+  },
+  {
+    name: 'vaults-phone-folded',
+    title: '保险库 · 手机 · 6 个待处理请求手动收起',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    themes: ['light', 'dark'],
+    route: '/vaults',
+    fixtures: vaultsPhoneWithPending(sixRequests, { storage: foldedStorage('vaults', sixRequests) }),
+    render: vaultsPhone,
   },
   {
     name: 'desktop-folded',
@@ -150,17 +196,6 @@ const designFrames = frames([
     route: '/inbox',
     fixtures: inboxWithPending(sixRequests),
     render: desktop,
-  },
-  {
-    name: 'vaults-phone-folded',
-    title: '保险库 · 手机 · 6 个待处理请求默认收起',
-    width: 390,
-    height: 844,
-    status: 'shipped',
-    themes: ['light', 'dark'],
-    route: '/vaults',
-    fixtures: vaultsPhoneFoldedFixtures,
-    render: vaultsPhone,
   },
   {
     name: 'desktop',

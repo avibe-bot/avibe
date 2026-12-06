@@ -13,7 +13,7 @@ import type { VaultRequest } from '@/context/ApiContext';
 
 import { frames } from '../../frame';
 import { consolePage, phoneShell } from '../workbench/fixtures';
-import { pendingRequestsUnfoldedStorage, secret, signRequest, vaultApi, vaultFixtures } from './fixtures';
+import { secret, signRequest, vaultApi, vaultFixtures } from './fixtures';
 import { walletAccounts, walletSecret } from './mnemonic/fixtures';
 
 const noop = () => {};
@@ -87,7 +87,7 @@ const dependencies = { '/api/dependencies': { deps: [{ id: 'avault', kind: 'tool
 const api = (requests: VaultRequest[] = []) => ({ ...vaultApi({ secrets: [ethKey, solanaKey], grants: [], requests }), ...dependencies });
 const listed = vaultFixtures(api());
 const withWallet = vaultFixtures({ ...vaultApi({ secrets: [ethKey, solanaKey, walletSecret()], grants: [], requests: [] }), ...dependencies });
-const pending = (messageHex: string) => vaultFixtures(api([sign(messageHex)]), { storage: pendingRequestsUnfoldedStorage });
+const pending = (messageHex: string) => vaultFixtures(api([sign(messageHex)]));
 
 const dialog = () => <VaultSecretDialog open onOpenChange={noop} onCreated={noop} />;
 const page = consolePage(<VaultsPage />);
