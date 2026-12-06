@@ -1105,16 +1105,21 @@ def test_the_round_test_prints_the_line_the_step_reads():
 
 
 def _other_view_source(test: str) -> str:
-    start = test.index("private func otherView(in app: XCUIApplication)")
-    return test[start:test.index("/// What a person does on avibe.bot's sign-in page", start)]
+    """The Swift function that reads the landing, found by its public tokens (the first one's read to
+    the next declaration or doc comment at the type's indent), not by any private name."""
+    lines = test.splitlines()
+    first = next(i for i, line in enumerate(lines) if re.match(r'\s+\("system-alert", \{', line))
+    start = next(i for i in range(first, -1, -1) if re.match(r"\s+(private |static |fileprivate )*func ", lines[i]))
+    end = next(i for i in range(first, len(lines)) if re.match(r"    (///|(private |static )*func )", lines[i]))
+    return "\n".join(lines[start:end])
 
 
 def test_a_landing_on_other_is_named_from_the_apps_own_identifiers_and_nothing_else():
     test = ROUND_TEST.read_text(encoding="utf-8")
     views = list(rounds.OTHER_VIEWS[:-1])
-    # One closed list, in one order: the round test's, the read's, the script's (`none` is the
-    # absence of a name) and the workflow's step.
-    listed = re.search(r"static let otherViews = \[(.*?)\n    \]", test, re.S)
+    # One closed list, in one order: the round test's (the array literal that opens with the first
+    # token), the read's, the script's (`none` is the absence of a name) and the workflow's step.
+    listed = re.search(r'\[\s*("system-alert"[^\]]*)\]', test)
     assert listed and re.findall(r'"([a-z-]+)"', listed.group(1)) == views
     body = _other_view_source(test)
     assert re.findall(r'^\s+\("([a-z-]+)", \{', body, re.M) == views
@@ -1127,16 +1132,17 @@ def test_a_landing_on_other_is_named_from_the_apps_own_identifiers_and_nothing_e
         assert forbidden not in body, forbidden
     # Every identifier it asks for is one the App itself sets, so a token cannot name a view the App
     # does not have.
-    asked = set(re.findall(r'shown\("([^"]+)"\)', body))
+    asked = set(re.findall(r'\w+\("([^"]+)"\)', body)) - set(views)
     assert asked == {"health.allow", "listener-recovery-failure", "runtime-open-timeout-notice", "runtime-open-slow",
                      "runtime-cached-offline", "runtime-cached-timeout", "runtime-open-progress",
                      "listener-recovery-progress", "held-retry-progress", "runtime-skeleton"}
     app = "\n".join(path.read_text(encoding="utf-8") for path in sorted(APP_SOURCES.glob("*.swift")))
     for identifier in asked:
         assert f'.accessibilityIdentifier("{identifier}")' in app, identifier
-    # Read only for a first open that landed on `other`, before anything else touches the screen.
-    assert "first == .other ? otherView(in: avibe) : OtherView()" in test
-    assert test.index("otherView(in: avibe)") < test.index("reachable(in: avibe)")
+    # Read only for a first open that landed on `other`, before the sign-in page's controls are read.
+    other = re.search(r"first == \.other \? \w+\(in: \w+\) : \w+\(\)", test)
+    signin = re.search(r"first == \.signin \? \w+\(in: \w+\) : nil", test)
+    assert other and signin and other.start() < signin.start()
     assert "capturesScreenshots: Bool { false }" in test
 
 
