@@ -63,7 +63,8 @@ workflow prints about the rounds:
     cookies 0..99>`` or ``none``), the sign-in flush's milliseconds (``flush_ms``) and the outcome of
     the flush at each point (``flush_outcomes``: done, timeout, unavailable or none), the first
     open's ``Session probe:`` status (``session_probe``), WebKit Networking's process ids in the
-    first open's part of the round (up to the second open's start; ``networking_pids``: distinct ids; ``networking_restart``: more than one id
+    first open's part of the round (up to the second open's start, and for a sign-in landing up to
+    when the sign-in was first seen, before the App's session probe; ``networking_pids``: distinct ids; ``networking_restart``: more than one id
     after the instance row was seen online; counts of lines containing ``destroySession``,
     ``didClose`` and ``Failed to get connection``; never their text), and the store's cookie file's
     modification time at the three marks (``cookie_file_mtime_offsets``: seconds after the round's
@@ -663,10 +664,15 @@ def report(records: list[Record], bad: int, simulator: str, crash_dir: Path, nam
         if not log_wedged:
             try:
                 after = marks[0] if marks else record.start
-                # The first open's part of the round: up to the second open's start, when there was one.
+                # The first open's part of the round: up to the second open's start, when there was one,
+                # and for a sign-in landing up to when the sign-in was first seen (the App's session
+                # probe, which makes a hidden view of its own, starts there).
                 until = record.second_from or record.end
-                networking = analyze_networking(networking_log(simulator, record.start, until, run), after,
-                                                record.second_from)
+                cut = record.second_from
+                if record.landed == "signin" and marks:
+                    cut = min(marks[2], until)
+                    until = cut
+                networking = analyze_networking(networking_log(simulator, record.start, until, run), after, cut)
             except subprocess.TimeoutExpired:
                 log_wedged = True
             except Exception:  # noqa: BLE001 - never print an exception text

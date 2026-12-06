@@ -160,15 +160,11 @@ enum CookieExperiment {
     }
 
     /// Asks WebKit (private SPI, DEBUG only) to write the store's cookies to
-    /// disk and waits for its answer, at most 3 s; one `Cookie flush:` line.
-    static func flush(_ point: Point, store: WKWebsiteDataStore) async {
-        await startFlush(point, store: store)?.wait()
-    }
-
-    /// Sends the flush request now, before the caller's next step, and
-    /// returns what to wait on (`nil` when WebKit does not answer to the
-    /// selector). The line is written when the answer or the 3 s bound comes,
-    /// whether or not anyone waits.
+    /// disk. The request is sent now, before the caller's next step; the
+    /// returned flush is what to wait on (`nil` when WebKit does not answer
+    /// to the selector) and holds no reference to the store. One `Cookie
+    /// flush:` line when the answer or the 3 s bound comes, whether or not
+    /// anyone waits.
     static func startFlush(_ point: Point, store: WKWebsiteDataStore) -> CookieFlush? {
         let cookieStore = store.httpCookieStore
         let selector = NSSelectorFromString("_flushCookiesToDiskWithCompletionHandler:")

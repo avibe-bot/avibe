@@ -45,8 +45,9 @@ import XCTest
 /// password" link; "Continue with email" and "Sign in with password" are on both pages).
 /// A second closed line follows it, `[rounds] marks round=<k> arm=<arm> list_at=<epoch seconds>
 /// tap_at=<epoch seconds> landed_at=<epoch seconds>`: when the instance row was first seen online,
-/// when the first open's tap was made, and when that open's landing was decided (the workflow
-/// reads the store's cookie file's modification time at those moments).
+/// when the first open's tap was made, and when the screen it landed on was first seen (before the
+/// hold that decides it, so before the App's session probe can touch the store; the workflow reads
+/// the store's cookie file's modification time at those moments).
 /// It never fails for where it landed: that is the measurement. It fails only when
 /// it could not measure (configuration, sign-in, the instance row of the first open). No
 /// screenshots, no attachments, no label text, host or address in any line.
@@ -67,6 +68,9 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
     ]
     /// The most the controls read may take (checked between reads; one read is bounded by XCTest).
     static let reachableSeconds: TimeInterval = 20
+
+    /// Epoch seconds: when the screen the last `waitForLanding` returned was first seen.
+    private var landingSeenAt = 0
 
     enum Landed: String {
         case workbench
@@ -154,7 +158,8 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
             return
         }
         let first = waitForLanding(in: avibe, host: config.instanceHost)
-        let landedAt = Int(Date().timeIntervalSince1970)
+        // An open that settled on neither screen: when its wait ended.
+        let landedAt = landingSeenAt > 0 ? landingSeenAt : Int(Date().timeIntervalSince1970)
         // Read before the second open's first tap, while the page is the one the round held.
         let reach: Reachable? = first == .signin ? reachable(in: avibe) : nil
         let second: SecondOpen? = first == .signin ? secondOpen(in: avibe, host: config.instanceHost, deadline: deadline) : nil
@@ -340,6 +345,7 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
     /// that showed too late to be held before the time ran out). The consent
     /// page of an instance the account does not own gets one Continue, as in the gate.
     private func waitForLanding(in app: XCUIApplication, host: String) -> Landed {
+        landingSeenAt = 0
         let webView = app.webViews.firstMatch
         let end = Date().addingTimeInterval(Self.outcomeSeconds)
         var workbenchSince: Date?
@@ -376,6 +382,7 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
                 let since = signInSince ?? Date()
                 signInSince = since
                 if Date().timeIntervalSince(since) >= Self.signInHoldSeconds {
+                    landingSeenAt = Int(since.timeIntervalSince1970)
                     return .signin
                 }
             } else {
@@ -392,6 +399,7 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
                 workbenchObservations += 1
                 if workbenchObservations >= GateEvidence.minStableObservations
                     && Date().timeIntervalSince(since) >= GateEvidence.stableWorkbenchSeconds {
+                    landingSeenAt = Int(since.timeIntervalSince1970)
                     return .workbench
                 }
             } else {

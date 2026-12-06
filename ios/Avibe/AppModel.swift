@@ -4889,14 +4889,17 @@ extension AppModel {
             return self.websiteDataStore.dataStore
         }
         if CookieExperiment.flushes(at: .beforeFirstLoad), websiteDataStore.identifier == store {
-            await CookieExperiment.flush(.beforeFirstLoad, store: websiteDataStore.dataStore)
+            await CookieExperiment.startFlush(.beforeFirstLoad, store: websiteDataStore.dataStore)?.wait()
         }
     }
 
     /// Under `-AvibeSessionProbe 1`, when an open reaches an authentication
     /// page: one read of `/api/mobile/session` from the account's store by
     /// the sign-in transport's own hidden view, made for it and let go after.
-    /// It adds no credential of its own and reads no cookie.
+    /// It adds no credential of its own and reads no cookie. Its hidden view
+    /// holds the store for the read (a sign-out meanwhile leaves the old
+    /// store for a later sweep); the line is dropped when the store is no
+    /// longer the account's by then.
     fileprivate func cookieExperimentSessionProbe(runtime: MobileRuntimeContext) {
         guard CookieExperiment.probesSession, runtime.websiteDataStoreID == websiteDataStore.identifier else {
             return
@@ -4906,7 +4909,7 @@ extension AppModel {
             websiteDataStore: websiteDataStore.dataStore
         )
         let started = ContinuousClock.now
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
             let status: String
             do {
                 switch try await transport.fetchSession() {
@@ -4918,6 +4921,9 @@ extension AppModel {
                 status = "other"
             }
             _ = transport.invalidate()
+            guard let self, self.websiteDataStore.identifier == runtime.websiteDataStoreID else {
+                return
+            }
             CookieExperiment.sessionProbe(status: status, since: started)
         }
     }

@@ -731,7 +731,8 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path, int]:
     )
     # Round 1's marks and cookie file samples (with poisoned lines that are not read); round 2's
     # samples without marks; round 3 has neither.
-    (names_dir / "marks-1.txt").write_text(f"{start + 10} {start + 11} {start + 40}\n", encoding="utf-8")
+    # The sign-in was first seen at start + 29, before the second open began (start + 30).
+    (names_dir / "marks-1.txt").write_text(f"{start + 10} {start + 11} {start + 29}\n", encoding="utf-8")
     (names_dir / "cookie-1.txt").write_text("\n".join([
         f"{start + 9} none", f"{start + 10} none", f"{start + 12} {start + 11}",
         f"{start + 30} /Users/runner/Library/WebKit/WebsiteDataStore/0F3C9A2E-1B2C-4D5E-8F90-ABCDEF012345",
@@ -770,8 +771,9 @@ def _fake_log(start: int) -> callable:
                 _networking(start + 5, 111, "NetworkProcess::initialize"),
                 _networking(start + 20, 111, "NetworkSession::destroySession avibe_session=abc123 https://avibe.bot"),
                 _networking(start + 28, 222, "NetworkConnectionToWebProcess::didClose owner@example.com"),
+                # From when the sign-in was first seen (start + 29; the App's session probe starts
+                # there) and after the second open began (start + 30): not the first open's.
                 _networking(start + 29, 222, "Failed to get connection to /Users/runner/x"),
-                # After the second open began (start + 30): not the first open's.
                 _networking(start + 31, 444, "NetworkSession::destroySession after the Cancel"),
                 "destroySession didClose Failed to get connection 0F3C9A2E-1B2C-4D5E-8F90-ABCDEF012345",
                 _networking(start + 32, 333, "x").replace("com.apple.WebKit.Networking", "com.apple.WebKit.WebContent"),
@@ -845,7 +847,7 @@ def test_the_report_prints_closed_lines_only(tmp_path, capsys):
     assert lines[5] == (
         "[rounds] cookies round=1 arm=baseline probe_signin=1:1:5 probe_tap=1:1:5 probe_first_load=0:0:0 "
         "flush_ms=41 flush_outcomes=done;none;none session_probe=401 networking_pids=2 networking_restart=true "
-        "destroy_session=1 did_close=1 failed_connection=1 cookie_file_mtime_offsets=none;11;11 cookie_files=1"
+        "destroy_session=1 did_close=1 failed_connection=0 cookie_file_mtime_offsets=none;11;11 cookie_files=1"
     )
     assert ("[rounds] cookies round=1 arm=flush1 probe_signin=none probe_tap=none probe_first_load=none flush_ms=none "
             "flush_outcomes=unavailable;none;none session_probe=none networking_pids=unknown "

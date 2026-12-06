@@ -2742,7 +2742,7 @@ extension MobileSessionCoordinator {
             return self.websiteDataStore.dataStore
         }
         if CookieExperiment.flushes(at: .signin) {
-            await CookieExperiment.flush(.signin, store: websiteDataStore.dataStore)
+            await CookieExperiment.startFlush(.signin, store: websiteDataStore.dataStore)?.wait()
         }
     }
 
