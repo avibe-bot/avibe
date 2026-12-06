@@ -14,7 +14,8 @@ by step. This one script is everything that workflow prints about the rounds:
   <tap_delay> <landed> <second> <cancel_found> <back_via> <back_at_list> <row_found> <row_tapped>
   <second_class> <second_from> <controls...> <fresh> <row_online_after> <stage> <start> <end> <ok>`` per line
   (``second_from``: the integer epoch second the second open began, never printed; ``controls``: the
-  fourteen ``CONTROLS`` values, booleans and counts 0..99), every field matched whole; any
+  fourteen ``CONTROLS`` values, booleans and counts 0..99, or ``none`` for a value the round did
+  not read in time), every field matched whole; any
   other line is only counted) and the lists of WebKit Networking crash report names the rounds step
   took before and after each round (``before-<seq>.txt``, ``after-<seq>.txt``; never printed), and
   prints, prefixed ``[rounds] ``:
@@ -36,7 +37,8 @@ by step. This one script is everything that workflow prints about the rounds:
     the banner, a button carrying the banner's identifier, Cancel anywhere and in the web view,
     Instance options, Refresh instances, a back button, the keyboard, the web view count, the web
     view's buttons and texts, a text only the App's onboarding shows, the App's instance list, a
-    control only avibe.bot's login page has);
+    control only avibe.bot's login page has); the round reads them in this order within a time limit,
+    so a value it did not read is ``none``, and so is every value after it;
   - one ``awaiting`` line per round: the first open's ``runtime awaiting_user`` App log line (the
     first one in the round's window that is stamped before the second open began; the
     App writes it when an open switches to awaiting the user, reading the store's cookies by name
@@ -44,8 +46,9 @@ by step. This one script is everything that workflow prints about the rounds:
     closed fields, ``absent`` with the fields ``none``, or ``unknown`` when the log was unavailable;
   - one ``awaiting_log`` line per round whose first open landed on sign-in, so a missing awaiting
     line says why: the seconds from the round's start to the cut (``log_window_s``, when the second
-    open began), the App-subsystem lines before the cut, the lines before it and after it that
-    contain ``awaiting the user`` or ``Runtime open`` (counts only), and, when such a line came
+    open began), the App-subsystem lines before the cut, the stamped lines before it and after it
+    that contain ``awaiting the user`` or ``Runtime open`` (counts only; after the cut runs to the
+    round's end, so it can hold a line the second open wrote), and, when such a line came
     before the cut but none matched the template, ``awaiting_template_miss=true`` and the
     STRUCTURAL SIGNATURE of the first one (``signature``: letters as ``A<n>``, digits as ``N<n>``,
     a space as ``_``, only ``.:;()+-`` kept) so a drift of its shape shows without its text;
@@ -92,8 +95,9 @@ SECOND = ("workbench", "signin", "other")
 # Each step of the second open, in the order the round line prints them; `none` in a record means
 # there was no second open.
 STEPS = ("cancel_found", "back_via", "back_at_list", "row_found", "row_tapped", "second_class")
-# What the sign-in page offered, in the order the round line prints them: booleans, and the three
-# counts (`COUNTS`) clamped to 0..99 by the round; all `none` when the first open was not on sign-in.
+# What the sign-in page offered, in the order the round line prints and reads them: booleans, and the
+# three counts (`COUNTS`) clamped to 0..99 by the round; all `none` when the first open was not on
+# sign-in, and on sign-in `none` from the first value the round did not read in time to the end.
 CONTROLS = ("banner", "banner_button", "cancel_any", "cancel_in_web", "instance_options", "refresh_instances",
             "back_button", "keyboard", "webview_count", "signin_web_buttons", "signin_web_statics",
             "onboarding_welcome", "app_list", "web_login")
@@ -164,6 +168,15 @@ def _steps_consistent(landed: str, steps: dict[str, str]) -> bool:
     return (steps["back_via"] == "none") == (steps["second_class"] == "none")
 
 
+def _controls_consistent(landed: str, values: list[str]) -> bool:
+    """All `none` without a sign-in landing; after one, the values read (in order) and then `none`
+    for the rest, once the round's time for them ran out."""
+    if landed != "signin":
+        return all(value == "none" for value in values)
+    read = [value != "none" for value in values]
+    return read == sorted(read, reverse=True)
+
+
 def parse_records(text: str) -> tuple[list[Record], int]:
     """The records that match whole, and how many lines did not."""
     records: list[Record] = []
@@ -180,8 +193,7 @@ def parse_records(text: str) -> tuple[list[Record], int]:
             # A second open follows only a first that landed on sign-in.
             or (match["second"] != "none" and match["landed"] != "signin")
             or not _steps_consistent(match["landed"], {name: match[name] for name in STEPS})
-            # The page's controls are there exactly when the first open landed on sign-in, all of them.
-            or any((match[name] == "none") != (match["landed"] != "signin") for name in CONTROLS)
+            or not _controls_consistent(match["landed"], [match[name] for name in CONTROLS])
             # The row's offline time is there exactly when the round printed its line.
             or (match["row_online_after"] == "none") != (match["landed"] == "none")
             # The second open's start is there exactly when there was one, inside the round.
@@ -287,9 +299,13 @@ def _is_awaiting_template(line: str) -> bool:
 
 def _awaiting_log(text: str, first_open: str, cut: str | None, matched: bool) -> AwaitingLog:
     """App-subsystem lines are those `host_evidence.LINE` reads as the App's; a keyword line is a
-    line that contains one of `AWAITING_KEYWORDS` and that `LINE` does not read as another
-    subsystem's, so a prefix the template's line form does not read still counts; after the cut
-    means stamped at or after it (a line with no stamp is in neither). The signature is
+    STAMPED line that contains one of `AWAITING_KEYWORDS` and that `LINE` does not read as another
+    subsystem's, so a prefix the template's line form does not read still counts. A line with no
+    stamp (a continuation line, whatever it starts with) is counted nowhere, neither as an App line
+    nor as a keyword line on either side of the cut. After the cut means stamped at or after it, up
+    to the round's end: the round does not record when the second open landed, so a line counted
+    after the cut may be the first open's, written late, or one the second open wrote when it too
+    landed on sign-in; `awaiting_keyword_after_cut > 0` alone does not tell which. The signature is
     of the first keyword line before the cut that is not an awaiting template line (one with
     `awaiting the user` first)."""
 
@@ -299,14 +315,14 @@ def _awaiting_log(text: str, first_open: str, cut: str | None, matched: bool) ->
 
     def keyword_line(raw: str) -> bool:
         found = host_evidence.LINE.match(raw)
-        return (any(word in raw for word in AWAITING_KEYWORDS)
+        return (bool(STAMP.match(raw)) and any(word in raw for word in AWAITING_KEYWORDS)
                 and (not found or found.group("subsystem") == host_evidence.APP_SUBSYSTEM))
 
     lines = first_open.splitlines()
     app_lines = sum(1 for raw in lines if app_line(raw))
     keyword = [raw for raw in lines if keyword_line(raw)]
     after = 0 if cut is None else sum(
-        1 for raw in text.splitlines() if keyword_line(raw) and STAMP.match(raw) and raw[:19] >= cut)
+        1 for raw in text.splitlines() if keyword_line(raw) and raw[:19] >= cut)
     miss = bool(keyword) and not matched
     miss_signature = None
     if miss:

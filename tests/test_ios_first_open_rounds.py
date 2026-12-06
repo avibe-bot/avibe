@@ -347,26 +347,34 @@ def test_records_are_matched_whole():
             bad_steps[index] = value
             hostile.append(f"5 1 0 signin other {' '.join(bad_steps)} true 0 none {WINDOW} 1")
     hostile = [with_controls(line) for line in hostile]
-    # The page's controls: on a round not on sign-in, missing or half there on one that was, a count
-    # outside 0..99, the v3 record (no controls); and each position poisoned.
+    # The page's controls: on a round not on sign-in, a value not read followed by one read (the
+    # round reads them in order until its time runs out), a count outside 0..99, the v3 record (no
+    # controls); and each position poisoned.
     signin = f"5 1 0 signin other {STEPS_OK}"
     hostile += [
         f"5 1 3 workbench none {NO_STEPS} {CONTROLS_OK} true 0 none {WINDOW} 1",
-        f"{signin} {NO_CONTROLS} true 0 none {WINDOW} 1",
+        f"5 1 3 workbench none {NO_STEPS} {NO_CONTROLS.replace('none', 'true', 1)} true 0 none {WINDOW} 1",
         f"{signin} {CONTROLS_OK.replace('true', 'none', 1)} true 0 none {WINDOW} 1",
+        f"{signin} {' '.join([*CONTROLS_OK.split()[:5], 'none', *CONTROLS_OK.split()[6:]])} true 0 none {WINDOW} 1",
         f"{signin} {CONTROLS_OK.replace(' 12 ', ' 100 ')} true 0 none {WINDOW} 1",
         f"{signin} {CONTROLS_OK.replace(' 12 ', ' -1 ')} true 0 none {WINDOW} 1",
         f"{signin} true 0 none {WINDOW} 1",
     ]
     controls = CONTROLS_OK.split()
     for index, name in enumerate(rounds.CONTROLS):
-        # A count where a boolean belongs and the other way round, `none` alone, and the poison.
-        for value in (*poison, "true" if name in rounds.COUNTS else "1", "none"):
+        # A count where a boolean belongs and the other way round, `none` alone before a value read,
+        # and the poison.
+        for value in (*poison, "true" if name in rounds.COUNTS else "1", *(("none",) if index < 13 else ())):
             bad_controls = [*controls]
             bad_controls[index] = value
             hostile.append(f"{signin} {' '.join(bad_controls)} true 0 none {WINDOW} 1")
     good = [with_controls(line) for line in good]
-    records, bad = rounds.parse_records("\n".join([*good, *hostile, ""]))
+    # On sign-in, the values the round read in time and `none` for the rest: none at all, the last
+    # nine, or only the last one.
+    late = [f"{signin} {NO_CONTROLS} true 0 none {WINDOW} 1",
+            f"{signin} {' '.join([*controls[:5], *['none'] * 9])} true 0 none {WINDOW} 1",
+            f"{signin} {' '.join([*controls[:13], 'none'])} true 0 none {WINDOW} 1"]
+    records, bad = rounds.parse_records("\n".join([*good, *late, *hostile, ""]))
     six = tuple(NO_STEPS.split()[:6])
     assert [(r.seq, r.k, r.tap_delay, r.landed, r.second, tuple(r.steps.values()), r.second_from, r.ok)
             for r in records] == [
@@ -374,10 +382,12 @@ def test_records_are_matched_whole():
         (2, 1, "3", "workbench", "none", six, None, True),
         (3, 1, "8", "signin", "other", ("false", "none", "false", "false", "false", "none"), 1800000000, True),
         (4, 2, "0", "none", "none", six, None, False),
+        *[(5, 1, "0", "signin", "other", ("false", "menu", "true", "true", "true", "signin"), 1800000050, True)] * 3,
     ]
     assert bad == len(hostile)
     assert [tuple(r.controls.values()) for r in records] == [
-        tuple(controls), tuple(["none"] * 14), tuple(controls), tuple(["none"] * 14)]
+        tuple(controls), tuple(["none"] * 14), tuple(controls), tuple(["none"] * 14),
+        tuple(["none"] * 14), (*controls[:5], *["none"] * 9), (*controls[:13], "none")]
 
 
 def test_the_awaiting_line_comes_only_from_the_apps_own_line():
@@ -434,7 +444,9 @@ def test_a_missing_awaiting_line_says_why():
     # The App never wrote it: App lines in the window, no keyword line.
     assert _why("\n".join([other, _app_line(began - 20, "Web: page loaded", "bot.avibe.ios:Web")]), began) == (
         2, 0, 0, False, None)
-    # Written only after the cut (the second open had begun): the window missed it.
+    # Stamped only after the cut (the second open had begun): counted after it. The round does not
+    # record when the second open landed, so this may be the first open's line written late or one
+    # the second open wrote; the count alone does not say which.
     assert _why("\n".join([other, _app_line(began + 5, AWAITING_MESSAGE)]), began) == (1, 0, 1, False, None)
     # Written and matched before the cut.
     found = rounds.analyze_log("\n".join([other, _app_line(began - 5, AWAITING_MESSAGE)]), began)
@@ -456,6 +468,11 @@ def test_a_missing_awaiting_line_says_why():
     )
     # A matched line wins over a lookalike before it: no miss.
     assert _why("\n".join([drift, _app_line(began - 5, AWAITING_MESSAGE)]), began)[3] is False
+    # A line with no stamp (a continuation line), whatever it starts with, is counted nowhere: not
+    # as an App line, not as a keyword line before or after the cut.
+    for lead in (" ", "\t", "0", "1", "Runtime"):
+        unstamped = f"{lead}Runtime open: awaiting the user: {AWAITING_MESSAGE}"
+        assert _why("\n".join([other, unstamped]), began) == (1, 0, 0, False, None), repr(lead)
     # The counts are clamped.
     many = "\n".join(_app_line(began - 30, "Runtime open: step") for _ in range(1200))
     assert _why(many, began)[:3] == (1200, 999, 0)
@@ -708,7 +725,7 @@ def test_the_rounds_step_records_what_the_report_reads(tmp_path):
     _executable(bin_dir / "xcrun", "exit 0\n")
     # A stub test run: round 1/0 lands on sign-in and its second open, back by Cancel, on the
     # workbench; 1/3 prints steps with a poisoned value (the line does not count); 1/8 lands on
-    # sign-in with no way back; 2/0 prints another round's line; 2/3 lands on the workbench; 2/8
+    # sign-in with no way back and read only part of its controls in time; 2/0 prints another round's line; 2/3 lands on the workbench; 2/8
     # prints a poisoned control (the line does not count); 3/0 fails at sign-in (no line), the
     # second failure in a row, so 3/3 never runs. Each echoes a credential-like line that must never
     # reach a record.
@@ -721,7 +738,7 @@ echo "Type 'owner@example.com' into TextField"
 case "$TEST_RUNNER_ROUND_INDEX $TEST_RUNNER_ROUND_TAP_DELAY" in
   "1 0") echo "2026-12-05 08:00:00.000 [rounds] round=1 tap_delay=0 first=signin second=workbench fresh=true row_online_after=0 cancel_found=true back_via=cancel back_at_list=true row_found=true row_tapped=true second_class=workbench second_from=$(date +%s) $REACH";;
   "1 3") echo "[rounds] round=1 tap_delay=3 first=signin second=other fresh=true row_online_after=2 cancel_found=false back_via=menu back_at_list=true row_found=true row_tapped=false second_class=owner@example.com second_from=$(date +%s) $REACH";;
-  "1 8") echo "[rounds] round=1 tap_delay=8 first=signin second=other fresh=true row_online_after=11 cancel_found=false back_via=none back_at_list=false row_found=false row_tapped=false second_class=none second_from=$(date +%s) $REACH";;
+  "1 8") echo "[rounds] round=1 tap_delay=8 first=signin second=other fresh=true row_online_after=11 cancel_found=false back_via=none back_at_list=false row_found=false row_tapped=false second_class=none second_from=$(date +%s) ${REACH/app_list=false web_login=true/app_list=none web_login=none}";;
   "2 0") echo "[rounds] round=9 tap_delay=0 first=workbench second=none fresh=true row_online_after=0";;
   "2 3") echo "[rounds] round=2 tap_delay=3 first=workbench second=none fresh=true row_online_after=0";;
   "2 8") echo "[rounds] round=2 tap_delay=8 first=signin second=other fresh=true row_online_after=0 cancel_found=false back_via=none back_at_list=false row_found=false row_tapped=false second_class=none second_from=$(date +%s) ${REACH/web_login=true/web_login=owner@example.com}";;
@@ -750,7 +767,7 @@ esac
     assert [r.row_online_after for r in records] == ["0", "none", "11", "none", "0", "none", "none"]
     reached = tuple(value.split("=", 1)[1] for value in reach.split())
     assert [tuple(r.controls.values()) for r in records] == [
-        reached, tuple(["none"] * 14), reached, *[tuple(["none"] * 14)] * 4]
+        reached, tuple(["none"] * 14), (*reached[:12], "none", "none"), *[tuple(["none"] * 14)] * 4]
     assert [(r.seq, r.k, r.tap_delay, r.landed, r.second, " ".join(r.steps.values()), r.fresh, r.stage, r.ok)
             for r in records] == [
         (1, 1, "0", "signin", "workbench", "true cancel true true true workbench", "true", "none", True),
@@ -785,6 +802,9 @@ def test_the_round_test_prints_the_line_the_step_reads():
     assert len(reach) == 1
     assert re.findall(r"(\w+)=\\\(", reach[0]) == list(rounds.CONTROLS)
     assert re.fullmatch(r"(\w+=\\\(\w+\) ?)+", reach[0]), reach[0]
+    # They are read in that same order (a read cut short leaves `none` only at the end), each once.
+    holes = re.findall(r"\\\((\w+)\)", reach[0])
+    assert re.findall(r"^\s+\(\\\.(\w+), \{", test, re.M) == holes
     assert re.findall(r"^\s+case (\w+)$", test, re.M) == ["workbench", "signin", "other"]
     # The printed step values the test spells itself (the ways back, the sign-in screen class as
     # the line spells it); the other classes are the gate's own printed values.
@@ -801,7 +821,7 @@ def test_the_round_test_prints_the_line_the_step_reads():
             "( cancel_found=(true|false) back_via=(cancel|menu|none) back_at_list=(true|false) row_found=(true|false) "
             "row_tapped=(true|false) second_class=(workbench|signin|instance-list|consent|error|unknown|none) "
             "second_from=([0-9]{9,11}) "
-            + " ".join(f"{name}=([0-9]{{1,2}})" if name in rounds.COUNTS else f"{name}=(true|false)"
+            + " ".join(f"{name}=([0-9]{{1,2}}|none)" if name in rounds.COUNTS else f"{name}=(true|false|none)"
                        for name in rounds.CONTROLS)
             + ")?$'") in run
     assert 'controls="${BASH_REMATCH[*]:13:14}"' in run
