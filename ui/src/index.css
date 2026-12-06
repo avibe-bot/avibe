@@ -1546,6 +1546,13 @@ pre,
   font-size: 12px;
   line-height: 1.5;
 }
+/* Where the Markdown follows a size the reader chose — the chat bubble's 内容字号 (ui/design:
+   settings/text-size/default) — the fenced block follows it too. Inline code has always been
+   relative (0.88em below); a block pinned at 12px was the one piece of a message that stayed put
+   while the rest of it grew, which reads as a bug rather than a decision. 0.86em is today's 12px at
+   the default 14px message, so nothing moves until the reader moves it. Scoped to the inherit-size
+   surfaces, so every other Markdown render keeps its 12px. */
+.vr-markdown--inherit-size pre code { font-size: 0.86em; }
 .vr-markdown pre.is-wrapped code {
   white-space: inherit;
   overflow-wrap: inherit;
