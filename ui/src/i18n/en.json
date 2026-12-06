@@ -7118,6 +7118,10 @@
     "requests": {
       "title": "Pending requests",
       "subtitle": "Agents are waiting for your approval.",
+      "expand_one": "Expand {{count}} pending request",
+      "expand_other": "Expand {{count}} pending requests",
+      "collapse_one": "Collapse {{count}} pending request",
+      "collapse_other": "Collapse {{count}} pending requests",
       "reviewTitle": "Review request",
       "review": "Review",
       "reviewInBrowser": "Review in browser",
