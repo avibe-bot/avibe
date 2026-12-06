@@ -320,7 +320,7 @@ def verify_backstop_terminal_job(
     """Return the unique completed/success master-full-backstop job bound to run/attempt/SHA.
 
     Rejects missing or duplicate terminal jobs, skipped shells, and fails closed
-    on explicit run/attempt/SHA mismatches.
+    when ``run_id``, ``run_attempt``, or ``head_sha`` is missing or mismatched.
     """
     terminal = [job for job in jobs if job.get("name") == TERMINAL_JOB]
     if len(terminal) != 1:
@@ -329,27 +329,27 @@ def verify_backstop_terminal_job(
     if job.get("status") != "completed" or job.get("conclusion") != "success":
         return None
     job_run_id = job.get("run_id")
-    if job_run_id is not None and (isinstance(job_run_id, bool) or job_run_id != run_id):
+    if type(job_run_id) is not int or job_run_id != run_id:
         raise ReleaseBackstopError(
             f"job identity mismatch on {TERMINAL_JOB!r}: run_id={job_run_id!r} != {run_id}"
         )
     job_attempt = job.get("run_attempt")
-    if run_attempt >= 1 and job_attempt is not None and (isinstance(job_attempt, bool) or job_attempt != run_attempt):
+    if type(job_attempt) is not int or job_attempt != run_attempt:
         raise ReleaseBackstopError(
             f"job identity mismatch on {TERMINAL_JOB!r}: run_attempt={job_attempt!r} != {run_attempt}"
         )
     job_sha = job.get("head_sha")
-    if job_sha is not None and (not isinstance(job_sha, str) or job_sha.lower() != source_sha):
+    if not isinstance(job_sha, str) or job_sha.lower() != source_sha:
         raise ReleaseBackstopError(
             f"job identity mismatch on {TERMINAL_JOB!r}: head_sha={job_sha!r} != {source_sha}"
         )
     return job
 
 
-def _jobs(api: GitHubApi, run_id: int, run_attempt: int = 0) -> list[dict[str, Any]]:
-    if run_attempt >= 1:
-        return _paged(api, f"actions/runs/{run_id}/attempts/{run_attempt}/jobs", query={})
-    return _paged(api, f"actions/runs/{run_id}/jobs", query={})
+def _jobs(api: GitHubApi, run_id: int, run_attempt: int = 1) -> list[dict[str, Any]]:
+    if type(run_attempt) is not int or run_attempt < 1:
+        raise ReleaseBackstopError(f"invalid run_attempt={run_attempt!r} for run {run_id}")
+    return _paged(api, f"actions/runs/{run_id}/attempts/{run_attempt}/jobs", query={})
 
 
 def _backstop(api: GitHubApi, source_sha: str) -> tuple[BackstopProof | None, str, int | None, list[dict[str, Any]]]:
@@ -370,8 +370,10 @@ def _backstop(api: GitHubApi, source_sha: str) -> tuple[BackstopProof | None, st
             state = ("pending", run_id)
         elif run.get("conclusion") == "success":
             attempt = run.get("run_attempt")
-            if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 1:
-                attempt = 0  # No exact-attempt UI reuse; gate policy is unchanged.
+            if type(attempt) is not int or attempt < 1:
+                raise ReleaseBackstopError(
+                    f"full master backstop run {run_id} has invalid run_attempt={attempt!r}"
+                )
             run_jobs = _jobs(api, run_id, attempt)
             if verify_backstop_terminal_job(
                 run_jobs, run_id=run_id, run_attempt=attempt, source_sha=source_sha,

@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 from typing import Any
@@ -33,39 +34,184 @@ WORKFLOW_SHA = "e" * 40
 RC_TSV_TEXT = (ROOT / "ios/ci/rc-candidate-set.tsv").read_text(encoding="utf-8")
 RC_COUNT, RC_DIGEST = ios_proof.compute_rc_set_digest(RC_TSV_TEXT)
 
+_GHA_TOKEN_RE = re.compile(
+    r"""\s*(?:
+        (?P<OP>&&|\|\||==|!=)
+      | (?P<PUNCT>[(),])
+      | (?P<STR>'(?:''|[^'])*')
+      | (?P<IDENT>[A-Za-z_][A-Za-z0-9_.-]*)
+    )""",
+    re.VERBOSE,
+)
+
 
 def _load_lint() -> dict[str, Any]:
     return yaml.safe_load(LINT_WORKFLOW.read_text(encoding="utf-8"))
 
 
-def _eval_lint_concurrency_group(ctx: dict[str, Any]) -> str:
-    """Evaluate lint.yml's exact concurrency.group semantics against an event context."""
-    workflow = _load_lint()
-    group_expr = workflow["concurrency"]["group"]
-    assert "inputs.rc_candidate_sha != ''" in group_expr
-    assert f"github.actor_id == '{TRUSTED_ID}'" in group_expr
-    assert f"github.actor == '{TRUSTED_LOGIN}'" in group_expr
-    assert f"github.triggering_actor == '{TRUSTED_LOGIN}'" in group_expr
-    assert "format('{0}-rc-candidate-{1}', github.workflow, github.sha)" in group_expr
-    assert "format('{0}-rc-candidate-reject-{1}', github.workflow, github.run_id)" in group_expr
+def _gha_truthy(value: Any) -> bool:
+    if value is None or value is False or value == "" or value == 0:
+        return False
+    return True
 
-    event = ctx["event_name"]
-    rc_input = ctx.get("rc_candidate_sha", "")
-    if event == "workflow_dispatch" and rc_input != "":
-        trusted_match = (
-            ctx.get("repository") == rc.CANONICAL_REPOSITORY
-            and ctx.get("ref") == rc.MASTER_REF
-            and str(ctx.get("actor_id", "")) == str(TRUSTED_ID)
-            and ctx.get("actor") == TRUSTED_LOGIN
-            and ctx.get("triggering_actor") == TRUSTED_LOGIN
-            and rc_input.lower() == ctx.get("sha", "").lower()
-        )
-        if trusted_match:
-            return f"lint-rc-candidate-{ctx['sha']}"
-        return f"lint-rc-candidate-reject-{ctx['run_id']}"
-    norm_event = "push" if event == "workflow_dispatch" else event
-    scope_id = ctx.get("pr_number") or ctx["ref"]
-    return f"lint-{norm_event}-{scope_id}"
+
+def _gha_equal(left: Any, right: Any) -> bool:
+    if isinstance(left, str) and isinstance(right, str):
+        return left.lower() == right.lower()
+    return left == right
+
+
+def _gha_lookup(context: dict[str, Any], dotted_path: str) -> Any:
+    current: Any = context
+    for part in dotted_path.split("."):
+        if isinstance(current, dict) and part in current:
+            current = current[part]
+        else:
+            return ""
+    return "" if current is None else current
+
+
+class _GhaExprParser:
+    """Minimal recursive-descent parser/evaluator for GitHub Actions `${{ ... }}` expressions."""
+
+    def __init__(self, tokens: list[tuple[str, str]], context: dict[str, Any]) -> None:
+        self.tokens = tokens
+        self.context = context
+        self.pos = 0
+
+    def _peek(self) -> tuple[str, str] | None:
+        return self.tokens[self.pos] if self.pos < len(self.tokens) else None
+
+    def _take(self, expected_kind: str | None = None, expected_val: str | None = None) -> tuple[str, str]:
+        tok = self._peek()
+        if tok is None:
+            raise AssertionError("Unexpected end of GitHub Actions expression")
+        if expected_kind is not None and tok[0] != expected_kind:
+            raise AssertionError(f"Expected {expected_kind}, got {tok!r}")
+        if expected_val is not None and tok[1] != expected_val:
+            raise AssertionError(f"Expected {expected_val!r}, got {tok!r}")
+        self.pos += 1
+        return tok
+
+    def parse(self) -> Any:
+        val = self._parse_or()
+        if self._peek() is not None:
+            raise AssertionError(f"Unconsumed token in GitHub Actions expression: {self._peek()!r}")
+        return val
+
+    def _parse_or(self) -> Any:
+        val = self._parse_and()
+        while self._peek() == ("OP", "||"):
+            self._take("OP", "||")
+            rhs = self._parse_and()
+            val = val if _gha_truthy(val) else rhs
+        return val
+
+    def _parse_and(self) -> Any:
+        val = self._parse_eq()
+        while self._peek() == ("OP", "&&"):
+            self._take("OP", "&&")
+            rhs = self._parse_eq()
+            val = rhs if _gha_truthy(val) else val
+        return val
+
+    def _parse_eq(self) -> Any:
+        val = self._parse_primary()
+        while self._peek() in {("OP", "=="), ("OP", "!=")}:
+            _, op = self._take("OP")
+            rhs = self._parse_primary()
+            eq = _gha_equal(val, rhs)
+            val = eq if op == "==" else not eq
+        return val
+
+    def _parse_primary(self) -> Any:
+        tok = self._peek()
+        if tok is None:
+            raise AssertionError("Unexpected end of GitHub Actions expression")
+        kind, text = tok
+        if kind == "PUNCT" and text == "(":
+            self._take("PUNCT", "(")
+            inner = self._parse_or()
+            self._take("PUNCT", ")")
+            return inner
+        if kind == "STR":
+            self._take("STR")
+            return text[1:-1].replace("''", "'")
+        if kind == "IDENT":
+            self._take("IDENT")
+            if self._peek() == ("PUNCT", "("):
+                self._take("PUNCT", "(")
+                args: list[Any] = []
+                if self._peek() != ("PUNCT", ")"):
+                    args.append(self._parse_or())
+                    while self._peek() == ("PUNCT", ","):
+                        self._take("PUNCT", ",")
+                        args.append(self._parse_or())
+                self._take("PUNCT", ")")
+                if text == "format":
+                    fmt = str(args[0])
+                    return re.sub(r"\{(\d+)\}", lambda m: str(args[int(m.group(1)) + 1]), fmt)
+                raise AssertionError(f"Unsupported GitHub Actions function: {text!r}")
+            if text == "true":
+                return True
+            if text == "false":
+                return False
+            if text == "null":
+                return None
+            return _gha_lookup(self.context, text)
+        raise AssertionError(f"Unexpected token in GitHub Actions expression: {tok!r}")
+
+
+def _eval_gha_expr(template: str, context: dict[str, Any]) -> Any:
+    stripped = template.strip()
+    assert stripped.startswith("${{") and stripped.endswith("}}"), f"Expected single expression: {template!r}"
+    expr = stripped[3:-2].strip()
+    tokens: list[tuple[str, str]] = []
+    idx = 0
+    while idx < len(expr):
+        if expr[idx].isspace():
+            idx += 1
+            continue
+        match = _GHA_TOKEN_RE.match(expr, idx)
+        assert match is not None, f"Could not tokenize GitHub Actions expression at {expr[idx:]!r}"
+        assert match.lastgroup is not None
+        tokens.append((match.lastgroup, match.group(match.lastgroup)))
+        idx = match.end()
+    return _GhaExprParser(tokens, context).parse()
+
+
+def _gha_context(
+    *,
+    event_name: str,
+    ref: str,
+    sha: str,
+    repository: str = rc.CANONICAL_REPOSITORY,
+    actor: str = TRUSTED_LOGIN,
+    actor_id: str | int = TRUSTED_ID,
+    triggering_actor: str = TRUSTED_LOGIN,
+    run_id: int = 1000,
+    rc_candidate_sha: str = "",
+    pr_number: int | None = None,
+    pr_title: str = "",
+) -> dict[str, Any]:
+    event_obj: dict[str, Any] = {}
+    if pr_number is not None:
+        event_obj["pull_request"] = {"number": pr_number, "title": pr_title}
+    return {
+        "github": {
+            "workflow": "lint",
+            "event_name": event_name,
+            "ref": ref,
+            "sha": sha,
+            "repository": repository,
+            "actor": actor,
+            "actor_id": str(actor_id),
+            "triggering_actor": triggering_actor,
+            "run_id": str(run_id),
+            "event": event_obj,
+        },
+        "inputs": {"rc_candidate_sha": rc_candidate_sha},
+    }
 
 
 def _run(
@@ -241,56 +387,81 @@ class FakeClock:
 # 1. Concurrency isolation, minimal permissions, and controller trust boundary
 # ---------------------------------------------------------------------------
 
-def test_lint_concurrency_isolates_trusted_rc_candidate_with_no_extra_write_permissions() -> None:
-    push_group = _eval_lint_concurrency_group({"event_name": "push", "ref": "refs/heads/master", "sha": SHA_A})
-    manual_plain = _eval_lint_concurrency_group({"event_name": "workflow_dispatch", "ref": "refs/heads/master", "sha": SHA_A})
-    pr_group = _eval_lint_concurrency_group({"event_name": "pull_request", "ref": "refs/pull/99/merge", "pr_number": 99, "sha": SHA_A})
-    mg_group = _eval_lint_concurrency_group({"event_name": "merge_group", "ref": "refs/heads/gh-readonly-queue/master/pr-99", "sha": SHA_A})
+def _assert_lint_concurrency_contract(group_expr: str, cancel_expr: str, run_name_expr: str) -> None:
+    push_ctx = _gha_context(event_name="push", ref="refs/heads/master", sha=SHA_A)
+    manual_plain_ctx = _gha_context(event_name="workflow_dispatch", ref="refs/heads/master", sha=SHA_A)
+    pr_ctx = _gha_context(
+        event_name="pull_request", ref="refs/pull/99/merge", sha=SHA_A, pr_number=99, pr_title="fix(ci): sample PR",
+    )
+    mg_ctx = _gha_context(event_name="merge_group", ref="refs/heads/gh-readonly-queue/master/pr-99", sha=SHA_A)
+    cand_a1_ctx = _gha_context(
+        event_name="workflow_dispatch", ref=rc.MASTER_REF, sha=SHA_A, rc_candidate_sha=SHA_A, run_id=1001,
+    )
+    cand_a2_ctx = _gha_context(
+        event_name="workflow_dispatch", ref=rc.MASTER_REF, sha=SHA_A, rc_candidate_sha=SHA_A, run_id=1002,
+    )
+    cand_b_ctx = _gha_context(
+        event_name="workflow_dispatch", ref=rc.MASTER_REF, sha=SHA_B, rc_candidate_sha=SHA_B, run_id=1003,
+    )
+    head_moved_ctx = _gha_context(
+        event_name="workflow_dispatch", ref=rc.MASTER_REF, sha=SHA_B, rc_candidate_sha=SHA_A, run_id=1004,
+    )
+    untrusted_ctx = _gha_context(
+        event_name="workflow_dispatch", ref=rc.MASTER_REF, sha=SHA_A, rc_candidate_sha=SHA_A,
+        actor="maxvint", actor_id=1715211, triggering_actor="maxvint", run_id=1005,
+    )
+    non_master_ctx = _gha_context(
+        event_name="workflow_dispatch", ref="refs/heads/feature", sha=SHA_A, rc_candidate_sha=SHA_A, run_id=1006,
+    )
+    fork_ctx = _gha_context(
+        event_name="workflow_dispatch", repository="someone/avibe", ref=rc.MASTER_REF,
+        sha=SHA_A, rc_candidate_sha=SHA_A, run_id=1007,
+    )
+
+    push_group = _eval_gha_expr(group_expr, push_ctx)
+    manual_plain = _eval_gha_expr(group_expr, manual_plain_ctx)
+    pr_group = _eval_gha_expr(group_expr, pr_ctx)
+    mg_group = _eval_gha_expr(group_expr, mg_ctx)
+    cand_a_1 = _eval_gha_expr(group_expr, cand_a1_ctx)
+    cand_a_2 = _eval_gha_expr(group_expr, cand_a2_ctx)
+    cand_b = _eval_gha_expr(group_expr, cand_b_ctx)
+    head_moved = _eval_gha_expr(group_expr, head_moved_ctx)
+    untrusted = _eval_gha_expr(group_expr, untrusted_ctx)
+    non_master = _eval_gha_expr(group_expr, non_master_ctx)
+    fork = _eval_gha_expr(group_expr, fork_ctx)
 
     assert push_group == "lint-push-refs/heads/master"
     assert manual_plain == "lint-push-refs/heads/master"
     assert pr_group == "lint-pull_request-99"
     assert mg_group == "lint-merge_group-refs/heads/gh-readonly-queue/master/pr-99"
-
-    cand_a_1 = _eval_lint_concurrency_group({
-        "event_name": "workflow_dispatch", "repository": rc.CANONICAL_REPOSITORY, "ref": rc.MASTER_REF,
-        "sha": SHA_A, "rc_candidate_sha": SHA_A, "actor": TRUSTED_LOGIN, "actor_id": TRUSTED_ID,
-        "triggering_actor": TRUSTED_LOGIN, "run_id": 1001,
-    })
-    cand_a_2 = _eval_lint_concurrency_group({
-        "event_name": "workflow_dispatch", "repository": rc.CANONICAL_REPOSITORY, "ref": rc.MASTER_REF,
-        "sha": SHA_A, "rc_candidate_sha": SHA_A, "actor": TRUSTED_LOGIN, "actor_id": TRUSTED_ID,
-        "triggering_actor": TRUSTED_LOGIN, "run_id": 1002,
-    })
-    cand_b = _eval_lint_concurrency_group({
-        "event_name": "workflow_dispatch", "repository": rc.CANONICAL_REPOSITORY, "ref": rc.MASTER_REF,
-        "sha": SHA_B, "rc_candidate_sha": SHA_B, "actor": TRUSTED_LOGIN, "actor_id": TRUSTED_ID,
-        "triggering_actor": TRUSTED_LOGIN, "run_id": 1003,
-    })
-    head_moved = _eval_lint_concurrency_group({
-        "event_name": "workflow_dispatch", "repository": rc.CANONICAL_REPOSITORY, "ref": rc.MASTER_REF,
-        "sha": SHA_B, "rc_candidate_sha": SHA_A, "actor": TRUSTED_LOGIN, "actor_id": TRUSTED_ID,
-        "triggering_actor": TRUSTED_LOGIN, "run_id": 1004,
-    })
-    untrusted = _eval_lint_concurrency_group({
-        "event_name": "workflow_dispatch", "repository": rc.CANONICAL_REPOSITORY, "ref": rc.MASTER_REF,
-        "sha": SHA_A, "rc_candidate_sha": SHA_A, "actor": "maxvint", "actor_id": 1715211,
-        "triggering_actor": "maxvint", "run_id": 1005,
-    })
-
-    # Same-SHA candidate dispatches share one independent per-SHA group; unrelated push never collides.
     assert cand_a_1 == cand_a_2 == f"lint-rc-candidate-{SHA_A}"
     assert cand_a_1 != push_group
     assert cand_b == f"lint-rc-candidate-{SHA_B}"
     assert cand_b != cand_a_1
-    # Rejected head-move or untrusted dispatches never collide with push OR valid candidate groups.
     assert head_moved == "lint-rc-candidate-reject-1004"
     assert untrusted == "lint-rc-candidate-reject-1005"
-    assert head_moved not in {push_group, cand_a_1, cand_b}
-    assert untrusted not in {push_group, cand_a_1, cand_b}
+    assert non_master == "lint-rc-candidate-reject-1006"
+    assert fork == "lint-rc-candidate-reject-1007"
+    assert {head_moved, untrusted, non_master, fork}.isdisjoint({push_group, cand_a_1, cand_b})
 
+    assert _eval_gha_expr(cancel_expr, pr_ctx) is True
+    for non_pr_ctx in (push_ctx, manual_plain_ctx, mg_ctx, cand_a1_ctx, head_moved_ctx):
+        assert _eval_gha_expr(cancel_expr, non_pr_ctx) is False
+
+    assert _eval_gha_expr(run_name_expr, cand_a1_ctx) == rc.expected_candidate_title(SHA_A)
+    assert _eval_gha_expr(run_name_expr, head_moved_ctx) == rc.expected_rejected_title(SHA_B)
+    assert _eval_gha_expr(run_name_expr, untrusted_ctx) == rc.expected_rejected_title(SHA_A)
+    assert _eval_gha_expr(run_name_expr, push_ctx) == f"lint push {SHA_A}"
+    assert _eval_gha_expr(run_name_expr, pr_ctx) == "fix(ci): sample PR"
+
+
+def test_lint_concurrency_isolates_trusted_rc_candidate_with_no_extra_write_permissions() -> None:
     workflow = _load_lint()
-    assert workflow["concurrency"]["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
+    _assert_lint_concurrency_contract(
+        workflow["concurrency"]["group"],
+        workflow["concurrency"]["cancel-in-progress"],
+        workflow["run-name"],
+    )
     assert workflow["permissions"] == {"contents": "read"}
     assert workflow["jobs"]["changes"]["permissions"] == {"contents": "read"}
     assert "dedup-cancel" not in workflow["jobs"]
@@ -299,6 +470,33 @@ def test_lint_concurrency_isolates_trusted_rc_candidate_with_no_extra_write_perm
         perms = job.get("permissions") or {}
         if isinstance(perms, dict):
             assert perms.get("contents") != "write", f"lint.yml/{job_name} must not acquire contents: write"
+
+
+def test_lint_concurrency_expression_catches_operator_and_grouping_mutations() -> None:
+    """Prove the expression test fails when only boolean operators or parentheses are mutated."""
+    workflow = _load_lint()
+    group_expr = workflow["concurrency"]["group"]
+    cancel_expr = workflow["concurrency"]["cancel-in-progress"]
+    run_name_expr = workflow["run-name"]
+
+    # Mutation 1: weaken `&&` to `||` on the actor_id guard (untrusted collaborator leaks into candidate group).
+    mutated_operator = group_expr.replace(
+        f"&& github.actor_id == '{TRUSTED_ID}'",
+        f"|| github.actor_id == '{TRUSTED_ID}'",
+        1,
+    )
+    assert mutated_operator != group_expr
+    with pytest.raises(AssertionError):
+        _assert_lint_concurrency_contract(mutated_operator, cancel_expr, run_name_expr)
+
+    # Mutation 2: break parentheses grouping around the candidate reject fallback.
+    mutated_grouping = group_expr.replace("(\n", "", 1).replace("\n      )", "", 1)
+    assert mutated_grouping != group_expr
+    with pytest.raises(AssertionError):
+        _assert_lint_concurrency_contract(mutated_grouping, cancel_expr, run_name_expr)
+
+    # Unmodified lint.yml expression passes cleanly.
+    _assert_lint_concurrency_contract(group_expr, cancel_expr, run_name_expr)
 
 
 def test_ci_scope_rejects_head_move_checkout_mismatch_and_untrusted_actor_before_heavy_jobs() -> None:
@@ -754,6 +952,26 @@ def test_both_consumers_accept_genuine_push_and_candidate_runs_with_full_ios_pro
         {"event": "workflow_dispatch", "sha": SHA_A, "display_title": rc.expected_candidate_title(SHA_A)},
         [_job("master-full-backstop", job_id=1, run_id=9999, run_attempt=1, head_sha=SHA_A)],
     ),
+    (
+        "missing-job-run-id",
+        {"event": "workflow_dispatch", "sha": SHA_A, "display_title": rc.expected_candidate_title(SHA_A)},
+        [{k: v for k, v in _job("master-full-backstop", job_id=1, run_id=1300, run_attempt=1, head_sha=SHA_A).items() if k != "run_id"}],
+    ),
+    (
+        "missing-job-run-attempt",
+        {"event": "workflow_dispatch", "sha": SHA_A, "display_title": rc.expected_candidate_title(SHA_A)},
+        [{k: v for k, v in _job("master-full-backstop", job_id=1, run_id=1300, run_attempt=1, head_sha=SHA_A).items() if k != "run_attempt"}],
+    ),
+    (
+        "missing-job-head-sha",
+        {"event": "workflow_dispatch", "sha": SHA_A, "display_title": rc.expected_candidate_title(SHA_A)},
+        [{k: v for k, v in _job("master-full-backstop", job_id=1, run_id=1300, run_attempt=1, head_sha=SHA_A).items() if k != "head_sha"}],
+    ),
+    (
+        "none-job-head-sha",
+        {"event": "workflow_dispatch", "sha": SHA_A, "display_title": rc.expected_candidate_title(SHA_A)},
+        [{**_job("master-full-backstop", job_id=1, run_id=1300, run_attempt=1, head_sha=SHA_A), "head_sha": None}],
+    ),
 ])
 def test_both_consumers_reject_wrong_identity_and_shell_runs(
     case: str, run_overrides: dict[str, Any], jobs_override: list[dict[str, Any]] | None,
@@ -767,6 +985,35 @@ def test_both_consumers_reject_wrong_identity_and_shell_runs(
         backstop.prove_backstop_sha(api, source_sha=SHA_A)
     with pytest.raises(tf_gate.TestFlightSourceError):
         tf_gate.prove_source(api, source_sha=SHA_A)
+
+
+def test_both_consumers_accept_real_github_job_payload_shape_without_requiring_absent_fields() -> None:
+    """Real GitHub Actions job objects include run_id/run_attempt/head_sha (never event/path)."""
+    real_shape_job = {
+        "id": 146024015106,
+        "run_id": 47628431808,
+        "run_attempt": 1,
+        "head_branch": "master",
+        "head_sha": SHA_A,
+        "name": "master-full-backstop",
+        "status": "completed",
+        "conclusion": "success",
+        "workflow_name": "lint",
+        "started_at": "2026-12-06T08:51:20Z",
+        "completed_at": "2026-12-06T08:51:40Z",
+        "steps": [],
+    }
+    run = _run(
+        47628431808, event="workflow_dispatch", sha=SHA_A, status="completed", conclusion="success",
+        attempt=1, display_title=rc.expected_candidate_title(SHA_A),
+    )
+    api = ConsumerApi(lint_runs=[run], lint_jobs={(47628431808, 1): [real_shape_job]})
+
+    rb = backstop.prove_backstop_sha(api, source_sha=SHA_A)
+    assert rb.run_id == 47628431808 and rb.run_attempt == 1 and rb.source_sha == SHA_A
+
+    tf = tf_gate.prove_source(api, source_sha=SHA_A)
+    assert tf.run_id == 47628431808 and tf.run_attempt == 1 and tf.source_sha == SHA_A
 
 
 def test_ci_scope_subprocess_rejects_head_move_with_zero_outputs_and_cli_writes_telemetry(
