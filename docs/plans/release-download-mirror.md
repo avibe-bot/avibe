@@ -151,20 +151,28 @@ reconciles each mirrored repository against its own root:
 
 1. List published releases through the GitHub API and tag commits through
    `git ls-remote`. Refuse to continue if GitHub reports no published releases.
-2. List the bucket and read the previous index.
-3. Upload each selected asset that is missing, has the wrong size, or is not
-   recorded with the same digest in the previous index, after verifying the
-   downloaded size and sha256 against GitHub's digest.
+2. Before writing anything for this repository, compare GitHub's SHA-256 for
+   each selected `(tag, asset name)` with the digest in the previous R2 index.
+   For an existing object not yet indexed (e.g. a stable waiting for desktop),
+   use the SHA-256 metadata the mirror wrote with the verified object. Never
+   replace an existing object to learn its digest. Missing or malformed release
+   digests, or existing objects with no trustworthy digest, fail closed.
+3. A mismatch emits `AssetDigestMismatch: <tag>/<name> <mirrored hex> <GitHub hex>`
+   and leaves this root untouched, including its index and aliases. The lead
+   investigates; the hourly job never heals a changed URL. Upload missing assets
+   only after verifying downloaded size and SHA-256. New names may be attached
+   later; release body edits still update the index's notification policy.
 4. For Avibe, copy each `latest/` installer whose recorded sha256 differs
    from its source inside the bucket, after the source is verified or
    uploaded.
-5. Write the index if its bytes changed, then delete `<root>releases/` objects
+5. Before removing the last record of an asset, preserve its digest in
+   `<root>index/retired-asset-digests.json`. Recreating a release with the same
+   tag and name still has to match, even if a run pruned its old object in
+   between. The record is mirror-owned, not a client release listing.
+6. Write the index if its bytes changed, then delete `<root>releases/` objects
    that left the selection and `latest/` installers the latest release no
    longer ships. Objects appear before the index names them and disappear only
    after it stops naming them.
-6. If GitHub's digest for an indexed asset changed, re-upload it and fail the
-   run: published bytes changed, and edge caches may hold the old copy until
-   that URL is purged.
 
 Roots are disjoint, so a repository that fails does not stop the others; the
 run fails after all of them were tried.

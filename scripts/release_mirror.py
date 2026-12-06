@@ -54,6 +54,9 @@ PINNED_BY_MANIFEST = {
 FULL_RELEASES_ONLY = frozenset({"tmux/tmux-builds"})
 RELEASE_PREFIX = "releases/"
 INDEX_KEY = "index/releases.json"
+# Digests (not payloads or listings) survive removal from the public index so
+# deleting a release for one hourly run cannot reset its same-name protection.
+RETIRED_KEY = "index/retired-asset-digests.json"
 # The signed Model Hub engine channel index shares the bucket. Its one writer is
 # scripts/model_hub_engine_channel.py; a copy made here, or a deletion, could
 # replace a newer signed index or drop a withdrawal, so this job never touches it.
@@ -91,6 +94,10 @@ class MirrorError(RuntimeError):
     """Raised when the mirror cannot be proven to match GitHub."""
 
 
+class AssetIntegrityError(MirrorError):
+    """An immutable asset failed verification; the message is safe to log verbatim."""
+
+
 def release_prefix(repository: str) -> str:
     return f"{REPOSITORIES[repository]}{RELEASE_PREFIX}"
 
@@ -126,13 +133,15 @@ class Release:
 
 @dataclass(frozen=True)
 class Plan:
+    # Candidates only: an existing unindexed object still needs its R2 metadata checked.
     uploads: tuple[tuple[str, Asset], ...]
     # ``(latest key, source key, asset)``, copied in the bucket after uploads.
     aliases: tuple[tuple[str, str, Asset], ...]
     deletions: tuple[str, ...]
-    # Keys whose published bytes changed upstream. Edge caches may still hold
-    # the old copy for up to a year, so these fail the run after repair.
+    # Integrity errors in the read-only plan. None of the plan may be applied if nonempty.
     changed: tuple[str, ...]
+    # Last observations to save before pruning. None means read object metadata.
+    retire: Mapping[str, str | None]
     index: bytes
 
 
@@ -302,18 +311,21 @@ def render_index(repository: str, releases: Sequence[Release]) -> bytes:
     return (json.dumps(document, separators=(",", ":")) + "\n").encode()
 
 
-def _indexed_digests(repository: str, index: bytes | None) -> dict[str, str]:
+def _indexed_digests(repository: str, index: bytes | None) -> dict[str, str | None]:
     if index is None:
         return {}
     try:
         document = json.loads(index)
         return {
-            f"{release_prefix(repository)}{release['tag']}/{asset['name']}": asset["sha256"]
+            f"{release_prefix(repository)}{release['tag']}/{asset['name']}": asset.get("sha256")
             for release in document["releases"]
             for asset in release["assets"]
         }
     except (ValueError, KeyError, TypeError) as exc:
-        # The index is this job's derived state; re-verify every object instead.
+        if repository not in PINNED_BY_MANIFEST:
+            raise MirrorError("unreadable release digest index") from exc
+        # Historical manifest pins may lose discovery, but their objects are never
+        # deleted. A selected object absent from the index must pass its R2 HEAD.
         print(f"warning: ignoring unreadable mirror index: {exc}", file=sys.stderr)
         return {}
 
@@ -352,12 +364,22 @@ def with_earlier_pins(repository: str, releases: Sequence[Release], index: bytes
     return sorted([*releases, *earlier], key=lambda release: (release.published_at, release.tag), reverse=True)
 
 
+def pin_error(key: str, prior: object, published: str) -> str | None:
+    label = "/".join(key.rsplit("/", 2)[-2:])
+    if not isinstance(prior, str) or not _SHA256_RE.fullmatch(prior):
+        return f"MissingOrInvalidMirrorDigest: {label}"
+    if prior != published:
+        return f"AssetDigestMismatch: {label} {prior} {published}"
+    return None
+
+
 def plan(
     repository: str,
     releases: Sequence[Release],
     objects: Mapping[str, int],
     previous_index: bytes | None,
     latest: Mapping[str, str | None] | None = None,
+    retired: Mapping[str, str] | None = None,
 ) -> Plan:
     """Compare the selected releases with the repository's ``releases/`` objects.
 
@@ -369,23 +391,30 @@ def plan(
         raise MirrorError(f"GitHub returned no published releases for {repository}; refusing to reconcile")
     prefix = release_prefix(repository)
     indexed = _indexed_digests(repository, previous_index)
-    uploads, changed, expected = [], [], set()
+    retired = retired or {}
+    uploads, changed = [], []
+    expected: dict[str, str] = {}
     for release in releases:
         for asset in release.assets:
             key = release.key(asset)
-            expected.add(key)
-            prior = indexed.get(key)
-            if prior is not None and prior != asset.sha256:
-                changed.append(key)
-                uploads.append((key, asset))
-            elif prior is None or objects.get(key) != asset.size:
-                # Only an object this job verified and indexed is trusted.
+            if key in expected:
+                if expected[key] != asset.sha256:
+                    raise MirrorError(f"conflicting published assets: {release.tag}/{asset.name}")
+                continue
+            expected[key] = asset.sha256
+            if key in retired and (error := pin_error(key, retired[key], asset.sha256)):
+                changed.append(error)
+            elif key in indexed and (error := pin_error(key, indexed[key], asset.sha256)):
+                changed.append(error)
+            elif key not in indexed or objects.get(key) != asset.size:
                 uploads.append((key, asset))
     deletions = (
         []
         if repository in PINNED_BY_MANIFEST
         else sorted(key for key in objects if key.startswith(prefix) and key not in expected)
     )
+    # Alias keys are mutable, so only the versioned deletions belong here.
+    retiring = ((indexed.keys() - expected.keys()) | set(deletions)) - retired.keys()
     aliases = []
     if repository == LATEST_REPOSITORY:
         current = latest or {}
@@ -401,6 +430,7 @@ def plan(
         aliases=tuple(aliases),
         deletions=tuple(deletions),
         changed=tuple(changed),
+        retire={name: indexed.get(name) for name in retiring},
         index=render_index(repository, releases),
     )
 
@@ -506,6 +536,18 @@ class Bucket:
         self._s3api("delete-object", "--key", self._writable(key))
 
 
+def read_retired(bucket: Bucket, key: str) -> dict[str, str]:
+    try:
+        retired = json.loads(bucket.read(key))
+    except ValueError as exc:
+        raise MirrorError("invalid retired asset digests") from exc
+    if not isinstance(retired, dict) or not all(
+        isinstance(v, str) and _SHA256_RE.fullmatch(v) for v in retired.values()
+    ):
+        raise MirrorError("invalid retired asset digests")
+    return retired
+
+
 def reconcile(repository: str, bucket: Bucket, *, keep_prereleases: int, dry_run: bool) -> int:
     payload = github_releases(repository)
     if repository in PINNED_BY_MANIFEST:
@@ -521,17 +563,41 @@ def reconcile(repository: str, bucket: Bucket, *, keep_prereleases: int, dry_run
         if repository == LATEST_REPOSITORY
         else None
     )
-    result = plan(repository, releases, objects, previous_index, latest)
-    size = sum(asset.size for _, asset in result.uploads)
+    history_key = f"{REPOSITORIES[repository]}{RETIRED_KEY}"
+    retired = read_retired(bucket, history_key) if history_key in objects else {}
+    result = plan(repository, releases, objects, previous_index, latest, retired)
+    if result.changed:
+        raise AssetIntegrityError("\n".join(result.changed))
+
+    # Preflight the whole root before ANY download, write, alias, index or prune.
+    # The active index attests indexed objects; a gated stable or interrupted
+    # run may have only the sha256 metadata written alongside the verified bytes.
+    uploads = []
+    for name, asset in result.uploads:
+        if name not in objects:
+            uploads.append((name, asset))
+            continue
+        if error := pin_error(name, bucket.sha256(name), asset.sha256):
+            raise AssetIntegrityError(error)
+        if objects[name] != asset.size:
+            raise MirrorError(f"MirroredSizeMismatch: {name}")
+
+    for name, prior in result.retire.items():
+        digest = bucket.sha256(name) if prior is None else prior
+        if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
+            raise MirrorError(f"MissingOrInvalidMirrorDigest: {name}")
+        retired[name] = digest
+
+    size = sum(asset.size for _, asset in uploads)
     print(
         f"{repository}: {len(releases)} releases mirrored; "
-        f"{len(result.uploads)} uploads ({size / 1e9:.2f} GB), {len(result.aliases)} latest copies, "
+        f"{len(uploads)} uploads ({size / 1e9:.2f} GB), {len(result.aliases)} latest copies, "
         f"{len(result.deletions)} deletions, index {'unchanged' if result.index == previous_index else 'changed'}"
     )
-    for changed in result.changed:
-        print(f"error: published bytes changed upstream: {changed}", file=sys.stderr)
     if dry_run:
-        for upload, _ in result.uploads:
+        if result.retire:
+            print(f"would write {history_key}")
+        for upload, _ in uploads:
             print(f"would upload {upload}")
         for alias, source, _ in result.aliases:
             print(f"would copy {source} to {alias}")
@@ -540,7 +606,7 @@ def reconcile(repository: str, bucket: Bucket, *, keep_prereleases: int, dry_run
     else:
         with tempfile.TemporaryDirectory(prefix="avibe-release-mirror-") as temporary:
             path = Path(temporary) / "asset"
-            for upload, asset in result.uploads:
+            for upload, asset in uploads:
                 download(asset, path)
                 bucket.put(
                     upload, path, content_type=asset.content_type,
@@ -554,6 +620,13 @@ def reconcile(repository: str, bucket: Bucket, *, keep_prereleases: int, dry_run
                     content_disposition=f'attachment; filename="{asset.name}"', sha256=asset.sha256,
                 )
                 print(f"copied {source} to {alias}")
+            if result.retire:
+                history = json.dumps(retired, separators=(",", ":"), sort_keys=True).encode()
+                path.write_bytes(history)
+                bucket.put(
+                    history_key, path, content_type="application/json", cache_control=MUTABLE_CACHE_CONTROL,
+                    sha256=hashlib.sha256(history).hexdigest(),
+                )
             if result.index != previous_index:
                 path.write_bytes(result.index)
                 bucket.put(
@@ -565,9 +638,6 @@ def reconcile(repository: str, bucket: Bucket, *, keep_prereleases: int, dry_run
         for deletion in result.deletions:
             bucket.delete(deletion)
             print(f"deleted {deletion}")
-    if result.changed:
-        print("error: purge the changed URLs from the dl.avibe.bot cache", file=sys.stderr)
-        return 1
     return 0
 
 
@@ -589,6 +659,9 @@ def main(argv: list[str] | None = None) -> int:
         try:
             keep_prereleases = 0 if repository in FULL_RELEASES_ONLY else arguments.keep_prereleases
             status |= reconcile(repository, bucket, keep_prereleases=keep_prereleases, dry_run=arguments.dry_run)
+        except AssetIntegrityError as exc:
+            print(exc, file=sys.stderr)
+            status = 1
         except MirrorError as exc:
             print(f"error: {repository}: {exc}", file=sys.stderr)
             status = 1
