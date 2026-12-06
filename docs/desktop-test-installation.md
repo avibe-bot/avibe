@@ -84,7 +84,7 @@ DMG is **public for 3 days**: anyone signed in to GitHub who can read this
 public repository can download it. Expiry does not revoke downloaded copies.
 A branch that must not be seen before it ships does not use this path.
 
-1. Push `acceptance/<topic>` from `maxvint` or `rkrkrkk`, based on master with
+1. Push `acceptance/<topic>` from `maxvint`, `rkrkrkk` or `cyhhao`, based on master with
    the acceptance workflows. In Actions, run `desktop-self-contained-package`
    **on that branch**, with version `X.Y.Z-acceptance.N` and warm-up off. This
    produces an unsigned TAR, not an installer. Request signing on issue #4853
