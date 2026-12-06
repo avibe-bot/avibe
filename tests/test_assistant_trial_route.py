@@ -63,5 +63,24 @@ def test_unbound_setup_trial_stream_requires_csrf_then_runs_one_prompt(tmp_path,
     result = done["result"]
     assert done["type"] == "done" and result["trial_id"] and result["sign_in"] == "usable"
     assert result["reply"] == "Trial reply" and "command" not in result
+    # Pin the literal URL and payload the Settings page uses, not the router's BASE.
+    # Only the controller acknowledgement is simulated; the HTTP write and read are real.
+    from vibe import internal_client
+
+    applied = []
+
+    async def reconcile(keys):
+        applied.extend(keys)
+        return {"status_code": 200, "body": {"ok": True, "backends": keys, "states": {keys[0]: "restarted"}}}
+
+    monkeypatch.setattr(internal_client, "reconcile_agent_backends", reconcile)
+    collection = "/api/settings/assistants"
+    saved = client.post(collection, headers=csrf_headers(client), json={
+        "name": "Trial assistant", "command": payload["command"], "trial_id": result["trial_id"],
+    })
+    assert saved.status_code == 200, saved.text
+    assistant = saved.get_json()["assistant"]
+    assert assistant["name"] == "Trial assistant" and applied == [assistant["id"]]
+    assert client.get(collection).get_json()["assistants"] == [assistant]
     sessions = json.loads(state.read_text())["sessions"]
     assert len(sessions) == 1 and next(iter(sessions.values()))["history"] == [{"prompt": "say:Trial reply", "reply": "Trial reply"}]

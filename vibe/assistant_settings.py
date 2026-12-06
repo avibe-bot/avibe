@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import os
 import secrets
 import shlex
 import threading
 import time
 from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 from modules.agents.acp.trial import TrialResult
@@ -52,7 +54,7 @@ class VerifiedTrial:
     actor: tuple[str | None, ...]
     argv: tuple[str, ...]
     can_resume: bool
-    offers_models: bool
+    models_json: str
     expires: float
 
 
@@ -63,17 +65,34 @@ class TrialReceipts:
         self._rows: OrderedDict[str, VerifiedTrial] = OrderedDict()
         self._lock = threading.Lock()
 
-    def issue(self, actor: tuple[str | None, ...], argv: tuple[str, ...], result: TrialResult) -> str | None:
-        if not result.can_converse or result.can_resume is None or result.offers_models is None:
+    def issue(self, actor: tuple[str | None, ...], argv: tuple[str, ...], result: TrialResult, menu: list[dict]) -> str | None:
+        if not result.can_converse or result.can_resume is None or result.offers_models is not bool(menu):
+            return None
+        models_json = json.dumps(menu, separators=(",", ":"))
+        if len(models_json) > 65536 or len(menu) > 512:
             return None
         token = secrets.token_urlsafe(24)
         with self._lock:
-            self._rows[token] = VerifiedTrial(actor, argv, result.can_resume, result.offers_models, time.monotonic() + 900)
+            self._rows[token] = VerifiedTrial(actor, argv, result.can_resume, models_json, time.monotonic() + 900)
             if len(self._rows) > 128:
                 self._rows.popitem(last=False)
         return token
 
-    def verify(self, token: str, actor: tuple[str | None, ...], argv: tuple[str, ...]) -> VerifiedTrial | None:
+    @contextmanager
+    def claim(self, token: str, actor: tuple[str | None, ...], argv: tuple[str, ...]):
+        # Remove before yielding so two concurrent saves cannot pass the same trial.
         with self._lock:
             row = self._rows.get(token)
-            return row if row and row.expires > time.monotonic() and row.actor == actor and row.argv == argv else None
+            if row and row.expires > time.monotonic() and row.actor == actor and row.argv == argv:
+                self._rows.pop(token)
+            else:
+                row = None
+        try:
+            yield row
+        except ValueError as exc:
+            # Restore only a definite caller-side refusal after rollback. Never
+            # reissue authority after uncertain storage or runtime outcomes.
+            with self._lock:
+                if row and getattr(exc, "status", 500) < 500 and row.expires > time.monotonic() and len(self._rows) < 128:
+                    self._rows[token] = row
+            raise

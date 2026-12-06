@@ -616,7 +616,8 @@ def test_unpinned_session_dispatches_the_agent_the_default_degraded_to(monkeypat
         store.close()
 
 
-def test_personal_install_default_routing_never_degrades(monkeypatch, tmp_path) -> None:
+@pytest.mark.parametrize("agent_name", ["local-favourite", "assistant-0123456789abcdef"])
+def test_personal_install_default_routing_never_degrades(monkeypatch, tmp_path, agent_name) -> None:
     """A personal install resolves whatever default it was given, unchanged.
 
     No Agent on a personal install carries an ACL row, which is exactly the shape
@@ -632,8 +633,9 @@ def test_personal_install_default_routing_never_degrades(monkeypatch, tmp_path) 
     store = VibeAgentStore()
     try:
         builtin = store.ensure_builtin_default_agent(backend="codex")
-        chosen = store.create(name="local-favourite", backend="codex")
+        chosen = store.create(name=agent_name, backend="codex")
         store.set_default_agent_name(chosen.name)
+        assert store.get_default_agent(for_projection=True).id == chosen.id
         assert store.get_default_agent_name() == chosen.name
         assert builtin.name != chosen.name
 

@@ -307,7 +307,13 @@ def test_complete_registered_api_management_inventory():
     # + 8 native channel methods and 2 signed installation methods.
     # + 6 Owner-only Settings › Experimental › Voice hardware methods.
     # + 1 whole-device clear method (Editor; only an unusable device pool).
-    assert len(endpoints) == 423
+    # + 4 configured assistant settings operations; all require backend-settings write authority.
+    assert len(endpoints) == 427
+    for method in ("GET", "POST", "PATCH", "DELETE"):
+        collection = method in {"GET", "POST"}
+        route = "/api/settings/assistants" if collection else "/api/settings/assistants/{backend}"
+        assert (method, route) in endpoints
+        assert http_authorization_policy(method, route.replace("{backend}", "assistant-0123456789abcdef")).minimum_role == "member"
     assert ("POST", "/api/sessions/{session_id}/reset") in endpoints
     trial = ("POST", "/api/settings/assistants/trial")
     assert trial in endpoints
@@ -416,15 +422,20 @@ def test_complete_registered_api_management_inventory():
         "GET /api/sessions/example/messages/find": "viewer",
         "POST /api/sessions/example/reset": "editor",
     })
+    def concrete_path(raw):
+        if raw == "/api/settings/assistants/{backend}":
+            return raw.replace("{backend}", "assistant-0123456789abcdef")
+        return re.sub(r"\{[^}]+\}", "example", raw)
+
     actual_read_roles = {}
     owners = {
         (method, raw)
         for method, raw in endpoints
-        if http_authorization_policy(method, re.sub(r"\{[^}]+\}", "example", raw)).minimum_role == "owner"
+        if http_authorization_policy(method, concrete_path(raw)).minimum_role == "owner"
     }
     assert owners == _RETAINED_OWNER_ROUTES
     for method, raw in endpoints:
-        path = re.sub(r"\{[^}]+\}", "example", raw)
+        path = concrete_path(raw)
         minimum = http_authorization_policy(method, path).minimum_role
         if minimum in {"viewer", "editor"}:
             actual_read_roles[f"{method} {path}"] = minimum

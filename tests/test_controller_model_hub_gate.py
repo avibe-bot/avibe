@@ -138,7 +138,7 @@ def test_controller_builds_one_model_hub_aggregate_by_default_or_explicit_enable
     controller._loop = None
     controller._shutdown_requested = False
     controller.vibe_agent_store = SimpleNamespace(
-        get_default_agent=lambda: SimpleNamespace(
+        get_default_agent=lambda *, for_projection: SimpleNamespace(
             backend="codex",
             model="agent-model",
         )
@@ -255,6 +255,58 @@ def test_controller_builds_one_model_hub_aggregate_by_default_or_explicit_enable
     assert not hasattr(controller.config, "model_hub")
     codex.adopt_model_hub_catalog.assert_awaited_once_with()
     controller.backend_restart_coordinator.request_restart.assert_not_awaited()
+
+
+def test_hub_catalog_survives_disabled_and_deleted_configured_default(tmp_path, monkeypatch, request):
+    from core.handlers.model_hub import service as hub_service
+    from core.handlers.model_hub.events import BoundedEventLog
+    from core.services.agent_run_target import resolve_agent_run_target
+    from core.vibe_agents import AgentUnavailableError, VibeAgentStore, instance_owner_context
+    from modules.im import MessageContext
+    from storage import configured_assistants as registry
+    from tests.test_model_hub_api import FakeAdapter, MemoryStore
+
+    # Use the controller's real callbacks and the real Hub catalog builder. Only
+    # external engine, catalog storage and host discovery are test-owned.
+    adapter, catalog = FakeAdapter(), MemoryStore()
+    def build_service(**kwargs):
+        return hub_service.ModelHubService(store=catalog, events=BoundedEventLog(tmp_path / "events.json"),
+                                           models_dev_catalog=lambda: {}, **kwargs)
+
+    monkeypatch.setenv("VIBE_MODEL_HUB_ENABLED", "1")
+    monkeypatch.setattr("core.handlers.model_hub.create_default_service", build_service)
+    monkeypatch.setattr("vibe.model_hub_runtime.get_model_hub_engine_adapter", lambda: adapter)
+    monkeypatch.setattr("vibe.api.resolve_cli_paths", lambda *args, **kwargs: {})
+    monkeypatch.setattr("vibe.backend_model_catalog.set_remote_catalog_refresh_completed", lambda _: None)
+    monkeypatch.setattr("vibe.models_dev_catalog.set_models_dev_copy_arrived", lambda _: None)
+    ctl = Controller.__new__(Controller)
+    ctl.config = SimpleNamespace(language="en", claude=SimpleNamespace(enabled=True))
+    ctl.primary_platform = "slack"
+    ctl.platform_settings_managers = {"slack": SimpleNamespace(get_channel_routing=lambda _: None)}
+    store = ctl.vibe_agent_store = VibeAgentStore()
+    request.addfinalizer(store.close)
+    ctl.sqlite_engine = store.engine
+    store.ensure_default_agent(backend="claude")
+    ctl._init_model_hub()
+
+    def claude_catalog():
+        return [model["id"] for model in ctl.model_hub_service.get_agent_sources("claude")["catalog_models"]]
+
+    before = claude_catalog()
+    assert before
+    with store.engine.begin() as conn:
+        backend = registry.create(conn, name="Local", verified=registry.CheckedCommand("unused", False, []))
+    store.set_default_agent_name(backend, user_context=instance_owner_context())
+    with store.engine.begin() as conn:
+        registry.change(conn, backend, enabled=False)
+    assert claude_catalog() == before
+    with pytest.raises(AgentUnavailableError) as refused:
+        resolve_agent_run_target(MessageContext(user_id="U", channel_id="C", platform="slack"), controller=ctl)
+    assert refused.value.agent_name == backend and refused.value.reason == "disabled"
+    with store.engine.begin() as conn:
+        registry.remove(conn, backend)
+    assert store.get_default_agent_name() != backend
+    assert claude_catalog() == before
 
 
 @pytest.mark.anyio

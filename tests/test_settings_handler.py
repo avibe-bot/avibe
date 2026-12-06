@@ -608,6 +608,38 @@ def _make_routing_handler(current: str = "opencode") -> tuple[SettingsHandler, _
     return SettingsHandler(controller), server
 
 
+def test_configured_routing_menu_requires_both_enabled_agent_and_live_adapter() -> None:
+    key = "assistant-0123456789abcdef"
+    handler, _ = _make_routing_handler(current=key)
+    ctl = handler.controller
+    route = SimpleNamespace(id=key, name=key, backend=key, model=None, reasoning_effort=None, enabled=True)
+    ctl.vibe_agent_store.agents.append(route)
+    ctl.agent_service.agents[key] = object()
+    context = MessageContext(user_id="U1", channel_id="D0APS47LPU2", platform="slack")
+    with patch("vibe.api.agent_model_options", return_value={"models": [
+        {"value": "peer-model", "label": "Peer Model", "reasoning_efforts": ["low"]}
+    ]}) as catalog:
+        data = asyncio.run(handler._gather_routing_modal_data(context))
+        assert data.current_agent == key and [m.value for m in data.menus[key].models] == ["peer-model"]
+        assert [e.value for e in data.menus[key].efforts["peer-model"]] == ["low"]
+        catalog.assert_called_once_with(key)
+        route.enabled = False
+        from core.vibe_agents import AgentUnavailableError
+
+        # The channel still points at the disabled/deleted assistant. Its Turn
+        # resolver must refuse; opening the form is only a read to choose a replacement.
+        for reason in ("disabled", "missing"):
+            unavailable = AgentUnavailableError("unavailable", agent_name=key, reason=reason)
+            with patch.object(ctl, "resolve_vibe_agent_for_context", side_effect=unavailable):
+                choices = asyncio.run(handler._gather_routing_modal_data(context))
+            assert key not in {a.id for a in choices.agents} and choices.agents
+            assert ctl.current == key
+        ctl.current = "vibey"
+        route.enabled = True
+        del ctl.agent_service.agents[key]
+        assert key not in {a.id for a in asyncio.run(handler._gather_routing_modal_data(context)).agents}
+
+
 def test_gather_routing_modal_data_only_fetches_current_backend() -> None:
     handler, server = _make_routing_handler()
     context = MessageContext(user_id="U1", channel_id="D0APS47LPU2", platform="slack")
