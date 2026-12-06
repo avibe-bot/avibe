@@ -73,18 +73,18 @@ class CoverageUnknown(RuntimeError):
         self.blocker = blocker
 
 
-def _birth_exited(pid: int, start: str | None) -> bool | None:
-    """True only for an observed exit, zombie or replacement; denial is not exit."""
+def _birth_state(pid: int, start: str | None) -> Literal['gone', 'replaced', 'live'] | None:
+    """A replacement proves exit of the old birth, not absence of a new occupant."""
     try:
         proc = psutil.Process(pid)
         if proc.status() == psutil.STATUS_ZOMBIE:
-            return True
+            return 'gone'
         token = runtime.process_start_token(pid)
         if token is None:
-            return True if not proc.is_running() else None
-        return start is not None and token != start
+            return 'gone' if not proc.is_running() else None
+        return 'replaced' if start is not None and token != start else 'live'
     except psutil.NoSuchProcess:
-        return True
+        return 'gone'
     except (psutil.Error, OSError):
         return None
 
@@ -100,10 +100,10 @@ class Generation:
         return Blocker(self.pid, self.start if valid_birth(self.start) else None, self.label, reason)
 
     def exited(self) -> bool:
-        exited = _birth_exited(self.pid, self.start)
-        if exited is None:
+        state = _birth_state(self.pid, self.start)
+        if state is None:
             raise CoverageUnknown(self.blocker('identity_unverified'))
-        return exited
+        return state != 'live'
 
 
 _READ_ERRORS = (psutil.AccessDenied, OSError)
@@ -553,7 +553,7 @@ def _role(proc: psutil.Process, argv: list[str], tokens=None, *, image=None) -> 
     return 'unknown'
 
 
-def _observe(pid: int, recorded: set[int], home: os.stat_result, user: str, *, stop_witness=None, current_page=None) -> Generation | None:
+def _observe(pid: int, recorded: set[int], home: os.stat_result, user: str, *, retry: bool = True, stop_witness=None, current_page=None) -> Generation | None:
     label, start = 'process command unreadable', None
     def unknown(reason):
         return CoverageUnknown(Blocker(pid, start if valid_birth(start) else None, label, reason) if pid > 0 else None)
@@ -600,10 +600,7 @@ def _observe(pid: int, recorded: set[int], home: os.stat_result, user: str, *, s
                 and stop_witness(history_role, proc, start, argv)):
             role = history_role
         launch = role in ('service', 'ui') and matches and _interpreter_image(image)
-        exited = _birth_exited(pid, start)
-        if exited:
-            return None
-        if exited is None:
+        if runtime.process_start_token(pid) != start:
             raise unknown('identity_unverified')
         if role == 'different_script' or matches is False:
             if pid in recorded:
@@ -630,9 +627,13 @@ def _observe(pid: int, recorded: set[int], home: os.stat_result, user: str, *, s
         doubt = exc
     except (psutil.Error, OSError):
         doubt = unknown('identity_unverified')
-    # The failed read is not a blocker if the observed birth has since exited.
-    if _birth_exited(pid, start):
+    state = _birth_state(pid, start)
+    if state == 'gone':
         return None
+    if state == 'replaced' and retry:
+        # The old birth cannot block. Classify the new occupant independently;
+        # if it too changes or cannot be read, the census retains that doubt.
+        return _observe(pid, recorded, home, user, retry=False, stop_witness=stop_witness, current_page=current_page)
     raise doubt from None
 
 

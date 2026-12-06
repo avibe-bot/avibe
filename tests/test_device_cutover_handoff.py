@@ -128,7 +128,7 @@ def test_exit_between_status_and_birth_allows_same_start(monkeypatch, released_d
             runtime.release_service_instance_lock()
 
 
-@pytest.mark.parametrize('outcome', ['readable', 'zombie', 'reused', 'still-unreadable'])
+@pytest.mark.parametrize('outcome', ['readable', 'zombie', 'reused', 'reused-unreadable', 'still-unreadable'])
 def test_unreadable_command_at_start(monkeypatch, released_device_data, outcome):
     import main as service
 
@@ -145,7 +145,7 @@ def test_unreadable_command_at_start(monkeypatch, released_device_data, outcome)
 
     def command():
         reads.append(time.monotonic())
-        if outcome == 'readable' and len(reads) > 1:
+        if outcome in ('readable', 'reused') and len(reads) > 1:
             return ['python', '-m', 'vibe.log_sink']
         raise psutil.AccessDenied(pid)
 
@@ -157,7 +157,7 @@ def test_unreadable_command_at_start(monkeypatch, released_device_data, outcome)
         if p != pid:
             return token(p)
         births.append(None)
-        return '5678.0' if outcome == 'reused' and len(births) > 1 else '1234.5'
+        return '5678.0' if outcome.startswith('reused') and len(births) > 1 else '1234.5'
 
     proc = SimpleNamespace(cmdline=command, status=status, username=lambda: owner,
                            uids=lambda: SimpleNamespace(real=os.getuid(), effective=os.getuid()))
@@ -177,9 +177,9 @@ def test_unreadable_command_at_start(monkeypatch, released_device_data, outcome)
             with service._shipping_preparation() as prepare:
                 prepare(cfg)
         timing.assert_within_budget(context='cutover_handoff:inaccessible')
-        if outcome != 'still-unreadable':
+        if not outcome.endswith('unreadable'):
             assert prepare.device_storage.state == 'ready'
-            assert len(reads) == (2 if outcome == 'readable' else 1)
+            assert len(reads) == (1 if outcome == 'zombie' else 2)
             assert decisions == [(True, False)]
         else:
             assert len(reads) >= 2 and decisions == [(False, True)]
@@ -193,7 +193,7 @@ def test_unreadable_command_at_start(monkeypatch, released_device_data, outcome)
             runtime.release_service_instance_lock()
     with closing(sqlite3.connect(paths.get_sqlite_state_path().as_uri() + '?mode=ro', uri=True)) as db:
         assert db.execute('SELECT 1 FROM state_meta WHERE key=?', (UNUSABLE_KEY,)).fetchone() is None
-        if outcome == 'still-unreadable':
+        if outcome.endswith('unreadable'):
             assert cut._phase(db)['phase'] == 'uninspected'
             assert private.read_bytes() == before
             assert not list(private.parent.glob('baseline-*'))
