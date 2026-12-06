@@ -172,19 +172,19 @@ function BoardGuide({ address }: { address: string | null }) {
         {t('settings.experimental.voicebox.guide.summary')}
       </summary>
       <div className="mt-4 flex flex-col gap-4">
-        <div className={step}><span className={num}>1</span><span>{t('settings.experimental.voicebox.guide.step1')}</span></div>
+        <div className={step}><span className={num}>{1}</span><span>{t('settings.experimental.voicebox.guide.step1')}</span></div>
         <div className={step}>
-          <span className={num}>2</span>
+          <span className={num}>{2}</span>
           <span>
             {t('settings.experimental.voicebox.guide.step2')}
             <span className="mt-1 block text-[11px]">{t('settings.experimental.voicebox.guide.notTheCode')}</span>
           </span>
         </div>
         <div className="flex flex-col gap-2">
-          <div className={step}><span className={num}>3</span><span>{t('settings.experimental.voicebox.guide.step3')}</span></div>
+          <div className={step}><span className={num}>{3}</span><span>{t('settings.experimental.voicebox.guide.step3')}</span></div>
           <div className="ml-8"><OtaAddress address={address} /></div>
         </div>
-        <div className={step}><span className={num}>4</span><span>{t('settings.experimental.voicebox.guide.step4')}</span></div>
+        <div className={step}><span className={num}>{4}</span><span>{t('settings.experimental.voicebox.guide.step4')}</span></div>
       </div>
     </details>
   );
@@ -369,7 +369,7 @@ function InstallPanel({ reason, busy, onCheck }: { reason: 'missing' | 'outdated
         </Button>
         <p className="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-[11px] leading-relaxed text-muted">
           {t('settings.experimental.voicebox.install.diagnostic')}
-          <code className="rounded-sm bg-field px-1.5 py-0.5 font-mono text-[11px] text-foreground">vibe device voicebox status</code>
+          <code className="rounded-sm bg-field px-1.5 py-0.5 font-mono text-[11px] text-foreground">{t('settings.experimental.voicebox.install.diagnosticCommand')}</code>
         </p>
       </div>
     </SettingsPanel>
@@ -430,26 +430,25 @@ const VoiceboxOwnerPage: React.FC = () => {
   const [status, setStatus] = useState<VoiceboxStatus | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [actionError, setActionError] = useState<ErrorKey | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState(true);
   const live = useRef(true);
 
-  const load = useCallback(async () => {
+  // Every setState happens in the request's callbacks, never synchronously in the mount effect.
+  const apply = useCallback((request: Promise<VoiceboxStatus>) => request.then(
+    (next) => { if (live.current) { setStatus(next); setLoadFailed(false); } },
+    () => { if (live.current) setLoadFailed(true); },
+  ).finally(() => { if (live.current) setBusy(false); }), []);
+
+  const load = useCallback(() => {
     setBusy(true);
-    try {
-      const next = await voiceboxApi.get();
-      if (live.current) { setStatus(next); setLoadFailed(false); }
-    } catch {
-      if (live.current) setLoadFailed(true);
-    } finally {
-      if (live.current) setBusy(false);
-    }
-  }, []);
+    return apply(voiceboxApi.get());
+  }, [apply]);
 
   useEffect(() => {
     live.current = true;
-    void load();
+    void apply(voiceboxApi.get());  // busy starts true: the first load needs no synchronous update.
     return () => { live.current = false; };
-  }, [load]);
+  }, [apply]);
 
   // Every mutation is an explicit press; its answer is the new status. Code errors are rethrown
   // to the code box, which owns them; everything else lands in the page-level slot and a refresh.

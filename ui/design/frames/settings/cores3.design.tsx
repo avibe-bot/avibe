@@ -38,7 +38,7 @@ const fixtures = (status: Status, extra: Record<string, unknown> = {}) => settin
   ...extra,
 });
 
-const VoiceboxFrame = () => (
+const voiceboxFrame = () => (
   <Routes>
     <Route path="/settings" element={<SettingsLayout />}>
       <Route path={EXPERIMENTAL_PATH} element={<SettingsExperimentalPage />} />
@@ -57,7 +57,7 @@ const page = (name: string, title: string, status: Status, size: Size, more: Par
   status: 'shipped',
   route: VOICEBOX_PATH,
   fixtures: fixtures(status),
-  render: VoiceboxFrame,
+  render: voiceboxFrame,
   ...more,
 });
 

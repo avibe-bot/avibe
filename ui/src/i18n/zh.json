@@ -3620,7 +3620,8 @@
           "guide": "打开安装指南（英文）",
           "guideAria": "打开安装指南（英文，在新标签页打开）",
           "checkAgain": "装好了，重新检查",
-          "diagnostic": "检查不到的话，在那台电脑的终端跑："
+          "diagnostic": "检查不到的话，在那台电脑的终端跑：",
+          "diagnosticCommand": "vibe device voicebox status"
         },
         "reset": {
           "title": "配对记录需要重置",

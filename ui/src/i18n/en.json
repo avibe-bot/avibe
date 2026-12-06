@@ -3620,7 +3620,8 @@
           "guide": "Open install guide",
           "guideAria": "Open install guide (opens in a new tab)",
           "checkAgain": "Installed — check again",
-          "diagnostic": "If the check still finds nothing, run this in that computer’s terminal:"
+          "diagnostic": "If the check still finds nothing, run this in that computer’s terminal:",
+          "diagnosticCommand": "vibe device voicebox status"
         },
         "reset": {
           "title": "Pairing needs a reset",
