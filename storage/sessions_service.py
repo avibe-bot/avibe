@@ -17,7 +17,7 @@ from modules.agents.catalog import AGENT_BACKENDS, display_name_for_backend
 from config.v2_config import V2Config
 from config.v2_sessions import ActivePollInfo, SessionState
 from config.v2_settings import _split_scoped_key
-from storage import loop_writers
+from storage import assistant_history, loop_writers
 from storage import message_deliveries as delivery_store
 from storage.agent_session_rows import (
     SUPERSEDED_ANCHOR_INFIX,
@@ -269,6 +269,8 @@ def read_session_display_meta(
                     select(
                         agent_sessions.c.id,
                         agent_sessions.c.title,
+                        agent_sessions.c.agent_id,
+                        agent_sessions.c.metadata_json,
                         agent_sessions.c.agent_name,
                         agent_sessions.c.agent_backend,
                         agents.c.name.label("catalog_agent_name"),
@@ -296,14 +298,20 @@ def read_session_display_meta(
                 .mappings()
                 .all()
             )
+            names = assistant_history.binding_names(conn, rows)
     finally:
         engine.dispose()
     meta: dict[str, dict[str, str | None]] = {}
     for row in rows:
         title = str(row["title"] or "").strip() or None
         platform = str(row["platform"] or "").strip() or None
-        agent = session_agent_display_label(row)
-        meta[str(row["id"])] = {"title": title, "platform": platform, "agent": agent}
+        if assistant_history.assistant_route(row):
+            label = assistant_history.session_label(row, _json_loads(row["metadata_json"], {}), names)
+            meta[str(row["id"])] = {"title": title, "platform": platform, "agent": label["agent_display_name"]}
+            if "agent_display_state" in label:
+                meta[str(row["id"])]["agent_display_state"] = label["agent_display_state"]
+        else:
+            meta[str(row["id"])] = {"title": title, "platform": platform, "agent": session_agent_display_label(row)}
     return meta
 
 
@@ -1065,6 +1073,7 @@ class SQLiteSessionsService:
                     .values(**values, native_session_id=encoded_session_id)
                 )
                 if first_bind.rowcount:
+                    assistant_history.remember_binding(conn, row_id)
                     return row_id
                 # Return the winner immediately. Falling through to the UPDATE below
                 # would preserve the winner's native id and then overwrite everything
@@ -1099,7 +1108,10 @@ class SQLiteSessionsService:
                 .where(agent_sessions.c.status != "archived")
                 .values(**values)
             )
-            return row_id if result.rowcount else None
+            if result.rowcount:
+                assistant_history.remember_binding(conn, row_id)
+                return row_id
+            return None
 
     def materialize_agent_session_route(
         self,
@@ -1181,6 +1193,8 @@ class SQLiteSessionsService:
                         == str(expected_route.get(field) or "")
                     )
             result = conn.execute(statement)
+            if result.rowcount and (agent_id or agent_name):
+                assistant_history.remember_binding(conn, session_id)
             return bool(result.rowcount)
 
     def succeed_retired_session_route(
@@ -1388,6 +1402,7 @@ class SQLiteSessionsService:
                     .values(**adopt_values)
                 )
                 if adopted.rowcount:
+                    assistant_history.remember_binding(conn, session_id)
                     return str(session_id)
                 # LOST the race. Return the winner untouched -- its backend
                 # identity, native id, model / effort and marker all stand. Falling
@@ -1444,6 +1459,7 @@ class SQLiteSessionsService:
                     # The UPDATE holds the write lock, so this read-merge-write of
                     # the metadata is atomic with the bind.
                     settle_backend_handoff_on_bind(conn, str(session_id), encoded_session_id)
+                    assistant_history.remember_binding(conn, session_id)
                     return str(session_id)
                 # LOST the first bind. Return the winner immediately, exactly as the
                 # cross-backend branch above does -- the two lost-race paths now
@@ -1477,7 +1493,11 @@ class SQLiteSessionsService:
                 .where(agent_sessions.c.status != "archived")
                 .values(**values)
             )
-            return str(session_id) if result.rowcount else None
+            if result.rowcount:
+                if not (backend_changes and already_bound):
+                    assistant_history.remember_binding(conn, session_id)
+                return str(session_id)
+            return None
 
     def replace_agent_session_native(
         self,

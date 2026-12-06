@@ -26,7 +26,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
 
 from config import paths
-from storage import project_access_service
+from storage import assistant_history, project_access_service
 from vibe.authorization import (
     AuthorizationContext,
     require_instance_role,
@@ -131,12 +131,20 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _session_payloads(conn, rows, *, include_local_details):
+    names = assistant_history.binding_names(conn, rows)
+    return [_row_to_payload(row, names=names, include_local_details=include_local_details) for row in rows]
+
+
 def _row_to_payload(
-    row: dict[str, Any],
+    row: Mapping[str, Any],
     *,
+    names: Mapping[str, str],
     include_local_details: bool = True,
 ) -> dict[str, Any]:
     metadata = _load_metadata(row.get("metadata_json"))
+    display = assistant_history.session_label(row, metadata, names)
+    metadata.pop(assistant_history.SESSION_NAME, None)
     metadata.pop(SESSION_PROJECT_BASE_METADATA_KEY, None)
     speed = session_speed(metadata)
     if not include_local_details:
@@ -154,6 +162,7 @@ def _row_to_payload(
         "agent_name": row.get("agent_name"),
         "agent_backend": row.get("agent_backend"),
         "agent_variant": row.get("agent_variant"),
+        **display,
         "model": row.get("model"),
         "reasoning_effort": row.get("reasoning_effort"),
         # The Session's processing tier: "fast" or null (standard).
@@ -316,10 +325,7 @@ def list_sessions(
     )
     query = query.order_by(*order_columns).limit(effective_limit)
     rows = [dict(row) for row in conn.execute(query).mappings().all()]
-    sessions = [
-        _row_to_payload(row, include_local_details=_include_local_details(context))
-        for row in rows
-    ]
+    sessions = _session_payloads(conn, rows, include_local_details=_include_local_details(context))
     # Use the clamped page size for the cursor check — comparing against
     # the raw ``limit`` would emit ``next_before_id=null`` for callers who
     # requested > 200 and force them to stop paginating mid-history.
@@ -354,11 +360,7 @@ def list_project_sessions_for_cli(
             agent_sessions.c.id.desc(),
         ).limit(effective_limit)
     ).mappings().all()
-    include_local_details = _include_local_details(context)
-    return [
-        _row_to_payload(dict(row), include_local_details=include_local_details)
-        for row in rows
-    ]
+    return _session_payloads(conn, rows, include_local_details=_include_local_details(context))
 
 
 def get_session(
@@ -382,10 +384,7 @@ def get_session(
             conn, context, project_id
         ):
             raise LookupError(f"Session not found: {session_id}")
-    return _row_to_payload(
-        dict(row),
-        include_local_details=_include_local_details(context),
-    )
+    return _session_payloads(conn, [row], include_local_details=_include_local_details(context))[0]
 
 
 def get_active_session(
@@ -650,10 +649,7 @@ def list_sessions_page(
         .offset(request.offset)
     )
     rows = [dict(row) for row in conn.execute(query).mappings().all()]
-    payloads = [
-        _row_to_payload(row, include_local_details=_include_local_details(context))
-        for row in rows
-    ]
+    payloads = _session_payloads(conn, rows, include_local_details=_include_local_details(context))
     statuses = _session_statuses(conn, [str(row["id"]) for row in rows])
     for payload in payloads:
         status = statuses.get(str(payload["id"]))
@@ -1694,6 +1690,8 @@ def update_session(
             current_backend=current.agent_backend,
             requested_backend=agent_backend,
         )
+    if selector_changed or backend_changes:
+        assistant_history.remember_binding(conn, session_id)
     return get_session(conn, session_id, authorization_context=authorization)
 
 

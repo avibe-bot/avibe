@@ -46,7 +46,7 @@ from core.run_settlement import NON_COMPLETING_TURN_SETTLEMENTS
 from core.services import sessions as workbench_sessions_service
 from modules.im.base import MessageContext
 from core.tool_activity import SOURCE_KEY, linked_step
-from storage import agent_events_service, message_deliveries, messages_service, settings_service, tool_activity_service
+from storage import agent_events_service, assistant_history, message_deliveries, messages_service, settings_service, tool_activity_service
 from storage.db import get_cached_sqlite_engine, retry_sqlite_write
 from vibe.message_types import activity_role_for, spec_for
 
@@ -755,7 +755,8 @@ def _persist_agent_message_attempt(
                 # survives reload because it lives on the row, not in the delivery.
                 if citation_rows:
                     content = {**(content or {}), "citations": citation_rows}
-                metadata = {**_author_identity(context, session_row), **(metadata or {})}
+                identity = _author_identity(context, session_row)
+                metadata = {**identity, **(metadata or {})}
                 if existing_row_id:
                     appended_row = _write_committed_row(
                         conn,
@@ -772,6 +773,9 @@ def _persist_agent_message_attempt(
                         suppress_delivery=suppress_delivery,
                     )
                 else:
+                    author_id, author_name = assistant_history.mirror_author(
+                        conn, identity.get("author_agent_id"), agent_name, identity.get("author_backend")
+                    )
                     appended_row = _append_quietly(
                         conn,
                         scope_id=scope_id,
@@ -779,7 +783,8 @@ def _persist_agent_message_attempt(
                         platform=context.platform,
                         author="agent",
                         source="agent",
-                        author_name=agent_name,
+                        author_id=author_id,
+                        author_name=author_name,
                         message_type=message_type,
                         text=text,
                         metadata=metadata,
@@ -787,6 +792,8 @@ def _persist_agent_message_attempt(
                         parent_native_message_id=context.thread_id,
                         content=content,
                     )
+                    if appended_row is not None and author_id and author_name is None:
+                        appended_row["author_display_state"] = "removed"
                 if turn_reply is not None and appended_row is not None:
                     # This write is the reply's receipt: the Turn's record commits
                     # with it, or neither does (a failure here fails the receipt).
