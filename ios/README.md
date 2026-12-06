@@ -1714,36 +1714,34 @@ have Health not yet connected, and have a Main Bot with a working model.
 
 `.github/workflows/ios-first-open-rounds.yml` (same dispatch rules and
 environment; inputs `source_sha`, `instance_url`, `rounds` per arm 1–10, default
-8) measures where between a fresh password sign-in and the first open of the
-instance the account's store loses avibe.bot's cookies, and where a second open
-lands after it. Each round reinstalls the Debug App, resets the simulator
-keychain, signs in and opens the instance (`FirstOpenRoundUITests`), tapping the
-row as soon as it is seen online. The arm is a DEBUG-only cookie flush:
-`baseline` (no argument), `flush1` (`-AvibeCookieFlushBeforeSignedIn 1`: the
-store's cookies are written to disk, through WebKit's private
-`_flushCookiesToDiskWithCompletionHandler:`, before the sign-in is published)
-and `flush2` (`… 2`: also at the tap and before the first load); the arms rotate
-and every arm passes `-AvibeSessionProbe 1` (one read of `/api/mobile/session`
-from the store when an open reaches an authentication page). The App's
-DEBUG-only `Cookie probe:` lines say at the sign-in, the tap and before the
-first load whether the store held the `avibe_session` and Supabase auth cookies
-(names and domains only) and how many control-plane cookies it had; the rounds
-step samples the store's cookie file's modification time every 0.5 s. When the
-first open lands on avibe.bot's sign-in, the round does what a person does,
-once: Cancel on the banner (or Switch Instance), then the same row again, and
-records each step. Only `ios/scripts/first_open_rounds.py` prints about the
-rounds, in a closed alphabet: where each open landed and the second open's
-steps, the first load's path, the late-route and awaiting-the-user lines, the
-probes, the flush's milliseconds, the session probe's status, WebKit
-Networking's process ids (a restart) and three line counts, the cookie file's
-modification time at the list, the tap and the landing, new WebKit Networking
-crash reports with integer time offsets, and summaries per arm; nothing is
-uploaded. Read sign-in landings by arm: if the flush arms land on sign-in far
-less often, the loss goes through the store's disk copy; if not, read which
-probe point first lost the cookie and the Networking restarts. The job also
-builds the Release App unsigned and fails if it contains any DEBUG-only hook,
-the private selector or the experiment's log texts. Rounds take about 2–3.5
-minutes each, three per `rounds`, plus about 10–25 minutes of builds.
+8) is the proof of the one-store sign-in: after a fresh password sign-in, does
+the first open of the instance land on the instance or on avibe.bot's sign-in?
+Each round reinstalls the Debug App, resets the simulator keychain, signs in and
+opens the instance (`FirstOpenRoundUITests`), tapping the row as soon as it is
+seen online. The arms alternate: `probes_off` (no argument) and `probes_on`
+(the DEBUG-only `-AvibeCookieProbes 1`, off by default: the App's `Cookie
+probe:` lines say at the sign-in, the tap and before the first load whether the
+store held the `avibe_session` and Supabase auth cookies, by name and domain,
+and how many control-plane cookies it had). Every build writes the sign-in
+guard's line, `Sign-in guard: verified=<bool> repeated=<bool> ms=<n>`: before a
+sign-in is published, the account's current store must hold the session and the
+transport must be bound to that store (`MobileSessionCoordinator`). The rounds
+step samples how many `*.binarycookies` files the App's `Library` holds and the
+newest one's modification time every 0.5 s. When the first open lands on
+avibe.bot's sign-in, the round does what a person does, once: Cancel on the
+banner (or Switch Instance), then the same row again, and records each step.
+Only `ios/scripts/first_open_rounds.py` prints about the rounds, in a closed
+alphabet: where each open landed and the second open's steps, the first load's
+path, the late-route and awaiting-the-user lines, the guard's line, the probes,
+WebKit Networking's process ids (a restart) and three line counts, the cookie
+files' modification time and count at the list, the tap and the landing, new
+WebKit Networking crash reports with integer time offsets, and summaries per arm
+(the guard's median and worst milliseconds, its repeats, and `met`: at most one
+sign-in landing in eight rounds); nothing is uploaded. The job also builds the
+Release App unsigned and fails if it contains any DEBUG-only hook or the probes'
+log text, and if any tracked file still carries the retired cookie experiment.
+Rounds take about 2–3.5 minutes each, two per `rounds`, plus about 10–25 minutes
+of builds.
 
 Non-RC reviewed iOS methods remain accounted for in `ios/ci/reviewed-tests.tsv`,
 `ios/ci/rc-candidate-set.tsv`, and `ios/ci/test-owners.tsv` — they are not

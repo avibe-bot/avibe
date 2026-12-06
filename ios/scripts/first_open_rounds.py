@@ -2,18 +2,17 @@
 """Plan and report the rounds of ``ios-first-open-rounds.yml``, in a closed alphabet.
 
 The workflow measures where the first open of the instance lands after a fresh sign-in, the row
-tapped as soon as it is seen online, by arm (``ARMS``: ``baseline``, no flush argument; ``flush1``,
-the App's DEBUG-only ``-AvibeCookieFlushBeforeSignedIn 1``, the store's cookies written to disk
-before the sign-in is published; ``flush2``, the same also at the tap and before the first load;
-every arm with the DEBUG-only ``-AvibeSessionProbe 1``), where the store's avibe.bot cookies are
-on the way (the App's DEBUG-only cookie probes), what WebKit's Networking process and the store's
-cookie file did meanwhile, and, when the first open landed on avibe.bot's sign-in, where a second
-open lands after a person's Cancel and tap, step by step. This one script is everything that
-workflow prints about the rounds:
+tapped as soon as it is seen online (no delay), by arm (``ARMS``: ``probes_off``, no argument;
+``probes_on``, the App's DEBUG-only ``-AvibeCookieProbes 1``, which turns on its cookie probes),
+what the App's sign-in guard said (its ``Sign-in guard:`` line, Release builds included), where
+the store's avibe.bot cookies are on the way (the probes, ``probes_on`` only), what WebKit's
+Networking process and the App's cookie files did meanwhile, and, when the first open landed on
+avibe.bot's sign-in, where a second open lands after a person's Cancel and tap, step by step. This
+one script is everything that workflow prints about the rounds:
 
 * ``plan --rounds N`` writes the order of the rounds, one ``<k> <arm>`` line each: for k in
-  1..N, ``baseline`` then ``flush1`` then ``flush2``, so any drift over the job hits every arm
-  alike. N is the rounds per arm, 1..10.
+  1..N, ``probes_off`` then ``probes_on``, so any drift over the job hits both arms alike. N is the
+  rounds per arm, 1..10.
 * ``report --records FILE --names DIR`` reads the records the rounds step wrote (``<seq> <k>
   <arm> <landed> <second> <cancel_found> <back_via> <back_at_list> <row_found> <row_tapped>
   <second_class> <second_from> <controls...> <fresh> <row_online_after> <stage> <start> <end> <ok>`` per line
@@ -23,9 +22,10 @@ workflow prints about the rounds:
   other line is only counted), the lists of WebKit Networking crash report names the rounds step
   took before and after each round (``before-<seq>.txt``, ``after-<seq>.txt``; never printed), the
   round's marks (``marks-<seq>.txt``: ``<list_at> <tap_at> <landed_at>`` epoch seconds, from the
-  round test) and the samples of the store's cookie file (``cookie-<seq>.txt``: ``<epoch>
-  <mtime|none>`` every 0.5 s and one ``files <n>`` line), each line matched whole, and prints,
-  prefixed ``[rounds] ``:
+  round test) and the samples of the App's cookie files (``cookie-<seq>.txt``: ``<epoch>
+  <newest mtime|none> <count>`` every 0.5 s, over every ``*.binarycookies`` under the App's
+  ``Library``, and one ``files <n>`` line), each line matched whole, and prints, prefixed
+  ``[rounds] ``:
 
   - one line per round: its ``arm``, how many whole seconds the instance row was listed
     offline before it was first seen online (``row_online_after``), where
@@ -60,28 +60,27 @@ workflow prints about the rounds:
     a space as ``_``, only ``.:;()+-`` kept) so a drift of its shape shows without its text;
   - one ``cookies`` line per round: the first open's three ``Cookie probe:`` lines (``probe_signin``,
     ``probe_tap``, ``probe_first_load``, each ``<avibe_session 0|1>:<sb auth 0|1>:<control-plane
-    cookies 0..99>`` or ``none``), the sign-in flush's milliseconds (``flush_ms``) and the outcome of
-    the flush at each point (``flush_outcomes``: done, timeout, unavailable or none), the first
-    open's ``Session probe:`` status (``session_probe``), WebKit Networking's process ids in the
-    first open's part of the round (up to the second open's start, and for a sign-in landing up to
-    when the sign-in was first seen or the App's session probe started, whichever was first;
-    ``networking_pids``: distinct ids; ``networking_restart``: more than one id
-    after the instance row was seen online; counts of lines containing ``destroySession``,
-    ``didClose`` and ``Failed to get connection``; never their text), and the store's cookie file's
-    modification time at the three marks, the landing one no later than the session probe's start
-    (``cookie_file_mtime_offsets``: seconds after the round's
-    start, ``none`` while the file did not exist) with the number of cookie files at the round's
-    end (``cookie_files``);
+    cookies 0..99>`` or ``none``), the sign-in guard's line (``sign_in_guard=<verified>:<repeated>:<ms>``,
+    ``:`` because the final filter keeps no ``/``; ``none`` when absent), WebKit Networking's process
+    ids in the first open's part of the round (up to the second open's start, and for a sign-in
+    landing up to when the sign-in was first seen, whichever was first; ``networking_pids``:
+    distinct ids; ``networking_restart``: more than one id after the instance row was seen online;
+    counts of lines containing ``destroySession``, ``didClose`` and ``Failed to get connection``;
+    never their text), and the App's cookie files at the three marks: the newest modification time
+    (``cookie_file_mtime_offsets``: seconds after the round's start, ``none`` while there was no
+    file) and how many there were (``cookie_file_counts``), with the number at the round's end
+    (``cookie_files``);
   - one ``shape`` line per round: how many App log lines in the window contain the words ``first
     bind was confirmed`` and how many of them matched the template;
   - one ``shape job`` line with the same two counts over the whole job (``--last``), so a per-round
     window that missed its lines shows;
   - one summary line per ``arm`` (with the second opens and the awaiting lines -
     ``b_has_avibe_session`` false or true, or no line - counted over the rounds whose first open
-    landed on sign-in) and one ``cookies`` summary line per arm (the sign-in flush's median and
-    worst milliseconds, and over all its rounds how many probes at each point saw
-    ``avibe_session``, the session probe's answers, and the Networking restarts), the crash reports written in the job but in no round's window, and a
-    count of record lines that did not match.
+    landed on sign-in) and one ``cookies`` summary line per arm (its sign-in and workbench landings,
+    the sign-in guard's median and worst ``ms``, how many rounds it repeated, verified and failed,
+    how many probes at each point saw ``avibe_session``, the Networking restarts, and ``met``: at
+    most one sign-in landing in eight rounds), the crash reports written in the job but in no
+    round's window, and a count of record lines that did not match.
 
 Nothing else is printed: no log text, cookie, URL, host, address, path, token or crash report name
 (only modern-shaped names are even recognised, by ``host_evidence.CRASH_NAME``; other names are
@@ -110,12 +109,12 @@ import time
 from typing import Callable
 
 PREFIX = "[rounds] "
-# The arms, in plan order: no flush argument, `-AvibeCookieFlushBeforeSignedIn 1`, `... 2`.
-ARMS = ("baseline", "flush1", "flush2")
+# The arms, in plan order: no argument, `-AvibeCookieProbes 1`.
+ARMS = ("probes_off", "probes_on")
 # Rounds per arm.
 MAX_ROUNDS = 10
 MAX_RECORDS = len(ARMS) * MAX_ROUNDS
-# The App's cookie experiment points, in the order a first open passes them.
+# The App's cookie probe points, in the order a first open passes them.
 POINTS = ("signin", "tap", "before_first_load")
 # WebKit Networking lines counted by these words (never printed).
 NETWORKING_WORDS = (("destroy_session", "destroySession"), ("did_close", "didClose"),
@@ -146,7 +145,7 @@ STAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}")
 CRASH_GRACE_SECONDS = 15
 STAGES = ("none", "config", "sign-in", "open-instance", "other")
 RECORD = re.compile(
-    r"(?P<seq>[0-9]{1,2}) (?P<k>[0-9]{1,2}) (?P<arm>baseline|flush1|flush2) (?P<landed>workbench|signin|other|none) "
+    r"(?P<seq>[0-9]{1,2}) (?P<k>[0-9]{1,2}) (?P<arm>probes_off|probes_on) (?P<landed>workbench|signin|other|none) "
     r"(?P<second>workbench|signin|other|none) "
     r"(?P<cancel_found>true|false|none) (?P<back_via>cancel|menu|none) (?P<back_at_list>true|false|none) "
     r"(?P<row_found>true|false|none) (?P<row_tapped>true|false|none) "
@@ -277,64 +276,35 @@ class LogFindings:
                  awaiting: dict[str, str] | None = None, awaiting_log: AwaitingLog | None = None,
                  cookies: CookieFindings | None = None) -> None:
         self.late, self.ms = late, ms
-        self.cookies = cookies or CookieFindings({}, {}, None)
+        self.cookies = cookies or CookieFindings({})
         self.keyword_lines, self.template_matches = keyword_lines, template_matches
         self.path_first_load, self.mode_seen = path_first_load, mode_seen
         self.awaiting, self.awaiting_log = awaiting, awaiting_log
 
 
 class CookieFindings:
-    """The first open's cookie experiment lines: per point, the first probe (``<0|1>:<0|1>:<n>``) and
-    the first flush outcome (``done`` with its ms, ``timeout`` or ``unavailable``); the first session
-    probe's status, and when that probe started (epoch seconds, rounded down: its line's stamp less
-    its ms; the App makes the probe's hidden view then)."""
+    """The first open's probe lines, per point the first one (``<0|1>:<0|1>:<n>``), and the first
+    sign-in guard line, as ``(verified, repeated, ms)``."""
 
-    def __init__(self, probes: dict[str, str], flushes: dict[str, tuple[str, int | None]],
-                 session: str | None, session_started: int | None = None) -> None:
-        self.probes, self.flushes, self.session = probes, flushes, session
-        self.session_started = session_started
+    def __init__(self, probes: dict[str, str], guard: tuple[str, str, int] | None = None) -> None:
+        self.probes, self.guard = probes, guard
 
 
 PROBE = re.compile(r"cookie probe point=(?P<point>signin|tap|before_first_load) b_has_avibe_session=(?P<s>[01]) "
                    r"b_has_sb_auth=(?P<sb>[01]) cp_cookies=(?P<n>[0-9]{1,2})")
-FLUSH = re.compile(r"cookie flush_(?:done point=(?P<point>signin|tap|before_first_load) ms=(?P<ms>[0-9]{1,6})"
-                   r"|missed point=(?P<missed>signin|tap|before_first_load) outcome=(?P<outcome>timeout|unavailable))")
-SESSION_PROBE = re.compile(r"session probe status=(?P<status>200|401|other) ms=[0-9]{1,6}")
+GUARD = re.compile(r"sign_in guard verified=(?P<verified>true|false) repeated=(?P<repeated>true|false) "
+                   r"ms=(?P<ms>[0-9]{1,4})")
 
 
-STAMP_FRACTION = re.compile(r"(?P<stamp>[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2})(?P<fraction>\.[0-9]{1,9})?")
-
-
-def session_probe_start(text: str) -> int | None:
-    """When the first `Session probe:` App line's probe started: the line's local stamp (as `_local`
-    writes it) less its ms, as epoch seconds rounded down. `None` without such a line."""
-    for raw in text.splitlines():
-        line = host_evidence.LINE.match(raw)
-        if not line or line.group("subsystem") != host_evidence.APP_SUBSYSTEM:
-            continue
-        found = host_evidence.TEMPLATES["session probe"].fullmatch(line.group("message").rstrip())
-        stamp = STAMP_FRACTION.match(raw)
-        if found and stamp:
-            epoch = time.mktime(time.strptime(stamp["stamp"], "%Y-%m-%d %H:%M:%S")) + float(stamp["fraction"] or 0)
-            return int((epoch * 1000 - int(found["ms"])) // 1000)
-    return None
-
-
-def cookie_findings(templates: list[str], started: int | None = None) -> CookieFindings:
+def cookie_findings(templates: list[str]) -> CookieFindings:
     probes: dict[str, str] = {}
-    flushes: dict[str, tuple[str, int | None]] = {}
-    session = None
+    guard = None
     for line in templates:
         if found := PROBE.fullmatch(line):
             probes.setdefault(found["point"], f"{found['s']}:{found['sb']}:{found['n']}")
-        elif found := FLUSH.fullmatch(line):
-            if found["point"]:
-                flushes.setdefault(found["point"], ("done", int(found["ms"])))
-            else:
-                flushes.setdefault(found["missed"], (found["outcome"], None))
-        elif (found := SESSION_PROBE.fullmatch(line)) and session is None:
-            session = found["status"]
-    return CookieFindings(probes, flushes, session, started)
+        elif (found := GUARD.fullmatch(line)) and guard is None:
+            guard = (found["verified"], found["repeated"], int(found["ms"]))
+    return CookieFindings(probes, guard)
 
 
 DEBUG_OPEN = re.compile(r"direct debug_open route_before_first_load=([01]) webkit_mode=([01])")
@@ -353,8 +323,8 @@ def analyze_log(text: str, awaiting_before: int | None = None) -> LogFindings:
     ``webkit``) and the first open's awaiting_user line: the first one stamped before
     ``awaiting_before`` (epoch seconds, when the second open began), so a line only the second open
     wrote is not taken for the first's; the keyword and late-template counts; the counts that
-    say why an awaiting line is missing (``AwaitingLog``); and the first open's cookie experiment
-    lines, cut the same way (``CookieFindings``)."""
+    say why an awaiting line is missing (``AwaitingLog``); and the first open's probe and sign-in
+    guard lines, cut the same way (``CookieFindings``)."""
     keyword = [line for line in text.splitlines() if KEYWORD in line]
     templates = host_evidence.template_lines(text, limit=None)
     late = [line for line in templates if line.startswith("direct late_route")]
@@ -378,7 +348,7 @@ def analyze_log(text: str, awaiting_before: int | None = None) -> LogFindings:
     awaiting = [found.groupdict() for found in map(AWAITING.fullmatch, first_templates) if found]
     return LogFindings(bool(late), ms, min(len(keyword), 999), min(len(late), 999), path, mode,
                        awaiting[0] if awaiting else None, _awaiting_log(text, first_open, cut, bool(awaiting)),
-                       cookie_findings(first_templates, session_probe_start(first_open)))
+                       cookie_findings(first_templates))
 
 
 def _is_awaiting_template(line: str) -> bool:
@@ -550,7 +520,7 @@ def analyze_networking(text: str, after: int, until: int | None = None) -> Netwo
 
 
 MARKS = re.compile(r"(?P<list_at>[0-9]{9,11}) (?P<tap_at>[0-9]{9,11}) (?P<landed_at>[0-9]{9,11})")
-SAMPLE = re.compile(r"(?P<at>[0-9]{9,11}) (?P<mtime>[0-9]{9,11}|none)")
+SAMPLE = re.compile(r"(?P<at>[0-9]{9,11}) (?P<mtime>[0-9]{9,11}|none) (?P<count>[0-9]{1,4})")
 FILES = re.compile(r"files (?P<n>[0-9]{1,4})")
 
 
@@ -568,29 +538,32 @@ def round_marks(names_dir: Path, seq: int) -> tuple[int, int, int] | None:
     return (int(found["list_at"]), int(found["tap_at"]), int(found["landed_at"])) if found else None
 
 
-def cookie_file(names_dir: Path, seq: int, marks: tuple[int, int, int] | None, start: int) -> tuple[str, str]:
-    """(``cookie_file_mtime_offsets``, ``cookie_files``): at each mark, the first sample taken at or
-    after it (its mtime as seconds after `start`, ``none`` while there was no file, ``unknown`` when
-    no sample came after it); ``unknown`` throughout without marks or samples."""
-    samples: list[tuple[int, str]] = []
+def cookie_file(names_dir: Path, seq: int, marks: tuple[int, int, int] | None,
+                start: int) -> tuple[str, str, str]:
+    """(``cookie_file_mtime_offsets``, ``cookie_file_counts``, ``cookie_files``): at each mark, the
+    first sample taken at or after it (its newest mtime as seconds after `start`, ``none`` while
+    there was no file, and its file count; ``unknown`` when no sample came after it); ``unknown``
+    throughout without marks or samples."""
+    samples: list[tuple[int, str, int]] = []
     files = "unknown"
     for line in _lines(names_dir / f"cookie-{seq}.txt"):
         if found := SAMPLE.fullmatch(line):
-            samples.append((int(found["at"]), found["mtime"]))
+            samples.append((int(found["at"]), found["mtime"], min(int(found["count"]), 999)))
         elif found := FILES.fullmatch(line):
             files = str(min(int(found["n"]), 999))
     if marks is None or not samples:
-        return "unknown", files
-    offsets = []
+        return "unknown", "unknown", files
+    offsets, counts = [], []
     for mark in marks:
-        after = [mtime for at, mtime in samples if at >= mark]
+        after = [(mtime, count) for at, mtime, count in samples if at >= mark]
         if not after:
             offsets.append("unknown")
-        elif after[0] == "none":
-            offsets.append("none")
-        else:
-            offsets.append(str(min(max(int(after[0]) - start, -99999), 99999)))
-    return ";".join(offsets), files
+            counts.append("unknown")
+            continue
+        mtime, count = after[0]
+        offsets.append("none" if mtime == "none" else str(min(max(int(mtime) - start, -99999), 99999)))
+        counts.append(str(count))
+    return ";".join(offsets), ";".join(counts), files
 
 
 def _median(values: list[int]) -> str:
@@ -613,9 +586,9 @@ def report(records: list[Record], bad: int, simulator: str, crash_dir: Path, nam
                     "networking_crash": 0, "second_workbench": 0, "second_signin": 0, "second_other": 0,
                     "first_load_direct": 0, "first_load_webkit": 0, "awaiting_cookie_false": 0,
                     "awaiting_cookie_true": 0, "awaiting_absent": 0} for arm in ARMS}
-    cookie_totals = {arm: {"flush_ms": [], "flush_timeout": 0, "flush_unavailable": 0, "networking_restart": 0,
-                           **{f"probe_{point}_cookie_true": 0 for point in POINTS},
-                           **{f"session_probe_{status}": 0 for status in ("200", "401", "other", "none")}}
+    cookie_totals = {arm: {"guard_ms": [], "guard_verified": 0, "guard_failed": 0, "guard_repeated": 0,
+                           "guard_none": 0, "networking_restart": 0,
+                           **{f"probe_{point}_cookie_true": 0 for point in POINTS}}
                      for arm in ARMS}
     # One `log show` that times out means a wedged simulator: no further call is made, so the
     # report cannot run for (rounds + 1) x the per-call limit.
@@ -687,59 +660,47 @@ def report(records: list[Record], bad: int, simulator: str, crash_dir: Path, nam
             try:
                 after = marks[0] if marks else record.start
                 # The first open's part of the round: up to the second open's start, when there was one,
-                # and for a sign-in landing up to when the sign-in was first seen or, earlier, when the
-                # App's session probe (which makes a hidden view of its own) started.
+                # and for a sign-in landing up to when the sign-in was first seen.
                 until = record.second_from or record.end
                 cut = record.second_from
-                if record.landed == "signin":
-                    for bound in (marks[2] if marks else None, cookies.session_started if cookies else None):
-                        if bound is not None and bound < until:
-                            cut = until = bound
+                if record.landed == "signin" and marks and marks[2] < until:
+                    cut = until = marks[2]
                 networking = analyze_networking(networking_log(simulator, record.start, until, run), after, cut)
             except subprocess.TimeoutExpired:
                 log_wedged = True
             except Exception:  # noqa: BLE001 - never print an exception text
                 networking = None
         try:
-            landing_marks = marks
-            if marks and cookies and cookies.session_started is not None:
-                # The landing sample comes from before the session probe could write the jar.
-                landing_marks = (marks[0], marks[1], min(marks[2], cookies.session_started))
-            mtimes, files = cookie_file(names_dir, record.seq, landing_marks, record.start)
+            mtimes, counts, files = cookie_file(names_dir, record.seq, marks, record.start)
         except Exception:  # noqa: BLE001
-            mtimes, files = "unknown", "unknown"
+            mtimes, counts, files = "unknown", "unknown", "unknown"
         if cookies is None:
             probe_text = " ".join(f"probe_{name}=unknown" for name in ("signin", "tap", "first_load"))
-            flush_text = "flush_ms=unknown flush_outcomes=unknown"
-            session = "unknown"
+            guard_text = "unknown"
         else:
             probe_text = " ".join(f"probe_{name}={cookies.probes.get(point, 'none')}"
                                   for name, point in zip(("signin", "tap", "first_load"), POINTS))
-            signin_flush = cookies.flushes.get("signin")
-            flush_ms = str(signin_flush[1]) if signin_flush and signin_flush[1] is not None else "none"
-            outcomes = ";".join(cookies.flushes.get(point, ("none", None))[0] for point in POINTS)
-            flush_text = f"flush_ms={flush_ms} flush_outcomes={outcomes}"
-            session = cookies.session or "none"
+            guard_text = ":".join(map(str, cookies.guard)) if cookies.guard else "none"
         if networking is None:
             networking_text = ("networking_pids=unknown networking_restart=unknown "
                                + " ".join(f"{name}=unknown" for name, _ in NETWORKING_WORDS))
         else:
             networking_text = (f"networking_pids={networking.pids} networking_restart={_bool(networking.restart)} "
                                + " ".join(f"{name}={networking.counts[name]}" for name, _ in NETWORKING_WORDS))
-        out(f"cookies round={record.k} arm={record.arm} {probe_text} {flush_text} session_probe={session} "
-            f"{networking_text} cookie_file_mtime_offsets={mtimes} cookie_files={files}")
+        out(f"cookies round={record.k} arm={record.arm} {probe_text} sign_in_guard={guard_text} "
+            f"{networking_text} cookie_file_mtime_offsets={mtimes} cookie_file_counts={counts} cookie_files={files}")
         cookie_total = cookie_totals[record.arm]
         if cookies is not None:
             for point in POINTS:
                 if cookies.probes.get(point, "").startswith("1:"):
                     cookie_total[f"probe_{point}_cookie_true"] += 1
-            signin_flush = cookies.flushes.get("signin")
-            if signin_flush and signin_flush[0] == "done" and signin_flush[1] is not None:
-                cookie_total["flush_ms"].append(signin_flush[1])
-            for outcome, _ in cookies.flushes.values():
-                if outcome in ("timeout", "unavailable"):
-                    cookie_total[f"flush_{outcome}"] += 1
-            cookie_total[f"session_probe_{session}"] += 1
+            if cookies.guard is None:
+                cookie_total["guard_none"] += 1
+            else:
+                verified, repeated, guard_ms = cookies.guard
+                cookie_total["guard_ms"].append(guard_ms)
+                cookie_total["guard_verified" if verified == "true" else "guard_failed"] += 1
+                cookie_total["guard_repeated"] += 1 if repeated == "true" else 0
         if networking is not None and networking.restart:
             cookie_total["networking_restart"] += 1
         total = totals[record.arm]
@@ -774,14 +735,14 @@ def report(records: list[Record], bad: int, simulator: str, crash_dir: Path, nam
             f"first_load_webkit={t['first_load_webkit']} awaiting_cookie_false={t['awaiting_cookie_false']} "
             f"awaiting_cookie_true={t['awaiting_cookie_true']} awaiting_absent={t['awaiting_absent']}")
         c = cookie_totals[arm]
-        worst = str(max(c["flush_ms"])) if c["flush_ms"] else "none"
+        worst = str(max(c["guard_ms"])) if c["guard_ms"] else "none"
+        # The target: at most one sign-in landing in eight measured rounds.
+        met = t["n"] > 0 and t["signin"] * 8 <= t["n"]
         out(f"cookies arm={arm} n={t['n']} signin={t['signin']} workbench={t['workbench']} "
-            f"flush_ms_median={_median(c['flush_ms'])} flush_ms_worst={worst} flush_timeout={c['flush_timeout']} "
-            f"flush_unavailable={c['flush_unavailable']} "
+            f"guard_ms_median={_median(c['guard_ms'])} guard_ms_worst={worst} guard_verified={c['guard_verified']} "
+            f"guard_failed={c['guard_failed']} guard_repeated={c['guard_repeated']} guard_none={c['guard_none']} "
             + " ".join(f"probe_{point}_cookie_true={c[f'probe_{point}_cookie_true']}" for point in POINTS)
-            + " " + " ".join(f"session_probe_{status}={c[f'session_probe_{status}']}"
-                             for status in ("200", "401", "other", "none"))
-            + f" networking_restart={c['networking_restart']}")
+            + f" networking_restart={c['networking_restart']} met={str(met).lower()}")
     try:
         outside = [t for t in crash_reports(crash_dir, job_start, now)
                    if not any(lo <= t <= hi for lo, hi in windows)]

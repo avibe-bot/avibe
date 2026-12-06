@@ -5686,6 +5686,190 @@ final class MobileOnboardingTests: XCTestCase {
         XCTAssertEqual(try coordinator.selectInstance(id: instance.id), instance)
     }
 
+    /// One store by construction: an account page that appears while a signed-out store is being
+    /// prepared (the bootstrap's `401` waits for the old store's views before it rotates) gets no
+    /// transport on the store about to be retired. The transport is made on the new store once it
+    /// is current, and the sign-in that follows runs, and lands, there.
+    func testATransportAskedForWhileTheStoreRotatesIsMadeOnTheNewStore() async throws {
+        let defaults = makeDefaults()
+        let store = makeAccountStore(defaults: defaults)
+        let retiring = store.identifier
+        let signedOut = FakeMobileAuthTransport()
+        let signingIn = FakeMobileAuthTransport()
+        let fresh = snapshot(accountID: "account-1")
+        signingIn.signInWithPasswordHandler = { _, _ in
+            MobilePasswordSignInDiscovery(discovery: .signedIn(fresh), weakPasswordReasons: nil)
+        }
+        // A view of the old store still alive keeps the rotation in its release wait.
+        let held = WKWebView()
+        var holds = true
+        var coordinator: MobileSessionCoordinator?
+        var askedWhileRotating = false
+        signedOut.onInvalidate = {
+            Task { @MainActor in
+                askedWhileRotating = store.identifier == retiring
+                coordinator?.activateAccountSurface()
+            }
+        }
+        coordinator = makeCoordinator(
+            defaults: defaults,
+            websiteDataStore: store,
+            transports: [signedOut, signingIn],
+            onPrepareAccountTransition: {
+                defer { holds = false }
+                return holds ? [WebsiteDataStoreReleaseBarrier(webViews: [held])] : []
+            }
+        )
+        let account = try XCTUnwrap(coordinator)
+        account.activateAccountSurface()
+
+        let state = try await account.bootstrap()
+
+        XCTAssertEqual(state, .signedOut)
+        XCTAssertTrue(askedWhileRotating)
+        XCTAssertNotEqual(store.identifier, retiring)
+        XCTAssertEqual(signingIn.storeIdentifier, store.identifier)
+        let result = try await account.signInWithPassword(email: "alex@example.com", password: "correct-horse")
+        XCTAssertEqual(result.state, .signedIn(snapshot: fresh, selectedInstanceID: nil))
+        XCTAssertEqual(signingIn.passwordAttempts.count, 1)
+        withExtendedLifetime(held) {}
+    }
+
+    /// The sign-in guard, password: published only once the account's current store holds
+    /// avibe.bot's session. The password is still in the call, so the sign-in is made once more on
+    /// the same store; when that does not hold either, the attempt fails as an ordinary sign-in
+    /// failure (`network`), nothing is published, and the store is retired.
+    func testPasswordSignInIsPublishedOnlyWhenTheCurrentStoreHoldsTheSession() async throws {
+        let fresh = snapshot(accountID: "account-1")
+        for repeatHolds in [true, false] {
+            let defaults = makeDefaults()
+            let store = makeAccountStore(defaults: defaults)
+            let transport = FakeMobileAuthTransport()
+            transport.writesSessionCookies = false
+            transport.signInWithPasswordHandler = { [unowned transport] _, _ in
+                if transport.passwordAttempts.count == 2 {
+                    transport.writesSessionCookies = repeatHolds
+                }
+                return MobilePasswordSignInDiscovery(discovery: .signedIn(fresh), weakPasswordReasons: nil)
+            }
+            let coordinator = makeCoordinator(
+                defaults: defaults,
+                websiteDataStore: store,
+                transports: [transport, FakeMobileAuthTransport()]
+            )
+            coordinator.activateAccountSurface()
+            let signingStore = store.identifier
+
+            if repeatHolds {
+                let result = try await coordinator.signInWithPassword(email: "alex@example.com", password: "correct-horse")
+                XCTAssertEqual(result.state, .signedIn(snapshot: fresh, selectedInstanceID: nil))
+                XCTAssertEqual(store.identifier, signingStore)
+                XCTAssertFalse(transport.invalidated)
+            } else {
+                do {
+                    _ = try await coordinator.signInWithPassword(email: "alex@example.com", password: "correct-horse")
+                    XCTFail("Expected the sign-in to fail closed")
+                } catch let error as MobileAccountError {
+                    XCTAssertEqual(error, .network)
+                }
+                XCTAssertNil(coordinator.currentAccount)
+                XCTAssertNotEqual(store.identifier, signingStore)
+                XCTAssertTrue(transport.invalidated)
+            }
+            XCTAssertEqual(transport.passwordAttempts.count, 2, "repeat holds: \(repeatHolds)")
+        }
+    }
+
+    /// The sign-in guard where the sign-in's material is spent by the time the session is read (the
+    /// email code, a passkey, a provider): no repeat. When the current store does not hold the
+    /// session, or the transport is bound to a store that is no longer current, the attempt fails as
+    /// an ordinary sign-in failure (`network`), nothing is published, and the store is retired.
+    func testSignInsThatCannotRepeatFailClosedWhenTheStoreDoesNotHoldTheSession() async throws {
+        enum Path: CaseIterable {
+            case code, codeOnAnOldStore, passkey, provider
+        }
+        let fresh = snapshot(accountID: "account-1")
+        for path in Path.allCases {
+            let defaults = makeDefaults()
+            let store = makeAccountStore(defaults: defaults)
+            let transport = FakeMobileAuthTransport()
+            transport.writesSessionCookies = path == .codeOnAnOldStore
+            let authenticator = FakePasskeyAuthenticator()
+            let web = FakeWebAuthenticator()
+            var ranIn: UUID?
+            var sentState = ""
+            switch path {
+            case .code:
+                transport.verifyOTPHandler = { _, _ in
+                    ranIn = store.identifier
+                    return fresh
+                }
+            case .codeOnAnOldStore:
+                // The session lands, in a store that is not the account's current one.
+                transport.verifyOTPHandler = { [unowned transport] _, _ in
+                    ranIn = store.identifier
+                    transport.storeIdentifier = UUID()
+                    return fresh
+                }
+            case .passkey:
+                transport.primaryPasskeyStartHandler = {
+                    MobilePrimaryPasskeyStart(
+                        flow: "flow-1",
+                        request: MobilePasskeyRequest(challenge: Data([7]), allowedCredentialIDs: [])
+                    )
+                }
+                transport.primaryPasskeyVerifyHandler = { _, _ in ranIn = store.identifier }
+                transport.session = fresh
+                authenticator.result = .success(passkeyAssertion())
+            case .provider:
+                transport.providerStartHandler = { _, _, state in
+                    sentState = state
+                    return .browser(
+                        transactionID: "transaction-1",
+                        url: URL(string: "http://127.0.0.1:43127/api/mobile/auth/browser?launch=LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLA")!
+                    )
+                }
+                web.handler = { _, _, _ in
+                    URL(string: "https://127.0.0.1/mobile/auth/complete?code=one-time&state=\(sentState)")!
+                }
+                transport.providerExchangeHandler = { _, _, _ in
+                    ranIn = store.identifier
+                    return MobileProviderExchange(discovery: .signedIn(fresh), accountCreated: false)
+                }
+            }
+            // Passkey and provider sign-ins start from a fresh store: the first one is rotated away.
+            let startsFresh = path == .passkey || path == .provider
+            let coordinator = makeCoordinator(
+                defaults: defaults,
+                websiteDataStore: store,
+                transports: (startsFresh ? [FakeMobileAuthTransport()] : []) + [transport, FakeMobileAuthTransport()],
+                passkeyAuthenticator: authenticator,
+                webAuthenticator: web
+            )
+            coordinator.activateAccountSurface()
+
+            do {
+                switch path {
+                case .code, .codeOnAnOldStore:
+                    _ = try await coordinator.verifyOTP(email: "alex@example.com", code: "123456")
+                case .passkey:
+                    _ = try await coordinator.signInWithPasskey(presentationAnchor: UIWindow())
+                case .provider:
+                    _ = try await coordinator.signInWithProvider(.github, presentationAnchor: UIWindow())
+                }
+                XCTFail("Expected \(path) to fail closed")
+            } catch let error as MobileAccountError {
+                XCTAssertEqual(error, .network, "\(path)")
+            }
+            XCTAssertNil(coordinator.currentAccount, "\(path)")
+            XCTAssertNotNil(ranIn, "\(path)")
+            XCTAssertNotEqual(store.identifier, ranIn, "\(path)")
+            XCTAssertTrue(transport.invalidated, "\(path)")
+            XCTAssertLessThanOrEqual(transport.primaryPasskeyVerifications.count, 1)
+            XCTAssertLessThanOrEqual(transport.providerExchanges.count, 1)
+        }
+    }
+
     /// The stored session opens an instance first only while avibe.bot's
     /// last confirmation of it is within its lifetime (14 days): an instance
     /// address that left the account cannot be another account's sooner than
@@ -7132,6 +7316,7 @@ final class MobileOnboardingTests: XCTestCase {
         defaults: UserDefaults,
         websiteDataStore: AccountWebsiteDataStore? = nil,
         transports: [FakeMobileAuthTransport],
+        cookieJar: FakeSessionCookieJar? = nil,
         passkeyAuthenticator: MobilePasskeyAuthenticating? = nil,
         webAuthenticator: MobileWebAuthenticating? = nil,
         appleAuthorizer: MobileAppleAuthorizing? = nil,
@@ -7149,18 +7334,24 @@ final class MobileOnboardingTests: XCTestCase {
         now: @escaping () -> Date = Date.init
     ) -> MobileSessionCoordinator {
         var queue = transports
+        let accountStore = websiteDataStore ?? makeAccountStore(defaults: defaults)
+        let jar = cookieJar ?? FakeSessionCookieJar()
         return MobileSessionCoordinator(
             defaults: defaults,
             controlPlane: MobileControlPlaneConfiguration(
                 testBaseURL: URL(string: "http://127.0.0.1:43127")!
             ),
-            websiteDataStore: websiteDataStore
-                ?? makeAccountStore(defaults: defaults),
-            transportFactory: { _, _ in
+            websiteDataStore: accountStore,
+            transportFactory: { _, _, identifier in
                 precondition(!queue.isEmpty)
                 onCreateTransport()
-                return queue.removeFirst()
+                let transport = queue.removeFirst()
+                transport.storeIdentifier = identifier
+                transport.cookieJar = jar
+                return transport
             },
+            // The jar stands in for WebKit's cookie stores: what the current store holds.
+            readStoreCookies: { _ in jar.cookies[accountStore.identifier] ?? [] },
             passkeyAuthenticator: passkeyAuthenticator ?? FakePasskeyAuthenticator(),
             webAuthenticator: webAuthenticator ?? FakeWebAuthenticator(),
             appleAuthorizer: appleAuthorizer ?? FakeAppleAuthorizer(),
@@ -7617,8 +7808,27 @@ private final class HeldCall {
     }
 }
 
+/// WebKit's cookie stores, by store identifier, as far as the sign-in guard reads them.
+@MainActor
+private final class FakeSessionCookieJar {
+    var cookies: [UUID: [HTTPCookie]] = [:]
+
+    /// avibe.bot's session as the control plane's `Set-Cookie` leaves it (values are fixtures).
+    static let session: [HTTPCookie] = [
+        ("avibe_session", "fixture-session"), ("sb-fixture-auth-token", "fixture-supabase"),
+    ].compactMap { cookie in
+        HTTPCookie(properties: [.name: cookie.0, .value: cookie.1, .domain: "127.0.0.1", .path: "/"])
+    }
+}
+
 @MainActor
 private final class FakeMobileAuthTransport: MobileAuthTransporting {
+    /// Set by the coordinator's factory: the store this transport was made on.
+    var storeIdentifier = UUID()
+    var cookieJar: FakeSessionCookieJar?
+    /// Whether a sign-in this transport answers leaves avibe.bot's session in its own store, as the
+    /// control plane's `Set-Cookie` does.
+    var writesSessionCookies = true
     var session: MobileSessionSnapshot?
     /// When set, the session read answers `403 two_factor_required`.
     var secondFactor: MobileSecondFactorRequirement?
@@ -7698,7 +7908,22 @@ private final class FakeMobileAuthTransport: MobileAuthTransporting {
         try await requestOTPHandler(email)
     }
 
+    /// The session cookies an answered sign-in leaves in this transport's store.
+    private func signedIn<Answer>(_ answer: Answer) -> Answer {
+        if writesSessionCookies {
+            cookieJar?.cookies[storeIdentifier] = FakeSessionCookieJar.session
+        }
+        return answer
+    }
+
     func verifyOTP(
+        email: String,
+        code: String
+    ) async throws -> MobileOTPVerificationDiscovery {
+        signedIn(try await answerOTP(email: email, code: code))
+    }
+
+    private func answerOTP(
         email: String,
         code: String
     ) async throws -> MobileOTPVerificationDiscovery {
@@ -7725,7 +7950,7 @@ private final class FakeMobileAuthTransport: MobileAuthTransporting {
         password: String
     ) async throws -> MobilePasswordSignInDiscovery {
         passwordAttempts.append((email, password))
-        return try await signInWithPasswordHandler(email, password)
+        return signedIn(try await signInWithPasswordHandler(email, password))
     }
 
     func fetchSession() async throws -> MobileSessionDiscovery? {
@@ -7749,7 +7974,7 @@ private final class FakeMobileAuthTransport: MobileAuthTransporting {
         _ proof: MobileSecondFactorProof
     ) async throws -> MobileSessionDiscovery {
         proofs.append(proof)
-        return try await verifySecondFactorHandler(proof)
+        return signedIn(try await verifySecondFactorHandler(proof))
     }
 
     var advertised: [MobileSignInProvider]? = []
@@ -7778,7 +8003,7 @@ private final class FakeMobileAuthTransport: MobileAuthTransporting {
         verifier: String
     ) async throws -> MobileProviderExchange {
         providerExchanges.append((transactionID, code, verifier))
-        return try await providerExchangeHandler(transactionID, code, verifier)
+        return signedIn(try await providerExchangeHandler(transactionID, code, verifier))
     }
 
     func appleExchange(
@@ -7788,7 +8013,7 @@ private final class FakeMobileAuthTransport: MobileAuthTransporting {
         verifier: String
     ) async throws -> MobileProviderExchange {
         appleExchanges.append((transactionID, identityToken, authorizationCode, verifier))
-        return try await appleExchangeHandler(transactionID, identityToken, authorizationCode, verifier)
+        return signedIn(try await appleExchangeHandler(transactionID, identityToken, authorizationCode, verifier))
     }
 
     func primaryPasskeyStart() async throws -> MobilePrimaryPasskeyStart {
@@ -7801,6 +8026,7 @@ private final class FakeMobileAuthTransport: MobileAuthTransporting {
     ) async throws {
         primaryPasskeyVerifications.append((flow, response))
         try await primaryPasskeyVerifyHandler(flow, response)
+        _ = signedIn(())
     }
 
     func primaryPasskeyCancel(flow: String) async {

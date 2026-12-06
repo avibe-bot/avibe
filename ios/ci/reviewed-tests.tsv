@@ -1000,6 +1000,7 @@ AvibeTests	MobileOnboardingTests	testASignOutDoesNotWaitForAStoreRemovalWebKitHa
 AvibeTests	MobileOnboardingTests	testASignOutsSweepStillRemovesTheStoreAfterALaterSignIn	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testASignedOutPushRequestDoesNotHoldUpASignIn	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testASlowStoreRemovalIsKeptForTheNextRendezvous	GATING	1.2	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testATransportAskedForWhileTheStoreRotatesIsMadeOnTheNewStore	GATING	1.1	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testAccountDeletionPageSharesTheSignedInStoreAndHoldsItsCleanup	GATING	1.1	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testAccountOverARuntimeKeepsRefreshAndReleasesForLogout	GATING	0.1	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testAccountSwitchInvalidatesADelayedRuntimeOpen	GATING	0.0	sign-in / account / store-removal boundary
@@ -1068,6 +1069,7 @@ AvibeTests	MobileOnboardingTests	testPasskeyOptionsAndAssertionUseWebAuthnJSON	G
 AvibeTests	MobileOnboardingTests	testPasskeySignInIsDiscoverableAndKeepsOneStoreThroughVerify	GATING	0.1	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testPasskeySignInThatDoesNotSignInCancelsItsFlowAndRotatesTheStore	GATING	0.1	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testPasskeySignInThatIsOffSaysSoWithoutOpeningTheSheet	GATING	0.0	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testPasswordSignInIsPublishedOnlyWhenTheCurrentStoreHoldsTheSession	GATING	0.1	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testPasswordSignInRotatesTheStoreAfterEveryFailureAndKeepsItOnSuccess	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testProviderSecretsAreRandomUnpaddedBase64URLWithAnS256Challenge	GATING	0.0	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	MobileOnboardingTests	testProviderSignInExchangesTheCallbackCodeWithThisAttemptsVerifier	GATING	0.0	sign-in / account / store-removal boundary
@@ -1095,6 +1097,7 @@ AvibeTests	MobileOnboardingTests	testSelectionRestoresOnlyForTheSameAuthorizedAc
 AvibeTests	MobileOnboardingTests	testSessionJSONUsesExplicitNulls	NIGHTLY	0.0	sheet layout / scrolling / gesture
 AvibeTests	MobileOnboardingTests	testSheetRejectsAuthMethodsWithoutMutatingTheRuntime	GATING	9.8	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testSignInWithProviderAcceptsOnlyGoogleGitHubOrApple	GATING	1.7	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testSignInsThatCannotRepeatFailClosedWhenTheStoreDoesNotHoldTheSession	GATING	0.2	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testSignedOutBootstrapPreparesPushLogoutBeforeStoreReplacement	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testSigningOutWhileTheSignInWindowIsOpenClosesItAndDropsTheAttempt	GATING	0.1	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testSingleFlightRejectsDuplicateOTPRequests	GATING	0.0	sign-in / account / store-removal boundary
