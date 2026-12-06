@@ -4,7 +4,7 @@ import type { ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter, useLocation, useNavigate, useNavigationType } from 'react-router-dom';
+import { createMemoryRouter, MemoryRouter, RouterProvider, useLocation, useNavigate, useNavigationType } from 'react-router-dom';
 import { createInstance } from 'i18next';
 import { initReactI18next } from 'react-i18next';
 import en from '../../i18n/en.json';
@@ -585,6 +585,94 @@ describe('VaultsPage list discovery', () => {
     renderPage();
     await screen.findByText(en.vaults.empty);
     expect(screen.queryByText('No matching secrets')).toBeNull();
+  });
+
+  // WebKit/iOS Pinyin IME composition: React Router v7 runs setSearchParams inside
+  // React.startTransition, so wiring <Input value={searchParams.get('q')} /> directly
+  // causes React's restoreStateOfTarget to overwrite input.value back to the stale URL
+  // param synchronously after each input event, then rewrite it when the transition
+  // commits — corrupting marked text on iOS WebKit and churning history.replaceState.
+  it('preserves IME composition without overwriting input.value, syncs q after settle, and restores on Back/Forward', async () => {
+    const router = createMemoryRouter(
+      [
+        {
+          path: '/vaults',
+          element: (
+            <InstanceAuthorizationContext.Provider value={remoteOwner}>
+              <RouteSurfaceActiveContext.Provider value={true}>
+                <VaultsPage />
+              </RouteSurfaceActiveContext.Provider>
+              <LocationProbe />
+            </InstanceAuthorizationContext.Provider>
+          ),
+        },
+      ],
+      { initialEntries: ['/vaults'] },
+    );
+    render(<RouterProvider router={router} />);
+    await screen.findByText('alpha');
+
+    const search = screen.getByRole('textbox', { name: 'Search secrets' }) as HTMLInputElement;
+    // "/" shortcut focuses the search box.
+    fireEvent.keyDown(window, { key: '/' });
+    expect(document.activeElement).toBe(search);
+
+    const nativeValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!;
+    const programmaticWrites: Array<{ prev: string; next: string }> = [];
+    Object.defineProperty(search, 'value', {
+      configurable: true,
+      get() {
+        return nativeValue.get!.call(this);
+      },
+      set(next: string) {
+        programmaticWrites.push({ prev: nativeValue.get!.call(this), next });
+        nativeValue.set!.call(this, next);
+      },
+    });
+    const browserSetValue = (next: string) => {
+      nativeValue.set!.call(search, next);
+    };
+
+    // Start IME composition and type intermediate pinyin letters.
+    fireEvent(search, new CompositionEvent('compositionstart', { bubbles: true, data: '' }));
+    for (const partial of ['z', 'zh', 'zhi']) {
+      browserSetValue(partial);
+      fireEvent(search, new CompositionEvent('compositionupdate', { bubbles: true, data: partial }));
+      fireEvent(search, new InputEvent('input', { bubbles: true, data: partial, inputType: 'insertCompositionText', isComposing: true }));
+      expect(programmaticWrites).toEqual([]);
+      expect(nativeValue.get!.call(search)).toBe(partial);
+      expect(params().get('q')).toBeNull();
+    }
+    // Escape while composing belongs to the IME, not the search box clear shortcut.
+    fireEvent.keyDown(search, { key: 'Escape', isComposing: true });
+    expect(nativeValue.get!.call(search)).toBe('zhi');
+
+    // WebKit commit sequence: compositionupdate + input, then compositionend (no trailing input).
+    browserSetValue('支付');
+    fireEvent(search, new CompositionEvent('compositionupdate', { bubbles: true, data: '支付' }));
+    fireEvent(search, new InputEvent('input', { bubbles: true, data: '支付', inputType: 'insertCompositionText', isComposing: true }));
+    fireEvent(search, new CompositionEvent('compositionend', { bubbles: true, data: '支付' }));
+
+    expect(nativeValue.get!.call(search)).toBe('支付');
+    expect(names()).toEqual(['alpha']);
+    await waitFor(() => expect(params().get('q')).toBe('支付'));
+    expect(programmaticWrites).toEqual([]);
+
+    // Restore original descriptor before external navigation checks.
+    delete (search as { value?: string }).value;
+
+    // External navigation (push a saved view, then browser Back) restores the input and list.
+    await act(async () => {
+      await router.navigate('/vaults?q=beta');
+    });
+    await waitFor(() => expect(search.value).toBe('beta'));
+    expect(names()).toEqual(['beta']);
+
+    await act(async () => {
+      await router.navigate(-1);
+    });
+    await waitFor(() => expect(search.value).toBe('支付'));
+    expect(names()).toEqual(['alpha']);
   });
 });
 
