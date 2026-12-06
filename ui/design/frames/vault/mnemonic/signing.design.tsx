@@ -13,7 +13,7 @@ import { VaultsPage } from '@/components/workbench/VaultsPage';
 import { SandboxSignMirror, SandboxWordsMirror } from '../../../kit/vault-mnemonic/signing';
 import { frames } from '../../../frame';
 import { consolePage, phoneShell } from '../../workbench/fixtures';
-import { signRequest, vaultApi, vaultFixtures, vaultSecrets } from '../fixtures';
+import { pendingRequestsUnfoldedStorage, signRequest, vaultApi, vaultFixtures, vaultSecrets } from '../fixtures';
 import { walletAccounts, walletSecret } from './fixtures';
 
 const account = walletAccounts[1];
@@ -24,7 +24,7 @@ const hdSign = {
   delivery: { digest: '5f0b6e2a91c4d7e83b1a26f4c09d8e7712a3b4c5d6e7f8091a2b3c4d5e6f7081', scheme: 'ecdsa-secp256k1-recoverable', derivation: { chain: 'evm', account: 1 } },
   card: { ...(signRequest.card as Record<string, unknown>), secret_name: 'AGENT_WALLET', derivation: { chain: 'evm', account: 1 }, account },
 } as unknown as VaultRequest;
-const fixtures = vaultFixtures(vaultApi({ secrets: [...vaultSecrets, walletSecret()], grants: [], requests: [hdSign] }));
+const fixtures = vaultFixtures(vaultApi({ secrets: [...vaultSecrets, walletSecret()], grants: [], requests: [hdSign] }), { storage: pendingRequestsUnfoldedStorage });
 const review = ['role=button[name="{t:vaults.requests.review}"]'];
 
 const BTC = {

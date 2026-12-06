@@ -7,7 +7,7 @@ import { VaultsPage } from '@/components/workbench/VaultsPage';
 import { frames } from '../../frame';
 import { settingsConfig } from '../settings/fixtures';
 import { consolePage, phoneShell } from '../workbench/fixtures';
-import { accessRequest, deleteRequest, signRequest, skillAccessRequest, vaultApi, vaultFixtures } from './fixtures';
+import { accessRequest, deleteRequest, pendingRequestsUnfoldedStorage, signRequest, skillAccessRequest, vaultApi, vaultFixtures } from './fixtures';
 
 const page = consolePage(<VaultsPage />);
 const phone = phoneShell('/vaults', <VaultsPage />);
@@ -16,7 +16,7 @@ const isEn = typeof window !== 'undefined' && new URLSearchParams(window.locatio
 const pending = (request: VaultRequest) => vaultFixtures({
   ...vaultApi({ grants: [], requests: [request] }),
   '/api/config': { ...settingsConfig, language: isEn ? 'en' : 'zh' },
-});
+}, { storage: pendingRequestsUnfoldedStorage });
 const review = ['role=button[name="{t:vaults.requests.review}"]'];
 
 // A new Bitcoin signing request as a list carries it (protected Bitcoin contract rev0.4 §4.3, #3871):
@@ -27,7 +27,7 @@ const signSummary: VaultRequest = {
   ...signRequest, id: 'vrq_btc', secret_name: 'BTC_COLD_KEY', protection: 'protected', requester: null, delivery: null, message_id: null, card: null, session: null,
 };
 const summaryFixtures = (full: unknown, summary: VaultRequest = signSummary) =>
-  vaultFixtures({ ...vaultApi({ grants: [], requests: [summary] }), '/api/vault/requests/vrq_btc': full });
+  vaultFixtures({ ...vaultApi({ grants: [], requests: [summary] }), '/api/vault/requests/vrq_btc': full }, { storage: pendingRequestsUnfoldedStorage });
 
 const designFrames = frames([
   {

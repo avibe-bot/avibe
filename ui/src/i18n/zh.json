@@ -7118,6 +7118,10 @@
     "requests": {
       "title": "待处理请求",
       "subtitle": "Agent 在等你批准。",
+      "expand_one": "展开 {{count}} 个待处理请求",
+      "expand_other": "展开 {{count}} 个待处理请求",
+      "collapse_one": "收起 {{count}} 个待处理请求",
+      "collapse_other": "收起 {{count}} 个待处理请求",
       "reviewTitle": "审阅请求",
       "review": "审阅",
       "reviewInBrowser": "在浏览器中审阅",

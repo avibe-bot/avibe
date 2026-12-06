@@ -7,14 +7,14 @@ import { VaultsPage } from '@/components/workbench/VaultsPage';
 import { frames } from '../../frame';
 import { settingsConfig } from '../settings/fixtures';
 import { consolePage, phoneShell } from '../workbench/fixtures';
-import { accessRequest, vaultApi, vaultFixtures } from './fixtures';
+import { accessRequest, pendingRequestsUnfoldedStorage, vaultApi, vaultFixtures } from './fixtures';
 
 // The shell adopts the instance's saved language, so the en capture needs the config to say en.
 const isEn = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('lang') === 'en';
 const fixtures = vaultFixtures({
   ...vaultApi({ grants: [], requests: [accessRequest] }),
   '/api/config': { ...settingsConfig, language: isEn ? 'en' : 'zh' },
-});
+}, { storage: pendingRequestsUnfoldedStorage });
 const review = 'role=button[name="{t:vaults.requests.review}"]';
 const choice = (index: number) => `role=radiogroup[name="{t:vaults.approval.grantDuration}"] >> role=radio >> nth=${index}`;
 

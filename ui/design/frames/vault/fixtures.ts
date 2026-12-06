@@ -2,10 +2,16 @@
 // network stub: a household of secrets, the grants an agent holds right now, and the requests agents
 // are waiting on.
 import type { SigningAddresses, VaultAuditEvent, VaultGrant, VaultRequest, VaultSecret } from '@/context/ApiContext';
+import { VAULT_PENDING_REQUESTS_OPEN_STORAGE_KEY } from '@/lib/vaultPendingRequests';
 
 import { DESIGN_NOW } from '../../shell/clock';
 import type { WorkbenchFixtures } from '../../shell/fixtures';
 import { workbenchFixtures } from '../workbench/fixtures';
+
+/** Seed storage with the pending-requests section unfolded (the product default is folded). */
+export const pendingRequestsUnfoldedStorage: Record<string, string> = {
+  [VAULT_PENDING_REQUESTS_OPEN_STORAGE_KEY]: 'true',
+};
 
 const ago = (minutes: number) => new Date(DESIGN_NOW - minutes * 60_000).toISOString();
 const inSeconds = (seconds: number) => new Date(DESIGN_NOW + seconds * 1000).toISOString();
