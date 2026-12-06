@@ -67,7 +67,7 @@ avibe-device-v2
 | 409 | `{"state":"occupied"}` | Another device is bound here. Never overwritten; Unpair first. |
 | 410 | `{"state":"revoked"}` | This key was unpaired. Discard it; start again with a new key and request. |
 | 401 | `{"state":"unauthorized"}` | Bad signature, replayed counter, or a request ID owned by another key. |
-| 429 | `{"state":"busy"}` | Pending-request capacity (4) or per-peer rate limit. |
+| 429 | `{"state":"busy"}` | Pending-request capacity (8; one per network peer) or per-peer rate limit. |
 | 403 | `{"state":"closed"}` | Listener shutting down. |
 
 The `ws` endpoint answers 401 for any unauthenticated, replayed or unbound key, 409 if a voice
@@ -82,8 +82,9 @@ request. An unpaired key is refused even as a new request; nothing old is ever r
 Six ASCII digits, issued only by the running listener, kept in its memory; the state file holds
 `HMAC-SHA256(pepper, request_id ":" code)` and an expiry (300 s). Live codes are unique within the
 instance. A code dies when redeemed, when it expires, when the listener starts or stops (the
-store drops every code hash at both boundaries, so a crashed listener's codes die on the next
-start; the device gets a new code on its next poll), or when five consecutive wrong redemptions
+store drops every pending request and code at both boundaries, so a crashed listener's codes die
+on the next start, and turning the connection point off and on clears squatted request slots;
+the device files its request again on its next poll), or when five consecutive wrong redemptions
 lock redemption for 60 s. Redemption also requires a running listener. Codes never appear in an API response, log, URL or persistent record.
 
 ## Owner side
@@ -103,7 +104,12 @@ the listener address and the descriptor.
   persisted before its first request; there is no secret to redeliver and no second binding.
 - Another instance, wrong fingerprint or downgraded transport: the TLS pin fails on the device;
   a signature made for one fingerprint fails verification at any other instance.
-- Unpair removes the binding and fences live voice connections; the old key cannot return.
+- Unpair removes the binding and fences live voice connections; the old key cannot return to
+  this instance. Revocations are kept without limit and compared on the canonical key encoding.
+  They live in the state file, so if that file is lost while the identity survives, the listener
+  rotates the identity before answering anyone: every existing device (revoked or not) then fails
+  its pin and its signatures, and only a device given the new address by the Owner can start over.
+  `test_an_unpaired_key_never_returns` covers each member of this class.
 - Physical extraction of the device key from unencrypted flash is out of scope; Unpair is the
   remedy.
 

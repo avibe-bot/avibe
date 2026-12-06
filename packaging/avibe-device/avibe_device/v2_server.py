@@ -12,7 +12,7 @@ import time
 from .v2 import BindingGate, Identity, PairingError, Store
 
 STATUS = {"invalid_request": 400, "unauthorized": 401, "occupied": 409, "revoked": 410, "busy": 429}
-_RATE_WINDOW, _RATE_LIMIT, _RATE_PEERS = 10.0, 12, 64
+_RATE_WINDOW, _RATE_LIMIT, _RATE_PEERS = 10.0, 12, 256
 
 
 def create_v2_app(store: Store, fingerprint: str, host=None, *, inactivity=20, threshold=600, settling=0.2):
@@ -53,7 +53,8 @@ def create_v2_app(store: Store, fingerprint: str, host=None, *, inactivity=20, t
             result = await asyncio.to_thread(
                 store.claim, fingerprint=fingerprint, request_id=body.get("request_id"),
                 public_key=body.get("public_key"), device_id=body.get("device_id"),
-                counter=body.get("counter"), signature=body.get("signature"), codes=codes)
+                counter=body.get("counter"), signature=body.get("signature"), codes=codes,
+                peer=request.remote or "")
         except PairingError as error:
             return refuse(error.code)
         except (ValueError, UnicodeDecodeError):
@@ -125,8 +126,7 @@ async def serve_v2(root, *, bind: str, port: int, stopped: asyncio.Event | None 
     check_bind(bind, port)
     store = Store(root)
     identity = Identity(root)
-    with store._locked():
-        identity.ensure()
+    store.prepare_identity(identity)
     fingerprint = identity.fingerprint()
 
     class _Lease:  # lifecycle helpers take an object with a ``root``.
@@ -140,7 +140,7 @@ async def serve_v2(root, *, bind: str, port: int, stopped: asyncio.Event | None 
             raise PairingError("listener_already_running")
         try:
             owner = lifecycle.register(lock)
-            store.invalidate_codes()  # Codes from a previous (possibly crashed) listener die here.
+            store.reset_requests()  # Requests and codes of a previous (possibly crashed) listener die.
         except BaseException:
             os.close(lock)
             raise
@@ -187,7 +187,7 @@ async def serve_v2(root, *, bind: str, port: int, stopped: asyncio.Event | None 
                 await runner.cleanup()
         finally:
             with contextlib.suppress(PairingError, OSError):
-                store.invalidate_codes()  # Before the lease is released: no window for a stale code.
+                store.reset_requests()  # Before the lease is released: no window for a stale code.
             (root / "listener.json").unlink(missing_ok=True)
             if control is not None:
                 control.close()

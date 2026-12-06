@@ -457,12 +457,33 @@ def test_codes_die_at_the_listener_lifecycle_boundary(tmp_path):
     store, codes = Store(tmp_path), {}
     board = Device(fingerprint_of(tmp_path))
     old = board.claim(store, codes)["code"]
-    store.invalidate_codes()  # What serve_v2 does when it starts and when it stops.
+    store.reset_requests()  # What serve_v2 does when it starts and when it stops.
     codes.clear()
     with pytest.raises(PairingError, match="wrong_or_expired"):
         store.redeem(old, "main")
-    new = board.claim(store, codes)["code"]  # The request, key and counter survive.
+    new = board.claim(store, codes)["code"]  # The device simply files its request again.
     assert store.redeem(new, "main")["paired"]
+
+
+def test_request_slots_cannot_be_squatted(tmp_path):
+    from avibe_device.v2 import MAX_REQUESTS, PairingError, Store
+
+    store, codes = Store(tmp_path), {}
+    fingerprint = fingerprint_of(tmp_path)
+    for _ in range(MAX_REQUESTS * 3):  # One host cycling keys keeps a single slot.
+        attacker = Device(fingerprint)
+        body = attacker.claim_body()
+        store.claim(fingerprint=fingerprint, codes=codes, peer="10.0.0.66", **body)
+    assert len(store._read()["requests"]) == 1
+    for index in range(MAX_REQUESTS - 1):
+        squatter = Device(fingerprint)
+        store.claim(fingerprint=fingerprint, codes=codes, peer=f"10.0.1.{index}", **squatter.claim_body())
+    board = Device(fingerprint)
+    with pytest.raises(PairingError, match="busy"):
+        store.claim(fingerprint=fingerprint, codes=codes, peer="10.0.2.1", **board.claim_body())
+    store.reset_requests()  # The Owner turns the connection point off and on.
+    shown = store.claim(fingerprint=fingerprint, codes=codes, peer="10.0.2.1", **board.claim_body())
+    assert shown["state"] == "code"
 
 
 def test_identity_survives_a_crash_between_key_and_certificate(tmp_path):
@@ -525,3 +546,78 @@ async def test_a_restarted_listener_never_honors_an_earlier_code(short_root):
         finally:
             stopped.set()
             await task
+
+
+# The invariant "an unpaired key never comes back to this instance", over every member of that
+# class: another spelling of the key, a bounded memory of revocations, another instance's state,
+# and loss of the state file that holds the revocations.
+@pytest.mark.parametrize("member", ["noncanonical_spelling", "many_cycles", "other_instance", "state_loss"])
+def test_an_unpaired_key_never_returns(tmp_path, member):
+    from avibe_device.v2 import Identity, PairingError, Store
+
+    root = tmp_path / "instance"
+    store = Store(root)
+    identity = Identity(root)
+    store.prepare_identity(identity)
+    fingerprint = identity.fingerprint()
+    revoked = Device(fingerprint)
+    store.redeem(revoked.claim(store, {})["code"], "main")
+    store.unpair(store.status()["binding"]["binding_id"])
+
+    def refused(device, target=store):
+        with pytest.raises(PairingError, match="revoked|invalid_request|unauthorized"):
+            device.claim(target, {})
+
+    if member == "noncanonical_spelling":
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+        alias = Device(fingerprint)
+        alias.key = revoked.key
+        alias.public = revoked.public[:-1] + alphabet[alphabet.index(revoked.public[-1]) | 1]
+        refused(alias)
+    elif member == "many_cycles":
+        for _ in range(300):
+            other = Device(fingerprint)
+            store.redeem(other.claim(store, {})["code"], "main")
+            store.unpair(store.status()["binding"]["binding_id"])
+            refused(other)
+    elif member == "other_instance":
+        elsewhere = Store(tmp_path / "elsewhere")
+        other_identity = Identity(tmp_path / "elsewhere")
+        elsewhere.prepare_identity(other_identity)
+        guest = Device(other_identity.fingerprint())
+        guest.key, guest.public = revoked.key, revoked.public
+        elsewhere.redeem(guest.claim(elsewhere, {})["code"], "main")  # A separate Owner may pair it.
+        elsewhere.unpair(elsewhere.status()["binding"]["binding_id"])
+        assert elsewhere.status() == {"paired": False, "binding": None}
+    else:
+        (root / "v2.json").unlink()  # Revocations lost: the identity they protected must go too.
+        store.prepare_identity(identity)
+        current = identity.fingerprint()
+        assert current != fingerprint
+        # Every device, the revoked one included, pinned and signed for the old identity: the
+        # listener (which answers with the current identity) refuses all of them, and a device
+        # can only start over after the Owner shares the new address.
+        for request_id in (revoked.request_id, secrets.token_hex(16)):
+            revoked.request_id = request_id
+            with pytest.raises(PairingError, match="unauthorized"):
+                store.claim(fingerprint=current, codes={}, **revoked.claim_body())
+        return
+    refused(revoked)
+    revoked.request_id = secrets.token_hex(16)
+    refused(revoked)
+
+
+def test_service_start_resolves_a_relative_root(short_root, monkeypatch):
+    pytest.importorskip("audioop")
+    pytest.importorskip("opuslib_next")
+    from avibe_device import v2_service
+
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(PACKAGE), os.environ.get("PYTHONPATH", "")]))
+    monkeypatch.chdir(short_root)
+    started = v2_service.start(Path("relative"), bind="127.0.0.1", port=_port())
+    try:
+        assert started["listener"] is not None
+        assert (short_root / "relative" / "listener.json").exists()
+        assert not (short_root / "relative" / "relative").exists()
+    finally:
+        assert v2_service.stop(Path("relative"))["listener"] is None

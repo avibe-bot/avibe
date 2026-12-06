@@ -7497,10 +7497,11 @@ def test_voice_hardware_pairing_refusals_closed_loop(monkeypatch):
 
     async def scenario(root: Path):
         other = root / "other"
-        Identity(other).ensure()
-        port = free_port()
+        port, other_port = free_port(), free_port()
         stopped, task = await _voice_hardware_listener(root, port)
+        other_stopped, other_task = await _voice_hardware_listener(other, other_port)
         board = Device(Identity(root).fingerprint())
+        neighbor = Device(Identity(other).fingerprint())
         base = f"https://127.0.0.1:{port}/device/v2"
         try:
             async with aiohttp.ClientSession() as client:
@@ -7508,8 +7509,17 @@ def test_voice_hardware_pairing_refusals_closed_loop(monkeypatch):
                     await client.post(base + "/claim", json=board.claim_body(), ssl=pinned(other))
                 async with client.post(base + "/claim", json=board.claim_body(), ssl=pinned(root)) as reply:
                     code = (await reply.json())["code"]
-                with pytest.raises(PairingError, match="wrong_or_expired"):
-                    v2_service.bind(other, code=code, bot="main")  # Another instance knows nothing of it.
+                # The other instance is running and has a live request of its own; this instance's
+                # code still means nothing there, and its own pending request is untouched.
+                async with client.post(f"https://127.0.0.1:{other_port}/device/v2/claim",
+                                       json=neighbor.claim_body(), ssl=pinned(other)) as reply:
+                    neighbor_code = (await reply.json())["code"]
+                if neighbor_code != code:
+                    with pytest.raises(PairingError, match="wrong_or_expired"):
+                        v2_service.bind(other, code=code, bot="main")
+                assert v2_service.status(other)["paired"] is False
+                assert v2_service.bind(other, code=neighbor_code, bot="main")["binding"]["device_id"] == (
+                    neighbor.device_id)
                 wrong = f"{(int(code) + 1) % 10**6:06d}"
                 for _ in range(FAILURE_LIMIT):
                     with pytest.raises(PairingError, match="wrong_or_expired"):
@@ -7541,7 +7551,9 @@ def test_voice_hardware_pairing_refusals_closed_loop(monkeypatch):
                     v2_service.unpair(root, binding_id="0" * 32)
         finally:
             stopped.set()
+            other_stopped.set()
             await task
+            await other_task
 
     with tempfile.TemporaryDirectory(prefix="avsc-", dir="/tmp") as root:
         asyncio.run(scenario(Path(root)))

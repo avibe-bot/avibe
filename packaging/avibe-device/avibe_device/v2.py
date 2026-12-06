@@ -31,7 +31,7 @@ from pathlib import Path
 PROTOCOL = "avibe-device-v2"
 CODE_SECONDS = 300
 REQUEST_SECONDS = 1800
-MAX_REQUESTS = 4
+MAX_REQUESTS = 8
 FAILURE_LIMIT = 5
 LOCKOUT_SECONDS = 60
 DEFAULT_PORT = 8766
@@ -268,6 +268,21 @@ class Store:
     def _write(self, row: dict) -> None:
         _atomic_write(self.path, json.dumps(row, sort_keys=True).encode(), 0o600)
 
+    def prepare_identity(self, identity: "Identity") -> None:
+        """Bind the identity to this state file before any device can be answered.
+
+        Revocations live in the state file. If it is gone while the identity survives, the
+        identity is rotated too, so a device key revoked under the old identity can never be
+        answered under it again (its pin and every signature it made name the old key).
+        """
+        with self._locked():
+            if not self.path.exists() and identity.exists():
+                identity.key_path.unlink(missing_ok=True)
+                identity.cert_path.unlink(missing_ok=True)
+            identity.ensure()
+            if not self.path.exists():
+                self._write(self._read())
+
     def _code_hash(self, row: dict, request_id: str, code: str) -> str:
         return hmac.new(bytes.fromhex(row["pepper"]), f"{request_id}:{code}".encode(), "sha256").hexdigest()
 
@@ -278,20 +293,22 @@ class Store:
 
     # Listener side ---------------------------------------------------------------------------
 
-    def invalidate_codes(self) -> None:
-        """Listener lifecycle boundary: a code lives only as long as the listener that issued it.
+    def reset_requests(self) -> None:
+        """Listener lifecycle boundary: pending requests and their codes live only as long as the
+        listener that answered them.
 
-        Pending requests, their keys and counters are kept (replay protection); only the codes die,
-        so redemption cannot match a code whose plaintext the running listener no longer holds.
+        Redemption can never match a code whose plaintext the running listener no longer holds,
+        and an Owner can always clear squatted request slots by turning the connection point off
+        and on. Dropping a request loses nothing secret: its claims were only ever readable inside
+        pinned TLS, so no captured claim exists to replay. Bindings and revoked keys are kept.
         """
         with self._locked():
             row = self._read()
-            for request in row["requests"].values():
-                request.update(code_hash=None, code_expires=0)
+            row["requests"] = {}
             self._write(row)
 
     def claim(self, *, fingerprint: str, request_id: str, public_key: str, device_id: str,
-              counter, signature: str, codes: dict, now: float | None = None) -> dict:
+              counter, signature: str, codes: dict, now: float | None = None, peer: str = "") -> dict:
         """Answer one signed device poll. ``codes`` is the listener's in-memory plaintext map."""
         if not isinstance(request_id, str) or not _HEX32.fullmatch(request_id):
             raise PairingError("invalid_request")
@@ -316,9 +333,14 @@ class Store:
             self._prune(row, now)
             request = row["requests"].get(request_id)
             if request is None:
+                # One pending request per network peer: a new request from the same address
+                # replaces its earlier one, so one host cannot squat several slots.
+                for rid in [rid for rid, req in row["requests"].items() if peer and req.get("peer") == peer]:
+                    del row["requests"][rid]
+                    codes.pop(rid, None)
                 if len(row["requests"]) >= MAX_REQUESTS:
                     raise PairingError("busy")
-                request = {"public_key": public_key, "device_id": device_id, "counter": 0,
+                request = {"public_key": public_key, "device_id": device_id, "counter": 0, "peer": peer,
                            "created_at": now, "seen_at": now, "code_hash": None, "code_expires": 0}
                 row["requests"][request_id] = request
             elif not hmac.compare_digest(request["public_key"], public_key):
@@ -412,7 +434,8 @@ class Store:
             binding = row["binding"]
             if binding is None or not hmac.compare_digest(binding["binding_id"], binding_id):
                 raise PairingError("binding_changed")
-            revoked = [*row["revoked"], _key_digest(binding["public_key"])][-32:]
+            # Never truncated: forgetting a revocation would let that key come back (32 bytes each).
+            revoked = [*row["revoked"], _key_digest(binding["public_key"])]
             row.update(binding=None, generation=row["generation"] + 1, revoked=revoked)
             self._write(row)
 

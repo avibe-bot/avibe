@@ -29,7 +29,7 @@ def status(root: Path) -> dict:
 
 
 def start(root: Path, *, bind: str, port: int = DEFAULT_PORT, timeout: float = 8.0) -> dict:
-    root = Path(root)
+    root = Path(root).absolute()  # The child's cwd and --state-dir must name the same directory.
     check_bind(bind, port)
     if listener(root) is not None:
         return status(root)
@@ -59,7 +59,7 @@ def stop(root: Path) -> dict:
 def bind(root: Path, *, code: str, bot: str) -> dict:
     root = Path(root)
     if listener(root) is None:
-        # Only the running listener can have shown a live code; see Store.invalidate_codes.
+        # Only the running listener can have shown a live code; see Store.reset_requests.
         raise PairingError("wrong_or_expired")
     Store(root).redeem(code, bot)
     return status(root)
