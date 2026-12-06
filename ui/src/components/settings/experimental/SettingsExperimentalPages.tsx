@@ -17,7 +17,9 @@ import { copyTextToClipboard } from '@/lib/utils';
 import { formatDayTime } from '../models/format';
 import { SettingsPanel, ToggleSwitch } from '../SettingsPrimitives';
 import { SettingsPageShell } from '../SettingsPageShell';
+import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { botRepliesApi } from './botRepliesApi';
+import { VoiceboxExperimentRow } from './SettingsVoiceboxPage';
 import {
   SOURCE_FILTER_HOOKS,
   SourceFilterApiError,
@@ -171,6 +173,9 @@ export const SettingsExperimentalPage: React.FC = () => {
   const { t } = useTranslation();
   const { status } = useSourceFilter();
   const botReplies = useBotRepliesSetting();
+  // Voice hardware is the instance Owner's alone; the parent route's own admission is unchanged.
+  const { instanceRole, provisional } = useInstanceAuthorization();
+  const owner = instanceRole === 'owner' && !provisional;
   return (
     <SettingsPageShell
       activeTab="experimental"
@@ -222,6 +227,7 @@ export const SettingsExperimentalPage: React.FC = () => {
             label={t('settings.experimental.botReplies.title')}
           />
         </div>
+        {owner && <VoiceboxExperimentRow />}
       </div>
       {botReplies.errorKind && (
         <p role="alert" className="text-[12px] text-destructive">

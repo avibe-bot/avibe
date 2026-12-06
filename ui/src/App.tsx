@@ -34,6 +34,7 @@ import {
   SettingsDependenciesPage,
   SettingsExperimentalPage,
   SettingsSourceFilterPage,
+  SettingsVoiceboxPage,
   SettingsDiagnosticsPage,
   SettingsGeneralPage,
   SettingsLayout,
@@ -999,6 +1000,7 @@ const settingsRoute = () => (
     <Route path="access" element={<PermissionsPage />} />
     <Route path="experimental" element={<SettingsExperimentalPage />} />
     <Route path="experimental/source-filter" element={<SettingsSourceFilterPage />} />
+    <Route path="experimental/voicebox" element={<SettingsVoiceboxPage />} />
   </Route>
 );
 
