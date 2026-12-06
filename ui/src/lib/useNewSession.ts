@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { useApi } from '../context/ApiContext';
+import { parseServerLocalizedRejection } from '../context/apiErrorParse';
 import { useWorkbenchProjectsTree } from '../context/WorkbenchProjectsContext';
 import type { ApiContextType, SessionSpeed, VibeAgentBrief, WorkbenchProject, WorkbenchSessionCreate } from '../context/ApiContext';
 import { sortProjectsByRecent } from './projectOrder';
@@ -449,6 +450,11 @@ export function useNewSession({ active = true, loadErrorText, createFailedText, 
             return null;
           }
           if ([403, 404, 409].includes(response.status)) pendingSessionRef.current = null;
+          const localized = parseServerLocalizedRejection(body);
+          if (localized) {
+            setError(localized.message);
+            return null;
+          }
           throw new Error(createFailedText);
         }
         const sessionId = pending.id;

@@ -34,12 +34,14 @@ from storage.agent_session_rows import (
     reserve_write_lock,
     snapshot_scope_workdir,
 )
+from storage.configured_assistants import configured_id
 from storage.db import SqliteInvalidationProbe, create_sqlite_engine
 from storage.models import (
     agents,
     agent_events,
     agent_runs,
     agent_sessions,
+    configured_assistants,
     message_deliveries,
     messages,
     metadata,
@@ -596,7 +598,7 @@ class SQLiteSessionsService:
             return create_agent_session_row(
                 conn,
                 scope_id=scope_id,
-                agent_backend=_agent_backend(backend),
+                agent_backend=_reservation_backend(conn, backend, agent_id, agent_name),
                 agent_variant=backend,
                 session_anchor=session_anchor,
                 native_session_id="",
@@ -696,7 +698,7 @@ class SQLiteSessionsService:
                 conn,
                 session_id=session_id,
                 scope_id=None,
-                agent_backend=_agent_backend(backend),
+                agent_backend=_reservation_backend(conn, backend, agent_id, agent_name),
                 agent_variant=backend,
                 session_anchor=session_anchor,
                 native_session_id="",
@@ -2615,6 +2617,20 @@ _ROUTING_SENTINEL_VARIANTS = {"", "default", *_BACKEND_AGENT_NAMES}
 
 def _agent_backend(agent_name: str) -> str:
     return agent_name if agent_name in _BACKEND_AGENT_NAMES else "unknown"
+
+
+def _reservation_backend(conn: Connection, backend: str, agent_id: str | None, agent_name: str | None) -> str:
+    # A configured route belongs to the selected catalog Agent, not to any
+    # string that happens to look like an assistant ID. Leave legacy inference alone.
+    if agent_id and agent_name and configured_id(backend):
+        catalog_backend = conn.scalar(
+            select(agents.c.backend)
+            .join(configured_assistants, configured_assistants.c.id == agents.c.backend)
+            .where(agents.c.id == agent_id, agents.c.name == agent_name, agents.c.backend == backend)
+        )
+        if catalog_backend is not None:
+            return catalog_backend
+    return _agent_backend(backend)
 
 
 def _is_owned_backend(agent_backend: str) -> bool:

@@ -80,6 +80,36 @@ def display_names(conn: Connection, backends: set[str]) -> dict[str, str]:
     return dict(conn.execute(select(c.id, c.display_name).where(c.id.in_(ids))).tuples().all())
 
 
+class ConfiguredAssistantRefusal(Exception):
+    """Public reason and authorized display labels; never execution parameters."""
+
+    def __init__(self, code: str, key: str, *, name: str | None = None, agent: str | None = None):
+        super().__init__(code)
+        self.code, self.key, self.name, self.agent = code, key, name, agent
+
+    def render(self, translate, *, starting=False):
+        fields = {key: value for key, value in (("agent", self.agent), ("name", self.name)) if value is not None}
+        key = {"disabled": "startDisabled", "removed": "startRemoved"}.get(self.key, self.key) if starting else self.key
+        return translate("error.configuredAssistant." + key, **fields)
+
+
+def assistant_refusal(conn: Connection, backend: str | None, *, agent_name: str | None = None):
+    """After caller authorization, project availability without reading the command."""
+    if not configured_id(backend):
+        return None
+    c = definitions.c
+    row = conn.execute(select(c.display_name, c.enabled).where(c.id == backend)).first()
+    if row is not None and row.enabled:
+        return None
+    name = row.display_name if row is not None else None
+    if agent_name and not configured_id(agent_name):
+        key = "agentDisabled" if row is not None else "agentRemoved"
+        return ConfiguredAssistantRefusal("agent_assistant_unavailable", key, name=name, agent=agent_name)
+    if name is None:
+        return ConfiguredAssistantRefusal('assistant_removed', 'removed')
+    return ConfiguredAssistantRefusal('assistant_disabled', 'disabled', name=name)
+
+
 def picker_metadata(conn: Connection, backends: set[str]) -> dict[str, dict]:
     ids = [key for key in backends if configured_id(key)]
     if not ids:

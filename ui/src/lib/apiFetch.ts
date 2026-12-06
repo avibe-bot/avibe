@@ -1,3 +1,5 @@
+import i18n from 'i18next';
+import { appLanguageFor, LANGUAGE_CHOICE_KEY } from '../i18n/options';
 import { isRetiredAddressResponse, noteRetiredAddressResponse } from './addressRetired';
 import { buildInFlightGetKey, invalidateInFlightGets, runSingleFlightGet } from './inFlightGets';
 import { reportRemoteAuthorizationState } from './remoteAuth';
@@ -253,6 +255,20 @@ async function attachOwnSessionPageReport(
   }
 }
 
+function activeAppLanguage(): string | null {
+  const live = i18n.resolvedLanguage || i18n.language;
+  if (typeof live === 'string' && live.trim()) {
+    return appLanguageFor(live);
+  }
+  try {
+    const stored = typeof window !== 'undefined' ? window.localStorage?.getItem(LANGUAGE_CHOICE_KEY) : null;
+    if (stored && stored.trim()) return appLanguageFor(stored);
+  } catch {
+    // Restricted storage or minimal test stub: keep the browser default Accept-Language.
+  }
+  return null;
+}
+
 export async function apiFetch(
   input: RequestInfo | URL,
   init: RequestInit = {},
@@ -261,8 +277,17 @@ export async function apiFetch(
   const nextInit: RequestInit = { ...init };
   const headers = new Headers(init.headers || {});
   const requestUrl = input instanceof Request ? input.url : String(input);
-  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/messages$/.test(requestUrl)) {
+  const requestPath = requestUrl.split('?', 1)[0];
+  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/messages$/.test(requestPath)) {
     headers.set('X-Avibe-Input-Source', inputTerminalHint());
+  }
+  if (
+    method === 'POST'
+    && !headers.has('Accept-Language')
+    && (/^\/api\/sessions(?:\/[^/]+\/messages|\/[^/]+\/queue\/[^/]+\/send-now)?$/.test(requestPath))
+  ) {
+    const language = activeAppLanguage();
+    if (language) headers.set('Accept-Language', language);
   }
 
   // Be explicit about wanting JSON so endpoints that double as SPA

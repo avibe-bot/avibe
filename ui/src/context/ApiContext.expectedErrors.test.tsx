@@ -17,7 +17,7 @@ vi.mock('react-i18next', () => ({
   }),
 }));
 
-import { ApiProvider, useApi } from './ApiContext';
+import { ApiError, ApiProvider, useApi } from './ApiContext';
 
 let capturedApi: ReturnType<typeof useApi> | null = null;
 
@@ -171,5 +171,28 @@ describe('ApiProvider expected error codes', () => {
       .map(([line]) => line.trim());
 
     expect(violations).toEqual([]);
+  });
+
+  it.each([
+    ['assistant_disabled', "Local {{Qwen}} is turned off, so this session can't continue on it. Start a new session with another assistant."],
+    ['assistant_removed', '这个会话的助手已被移除，没法继续。可以新开一个会话，换一个助手。'],
+    ['agent_assistant_unavailable', 'Reviewer runs on an assistant that was removed. Choose another Agent.'],
+  ] as const)('surfaces HTTP 409 _coded_error_response %s through real ApiError and toast verbatim', async (code, message) => {
+    const api = await mountApi();
+    apiFetch.mockResolvedValueOnce(new Response(
+      JSON.stringify({ ok: false, code, message, error: { code, message } }),
+      { status: 409, headers: { 'Content-Type': 'application/json' } },
+    ));
+
+    let caught: unknown = null;
+    try {
+      await api.sendSessionMessage('ses1', { text: 'hello' });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(ApiError);
+    expect(caught).toMatchObject({ status: 409, code, message });
+    expect(showToast).toHaveBeenCalledExactlyOnceWith(message, 'error');
   });
 });

@@ -986,10 +986,11 @@ class MessageHandler(BaseHandler):
                 target = resolve_context_agent_session_target(context) or {}
                 agent = str(target.get("agent_name") or "").strip() or agent
             label = display_name_for_backend(agent) if is_agent_backend(agent) else agent
+            configured = await self._configured_failure_reason(context, agent)
             await self._emit_agent_cannot_run(
                 context,
                 request,
-                self._t(f"error.agentUnavailable.{error.reason}", agent=label),
+                configured or self._t(f"error.agentUnavailable.{error.reason}", agent=label),
                 failing_backend=None,
                 cause=error,
             )
@@ -1894,6 +1895,33 @@ class MessageHandler(BaseHandler):
             logger.error(f"Error handling inline stop: {e}", exc_info=True)
             return False
 
+    async def _configured_failure_reason(self, context, target, *, backend_missing=False):
+        """Render the admitted route, not the raw backend key or archive label."""
+        from core.agent_session_context import resolve_context_agent_session_target
+        from storage.configured_assistants import assistant_refusal, configured_id, picker_metadata
+
+        resolved = (context.platform_specific or {}).get('resolved_vibe_agent') or {}
+        pin = resolve_context_agent_session_target(context) or {}
+        backend = resolved.get('backend') or pin.get('agent_backend') or target
+        if not configured_id(backend):
+            return None
+        name = resolved.get('name') or pin.get('agent_name') or target
+
+        def read():
+            with self.controller.vibe_agent_store.engine.connect() as conn:
+                refusal = assistant_refusal(conn, backend, agent_name=name)
+                if refusal is not None:
+                    return refusal.render(self._t)
+                if not backend_missing:
+                    # An unavailable named Agent can still have a healthy backend.
+                    return None
+                # Saved and enabled but not registered live. Do not say it was removed.
+                display = picker_metadata(conn, {backend})[backend]['backend_display_name']
+                return self._t('error.agentNotConfigured', agent=display if configured_id(name) else name,
+                               backend=display, hint=self._t('error.agentNotConfiguredHint.generic'))
+
+        return await asyncio.to_thread(read)
+
     async def _handle_missing_agent(
         self,
         context: MessageContext,
@@ -1907,11 +1935,12 @@ class MessageHandler(BaseHandler):
         display_backend = display_name_for_backend(backend) if backend else str(target)
         hint_key = f"error.agentNotConfiguredHint.{backend}" if backend else "error.agentNotConfiguredHint.generic"
         hint = self._t(hint_key)
-        reason = self._t('error.agentNotConfigured', agent=target, backend=display_backend, hint=hint)
+        configured = await self._configured_failure_reason(context, target, backend_missing=True)
+        reason = configured or self._t('error.agentNotConfigured', agent=target, backend=display_backend, hint=hint)
         msg = f"❌ {reason}"
         if request is not None:
             await self._emit_agent_cannot_run(
-                context, request, reason, failing_backend=backend or str(target), escape_reason=False
+                context, request, reason, failing_backend=backend or str(target), escape_reason=configured is not None
             )
             return
         await self._get_im_client(context).send_message(context, msg)
