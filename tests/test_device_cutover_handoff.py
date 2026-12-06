@@ -315,6 +315,14 @@ sys.stdin.readline()
                 return found
 
             monkeypatch.setattr(handoff.processes, 'discover', observed_discover)
+            inspected = set()
+            real_observe = handoff.processes._observe
+
+            def scoped_observe(pid, *args, **kwargs):
+                inspected.add(pid)
+                return real_observe(pid, *args, **kwargs)
+
+            monkeypatch.setattr(handoff.processes, '_observe', scoped_observe)
 
             def let_worker_finish():
                 try:
@@ -322,7 +330,13 @@ sys.stdin.readline()
                     assert private.read_bytes() == before
                     assert not list(private.parent.glob('baseline-*'))
                 finally:
-                    reap_child(child)
+                    # End the worker but do not reap it from this thread: reap_child
+                    # swaps the process-global psutil.pids back to the host's while
+                    # it waits, and the census polling on the main thread would then
+                    # classify every process on the machine (another test's page
+                    # server reads as unplaced and turns this start into WAITING).
+                    # The outer finally reaps it once the census is over.
+                    child.stdin.close()
 
             try:
                 with ThreadPoolExecutor(1) as pool:
@@ -354,6 +368,8 @@ sys.stdin.readline()
                 assert len(prepare.device_staged_generation) == 32
                 with closing(sqlite3.connect(paths.get_sqlite_state_path().as_uri() + '?mode=ro', uri=True)) as db:
                     assert cut._phase(db)['phase'] == 'paired'
+                # The census only ever inspected the process this test started.
+                assert inspected == {child.pid}
             finally:
                 if runtime.current_process_owns_service_instance():
                     runtime.release_service_instance_lock()
