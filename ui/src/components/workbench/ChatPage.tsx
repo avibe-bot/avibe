@@ -197,7 +197,7 @@ import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
 import { ChatImage } from '../ui/chat-image';
 import { FileCard } from '../ui/file-card';
-import { AttachmentDownloadAnchor, AttachmentDownloads } from '../ui/attachment-downloads';
+import { AttachmentDownloadAnchor } from '../ui/attachment-downloads';
 import { ImageViewerProvider } from '../ui/image-viewer';
 import { FileViewerProvider } from '../ui/file-viewer';
 import { MediaSessionContext } from '../ui/media-session-context';
@@ -4093,7 +4093,6 @@ export const ChatPage: React.FC = () => {
       <FileViewerProvider>
       {/* Attachment cards keep their metadata with this conversation (lib/localStore). */}
       <MediaSessionContext.Provider value={sessionId ?? null}>
-      <AttachmentDownloads key={sessionId}>{(downloadStack) => (
       <VaultProvisionDialogProvider
         key={sessionId ?? 'no-session'}
         requests={vaultRequests}
@@ -4338,7 +4337,7 @@ export const ChatPage: React.FC = () => {
             One mount per session: a chat painted from its snapshot keeps the same
             composer when the bootstrap lands, and the bootstrap's draft reaches it
             only while the reader has not touched it (see Composer ``initialDraft``). */}
-        <AttachmentDownloadAnchor stack={downloadStack}>
+        <AttachmentDownloadAnchor>
         {(writable || readOnlyReason !== null) && <Compose
           key={sessionId}
           composerRef={composerRef}
@@ -4396,7 +4395,6 @@ export const ChatPage: React.FC = () => {
       )}
       </div>
       </VaultProvisionDialogProvider>
-      )}</AttachmentDownloads>
       </MediaSessionContext.Provider>
       </FileViewerProvider>
     </ImageViewerProvider>

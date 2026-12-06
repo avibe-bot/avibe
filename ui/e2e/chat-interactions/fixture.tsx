@@ -147,7 +147,7 @@ export function Fixture() {
   const params = new URLSearchParams(location.search);
   const failure = params.has('failure');
   if (params.has('downloads')) return (
-    <AttachmentDownloads>{(stack) => (
+    <AttachmentDownloads>
       <div className="flex h-dvh flex-col bg-background text-foreground">
         <div className="flex flex-1 flex-col items-start gap-2 p-4">
           <FileCard href="/api/media/known">known.zip</FileCard>
@@ -155,13 +155,13 @@ export function Fixture() {
           <FileCard href="/api/media/large">large.zip</FileCard>
           <ChatImage src="/api/media/image" alt="An image" />
         </div>
-        <AttachmentDownloadAnchor stack={stack}>
+        <AttachmentDownloadAnchor>
           <div className="p-4" data-fixture-composer>
             <Composer sessionId={session.id} layout="stacked" onSend={noop} />
           </div>
         </AttachmentDownloadAnchor>
       </div>
-    )}</AttachmentDownloads>
+    </AttachmentDownloads>
   );
   if (params.has('composer')) return <ComposerCase refuse={params.get('composer') === 'refuse'} />;
   return (

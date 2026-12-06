@@ -1,7 +1,7 @@
 import { createServer, request, type ServerResponse } from 'node:http';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { expect, test } from '../support/browserTest';
+import { expect, test, type Page } from '../support/browserTest';
 
 const firstChunk = Buffer.alloc(64 * 1024, 0x41);
 const otherChunks = Buffer.alloc(3 * firstChunk.length, 0x42);
@@ -14,6 +14,10 @@ async function attachmentServer(vite: string) {
   const pending = new Map<string, ServerResponse[]>();
   const server = createServer((req, res) => {
     const url = new URL(req.url!, vite);
+    if (url.pathname === '/status') {
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"state":"running"}');
+      return;
+    }
     const match = /^\/api\/media\/(known|unknown|large|image)(\/meta)?$/.exec(url.pathname);
     if (match) {
       const [, name, meta] = match;
@@ -42,6 +46,8 @@ async function attachmentServer(vite: string) {
       res.writeHead(200, { 'Content-Type': 'application/json' }).end('{}');
       return;
     }
+    // Match the instance's fallback to index.html for a deep link.
+    if (url.pathname.startsWith('/chat/') && req.headers['sec-fetch-dest'] === 'document') url.pathname = '/';
     const upstream = request(url, (reply) => {
       res.writeHead(reply.statusCode!, reply.headers);
       reply.pipe(res);
@@ -70,6 +76,125 @@ async function attachmentServer(vite: string) {
 test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem('i18nextLng', 'en'));
 });
+
+async function serveRoutedChats(page: Page) {
+  const first = 'download-first';
+  const second = 'download-second';
+  const title = 'Second conversation';
+  let releaseSecond!: () => void;
+  const held = new Promise<void>((resolve) => { releaseSecond = resolve; });
+  const now = '2026-12-07T00:00:00Z';
+  const turnState = {
+    in_flight: false, foreground: 'idle', native_turn_started: false, pending_input_count: 0,
+    background_activities: [], pending_activity_output_count: 0, connection: 'connected',
+  };
+  await page.route('**/api/workbench/projects-bootstrap**', (route) => route.fulfill({ json: { projects: [], sessions: {} } }));
+  await page.route('**/api/projects**', (route) => route.fulfill({ json: { projects: [], sessions: {} } }));
+  await page.route('**/api/inbox?**', (route) => route.fulfill({ json: { sessions: [], unread: {} } }));
+  await page.route('**/api/sessions/*/turn-state', (route) => route.fulfill({ json: turnState }));
+  await page.route('**/api/sessions/*/queue', (route) => route.fulfill({ json: { queued: [] } }));
+  await page.route('**/api/sessions/*/activity**', (route) => route.fulfill({ json: { groups: [] } }));
+  await page.route('**/api/session', (route) => route.fulfill({ json: {
+    remote: false, authenticated: true, authorization_state: 'current',
+    instance_kind: 'personal', instance_role: 'owner', author_id: 'local',
+  } }));
+  await page.route('**/api/config', (route) => route.fulfill({ json: {
+    version: 'v2', mode: 'local', setup_completed: true, setup_state: { needs_setup: false }, language: 'en',
+  } }));
+  await page.route('**/api/sessions/*/bootstrap', async (route) => {
+    const id = new URL(route.request().url()).pathname.split('/')[3];
+    if (id === second) await held;
+    await route.fulfill({ json: {
+      session: {
+        id, title: id === second ? title : 'First conversation', status: 'active', agent_status: 'idle',
+        agent_name: 'codex', agent_backend: 'codex', metadata: {}, created_at: now, updated_at: now,
+      },
+      messages: id === first ? [{
+        id: 'download-message', session_id: id, author: 'agent', type: 'result', source: 'agent',
+        text: `[known.zip](/api/media/known)\n\n[Open second chat](/chat/${second})`,
+        content: {}, metadata: {}, created_at: now, updated_at: now,
+      }] : [],
+      agents: [{ name: 'codex', backend: 'codex', enabled: true }], default_agent_name: 'codex',
+      capabilities: { can_chat: true }, config: { ui: {} }, queued: [], next_after_id: null, next_before_id: null,
+      draft: { text: '', updated_at: null },
+      turn_state: turnState,
+    } });
+  });
+  return { first, second, title, releaseSecond };
+}
+
+for (const native of [false, true]) {
+  test(`Workbench retains a ${native ? 'native attempt' : 'streamed attachment'} through a cold chat switch`, async ({ page, baseURL }, testInfo) => {
+    test.skip(testInfo.project.name !== 'desktop', 'Real Workbench route and desktop transfer');
+    const http = await attachmentServer(baseURL!);
+    const chats = await serveRoutedChats(page);
+    try {
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      await page.route('**/*', (route) => new URL(route.request().url()).origin === http.url
+        ? route.fallback() : route.abort());
+      if (native) {
+        await page.addInitScript(() => {
+          Object.defineProperty(window, '__AVIBE_ATTACHMENT_PROGRESS__', { value: 1 });
+          document.addEventListener('click', (event) => {
+            if (!(event.target instanceof HTMLAnchorElement)) return;
+            const id = new URL(event.target.href).searchParams.get('avibe_attempt');
+            if (id) {
+              document.body.dataset.attempt = id;
+              event.preventDefault();
+            }
+          });
+          document.addEventListener('avibe:test-attachment-finished', () => {
+            const id = document.body.dataset.attempt!;
+            // Apply the same delivery eligibility check as the native event script.
+            if (window.__avibeOwnsAttachmentAttempt?.(id)) {
+              window.dispatchEvent(new CustomEvent('avibe:attachment-progress', {
+                detail: { id, kind: 'saved', location: 'Fixture folder' },
+              }));
+            }
+          });
+        });
+      }
+      await page.goto(`${http.url}/chat/${chats.first}`);
+      await expect(page.getByText('ZIP · 256 KB')).toBeVisible();
+      await page.locator('a[download][href*="/known"]').click();
+      if (native) {
+        await expect(page.locator('body')).toHaveAttribute('data-attempt', /^[a-f0-9]{32}$/);
+      } else {
+        await expect.poll(() => http.pending.get('known')?.length).toBe(1);
+        http.chunk(http.pending.get('known')![0], true);
+        await expect(page.getByRole('progressbar', { name: 'Download progress' })).toHaveAttribute('aria-valuenow', '25');
+      }
+
+      await page.getByRole('link', { name: 'Open second chat' }).click();
+      await expect(page).toHaveURL(`${http.url}/chat/${chats.second}`);
+      await expect(page.locator('[data-chat-skeleton="page"]')).toBeVisible();
+      await expect(page.getByText('Downloading', { exact: true })).toBeVisible();
+
+      if (native) {
+        await page.evaluate(() => document.dispatchEvent(new Event('avibe:test-attachment-finished')));
+        await expect(page.getByText('Fixture folder')).toBeVisible();
+      } else {
+        await expect(page.getByRole('progressbar', { name: 'Download progress' })).toHaveAttribute('aria-valuenow', '25');
+        await capture(page, 'cold-chat-switch-progress.png');
+        const downloaded = page.waitForEvent('download', { timeout: 5_000 });
+        http.pending.get('known')![0].end(otherChunks);
+        const transfer = await downloaded;
+        expect(transfer.suggestedFilename()).toBe('server.zip');
+        expect((await readFile((await transfer.path())!)).equals(Buffer.concat([firstChunk, otherChunks]))).toBe(true);
+        expect(http.pending.get('known')).toHaveLength(1);
+        expect(http.pending.has('known:anchor')).toBe(false);
+        await expect(page.getByText('Handed off to the browser')).toBeVisible();
+      }
+
+      chats.releaseSecond();
+      await expect(page.getByText(chats.title, { exact: true }).first()).toBeVisible();
+      await expect(page.getByText(native ? 'Fixture folder' : 'Handed off to the browser')).toBeVisible();
+    } finally {
+      chats.releaseSecond();
+      http.stop();
+    }
+  });
+}
 
 test('FileCard shows only received bytes, retries the same file, and stays above a growing composer', async ({ page, baseURL, browserName }) => {
   test.skip(browserName !== 'chromium' || (await page.evaluate(() => navigator.userAgent)).includes('iPhone'), 'Desktop stream path');

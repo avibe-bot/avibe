@@ -10,7 +10,7 @@ import { useWorkbenchInbox } from '@/context/WorkbenchInboxContext';
 import { Button } from '@/components/ui/button';
 import { ChatImage } from '@/components/ui/chat-image';
 import { FileCard } from '@/components/ui/file-card';
-import { AttachmentDownloads } from '@/components/ui/attachment-downloads';
+import { AttachmentDownloadAnchor, AttachmentDownloads } from '@/components/ui/attachment-downloads';
 import { Markdown } from '@/components/ui/markdown';
 import { QuickReplies } from '@/components/workbench/QuickReplies';
 import { isComposingKey } from '@/lib/imeComposition';
@@ -1226,9 +1226,7 @@ const PetSurface: React.FC = () => {
           'inset-x-3 md:inset-x-3 md:w-auto',
           layout.panel_edge === 'top' && 'top-full bottom-auto',
         )}>
-        {(downloadStack) => (
-        <div className="relative w-full min-w-0">
-        {downloadStack}
+        <AttachmentDownloadAnchor className="relative w-full min-w-0">
         <SpeechSlot open={voice.busy || composing || showReplyBubble || resolvingMain || !binding}>
           {bubbleDrawn && binding ? (
             // Still drawn while the slot closes, so it fades out rather than vanishing.
@@ -1289,8 +1287,7 @@ const PetSurface: React.FC = () => {
           </>
           )}</div>}
         </SpeechSlot>
-        </div>
-        )}
+        </AttachmentDownloadAnchor>
         </AttachmentDownloads>
       </div>
       {avatar}

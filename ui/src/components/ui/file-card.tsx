@@ -143,7 +143,8 @@ export const FileCard: React.FC<{ href: string; children?: React.ReactNode }> = 
               download
               onClick={(e) => {
                 if (e.defaultPrevented) return;
-                if (proxy && downloadAttachment?.({ href, filename: meta?.name || label || t('chat.media.attachment'), size: meta?.size })) {
+                if (proxy && downloadAttachment && (!downloadAttachment.chatOnly || sessionId)
+                    && downloadAttachment.start({ href, filename: meta?.name || label || t('chat.media.attachment'), size: meta?.size })) {
                   e.preventDefault();
                 } else {
                   handleMediaDownloadClick(e, href, meta?.name || label);

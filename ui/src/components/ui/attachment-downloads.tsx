@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useContext, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 
-import { AttachmentDownloadContext } from './attachment-download-context';
+import { AttachmentDownloadContext, AttachmentDownloadStackContext } from './attachment-download-context';
 import { DownloadProgressToast, DownloadToastStack } from './download-progress-toast';
 import {
   ATTACHMENT_PROGRESS_EVENT, attachmentAttemptId, attachmentMediaUrl, attachmentTransport,
@@ -25,9 +25,10 @@ type Attempt = {
   sharing?: boolean;
 };
 
-/** A chat owns its toasts and pending share files; the native shell owns its writes. */
-export function AttachmentDownloads({ children, stackClassName, hitRegion }: {
-  children: (stack: ReactNode) => ReactNode;
+/** The authorized surface owns attempts; a composer only provides their visual anchor. */
+export function AttachmentDownloads({ children, chatOnly = false, stackClassName, hitRegion }: {
+  children: ReactNode;
+  chatOnly?: boolean;
   stackClassName?: string;
   hitRegion?: boolean;
 }) {
@@ -160,7 +161,7 @@ export function AttachmentDownloads({ children, stackClassName, hitRegion }: {
     return true;
   }, [forget, paint, share, update]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const entries = attempts.current;
     // This is a delivery filter, not a permission check. Native still checks
     // origin, document/runtime, and its existing download policy.
@@ -201,9 +202,10 @@ export function AttachmentDownloads({ children, stackClassName, hitRegion }: {
     };
   }, [paint, update]);
 
+  const controls = useMemo(() => ({ start, chatOnly }), [start, chatOnly]);
   return (
-    <AttachmentDownloadContext.Provider value={start}>
-      {children(visible.length > 0 && (
+    <AttachmentDownloadContext.Provider value={controls}>
+      <AttachmentDownloadStackContext.Provider value={visible.length > 0 ? (
         <DownloadToastStack className={stackClassName}>
           {visible.map((entry) => {
             const dismiss = () => {
@@ -221,12 +223,18 @@ export function AttachmentDownloads({ children, stackClassName, hitRegion }: {
             />;
           })}
         </DownloadToastStack>
-      ))}
+      ) : null}>
+        {children}
+      </AttachmentDownloadStackContext.Provider>
     </AttachmentDownloadContext.Provider>
   );
 }
 
 /** Positions the stack at the live top edge of the composer, not the viewport. */
-export function AttachmentDownloadAnchor({ children, stack }: { children: ReactNode; stack: ReactNode }) {
-  return <div className="relative shrink-0">{stack}{children}</div>;
+export function AttachmentDownloadAnchor({ children, className = 'relative shrink-0' }: {
+  children: ReactNode;
+  className?: string;
+}) {
+  const stack = useContext(AttachmentDownloadStackContext);
+  return <div className={className}>{stack}{children}</div>;
 }
