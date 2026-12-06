@@ -770,7 +770,9 @@ def _fake_log(start: int) -> callable:
             return "\n".join([
                 _networking(start + 5, 111, "NetworkProcess::initialize"),
                 _networking(start + 20, 111, "NetworkSession::destroySession avibe_session=abc123 https://avibe.bot"),
-                _networking(start + 28, 222, "NetworkConnectionToWebProcess::didClose owner@example.com"),
+                _networking(start + 24, 222, "NetworkConnectionToWebProcess::didClose owner@example.com"),
+                # From when the App's session probe started (start + 26): its own hidden view.
+                _networking(start + 26, 555, "NetworkConnectionToWebProcess::didClose the probe's view"),
                 # From when the sign-in was first seen (start + 29; the App's session probe starts
                 # there) and after the second open began (start + 30): not the first open's.
                 _networking(start + 29, 222, "Failed to get connection to /Users/runner/x"),
@@ -793,7 +795,9 @@ def _fake_log(start: int) -> callable:
                               EXPERIMENT.format(s=4, message="Cookie probe: point=before_first_load "
                                                               "b_has_avibe_session=0 b_has_sb_auth=0 cp_cookies=0"),
                               AWAIT.format(s=20, session="false"),
-                              EXPERIMENT.format(s=21, message="Session probe: status=401 ms=812"),
+                              # Stamped 1.5 s after the probe started at start + 26.
+                              f"{rounds._local(start + 27)}.500 Df Avibe[4321:1f2e] [bot.avibe.ios:CookieExperiment] "
+                              "Session probe: status=401 ms=1500",
                               OPEN.format(s=40, routed=0, webkit=0),
                               AWAIT.format(s=59, session="true")])
         if window_start == rounds._local(start + 160 - 2):
@@ -1212,3 +1216,15 @@ def test_the_release_search_stops_the_run_on_any_hook(tmp_path, planted, verdict
                           text=True, cwd=tmp_path)
     assert done.returncode == code, done.stdout + done.stderr
     assert verdict in done.stdout.splitlines()
+
+
+def test_the_session_probes_start_is_its_stamp_less_its_ms():
+    began = 1_800_000_040
+    line = "{stamp} Df Avibe[4321:1f2e] [bot.avibe.ios:CookieExperiment] Session probe: status=200 ms={ms}"
+    assert rounds.session_probe_start(line.format(stamp=f"{rounds._local(began)}.250", ms=1250)) == began - 1
+    assert rounds.session_probe_start(line.format(stamp=f"{rounds._local(began)}.900", ms=400)) == began
+    # Another subsystem's, a lookalike, or none: no start.
+    assert rounds.session_probe_start(
+        line.format(stamp=f"{rounds._local(began)}.250", ms=1).replace("bot.avibe.ios", "com.apple.WebKit")) is None
+    assert rounds.session_probe_start(line.format(stamp=f"{rounds._local(began)}.250", ms="1 owner@example.com")) is None
+    assert rounds.session_probe_start("") is None

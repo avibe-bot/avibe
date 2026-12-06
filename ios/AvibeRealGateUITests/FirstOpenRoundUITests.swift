@@ -46,8 +46,8 @@ import XCTest
 /// A second closed line follows it, `[rounds] marks round=<k> arm=<arm> list_at=<epoch seconds>
 /// tap_at=<epoch seconds> landed_at=<epoch seconds>`: when the instance row was first seen online,
 /// when the first open's tap was made, and when the screen it landed on was first seen (before the
-/// hold that decides it, so before the App's session probe can touch the store; the workflow reads
-/// the store's cookie file's modification time at those moments).
+/// hold that decides it; the report also cuts at the App's session probe's own start, which can come
+/// a poll earlier; the workflow reads the store's cookie file's modification time at those moments).
 /// It never fails for where it landed: that is the measurement. It fails only when
 /// it could not measure (configuration, sign-in, the instance row of the first open). No
 /// screenshots, no attachments, no label text, host or address in any line.

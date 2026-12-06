@@ -64,10 +64,12 @@ workflow prints about the rounds:
     the flush at each point (``flush_outcomes``: done, timeout, unavailable or none), the first
     open's ``Session probe:`` status (``session_probe``), WebKit Networking's process ids in the
     first open's part of the round (up to the second open's start, and for a sign-in landing up to
-    when the sign-in was first seen, before the App's session probe; ``networking_pids``: distinct ids; ``networking_restart``: more than one id
+    when the sign-in was first seen or the App's session probe started, whichever was first;
+    ``networking_pids``: distinct ids; ``networking_restart``: more than one id
     after the instance row was seen online; counts of lines containing ``destroySession``,
     ``didClose`` and ``Failed to get connection``; never their text), and the store's cookie file's
-    modification time at the three marks (``cookie_file_mtime_offsets``: seconds after the round's
+    modification time at the three marks, the landing one no later than the session probe's start
+    (``cookie_file_mtime_offsets``: seconds after the round's
     start, ``none`` while the file did not exist) with the number of cookie files at the round's
     end (``cookie_files``);
   - one ``shape`` line per round: how many App log lines in the window contain the words ``first
@@ -284,11 +286,13 @@ class LogFindings:
 class CookieFindings:
     """The first open's cookie experiment lines: per point, the first probe (``<0|1>:<0|1>:<n>``) and
     the first flush outcome (``done`` with its ms, ``timeout`` or ``unavailable``); the first session
-    probe's status."""
+    probe's status, and when that probe started (epoch seconds, rounded down: its line's stamp less
+    its ms; the App makes the probe's hidden view then)."""
 
     def __init__(self, probes: dict[str, str], flushes: dict[str, tuple[str, int | None]],
-                 session: str | None) -> None:
+                 session: str | None, session_started: int | None = None) -> None:
         self.probes, self.flushes, self.session = probes, flushes, session
+        self.session_started = session_started
 
 
 PROBE = re.compile(r"cookie probe point=(?P<point>signin|tap|before_first_load) b_has_avibe_session=(?P<s>[01]) "
@@ -298,7 +302,25 @@ FLUSH = re.compile(r"cookie flush_(?:done point=(?P<point>signin|tap|before_firs
 SESSION_PROBE = re.compile(r"session probe status=(?P<status>200|401|other) ms=[0-9]{1,6}")
 
 
-def cookie_findings(templates: list[str]) -> CookieFindings:
+STAMP_FRACTION = re.compile(r"(?P<stamp>[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2})(?P<fraction>\.[0-9]{1,9})?")
+
+
+def session_probe_start(text: str) -> int | None:
+    """When the first `Session probe:` App line's probe started: the line's local stamp (as `_local`
+    writes it) less its ms, as epoch seconds rounded down. `None` without such a line."""
+    for raw in text.splitlines():
+        line = host_evidence.LINE.match(raw)
+        if not line or line.group("subsystem") != host_evidence.APP_SUBSYSTEM:
+            continue
+        found = host_evidence.TEMPLATES["session probe"].fullmatch(line.group("message").rstrip())
+        stamp = STAMP_FRACTION.match(raw)
+        if found and stamp:
+            epoch = time.mktime(time.strptime(stamp["stamp"], "%Y-%m-%d %H:%M:%S")) + float(stamp["fraction"] or 0)
+            return int((epoch * 1000 - int(found["ms"])) // 1000)
+    return None
+
+
+def cookie_findings(templates: list[str], started: int | None = None) -> CookieFindings:
     probes: dict[str, str] = {}
     flushes: dict[str, tuple[str, int | None]] = {}
     session = None
@@ -312,7 +334,7 @@ def cookie_findings(templates: list[str]) -> CookieFindings:
                 flushes.setdefault(found["missed"], (found["outcome"], None))
         elif (found := SESSION_PROBE.fullmatch(line)) and session is None:
             session = found["status"]
-    return CookieFindings(probes, flushes, session)
+    return CookieFindings(probes, flushes, session, started)
 
 
 DEBUG_OPEN = re.compile(r"direct debug_open route_before_first_load=([01]) webkit_mode=([01])")
@@ -356,7 +378,7 @@ def analyze_log(text: str, awaiting_before: int | None = None) -> LogFindings:
     awaiting = [found.groupdict() for found in map(AWAITING.fullmatch, first_templates) if found]
     return LogFindings(bool(late), ms, min(len(keyword), 999), min(len(late), 999), path, mode,
                        awaiting[0] if awaiting else None, _awaiting_log(text, first_open, cut, bool(awaiting)),
-                       cookie_findings(first_templates))
+                       cookie_findings(first_templates, session_probe_start(first_open)))
 
 
 def _is_awaiting_template(line: str) -> bool:
@@ -665,20 +687,25 @@ def report(records: list[Record], bad: int, simulator: str, crash_dir: Path, nam
             try:
                 after = marks[0] if marks else record.start
                 # The first open's part of the round: up to the second open's start, when there was one,
-                # and for a sign-in landing up to when the sign-in was first seen (the App's session
-                # probe, which makes a hidden view of its own, starts there).
+                # and for a sign-in landing up to when the sign-in was first seen or, earlier, when the
+                # App's session probe (which makes a hidden view of its own) started.
                 until = record.second_from or record.end
                 cut = record.second_from
-                if record.landed == "signin" and marks:
-                    cut = min(marks[2], until)
-                    until = cut
+                if record.landed == "signin":
+                    for bound in (marks[2] if marks else None, cookies.session_started if cookies else None):
+                        if bound is not None and bound < until:
+                            cut = until = bound
                 networking = analyze_networking(networking_log(simulator, record.start, until, run), after, cut)
             except subprocess.TimeoutExpired:
                 log_wedged = True
             except Exception:  # noqa: BLE001 - never print an exception text
                 networking = None
         try:
-            mtimes, files = cookie_file(names_dir, record.seq, marks, record.start)
+            landing_marks = marks
+            if marks and cookies and cookies.session_started is not None:
+                # The landing sample comes from before the session probe could write the jar.
+                landing_marks = (marks[0], marks[1], min(marks[2], cookies.session_started))
+            mtimes, files = cookie_file(names_dir, record.seq, landing_marks, record.start)
         except Exception:  # noqa: BLE001
             mtimes, files = "unknown", "unknown"
         if cookies is None:
