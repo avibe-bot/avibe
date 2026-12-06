@@ -155,7 +155,7 @@ jobs:
           xcrun --sdk macosx --show-sdk-version
           echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           node-version: "22.23.4"
           cache: npm
@@ -163,7 +163,7 @@ jobs:
             ui/package-lock.json
             desktop/package-lock.json
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: uv.lock
@@ -830,13 +830,13 @@ jobs:
           test "$(xcodebuild -version | head -n 1)" = 'Xcode 26.6'
           python -I -c 'import os,re; n=r"(?:0|[1-9][0-9]*)"; v=os.environ["ACCEPTANCE_VERSION"]; assert len(v)<=80 and re.fullmatch(rf"{n}\.{n}\.{n}-acceptance\.{n}", v), "expected X.Y.Z-acceptance.N"'
           echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: '22.23.4'
           # Do not let a previous run on this branch supply build inputs outside
           # the diff the release lead reviews for this commit.
           package-manager-cache: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
         with:
           enable-cache: false
       - name: Build Workbench and bootstrap UI
