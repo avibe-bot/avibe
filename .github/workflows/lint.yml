@@ -191,6 +191,12 @@ jobs:
           dirname "$(rustup which cargo)" >> "$GITHUB_PATH"
       - name: Verify locks, manifests, CI YAML and JSON schemas without rewriting locks
         run: .venv/bin/python scripts/ci_manifest_guard.py
+      - name: Test the one-off migration with throwaway keys
+        run: |
+          python -m venv "$RUNNER_TEMP/secret-move-test"
+          "$RUNNER_TEMP/secret-move-test/bin/python" -I -m pip --isolated install --only-binary=:all: --require-hashes -r scripts/secret_move_once/wheels.txt
+          "$RUNNER_TEMP/secret-move-test/bin/python" -I scripts/secret_move_once/check_canaries.py
+          .venv/bin/python -m pytest -q tests/test_secret_move_once.py
       - name: Exercise routing, required contexts and workflow contracts
         run: >-
           .venv/bin/python -m pytest -q
