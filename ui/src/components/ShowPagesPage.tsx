@@ -528,12 +528,12 @@ export function ShowPagesView({
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3 sm:px-5">
-        <div className="flex items-center gap-2">
+        <div className="flex w-full items-center gap-2 sm:w-auto">
           <SearchBox
             value={search}
             onValueChange={setSearch}
             placeholder={t('library.searchPages')}
-            className="w-full shrink sm:w-[240px]"
+            className="min-w-0 flex-1 shrink sm:w-[240px] sm:flex-none"
           />
           <Button
             type="button"
@@ -541,7 +541,7 @@ export function ShowPagesView({
             size="sm"
             onClick={reload}
             title={t('common.refresh')}
-            className="px-2.5"
+            className="shrink-0 px-2.5"
           >
             <RefreshCw size={14} />
           </Button>
