@@ -198,6 +198,15 @@ Other errors are deliberately not frames: each failing call surfaces through the
 toast/inline-error pattern, which implementation already owns. The wrong-code case is the
 exception because it is part of the main flow, not an exceptional one.
 
+## Naming (owner, 2026-12-06)
+
+User-facing copy calls the device **语音硬件 / voice hardware**, in both locales, everywhere. Not
+「板子」, not "board" — those are engineering shorthand and stay in code comments and this document
+only. `CoreS3` may still appear as a model name where it identifies hardware. Sentences were
+rewritten rather than word-substituted, so the Chinese drops or pronouns the subject where a
+literal replacement would read badly; implementation should carry the same discipline into
+`en.json` / `zh.json`.
+
 ## Design constraints held
 
 - Shipped primitives only: `SettingsLayout`, `SettingsPageShell`, `SettingsPanel`, `SettingsRow`,
@@ -212,16 +221,24 @@ exception because it is part of the main flow, not an exceptional one.
   acceptance, and the implementation should use one real input per digit with autocomplete
   `one-time-code`.
 
-## Remaining decisions
+## Provisioning, and the two secrets (owner, 2026-12-06)
 
-- **Whether the board's hotspot is protected, and where its password comes from, is undecided
-  (owner, 2026-12-05).** Provisioning is settled — join the board's own Wi-Fi hotspot from a phone
-  and pick the home network on the device's own page, with Avibe guiding only and the six-digit
-  bind remaining the main action, no WeChat and no Bluetooth. What is not settled is whether that
-  hotspot is open or carries a per-device password shown on the board's screen. Step 2 of the
-  guide therefore says to join the hotspot and claims nothing either way: it must not imply the
-  hotspot is open, and it must not invent a password step. Once that is decided the step gets one
-  sentence, and not before.
+Provisioning is the board's own hotspot: join `Vibey-xxxx` from a phone and pick the home network
+on the device's own page. Avibe guides only; the six-digit bind stays the main action. No WeChat,
+no Bluetooth.
+
+**The hotspot is protected with a random password the board shows on its screen** when it enters
+provisioning. So the board displays two different secrets, at two different moments, on the same
+small screen:
+
+| | shown when | typed where | what it does |
+| --- | --- | --- | --- |
+| hotspot password | the board enters provisioning | on the **phone**, joining `Vibey-xxxx` | lets the phone reach the board's setup page |
+| six-digit code | after the board is online and has asked this instance | in **Avibe**, on this page | binds the board to this instance |
+
+They are unrelated and must never be presented as interchangeable. Guide step 2 therefore names
+the hotspot, says the password is on the board's screen at that moment, and carries one line
+saying it is not the six digits. The page never asks for a home Wi-Fi name or password.
 
 ## Authorization
 
@@ -244,7 +261,8 @@ enforce Owner admission independently of the UI.
   existing or pending binding. Repeated wrong codes are rate-limited server-side.
 - An existing binding is never overwritten and never revoked by any automatic path: Unpair is the
   only removal, it is confirmed, and the confirmation carries the recovery cost in both locales:
-  「取消配对会立刻断开这台板子。」 / "Unpairing disconnects this board immediately." Actions:
+  「取消配对会立刻断开这台语音硬件。」 / "Unpairing disconnects this voice hardware immediately."
+  Actions:
   「取消配对」 / "Unpair" and 「保留配对」 / "Keep it". Reuse the shipped confirmation dialog; this
   needs no new component and no frame. The dialog is bound to the binding id it was opened for,
   and that id is what the conditional revoke checks. If the plugin in use cannot revoke
@@ -265,6 +283,8 @@ enforce Owner admission independently of the UI.
 - The paired state offers an action for the one thing it cannot observe — restart the board, it
   fetches its credential on every boot — rather than only naming what is invisible. No fake online
   badge, and no return to confirmation polling.
+- The hotspot password and the six-digit code are never confusable: the guide names which screen
+  each is typed into, and says once that they are not the same thing.
 - Avibe never asks for a Wi-Fi network or password, and nothing above the code box stands between
   an owner who already has digits and the Bind button — including the who-answers picker.
 - Who-answers is disabled while running and the reason is visible.

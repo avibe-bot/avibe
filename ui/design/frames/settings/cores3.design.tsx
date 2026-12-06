@@ -81,7 +81,7 @@ const designFrames = frames([
   page('desktop-not-installed', '桌面 · 还没装语音硬件支持', { kind: 'not-installed' }, DESKTOP),
   list('phone-list', '手机 · 实验性列表', IPHONE_17_PRO),
   page('phone-pair', '手机 · 配对（已看到码）', { kind: 'unpaired', accepting: true }, IPHONE_17_PRO),
-  page('phone-pair-guide', '手机 · 展开的流程引导（站在板子旁边时看的就是这屏）', { kind: 'unpaired', accepting: true, guideOpen: true }, { ...IPHONE_17_PRO, height: 1500 }),
+  page('phone-pair-guide', '手机 · 展开的流程引导（站在设备旁边时看的就是这屏）', { kind: 'unpaired', accepting: true, guideOpen: true }, { ...IPHONE_17_PRO, height: 1500 }),
   page('phone-running', '手机 · 已配对并运行', { kind: 'paired', running: true }, IPHONE_17_PRO),
 ]);
 

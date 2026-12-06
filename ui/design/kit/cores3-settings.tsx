@@ -65,12 +65,12 @@ function PairPanel({ accepting, wrongCode, guideOpen }: { accepting: boolean; wr
         title={d('配对设备', 'Pair a device')}
         description={accepting
           ? d(
-            '板子联网之后，屏幕上会显示六位数字，输进来就绑上了。',
-            'Once the board is online it shows six digits on its screen. Type them here and it is bound.',
+            '语音硬件联网之后，屏幕上会显示六位数字，输进来就绑上了。',
+            'Once the voice hardware is online it shows six digits on its screen. Type them here and it is bound.',
           )
           : d(
-            '默认不接受任何语音设备。先开启接入，板子才来得了。',
-            'Voice devices are not accepted by default. Turn on this computer’s connection point so a board can reach it.',
+            '默认不接受任何语音硬件。先开启接入，它才来得了。',
+            'No voice hardware is accepted by default. Turn on this computer’s connection point so yours can reach it.',
           )}
         descriptionFullWidth
       >
@@ -93,7 +93,7 @@ function PairPanel({ accepting, wrongCode, guideOpen }: { accepting: boolean; wr
             {/* The slot is always in flow: an error must not shove the button out from under a finger. */}
             <p className={`min-h-4 text-xs leading-relaxed ${wrongCode ? 'text-pink-ink' : 'text-muted'}`}>
               {wrongCode
-                ? d('这个码不对，或者已经过期了。板子屏幕上现在显示的才算数。', 'That code is wrong or has expired. Whatever the board shows now is the one that counts.')
+                ? d('这个码不对，或者已经过期了。语音硬件屏幕上现在显示的才算数。', 'That code is wrong or has expired. Whatever the voice hardware shows now is the one that counts.')
                 : d('数字会过一阵换一次，以屏幕上当前显示的为准。', 'The digits change from time to time; go by what the screen shows now.')}
             </p>
             <Button variant="brand" className="min-h-11 w-fit">{d('绑定', 'Bind')}</Button>
@@ -104,8 +104,8 @@ function PairPanel({ accepting, wrongCode, guideOpen }: { accepting: boolean; wr
                 and a board may talk. Turning this on allows only the first. */}
             <p className="text-xs leading-relaxed text-muted">
               {d(
-                '开启之后，板子可以来要一个配对码。在你把码输进来之前，它还不能用来说话。',
-                'Once on, a board can come and ask for a pairing code. Until you enter that code here, it still can’t be used to talk.',
+                '开启之后，语音硬件可以来要一个配对码。在你把码输进来之前，它还不能用来说话。',
+                'Once on, voice hardware can come and ask for a pairing code. Until you enter that code here, it still can’t be used to talk.',
               )}
             </p>
             <Button variant="brand" className="min-h-11 w-fit">{d('开启接入', 'Turn on')}</Button>
@@ -127,7 +127,7 @@ function PairPanel({ accepting, wrongCode, guideOpen }: { accepting: boolean; wr
         {accepting && (
           <div className="flex flex-wrap items-center gap-3 px-5 py-4">
             <p className="text-xs leading-relaxed text-muted">
-              {d('接入已开启，板子可以来要配对码了。', 'The connection point is on; a board can come for a pairing code.')}
+              {d('接入已开启，语音硬件可以来要配对码了。', 'The connection point is on; voice hardware can come for a pairing code.')}
             </p>
             <Button variant="secondary" className="ml-auto min-h-11">{d('停止接入', 'Turn off')}</Button>
           </div>
@@ -160,16 +160,26 @@ function BoardGuide({ open }: { open?: boolean }) {
         <div className={step}>
           <span className={num}>1</span>
           <span>{d(
-            '板子的固件要支持配对码——就是联网后屏幕上自己显示六位数字的那种。设备出厂带的固件不一定支持。',
-            'The board needs firmware that supports pairing codes — the kind that puts six digits on its own screen once it is online. The firmware a board ships with may not.',
+            '语音硬件的固件要支持配对码——就是联网后屏幕上自己显示六位数字的那种。出厂自带的固件不一定支持。',
+            'The voice hardware needs firmware that supports pairing codes — the kind that puts six digits on its own screen once it is online. The firmware it ships with may not.',
           )}</span>
         </div>
         <div className={step}>
           <span className={num}>2</span>
-          <span>{d(
-            '用手机连上板子自己的热点，在它弹出的页面里把板子接进你家的 Wi-Fi。这一步在板子上做，Avibe 不经手你的 Wi-Fi 密码。',
-            'Join the board’s own hotspot from your phone and connect it to your home Wi-Fi on the page it opens. That happens on the board; Avibe never handles your Wi-Fi password.',
-          )}</span>
+          <span>
+            {d(
+              '用手机连语音硬件自己的热点，名字像 Vibey-xxxx。连接时要输入密码，密码这会儿就显示在语音硬件的屏幕上。连上之后，在弹出的页面里把它接进你家的 Wi-Fi——这一步在设备上做，Avibe 不经手你家的 Wi-Fi 密码。',
+              'Join the voice hardware’s own hotspot from your phone — it is named something like Vibey-xxxx. Joining it asks for a password, and the voice hardware is showing that password on its screen right then. Once joined, connect it to your home Wi-Fi on the page that opens: that happens on the device, and Avibe never handles your home Wi-Fi password.',
+            )}
+            {/* Two different secrets appear on the same small screen at different moments. Saying
+                so once here costs a line and saves the owner from typing one into the other. */}
+            <span className="mt-1 block text-[11px]">
+              {d(
+                '这个热点密码和后面要输进 Avibe 的六位数字不是一回事。',
+                'That hotspot password is not the six digits you will type into Avibe later.',
+              )}
+            </span>
+          </span>
         </div>
         <div className="flex flex-col gap-2">
           <div className={step}>
@@ -189,8 +199,8 @@ function BoardGuide({ open }: { open?: boolean }) {
         <div className={step}>
           <span className={num}>4</span>
           <span>{d(
-            '板子联网之后再过一会儿，屏幕上才会出现六位数字——联上网不等于马上有码。等久了没出现，就重启一次板子再看。',
-            'The six digits appear a little after the board gets online — being on Wi-Fi does not mean a code is there yet. If it stays blank, restart the board and look again.',
+            '语音硬件联网之后再过一会儿，屏幕上才会出现六位数字——联上网不等于马上有码。等久了没出现，就重启一次再看。',
+            'The six digits appear a little after the voice hardware gets online — being on Wi-Fi does not mean a code is there yet. If it stays blank, restart it and look again.',
           )}</span>
         </div>
       </div>
@@ -209,16 +219,16 @@ function DevicePanel({ running }: { running: boolean }) {
         <SettingsRow
           title={DEVICE.name}
           description={d(
-            '这台电脑记下了这台板子。它有没有取到凭据、现在在不在线，这里都看不到。',
-            'This computer has a record of this board. Whether it has collected its credential, and whether it is online now, are not visible here.',
+            '这台电脑记下了这台语音硬件。它有没有取到凭据、现在在不在线，这里都看不到。',
+            'This computer has a record of this voice hardware. Whether it has collected its credential, and whether it is online now, are not visible here.',
           )}
           meta={DEVICE.id}
         />
         <SettingsRow
           title={d('这台电脑的接入', 'Connection point on this computer')}
           description={running
-            ? d('板子现在可以连上来。', 'The board can connect now.')
-            : d('开启后板子才能连上来。', 'The board can connect once you turn this on.')}
+            ? d('语音硬件现在可以连上来。', 'The voice hardware can connect now.')
+            : d('开启后语音硬件才能连上来。', 'The voice hardware can connect once you turn this on.')}
           control={running
             ? <Badge variant="success">{d('已开启', 'On')}</Badge>
             : <Badge variant="secondary">{d('已停止', 'Off')}</Badge>}
@@ -257,8 +267,8 @@ function DevicePanel({ running }: { running: boolean }) {
           instead of leaving Stop and Unpair as the only things left to press. */}
       <div className="flex flex-col gap-1 text-[11px] leading-relaxed text-muted">
         <p>{d(
-          '板子没反应？把它重启一次——每次开机联网，它都会到这台电脑来取一次凭据。',
-          'Board not responding? Restart it — every time it boots and gets online it comes to this computer for its credential.',
+          '语音硬件没反应？把它重启一次——每次开机联网，它都会到这台电脑来取一次凭据。',
+          'Voice hardware not responding? Restart it — every time it boots and gets online it comes to this computer for its credential.',
         )}</p>
         <p>{d(
           '设备上的对话和 Avibe 里的聊天分开，也不能执行任务。',
