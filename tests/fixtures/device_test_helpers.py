@@ -285,13 +285,14 @@ def _reap_process_entry_now(
 
 
 def _on_worker_sigterm(signum: int, frame: Any) -> None:
-    global _PREVIOUS_SIGTERM_HANDLER, _SIGTERM_HANDLER_INSTALLED
-    with _OWNED_GROUPS_LOCK:
-        entries = list(_ACTIVE_OWNED_GROUPS.values())
-        _ACTIVE_OWNED_GROUPS.clear()
-        previous = _PREVIOUS_SIGTERM_HANDLER
-        _PREVIOUS_SIGTERM_HANDLER = None
-        _SIGTERM_HANDLER_INSTALLED = False
+    global _ACTIVE_OWNED_GROUPS, _PREVIOUS_SIGTERM_HANDLER, _SIGTERM_HANDLER_INSTALLED
+    # Signal handlers may interrupt the main thread while it holds _OWNED_GROUPS_LOCK,
+    # so read the copy-on-write registry snapshot without acquiring any lock.
+    entries = list(_ACTIVE_OWNED_GROUPS.values())
+    _ACTIVE_OWNED_GROUPS = {}
+    previous = _PREVIOUS_SIGTERM_HANDLER
+    _PREVIOUS_SIGTERM_HANDLER = None
+    _SIGTERM_HANDLER_INSTALLED = False
     for proc, founded_group, created in reversed(entries):
         try:
             _reap_process_entry_now(proc, founded_group=founded_group, created=created)
@@ -325,9 +326,11 @@ def register_owned_process(
         resolved_founded = _resolve_owned_pgid(proc, founded_group=None, created=created) is not None
     if not _POSIX_PROCESS_GROUPS or not isinstance(getattr(proc, "pid", None), int) or proc.pid <= 0:
         return bool(resolved_founded), created
-    global _PREVIOUS_SIGTERM_HANDLER, _SIGTERM_HANDLER_INSTALLED
+    global _ACTIVE_OWNED_GROUPS, _PREVIOUS_SIGTERM_HANDLER, _SIGTERM_HANDLER_INSTALLED
     with _OWNED_GROUPS_LOCK:
-        _ACTIVE_OWNED_GROUPS[proc.pid] = (proc, bool(resolved_founded), created)
+        updated = dict(_ACTIVE_OWNED_GROUPS)
+        updated[proc.pid] = (proc, bool(resolved_founded), created)
+        _ACTIVE_OWNED_GROUPS = updated
         if not _SIGTERM_HANDLER_INSTALLED and threading.current_thread() is threading.main_thread():
             try:
                 _PREVIOUS_SIGTERM_HANDLER = signal.getsignal(signal.SIGTERM)
@@ -342,10 +345,12 @@ def unregister_owned_process(proc: subprocess.Popen[Any] | None) -> tuple[bool |
     """Stop tracking a test-owned child once its own teardown takes over."""
     if proc is None or not isinstance(getattr(proc, "pid", None), int):
         return None, None
-    global _PREVIOUS_SIGTERM_HANDLER, _SIGTERM_HANDLER_INSTALLED
+    global _ACTIVE_OWNED_GROUPS, _PREVIOUS_SIGTERM_HANDLER, _SIGTERM_HANDLER_INSTALLED
     with _OWNED_GROUPS_LOCK:
-        entry = _ACTIVE_OWNED_GROUPS.pop(proc.pid, None)
-        if not _ACTIVE_OWNED_GROUPS and _SIGTERM_HANDLER_INSTALLED and threading.current_thread() is threading.main_thread():
+        updated = dict(_ACTIVE_OWNED_GROUPS)
+        entry = updated.pop(proc.pid, None)
+        _ACTIVE_OWNED_GROUPS = updated
+        if not updated and _SIGTERM_HANDLER_INSTALLED and threading.current_thread() is threading.main_thread():
             try:
                 if signal.getsignal(signal.SIGTERM) is _on_worker_sigterm:
                     signal.signal(

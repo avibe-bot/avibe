@@ -426,3 +426,59 @@ def test_browser_main_flow_harness_reaps_listeners_on_keyboard_interrupt(tmp_pat
         if info:
             _cleanup_leaked_pid(int(info["grandchild_pid"]), float(info["grandchild_created"]))
             _cleanup_leaked_pid(int(info["child_pid"]), float(info["child_created"]))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX SIGTERM reentrancy")
+def test_worker_sigterm_does_not_deadlock_while_registry_lock_is_held():
+    import json
+    import select
+    import signal
+
+    ready_r, ready_w = os.pipe()
+    probe_code = (
+        "import os, subprocess, sys, time\n"
+        "from tests.fixtures import device_test_helpers as h\n"
+        f"LAUNCHER = {_LISTENING_GRANDCHILD_LAUNCHER!r}\n"
+        "fd = int(os.environ['READY_FD'])\n"
+        "with h.owned_process_group([sys.executable, '-c', LAUNCHER], stdout=subprocess.PIPE, text=True, close_stdin=False) as proc:\n"
+        "    line = proc.stdout.readline()\n"
+        "    with h._OWNED_GROUPS_LOCK:\n"
+        "        os.write(fd, line.encode('utf-8'))\n"
+        "        os.close(fd)\n"
+        "        time.sleep(30)\n"
+    )
+    info: dict[str, object] = {}
+    worker = subprocess.Popen(
+        [sys.executable, "-c", probe_code],
+        cwd=Path(__file__).resolve().parents[1],
+        env={**os.environ, "READY_FD": str(ready_w)},
+        pass_fds=(ready_w,),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    os.close(ready_w)
+    try:
+        ready, _, _ = select.select([ready_r], [], [], 30.0)
+        assert ready, f"probe never signaled lock held: {worker.stderr.read() if worker.stderr else ''}"
+        info = json.loads(os.read(ready_r, 4096).decode("utf-8").strip())
+        assert _port_accepts_connection(int(info["port"]))
+
+        worker.send_signal(signal.SIGTERM)
+        code = worker.wait(timeout=10)
+        assert code == -signal.SIGTERM
+
+        assert not _pid_still_matches(int(info["child_pid"]), float(info["child_created"]))
+        assert not _pid_still_matches(int(info["grandchild_pid"]), float(info["grandchild_created"]))
+        assert not _port_accepts_connection(int(info["port"]))
+    finally:
+        os.close(ready_r)
+        if worker.poll() is None:
+            worker.kill()
+            worker.wait(timeout=5)
+        for stream in (worker.stdout, worker.stderr):
+            if stream is not None and not stream.closed:
+                stream.close()
+        if info:
+            _cleanup_leaked_pid(int(info["grandchild_pid"]), float(info["grandchild_created"]))
+            _cleanup_leaked_pid(int(info["child_pid"]), float(info["child_created"]))

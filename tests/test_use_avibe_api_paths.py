@@ -144,6 +144,20 @@ def test_the_helper_resolves_default_base_from_avibe_config(tmp_path: Path, monk
             "http://127.0.0.1:15100",
         ),
         (
+            {
+                "ui": {"setup_host": "10.0.0.5", "setup_port": 15100},
+                "remote_access": {
+                    "vibe_cloud": {
+                        "enabled": False,
+                        "backend_url": "https://avibe.bot",
+                        "instance_id": "",
+                        "instance_secret": "",
+                    }
+                },
+            },
+            "http://10.0.0.5:15100",
+        ),
+        (
             {"ui": {"setup_host": "10.0.0.5", "setup_port": 15100}},
             "http://10.0.0.5:15100",
         ),

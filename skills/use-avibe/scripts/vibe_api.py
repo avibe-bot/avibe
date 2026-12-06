@@ -29,7 +29,6 @@ DEFAULT_BASE = f"http://{DEFAULT_HOST}:{DEFAULT_PORT}"
 _BOUND_CLOUD_FIELDS = (
     "instance_id",
     "instance_secret",
-    "backend_url",
     "tunnel_token",
     "client_id",
     "session_secret",
