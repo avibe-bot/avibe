@@ -598,7 +598,7 @@ def test_direct_service_backup_expires_from_ordinary_readiness(monkeypatch, tmp_
                          (handoff.UNUSABLE_KEY, 'true', START.isoformat()))
     # Only the census result is injected. The service owns its real migration,
     # staging child, readiness callback, lifecycle and expiry sweep.
-    monkeypatch.setattr(handoff, '_drained', lambda previous, deadline: device != 'waiting')
+    monkeypatch.setattr(handoff, '_drained', lambda previous, deadline, **_: device != 'waiting')
     try:
         with service._shipping_preparation() as prepare:
             prepare(SimpleNamespace(platform='avibe'))

@@ -9,7 +9,9 @@ lease, stop decision, restart job or installer participates.
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 import json
+import logging
 import os
 from pathlib import Path
 import sqlite3
@@ -28,6 +30,36 @@ from vibe.device_storage_state import (
 
 _BUDGET = 10.0
 _EXIT_SETTLE = 1.0  # Time for an exiting process to be reaped, shared by all read races in this start.
+
+
+_WORKER_REASONS = frozenset(('census', 'low_space', 'lock_held', 'reset_pending', 'address_cutoff_pending',
+                             'handoff_unavailable', 'transient_io', 'unknown'))
+
+
+_LOG_REASONS = _WORKER_REASONS | processes._REASONS | {
+    'previous_service', 'previous_page', 'page_publication_pending', 'incomplete_inventory',
+    'census_deadline', 'budget_exhausted', 'owner_unavailable',
+}
+
+
+@dataclass(frozen=True)
+class _WaitReason:
+    code: str = 'unknown'
+    subject: processes.Blocker | processes.Generation | None = None
+    settled: bool = False
+
+    def fields(self):
+        # Only closed codes, a class label and a PID. Never render the subject itself (birth included).
+        fields = ' reason=' + (self.code if self.code in _LOG_REASONS else 'unknown')
+        if self.subject is not None:
+            pid, label = self.subject.pid, self.subject.label
+            if type(pid) is int and 0 < pid < 2**32 and label in processes._LABELS:
+                fields += f' pid={pid} label="{label}"'
+        return fields + (' settle=exhausted' if self.settled else '')
+
+
+def _ignore_reason(reason):
+    pass
 
 
 def _page_record(pid, birth):
@@ -72,7 +104,7 @@ def _wait_for_page(page, deadline):
     return False
 
 
-def _drained(previous, deadline):
+def _drained(previous, deadline, *, note=_ignore_reason):
     live = set(previous)
     recheck = set()
     remaining = _EXIT_SETTLE
@@ -105,38 +137,51 @@ def _drained(previous, deadline):
             # starts. Rescan everyone before handing permission to the worker.
             pause_settle()
             if not _wait_for_page(pending.generation, deadline):
+                note(_WaitReason('page_publication_pending', pending.generation))
                 return False
             continue
         except processes.CoverageUnknown as doubt:
             if not doubt.read_race or not retry_read():
+                blocker = doubt.blocker
+                note(_WaitReason(blocker.reason if blocker else 'incomplete_inventory', blocker, doubt.read_race))
                 return False  # Stable entry, origin, home or inventory uncertainty will not settle on exit time.
             continue
         if not live:
-            return time.monotonic() < deadline
+            clear = time.monotonic() < deadline
+            if not clear:
+                note(_WaitReason('census_deadline'))
+            return clear
         if any(g.role == 'ui' for g in live):
             # Resolved page, possibly observed just before publication. A
             # previously witnessed predecessor is never excused by a later file.
-            if any(g in previous for g in live):
+            prior = next((g for g in live if g in previous), None)
+            if prior is not None:
+                note(_WaitReason('previous_page' if prior.role == 'ui' else 'previous_service', prior))
                 return False
             for page in [g for g in live if g.role == 'ui']:
                 # The current page publishes before it binds. An already-serving
                 # same-home page without that publication is not in its launch race.
                 try:
                     if not _current_page(page) and processes.has_listener(page) and not _current_page(page):
+                        note(_WaitReason('previous_page', page))
                         return False
                 except processes.CoverageUnknown:
                     if not retry_read():
+                        note(_WaitReason('identity_unverified', page, True))
                         return False
                     break  # Re-read listener / publication. Denial does not establish a late publisher.
                 pause_settle()
                 if not _wait_for_page(page, deadline):
+                    note(_WaitReason('page_publication_pending', page))
                     return False
                 live.discard(page)
             continue
         pause_settle()
         if time.monotonic() >= retirement_deadline:
+            note(_WaitReason('previous_service', next(iter(live))))
             return False
         time.sleep(min(.1, max(0., retirement_deadline - time.monotonic())))
+    note(_WaitReason('census_deadline'))
     return False
 
 
@@ -149,8 +194,20 @@ def previous_service():
 
 def prepare_device_storage(*, previous=(), missing_main=False) -> DeviceStorageState:
     """Return a feature result within one wall-clock budget, including census and staging."""
-    deadline = time.monotonic() + _BUDGET - .1  # leave time to cancel and return
-    result = [WAITING]
+    start = time.monotonic()
+    state, reason = _bounded_prepare(previous, missing_main, start + _BUDGET - .1)
+    elapsed = time.monotonic() - start
+    try:
+        logging.getLogger(__name__).info('device_storage_start state=%s elapsed_s=%.3f%s',
+                                         'quiet' if state.quiet else state.state, elapsed,
+                                         reason.fields() if state.state == 'waiting' else '')
+    except Exception:
+        pass  # Diagnostics cannot prevent service startup.
+    return state
+
+
+def _bounded_prepare(previous, missing_main, deadline):
+    result = [(WAITING, _WaitReason())]
     child = []
     cancelled = threading.Event()
     done = threading.Event()
@@ -159,6 +216,7 @@ def prepare_device_storage(*, previous=(), missing_main=False) -> DeviceStorageS
         process = None
         try:
             if not runtime.current_process_owns_service_instance():
+                result[0] = WAITING, _WaitReason('owner_unavailable')
                 return
             root = str(Path(__file__).resolve().parents[1])
             code = ('import sys;sys.path.insert(0,sys.argv.pop(1));'
@@ -167,25 +225,48 @@ def prepare_device_storage(*, previous=(), missing_main=False) -> DeviceStorageS
             process = subprocess.Popen([sys.executable, '-IB', '-c', code, root, str(deadline), str(int(missing_main)),
                                         str(alembic_dir())],
                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                       text=True, encoding='ascii')
+                                       text=True, encoding='ascii', errors='replace')
             child.append(process)
             if cancelled.is_set():
                 return
-            reply = process.stdout.readline(32).strip()
-            if reply == 'census':
+            census_notes = []
+            reply = process.stdout.readline(64)
+            if reply.strip() == 'census':
                 # A late page may publish after ordinary retirement stops waiting.
                 # End its wait before the hard deadline so the worker can classify
                 # a refusal (including quiet WAITING), reply, and exit.
                 remaining = max(0., deadline - time.monotonic())
-                clear = _drained(previous, deadline - min(1., remaining / 2))
+                clear = _drained(previous, deadline - min(1., remaining / 2), note=census_notes.append)
                 if cancelled.is_set():
                     return
                 process.stdin.write('clear\n' if clear else 'wait\n')
                 process.stdin.flush()
-                reply = process.stdout.readline(32).strip()
+                reply = process.stdout.readline(64)
+            word, _, detail = reply.strip().partition(' ')
+            if len(reply) == 64 and not reply.endswith('\n'):
+                # Reject the entire frame. Drain bounded chunks so a full pipe
+                # does not prevent worker exit.
+                word, detail = '', ''
+                while not cancelled.is_set() and process.stdout.read(4096):
+                    pass
+            if detail and not (word in ('waiting', 'quiet') and detail in _WORKER_REASONS):
+                word, detail = '', ''  # Junk after a valid prefix is not a valid state reply.
             code = process.wait(timeout=max(0, deadline - time.monotonic()))
             if not code and not cancelled.is_set():
-                result[0] = {'ready': READY, 'quiet': QUIET, 'unusable': UNUSABLE}.get(reply, WAITING)
+                state = {'ready': READY, 'quiet': QUIET, 'unusable': UNUSABLE}.get(word, WAITING)
+                reason = _WaitReason()
+                if word in ('waiting', 'quiet') and detail in _WORKER_REASONS:
+                    if detail == 'census':
+                        reason = census_notes[-1] if census_notes else reason
+                    else:
+                        reason = _WaitReason(detail)
+                result[0] = state, reason
+            elif time.monotonic() >= deadline:
+                result[0] = WAITING, _WaitReason('budget_exhausted')
+        except subprocess.TimeoutExpired:
+            result[0] = WAITING, _WaitReason('budget_exhausted')
+        except OSError:
+            result[0] = WAITING, _WaitReason('transient_io')
         except Exception:
             pass
         finally:
@@ -211,7 +292,8 @@ def prepare_device_storage(*, previous=(), missing_main=False) -> DeviceStorageS
             child[0].kill()  # Only the exact child we spawned. The helper thread reaps it.
     except Exception:
         cancelled.set()
-    return WAITING
+        return WAITING, _WaitReason()
+    return WAITING, _WaitReason('budget_exhausted')
 
 
 def current_guard():
@@ -282,7 +364,7 @@ def _parent(deadline):
     return pid, record['start_token']
 
 
-def _attempt(main, deadline, missing_main, script_location=None, *, binding=None, census=None):
+def _attempt(main, deadline, missing_main, script_location=None, *, binding=None, census=None, note=_ignore_reason):
     from storage import device_cutover as cut, device_empty_move as empty
     from storage.device_detach import DetachUnavailable, owned_parent
     from storage.device_pool_erase import CLEANUP_ONLY, INTENT
@@ -306,6 +388,7 @@ def _attempt(main, deadline, missing_main, script_location=None, *, binding=None
                           (UNUSABLE_KEY, INTENT, CLEANUP_ONLY)).fetchone():
                 return UNUSABLE
             if reset_in_progress():
+                note('reset_pending')
                 return WAITING
             restage = db.execute('SELECT 1 FROM state_meta WHERE key=?', (RESTAGE_KEY,)).fetchone()
             new_registry = db.execute("SELECT 1 FROM state_meta WHERE key='device.storage.new-registry.v1'").fetchone()
@@ -326,9 +409,11 @@ def _attempt(main, deadline, missing_main, script_location=None, *, binding=None
                 raise admission.StoredDeviceDefect('Stored pairing is missing its private generation')
         if phase != 'paired':
             if not move_has_space(main, main.parent / 'mobile'):
+                note('low_space')
                 return WAITING if empty.has_device_data(main) else QUIET
             print('census', flush=True)
             if census is None or not census():
+                note('census')
                 return WAITING if empty.has_device_data(main) else QUIET
             with _move_scope(main, parent, deadline, binding=binding) as guard:
                 if new_registry:
@@ -350,6 +435,7 @@ def _attempt(main, deadline, missing_main, script_location=None, *, binding=None
         except Exception:
             # The cutoff belongs to the unfinished rename cleanup, not a diagnosis
             # of the phone. A later admitted start retries the same cutoff.
+            note('address_cutoff_pending')
             return WAITING
         if verified and verified[0] != cached:
             _meta(binding, deadline, BASELINE_KEY, verified[0])
@@ -404,11 +490,12 @@ def _worker_result(deadline, census):
     main = paths.get_sqlite_state_path().absolute()
     result = WAITING
     binding = None
+    notes = []
     try:
         binding = admission.RegistryBinding(main)
-        result = _attempt(main, deadline, sys.argv[2] == '1', sys.argv[3], binding=binding, census=census)
-    except (admission.CutoverBusy, MigrationLockTimeout, OSError):
-        pass
+        result = _attempt(main, deadline, sys.argv[2] == '1', sys.argv[3], binding=binding, census=census, note=notes.append)
+    except (admission.CutoverBusy, MigrationLockTimeout, OSError) as exc:
+        notes.append(_exception_reason(exc))
     except (admission.StoredDeviceDefect, InvalidLegacyData, sqlite3.DatabaseError) as exc:
         # Only a positively diagnosed storage defect can justify offering Clear.
         if not isinstance(exc, sqlite3.Error) or admission.sqlite_corruption(exc):
@@ -418,6 +505,18 @@ def _worker_result(deadline, census):
                     _meta(binding, deadline, UNUSABLE_KEY, True)
             except Exception:
                 pass
-    except Exception:
-        pass
-    print('quiet' if result.quiet else result.state, flush=True)
+        else:
+            notes.append(_exception_reason(exc))
+    except Exception as exc:
+        notes.append(_exception_reason(exc))
+    word = 'quiet' if result.quiet else result.state
+    print(word + (' ' + (notes[-1] if notes else 'unknown') if result.state == 'waiting' else ''), flush=True)
+
+
+def _exception_reason(exc):
+    for error in (exc, exc.__cause__, exc.__context__):
+        if isinstance(error, MigrationLockTimeout) or admission.sqlite_contention(error):
+            return 'lock_held'
+        if isinstance(error, (OSError, sqlite3.Error)):
+            return 'transient_io'
+    return 'handoff_unavailable' if isinstance(exc, admission.CutoverNotReady) else 'unknown'

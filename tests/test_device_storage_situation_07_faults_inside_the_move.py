@@ -73,9 +73,9 @@ if variant == 'changed-folder-identity':
         return live
     handoff.processes.discover = observed_discover
     drained = handoff._drained
-    def observed_drain(previous, deadline):
+    def observed_drain(previous, deadline, **kwargs):
         census['admission'] = 'entered'
-        allowed = drained(previous, deadline)
+        allowed = drained(previous, deadline, **kwargs)
         census['admission'] = 'clear' if allowed else 'wait'
         return allowed
     handoff._drained = observed_drain

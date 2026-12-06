@@ -131,9 +131,12 @@ def test_exit_between_status_and_birth_allows_same_start(monkeypatch, released_d
 
 @pytest.mark.parametrize('outcome', ['readable', 'zombie', 'reused', 'reused-unreadable', 'still-unreadable',
                                     'structural', 'structural-quiet', 'environ-exit'])
-def test_command_doubt_at_start(monkeypatch, released_device_data, outcome):
+def test_command_doubt_at_start(monkeypatch, released_device_data, outcome, tmp_path, caplog):
     import main as service
 
+    marker = 'PRIVATE-census-marker@example.invalid'
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path / marker))
+    caplog.set_level('INFO', logger=handoff.__name__)
     quiet = outcome == 'structural-quiet'
     structural = outcome.startswith('structural')
     cfg = _seed_predecessor(monkeypatch, (lambda: None) if quiet else released_device_data)
@@ -152,7 +155,7 @@ def test_command_doubt_at_start(monkeypatch, released_device_data, outcome):
         if outcome == 'environ-exit':
             return ['python', 'main.py']
         if structural:
-            return ['helper', '-c', 'pass', 'main.py']  # Stable argv, unresolved script argument.
+            return ['helper', '-c', 'pass', 'main.py', marker]  # Stable argv, unresolved script argument.
         if outcome in ('readable', 'reused') and len(reads) > 1:
             return ['python', '-m', 'vibe.log_sink']
         raise psutil.AccessDenied(pid)
@@ -171,7 +174,7 @@ def test_command_doubt_at_start(monkeypatch, released_device_data, outcome):
     def environ():
         if outcome == 'environ-exit':
             raise psutil.AccessDenied(pid)
-        return {'USER': owner}  # Read succeeded; no evidence of the home.
+        return {'USER': owner, 'PRIVATE': marker}  # Read succeeded; no evidence of the home.
 
     if outcome == 'environ-exit':
         # Known service launch; only its home observation fails.
@@ -184,9 +187,9 @@ def test_command_doubt_at_start(monkeypatch, released_device_data, outcome):
     monkeypatch.setattr(runtime, 'process_start_token', birth)
     decisions = []
     drained = handoff._drained
-    def observe_deadline(previous, deadline):
+    def observe_deadline(previous, deadline, **kwargs):
         began = time.monotonic()
-        result = drained(previous, deadline)
+        result = drained(previous, deadline, **kwargs)
         decisions.append((result, time.monotonic() - began))
         return result
     monkeypatch.setattr(handoff, '_drained', observe_deadline)
@@ -199,6 +202,14 @@ def test_command_doubt_at_start(monkeypatch, released_device_data, outcome):
         ordinary_boundary = timing.boundary_elapsed - census_elapsed  # Worker spawn / storage is not settling time.
         blocked = structural or outcome.endswith('unreadable')
         assert clear is not blocked
+        line, = [r.getMessage() for r in caplog.records if r.getMessage().startswith('device_storage_start ')]
+        assert marker not in line and '1234.5' not in line
+        if blocked:
+            expected = (f'reason=entry_unresolved pid={pid} label="process main.py"' if structural else
+                        f'reason=argv_unavailable pid={pid} label="process command unreadable" settle=exhausted')
+            assert line.endswith(expected)
+        else:
+            assert 'reason=' not in line and 'pid=' not in line
         if not blocked:
             assert prepare.device_storage.state == 'ready'
             assert len(reads) == {'zombie': 1, 'environ-exit': 3}.get(outcome, 2)
