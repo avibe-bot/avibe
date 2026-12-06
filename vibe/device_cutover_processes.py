@@ -68,9 +68,10 @@ class Blocker:
 
 class CoverageUnknown(RuntimeError):
     """A plausible predecessor could not be identified or ruled out."""
-    def __init__(self, blocker: Blocker | None = None):
+    def __init__(self, blocker: Blocker | None = None, *, read_race=False):
         super().__init__('Process coverage unknown')
         self.blocker = blocker
+        self.read_race = read_race or (blocker is not None and blocker.reason in ('argv_unavailable', 'identity_unverified'))
 
 
 def _birth_state(pid: int, start: str | None) -> Literal['gone', 'replaced', 'live'] | None:
@@ -117,6 +118,22 @@ def _read(fn):
         return None
 
 
+class _ProcessReadFailed(CoverageUnknown):
+    """Distinguish missing process attributes from uncertain on-disk launch evidence."""
+
+
+def _process_value(fn, *, allow_empty=False):
+    try:
+        value = fn()
+    except psutil.NoSuchProcess:
+        raise
+    except (psutil.Error, OSError):
+        raise _ProcessReadFailed from None
+    if value is None or (not allow_empty and not value):
+        raise _ProcessReadFailed
+    return value
+
+
 def _target_path(proc: psutil.Process, value: str) -> Path:
     # A container can share the PID namespace but see different mount paths.
     # Relative AVIBE_HOME is resolved by the observed process, not our cwd.
@@ -128,13 +145,13 @@ def _target_path(proc: psutil.Process, value: str) -> Path:
         if not (base.joinpath('ns/mnt').samefile('/proc/self/ns/mnt') and base.joinpath('root').samefile('/proc/self/root')):
             raise CoverageUnknown
         if not target.is_absolute():
-            cwd = proc.cwd()
+            cwd = _process_value(proc.cwd)
             if not cwd or not Path(cwd).is_absolute() or not base.joinpath('cwd').samefile(cwd):
                 raise CoverageUnknown
             return Path(cwd) / target
     if target.is_absolute():
         return target
-    cwd = proc.cwd()
+    cwd = _process_value(proc.cwd)
     if not cwd or not Path(cwd).is_absolute():
         raise CoverageUnknown
     return Path(cwd) / target
@@ -225,9 +242,7 @@ def _home_predates_birth(directory, info, born):
 
 
 def _same_home(proc: psutil.Process, home: os.stat_result) -> bool | None:
-    env = _read(proc.environ)
-    if not env:
-        return None
+    env = _process_value(proc.environ)
     user_home = env.get('USERPROFILE') if os.name == 'nt' else env.get('HOME')
     value = env.get(paths.AVIBE_HOME_ENV)
     if value and (value == '~' or value.startswith('~/')):
@@ -244,7 +259,7 @@ def _same_home(proc: psutil.Process, home: os.stat_result) -> bool | None:
         return None
     all_resolved = True
     modern_predates = False
-    born = proc.create_time()
+    born = _process_value(proc.create_time)
     for index, name in enumerate(candidates):
         try:
             target = _target_path(proc, name)
@@ -372,7 +387,7 @@ class _EntryHistoryUnknown(CoverageUnknown):
 def _entry_file(proc, path):
     # A newly published file or retargeted link is not evidence of what a
     # still-live interpreter ran. Timestamps can veto a match, never prove one.
-    born = proc.create_time()
+    born = _process_value(proc.create_time)
     file = _observed_path(path, born)
     info = file.stat()
     if not stat.S_ISREG(info.st_mode):
@@ -405,7 +420,7 @@ def _matches_entry(proc, path, leaves, role):
     except FileNotFoundError:
         # A missing leaf in a known layout, not an unreadable parent, a
         # dangling link, a foreign root, or some other missing import origin.
-        parent = _observed_path(path.parent, proc.create_time())
+        parent = _observed_path(path.parent, _process_value(proc.create_time))
         file = parent / path.name
         try:
             file.lstat()
@@ -443,7 +458,9 @@ def _interpreter_image(image):
 
 def _import_role(proc, argv, switches, leaf, role, image):
     """Inspect ordinary launch roots only. Never load a module, .pth file or entry code."""
-    env = proc.environ()
+    # A readable empty environment can still resolve an absolute venv entry;
+    # unlike home placement, import resolution does not require HOME.
+    env = _process_value(proc.environ, allow_empty=True)
     ignore_env = bool({'I', 'E'} & switches)
     roots = [] if ({'I', 'P'} & switches or (not ignore_env and env.get('PYTHONSAFEPATH'))) else ['.']
     if not ignore_env and env.get('PYTHONPATH'):
@@ -506,7 +523,7 @@ def _nonproduct_script(proc, value, relative_entry):
     # not identify its child's cwd. Windows ctime is not a directory change time.
     if os.name == 'nt' or (not os.path.isabs(value) and value != relative_entry):
         return False
-    born = proc.create_time()
+    born = _process_value(proc.create_time)
     file = _entry_file(proc, _target_path(proc, value))
     before = file.stat()
     if (not before.st_ino or before.st_nlink != 1 or not before.st_ctime_ns
@@ -555,8 +572,9 @@ def _role(proc: psutil.Process, argv: list[str], tokens=None, *, image=None) -> 
 
 def _observe(pid: int, recorded: set[int], home: os.stat_result, user: str, *, retry: bool = True, stop_witness=None, current_page=None) -> Generation | None:
     label, start = 'process command unreadable', None
-    def unknown(reason):
-        return CoverageUnknown(Blocker(pid, start if valid_birth(start) else None, label, reason) if pid > 0 else None)
+    def unknown(reason, *, read_race=False):
+        return CoverageUnknown(Blocker(pid, start if valid_birth(start) else None, label, reason) if pid > 0 else None,
+                               read_race=read_race)
     try:
         proc = psutil.Process(pid)
         if os.name == 'posix':
@@ -583,15 +601,20 @@ def _observe(pid: int, recorded: set[int], home: os.stat_result, user: str, *, r
         if current_page is not None and page_shape and current_page(Generation(pid, start, 'ui')):
             return None  # Live birth, build, capability and physical home, independent of import roots.
         image = _native_image(proc)
+        read_failed = False
         history_role = None
         try:
             role = _role(proc, argv, tokens, image=image)
         except _EntryHistoryUnknown as exc:
             history_role, role = exc.role, 'unknown'
+        except _ProcessReadFailed:
+            read_failed, role = True, 'unknown'
         except (CoverageUnknown, psutil.AccessDenied, OSError):
             role = 'unknown'
         try:
             matches = _same_home(proc, home) if role != 'different_script' else None
+        except _ProcessReadFailed:
+            read_failed, matches = True, None
         except (CoverageUnknown, psutil.AccessDenied, OSError):
             matches = None
         # A native image is affirmative evidence only for a matching entry and home;
@@ -612,9 +635,9 @@ def _observe(pid: int, recorded: set[int], home: os.stat_result, user: str, *, r
                 return None  # Import spelling alone neither identifies Avibe nor places it in this home.
             if current_page is not None and page_shape and matches:
                 raise PagePublicationPending(Generation(pid, start, 'ui'))
-            raise unknown('entry_unresolved' if tokens[0][0] in _SCRIPTS else 'origin_unresolved')
+            raise unknown('entry_unresolved' if tokens[0][0] in _SCRIPTS else 'origin_unresolved', read_race=read_failed)
         if not matches:
-            raise unknown('home_unplaced')
+            raise unknown('home_unplaced', read_race=read_failed)
         if os.name != 'posix' and owner is None:
             raise unknown('identity_unverified')
         if not launch:

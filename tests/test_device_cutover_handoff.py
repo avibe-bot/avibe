@@ -18,6 +18,7 @@ from config.v2_config import V2Config
 from core import device_channel_release
 from storage import device_cutover as cut
 from storage.importer import repair_sqlite_state
+from tests.fake_pid_helpers import fake_pid
 from tests.fixtures.device_handoff_entry import prior_install, runtime_overlay, settle_launch_files
 from tests.fixtures.device_test_helpers import (
     CHILD_READY_TIMEOUT_SECONDS,
@@ -129,7 +130,7 @@ def test_exit_between_status_and_birth_allows_same_start(monkeypatch, released_d
 
 
 @pytest.mark.parametrize('outcome', ['readable', 'zombie', 'reused', 'reused-unreadable', 'still-unreadable',
-                                    'structural', 'structural-quiet'])
+                                    'structural', 'structural-quiet', 'environ-exit'])
 def test_command_doubt_at_start(monkeypatch, released_device_data, outcome):
     import main as service
 
@@ -139,7 +140,7 @@ def test_command_doubt_at_start(monkeypatch, released_device_data, outcome):
     private = paths.get_state_dir() / 'mobile' / 'mobile.sqlite3'
     before = None if quiet else private.read_bytes()
     psutil = handoff.processes.psutil
-    pid = 2**30  # Synthetic; never look it up on the host.
+    pid = fake_pid()
     process, token = psutil.Process, runtime.process_start_token
     owner = process().username()
     reads = []
@@ -148,6 +149,8 @@ def test_command_doubt_at_start(monkeypatch, released_device_data, outcome):
 
     def command():
         reads.append(time.monotonic())
+        if outcome == 'environ-exit':
+            return ['python', 'main.py']
         if structural:
             return ['helper', '-c', 'pass', 'main.py']  # Stable argv, unresolved script argument.
         if outcome in ('readable', 'reused') and len(reads) > 1:
@@ -156,7 +159,8 @@ def test_command_doubt_at_start(monkeypatch, released_device_data, outcome):
 
     def status():
         statuses.append(None)
-        return psutil.STATUS_ZOMBIE if outcome == 'zombie' and len(statuses) > 1 else psutil.STATUS_RUNNING
+        zombie = (outcome == 'zombie' and len(statuses) > 1) or (outcome == 'environ-exit' and len(reads) > 2)
+        return psutil.STATUS_ZOMBIE if zombie else psutil.STATUS_RUNNING
 
     def birth(p):
         if p != pid:
@@ -164,7 +168,15 @@ def test_command_doubt_at_start(monkeypatch, released_device_data, outcome):
         births.append(None)
         return '5678.0' if outcome.startswith('reused') and len(births) > 1 else '1234.5'
 
-    proc = SimpleNamespace(cmdline=command, status=status, username=lambda: owner, environ=dict,
+    def environ():
+        if outcome == 'environ-exit':
+            raise psutil.AccessDenied(pid)
+        return {'USER': owner}  # Read succeeded; no evidence of the home.
+
+    if outcome == 'environ-exit':
+        # Known service launch; only its home observation fails.
+        monkeypatch.setattr(handoff.processes, '_role', lambda *a, **kw: 'service')
+    proc = SimpleNamespace(cmdline=command, status=status, username=lambda: owner, environ=environ,
                            uids=lambda: SimpleNamespace(real=os.getuid(), effective=os.getuid()))
     monkeypatch.setattr(psutil, 'Process', lambda p=None: proc if p == pid else process(p))
     # Omission from a later pid listing is not an exit witness.
@@ -189,7 +201,7 @@ def test_command_doubt_at_start(monkeypatch, released_device_data, outcome):
         assert clear is not blocked
         if not blocked:
             assert prepare.device_storage.state == 'ready'
-            assert len(reads) == (1 if outcome == 'zombie' else 2)
+            assert len(reads) == {'zombie': 1, 'environ-exit': 3}.get(outcome, 2)
         else:
             assert prepare.device_storage.state == 'waiting' and prepare.device_storage.quiet is quiet
             assert not getattr(prepare, 'device_staged_generation', None)
@@ -211,6 +223,28 @@ def test_command_doubt_at_start(monkeypatch, released_device_data, outcome):
             assert cut._phase(db)['phase'] == 'uninspected'
             assert not private.exists() if quiet else private.read_bytes() == before
             assert not list(private.parent.glob('baseline-*'))
+
+
+def test_retirement_does_not_spend_the_exit_settle_allowance(monkeypatch):
+    now, races, delays = [0.], [], []
+    def sleep(dt):
+        delays.append(dt)
+        now[0] += dt
+
+    service = handoff.processes.Generation(fake_pid(), '1.0', 'service')
+    def scan(**_):
+        if not races or (len(races) == 1 and now[0] >= 1.5):
+            races.append(now[0])
+            blocker = handoff.processes.Blocker(fake_pid(len(races)), '2.0', 'process command unreadable', 'argv_unavailable')
+            raise handoff.processes.CoverageUnknown(blocker)
+        return {service} if now[0] < 2.0 else set()
+
+    monkeypatch.setattr(handoff, 'time', SimpleNamespace(monotonic=lambda: now[0], sleep=sleep))
+    monkeypatch.setattr(handoff.processes, 'recorded_pids', set)
+    monkeypatch.setattr(handoff.processes, 'discover', scan)
+    assert handoff._drained({service}, deadline=8.)
+    assert len(races) == 2 and races[1] - races[0] >= 1.5 and now[0] >= 2.
+    assert sum(dt for dt in delays if dt < .1) < handoff._EXIT_SETTLE
 
 
 @pytest.mark.parametrize('shape', ['script', 'relative', 'directory-alias', 'module', 'checkout'])

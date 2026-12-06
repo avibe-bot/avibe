@@ -10,6 +10,7 @@ import psutil
 import pytest
 
 from config import paths
+from tests.fake_pid_helpers import fake_pid
 from tests.fixtures.device_test_helpers import reap_child
 from tests.test_device_storage_situation_04_interrupted_move import _init_precut_home
 from tests.test_device_storage_situation_05_moved_home_bad_device_side import (
@@ -88,7 +89,7 @@ def test_stale_or_incompatible_publication_cannot_vouch_for_page(tmp_path,monkey
 
 @pytest.mark.parametrize('publishes',[False,True])
 def test_publication_race_uses_remaining_budget(monkeypatch,publishes):
-    page=inventory.Generation(12345,'1234.5','ui')
+    page=inventory.Generation(fake_pid(),'1234.5','ui')
     start=time.monotonic(); deadline=start+.35
     # Published after the ordinary predecessor drain's half-budget has already elapsed.
     monkeypatch.setattr(handoff,'_current_page',lambda g: publishes and g==page and time.monotonic()>=start+.22)
@@ -104,7 +105,7 @@ def test_publication_race_uses_remaining_budget(monkeypatch,publishes):
 
 @pytest.mark.parametrize('publishes', [False, True])
 def test_denied_listener_gets_exit_settle_not_the_publication_window(monkeypatch, publishes):
-    page = inventory.Generation(37, '1234.5', 'ui')
+    page = inventory.Generation(fake_pid(), '1234.5', 'ui')
     clock = [0.0]
     attempts = []
     def denied(**_):

@@ -75,13 +75,21 @@ def _wait_for_page(page, deadline):
 def _drained(previous, deadline):
     live = set(previous)
     recheck = set()
+    remaining = _EXIT_SETTLE
     settle = None
+
+    def pause_settle():
+        # Preserve the unused allowance before an ordinary retirement/publication wait.
+        nonlocal remaining, settle
+        if settle is not None:
+            remaining = max(0., settle - time.monotonic())
+            settle = None
 
     def retry_read():
         nonlocal settle
         now = time.monotonic()
         if settle is None:
-            settle = min(deadline, now + _EXIT_SETTLE)
+            settle = min(deadline, now + remaining)
         if now < settle:
             time.sleep(min(.05, settle - now))
         return time.monotonic() < settle
@@ -95,12 +103,12 @@ def _drained(previous, deadline):
         except processes.PagePublicationPending as pending:
             # Re-read publication for this birth, not the import roots, while it
             # starts. Rescan everyone before handing permission to the worker.
+            pause_settle()
             if not _wait_for_page(pending.generation, deadline):
                 return False
             continue
         except processes.CoverageUnknown as doubt:
-            if (doubt.blocker is None or doubt.blocker.reason not in ('argv_unavailable', 'identity_unverified')
-                    or not retry_read()):
+            if not doubt.read_race or not retry_read():
                 return False  # Stable entry, origin, home or inventory uncertainty will not settle on exit time.
             continue
         if not live:
@@ -120,10 +128,12 @@ def _drained(previous, deadline):
                     if not retry_read():
                         return False
                     break  # Re-read listener / publication. Denial does not establish a late publisher.
+                pause_settle()
                 if not _wait_for_page(page, deadline):
                     return False
                 live.discard(page)
             continue
+        pause_settle()
         if time.monotonic() >= retirement_deadline:
             return False
         time.sleep(min(.1, max(0., retirement_deadline - time.monotonic())))
