@@ -42,6 +42,7 @@ def test_release_tooling_never_runs_from_an_unpinned_checkout():
                         assert "||" in ref, (file, name, producer)
     assert covered == {
         "package",
+        "unsigned-acceptance",
         "signpath-test-build",
         "resolve-desktop-release",
         "build-assets",
