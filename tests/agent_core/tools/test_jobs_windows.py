@@ -283,16 +283,39 @@ async def test_kill_ends_the_whole_tree_and_no_process_can_leave_the_job(tmp_pat
 async def test_the_wrapper_enforces_the_deadline_while_no_host_runs(tmp_path):
     """J3: the host is gone right after the start; the deadline still ends the tree and is recorded."""
     host = _host(tmp_path)
-    job_id = await _start(host, tmp_path, _tree(tmp_path), timeout_s=3)
+    timeout_s = 15  # includes the handshake and both Python interpreter startups on Windows ARM
+    job_id = await _start(host, tmp_path, _tree(tmp_path), timeout_s=timeout_s)
+    job_dir = Path(host.job_dir(job_id))
+    deadline = jobs_module._parse_iso(host.meta(job_id)["created_at"]).timestamp() + timeout_s
     wrapper = _wrapper_pid(host, job_id)
-    shell, grandchild = _tree_pids(tmp_path)
     del host
 
-    assert _wait_until(lambda: _gone(wrapper), timeout_s=15)
+    pid_files = (tmp_path / "shell.pid", tmp_path / "grandchild.pid")
+
+    def diagnostics():
+        # Retain the wrapper's own evidence in the failed assertion (and the existing CI JUnit artifact).
+        details = [f"markers present: {[path.name for path in pid_files if path.exists()]}"]
+        for name in ("stopped", "wrapper.log"):
+            try:
+                with (job_dir / name).open("rb") as handle:
+                    detail = repr(handle.read(2048))
+            except OSError as exc:
+                detail = str(exc)
+            details.append(f"{name}: {detail}")
+        return "; ".join(details)
+
+    assert _wait_until(
+        lambda: all(path.exists() and path.read_text().strip() for path in pid_files), timeout_s=deadline - time.time()
+    ), f"Command tree did not publish both PIDs before the deadline; {diagnostics()}"
+    shell, grandchild = (int(path.read_text()) for path in pid_files)
+
+    assert _wait_until(lambda: _gone(wrapper), timeout_s=deadline + 3 - time.time()), (
+        f"Wrapper outlived the deadline and scheduling allowance; {diagnostics()}"
+    )
     restarted = _host(tmp_path)
-    assert restarted.status(job_id).state == "gone"
-    assert restarted.stop_reason(job_id) == "timeout"
-    assert _wait_until(lambda: _gone(shell) and _gone(grandchild))
+    assert restarted.status(job_id).state == "gone", diagnostics()
+    assert restarted.stop_reason(job_id) == "timeout", diagnostics()
+    assert _wait_until(lambda: _gone(shell) and _gone(grandchild)), diagnostics()
 
 
 async def test_terminating_the_wrapper_ends_its_tree_and_records_no_reason(tmp_path):
