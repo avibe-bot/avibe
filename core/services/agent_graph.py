@@ -46,9 +46,9 @@ from sqlalchemy import and_, bindparam, func, literal_column, or_, select, text
 from sqlalchemy.engine import Engine
 
 from storage import assistant_history
-from storage.configured_assistants import configured_id
 from storage.agent_session_rows import session_openable_in_chat
 from storage.background import _status_query_values, normalize_run_status
+from storage.configured_assistants import configured_id, display_names
 from storage.db import create_sqlite_engine
 from storage.models import agents, agent_runs, agent_sessions, run_definitions, scope_settings, scopes
 
@@ -619,7 +619,9 @@ def _project_assistant_labels(conn, nodes, session_by_id):
             selected[row["id"]] = (row, node, route)
     if not selected:
         return
-    names = assistant_history.binding_names(conn.conn, [row for row, _, _ in selected.values()])
+    names = {}
+    for batch in conn.batches({route for _, _, route in selected.values()}):
+        names.update(display_names(conn.conn, set(batch)))
     missing = [sid for sid, (_, _, route) in selected.items() if route not in names]
     metadata = {}
     for batch in conn.batches(missing):

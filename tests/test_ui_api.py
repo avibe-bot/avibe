@@ -3835,6 +3835,29 @@ def test_telegram_topic_settings_materialize_inherited_mention_default(tmp_path,
         SettingsStore.reset_instance()
 
 
+def test_configured_agent_list_and_detail_share_label_without_command(tmp_path, monkeypatch):
+    from storage import configured_assistants as registry
+    from storage.db import get_cached_sqlite_engine
+    from storage.models import agents
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / ".vibe_remote"))
+    api.get_vibe_agents()  # Initialize the built-ins; the configured route isn't the default.
+    reviewer = api.create_vibe_agent({"name": "reviewer", "backend": "codex"})["agent"]
+    engine = get_cached_sqlite_engine()
+    with engine.begin() as conn:
+        route = registry.create(conn, name="First", verified=registry.CheckedCommand("private-fixture-command", False, []))
+        # Seed an existing named binding; this change doesn't open a new creation surface.
+        conn.execute(agents.update().where(agents.c.id == reviewer["id"]).values(backend=route))
+        registry.change(conn, route, name="Renamed", enabled=False)
+    listed = {row["name"]: row for row in api.get_vibe_agents(include_disabled=True)["agents"]}
+    for name, expected in ((route, "Renamed"), ("reviewer", "reviewer")):
+        for row in (listed[name], api.get_vibe_agent(name)["agent"]):
+            assert (row["name"], row["backend"]) == (name, route)
+            assert (row["display_name"], row["backend_display_name"]) == (expected, "Renamed")
+            assert "private-fixture-command" not in repr(row)
+    assert listed[route]["enabled"] is False
+
+
 def test_vibe_agent_api_crud_and_settings_catalog(tmp_path, monkeypatch):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path / ".vibe_remote"))
 

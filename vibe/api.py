@@ -2222,9 +2222,9 @@ def _catalog_agent_payloads(store, agents, *, brief=False):
     for agent in agents:
         row = _vibe_agent_payload(agent, brief=brief)
         if agent.backend in names:
-            row['backend_display_name'] = names[agent.backend]
-            if agent.id == agent.backend and agent.source == 'configured':
-                row['display_name'] = names[agent.backend]
+            row["backend_display_name"] = names[agent.backend]
+            if agent.id == agent.backend and agent.source == "configured":
+                row["display_name"] = names[agent.backend]
         rows.append(row)
     return rows
 
