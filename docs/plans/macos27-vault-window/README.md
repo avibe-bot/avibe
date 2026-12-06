@@ -10,6 +10,10 @@ The Rust probe, Python runner, entitlements and desktop lockfile match master `6
 
 The existing [hosted job](https://github.com/avibe-bot/avibe/actions/runs/47562304554/job/145806179612) actually ran on `xcode-27`, arm64 macOS **27.0.1 (26A434)**, image `20261123.0387.2`. That was an iOS job, not a Vault pass. Use the existing desktop-shell job on both Mac hosts: assert host major at runtime, print exact version/build, run the three window modes serially, check symbols, and require the shell smoke on the candidate. DSMOKE reaches setup under the shell navigation rule; it does not ask for a passkey. Neither the SDK version nor a successful run on a previous SHA substitutes for this gate.
 
+## Composer caret on xcode-27
+
+The composer caret probe is skipped on `xcode-27` only. On that runner's 27.0.1 (26A434) image the capture showed no placeholder text even before the click: the darkest value was 247, versus 103 on macos-26. The measurement is therefore invalid there. It does not show that the caret is broken, and the failure has nothing to do with this change. macos-26 keeps the gate, with unchanged thresholds. Follow-up: restore the step on `xcode-27` once its capture shows the placeholder. Until then, the caret on macOS 27 is unverified.
+
 ## What the active run did not prove
 
 The Workbench-hidden/covered tests are distinct from another Avibe window **fully covering the card**. AppKit did not report the latter as hidden. The log explicitly says the test did not check the return interval in that case. On uncover, a previously live card can be live immediately; do not promise a fresh two-second delay. This is an existing documented exception in `desktop/README.md`, not a check that passed. No input protection has been strengthened or relaxed here. If product acceptance requires a delay for every full cover, this candidate is blocked on a separate fix and a positive test.

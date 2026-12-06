@@ -483,8 +483,12 @@ jobs:
       # capture: the empty chat composer below a scrolled conversation must
       # draw its caret after a click. WebKit can keep the caret's state and not
       # draw it, which neither the DOM nor Playwright's WebKit shows.
+      # Not on xcode-27: on its 27.0.1 (26A434) image the capture is blank before
+      # the click (darkest 247; macos-26 reads 103 for the placeholder text), so
+      # the measurement is invalid there. macos-26 keeps this gate. Follow-up:
+      # restore it on xcode-27 once the capture shows the placeholder.
       - name: Verify the composer draws its caret in a real WebView
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && matrix.os != 'xcode-27'
         timeout-minutes: 10
         run: |
           set -euo pipefail
