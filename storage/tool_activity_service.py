@@ -12,11 +12,13 @@ from sqlalchemy import bindparam, literal, select, text, union_all
 
 from core.tool_activity import PROJECTION_KEY, capability, linked_step, object_value, project_response
 from storage.agent_transcript import RESPONSE_TYPES
+from storage.db import try_read_index
 from storage.models import agent_events, media_objects, messages, session_turns
 
 
 # Keep each compound SELECT and its bindings below SQLite's portable limits.
 _READ_BATCH_SIZE = 64
+_MESSAGE_PK = "sqlite_autoindex_messages_1"
 
 
 def _response_results(conn, rows: list[Mapping[str, Any]]) -> dict[str, list[dict]]:
@@ -102,18 +104,26 @@ def _media_urls(event: dict, media_by_token: Mapping[str, Any]) -> dict:
     return {**event, "content": {**event["content"], "hosted": {**card, "images": images}}}
 
 
+def _retained_messages(conn, session_id: str, ids: tuple[str, ...]):
+    # Seek the retained IDs; the session/context index otherwise visits historical
+    # rows to filter by ID. Keep both eligibility checks in the database.
+    retained = text(f"""
+        SELECT * FROM messages INDEXED BY {_MESSAGE_PK}
+        WHERE id IN :ids AND session_id = :session AND context_seq IS NOT NULL
+    """).bindparams(bindparam("ids", expanding=True))
+    with try_read_index(_MESSAGE_PK):
+        return conn.execute(retained, {"ids": ids, "session": session_id})
+    return conn.execute(select(messages).where(
+        messages.c.session_id == session_id, messages.c.id.in_(ids), messages.c.context_seq.is_not(None),
+    ))
+
+
 def response_steps(conn, *, session_id: str, response_ids: Iterable[str]) -> list[dict]:
     """Project exactly the caller's retained message window (one response live)."""
     ids = tuple(response_ids)
     if not ids:
         return []
-    # Seek the retained IDs; the session/context index otherwise visits historical
-    # rows to filter by ID. Keep both eligibility checks in the database.
-    retained = text("""
-        SELECT * FROM messages INDEXED BY sqlite_autoindex_messages_1
-        WHERE id IN :ids AND session_id = :session AND context_seq IS NOT NULL
-    """).bindparams(bindparam("ids", expanding=True))
-    rows = [dict(row) for row in conn.execute(retained, {"ids": ids, "session": session_id}).mappings()]
+    rows = [dict(row) for row in _retained_messages(conn, session_id, ids).mappings()]
     # These caches belong to this projection only: no connection/global cache can
     # safely retain a pending result, a Turn state, or a revoked media capability.
     for row in rows:

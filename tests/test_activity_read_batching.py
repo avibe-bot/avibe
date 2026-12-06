@@ -6,6 +6,8 @@ import json
 import pytest
 from sqlalchemy import event, select
 
+from sqlalchemy.exc import OperationalError
+
 from core.agent_core.messages import ToolCallBlock, ToolResultMessage, text
 from storage import agent_activity_service, agent_events_service, tool_activity_service
 from storage.models import agent_events, media_objects, messages
@@ -14,7 +16,7 @@ from tests.test_tool_activity_projection import _mark, _store
 from tests.test_vibey_agent import SESSION, _insert_session, engine, session  # noqa: F401 -- isolated store fixtures
 
 
-async def test_many_responses_batch_seeks_without_changing_per_response_limits(engine, session, monkeypatch):
+async def test_many_responses_batch_seeks_without_changing_per_response_limits(engine, session, monkeypatch, caplog):
     store = await _store(engine)
     response = await store.append_response(
         SESSION, assistant("", calls=(ToolCallBlock("reused", "read", {}),)), final=False, metadata=_mark(),
@@ -96,9 +98,16 @@ async def test_many_responses_batch_seeks_without_changing_per_response_limits(e
         detail = [agent_activity_service.get_turn_group(conn, session_id=SESSION, group_id=group["id"])
                   for group in summary["groups"]]
         assert sum(len(group["rows"]) for group in detail) == size
+        # An autoindex cannot be dropped. Shadow the table on this connection
+        # with identical data and a differently named unique ID index.
+        conn.exec_driver_sql("CREATE TEMP TABLE messages AS SELECT * FROM main.messages")
+        conn.exec_driver_sql("CREATE UNIQUE INDEX temp.other_message_id ON messages(id)")
+        caplog.clear()
+        assert tool_activity_service.response_steps(conn, session_id=SESSION, response_ids=requested) == steps
+        assert caplog.messages == ["Missing SQLite index sqlite_autoindex_messages_1; using unhinted read"]
 
 
-def test_sparse_typed_tail_merges_two_ordered_seeks(engine, session):
+def test_sparse_typed_tail_merges_two_ordered_seeks(engine, session, caplog):
     types = ("tool_call", "silent_terminal")
     with engine.begin() as conn:
         # Tied timestamps across types straddle the cutoff. Most of the session
@@ -130,6 +139,31 @@ def test_sparse_typed_tail_merges_two_ordered_seeks(engine, session):
             plan = [row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, parameters)]
             assert sum("ix_agent_events_session_type_created_id (session_id=? AND event_type=?)" in s for s in plan) == 2, plan
             assert not any("TEMP B-TREE" in step or "SCAN agent_events" in step for step in plan), plan
+
+        conn.exec_driver_sql("DROP INDEX ix_agent_events_session_type_created_id")
+        caplog.clear()
+        # Even a failed prepare inside the reader's savepoint leaves the same
+        # transaction usable for the fallback, including our uncommitted rows.
+        recovered = agent_events_service.list_session_events(
+            conn, session_id=SESSION, event_types=types, limit=3, newest_first=True,
+        )
+        assert recovered == rows[-3:]
+        assert caplog.messages == ["Missing SQLite index ix_agent_events_session_type_created_id; using unhinted read"]
+
+
+def test_unrelated_activity_read_errors_propagate(engine, caplog):
+    with engine.connect() as conn:
+        # Simulate another prepare failure rather than mocking the DBAPI error.
+        conn.exec_driver_sql("CREATE TEMP VIEW messages AS SELECT * FROM absent_messages")
+        conn.exec_driver_sql("CREATE TEMP VIEW agent_events AS SELECT * FROM absent_events")
+        caplog.clear()
+        with pytest.raises(OperationalError, match="no such table: .*absent_messages"):
+            tool_activity_service.response_steps(conn, session_id=SESSION, response_ids=("id",))
+        with pytest.raises(OperationalError, match="no such table: .*absent_events"):
+            agent_events_service.list_session_events(
+                conn, session_id=SESSION, event_types=("tool_call", "silent_terminal"), limit=3, newest_first=True,
+            )
+        assert not caplog.messages
 
 
 async def test_batch_boundary_outside_retained_ids_and_same_connection_refresh(engine, session):
