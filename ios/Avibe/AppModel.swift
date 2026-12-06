@@ -3021,9 +3021,14 @@ final class AppModel: ObservableObject {
                 attemptID: attemptID
             )
         case .committed:
-            guard attempt.phase != .documentLoaded,
-                  attempt.phase != .failed
-            else {
+            guard attempt.phase != .failed else {
+                return
+            }
+            if leavesSignInInFront(event, phase: attempt.phase) {
+                enterAwaitingUser(attempt)
+                return
+            }
+            guard attempt.phase != .documentLoaded else {
                 return
             }
             if showsCachedPageUncovered {
@@ -3046,7 +3051,7 @@ final class AppModel: ObservableObject {
             guard attempt.phase != .failed else {
                 return
             }
-            if leavesSignInInFront(event.destination, phase: attempt.phase) {
+            if leavesSignInInFront(event, phase: attempt.phase) {
                 enterAwaitingUser(attempt)
                 return
             }
@@ -3678,23 +3683,28 @@ final class AppModel: ObservableObject {
         reopenRuntime(runtime, at: runtimeController?.instancePageURL)
     }
 
-    /// Whether a finished navigation leaves avibe.bot's sign-in in front of
-    /// the person, the one place the open decides it. A sign-in document
-    /// that finished does, whatever the open had reached: the instance's
-    /// page can load first (its shell is served without a session) and send
-    /// the view there from its script, after the open has settled. A
-    /// third-party sign-in the App declined leaves the view where it was:
-    /// the sign-in page during the open, the instance's page once loaded.
+    /// Whether a navigation event leaves avibe.bot's sign-in in front of the
+    /// person, the one place the open decides it. A sign-in document that
+    /// finished does, whatever the open had reached. Once the instance's
+    /// page has loaded, one that committed does too: the page's script can
+    /// send the view there after the open settled (the shell is served
+    /// without a session), and a link tapped before that document finishes
+    /// takes its finish. During the open a committed sign-in stays covered
+    /// until it finishes. A third-party sign-in the App declined leaves the
+    /// view where it was: the sign-in page during the open (or once one
+    /// committed after the load), the instance's page once loaded.
     private func leavesSignInInFront(
-        _ destination: NavigationDestination?,
+        _ event: RuntimeNavigationEvent,
         phase: RuntimeOpenPhase
     ) -> Bool {
-        switch destination {
-        case .authentication:
+        switch (event.stage, event.destination) {
+        case (.finished, .authentication):
             return true
-        case .thirdPartySignIn:
+        case (.committed, .authentication):
+            return phase == .documentLoaded
+        case (.finished, .thirdPartySignIn):
             return phase != .documentLoaded
-        case .instance, .external, .browserInternal, nil:
+        default:
             return false
         }
     }

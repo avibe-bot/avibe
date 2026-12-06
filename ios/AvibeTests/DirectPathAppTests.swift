@@ -3946,8 +3946,8 @@ final class DirectPathAppTests: XCTestCase {
 
     /// The instance serves its shell without a session, so its page can load
     /// (the open settles) before its script sends the view to sign-in: the
-    /// sign-in document finishes after `.documentLoaded`, in every order
-    /// WebKit may report the way there. Each lands in `.awaitingUser`, with
+    /// sign-in document commits or finishes after `.documentLoaded`, in every
+    /// order WebKit may report the way there. Each lands in `.awaitingUser`, with
     /// the banner and Cancel and one line, and a second finish at the same
     /// page is no second switch. The same way with the script's navigation
     /// started before the shell finished (the open never settled) lands
@@ -3969,6 +3969,14 @@ final class DirectPathAppTests: XCTestCase {
             ]),
             // Only the sign-in document's finish is seen after the shell's.
             ("finish only", loaded + [(.finished, .authentication)]),
+            // A link tapped on the sign-in page before it finished takes
+            // its finish: a declined third-party sign-in, or a hand-off.
+            ("third-party link before the finish", loaded + [
+                (.started, .instance), (.committed, .authentication), (.finished, .thirdPartySignIn(.google)),
+            ]),
+            ("hand-off before the finish", loaded + [
+                (.started, .instance), (.committed, .authentication), (.handedOff, .external),
+            ]),
             // The script's navigation started before the shell finished.
             ("before the shell finished", [
                 (.started, .instance), (.committed, .instance),
