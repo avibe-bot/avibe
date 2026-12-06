@@ -1750,7 +1750,11 @@ WebKit Networking crash reports with integer time offsets, and summaries per arm
 (the guard's median and worst milliseconds, its repeats, and `met`: at most one
 sign-in landing in eight rounds; `networking_crash` is the rounds with a
 modern-named Networking crash report, as each round's `networking_crash_new`
-says, and `legacy_crash` the rounds with only a report of another name); nothing is uploaded. The job also builds the
+says, and `legacy_crash` the rounds with only a report of another name), and
+which process a round's new crash reports belong to: `crash_kinds`, from the start
+of each report's file name only (`avibe-app`, `webkit-networking`,
+`webkit-webcontent`, `webkit-gpu`, `xctest-runner`, `simulator-system`, `other`;
+no name, path, process id or content is printed), counted per arm; nothing is uploaded. The job also builds the
 Release App unsigned and fails if it contains any DEBUG-only hook or the probes'
 log text, and if any tracked file still carries the retired cookie experiment.
 Rounds take about 2–3.5 minutes each, two per `rounds`, plus about 10–25 minutes

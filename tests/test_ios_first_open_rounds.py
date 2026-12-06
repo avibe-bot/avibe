@@ -140,8 +140,18 @@ COOKIES_SUMMARY = re.compile(
     r"probe_tap_cookie_true=[0-9]{1,2} probe_before_first_load_cookie_true=[0-9]{1,2} networking_restart=[0-9]{1,2} "
     r"met=(true|false)"
 )
+KINDS = r"(avibe-app|webkit-networking|webkit-webcontent|webkit-gpu|xctest-runner|simulator-system|other)"
+CRASHES_LINE = re.compile(
+    r"\[rounds\] crashes round=[0-9]{1,2} arm=(probes_off|probes_on) "
+    rf"crash_kinds=(none|unknown|{KINDS}(;{KINDS}){{0,6}})"
+)
+CRASH_KINDS_SUMMARY = re.compile(
+    r"\[rounds\] crash_kinds arm=(probes_off|probes_on) avibe-app=[0-9]{1,2} webkit-networking=[0-9]{1,2} "
+    r"webkit-webcontent=[0-9]{1,2} webkit-gpu=[0-9]{1,2} xctest-runner=[0-9]{1,2} simulator-system=[0-9]{1,2} "
+    r"other=[0-9]{1,2} unknown=[0-9]{1,2}"
+)
 LINE_PATTERNS = (ROUND_LINE, AWAITING_LINE, CONTROLS_LINE, AWAITING_LOG_LINE, SHAPE_LINE, SUMMARY_LINE, COOKIES_LINE,
-                 COOKIES_SUMMARY, OTHER_LINES)
+                 COOKIES_SUMMARY, CRASHES_LINE, CRASH_KINDS_SUMMARY, OTHER_LINES)
 
 
 def _public(line: str) -> str:
@@ -858,6 +868,7 @@ def test_the_report_prints_closed_lines_only(tmp_path, capsys):
         "destroy_session=1 did_close=1 failed_connection=0 cookie_file_mtime_offsets=none;11;11 "
         "webkit_cookie_file_counts=0;2;2 webkit_cookie_files=1 other_cookie_files=2"
     )
+    assert lines[6] == "[rounds] crashes round=1 arm=probes_off crash_kinds=webkit-networking"
     assert ("[rounds] cookies round=1 arm=probes_on probe_signin=none probe_tap=none probe_first_load=none "
             "sign_in_guard=false:true:7 networking_pids=unknown "
             "networking_restart=unknown destroy_session=unknown did_close=unknown failed_connection=unknown "
@@ -873,7 +884,7 @@ def test_the_report_prints_closed_lines_only(tmp_path, capsys):
     assert ("[rounds] awaiting round=2 arm=probes_off awaiting_line=unknown store_current=none "
             "b_has_avibe_session=none b_has_sb_auth=none route_writes=none late_route=none") in lines
     # The steps are printed only after a first open that landed on sign-in.
-    assert lines[6].startswith("[rounds] round=1 arm=probes_on row_online_after=12 landed=workbench other_view=none other_view_count=0 second=none "
+    assert lines[7].startswith("[rounds] round=1 arm=probes_on row_online_after=12 landed=workbench other_view=none other_view_count=0 second=none "
                                "path_first_load=webkit "
                                "mode_seen=webkit late_route=false ms=none "
                                "networking_crash_new=0 legacy_new=0 crash_offsets=none")
@@ -1184,6 +1195,95 @@ def test_the_landing_view_is_a_closed_name_that_agrees_with_its_count():
     assert records == [] and unmatched == len(bad)
 
 
+@pytest.mark.parametrize("name,kind", [
+    ("Avibe-2026-12-06-210000.ips", "avibe-app"),
+    ("Avibe_2026-12-06-210000_runner.crash", "avibe-app"),
+    ("Avibe.ips", "avibe-app"),
+    ("AvibeRealGateUITests-Runner-2026-12-06-210000.ips", "xctest-runner"),
+    ("xctest-2026-12-06-210000.ips", "xctest-runner"),
+    ("xctrunner-2026-12-06-210000.ips", "xctest-runner"),
+    ("testmanagerd-2026-12-06-210000.ips", "xctest-runner"),
+    ("com.apple.WebKit.Networking-2026-12-06-210000.ips", "webkit-networking"),
+    ("WebKit.Networking_2026-12-06-210000_runner.crash", "webkit-networking"),
+    ("com.apple.WebKit.WebContent-2026-12-06-210000.ips", "webkit-webcontent"),
+    ("com.apple.WebKit.WebContent.Development-2026-12-06-210000.ips", "webkit-webcontent"),
+    ("com.apple.WebKit.GPU-2026-12-06-210000.ips", "webkit-gpu"),
+    ("CoreSimulator-2026-12-06-210000.ips", "simulator-system"),
+    ("launchd_sim-2026-12-06-210000.ips", "simulator-system"),
+    ("SpringBoard-2026-12-06-210000.ips", "simulator-system"),
+    ("backboardd-2026-12-06-210000.ips", "simulator-system"),
+    ("com.apple.CoreSimulator.CoreSimulatorService-2026-12-06-210000.ips", "simulator-system"),
+    ("Safari-2026-12-06-210000.ips", "other"),
+    ("AvibeX-2026-12-06-210000.ips", "other"),
+    # Only the START of a name counts: a prefix word later in it, a lookalike, a path, an address.
+    ("x-Avibe-2026.ips", "other"),
+    ("owner@example.com-WebKit.Networking.ips", "other"),
+    ("\uff21vibe-2026.ips", "other"),
+    ("webkit.networking-2026.ips", "other"),
+    ("https://x.avibe.bot", "other"),
+    ("avibe-2026.ips", "other"),
+    (".DS_Store", None),
+    (".Avibe-2026.ips", None),
+    ("", None),
+])
+def test_a_report_name_is_classified_by_its_start_into_a_closed_kind(name, kind):
+    assert rounds.crash_kind(name) == kind
+    assert kind in (None, *rounds.CRASH_KINDS)
+
+
+def test_new_report_kinds_are_distinct_in_vocabulary_order_and_never_a_name(tmp_path, capsys):
+    crash_dir = tmp_path / "DiagnosticReports"
+    names = tmp_path / "names"
+    crash_dir.mkdir()
+    names.mkdir()
+    start = 1_800_000_000
+    old = ["Avibe-2026-12-05-070000.ips", "com.apple.WebKit.GPU-2026-12-05-070000.ips"]
+    new = [
+        # Written in the reverse of the vocabulary's order, twice over, plus hostile names.
+        "SpringBoard-2026-12-06-210001.ips", "SpringBoard-2026-12-06-210002.ips",
+        "AvibeRealGateUITests-Runner-2026-12-06-210003.ips", "com.apple.WebKit.WebContent-2026-12-06-210004.ips",
+        "com.apple.WebKit.Networking-2026-12-06-210005.ips", "Avibe-2026-12-06-210006.ips",
+        "owner@example.com avibe_session=abc Bearer eyJ.crash", ".hidden",
+    ]
+    for name in new:
+        _write(crash_dir / name, "x /Users/runner/secret avibe_session=abc", start + 30)
+    (names / "before-1.txt").write_text("\n".join(str(crash_dir / n) for n in old) + "\n", encoding="utf-8")
+    (names / "after-1.txt").write_text("\n".join(str(crash_dir / n) for n in [*old, *new]) + "\n", encoding="utf-8")
+    found = rounds.new_reports(names, 1, crash_dir, start)
+    assert found.kinds == ["avibe-app", "webkit-networking", "webkit-webcontent", "xctest-runner",
+                           "simulator-system", "other"]
+    # The Networking counts read the Networking names only (one modern), not the other kinds.
+    assert (found.modern, found.legacy, found.offsets) == (1, 0, [30])
+    records, bad = rounds.parse_records(
+        f"1 1 probes_off workbench none {NO_STEPS} {NO_CONTROLS} true 0 none 0 none {start} {start + 100} 1\n")
+    rounds.report(records, bad, "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE", crash_dir, names, start - 100, start + 200,
+                  run=lambda command: "")
+    lines = capsys.readouterr().out.splitlines()
+    for line in lines:
+        assert any(p.fullmatch(line) for p in LINE_PATTERNS), line
+        public = _public(line)
+        # ("runner" is also a word of the closed `xctest-runner` kind.)
+        for token in (*(t for t in POISON_TOKENS if t != "runner"), "SpringBoard", "UITests", "hidden", "2026"):
+            assert token not in public, (token, line)
+    assert ("[rounds] crashes round=1 arm=probes_off crash_kinds=avibe-app;webkit-networking;webkit-webcontent;"
+            "xctest-runner;simulator-system;other") in lines
+    # Per arm: how many rounds had each kind (a missing list is counted apart).
+    assert ("[rounds] crash_kinds arm=probes_off avibe-app=1 webkit-networking=1 webkit-webcontent=1 webkit-gpu=0 "
+            "xctest-runner=1 simulator-system=1 other=1 unknown=0") in lines
+    assert ("[rounds] crash_kinds arm=probes_on avibe-app=0 webkit-networking=0 webkit-webcontent=0 webkit-gpu=0 "
+            "xctest-runner=0 simulator-system=0 other=0 unknown=0") in lines
+
+
+def test_the_rounds_step_lists_every_report_file_and_the_script_reads_only_name_starts():
+    run = _step("Run the rounds")["run"]
+    assert run.count('find "$reports" -maxdepth 1 -type f -print > ') == 2
+    assert "-name '*WebKit.Networking*'" not in run
+    # The vocabulary is the script's one place; nothing of a name is ever printed.
+    assert len(rounds.CRASH_KINDS) == len(set(rounds.CRASH_KINDS)) == 7
+    assert [kind for kind, _ in rounds.CRASH_KIND_RULES] == [
+        "xctest-runner", "avibe-app", "webkit-networking", "webkit-webcontent", "webkit-gpu", "simulator-system"]
+
+
 def test_the_arm_summary_counts_crashes_as_named(tmp_path, capsys):
     """The 16-round run in which probes_on showed `networking_crash=1` with every round's
     `networking_crash_new=0`: round 5 had one crash report with a name of another shape (`legacy_new=1`),
@@ -1222,6 +1322,13 @@ def test_the_arm_summary_counts_crashes_as_named(tmp_path, capsys):
     assert [("legacy_new=1 crash_offsets=123" in line) for line in rounds_lines] == [k == 5 for k in range(1, 9)]
     assert "[rounds] round=4 arm=probes_on row_online_after=0 landed=other other_view=none other_view_count=0 " in (
         next(line for line in rounds_lines if line.startswith("[rounds] round=4 ")) + " ")
+    # Round 5's report is a WebKit Networking one (by its name's start), of a filename shape the modern
+    # pattern does not read; nothing else was new in any round.
+    assert [line for line in lines if line.startswith("[rounds] crashes ")] == [
+        f"[rounds] crashes round={k} arm=probes_on crash_kinds={'webkit-networking' if k == 5 else 'none'}"
+        for k in range(1, 9)]
+    assert ("[rounds] crash_kinds arm=probes_on avibe-app=0 webkit-networking=1 webkit-webcontent=0 webkit-gpu=0 "
+            "xctest-runner=0 simulator-system=0 other=0 unknown=0") in lines
     summary = next(line for line in lines if line.startswith("[rounds] arm=probes_on "))
     assert ("n=8 signin=0 workbench=7 other=1 late_route=0 networking_crash=0 legacy_crash=1 no_result=0 ") in summary
     off = next(line for line in lines if line.startswith("[rounds] arm=probes_off "))

@@ -405,7 +405,9 @@ jobs:
             xcrun simctl uninstall "$SIMULATOR_ID" bot.avibe.ios >/dev/null 2>&1 || true
             xcrun simctl keychain "$SIMULATOR_ID" reset >/dev/null 2>&1 || true
             xcrun simctl install "$SIMULATOR_ID" "$app"
-            find "$reports" -maxdepth 1 -name '*WebKit.Networking*' -print > "$dir/before-$seq.txt" 2>/dev/null || true
+            # Every report file of the host before and after the round (names stay in this directory;
+            # the report step reads only the start of each name, to say which process a new one is from).
+            find "$reports" -maxdepth 1 -type f -print > "$dir/before-$seq.txt" 2>/dev/null || true
 
             # Every 0.5 s while the round runs: `<epoch> <mtime|none> <count>`, the newest modification
             # time and the number of WebKit's `*.binarycookies` files (under the App's
@@ -471,7 +473,7 @@ jobs:
             [[ "$other_files" =~ ^[0-9]{1,4}$ ]] || other_files=0
             echo "files $webkit_files $other_files" >> "$samples"
             sleep 5
-            find "$reports" -maxdepth 1 -name '*WebKit.Networking*' -print > "$dir/after-$seq.txt" 2>/dev/null || true
+            find "$reports" -maxdepth 1 -type f -print > "$dir/after-$seq.txt" 2>/dev/null || true
 
             landed=none
             second=none
