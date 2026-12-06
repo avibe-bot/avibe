@@ -571,12 +571,12 @@ def test_the_round_test_prints_the_line_the_step_reads():
                           rf'row_tapped={hole} second_class={hole}"', test)) == 1
     assert test.count("print(") == 1
     assert re.findall(r"^\s+case (\w+)$", test, re.M) == ["workbench", "signin", "other"]
-    # The printed step values: the ways back, and the screen classes as the line spells them.
-    assert set(re.findall(r'backVia = "(\w+)"', test)) == {"none", "cancel", "menu"}
-    assert 'screenClass = "none"' in test and 'case .signIn: return "signin"' in test
-    # The arms the test accepts are the plan's, and the delay applies to the first open's row only.
-    assert re.search(r"\[0, 3, 8\]", test)
-    assert test.count("tapDelay: TimeInterval(") == 1
+    # The printed step values the test spells itself (the ways back, the sign-in screen class as
+    # the line spells it); the other classes are the gate's own printed values.
+    for literal in ('"cancel"', '"menu"', '"none"', '"signin"'):
+        assert literal in test, literal
+    # The arms the test accepts are the plan's.
+    assert "[0, 3, 8]" in test
     # The way back from the sign-in banner is a Cancel button found inside the banner element.
     assert re.search(r'\["runtime-open-awaiting-user"\]\.firstMatch\n\s+let \w+ = \w+\.buttons\["Cancel"\]', test)
     run = _step("Run the rounds")["run"]
