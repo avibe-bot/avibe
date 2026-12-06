@@ -451,14 +451,14 @@ def test_prepared_helper_is_a_signed_code_object(
 
 @pytest.mark.parametrize(
     "case",
-    ["match", "binary-changed", "other-target", "other-patch", "contract-fails", "missing-provenance"],
+    ["match", "binary-changed", "other-target", "other-patch", "contract-fails", "missing-provenance", "unsigned-arm64"],
 )
 def test_restored_helper_is_reused_only_when_it_passes_a_fresh_builds_checks(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str
 ) -> None:
     """A cached helper ships only as the exact pinned build; anything else is rebuilt."""
 
-    target = "x86_64-apple-darwin"
+    target = "aarch64-apple-darwin" if case == "unsigned-arm64" else "x86_64-apple-darwin"
     manifest = _SCRIPT["load_manifest"]()
     patch = Path("desktop/cua-driver") / manifest["driver"]["patch"]["file"]
     binaries = tmp_path / "binaries"
@@ -510,7 +510,8 @@ def test_restored_helper_is_reused_only_when_it_passes_a_fresh_builds_checks(
         target,
         source_archive=tmp_path / "source.tar.gz",
         output_dir=binaries,
-        reuse=True,
+        reuse=case != "unsigned-arm64",
+        keep_arm64_linker_signature=case == "unsigned-arm64",
     )
 
     assert output == restored.resolve()
@@ -526,6 +527,10 @@ def test_restored_helper_is_reused_only_when_it_passes_a_fresh_builds_checks(
         assert builds == [target]
         assert output.read_bytes() == b"rebuilt helper"
         assert ("contract", b"rebuilt helper") in checked
+        if case == "unsigned-arm64":
+            assert checked == [("signature", b"rebuilt helper"), ("contract", b"rebuilt helper")]
+        else:
+            assert ("sign", b"rebuilt helper") in checked
     # The release verifier accepts whichever helper was kept.
     desktop_release.driver_provenance(
         target,

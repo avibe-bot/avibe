@@ -1579,7 +1579,7 @@ def test_workflow_signs_every_macos_layer_before_recording():
     for item in caches:
         if item["uses"].startswith("actions/cache/save@"):
             assert "!inputs.release_tag" in item["if"], item["name"]
-    assert identity["env"]["RELEASE_TAG"] == "${{ inputs.release_tag }}"
+    assert identity["env"]["RELEASE_TAG"] == "${{ inputs.release_tag || (github.ref_type == 'tag' && github.ref_name) || '' }}"
     assert "import-identity" in identity["run"]
     prepared_driver = step("Verify prepared Cua Driver provenance")
     assert prepared_driver["if"] == "runner.os == 'macOS'"
@@ -1848,8 +1848,8 @@ def test_signpath_test_signing_is_a_dispatch_only_isolated_lane():
     package_triggers = package.get("on", package.get(True))
     assert "signpath_test" not in package_triggers["workflow_dispatch"]["inputs"]
     assert "signpath_test" not in package_triggers["workflow_call"]["inputs"]
-    assert set(package["jobs"]) == {"package"}
-    assert "if" not in package["jobs"]["package"]
+    assert set(package["jobs"]) == {"package", "unsigned-acceptance"}
+    assert "signpath" not in package["jobs"]["package"]["if"]
 
     test_workflow = workflow("desktop-signpath-test.yml")
     triggers = test_workflow.get("on", test_workflow.get(True))
