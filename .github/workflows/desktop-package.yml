@@ -99,7 +99,7 @@ jobs:
     # Each target builds on its own architecture. A target this map does not
     # name resolves to no runner, so the job cannot start.
     runs-on: ${{ fromJSON('{"aarch64-apple-darwin":"macos-26","x86_64-apple-darwin":"macos-26-intel","x86_64-pc-windows-msvc":"windows-latest"}')[matrix.target] }}
-    environment: desktop-updater
+    environment: ${{ !inputs.release_tag && github.ref == 'refs/heads/master' && ((github.event_name == 'push' || github.event_name == 'schedule') || (github.event_name == 'workflow_dispatch' && inputs.warmup)) && 'desktop-cache' || 'desktop-updater' }}
     outputs:
       shell_sha256: ${{ steps.inner.outputs.shell_sha256 }}
       driver_sha256: ${{ steps.prepared_driver.outputs.driver_sha256 }}
@@ -231,17 +231,22 @@ jobs:
             --source-sha "$SOURCE_SHA" --config desktop/tauri.release.conf.json \
             --env-file "$GITHUB_ENV" --target "${{ matrix.target }}"
 
-      - name: Configure signed updater or explicitly disable it
+      - name: Disable updater
+        if: ${{ !inputs.updater_enabled || env.DESKTOP_CACHE_WARMUP == 'true' }}
+        shell: bash
+        env:
+          UPDATER_ENABLED: ${{ inputs.updater_enabled }}
+          AVIBE_DESKTOP_UPDATER_PUBLIC_KEY: ${{ vars.DESKTOP_UPDATER_PUBLIC_KEY }}
+        run: python scripts/desktop_updater.py configure --config desktop/tauri.release.conf.json --env-file "$GITHUB_ENV"
+
+      - name: Configure signed updater
+        if: inputs.updater_enabled && env.DESKTOP_CACHE_WARMUP != 'true'
         shell: bash
         env:
           UPDATER_ENABLED: ${{ inputs.updater_enabled }}
           AVIBE_DESKTOP_UPDATER_PUBLIC_KEY: ${{ vars.DESKTOP_UPDATER_PUBLIC_KEY }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-        run: |
-          args=()
-          if [ "$UPDATER_ENABLED" = "true" ]; then args+=(--enabled); fi
-          python scripts/desktop_updater.py configure \
-            --config desktop/tauri.release.conf.json --env-file "$GITHUB_ENV" ${args[@]+"${args[@]}"}
+        run: python scripts/desktop_updater.py configure --enabled --config desktop/tauri.release.conf.json --env-file "$GITHUB_ENV"
 
       # Signing must exist before the Runtime is built: every Mach-O inside
       # runtime.zip is signed before the archive and its hashes exist. A tag
@@ -753,7 +758,7 @@ jobs:
             --signing "$signing" ${driver_args[@]+"${driver_args[@]}"}
 
       - name: Sign and verify final updater artifacts
-        if: inputs.updater_enabled && (runner.os != 'Windows' || (!startsWith(inputs.release_tag, 'gh-v') && !startsWith(inputs.release_tag, 'v')))
+        if: env.DESKTOP_CACHE_WARMUP != 'true' && inputs.updater_enabled && (runner.os != 'Windows' || (!startsWith(inputs.release_tag, 'gh-v') && !startsWith(inputs.release_tag, 'v')))
         shell: bash
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}

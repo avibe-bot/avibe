@@ -105,14 +105,20 @@ def test_release_cannot_publish_before_all_targets_and_signed_verification():
     assert "needs.resolve-desktop-release.outputs.enabled == 'true'" in jobs['stage-desktop']['if']
     assert 'desktop-packages' in jobs['certum-windows-sign']['needs']
     assert "needs.desktop-packages.result == 'success'" in jobs['certum-windows-sign']['if']
-    package = workflow('desktop-package.yml')['package']
-    assert package['environment'] == 'desktop-updater'
-    steps = package['steps']
-    configure = next(i for i,s in enumerate(steps) if s.get('name') == 'Configure signed updater or explicitly disable it')
+    steps = workflow('desktop-package.yml')['package']['steps']
+    configure = next(i for i,s in enumerate(steps) if s.get('name') == 'Configure signed updater')
+    disabled = steps[configure - 1]
+    assert disabled['name'] == 'Disable updater'
+    command = 'python scripts/desktop_updater.py configure --config desktop/tauri.release.conf.json --env-file "$GITHUB_ENV"'
+    assert disabled['run'] == command
+    assert steps[configure]['run'] == command.replace('configure ', 'configure --enabled ')
+    shared_env = {'UPDATER_ENABLED': '${{ inputs.updater_enabled }}',
+                  'AVIBE_DESKTOP_UPDATER_PUBLIC_KEY': '${{ vars.DESKTOP_UPDATER_PUBLIC_KEY }}'}
+    assert disabled['env'] == shared_env
+    assert steps[configure]['env'] == {**shared_env, 'TAURI_SIGNING_PRIVATE_KEY': '${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}'}
     runtime = next(i for i,s in enumerate(steps) if s.get('name') == 'Build verified private Runtime')
     sign = next(i for i,s in enumerate(steps) if s.get('name') == 'Sign and verify final updater artifacts')
     assert configure < runtime < sign < len(steps) - 1
-    assert steps[configure]['env']['TAURI_SIGNING_PRIVATE_KEY'] == '${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}'
     stage_steps = jobs['stage-desktop']['steps']
     attach = next(s for s in stage_steps if s.get('name') == 'Attach verified desktop assets to the same release')
     assert 'desktop_release.py stage' in attach['run']
