@@ -1050,8 +1050,7 @@ def test_verdict_uses_git_authenticated_candidate_policy_when_source_differs_fro
             if mode == 'rc':
                 receipt_body['build_attempt'] = '2'
             write(folder / 'receipt.json', receipt_body)
-        if mode == 'rc':
-            _write_toy_provenance(case_dir, ident)
+        _write_toy_provenance(case_dir, ident)
         return gate.verdict(case_dir)
 
     # 1. Forward: optional-pr promotes dormant method while trusted master (old_sha) still has 4 methods.
@@ -2554,7 +2553,8 @@ def test_optional_fixture_workflow_job_graph_mutual_exclusion_and_trusted_bounda
     assert jobs['gate-shard']['strategy']['matrix'] == {'shard': [0, 1, 2, 3]}
 
     def eval_job_if(expr: str, *, prepare_result: str, execution_mode: str, gate_build_result: str = 'skipped',
-                    gate_build_plan: str = '', gate_build_products: str = '') -> bool:
+                    gate_build_plan: str = '', gate_build_products: str = '',
+                    gate_build_attempt: str = '') -> bool:
         py_expr = ' '.join(expr.split())
         replacements = {
             'always()': 'True',
@@ -2564,6 +2564,7 @@ def test_optional_fixture_workflow_job_graph_mutual_exclusion_and_trusted_bounda
             "needs.gate-build.result == 'success'": repr(gate_build_result == 'success'),
             "needs.gate-build.outputs.plan != ''": repr(gate_build_plan != ''),
             "needs.gate-build.outputs.products != ''": repr(gate_build_products != ''),
+            "needs.gate-build.outputs.build_attempt != ''": repr(gate_build_attempt != ''),
             '&&': 'and',
             '||': 'or',
         }
@@ -2577,7 +2578,13 @@ def test_optional_fixture_workflow_job_graph_mutual_exclusion_and_trusted_bounda
     assert eval_job_if(
         jobs['gate-shard']['if'], prepare_result='success', execution_mode='shards',
         gate_build_result='success', gate_build_plan='p' * 64, gate_build_products='123',
+        gate_build_attempt='1',
     ) is True
+    assert eval_job_if(
+        jobs['gate-shard']['if'], prepare_result='success', execution_mode='shards',
+        gate_build_result='success', gate_build_plan='p' * 64, gate_build_products='123',
+        gate_build_attempt='',
+    ) is False
     assert eval_job_if(jobs['ios-optional-pr-verdict']['if'], prepare_result='success', execution_mode='shards') is True
     assert eval_job_if(jobs['fixture-test']['if'], prepare_result='success', execution_mode='shards') is False
 
@@ -3886,5 +3893,255 @@ def test_incident_47296832746_negative_control_and_cross_attempt_guards(toy, mon
     monkeypatch.setenv('GITHUB_RUN_ATTEMPT', '2')
     with pytest.raises(ValueError, match='Missing server-verified gate-provenance.json'):
         gate.verdict(toy)
+
+
+def test_optional_pr_workflow_cross_attempt_failed_jobs_rerun_and_negative_controls(
+    toy, monkeypatch, tmp_path,
+):
+    """Real ios-optional-pr.yml wiring supports failed-only attempt-2 shard reruns and fails closed on bad provenance."""
+    from scripts import ci_release_backstop as backstop
+    from scripts import ios_candidate_proof as candidate_proof
+
+    wf = yaml.safe_load((ROOT / '.github/workflows/ios-optional-pr.yml').read_text(encoding='utf-8'))
+    jobs = wf['jobs']
+
+    # 1. Verify actual ios-optional-pr.yml wiring mirrors ios-gate.yml provenance semantics.
+    assert jobs['gate-build']['outputs']['build_attempt'] == '${{ github.run_attempt }}'
+    assert jobs['gate-shard']['env']['BUILD_ATTEMPT'] == '${{ needs.gate-build.outputs.build_attempt }}'
+    assert jobs['ios-optional-pr-verdict']['permissions'] == {'actions': 'read', 'contents': 'read'}
+    assert jobs['ios-optional-pr-verdict']['env']['BUILD_ATTEMPT'] == '${{ needs.gate-build.outputs.build_attempt }}'
+    verdict_steps = jobs['ios-optional-pr-verdict']['steps']
+    resolve_step = next(s for s in verdict_steps if s.get('id') == 'resolve_evidence')
+    assert resolve_step['env']['GH_TOKEN'] == '${{ github.token }}'
+    assert 'python3 -m ios.scripts.method_gate resolve-evidence' in resolve_step['run']
+    verdict_downloads = [
+        s['with'] for s in verdict_steps if s.get('uses', '').startswith('actions/download-artifact@')
+    ]
+    assert not any('pattern' in d for d in verdict_downloads), verdict_downloads
+    for shard_idx in range(4):
+        assert {
+            'artifact-ids': f'${{{{ steps.resolve_evidence.outputs.shard_{shard_idx}_id }}}}',
+            'path': f'${{{{ runner.temp }}}}/gate-evidence/{shard_idx}',
+        } in verdict_downloads
+
+    # Execute the real gate-build & verdict output-validation shell steps: valid passes, missing BUILD_ATTEMPT fails.
+    check_build_step = next(s for s in jobs['gate-build']['steps'] if s.get('name') == 'Check exported gate-build outputs')
+    require_verdict_step = next(
+        s for s in verdict_steps if s.get('name') == 'Require prepare, gate-build, and all 4 shards succeeded'
+    )
+    base_check_env = {
+        **os.environ,
+        'PLAN_SHA': 'a' * 64,
+        'PRODUCTS_ID': '15981042776',
+        'BUILD_ATTEMPT': '1',
+        'NODE_FIXTURE_PACKAGED': 'false',
+        'NODE_FIXTURE_ID': '',
+        'PREPARE_RESULT': 'success',
+        'BUILD_RESULT': 'success',
+        'SHARDS_RESULT': 'success',
+    }
+    assert subprocess.run(['bash', '-e', '-c', check_build_step['run']], env=base_check_env, capture_output=True).returncode == 0
+    assert subprocess.run(['bash', '-e', '-c', require_verdict_step['run']], env=base_check_env, capture_output=True).returncode == 0
+    missing_attempt_env = {**base_check_env, 'BUILD_ATTEMPT': ''}
+    assert subprocess.run(['bash', '-e', '-c', check_build_step['run']], env=missing_attempt_env, capture_output=True).returncode != 0
+    assert subprocess.run(['bash', '-e', '-c', require_verdict_step['run']], env=missing_attempt_env, capture_output=True).returncode != 0
+
+    # Helper to stage toy for optional-pr with chosen (build_attempt, current_attempt, shard_attempts).
+    plan_file = toy / 'gate-input/plan.json'
+    orig_plan = json.loads(plan_file.read_bytes())
+    head = orig_plan['identity']['workflow_sha']
+    monkeypatch.setattr(gate, 'toolchain', lambda: orig_plan['toolchain'])
+
+    def stage_optional_pr(build_att: str, curr_att: str, shard_atts: dict[int, str], *,
+                          run_id: str = '42', source_sha: str | None = None) -> tuple[dict, str]:
+        plan = json.loads(json.dumps(orig_plan))
+        plan['identity']['mode'] = 'optional-pr'
+        plan['identity']['workflow_path'] = '.github/workflows/ios-optional-pr.yml'
+        plan['identity']['attempt'] = build_att
+        plan['identity']['run'] = run_id
+        if source_sha is not None:
+            plan['identity']['source_sha'] = source_sha
+        write(plan_file, plan)
+        plan_sha = sha(plan_file)
+        monkeypatch.setenv('IOS_GATE_MODE', 'optional-pr')
+        monkeypatch.setenv('WORKFLOW_PATH', '.github/workflows/ios-optional-pr.yml')
+        monkeypatch.setenv('PLAN_SHA', plan_sha)
+        monkeypatch.setenv('BUILD_ATTEMPT', build_att)
+        monkeypatch.setenv('GITHUB_RUN_ATTEMPT', curr_att)
+        monkeypatch.setenv('GITHUB_RUN_ID', '42')
+        monkeypatch.setenv('GH_TOKEN', 'tok')
+        for idx, satt in shard_atts.items():
+            rp = toy / 'gate-evidence' / str(idx) / 'receipt.json'
+            rec = json.loads(rp.read_bytes())
+            rec['plan'] = plan_sha
+            rec.pop('build_attempt', None)  # optional-pr receipts stay compatible with pre-change PR heads
+            rec['identity'] = {**plan['identity'], 'attempt': satt}
+            write(rp, rec)
+        return plan, plan_sha
+
+    def _job(jid, name, att, *, status='completed', conclusion='success',
+             start='2026-12-06T10:00:00Z', end='2026-12-06T10:07:55Z',
+             runner_id=57, runner_name='Mac-mini-4'):
+        return {
+            'id': jid, 'name': name, 'run_id': 42, 'run_attempt': att, 'head_sha': head,
+            'status': status, 'conclusion': conclusion,
+            'started_at': start, 'completed_at': end, 'runner_id': runner_id, 'runner_name': runner_name,
+        }
+
+    # 2. Failed-only attempt 2 (mirroring run 47633690209/2):
+    #    prepare + gate-build + shards 1 & 2 cloned from attempt 1; shards 0 & 3 re-run in attempt 2.
+    stage_optional_pr('1', '2', {0: '2', 1: '1', 2: '1', 3: '2'})
+
+    # Shard 0 & 3 load attempt-1 plan cleanly at `Inspect shard Node fixture requirement`.
+    assert gate.shard_node_mode(toy, 0) == 'none'
+    assert gate.shard_node_mode(toy, 3) == 'none'
+
+    # Mutation / pre-fix negative proof: omitting BUILD_ATTEMPT (pre-fix ios-optional-pr.yml) reproduces the exact failure.
+    monkeypatch.delenv('BUILD_ATTEMPT')
+    with pytest.raises(ValueError, match='Different checkout/run/attempt/event/mode/workflow'):
+        gate.shard_node_mode(toy, 0)
+    monkeypatch.setenv('BUILD_ATTEMPT', '1')
+
+    jobs_a1 = [
+        _job(1000, 'prepare', 1, start='2026-12-06T09:50:00Z', end='2026-12-06T09:50:30Z', runner_id=10, runner_name='ubuntu-1'),
+        _job(1001, 'gate-build', 1, start='2026-12-06T09:51:00Z', end='2026-12-06T09:59:00Z', runner_id=55, runner_name='Mac-mini-2'),
+        _job(1010, 'gate-shard (0)', 1, conclusion='failure', runner_id=56, runner_name='Mac-mini-3'),
+        _job(1011, 'gate-shard (1)', 1, runner_id=57, runner_name='Mac-mini-4'),
+        _job(1012, 'gate-shard (2)', 1, runner_id=58, runner_name='Mac-mini-5'),
+        _job(1013, 'gate-shard (3)', 1, conclusion='failure', runner_id=59, runner_name='Mac-mini-6'),
+        _job(1099, 'ios-optional-pr-verdict', 1, conclusion='failure', runner_id=11, runner_name='ubuntu-2'),
+        _job(1100, 'fixture-test', 1, conclusion='skipped', runner_id=0, runner_name=''),
+    ]
+    jobs_a2 = [
+        _job(2000, 'prepare', 2, start='2026-12-06T09:50:00Z', end='2026-12-06T09:50:30Z', runner_id=10, runner_name='ubuntu-1'),
+        _job(2001, 'gate-build', 2, start='2026-12-06T09:51:00Z', end='2026-12-06T09:59:00Z', runner_id=55, runner_name='Mac-mini-2'),
+        _job(2010, 'gate-shard (0)', 2, start='2026-12-06T10:24:22Z', end='2026-12-06T10:30:00Z', runner_id=56, runner_name='Mac-mini-3'),
+        _job(2011, 'gate-shard (1)', 2, runner_id=57, runner_name='Mac-mini-4'),
+        _job(2012, 'gate-shard (2)', 2, runner_id=58, runner_name='Mac-mini-5'),
+        _job(2013, 'gate-shard (3)', 2, start='2026-12-06T10:24:22Z', end='2026-12-06T10:30:00Z', runner_id=59, runner_name='Mac-mini-6'),
+        _job(2099, 'ios-optional-pr-verdict', 2, status='in_progress', conclusion=None, start='2026-12-06T10:31:00Z', end=None, runner_id=12, runner_name='ubuntu-3'),
+        _job(2100, 'fixture-test', 2, conclusion='skipped', runner_id=0, runner_name=''),
+    ]
+    artifacts = [
+        {'id': 88, 'name': 'ios-optional-pr-input-1', 'expired': False},
+        {'id': 910, 'name': 'ios-optional-pr-evidence-1-0', 'expired': False},
+        {'id': 911, 'name': 'ios-optional-pr-evidence-1-1', 'expired': False},
+        {'id': 912, 'name': 'ios-optional-pr-evidence-1-2', 'expired': False},
+        {'id': 913, 'name': 'ios-optional-pr-evidence-1-3', 'expired': False},
+        {'id': 920, 'name': 'ios-optional-pr-evidence-2-0', 'expired': False},
+        {'id': 923, 'name': 'ios-optional-pr-evidence-2-3', 'expired': False},
+    ]
+
+    api_state = {'jobs': {1: jobs_a1, 2: jobs_a2}, 'artifacts': artifacts}
+
+    class FakeOptionalApi:
+        def __init__(self, _repo, _tok):
+            pass
+
+        def get(self, path, query=None):
+            for att, rows in api_state['jobs'].items():
+                if path == f'actions/runs/42/attempts/{att}/jobs':
+                    return {'total_count': len(rows), 'jobs': rows}
+            if path == 'actions/runs/42/artifacts':
+                return {'total_count': len(api_state['artifacts']), 'artifacts': api_state['artifacts']}
+            raise AssertionError(f'Unexpected GET {path}')
+
+        def get_bytes(self, path):
+            raise AssertionError(f'optional-pr must not download prior zip {path}')
+
+    monkeypatch.setattr(backstop, 'GitHubApi', FakeOptionalApi)
+    gh_out = tmp_path / 'optional-resolve.out'
+    monkeypatch.setenv('GITHUB_OUTPUT', str(gh_out))
+    prov = gate.resolve_evidence(toy)
+    assert prov['build_attempt'] == '1' and prov['build_job_id'] == 1001
+    assert [prov['shards'][str(i)]['producing_attempt'] for i in range(4)] == [2, 1, 1, 2]
+    assert dict(line.split('=', 1) for line in gh_out.read_text(encoding='utf-8').splitlines()) == {
+        'build_attempt': '1', 'shard_0_id': '920', 'shard_1_id': '911', 'shard_2_id': '912', 'shard_3_id': '923',
+    }
+    proof = gate.verdict(toy)
+    assert proof['schema_version'] == gate.OPTIONAL_PR_PROOF_SCHEMA_VERSION
+    assert proof['mode'] == 'optional-pr'
+    assert proof['run_attempt'] == '2' and proof['build_attempt'] == '1'
+    assert proof['verdict_job'] == 'ios-optional-pr-verdict'
+
+    # 3. Missing evidence for re-executed shard 0 in attempt 2 fails closed (never borrows attempt-1 evidence).
+    api_state['artifacts'] = [a for a in artifacts if a['name'] != 'ios-optional-pr-evidence-2-0']
+    with pytest.raises(ValueError, match='lacks unique non-expired ios-optional-pr-evidence-2-0'):
+        gate.resolve_evidence(toy)
+
+    # Ambiguous duplicate input artifact fails closed.
+    api_state['artifacts'] = [*artifacts, {'id': 999, 'name': 'ios-optional-pr-input-1', 'expired': False}]
+    with pytest.raises(ValueError, match='does not uniquely match PRODUCTS_ID=88'):
+        gate.resolve_evidence(toy)
+    api_state['artifacts'] = artifacts
+
+    # Missing gate-provenance.json fails closed in optional-pr verdict.
+    (toy / 'gate-provenance.json').unlink()
+    with pytest.raises(ValueError, match='Missing server-verified gate-provenance.json'):
+        gate.verdict(toy)
+
+    # 4. Normal first attempt (attempt 1): prepare, build, shards, and verdict all in attempt 1.
+    stage_optional_pr('1', '1', {0: '1', 1: '1', 2: '1', 3: '1'})
+    assert gate.shard_node_mode(toy, 0) == 'none'
+    api_state['jobs'] = {
+        1: [
+            _job(1001, 'gate-build', 1, start='2026-12-06T09:51:00Z', end='2026-12-06T09:59:00Z', runner_id=55, runner_name='Mac-mini-2'),
+            _job(1010, 'gate-shard (0)', 1, runner_id=56, runner_name='Mac-mini-3'),
+            _job(1011, 'gate-shard (1)', 1, runner_id=57, runner_name='Mac-mini-4'),
+            _job(1012, 'gate-shard (2)', 1, runner_id=58, runner_name='Mac-mini-5'),
+            _job(1013, 'gate-shard (3)', 1, runner_id=59, runner_name='Mac-mini-6'),
+            _job(1099, 'ios-optional-pr-verdict', 1, status='in_progress', conclusion=None, start='2026-12-06T10:08:00Z', end=None, runner_id=11, runner_name='ubuntu-2'),
+        ],
+    }
+    api_state['artifacts'] = [
+        {'id': 88, 'name': 'ios-optional-pr-input-1', 'expired': False},
+        {'id': 910, 'name': 'ios-optional-pr-evidence-1-0', 'expired': False},
+        {'id': 911, 'name': 'ios-optional-pr-evidence-1-1', 'expired': False},
+        {'id': 912, 'name': 'ios-optional-pr-evidence-1-2', 'expired': False},
+        {'id': 913, 'name': 'ios-optional-pr-evidence-1-3', 'expired': False},
+    ]
+    prov_a1 = gate.resolve_evidence(toy)
+    assert [prov_a1['shards'][str(i)]['producing_attempt'] for i in range(4)] == [1, 1, 1, 1]
+    proof_a1 = gate.verdict(toy)
+    assert proof_a1['run_attempt'] == '1' and proof_a1['build_attempt'] == '1'
+
+    # 5. Full rerun replaced producer (attempt 2 gate-build): attempt-1 plan is refused; attempt-2 plan works,
+    #    and any shard still from attempt 1 is refused by resolve_evidence.
+    monkeypatch.setenv('GITHUB_RUN_ATTEMPT', '2')
+    monkeypatch.setenv('BUILD_ATTEMPT', '2')
+    with pytest.raises(ValueError, match='Different checkout/run/attempt/event/mode/workflow'):
+        gate.shard_node_mode(toy, 0)
+
+    stage_optional_pr('2', '2', {0: '2', 1: '2', 2: '2', 3: '2'})
+    assert gate.shard_node_mode(toy, 0) == 'none'
+    api_state['jobs'] = {
+        1: jobs_a1,
+        2: [
+            _job(2001, 'gate-build', 2, start='2026-12-06T11:00:00Z', end='2026-12-06T11:08:00Z', runner_id=55, runner_name='Mac-mini-2'),
+            _job(2010, 'gate-shard (0)', 2, start='2026-12-06T11:09:00Z', end='2026-12-06T11:15:00Z', runner_id=56, runner_name='Mac-mini-3'),
+            _job(2011, 'gate-shard (1)', 2, runner_id=57, runner_name='Mac-mini-4'),  # cloned from attempt 1 (< build_attempt 2)
+            _job(2012, 'gate-shard (2)', 2, start='2026-12-06T11:09:00Z', end='2026-12-06T11:15:00Z', runner_id=58, runner_name='Mac-mini-5'),
+            _job(2013, 'gate-shard (3)', 2, start='2026-12-06T11:09:00Z', end='2026-12-06T11:15:00Z', runner_id=59, runner_name='Mac-mini-6'),
+            _job(2099, 'ios-optional-pr-verdict', 2, status='in_progress', conclusion=None, start='2026-12-06T11:16:00Z', end=None, runner_id=12, runner_name='ubuntu-3'),
+        ],
+    }
+    api_state['artifacts'] = [
+        {'id': 88, 'name': 'ios-optional-pr-input-2', 'expired': False},
+        {'id': 920, 'name': 'ios-optional-pr-evidence-2-0', 'expired': False},
+        {'id': 921, 'name': 'ios-optional-pr-evidence-2-1', 'expired': False},
+        {'id': 922, 'name': 'ios-optional-pr-evidence-2-2', 'expired': False},
+        {'id': 923, 'name': 'ios-optional-pr-evidence-2-3', 'expired': False},
+    ]
+    with pytest.raises(candidate_proof.IosCandidateProofError, match='precedes build_attempt 2'):
+        gate.resolve_evidence(toy)
+
+    # 6. Wrong run_id or wrong source_sha in plan.json cannot borrow another run's plan.
+    stage_optional_pr('1', '2', {0: '2', 1: '1', 2: '1', 3: '2'}, run_id='999999')
+    with pytest.raises(ValueError, match='Different checkout/run/attempt/event/mode/workflow'):
+        gate.shard_node_mode(toy, 0)
+    stage_optional_pr('1', '2', {0: '2', 1: '1', 2: '1', 3: '2'}, source_sha='f' * 40)
+    with pytest.raises(ValueError, match='Different checkout/run/attempt/event/mode/workflow'):
+        gate.shard_node_mode(toy, 0)
+
 
 

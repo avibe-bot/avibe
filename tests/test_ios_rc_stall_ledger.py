@@ -265,7 +265,10 @@ def test_ledger_does_not_expand_pr_or_write_permissions() -> None:
 
     opt_pr = yaml.safe_load((ROOT / ".github/workflows/ios-optional-pr.yml").read_text(encoding="utf-8"))
     assert opt_pr["permissions"] == {"contents": "read"}
+    assert opt_pr["jobs"]["ios-optional-pr-verdict"]["permissions"] == {"actions": "read", "contents": "read"}
     for job_name, job in opt_pr["jobs"].items():
+        if job_name == "ios-optional-pr-verdict":
+            continue
         assert "permissions" not in job, job_name
 
 
