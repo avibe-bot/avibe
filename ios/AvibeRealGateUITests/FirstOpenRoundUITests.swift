@@ -27,7 +27,22 @@ import XCTest
 /// row_tapped=<bool> second_class=<workbench|signin|instance-list|consent|error|unknown|none>`
 /// (`second_class` is the screen class at the end of the second open's wait, `none` when no way
 /// back was found), and `second_from=<epoch seconds>`, when the second open began (the report reads
-/// the first open's App log lines only before it). It never fails for where it landed: that is the measurement. It fails only when
+/// the first open's App log lines only before it), then what a person could reach on that sign-in
+/// page, read once before the second open's first tap (booleans and counts clamped to 0...99, no
+/// tap, no label text; read in the printed order within `reachableSeconds`, checked between reads;
+/// a field not read in time, or whose query raised an XCTest issue, and every field after it, is
+/// `none`; such an issue is an expected failure and does not end the round): `banner=<bool>` (the
+/// banner's identifier anywhere in the App), `banner_button=<bool>` (a button that itself carries
+/// that identifier: SwiftUI hands a parent's identifier to each child, so the banner may be no
+/// container), `cancel_any=<bool>` (a button labelled Cancel anywhere), `cancel_in_web=<bool>`, `instance_options=<bool>`,
+/// `refresh_instances=<bool>`, `back_button=<bool>` (a navigation bar back button or a button
+/// labelled Back), `keyboard=<bool>`, `webview_count=<n>`, `signin_web_buttons=<n>`,
+/// `signin_web_statics=<n>`, `onboarding_welcome=<bool>` (a text only the App's own onboarding
+/// shows: its welcome greeting or title, or its email step's title), `app_list=<bool>` (the App's
+/// instance list or empty page, as the gate reads it) and `web_login=<bool>` (a control only
+/// avibe.bot's own login page has: its header's "Back to avibe.bot" or its "Sign up with email +
+/// password" link; "Continue with email" and "Sign in with password" are on both pages).
+/// It never fails for where it landed: that is the measurement. It fails only when
 /// it could not measure (configuration, sign-in, the instance row of the first open). No
 /// screenshots, no attachments, no label text, host or address in any line.
 final class FirstOpenRoundUITests: RealGateUITestCase {
@@ -41,6 +56,8 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
     static let backToListSeconds: TimeInterval = GateEvidence.reopenListSeconds
     /// The arms: seconds between the instance row first seen online and the first open's tap.
     static let tapDelays = [0, 3, 8]
+    /// The most the controls read may take (checked between reads; one read is bounded by XCTest).
+    static let reachableSeconds: TimeInterval = 20
 
     enum Landed: String {
         case workbench
@@ -67,6 +84,29 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
         var rowTapped = false
         var screenClass = "none"
         var startedAt = 0
+    }
+
+    /// What a person could reach when a round landed on sign-in, as printed: `true`/`false` or a
+    /// count, `none` when not read; the round line prints `text`.
+    struct Reachable {
+        var banner = "none"
+        var bannerButton = "none"
+        var cancelAny = "none"
+        var cancelInWeb = "none"
+        var instanceOptions = "none"
+        var refreshInstances = "none"
+        var backButton = "none"
+        var keyboard = "none"
+        var webViewCount = "none"
+        var webButtons = "none"
+        var webStatics = "none"
+        var onboardingWelcome = "none"
+        var appList = "none"
+        var webLogin = "none"
+
+        var text: String {
+            "banner=\(banner) banner_button=\(bannerButton) cancel_any=\(cancelAny) cancel_in_web=\(cancelInWeb) instance_options=\(instanceOptions) refresh_instances=\(refreshInstances) back_button=\(backButton) keyboard=\(keyboard) webview_count=\(webViewCount) signin_web_buttons=\(webButtons) signin_web_statics=\(webStatics) onboarding_welcome=\(onboardingWelcome) app_list=\(appList) web_login=\(webLogin)"
+        }
     }
 
     func testOneRound() {
@@ -102,12 +142,90 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
             return
         }
         let first = waitForLanding(in: avibe, host: config.instanceHost)
+        // Read before the second open's first tap, while the page is the one the round held.
+        let reach: Reachable? = first == .signin ? reachable(in: avibe) : nil
         let second: SecondOpen? = first == .signin ? secondOpen(in: avibe, host: config.instanceHost, deadline: deadline) : nil
         var line = "[rounds] round=\(roundIndex) tap_delay=\(tapDelay) first=\(first.rawValue) second=\(second?.landed.rawValue ?? "none") fresh=\(fresh) row_online_after=\(firstRow.onlineAfter)"
         if let second {
             line += " cancel_found=\(second.cancelFound) back_via=\(second.backVia) back_at_list=\(second.backAtList) row_found=\(second.rowFound) row_tapped=\(second.rowTapped) second_class=\(second.screenClass) second_from=\(second.startedAt)"
         }
+        if let reach {
+            line += " " + reach.text
+        }
         print(line)
+    }
+
+    /// Set by the expected-failure matcher when a query inside the controls read raised an issue.
+    final class IssueFlag: @unchecked Sendable {
+        var raised = false
+    }
+
+    /// Which controls exist on the page a round landed on as sign-in, by closed predicates only:
+    /// nothing is tapped, no label is read out, every count is clamped to 0...99. The fields are read
+    /// in the printed order; the read stops at `reachableSeconds` or at the first query that raised an
+    /// XCTest issue (a snapshot that timed out, say), leaving that field and the rest `none`. Such an
+    /// issue is an expected failure here, so it never ends the round.
+    private func reachable(in app: XCUIApplication) -> Reachable {
+        let end = Date().addingTimeInterval(Self.reachableSeconds)
+        let flag = IssueFlag()
+        let options = XCTExpectedFailure.Options()
+        options.isStrict = false
+        options.issueMatcher = { _ in
+            flag.raised = true
+            return true
+        }
+        // An expected failure may still stop a test that does not continue after failures.
+        let continuing = continueAfterFailure
+        continueAfterFailure = true
+        defer { continueAfterFailure = continuing }
+        return XCTExpectFailure("the controls read is diagnostic only", options: options) { () -> Reachable in
+            let bannerID = "runtime-open-awaiting-user"
+            let cancel = NSPredicate(format: "label ==[c] %@", "Cancel")
+            let webView = app.webViews.firstMatch
+            var webExists = false
+            func named(_ text: String) -> NSPredicate {
+                NSPredicate(format: "identifier == %@ OR label == %@", text, text)
+            }
+            func clamped(_ count: Int) -> String {
+                "\(min(max(count, 0), 99))"
+            }
+            // The web view first (not printed): with none, its fields are false and 0.
+            let reads: [(WritableKeyPath<Reachable, String>?, () -> String)] = [
+                (nil, { webExists = webView.exists; return "" }),
+                (\.banner, { "\(app.descendants(matching: .any)[bannerID].firstMatch.exists)" }),
+                (\.bannerButton, { "\(app.buttons.matching(identifier: bannerID).firstMatch.exists)" }),
+                (\.cancelAny, { "\(app.buttons.matching(cancel).firstMatch.exists)" }),
+                (\.cancelInWeb, { "\(webExists && webView.buttons.matching(cancel).firstMatch.exists)" }),
+                (\.instanceOptions, { "\(app.buttons.matching(named("Instance options")).firstMatch.exists)" }),
+                (\.refreshInstances, { "\(app.buttons.matching(named("Refresh instances")).firstMatch.exists)" }),
+                (\.backButton, {
+                    "\(app.navigationBars.buttons.matching(identifier: "BackButton").firstMatch.exists || app.buttons.matching(NSPredicate(format: "label ==[c] %@", "Back")).firstMatch.exists)"
+                }),
+                (\.keyboard, { "\(app.keyboards.firstMatch.exists)" }),
+                (\.webViewCount, { clamped(app.webViews.count) }),
+                (\.webButtons, { webExists ? clamped(webView.buttons.count) : "0" }),
+                (\.webStatics, { webExists ? clamped(webView.staticTexts.count) : "0" }),
+                // The App's own onboarding: the welcome greeting and title, the email step's title.
+                (\.onboardingWelcome, {
+                    "\(webExists && webView.staticTexts.matching(NSPredicate(format: "label CONTAINS %@ OR label BEGINSWITH %@ OR label == %@", "I’m Vibey", "Your AI partner", "It starts with an email.")).firstMatch.exists)"
+                }),
+                (\.appList, { "\(webExists && self.isOnInstancesOrEmptyScreen(in: webView))" }),
+                // avibe.bot's own login page: its header link and its sign-up link (not in the App).
+                (\.webLogin, {
+                    "\(webExists && (webView.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS[c] %@", "Back to avibe.bot")).firstMatch.exists || webView.buttons.matching(NSPredicate(format: "label == %@", "Sign up with email + password")).firstMatch.exists))"
+                }),
+            ]
+            var result = Reachable()
+            for (field, read) in reads {
+                guard Date() < end, !flag.raised else { break }
+                let value = read()
+                guard !flag.raised else { break }
+                if let field {
+                    result[keyPath: field] = value
+                }
+            }
+            return result
+        }
     }
 
     /// What a person does on avibe.bot's sign-in page, once: Cancel on the banner (the button inside

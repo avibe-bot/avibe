@@ -7,16 +7,18 @@ run-name: ios-first-open-rounds ${{ inputs.source_sha }} rounds=${{ inputs.round
 #
 # Each round uninstalls the App, resets the simulator keychain, installs the App again (a new
 # website data store, as for a new user), signs in with the CI account and opens the instance
-# (`FirstOpenRoundUITests`); when that first open lands on avibe.bot's sign-in, it cancels and
-# opens the same instance once more, recording each step. The report also reads, per round, the
-# App's awaiting-the-user log line (its closed fields only: whether the store held the session
-# cookies, by name and domain, when the sign-in page had come). The arm is `tap_delay`, 0, 3 or 8
-# seconds between the instance row first seen online in the list and the first open's tap; nothing else
-# differs, and the App launches with no DEBUG argument. The arms rotate (0, 3, 8, 0, 3, 8, ...)
-# for `rounds` rounds each (1-10). Rounds take about 2-3.5 minutes each (v2 took 1.8 on average)
-# and the builds about 10-25, so the default 3 x 8 rounds take about 100-110 minutes at most, and
-# the maximum 3 x 10 (at most about 105 minutes of rounds) fits the rounds step's 120 minutes and
-# the job's 180, which are unchanged. (The DEBUG-only hooks
+# (`FirstOpenRoundUITests`); when that first open lands on avibe.bot's sign-in, it records which
+# controls the page offers (booleans and counts), then cancels and opens the same instance once
+# more, recording each step. The report also reads, per round, the App's awaiting-the-user log
+# line (its closed fields only: whether the store held the session cookies, by name and domain,
+# when the sign-in page had come) and, when it is missing, counts why. The arm is `tap_delay`,
+# 0, 3 or 8 seconds between the instance row first seen online in the list and the first open's
+# tap; nothing else differs, and the App launches with no DEBUG argument. The arms rotate (0, 3, 8, 0, 3, 8, ...)
+# for `rounds` rounds each (1-10). Rounds take about 2-3.5 minutes each (v2 took 1.8 on average),
+# a round that lands on sign-in up to about 20 s more for reading its controls (bounded), and the
+# builds about 10-25 minutes, so the default 3 x 8 rounds take about 110-120 minutes at most, and
+# the maximum 3 x 10 (at most about 115 minutes of rounds) still fits the rounds step's 120 minutes
+# and the job's 180, which are unchanged, but with little to spare. (The DEBUG-only hooks
 # `-AvibeDirectPathMode` and `-AvibeDirectBindDelayMs` stay in the App unused here; their Release
 # exclusion is still proved.)
 #
@@ -341,10 +343,11 @@ jobs:
           }
           trap cleanup EXIT INT TERM
 
-          # The round line's fields after `tap_delay`; the steps of the second open, and the epoch
-          # second it began (which bounds the first open's App log for the report), follow only a
-          # first open that landed on sign-in.
-          fields='first=(workbench|signin|other) second=(workbench|signin|other|none) fresh=(true|false) row_online_after=([0-9]{1,3})( cancel_found=(true|false) back_via=(cancel|menu|none) back_at_list=(true|false) row_found=(true|false) row_tapped=(true|false) second_class=(workbench|signin|instance-list|consent|error|unknown|none) second_from=([0-9]{9,11}))?$'
+          # The round line's fields after `tap_delay`; the steps of the second open, the epoch
+          # second it began (which bounds the first open's App log for the report), and which
+          # controls the sign-in page offered (booleans and counts, `none` when not read in time)
+          # follow only a first open that landed on sign-in.
+          fields='first=(workbench|signin|other) second=(workbench|signin|other|none) fresh=(true|false) row_online_after=([0-9]{1,3})( cancel_found=(true|false) back_via=(cancel|menu|none) back_at_list=(true|false) row_found=(true|false) row_tapped=(true|false) second_class=(workbench|signin|instance-list|consent|error|unknown|none) second_from=([0-9]{9,11}) banner=(true|false|none) banner_button=(true|false|none) cancel_any=(true|false|none) cancel_in_web=(true|false|none) instance_options=(true|false|none) refresh_instances=(true|false|none) back_button=(true|false|none) keyboard=(true|false|none) webview_count=([0-9]{1,2}|none) signin_web_buttons=([0-9]{1,2}|none) signin_web_statics=([0-9]{1,2}|none) onboarding_welcome=(true|false|none) app_list=(true|false|none) web_login=(true|false|none))?$'
           seq=0
           failed=0
           in_a_row=0
@@ -390,6 +393,7 @@ jobs:
             fresh=none
             online_after=none
             steps="none none none none none none none"
+            controls="none none none none none none none none none none none none none none"
             line="$(grep -aoE "\[rounds\] round=$k tap_delay=$delay $fields" "$raw_log" | tail -n 1 || true)"
             if [[ "$line" =~ $fields ]]; then
               landed="${BASH_REMATCH[1]}"
@@ -398,6 +402,7 @@ jobs:
               online_after="${BASH_REMATCH[4]}"
               if [ -n "${BASH_REMATCH[5]}" ]; then
                 steps="${BASH_REMATCH[6]} ${BASH_REMATCH[7]} ${BASH_REMATCH[8]} ${BASH_REMATCH[9]} ${BASH_REMATCH[10]} ${BASH_REMATCH[11]} ${BASH_REMATCH[12]}"
+                controls="${BASH_REMATCH[*]:13:14}"
               fi
             fi
             stage=none
@@ -413,7 +418,7 @@ jobs:
             if [ "$status" = 0 ] && [ "$landed" != none ]; then
               ok=1
             fi
-            echo "$seq $k $delay $landed $second $steps $fresh $online_after $stage $start $end $ok" >> "$records"
+            echo "$seq $k $delay $landed $second $steps $controls $fresh $online_after $stage $start $end $ok" >> "$records"
             rm -rf "$xcresult" "$raw_log"
 
             if [ "$ok" = 1 ]; then
