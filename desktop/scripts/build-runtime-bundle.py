@@ -30,8 +30,7 @@ REPO_ROOT = DESKTOP_DIR.parent
 SOURCES_PATH = DESKTOP_DIR / "runtime-sources.json"
 DEFAULT_OUTPUT = DESKTOP_DIR / "src-tauri" / "resources" / "runtime"
 COPY_CHUNK = 1024 * 1024
-FIXED_ZIP_TIME = (2020, 1, 1, 0, 0, 0)
-TREE_HASH_DOMAIN = b"avibe-runtime-tree-v1\0"
+create_runtime_zip = run_path(str(Path(__file__).with_name("runtime_zip.py")))["create_runtime_zip"]
 CLI_BIN_DIR = "bin"  # Also prepended by RuntimeCommand::private in launcher.rs.
 
 # Everything the probe Runtime records about its own startup, relative to the
@@ -450,36 +449,6 @@ print(json.dumps({"schema_version": 1, "python_packages": items}, indent=2, sort
         text=True,
     )
     (payload / "runtime-packages.json").write_text(completed.stdout, encoding="utf-8")
-
-
-def create_runtime_zip(payload: Path, archive: Path) -> tuple[int, int, str]:
-    unpacked_size = 0
-    entry_count = 0
-    tree_hasher = hashlib.sha256(TREE_HASH_DOMAIN)
-    files = [
-        (path.relative_to(payload).as_posix(), path)
-        for path in payload.rglob("*")
-        if path.is_file()
-    ]
-    files.sort(key=lambda item: item[0])
-    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9, allowZip64=True) as output:
-        for relative, path in files:
-            relative_bytes = relative.encode("utf-8")
-            file_size = path.stat().st_size
-            tree_hasher.update(len(relative_bytes).to_bytes(8, "big"))
-            tree_hasher.update(relative_bytes)
-            tree_hasher.update(file_size.to_bytes(8, "big"))
-            mode = 0o755 if os.access(path, os.X_OK) else 0o644
-            info = zipfile.ZipInfo(relative, FIXED_ZIP_TIME)
-            info.compress_type = zipfile.ZIP_DEFLATED
-            info.external_attr = (stat.S_IFREG | mode) << 16
-            with path.open("rb") as source, output.open(info, "w", force_zip64=True) as destination:
-                for chunk in iter(lambda: source.read(COPY_CHUNK), b""):
-                    tree_hasher.update(chunk)
-                    destination.write(chunk)
-            unpacked_size += file_size
-            entry_count += 1
-    return unpacked_size, entry_count, tree_hasher.hexdigest()
 
 
 def reserve_loopback_port() -> int:
