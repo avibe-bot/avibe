@@ -46,14 +46,14 @@ def test_selection_keeps_every_full_release_and_only_the_newest_prereleases():
     parsed = releases(
         github_release("v1.0.0", published_at="2026-01-01T00:00:00Z"),
         github_release("gh-v1.0.1rc1", published_at="2026-01-02T00:00:00Z", prerelease=True),
-        github_release("model-hub-engine-v1-1", published_at="2026-01-03T00:00:00Z"),
+        github_release("model-hub-engine-v1.0.0-1", published_at="2026-01-03T00:00:00Z"),
         github_release("gh-v1.0.1rc2", published_at="2026-01-04T00:00:00Z", prerelease=True),
         github_release("gh-v1.0.1rc3", published_at="2026-01-05T00:00:00Z", prerelease=True),
         github_release("gh-v1.0.1rc4", published_at="2026-01-06T00:00:00Z", prerelease=True, draft=True),
     )
 
     assert [release.tag for release in mirror.select(parsed, keep_prereleases=2)] == [
-        "gh-v1.0.1rc3", "gh-v1.0.1rc2", "model-hub-engine-v1-1", "v1.0.0",
+        "gh-v1.0.1rc3", "gh-v1.0.1rc2", "model-hub-engine-v1.0.0-1", "v1.0.0",
     ]
 
 
@@ -726,11 +726,60 @@ def mirror_cycle(monkeypatch):
     monkeypatch.setattr(mirror, "tag_commits", lambda repo: {item["tag_name"]: "0" * 40 for item in items})
     monkeypatch.setattr(mirror, "download_to_path", lambda req, dest, **kwargs: dest.write_bytes(req.full_url.rsplit("/", 1)[1].encode()))
 
-    def run():
+    def run(keep=20):
         bucket.writes.clear()
-        return mirror.main(["--repository", REPOSITORY, "--bucket", "test", "--endpoint-url", "https://r2.invalid"])
+        return mirror.main(["--repository", REPOSITORY, "--bucket", "test", "--endpoint-url", "https://r2.invalid",
+                            "--keep-prereleases", str(keep)])
 
     return run, items, bucket.writes, blobs, digests
+
+
+def test_unsupported_avibe_tags_are_reported_before_looking_at_assets(mirror_cycle, capsys):
+    run, items, writes, blobs, digests = mirror_cycle
+    denied = (
+        "install-stable", "other", "v01.2.3", "v1.2.3rc1", "gh-v1.2.3", "gh-v1.2.3rc01",
+        "model-hub-engine-v8.1.12-3x", "model-hub-engine-v8.1.12-0", "git-runtime-v2.55.0-1",
+    )
+    items.extend({"tag_name": tag, "draft": False} for tag in denied)  # No assets or usable release metadata.
+    legacy = f"releases/{denied[-1]}/archive.tgz"
+    blobs[legacy] = b"already served"
+    digests[legacy] = hashlib.sha256(blobs[legacy]).hexdigest()
+    blobs[mirror.INDEX_KEY] = json.dumps({"releases": [
+        {"tag": denied[-1], "assets": [{"name": "archive.tgz", "sha256": digests[legacy]}]},
+    ]}).encode()
+    assert run() == 0
+    assert capsys.readouterr().err.splitlines() == [f"warning: ignoring unsupported Avibe release tag: {tag!r}" for tag in denied]
+    assert json.loads(blobs[mirror.INDEX_KEY])["releases"] == []
+    assert blobs[legacy] == b"already served"
+    assert not any(key.startswith(("releases/", "latest/")) for key in writes)
+    items.append(github_release("v1.0.1", published_at="2026-01-01"))
+    assert run() == 0 and writes == ["releases/v1.0.1/a.tgz", mirror.INDEX_KEY]
+    assert [r["tag"] for r in json.loads(blobs[mirror.INDEX_KEY])["releases"]] == ["v1.0.1"]
+    assert blobs[legacy] == b"already served"
+
+
+def test_engine_objects_are_immutable_but_never_update_candidates(mirror_cycle, capsys):
+    run, items, writes, blobs, _ = mirror_cycle
+    engine = "model-hub-engine-v8.1.12-3"
+    rc = "gh-v1.2.4rc1"
+    stable = "v1.2.3"
+    # Even with installer-shaped filenames, a wheel and notification markers,
+    # an unpinned engine release cannot publish itself as an installer update.
+    filenames = ("Avibe_1.2.3_aarch64-apple-darwin.dmg", "Avibe_1.2.3_x86_64-apple-darwin.dmg",
+                 "Avibe_1.2.3_x86_64-pc-windows-msvc.exe")
+    wheel = "avibe_os-99.0.0-py3-none-any.whl"
+    engine_item = github_release(engine, published_at="2026-01-03", prerelease=True, assets=(*filenames, wheel),
+                                 body="<!-- avibe:update-notification=none -->")
+    items.extend([github_release(stable, published_at="2026-01-01"),
+                  github_release(rc, published_at="2026-01-02", prerelease=True), engine_item])
+    assert run(keep=1) == 0  # An engine marked prerelease must not evict the older real RC.
+    assert {key for key in writes if key.startswith(f"releases/{engine}/")} == {f"releases/{engine}/{n}" for n in (*filenames, wheel)}
+    assert not any(key.startswith("latest/") for key in writes)
+    assert [r["tag"] for r in json.loads(blobs[mirror.INDEX_KEY])["releases"]] == [rc, stable]
+    engine_item["assets"][-1]["digest"] = "sha256:" + "1" * 64
+    assert run() == 1 and writes == []
+    assert capsys.readouterr().err == f"AssetDigestMismatch: {engine}/{wheel} {hashlib.sha256(wheel.encode()).hexdigest()} {'1' * 64}\n"
+    assert blobs[f"releases/{engine}/{wheel}"] == wheel.encode()
 
 
 def test_notes_remain_mutable_and_stage_two_can_add_new_names(mirror_cycle):

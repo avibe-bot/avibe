@@ -98,8 +98,9 @@ only the releases that `vibe/ripgrep_runtime_manifest.json` and
 ```
 
 - Releases are ordered newest `published_at` first; assets by name.
-- The index lists the releases the mirror holds. When it is written, every
-  listed asset already exists in the bucket with those bytes.
+- Avibe's installer/update index admits only canonical `vX.Y.Z` and
+  `gh-vX.Y.ZrcN` tags. When written, every listed asset already exists in the
+  bucket with those bytes.
   One transition exception protects Desktop 3.2.5's latest-release selector:
   Avibe `v3.2.6` is omitted until its signed updater sets (manifest, detached
   signature and payload) exist for macOS arm64, macOS x64 and Windows x64.
@@ -124,9 +125,15 @@ only the releases that `vibe/ripgrep_runtime_manifest.json` and
 
 ### Retention
 
-- Every full release (`prerelease: false`) is kept: stable `v*`,
-  `model-hub-engine-*`, and `git-runtime-*`. Pinned runtime manifests depend on
-  those URLs.
+- Avibe also copies the objects of canonical `model-hub-engine-vX.Y.Z-N`
+  releases (positive build number). These tags are not admin-only, but never
+  enter the release index, notifications or `latest/`. A look-alike engine
+  release may get a public URL; installing an engine still requires a signed
+  manifest that pins those bytes. Engine tags do not consume RC retention slots.
+- Other Avibe tags are named in a warning and skipped before asset validation.
+  Previously published objects under now-ignored tags (including old Git
+  runtime URLs) are left in place, not refreshed or advertised. Other
+  repositories retain their own selection policy.
 - The newest 20 prereleases by `published_at` are kept. Older prereleases leave
   the mirror and the index; their downloads fall back to GitHub.
 - Drafts are never mirrored.

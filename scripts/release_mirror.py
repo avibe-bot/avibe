@@ -76,7 +76,10 @@ _NAME_RE = re.compile(r"[A-Za-z0-9._+-]+")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 # The desktop updater's stable channel: canonical ``vX.Y.Z`` full releases.
-_STABLE_TAG_RE = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+_VERSION = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+_STABLE_TAG_RE = re.compile(rf"v{_VERSION}")
+_RC_TAG_RE = re.compile(rf"gh-v{_VERSION}rc(0|[1-9][0-9]*)")
+_ENGINE_TAG_RE = re.compile(rf"model-hub-engine-v{_VERSION}-[1-9][0-9]*")
 _LATEST_INSTALLER_TARGETS = frozenset({
     "aarch64-apple-darwin.dmg",
     "x86_64-apple-darwin.dmg",
@@ -145,6 +148,10 @@ class Plan:
     index: bytes
 
 
+def avibe_asset_tag(tag: str) -> bool:
+    return any(pattern.fullmatch(tag) for pattern in (_STABLE_TAG_RE, _RC_TAG_RE, _ENGINE_TAG_RE))
+
+
 def parse_releases(
     repository: str, payload: Sequence[Mapping[str, Any]], commits: Mapping[str, str]
 ) -> list[Release]:
@@ -154,6 +161,9 @@ def parse_releases(
         if item["draft"]:
             continue
         tag = item["tag_name"]
+        if repository == LATEST_REPOSITORY and not avibe_asset_tag(tag):
+            print(f"warning: ignoring unsupported Avibe release tag: {tag!a}", file=sys.stderr)
+            continue
         if not _NAME_RE.fullmatch(tag):
             raise MirrorError(f"release tag is not mirrorable: {tag!r}")
         commit = commits.get(tag)
@@ -220,8 +230,13 @@ def pinned_releases(
 def select(releases: Sequence[Release], keep_prereleases: int) -> list[Release]:
     """Keep every full release and the newest prereleases, newest first."""
     ordered = sorted(releases, key=lambda release: (release.published_at, release.tag), reverse=True)
-    prereleases = [release for release in ordered if release.prerelease][:keep_prereleases]
-    return [release for release in ordered if not release.prerelease or release in prereleases]
+    # Object-only engine tags are not administrator-protected and must never
+    # consume the prerelease retention slots used by installer discovery.
+    def capped(release: Release) -> bool:
+        return release.prerelease and not (release.repository == LATEST_REPOSITORY and _ENGINE_TAG_RE.fullmatch(release.tag))
+
+    prereleases = [release for release in ordered if capped(release)][:keep_prereleases]
+    return [release for release in ordered if not capped(release) or release in prereleases]
 
 
 def latest_installers(releases: Sequence[Release]) -> dict[str, tuple[str, Asset]]:
@@ -269,10 +284,12 @@ def index_visible(release: Release) -> bool:
     target's signed updater set exists. Object mirroring still includes it, so
     core downloads need not wait for desktop. Pre-releases are never gated.
     """
-    if release.repository != LATEST_REPOSITORY or release.prerelease:
+    if release.repository != LATEST_REPOSITORY:
         return True
     match = _STABLE_TAG_RE.fullmatch(release.tag)
-    if match is None or tuple(int(part) for part in match.groups()) < _GATED_STABLE_FLOOR:
+    if match is None:
+        return _RC_TAG_RE.fullmatch(release.tag) is not None
+    if release.prerelease or tuple(int(part) for part in match.groups()) < _GATED_STABLE_FLOOR:
         return True
     version = release.tag.removeprefix("v")
     required = {
@@ -380,6 +397,7 @@ def plan(
     previous_index: bytes | None,
     latest: Mapping[str, str | None] | None = None,
     retired: Mapping[str, str] | None = None,
+    *, ignored_only: bool = False,
 ) -> Plan:
     """Compare the selected releases with the repository's ``releases/`` objects.
 
@@ -387,7 +405,7 @@ def plan(
     every release a published manifest pinned. ``latest`` maps each existing
     ``latest/`` object to the sha256 it was copied with.
     """
-    if not releases:
+    if not releases and not ignored_only:
         raise MirrorError(f"GitHub returned no published releases for {repository}; refusing to reconcile")
     prefix = release_prefix(repository)
     indexed = _indexed_digests(repository, previous_index)
@@ -410,13 +428,16 @@ def plan(
                 uploads.append((key, asset))
     deletions = (
         []
-        if repository in PINNED_BY_MANIFEST
-        else sorted(key for key in objects if key.startswith(prefix) and key not in expected)
+        if repository in PINNED_BY_MANIFEST or ignored_only
+        else sorted(
+            key for key in objects if key.startswith(prefix) and key not in expected
+            and (repository != LATEST_REPOSITORY or avibe_asset_tag(key[len(prefix):].partition("/")[0]))
+        )
     )
     # Alias keys are mutable, so only the versioned deletions belong here.
     retiring = ((indexed.keys() - expected.keys()) | set(deletions)) - retired.keys()
     aliases = []
-    if repository == LATEST_REPOSITORY:
+    if repository == LATEST_REPOSITORY and not ignored_only:
         current = latest or {}
         installers = latest_installers(releases)
         aliases = [
@@ -552,7 +573,11 @@ def reconcile(repository: str, bucket: Bucket, *, keep_prereleases: int, dry_run
     payload = github_releases(repository)
     if repository in PINNED_BY_MANIFEST:
         payload = pinned_releases(repository, payload, PINNED_BY_MANIFEST[repository])
-    releases = select(parse_releases(repository, payload, tag_commits(repository)), keep_prereleases)
+    parsed = parse_releases(repository, payload, tag_commits(repository))
+    # A listing consisting entirely of ignored releases is not an API outage.
+    # Publish no discovery candidates, but do not mass-delete prior objects.
+    ignored_only = repository == LATEST_REPOSITORY and not parsed and any(not item["draft"] for item in payload)
+    releases = select(parsed, keep_prereleases)
     objects = bucket.objects()
     key = index_key(repository)
     previous_index = bucket.read(key) if key in objects else None
@@ -565,7 +590,7 @@ def reconcile(repository: str, bucket: Bucket, *, keep_prereleases: int, dry_run
     )
     history_key = f"{REPOSITORIES[repository]}{RETIRED_KEY}"
     retired = read_retired(bucket, history_key) if history_key in objects else {}
-    result = plan(repository, releases, objects, previous_index, latest, retired)
+    result = plan(repository, releases, objects, previous_index, latest, retired, ignored_only=ignored_only)
     if result.changed:
         raise AssetIntegrityError("\n".join(result.changed))
 
