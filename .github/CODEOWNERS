@@ -1,14 +1,91 @@
-# Code owners for release, signing, publishing, and install paths.
-# The master branch ruleset requires a code-owner review for changes matching these patterns.
-# Product code and dependency manifests (such as pyproject.toml and uv.lock) are deliberately not owned here.
+# Code owners for release, signing, publishing, mirroring, and install paths (and their trust inputs).
+# The master ruleset requires a code-owner review for changes matching these patterns.
+# Product code (incl. desktop/src-tauri/src/*.rs, desktop/runtime-host/src/*.rs), dependency manifests (pyproject.toml, uv.lock, vibe/dependency_constraints.txt), and docs are deliberately not owned.
 
+# GitHub workflows, actions, and CODEOWNERS itself
 /.github/ @cyhhao
+
+# Installers
 /install.sh @cyhhao
 /install.ps1 @cyhhao
-/scripts/*release* @cyhhao
-/scripts/desktop_* @cyhhao
+
+# Release, signing, publishing, mirroring, and engine scripts
+/scripts/build_model_hub_engine.py @cyhhao
+/scripts/cargo_notices.py @cyhhao
+/scripts/certum_signing.py @cyhhao
+/scripts/ci_avault_verifier.py @cyhhao
+/scripts/ci_release_backstop.py @cyhhao
+/scripts/desktop_release.py @cyhhao
+/scripts/desktop_updater.py @cyhhao
+/scripts/direct_transport_notices.py @cyhhao
+/scripts/direct_transport_release.py @cyhhao
+/scripts/generate_show_runtime_manifest.py @cyhhao
+/scripts/git_runtime_release_guard.py @cyhhao
 /scripts/github_release.py @cyhhao
-/scripts/model_hub_engine_* @cyhhao
+/scripts/model_hub_engine_channel.py @cyhhao
+/scripts/model_hub_engine_manifest_publish.py @cyhhao
+/scripts/model_hub_engine_qualification.py @cyhhao
+/scripts/model_hub_engine_rehearsal.py @cyhhao
+/scripts/model_hub_engine_release_guard.py @cyhhao
+/scripts/model_hub_hosted_wire_gate.py @cyhhao
+/scripts/prepare_legacy_pypi_shim.py @cyhhao
+/scripts/prepare_local_show_runtime_manifest.py @cyhhao
+/scripts/release_asset_download.py @cyhhao
+/scripts/release_dependency_constraints.py @cyhhao
+/scripts/release_dist_manifest.py @cyhhao
+/scripts/release_mirror.py @cyhhao
+/scripts/release_package_version.py @cyhhao
+/scripts/release_workflow_artifacts.py @cyhhao
+/scripts/show_runtime_canonical.py @cyhhao
+/scripts/show_runtime_manifest_asset.py @cyhhao
+/scripts/sync_install_dependencies.py @cyhhao
+/scripts/testflight_source_gate.py @cyhhao
+/scripts/verify-certum.ps1 @cyhhao
+/scripts/verify_release_distributions.py @cyhhao
+/scripts/windows_bundle_receipt.py @cyhhao
+/direct-transport/scripts/package_artifact.py @cyhhao
+
+# Imported product modules used by release/engine/runtime jobs
+/core/model_hub_engine_channel.py @cyhhao
+/core/model_hub_engine_manifest.py @cyhhao
+/core/web_fetch_worker/ @cyhhao
+
+# Runtime manifests, pins, and engine patches
+/vibe/model_hub_runtime/ @cyhhao
+/vibe/git_runtime_manifest.json @cyhhao
+/vibe/ripgrep_runtime_manifest.json @cyhhao
+/vibe/cloudflared_runtime_manifest.json @cyhhao
+/vibe/release_dependencies.py @cyhhao
+/patches/model-hub-engine-candidates/ @cyhhao
+/patches/model-hub-cpa-*/ @cyhhao
+
+# Packaging
+/packaging/ @cyhhao
+/hatch_build.py @cyhhao
+
+# Desktop packaging, signing, entitlements, and scripts
 /desktop/scripts/ @cyhhao
+/desktop/entitlements/ @cyhhao
+/desktop/src-tauri/Entitlements.plist @cyhhao
+/desktop/src-tauri/Info.plist @cyhhao
+/desktop/src-tauri/capabilities/ @cyhhao
+/desktop/src-tauri/tauri.conf.json @cyhhao
+/desktop/runtime-sources.json @cyhhao
+/desktop/cua-driver/ @cyhhao
+
+# iOS packaging, signing, entitlements, and scripts
 /ios/scripts/ @cyhhao
+/ios/Avibe.xcodeproj/project.pbxproj @cyhhao
+/ios/**/*.entitlements @cyhhao
+/ios/Avibe/Resources/Info.plist @cyhhao
+/ios/NotificationService/Info.plist @cyhhao
+/ios/AvibeLiveActivity/Info.plist @cyhhao
+
+# npm publish package
 /npm/ @cyhhao
+
+# Unowned overrides (last match wins) for test/doc files inside owned directories
+/desktop/scripts/*.test.ts
+/ios/scripts/mask_recording.swift
+/ios/scripts/ocr_check.swift
+/npm/avibe/README.md
