@@ -221,18 +221,31 @@ jobs:
           cargo --version
           node --version
 
-      - name: Install bootstrap UI dependencies
-        run: npm ci
+      # Pure-throughput dependency installation (no WebView, account state, or
+      # timing assertions): `desktop/npm ci`, `ui/npm ci`, and the startup `.venv`
+      # (`uv==0.13.7` + `uv sync`) write disjoint trees and finish before
+      # `Install pinned driver validation dependency` (avoiding concurrent `pip`)
+      # and before `Build bootstrap and Workbench UI bundles`. Every lane streams
+      # live output and writes `$RUNNER_TEMP/desktop-prep-<lane>.log`; exact
+      # first non-zero exit codes are preserved after joining all lanes (hard
+      # OS-level cancel/SIGKILL cannot flush buffered bytes beyond already-flushed
+      # lines).
+      - name: Install bootstrap, shared UI, and startup fixture dependencies
+        timeout-minutes: 10
+        shell: python
+        run: |
+          import pathlib, sys
+          sys.path.insert(0, str(pathlib.Path('..').resolve()))
+          from scripts.desktop_prep_lanes import run_lanes
 
-      - name: Install shared account UI dependencies
-        working-directory: ui
-        run: npm ci
-
-      - name: Verify bootstrap localization contract
-        run: npm run test:i18n
-
-      - name: Test the bootstrap page's connection rule
-        run: npm run test:bootstrap
+          sys.exit(run_lanes([
+              ('desktop-npm-ci', [(['npm', 'ci'], '.')]),
+              ('ui-npm-ci', [(['npm', 'ci'], '../ui')]),
+              ('startup-venv', [
+                  (['python', '-m', 'pip', 'install', '--disable-pip-version-check', '--only-binary=:all:', '--no-deps', 'uv==0.13.7'], '..'),
+                  (['uv', 'sync', '--frozen', '--no-install-project', '--no-dev'], '..'),
+              ]),
+          ]))
 
       - name: Install pinned driver validation dependency
         working-directory: .
@@ -249,19 +262,27 @@ jobs:
           python desktop/scripts/prepare-cua-driver.py --check-manifest
 
       # Must precede every cargo step: `tauri::generate_context!` embeds
-      # `frontendDist` (../dist) at compile time, so the shell does not compile
-      # until the bootstrap UI has been built.
-      - name: Build bootstrap UI
-        run: npm run build
+      # `frontendDist` (`desktop/dist`) at compile time, and DSMOKE-001..004
+      # serves the shipped Workbench bundle (`ui/dist`). All four lanes are pure
+      # throughput with disjoint outputs and no timing assertions; they join
+      # completely before any Cargo build, WebView probe, or timing test runs.
+      - name: Build bootstrap and Workbench UI bundles and run static checks
+        timeout-minutes: 10
+        shell: python
+        run: |
+          import pathlib, sys
+          sys.path.insert(0, str(pathlib.Path('..').resolve()))
+          from scripts.desktop_prep_lanes import run_lanes
 
-      # Build the shipped Workbench bundle (`ui/dist`) served by the real local
-      # Runtime during DSMOKE-001..004.
-      - name: Build Workbench UI
-        working-directory: ui
-        run: node node_modules/vite/bin/vite.js build
-
-      - name: Check Rust formatting
-        run: cargo fmt --all -- --check
+          sys.exit(run_lanes([
+              ('bootstrap-build', [(['npm', 'run', 'build'], '.')]),
+              ('workbench-build', [(['node', 'node_modules/vite/bin/vite.js', 'build'], '../ui')]),
+              ('bootstrap-checks', [
+                  (['npm', 'run', 'test:i18n'], '.'),
+                  (['npm', 'run', 'test:bootstrap'], '.'),
+              ]),
+              ('rustfmt', [(['cargo', 'fmt', '--all', '--', '--check'], '.')]),
+          ]))
 
       # Every cargo step that resolves dependencies passes --locked, as the
       # release's updater step does: a Cargo.lock that no longer matches the
@@ -322,9 +343,11 @@ jobs:
           exit "$compile_status"
 
       # Keep every unit/bin/integration test, doctest, and the release-consumed
-      # `verify_update` example compiled and tested on both OSes; non-gate
+      # `verify_update` example compiled and tested on both OSes with its own
+      # independent timeout (never sharing a step timeout with DSMOKE); non-gate
       # examples are checked daily by desktop-shell-nightly.yml.
       - name: Test Rust
+        timeout-minutes: 20
         shell: bash
         run: |
           set -euo pipefail
@@ -385,12 +408,6 @@ jobs:
         timeout-minutes: 10
         shell: pwsh
         run: ./scripts/test-windows-computer-use-process.ps1
-
-      - name: Install startup fixture dependencies
-        working-directory: .
-        run: |
-          python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
-          uv sync --frozen --no-install-project --no-dev
 
       - name: Verify launcher stdout closes while Runtime children stay alive
         env:
