@@ -81,8 +81,6 @@ class BaseHandler:
             if callable(resolver) and (selector or target.get("agent_name") or not target.get("agent_backend")):
                 overrides = {"override_agent_id": selector} if selector else {}
                 candidate = resolver(context, required=False, **overrides)
-            if candidate and isinstance(candidate.name, str) and candidate.name != candidate.backend:
-                return candidate.name
             backend = candidate.backend if candidate and isinstance(candidate.backend, str) else (
                 self.controller.resolve_agent_for_context(context)
             )
@@ -93,6 +91,8 @@ class BaseHandler:
         backend = backend or getattr(self.controller.agent_service, "default_agent", None) or fallback
         if not configured_assistants.configured_id(backend):
             return get_agent_display_name(backend)
+        if candidate and candidate.backend == backend and isinstance(candidate.name, str) and candidate.name != backend:
+            return candidate.name
         with get_cached_sqlite_engine(read_only=True).connect() as conn:
             label = configured_assistants.display_names(conn, {backend}).get(backend)
         if label:

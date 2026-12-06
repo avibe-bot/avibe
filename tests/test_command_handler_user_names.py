@@ -648,6 +648,39 @@ class CommandHandlerUserNameTests(unittest.IsolatedAsyncioTestCase):
         await SettingsHandler(controller).handle_settings(context)
         self.assertIn("已移除的助手", controller.im_client.sent_button_messages[-1][1])
 
+    async def test_removed_identity_reads_only_its_bound_snapshot_through_sessions_facade(self):
+        from config.v2_sessions import SessionsStore
+        from modules.sessions_facade import SessionsFacade
+        from storage import configured_assistants as registry
+        from storage.db import get_cached_sqlite_engine
+
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"AVIBE_HOME": home}):
+            store = SessionsStore()
+            self.addCleanup(store.close)
+            facade = SessionsFacade(store)
+            engine = get_cached_sqlite_engine(store.db_path)
+            with engine.begin() as conn:
+                route = registry.create(conn, name="At binding", verified=registry.CheckedCommand("peer", False, []))
+            controller = _StubController({})
+            controller.sessions = facade
+            controller.resolve_agent_for_context = lambda ctx: route
+            handler = CommandHandlers(controller)
+            scope = "slack::U1"
+            context = MessageContext(user_id="U1", channel_id="D1", platform="slack", platform_specific={"is_dm": True})
+            first = facade.ensure_agent_session_id(scope, route, "slack_D1", vibe_agent_id=route, vibe_agent_name=route)
+            self.assertTrue(first)
+            with engine.begin() as conn:
+                registry.change(conn, route, name="At deletion")
+                registry.remove(conn, route)
+            self.assertEqual(await handler._get_agent_display_name(context), "At binding")
+
+            # With no live definition, even a row with the same identity cannot acquire a snapshot.
+            second = facade.ensure_agent_session_id(scope, route, "slack_D2", vibe_agent_id=route, vibe_agent_name=route)
+            self.assertTrue(second)
+            self.assertEqual(facade.find_session_for_anchor(scope, "slack_D2")["id"], second)
+            other = MessageContext(user_id="U1", channel_id="D2", platform="slack", platform_specific={"is_dm": True})
+            self.assertEqual(await handler._get_agent_display_name(other), "已移除的助手")
+
     async def test_slack_dm_start_skips_channel_info_lookup(self):
         controller = _StubController({"display_name": "Alex"})
         handler = CommandHandlers(controller)
