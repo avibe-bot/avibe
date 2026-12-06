@@ -9,7 +9,9 @@ run-name: ios-first-open-rounds ${{ inputs.source_sha }} rounds=${{ inputs.round
 # website data store, as for a new user), signs in with the CI account and opens the instance
 # (`FirstOpenRoundUITests`), tapping the row as soon as it is seen online (no delay); when that
 # first open lands on avibe.bot's sign-in, it records which controls the page offers (booleans and
-# counts), then cancels and opens the same instance once more, recording each step. The report
+# counts), then cancels and opens the same instance once more, recording each step; when it lands
+# on neither screen (`other`), it names what the App shows with one closed token (existence queries
+# on the App's own identifiers; no screenshot, no label text). The report
 # reads, per round, the App's awaiting-the-user line and its sign-in guard line (`Sign-in guard:
 # verified=<bool> repeated=<bool> ms=<n>`, written in every build), closed fields only. The arms
 # alternate: `probes_off` (no argument) and `probes_on` (the DEBUG-only `-AvibeCookieProbes 1`: the
@@ -381,11 +383,13 @@ jobs:
           }
           trap cleanup EXIT INT TERM
 
-          # The round line's fields after `arm`; the steps of the second open, the epoch
-          # second it began (which bounds the first open's App log for the report), and which
-          # controls the sign-in page offered (booleans and counts, `none` when not read in time)
-          # follow only a first open that landed on sign-in.
-          fields='first=(workbench|signin|other) second=(workbench|signin|other|none) fresh=(true|false) row_online_after=([0-9]{1,3})( cancel_found=(true|false) back_via=(cancel|menu|none) back_at_list=(true|false) row_found=(true|false) row_tapped=(true|false) second_class=(workbench|signin|instance-list|consent|error|unknown|none) second_from=([0-9]{9,11}) banner=(true|false|none) banner_button=(true|false|none) cancel_any=(true|false|none) cancel_in_web=(true|false|none) instance_options=(true|false|none) refresh_instances=(true|false|none) back_button=(true|false|none) keyboard=(true|false|none) webview_count=([0-9]{1,2}|none) signin_web_buttons=([0-9]{1,2}|none) signin_web_statics=([0-9]{1,2}|none) onboarding_welcome=(true|false|none) app_list=(true|false|none) web_login=(true|false|none))?$'
+          # The round line's fields after `arm`; `other_view`, a closed name of what the App showed
+          # when the open landed on `other` (`none` for any other landing) and `other_view_count`,
+          # how many of the names were true; the steps of the second open, the epoch second it
+          # began (which bounds the first open's App log for the report), and which controls the
+          # sign-in page offered (booleans and counts, `none` when not read in time) follow only a
+          # first open that landed on sign-in.
+          fields='first=(workbench|signin|other) second=(workbench|signin|other|none) fresh=(true|false) row_online_after=([0-9]{1,3}) other_view=(system-alert|not-foreground|health-consent|listener-failure|open-timeout|open-notice|loading|web-error|consent|instance-list|signin-page|onboarding-welcome|workbench|web-blank|no-webview|none) other_view_count=([0-9])( cancel_found=(true|false) back_via=(cancel|menu|none) back_at_list=(true|false) row_found=(true|false) row_tapped=(true|false) second_class=(workbench|signin|instance-list|consent|error|unknown|none) second_from=([0-9]{9,11}) banner=(true|false|none) banner_button=(true|false|none) cancel_any=(true|false|none) cancel_in_web=(true|false|none) instance_options=(true|false|none) refresh_instances=(true|false|none) back_button=(true|false|none) keyboard=(true|false|none) webview_count=([0-9]{1,2}|none) signin_web_buttons=([0-9]{1,2}|none) signin_web_statics=([0-9]{1,2}|none) onboarding_welcome=(true|false|none) app_list=(true|false|none) web_login=(true|false|none))?$'
           seq=0
           failed=0
           in_a_row=0
@@ -474,6 +478,8 @@ jobs:
             fresh=none
             online_after=none
             steps="none none none none none none none"
+            other_view=none
+            other_view_count=none
             controls="none none none none none none none none none none none none none none"
             line="$(grep -aoE "\[rounds\] round=$k arm=$arm $fields" "$raw_log" | tail -n 1 || true)"
             # The round's marks, epoch seconds only, for the cookie file's samples.
@@ -486,9 +492,11 @@ jobs:
               second="${BASH_REMATCH[2]}"
               fresh="${BASH_REMATCH[3]}"
               online_after="${BASH_REMATCH[4]}"
-              if [ -n "${BASH_REMATCH[5]}" ]; then
-                steps="${BASH_REMATCH[6]} ${BASH_REMATCH[7]} ${BASH_REMATCH[8]} ${BASH_REMATCH[9]} ${BASH_REMATCH[10]} ${BASH_REMATCH[11]} ${BASH_REMATCH[12]}"
-                controls="${BASH_REMATCH[*]:13:14}"
+              other_view="${BASH_REMATCH[5]}"
+              other_view_count="${BASH_REMATCH[6]}"
+              if [ -n "${BASH_REMATCH[7]}" ]; then
+                steps="${BASH_REMATCH[8]} ${BASH_REMATCH[9]} ${BASH_REMATCH[10]} ${BASH_REMATCH[11]} ${BASH_REMATCH[12]} ${BASH_REMATCH[13]} ${BASH_REMATCH[14]}"
+                controls="${BASH_REMATCH[*]:15:14}"
               fi
             fi
             stage=none
@@ -504,7 +512,7 @@ jobs:
             if [ "$status" = 0 ] && [ "$landed" != none ]; then
               ok=1
             fi
-            echo "$seq $k $arm $landed $second $steps $controls $fresh $online_after $stage $start $end $ok" >> "$records"
+            echo "$seq $k $arm $landed $second $steps $controls $fresh $online_after $other_view $other_view_count $stage $start $end $ok" >> "$records"
             rm -rf "$xcresult" "$raw_log"
 
             if [ "$ok" = 1 ]; then

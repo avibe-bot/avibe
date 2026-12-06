@@ -15,7 +15,8 @@ one script is everything that workflow prints about the rounds:
   rounds per arm, 1..10.
 * ``report --records FILE --names DIR`` reads the records the rounds step wrote (``<seq> <k>
   <arm> <landed> <second> <cancel_found> <back_via> <back_at_list> <row_found> <row_tapped>
-  <second_class> <second_from> <controls...> <fresh> <row_online_after> <stage> <start> <end> <ok>`` per line
+  <second_class> <second_from> <controls...> <fresh> <row_online_after> <other_view> <other_view_count>
+  <stage> <start> <end> <ok>`` per line
   (``second_from``: the integer epoch second the second open began, never printed; ``controls``: the
   fourteen ``CONTROLS`` values, booleans and counts 0..99, or ``none`` for a value the round did
   not read in time), every field matched whole; any
@@ -29,7 +30,10 @@ one script is everything that workflow prints about the rounds:
 
   - one line per round: its ``arm``, how many whole seconds the instance row was listed
     offline before it was first seen online (``row_online_after``), where
-    the first open landed, where the second landed
+    the first open landed and, when it landed on ``other``, the one closed name of what the App then
+    showed (``other_view``, one of ``OTHER_VIEWS``, the first true in their order, from existence
+    queries on the App's own identifiers; ``none`` for any other landing or when none was true) and
+    how many of them were true (``other_view_count``, 0..9), where the second landed
     (``none`` when there was none) and, only when the first landed on sign-in, each step of the
     second open (``cancel_found``, ``back_via``, ``back_at_list``, ``row_found``, ``row_tapped``,
     ``second_class``), which path the first load took (``path_first_load``) and which mode the App
@@ -37,7 +41,10 @@ one script is everything that workflow prints about the rounds:
     round had the late-route line (its ``ms``) - App log lines only through ``host_evidence.py``'s
     allowlisted templates - the crash reports that are new after the round (modern names counted as
     ``networking_crash_new``, any other name only as ``legacy_new``) with each one's modification
-    time as integer seconds after the round's start, and the round's window as integer epoch seconds;
+    time as integer seconds after the round's start, and the round's window as integer epoch seconds
+    (``networking_crash_new`` counts the modern names and ``legacy_new`` any other name; the arm
+    summary's ``networking_crash`` is the rounds with a modern one, ``legacy_crash`` the rounds with
+    only another name);
   - one ``controls`` line per round whose first open landed on sign-in: which controls a person
     could reach on that page, read by the round before the second open's first tap (``CONTROLS``:
     the banner, a button carrying the banner's identifier, Cancel anywhere and in the web view,
@@ -121,6 +128,12 @@ POINTS = ("signin", "tap", "before_first_load")
 NETWORKING_WORDS = (("destroy_session", "destroySession"), ("did_close", "didClose"),
                     ("failed_connection", "Failed to get connection"))
 LANDED = ("workbench", "signin", "other", "none")
+# What the App shows when a first open landed on `other`, in the order the round names the first true
+# one (`FirstOpenRoundUITests.otherViews`; the workflow's step reads these tokens); `none` when no
+# token was true (or the round did not read in time) and for any other landing.
+OTHER_VIEWS = ("system-alert", "not-foreground", "health-consent", "listener-failure", "open-timeout",
+               "open-notice", "loading", "web-error", "consent", "instance-list", "signin-page",
+               "onboarding-welcome", "workbench", "web-blank", "no-webview", "none")
 SECOND = ("workbench", "signin", "other")
 # Each step of the second open, in the order the round line prints them; `none` in a record means
 # there was no second open.
@@ -154,7 +167,9 @@ RECORD = re.compile(
     r"(?P<second_from>[0-9]{9,11}|none) "
     + "".join(f"(?P<{name}>[0-9]{{1,2}}|none) " if name in COUNTS else f"(?P<{name}>true|false|none) "
               for name in CONTROLS) +
-    r"(?P<fresh>true|false|none) (?P<row_online_after>[0-9]{1,3}|none) (?P<stage>none|config|sign-in|open-instance|other) "
+    r"(?P<fresh>true|false|none) (?P<row_online_after>[0-9]{1,3}|none) "
+    r"(?P<other_view>" + "|".join(OTHER_VIEWS) + r") (?P<other_view_count>[0-9]|none) "
+    r"(?P<stage>none|config|sign-in|open-instance|other) "
     r"(?P<start>[0-9]{9,11}) (?P<end>[0-9]{9,11}) (?P<ok>[01])"
 )
 
@@ -179,11 +194,13 @@ def round_order(rounds: int) -> list[tuple[int, str]]:
 class Record:
     def __init__(self, seq: int, k: int, arm: str, landed: str, second: str, steps: dict[str, str], fresh: str,
                  stage: str, start: int, end: int, ok: bool, second_from: int | None = None,
-                 row_online_after: str = "none", controls: dict[str, str] | None = None) -> None:
+                 row_online_after: str = "none", controls: dict[str, str] | None = None,
+                 other_view: str = "none", other_view_count: str = "none") -> None:
         self.seq, self.k, self.arm, self.landed, self.second = seq, k, arm, landed, second
         self.controls = controls or {name: "none" for name in CONTROLS}
         self.steps, self.fresh, self.stage, self.second_from = steps, fresh, stage, second_from
         self.row_online_after = row_online_after
+        self.other_view, self.other_view_count = other_view, other_view_count
         self.start, self.end, self.ok = start, end, ok
 
 
@@ -207,6 +224,16 @@ def _controls_consistent(landed: str, values: list[str]) -> bool:
     return read == sorted(read, reverse=True)
 
 
+def _other_view_consistent(landed: str, view: str, count: str) -> bool:
+    """No line, no view (`none none`); a first open that was not `other`, `none` and 0; `other`, a name
+    exactly when at least one was true (`none` exactly when none was)."""
+    if landed == "none":
+        return view == "none" and count == "none"
+    if landed != "other":
+        return view == "none" and count == "0"
+    return count != "none" and (view == "none") == (count == "0")
+
+
 def parse_records(text: str) -> tuple[list[Record], int]:
     """The records that match whole, and how many lines did not."""
     records: list[Record] = []
@@ -226,6 +253,7 @@ def parse_records(text: str) -> tuple[list[Record], int]:
             or not _controls_consistent(match["landed"], [match[name] for name in CONTROLS])
             # The row's offline time is there exactly when the round printed its line.
             or (match["row_online_after"] == "none") != (match["landed"] == "none")
+            or not _other_view_consistent(match["landed"], match["other_view"], match["other_view_count"])
             # The second open's start is there exactly when there was one, inside the round.
             or (match["second_from"] == "none") != (match["landed"] != "signin")
             or (match["second_from"] != "none"
@@ -239,6 +267,7 @@ def parse_records(text: str) -> tuple[list[Record], int]:
             int(match["start"]), int(match["end"]), match["ok"] == "1",
             None if match["second_from"] == "none" else int(match["second_from"]),
             match["row_online_after"], {name: match[name] for name in CONTROLS},
+            match["other_view"], match["other_view_count"],
         ))
     return records[:MAX_RECORDS], min(bad, 999)
 
@@ -585,7 +614,7 @@ def report(records: list[Record], bad: int, simulator: str, crash_dir: Path, nam
         out("no rounds recorded")
     windows: list[tuple[int, int]] = []
     totals = {arm: {"n": 0, "workbench": 0, "signin": 0, "other": 0, "no_result": 0, "late_route": 0,
-                    "networking_crash": 0, "second_workbench": 0, "second_signin": 0, "second_other": 0,
+                    "networking_crash": 0, "legacy_crash": 0, "second_workbench": 0, "second_signin": 0, "second_other": 0,
                     "first_load_direct": 0, "first_load_webkit": 0, "awaiting_cookie_false": 0,
                     "awaiting_cookie_true": 0, "awaiting_absent": 0} for arm in ARMS}
     cookie_totals = {arm: {"guard_ms": [], "guard_verified": 0, "guard_failed": 0, "guard_repeated": 0,
@@ -623,7 +652,8 @@ def report(records: list[Record], bad: int, simulator: str, crash_dir: Path, nam
         if record.landed == "signin":
             steps = "".join(f"{name}={record.steps[name]} " for name in STEPS)
         out(
-            f"round={record.k} arm={record.arm} row_online_after={record.row_online_after} landed={record.landed} second={record.second} {steps}"
+            f"round={record.k} arm={record.arm} row_online_after={record.row_online_after} landed={record.landed} other_view={record.other_view} "
+            f"other_view_count={record.other_view_count} second={record.second} {steps}"
             f"path_first_load={path} mode_seen={mode} late_route={_bool(late)} ms={ms} "
             f"{crash_text} fresh={record.fresh} test={'passed' if record.ok else 'failed'} "
             f"stage={record.stage} start={record.start} end={record.end}"
@@ -721,7 +751,12 @@ def report(records: list[Record], bad: int, simulator: str, crash_dir: Path, nam
             total[f"awaiting_cookie_{findings.awaiting['b_has_avibe_session']}"] += 1
         if path in ("direct", "webkit"):
             total[f"first_load_{path}"] += 1
-        total["networking_crash"] += 1 if crashes and (crashes.modern or crashes.legacy) else 0
+        # A round counts as a crash round by the name's own meaning: a modern-named report is
+        # `networking_crash`; one with only another name is `legacy_crash`.
+        if crashes and crashes.modern:
+            total["networking_crash"] += 1
+        elif crashes and crashes.legacy:
+            total["legacy_crash"] += 1
     try:
         if log_wedged:
             raise ValueError
@@ -732,7 +767,7 @@ def report(records: list[Record], bad: int, simulator: str, crash_dir: Path, nam
     for arm in ARMS:
         t = totals[arm]
         out(f"arm={arm} n={t['n']} signin={t['signin']} workbench={t['workbench']} other={t['other']} "
-            f"late_route={t['late_route']} networking_crash={t['networking_crash']} no_result={t['no_result']} "
+            f"late_route={t['late_route']} networking_crash={t['networking_crash']} legacy_crash={t['legacy_crash']} no_result={t['no_result']} "
             f"second_workbench={t['second_workbench']} second_signin={t['second_signin']} "
             f"second_other={t['second_other']} first_load_direct={t['first_load_direct']} "
             f"first_load_webkit={t['first_load_webkit']} awaiting_cookie_false={t['awaiting_cookie_false']} "
