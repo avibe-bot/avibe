@@ -13,8 +13,12 @@ A file that carries no content (a gate the test releases) is an event, and its e
 """
 from __future__ import annotations
 
+from collections.abc import Callable
+import errno
 import os
 from pathlib import Path
+from sys import platform
+from time import monotonic, sleep
 
 
 def publish(path, text):
@@ -32,3 +36,29 @@ def complete(path):
     except FileNotFoundError:
         return None
     return text if text.endswith("\n") else None
+
+
+def wait_for_owner_witness(path: Path, *, deadline: float, poll: Callable[[], int | None]) -> str | None:
+    """Poll a live owner's witness without mistaking a Windows sharing denial for absence."""
+    denial_deadline = None
+    while True:
+        try:
+            message = complete(path)
+        except PermissionError as exc:
+            # The renamed file can be visible before a Windows open succeeds.
+            # CRT-backed io.open may expose only EACCES, without a winerror.
+            winerror = getattr(exc, "winerror", None)
+            if platform != "win32" or not (
+                winerror in {5, 32, 33} or (winerror is None and exc.errno == errno.EACCES)
+            ):
+                raise
+            now = monotonic()
+            if denial_deadline is None:
+                denial_deadline = min(now + 1.0, deadline)
+            if poll() is not None or now >= denial_deadline:
+                raise  # retain the denied filename and OS error
+            sleep(min(0.01, denial_deadline - now))
+            continue
+        if message is not None or poll() is not None or monotonic() >= deadline:
+            return message
+        sleep(0.01)

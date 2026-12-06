@@ -19,7 +19,7 @@ import pytest
 from core.process_isolation import (
     PROCESS_IDENTITY_ENV, fingerprint_process_marker, new_process_identity_marker, reap_marked_processes,
 )
-from tests.fixtures.control_files import complete
+from tests.fixtures.control_files import wait_for_owner_witness
 from tests.model_hub_engine_test_environment import child_environment
 from tests.test_model_hub_engine_lifecycle import signed_candidate
 from tests.test_model_hub_engine_processes import finish, real_owner
@@ -97,12 +97,10 @@ def test_native_owner_death_recovers_only_a_durable_authorized_generation(
                 stdout=output, stderr=subprocess.STDOUT,
             )
             deadline = time.monotonic() + OWNER_BOUNDARY_TIMEOUT_SECONDS
-            while (message := complete(reached)) is None:
-                exit_code = owner_process.poll()
-                if exit_code is not None or time.monotonic() >= deadline:
-                    pytest.fail(f"no complete {boundary} marker (owner exit={exit_code}): "
-                                + (tmp_path / "owner-output.log").read_text(errors="replace"))
-                time.sleep(0.01)
+            message = wait_for_owner_witness(reached, deadline=deadline, poll=owner_process.poll)
+            if message is None:
+                pytest.fail(f"no complete {boundary} marker (owner exit={owner_process.poll()}): "
+                            + (tmp_path / "owner-output.log").read_text(errors="replace"))
             witness = json.loads(message)
             assert witness["boundary"] == boundary
             actual_owner = psutil.Process(witness["owner_pid"])
