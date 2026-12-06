@@ -1751,15 +1751,77 @@ def test_secret_scanner_fails_closed_on_every_noncanonical_form(value, names):
     assert secret_references({"env": {"VALUE": value}}) == names
 
 
+def _package_expression(source, context):
+    """Evaluate only the tokens used by the package routing/step guards; never execute workflow text."""
+    source = source.removeprefix("${{").removesuffix("}}")
+    operators = {"!": "not", "!=": "!=", "==": "==", "&&": "and", "||": "or",
+                 "(": "(", ")": ")", ",": ",", "startsWith": "starts_with"}
+    tokens = []
+    for token in re.findall(r"'[^']*'|[\w.]+|!=|==|&&|\|\||\S", source):
+        if token in operators:
+            tokens.append(operators[token])
+        else:
+            value = token[1:-1] if token.startswith("'") else context[token]
+            tokens.append(repr(value.casefold() if isinstance(value, str) else value))
+    return eval(" ".join(tokens), {"__builtins__": {}, "starts_with": str.startswith})
+
+
+@pytest.mark.parametrize("runner", ["macOS", "Windows"])
+@pytest.mark.parametrize("event,ref,tag,retry,updater,cache", [
+    ("push", "refs/heads/master", "", False, False, True),
+    ("schedule", "refs/heads/master", "", False, False, True),
+    # Maintenance dispatches and operator retries after a keepalive warning use warmup=true.
+    ("workflow_dispatch", "refs/heads/master", "", True, False, True),
+    # Future conflicting inputs must not put a signing key on a warm-up runner.
+    ("workflow_dispatch", "refs/heads/master", "", True, True, True),
+    # Actions compares strings without case. This tests routing, NOT deployment
+    # admission: desktop-cache's own deployment-branch policy lists only master.
+    ("workflow_dispatch", "refs/heads/Master", "", True, False, True),
+    ("workflow_dispatch", "refs/heads/master", "", False, False, False),
+    ("workflow_dispatch", "refs/heads/master", "", False, True, False),
+    ("workflow_dispatch", "refs/heads/master", TAG, True, True, False),
+    ("push", "refs/tags/v3.2.11", "v3.2.11", False, True, False),
+    ("workflow_dispatch", "refs/tags/v3.2.11", "", True, False, False),
+    ("workflow_dispatch", "refs/tags/" + TAG, TAG, False, False, False),
+    ("workflow_dispatch", "refs/heads/topic", "", True, False, False),
+    ("pull_request", "refs/pull/123/merge", "", True, False, False),
+])
+def test_package_environment_and_reachable_signing_steps(event, ref, tag, retry, updater, cache, runner):
+    package = workflow("desktop-package.yml")["jobs"]["package"]
+    context = {"github.event_name": event, "github.ref": ref, "inputs.release_tag": tag,
+               "inputs.warmup": retry, "inputs.updater_enabled": updater, "runner.os": runner}
+    warmup = package["env"]["DESKTOP_CACHE_WARMUP"]
+    assert package["environment"] == warmup.removesuffix(" }}") + " && 'desktop-cache' || 'desktop-updater' }}"
+    assert _package_expression(package["environment"], context) == ("desktop-cache" if cache else "desktop-updater")
+    assert _package_expression(warmup, context) is cache
+    context["env.DESKTOP_CACHE_WARMUP"] = str(cache).lower()
+
+    expected = [("Disable updater", set())] if cache or not updater else [
+        ("Configure signed updater", {"TAURI_SIGNING_PRIVATE_KEY"})]
+    if not cache and runner == "macOS":
+        expected.append(("Import Apple signing identity", APPLE_SECRETS))
+    if not cache and updater and not (runner == "Windows" and tag.startswith(("gh-v", "v"))):
+        expected.append(("Sign and verify final updater artifacts", {"TAURI_SIGNING_PRIVATE_KEY", "TAURI_SIGNING_PRIVATE_KEY_PASSWORD"}))
+    reached = []
+    for item in package["steps"]:
+        names = secret_references(item)
+        if names or "desktop_updater.py configure" in item.get("run", ""):
+            if _package_expression(item.get("if", "true"), {**context, "true": True}):
+                reached.append((item.get("name"), names))
+    assert reached == expected
+
+
+APPLE_SECRETS = {
+    "APPLE_CERTIFICATE", "APPLE_CERTIFICATE_PASSWORD", "APPLE_SIGNING_IDENTITY", "APPLE_TEAM_ID",
+    "APPLE_API_KEY", "APPLE_API_ISSUER", "APPLE_API_PRIVATE_KEY", "APPLE_PROVISIONING_PROFILE",
+}
+
+
 def test_apple_secrets_reach_only_the_identity_import_and_never_tauri():
     package = workflow("desktop-package.yml")
     assert package["on" if "on" in package else True]["workflow_call"]["inputs"]["release_tag"]["required"] is True
     assert secret_references({key: value for key, value in package.items() if key != "jobs"}) == set()
     updater = {"TAURI_SIGNING_PRIVATE_KEY", "TAURI_SIGNING_PRIVATE_KEY_PASSWORD"}
-    apple = {
-        "APPLE_CERTIFICATE", "APPLE_CERTIFICATE_PASSWORD", "APPLE_SIGNING_IDENTITY", "APPLE_TEAM_ID",
-        "APPLE_API_KEY", "APPLE_API_ISSUER", "APPLE_API_PRIVATE_KEY", "APPLE_PROVISIONING_PROFILE",
-    }
     by_step = {}
     for job in package["jobs"].values():
         assert secret_references({key: value for key, value in job.items() if key != "steps"}) == set()
@@ -1768,7 +1830,7 @@ def test_apple_secrets_reach_only_the_identity_import_and_never_tauri():
             assert None not in names, item.get("name")
             if names:
                 by_step[item["name"]] = names
-    assert by_step.pop("Import Apple signing identity") == apple
+    assert by_step.pop("Import Apple signing identity") == APPLE_SECRETS
     assert set().union(*by_step.values()) == updater
     # Exported names stay outside what tauri-bundler reads, so the bundler can
     # never sign or notarize with an identity on its own.
