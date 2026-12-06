@@ -93,6 +93,7 @@ const designFrames = frames([
   page('desktop-reset', '桌面 · 配对记录需要重置（仅异常时出现）', installed({ state_unavailable: true }), DESKTOP),
   list('phone-list', '手机 · 实验性列表', IPHONE_17_PRO),
   page('phone-pair', '手机 · 配对（已看到码）', accepting, IPHONE_17_PRO),
+  page('phone-pair-narrow', '手机 · 320px 窄屏配对（六格码全部可见）', accepting, { width: 320, height: 760 }),
   page('phone-pair-guide', '手机 · 展开的流程引导（站在设备旁边时看的就是这屏）', accepting, { ...IPHONE_17_PRO, height: 1500 }, { click: openGuide }),
   page('phone-running', '手机 · 已配对并运行', installed({ running: true, paired: true, binding, ota_address: OTA }), IPHONE_17_PRO),
 ]);

@@ -95,7 +95,7 @@ function CodeInput({ digits, onChange, invalid, disabled }: {
           aria-label={t('settings.experimental.voicebox.pair.digitLabel', { n: index + 1 })}
           aria-invalid={invalid || undefined}
           className={clsx(
-            'size-12 rounded-lg border text-center text-lg font-semibold tabular-nums text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+            'h-12 w-12 min-w-0 shrink rounded-lg border text-center text-lg font-semibold tabular-nums text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
             invalid ? 'border-pink/45 bg-pink/[0.06]' : 'border-edge bg-field',
           )}
           onFocus={(event) => event.target.select()}
