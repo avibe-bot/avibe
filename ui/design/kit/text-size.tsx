@@ -40,7 +40,10 @@ export const CONTENT_FONT_MAX = 20;
 
 export type TextSizeValues = { ui: number; content: number };
 
-export const TEXT_SIZE_DEFAULTS: TextSizeValues = {
+// Not exported: a module that exports components may also export constants, but only literal ones
+// (react-refresh/only-export-components). Nothing outside this file needs the pair anyway — the two
+// numbers above are the shared contract.
+const TEXT_SIZE_DEFAULTS: TextSizeValues = {
   ui: UI_FONT_DEFAULT,
   content: CONTENT_FONT_DEFAULT,
 };
