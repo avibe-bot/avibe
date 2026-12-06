@@ -359,7 +359,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
                         println!(
                             "vault window probe: the last requests for a window and the sandbox windows that \
                              closed, with where each close came from:\n{}",
-                            trace::try_seen()
+                            trace::seen_at_exit()
                         );
                     }
                     handle.exit(if outcome.is_ok() { 0 } else { 1 });
@@ -2592,6 +2592,17 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
                 Err(std::sync::TryLockError::WouldBlock) => "unavailable (trace busy)".to_owned(),
                 Err(std::sync::TryLockError::Poisoned(poisoned)) => format_lines(&poisoned.into_inner()),
             }
+        }
+
+        /// Bounded snapshot for process exit: retries `LINES.try_lock()` briefly to absorb
+        /// ordinary transient contention, then reports unavailable without masking the panic.
+        pub fn seen_at_exit() -> String {
+            crate::main_thread_diag::try_read_with_budget(
+                &LINES,
+                crate::main_thread_diag::TRACE_EXIT_RETRY_BUDGET,
+                |lines| format_lines(lines),
+            )
+            .unwrap_or_else(|reason| reason.to_owned())
         }
 
         fn windows(mtm: MainThreadMarker) -> Vec<isize> {

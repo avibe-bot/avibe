@@ -15,6 +15,8 @@ use std::{
 
 pub const MAIN_THREAD_TIMEOUT: Duration = Duration::from_secs(10);
 pub const SAMPLE_WAIT_BUDGET: Duration = Duration::from_secs(20);
+pub const TRACE_EXIT_RETRY_BUDGET: Duration = Duration::from_millis(250);
+const TRACE_EXIT_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_TRACE_BYTES: usize = 16 * 1024;
 const MAX_STACK_LINES: usize = 120;
 const MAX_STACK_BYTES: usize = 12 * 1024;
@@ -55,18 +57,18 @@ impl WindowSnapshot {
 }
 
 pub fn record_main_window(window_number: isize) {
-    if let Ok(mut snapshot) = WINDOW_SNAPSHOT.try_lock() {
-        snapshot.main_window = Some(window_number);
-        snapshot.updated_at_ms = Some(monotonic_ms());
-    }
+    let now = monotonic_ms();
+    let mut snapshot = WINDOW_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
+    snapshot.main_window = Some(window_number);
+    snapshot.updated_at_ms = Some(now);
 }
 
 pub fn record_sandbox_windows(window_numbers: &[isize]) {
-    if let Ok(mut snapshot) = WINDOW_SNAPSHOT.try_lock() {
-        snapshot.sandbox_windows.clear();
-        snapshot.sandbox_windows.extend_from_slice(window_numbers);
-        snapshot.updated_at_ms = Some(monotonic_ms());
-    }
+    let now = monotonic_ms();
+    let mut snapshot = WINDOW_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
+    snapshot.sandbox_windows.clear();
+    snapshot.sandbox_windows.extend_from_slice(window_numbers);
+    snapshot.updated_at_ms = Some(now);
 }
 
 pub fn recorded_windows() -> WindowSnapshot {
@@ -74,6 +76,43 @@ pub fn recorded_windows() -> WindowSnapshot {
         Ok(snapshot) => snapshot.clone(),
         Err(std::sync::TryLockError::WouldBlock) => WindowSnapshot::default(),
         Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner().clone(),
+    }
+}
+
+/// Reads a `Mutex`-protected value using `try_lock()` with a short hard deadline.
+/// Used only at process exit to absorb ordinary transient lock contention while
+/// returning `Err("unavailable (trace busy)")` under persistent contention.
+pub fn try_read_with_budget<T, R>(
+    mutex: &Mutex<T>,
+    budget: Duration,
+    read: impl FnOnce(&T) -> R,
+) -> Result<R, &'static str> {
+    try_read_with_budget_and_hook(mutex, budget, read, || {})
+}
+
+fn try_read_with_budget_and_hook<T, R>(
+    mutex: &Mutex<T>,
+    budget: Duration,
+    read: impl FnOnce(&T) -> R,
+    mut on_busy: impl FnMut(),
+) -> Result<R, &'static str> {
+    let deadline = Instant::now() + budget;
+    loop {
+        match mutex.try_lock() {
+            Ok(guard) => return Ok(read(&guard)),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                let guard = poisoned.into_inner();
+                return Ok(read(&guard));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                on_busy();
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err("unavailable (trace busy)");
+                }
+                std::thread::sleep(remaining.min(TRACE_EXIT_RETRY_INTERVAL));
+            }
+        }
     }
 }
 
@@ -391,8 +430,11 @@ mod tests {
         thread,
     };
 
+    static SNAPSHOT_TEST_GUARD: Mutex<()> = Mutex::new(());
+
     #[test]
     fn distinguishes_not_started_from_started_not_returned_and_posts_once() {
+        let _snapshot_guard = SNAPSHOT_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         record_main_window(73);
         record_sandbox_windows(&[74]);
 
@@ -580,5 +622,43 @@ Total number in stack
         assert!(extracted.contains("com.apple.main-thread"), "{extracted}");
         assert!(extracted.contains("CFRunLoopRunSpecific"), "{extracted}");
         assert!(!extracted.contains("worker_fn"), "{extracted}");
+    }
+
+    #[test]
+    fn try_read_with_budget_handles_transient_and_persistent_lock_contention() {
+        assert_eq!(TRACE_EXIT_RETRY_BUDGET, Duration::from_millis(250));
+
+        // Transient contention: holder releases synchronously after the first WouldBlock.
+        let mutex = Arc::new(Mutex::new("recorded trace".to_owned()));
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (saw_busy_tx, saw_busy_rx) = mpsc::channel();
+        let holder_mutex = Arc::clone(&mutex);
+        let holder = thread::spawn(move || {
+            let _guard = holder_mutex.lock().unwrap();
+            let _ = locked_tx.send(());
+            saw_busy_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        });
+        locked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let mut saw_busy_tx = Some(saw_busy_tx);
+        let got = try_read_with_budget_and_hook(
+            &mutex,
+            Duration::from_secs(1),
+            |s| s.clone(),
+            || {
+                if let Some(tx) = saw_busy_tx.take() {
+                    let _ = tx.send(());
+                }
+            },
+        )
+        .expect("transient lock contention should recover within budget");
+        holder.join().unwrap();
+        assert_eq!(got, "recorded trace");
+
+        // Persistent contention: lock held across the entire short budget fails explicitly.
+        let _held = mutex.lock().unwrap();
+        let err = try_read_with_budget(&mutex, Duration::from_millis(50), |s| s.clone())
+            .expect_err("persistent lock contention must fail after budget");
+        assert_eq!(err, "unavailable (trace busy)");
     }
 }
