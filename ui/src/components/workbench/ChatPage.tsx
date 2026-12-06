@@ -269,6 +269,41 @@ const emptyRuntimeState = (): SessionRuntimeState => ({
   connection: 'unknown',
 });
 
+const backgroundActivitySignature = (
+  state: Pick<SessionRuntimeState, 'background_activities' | 'pending_activity_output_count'>,
+): string => {
+  const items = (state.background_activities ?? [])
+    .map((item) => JSON.stringify([item.id, item.status, item.updated_at]))
+    .sort()
+    .join(',');
+  return `${state.pending_activity_output_count ?? 0}|${items}`;
+};
+
+// Client-side marker for the last successful (or in-flight) idle activity
+// summary read. ``GET /api/sessions/<id>/turn-state`` carries no server-side
+// activity version/sequence marker today, so steady idle ticks compare the
+// session id, turn epoch, live generation, recovery invalidation sequence,
+// and background-activity signature.
+type IdleActivitySummaryMarker = {
+  sessionId: string;
+  turnEpoch: number;
+  liveGen: number;
+  recoverySeq: number;
+  backgroundSig: string;
+};
+
+const sameIdleActivitySummaryMarker = (
+  a: IdleActivitySummaryMarker | null,
+  b: IdleActivitySummaryMarker,
+): boolean => (
+  a !== null
+  && a.sessionId === b.sessionId
+  && a.turnEpoch === b.turnEpoch
+  && a.liveGen === b.liveGen
+  && a.recoverySeq === b.recoverySeq
+  && a.backgroundSig === b.backgroundSig
+);
+
 // Bounded retained transcript window: cap how many message rows stay mounted so a
 // long streaming session (or a deep upward scroll) doesn't keep thousands of full
 // react-markdown subtrees in the DOM. The trimmed rows stay in SQLite and page
@@ -823,6 +858,7 @@ export const ChatPage: React.FC = () => {
   workingRef.current = working;
   const [runtimeState, setRuntimeState] = useState<SessionRuntimeState>(emptyRuntimeState);
   const [eventStreamConnected, setEventStreamConnected] = useState(false);
+  const eventStreamConnectedRef = useRef(false);
   // Global background-work banner toggle (spec req 2), persisted server-side.
   // Tri-state: null = not yet known → suppress the banner so a stored "off"
   // never flashes on first paint; resolves to the stored value (ON when absent),
@@ -875,6 +911,11 @@ export const ChatPage: React.FC = () => {
   // settle fetch schedules exactly one bounded retry (the next settle also rebuilds).
   const activityRefreshInFlightRef = useRef(false);
   const activityRefreshPendingRef = useRef(false);
+  // Cross-cycle dedup state for repeated idle turn-state reconciliation ticks.
+  const activityRecoverySeqRef = useRef(0);
+  const backgroundActivitySigRef = useRef(backgroundActivitySignature(emptyRuntimeState()));
+  const lastIdleActivitySummaryRef = useRef<IdleActivitySummaryMarker | null>(null);
+  const inFlightIdleActivitySummaryRef = useRef<IdleActivitySummaryMarker | null>(null);
   // The controller-owned state used to interpret an open durable group. This is
   // deliberately tri-state: a route switch starts unknown, so an early activity
   // read cannot turn "not hydrated yet" into a visible interrupted result.
@@ -929,6 +970,8 @@ export const ChatPage: React.FC = () => {
     // Resume before hydrating, so the next live row cannot discard that history.
     if (liveStateRef.current.settled) dispatchLive({ type: 'turn_start' });
     turnEpochRef.current += 1;
+    lastIdleActivitySummaryRef.current = null;
+    inFlightIdleActivitySummaryRef.current = null;
     workingSetAtRef.current = Date.now();
     activityForegroundRef.current = 'running';
     workingSeededRef.current = false;
@@ -955,11 +998,34 @@ export const ChatPage: React.FC = () => {
     async (issuedGen: number): Promise<boolean> => {
       const sid = sessionIdRef.current;
       if (!sid || !showAgentActivityRef.current) return true;
+      const epochAtRequest = turnEpochRef.current;
+      const recoverySeqAtRequest = activityRecoverySeqRef.current;
+      const backgroundSigAtRequest = backgroundActivitySigRef.current;
+      const idleMarkerAtRequest: IdleActivitySummaryMarker | null =
+        activityForegroundRef.current === 'idle'
+          ? {
+              sessionId: sid,
+              turnEpoch: epochAtRequest,
+              liveGen: issuedGen,
+              recoverySeq: recoverySeqAtRequest,
+              backgroundSig: backgroundSigAtRequest,
+            }
+          : null;
+      inFlightIdleActivitySummaryRef.current = idleMarkerAtRequest;
       let res: { groups: TurnActivityGroupWire[] };
       try {
         res = await api.getSessionActivity(sid);
       } catch {
+        if (inFlightIdleActivitySummaryRef.current === idleMarkerAtRequest) {
+          inFlightIdleActivitySummaryRef.current = null;
+        }
+        if (sid === sessionIdRef.current) {
+          lastIdleActivitySummaryRef.current = null;
+        }
         return false; // transient failure → caller retries; a stale card is hidden by the working gate
+      }
+      if (inFlightIdleActivitySummaryRef.current === idleMarkerAtRequest) {
+        inFlightIdleActivitySummaryRef.current = null;
       }
       if (sid !== sessionIdRef.current || !showAgentActivityRef.current) return true;
       const fetched = (res.groups ?? []).map(groupFromWire);
@@ -976,6 +1042,7 @@ export const ChatPage: React.FC = () => {
         return groups.map((g) => (g.rows || !prevRows.has(g.id) ? g : { ...g, rows: prevRows.get(g.id) }));
       });
       if (inflight) {
+        lastIdleActivitySummaryRef.current = null;
         // A live tail does not prove history is loaded. Always reconcile the
         // current running generation with its durable rows; the reducer merges
         // overlap and keeps live events that arrived during this read.
@@ -1002,6 +1069,20 @@ export const ChatPage: React.FC = () => {
         // Authoritative idle: clear the finished buffer so the card swaps to its
         // chip, but only if still the same generation (newer rows are kept).
         dispatchLive({ type: 'clear_for_gen', gen: issuedGen });
+        if (
+          idleMarkerAtRequest !== null
+          && turnEpochRef.current === epochAtRequest
+          && activityRecoverySeqRef.current === recoverySeqAtRequest
+          && backgroundActivitySigRef.current === backgroundSigAtRequest
+          && liveStateRef.current.gen === issuedGen
+          && liveStateRef.current.rows.length === 0
+        ) {
+          lastIdleActivitySummaryRef.current = idleMarkerAtRequest;
+        } else {
+          lastIdleActivitySummaryRef.current = null;
+        }
+      } else {
+        lastIdleActivitySummaryRef.current = null;
       }
       return true;
     },
@@ -1057,6 +1138,8 @@ export const ChatPage: React.FC = () => {
         setLoadingActivity({});
         setActivityError({});
         activityRefreshPendingRef.current = false;
+        lastIdleActivitySummaryRef.current = null;
+        inFlightIdleActivitySummaryRef.current = null;
         if (activityRetryTimerRef.current !== null) {
           window.clearTimeout(activityRetryTimerRef.current);
           activityRetryTimerRef.current = null;
@@ -2077,6 +2160,7 @@ export const ChatPage: React.FC = () => {
         // overlapping sync whose idle response lands AFTER this one can't clear
         // the Stop we just confirmed live — its captured epoch is now stale (P2).
         markWorking();
+        backgroundActivitySigRef.current = backgroundActivitySignature(res);
         setRuntimeState(res);
         scheduleActivityRefresh();
         return;
@@ -2089,8 +2173,10 @@ export const ChatPage: React.FC = () => {
       //      false negative.
       const sinceSet = Date.now() - workingSetAtRef.current;
       // Idle cannot carry live recovery, even inside the optimistic send grace.
+      backgroundActivitySigRef.current = backgroundActivitySignature(res);
       setRuntimeState({ ...res, model_recovery: [] });
       if (sinceSet > WORKING_SETTLE_GRACE_MS) {
+        const previousForeground = activityForegroundRef.current;
         const recoveredDroppedTurnEnd = workingRef.current;
         if (recoveredDroppedTurnEnd) turnEpochRef.current += 1;
         activityForegroundRef.current = 'idle';
@@ -2100,10 +2186,30 @@ export const ChatPage: React.FC = () => {
         // FIFTH settle signal (same contract as terminal message.new / turn.end /
         // reconnect / visibility) — mark the generation settled and rebuild from
         // storage so the finished turn gets its chip and the stale buffer clears.
-        // The card is already hidden by the working gate; this produces the chip.
+        // Skip the summary refetch on steady idle ticks when nothing changed since
+        // the last successful (or already in-flight) idle summary read.
         if (showAgentActivityRef.current) {
-          dispatchLive({ type: 'settle' });
-          scheduleActivityRefresh();
+          const currentIdleMarker: IdleActivitySummaryMarker = {
+            sessionId,
+            turnEpoch: turnEpochRef.current,
+            liveGen: liveStateRef.current.gen,
+            recoverySeq: activityRecoverySeqRef.current,
+            backgroundSig: backgroundActivitySigRef.current,
+          };
+          const unchangedIdle =
+            eventStreamConnectedRef.current
+            && previousForeground === 'idle'
+            && !recoveredDroppedTurnEnd
+            && !res.recovered_agent_status
+            && liveStateRef.current.rows.length === 0
+            && (
+              sameIdleActivitySummaryMarker(lastIdleActivitySummaryRef.current, currentIdleMarker)
+              || sameIdleActivitySummaryMarker(inFlightIdleActivitySummaryRef.current, currentIdleMarker)
+            );
+          if (!unchangedIdle) {
+            dispatchLive({ type: 'settle' });
+            scheduleActivityRefresh();
+          }
         }
         if (recoveredDroppedTurnEnd) void refreshSessionRow();
       } else if (graceResyncRef.current === null) {
@@ -2239,6 +2345,7 @@ export const ChatPage: React.FC = () => {
           workingRef.current = false;
           setWorking(false);
         }
+        backgroundActivitySigRef.current = backgroundActivitySignature(bootstrap.turn_state);
         setRuntimeState({
           ...bootstrap.turn_state,
           model_recovery: bootstrap.turn_state.foreground === 'running'
@@ -2357,7 +2464,9 @@ export const ChatPage: React.FC = () => {
     turnKnownRef.current = false;
     workingRef.current = false;
     setWorking(false);
-    setRuntimeState(emptyRuntimeState());
+    const resetRuntime = emptyRuntimeState();
+    backgroundActivitySigRef.current = backgroundActivitySignature(resetRuntime);
+    setRuntimeState(resetRuntime);
     setQueue([]);
     setSendingQueueNow(false);
     setInitialDraft(sessionId ? api.getCachedSessionDraft(sessionId) : null);
@@ -2373,6 +2482,8 @@ export const ChatPage: React.FC = () => {
     setLoadingActivity({});
     setActivityError({});
     activityRefreshPendingRef.current = false;
+    lastIdleActivitySummaryRef.current = null;
+    inFlightIdleActivitySummaryRef.current = null;
     if (activityRetryTimerRef.current !== null) {
       window.clearTimeout(activityRetryTimerRef.current);
       activityRetryTimerRef.current = null;
@@ -2404,6 +2515,7 @@ export const ChatPage: React.FC = () => {
         void refresh();
         return;
       }
+      activityRecoverySeqRef.current += 1;
       void reconcile({ force: true });
       void refreshQueue();
       void syncTurnState({ quiet: true });
@@ -2427,6 +2539,7 @@ export const ChatPage: React.FC = () => {
         // Apply it before history/cap filters can drop the message from this view;
         // detached completions only refresh storage, never reset the live group.
         if (showAgentActivityRef.current && shouldRefreshAgentActivityForMessage(msg)) {
+          activityRecoverySeqRef.current += 1;
           if (isTerminalAgentMessage(msg)) dispatchLive({ type: 'settle' });
           else if (isAgentActivityBoundaryMessage(msg)) dispatchLive({ type: 'reset' });
           scheduleActivityRefresh();
@@ -2439,6 +2552,7 @@ export const ChatPage: React.FC = () => {
         // cannot match here and needs no metadata-keyed exemption to escape the
         // activity buffer.
         if (showAgentActivityRef.current && isActivityMessageType(msg.type)) {
+          activityRecoverySeqRef.current += 1;
           if (!historicalWindowRef.current) ingestActivityRow(msg);
           if (hasUnconfirmedHostedInterruption(liveStateRef.current.rows)) scheduleActivityRefresh();
           return;
@@ -2575,12 +2689,16 @@ export const ChatPage: React.FC = () => {
       },
       onConnectionState: (state) => {
         const connected = state === 'connected';
+        eventStreamConnectedRef.current = connected;
         setEventStreamConnected(connected);
-        // Not from a hidden page in a shell with a direct path: this read
-        // would take the page off that path (`nativeDirectPageHidden`). The
-        // return catches up through `onConnected`, and the interval below
-        // covers a stream that stays down; it never runs while hidden.
-        if (!connected && !nativeDirectPageHidden()) void syncTurnState({ quiet: true });
+        if (!connected) {
+          activityRecoverySeqRef.current += 1;
+          // Not from a hidden page in a shell with a direct path: this read
+          // would take the page off that path (`nativeDirectPageHidden`). The
+          // return catches up through `onConnected`, and the interval below
+          // covers a stream that stays down; it never runs while hidden.
+          if (!nativeDirectPageHidden()) void syncTurnState({ quiet: true });
+        }
       },
       onError: () => {
         // ApiContext owns the explicit retry loop; keep the page usable while
@@ -2593,6 +2711,25 @@ export const ChatPage: React.FC = () => {
   useEffect(() => {
     setRuntimeState((current) => ({ ...current, pending_input_count: queue.length }));
   }, [queue.length]);
+
+  // Returning to visible after being hidden invalidates the idle-reconcile
+  // dedup marker so the next reconciliation read re-verifies durable activity
+  // without issuing an unsolicited fetch on a healthy idle tab with no timer.
+  useEffect(() => {
+    let wasHidden = document.visibilityState === 'hidden';
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        wasHidden = true;
+        return;
+      }
+      if (wasHidden && document.visibilityState === 'visible') {
+        wasHidden = false;
+        activityRecoverySeqRef.current += 1;
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, []);
 
   // Reconcile (don't kill) while foreground or background work is present: there is no turn-duration
   // timeout, so a long agent can run for hours and must keep Stop + the indicator
@@ -3156,12 +3293,14 @@ export const ChatPage: React.FC = () => {
       // On success the backend is interrupted and the authoritative ``turn.end``
       // clears the working state, so we don't clear it here.
       if (res && res.status === 'stale_released') {
+        activityRecoverySeqRef.current += 1;
         setWorking(false);
         void syncTurnState();
       } else if (res && res.ok === false) {
         if (res.code === 'not_in_flight') {
           // The controller has no running turn — our working state was stale
           // (a missed turn.end). Clear it instead of leaving Stop stuck (Codex P2).
+          activityRecoverySeqRef.current += 1;
           setWorking(false);
           void syncTurnState();
         } else {
@@ -3871,6 +4010,7 @@ export const ChatPage: React.FC = () => {
             read_at: result.reset_at,
           });
         }
+        activityRecoverySeqRef.current += 1;
         void syncTurnState();
         return;
       }
