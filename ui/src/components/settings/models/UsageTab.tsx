@@ -18,6 +18,7 @@ import { useTranslation } from 'react-i18next';
 
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
+import { SearchBox } from '@/components/ui/search-box';
 import { SegmentedRadio } from '@/components/ui/segmented';
 import { cn } from '@/lib/utils';
 import { atLeast, formatCost, formatPercent, formatUsd } from './format';
@@ -216,16 +217,14 @@ function MultiFilter({
       </Button>
       {open && (
         <div className="model-hub-usage-filter-menu" role="listbox" aria-label={label} aria-multiselectable="true">
-          <div className="model-hub-usage-filter-search">
-            <Search aria-hidden className="size-3.5 shrink-0" />
-            <input
-              autoFocus
-              value={query}
-              aria-label={searchLabel}
-              placeholder={searchLabel}
-              onChange={(event) => setQuery(event.target.value)}
-            />
-          </div>
+          <SearchBox
+            size="sm"
+            autoFocus
+            value={query}
+            onValueChange={setQuery}
+            aria-label={searchLabel}
+            placeholder={searchLabel}
+          />
           <button
             type="button"
             role="option"

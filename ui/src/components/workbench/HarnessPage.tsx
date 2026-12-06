@@ -20,7 +20,6 @@ import {
   Loader2,
   Clock,
   PauseCircle,
-  Search,
   Bot,
   MessageSquare,
   MessageSquareOff,
@@ -53,6 +52,7 @@ import { PlatformIcon } from '../visual/PlatformIcon';
 import { CreateViaChatDialog } from './CreateViaChatDialog';
 import type { CreateViaChatKind } from './CreateViaChatDialog';
 import { CapabilityTabs } from './CapabilityTabs';
+import { SearchBox } from '../ui/search-box';
 import {
   BLANK_SESSION_SUMMARY,
   DEFAULT_HIDDEN_RUN_TYPES,
@@ -712,18 +712,15 @@ export const HarnessPage: React.FC = () => {
           lifecycle segments for outcome statuses and add a type selector; all
           three narrow server-side. */}
       <div className="flex flex-wrap items-center gap-2.5">
-        <div className="flex h-9 w-full items-center gap-2 rounded-md border border-field-edge bg-field px-3 transition-colors focus-within:border-ring focus-within:ring-2 focus-within:ring-ring sm:w-[320px]">
-          <Search className="size-3.5 shrink-0 text-muted" />
-          <input
-            value={search}
-            onChange={(e) => {
-              setSearch(e.target.value);
-              resetPaging();
-            }}
-            placeholder={t(isRunsTab ? 'harness.searchRunsPlaceholder' : 'harness.searchPlaceholder')}
-            className="flex-1 bg-transparent text-[12px] text-foreground outline-none placeholder:text-muted"
-          />
-        </div>
+        <SearchBox
+          value={search}
+          onValueChange={(next) => {
+            setSearch(next);
+            resetPaging();
+          }}
+          placeholder={t(isRunsTab ? 'harness.searchRunsPlaceholder' : 'harness.searchPlaceholder')}
+          className="w-full sm:w-[320px]"
+        />
         <div className="flex rounded-md border border-edge bg-surface p-0.5 shadow-elevation-0">
           {statusOptions.map(({ value: opt, labelKey }) => (
             <button

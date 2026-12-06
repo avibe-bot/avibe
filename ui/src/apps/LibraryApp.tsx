@@ -23,7 +23,7 @@ import { useShowPages, type ShowPage } from '../components/useShowPages';
 import { isConfiguredAssistantId } from '../lib/agentBackends';
 import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
-import { SearchField } from '../components/settings/SettingsPrimitives';
+import { SearchBox } from '../components/ui/search-box';
 
 // The App Library: the app manager, itself a built-in app (§7.1). Two views over
 // the two-layer state (§7.1c): the INSTALLED set (Apps) and the full Show Pages
@@ -436,9 +436,9 @@ const AppsView: React.FC<{
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex shrink-0 items-center border-b border-border px-4 py-3 sm:px-5">
-        <SearchField
+        <SearchBox
           value={query}
-          onChange={(e) => setQuery(e.target.value)}
+          onValueChange={setQuery}
           placeholder={t('library.searchApps')}
           className="w-full sm:w-[240px]"
         />

@@ -7,14 +7,13 @@ import {
   Pause,
   Play,
   RefreshCw,
-  Search,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
 
 import { useApi, type LogEntry, type LogSource } from '../../context/ApiContext';
 import { Button } from '../ui/button';
-import { Input } from '../ui/input';
+import { SearchBox } from '../ui/search-box';
 import { Select } from '../ui/select';
 
 type LogLevel = 'DEBUG' | 'INFO' | 'WARNING' | 'ERROR' | 'ALL';
@@ -183,16 +182,12 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
       </div>
 
       <div className="flex flex-wrap items-center gap-3">
-        <div className="relative min-w-[220px] flex-1">
-          <Search className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted" />
-          <Input
-            type="text"
-            placeholder={t('logs.searchPlaceholder')}
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            className="w-full pl-9 text-[12px]"
-          />
-        </div>
+        <SearchBox
+          placeholder={t('logs.searchPlaceholder')}
+          value={searchQuery}
+          onValueChange={setSearchQuery}
+          className="min-w-[220px] flex-1"
+        />
         <div className="flex items-center gap-2">
           <Filter className="size-3.5 text-muted" />
           <Select

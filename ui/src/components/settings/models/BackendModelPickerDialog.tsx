@@ -14,13 +14,13 @@
 // It writes nothing either. Picks go back into the catalog dialog's draft, so
 // the list still settles through one `PUT .../models` with one baseline.
 import * as React from 'react';
-import { ChevronRight, LoaderCircle, Plus, Search } from 'lucide-react';
+import { ChevronRight, LoaderCircle, Plus } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
-import { Input } from '@/components/ui/input';
+import { SearchBox } from '@/components/ui/search-box';
 import { cn } from '@/lib/utils';
 import { getBackendUiMeta } from '@/lib/agentBackends';
 import { backendModelId, catalogPick, chosenCandidate, EMPTY_PICKER_GROUPS, pickerGroups, typedPick } from './backendCatalog';
@@ -444,18 +444,14 @@ export const BackendModelPickerDialog: React.FC<{
         </DialogHeader>
 
         <div className="model-hub-catalog-body flex min-h-0 flex-1 flex-col">
-          <div className="model-hub-catalog-control model-hub-catalog-search flex min-w-0 shrink-0 items-center gap-2">
-            <Search className="size-4 shrink-0 text-muted" aria-hidden="true" />
-            <Input
-              variant="bare"
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              placeholder={t('settings.models.gateway.picker.search') as string}
-              aria-label={t('settings.models.gateway.picker.search') as string}
-              className="min-w-0 flex-1 text-[12.5px]"
-              disabled={readState !== 'ready'}
-            />
-          </div>
+          <SearchBox
+            value={query}
+            onValueChange={setQuery}
+            placeholder={t('settings.models.gateway.picker.search') as string}
+            aria-label={t('settings.models.gateway.picker.search') as string}
+            className="min-w-0 shrink-0"
+            disabled={readState !== 'ready'}
+          />
 
           <div className="model-hub-catalog-scroll flex min-h-0 flex-1 flex-col overflow-y-auto">
             {readState === 'loading' ? (

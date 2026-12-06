@@ -31,10 +31,10 @@ import { filterShowPages, type ShowPageFilter } from '../apps/appLibrary';
 import { SHARED_ACTION_ZONE } from '../apps/rowLayout';
 import { ShowPageAvatarTile } from '../apps/showPageAvatarTile';
 import { ShowPageSharingSettings } from './workbench/ShowPageSharingSettings';
-import { SearchField } from './settings/SettingsPrimitives';
 import { Button } from './ui/button';
 import { Badge } from './ui/badge';
 import { Input } from './ui/input';
+import { SearchBox } from './ui/search-box';
 import { SegmentedRadio } from './ui/segmented';
 import { Switch } from './ui/switch';
 
@@ -529,11 +529,11 @@ export function ShowPagesView({
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3 sm:px-5">
         <div className="flex items-center gap-2">
-          <SearchField
+          <SearchBox
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            onValueChange={setSearch}
             placeholder={t('library.searchPages')}
-            className="w-full sm:w-[240px]"
+            className="w-full shrink sm:w-[240px]"
           />
           <Button
             type="button"

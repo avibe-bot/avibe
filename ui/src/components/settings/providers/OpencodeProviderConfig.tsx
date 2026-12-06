@@ -10,7 +10,6 @@ import {
   Info,
   RefreshCw,
   Save,
-  Search,
   Server,
   Star,
   Terminal,
@@ -26,6 +25,7 @@ import { Checkbox } from '../../ui/checkbox';
 import { Input } from '../../ui/input';
 import { Label } from '../../ui/label';
 import { Popover, PopoverContent, PopoverTrigger } from '../../ui/popover';
+import { SearchBox } from '../../ui/search-box';
 import { BackendConnectionForm } from './BackendConnectionForm';
 import { OpencodeProviderTestPanel } from '../OpencodeProviderTestPanel';
 import { BackendRuntimeCard } from '../shared/BackendRuntimeCard';
@@ -986,18 +986,14 @@ export const OpencodeProviderConfig: React.FC<{
               {/* Toolbar — search + filter chips + default-provider pill. */}
               <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
                 <div className="flex flex-1 flex-col gap-3 sm:flex-row sm:items-center">
-                  <div className="relative w-full sm:max-w-xs">
-                    <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted" />
-                    <Input
-                      type="text"
-                      placeholder={t('settings.backends.opencodeSearchPlaceholder') as string}
-                      value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
-                      className="h-9 pl-8 text-[12px]"
-                      autoComplete="off"
-                      spellCheck={false}
-                    />
-                  </div>
+                  <SearchBox
+                    placeholder={t('settings.backends.opencodeSearchPlaceholder') as string}
+                    value={searchQuery}
+                    onValueChange={setSearchQuery}
+                    className="w-full sm:max-w-xs"
+                    autoComplete="off"
+                    spellCheck={false}
+                  />
                   <div className="flex flex-wrap items-center gap-1.5">
                     {FILTER_MODES.map((mode) => {
                       const active = filterMode === mode;
@@ -1052,20 +1048,16 @@ export const OpencodeProviderConfig: React.FC<{
                       <Label className="text-xs font-medium uppercase text-muted">
                         {t('settings.backends.opencodeDefaultPopoverTitle')}
                       </Label>
-                      <div className="relative">
-                        <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted" />
-                        <Input
-                          type="text"
-                          placeholder={
-                            t('settings.backends.opencodeSearchPlaceholder') as string
-                          }
-                          value={defaultSearchQuery}
-                          onChange={(e) => setDefaultSearchQuery(e.target.value)}
-                          className="h-8 pl-8 text-[12px]"
-                          autoComplete="off"
-                          spellCheck={false}
-                        />
-                      </div>
+                      <SearchBox
+                        size="sm"
+                        placeholder={
+                          t('settings.backends.opencodeSearchPlaceholder') as string
+                        }
+                        value={defaultSearchQuery}
+                        onValueChange={setDefaultSearchQuery}
+                        autoComplete="off"
+                        spellCheck={false}
+                      />
                     </div>
                     <div className="max-h-72 overflow-y-auto border-t border-border">
                       {popoverProviders.length === 0 ? (

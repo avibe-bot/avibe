@@ -27,10 +27,11 @@ import { PlatformIcon } from '../visual';
 import { RoutingConfigPanel } from '../shared/RoutingConfigPanel';
 import { scopeRouteSummary } from '../../lib/scopeRouteSummary';
 import { scopeSettingsChange, USER_SCOPE_FIELDS } from '../../lib/scopeSettingsPatch';
-import { SearchField, ToggleSwitch } from '../settings/SettingsPrimitives';
+import { ToggleSwitch } from '../settings/SettingsPrimitives';
 import { Button } from '../ui/button';
 import { Dialog, DialogContent, DialogTitle } from '../ui/dialog';
 import { Input } from '../ui/input';
+import { SearchBox } from '../ui/search-box';
 
 interface UserConfig {
   expected_agent_name?: string | null;
@@ -663,11 +664,11 @@ export const UserList: React.FC = () => {
             <p className="text-[14px] leading-[1.55] text-muted">{t('userList.subtitle')}</p>
           </div>
           <div className="flex items-center gap-2">
-            <SearchField
+            <SearchBox
               value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
+              onValueChange={setSearchQuery}
               placeholder={t('userList.filterPlaceholder')}
-              className="w-full sm:w-[280px]"
+              className="w-full shrink sm:w-[280px]"
             />
             <Button
               type="button"
