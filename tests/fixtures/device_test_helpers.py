@@ -34,8 +34,13 @@ from typing import Any, Callable, Iterator, Sequence
 import psutil
 
 from tests.fixtures.process_cleanup_api import cleanup as _REAPER
-from vibe import device_cutover_handoff as handoff
-from vibe.device_storage_state import UNUSABLE_KEY
+
+
+def _handoff_budget() -> float:
+    # Process cleanup is also imported by tests running against older wheels.
+    from vibe import device_cutover_handoff as handoff
+
+    return handoff._BUDGET
 
 # Scheduling headroom above ``handoff._BUDGET`` for wall-clock observation on a
 # loaded hosted runner. The product bounds its own waits by an absolute deadline
@@ -116,7 +121,7 @@ def assert_boundary_within_budget(
     state: Any = None,
     context: str = "",
 ) -> None:
-    effective_budget = handoff._BUDGET if budget is None else budget
+    effective_budget = _handoff_budget() if budget is None else budget
     limit = effective_budget + margin
     overshoot = boundary_elapsed - effective_budget
     if overshoot > 0.0:
@@ -141,7 +146,7 @@ def is_budget_exhausted_waiting(
     boundary_elapsed: float,
     budget: float | None = None,
 ) -> bool:
-    effective_budget = handoff._BUDGET if budget is None else budget
+    effective_budget = _handoff_budget() if budget is None else budget
     return (
         state_name == "waiting"
         and boundary_elapsed >= effective_budget - BUDGET_EXHAUSTION_TOLERANCE_SECONDS
@@ -598,7 +603,7 @@ def _reap_handoff_workers(
 
 @dataclass
 class BoundaryMeasurement:
-    budget: float = handoff._BUDGET
+    budget: float = field(default_factory=_handoff_budget)
     boundary_elapsed: float | None = None
     whole_elapsed: float | None = None
     state: Any = None
@@ -636,6 +641,8 @@ class BoundaryMeasurement:
 
 @contextmanager
 def _capture_start_log(measurement: BoundaryMeasurement) -> Iterator[None]:
+    from vibe import device_cutover_handoff as handoff
+
     logger = logging.getLogger(handoff.__name__)
     caller = threading.get_ident()
 
@@ -667,6 +674,8 @@ def measure_device_boundary(
     record: bool | None = None,
 ) -> Iterator[BoundaryMeasurement]:
     """Spy on the real ``prepare_device_storage`` call, time it alone, and reap timed-out workers."""
+    from vibe import device_cutover_handoff as handoff
+
     should_record = bool(label) if record is None else record
     measurement = BoundaryMeasurement(budget=handoff._BUDGET)
     real_prepare = handoff.prepare_device_storage
@@ -730,6 +739,7 @@ def _verify_waiting_storage_promises(
     private_path: Path | None,
 ) -> None:
     """Verify product guarantees after a budget-exhausted WAITING reply (R6)."""
+    from vibe.device_storage_state import UNUSABLE_KEY
     if registry is not None and registry.is_file():
         with closing(sqlite3.connect(registry.as_uri() + "?mode=ro", uri=True)) as db:
             has_meta = db.execute(

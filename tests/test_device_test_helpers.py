@@ -25,6 +25,21 @@ from vibe import device_cutover_handoff as handoff
 from vibe.device_storage_state import READY, WAITING
 
 
+def test_process_cleanup_import_does_not_require_device_modules():
+    # The test runner already imports the device modules; the wheel harness starts fresh.
+    subprocess.run(
+        [sys.executable, "-c", (
+            "import sys\n"
+            "sys.modules['vibe.device_cutover_handoff'] = None\n"
+            "sys.modules['vibe.device_storage_state'] = None\n"
+            "from tests.fixtures.device_test_helpers import reap_child, register_owned_process\n"
+        )],
+        cwd=Path(__file__).resolve().parents[1],
+        check=True,
+        timeout=30,
+    )
+
+
 def test_reap_child_handles_eof_sigterm_and_sigkill():
     eof_proc = subprocess.Popen(
         [sys.executable, "-c", "import sys; print('up', flush=True); sys.stdin.readline()"],
