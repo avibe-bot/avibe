@@ -13,7 +13,6 @@ from core.message_context import (
     requires_typed_user_session_key,
     resolve_context_thread_id,
 )
-from modules.agents import get_agent_display_name
 from modules.agents.native_sessions.types import NativeResumeSession
 from modules.agents.base import AgentRequest
 from modules.im import MessageContext, InlineKeyboard, InlineButton
@@ -487,9 +486,7 @@ class CommandHandlers(BaseHandler):
                     ),
                 }
 
-        agent_name = self.controller.resolve_agent_for_context(context)
-        default_agent = getattr(self.controller.agent_service, "default_agent", None)
-        agent_display_name = get_agent_display_name(agent_name, fallback=default_agent or "Unknown")
+        agent_display_name = await self._get_agent_display_name(context, fallback="Unknown")
 
         # Determine whether this conversation supports threads.
         # If it does, each new thread is already a fresh session, so the

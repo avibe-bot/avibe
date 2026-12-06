@@ -600,6 +600,78 @@ def _id_batches(values: Iterable[_BatchValue], *, params_per_value: int = 1) -> 
     return [ids[start : start + size] for start in range(0, len(ids), size)]
 
 
+def _present_harness_agents(conn, rows, *, definition_type=None):
+    """Label only returned targets, never the caller, callback or delivery scope."""
+    from storage.assistant_history import assistant_route, saved_label, session_label
+    from storage.configured_assistants import configured_id, display_names
+
+    # Definitions store the selected Agent's name; Runs have their own historical
+    # backend column and must not have it inferred from today's catalog.
+    by_name = {}
+    if definition_type:
+        for batch in _id_batches(row.get("agent_name") for row in rows if not configured_id(row.get("agent_name"))):
+            query = select(agents.c.name, agents.c.backend).where(agents.c.name.in_(batch))
+            by_name.update(conn.execute(query).tuples().all())
+
+    routes = []
+    for row in rows:
+        name = row.get("agent_name")
+        backend = row.get("agent_backend") or by_name.get(name) or assistant_route(row)
+        if configured_id(backend):
+            routes.append((row, backend))
+    live = {}
+    for batch in _id_batches(backend for _, backend in routes):
+        live.update(display_names(conn, set(batch)))
+    # A definition that inherits its pinned Session has no direct name. Do not
+    # resolve it through today's default, or use a callback/creator in its place.
+    inherited = [
+        row for row in rows
+        if definition_type and not row.get("agent_name") and row.get("session_id")
+        and row.get("session_policy") != "create_per_run"
+        and not (definition_type == "scheduled" and (row.get("shell_command") or row.get("command")))
+        and not (definition_type == "watch" and watch_job_target(row.get("metadata")))
+    ]
+    session_ids = [row["session_id"] for row in inherited]
+    session_ids.extend(row.get("session_id") for row, backend in routes if backend not in live)
+    bindings = {}
+    c = agent_sessions.c
+    for batch in _id_batches(session_ids):
+        for binding in conn.execute(
+            select(c.id, c.agent_id, c.agent_name, c.agent_backend, c.metadata_json).where(c.id.in_(batch))
+        ).mappings():
+            bindings[binding["id"]] = binding
+    inherited_ids = set()
+    for row in inherited:
+        binding = bindings.get(row["session_id"])
+        if binding is not None:
+            backend = assistant_route(binding) or binding["agent_backend"]
+            if configured_id(backend):
+                inherited_ids.add(backend)
+    for batch in _id_batches(inherited_ids - live.keys()):
+        live.update(display_names(conn, set(batch)))
+    for row in inherited:
+        binding = bindings.get(row["session_id"])
+        if binding is not None and (assistant_route(binding) or binding["agent_backend"]) in inherited_ids:
+            row.update(session_label(binding, _json_loads(binding["metadata_json"], {}), live))
+    for row, backend in routes:
+        binding = bindings.get(row.get("session_id"))
+        saved = None
+        if binding is not None and (assistant_route(binding) or binding["agent_backend"]) == backend:
+            same_agent = all(not row.get(key) or row[key] == binding[key] for key in ("agent_id", "agent_name"))
+            if same_agent:
+                saved = saved_label(_json_loads(binding["metadata_json"], {}), binding["id"], backend)
+        label = live.get(backend) or saved
+        row["backend_display_name"] = label
+        if backend not in live:
+            row["backend_display_state"] = "removed"
+        if assistant_route(row) == backend:
+            row["agent_display_name"] = label
+            if backend not in live:
+                row["agent_display_state"] = "removed"
+        else:
+            row["agent_display_name"] = row.get("agent_name")
+
+
 class DefinitionWriteConflict(RuntimeError):
     """A full-row definition write lost to a concurrent lifecycle/binding change.
 
@@ -3580,8 +3652,9 @@ def _runs_blocked_by_live_activities(
 class SQLiteBackgroundTaskStore:
     def __init__(
         self, db_path: Optional[Path] = None, *, include_private_metadata: bool = True, read_only: bool = False,
-        track_changes: bool = True,
+        track_changes: bool = True, present_harness_agents: bool = False,
     ):
+        self._present_harness_agents = present_harness_agents
         self._include_private_metadata = include_private_metadata
         self.db_path = db_path or paths.get_sqlite_state_path()
         if not read_only:
@@ -9994,6 +10067,8 @@ class SQLiteBackgroundTaskStore:
                 # exit — and the row must not claim a waiter is dead on the
                 # strength of never having looked.
                 row["process_alive"] = None if runtime is None else bool(runtime.get("running"))
+        if self._present_harness_agents:
+            _present_harness_agents(conn, rows, definition_type=definition_type)
         if not self._include_private_metadata:
             from storage.message_deliveries import public_message_metadata
 
@@ -10170,6 +10245,8 @@ class SQLiteBackgroundTaskStore:
                         continue
                     for field, blank in blanks[site.source]().items():
                         run.setdefault(field, blank)
+        if self._present_harness_agents:
+            _present_harness_agents(conn, runs)
         if not self._include_private_metadata:
             from storage.message_deliveries import public_message_metadata
 

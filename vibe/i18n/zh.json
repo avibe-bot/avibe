@@ -306,6 +306,7 @@
     }
   },
   "common": {
+    "removedAssistant": "已移除的助手",
     "save": "保存",
     "cancel": "取消",
     "submit": "提交",

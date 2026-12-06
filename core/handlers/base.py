@@ -1,5 +1,7 @@
 """Shared handler foundation for controller-owned handlers."""
 
+import asyncio
+import json
 import logging
 
 from modules.im import MessageContext
@@ -57,6 +59,55 @@ class BaseHandler:
 
     def _t(self, key: str, **kwargs) -> str:
         return i18n_t(key, self._get_lang(), **kwargs)
+
+    async def _get_agent_display_name(self, context: MessageContext, *, fallback=None) -> str:
+        # Both route resolution and the name lookup may read SQLite.
+        return await asyncio.to_thread(self._im_agent_label, context, fallback)
+
+    def _im_agent_label(self, context, fallback):
+        from core.vibe_agents import AgentUnavailableError
+        from modules.agents import get_agent_display_name
+        from storage import assistant_history, configured_assistants
+        from storage.db import get_cached_sqlite_engine
+
+        spec = context.platform_specific or {}
+        target = spec.get("agent_run_target") or spec.get("agent_session_target") or {}
+        selector = spec.get("vibe_agent_id") or target.get("agent_id")
+        resolver = getattr(self.controller, "resolve_vibe_agent_for_context", None)
+        candidate = None
+        try:
+            # A backend-only target takes precedence over the default Agent. Do not
+            # mislabel it with a different Agent just because both share a backend.
+            if callable(resolver) and (selector or target.get("agent_name") or not target.get("agent_backend")):
+                overrides = {"override_agent_id": selector} if selector else {}
+                candidate = resolver(context, required=False, **overrides)
+            if candidate and isinstance(candidate.name, str) and candidate.name != candidate.backend:
+                return candidate.name
+            backend = candidate.backend if candidate and isinstance(candidate.backend, str) else (
+                self.controller.resolve_agent_for_context(context)
+            )
+        except AgentUnavailableError as exc:
+            if not configured_assistants.configured_id(exc.agent_name):
+                raise
+            backend = exc.agent_name
+        backend = backend or getattr(self.controller.agent_service, "default_agent", None) or fallback
+        if not configured_assistants.configured_id(backend):
+            return get_agent_display_name(backend)
+        with get_cached_sqlite_engine(read_only=True).connect() as conn:
+            label = configured_assistants.display_names(conn, {backend}).get(backend)
+        if label:
+            return label
+        # Only the actual binding at this IM scope and thread can supply history.
+        finder = getattr(self.sessions, "find_session_for_anchor", None)
+        if callable(finder):
+            binding = finder(self._get_session_key(context), self._session_anchor_for_context(context))
+            if binding and assistant_history.assistant_route(binding) == backend:
+                try:
+                    metadata = json.loads(binding.get("metadata_json") or "{}")
+                except (ValueError, TypeError):
+                    metadata = {}
+                label = assistant_history.saved_label(metadata, binding["id"], backend)
+        return label or self._t("common.removedAssistant")
 
     def _settings_error_text(self, error: Exception) -> str:
         """Describe a refused settings save the way the Web settings pages do."""

@@ -18196,7 +18196,7 @@ def _harness_store():
     # mirror or need a dedicated data_version connection from the shared pool.
     from storage.background import SQLiteBackgroundTaskStore
 
-    store = SQLiteBackgroundTaskStore(include_private_metadata=False, track_changes=False)
+    store = SQLiteBackgroundTaskStore(include_private_metadata=False, track_changes=False, present_harness_agents=True)
     try:
         yield store
     finally:

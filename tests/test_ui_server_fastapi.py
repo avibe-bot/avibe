@@ -1732,6 +1732,48 @@ def test_harness_run_detail_preserves_stored_duration_timestamps(started_at, com
     assert payload["run"]["completed_at"] == completed_at
 
 
+def test_harness_assistant_labels_follow_current_definition_then_matching_binding(monkeypatch, tmp_path):
+    from storage import configured_assistants as registry
+    from storage.agent_session_rows import create_agent_session_row
+    from storage.background import SQLiteBackgroundTaskStore
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    ensure_sqlite_state()
+    store = SQLiteBackgroundTaskStore()
+    try:
+        with store.engine.begin() as conn:
+            route = registry.create(conn, name="At binding", verified=registry.CheckedCommand("private-peer", False, []))
+            unrelated = registry.create(conn, name="Other binding", verified=registry.CheckedCommand("peer2", False, []))
+            sid = create_agent_session_row(conn, scope_id=None, session_anchor=None, agent_id=route, agent_name=route,
+                                          agent_backend=route, workdir=str(tmp_path))
+            registry.change(conn, route, name="Current label", enabled=False)
+        store.upsert_scheduled_task({"id": "named-task", "agent_name": route, "session_id": sid,
+                                     "message": "hello", "schedule_type": "cron", "cron": "0 * * * *"})
+        store.upsert_watch({"id": "named-watch", "agent_name": route, "command": ["wait"]})
+        for run_id, backend in (("bound", route), ("other", unrelated)):
+            store.enqueue_run({"id": run_id, "request_type": "agent_run", "agent_backend": backend,
+                               "agent_name": backend, "agent_id": backend, "session_id": sid, "message": "hello"})
+        client = app.test_client()
+        for tab in ("tasks", "watches", "runs"):
+            listing = client.get(f"/api/harness/{tab}?page=1").get_json()[tab]
+            bootstrap = client.get(f"/api/harness/bootstrap?tab={tab}").get_json()["page"][tab]
+            for items in (listing, bootstrap):
+                item = next(row for row in items if row["agent_name"] == route)
+                assert item["agent_display_name"] == item["backend_display_name"] == "Current label"
+                assert "private-peer" not in json.dumps(item)
+        with store.engine.begin() as conn:
+            registry.remove(conn, route)
+            registry.remove(conn, unrelated)
+        for run_id, expected in (("bound", "At binding"), ("other", None)):
+            run = client.get(f"/api/harness/runs/{run_id}").get_json()["run"]
+            assert run["agent_display_name"] == run["backend_display_name"] == expected
+            assert run["agent_display_state"] == run["backend_display_state"] == "removed"
+        watch = client.get("/api/harness/watches").get_json()["watches"][0]
+        assert watch["agent_name"] == route and watch["agent_display_name"] is None
+    finally:
+        store.close()
+
+
 def test_harness_routes_page_filter_and_return_counts(monkeypatch, tmp_path):
     from storage.background import SQLiteBackgroundTaskStore
 

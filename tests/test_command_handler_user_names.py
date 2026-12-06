@@ -617,6 +617,37 @@ class CommandHandlerUserNameTests(unittest.IsolatedAsyncioTestCase):
             ["lifecycle", "topic"],
         )
 
+    async def test_start_and_settings_project_configured_label_off_the_im_loop(self):
+        import threading
+
+        from core.handlers.settings_handler import SettingsHandler
+        from storage import configured_assistants as registry
+        from storage.db import get_cached_sqlite_engine
+        from storage.importer import ensure_sqlite_state
+
+        ensure_sqlite_state()
+        with get_cached_sqlite_engine().begin() as conn:
+            route = registry.create(conn, name="My assistant", enabled=False, verified=registry.CheckedCommand("peer", False, []))
+        controller = _StubController({"display_name": "Alex"})
+        main_thread = threading.get_ident()
+
+        def resolve(context):
+            self.assertNotEqual(threading.get_ident(), main_thread)
+            return route
+
+        controller.resolve_agent_for_context = resolve
+        context = MessageContext(user_id="U1", channel_id="D1", platform="slack", platform_specific={"is_dm": True})
+        await CommandHandlers(controller).handle_start(context)
+        await SettingsHandler(controller).handle_settings(context)
+        self.assertEqual(len(controller.im_client.sent_button_messages), 2)
+        for _, text, _ in controller.im_client.sent_button_messages:
+            self.assertIn("My assistant", text)
+            self.assertNotIn(route, text)
+        with get_cached_sqlite_engine().begin() as conn:
+            registry.remove(conn, route)
+        await SettingsHandler(controller).handle_settings(context)
+        self.assertIn("已移除的助手", controller.im_client.sent_button_messages[-1][1])
+
     async def test_slack_dm_start_skips_channel_info_lookup(self):
         controller = _StubController({"display_name": "Alex"})
         handler = CommandHandlers(controller)
