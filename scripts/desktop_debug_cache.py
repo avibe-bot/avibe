@@ -1,5 +1,6 @@
 """Pack complete Cargo units for the desktop PR cache, not the entire debug profile."""
 
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -10,22 +11,41 @@ try:
 except ModuleNotFoundError:  # Python 3.10 unit-test lane; the desktop workflow uses 3.12.
     import tomli as tomllib
 
+# Per-platform registry root closures selected from Cargo.lock and hosted
+# desktop-shell timelines to maximize reusable compile coverage within the
+# unchanged 100 MB artifact / 550 MB Actions-cache budgets:
+# - macOS includes `rustls` (`ring` C/asm + TLS) since `windows-sys` is absent.
+# - Windows omits `rustls` (which pulls 4 `windows-sys` units) so the archive
+#   stays under the 100 MB bundle limit while keeping the shared early/mid wave.
+DEFAULT_ROOTS: tuple[str, ...] = ('serde', 'thiserror')
+PLATFORM_ROOTS: dict[str, tuple[str, ...]] = {
+    'macOS': ('serde', 'thiserror', 'iroh-base', 'dom_query', 'rustls', 'schemars'),
+    'Windows': ('serde', 'thiserror', 'iroh-base', 'dom_query', 'schemars'),
+}
 
-def package_names(lock: Path) -> set[str]:
-    # These compile early in both hosted builds and supply macros/libraries
-    # used throughout the graph. Keep their locked inputs, not their consumers.
+
+def selected_roots(runner_os: str | None = None) -> tuple[str, ...]:
+    target_os = os.environ.get('RUNNER_OS') if runner_os is None else runner_os
+    return PLATFORM_ROOTS.get(target_os or '', DEFAULT_ROOTS)
+
+
+def package_names(lock: Path, runner_os: str | None = None) -> set[str]:
+    # Keep locked registry inputs only, never workspace crates or consumers.
     # Cargo's directories group *all versions* under the package name.
     by_name = {}
     for package in tomllib.loads(lock.read_text(encoding='utf-8'))['package']:
         by_name.setdefault(package['name'], []).append(package)
     names = set()
-    todo = ['serde', 'thiserror']
+    todo = list(selected_roots(runner_os))
     while todo:
         name = todo.pop()
         if name in names:
             continue
+        packages = by_name.get(name)
+        if not packages:
+            raise SystemExit(f'Missing cache package {name} in Cargo.lock; leaving cache cold.')
         names.add(name)
-        for package in by_name[name]:
+        for package in packages:
             if not package.get('source', '').startswith(('registry+', 'sparse+')):
                 raise SystemExit(f'Non-registry package {name} in cache selection; leaving cache cold.')
             todo.extend(dep.split()[0] for dep in package.get('dependencies', ()))

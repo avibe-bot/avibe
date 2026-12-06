@@ -1936,31 +1936,45 @@ def test_desktop_shell_moves_full_clippy_to_nightly_and_reuses_workspace_targets
     # No Clippy command remains in the PR desktop-shell workflow.
     assert not any(cmd[1] == "clippy" for _, _, cmd in all_shell_cargo)
 
-    # Cross-platform steps keep lib/bin/integration tests, doctests, and the
-    # release-consumed `verify_update` example compiled and tested on both OSes.
-    unconditional_cargo = [
-        _split_cargo_args(cmd)
-        for _, step, cmd in all_shell_cargo
-        if not step.get("if")
-    ]
-    assert any(
-        sub == "test"
-        and {"--locked", "--workspace", "--all-features", "--lib", "--bins", "--tests"}.issubset(args)
-        and "--no-run" not in args
-        for sub, args, _ in unconditional_cargo
-    )
-    assert any(
-        sub == "test"
-        and {"--locked", "--workspace", "--all-features", "--doc"}.issubset(args)
-        and "--no-run" not in args
-        for sub, args, _ in unconditional_cargo
-    )
-    assert any(
-        sub == "build"
-        and {"--locked", "--workspace", "--all-features"}.issubset(args)
-        and "verify_update" in _cargo_option_values(args, "--example")
-        for sub, args, _ in unconditional_cargo
-    )
+    # Both macOS and Windows keep lib/bin/integration tests, doctests, and the
+    # release-consumed `verify_update` example compiled and tested.
+    def _applies_to(step: dict, os_name: str) -> bool:
+        cond = str(step.get("if") or "")
+        if not cond:
+            return True
+        other = "Windows" if os_name == "macOS" else "macOS"
+        return f"runner.os == '{other}'" not in cond
+
+    for os_name in ("macOS", "Windows"):
+        os_cargo = [
+            _split_cargo_args(cmd)
+            for _, step, cmd in all_shell_cargo
+            if _applies_to(step, os_name)
+        ]
+        assert any(
+            sub == "test"
+            and {"--locked", "--workspace", "--all-features", "--lib", "--bins", "--tests"}.issubset(args)
+            and "--no-run" not in args
+            for sub, args, _ in os_cargo
+        ), os_name
+        assert any(
+            sub == "test"
+            and {"--locked", "--workspace", "--all-features", "--doc"}.issubset(args)
+            and "--no-run" not in args
+            for sub, args, _ in os_cargo
+        ), os_name
+        assert any(
+            sub == "build"
+            and {"--locked", "--workspace", "--all-features"}.issubset(args)
+            and "verify_update" in _cargo_option_values(args, "--example")
+            for sub, args, _ in os_cargo
+        ), os_name
+
+    # Windows Cargo test/build steps stay on pwsh (default or explicit) so
+    # Git Bash <-> pwsh env differences do not trigger duplicate avibe-desktop compiles.
+    for _, step, cmd in all_shell_cargo:
+        if _applies_to(step, "Windows") and cmd[1] in {"test", "build"}:
+            assert step.get("shell") != "bash", (step.get("name"), cmd)
 
     # Every --all-features test/build invocation stays on the unified workspace
     # feature graph rather than recompiling a single `-p` package.
@@ -2259,32 +2273,46 @@ def test_desktop_shell_runs_main_flow_smoke_on_both_platforms_and_fails_closed(t
         (ROOT / ".github/workflows/desktop-shell.yml").read_text(encoding="utf-8")
     )
     steps = shell["jobs"]["shell"]["steps"]
-    unconditional_cargo = [
-        _split_cargo_args(cmd)
-        for step in steps
-        if not step.get("if")
-        for cmd in _extract_cargo_invocations(step.get("run") or "")
-    ]
-    assert any(
-        sub == "build"
-        and {"--locked", "--workspace", "--all-features"}.issubset(args)
-        and "dsmoke_fake_claude" in _cargo_option_values(args, "--example")
-        for sub, args, _ in unconditional_cargo
-    )
-    dsmoke_step = next(
-        step
-        for step in steps
-        if step.get("name") == "Verify desktop main-flow smoke (DSMOKE-001..005) in a real WebView"
-    )
-    assert not dsmoke_step.get("if")
-    assert "run_desktop_main_flow_smoke.py" in (dsmoke_step.get("run") or "")
-    step_names = [step.get("name") for step in steps]
-    assert step_names.index("Build Workbench UI") < step_names.index(
-        "Verify desktop main-flow smoke (DSMOKE-001..005) in a real WebView"
-    )
-    assert step_names.index("Install startup fixture dependencies") < step_names.index(
-        "Verify desktop main-flow smoke (DSMOKE-001..005) in a real WebView"
-    )
+    def _applies_to(step: dict, os_name: str) -> bool:
+        cond = str(step.get("if") or "")
+        if not cond:
+            return True
+        other = "Windows" if os_name == "macOS" else "macOS"
+        return f"runner.os == '{other}'" not in cond
+
+    for os_name in ("macOS", "Windows"):
+        os_steps = [(idx, step) for idx, step in enumerate(steps) if _applies_to(step, os_name)]
+        os_cargo = [
+            _split_cargo_args(cmd)
+            for _, step in os_steps
+            for cmd in _extract_cargo_invocations(step.get("run") or "")
+        ]
+        assert any(
+            sub == "build"
+            and {"--locked", "--workspace", "--all-features"}.issubset(args)
+            and "dsmoke_fake_claude" in _cargo_option_values(args, "--example")
+            for sub, args, _ in os_cargo
+        ), os_name
+        dsmoke_entries = [
+            (idx, step)
+            for idx, step in os_steps
+            if "run_desktop_main_flow_smoke.py" in (step.get("run") or "")
+            and "--fixtures" in (step.get("run") or "")
+        ]
+        assert len(dsmoke_entries) == 1, (os_name, [s.get("name") for _, s in dsmoke_entries])
+        dsmoke_idx, _ = dsmoke_entries[0]
+        workbench_indices = [
+            idx
+            for idx, step in os_steps
+            if "vite.js build" in (step.get("run") or "")
+        ]
+        uv_sync_indices = [
+            idx
+            for idx, step in os_steps
+            if "uv sync --frozen --no-install-project --no-dev" in (step.get("run") or "")
+        ]
+        assert workbench_indices and min(workbench_indices) < dsmoke_idx, os_name
+        assert uv_sync_indices and min(uv_sync_indices) < dsmoke_idx, os_name
 
     runner_path = ROOT / "desktop/src-tauri/tests/run_desktop_main_flow_smoke.py"
     spec = importlib.util.spec_from_file_location("run_desktop_main_flow_smoke", runner_path)
@@ -2727,3 +2755,88 @@ def test_ci_checkout_installs_constrain_runtime_and_dev_dependencies(tmp_path: P
         ("lint.yml", "windows-model-hub"),
         ("lint.yml", "windows-control-ipc"),
     } <= wheel_test_jobs
+
+
+@pytest.mark.parametrize("fail_side", ["none", "probe", "background", "missing_binary"])
+def test_desktop_shell_macos_overlapped_steps_keep_probes_serial_and_propagate_failures(
+    tmp_path: Path, fail_side: str
+) -> None:
+    shell = yaml.safe_load((ROOT / ".github/workflows/desktop-shell.yml").read_text(encoding="utf-8"))
+    steps = shell["jobs"]["shell"]["steps"]
+    prep_step = next(
+        s for s in steps if s.get("name") == "Verify direct, retired, and Show WebView probes while preparing Workbench and Runtime fixtures"
+    )
+    smoke_step = next(
+        s for s in steps if s.get("name") == "Verify desktop main-flow smoke (DSMOKE-001..005) while running Rust and Runtime tests"
+    )
+
+    ws = tmp_path / "ws"
+    desktop = ws / "desktop"
+    examples = desktop / "target/debug/examples"
+    ui_vite = ws / "ui/node_modules/vite/bin"
+    runner_temp = tmp_path / "runner-temp"
+    fake_bin = tmp_path / "bin"
+    for d in (examples, ui_vite, runner_temp, fake_bin):
+        d.mkdir(parents=True)
+    (ui_vite / "vite.js").write_text("", encoding="utf-8")
+
+    trace = tmp_path / "trace.log"
+    for name in ("direct_webview_probe", "retired_workbench_probe", "show_window_probe", "dsmoke_runner", "dsmoke_fake_claude"):
+        if fail_side == "missing_binary" and name in {"show_window_probe", "dsmoke_runner"}:
+            continue
+        p = examples / name
+        exit_code = 17 if (fail_side == "probe" and name == "direct_webview_probe") else 0
+        p.write_text(f"#!/bin/sh\necho {name} >> \"$TRACE\"\nexit {exit_code}\n", encoding="utf-8")
+        p.chmod(0o755)
+
+    def write_stub(tool: str, body: str) -> None:
+        p = fake_bin / tool
+        p.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+        p.chmod(0o755)
+
+    write_stub("npm", 'echo "npm:$*" >> "$TRACE"; exit 0')
+    write_stub("node", 'echo "node:$*" >> "$TRACE"; exit 0')
+    write_stub("uv", f'echo "uv:$*" >> "$TRACE"; exit {23 if fail_side == "background" else 0}')
+    write_stub("cargo", f'echo "cargo:$*" >> "$TRACE"; exit {29 if fail_side == "background" else 0}')
+    write_stub(
+        "python",
+        f'''echo "python:$*" >> "$TRACE"
+case "$*" in
+  *run_desktop_main_flow_smoke.py*) exit {19 if fail_side == "probe" else 0} ;;
+  *) exit 0 ;;
+esac''',
+    )
+
+    env = {
+        **os.environ,
+        "PATH": f"{fake_bin}:{os.environ['PATH']}",
+        "RUNNER_TEMP": str(runner_temp),
+        "GITHUB_WORKSPACE": str(ws),
+        "AVIBE_DSMOKE_REPO_ROOT": str(ws),
+        "AVIBE_DSMOKE_RUNTIME_PYTHON": str(fake_bin / "python"),
+        "TRACE": str(trace),
+    }
+
+    res_prep = subprocess.run(["bash", "-c", prep_step["run"]], cwd=desktop, env=env, capture_output=True, text=True)
+    if fail_side == "none":
+        assert res_prep.returncode == 0, res_prep.stderr
+        lines = trace.read_text(encoding="utf-8").splitlines()
+        direct_idx = lines.index("direct_webview_probe")
+        retired_idx = next(i for i, l in enumerate(lines) if "retired_workbench_probe" in l)
+        show_idx = next(i for i, l in enumerate(lines) if "show_window_probe" in l)
+        assert direct_idx < retired_idx < show_idx
+        assert any("vite.js build" in l for l in lines)
+        assert any(l.startswith("uv:sync ") for l in lines)
+    else:
+        assert res_prep.returncode != 0
+
+    trace.unlink(missing_ok=True)
+    res_smoke = subprocess.run(["bash", "-c", smoke_step["run"]], cwd=desktop, env=env, capture_output=True, text=True)
+    if fail_side == "none":
+        assert res_smoke.returncode == 0, res_smoke.stderr
+        lines = trace.read_text(encoding="utf-8").splitlines()
+        assert any("run_desktop_main_flow_smoke.py" in l for l in lines)
+        assert any("cargo:test --locked --workspace --all-features --lib --bins --tests" in l for l in lines)
+        assert any("cargo:test --locked --workspace --all-features --doc" in l for l in lines)
+    else:
+        assert res_smoke.returncode != 0

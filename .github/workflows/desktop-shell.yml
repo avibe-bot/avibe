@@ -224,16 +224,6 @@ jobs:
       - name: Install bootstrap UI dependencies
         run: npm ci
 
-      - name: Install shared account UI dependencies
-        working-directory: ui
-        run: npm ci
-
-      - name: Verify bootstrap localization contract
-        run: npm run test:i18n
-
-      - name: Test the bootstrap page's connection rule
-        run: npm run test:bootstrap
-
       - name: Install pinned driver validation dependency
         working-directory: .
         run: >-
@@ -250,18 +240,11 @@ jobs:
 
       # Must precede every cargo step: `tauri::generate_context!` embeds
       # `frontendDist` (../dist) at compile time, so the shell does not compile
-      # until the bootstrap UI has been built.
+      # until the bootstrap UI has been built. Workbench UI (`ui/dist`), npm/fmt
+      # checks, and the Python `.venv` are only needed later and overlap with
+      # non-conflicting probes on both OSes.
       - name: Build bootstrap UI
         run: npm run build
-
-      # Build the shipped Workbench bundle (`ui/dist`) served by the real local
-      # Runtime during DSMOKE-001..004.
-      - name: Build Workbench UI
-        working-directory: ui
-        run: node node_modules/vite/bin/vite.js build
-
-      - name: Check Rust formatting
-        run: cargo fmt --all -- --check
 
       # Every cargo step that resolves dependencies passes --locked, as the
       # release's updater step does: a Cargo.lock that no longer matches the
@@ -272,8 +255,8 @@ jobs:
       # On macOS, build the Vault sandbox probe first and copy it out of target/
       # before running its three real WebKit window passes; while they wait on
       # WebKit, compile the workspace tests, every macOS gate probe, the release
-      # `verify_update` example, and the default-feature shell in parallel. No
-      # two native WebView probes run together.
+      # `verify_update` example, `dsmoke_runner`, and the default-feature shell
+      # in parallel. No two native WebView probes ever run together.
       - name: Verify the Vault sandbox window boundary in a real WebView
         if: runner.os == 'macOS'
         timeout-minutes: 15
@@ -311,26 +294,131 @@ jobs:
                 --example composer_caret_probe \
                 --example verify_update \
                 --example dsmoke_fake_claude \
-              && cargo build --locked --workspace \
               && python src-tauri/tests/run_desktop_main_flow_smoke.py \
                 --build-only \
                 --repo-root "$GITHUB_WORKSPACE" \
                 --build-dir "$RUNNER_TEMP/dsmoke-build" \
-                --target-dir "$GITHUB_WORKSPACE/desktop/target"
+                --target-dir "$GITHUB_WORKSPACE/desktop/target" \
+              && cargo build --locked --workspace
           } || compile_status=$?
-          wait "$probes"
+          probe_status=0
+          wait "$probes" || probe_status=$?
+          if [ "$probe_status" -ne 0 ]; then
+            exit "$probe_status"
+          fi
           exit "$compile_status"
 
-      # Keep every unit/bin/integration test, doctest, and the release-consumed
-      # `verify_update` example compiled and tested on both OSes; non-gate
-      # examples are checked daily by desktop-shell-nightly.yml.
-      - name: Test Rust
-        shell: bash
+      # On macOS, run the three pre-built WebKit probes strictly in sequence
+      # (never two real WebViews together) while preparing the Workbench UI
+      # bundle (`ui/dist`), bootstrap npm checks, rustfmt check, and startup
+      # Python `.venv` in parallel before DSMOKE-001..005.
+      - name: Verify direct, retired, and Show WebView probes while preparing Workbench and Runtime fixtures
+        if: runner.os == 'macOS'
+        timeout-minutes: 10
         run: |
           set -euo pipefail
+          for bin in direct_webview_probe retired_workbench_probe show_window_probe; do
+            [ -x "target/debug/examples/$bin" ] || {
+              echo "::error::Expected pre-built macOS probe binary: target/debug/examples/$bin"
+              exit 1
+            }
+          done
+          prep_log="$RUNNER_TEMP/macos-prep.log"
+          (
+            set -euo pipefail
+            npm run test:i18n
+            npm run test:bootstrap
+            cargo fmt --all -- --check
+            (cd ../ui && npm ci && node node_modules/vite/bin/vite.js build)
+            (
+              cd .. &&
+              python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7 &&
+              uv sync --frozen --no-install-project --no-dev
+            )
+          ) > "$prep_log" 2>&1 &
+          prep=$!
+          probe_status=0
+          {
+            target/debug/examples/direct_webview_probe \
+              && python src-tauri/tests/run_cookie_probe.py target/debug/examples/retired_workbench_probe \
+                --timeout 120 --log "$RUNNER_TEMP/retired-workbench-probe.log" \
+              && python src-tauri/tests/run_cookie_probe.py target/debug/examples/show_window_probe \
+                --timeout 120 --log "$RUNNER_TEMP/show-window-probe.log"
+          } || probe_status=$?
+          prep_status=0
+          wait "$prep" || prep_status=$?
+          cat "$prep_log"
+          if [ "$probe_status" -ne 0 ]; then
+            exit "$probe_status"
+          fi
+          exit "$prep_status"
+
+      # On macOS, run DSMOKE-001..005 in a real WKWebView from copies outside
+      # target/ while executing the pre-built hermetic Rust unit/bin/integration/
+      # doc tests, direct sidecar interop, and Runtime startup tests in parallel.
+      # None of the background checks create a WebView or touch native Keychain.
+      - name: Verify desktop main-flow smoke (DSMOKE-001..005) while running Rust and Runtime tests
+        if: runner.os == 'macOS'
+        timeout-minutes: 10
+        env:
+          AVIBE_DSMOKE_REPO_ROOT: ${{ github.workspace }}
+          AVIBE_DSMOKE_RUNTIME_PYTHON: ${{ github.workspace }}/.venv/bin/python
+        run: |
+          set -euo pipefail
+          for bin in dsmoke_runner dsmoke_fake_claude; do
+            [ -x "target/debug/examples/$bin" ] || {
+              echo "::error::Expected pre-built macOS smoke binary: target/debug/examples/$bin"
+              exit 1
+            }
+          done
+          cp -p target/debug/examples/dsmoke_runner "$RUNNER_TEMP/dsmoke_runner"
+          cp -p target/debug/examples/dsmoke_fake_claude "$RUNNER_TEMP/dsmoke_fake_claude"
+          checks_log="$RUNNER_TEMP/macos-rust-checks.log"
+          (
+            set -euo pipefail
+            cargo test --locked --workspace --all-features --lib --bins --tests
+            cargo test --locked --workspace --all-features --doc
+            cargo build --locked --workspace --all-features --example verify_update
+            python src-tauri/tests/direct_sidecar_fixture.py
+            cargo test --locked --workspace --all-features --lib direct::interop::desktop_direct_real_sidecar -- --ignored --exact
+            AVIBE_TEST_PYTHON="$AVIBE_DSMOKE_RUNTIME_PYTHON" \
+              cargo test --locked --workspace --all-features --lib cmd_start_stdout_reaches_eof -- --ignored --nocapture
+            AVIBE_TEST_PYTHON="$AVIBE_DSMOKE_RUNTIME_PYTHON" \
+              AVIBE_DESKTOP_READY_TIMEOUT_SECONDS=1 \
+              cargo test --locked --workspace --all-features --lib cmd_start_receipt_timeout_override -- --ignored --nocapture
+          ) > "$checks_log" 2>&1 &
+          checks=$!
+          smoke_status=0
+          python src-tauri/tests/run_desktop_main_flow_smoke.py \
+            "$RUNNER_TEMP/dsmoke_runner" \
+            --fake-claude "$RUNNER_TEMP/dsmoke_fake_claude" \
+            --fixtures runtime-host/tests/fixtures/updater \
+            --repo-root "$AVIBE_DSMOKE_REPO_ROOT" \
+            --runtime-python "$AVIBE_DSMOKE_RUNTIME_PYTHON" \
+            --timeout 300 \
+            --log "$RUNNER_TEMP/desktop-main-flow-smoke.log" || smoke_status=$?
+          checks_status=0
+          wait "$checks" || checks_status=$?
+          cat "$checks_log"
+          if [ "$smoke_status" -ne 0 ]; then
+            exit "$smoke_status"
+          fi
+          exit "$checks_status"
+
+      # On Windows, keep all Cargo test/build steps in `pwsh` so Cargo reuses
+      # the exact same `avibe_desktop_lib` fingerprint across Test Rust and the
+      # subsequent ignored native credential/sidecar/process tests (avoiding
+      # Git Bash <-> pwsh env-induced recompilation).
+      - name: Test Rust
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
           cargo test --locked --workspace --all-features --lib --bins --tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --workspace --all-features --doc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --locked --workspace --all-features --example verify_update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify real Windows account credential storage (must run exactly once)
         if: runner.os == 'Windows'
@@ -349,27 +437,58 @@ jobs:
           }
 
       - name: Verify released direct sidecar interop on loopback
+        if: runner.os == 'Windows'
         timeout-minutes: 5
         run: python src-tauri/tests/direct_sidecar_fixture.py
 
       - name: Test authenticated Desktop CONNECT against the verified sidecar
+        if: runner.os == 'Windows'
         timeout-minutes: 5
         run: cargo test --locked --workspace --all-features --lib direct::interop::desktop_direct_real_sidecar -- --ignored --exact
 
-      # A real WebView with no window (WKWebView on macOS, WebView2 on
-      # Windows) on loopback pages: the rendezvous is the instance's own and
-      # out of page script's reach, a service worker and a redirect are
-      # refused, only the instance's host reaches the listener, and the
-      # listener's credential reaches nothing else.
+      # A real WebView2 with no window on loopback pages: run the probe from a
+      # copy outside target/ while building `dsmoke_fake_claude` and
+      # `dsmoke_runner` in parallel. No second WebView runs concurrently.
       - name: Verify the direct path's WebView adapters in a real WebView
+        if: runner.os == 'Windows'
         timeout-minutes: 10
-        shell: bash
+        shell: pwsh
         run: |
-          set -euo pipefail
+          $ErrorActionPreference = 'Stop'
           cargo build --locked --workspace --all-features --example direct_webview_probe
-          ext=""
-          if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
-          "target/debug/examples/direct_webview_probe$ext"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $probeCopy = Join-Path $env:RUNNER_TEMP 'direct_webview_probe.exe'
+          Copy-Item -Force 'target/debug/examples/direct_webview_probe.exe' $probeCopy
+          $probeOut = Join-Path $env:RUNNER_TEMP 'direct-webview-probe.stdout.log'
+          $probeErr = Join-Path $env:RUNNER_TEMP 'direct-webview-probe.stderr.log'
+          $probeProc = Start-Process -FilePath $probeCopy -WorkingDirectory (Get-Location).Path -NoNewWindow -PassThru -RedirectStandardOutput $probeOut -RedirectStandardError $probeErr
+          $null = $probeProc.Handle
+          $buildCode = 0
+          try {
+            cargo build --locked --workspace --all-features --example dsmoke_fake_claude
+            if ($LASTEXITCODE -ne 0) { $buildCode = $LASTEXITCODE }
+            if ($buildCode -eq 0) {
+              python src-tauri/tests/run_desktop_main_flow_smoke.py `
+                --build-only `
+                --repo-root $env:GITHUB_WORKSPACE `
+                --build-dir (Join-Path $env:RUNNER_TEMP 'dsmoke-build') `
+                --target-dir (Join-Path $env:GITHUB_WORKSPACE 'desktop\target')
+              if ($LASTEXITCODE -ne 0) { $buildCode = $LASTEXITCODE }
+            }
+          } finally {
+            $probeProc.WaitForExit()
+            $probeCode = $probeProc.ExitCode
+            if (Test-Path $probeOut) {
+              $text = Get-Content -Raw $probeOut
+              if ($text) { Write-Output $text }
+            }
+            if (Test-Path $probeErr) {
+              $text = Get-Content -Raw $probeErr
+              if ($text) { [Console]::Error.Write($text) }
+            }
+          }
+          if ($probeCode -ne 0) { exit $probeCode }
+          if ($buildCode -ne 0) { exit $buildCode }
 
       # Hosted Windows runs elevated. Prove ordinary-user admission refuses
       # that token; this does not substitute for non-elevated lifecycle tests.
@@ -380,62 +499,138 @@ jobs:
           computer_use_process::tests::elevated_shell_is_refused_before_process_creation
           -- --exact --ignored
 
+      # Run ordinary-user Computer Use process ownership tests while preparing
+      # Workbench UI (`ui/dist`), bootstrap npm checks, rustfmt check, and
+      # Python `.venv` in parallel (no WebView or account state overlap).
       - name: Verify ordinary-user Computer Use process ownership
         if: runner.os == 'Windows'
         timeout-minutes: 10
         shell: pwsh
-        run: ./scripts/test-windows-computer-use-process.ps1
-
-      - name: Install startup fixture dependencies
-        working-directory: .
         run: |
-          python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
-          uv sync --frozen --no-install-project --no-dev
+          $ErrorActionPreference = 'Stop'
+          $prepScript = Join-Path $env:RUNNER_TEMP 'win-prep.ps1'
+          @'
+          $ErrorActionPreference = 'Stop'
+          npm run test:i18n
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run test:bootstrap
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Push-Location ../ui
+          try {
+            npm ci
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            node node_modules/vite/bin/vite.js build
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+          Push-Location ..
+          try {
+            python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            uv sync --frozen --no-install-project --no-dev
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+          '@ | Set-Content -Encoding UTF8 -Path $prepScript
+          $prepOut = Join-Path $env:RUNNER_TEMP 'win-prep.stdout.log'
+          $prepErr = Join-Path $env:RUNNER_TEMP 'win-prep.stderr.log'
+          $prepProc = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-NonInteractive', '-File', "`"$prepScript`"") -WorkingDirectory (Get-Location).Path -NoNewWindow -PassThru -RedirectStandardOutput $prepOut -RedirectStandardError $prepErr
+          $null = $prepProc.Handle
+          $cuCode = 0
+          $global:LASTEXITCODE = 0
+          try {
+            ./scripts/test-windows-computer-use-process.ps1
+            if ($LASTEXITCODE -ne 0) { $cuCode = $LASTEXITCODE }
+          } catch {
+            $cuCode = 1
+            [Console]::Error.WriteLine($_)
+          } finally {
+            $prepProc.WaitForExit()
+            $prepCode = $prepProc.ExitCode
+            if (Test-Path $prepOut) {
+              $text = Get-Content -Raw $prepOut
+              if ($text) { Write-Output $text }
+            }
+            if (Test-Path $prepErr) {
+              $text = Get-Content -Raw $prepErr
+              if ($text) { [Console]::Error.Write($text) }
+            }
+          }
+          if ($cuCode -ne 0) { exit $cuCode }
+          if ($prepCode -ne 0) { exit $prepCode }
 
       - name: Verify launcher stdout closes while Runtime children stay alive
+        if: runner.os == 'Windows'
         env:
-          AVIBE_TEST_PYTHON: ${{ github.workspace }}/.venv/${{ runner.os == 'Windows' && 'Scripts/python.exe' || 'bin/python' }}
+          AVIBE_TEST_PYTHON: ${{ github.workspace }}\.venv\Scripts\python.exe
         run: cargo test --locked --workspace --all-features --lib cmd_start_stdout_reaches_eof -- --ignored --nocapture
 
       - name: Verify shell timeout reaches the real startup producer
+        if: runner.os == 'Windows'
         env:
-          AVIBE_TEST_PYTHON: ${{ github.workspace }}/.venv/${{ runner.os == 'Windows' && 'Scripts/python.exe' || 'bin/python' }}
+          AVIBE_TEST_PYTHON: ${{ github.workspace }}\.venv\Scripts\python.exe
           AVIBE_DESKTOP_READY_TIMEOUT_SECONDS: "1"
         run: cargo test --locked --workspace --all-features --lib cmd_start_receipt_timeout_override -- --ignored --nocapture
 
-      # Real Tauri + OS WebView (WKWebView on macOS, WebView2 on Windows)
-      # main-flow smoke covering DSMOKE-001..004 and negative controls against
-      # the real shipped Workbench (`ui/dist`) + Python Runtime and isolated
-      # loopback peers with disposable state and no installer execution. On
-      # macOS, DSMOKE-005 brings the in-app Vault's protected panel ready under
-      # the shell's navigation rule, reading the public pinned sandbox release.
+      # Real Tauri + WebView2 main-flow smoke covering DSMOKE-001..004 and
+      # negative controls against the real shipped Workbench (`ui/dist`) +
+      # Python Runtime. Copy pre-built smoke binaries outside target/ so the
+      # default-feature `cargo build --locked --workspace` overlaps cleanly.
       - name: Verify desktop main-flow smoke (DSMOKE-001..005) in a real WebView
+        if: runner.os == 'Windows'
         timeout-minutes: 10
-        shell: bash
+        shell: pwsh
         env:
           AVIBE_DSMOKE_REPO_ROOT: ${{ github.workspace }}
-          AVIBE_DSMOKE_RUNTIME_PYTHON: ${{ github.workspace }}/.venv/${{ runner.os == 'Windows' && 'Scripts/python.exe' || 'bin/python' }}
+          AVIBE_DSMOKE_RUNTIME_PYTHON: ${{ github.workspace }}\.venv\Scripts\python.exe
         run: |
-          set -euo pipefail
-          cargo build --locked --workspace --all-features --example dsmoke_fake_claude
-          ext=""
-          if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
-          smoke_bin="target/debug/examples/dsmoke_runner$ext"
-          if [[ ! -f "$smoke_bin" ]]; then
-            python src-tauri/tests/run_desktop_main_flow_smoke.py \
-              --build-only \
-              --repo-root "$AVIBE_DSMOKE_REPO_ROOT" \
-              --build-dir "$RUNNER_TEMP/dsmoke-build" \
-              --target-dir "$AVIBE_DSMOKE_REPO_ROOT/desktop/target"
-          fi
-          python src-tauri/tests/run_desktop_main_flow_smoke.py \
-            "$smoke_bin" \
-            --fake-claude "target/debug/examples/dsmoke_fake_claude$ext" \
-            --fixtures runtime-host/tests/fixtures/updater \
-            --repo-root "$AVIBE_DSMOKE_REPO_ROOT" \
-            --runtime-python "$AVIBE_DSMOKE_RUNTIME_PYTHON" \
-            --timeout 300 \
-            --log "$RUNNER_TEMP/desktop-main-flow-smoke.log"
+          $ErrorActionPreference = 'Stop'
+          $smokeBin = 'target/debug/examples/dsmoke_runner.exe'
+          $fakeBin = 'target/debug/examples/dsmoke_fake_claude.exe'
+          if (-not (Test-Path $smokeBin) -or -not (Test-Path $fakeBin)) {
+            throw "Expected pre-built Windows smoke binaries: $smokeBin and $fakeBin"
+          }
+          $smokeCopy = Join-Path $env:RUNNER_TEMP 'dsmoke_runner.exe'
+          $fakeCopy = Join-Path $env:RUNNER_TEMP 'dsmoke_fake_claude.exe'
+          Copy-Item -Force $smokeBin $smokeCopy
+          Copy-Item -Force $fakeBin $fakeCopy
+          $smokeLog = Join-Path $env:RUNNER_TEMP 'desktop-main-flow-smoke.log'
+          $smokeOut = Join-Path $env:RUNNER_TEMP 'win-dsmoke.stdout.log'
+          $smokeErr = Join-Path $env:RUNNER_TEMP 'win-dsmoke.stderr.log'
+          $smokeArgs = @(
+            'src-tauri/tests/run_desktop_main_flow_smoke.py',
+            "`"$smokeCopy`"",
+            '--fake-claude', "`"$fakeCopy`"",
+            '--fixtures', 'runtime-host/tests/fixtures/updater',
+            '--repo-root', "`"$($env:AVIBE_DSMOKE_REPO_ROOT)`"",
+            '--runtime-python', "`"$($env:AVIBE_DSMOKE_RUNTIME_PYTHON)`"",
+            '--timeout', '300',
+            '--log', "`"$smokeLog`""
+          )
+          $smokeProc = Start-Process -FilePath 'python' -ArgumentList $smokeArgs -WorkingDirectory (Get-Location).Path -NoNewWindow -PassThru -RedirectStandardOutput $smokeOut -RedirectStandardError $smokeErr
+          $null = $smokeProc.Handle
+          $buildCode = 0
+          try {
+            cargo build --locked --workspace
+            if ($LASTEXITCODE -ne 0) { $buildCode = $LASTEXITCODE }
+          } finally {
+            $smokeProc.WaitForExit()
+            $smokeCode = $smokeProc.ExitCode
+            if (Test-Path $smokeOut) {
+              $text = Get-Content -Raw $smokeOut
+              if ($text) { Write-Output $text }
+            }
+            if (Test-Path $smokeErr) {
+              $text = Get-Content -Raw $smokeErr
+              if ($text) { [Console]::Error.Write($text) }
+            }
+          }
+          if ($smokeCode -ne 0) { exit $smokeCode }
+          if ($buildCode -ne 0) { exit $buildCode }
 
       - name: Verify Windows installer transaction with isolated native fixtures
         if: runner.os == 'Windows'
@@ -452,33 +647,6 @@ jobs:
           --binary target/debug/avibe-desktop=11.0
           --minimum-sdk 26.0
 
-      # Real WebViews on loopback pages, with disposable browsing data: a
-      # Workbench web view retired through the shell's own helpers must stop its
-      # page, its iframe and its event stream, while a hidden control page runs on.
-      - name: Verify retired Workbench web views stop in a real WebView
-        if: runner.os == 'macOS'
-        timeout-minutes: 10
-        run: |
-          set -euo pipefail
-          cargo build --locked --workspace --all-features --example retired_workbench_probe
-          python src-tauri/tests/run_cookie_probe.py target/debug/examples/retired_workbench_probe \
-            --timeout 120 --log "$RUNNER_TEMP/retired-workbench-probe.log"
-
-      # A real WebKit Show window opened through the shell's own launch path
-      # (`avibe-app://launch` -> `app_windows::navigation` -> `launch_owned`):
-      # proves the window is created hidden, navigated to
-      # `/apps/show/<session>?standalone=1`, activated visible, receives native
-      # launch context, and retires cleanly. Does not prove visual rendering or
-      # live Runtime backend behavior.
-      - name: Verify a Show window opens through the shell launch path
-        if: runner.os == 'macOS'
-        timeout-minutes: 10
-        run: |
-          set -euo pipefail
-          cargo build --locked --workspace --all-features --example show_window_probe
-          python src-tauri/tests/run_cookie_probe.py target/debug/examples/show_window_probe \
-            --timeout 120 --log "$RUNNER_TEMP/show-window-probe.log"
-
       # A real WebKit window, clicked with AppKit events and read from its own
       # capture: the empty chat composer below a scrolled conversation must
       # draw its caret after a click. WebKit can keep the caret's state and not
@@ -492,7 +660,7 @@ jobs:
         timeout-minutes: 10
         run: |
           set -euo pipefail
-          cargo build --locked --workspace --all-features --example composer_caret_probe
+          [ -x target/debug/examples/composer_caret_probe ] || cargo build --locked --workspace --all-features --example composer_caret_probe
           (cd ../ui && VIBE_UI_BACKEND=http://127.0.0.1:9 node node_modules/vite/bin/vite.js --host 127.0.0.1 --port 5219 --strictPort \
             > "$RUNNER_TEMP/composer-caret-ui.log" 2>&1 & echo $! > "$RUNNER_TEMP/composer-caret-ui.pid")
           page='http://127.0.0.1:5219/e2e/voice-shortcut/fixture.html?transcript=long'

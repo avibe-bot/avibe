@@ -151,3 +151,31 @@ def test_desktop_debug_cache_round_trip(tmp_path, monkeypatch, layout, case):
     exec(steps['reuse']['run'], {})
     restored = consumer / 'desktop/target/debug'
     assert {p.relative_to(restored).as_posix(): p.read_bytes() for p in restored.rglob('*') if p.is_file()} == expected
+
+
+def test_platform_registry_subgraph_selection_stays_registry_only_and_platform_tuned(tmp_path):
+    from scripts import desktop_debug_cache as cache
+
+    lock = Path(__file__).resolve().parents[1] / 'desktop/Cargo.lock'
+    mac = cache.package_names(lock, runner_os='macOS')
+    win = cache.package_names(lock, runner_os='Windows')
+    default = cache.package_names(lock, runner_os='')
+
+    assert {'serde', 'thiserror', 'syn', 'iroh-base', 'dom_query', 'html5ever', 'rustls', 'ring', 'schemars'} <= mac
+    assert {'serde', 'thiserror', 'syn', 'iroh-base', 'dom_query', 'html5ever', 'schemars'} <= win
+    assert {'windows-sys', 'windows', 'webview2-com'}.isdisjoint(win)
+    assert {'avibe-desktop', 'avibe-runtime-host', 'avibe-computer-use-windows'}.isdisjoint(mac | win)
+    assert {'serde', 'thiserror', 'syn'} <= default and 'iroh-base' not in default
+
+    missing_lock = tmp_path / 'Cargo.lock'
+    missing_lock.write_text('[[package]]\nname = "serde"\nversion = "1.0.0"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n', encoding='utf-8')
+    with pytest.raises(SystemExit, match='leaving cache cold'):
+        cache.package_names(missing_lock, runner_os='macOS')
+
+    non_reg_lock = tmp_path / 'NonReg.lock'
+    non_reg_lock.write_text(
+        lock.read_text(encoding='utf-8') + '\n[[package]]\nname = "dom_query"\nversion = "0.0.0-local"\n',
+        encoding='utf-8',
+    )
+    with pytest.raises(SystemExit, match='Non-registry package dom_query'):
+        cache.package_names(non_reg_lock, runner_os='Windows')
