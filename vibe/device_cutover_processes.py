@@ -73,6 +73,22 @@ class CoverageUnknown(RuntimeError):
         self.blocker = blocker
 
 
+def _birth_exited(pid: int, start: str | None) -> bool | None:
+    """True only for an observed exit, zombie or replacement; denial is not exit."""
+    try:
+        proc = psutil.Process(pid)
+        if proc.status() == psutil.STATUS_ZOMBIE:
+            return True
+        token = runtime.process_start_token(pid)
+        if token is None:
+            return True if not proc.is_running() else None
+        return start is not None and token != start
+    except psutil.NoSuchProcess:
+        return True
+    except (psutil.Error, OSError):
+        return None
+
+
 @dataclass(frozen=True)
 class Generation:
     pid: int
@@ -84,20 +100,10 @@ class Generation:
         return Blocker(self.pid, self.start if valid_birth(self.start) else None, self.label, reason)
 
     def exited(self) -> bool:
-        try:
-            proc = psutil.Process(self.pid)
-            if proc.status() == psutil.STATUS_ZOMBIE:
-                return True
-            token = runtime.process_start_token(self.pid)
-            if token is None:
-                if not proc.is_running():
-                    return True
-                raise CoverageUnknown(self.blocker('identity_unverified'))
-            return token != self.start
-        except psutil.NoSuchProcess:
-            return True
-        except (psutil.Error, OSError):
-            raise CoverageUnknown(self.blocker('identity_unverified')) from None
+        exited = _birth_exited(self.pid, self.start)
+        if exited is None:
+            raise CoverageUnknown(self.blocker('identity_unverified'))
+        return exited
 
 
 _READ_ERRORS = (psutil.AccessDenied, OSError)
@@ -547,7 +553,7 @@ def _role(proc: psutil.Process, argv: list[str], tokens=None, *, image=None) -> 
     return 'unknown'
 
 
-def _observe(pid: int, recorded: set[int], home: os.stat_result, user: str, *, retry: bool = True, stop_witness=None, current_page=None) -> Generation | None:
+def _observe(pid: int, recorded: set[int], home: os.stat_result, user: str, *, stop_witness=None, current_page=None) -> Generation | None:
     label, start = 'process command unreadable', None
     def unknown(reason):
         return CoverageUnknown(Blocker(pid, start if valid_birth(start) else None, label, reason) if pid > 0 else None)
@@ -594,9 +600,10 @@ def _observe(pid: int, recorded: set[int], home: os.stat_result, user: str, *, r
                 and stop_witness(history_role, proc, start, argv)):
             role = history_role
         launch = role in ('service', 'ui') and matches and _interpreter_image(image)
-        if runtime.process_start_token(pid) != start:
-            if retry:
-                return _observe(pid, recorded, home, user, retry=False, stop_witness=stop_witness, current_page=current_page)
+        exited = _birth_exited(pid, start)
+        if exited:
+            return None
+        if exited is None:
             raise unknown('identity_unverified')
         if role == 'different_script' or matches is False:
             if pid in recorded:
@@ -619,8 +626,14 @@ def _observe(pid: int, recorded: set[int], home: os.stat_result, user: str, *, r
         return Generation(pid, start, role, 'python ' + tokens[0][0])
     except psutil.NoSuchProcess:
         return None
+    except CoverageUnknown as exc:
+        doubt = exc
     except (psutil.Error, OSError):
-        raise unknown('identity_unverified') from None
+        doubt = unknown('identity_unverified')
+    # The failed read is not a blocker if the observed birth has since exited.
+    if _birth_exited(pid, start):
+        return None
+    raise doubt from None
 
 
 def owns_released_ui_endpoint(proc, argv) -> bool:
@@ -707,7 +720,8 @@ class PagePublicationPending(CoverageUnknown):
         self.generation = generation
 
 
-def discover(*, retained: set[Generation], recorded: set[int], stop_witness=None, current_page=None) -> set[Generation]:
+def discover(*, retained: set[Generation], recorded: set[int], stop_witness=None, current_page=None,
+             recheck: set[int] | None = None) -> set[Generation]:
     """A missing record or scan entry never releases a retained generation."""
     try:
         home = paths.get_vibe_remote_dir().stat()
@@ -719,8 +733,16 @@ def discover(*, retained: set[Generation], recorded: set[int], stop_witness=None
         # A witnessed birth is not reclassified by its later argv or files.
         # Stop selection intentionally does a separate *fresh* observation.
         witnessed = {g.pid for g in live}
-        for pid in (pids | recorded | {g.pid for g in retained}) - witnessed - {os.getpid()}:
-            generation = _observe(pid, recorded, home, user, stop_witness=stop_witness, current_page=current_page)
+        for pid in (pids | recorded | (recheck or set()) | {g.pid for g in retained}) - witnessed - {os.getpid()}:
+            try:
+                generation = _observe(pid, recorded, home, user, stop_witness=stop_witness, current_page=current_page)
+            except CoverageUnknown:
+                if recheck is not None:
+                    # An incomplete scan must not lose either an earlier witness
+                    # or the unreadable pid, even if the next listing omits it.
+                    retained.update(live)
+                    recheck.add(pid)
+                raise
             if generation is not None:
                 live.add(generation)
         return live

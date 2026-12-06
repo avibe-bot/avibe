@@ -232,3 +232,15 @@ def test_bounded_waits_for_prior_process_and_locks(
         _stop_child(contender)
         if runtime.current_process_owns_service_instance():
             runtime.release_service_instance_lock()
+
+    if variant == 's12-older-service':
+        with closing(sqlite3.connect(reg.as_uri() + '?mode=ro', uri=True)) as db:
+            assert db.execute('SELECT 1 FROM state_meta WHERE key=?', (handoff.UNUSABLE_KEY,)).fetchone() is None
+        try:
+            with measure_device_boundary(label='s08[retired-service]') as timing:
+                with main._shipping_preparation() as prepare:
+                    prepare(cfg)
+            timing.assert_within_budget()
+            assert prepare.device_storage.state == 'ready'
+        finally:
+            runtime.release_service_instance_lock()

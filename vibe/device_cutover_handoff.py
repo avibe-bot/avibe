@@ -60,26 +60,39 @@ def publish_page_entry():
         pass
 
 
+def _wait_for_page(page, deadline):
+    while time.monotonic() < deadline:
+        try:
+            if _current_page(page) or page.exited():
+                return True
+        except processes.CoverageUnknown:
+            pass  # An unreadable birth has not demonstrated exit.
+        time.sleep(min(.05, max(0., deadline - time.monotonic())))
+    return False
+
+
 def _drained(previous, deadline):
     live = set(previous)
+    recheck = set()
     now = time.monotonic()
     retirement_deadline = now + max(0., deadline - now) / 2
     while time.monotonic() < deadline:
         try:
-            live = processes.discover(retained=live, recorded=processes.recorded_pids(), current_page=_current_page)
+            live = processes.discover(retained=live, recorded=processes.recorded_pids(), current_page=_current_page,
+                                      recheck=recheck)
         except processes.PagePublicationPending as pending:
             # Re-read publication for this birth, not the import roots, while it
             # starts. Rescan everyone before handing permission to the worker.
-            page = pending.generation
-            while time.monotonic() < deadline and not _current_page(page):
-                if page.exited():
-                    break
-                time.sleep(min(.05, max(0., deadline - time.monotonic())))
+            if not _wait_for_page(pending.generation, deadline):
+                return False
             continue
-        except processes.CoverageUnknown:
-            return False
+        except processes.CoverageUnknown as doubt:
+            if doubt.blocker is None:
+                return False  # No process to re-observe (e.g. an incomplete inventory).
+            time.sleep(min(.05, max(0., deadline - time.monotonic())))
+            continue
         if not live:
-            return True
+            return time.monotonic() < deadline
         if any(g.role == 'ui' for g in live):
             # Resolved page, possibly observed just before publication. A
             # previously witnessed predecessor is never excused by a later file.
@@ -88,12 +101,14 @@ def _drained(previous, deadline):
             for page in [g for g in live if g.role == 'ui']:
                 # The current page publishes before it binds. An already-serving
                 # same-home page without that publication is not in its launch race.
-                if not _current_page(page) and processes.has_listener(page) and not _current_page(page):
+                try:
+                    if not _current_page(page) and processes.has_listener(page) and not _current_page(page):
+                        return False
+                except processes.CoverageUnknown:
+                    pass  # Only a positive listener identifies an already-serving page.
+                if not _wait_for_page(page, deadline):
                     return False
-                while time.monotonic() < deadline and not _current_page(page) and not page.exited():
-                    time.sleep(min(.05, max(0., deadline - time.monotonic())))
-                if _current_page(page) or page.exited():
-                    live.discard(page)
+                live.discard(page)
             continue
         if time.monotonic() >= retirement_deadline:
             return False

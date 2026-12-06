@@ -8,6 +8,8 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -97,36 +99,104 @@ def test_startup_classifies_authoritative_registry_without_creating_a_private_st
     assert not (db_path.parent / 'mobile').exists()
 
 
-def test_cannot_enter_storage_behind_an_inaccessible_predecessor(monkeypatch, released_device_data):
+def test_exit_between_status_and_birth_allows_same_start(monkeypatch, released_device_data):
+    import main as service
+
+    cfg = _seed_predecessor(monkeypatch, released_device_data)
+    # The script-shaped argument gets past the cheap argv filter. EOF is the
+    # gate: the child cannot exit until _observe has read its live status.
+    with subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()', 'main.py'],
+                          stdin=subprocess.PIPE) as child:
+        token = runtime.process_start_token
+        def birth(pid):
+            if pid == child.pid:
+                child.stdin.close()
+                assert child.wait(timeout=CHILD_READY_TIMEOUT_SECONDS) == 0
+            return token(pid)
+
+        monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid(), child.pid])
+        monkeypatch.setattr(runtime, 'process_start_token', birth)
+        try:
+            with measure_device_boundary(label='cutover_handoff:exit-at-birth') as timing:
+                with service._shipping_preparation() as prepare:
+                    prepare(cfg)
+            timing.assert_within_budget()
+            assert child.returncode == 0
+            assert timing.state_name == 'ready', f'exit at birth read: expected READY, got {timing.state_name}'
+        finally:
+            reap_child(child)
+            runtime.release_service_instance_lock()
+
+
+@pytest.mark.parametrize('outcome', ['readable', 'zombie', 'reused', 'still-unreadable'])
+def test_unreadable_command_at_start(monkeypatch, released_device_data, outcome):
     import main as service
 
     cfg = _seed_predecessor(monkeypatch, released_device_data)
     private = paths.get_state_dir() / 'mobile' / 'mobile.sqlite3'
     before = private.read_bytes()
-    blocker = handoff.processes.Blocker(71, '1234.5', 'process command unreadable', 'argv_unavailable')
+    psutil = handoff.processes.psutil
+    pid = 2**30  # Synthetic; never look it up on the host.
+    process, token = psutil.Process, runtime.process_start_token
+    owner = process().username()
+    reads = []
+    births = []
+    statuses = []
 
-    def unknown(**_):
-        raise handoff.processes.CoverageUnknown(blocker)
+    def command():
+        reads.append(time.monotonic())
+        if outcome == 'readable' and len(reads) > 1:
+            return ['python', '-m', 'vibe.log_sink']
+        raise psutil.AccessDenied(pid)
 
-    monkeypatch.setattr(handoff.processes, 'discover', unknown)
+    def status():
+        statuses.append(None)
+        return psutil.STATUS_ZOMBIE if outcome == 'zombie' and len(statuses) > 1 else psutil.STATUS_RUNNING
+
+    def birth(p):
+        if p != pid:
+            return token(p)
+        births.append(None)
+        return '5678.0' if outcome == 'reused' and len(births) > 1 else '1234.5'
+
+    proc = SimpleNamespace(cmdline=command, status=status, username=lambda: owner,
+                           uids=lambda: SimpleNamespace(real=os.getuid(), effective=os.getuid()))
+    monkeypatch.setattr(psutil, 'Process', lambda p=None: proc if p == pid else process(p))
+    # Omission from a later pid listing is not an exit witness.
+    monkeypatch.setattr(psutil, 'pids', lambda: [os.getpid()] if reads else [os.getpid(), pid])
+    monkeypatch.setattr(runtime, 'process_start_token', birth)
+    decisions = []
+    drained = handoff._drained
+    def observe_deadline(previous, deadline):
+        result = drained(previous, deadline)
+        decisions.append((result, time.monotonic() >= deadline))
+        return result
+    monkeypatch.setattr(handoff, '_drained', observe_deadline)
     try:
         with measure_device_boundary(label='cutover_handoff:inaccessible') as timing:
             with service._shipping_preparation() as prepare:
                 prepare(cfg)
         timing.assert_within_budget(context='cutover_handoff:inaccessible')
-        assert prepare.device_storage.state == 'waiting'
-        assert not getattr(prepare, 'device_staged_generation', None)
+        if outcome != 'still-unreadable':
+            assert prepare.device_storage.state == 'ready'
+            assert len(reads) == (2 if outcome == 'readable' else 1)
+            assert decisions == [(True, False)]
+        else:
+            assert len(reads) >= 2 and decisions == [(False, True)]
+            assert prepare.device_storage.state == 'waiting'
+            assert not getattr(prepare, 'device_staged_generation', None)
         assert runtime.current_process_owns_service_instance()
         with pytest.raises(cut.CutoverNotReady):
             handoff.current_guard()
     finally:
         if runtime.current_process_owns_service_instance():
             runtime.release_service_instance_lock()
-    assert private.read_bytes() == before
-    assert not list(private.parent.glob('baseline-*'))
     with closing(sqlite3.connect(paths.get_sqlite_state_path().as_uri() + '?mode=ro', uri=True)) as db:
-        assert cut._phase(db)['phase'] == 'uninspected'
         assert db.execute('SELECT 1 FROM state_meta WHERE key=?', (UNUSABLE_KEY,)).fetchone() is None
+        if outcome == 'still-unreadable':
+            assert cut._phase(db)['phase'] == 'uninspected'
+            assert private.read_bytes() == before
+            assert not list(private.parent.glob('baseline-*'))
 
 
 @pytest.mark.parametrize('shape', ['script', 'relative', 'directory-alias', 'module', 'checkout'])
