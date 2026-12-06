@@ -1,0 +1,14 @@
+# Code owners for release, signing, publishing, and install paths.
+# The master branch ruleset requires a code-owner review for changes matching these patterns.
+# Product code and dependency manifests (such as pyproject.toml and uv.lock) are deliberately not owned here.
+
+/.github/ @cyhhao
+/install.sh @cyhhao
+/install.ps1 @cyhhao
+/scripts/*release* @cyhhao
+/scripts/desktop_* @cyhhao
+/scripts/github_release.py @cyhhao
+/scripts/model_hub_engine_* @cyhhao
+/desktop/scripts/ @cyhhao
+/ios/scripts/ @cyhhao
+/npm/ @cyhhao
