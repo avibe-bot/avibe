@@ -14,6 +14,7 @@ use std::{
 };
 
 pub const MAIN_THREAD_TIMEOUT: Duration = Duration::from_secs(10);
+pub const SAMPLE_WAIT_BUDGET: Duration = Duration::from_secs(20);
 const MAX_TRACE_BYTES: usize = 16 * 1024;
 const MAX_STACK_LINES: usize = 120;
 const MAX_STACK_BYTES: usize = 12 * 1024;
@@ -54,20 +55,26 @@ impl WindowSnapshot {
 }
 
 pub fn record_main_window(window_number: isize) {
-    let mut snapshot = WINDOW_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
-    snapshot.main_window = Some(window_number);
-    snapshot.updated_at_ms = Some(monotonic_ms());
+    if let Ok(mut snapshot) = WINDOW_SNAPSHOT.try_lock() {
+        snapshot.main_window = Some(window_number);
+        snapshot.updated_at_ms = Some(monotonic_ms());
+    }
 }
 
 pub fn record_sandbox_windows(window_numbers: &[isize]) {
-    let mut snapshot = WINDOW_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
-    snapshot.sandbox_windows.clear();
-    snapshot.sandbox_windows.extend_from_slice(window_numbers);
-    snapshot.updated_at_ms = Some(monotonic_ms());
+    if let Ok(mut snapshot) = WINDOW_SNAPSHOT.try_lock() {
+        snapshot.sandbox_windows.clear();
+        snapshot.sandbox_windows.extend_from_slice(window_numbers);
+        snapshot.updated_at_ms = Some(monotonic_ms());
+    }
 }
 
 pub fn recorded_windows() -> WindowSnapshot {
-    WINDOW_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    match WINDOW_SNAPSHOT.try_lock() {
+        Ok(snapshot) => snapshot.clone(),
+        Err(std::sync::TryLockError::WouldBlock) => WindowSnapshot::default(),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner().clone(),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -310,7 +317,6 @@ pub fn capture_own_main_thread_stack() -> Result<String, String> {
         thread,
     };
 
-    const SAMPLE_WAIT_BUDGET: Duration = Duration::from_secs(3);
     const MAX_CAPTURE_BYTES: usize = 64 * 1024;
 
     fn spawn_bounded_reader(reader: Option<impl Read + Send + 'static>, cap: usize) -> thread::JoinHandle<Vec<u8>> {
@@ -477,6 +483,8 @@ mod tests {
 
     #[test]
     fn diagnostic_failure_or_panic_does_not_mask_original_timeout() {
+        assert_eq!(SAMPLE_WAIT_BUDGET, Duration::from_secs(20));
+
         let mut parked_a: Option<Box<dyn FnOnce(()) + Send + 'static>> = None;
         let err_from_err = run_on_main_request::<(), (), &'static str, _, _, _, _>(
             "probe.diag_error",
@@ -487,7 +495,7 @@ mod tests {
             },
             |()| (),
             || Err("task_for_pid denied".to_owned()),
-            || "trace-line".to_owned(),
+            || "unavailable (trace busy)".to_owned(),
         )
         .expect_err("diagnostic Err must not mask timeout");
         assert_eq!(err_from_err.phase, RequestPhase::NotStarted);
@@ -496,6 +504,7 @@ mod tests {
             "{}",
             err_from_err.main_thread_stack
         );
+        assert_eq!(err_from_err.trace_excerpt, "unavailable (trace busy)");
         drop(parked_a);
 
         let mut parked_b: Option<Box<dyn FnOnce(()) + Send + 'static>> = None;

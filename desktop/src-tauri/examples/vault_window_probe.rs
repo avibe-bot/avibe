@@ -359,7 +359,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
                         println!(
                             "vault window probe: the last requests for a window and the sandbox windows that \
                              closed, with where each close came from:\n{}",
-                            trace::seen()
+                            trace::try_seen()
                         );
                     }
                     handle.exit(if outcome.is_ok() { 0 } else { 1 });
@@ -2226,7 +2226,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
                 move |run| app.run_on_main_thread(move || run(())),
                 move |()| work(MainThreadMarker::new().expect("main thread")),
                 crate::main_thread_diag::capture_own_main_thread_stack,
-                trace::seen,
+                trace::try_seen,
             )
             .unwrap_or_else(|timeout| panic!("{timeout}"))
         }
@@ -2254,7 +2254,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
                     work(&window, &webview)
                 },
                 crate::main_thread_diag::capture_own_main_thread_stack,
-                trace::seen,
+                trace::try_seen,
             )
             .unwrap_or_else(|timeout| panic!("{timeout}"))
         }
@@ -2560,9 +2560,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
                 .join(" <- ")
         }
 
-        /// The record, oldest first, with the time since the entry before.
-        pub fn seen() -> String {
-            let lines = LINES.lock().expect("the record");
+        fn format_lines(lines: &VecDeque<(f64, String, Option<Backtrace>)>) -> String {
             let mut before = None;
             lines
                 .iter()
@@ -2579,6 +2577,21 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
                 })
                 .collect::<Vec<_>>()
                 .join("\n")
+        }
+
+        /// The record, oldest first, with the time since the entry before.
+        pub fn seen() -> String {
+            let lines = LINES.lock().expect("the record");
+            format_lines(&lines)
+        }
+
+        /// Non-blocking snapshot for timeout diagnostics: never waits on `LINES.lock()`.
+        pub fn try_seen() -> String {
+            match LINES.try_lock() {
+                Ok(lines) => format_lines(&lines),
+                Err(std::sync::TryLockError::WouldBlock) => "unavailable (trace busy)".to_owned(),
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => format_lines(&poisoned.into_inner()),
+            }
         }
 
         fn windows(mtm: MainThreadMarker) -> Vec<isize> {
