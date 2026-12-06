@@ -8,9 +8,11 @@ import XCTest
 /// The workflow uninstalls and reinstalls the App before every round, so each round starts from a
 /// new website data store, as a new user does. The App launches with no DEBUG argument. The arm is
 /// `ROUND_TAP_DELAY` (`TEST_RUNNER_ROUND_TAP_DELAY`), 0, 3 or 8: the first open's row is tapped no
-/// sooner than that many seconds after the instance row was first found in the list (a person
+/// sooner than that many seconds after the instance row was first seen online in the list (a person
 /// reads the list before tapping; the test otherwise taps within a second). Nothing else differs
-/// between the arms.
+/// between the arms. A row listed offline at first does not count towards the delay, and the round
+/// says for how long it was (`row_online_after`), so an arm whose delay ran out while the row was
+/// offline shows.
 ///
 /// The second open, once, only after a first open that landed on sign-in, with no tap delay: Cancel
 /// on the sign-in banner (or, with no banner, the toolbar's Switch Instance), the instance list, the
@@ -18,7 +20,8 @@ import XCTest
 /// the second is `none`.
 ///
 /// The round prints ONE closed line, `[rounds] round=<k> tap_delay=<0|3|8>
-/// first=<workbench|signin|other> second=<workbench|signin|other|none> fresh=<true|false>`, and,
+/// first=<workbench|signin|other> second=<workbench|signin|other|none> fresh=<true|false>
+/// row_online_after=<whole seconds from the row first listed to first seen online>`, and,
 /// only when the first open landed on sign-in, each step of the second open after it:
 /// `cancel_found=<bool> back_via=<cancel|menu|none> back_at_list=<bool> row_found=<bool>
 /// row_tapped=<bool> second_class=<workbench|signin|instance-list|consent|error|unknown|none>`
@@ -36,7 +39,7 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
     static let signInHoldSeconds: TimeInterval = GateEvidence.awaitingUserSeconds
     /// After the way back from the sign-in page: how long to wait for the instance list and its row.
     static let backToListSeconds: TimeInterval = GateEvidence.reopenListSeconds
-    /// The arms: seconds between the instance row first found and the first open's tap.
+    /// The arms: seconds between the instance row first seen online and the first open's tap.
     static let tapDelays = [0, 3, 8]
 
     enum Landed: String {
@@ -50,6 +53,8 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
         var listSeen = false
         var rowFound = false
         var tapped = false
+        /// Whole seconds from the row first listed to first seen online.
+        var onlineAfter = 0
     }
 
     /// The second open, step by step; the strings are the printed values.
@@ -68,8 +73,8 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
         let env = ProcessInfo.processInfo.environment
         let roundIndex = Int(env["ROUND_INDEX"] ?? env["TEST_RUNNER_ROUND_INDEX"] ?? "") ?? 0
         let tapDelay = Int(env["ROUND_TAP_DELAY"] ?? env["TEST_RUNNER_ROUND_TAP_DELAY"] ?? "") ?? -1
-        guard (1...12).contains(roundIndex), Self.tapDelays.contains(tapDelay) else {
-            XCTFail("Stage 0 (config): ROUND_INDEX must be 1-12 and ROUND_TAP_DELAY 0, 3 or 8")
+        guard (1...10).contains(roundIndex), Self.tapDelays.contains(tapDelay) else {
+            XCTFail("Stage 0 (config): ROUND_INDEX must be 1-10 and ROUND_TAP_DELAY 0, 3 or 8")
             return
         }
         let config = loadConfigOrFail()
@@ -98,7 +103,7 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
         }
         let first = waitForLanding(in: avibe, host: config.instanceHost)
         let second: SecondOpen? = first == .signin ? secondOpen(in: avibe, host: config.instanceHost, deadline: deadline) : nil
-        var line = "[rounds] round=\(roundIndex) tap_delay=\(tapDelay) first=\(first.rawValue) second=\(second?.landed.rawValue ?? "none") fresh=\(fresh)"
+        var line = "[rounds] round=\(roundIndex) tap_delay=\(tapDelay) first=\(first.rawValue) second=\(second?.landed.rawValue ?? "none") fresh=\(fresh) row_online_after=\(firstRow.onlineAfter)"
         if let second {
             line += " cancel_found=\(second.cancelFound) back_via=\(second.backVia) back_at_list=\(second.backAtList) row_found=\(second.rowFound) row_tapped=\(second.rowTapped) second_class=\(second.screenClass) second_from=\(second.startedAt)"
         }
@@ -154,7 +159,7 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
 
     /// Taps the instance's row once it is listed and not offline, refreshing the list every 6 s
     /// while the row is missing or offline, and no sooner than `tapDelay` seconds after the row was
-    /// first found (while it waits out the delay nothing is tapped). With `watchList`, it also
+    /// first seen online (while it waits out the delay nothing is tapped). With `watchList`, it also
     /// records whether the instance list's own markers showed.
     private func tapInstanceRow(in app: XCUIApplication, host: String, deadline: Date, budget: TimeInterval = 90,
                                 tapDelay: TimeInterval = 0, watchList: Bool = false) -> RowWait {
@@ -162,6 +167,7 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
         let end = min(deadline, Date().addingTimeInterval(budget))
         var result = RowWait()
         var firstFound: Date?
+        var firstOnline: Date?
         var lastRefreshAt = Date.distantPast
         while Date() < end {
             _ = dismissSystemAlertsIfPresent()
@@ -174,7 +180,12 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
                 firstFound = found
                 let label = row.label
                 if !label.localizedCaseInsensitiveContains("Offline ·") && !label.localizedCaseInsensitiveContains("is offline") {
-                    let wait = tapDelay - Date().timeIntervalSince(found)
+                    let online = firstOnline ?? Date()
+                    if firstOnline == nil {
+                        firstOnline = online
+                        result.onlineAfter = Int(online.timeIntervalSince(found))
+                    }
+                    let wait = tapDelay - Date().timeIntervalSince(online)
                     if wait > 0 {
                         Thread.sleep(forTimeInterval: max(0, min(wait, end.timeIntervalSinceNow)))
                         continue

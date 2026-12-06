@@ -2,7 +2,7 @@
 """Plan and report the rounds of ``ios-first-open-rounds.yml``, in a closed alphabet.
 
 The workflow measures where the first open of the instance lands after a fresh sign-in, by how long
-the round waits between the instance row first found in the list and the tap that opens it (arm
+the round waits between the instance row first seen online in the list and the tap that opens it (arm
 ``tap_delay``: 0, 3 or 8 seconds; the App launches with no DEBUG argument), and, when the first
 open landed on avibe.bot's sign-in, where a second open lands after a person's Cancel and tap, step
 by step. This one script is everything that workflow prints about the rounds:
@@ -12,13 +12,16 @@ by step. This one script is everything that workflow prints about the rounds:
   per arm, 1..10.
 * ``report --records FILE --names DIR`` reads the records the rounds step wrote (``<seq> <k>
   <tap_delay> <landed> <second> <cancel_found> <back_via> <back_at_list> <row_found> <row_tapped>
-  <second_class> <second_from> <fresh> <stage> <start> <end> <ok>`` per line (``second_from``: the
+  <second_class> <second_from> <fresh> <row_online_after> <stage> <start> <end> <ok>`` per line (``second_from``: the
   integer epoch second the second open began, never printed), every field matched whole; any
   other line is only counted) and the lists of WebKit Networking crash report names the rounds step
   took before and after each round (``before-<seq>.txt``, ``after-<seq>.txt``; never printed), and
   prints, prefixed ``[rounds] ``:
 
-  - one line per round: its ``tap_delay``, where the first open landed, where the second landed
+  - one line per round: its ``tap_delay``, how many whole seconds the instance row was listed
+    offline before it was first seen online (``row_online_after``: the delay counts from then, so
+    a row offline for longer than the delay is tapped as soon as it is online in every arm), where
+    the first open landed, where the second landed
     (``none`` when there was none) and, only when the first landed on sign-in, each step of the
     second open (``cancel_found``, ``back_via``, ``back_at_list``, ``row_found``, ``row_tapped``,
     ``second_class``), which path the first load took (``path_first_load``) and which mode the App
@@ -43,7 +46,9 @@ by step. This one script is everything that workflow prints about the rounds:
 
 Nothing else is printed: no log text, cookie, URL, host, address, path, token or crash report name
 (only modern-shaped names are even recognised, by ``host_evidence.CRASH_NAME``; other names are
-counted). Every line passes one final filter (``PUBLIC_UNSAFE``, 480 characters). The script never
+counted). Every line passes one final filter (``PUBLIC_UNSAFE``, 520 characters). App log lines are
+read without the shared 20-line bound (every round's line is a bounded summary), so a busy first
+open cannot push its awaiting line out of reach. The script never
 fails its job and never prints an exception text. Nothing is uploaded.
 
 Environment for ``report``: ``SIMULATOR_ID``, ``JOB_START_EPOCH``; ``CRASH_REPORT_DIR`` is for
@@ -63,7 +68,7 @@ import time
 from typing import Callable
 
 PREFIX = "[rounds] "
-# The arms: seconds between the instance row first found and the first open's tap, in plan order.
+# The arms: seconds between the instance row first seen online and the first open's tap, in plan order.
 TAP_DELAYS = ("0", "3", "8")
 # Rounds per arm.
 MAX_ROUNDS = 10
@@ -75,7 +80,7 @@ SECOND = ("workbench", "signin", "other")
 STEPS = ("cancel_found", "back_via", "back_at_list", "row_found", "row_tapped", "second_class")
 # The final filter every printed line passes, after the prefix: letters, digits and `_=;:.()+ -`.
 PUBLIC_UNSAFE = re.compile(r"[^A-Za-z0-9_=;:.()+ -]")
-LINE_LIMIT = 480
+LINE_LIMIT = 520
 KEYWORD = "first bind was confirmed"
 # A crash report written just after a round ended (ReportCrash takes a moment) still belongs to it.
 CRASH_GRACE_SECONDS = 15
@@ -87,7 +92,7 @@ RECORD = re.compile(
     r"(?P<row_found>true|false|none) (?P<row_tapped>true|false|none) "
     r"(?P<second_class>workbench|signin|instance-list|consent|error|unknown|none) "
     r"(?P<second_from>[0-9]{9,11}|none) "
-    r"(?P<fresh>true|false|none) (?P<stage>none|config|sign-in|open-instance|other) "
+    r"(?P<fresh>true|false|none) (?P<row_online_after>[0-9]{1,3}|none) (?P<stage>none|config|sign-in|open-instance|other) "
     r"(?P<start>[0-9]{9,11}) (?P<end>[0-9]{9,11}) (?P<ok>[01])"
 )
 
@@ -111,9 +116,11 @@ def round_order(rounds: int) -> list[tuple[int, str]]:
 
 class Record:
     def __init__(self, seq: int, k: int, tap_delay: str, landed: str, second: str, steps: dict[str, str], fresh: str,
-                 stage: str, start: int, end: int, ok: bool, second_from: int | None = None) -> None:
+                 stage: str, start: int, end: int, ok: bool, second_from: int | None = None,
+                 row_online_after: str = "none") -> None:
         self.seq, self.k, self.tap_delay, self.landed, self.second = seq, k, tap_delay, landed, second
         self.steps, self.fresh, self.stage, self.second_from = steps, fresh, stage, second_from
+        self.row_online_after = row_online_after
         self.start, self.end, self.ok = start, end, ok
 
 
@@ -144,6 +151,8 @@ def parse_records(text: str) -> tuple[list[Record], int]:
             # A second open follows only a first that landed on sign-in.
             or (match["second"] != "none" and match["landed"] != "signin")
             or not _steps_consistent(match["landed"], {name: match[name] for name in STEPS})
+            # The row's offline time is there exactly when the round printed its line.
+            or (match["row_online_after"] == "none") != (match["landed"] == "none")
             # The second open's start is there exactly when there was one, inside the round.
             or (match["second_from"] == "none") != (match["landed"] != "signin")
             or (match["second_from"] != "none"
@@ -156,6 +165,7 @@ def parse_records(text: str) -> tuple[list[Record], int]:
             {name: match[name] for name in STEPS}, match["fresh"], match["stage"],
             int(match["start"]), int(match["end"]), match["ok"] == "1",
             None if match["second_from"] == "none" else int(match["second_from"]),
+            match["row_online_after"],
         ))
     return records[:MAX_RECORDS], min(bad, 999)
 
@@ -187,7 +197,7 @@ def analyze_log(text: str, awaiting_before: int | None = None) -> LogFindings:
     ``awaiting_before`` (epoch seconds, when the second open began), so a line only the second open
     wrote is not taken for the first's; and the keyword and late-template counts."""
     keyword = [line for line in text.splitlines() if KEYWORD in line]
-    templates = host_evidence.template_lines(text)
+    templates = host_evidence.template_lines(text, limit=None)
     late = [line for line in templates if line.startswith("direct late_route")]
     ms = None
     if late:
@@ -204,7 +214,7 @@ def analyze_log(text: str, awaiting_before: int | None = None) -> LogFindings:
         # writes it; the same fixed-width form compares in time order.
         cut = _local(awaiting_before)
         first_open = "\n".join(line for line in text.splitlines() if line[:19] < cut)
-    awaiting = [found.groupdict() for found in map(AWAITING.fullmatch, host_evidence.template_lines(first_open))
+    awaiting = [found.groupdict() for found in map(AWAITING.fullmatch, host_evidence.template_lines(first_open, limit=None))
                 if found]
     return LogFindings(bool(late), ms, min(len(keyword), 999), min(len(late), 999), path, mode,
                        awaiting[0] if awaiting else None)
@@ -335,7 +345,7 @@ def report(records: list[Record], bad: int, simulator: str, crash_dir: Path, nam
         if record.landed == "signin":
             steps = "".join(f"{name}={record.steps[name]} " for name in STEPS)
         out(
-            f"round={record.k} tap_delay={record.tap_delay} landed={record.landed} second={record.second} {steps}"
+            f"round={record.k} tap_delay={record.tap_delay} row_online_after={record.row_online_after} landed={record.landed} second={record.second} {steps}"
             f"path_first_load={path} mode_seen={mode} late_route={_bool(late)} ms={ms} "
             f"{crash_text} fresh={record.fresh} test={'passed' if record.ok else 'failed'} "
             f"stage={record.stage} start={record.start} end={record.end}"

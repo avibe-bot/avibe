@@ -100,9 +100,10 @@ def runtime_version(runtimes_json: str, identifier: str = RUNTIME_IDENTIFIER) ->
     return None
 
 
-def template_lines(log_text: str) -> list[str]:
+def template_lines(log_text: str, limit: int | None = MAX_LOG_LINES) -> list[str]:
     """The allowlisted App log lines as `<template name> [<field>=<n|true|false> ...]`; nothing else is
-    ever returned."""
+    ever returned. At most `limit` lines (`None`: every one, for a caller that only reads and counts
+    them and prints its own bounded summary)."""
     kept: list[str] = []
     for raw in log_text.splitlines():
         match = LINE.match(raw)
@@ -115,7 +116,7 @@ def template_lines(log_text: str) -> list[str]:
                 values = {key: value if value in BOOLEANS else int(value) for key, value in found.groupdict().items()}
                 kept.append(" ".join([name] + [f"{key}={value}" for key, value in values.items()]))
                 break
-        if len(kept) >= MAX_LOG_LINES:
+        if limit is not None and len(kept) >= limit:
             break
     return kept
 

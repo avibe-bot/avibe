@@ -50,7 +50,7 @@ STEPS_TEXT = (
     r"row_tapped=(true|false) second_class=(workbench|signin|instance-list|consent|error|unknown|none) "
 )
 ROUND_LINE = re.compile(
-    r"\[rounds\] round=[0-9]{1,2} tap_delay=(0|3|8) "
+    r"\[rounds\] round=[0-9]{1,2} tap_delay=(0|3|8) row_online_after=([0-9]{1,3}|none) "
     r"(landed=signin second=(workbench|signin|other) " + STEPS_TEXT +
     r"|landed=(workbench|other|none) second=none )"
     r"path_first_load=(direct|webkit|unknown) "
@@ -264,43 +264,51 @@ WINDOW = "1800000000 1800000100"
 
 def test_records_are_matched_whole():
     good = [
-        f"1 1 0 signin workbench true cancel true true true workbench 1800000050 true none {WINDOW} 1",
-        f"2 1 3 workbench none {NO_STEPS} true none {WINDOW} 1",
+        f"1 1 0 signin workbench true cancel true true true workbench 1800000050 true 0 none {WINDOW} 1",
+        f"2 1 3 workbench none {NO_STEPS} true 0 none {WINDOW} 1",
         # No way back: no screen class, and the second is `other`.
-        f"3 1 8 signin other false none false false false none 1800000000 true none {WINDOW} 1",
-        f"4 2 0 none none {NO_STEPS} none sign-in {WINDOW} 0",
+        f"3 1 8 signin other false none false false false none 1800000000 true 0 none {WINDOW} 1",
+        f"4 2 0 none none {NO_STEPS} none none sign-in {WINDOW} 0",
     ]
     hostile = [
-        f"5 1 0 signin workbench {STEPS_OK} true none {WINDOW} 1 owner@example.com",
-        f"5 1 3 https://x.avibe.bot none {NO_STEPS} true none {WINDOW} 1",
-        f"5 11 8 other none {NO_STEPS} true none {WINDOW} 1",
-        f"31 1 0 other none {NO_STEPS} true none {WINDOW} 1",
-        f"5 1 3 other none {NO_STEPS} true none 1800000100 1800000000 1",
-        f"5 1 8 other none {NO_STEPS} true sign-in;rm {WINDOW} 0",
-        f"5 1 0 \uff57orkbench none {NO_STEPS} true none {WINDOW} 1",
+        f"5 1 0 signin workbench {STEPS_OK} true 0 none {WINDOW} 1 owner@example.com",
+        f"5 1 3 https://x.avibe.bot none {NO_STEPS} true 0 none {WINDOW} 1",
+        f"5 11 8 other none {NO_STEPS} true 0 none {WINDOW} 1",
+        f"31 1 0 other none {NO_STEPS} true 0 none {WINDOW} 1",
+        f"5 1 3 other none {NO_STEPS} true 0 none 1800000100 1800000000 1",
+        f"5 1 8 other none {NO_STEPS} true 0 sign-in;rm {WINDOW} 0",
+        f"5 1 0 \uff57orkbench none {NO_STEPS} true 0 none {WINDOW} 1",
         # The retired arms and tap delays outside the closed set.
-        f"5 1 automatic other none {NO_STEPS} true none {WINDOW} 1",
-        f"5 1 webkit other none {NO_STEPS} true none {WINDOW} 1",
-        f"5 1 5 other none {NO_STEPS} true none {WINDOW} 1",
-        f"5 1 03 other none {NO_STEPS} true none {WINDOW} 1",
+        f"5 1 automatic other none {NO_STEPS} true 0 none {WINDOW} 1",
+        f"5 1 webkit other none {NO_STEPS} true 0 none {WINDOW} 1",
+        f"5 1 5 other none {NO_STEPS} true 0 none {WINDOW} 1",
+        f"5 1 03 other none {NO_STEPS} true 0 none {WINDOW} 1",
         # A second open after a first that did not land on sign-in, a bad second.
-        f"5 1 3 workbench signin {NO_STEPS} true none {WINDOW} 1",
-        f"5 1 3 signin https://x {STEPS_OK} true none {WINDOW} 1",
+        f"5 1 3 workbench signin {NO_STEPS} true 0 none {WINDOW} 1",
+        f"5 1 3 signin https://x {STEPS_OK} true 0 none {WINDOW} 1",
         # The v2 record shape (no steps).
-        f"5 1 0 signin workbench true none {WINDOW} 1",
+        f"5 1 0 signin workbench true 0 none {WINDOW} 1",
         # Steps without a sign-in landing, a sign-in landing without steps, half-filled steps, a
         # screen class with no way back and a way back with no screen class.
-        f"5 1 0 workbench none {STEPS_OK} true none {WINDOW} 1",
-        f"5 1 0 signin other {NO_STEPS} true none {WINDOW} 1",
-        f"5 1 0 signin other false menu none true true signin 1800000050 true none {WINDOW} 1",
-        f"5 1 0 signin other false none false false false unknown 1800000050 true none {WINDOW} 1",
-        f"5 1 0 signin other true cancel true true true none 1800000050 true none {WINDOW} 1",
+        f"5 1 0 workbench none {STEPS_OK} true 0 none {WINDOW} 1",
+        f"5 1 0 signin other {NO_STEPS} true 0 none {WINDOW} 1",
+        f"5 1 0 signin other false menu none true true signin 1800000050 true 0 none {WINDOW} 1",
+        f"5 1 0 signin other false none false false false unknown 1800000050 true 0 none {WINDOW} 1",
+        f"5 1 0 signin other true cancel true true true none 1800000050 true 0 none {WINDOW} 1",
         # The second open's start: missing after a sign-in landing, present without one, outside
         # the round's window.
-        f"5 1 0 signin other false menu true true true signin none true none {WINDOW} 1",
-        f"5 1 0 workbench none none none none none none none 1800000050 true none {WINDOW} 1",
-        f"5 1 0 signin other false menu true true true signin 1799999999 true none {WINDOW} 1",
-        f"5 1 0 signin other false menu true true true signin 1800000101 true none {WINDOW} 1",
+        f"5 1 0 signin other false menu true true true signin none true 0 none {WINDOW} 1",
+        f"5 1 0 workbench none none none none none none none 1800000050 true 0 none {WINDOW} 1",
+        f"5 1 0 signin other false menu true true true signin 1799999999 true 0 none {WINDOW} 1",
+        f"5 1 0 signin other false menu true true true signin 1800000101 true 0 none {WINDOW} 1",
+        # The row's offline time: missing on a measured round, present on one with no line, outside
+        # its closed form.
+        f"5 1 3 workbench none {NO_STEPS} true none none {WINDOW} 1",
+        f"5 1 3 none none {NO_STEPS} none 4 sign-in {WINDOW} 0",
+        f"5 1 3 workbench none {NO_STEPS} true 1000 none {WINDOW} 1",
+        f"5 1 3 workbench none {NO_STEPS} true -1 none {WINDOW} 1",
+        f"5 1 3 workbench none {NO_STEPS} true \uff14 none {WINDOW} 1",
+        f"5 1 3 workbench none {NO_STEPS} true 4s none {WINDOW} 1",
         "avibe_session=abc",
     ]
     # Each step's position, poisoned: a value outside its closed set is not a record.
@@ -311,7 +319,7 @@ def test_records_are_matched_whole():
         for value in poison:
             bad_steps = [*steps]
             bad_steps[index] = value
-            hostile.append(f"5 1 0 signin other {' '.join(bad_steps)} true none {WINDOW} 1")
+            hostile.append(f"5 1 0 signin other {' '.join(bad_steps)} true 0 none {WINDOW} 1")
     records, bad = rounds.parse_records("\n".join([*good, *hostile, ""]))
     six = tuple(NO_STEPS.split()[:6])
     assert [(r.seq, r.k, r.tap_delay, r.landed, r.second, tuple(r.steps.values()), r.second_from, r.ok)
@@ -331,6 +339,14 @@ def test_the_awaiting_line_comes_only_from_the_apps_own_line():
                                           AWAIT.format(s=50, session="false")]))
     assert found.awaiting == {"store_current": "true", "b_has_avibe_session": "true", "b_has_sb_auth": "true",
                               "route_writes": "1", "late_route": "false"}
+
+
+def test_a_busy_first_open_keeps_its_awaiting_line():
+    # More allowlisted lines before it than the shared 20-line bound of the gate's evidence.
+    busy = [OPEN.format(s=n % 60, routed=1, webkit=0) for n in range(rounds.host_evidence.MAX_LOG_LINES + 5)]
+    found = rounds.analyze_log("\n".join([*busy, AWAIT.format(s=59, session="false")]))
+    assert found.awaiting is not None and found.awaiting["b_has_avibe_session"] == "false"
+    assert len(rounds.host_evidence.template_lines("\n".join(busy))) == rounds.host_evidence.MAX_LOG_LINES
 
 
 def test_the_awaiting_line_is_the_first_opens_only():
@@ -385,9 +401,9 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path, int]:
     (names_dir / "after-2.txt").write_text((names_dir / "after-1.txt").read_text(encoding="utf-8"), encoding="utf-8")
     (names_dir / "records.txt").write_text(
         "\n".join([
-            f"1 1 0 signin workbench true cancel true true true workbench {start + 30} true none {start} {start + 150} 1",
-            f"2 1 3 workbench none {NO_STEPS} true none {start + 160} {start + 300} 1",
-            f"3 1 8 none none {NO_STEPS} none sign-in {start + 310} {start + 400} 0",
+            f"1 1 0 signin workbench true cancel true true true workbench {start + 30} true 0 none {start} {start + 150} 1",
+            f"2 1 3 workbench none {NO_STEPS} true 12 none {start + 160} {start + 300} 1",
+            f"3 1 8 none none {NO_STEPS} none none sign-in {start + 310} {start + 400} 0",
             "4 2 0 https://leak owner@example.com",
         ]) + "\n",
         encoding="utf-8",
@@ -437,7 +453,7 @@ def test_the_report_prints_closed_lines_only(tmp_path, capsys):
             assert token not in public, (token, line)
         assert "Networking" not in line and ".ips" not in line and ".crash" not in line
     assert lines[0] == (
-        f"[rounds] round=1 tap_delay=0 landed=signin second=workbench cancel_found=true back_via=cancel "
+        f"[rounds] round=1 tap_delay=0 row_online_after=0 landed=signin second=workbench cancel_found=true back_via=cancel "
         f"back_at_list=true row_found=true row_tapped=true second_class=workbench "
         f"path_first_load=direct mode_seen=automatic "
         f"late_route=true ms=3512 networking_crash_new=1 legacy_new=1 "
@@ -451,11 +467,11 @@ def test_the_report_prints_closed_lines_only(tmp_path, capsys):
     assert ("[rounds] awaiting round=1 tap_delay=8 awaiting_line=unknown store_current=none "
             "b_has_avibe_session=none b_has_sb_auth=none route_writes=none late_route=none") in lines
     # The steps are printed only after a first open that landed on sign-in.
-    assert lines[3].startswith("[rounds] round=1 tap_delay=3 landed=workbench second=none path_first_load=webkit "
+    assert lines[3].startswith("[rounds] round=1 tap_delay=3 row_online_after=12 landed=workbench second=none path_first_load=webkit "
                                "mode_seen=webkit late_route=false ms=none "
                                "networking_crash_new=0 legacy_new=0 crash_offsets=none")
     assert "[rounds] shape round=1 tap_delay=8 unified log unavailable" in lines
-    assert any(line.startswith("[rounds] round=1 tap_delay=8 landed=none second=none path_first_load=unknown "
+    assert any(line.startswith("[rounds] round=1 tap_delay=8 row_online_after=none landed=none second=none path_first_load=unknown "
                                "mode_seen=unknown late_route=unknown ms=none networking_crash_new=unknown")
                and "test=failed stage=sign-in" in line for line in lines)
     assert sum("cancel_found=" in line for line in lines) == 1
@@ -547,12 +563,12 @@ def test_the_rounds_step_records_what_the_report_reads(tmp_path):
 cat > /dev/null
 echo "Type 'owner@example.com' into TextField"
 case "$TEST_RUNNER_ROUND_INDEX $TEST_RUNNER_ROUND_TAP_DELAY" in
-  "1 0") echo "2026-12-05 08:00:00.000 [rounds] round=1 tap_delay=0 first=signin second=workbench fresh=true cancel_found=true back_via=cancel back_at_list=true row_found=true row_tapped=true second_class=workbench second_from=$(date +%s)";;
-  "1 3") echo "[rounds] round=1 tap_delay=3 first=signin second=other fresh=true cancel_found=false back_via=menu back_at_list=true row_found=true row_tapped=false second_class=owner@example.com second_from=$(date +%s)";;
-  "1 8") echo "[rounds] round=1 tap_delay=8 first=signin second=other fresh=true cancel_found=false back_via=none back_at_list=false row_found=false row_tapped=false second_class=none second_from=$(date +%s)";;
-  "2 0") echo "[rounds] round=9 tap_delay=0 first=workbench second=none fresh=true";;
+  "1 0") echo "2026-12-05 08:00:00.000 [rounds] round=1 tap_delay=0 first=signin second=workbench fresh=true row_online_after=0 cancel_found=true back_via=cancel back_at_list=true row_found=true row_tapped=true second_class=workbench second_from=$(date +%s)";;
+  "1 3") echo "[rounds] round=1 tap_delay=3 first=signin second=other fresh=true row_online_after=2 cancel_found=false back_via=menu back_at_list=true row_found=true row_tapped=false second_class=owner@example.com second_from=$(date +%s)";;
+  "1 8") echo "[rounds] round=1 tap_delay=8 first=signin second=other fresh=true row_online_after=11 cancel_found=false back_via=none back_at_list=false row_found=false row_tapped=false second_class=none second_from=$(date +%s)";;
+  "2 0") echo "[rounds] round=9 tap_delay=0 first=workbench second=none fresh=true row_online_after=0";;
   "2 3") echo "error: -[AvibeRealGateUITests.FirstOpenRoundUITests testOneRound] : failed - Stage 2 (sign-in): password sign-in rejected by avibe.bot (rate_limited)"; exit 65;;
-  *) echo "[rounds] round=2 tap_delay=8 first=workbench second=none fresh=true";;
+  *) echo "[rounds] round=2 tap_delay=8 first=workbench second=none fresh=true row_online_after=0";;
 esac
 ''')
     run = _step("Run the rounds")["run"].replace("/usr/bin/xcodebuild", "xcodebuild").replace("sleep 5", ":")
@@ -573,6 +589,7 @@ esac
     records, bad = rounds.parse_records(text)
     assert bad == 0
     assert [r.second_from is None for r in records] == [False, True, False, True, True]
+    assert [r.row_online_after for r in records] == ["0", "none", "11", "none", "none"]
     assert [(r.seq, r.k, r.tap_delay, r.landed, r.second, " ".join(r.steps.values()), r.fresh, r.stage, r.ok)
             for r in records] == [
         (1, 1, "0", "signin", "workbench", "true cancel true true true workbench", "true", "none", True),
@@ -593,7 +610,7 @@ def test_the_round_test_prints_the_line_the_step_reads():
     test = ROUND_TEST.read_text(encoding="utf-8")
     # The printed bytes, whatever the interpolated names.
     hole = r"\\\([^\n]*?\)"
-    assert len(re.findall(rf'"\[rounds\] round={hole} tap_delay={hole} first={hole} second={hole} fresh={hole}"',
+    assert len(re.findall(rf'"\[rounds\] round={hole} tap_delay={hole} first={hole} second={hole} fresh={hole} row_online_after={hole}"',
                           test)) == 1
     assert len(re.findall(rf'" cancel_found={hole} back_via={hole} back_at_list={hole} row_found={hole} '
                           rf'row_tapped={hole} second_class={hole} second_from={hole}"', test)) == 1
@@ -609,7 +626,8 @@ def test_the_round_test_prints_the_line_the_step_reads():
     assert re.search(r'\["runtime-open-awaiting-user"\]\.firstMatch\n\s+let \w+ = \w+\.buttons\["Cancel"\]', test)
     run = _step("Run the rounds")["run"]
     assert '"\\[rounds\\] round=$k tap_delay=$delay $fields"' in run
-    assert ("fields='first=(workbench|signin|other) second=(workbench|signin|other|none) fresh=(true|false)"
+    assert ("fields='first=(workbench|signin|other) second=(workbench|signin|other|none) fresh=(true|false) "
+            "row_online_after=([0-9]{1,3})"
             "( cancel_found=(true|false) back_via=(cancel|menu|none) back_at_list=(true|false) row_found=(true|false) "
             "row_tapped=(true|false) second_class=(workbench|signin|instance-list|consent|error|unknown|none) "
             "second_from=([0-9]{9,11}))?$'") in run

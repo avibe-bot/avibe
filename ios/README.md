@@ -1719,8 +1719,9 @@ sign-in, and where a second open lands after it. Each round reinstalls the Debug
 App, resets the simulator keychain, signs in and opens the instance
 (`FirstOpenRoundUITests`); the App launches with no DEBUG argument. The arm is
 `tap_delay`: the first open's row is tapped 0, 3 or 8 seconds after the row was
-first found in the list (the arms rotate 0, 3, 8, 0, 3, 8, …); nothing else
-differs. When that open lands on avibe.bot's sign-in, the round does what a
+first seen online in the list (the arms rotate 0, 3, 8, 0, 3, 8, …; each
+round prints `row_online_after`, how long the row was listed offline first);
+nothing else differs. When that open lands on avibe.bot's sign-in, the round does what a
 person does, once: Cancel on the banner (or Switch Instance), then the same row
 again, and records each step (`cancel_found`, `back_via`, `back_at_list`,
 `row_found`, `row_tapped`, and the screen class at the end, `second_class`).
