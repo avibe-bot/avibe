@@ -1,6 +1,8 @@
 """Signed update publication fails closed independently from manual installers."""
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,11 +11,81 @@ import subprocess
 import sys
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 import yaml
 
 from scripts import desktop_release, desktop_updater
+from scripts.desktop_sums_verify import verify_minisign
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def b64(data):
+    return base64.b64encode(data).decode('ascii')
+
+
+@pytest.fixture
+def signer(tmp_path, monkeypatch):
+    # Test-only key, independent implementation of both Ed25519 signatures.
+    key = Ed25519PrivateKey.generate()
+    kid = os.urandom(8)
+    pub = b64(f'untrusted comment: test key\n{b64(b"Ed" + kid + key.public_key().public_bytes_raw())}\n'.encode())
+    pin = tmp_path / 'public-key.txt'
+    pin.write_text(pub + '\n')
+    monkeypatch.setattr(desktop_release, 'PINNED_KEY', pin)
+    monkeypatch.setitem(desktop_updater.release, 'PINNED_KEY', pin)
+    monkeypatch.setenv('AVIBE_DESKTOP_UPDATER_PUBLIC_KEY', pub)
+    monkeypatch.setenv('TAURI_SIGNING_PRIVATE_KEY', 'test-sign-command-only')
+
+    def sign(data, name, alg=b'ED'):
+        sig = key.sign(hashlib.blake2b(data).digest() if alg == b'ED' else data)
+        comment = 'timestamp:123\tfile:' + name
+        packet = b64(alg + kid + sig)
+        auth = b64(key.sign(sig + comment.encode()))
+        return b64(f'untrusted comment: test\n{packet}\ntrusted comment: {comment}\n{auth}\n'.encode())
+
+    return pub, sign
+
+
+@pytest.mark.parametrize('fault', ['none', 'bytes', 'trusted-comment', 'key-id', 'other-key-same-id',
+                                   'truncated', 'legacy', 'global', 'noncanonical-S', 'weak-key'])
+def test_verify_minisign(signer, fault):
+    pub, sign = signer
+    data = b'checksum bytes\r\n'
+    signature = sign(data, 'Avibe_1.2.3_target.SHA256SUMS', b'Ed' if fault == 'legacy' else b'ED')
+    fields = base64.b64decode(signature).splitlines()
+    keyfields = base64.b64decode(pub).splitlines()
+    if fault == 'none':
+        assert verify_minisign(data, signature, pub) == 'timestamp:123\tfile:Avibe_1.2.3_target.SHA256SUMS'
+        return
+    if fault == 'bytes':
+        data = data.replace(b'\r', b'')
+    elif fault == 'trusted-comment':
+        fields[2] += b'.other'
+    elif fault == 'truncated':
+        fields[1] = b64(base64.b64decode(fields[1])[:-1]).encode()
+    elif fault == 'global':
+        fields[3] = b64(bytes(64)).encode()
+    elif fault == 'noncanonical-S':
+        fields[3] = b64(base64.b64decode(fields[3])[:32] + bytes([255])*32).encode()
+    elif fault in {'key-id', 'other-key-same-id', 'weak-key'}:
+        packet = base64.b64decode(keyfields[1])
+        if fault == 'key-id':
+            packet = packet[:2] + bytes([packet[2] ^ 1]) + packet[3:]
+        else:
+            point = Ed25519PrivateKey.generate().public_key().public_bytes_raw() if fault == 'other-key-same-id' else b'\x01' + bytes(31)
+            packet = packet[:10] + point
+        keyfields[1] = b64(packet).encode()
+        pub = b64(b'\n'.join(keyfields))
+    with pytest.raises(ValueError):
+        verify_minisign(data, b64(b'\n'.join(fields)), pub)
+
+
+def test_verify_minisign_with_checked_in_tauri_signature():
+    root = ROOT / 'desktop/runtime-host/tests/fixtures/updater'
+    name = 'test-aarch64-apple-darwin.json'
+    assert verify_minisign((root / name).read_bytes(), (root / (name + '.sig')).read_text(),
+                           (root / 'public-key.txt').read_text()) == f'timestamp:1790298339\tfile:{name}'
 
 
 def workflow(name):
@@ -22,14 +94,33 @@ def workflow(name):
 
 @pytest.mark.parametrize('enabled,public,private,accepted', [
     (False, '', '', True), (True, '', '', False), (True, 'public', '', False),
-    (True, '', 'private', False), (True, 'public', 'private', True),
+    (True, '', 'private', False), (True, 'public', 'private', True), (True, 'other', 'private', False),
 ])
-def test_enabled_channel_requires_both_signing_key_and_pinned_public_key(enabled, public, private, accepted):
+def test_enabled_channel_requires_both_signing_key_and_pinned_public_key(enabled, public, private, accepted, tmp_path, monkeypatch):
+    pin = tmp_path / 'public-key.txt'
+    pin.write_text('public\n')
+    monkeypatch.setitem(desktop_updater.release, 'PINNED_KEY', pin)
     if accepted:
         desktop_updater.configuration(enabled, public, private)
     else:
         with pytest.raises(ValueError):
             desktop_updater.configuration(enabled, public, private)
+
+
+@pytest.mark.parametrize('event', ['pull_request', 'push', 'merge_group', 'workflow_dispatch'])
+@pytest.mark.parametrize('public', ['', 'different-test-public-key'])
+def test_ci_public_key_guard_skips_only_prs_without_a_variable(event, public):
+    steps = workflow('lint.yml')['manifest-consistency']['steps']
+    step = next(s for s in steps if 'check-key' in s.get('run', ''))
+    assert step['env']['AVIBE_DESKTOP_UPDATER_PUBLIC_KEY'] == '${{ vars.DESKTOP_UPDATER_PUBLIC_KEY }}'
+    result = subprocess.run(['bash', '-ec', step['run']], cwd=ROOT, capture_output=True, text=True,
+                            env={'PATH': str(Path(sys.executable).parent) + os.pathsep + os.environ['PATH'],
+                                 'GITHUB_EVENT_NAME': event, 'AVIBE_DESKTOP_UPDATER_PUBLIC_KEY': public})
+    skipped = event == 'pull_request' and not public
+    assert (result.returncode == 0) == skipped
+    assert ('::notice::' in result.stdout) == skipped
+    if not skipped:
+        assert 'does not match desktop/updater/public-key.txt' in result.stderr
 
 
 def test_disabled_build_explicitly_erases_the_embedded_public_key(tmp_path, monkeypatch):
@@ -341,7 +432,7 @@ def test_default_signed_verifier_checks_each_required_channel_target(tmp_path, m
 @pytest.mark.parametrize('channel,tag,version', [
     ('test', 'gh-v3.1.2rc15', '3.1.2-rc.15'), ('stable', 'v3.1.2', '3.1.2'),
 ])
-def test_real_release_verifier_checks_complete_channel_set(tmp_path, monkeypatch, rust_verifier, channel, tag, version):
+def test_real_release_verifier_checks_complete_channel_set(tmp_path, rust_verifier, channel, tag, version, signer):
     from tests.test_desktop_release import assemble_assets
 
     directory = assemble_assets(tmp_path, tag=tag)
@@ -357,7 +448,16 @@ def test_real_release_verifier_checks_complete_channel_set(tmp_path, monkeypatch
         (directory / names[4]).write_text(''.join(
             f'{desktop_release.digest(directory / name)}  {name}\n' for name in sorted(names[:4])
         ))
-    monkeypatch.setenv('AVIBE_DESKTOP_UPDATER_PUBLIC_KEY', (fixtures / 'public-key.txt').read_text().strip())
+        # Re-sign the synthetic release under a fresh test key; the original
+        # fixture signer is unavailable, and sums bind the generated provenance.
+        _, sign = signer
+        artifact = directory / f'Avibe_{version}_{target}{extension}'
+        manifest = directory / f'desktop-update-{target}.json'
+        parsed = json.loads(manifest.read_bytes())
+        parsed['platforms'][desktop_updater.TARGETS[target][0]]['signature'] = sign(artifact.read_bytes(), artifact.name)
+        manifest.write_text(json.dumps(parsed))
+        for path in (manifest, directory / names[4]):
+            Path(str(path) + '.sig').write_text(sign(path.read_bytes(), path.name))
     desktop_release.verify(directory, tag, 'a' * 40, updater_enabled=True)
     for target in targets:
         for name in desktop_updater.names(version, target):
@@ -368,7 +468,7 @@ def test_real_release_verifier_checks_complete_channel_set(tmp_path, monkeypatch
                     path.unlink()
                 else:
                     path.write_bytes(replacement)
-                with pytest.raises(subprocess.CalledProcessError):
+                with pytest.raises((ValueError, subprocess.CalledProcessError)):
                     desktop_release.verify(directory, tag, 'a' * 40, updater_enabled=True)
                 path.write_bytes(original)
 
@@ -423,6 +523,68 @@ def test_public_windows_updater_bytes(tmp_path, rust_verifier, capfd):
     with pytest.raises(subprocess.CalledProcessError):
         desktop_updater.verify(tmp_path, rc, source, key, [target])
     assert 'update artifact integrity mismatch' in capfd.readouterr().err
+
+
+def test_produced_checksum_signatures_are_required_in_stage_upload_and_readback(tmp_path, signer, monkeypatch):
+    from types import SimpleNamespace
+    from tests.test_desktop_release import assemble_assets
+
+    tag, version, source = 'v3.1.2', '3.1.2', 'a' * 40
+    repo = desktop_updater.REPOSITORY
+    directory = assemble_assets(tmp_path, tag=tag)
+    targets = desktop_release.release_targets(tag)
+    # No signing secret/service: only the Tauri CLI and Rust subprocesses are
+    # substituted. Record, produce, signature check, staging and readback run.
+    monkeypatch.setitem(desktop_updater.release, 'resolve', lambda *_: {'version': version})
+    monkeypatch.setitem(desktop_updater.release, 'git_output', lambda *_: source)
+    remote, uploads = {}, []
+    monkeypatch.setitem(desktop_release._github, 'get_release', lambda *_: SimpleNamespace(draft=False))
+
+    def run(command, **kwargs):
+        if command[1:3] == ['signer', 'sign']:
+            path = Path(command[3])
+            Path(str(path) + '.sig').write_text(signer[1](path.read_bytes(), path.name))
+        elif command[:3] == ['gh', 'release', 'upload']:
+            files = [Path(p) for p in command[6:]]
+            uploads.append([p.name for p in files])
+            remote.update((p.name, p.read_bytes()) for p in files)
+        elif command[:3] == ['gh', 'release', 'download']:
+            name = command[command.index('--pattern') + 1]
+            (Path(command[-1]) / name).write_bytes(remote[name])
+        else:
+            assert command[:3] == ['cargo', 'run', '--locked']
+
+    def read(command, **kwargs):
+        if command[:2] == ['gh', 'api']:
+            return source
+        assert command[:3] == ['gh', 'release', 'view']
+        return json.dumps({'assets': [{'name': name} for name in remote]})
+
+    monkeypatch.setattr(subprocess, 'run', run)
+    monkeypatch.setattr(subprocess, 'check_output', read)
+    app = tmp_path / 'Avibe.app'
+    app.mkdir()
+    for target in targets:
+        desktop_updater.produce(directory, tag, source, target, app)
+    desktop_release.stage(directory, tag, source, repo, updater_enabled=True)
+    desktop_release.stage(directory, tag, source, repo, updater_enabled=True)
+    sigs = {f'Avibe_{version}_{target}.SHA256SUMS.sig' for target in targets}
+    assert len(uploads) == 1 and sigs <= set(uploads[0])
+    name = sorted(sigs)[0]
+    with pytest.raises(ValueError, match='Immutable desktop release asset differs'):
+        remote[name] = b'changed'
+        desktop_release.stage(directory, tag, source, repo, updater_enabled=True)
+    del remote[name]
+    with pytest.raises(ValueError, match='Missing desktop assets'):
+        desktop_release.check_remote(directory, tag, source, repo, complete=True, updater_enabled=True)
+    sig = directory / name
+    sums = sig.with_suffix('')
+    sig.write_text(signer[1](sums.read_bytes(), 'other.SHA256SUMS'))
+    with pytest.raises(ValueError, match='trusted filename'):
+        desktop_release.verify(directory, tag, source, updater_enabled=True)
+    sig.unlink()
+    with pytest.raises(ValueError, match='asset set'):
+        desktop_release.stage(directory, tag, source, repo, updater_enabled=True)
 
 
 def test_remote_tag_rebinding_prevents_signed_publication(tmp_path, monkeypatch):

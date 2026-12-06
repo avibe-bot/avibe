@@ -34,6 +34,7 @@ PATCHED_DRIVER_FIELDS = (
     "version", "tag", "source_commit", "source_archive", "source_archive_sha256",
     "patch_variant", "patch_file", "patch_sha256", "patch_contract", "tool_snapshot_sha256",
 )
+PINNED_KEY = Path(__file__).resolve().parents[1] / 'desktop/updater/public-key.txt'
 CUA_DRIVER_SOURCES = Path(__file__).resolve().parents[1] / "desktop" / "cua-driver" / "sources.json"
 TARGETS = {
     "aarch64-apple-darwin": ("macos", "aarch64", ".dmg"),
@@ -683,6 +684,19 @@ def record(*, version: str, target: str, tag: str, source_sha: str,
     )
 
 
+def require_pinned_key(public: str, key_file: Path) -> None:
+    if not public or public != key_file.read_text(encoding='ascii').removesuffix('\n'):
+        raise ValueError('Updater public key does not match desktop/updater/public-key.txt')
+
+
+def verify_checksums(directory: Path, names: list[str]) -> Path:
+    sums = directory / names[4]
+    checksums = ''.join(f'{digest(directory / name)}  {name}\n' for name in sorted(names[:4]))
+    if sums.read_text(encoding='utf-8') != checksums:
+        raise ValueError('Desktop asset hash mismatch')
+    return sums
+
+
 def expected_asset_names(tag: str, *, updater_enabled: bool) -> set[str]:
     version = desktop_version_from_tag(tag)
     targets = release_targets(tag)
@@ -691,6 +705,8 @@ def expected_asset_names(tag: str, *, updater_enabled: bool) -> set[str]:
         updater = run_path(str(Path(__file__).with_name("desktop_updater.py")))
         for target in targets:
             expected.update(updater["names"](version, target))
+            # Release evidence for the manual installer, not an updater client input.
+            expected.add(f"Avibe_{version}_{target}.SHA256SUMS.sig")
     return expected
 
 
@@ -703,23 +719,20 @@ def verify(directory: Path, tag: str, source_sha: str, *, updater_enabled: bool 
     if updater_enabled:
         updater = run_path(str(Path(__file__).with_name("desktop_updater.py")))
         public = os.environ.get("AVIBE_DESKTOP_UPDATER_PUBLIC_KEY", "")
-        if not public.strip():
-            raise ValueError("Missing updater verification public key")
-        with tempfile.TemporaryDirectory() as temporary:
-            key = Path(temporary) / "public-key.txt"
-            key.write_text(public, encoding="utf-8")
-            updater["verify"](directory, tag, source_sha, key)
+        require_pinned_key(public, PINNED_KEY)
     if {path.name for path in directory.iterdir()} != expected:
         raise ValueError("Desktop asset set must contain exactly the release channel's targets and their metadata")
+    if updater_enabled:
+        updater['verify'](directory, tag, source_sha, PINNED_KEY)
     for target in targets:
         names = asset_names(version, target)
         for name in names:
             path = directory / name
             if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
                 raise ValueError(f"Missing/empty/non-regular desktop asset: {name}")
-        checksums = "".join(f"{digest(directory / name)}  {name}\n" for name in sorted(names[:4]))
-        if (directory / names[4]).read_text(encoding="utf-8") != checksums:
-            raise ValueError("Desktop asset hash mismatch")
+        sums = verify_checksums(directory, names)
+        if updater_enabled:
+            updater['verify_sums'](sums, public)
         # Select the parser from the admitted tag and target, never a field in
         # the evidence. Other records keep the original UTF-8 JSON decoder
         # (no BOM, last duplicate wins) and numeric schema comparisons.
