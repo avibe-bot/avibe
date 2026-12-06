@@ -6035,6 +6035,36 @@ def test_forced_refresh_tells_a_restored_conversation_turn_why_it_stopped(manage
     assert stamped == [("m-origin", INTERRUPTED_REACTION_EMOJI)]
 
 
+@pytest.mark.parametrize(('removed', 'language', 'expected'), [
+    (False, 'en', '⏹ This turn was stopped because Walk Qwen was turned off. Turn it on again in Settings, then send the request again if the work still needs doing.'),
+    (False, 'zh', '⏹ 本轮执行已停止，因为 Walk Qwen 已被关闭。请在设置中重新开启它；如果这项工作仍需完成，再重新发送请求。'),
+    (True, 'en', '⏹ This turn was stopped because Walk Qwen was removed. Start a new session with another assistant, then send the request again if the work still needs doing.'),
+    (True, 'zh', '⏹ 本轮执行已停止，因为 Walk Qwen 已被移除。可以新开一个会话，换一个助手；如果这项工作仍需完成，再重新发送请求。'),
+])
+def test_configured_turn_stop_notice(managers, removed, language, expected):
+    from storage import configured_assistants as registry
+
+    manager, _, engine, _, _ = managers
+    with engine.begin() as conn:
+        backend = registry.create(conn, name='First name', verified=registry.CheckedCommand('private-peer', False, []))
+        registry.change(conn, backend, name='Walk Qwen', enabled=not removed)
+        if removed:
+            registry.remove(conn, backend)
+        else:
+            registry.change(conn, backend, enabled=False)
+    manager.controller._get_lang = lambda: language
+    emitted, _ = _capture_lost_turn_report(manager)
+
+    async def deliver():
+        manager._notify_backend_refresh('ses_fsm', '', '', backend, context=_context(), settled_by='backend_disabled')
+        pending = [task for task in asyncio.all_tasks() if task.get_name() == 'backend-refresh-notice:ses_fsm']
+        assert len(pending) == 1
+        await pending[0]
+
+    asyncio.run(deliver())
+    assert emitted == [('notify', expected)]
+
+
 @pytest.mark.parametrize(
     ("settled_by", "outcome", "session_status", "notice"),
     [
