@@ -45,6 +45,8 @@ from typing import Any, Iterable, Mapping, Optional, Sequence
 from sqlalchemy import and_, bindparam, func, literal_column, or_, select, text
 from sqlalchemy.engine import Engine
 
+from storage import assistant_history
+from storage.configured_assistants import configured_id
 from storage.agent_session_rows import session_openable_in_chat
 from storage.background import _status_query_values, normalize_run_status
 from storage.db import create_sqlite_engine
@@ -439,6 +441,7 @@ def build_graph(
             nodes = _filter_nodes(nodes, project=project, include_ended=include_ended,
                                   include_background=include_background)
             nodes, cap_truncated = _cap_nodes(nodes, node_cap)
+            _project_assistant_labels(conn, nodes, session_by_id)
             node_ids = {n["session_id"] for n in nodes}
             timings["lineage"] = perf_counter() - stage
             stage = perf_counter()
@@ -562,6 +565,7 @@ def _load_sessions(conn, candidate_ids: set[str]) -> list[dict[str, Any]]:
     cols = [
         agent_sessions.c.id,
         agent_sessions.c.scope_id,
+        agent_sessions.c.agent_id,
         agent_sessions.c.agent_name,
         agent_sessions.c.agent_backend,
         agent_sessions.c.model,
@@ -603,6 +607,34 @@ def _load_sessions(conn, candidate_ids: set[str]) -> list[dict[str, Any]]:
     )
     return [row for batch in conn.batches(candidate_ids)
             for row in conn.rows(stmt.where(agent_sessions.c.id.in_(batch)), mappings=True)]
+
+
+def _project_assistant_labels(conn, nodes, session_by_id):
+    """Read binding snapshots only for visible sessions whose definition is gone."""
+    selected = {}
+    for node in nodes:
+        row = session_by_id[node["session_id"]]
+        route = assistant_history.assistant_route(row) or row.get("agent_backend")
+        if configured_id(route):
+            selected[row["id"]] = (row, node, route)
+    if not selected:
+        return
+    names = assistant_history.binding_names(conn.conn, [row for row, _, _ in selected.values()])
+    missing = [sid for sid, (_, _, route) in selected.items() if route not in names]
+    metadata = {}
+    for batch in conn.batches(missing):
+        cols = agent_sessions.c
+        for sid, raw in conn.rows(select(cols.id, cols.metadata_json).where(cols.id.in_(batch))):
+            try:
+                metadata[sid] = json.loads(raw or "{}")
+            except (ValueError, TypeError):
+                pass
+    for sid, (row, node, _) in selected.items():
+        fields = assistant_history.session_label(row, metadata.get(sid), names)
+        if not assistant_history.assistant_route(row):
+            # The catalog still owns the name of an ordinary (possibly archived) Agent.
+            fields.pop("agent_display_name", None)
+        node.update(fields)
 
 
 def _session_agent_display_name(row: Mapping[str, Any]) -> Optional[str]:
