@@ -3043,12 +3043,17 @@ final class AppModel: ObservableObject {
                 attemptID: attemptID
             )
         case .finished:
-            guard attempt.phase != .documentLoaded,
-                  attempt.phase != .failed
-            else {
+            guard attempt.phase != .failed else {
                 return
             }
-            if event.fromCache, !isAuthenticationDestination(event.destination) {
+            if leavesSignInInFront(event.destination, phase: attempt.phase) {
+                enterAwaitingUser(attempt)
+                return
+            }
+            guard attempt.phase != .documentLoaded else {
+                return
+            }
+            if event.fromCache {
                 // Loaded but covered until the instance answers for this
                 // session (`runtimeCachedPageConnected`): the Web UI cannot
                 // yet show content without its instance (it would fall back
@@ -3057,23 +3062,11 @@ final class AppModel: ObservableObject {
                 setRuntimeOpenPhase(.showingCached, attemptID: attemptID)
                 return
             }
-            if isAuthenticationDestination(event.destination) {
-                let entersAwaitingUser = attempt.phase != .awaitingUser
-                pauseRuntimeOpenBudget(
-                    phase: .awaitingUser,
-                    canResume: attempt.canResumeAutomaticBudget,
-                    attemptID: attemptID
-                )
-                if entersAwaitingUser {
-                    reportAwaitingUser(attemptID: attemptID, runtime: attempt.runtime)
-                }
-            } else {
-                finishRuntimeOpenAutomaticBudget(
-                    phase: .documentLoaded,
-                    attemptID: attemptID
-                )
-                didFinishRuntimeLoading()
-            }
+            finishRuntimeOpenAutomaticBudget(
+                phase: .documentLoaded,
+                attemptID: attemptID
+            )
+            didFinishRuntimeLoading()
         case .handedOff:
             guard attempt.phase != .documentLoaded,
                   attempt.phase != .failed,
@@ -3683,6 +3676,51 @@ final class AppModel: ObservableObject {
             return
         }
         reopenRuntime(runtime, at: runtimeController?.instancePageURL)
+    }
+
+    /// Whether a finished navigation leaves avibe.bot's sign-in in front of
+    /// the person, the one place the open decides it. A sign-in document
+    /// that finished does, whatever the open had reached: the instance's
+    /// page can load first (its shell is served without a session) and send
+    /// the view there from its script, after the open has settled. A
+    /// third-party sign-in the App declined leaves the view where it was:
+    /// the sign-in page during the open, the instance's page once loaded.
+    private func leavesSignInInFront(
+        _ destination: NavigationDestination?,
+        phase: RuntimeOpenPhase
+    ) -> Bool {
+        switch destination {
+        case .authentication:
+            return true
+        case .thirdPartySignIn:
+            return phase != .documentLoaded
+        case .instance, .external, .browserInternal, nil:
+            return false
+        }
+    }
+
+    /// The open waits for the person at avibe.bot's sign-in: the banner
+    /// with Cancel, the budget paused, one line, once per landing (a later
+    /// navigation leaves it). From a page that had loaded, the way back to
+    /// the instance is timed as a new open's: its budget starts whole when
+    /// the sign-in returns.
+    private func enterAwaitingUser(_ attempt: RuntimeOpenAttempt) {
+        guard attempt.phase != .awaitingUser else {
+            return
+        }
+        var attempt = attempt
+        if attempt.phase == .documentLoaded {
+            attempt.remainingAutomaticBudget = runtimeOpenBudget
+            attempt.canResumeAutomaticBudget = true
+            attempt.isTakingLong = false
+            runtimeOpenAttempt = attempt
+        }
+        pauseRuntimeOpenBudget(
+            phase: .awaitingUser,
+            canResume: attempt.canResumeAutomaticBudget,
+            attemptID: attempt.id
+        )
+        reportAwaitingUser(attemptID: attempt.id, runtime: attempt.runtime)
     }
 
     private func isAuthenticationDestination(
