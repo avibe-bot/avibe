@@ -688,7 +688,8 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
         fn run_inactive(mut self) {
             let sandbox = format!("http://localhost:{}", self.port);
             assert!(
-                !self.on_main("nsapp.is_active", |mtm| NSApplication::sharedApplication(mtm).isActive()),
+                !self.on_main("nsapp.is_active", |mtm| NSApplication::sharedApplication(mtm)
+                    .isActive()),
                 "this run needs the app not to be active"
             );
             assert!(self.on_main_window("main_window.is_visible", |window, _| window.isVisible()));
@@ -837,10 +838,9 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
                     _ => view.hide().unwrap(),
                 }
                 // Asked on the main thread right behind the hide or the close.
-                let (windows, destroyed) =
-                    self.on_main("child_windows_and_kept_card_destroyed", |mtm| {
-                        (child_windows(mtm).len(), kept_card_is_destroyed())
-                    });
+                let (windows, destroyed) = self.on_main("child_windows_and_kept_card_destroyed", |mtm| {
+                    (child_windows(mtm).len(), kept_card_is_destroyed())
+                });
                 assert_eq!(windows, 0, "a card outlived its {ending} Workbench");
                 assert_ne!(
                     destroyed,
@@ -1212,7 +1212,9 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
                 NSApplication::sharedApplication(mtm).deactivate();
             });
             let deadline = Instant::now() + Duration::from_millis(1500);
-            while self.on_main("nsapp.is_active", |mtm| NSApplication::sharedApplication(mtm).isActive()) {
+            while self.on_main("nsapp.is_active", |mtm| {
+                NSApplication::sharedApplication(mtm).isActive()
+            }) {
                 if Instant::now() > deadline {
                     return false;
                 }
@@ -1666,7 +1668,9 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
         fn hide_the_app(&self) -> f64 {
             self.on_main("nsapp.hide", |mtm| NSApplication::sharedApplication(mtm).hide(None));
             let deadline = Instant::now() + Duration::from_secs(10);
-            while self.on_main("nsapp.is_active", |mtm| NSApplication::sharedApplication(mtm).isActive()) {
+            while self.on_main("nsapp.is_active", |mtm| {
+                NSApplication::sharedApplication(mtm).isActive()
+            }) {
                 assert!(Instant::now() < deadline, "the app did not leave the front");
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -1708,7 +1712,9 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
 
         fn wait_until_active(&self) {
             let deadline = Instant::now() + Duration::from_secs(10);
-            while !self.on_main("nsapp.is_active", |mtm| NSApplication::sharedApplication(mtm).isActive()) {
+            while !self.on_main("nsapp.is_active", |mtm| {
+                NSApplication::sharedApplication(mtm).isActive()
+            }) {
                 assert!(Instant::now() < deadline, "the app did not come forward");
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -2342,10 +2348,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
         /// Counted without the main window, which may be gone.
         fn child_windows(&self) -> usize {
             self.on_main("child_windows.len", |mtm| {
-                let numbers: Vec<isize> = child_windows(mtm)
-                    .iter()
-                    .map(|window| window.windowNumber())
-                    .collect();
+                let numbers: Vec<isize> = child_windows(mtm).iter().map(|window| window.windowNumber()).collect();
                 crate::main_thread_diag::record_sandbox_windows(&numbers);
                 numbers.len()
             })

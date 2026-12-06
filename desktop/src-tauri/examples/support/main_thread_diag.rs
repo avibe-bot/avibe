@@ -313,10 +313,7 @@ pub fn capture_own_main_thread_stack() -> Result<String, String> {
     const SAMPLE_WAIT_BUDGET: Duration = Duration::from_secs(3);
     const MAX_CAPTURE_BYTES: usize = 64 * 1024;
 
-    fn spawn_bounded_reader(
-        reader: Option<impl Read + Send + 'static>,
-        cap: usize,
-    ) -> thread::JoinHandle<Vec<u8>> {
+    fn spawn_bounded_reader(reader: Option<impl Read + Send + 'static>, cap: usize) -> thread::JoinHandle<Vec<u8>> {
         thread::spawn(move || {
             let Some(mut reader) = reader else {
                 return Vec::new();
@@ -371,11 +368,7 @@ pub fn capture_own_main_thread_stack() -> Result<String, String> {
     let stderr = String::from_utf8_lossy(&stderr_handle.join().unwrap_or_default()).into_owned();
     if !status.success() {
         let detail = stderr.trim();
-        let detail = if detail.is_empty() {
-            "no stderr"
-        } else {
-            detail
-        };
+        let detail = if detail.is_empty() { "no stderr" } else { detail };
         return Err(format!(
             "/usr/bin/sample exited with {status} for pid {pid}: {}",
             bound_text(detail.to_owned(), 512)
@@ -422,7 +415,10 @@ mod tests {
         assert_eq!(err_not_started.windows.main_window, Some(73));
         assert_eq!(err_not_started.windows.sandbox_windows, vec![74]);
         let rendered_not_started = err_not_started.to_string();
-        assert!(rendered_not_started.contains("phase: not_started"), "{rendered_not_started}");
+        assert!(
+            rendered_not_started.contains("phase: not_started"),
+            "{rendered_not_started}"
+        );
         assert!(rendered_not_started.contains("began=none"), "{rendered_not_started}");
         assert!(rendered_not_started.contains("returned=none"), "{rendered_not_started}");
         assert!(rendered_not_started.contains("sandbox=[74]"), "{rendered_not_started}");
