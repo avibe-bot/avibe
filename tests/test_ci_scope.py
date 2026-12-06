@@ -335,7 +335,7 @@ def workflow():
 
 def test_workflow_routes_match_the_contract_and_every_producer_has_a_required_gate():
     jobs = workflow()["jobs"]
-    assert set(jobs) == {"changes", "master-full-backstop", "fast-gate", "sensitive-proof", "desktop-cache-maintenance"} | FAST | PR_TESTS | HEAVY | GATES.keys()
+    assert set(jobs) == {"changes", "dedup-cancel", "master-full-backstop", "fast-gate", "sensitive-proof", "desktop-cache-maintenance"} | FAST | PR_TESTS | HEAVY | GATES.keys()
     assert "ios-shell" not in jobs and "advisory-ios" not in jobs
     leaves = {"ruff", "show-router-integration", "migration-release-guard", "npm-wrapper", "build-linux-artifacts"}
     for name in FAST | PR_TESTS | HEAVY:
@@ -350,9 +350,14 @@ def test_workflow_routes_match_the_contract_and_every_producer_has_a_required_ga
         else:
             assert job["if"] == f"fromJSON(needs.changes.outputs.dispatch_jobs)['{name}'] == 'run'"
         assert name in leaves or any(name in members for members in GATES.values())
+    dedup_guard = (
+        "!(github.repository == 'avibe-bot/avibe' && github.ref == 'refs/heads/master' "
+        "&& (github.event_name == 'push' || github.event_name == 'workflow_dispatch') "
+        "&& needs.changes.outputs.dedup_suppressed == 'true')"
+    )
     for name, producers in GATES.items():
         assert set(jobs[name]["needs"]) == {"changes", *producers}
-        assert jobs[name]["if"] == "always() && needs.changes.outputs.portfolio != 'true'"
+        assert jobs[name]["if"] == f"always() && needs.changes.outputs.portfolio != 'true' && {dedup_guard}"
         step, = [s for s in jobs[name]["steps"] if "run" in s]
         assert step["run"] == f"python3 scripts/ci_scope.py --gate {name}"
         assert step["env"] == {"NEEDS_JSON": "${{ toJSON(needs) }}"}
@@ -376,10 +381,13 @@ def test_full_master_workflow_batches_pending_runs():
     data = workflow()
     assert data[True]["push"] == {"branches": ["master"]}
     assert "workflow_dispatch" in data[True]
-    assert data["concurrency"] == {
-        "group": "${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && 'push' || github.event_name }}-${{ github.event.pull_request.number || github.ref }}",
-        "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
-    }
+    assert data["concurrency"]["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
+    group = data["concurrency"]["group"]
+    assert "github.event_name == 'workflow_dispatch' && inputs.rc_candidate_sha != ''" in group
+    assert "format('{0}-rc-candidate-{1}', github.workflow, github.sha)" in group
+    assert "format('{0}-rc-candidate-reject-{1}', github.workflow, github.run_id)" in group
+    assert "github.event_name == 'workflow_dispatch' && 'push' || github.event_name" in group
+    assert "github.event.pull_request.number || github.ref" in group
     for filename in ("desktop-shell.yml", "web-fetch-runtime.yml"):
         called = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text())
         assert set(called[True]) == {"workflow_call"}

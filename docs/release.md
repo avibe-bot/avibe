@@ -107,6 +107,38 @@ GH_TOKEN="$(gh auth token)" python3 scripts/ci_release_backstop.py \
   --repository avibe-bot/avibe --source-sha <sha>
 ```
 
+### Independent full master channel for a selected RC candidate
+
+Ordinary `master` pushes, pull requests, merge groups, and manual `lint.yml`
+dispatches without `rc_candidate_sha` continue to use their existing
+concurrency groups (so routine merges still batch pending full `master` runs).
+
+When the release lead selects the current `master` tip `<40-hex-sha>` as an RC
+candidate, use the idempotent entry point instead of dispatching `lint.yml` by
+hand:
+
+```bash
+GH_TOKEN="$(gh auth token)" python3 scripts/ci_rc_candidate_full.py \
+  --repository avibe-bot/avibe --sha <40-hex-sha> --wait \
+  --json-out _tmp/rc-candidate-<sha>.json
+```
+
+Only trusted release controllers pinned in CODEOWNERS-protected
+`.github/rc-candidate-controllers.json` may enter the independent per-SHA
+channel (`lint-rc-candidate-<sha>`). Both the entry point and `lint.yml` bind
+`rc_candidate_sha` to GitHub's server-side `refs/heads/master` ref,
+`run.head_sha`, and the real git checkout, rejecting head movement or
+unauthorized callers before any heavy job runs. Existing green full backstops
+are reused (with confirmation latency reported separately from historical
+execution), already-started natural full runs are followed rather than
+duplicated (checking exact-attempt jobs rather than `run.status` /
+`run_started_at`), actually failed runs are refused rather than re-dispatched,
+and superseded same-SHA runs self-cancel via `dedup-cancel` before heavy jobs
+without producing a passing shell or cancelling unrelated commits. Both
+`scripts/ci_release_backstop.py` and `scripts/testflight_source_gate.py`
+continue to verify the exact-attempt `master-full-backstop` proof and the
+trusted 4-shard `ios-gate.yml` RC proof at that exact SHA.
+
 **The one RC exception (Product's plain override).** It is an accepted risk,
 not evidence. When exactly one non-iOS `master-full-backstop` job never got a
 runner, an RC may still ship with Product's go. This existing override covers
