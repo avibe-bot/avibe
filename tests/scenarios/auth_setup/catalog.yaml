@@ -1796,4 +1796,20 @@ scenarios:
       a replayed voice handshake and another instance's code are refused, five wrong codes lock
       redemption and kill live codes, a second device cannot take a bound instance, and after a
       conditional Unpair the old key can only ask for a new code; nothing binds without the Owner.
+  - id: AUTH-SETUP-939
+    name: The Owner pairs voice hardware in Settings by typing the code it shows, then unpairs it
+    status: covered
+    kind: authorization
+    layer: scenario
+    backend: voice-hardware
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_owner_pairs_voice_hardware_through_settings_closed_loop
+    reason: >-
+      Through the real Owner routes and the real code-pairing plugin (its TLS listener on loopback,
+      served from a thread because this suite forbids child processes, in a test-owned instance
+      directory): opening the page starts nothing, a Member is
+      refused every step, the Owner turns on the connection point, a synthetic device with its own
+      key asks for a code over TLS pinned to the instance key, a wrong code fails in place, the
+      Owner redeems the shown code, the device then reports bound and authenticates its voice
+      upgrade, a stale Unpair is refused and the conditional Unpair leaves the device only able to
+      ask for a new code. No code or key appears in any response or log.
 next_priority: []

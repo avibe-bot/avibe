@@ -43,6 +43,7 @@ const RESTORABLE_EXACT_PATHS = new Set([
   '/settings/access',
   '/settings/experimental',
   '/settings/experimental/source-filter',
+  '/settings/experimental/voicebox',
 ]);
 
 const RESTORABLE_DYNAMIC_PATHS = [/^\/chat\/[^/]+$/, /^\/apps\/show\/[^/]+$/];

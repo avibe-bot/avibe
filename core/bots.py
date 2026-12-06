@@ -310,6 +310,21 @@ def bot_from_agent(agent: VibeAgent) -> Optional[Bot]:
     )
 
 
+def voice_target_refusal(agent: VibeAgent) -> Optional[str]:
+    """Why voice hardware cannot talk with this Bot's Agent, or None when it can.
+
+    The one eligibility rule shared by the voice runtime (``DeviceChat.target``) and the Owner's
+    voice hardware settings, so the page never offers or accepts a target the runtime refuses.
+    """
+    if not agent.enabled or agent.archived_at is not None:
+        return "device_target_disabled"
+    if agent.backend != "vibey":
+        return "device_target_backend"
+    if not agent.model or not agent.model.strip():
+        return "device_target_model"
+    return None
+
+
 def _session_bot(conn: Connection, session_id: str) -> Bot | None:
     """The active Bot that owns this permanent Session, not an ordinary Session using its Agent or namespace."""
     handle = bot_handle_for_session_id(session_id)

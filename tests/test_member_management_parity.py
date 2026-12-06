@@ -110,6 +110,13 @@ _RETAINED_OWNER_ROUTES = {
     ("GET", "/api/settings/experimental/source-filter"),
     ("GET", "/api/settings/experimental/source-filter/sessions"),
     ("PUT", "/api/settings/experimental/source-filter"),
+    # Voice hardware pairing starts a LAN listener and binds a device: Owner-only.
+    ("GET", "/api/settings/experimental/voicebox"),
+    ("POST", "/api/settings/experimental/voicebox/listener"),
+    ("POST", "/api/settings/experimental/voicebox/bind"),
+    ("POST", "/api/settings/experimental/voicebox/target"),
+    ("DELETE", "/api/settings/experimental/voicebox/pairing"),
+    ("POST", "/api/settings/experimental/voicebox/reset"),
     ("GET", "/api/mcp/{name}/oauth/start"),
     ("POST", "/api/mcp/{name}/oauth/complete"),
     ("POST", "/api/mcp/{name}/oauth/logout"),
@@ -298,8 +305,9 @@ def test_complete_registered_api_management_inventory():
     # + 1 Bot conversation reset (Editor floor, with the same Session ACL as message send).
     # + 2 Owner-only Experimental Bot replies setting methods.
     # + 8 native channel methods and 2 signed installation methods.
+    # + 6 Owner-only Settings › Experimental › Voice hardware methods.
     # + 1 whole-device clear method (Editor; only an unusable device pool).
-    assert len(endpoints) == 417
+    assert len(endpoints) == 423
     assert ("POST", "/api/sessions/{session_id}/reset") in endpoints
     trial = ("POST", "/api/settings/assistants/trial")
     assert trial in endpoints

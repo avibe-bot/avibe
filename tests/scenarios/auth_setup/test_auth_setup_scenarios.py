@@ -7558,3 +7558,117 @@ def test_voice_hardware_pairing_refusals_closed_loop(monkeypatch):
 
     with tempfile.TemporaryDirectory(prefix="avsc-", dir="/tmp") as root:
         asyncio.run(scenario(Path(root)))
+
+
+def test_owner_pairs_voice_hardware_through_settings_closed_loop(monkeypatch, tmp_path, caplog):
+    """AUTH-SETUP-939."""
+    pytest.importorskip("audioop")
+    pytest.importorskip("opuslib_next")
+    monkeypatch.syspath_prepend(str(ROOT / "packaging" / "avibe-device"))
+    import threading
+    import types
+
+    from vibe import voicebox_settings
+
+    plugin, reason = voicebox_settings.load_plugin()
+    assert plugin is not None, f"in-repo plugin does not satisfy the settings contract: {reason}"
+    import aiohttp
+    from avibe_device.v2 import Identity
+    from avibe_device.v2_server import serve_v2
+    from tests.test_device_pairing_v2 import Device, _pinned_context, _port
+    from tests.test_member_management_parity import management_http as connector
+
+    class InThreadListener:
+        """The plugin's real listener, served from a thread: auth scenarios forbid child processes,
+        so only the detached spawn is replaced; status, bind, unpair and the TLS listener are real."""
+
+        def __init__(self):
+            self.thread = self.loop = self.stopped = None
+
+        def start(self, root, *, bind, port):
+            ready = threading.Event()
+
+            def run():
+                self.loop = asyncio.new_event_loop()
+                self.stopped = asyncio.Event()
+
+                async def serve():
+                    started = asyncio.Event()
+                    waiter = asyncio.ensure_future(started.wait())
+                    waiter.add_done_callback(lambda _: ready.set())
+                    await serve_v2(root, bind=bind, port=_port(), stopped=self.stopped, host=object(), ready=started)
+
+                self.loop.run_until_complete(serve())
+                self.loop.close()
+
+            self.thread = threading.Thread(target=run, daemon=True)
+            self.thread.start()
+            assert ready.wait(10)
+            return plugin.status(root)
+
+        def stop(self, root):
+            if self.thread is not None:
+                self.loop.call_soon_threadsafe(self.stopped.set)
+                self.thread.join(10)
+                self.thread = None
+            return plugin.status(root)
+
+    spawn = InThreadListener()
+    service = types.SimpleNamespace(**{name: getattr(plugin, name) for name in plugin.OPERATIONS})
+    service.start, service.stop = spawn.start, spawn.stop
+    monkeypatch.setattr(voicebox_settings, "load_plugin", lambda: (service, None))
+    from core import bots as bot_module
+
+    # The main Bot's home is a Git repository; creating it would run git, which this suite forbids.
+    monkeypatch.setattr(bot_module, "init_bot_repository", lambda directory: None)
+    fixture = connector.__wrapped__(tmp_path, monkeypatch)
+    connect = next(fixture)
+    from tests.test_voicebox_settings import give_main_a_model
+
+    give_main_a_model()  # Voice talks only with a Bot that has a model.
+    base = "/api/settings/experimental/voicebox"
+    with tempfile.TemporaryDirectory(prefix="avso-", dir="/tmp") as short:  # AF_UNIX path limit.
+        root = Path(short) / "voicebox"
+        monkeypatch.setattr(voicebox_settings, "state_dir", lambda: root)
+        monkeypatch.setattr(voicebox_settings, "lan_address", lambda: "127.0.0.1")
+        owner, member = connect("owner"), connect("member")
+        try:
+            opened = owner("GET", base).get_json()
+            assert opened["installed"] and not opened["running"] and spawn.thread is None
+            for method, route, payload in (("POST", "/listener", {"action": "start"}),
+                                           ("POST", "/bind", {"code": "123456", "bot_id": "main"}),
+                                           ("DELETE", "/pairing", {"binding_id": "0" * 32})):
+                assert member(method, base + route, payload=payload).status_code == 403
+            started = owner("POST", base + "/listener", payload={"action": "start"}).get_json()
+            assert started["running"] and started["ota_address"].endswith("#" + Identity(root).fingerprint())
+            board = Device(Identity(root).fingerprint())
+            url = started["ota_address"].split("#")[0] + "/"
+
+            async def device(action):
+                async with aiohttp.ClientSession() as client:
+                    if action == "claim":
+                        async with client.post(url + "claim", json=board.claim_body(), ssl=_pinned_context(root)) as reply:
+                            return await reply.json()
+                    async with client.ws_connect(url + "ws", headers=board.ws_headers(), ssl=_pinned_context(root)) as ws:
+                        await ws.close()
+                    return "upgraded"
+
+            shown = asyncio.run(device("claim"))
+            assert shown["state"] == "code"
+            wrong = f"{(int(shown['code']) + 1) % 10**6:06d}"
+            assert owner("POST", base + "/bind", payload={"code": wrong, "bot_id": "main"}).status_code == 422
+            bound = owner("POST", base + "/bind", payload={"code": shown["code"], "bot_id": "main"}).get_json()
+            assert bound["paired"] and bound["binding"]["device_id"] == board.device_id
+            assert asyncio.run(device("claim")) == {"state": "bound"}
+            assert asyncio.run(device("ws")) == "upgraded"
+            assert owner("GET", base).get_json()["binding"]["confirmed"] is True
+            assert owner("DELETE", base + "/pairing", payload={"binding_id": "0" * 32}).status_code == 409
+            gone = owner("DELETE", base + "/pairing", payload={"binding_id": bound["binding"]["binding_id"]}).get_json()
+            assert gone["paired"] is False
+            assert asyncio.run(device("claim"))["state"] == "code"
+            transcript = json.dumps([opened, started, bound, gone]) + caplog.text
+            assert shown["code"] not in transcript and board.public not in transcript
+            assert owner("POST", base + "/listener", payload={"action": "stop"}).get_json()["running"] is False
+        finally:
+            spawn.stop(root)
+            fixture.close()

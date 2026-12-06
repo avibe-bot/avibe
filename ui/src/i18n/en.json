@@ -3558,6 +3558,90 @@
           "countSelected": "{{count}} selected",
           "countSelectedWithActive": "{{total}} selected ({{active}} active)"
         }
+      },
+      "voicebox": {
+        "title": "Voice hardware",
+        "summary": "Talk to an AI partner using voice-enabled hardware.",
+        "subtitle": "Pair voice-enabled hardware with this computer and talk to an AI partner through it. M5Stack CoreS3 is supported.",
+        "pair": {
+          "title": "Pair a device",
+          "descriptionOn": "Once the voice hardware is online it shows six digits on its screen. Type them here and it is bound.",
+          "descriptionOff": "No voice hardware is accepted by default. Turn on this computer’s connection point so yours can reach it.",
+          "codeLabel": "Six-digit code",
+          "digitLabel": "Digit {{n}} of 6",
+          "hint": "The digits change from time to time; go by what the screen shows now.",
+          "wrong": "That code is wrong or has expired. Whatever the voice hardware shows now is the one that counts.",
+          "tooMany": "Too many wrong codes. Wait a minute, then type what the screen shows now.",
+          "bind": "Bind",
+          "turnOnNote": "Once on, voice hardware can come and ask for a pairing code. Until you enter that code here, it still can’t be used to talk.",
+          "turnOn": "Turn on",
+          "onNote": "The connection point is on; voice hardware can come for a pairing code.",
+          "turnOff": "Turn off"
+        },
+        "whoAnswers": {
+          "title": "Who answers",
+          "description": "The device speaks with this partner’s name and model.",
+          "stopFirst": "Stop it first to change this."
+        },
+        "guide": {
+          "summary": "No digits on the screen?",
+          "step1": "The voice hardware needs firmware that supports pairing codes — the kind that puts six digits on its own screen once it is online. The firmware it ships with may not.",
+          "step2": "Join the voice hardware’s own hotspot from your phone — it is named something like Vibey-xxxx. Joining it asks for a password, and the voice hardware is showing that password on its screen right then. Once joined, connect it to your home Wi-Fi on the page that opens: that happens on the device, and Avibe never handles your home Wi-Fi password.",
+          "notTheCode": "That hotspot password is not the six digits you will type into Avibe later.",
+          "step3": "Still on that page, open Advanced options and set the OTA address to this computer’s:",
+          "step4": "The six digits appear a little after the voice hardware gets online — being on Wi-Fi does not mean a code is there yet. If it stays blank, restart it and look again.",
+          "copyOta": "Copy OTA address",
+          "addressOff": "The address appears here once this computer’s connection point is on."
+        },
+        "paired": {
+          "title": "Paired device",
+          "deviceName": "Voice hardware",
+          "recordNote": "This computer has a record of this voice hardware. Whether it is online now is not visible here.",
+          "connectionTitle": "Connection point on this computer",
+          "connectionOn": "The voice hardware can connect now.",
+          "connectionOff": "The voice hardware can connect once you turn this on.",
+          "on": "On",
+          "off": "Off",
+          "otaTitle": "OTA address",
+          "stop": "Stop",
+          "turnOn": "Turn on",
+          "unpair": "Unpair",
+          "keep": "Keep it",
+          "unpairBody": "Unpairing disconnects this voice hardware immediately.",
+          "cannotUnpair": "The installed voice hardware plugin cannot unpair safely yet; upgrade it and try again.",
+          "restartHint": "Voice hardware not responding? Restart it — every time it boots and gets online it checks in with this computer.",
+          "separateHint": "Device conversations stay separate from your Avibe chats and can’t run tasks."
+        },
+        "install": {
+          "title": "Install voice hardware support on this computer",
+          "description": "Voice hardware needs a separate plugin on the Mac or Linux computer running Avibe. Come back here to pair once it is installed.",
+          "outdatedTitle": "Update voice hardware support on this computer",
+          "outdatedDescription": "The installed voice hardware plugin is too old for pairing by code. Update it on the computer running Avibe, then check again.",
+          "guide": "Open install guide",
+          "guideAria": "Open install guide (opens in a new tab)",
+          "checkAgain": "Installed — check again",
+          "diagnostic": "If the check still finds nothing, run this in that computer’s terminal:",
+          "diagnosticCommand": "vibe device voicebox status"
+        },
+        "reset": {
+          "title": "Pairing needs a reset",
+          "description": "This computer’s pairing record for voice hardware no longer matches its key, so it refuses every device until you reset it. After a reset, every voice hardware must be paired again with the new address.",
+          "action": "Reset pairing",
+          "confirmBody": "Resetting removes this computer’s voice hardware pairing and its key. Every voice hardware must be paired again.",
+          "cancel": "Cancel"
+        },
+        "errors": {
+          "generic": "Something went wrong. Try again.",
+          "loadFailed": "Couldn’t load voice hardware settings. Try again.",
+          "noLanAddress": "This computer has no local network address voice hardware could reach.",
+          "occupied": "Another voice hardware is already paired. Unpair it first.",
+          "stopFirst": "Stop the connection point before changing who answers.",
+          "bindingChanged": "The pairing changed in the meantime. The page now shows the current one.",
+          "listenerFailed": "The connection point could not start. Check that port 8766 is free, then try again.",
+          "stopListenerFirst": "Turn off the connection point first.",
+          "pluginUnsupported": "The voice hardware plugin on this computer can’t do this.",
+          "stateUnavailable": "The pairing record needs a reset."
+        }
       }
     }
   },

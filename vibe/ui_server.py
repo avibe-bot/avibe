@@ -6085,6 +6085,107 @@ async def model_hub_source_filter_put(starlette_request: FastAPIRequest):
     return await _dispatch_native_ui_request(starlette_request, handler)
 
 
+def _voicebox_settings():
+    """Owner-only, verified here as well as by the route policy (docs/plans/cores3-experimental-settings.md)."""
+    from core.bots import BotService, voice_target_refusal
+    from vibe.voicebox_settings import VoiceboxSettings
+
+    context = _bot_owner_context()
+    with BotService() as service:
+        service.ensure_main_bot(authorization_context=context)
+        # Only Bots voice can talk with are offered, and bind/target accept nothing else.
+        bots = [bot.to_payload() for bot in service.list_bots(authorization_context=context)
+                if voice_target_refusal(bot.agent) is None]
+    return VoiceboxSettings(bots)
+
+
+async def _voicebox_call(operation, *args):
+    from vibe.authorization import InstanceAuthorizationError
+    from vibe.voicebox_settings import VoiceboxError
+
+    def run():
+        settings = _voicebox_settings()
+        return getattr(settings, operation)(*args)
+
+    try:
+        return jsonify({"ok": True, **await asyncio.to_thread(run)})
+    except InstanceAuthorizationError:
+        return jsonify({"ok": False, "error": "instance_access_forbidden", "required_role": "owner"}), 403
+    except VoiceboxError as exc:
+        # Only the typed code (and a retry hint) leaves: never the request body or plugin output.
+        return jsonify({"ok": False, "error": exc.code, **exc.detail}), exc.status
+
+
+def _voicebox_body(*keys):
+    body = request.json
+    if not isinstance(body, dict) or set(body) != set(keys) or not all(isinstance(body[k], str) for k in keys):
+        return None
+    return body
+
+
+@app.get("/api/settings/experimental/voicebox", include_in_schema=False)
+async def voicebox_settings_get(starlette_request: FastAPIRequest):
+    async def handler():
+        return await _voicebox_call("status")
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.post("/api/settings/experimental/voicebox/listener", include_in_schema=False)
+async def voicebox_settings_listener(starlette_request: FastAPIRequest):
+    async def handler():
+        body = _voicebox_body("action")
+        if body is None or body["action"] not in {"start", "stop"}:
+            return jsonify({"ok": False, "error": "invalid_request"}), 400
+        return await _voicebox_call(body["action"])
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.post("/api/settings/experimental/voicebox/bind", include_in_schema=False)
+async def voicebox_settings_bind(starlette_request: FastAPIRequest):
+    async def handler():
+        body = _voicebox_body("code", "bot_id")
+        if body is None:
+            return jsonify({"ok": False, "error": "invalid_request"}), 400
+        return await _voicebox_call("bind", body["code"], body["bot_id"])
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.post("/api/settings/experimental/voicebox/target", include_in_schema=False)
+async def voicebox_settings_target(starlette_request: FastAPIRequest):
+    async def handler():
+        body = _voicebox_body("bot_id")
+        if body is None:
+            return jsonify({"ok": False, "error": "invalid_request"}), 400
+        return await _voicebox_call("target", body["bot_id"])
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.post("/api/settings/experimental/voicebox/reset", include_in_schema=False)
+async def voicebox_settings_reset(starlette_request: FastAPIRequest):
+    async def handler():
+        body = _voicebox_body("confirm")
+        if body is None or body["confirm"] != "reset":
+            return jsonify({"ok": False, "error": "invalid_request"}), 400
+        return await _voicebox_call("reset")
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.delete("/api/settings/experimental/voicebox/pairing", include_in_schema=False)
+async def voicebox_settings_unpair(starlette_request: FastAPIRequest):
+    async def handler():
+        body = _voicebox_body("binding_id")
+        if body is None:
+            return jsonify({"ok": False, "error": "invalid_request"}), 400
+        return await _voicebox_call("unpair", body["binding_id"])
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
 @app.get("/api/settings/experimental/source-filter/sessions", include_in_schema=False)
 async def model_hub_source_filter_sessions(starlette_request: FastAPIRequest):
     async def handler():

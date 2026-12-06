@@ -25,3 +25,4 @@ export { SettingsMicrophonePage } from './MicrophoneSettingsPage';
 export { SettingsNotificationsPage } from './SettingsNotificationsPage';
 export { SettingsComputerUsePage } from './SettingsComputerUsePage';
 export { SettingsExperimentalPage, SettingsSourceFilterPage } from './experimental/SettingsExperimentalPages';
+export { SettingsVoiceboxPage } from './experimental/SettingsVoiceboxPage';
