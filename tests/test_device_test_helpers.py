@@ -485,6 +485,68 @@ def test_worker_sigterm_does_not_deadlock_while_registry_lock_is_held():
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX process-group ownership")
+def test_reap_child_preserves_concurrent_inventory(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    import psutil
+    from tests.fixtures import device_test_helpers as helpers
+
+    entered, release = threading.Event(), threading.Event()
+    # The child has no descendants. Hold the reaper at collection, without ever
+    # calling a machine-wide listing (including on the failing implementation).
+    def gated_collection(proc, pgid):
+        entered.set()
+        assert release.wait(helpers.CHILD_READY_TIMEOUT_SECONDS)
+        return []
+
+    monkeypatch.setattr(helpers, "_collect_descendants", gated_collection)
+    with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE) as child:
+        def inventory():
+            return [child.pid]
+
+        def process(pid):
+            assert pid == child.pid
+            return child
+
+        monkeypatch.setattr(psutil, "pids", inventory)
+        monkeypatch.setattr(psutil, "Process", process)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            done = pool.submit(reap_child, child)
+            try:
+                assert entered.wait(helpers.CHILD_READY_TIMEOUT_SECONDS)
+                assert (psutil.pids, psutil.Process) == (inventory, process)
+                assert psutil.Process(psutil.pids()[0]) is child
+            finally:
+                release.set()
+                assert done.result(timeout=helpers.CHILD_READY_TIMEOUT_SECONDS) == 0
+
+
+def test_early_waiting_reports_this_starts_service_line(monkeypatch):
+    import logging
+    import re
+
+    subject = handoff.processes.Blocker(os.getpid(), None, "python main.py", "entry_unresolved")
+    reason = handoff._WaitReason("entry_unresolved", subject, settled=True)
+    monkeypatch.setattr(handoff, "_bounded_prepare", lambda *_: (WAITING, reason))
+    logger = logging.getLogger(handoff.__name__)
+    old_level, old_handlers = logger.level, list(logger.handlers)
+    calls = []
+
+    def run_once(attempt):
+        calls.append(attempt)
+        with measure_device_boundary() as timing:
+            result = handoff.prepare_device_storage()
+        return result, timing
+
+    with pytest.raises(AssertionError, match="not budget-exhausted") as failure:
+        start_until_ready(run_once, label="early")
+    assert calls == [1]
+    assert re.search(rf'^device_storage_start state=waiting elapsed_s=\d+\.\d{{3}} '
+                     rf'reason=entry_unresolved pid={subject.pid} label="python main.py" settle=exhausted$',
+                     str(failure.value), re.MULTILINE)
+    assert (logger.level, logger.handlers) == (old_level, old_handlers)
+
+
 def test_reap_child_works_when_psutil_is_monkeypatched(monkeypatch: pytest.MonkeyPatch):
     import json
     from types import SimpleNamespace
