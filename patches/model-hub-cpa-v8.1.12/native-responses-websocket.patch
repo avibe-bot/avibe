@@ -1,0 +1,1291 @@
+diff --git a/internal/runtime/executor/codex_websockets_diagnostic_test.go b/internal/runtime/executor/codex_websockets_diagnostic_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..67afc546c1d16d394fe6d5486b2a11ec82b200e6
+--- /dev/null
++++ b/internal/runtime/executor/codex_websockets_diagnostic_test.go
+@@ -0,0 +1,25 @@
++package executor
++
++import (
++	"bytes"
++	"errors"
++	"strings"
++	"testing"
++
++	log "github.com/sirupsen/logrus"
++)
++
++func TestCodexWebsocketDisconnectDiagnosticOmitsPeerData(t *testing.T) {
++	var out bytes.Buffer
++	logger := log.StandardLogger()
++	previous := logger.Out
++	level := logger.GetLevel()
++	logger.SetOutput(&out)
++	logger.SetLevel(log.InfoLevel)
++	t.Cleanup(func() { logger.SetOutput(previous); logger.SetLevel(level) })
++	const marker = "synthetic-private-marker"
++	logCodexWebsocketDisconnectedWithLastEvent(nil, "fixture-session", marker, marker, "read_error", marker, errors.New(marker))
++	if out.Len() == 0 || strings.Contains(out.String(), marker) {
++		t.Fatal("disconnect diagnostic must contain no credential identifier, URL, peer event or error body")
++	}
++}
+diff --git a/internal/runtime/executor/codex_websockets_executor.go b/internal/runtime/executor/codex_websockets_executor.go
+index 8a94b5090743827044e29a5ba13a56fe162df629..74e3cb6d109d116f86fa86939aa56ef080d609fd 100644
+--- a/internal/runtime/executor/codex_websockets_executor.go
++++ b/internal/runtime/executor/codex_websockets_executor.go
+@@ -89,10 +89,22 @@ func (e *CodexAutoExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth
+ 	return e.httpExec.Execute(ctx, auth, req, opts)
+ }
+ 
++// ExecuteNativeResponsesStream is an explicit capability: dispatch must not invoke a
++// replacement executor's ordinary streaming method for a strict-native create.
++func (e *CodexAutoExecutor) ExecuteNativeResponsesStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
++	if cliproxyexecutor.NativeTurnFrom(ctx) == nil || e == nil || e.wsExec == nil || !cliproxyexecutor.DownstreamWebsocket(ctx) || !codexWebsocketsEnabled(auth) {
++		return nil, cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError()
++	}
++	return e.wsExec.ExecuteStream(ctx, auth, req, opts)
++}
++
+ func (e *CodexAutoExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+ 	if e == nil || e.httpExec == nil || e.wsExec == nil {
+ 		return nil, fmt.Errorf("codex auto executor: executor is nil")
+ 	}
++	if turn := cliproxyexecutor.NativeTurnFrom(ctx); turn != nil && (!cliproxyexecutor.DownstreamWebsocket(ctx) || !codexWebsocketsEnabled(auth) || auth.Index != turn.ExpectedIndex) {
++		return nil, cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError()
++	}
+ 	if cliproxyexecutor.DownstreamWebsocket(ctx) && codexWebsocketsEnabled(auth) {
+ 		return e.wsExec.ExecuteStream(ctx, auth, req, opts)
+ 	}
+diff --git a/internal/runtime/executor/codex_websockets_native_write_test.go b/internal/runtime/executor/codex_websockets_native_write_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce458bbd40c0e586984a0d3bb39dc8bbff52206d
+--- /dev/null
++++ b/internal/runtime/executor/codex_websockets_native_write_test.go
+@@ -0,0 +1,55 @@
++package executor
++
++import (
++	"github.com/gorilla/websocket"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++)
++
++// A turn waiting on the socket writer must not keep a grant checked before the wait.
++func TestNativeResponsesQueuedWriteRechecksGrant(t *testing.T) {
++	received := make(chan bool, 1)
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		peer, e := (&websocket.Upgrader{}).Upgrade(w, r, nil)
++		if e != nil {
++			received <- false
++			return
++		}
++		defer peer.Close()
++		_, _, e = peer.ReadMessage()
++		received <- e == nil
++	}))
++	defer server.Close()
++	c, _, e := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
++	if e != nil {
++		t.Fatal(e)
++	}
++	defer c.Close()
++	s := &codexWebsocketSession{}
++	s.writeMu.Lock()
++	started := make(chan struct{})
++	done := make(chan error, 1)
++	isCurrent := true
++	go func() {
++		close(started)
++		done <- s.writeMessageIf(c, websocket.TextMessage, []byte(`{}`), func() bool { return isCurrent })
++	}()
++	<-started
++	isCurrent = false
++	s.writeMu.Unlock()
++	if e := <-done; e == nil {
++		t.Fatal("revoked queued write was not refused")
++	}
++	_ = c.Close()
++	select {
++	case wrote := <-received:
++		if wrote {
++			t.Fatal("unexpected model frame")
++		}
++	case <-time.After(3 * time.Second):
++		t.Fatal("peer did not observe close")
++	}
++}
+diff --git a/internal/runtime/executor/codex_websockets_request.go b/internal/runtime/executor/codex_websockets_request.go
+index 4efdaf53ba004dd8b1a5dc8b2cd82b64c49987e4..bbf539bc3981464209a2872bf604e559b9f9113e 100644
+--- a/internal/runtime/executor/codex_websockets_request.go
++++ b/internal/runtime/executor/codex_websockets_request.go
+@@ -200,6 +200,24 @@ func applyCodexWebsocketHeaders(ctx context.Context, headers http.Header, auth *
+ 	return headers
+ }
+ 
++// Preserve header spelling on the wire but reject duplicate case variants when
++// comparing the prepared identity with the grant.
++func nativeIdentityHeaderMatches(headers http.Header, name, expected string) bool {
++	count := 0
++	for key, values := range headers {
++		if !strings.EqualFold(key, name) {
++			continue
++		}
++		for _, value := range values {
++			count++
++			if value != expected {
++				return false
++			}
++		}
++	}
++	return (expected == "" && count == 0) || (expected != "" && count == 1)
++}
++
+ func ensureCodexWebsocketSessionHeader(target http.Header, source http.Header, fallbackValue string) {
+ 	if target == nil {
+ 		return
+diff --git a/internal/runtime/executor/codex_websockets_session.go b/internal/runtime/executor/codex_websockets_session.go
+index b0475e89861b5c20c9d4559ce47da4d0c1dd282a..23a009f54f88f1412624c21b2b9ce4b5f712ea2b 100644
+--- a/internal/runtime/executor/codex_websockets_session.go
++++ b/internal/runtime/executor/codex_websockets_session.go
+@@ -322,6 +322,10 @@ var (
+ )
+ 
+ func (s *codexWebsocketSession) writeMessage(conn *websocket.Conn, msgType int, payload []byte) error {
++	return s.writeMessageIf(conn, msgType, payload, nil)
++}
++
++func (s *codexWebsocketSession) writeMessageIf(conn *websocket.Conn, msgType int, payload []byte, admit func() bool) error {
+ 	if s == nil {
+ 		return fmt.Errorf("codex websockets executor: session is nil")
+ 	}
+@@ -333,6 +337,9 @@ func (s *codexWebsocketSession) writeMessage(conn *websocket.Conn, msgType int,
+ 	if testWebsocketWritePayloadHook != nil {
+ 		testWebsocketWritePayloadHook(conn)
+ 	}
++	if admit != nil && !admit() {
++		return cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError()
++	}
+ 	if len(payload) <= codexWebsocketWriteChunkSize {
+ 		return conn.WriteMessage(msgType, payload)
+ 	}
+@@ -1279,11 +1286,7 @@ func logCodexWebsocketConnected(sessionID string, authID string, wsURL string) {
+ func logCodexWebsocketConnectedWithReused(sess *codexWebsocketSession, sessionID string, authID string, wsURL string, reused bool) {
+ 	sessionStr := strings.TrimSpace(sessionID)
+ 	sessionKind := sessionObjectKind(sess)
+-	if reused {
+-		log.Infof("codex websockets: upstream connected session=%s auth=%s url=%s session_object=%s reused=true", sessionStr, strings.TrimSpace(authID), strings.TrimSpace(wsURL), sessionKind)
+-		return
+-	}
+-	log.Infof("codex websockets: upstream connected session=%s auth=%s url=%s session_object=%s reused=false", sessionStr, strings.TrimSpace(authID), strings.TrimSpace(wsURL), sessionKind)
++	log.Infof("codex websockets: upstream connected session=%s session_object=%s reused=%t", sessionStr, sessionKind, reused)
+ }
+ 
+ func logCodexWebsocketDisconnected(sessionID string, authID string, wsURL string, reason string, err error) {
+@@ -1303,19 +1306,8 @@ func logCodexWebsocketDisconnectedWithLastEvent(sess *codexWebsocketSession, ses
+ 	sessionStr := strings.TrimSpace(sessionID)
+ 	sessionKind := sessionObjectKind(sess)
+ 	terminalStatus := isTerminalEvent(lastEvent)
+-	if err != nil {
+-		if lastEvent != "" {
+-			log.Infof("codex websockets: upstream disconnected session=%s auth=%s url=%s session_object=%s reason=%s last_event=%s is_terminal=%t err=%v", sessionStr, strings.TrimSpace(authID), strings.TrimSpace(wsURL), sessionKind, strings.TrimSpace(reason), lastEvent, terminalStatus, err)
+-			return
+-		}
+-		log.Infof("codex websockets: upstream disconnected session=%s auth=%s url=%s session_object=%s reason=%s is_terminal=false err=%v", sessionStr, strings.TrimSpace(authID), strings.TrimSpace(wsURL), sessionKind, strings.TrimSpace(reason), err)
+-		return
+-	}
+-	if lastEvent != "" {
+-		log.Infof("codex websockets: upstream disconnected session=%s auth=%s url=%s session_object=%s reason=%s last_event=%s is_terminal=%t", sessionStr, strings.TrimSpace(authID), strings.TrimSpace(wsURL), sessionKind, strings.TrimSpace(reason), lastEvent, terminalStatus)
+-		return
+-	}
+-	log.Infof("codex websockets: upstream disconnected session=%s auth=%s url=%s session_object=%s reason=%s is_terminal=false", sessionStr, strings.TrimSpace(authID), strings.TrimSpace(wsURL), sessionKind, strings.TrimSpace(reason))
++	// Close reasons, error strings and event names can carry arbitrary peer data.
++	log.Infof("codex websockets: upstream disconnected session=%s session_object=%s is_terminal=%t failed=%t", sessionStr, sessionKind, terminalStatus, err != nil)
+ }
+ 
+ // CloseCodexWebsocketSessionsForAuthID closes all active Codex upstream websocket sessions
+diff --git a/internal/runtime/executor/codex_websockets_stream.go b/internal/runtime/executor/codex_websockets_stream.go
+index 7b8b652d6aed1074ae573a1041dbb476abd4091b..496bd082a1f12dea7fedd03f74bdaaec8e548fe1 100644
+--- a/internal/runtime/executor/codex_websockets_stream.go
++++ b/internal/runtime/executor/codex_websockets_stream.go
+@@ -38,7 +38,14 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
+ 	if errExpand != nil {
+ 		return nil, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
+ 	}
++	strict := cliproxyexecutor.NativeTurnFrom(ctx)
++	if strict != nil && (auth == nil || auth.Index != strict.ExpectedIndex || !cliproxyexecutor.DownstreamWebsocket(ctx) || executionSessionIDFromOptions(opts) == "") {
++		return nil, cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError()
++	}
+ 	if e.shouldCompactCompatResponsesTrigger(isCompat, req, opts) {
++		if strict != nil {
++			return nil, cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError()
++		}
+ 		executionSessionID := executionSessionIDFromOptions(opts)
+ 		var sess *codexWebsocketSession
+ 		if executionSessionID != "" {
+@@ -217,9 +224,29 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
+ 			return nil, codexWebsocketTurnEventID(errLoss, originalPayload)
+ 		}
+ 	}
+-	prepared.sessionReceipt = sess.sessionInstructions.Sent(conn, prepared.sessionInstructions)
+-	cliproxyexecutor.MarkUpstreamAttempt(ctx)
+-	if errSend := writeCodexWebsocketMessage(sess, conn, wsReqBody); errSend != nil {
++	var errSend error
++	if strict != nil {
++		account, _ := auth.Metadata["account_id"].(string)
++		errSend = sess.writeMessageIf(conn, websocket.TextMessage, wsReqBody, func() bool {
++			if ctx.Err() != nil || !strict.Claim(conn, auth.ID, auth.Index, prepared.upstreamModel, account, auth.RegistrationEpoch, auth.CredentialVersion, wsReqBody) {
++				return false
++			}
++			prepared.sessionReceipt = sess.sessionInstructions.Sent(conn, prepared.sessionInstructions)
++			cliproxyexecutor.MarkUpstreamAttempt(ctx)
++			return true
++		})
++	} else {
++		prepared.sessionReceipt = sess.sessionInstructions.Sent(conn, prepared.sessionInstructions)
++		cliproxyexecutor.MarkUpstreamAttempt(ctx)
++		errSend = writeCodexWebsocketMessage(sess, conn, wsReqBody)
++	}
++	if errSend != nil {
++		if strict != nil {
++			e.invalidateUpstreamConnWithoutDisconnectNotify(sess, conn, "send_error", errSend)
++			sess.clearActive(conn, readCh)
++			unlockStreamSession()
++			return nil, &cliproxyexecutor.UpstreamWebsocketTurnError{}
++		}
+ 		errSend = mapCodexWebsocketWriteError(sess, conn, errSend)
+ 		helps.RecordAPIWebsocketError(ctx, e.cfg, "send", errSend)
+ 		if sess != nil && !isEphemeralSession && cliproxyexecutor.DownstreamWebsocket(ctx) {
+@@ -437,6 +464,9 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
+ 				}
+ 				continue
+ 			}
++			if strict != nil {
++				strict.Observe(conn, payload)
++			}
+ 			observeCodexTokenEvent(reporter, payload)
+ 			helps.AppendCodexAPIWebsocketResponse(ctx, e.cfg, payload)
+ 			helps.EmitWebSocketResponseEvent(ctx, opts, auth, e.Identifier(), req.Model, payload)
+@@ -736,6 +766,9 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
+ 			if len(payload) == 0 {
+ 				continue
+ 			}
++			if strict != nil {
++				strict.Observe(conn, payload)
++			}
+ 			observeCodexTokenEvent(reporter, payload)
+ 			helps.AppendCodexAPIWebsocketResponse(ctx, e.cfg, payload)
+ 			helps.EmitWebSocketResponseEvent(ctx, opts, auth, e.Identifier(), req.Model, payload)
+@@ -1032,6 +1065,14 @@ func (e *CodexWebsocketsExecutor) prepareCodexWebsocketStream(ctx context.Contex
+ 	wsHeaders = applyCodexWebsocketHeaders(ctx, wsHeaders, auth, apiKey, e.cfg, preserveNativeOutput, opts.Headers)
+ 	applyCodexRoutingHint(ctx, wsHeaders, auth, upstreamModel, body, opts.Headers)
+ 	applyModelHeaderOverrides(wsHeaders, upstreamModel)
++	if turn := cliproxyexecutor.NativeTurnFrom(ctx); turn != nil {
++		// Validate the effective handshake after configurable headers; a configured index
++		// is not proof of the bearer or account actually used by the native connection.
++		account, _ := auth.Metadata["account_id"].(string)
++		if useSIWC || apiKey == "" || !nativeIdentityHeaderMatches(wsHeaders, "Authorization", "Bearer "+apiKey) || !nativeIdentityHeaderMatches(wsHeaders, "ChatGPT-Account-ID", account) || doc.Get("model").String() != turn.ExpectedModel || upstreamModel != turn.ExpectedModel {
++			return nil, cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError()
++		}
++	}
+ 	if errValidate := helps.ValidateCodexHostedImageGenerationDoc(doc, wsHeaders, e.cfg, !useSIWC && !codexAuthUsesAPIKey(auth)); errValidate != nil {
+ 		return nil, errValidate
+ 	}
+diff --git a/sdk/api/handlers/handlers_stream.go b/sdk/api/handlers/handlers_stream.go
+index d93ac7e2b4977d105cc4ca27037b9d16a28b3ff9..949f2ebe78f5dde5cef50970c9542c750e280e27 100644
+--- a/sdk/api/handlers/handlers_stream.go
++++ b/sdk/api/handlers/handlers_stream.go
+@@ -85,6 +85,12 @@ func (h *BaseAPIHandler) ExecuteImageStreamWithAuthManager(ctx context.Context,
+ }
+ 
+ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProtocol, responseProtocol, modelName, originalRequestedModel string, rawJSON []byte, alt, executorPluginID string, execOptions modelExecutionOptions) (<-chan []byte, http.Header, <-chan *interfaces.ErrorMessage) {
++	if coreexecutor.NativeTurnFrom(ctx) != nil {
++		errChan := make(chan *interfaces.ErrorMessage, 1)
++		errChan <- &interfaces.ErrorMessage{StatusCode: http.StatusConflict, Error: errors.New("native responses require a native executor")}
++		close(errChan)
++		return nil, nil, errChan
++	}
+ 	grant := execOptions.homeLocalExecutor
+ 	if h.AuthManager != nil && h.AuthManager.HomeEnabled() && grant == nil {
+ 		errChan := make(chan *interfaces.ErrorMessage, 1)
+diff --git a/sdk/api/handlers/handlers_stream_native_test.go b/sdk/api/handlers/handlers_stream_native_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..dd89ee90359a7ae33678eea432cb0b06bf8f5d85
+--- /dev/null
++++ b/sdk/api/handlers/handlers_stream_native_test.go
+@@ -0,0 +1,23 @@
++package handlers
++
++import (
++	"context"
++	"net/http"
++	"testing"
++
++	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
++)
++
++// Even a valid plugin route is not a native write boundary. Refuse before inspecting
++// or invoking a plugin, rather than interpreting the missing receipt after dispatch.
++func TestNativeResponsesRefusesPluginDispatch(t *testing.T) {
++	ctx := coreexecutor.WithNativeTurn(context.Background(), coreexecutor.NewNativeTurn("test", "", "event", nil))
++	data, _, errs := (&BaseAPIHandler{}).streamWithPluginExecutor(ctx, "openai-response", "openai-response", "test", "test", nil, "", "fixture", modelExecutionOptions{})
++	if data != nil {
++		t.Fatal("unexpected stream")
++	}
++	e := <-errs
++	if e == nil || e.StatusCode != http.StatusConflict {
++		t.Fatal("strict route must refuse before plugin host lookup")
++	}
++}
+diff --git a/sdk/api/handlers/openai/openai_responses_native.go b/sdk/api/handlers/openai/openai_responses_native.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..754fd873b1a98a9c481cdc8aca3b0e754a26068d
+--- /dev/null
++++ b/sdk/api/handlers/openai/openai_responses_native.go
+@@ -0,0 +1,256 @@
++package openai
++
++import (
++	"context"
++	"net/http"
++	"strings"
++	"time"
++
++	"github.com/MoeForge/moego/json"
++	"github.com/MoeForge/moego/ojson"
++	"github.com/gin-gonic/gin"
++	"github.com/google/uuid"
++	"github.com/gorilla/websocket"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
++	executor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
++)
++
++const nativeResponsesProtocol = "responses.native.v1"
++const nativeModelHeader = "X-Responses-Model"
++const nativePrefixHeader = "X-Responses-Prefix"
++
++type nativeGrant struct {
++	id, index, account            string
++	modelEpoch, epoch, credential uint64
++}
++
++// Count exact registered identities, not just those temporarily available: a cooled or disabled
++// sibling must not cause a different principal to appear unique for a previously admitted Source.
++func (h *OpenAIResponsesAPIHandler) nativeGrant(prefix, model string) (nativeGrant, bool) {
++	var found nativeGrant
++	for _, a := range h.AuthManager.List() {
++		if a == nil || a.Prefix != prefix {
++			continue
++		}
++		models, modelEpoch := registry.GetGlobalRegistry().GetModelsAndEpochForClient(a.ID)
++		exact := false
++		for _, registered := range models {
++			if registered != nil && registered.ID == model {
++				exact = true
++				break
++			}
++		}
++		if !exact {
++			continue
++		}
++		if found.id != "" || a.Provider != "codex" || a.ID == "" || a.Index == "" || a.Disabled || !websocketUpstreamSupportsIncrementalInput(a.Attributes, a.Metadata) || !responsesWebsocketAuthAvailableForModel(a, model, time.Now()) {
++			return nativeGrant{}, false
++		}
++		account, _ := a.Metadata["account_id"].(string)
++		found = nativeGrant{id: a.ID, index: a.Index, account: account, modelEpoch: modelEpoch, epoch: a.RegistrationEpoch, credential: a.CredentialVersion}
++	}
++	return found, found.id != ""
++}
++
++func wantsNativeResponses(req *http.Request) bool {
++	for _, p := range websocket.Subprotocols(req) {
++		if p == nativeResponsesProtocol {
++			return true
++		}
++	}
++	return false
++}
++
++// The strictly negotiated dialect has a separate engine-control namespace. Upstream data
++// is always nested in event, even if the upstream sends an object resembling a receipt.
++// A socket carries one serialized chain. New roots always get a new connection.
++func (h *OpenAIResponsesAPIHandler) nativeResponses(c *gin.Context) {
++	prefix, model := c.GetHeader(nativePrefixHeader), c.GetHeader(nativeModelHeader)
++	if prefix == "" || len(prefix) > 128 || strings.Contains(prefix, "/") || len(model) > 512 || !strings.HasPrefix(model, prefix+"/") || len(model) <= len(prefix)+1 || len(c.Request.Header.Values(nativePrefixHeader)) != 1 || len(c.Request.Header.Values(nativeModelHeader)) != 1 {
++		c.AbortWithStatus(http.StatusBadRequest)
++		return
++	}
++	if h == nil || h.BaseAPIHandler == nil || h.AuthManager == nil || h.AuthManager.HomeEnabled() {
++		c.AbortWithStatus(http.StatusNotImplemented)
++		return
++	}
++	route, _ := json.Marshal(map[string]string{"model": model, "type": "response.create"})
++	caller, authErr := h.authenticateResponsesWebsocketTurn(c, c.Request, route, model, false)
++	if authErr != nil || caller == "" {
++		c.AbortWithStatus(http.StatusForbidden)
++		return
++	}
++	routeUnchanged := h.AuthManager.NativeRouteUnchanged("codex")
++	grant, ok := h.nativeGrant(prefix, model)
++	if !ok || !routeUnchanged() {
++		c.AbortWithStatus(http.StatusConflict)
++		return
++	}
++	idx := grant.index
++	up := responsesWebsocketUpgrader
++	up.Subprotocols = []string{nativeResponsesProtocol}
++	conn, err := up.Upgrade(c.Writer, c.Request, nil)
++	if err != nil {
++		return
++	}
++	defer func() { _ = conn.Close() }()
++	conn.SetReadLimit(64 << 20)
++	session := uuid.NewString()
++	defer h.AuthManager.CloseExecutionSession(session)
++	ctx, stop := context.WithCancel(logging.WithDeferredAPIRequestCaptureDisabled(c.Request.Context()))
++	defer stop()
++	// A reader owns cancellation, including when the upstream stalls. Only one pending
++	// frame is buffered; callers must wait for the commit before sending a continuation.
++	frames := make(chan []byte, 1)
++	go func() {
++		defer stop()
++		defer close(frames)
++		for {
++			typ, raw, e := conn.ReadMessage()
++			if e != nil || typ != websocket.TextMessage {
++				return
++			}
++			select {
++			case frames <- raw:
++			case <-ctx.Done():
++				return
++			default:
++				return
++			}
++		}
++	}()
++	var prior *executor.NativeTurn
++	var parent, lastEvent string
++	generation := uuid.NewString()
++	if err := conn.WriteJSON(map[string]any{"type": "native.ready", "generation": generation, "auth_index": idx, "registration_epoch": grant.epoch, "credential_version": grant.credential, "model": model}); err != nil {
++		return
++	}
++	for {
++		var raw []byte
++		select {
++		case <-ctx.Done():
++			return
++		case r, ok := <-frames:
++			if !ok {
++				return
++			}
++			raw = r
++		}
++		get := func(k string) string { return ojson.GetBytesNoCopy(raw, k).String() }
++		event := get("event_id")
++		requested := get("model")
++		prev := get("previous_response_id")
++		reject := func(disposition string) {
++			_ = conn.WriteJSON(map[string]any{"type": "native.rejected", "event_id": event, "disposition": disposition})
++		}
++		if _, err := uuid.Parse(event); err != nil || len(event) != 36 || event == lastEvent || !json.Valid(raw) || get("type") != "response.create" || requested != model || prev != parent || (prior == nil && ojson.GetBytesNoCopy(raw, "previous_response_id").Exists()) || !ojson.GetBytesNoCopy(raw, "input").IsArray() || ojson.GetBytesNoCopy(raw, "generate").Exists() || ojson.GetBytesNoCopy(raw, "stream_id").Exists() {
++			reject("not_sent")
++			return
++		}
++		lastEvent = event
++		if got, e := h.authenticateResponsesWebsocketTurn(c, c.Request, raw, requested, true); e != nil || got != caller {
++			reject("not_sent")
++			return
++		}
++		current, ok := h.nativeGrant(prefix, model)
++		if !routeUnchanged() || !ok || current != grant {
++			reject("not_sent")
++			return
++		}
++		body, e := normalizeResponsesWebsocketPassthroughRequest(raw, requested)
++		if e != nil {
++			reject("not_sent")
++			return
++		}
++		turn := executor.NewNativeTurn(idx, prev, event, prior)
++		turn.ExpectedModel = strings.TrimPrefix(model, prefix+"/")
++		authorized := func() bool {
++			got, e := h.authenticateResponsesWebsocketTurn(c, c.Request, raw, requested, false)
++			return e == nil && got == caller
++		}
++		turn.CheckGrant = func(id, index string, epoch, version uint64) bool {
++			if id != grant.id || index != grant.index || epoch != grant.epoch || version != grant.credential {
++				return false
++			}
++			current, ok := h.nativeGrant(prefix, model)
++			return ok && current == grant && authorized() && routeUnchanged()
++		}
++		base := context.WithValue(ctx, "gin", c)
++		cli, cancel := h.GetContextWithCancel(h, c, base)
++		cli = handlers.WithPinnedAuthID(cli, grant.id)
++		cli = handlers.WithExecutionSessionID(cli, session)
++		cli = executor.WithNativeTurn(executor.WithDownstreamWebsocket(cli), turn)
++		if prior != nil {
++			cli = executor.WithRequiredUpstreamWebsocket(cli)
++		}
++		data, _, errs := h.ExecuteStreamWithAuthManager(cli, h.HandlerType(), requested, body, "")
++		var terminal string
++		failed := false
++		visible := false
++		for data != nil || errs != nil {
++			select {
++			case <-ctx.Done():
++				cancel()
++				return
++			case e, ok := <-errs:
++				if !ok {
++					errs = nil
++					continue
++				}
++				if e != nil {
++					failed = true
++					data = nil
++					errs = nil
++				}
++			case chunk, ok := <-data:
++				if !ok {
++					data = nil
++					continue
++				}
++				for _, f := range websocketJSONPayloadsFromChunk(chunk) {
++					kind := ojson.GetBytesNoCopy(f, "type").String()
++					if kind == "error" || kind == "response.failed" || kind == "response.incomplete" {
++						failed = true
++						continue
++					}
++					if failed {
++						continue
++					}
++					visible = true
++					if kind == "response.completed" {
++						terminal = ojson.GetBytesNoCopy(f, "response.id").String()
++					}
++					if err := conn.WriteJSON(map[string]any{"type": "native.event", "event_id": event, "event": json.RawMessage(f)}); err != nil {
++						cancel()
++						return
++					}
++				}
++			}
++		}
++		cancel()
++		sent, missing, observed, n := turn.Result()
++		if failed || !sent || terminal == "" || observed != terminal {
++			class := "unknown"
++			if !sent {
++				class = "not_sent"
++			} else if missing && !visible {
++				class = "parent_rejected"
++			}
++			reject(class)
++			return
++		}
++		current, ok = h.nativeGrant(prefix, model)
++		if !ok || current != grant || !authorized() || !routeUnchanged() {
++			reject("unknown")
++			return
++		}
++		if err := conn.WriteJSON(map[string]any{"type": "native.committed", "event_id": event, "auth_index": idx, "generation": generation, "registration_epoch": grant.epoch, "credential_version": grant.credential, "model": requested, "response_id": terminal, "frame_bytes": n}); err != nil {
++			return
++		}
++		turn.ForgetHistory()
++		prior = turn
++		parent = terminal
++	}
++}
+diff --git a/sdk/api/handlers/openai/openai_responses_native_conformance_test.go b/sdk/api/handlers/openai/openai_responses_native_conformance_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..f1051c0d4d8a0d05474ad7f782da7bea18f8df02
+--- /dev/null
++++ b/sdk/api/handlers/openai/openai_responses_native_conformance_test.go
+@@ -0,0 +1,250 @@
++package openai
++
++import (
++	"context"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/MoeForge/moego/ojson"
++	"github.com/gin-gonic/gin"
++	"github.com/google/uuid"
++	"github.com/gorilla/websocket"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
++	runtimeexecutor "github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
++	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
++	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
++)
++
++func TestNativeResponsesRouteConformance(t *testing.T) {
++	for _, mode := range []string{"bound", "config-reloaded", "executor-replaced", "http-only", "rotate-before-seed", "rotate-before-delta", "account-change", "override", "case", "no-principal", "denied", "rotated-caller", "revoked-at-terminal", "semantic", "close-only"} {
++		t.Run(mode, func(t *testing.T) {
++			var posts, sockets, creates, wrong atomic.Int32
++			policy := &revocableWebsocketAccessProvider{}
++			if mode == "denied" {
++				policy.deniedModel = "a/sample"
++			}
++			sizes := make(chan int, 3)
++			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				if r.Method != http.MethodGet {
++					posts.Add(1)
++					w.WriteHeader(405)
++					return
++				}
++				if mode == "http-only" {
++					w.WriteHeader(426)
++					return
++				}
++				if r.Header.Get("Authorization") != "Bearer fixture-a" {
++					wrong.Add(1)
++				}
++				c, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
++				if err != nil {
++					return
++				}
++				defer c.Close()
++				sockets.Add(1)
++				for i := 1; ; i++ {
++					_, b, e := c.ReadMessage()
++					if e != nil {
++						return
++					}
++					creates.Add(1)
++					sizes <- len(b)
++					g := func(k string) string { return ojson.GetBytesNoCopy(b, k).String() }
++					if g("model") != "sample" || g("type") != "response.create" || (i == 2 && g("previous_response_id") != "resp-1") {
++						wrong.Add(1)
++					}
++					if i == 2 && (mode == "semantic" || mode == "close-only") {
++						if mode == "semantic" {
++							_ = c.WriteJSON(map[string]any{"type": "error", "event_id": g("event_id"), "error": map[string]string{"code": "previous_response_not_found", "type": "invalid_request_error", "param": "previous_response_id"}})
++						}
++						_ = c.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(1008, ""))
++						return
++					}
++					if mode == "revoked-at-terminal" {
++						policy.revoked.Store(true)
++					}
++					_ = c.WriteJSON(map[string]any{"type": "response.completed", "response": map[string]any{"id": fmt.Sprintf("resp-%d", i), "status": "completed", "output": []any{}}})
++				}
++			}))
++			defer up.Close()
++			cfg := &config.Config{}
++			m := coreauth.NewManager(nil, nil, nil)
++			m.SetConfig(cfg)
++			m.RegisterExecutor(runtimeexecutor.NewCodexAutoExecutor(cfg))
++			ids := map[string]string{}
++			reg := registry.GetGlobalRegistry()
++			for _, p := range []string{"a", "b"} {
++				id := t.Name() + p
++				ids[p] = id
++				attrs := map[string]string{"api_key": "fixture-" + p, "base_url": up.URL, "websockets": "true"}
++				if mode == "override" && p == "a" {
++					attrs["header:Authorization"] = "Bearer fixture-b"
++				}
++				_, e := m.Register(context.Background(), &coreauth.Auth{ID: id, Prefix: p, Provider: "codex", Status: coreauth.StatusActive, Attributes: attrs})
++				if e != nil {
++					t.Fatal(e)
++				}
++				reg.RegisterClient(id, "codex", []*registry.ModelInfo{{ID: p + "/sample"}})
++				defer reg.UnregisterClient(id)
++			}
++			h := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&cfg.SDKConfig, m))
++			if mode != "no-principal" {
++				h.AccessManager = sdkaccess.NewManager()
++				h.AccessManager.SetProviders([]sdkaccess.Provider{policy})
++			}
++			router := gin.New()
++			router.GET("/v1/responses", h.ResponsesWebsocket)
++			server := httptest.NewServer(router)
++			defer server.Close()
++			dial := websocket.Dialer{Subprotocols: []string{nativeResponsesProtocol}}
++			model := "a/sample"
++			if mode == "case" {
++				model = "a/SAMPLE"
++			}
++			w, resp, e := dial.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", http.Header{"Authorization": {"Bearer key-1"}, nativeModelHeader: {model}, nativePrefixHeader: {"a"}})
++			if mode == "denied" || mode == "no-principal" {
++				if w != nil {
++					w.Close()
++				}
++				if e == nil || resp == nil || resp.StatusCode != 403 || sockets.Load() != 0 {
++					t.Fatal("no routing authority")
++				}
++				return
++			}
++			if mode == "case" {
++				if w != nil {
++					w.Close()
++				}
++				if e == nil || resp == nil || resp.StatusCode != 409 || creates.Load() != 0 {
++					t.Fatal("case variant must fail admission")
++				}
++				return
++			}
++			if e != nil {
++				t.Fatal(e)
++			}
++			defer w.Close()
++			if w.Subprotocol() != nativeResponsesProtocol {
++				t.Fatal("no negotiation")
++			}
++			next := func() []byte {
++				t.Helper()
++				_ = w.SetReadDeadline(time.Now().Add(4 * time.Second))
++				_, b, e := w.ReadMessage()
++				if e != nil {
++					t.Fatal(e)
++				}
++				return b
++			}
++			get := func(b []byte, k string) string { return ojson.GetBytesNoCopy(b, k).String() }
++			ready := next()
++			a, _ := m.GetByID(ids["a"])
++			if get(ready, "type") != "native.ready" || get(ready, "auth_index") != a.Index || get(ready, "model") != "a/sample" || sockets.Load() != 0 {
++				t.Fatal("invalid admission")
++			}
++			rotate := func() {
++				t.Helper()
++				old, _ := m.GetByID(ids["a"])
++				old.Attributes["api_key"] = "fixture-replacement"
++				if _, e := m.Register(context.Background(), old); e != nil {
++					t.Fatal(e)
++				}
++			}
++			turn := func(parent string) []byte {
++				t.Helper()
++				id := uuid.NewString()
++				msg := map[string]any{"type": "response.create", "model": "a/sample", "event_id": id, "input": []any{}}
++				if parent != "" {
++					msg["previous_response_id"] = parent
++				}
++				if e := w.WriteJSON(msg); e != nil {
++					t.Fatal(e)
++				}
++				for {
++					b := next()
++					if get(b, "event_id") != id {
++						t.Fatal("uncorrelated reply")
++					}
++					if get(b, "type") != "native.event" {
++						return b
++					}
++				}
++			}
++			if mode == "config-reloaded" {
++				m.SetConfig(&config.Config{})
++			}
++			if mode == "rotate-before-seed" {
++				rotate()
++			}
++			if mode == "account-change" {
++				old, _ := m.GetByID(ids["a"])
++				old.Metadata = map[string]any{"account_id": "fixture-other"}
++				if _, e := m.Update(context.Background(), old); e != nil {
++					t.Fatal(e)
++				}
++			}
++			if mode == "rotated-caller" {
++				policy.rotated.Store(true)
++			}
++			var alternate websocketDirectCaptureExecutor
++			if mode == "executor-replaced" {
++				m.RegisterExecutor(&alternate)
++			}
++			seed := turn("")
++			if mode == "executor-replaced" {
++				alternate.mu.Lock()
++				n := len(alternate.payloads)
++				alternate.mu.Unlock()
++				if n != 0 || get(seed, "disposition") != "not_sent" {
++					t.Fatalf("alternate dispatches=%d; refusal required before dispatch", n)
++				}
++				return
++			}
++			if mode == "revoked-at-terminal" {
++				if get(seed, "disposition") != "unknown" || creates.Load() != 1 {
++					t.Fatal("revoked receipt")
++				}
++				return
++			}
++			if mode == "config-reloaded" || mode == "rotated-caller" || mode == "account-change" || mode == "override" || mode == "http-only" || mode == "rotate-before-seed" {
++				if get(seed, "disposition") != "not_sent" || creates.Load() != 0 || posts.Load() != 0 {
++					t.Fatal("seed delivered or no pre-write refusal")
++				}
++				return
++			}
++			if get(seed, "type") != "native.committed" || get(seed, "response_id") != "resp-1" || get(seed, "generation") != get(ready, "generation") || ojson.GetBytesNoCopy(seed, "frame_bytes").Int() != int64(<-sizes) {
++				t.Fatalf("seed result=%s disposition=%s socket=%d creates=%d", get(seed, "type"), get(seed, "disposition"), sockets.Load(), creates.Load())
++			}
++			if mode == "rotate-before-delta" {
++				rotate()
++			}
++			delta := turn("resp-1")
++			want := ""
++			count := int32(2)
++			switch mode {
++			case "semantic":
++				want = "parent_rejected"
++			case "close-only":
++				want = "unknown"
++			case "rotate-before-delta":
++				want = "not_sent"
++				count = 1
++			case "bound":
++				if get(delta, "type") != "native.committed" || get(delta, "response_id") != "resp-2" {
++					t.Fatal("no second commit")
++				}
++			}
++			if get(delta, "disposition") != want || posts.Load() != 0 || wrong.Load() != 0 || sockets.Load() != 1 || creates.Load() != count {
++				t.Fatalf("classification=%s want=%s creates=%d sockets=%d wrong=%d posts=%d", get(delta, "disposition"), want, creates.Load(), sockets.Load(), wrong.Load(), posts.Load())
++			}
++		})
++	}
++}
+diff --git a/sdk/api/handlers/openai/openai_responses_native_test.go b/sdk/api/handlers/openai/openai_responses_native_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..408f015cec25991bc1ea89a01273b34dbc58d6ff
+--- /dev/null
++++ b/sdk/api/handlers/openai/openai_responses_native_test.go
+@@ -0,0 +1,28 @@
++package openai
++
++import (
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/gin-gonic/gin"
++	"github.com/gorilla/websocket"
++)
++
++// No model frame may be sent before the engine acknowledges the strict protocol.
++// Stock servers legitimately upgrade without selecting it; they are not eligible.
++func TestNativeResponsesNegotiationRequiresSelectedIdentity(t *testing.T) {
++	router := gin.New()
++	h := &OpenAIResponsesAPIHandler{}
++	router.GET("/v1/responses", h.ResponsesWebsocket)
++	server := httptest.NewServer(router)
++	defer server.Close()
++	dialer := websocket.Dialer{Subprotocols: []string{"responses.native.v1"}}
++	ws, resp, err := dialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", nil)
++	if ws != nil {
++		_ = ws.Close()
++	}
++	if err == nil || resp == nil || resp.StatusCode != 400 {
++		t.Fatal("strict upgrade without selected identity must be refused before any model frame")
++	}
++}
+diff --git a/sdk/api/handlers/openai/openai_responses_websocket.go b/sdk/api/handlers/openai/openai_responses_websocket.go
+index 4d9fca65a803b746f8064ed2775269cb0883a172..0e9a52088eebf6337dfc5497b5330ebd9fb7177f 100644
+--- a/sdk/api/handlers/openai/openai_responses_websocket.go
++++ b/sdk/api/handlers/openai/openai_responses_websocket.go
+@@ -374,9 +374,9 @@ func (w *responsesWebsocketWriter) closeForUpstreamDisconnect(err error, wsTimel
+ 			timelineLog.Append("response", payload, time.Now())
+ 		}
+ 		log.Infof(
+-			"responses websocket: downstream_out disconnect_error event=%s payload=%s",
++			"responses websocket: downstream_out disconnect_error event=%s bytes=%d",
+ 			websocketPayloadEventType(payload),
+-			websocketPayloadPreview(payload),
++			len(payload),
+ 		)
+ 	}
+ 	if errClose != nil && !errors.Is(errClose, websocket.ErrCloseSent) {
+@@ -503,6 +503,10 @@ func (h *OpenAIResponsesAPIHandler) authenticateResponsesWebsocketTurn(c *gin.Co
+ // response events back as JSON websocket text messages. `response.interrupt`
+ // is forwarded to the current Codex upstream socket without starting a new turn.
+ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
++	if wantsNativeResponses(c.Request) {
++		h.nativeResponses(c)
++		return
++	}
+ 	upgrader := responsesWebsocketUpgrader
+ 	upgrader.EnableCompression = responsesWebsocketCompressionEnabled.Load()
+ 	conn, err := upgrader.Upgrade(c.Writer, c.Request, websocketUpgradeHeaders(c.Request))
+@@ -767,11 +771,11 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
+ 		}
+ 		updateKeepAlive()
+ 		// log.Infof(
+-		// 	"responses websocket: downstream_in id=%s type=%d event=%s payload=%s",
++		// 	"responses websocket: downstream_in id=%s type=%d event=%s bytes=%d",
+ 		// 	passthroughSessionID,
+ 		// 	msgType,
+ 		// 	websocketPayloadEventType(payload),
+-		// 	websocketPayloadPreview(payload),
++		// 	len(payload),
+ 		// )
+ 		wsTimelineLog.BeginRequest()
+ 		wsTimelineLog.Append("request", payload, time.Now())
+@@ -791,11 +795,11 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
+ 			markAPIResponseTimestamp(c)
+ 			errorPayload, errWrite := writeResponsesWebsocketError(writer, wsTimelineLog, errAuth)
+ 			log.Infof(
+-				"responses websocket: downstream_out id=%s type=%d event=%s payload=%s",
++				"responses websocket: downstream_out id=%s type=%d event=%s bytes=%d",
+ 				passthroughSessionID,
+ 				websocket.TextMessage,
+ 				websocketPayloadEventType(errorPayload),
+-				websocketPayloadPreview(errorPayload),
++				len(errorPayload),
+ 			)
+ 			if errWrite != nil {
+ 				log.Warnf(
+@@ -994,11 +998,11 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
+ 			markAPIResponseTimestamp(c)
+ 			errorPayload, errWrite := writeResponsesWebsocketError(writer, wsTimelineLog, errMsg)
+ 			log.Infof(
+-				"responses websocket: downstream_out id=%s type=%d event=%s payload=%s",
++				"responses websocket: downstream_out id=%s type=%d event=%s bytes=%d",
+ 				passthroughSessionID,
+ 				websocket.TextMessage,
+ 				websocketPayloadEventType(errorPayload),
+-				websocketPayloadPreview(errorPayload),
++				len(errorPayload),
+ 			)
+ 			if errWrite != nil {
+ 				log.Warnf(
+diff --git a/sdk/api/handlers/openai/openai_responses_websocket_diagnostic_test.go b/sdk/api/handlers/openai/openai_responses_websocket_diagnostic_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..e61d21c532f354c8300ebd7e76d6726efb854c03
+--- /dev/null
++++ b/sdk/api/handlers/openai/openai_responses_websocket_diagnostic_test.go
+@@ -0,0 +1,13 @@
++package openai
++
++import "testing"
++
++// The peer controls both the error body and the type field. Only known event
++// names may be included in ordinary diagnostics; request-detail logging is separate.
++func TestResponsesWebsocketDiagnosticTypeIsAllowlisted(t *testing.T) {
++	for _, it := range []struct{ frame, want string }{{`{"type":"error","error":{"message":"synthetic marker"}}`, "error"}, {`{"type":"synthetic marker"}`, "other"}, {`{"type":{"detail":"synthetic marker"}}`, "other"}} {
++		if got := websocketPayloadEventType([]byte(it.frame)); got != it.want {
++			t.Fatal("diagnostic event type was not restricted to known scalar values")
++		}
++	}
++}
+diff --git a/sdk/api/handlers/openai/openai_responses_websocket_forward.go b/sdk/api/handlers/openai/openai_responses_websocket_forward.go
+index f194cc36fb8dc24d0abbf2e311a5a2504f706995..49c56f8a5f064092484525efd17491ba08ffc7a8 100644
+--- a/sdk/api/handlers/openai/openai_responses_websocket_forward.go
++++ b/sdk/api/handlers/openai/openai_responses_websocket_forward.go
+@@ -117,11 +117,11 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
+ 		errorPayload, wrote, errTerminate := writeResponsesWebsocketTerminalError(writer, wsTimelineLog, errMsg, nil)
+ 		if wrote {
+ 			log.Infof(
+-				"responses websocket: downstream_out id=%s type=%d event=%s payload=%s",
++				"responses websocket: downstream_out id=%s type=%d event=%s bytes=%d",
+ 				sessionID,
+ 				websocket.TextMessage,
+ 				websocketPayloadEventType(errorPayload),
+-				websocketPayloadPreview(errorPayload),
++				len(errorPayload),
+ 			)
+ 		}
+ 		cancel(errMsg.Error)
+@@ -303,22 +303,22 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
+ 					errorPayload, wrote, errTerminate := writeResponsesWebsocketTerminalError(writer, wsTimelineLog, payloadErrMsg, payloads[i])
+ 					if wrote {
+ 						log.Infof(
+-							"responses websocket: downstream_out id=%s type=%d event=%s payload=%s",
++							"responses websocket: downstream_out id=%s type=%d event=%s bytes=%d",
+ 							sessionID,
+ 							websocket.TextMessage,
+ 							websocketPayloadEventType(errorPayload),
+-							websocketPayloadPreview(errorPayload),
++							len(errorPayload),
+ 						)
+ 					}
+ 					cancel(payloadErrMsg.Error)
+ 					return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), payloadErrMsg, errTerminate
+ 				}
+ 				// log.Infof(
+-				// 	"responses websocket: downstream_out id=%s type=%d event=%s payload=%s",
++				// 	"responses websocket: downstream_out id=%s type=%d event=%s bytes=%d",
+ 				// 	sessionID,
+ 				// 	websocket.TextMessage,
+ 				// 	websocketPayloadEventType(payloads[i]),
+-				// 	websocketPayloadPreview(payloads[i]),
++				// 	len(payloads[i]),
+ 				// )
+ 				if turnEnded && opts.localInterrupt != nil && opts.localInterrupt.isActive() {
+ 					// Stop claiming local interrupts before the client can see
+diff --git a/sdk/api/handlers/openai/openai_responses_websocket_timeline.go b/sdk/api/handlers/openai/openai_responses_websocket_timeline.go
+index ef2fc843ab8f66a3ee33cecb1d963761bad1f4f5..3f02c80870faf61a0baab448fd5890c41ba81465 100644
+--- a/sdk/api/handlers/openai/openai_responses_websocket_timeline.go
++++ b/sdk/api/handlers/openai/openai_responses_websocket_timeline.go
+@@ -215,20 +215,12 @@ func appendWebsocketEvent(builder *strings.Builder, eventType string, payload []
+ 
+ func websocketPayloadEventType(payload []byte) string {
+ 	eventType := strings.TrimSpace(ojson.GetBytesNoCopy(payload, "type").String())
+-	if eventType == "" {
+-		return "-"
++	switch eventType {
++	case "error", "response.created", "response.completed", "response.done", "response.failed", "response.incomplete":
++		return eventType
++	default:
++		return "other"
+ 	}
+-	return eventType
+-}
+-
+-func websocketPayloadPreview(payload []byte) string {
+-	trimmedPayload := bytes.TrimSpace(payload)
+-	if len(trimmedPayload) == 0 {
+-		return "<empty>"
+-	}
+-	previewText := strings.ReplaceAll(string(trimmedPayload), "\n", "\\n")
+-	previewText = strings.ReplaceAll(previewText, "\r", "\\r")
+-	return previewText
+ }
+ 
+ func isResponsesWebsocketCompletionEvent(eventType string) bool {
+diff --git a/sdk/cliproxy/auth/conductor_request_scoped_errors.go b/sdk/cliproxy/auth/conductor_request_scoped_errors.go
+index 3ab268d5aaeeaddd099b46774fc41efcef52e58c..d0276fbfefb4071771cc76052a7f3889fa08c4c7 100644
+--- a/sdk/cliproxy/auth/conductor_request_scoped_errors.go
++++ b/sdk/cliproxy/auth/conductor_request_scoped_errors.go
+@@ -364,6 +364,16 @@ func markRoundEndedBySchedulerReject(err error) error {
+ 	return &roundEndedBySchedulerRejectError{cause: err}
+ }
+ 
++// NativeRouteUnchanged captures an immutable configuration snapshot and executor
++// revision without exposing either configuration or credentials to the caller.
++func (m *Manager) NativeRouteUnchanged(provider string) func() bool {
++	cfg := m.runtimeConfigSnapshot()
++	revision := m.ExecutorRevision(provider)
++	return func() bool {
++		return cfg != nil && !cfg.Home.Enabled && cfg == m.runtimeConfigSnapshot() && revision == m.ExecutorRevision(provider)
++	}
++}
++
+ func (m *Manager) runtimeConfigSnapshot() *internalconfig.Config {
+ 	if m == nil {
+ 		return nil
+diff --git a/sdk/cliproxy/auth/conductor_stream.go b/sdk/cliproxy/auth/conductor_stream.go
+index 4c8e9079d05d37b2ea20cb329f88e59e6dca7e43..1b340463bde63b6892255b4a75c244b1878742d7 100644
+--- a/sdk/cliproxy/auth/conductor_stream.go
++++ b/sdk/cliproxy/auth/conductor_stream.go
+@@ -691,6 +691,17 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context,
+ 		ctx = context.Background()
+ 	}
+ 	executor = executorForAuth(executor, auth)
++	startStreamAttempt := executor.ExecuteStream
++	if strict := cliproxyexecutor.NativeTurnFrom(ctx); strict != nil {
++		native, ok := executor.(interface {
++			ExecuteNativeResponsesStream(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error)
++		})
++		if !ok || auth == nil || provider != "codex" || auth.Index != strict.ExpectedIndex || m.HomeEnabled() || len(execModels) != 1 || !strict.BeginDispatch() {
++			return nil, cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError()
++		}
++		allowRetry = false
++		startStreamAttempt = native.ExecuteNativeResponsesStream
++	}
+ 	baseCtx := contextWithRequestedModelAlias(ctx, opts, routeModel)
+ 	var lastErr error
+ 	var upstreamErr error
+@@ -786,7 +797,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context,
+ 		var streamResult *cliproxyexecutor.StreamResult
+ 		errStream := errIntercept
+ 		if errStream == nil {
+-			streamResult, errStream = executor.ExecuteStream(attemptCtx, auth, execReq, execOpts)
++			streamResult, errStream = startStreamAttempt(attemptCtx, auth, execReq, execOpts)
+ 		}
+ 		syncActiveAuth()
+ 		errStream = markUpstreamExecutionAttemptFromContext(attemptCtx, errStream)
+diff --git a/sdk/cliproxy/executor/native_turn.go b/sdk/cliproxy/executor/native_turn.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..07b9b7e52a629dfa4f8141fa586fd90f0a044290
+--- /dev/null
++++ b/sdk/cliproxy/executor/native_turn.go
+@@ -0,0 +1,120 @@
++package executor
++
++import (
++	"context"
++	"sync"
++
++	"github.com/MoeForge/moego/ojson"
++)
++
++// NativeTurn is a per-create, process-local witness. Only the native executor may
++// claim the write. No retry, including a retry in an outer scheduler, gets a second claim.
++// The concrete socket reference is never serialized. A seed has no prior socket.
++type NativeTurn struct {
++	ExpectedIndex, ExpectedModel, Parent, EventID     string
++	CheckGrant                                        func(id, index string, epoch, version uint64) bool
++	prior                                             *NativeTurn
++	mu                                                sync.Mutex
++	socket                                            any
++	identity                                          nativeIdentity
++	dispatched, attempted, observed, rejected, sealed bool
++	terminal                                          string
++	bytes                                             int
++}
++type nativeIdentity struct {
++	ID, Index, Model, Account string
++	Epoch, Version            uint64
++}
++type nativeTurnKey struct{}
++
++func NewNativeTurn(index, parent, event string, prior *NativeTurn) *NativeTurn {
++	return &NativeTurn{ExpectedIndex: index, Parent: parent, EventID: event, prior: prior}
++}
++func WithNativeTurn(ctx context.Context, t *NativeTurn) context.Context {
++	return context.WithValue(ctx, nativeTurnKey{}, t)
++}
++func NativeTurnFrom(ctx context.Context) *NativeTurn {
++	if ctx == nil {
++		return nil
++	}
++	t, _ := ctx.Value(nativeTurnKey{}).(*NativeTurn)
++	return t
++}
++
++// BeginDispatch consumes this turn's single dispatch slot, including a failed dial.
++// It is not evidence that a model frame was written.
++func (t *NativeTurn) BeginDispatch() bool {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	if t.sealed || t.dispatched {
++		return false
++	}
++	t.dispatched = true
++	return true
++}
++
++func (t *NativeTurn) Claim(conn any, id, index, model, account string, epoch, version uint64, wire []byte) bool {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	ident := nativeIdentity{id, index, model, account, epoch, version}
++	if t.sealed || t.attempted || conn == nil || index != t.ExpectedIndex || id == "" || model == "" {
++		return false
++	}
++	if ojson.GetBytesNoCopy(wire, "previous_response_id").String() != t.Parent || ojson.GetBytesNoCopy(wire, "event_id").String() != t.EventID {
++		return false
++	}
++	if t.prior != nil {
++		p := t.prior
++		p.mu.Lock()
++		ok := p.socket == conn && p.identity == ident && p.terminal == t.Parent && t.Parent != ""
++		p.mu.Unlock()
++		if !ok {
++			return false
++		}
++	} else if t.Parent != "" {
++		return false
++	}
++	if t.CheckGrant != nil && !t.CheckGrant(id, index, epoch, version) {
++		return false
++	}
++	t.socket = conn
++	t.identity = ident
++	t.attempted = true
++	t.bytes = len(wire)
++	return true
++}
++
++// Observe reads the actual upstream frames, before translation, buffering, or logging.
++func (t *NativeTurn) Observe(conn any, raw []byte) {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	if t.sealed || !t.attempted || t.socket != conn {
++		return
++	}
++	get := func(k string) string { return ojson.GetBytesNoCopy(raw, k).String() }
++	kind := get("type")
++	if !t.observed && t.Parent != "" && kind == "error" && get("error.type") == "invalid_request_error" && get("error.code") == "previous_response_not_found" && get("error.param") == "previous_response_id" && get("event_id") == t.EventID && get("stream_id") == "" {
++		t.rejected = true
++	}
++	t.observed = true
++	if kind == "response.completed" && get("response.status") == "completed" {
++		t.terminal = get("response.id")
++	}
++}
++func (t *NativeTurn) Result() (attempted, rejected bool, terminal string, size int) {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	// A refusal must close the gate, not merely sample its current state.
++	t.sealed = true
++	return t.attempted, t.rejected, t.terminal, t.bytes
++}
++
++// ForgetHistory bounds a connection to one previous terminal receipt.
++func (t *NativeTurn) ForgetHistory() {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	t.prior = nil
++	// The grant callback captures this create's authorization context and body.
++	// Neither is part of a completed socket's continuation receipt.
++	t.CheckGrant = nil
++}
+diff --git a/sdk/cliproxy/executor/native_turn_test.go b/sdk/cliproxy/executor/native_turn_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..45f4cf6754bf6819bc0aa845b3daa835809e29e0
+--- /dev/null
++++ b/sdk/cliproxy/executor/native_turn_test.go
+@@ -0,0 +1,51 @@
++package executor
++
++import "testing"
++
++func TestNativeTurnRefusalClosesWriteGate(t *testing.T) {
++	turn := NewNativeTurn("index", "", "event", nil)
++	sent, _, _, _ := turn.Result()
++	if sent {
++		t.Fatal("unsubmitted turn reported as sent")
++	}
++	if turn.BeginDispatch() || turn.Claim(new(int), "a", "index", "model", "account", 1, 1, []byte(`{"event_id":"event"}`)) {
++		t.Fatal("a reported refusal left the write gate open")
++	}
++}
++
++func TestNativeTurnRequiresSameSocketIdentityAndOneWrite(t *testing.T) {
++	a, b := new(int), new(int)
++	first := NewNativeTurn("index", "", "first", nil)
++	claim := func(t *NativeTurn, conn *int, ver uint64, wire string) bool {
++		return t.Claim(conn, "a", "index", "model", "account", 1, ver, []byte(wire))
++	}
++	if !claim(first, a, 1, `{"event_id":"first"}`) {
++		t.Fatal("seed refused")
++	}
++	first.Observe(a, []byte(`{"type":"response.completed","response":{"id":"r1","status":"completed"}}`))
++	delta := NewNativeTurn("index", "r1", "next", first)
++	const wire = `{"event_id":"next","previous_response_id":"r1"}`
++	if claim(delta, b, 1, wire) || claim(delta, a, 2, wire) || !claim(delta, a, 1, wire) || claim(delta, a, 1, wire) {
++		t.Fatal("replacement socket, grant generation, or repeat write accepted; or a bound delta refused")
++	}
++}
++func TestNativeParentRejectionIsNotAPreWriteRefusal(t *testing.T) {
++	const refusal = `{"type":"error","event_id":"next","error":{"type":"invalid_request_error","code":"previous_response_not_found","param":"previous_response_id"}}`
++	for _, tc := range []struct {
++		name, first, reply string
++		want               bool
++	}{{"semantic", "", refusal, true}, {"after output", `{"type":"response.output_text.delta"}`, refusal, false}, {"after creation", `{"type":"response.created"}`, refusal, false}, {"text not code", "", `{"type":"error","event_id":"next","error":{"message":"previous_response_not_found"}}`, false}, {"wrong request", "", `{"type":"error","event_id":"other","error":{"type":"invalid_request_error","code":"previous_response_not_found","param":"previous_response_id"}}`, false}} {
++		t.Run(tc.name, func(t *testing.T) {
++			conn := new(int)
++			turn := &NativeTurn{Parent: "r1", EventID: "next", socket: conn, attempted: true}
++			if tc.first != "" {
++				turn.Observe(conn, []byte(tc.first))
++			}
++			turn.Observe(conn, []byte(tc.reply))
++			sent, rejected, _, _ := turn.Result()
++			if !sent || rejected != tc.want {
++				t.Fatalf("sent=%v rejected=%v", sent, rejected)
++			}
++		})
++	}
++}
