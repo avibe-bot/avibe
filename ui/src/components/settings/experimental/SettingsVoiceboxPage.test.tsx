@@ -65,6 +65,8 @@ function routeApi(handlers: Record<string, (init?: RequestInit) => Response>) {
   });
 }
 
+const digitsOf = () => [1, 2, 3, 4, 5, 6]
+  .map((n) => (screen.getByLabelText(`Digit ${n} of 6`) as HTMLInputElement).value).join('');
 const calls = () => apiFetch.mock.calls.map(([path, init]) => `${(init as RequestInit | undefined)?.method ?? 'GET'} ${path}`);
 
 afterEach(() => {
@@ -119,7 +121,13 @@ describe('voice hardware settings', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Bind' }));
     expect(await screen.findByText('That code is wrong or has expired. Whatever the voice hardware shows now is the one that counts.')).toBeTruthy();
     expect((screen.getByLabelText('Digit 6 of 6') as HTMLInputElement).value).toBe('0');  // Digits stay.
+    // Correcting one filled box replaces that digit only.
+    fireEvent.change(screen.getByLabelText('Digit 3 of 6'), { target: { value: '05' } });
+    expect(digitsOf()).toBe('005000');
+    fireEvent.change(screen.getByLabelText('Digit 6 of 6'), { target: { value: '09' } });
+    expect(digitsOf()).toBe('005009');
     fireEvent.paste(first, { clipboardData: { getData: () => '042137' } });
+    expect(digitsOf()).toBe('042137');
     fireEvent.change(screen.getByLabelText('Who answers'), { target: { value: 'helper' } });
     fireEvent.click(screen.getByRole('button', { name: 'Bind' }));
     expect(await screen.findByText('Paired device')).toBeTruthy();

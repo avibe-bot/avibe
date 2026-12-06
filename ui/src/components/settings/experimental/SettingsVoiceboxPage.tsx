@@ -98,14 +98,18 @@ function CodeInput({ digits, onChange, invalid, disabled }: {
             'size-12 rounded-lg border text-center text-lg font-semibold tabular-nums text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
             invalid ? 'border-pink/45 bg-pink/[0.06]' : 'border-edge bg-field',
           )}
+          onFocus={(event) => event.target.select()}
           onChange={(event) => {
-            const value = event.target.value;
+            const value = event.target.value.replace(/\D/g, '');
             if (value === '') {
               const next = [...digits];
               next[index] = '';
               onChange(next);
+            } else if (digit !== '' && value.length === 2) {
+              // One key typed into a filled box replaces its digit; it never spills into the next.
+              fill(index, value[0] === digit ? value[1] : value[0]);
             } else {
-              fill(index, value);
+              fill(index, value);  // A typed digit, or a whole code from autofill.
             }
           }}
           onKeyDown={(event) => {
