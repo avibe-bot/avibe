@@ -13443,6 +13443,7 @@ def workbench_projects_bootstrap():
 @app.route("/api/sessions", methods=["POST"])
 def sessions_create():
     from core.services import sessions as workbench_sessions_service
+    from storage.configured_assistants import ConfiguredAssistantRefusal
     from vibe.sse_broker import broker
 
     payload = request.json or {}
@@ -13469,11 +13470,7 @@ def sessions_create():
 
             reserve_write_lock(conn)
             if agent_id or agent_name:
-                identity = workbench_sessions_service.require_enabled_agent_identity(
-                    conn,
-                    agent_id=agent_id,
-                    agent_name=agent_name,
-                )
+                identity = _workbench_selected_identity(conn, project_id, agent_id, agent_name)
                 agent_id = identity["id"]
                 agent_name = identity["name"]
                 agent_backend = identity["backend"]
@@ -13491,6 +13488,8 @@ def sessions_create():
                 speed=payload.get("speed"),
                 authorization_context=getattr(g, "authorization_context", None),
             )
+    except ConfiguredAssistantRefusal as err:
+        return _assistant_refusal_response(err)
     except workbench_sessions_service.ProjectNotFoundError as err:
         return _coded_error_response(err.code, t("error.projectNotFound", _request_ui_language()), 404)
     except LookupError as err:
@@ -16633,19 +16632,89 @@ def _publish_visible_input_message(
     return row
 
 
+def _require_workbench_send_target(conn, session, user_context):
+    from core.vibe_agents import AgentUnavailableError, VibeAgentStore, ensure_agent_selection_access, ensure_session_agent_access
+    from storage.configured_assistants import assistant_refusal, configured_id
+
+    # On pre-integration releases the general default resolver can substitute
+    # an enabled Agent. Check an explicit configured default before that lookup.
+    if not any(session.get(k) for k in ('agent_id', 'agent_name', 'agent_backend')):
+        default = VibeAgentStore._default_agent_name(conn)
+        if configured_id(default):
+            ensure_agent_selection_access(conn, agent_id=default, user_context=user_context)
+            refusal = assistant_refusal(conn, default)
+            if refusal is not None:
+                raise refusal
+
+    try:
+        selected = ensure_session_agent_access(conn, session, user_context=user_context)
+    except AgentUnavailableError as exc:
+        # The strict default resolver can refuse before checking the Agent ACL.
+        if not configured_id(exc.agent_name):
+            raise
+        ensure_agent_selection_access(conn, agent_id=exc.agent_name, user_context=user_context)
+        refusal = assistant_refusal(conn, exc.agent_name)
+        if refusal is not None:
+            raise refusal from exc
+        raise
+    backend = selected.backend if selected is not None else session.get('agent_backend')
+    if selected is None and configured_id(backend):
+        # Even a backend-only historical Session must not disclose an assistant's
+        # display name to someone who cannot use its Agent resource.
+        ensure_agent_selection_access(conn, agent_id=backend, user_context=user_context)
+    refusal = assistant_refusal(conn, backend, agent_name=selected.name if selected is not None else None)
+    if refusal is not None:
+        raise refusal
+
+
+def _workbench_selected_identity(conn, project_id, agent_id, agent_name):
+    """Explain a stale configured selection only to an authorized project caller."""
+    from core.services import sessions as workbench_sessions_service
+    from core.vibe_agents import ensure_agent_selection_access
+    from storage import project_access_service
+    from storage.configured_assistants import assistant_refusal, configured_id
+
+    try:
+        identity = workbench_sessions_service.require_enabled_agent_identity(conn, agent_id=agent_id, agent_name=agent_name)
+    except LookupError:
+        identity = None
+    else:
+        if not configured_id(identity['backend']):
+            return identity
+    authorization = getattr(g, 'authorization_context', None)
+    if authorization is not None and not _has_runtime_management_access(authorization) and not project_access_service.can_chat_project(conn, authorization, project_id):
+        raise workbench_sessions_service.ProjectAccessDeniedError
+    _, _, user_context = _remote_resource_access_context()
+    selected = ensure_agent_selection_access(conn, agent_id=agent_id, agent_name=agent_name, user_context=user_context)
+    if selected is not None:
+        refusal = assistant_refusal(conn, selected.backend, agent_name=selected.name)
+        if refusal is not None:
+            raise refusal
+    if identity is None:
+        # A mismatched or unresolvable pair is not evidence of a deleted assistant.
+        if configured_id(agent_id) or configured_id(agent_name):
+            raise LookupError('Agent not found')
+        return workbench_sessions_service.require_enabled_agent_identity(conn, agent_id=agent_id, agent_name=agent_name)
+    return identity
+
+
+def _assistant_refusal_response(refusal):
+    return _coded_error_response(refusal.code, refusal.render(lambda key, **fields: t(key, _request_ui_language(), **fields)), 409)
+
+
 def _load_workbench_send_target(engine, session_id: str, *, continuing: bool = False):
     """Resolve the Session and Agent access for a user-facing message action."""
     from core.services import sessions as workbench_sessions_service
-    from core.vibe_agents import ensure_session_agent_access
 
     with engine.connect() as conn:
-        session = workbench_sessions_service.get_session(
-            conn, session_id, authorization_context=getattr(g, "authorization_context", None),
-        )
+        authorization = getattr(g, "authorization_context", None)
+        session = workbench_sessions_service.get_session(conn, session_id, authorization_context=authorization)
+        if authorization is not None and not _session_can_chat(conn, authorization, session_id):
+            raise PermissionError("session chat access denied")
         _, _, user_context = _remote_resource_access_context()
         # A continue-on-backend action checks its replacement Agent instead.
         if not continuing:
-            ensure_session_agent_access(conn, session, user_context=user_context)
+            _require_workbench_send_target(conn, session, user_context)
     return session, user_context
 
 
@@ -16669,7 +16738,7 @@ async def sessions_messages_create(session_id: str):
 
     from core.agent_input import is_voice_input
     from core.services import sessions as workbench_sessions_service
-    from core.vibe_agents import ensure_session_agent_access
+    from storage.configured_assistants import ConfiguredAssistantRefusal
     from core.web_push_notifications import (
         WEB_PUSH_AUTHORIZATION_CONTEXTS_METADATA,
         web_push_authorization_context_record,
@@ -16725,6 +16794,8 @@ async def sessions_messages_create(session_id: str):
         session, user_context = await asyncio.to_thread(
             _load_workbench_send_target, engine, session_id, continuing=continue_on_backend is not None,
         )
+    except ConfiguredAssistantRefusal as err:
+        return _assistant_refusal_response(err)
     except LookupError as err:
         if native_answer:
             return jsonify({"answer": answer.receipt("not_found")}), 404
@@ -16852,14 +16923,15 @@ async def sessions_messages_create(session_id: str):
             reserve_write_lock(conn)
             if workbench_sessions_service.is_session_archived(conn, session_id):
                 return None
-            if answer is not None:
+            if continue_agent is None:
                 authorization = getattr(g, "authorization_context", None)
                 current_session = workbench_sessions_service.get_session(
                     conn, session_id, authorization_context=authorization,
                 )
-                ensure_session_agent_access(conn, current_session, user_context=user_context)
                 if authorization is not None and not _session_can_chat(conn, authorization, session_id):
                     raise PermissionError("session chat access denied")
+                _require_workbench_send_target(conn, current_session, user_context)
+            if answer is not None:
                 refused = message_answers.prepare(conn, session_id, web_push_user_key, answer)
                 if refused is not None and refused.get("legacy_passthrough"):
                     # Released clients dispatch unmatched targets/options as ordinary input.
@@ -16972,6 +17044,8 @@ async def sessions_messages_create(session_id: str):
 
     try:
         message = await asyncio.to_thread(_persist_user_row)
+    except ConfiguredAssistantRefusal as err:
+        return _assistant_refusal_response(err)
     except RetryUnavailable as error:
         return _coded_error_response(error.code, error.code, 409)
     except workbench_sessions_service.SessionArchivedError:
@@ -16992,7 +17066,7 @@ async def sessions_messages_create(session_id: str):
         if answer is not None:
             return _coded_error_response("agent_access_forbidden", str(err), 403)
         if continue_agent is None:
-            raise
+            return _coded_error_response("agent_access_forbidden", str(err), 403)
         return jsonify({"error": str(err)}), 403
     if message is not None and "_response" in message:
         result = message["_response"]
