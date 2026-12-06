@@ -32,6 +32,10 @@ fn main() {
     probe::run();
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[path = "support/main_thread_diag.rs"]
+mod main_thread_diag;
+
 #[cfg(target_os = "macos")]
 #[path = "../src/macos_vault_window.rs"]
 mod macos_vault_window;
@@ -384,7 +388,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
                 self.activate();
             }
             self.open_workbench();
-            self.on_main_window(|_, workbench| trace::arm(workbench));
+            self.on_main_window("trace.arm", |_, workbench| trace::arm(workbench));
             trace::watch_the_main_thread(self.app.clone());
             self.reserve_and_draw();
 
@@ -452,7 +456,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
             assert_eq!(after["handler"], "object", "{after}");
             if self.focus {
                 let deadline = Instant::now() + Duration::from_secs(10);
-                while !self.on_main_window(|window, _| window.isKeyWindow()) {
+                while !self.on_main_window("main_window.is_key", |window, _| window.isKeyWindow()) {
                     assert!(Instant::now() < deadline, "focus did not return to the main window");
                     std::thread::sleep(Duration::from_millis(100));
                 }
@@ -684,12 +688,12 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
         fn run_inactive(mut self) {
             let sandbox = format!("http://localhost:{}", self.port);
             assert!(
-                !self.on_main(|mtm| NSApplication::sharedApplication(mtm).isActive()),
+                !self.on_main("nsapp.is_active", |mtm| NSApplication::sharedApplication(mtm).isActive()),
                 "this run needs the app not to be active"
             );
-            assert!(self.on_main_window(|window, _| window.isVisible()));
+            assert!(self.on_main_window("main_window.is_visible", |window, _| window.isVisible()));
             self.open_workbench();
-            self.on_main_window(|_, workbench| trace::arm(workbench));
+            self.on_main_window("trace.arm", |_, workbench| trace::arm(workbench));
             trace::watch_the_main_thread(self.app.clone());
             self.reserve_and_draw();
 
@@ -791,7 +795,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
                         reserve_deadline: RESERVE_DEADLINE,
                     },
                 );
-                self.on_main(|_| ());
+                self.on_main("drain_main_thread", |_| ());
                 view.navigate(format!("http://127.0.0.1:{port}/workbench").parse().unwrap())
                     .unwrap();
                 let ready = self.report("workbench-ready");
@@ -833,7 +837,10 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
                     _ => view.hide().unwrap(),
                 }
                 // Asked on the main thread right behind the hide or the close.
-                let (windows, destroyed) = self.on_main(|mtm| (child_windows(mtm).len(), kept_card_is_destroyed()));
+                let (windows, destroyed) =
+                    self.on_main("child_windows_and_kept_card_destroyed", |mtm| {
+                        (child_windows(mtm).len(), kept_card_is_destroyed())
+                    });
                 assert_eq!(windows, 0, "a card outlived its {ending} Workbench");
                 assert_ne!(
                     destroyed,
@@ -864,7 +871,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
                             latest = Some(latest.map_or(written, |latest| latest.max(written)));
                         }
                         view.close().unwrap();
-                        self.on_main(|_| ());
+                        self.on_main("drain_main_thread", |_| ());
                         match latest {
                             None => "; late writes left in the erased store: 0".to_owned(),
                             Some(written) => format!(
@@ -902,7 +909,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
                         }
                         let last = last.expect("the card had written before its Workbench was hidden");
                         view.close().unwrap();
-                        self.on_main(|_| ());
+                        self.on_main("drain_main_thread", |_| ());
                         if last <= hidden {
                             "; its page made no write after the hide".to_owned()
                         } else {
@@ -962,7 +969,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
             }
             let first: &tauri::Webview = self.main.as_ref();
             first.show().unwrap();
-            self.on_main(|_| ());
+            self.on_main("drain_main_thread", |_| ());
         }
 
         /// A retired Workbench's disposable data is destroyed as a whole: once
@@ -973,7 +980,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
         fn the_retired_store_is_released(&self, ending: &str) -> Duration {
             let started = Instant::now();
             loop {
-                let left = self.on_main(|_| left_of_the_retiring());
+                let left = self.on_main("left_of_the_retiring", |_| left_of_the_retiring());
                 if left.is_empty() {
                     return started.elapsed();
                 }
@@ -1027,7 +1034,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
                 "the retired store is still held beside the next one: {left:?}"
             );
             next.close().unwrap();
-            self.on_main(|_| ());
+            self.on_main("drain_main_thread", |_| ());
         }
 
         /// Erases everything in a web view's data store, as the shell does
@@ -1092,7 +1099,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
         }
 
         fn activate(&self) {
-            self.on_main(|mtm| {
+            self.on_main("nsapp.activate", |mtm| {
                 #[allow(deprecated)]
                 NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
             });
@@ -1191,7 +1198,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
         /// alone leaves the app active when nothing else asks for the front.)
         /// Returns whether this app stopped being the active one.
         fn go_to_another_app(&self) -> bool {
-            self.on_main(|mtm| {
+            self.on_main("nsapp.activate_finder_and_deactivate", |mtm| {
                 // SAFETY: Main thread; plain AppKit calls with constant arguments.
                 unsafe {
                     let finder: Retained<objc2_foundation::NSArray> = objc2::msg_send![
@@ -1205,7 +1212,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
                 NSApplication::sharedApplication(mtm).deactivate();
             });
             let deadline = Instant::now() + Duration::from_millis(1500);
-            while self.on_main(|mtm| NSApplication::sharedApplication(mtm).isActive()) {
+            while self.on_main("nsapp.is_active", |mtm| NSApplication::sharedApplication(mtm).isActive()) {
                 if Instant::now() > deadline {
                     return false;
                 }
@@ -1217,7 +1224,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
         fn hide_the_main_window(&self) {
             self.main.hide().unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
-            while self.on_main_window(|window, _| window.isVisible()) {
+            while self.on_main_window("main_window.is_visible", |window, _| window.isVisible()) {
                 assert!(Instant::now() < deadline, "the main window did not hide");
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -1293,7 +1300,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
             let cover = self.another_window_of_the_app("other");
             let card = self.children()[0].number;
             let leaving = Leaving::After(input.mark());
-            self.on_main({
+            self.on_main("cover_window.order_front", {
                 let cover = cover.clone();
                 move |mtm| {
                     let card = child_windows(mtm).into_iter().next().expect("the card");
@@ -1415,7 +1422,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
                     tauri::LogicalSize::new(4000., 4000.),
                 )
                 .unwrap();
-            self.on_main(|_| ());
+            self.on_main("drain_main_thread", |_| ());
             self.refused_at_open(
                 "a sandbox window asked for by a covered Workbench",
                 &format!("{sandbox}/quiet"),
@@ -1428,13 +1435,13 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
             // commits. The Workbench is read again there, and the window is
             // closed without ever being on screen.
             in_front.set_position(tauri::LogicalPosition::new(20000., 0.)).unwrap();
-            self.on_main(|_| ());
+            self.on_main("drain_main_thread", |_| ());
             self.eval("probe.windows.covered = window.open('about:blank')");
             self.wait_children("a window reserved by an uncovered Workbench", |children| {
                 children.len() == 1
             });
             in_front.set_position(tauri::LogicalPosition::new(0., 0.)).unwrap();
-            self.on_main(|_| ());
+            self.on_main("drain_main_thread", |_| ());
             assert_eq!(
                 self.child_windows(),
                 1,
@@ -1449,7 +1456,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
             // Uncovered, the user has arrived.
             let back = now_ms();
             in_front.close().unwrap();
-            self.on_main(|_| ());
+            self.on_main("drain_main_thread", |_| ());
             self.a_card_asked_for_on_arrival("the web view in front of the Workbench was removed", back);
 
             // The main window comes back and a card is asked for at once: it
@@ -1475,7 +1482,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
             // the keyboard, and nothing moves or changes hands when it starts
             // to take input.
             cover.show().unwrap();
-            self.on_main({
+            self.on_main("cover_window.make_key_and_order_front", {
                 let cover = cover.clone();
                 move |_| ns_window(&cover).makeKeyAndOrderFront(None)
             });
@@ -1520,7 +1527,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
             ));
             self.wait_children("a card", |children| children.len() == 1 && children[0].shown());
             // Read after the card was found displayed: no earlier than that.
-            let displayed = self.on_main(|_| uptime());
+            let displayed = self.on_main("uptime", |_| uptime());
             // Dated an hour ahead and handed over at once, inside the
             // interval: a timestamp never makes an event later than now.
             self.hand_the_card_input(Some(displayed + 3600.0));
@@ -1565,7 +1572,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
         /// One click, one key and one Command key for the card on
         /// screen, dated `dated` on the uptime clock, or now.
         fn hand_the_card_input(&self, dated: Option<f64>) {
-            self.on_main(move |mtm| {
+            self.on_main("deliver_input_to_card", move |mtm| {
                 let card = child_windows(mtm)
                     .into_iter()
                     .find(|window| window.isVisible())
@@ -1631,7 +1638,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
             // question is put to it within 50 ms of the last answer, so one
             // more turn of it here is behind the answer to any question that
             // waited through a blocked stretch before the card was displayed.
-            self.on_main(|_| ());
+            self.on_main("drain_main_thread", |_| ());
             let unanswered = trace::unanswered_between(arrived, displayed);
             if unanswered > 0.0 {
                 println!(
@@ -1657,9 +1664,9 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
 
         /// Hides the app, as Command-H does; returns when it had left the front.
         fn hide_the_app(&self) -> f64 {
-            self.on_main(|mtm| NSApplication::sharedApplication(mtm).hide(None));
+            self.on_main("nsapp.hide", |mtm| NSApplication::sharedApplication(mtm).hide(None));
             let deadline = Instant::now() + Duration::from_secs(10);
-            while self.on_main(|mtm| NSApplication::sharedApplication(mtm).isActive()) {
+            while self.on_main("nsapp.is_active", |mtm| NSApplication::sharedApplication(mtm).isActive()) {
                 assert!(Instant::now() < deadline, "the app did not leave the front");
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -1678,7 +1685,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
 
         /// The numbers of this app's windows that are on screen, front to back.
         fn windows_front_to_back(&self) -> Vec<isize> {
-            self.on_main(|mtm| {
+            self.on_main("nsapp.ordered_windows", |mtm| {
                 let app = NSApplication::sharedApplication(mtm);
                 // SAFETY: Main thread; AppKit's list of this app's windows.
                 let windows: Retained<objc2_foundation::NSArray<NSWindow>> =
@@ -1692,7 +1699,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
         }
 
         fn key_window(&self) -> Option<isize> {
-            self.on_main(|mtm| {
+            self.on_main("nsapp.key_window", |mtm| {
                 NSApplication::sharedApplication(mtm)
                     .keyWindow()
                     .map(|window| window.windowNumber())
@@ -1701,7 +1708,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
 
         fn wait_until_active(&self) {
             let deadline = Instant::now() + Duration::from_secs(10);
-            while !self.on_main(|mtm| NSApplication::sharedApplication(mtm).isActive()) {
+            while !self.on_main("nsapp.is_active", |mtm| NSApplication::sharedApplication(mtm).isActive()) {
                 assert!(Instant::now() < deadline, "the app did not come forward");
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -1815,7 +1822,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
         /// the input stream after that one.
         fn order_the_main_window_out(&self, input: &InputStream) -> u64 {
             let (main, handed) = (self.main.clone(), input.handed.clone());
-            self.on_main(move |_| {
+            self.on_main("main_window.order_out", move |_| {
                 ns_window(&main).orderOut(None);
                 handed.next.load(std::sync::atomic::Ordering::SeqCst)
             })
@@ -1966,12 +1973,12 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
                 if self.focus {
                     // As in the case that failed: shown, and key for a moment.
                     other.show().unwrap();
-                    self.on_main({
+                    self.on_main("other_window.make_key_and_order_front", {
                         let other = other.clone();
                         move |_| ns_window(&other).makeKeyAndOrderFront(None)
                     });
                 } else {
-                    self.on_main(|_| ());
+                    self.on_main("drain_main_thread", |_| ());
                 }
                 trace::round_begins();
                 self.eval(
@@ -2200,23 +2207,36 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
             }
         }
 
-        fn on_main<T: Send + 'static>(&self, work: impl FnOnce(MainThreadMarker) -> T + Send + 'static) -> T {
-            let (tx, rx) = mpsc::channel();
-            self.app
-                .run_on_main_thread(move || {
-                    let _ = tx.send(work(MainThreadMarker::new().expect("main thread")));
-                })
-                .unwrap();
-            rx.recv_timeout(Duration::from_secs(10)).expect("main thread answered")
+        #[track_caller]
+        fn on_main<T: Send + 'static>(
+            &self,
+            operation: &'static str,
+            work: impl FnOnce(MainThreadMarker) -> T + Send + 'static,
+        ) -> T {
+            let app = self.app.clone();
+            crate::main_thread_diag::run_on_main_request(
+                operation,
+                crate::main_thread_diag::MAIN_THREAD_TIMEOUT,
+                move |run| app.run_on_main_thread(move || run(())),
+                move |()| work(MainThreadMarker::new().expect("main thread")),
+                crate::main_thread_diag::capture_own_main_thread_stack,
+                trace::seen,
+            )
+            .unwrap_or_else(|timeout| panic!("{timeout}"))
         }
 
+        #[track_caller]
         fn on_main_window<T: Send + 'static>(
             &self,
+            operation: &'static str,
             work: impl FnOnce(&NSWindow, &WKWebView) -> T + Send + 'static,
         ) -> T {
-            let (tx, rx) = mpsc::channel();
-            self.main
-                .with_webview(move |platform| {
+            let main = self.main.clone();
+            crate::main_thread_diag::run_on_main_request(
+                operation,
+                crate::main_thread_diag::MAIN_THREAD_TIMEOUT,
+                move |run| main.with_webview(move |platform| run(platform)),
+                move |platform| {
                     // SAFETY: Tauri hands out the live objects on the main thread.
                     let (window, webview) = unsafe {
                         (
@@ -2224,15 +2244,18 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
                             Retained::retain(platform.inner().cast::<WKWebView>()).expect("main WKWebView"),
                         )
                     };
-                    let _ = tx.send(work(&window, &webview));
-                })
-                .unwrap();
-            rx.recv_timeout(Duration::from_secs(10)).expect("main thread answered")
+                    crate::main_thread_diag::record_main_window(window.windowNumber());
+                    work(&window, &webview)
+                },
+                crate::main_thread_diag::capture_own_main_thread_stack,
+                trace::seen,
+            )
+            .unwrap_or_else(|timeout| panic!("{timeout}"))
         }
 
         /// Every native window that holds a child webview.
         fn children(&self) -> Vec<Seen> {
-            self.on_main_window(|main_window, main_webview| {
+            let seen = self.on_main_window("children.inspect", |main_window, main_webview| {
                 let mtm = MainThreadMarker::new().expect("main thread");
                 // SAFETY: Main thread; every object is live for this closure.
                 unsafe {
@@ -2281,7 +2304,10 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
                         })
                         .collect()
                 }
-            })
+            });
+            let numbers: Vec<isize> = seen.iter().map(|child| child.number).collect();
+            crate::main_thread_diag::record_sandbox_windows(&numbers);
+            seen
         }
 
         fn wait_children(&self, what: &str, done: impl Fn(&[Seen]) -> bool) -> Vec<Seen> {
@@ -2299,14 +2325,14 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
         /// A grid of colours from the first child window that is on screen, as
         /// its own views draw it. `None` while no child is on screen.
         fn child_pixels(&self) -> Option<Vec<(u8, u8, u8)>> {
-            self.on_main(|mtm| {
+            self.on_main("child_window.pixels", |mtm| {
                 let window = child_windows(mtm).into_iter().find(|window| window.isVisible())?;
                 window_pixels(&window)
             })
         }
 
         fn close_child_as_the_user(&self) {
-            self.on_main(|mtm| {
+            self.on_main("child_window.perform_close", |mtm| {
                 for window in child_windows(mtm) {
                     window.performClose(None);
                 }
@@ -2315,7 +2341,14 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
 
         /// Counted without the main window, which may be gone.
         fn child_windows(&self) -> usize {
-            self.on_main(|mtm| child_windows(mtm).len())
+            self.on_main("child_windows.len", |mtm| {
+                let numbers: Vec<isize> = child_windows(mtm)
+                    .iter()
+                    .map(|window| window.windowNumber())
+                    .collect();
+                crate::main_thread_diag::record_sandbox_windows(&numbers);
+                numbers.len()
+            })
         }
     }
 
@@ -2546,10 +2579,12 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
         }
 
         fn windows(mtm: MainThreadMarker) -> Vec<isize> {
-            super::child_windows(mtm)
+            let numbers: Vec<isize> = super::child_windows(mtm)
                 .iter()
                 .map(|window| window.windowNumber())
-                .collect()
+                .collect();
+            crate::main_thread_diag::record_sandbox_windows(&numbers);
+            numbers
         }
 
         /// The three things the module reads about the Workbench's web view.
