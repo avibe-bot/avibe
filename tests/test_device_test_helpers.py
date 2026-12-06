@@ -482,3 +482,35 @@ def test_worker_sigterm_does_not_deadlock_while_registry_lock_is_held():
         if info:
             _cleanup_leaked_pid(int(info["grandchild_pid"]), float(info["grandchild_created"]))
             _cleanup_leaked_pid(int(info["child_pid"]), float(info["child_created"]))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process-group ownership")
+def test_reap_child_works_when_psutil_is_monkeypatched(monkeypatch: pytest.MonkeyPatch):
+    import json
+    from types import SimpleNamespace
+    import psutil
+    from tests.fixtures.device_test_helpers import owned_process_group
+
+    info: dict[str, object] = {}
+    try:
+        with owned_process_group(
+            [sys.executable, "-c", _LISTENING_GRANDCHILD_LAUNCHER],
+            stdout=subprocess.PIPE,
+            text=True,
+            close_stdin=False,
+        ) as proc:
+            assert proc.stdout is not None
+            info = json.loads(proc.stdout.readline())
+            assert _port_accepts_connection(int(info["port"]))
+            monkeypatch.setattr(psutil, "Process", lambda pid=None: SimpleNamespace(pid=pid))
+            monkeypatch.setattr(psutil, "pids", lambda: [os.getpid()])
+
+        monkeypatch.undo()
+        assert not _pid_still_matches(int(info["child_pid"]), float(info["child_created"]))
+        assert not _pid_still_matches(int(info["grandchild_pid"]), float(info["grandchild_created"]))
+        assert not _port_accepts_connection(int(info["port"]))
+    finally:
+        monkeypatch.undo()
+        if info:
+            _cleanup_leaked_pid(int(info["grandchild_pid"]), float(info["grandchild_created"]))
+            _cleanup_leaked_pid(int(info["child_pid"]), float(info["child_created"]))
