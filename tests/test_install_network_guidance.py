@@ -41,13 +41,16 @@ def test_bootstrap_honors_configured_python_download_sources(tmp_path, installer
     uv = shutil.which("uv")
     if uv is None:
         pytest.skip("uv is required for the offline bootstrap settings contract")
-    (tmp_path / "uv.toml").write_text(
+    config_home = tmp_path / "config"
+    user_config = config_home / "uv" / "uv.toml"
+    user_config.parent.mkdir(parents=True)
+    user_config.write_text(
         'python-install-mirror = "https://configured.example/python"\n'
         'python-downloads-json-url = "https://configured.example/python.json"\n', encoding="utf-8",
     )
     source = (ROOT / installer).read_text(encoding="utf-8")
     if installer.endswith(".sh"):
-        invocation = re.search(r"uv run (.+?) python - ", source)[1]
+        invocation = re.search(r"uv run (.+?) python ", source)[1]
         arguments = shlex.split(invocation)
         arguments[arguments.index("--python") + 1] = sys.executable
     else:
@@ -56,7 +59,7 @@ def test_bootstrap_honors_configured_python_download_sources(tmp_path, installer
     # Execute the actual preparation flags, without downloads or package code.
     # This fails if either launcher drops uv configuration using --no-config.
     env = {key: value for key, value in os.environ.items() if not key.startswith("UV_")}
-    env["UV_CACHE_DIR"] = str(tmp_path / "cache")
+    env.update(XDG_CONFIG_HOME=str(config_home), APPDATA=str(config_home), UV_CACHE_DIR=str(tmp_path / "cache"))
     result = subprocess.run(
         [uv, "run", *arguments, "--offline", "--no-python-downloads", "--show-settings", "python", "-c", "pass"],
         env=env, cwd=tmp_path, capture_output=True, text=True, timeout=30,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import subprocess
 import sys
 import zipfile
@@ -218,6 +219,32 @@ def test_missing_constraints_does_not_invoke_installer(tmp_path):
 
 def test_installer_embedded_resolver_is_current():
     subprocess.run([sys.executable, str(ROOT / "scripts/sync_install_dependencies.py"), "--check"], check=True)
+
+
+def test_shell_wheel_helper_isolated_from_paste_directory(tmp_path):
+    uv = shutil.which("uv")
+    if not uv:
+        pytest.skip("offline bootstrap test requires uv")
+    caller = tmp_path / "paste here"
+    scratch = caller / "temp dir"
+    scratch.mkdir(parents=True)
+    target = wheel(caller)
+    (caller / "uv.toml").write_text("not valid TOML")
+    # A non-module sentinel also detects accidental PYTHONPATH inheritance.
+    (caller / "json.py").write_text("not valid Python!")
+    script = (ROOT / "install.sh").read_text()
+    helper = script[script.index("prepare_release_candidate()"):script.index("install_package_candidate()")]
+    result = subprocess.run(
+        ["bash", "-ec", helper + '\nprepare_release_candidate "$1" "$2"\npwd -P',
+         "bash", target.name, scratch.name], cwd=caller, capture_output=True, text=True, timeout=30,
+        env={"HOME": str(tmp_path), "PATH": f"{Path(uv).parent}:{Path(sys.executable).parent}:/usr/bin:/bin",
+             "UV_CACHE_DIR": str(tmp_path / "cache"), "UV_OFFLINE": "1", "UV_PYTHON_DOWNLOADS": "never",
+             "PYTHONPATH": str(caller)},
+    )
+    assert result.returncode == 0, result.stderr
+    assert Path(result.stdout.strip()) == caller.resolve()
+    assert Path((scratch / "package-spec").read_text()) == target.resolve()
+    assert Path((scratch / "constraints-path").read_text()).read_text() == PINS
 
 
 def test_installer_passes_constraints_and_never_tries_third_party_index(tmp_path):
