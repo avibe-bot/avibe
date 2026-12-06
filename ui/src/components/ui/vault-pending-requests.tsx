@@ -110,27 +110,34 @@ type OpenDialogs = {
 export const VaultPendingRequests: React.FC<PendingRequestsProps> = (props) => {
   // The open dialog is held here, above the list: a dialog outlives the row it was opened from, as
   // the request it answers leaves the list while it finishes (a wallet's done screen, a retry).
+  // The fold hook also lives here so an Inbox first-visit baseline survives an empty-list gap.
   const [reviewing, setReviewing] = useState<VaultRequest | null>(null);
   const [provisioning, setProvisioning] = useState<VaultRequest | null>(null);
   const [provisionStartsProtected, setProvisionStartsProtected] = useState(false);
+  const [expanded, toggleExpanded] = useVaultPendingRequestsOpen(props.surface, props.requests);
   // Nothing listed, open or to open: no section.
   if (props.requests.length === 0 && !reviewing && !provisioning && !props.focusRequestId) return null;
   return (
     <PendingRequestsBody
       {...props}
+      expanded={expanded}
+      onToggleExpanded={toggleExpanded}
       open={{ reviewing, setReviewing, provisioning, setProvisioning, provisionStartsProtected, setProvisionStartsProtected }}
     />
   );
 };
 
-const PendingRequestsBody: React.FC<PendingRequestsProps & { open: OpenDialogs }> = ({
-  surface, requests, onSettled, focusRequestId, focusStartProtected = false, onFocusRequestOpened, className, open,
+const PendingRequestsBody: React.FC<PendingRequestsProps & {
+  expanded: boolean;
+  onToggleExpanded: () => void;
+  open: OpenDialogs;
+}> = ({
+  requests, onSettled, focusRequestId, focusStartProtected = false, onFocusRequestOpened, className, expanded, onToggleExpanded, open,
 }) => {
   const { t } = useTranslation();
   const api = useApi();
   const { showToast } = useToast();
   const listId = useId();
-  const [expanded, toggleExpanded] = useVaultPendingRequestsOpen(surface, requests);
   const { reviewing, setReviewing, provisioning, setProvisioning, provisionStartsProtected, setProvisionStartsProtected } = open;
 
   useEffect(() => {
@@ -233,7 +240,7 @@ const PendingRequestsBody: React.FC<PendingRequestsProps & { open: OpenDialogs }
           aria-expanded={expanded}
           aria-controls={expanded ? listId : undefined}
           aria-label={t(expanded ? 'vaults.requests.collapse' : 'vaults.requests.expand', { count: requests.length })}
-          onClick={toggleExpanded}
+          onClick={onToggleExpanded}
           className="group flex min-h-9 w-full cursor-pointer items-center gap-2 rounded-lg px-1 py-1.5 text-left transition-colors hover:bg-wash active:bg-wash-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <Inbox className="size-4 shrink-0 text-gold-ink" aria-hidden="true" />

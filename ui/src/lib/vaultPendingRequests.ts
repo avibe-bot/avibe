@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 
 import type { VaultRequest } from '@/context/ApiContext';
 
@@ -24,7 +24,8 @@ export function liveVaultRequests(requests: VaultRequest[], now: number): VaultR
 //   the Inbox feed off screen), while the Vaults page starts unfolded.
 // - Folding records the request IDs present at that moment ("I have seen these"). The section
 //   stays folded only while every pending request is one of those; any newer request unfolds it
-//   automatically, both live and after a reload, until folded again.
+//   automatically (both live and after a reload) and latches it open so settling that request
+//   does not fold the remaining rows away until the user explicitly folds again.
 // - The two surfaces use separate keys so folding one never affects the other.
 export type VaultPendingRequestsSurface = 'inbox' | 'vaults';
 
@@ -76,10 +77,11 @@ export function writeVaultPendingRequestsFold(
   storage?: PendingRequestsStorage,
 ): void {
   try {
-    browserStorage(storage)?.setItem(
-      VAULT_PENDING_REQUESTS_FOLD_STORAGE_KEYS[surface],
-      JSON.stringify(value),
-    );
+    const target = browserStorage(storage);
+    const key = VAULT_PENDING_REQUESTS_FOLD_STORAGE_KEYS[surface];
+    const serialized = JSON.stringify(value);
+    if (!target || target.getItem(key) === serialized) return;
+    target.setItem(key, serialized);
   } catch {
     // View memory is best-effort in private browsing and restricted storage contexts.
   }
@@ -107,24 +109,44 @@ export function resolveVaultPendingRequestsOpen(
 
 /**
  * Fold state for the pending Vault requests list on one surface: reads storage on mount,
- * auto-unfolds when an unseen request arrives (live or after reload), and persists manual toggles.
+ * auto-unfolds and latches open when an unseen request arrives (live or after reload), and
+ * persists manual toggles.
  */
 export function useVaultPendingRequestsOpen(
   surface: VaultPendingRequestsSurface,
   requests: readonly VaultRequest[],
 ): readonly [boolean, () => void] {
+  const defaultOpen = defaultVaultPendingRequestsOpen(surface);
   const [fold, setFold] = useState<StoredPendingRequestsFold | null>(() => readVaultPendingRequestsFold(surface));
   const [defaultFoldSeenIds, setDefaultFoldSeenIds] = useState<string[] | null>(() =>
-    fold === null && !defaultVaultPendingRequestsOpen(surface) && requests.length > 0
-      ? requests.map((r) => r.id)
-      : null,
+    fold === null && !defaultOpen && requests.length > 0 ? requests.map((r) => r.id) : null,
   );
   const requestIds = requests.map((r) => r.id);
-  // If mounted with requests empty (e.g. a focusRequestId hand-off before the list arrives) on a
-  // default-folded surface, capture the first non-empty batch as the baseline so later arrivals unfold.
-  if (fold === null && !defaultVaultPendingRequestsOpen(surface) && defaultFoldSeenIds === null && requestIds.length > 0) {
+
+  // On a first Inbox visit (nothing stored) mounted before the first list arrives, capture the
+  // initial non-empty batch as the folded baseline so later arrivals unfold.
+  if (fold === null && !defaultOpen && defaultFoldSeenIds === null && requestIds.length > 0) {
     setDefaultFoldSeenIds(requestIds);
   }
+
+  const autoUnfolded =
+    (fold?.state === 'folded' && hasUnseenRequest(requestIds, fold.seenIds))
+    || (fold === null && !defaultOpen && defaultFoldSeenIds !== null && hasUnseenRequest(requestIds, defaultFoldSeenIds));
+
+  // Latch automatic expansion into open state so approving or expiring the triggering request
+  // does not immediately fold the remaining rows away without an explicit user fold.
+  if (autoUnfolded) {
+    setFold({ state: 'open' });
+  }
+
+  // Persist every non-null fold state (manual toggle or latched auto-unfold); an untouched first
+  // visit keeps `fold === null` and writes nothing to storage.
+  useEffect(() => {
+    if (fold !== null) {
+      writeVaultPendingRequestsFold(surface, fold);
+    }
+  }, [fold, surface]);
+
   const expanded = resolveVaultPendingRequestsOpen(surface, fold, requestIds, defaultFoldSeenIds);
   const toggle = useCallback(() => {
     const next: StoredPendingRequestsFold = expanded

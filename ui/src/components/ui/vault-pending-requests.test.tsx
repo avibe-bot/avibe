@@ -126,17 +126,65 @@ it.each(['inbox', 'vaults'] as const)('%s stays folded across reload for the sam
   expect(screen.getByText('VRQ_5')).toBeTruthy();
 });
 
-it('auto-unfolds Inbox on a live new request even on first visit with nothing stored', () => {
+it('auto-unfolds Inbox on a live new request even on first visit with nothing stored, and stays open after that request leaves', () => {
   const first = request('vrq_init', 'access');
   const second = request('vrq_arrived', 'sign');
 
-  const { rerender } = render(section('inbox', [first]));
+  const view = render(section('inbox', [first]));
   expect(screen.getByRole('button', { name: 'vaults.requests.expand' }).getAttribute('aria-expanded')).toBe('false');
   expect(screen.queryByText('VRQ_INIT')).toBeNull();
 
-  rerender(section('inbox', [first, second]));
+  view.rerender(section('inbox', [first, second]));
   expect(screen.getByRole('button', { name: 'vaults.requests.collapse' }).getAttribute('aria-expanded')).toBe('true');
   expect(screen.getByText('VRQ_ARRIVED')).toBeTruthy();
+
+  // Approving/expiring the triggering request does not snap the remaining row shut (live or after reload).
+  view.rerender(section('inbox', [first]));
+  expect(screen.getByRole('button', { name: 'vaults.requests.collapse' }).getAttribute('aria-expanded')).toBe('true');
+  expect(screen.getByText('VRQ_INIT')).toBeTruthy();
+
+  view.unmount();
+  render(section('inbox', [first]));
+  expect(screen.getByRole('button', { name: 'vaults.requests.collapse' }).getAttribute('aria-expanded')).toBe('true');
+  expect(screen.getByText('VRQ_INIT')).toBeTruthy();
+});
+
+it('retains the open state after a new request unfolds a previously folded section and then leaves', () => {
+  const first = request('vrq_a', 'access');
+  const second = request('vrq_b', 'sign');
+  const third = request('vrq_c', 'access');
+
+  // Fold on [A, B], let C arrive (auto-unfolds), then drop C so only [A, B] remain.
+  const view = render(section('vaults', [first, second]));
+  fireEvent.click(screen.getByRole('button', { name: 'vaults.requests.collapse' }));
+  expect(screen.getByRole('button', { name: 'vaults.requests.expand' }).getAttribute('aria-expanded')).toBe('false');
+
+  view.rerender(section('vaults', [first, second, third]));
+  expect(screen.getByRole('button', { name: 'vaults.requests.collapse' }).getAttribute('aria-expanded')).toBe('true');
+
+  view.rerender(section('vaults', [first, second]));
+  expect(screen.getByRole('button', { name: 'vaults.requests.collapse' }).getAttribute('aria-expanded')).toBe('true');
+  expect(screen.getByText('VRQ_A')).toBeTruthy();
+
+  view.unmount();
+  render(section('vaults', [first, second]));
+  expect(screen.getByRole('button', { name: 'vaults.requests.collapse' }).getAttribute('aria-expanded')).toBe('true');
+  expect(screen.getByText('VRQ_A')).toBeTruthy();
+});
+
+it('keeps the Inbox first-visit baseline across an empty-list gap so a later arrival unfolds', () => {
+  const initial = request('vrq_initial', 'access');
+  const later = request('vrq_later', 'sign');
+
+  const { rerender } = render(section('inbox', [initial]));
+  expect(screen.getByRole('button', { name: 'vaults.requests.expand' }).getAttribute('aria-expanded')).toBe('false');
+
+  rerender(section('inbox', []));
+  expect(screen.queryByRole('button')).toBeNull();
+
+  rerender(section('inbox', [later]));
+  expect(screen.getByRole('button', { name: 'vaults.requests.collapse' }).getAttribute('aria-expanded')).toBe('true');
+  expect(screen.getByText('VRQ_LATER')).toBeTruthy();
 });
 
 it('keeps Inbox and Vaults fold state independent', () => {
