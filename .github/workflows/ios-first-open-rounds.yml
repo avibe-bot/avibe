@@ -2,18 +2,23 @@ name: ios-first-open-rounds
 run-name: ios-first-open-rounds ${{ inputs.source_sha }} rounds=${{ inputs.rounds }}
 
 # Manually dispatched measurement: where does the first open of an instance land after a fresh
-# password sign-in, with the App's automatic path choice and with every load on WebKit's own path,
-# and where does a second open land after a person's Cancel and tap?
+# password sign-in, by how long the round waits between the instance row appearing and the tap,
+# and where does a second open land, step by step, after a person's Cancel and tap?
 #
 # Each round uninstalls the App, resets the simulator keychain, installs the App again (a new
 # website data store, as for a new user), signs in with the CI account and opens the instance
 # (`FirstOpenRoundUITests`); when that first open lands on avibe.bot's sign-in, it cancels and
-# opens the same instance once more. Arm `webkit` launches the Debug App with
-# `-AvibeDirectPathMode webkit`, a DEBUG-only launch argument that keeps the instance's host off
-# the direct path's route for the process, so its first load and every later one go by WebKit's
-# own path; arm `automatic` passes nothing. The arms alternate (automatic, webkit, automatic,
-# webkit, ...) for `rounds` rounds each (1-12). (The older DEBUG-only bind-delay hook
-# `-AvibeDirectBindDelayMs` stays in the App unused here; its Release exclusion is still proved.)
+# opens the same instance once more, recording each step. The report also reads, per round, the
+# App's awaiting-the-user log line (its closed fields only: whether the store held the session
+# cookies, by name and domain, when the sign-in page had come). The arm is `tap_delay`, 0, 3 or 8
+# seconds between the instance row first seen online in the list and the first open's tap; nothing else
+# differs, and the App launches with no DEBUG argument. The arms rotate (0, 3, 8, 0, 3, 8, ...)
+# for `rounds` rounds each (1-10). Rounds take about 2-3.5 minutes each (v2 took 1.8 on average)
+# and the builds about 10-25, so the default 3 x 8 rounds take about 100-110 minutes at most, and
+# the maximum 3 x 10 (at most about 105 minutes of rounds) fits the rounds step's 120 minutes and
+# the job's 180, which are unchanged. (The DEBUG-only hooks
+# `-AvibeDirectPathMode` and `-AvibeDirectBindDelayMs` stay in the App unused here; their Release
+# exclusion is still proved.)
 #
 # Security boundaries (the same as ios-real-instance-gate.yml):
 # - workflow_dispatch only, from master, under the master-only environment `ios-real-pairing`.
@@ -43,9 +48,9 @@ on:
         required: true
         type: string
       rounds:
-        description: "Rounds per arm (integer 1-12, default 10); about 3 minutes each, two arms"
+        description: "Rounds per tap_delay arm (integer 1-10, default 8); about 2-3.5 minutes each, three arms"
         required: false
-        default: "10"
+        default: "8"
         type: string
 
 permissions:
@@ -111,20 +116,21 @@ jobs:
           port = parsed.port
           normalized = f"https://{host}:{port}" if port else f"https://{host}"
 
-          raw_rounds = os.environ.get("ROUNDS", "10").strip()
-          if not re.fullmatch(r"[0-9]{1,2}", raw_rounds) or not 1 <= int(raw_rounds) <= 12:
-              raise SystemExit("rounds must be an integer between 1 and 12")
+          raw_rounds = os.environ.get("ROUNDS", "8").strip()
+          if not re.fullmatch(r"[0-9]{1,2}", raw_rounds) or not 1 <= int(raw_rounds) <= 10:
+              raise SystemExit("rounds must be an integer between 1 and 10")
 
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
               env_file.write(f"GATE_INSTANCE_URL={normalized}\n")
               env_file.write(f"ROUNDS_PER_ARM={int(raw_rounds)}\n")
           PY
 
-          # The source must carry the round test and the hooks; an older one would measure nothing.
+          # The source must carry the tap-delay round test and the hooks the Release check looks
+          # for; an older one would measure nothing.
           [ -f ios/AvibeRealGateUITests/FirstOpenRoundUITests.swift ]
+          grep -qF 'ROUND_TAP_DELAY' ios/AvibeRealGateUITests/FirstOpenRoundUITests.swift
           grep -qF 'AvibeDirectBindDelayMs' ios/Avibe/DirectPathController.swift
           grep -qF 'AvibeDirectPathMode' ios/Avibe/DirectPathController.swift
-          grep -qF 'AvibeDirectPathMode' ios/AvibeRealGateUITests/FirstOpenRoundUITests.swift
 
           [ -d "$DEVELOPER_DIR" ]
           xcodebuild -version
@@ -246,7 +252,7 @@ jobs:
             echo "[rounds] debug build carries the hooks=true"
           else
             echo "[rounds] debug build carries the hooks=false"
-            echo "::error::The Debug App does not contain both DEBUG-only hooks; the webkit arm would measure nothing"
+            echo "::error::The Debug App does not contain both DEBUG-only hooks; the Release check below would prove nothing"
             exit 1
           fi
 
@@ -335,12 +341,16 @@ jobs:
           }
           trap cleanup EXIT INT TERM
 
+          # The round line's fields after `tap_delay`; the steps of the second open, and the epoch
+          # second it began (which bounds the first open's App log for the report), follow only a
+          # first open that landed on sign-in.
+          fields='first=(workbench|signin|other) second=(workbench|signin|other|none) fresh=(true|false) row_online_after=([0-9]{1,3})( cancel_found=(true|false) back_via=(cancel|menu|none) back_at_list=(true|false) row_found=(true|false) row_tapped=(true|false) second_class=(workbench|signin|instance-list|consent|error|unknown|none) second_from=([0-9]{9,11}))?$'
           seq=0
           failed=0
           in_a_row=0
           # The plan is read on descriptor 3, so nothing in the loop can consume it from stdin.
-          while read -r k arm <&3; do
-            if ! [[ "$k" =~ ^[0-9]{1,2}$ && "$arm" =~ ^(automatic|webkit)$ ]]; then
+          while read -r k delay <&3; do
+            if ! [[ "$k" =~ ^[0-9]{1,2}$ && "$delay" =~ ^(0|3|8)$ ]]; then
               echo "::error::The round plan has an unexpected line."
               exit 1
             fi
@@ -354,7 +364,7 @@ jobs:
 
             start="$(date +%s)"
             status=0
-            TEST_RUNNER_ROUND_INDEX="$k" TEST_RUNNER_ROUND_ARM="$arm" /usr/bin/xcodebuild \
+            TEST_RUNNER_ROUND_INDEX="$k" TEST_RUNNER_ROUND_TAP_DELAY="$delay" /usr/bin/xcodebuild \
               -project ios/Avibe.xcodeproj \
               -scheme AvibeRealGate \
               -configuration Debug \
@@ -378,11 +388,17 @@ jobs:
             landed=none
             second=none
             fresh=none
-            line="$(grep -aoE "\[rounds\] round=$k arm=$arm first=(workbench|signin|other) second=(workbench|signin|other|none) fresh=(true|false)$" "$raw_log" | tail -n 1 || true)"
-            if [[ "$line" =~ first=(workbench|signin|other)\ second=(workbench|signin|other|none)\ fresh=(true|false)$ ]]; then
+            online_after=none
+            steps="none none none none none none none"
+            line="$(grep -aoE "\[rounds\] round=$k tap_delay=$delay $fields" "$raw_log" | tail -n 1 || true)"
+            if [[ "$line" =~ $fields ]]; then
               landed="${BASH_REMATCH[1]}"
               second="${BASH_REMATCH[2]}"
               fresh="${BASH_REMATCH[3]}"
+              online_after="${BASH_REMATCH[4]}"
+              if [ -n "${BASH_REMATCH[5]}" ]; then
+                steps="${BASH_REMATCH[6]} ${BASH_REMATCH[7]} ${BASH_REMATCH[8]} ${BASH_REMATCH[9]} ${BASH_REMATCH[10]} ${BASH_REMATCH[11]} ${BASH_REMATCH[12]}"
+              fi
             fi
             stage=none
             if [ "$status" != 0 ]; then
@@ -397,7 +413,7 @@ jobs:
             if [ "$status" = 0 ] && [ "$landed" != none ]; then
               ok=1
             fi
-            echo "$seq $k $arm $landed $second $fresh $stage $start $end $ok" >> "$records"
+            echo "$seq $k $delay $landed $second $steps $fresh $online_after $stage $start $end $ok" >> "$records"
             rm -rf "$xcresult" "$raw_log"
 
             if [ "$ok" = 1 ]; then

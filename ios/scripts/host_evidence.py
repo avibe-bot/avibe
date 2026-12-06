@@ -8,8 +8,8 @@ from a fixed vocabulary:
 * the simulator runtime's product name and version (charset ``[A-Za-z0-9_. ()-]``, 60 characters);
 * App unified-log lines, ONLY through an allowlist of exact message templates (``TEMPLATES``): a line
   is kept when, after the timestamp/process prefix is stripped, its whole message equals one template
-  with integer placeholders. Only the template name and the captured integers are printed, never the
-  line itself;
+  with integer or ``true``/``false`` placeholders. Only the template name and the captured values are
+  printed, never the line itself;
 * the NAMES and modification times of the host's WebKit Networking crash reports in the job window:
   only a name that matches the modern ``[com.apple.]WebKit.Networking-YYYY-MM-DD-HHMMSS[-N].ips`` whole
   (ASCII digits) is printed; any other name (an older ``.crash`` name can carry the host name) is only
@@ -41,7 +41,7 @@ VERSION_LIMIT = 60
 MAX_LOG_LINES = 20
 MAX_CRASH_NAMES = 5
 
-# The exact messages of the App's `Logger` calls that carry only fixed text and integers.
+# The exact messages of the App's `Logger` calls that carry only fixed text, integers and booleans.
 # name -> (regex that must match the WHOLE message, App source it comes from)
 #   direct late_route:    DirectPathController.swift `addLateRoute`, notice
 #                         "Direct path: the first bind was confirmed after the first load, <ms> ms after it started"
@@ -49,6 +49,10 @@ MAX_CRASH_NAMES = 5
 #                         "Direct path: a host the listener could not carry loads by WebKit's own path"
 #   direct debug_open:    DirectPathController.swift `prepareRoute`, notice, DEBUG builds only
 #                         "Direct path: debug open route_before_first_load=<0|1> webkit_mode=<0|1>"
+#   runtime awaiting_user: AwaitingUserDiagnostics.swift `AwaitingUserLine.text`, notice, when an open
+#                         switches to awaiting the user (cookie presence read by name and domain only)
+#                         "Runtime open: awaiting the user: store_current=<bool> b_has_avibe_session=<bool>
+#                          b_has_sb_auth=<bool> route_writes_during_open=<n> late_route=<bool>"
 # Not added (their text can carry free text): `Direct path: listener failure: <reason>; ...`, the
 # `Direct connection:` and `Direct relays closed` lines, and every other logger call.
 TEMPLATES: dict[str, re.Pattern[str]] = {
@@ -62,7 +66,13 @@ TEMPLATES: dict[str, re.Pattern[str]] = {
         r"Direct path: debug open route_before_first_load=(?P<route_before_first_load>[01]) "
         r"webkit_mode=(?P<webkit_mode>[01])"
     ),
+    "runtime awaiting_user": re.compile(
+        r"Runtime open: awaiting the user: store_current=(?P<store_current>true|false) "
+        r"b_has_avibe_session=(?P<b_has_avibe_session>true|false) b_has_sb_auth=(?P<b_has_sb_auth>true|false) "
+        r"route_writes_during_open=(?P<route_writes_during_open>[0-9]{1,6}) late_route=(?P<late_route>true|false)"
+    ),
 }
+BOOLEANS = ("true", "false")
 
 # `log show --style compact`: "<date> <time>[<zone>] <type> <process>[<pid>:<tid>] [<subsystem>:<category>] <message>".
 # The subsystem group is required and must be the App's: a line from anything else prints nothing.
@@ -90,8 +100,10 @@ def runtime_version(runtimes_json: str, identifier: str = RUNTIME_IDENTIFIER) ->
     return None
 
 
-def template_lines(log_text: str) -> list[str]:
-    """The allowlisted App log lines as `<template name> [ms=<n>]`; nothing else is ever returned."""
+def template_lines(log_text: str, limit: int | None = MAX_LOG_LINES) -> list[str]:
+    """The allowlisted App log lines as `<template name> [<field>=<n|true|false> ...]`; nothing else is
+    ever returned. At most `limit` lines (`None`: every one, for a caller that only reads and counts
+    them and prints its own bounded summary)."""
     kept: list[str] = []
     for raw in log_text.splitlines():
         match = LINE.match(raw)
@@ -101,10 +113,10 @@ def template_lines(log_text: str) -> list[str]:
         for name, pattern in TEMPLATES.items():
             found = pattern.fullmatch(message)
             if found:
-                numbers = {key: int(value) for key, value in found.groupdict().items()}
-                kept.append(" ".join([name] + [f"{key}={value}" for key, value in numbers.items()]))
+                values = {key: value if value in BOOLEANS else int(value) for key, value in found.groupdict().items()}
+                kept.append(" ".join([name] + [f"{key}={value}" for key, value in values.items()]))
                 break
-        if len(kept) >= MAX_LOG_LINES:
+        if limit is not None and len(kept) >= limit:
             break
     return kept
 
