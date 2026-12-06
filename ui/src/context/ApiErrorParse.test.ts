@@ -191,7 +191,7 @@ const codedRejectionBody = (code: string, message: string) => ({
 });
 
 describe('configured-assistant send rejection wire contract (_coded_error_response)', () => {
-  it('defines the approved EN and ZH configuredAssistant and agent_access_forbidden copy exactly', () => {
+  it('defines the approved EN and ZH configuredAssistant and session_send_forbidden copy exactly', () => {
     const en = vibeI18n('en').error.configuredAssistant;
     const zh = vibeI18n('zh').error.configuredAssistant;
 
@@ -219,8 +219,10 @@ describe('configured-assistant send rejection wire contract (_coded_error_respon
       expect(value).not.toContain('  ');
     }
 
-    expect(uiI18n('en').errors.agent_access_forbidden).toBe("You don't have permission to send in this session.");
-    expect(uiI18n('zh').errors.agent_access_forbidden).toBe('你没有权限在这个会话里发送消息。');
+    expect(uiI18n('en').errors.session_send_forbidden).toBe("You don't have permission to send in this session.");
+    expect(uiI18n('zh').errors.session_send_forbidden).toBe('你没有权限在这个会话里发送消息。');
+    expect(uiI18n('en').errors).not.toHaveProperty('agent_access_forbidden');
+    expect(uiI18n('zh').errors).not.toHaveProperty('agent_access_forbidden');
   });
 
   it.each([

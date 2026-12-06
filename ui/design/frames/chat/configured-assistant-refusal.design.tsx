@@ -24,7 +24,6 @@ const refusalResponse = new Response(
     code: 'assistant_disabled',
     message: REFUSAL_MESSAGE,
     error: { code: 'assistant_disabled', message: REFUSAL_MESSAGE },
-    draft_advanced: false,
   }),
   { status: 409, headers: { 'content-type': 'application/json' } },
 );
@@ -48,8 +47,11 @@ const designFrames = frames([
       draft: REFUSAL_DRAFT,
       api: {
         [`POST /api/sessions/${REFUSAL_SESSION_ID}/messages`]: refusalResponse,
-        [`GET /api/sessions/${REFUSAL_SESSION_ID}/draft`]: { text: REFUSAL_DRAFT, revision: 1 },
-        [`PUT /api/sessions/${REFUSAL_SESSION_ID}/draft`]: { text: REFUSAL_DRAFT, revision: 2 },
+        [`GET /api/sessions/${REFUSAL_SESSION_ID}/draft`]: { text: REFUSAL_DRAFT, updated_at: '2026-04-17T08:55:00.000Z' },
+        [`PUT /api/sessions/${REFUSAL_SESSION_ID}/draft`]: {
+          ok: true,
+          draft: { text: REFUSAL_DRAFT, updated_at: '2026-04-17T08:56:00.000Z' },
+        },
       },
     }),
     click: ['role=button[name="{t:chat.compose.send}"]'],
