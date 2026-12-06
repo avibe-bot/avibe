@@ -1495,7 +1495,8 @@ final class AppModel: ObservableObject {
             let controlContext = pendingSystemSchedule.flatMap {
                 isCurrentSystemScheduleContext($0.context) ? $0.context : nil
             }
-            return .localStateWriteFailed(instanceID: instanceID, controlContext: controlContext)
+            _ = controlContext  // MUTATION: drop the retained cancel control
+            return .localStateWriteFailed(instanceID: instanceID, controlContext: nil)
         case .invalid: return nil
         }
     }
