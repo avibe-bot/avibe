@@ -7623,6 +7623,9 @@ def test_owner_pairs_voice_hardware_through_settings_closed_loop(monkeypatch, tm
     monkeypatch.setattr(bot_module, "init_bot_repository", lambda directory: None)
     fixture = connector.__wrapped__(tmp_path, monkeypatch)
     connect = next(fixture)
+    from tests.test_voicebox_settings import give_main_a_model
+
+    give_main_a_model()  # Voice talks only with a Bot that has a model.
     base = "/api/settings/experimental/voicebox"
     with tempfile.TemporaryDirectory(prefix="avso-", dir="/tmp") as short:  # AF_UNIX path limit.
         root = Path(short) / "voicebox"

@@ -91,7 +91,7 @@ class DeviceChat:
             return await self._open(device_id, bot_handle)
 
     async def target(self, bot_handle: str = "main"):
-        from core.bots import bot_from_agent, list_bots_in
+        from core.bots import bot_from_agent, list_bots_in, voice_target_refusal
 
         if not isinstance(bot_handle, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", bot_handle):
             raise TargetBotError("device_target_invalid")
@@ -111,15 +111,14 @@ class DeviceChat:
                 raise TargetBotError("device_target_not_bot")
         if agent is None:
             raise TargetBotError("device_target_missing")
-        if not agent.enabled or agent.archived_at is not None:
-            raise TargetBotError("device_target_disabled")
+        refusal = voice_target_refusal(agent)
+        if refusal == "device_target_disabled":
+            raise TargetBotError(refusal)
         bot = bot_from_agent(agent)
         if bot is None or bot.handle != bot_handle:
             raise TargetBotError("device_target_not_bot")
-        if agent.backend != "vibey":
-            raise TargetBotError("device_target_backend")
-        if not agent.model or not agent.model.strip():
-            raise TargetBotError("device_target_model")
+        if refusal is not None:
+            raise TargetBotError(refusal)
         return bot
 
     async def _open(self, device_id: str, bot_handle: str) -> str:

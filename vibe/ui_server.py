@@ -6087,13 +6087,15 @@ async def model_hub_source_filter_put(starlette_request: FastAPIRequest):
 
 def _voicebox_settings():
     """Owner-only, verified here as well as by the route policy (docs/plans/cores3-experimental-settings.md)."""
-    from core.bots import BotService
+    from core.bots import BotService, voice_target_refusal
     from vibe.voicebox_settings import VoiceboxSettings
 
     context = _bot_owner_context()
     with BotService() as service:
         service.ensure_main_bot(authorization_context=context)
-        bots = [bot.to_payload() for bot in service.list_bots(authorization_context=context)]
+        # Only Bots voice can talk with are offered, and bind/target accept nothing else.
+        bots = [bot.to_payload() for bot in service.list_bots(authorization_context=context)
+                if voice_target_refusal(bot.agent) is None]
     return VoiceboxSettings(bots)
 
 

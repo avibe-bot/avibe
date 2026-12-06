@@ -97,8 +97,17 @@ class FakeService:
         return self._status()
 
 
+def give_main_a_model():
+    """Installs create main from the built-in Vibey Agent with its model; an empty test home has none."""
+    from core.vibe_agents import VibeAgentStore
+
+    store = VibeAgentStore()
+    store.update(store.ensure_main_bot_agent().name, model="synthetic-model")
+
+
 @pytest.fixture
-def plugin(monkeypatch):
+def plugin(management_http, monkeypatch):  # noqa: F811
+    give_main_a_model()
     service = FakeService()
     monkeypatch.setattr(voicebox_settings, "load_plugin", lambda: (service, None))
     monkeypatch.setattr(voicebox_settings, "lan_address", lambda: "192.168.50.7")
@@ -265,3 +274,47 @@ def test_reset_is_explicit_and_only_way_out_of_an_unavailable_state(management_h
     plugin.running = None
     done = owner("POST", BASE + "/reset", payload={"confirm": "reset"}).get_json()
     assert done["ok"] and not done["state_unavailable"]
+
+
+def test_only_bots_voice_can_talk_with_are_offered_or_accepted(management_http, plugin, monkeypatch):  # noqa: F811
+    """The page and the voice runtime share one eligibility rule (core.bots.voice_target_refusal)."""
+    from dataclasses import replace
+
+    from core import bots as bot_module
+
+    real_list = bot_module.BotService.list_bots
+
+    def with_ineligible(self, *, authorization_context=None):
+        found = real_list(self, authorization_context=authorization_context)
+        main = next(bot for bot in found if bot.handle == "main")
+        variants = {"coder": {"backend": "codex"}, "off": {"enabled": False}, "blank": {"model": " "}}
+        return found + [replace(main, handle=handle, display_name=handle, agent=replace(main.agent, **change))
+                        for handle, change in variants.items()]
+
+    monkeypatch.setattr(bot_module.BotService, "list_bots", with_ineligible)
+    owner = management_http("owner")
+    base = "/api/settings/experimental/voicebox"
+    offered = {bot["id"] for bot in owner("GET", base).get_json()["bots"]}
+    assert "main" in offered and offered.isdisjoint({"coder", "off", "blank"})
+    for handle in ("coder", "off", "blank"):
+        refused = owner("POST", base + "/bind", payload={"code": "123456", "bot_id": handle})
+        assert refused.status_code == 400 and refused.get_json()["error"] == "invalid_bot"
+        refused = owner("POST", base + "/target", payload={"bot_id": handle})
+        assert refused.status_code == 400 and refused.get_json()["error"] == "invalid_bot"
+    assert not any(call[0] in {"bind", "target"} for call in plugin.calls)
+
+
+@pytest.mark.parametrize(("change", "refusal"), [
+    ({}, None), ({"backend": "codex"}, "device_target_backend"), ({"backend": "claude"}, "device_target_backend"),
+    ({"enabled": False}, "device_target_disabled"), ({"archived_at": "2026-01-01T00:00:00Z"}, "device_target_disabled"),
+    ({"model": ""}, "device_target_model"), ({"model": None}, "device_target_model"),
+])
+def test_voice_target_refusal(change, refusal):
+    from dataclasses import fields, replace
+
+    from core.bots import voice_target_refusal
+    from core.vibe_agents import VibeAgent
+
+    base = {f.name: None for f in fields(VibeAgent)}
+    agent = VibeAgent(**{**base, "name": "main", "backend": "vibey", "model": "gpt", "enabled": True})
+    assert voice_target_refusal(replace(agent, **change)) == refusal
