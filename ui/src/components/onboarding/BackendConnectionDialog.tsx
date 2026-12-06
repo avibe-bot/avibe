@@ -16,7 +16,7 @@
 // the list, the footer holds Cancel. Picking a provider replaces the search with
 // the chosen row and hands the middle to the form, and the frame never moves.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, Search } from 'lucide-react';
+import { ChevronDown, ChevronRight } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useApi, type OpencodeProvider } from '@/context/ApiContext';
 import { errorMessage } from '@/lib/errorMessage';
@@ -24,7 +24,7 @@ import { getBackendUiMeta } from '@/lib/agentBackends';
 import { useViewportHeightVar } from '@/lib/useViewportHeightVar';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '../ui/dialog';
 import { Button } from '../ui/button';
-import { Input } from '../ui/input';
+import { SearchBox } from '../ui/search-box';
 import { BackendIcon } from '../visual';
 import { VendorGlyph } from '../settings/models/vendorGlyph';
 import { CUSTOM_VENDOR } from '../settings/models/apiKeyVendors';
@@ -330,10 +330,13 @@ export function BackendConnectionDialog({ backend, method, onClose, onConnected,
       </div>
       <DialogDescription className="connection-intro connection-description">{intro}</DialogDescription>
       {picking ? (
-        <div className="connection-controls connection-search">
-          <Search size={15} aria-hidden="true" />
-          <Input aria-label={t('settings.backends.opencodeSearchPlaceholder')} placeholder={t('settings.backends.opencodeSearchPlaceholder')}
-            value={query} onChange={(event) => setQuery(event.target.value)} />
+        <div className="connection-controls flex items-center">
+          <SearchBox
+            aria-label={t('settings.backends.opencodeSearchPlaceholder')}
+            placeholder={t('settings.backends.opencodeSearchPlaceholder')}
+            value={query}
+            onValueChange={setQuery}
+          />
         </div>
       ) : provider ? (
         <div className="connection-controls connection-chosen">

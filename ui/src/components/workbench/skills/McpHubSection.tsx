@@ -1,7 +1,7 @@
 import { GlobalScopeChip } from './GlobalScopeChip';
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ChevronDown, ChevronRight, Eraser, Globe, Info, KeyRound, Loader2, Plus, RefreshCw, Search, ShieldCheck, Terminal, Trash2, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, Eraser, Globe, Info, KeyRound, Loader2, Plus, RefreshCw, ShieldCheck, Terminal, Trash2, X } from 'lucide-react';
 import clsx from 'clsx';
 import { useSearchParams } from 'react-router-dom';
 
@@ -16,6 +16,7 @@ import { mcpPath } from '../../../lib/mcpPath';
 import { Badge } from '../../ui/badge';
 import { Button } from '../../ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from '../../ui/dialog';
+import { SearchBox } from '../../ui/search-box';
 import { SegmentedRadio } from '../../ui/segmented';
 import { Textarea } from '../../ui/textarea';
 import { McpAddForm, McpKeyValueRows } from './McpAddForm';
@@ -966,15 +967,12 @@ export const McpHubSection: React.FC<McpHubSectionProps> = ({ project = null, se
     <div className="flex flex-col gap-3">
       {searchQuery === undefined ? (
       <div className="flex flex-wrap items-center gap-2.5">
-        <div className="flex min-w-[220px] flex-1 items-center gap-2 rounded-md border border-edge bg-surface px-3 py-2 shadow-elevation-0">
-          <Search className="size-3.5 shrink-0 text-muted" />
-          <input
-            value={search}
-            onChange={(event) => setSearch(event.target.value)}
-            placeholder={t(projectId ? 'mcpHub.searchProjectPlaceholder' : 'mcpHub.searchPlaceholder')}
-            className="flex-1 bg-transparent text-[12px] text-foreground outline-none placeholder:text-muted"
-          />
-        </div>
+        <SearchBox
+          value={search}
+          onValueChange={setSearch}
+          placeholder={t(projectId ? 'mcpHub.searchProjectPlaceholder' : 'mcpHub.searchPlaceholder')}
+          className="min-w-[220px] flex-1"
+        />
         {canManage ? (
           <Button type="button" variant="brand" size="xs" onClick={openAdd}>
             <Plus className="size-3.5" />

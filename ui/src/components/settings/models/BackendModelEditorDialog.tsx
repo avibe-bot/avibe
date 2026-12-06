@@ -18,12 +18,13 @@ import type { TranslationKey } from '@/i18n/types';
 // ui/design: models/model-menu/custom-model-closest, custom-model-unmatched,
 // custom-model-offer, custom-model-change, rename-model, rename-model-unrouted
 import * as React from 'react';
-import { Check, LoaderCircle, Plus, Search } from 'lucide-react';
+import { Check, LoaderCircle, Plus } from 'lucide-react';
 import { Trans, useTranslation } from 'react-i18next';
 
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
+import { SearchBox } from '@/components/ui/search-box';
 import { SegmentedRadio } from '@/components/ui/segmented';
 import { isComposingKey } from '@/lib/imeComposition';
 import { NO_REASONING_EFFORT } from '@/lib/effortOptions';
@@ -563,21 +564,16 @@ export const BackendModelEditorDialog: React.FC<{
               </p>
               {sourceOpen && (
                 <div className="model-hub-model-source-panel">
-                  <div className="model-hub-model-control model-hub-model-source-search flex min-w-0 items-center gap-2">
-                    <Search className="size-4 shrink-0 text-muted" aria-hidden="true" />
-                    <Input
-                      variant="bare"
-                      autoFocus
-                      value={sourceQuery}
-                      onChange={(event) => setSourceQuery(event.target.value)}
-                      placeholder={t('settings.models.gateway.modelEditor.source.search') as string}
-                      aria-label={t('settings.models.gateway.modelEditor.source.search') as string}
-                      spellCheck={false}
-                      autoComplete="off"
-                      className="min-w-0 flex-1 text-[12.5px]"
-                    />
-                    {searching && <LoaderCircle className="size-4 shrink-0 animate-spin text-muted" aria-label={t('settings.models.gateway.modelEditor.lookupLoading') as string} />}
-                  </div>
+                  <SearchBox
+                    autoFocus
+                    value={sourceQuery}
+                    onValueChange={setSourceQuery}
+                    placeholder={t('settings.models.gateway.modelEditor.source.search') as string}
+                    aria-label={t('settings.models.gateway.modelEditor.source.search') as string}
+                    spellCheck={false}
+                    autoComplete="off"
+                    trailing={searching ? <LoaderCircle className="size-4 animate-spin text-muted" aria-label={t('settings.models.gateway.modelEditor.lookupLoading') as string} /> : undefined}
+                  />
                   {searchAnswer && 'failed' in searchAnswer && <p className="model-hub-model-match-state" role="status">{t(searchAnswer.failed)}</p>}
                   {searchMatches !== null && searchMatches.length === 0 && (
                     <p className="model-hub-model-match-state" role="status">{t('settings.models.gateway.modelEditor.source.empty')}</p>

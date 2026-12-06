@@ -17,7 +17,6 @@ import {
   Lock,
   Plus,
   RefreshCw,
-  Search,
   Upload,
 } from 'lucide-react';
 import clsx from 'clsx';
@@ -31,6 +30,7 @@ import { Badge } from '../ui/badge';
 import { BotAvatar } from '../ui/bot-avatar';
 import { Button } from '../ui/button';
 import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover';
+import { SearchBox } from '../ui/search-box';
 import { BackendAvatar } from '../visual';
 import { BotLimitReason } from './bots/BotLimitReason';
 import { CapabilityTabs } from './CapabilityTabs';
@@ -181,15 +181,12 @@ export const AgentsPageView: React.FC<AgentsPageViewProps> = ({
       {/* The Definitions tab stays mounted while Running shows, so the open panel keeps its edits. */}
       <div className={clsx('flex flex-col gap-5', !definitions && 'hidden')}>
         <div className={clsx('flex flex-wrap items-center gap-2.5', detailOpen && 'max-lg:hidden')}>
-          <div className="flex h-9 w-full items-center gap-2 rounded-md border border-field-edge px-3 transition-colors focus-within:border-ring focus-within:ring-2 focus-within:ring-ring sm:w-80 bg-field">
-            <Search className="size-3.5 shrink-0 text-muted" />
-            <input
-              value={search}
-              onChange={(event) => onSearchChange(event.target.value)}
-              placeholder={bots !== null ? t('agents.searchPlaceholderWithBots') : t('agents.searchPlaceholder')}
-              className="min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-muted"
-            />
-          </div>
+          <SearchBox
+            value={search}
+            onValueChange={onSearchChange}
+            placeholder={bots !== null ? t('agents.searchPlaceholderWithBots') : t('agents.searchPlaceholder')}
+            className="w-full sm:w-80"
+          />
           <BackendFilter value={backendFilter} onChange={onBackendFilterChange} />
         </div>
 

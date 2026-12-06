@@ -142,9 +142,6 @@
 .connection-dialog .connection-body.connection-pick { gap: 12px; }
 .connection-dialog .connection-actions { grid-row: 5; margin: 0; }
 .connection-description { line-height: 20px; overflow: hidden; }
-.connection-search { position: relative; display: flex; align-items: center; }
-.connection-search > svg { position: absolute; left: 12px; color: var(--muted); pointer-events: none; }
-.connection-search input { height: 40px; padding-left: 34px; border-radius: 9px; }
 .connection-chosen { display: flex; align-items: center; gap: 10px; height: 40px; padding: 0 10px 0 12px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface); }
 .connection-chosen .connection-provider-text { flex: 1; min-width: 0; }
 .connection-provider-mark { display: grid; place-items: center; width: 28px; height: 28px; flex: none; border-radius: 7px; background: var(--logo-well-background, var(--connection-logo-well)); border: 1px solid var(--border); }

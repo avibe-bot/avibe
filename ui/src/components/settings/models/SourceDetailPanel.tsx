@@ -1,13 +1,14 @@
 import * as React from 'react';
 import * as DialogPrimitive from '@radix-ui/react-dialog';
 import { keepOpenOnOutsideClick } from '@/components/ui/dialogOutsideClick';
-import { FlaskConical, Loader2, LogIn, MoreHorizontal, Plus, RefreshCw, Search, Trash2, X } from 'lucide-react';
+import { FlaskConical, Loader2, LogIn, MoreHorizontal, Plus, RefreshCw, Trash2, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import { Button } from '@/components/ui/button';
 import { useToast } from '@/context/ToastContext';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { Input } from '@/components/ui/input';
+import { SearchBox } from '@/components/ui/search-box';
 import { ResponsiveMenu } from '@/components/ui/responsive-menu';
 import { cn } from '@/lib/utils';
 import { getBackendUiMeta } from '@/lib/agentBackends';
@@ -960,10 +961,14 @@ export const SourceDetailPanel: React.FC<{
       {!serviceDetail && <>
       <section className="model-hub-source-toolbar flex shrink-0 flex-col gap-2 border-b border-border px-5 py-2.5 sm:flex-row sm:items-center">
         <span className="flex shrink-0 items-center gap-2"><h3 className="text-[13px] font-bold text-foreground">{t('settings.models.sourceDetail.modelsHeading')}</h3><span className="model-hub-pill model-hub-fill-0a border border-edge text-muted">{models.length}</span></span>
-        <div className="relative min-w-0 flex-1 sm:ml-auto sm:max-w-[200px]">
-          <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted" aria-hidden="true" />
-          <Input value={query} onChange={(event) => setQuery(event.target.value)} aria-label={t('settings.models.sourceDetail.search') as string} placeholder={t('settings.models.sourceDetail.search') as string} className="model-hub-source-search h-8 pl-8 text-[11.5px]" />
-        </div>
+        <SearchBox
+          size="sm"
+          value={query}
+          onValueChange={setQuery}
+          aria-label={t('settings.models.sourceDetail.search') as string}
+          placeholder={t('settings.models.sourceDetail.search') as string}
+          className="min-w-0 sm:ml-auto sm:max-w-[200px] sm:flex-1"
+        />
         <div className="flex shrink-0 items-center gap-2">
           {canOfferReauth && <Button variant={reauthRepair ? 'default' : 'outline'} size="xs" className="model-hub-source-action" data-repair-kind={reauthRepair ? repair : undefined} data-repair-destination={reauthRepair ? repairDestination : undefined} disabled={busy} onClick={() => setConfirmingReauth(true)}><LogIn />{t(REPAIR_LABEL_KEY.reauth)}</Button>}
           {repairDestination === 'replace_key_dialog' && <Button size="xs" className="model-hub-source-action" data-repair-kind={repair} data-repair-destination={repairDestination} disabled={busy} onClick={() => setReplacingKey(true)}>{t(REPAIR_LABEL_KEY.replace_key)}</Button>}
