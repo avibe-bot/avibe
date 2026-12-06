@@ -166,7 +166,7 @@ export function DesignShell({
     () => ({
       remote: false,
       instanceKind: fixtures.instanceKind ?? null,
-      instanceRole: 'owner' as const,
+      instanceRole: fixtures.instanceRole === undefined ? ('owner' as const) : fixtures.instanceRole,
       capabilities: fixtures.capabilities ?? owner,
       readerPrincipal: fixtures.readerPrincipal,
     }),
