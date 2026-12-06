@@ -7,7 +7,8 @@
 use url::Url;
 
 #[cfg(any(windows, target_os = "macos"))]
-pub(crate) const MARKER: &str = "if (window.self === window.top) Object.defineProperty(window, '__AVIBE_ATTACHMENT_PROGRESS__', { value: 1 });";
+pub(crate) const MARKER: &str =
+    "if (window.self === window.top) Object.defineProperty(window, '__AVIBE_ATTACHMENT_PROGRESS__', { value: 1 });";
 
 /// An opt-in correlation tag, not permission to start a download.
 #[cfg(any(windows, target_os = "macos"))]
@@ -15,9 +16,10 @@ fn attempt_id(current: &Url, target: &Url) -> Option<String> {
     if current.origin() != target.origin()
         || !target.username().is_empty()
         || target.password().is_some()
-        || !target.path().strip_prefix("/api/media/").is_some_and(|id| {
-            !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        })
+        || !target
+            .path()
+            .strip_prefix("/api/media/")
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
         || !target.query_pairs().any(|(k, v)| k == "download" && v == "1")
     {
         return None;
@@ -93,16 +95,19 @@ pub(crate) mod macos;
 
 #[cfg(windows)]
 mod windows_native {
-    use std::{cell::RefCell, time::{Duration, Instant}};
+    use std::{
+        cell::RefCell,
+        time::{Duration, Instant},
+    };
 
     use avibe_runtime_host::instance_client::transport::Epoch;
     use tauri::{AppHandle, Manager, Webview};
     use webview2_com::{
         take_pwstr, BytesReceivedChangedEventHandler, DownloadStartingEventHandler,
         Microsoft::Web::WebView2::Win32::{
-            ICoreWebView2DownloadOperation, ICoreWebView2_4, ICoreWebView2_9,
-            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON, COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED,
-            COREWEBVIEW2_DOWNLOAD_STATE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
+            ICoreWebView2DownloadOperation, ICoreWebView2_4, ICoreWebView2_9, COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON,
+            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED, COREWEBVIEW2_DOWNLOAD_STATE,
+            COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
         },
         StateChangedEventHandler,
     };
@@ -146,7 +151,9 @@ mod windows_native {
 
     fn take(pointer: usize) -> Option<Download> {
         ACTIVE.with_borrow_mut(|active| {
-            let index = active.iter().position(|entry| entry.operation.as_raw() as usize == pointer)?;
+            let index = active
+                .iter()
+                .position(|entry| entry.operation.as_raw() as usize == pointer)?;
             Some(active.swap_remove(index))
         })
     }
@@ -159,18 +166,24 @@ mod windows_native {
         let mut total = -1;
         let _ = unsafe { operation.TotalBytesToReceive(&mut total) };
         let delivery = ACTIVE.with_borrow_mut(|active| {
-            let entry = active.iter_mut().find(|entry| entry.operation.as_raw() as usize == pointer)?;
+            let entry = active
+                .iter_mut()
+                .find(|entry| entry.operation.as_raw() as usize == pointer)?;
             entry.epoch.check().ok()?;
             let reporter = entry.reporter.as_mut()?;
             let now = Instant::now();
-            if reporter.last_update.is_some_and(|last| now.duration_since(last) < Duration::from_millis(100)) {
+            if reporter
+                .last_update
+                .is_some_and(|last| now.duration_since(last) < Duration::from_millis(100))
+            {
                 return None;
             }
             reporter.last_update = Some(now);
             Some((reporter.receiver.clone(), reporter.attempt.clone()))
         });
         if let Some((view, attempt)) = delivery {
-            if let Some(script) = attempt.script("progress", serde_json::json!({"received": received, "total": total})) {
+            if let Some(script) = attempt.script("progress", serde_json::json!({"received": received, "total": total}))
+            {
                 let _ = view.eval(script);
             }
         }
@@ -228,9 +241,15 @@ mod windows_native {
                                     let mut uri = PWSTR::null();
                                     operation.Uri(&mut uri)?;
                                     let uri = take_pwstr(uri);
-                                    let Some(window) = app.get_webview(&label) else { return Ok(()) };
-                                    let (Ok(current), Ok(target)) = (window.url(), uri.parse()) else { return Ok(()) };
-                                    let Some(epoch) = crate::instance_client::download_epoch(&app, &label, &current, &target) else {
+                                    let Some(window) = app.get_webview(&label) else {
+                                        return Ok(());
+                                    };
+                                    let (Ok(current), Ok(target)) = (window.url(), uri.parse()) else {
+                                        return Ok(());
+                                    };
+                                    let Some(epoch) =
+                                        crate::instance_client::download_epoch(&app, &label, &current, &target)
+                                    else {
                                         args.SetCancel(true)?;
                                         return Ok(());
                                     };
@@ -257,23 +276,38 @@ mod windows_native {
                                         })),
                                         &mut state_token,
                                     )?;
-                                    let reporter = Attempt::capture(&window, &current, &target).map(|attempt| Reporter {
-                                        receiver: window, attempt, last_update: None,
-                                    });
+                                    let reporter =
+                                        Attempt::capture(&window, &current, &target).map(|attempt| Reporter {
+                                            receiver: window,
+                                            attempt,
+                                            last_update: None,
+                                        });
                                     // Failure to register progress must not change the native download.
                                     let bytes_token = reporter.as_ref().and_then(|_| {
                                         let mut token = 0;
-                                        operation.add_BytesReceivedChanged(
-                                            &BytesReceivedChangedEventHandler::create(Box::new(move |operation, _| {
-                                                if let Some(operation) = operation {
-                                                    bytes_changed(pointer, &operation);
-                                                }
-                                                Ok(())
-                                            })),
-                                            &mut token,
-                                        ).ok().map(|()| token)
+                                        operation
+                                            .add_BytesReceivedChanged(
+                                                &BytesReceivedChangedEventHandler::create(Box::new(
+                                                    move |operation, _| {
+                                                        if let Some(operation) = operation {
+                                                            bytes_changed(pointer, &operation);
+                                                        }
+                                                        Ok(())
+                                                    },
+                                                )),
+                                                &mut token,
+                                            )
+                                            .ok()
+                                            .map(|()| token)
                                     });
-                                    let entry = Download { operation, view, epoch, reporter, state_token, bytes_token };
+                                    let entry = Download {
+                                        operation,
+                                        view,
+                                        epoch,
+                                        reporter,
+                                        state_token,
+                                        bytes_token,
+                                    };
                                     if entry.epoch.check().is_err() {
                                         entry.unsubscribe();
                                         return Ok(());

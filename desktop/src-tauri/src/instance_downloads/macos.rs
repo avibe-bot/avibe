@@ -142,7 +142,10 @@ pub(crate) fn action(
         runtime,
         native: weak,
     };
-    let attempt = owner.app.get_webview(&label).and_then(|window| super::Attempt::capture(&window, &current, target));
+    let attempt = owner
+        .app
+        .get_webview(&label)
+        .and_then(|window| super::Attempt::capture(&window, &current, target));
     let request = unsafe { action.request() };
     let url = target.clone();
     let callback = RcBlock::new(move |download: NonNull<WKDownload>| unsafe {
@@ -209,7 +212,8 @@ define_class!(
                 .as_ref()
                 .map_or(std::ptr::null_mut(), |v| Retained::as_ptr(v).cast_mut()),));
             if destination.is_some() {
-                let encoded = response.downcast_ref::<NSHTTPURLResponse>()
+                let encoded = response
+                    .downcast_ref::<NSHTTPURLResponse>()
                     .and_then(|r| r.valueForHTTPHeaderField(&NSString::from_str("Content-Encoding")))
                     .is_some();
                 let total = if encoded { -1 } else { response.expectedContentLength() };
@@ -235,11 +239,14 @@ define_class!(
         }
         #[unsafe(method(download:didFailWithError:resumeData:))]
         unsafe fn failed(&self, download: &WKDownload, error: &NSError, _: Option<&NSData>) {
-            self.finish(download, Err(if error.domain().to_string() == "NSURLErrorDomain" {
-                "connection"
-            } else {
-                "save"
-            }));
+            self.finish(
+                download,
+                Err(if error.domain().to_string() == "NSURLErrorDomain" {
+                    "connection"
+                } else {
+                    "save"
+                }),
+            );
         }
     }
 );
@@ -261,7 +268,10 @@ impl Delegate {
             // The timer captures only Send values. Native objects remain in
             // the same main-thread registry that owns the delegate.
             let entry = DOWNLOADS.with_borrow(|entries| {
-                entries.iter().find(|(download, _)| std::ptr::from_ref(&**download) as usize == pointer).cloned()
+                entries
+                    .iter()
+                    .find(|(download, _)| std::ptr::from_ref(&**download) as usize == pointer)
+                    .cloned()
             });
             let Some((download, delegate)) = entry else {
                 unsafe { timer.as_ref().invalidate() };
