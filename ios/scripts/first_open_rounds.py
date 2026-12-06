@@ -23,9 +23,9 @@ one script is everything that workflow prints about the rounds:
   took before and after each round (``before-<seq>.txt``, ``after-<seq>.txt``; never printed), the
   round's marks (``marks-<seq>.txt``: ``<list_at> <tap_at> <landed_at>`` epoch seconds, from the
   round test) and the samples of the App's cookie files (``cookie-<seq>.txt``: ``<epoch>
-  <newest mtime|none> <count>`` every 0.5 s, over every ``*.binarycookies`` under the App's
-  ``Library``, and one ``files <n>`` line), each line matched whole, and prints, prefixed
-  ``[rounds] ``:
+  <newest mtime|none> <count>`` every 0.5 s, over WebKit's ``*.binarycookies`` under the App's
+  ``Library/WebKit``, and one ``files <webkit> <other>`` line, ``other`` counting the rest under
+  ``Library``), each line matched whole, and prints, prefixed ``[rounds] ``:
 
   - one line per round: its ``arm``, how many whole seconds the instance row was listed
     offline before it was first seen online (``row_online_after``), where
@@ -66,10 +66,11 @@ one script is everything that workflow prints about the rounds:
     landing up to when the sign-in was first seen, whichever was first; ``networking_pids``:
     distinct ids; ``networking_restart``: more than one id after the instance row was seen online;
     counts of lines containing ``destroySession``, ``didClose`` and ``Failed to get connection``;
-    never their text), and the App's cookie files at the three marks: the newest modification time
+    never their text), and WebKit's cookie files at the three marks: the newest modification time
     (``cookie_file_mtime_offsets``: seconds after the round's start, ``none`` while there was no
-    file) and how many there were (``cookie_file_counts``), with the number at the round's end
-    (``cookie_files``);
+    file) and how many there were (``webkit_cookie_file_counts``), with, at the round's end, how
+    many WebKit's are (``webkit_cookie_files``) and how many others (``other_cookie_files``:
+    Foundation's own among them, so they say nothing about a second WebKit store);
   - one ``shape`` line per round: how many App log lines in the window contain the words ``first
     bind was confirmed`` and how many of them matched the template;
   - one ``shape job`` line with the same two counts over the whole job (``--last``), so a per-round
@@ -521,7 +522,7 @@ def analyze_networking(text: str, after: int, until: int | None = None) -> Netwo
 
 MARKS = re.compile(r"(?P<list_at>[0-9]{9,11}) (?P<tap_at>[0-9]{9,11}) (?P<landed_at>[0-9]{9,11})")
 SAMPLE = re.compile(r"(?P<at>[0-9]{9,11}) (?P<mtime>[0-9]{9,11}|none) (?P<count>[0-9]{1,4})")
-FILES = re.compile(r"files (?P<n>[0-9]{1,4})")
+FILES = re.compile(r"files (?P<webkit>[0-9]{1,4}) (?P<other>[0-9]{1,4})")
 
 
 def _lines(path: Path) -> list[str]:
@@ -539,20 +540,21 @@ def round_marks(names_dir: Path, seq: int) -> tuple[int, int, int] | None:
 
 
 def cookie_file(names_dir: Path, seq: int, marks: tuple[int, int, int] | None,
-                start: int) -> tuple[str, str, str]:
-    """(``cookie_file_mtime_offsets``, ``cookie_file_counts``, ``cookie_files``): at each mark, the
-    first sample taken at or after it (its newest mtime as seconds after `start`, ``none`` while
-    there was no file, and its file count; ``unknown`` when no sample came after it); ``unknown``
-    throughout without marks or samples."""
+                start: int) -> tuple[str, str, str, str]:
+    """(``cookie_file_mtime_offsets``, ``webkit_cookie_file_counts``, ``webkit_cookie_files``,
+    ``other_cookie_files``): at each mark, the first sample taken at or after it (its newest mtime
+    as seconds after `start`, ``none`` while there was no file, and its file count; ``unknown`` when
+    no sample came after it), ``unknown`` throughout without marks or samples; and the end line's
+    two counts, ``unknown`` without one."""
     samples: list[tuple[int, str, int]] = []
-    files = "unknown"
+    webkit = other = "unknown"
     for line in _lines(names_dir / f"cookie-{seq}.txt"):
         if found := SAMPLE.fullmatch(line):
             samples.append((int(found["at"]), found["mtime"], min(int(found["count"]), 999)))
         elif found := FILES.fullmatch(line):
-            files = str(min(int(found["n"]), 999))
+            webkit, other = str(min(int(found["webkit"]), 999)), str(min(int(found["other"]), 999))
     if marks is None or not samples:
-        return "unknown", "unknown", files
+        return "unknown", "unknown", webkit, other
     offsets, counts = [], []
     for mark in marks:
         after = [(mtime, count) for at, mtime, count in samples if at >= mark]
@@ -563,7 +565,7 @@ def cookie_file(names_dir: Path, seq: int, marks: tuple[int, int, int] | None,
         mtime, count = after[0]
         offsets.append("none" if mtime == "none" else str(min(max(int(mtime) - start, -99999), 99999)))
         counts.append(str(count))
-    return ";".join(offsets), ";".join(counts), files
+    return ";".join(offsets), ";".join(counts), webkit, other
 
 
 def _median(values: list[int]) -> str:
@@ -671,9 +673,9 @@ def report(records: list[Record], bad: int, simulator: str, crash_dir: Path, nam
             except Exception:  # noqa: BLE001 - never print an exception text
                 networking = None
         try:
-            mtimes, counts, files = cookie_file(names_dir, record.seq, marks, record.start)
+            mtimes, counts, webkit, other = cookie_file(names_dir, record.seq, marks, record.start)
         except Exception:  # noqa: BLE001
-            mtimes, counts, files = "unknown", "unknown", "unknown"
+            mtimes, counts, webkit, other = "unknown", "unknown", "unknown", "unknown"
         if cookies is None:
             probe_text = " ".join(f"probe_{name}=unknown" for name in ("signin", "tap", "first_load"))
             guard_text = "unknown"
@@ -688,7 +690,8 @@ def report(records: list[Record], bad: int, simulator: str, crash_dir: Path, nam
             networking_text = (f"networking_pids={networking.pids} networking_restart={_bool(networking.restart)} "
                                + " ".join(f"{name}={networking.counts[name]}" for name, _ in NETWORKING_WORDS))
         out(f"cookies round={record.k} arm={record.arm} {probe_text} sign_in_guard={guard_text} "
-            f"{networking_text} cookie_file_mtime_offsets={mtimes} cookie_file_counts={counts} cookie_files={files}")
+            f"{networking_text} cookie_file_mtime_offsets={mtimes} webkit_cookie_file_counts={counts} "
+            f"webkit_cookie_files={webkit} other_cookie_files={other}")
         cookie_total = cookie_totals[record.arm]
         if cookies is not None:
             for point in POINTS:

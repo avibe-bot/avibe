@@ -117,19 +117,20 @@ enum SignInGuard {
         let once = Once()
         let cookieStore = store.httpCookieStore
         return await withCheckedContinuation { continuation in
+            let deadline = Task { @MainActor in
+                try? await Task.sleep(for: readBound)
+                guard !Task.isCancelled, !once.settled else { return }
+                once.settled = true
+                continuation.resume(returning: nil)
+            }
             Task { @MainActor in
                 let cookies: [HTTPCookie] = await withCheckedContinuation { read in
                     cookieStore.getAllCookies { read.resume(returning: $0) }
                 }
                 guard !once.settled else { return }
                 once.settled = true
+                deadline.cancel()
                 continuation.resume(returning: cookies)
-            }
-            Task { @MainActor in
-                try? await Task.sleep(for: readBound)
-                guard !once.settled else { return }
-                once.settled = true
-                continuation.resume(returning: nil)
             }
         }
     }

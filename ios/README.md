@@ -1726,15 +1726,17 @@ and how many control-plane cookies it had). Every build writes the sign-in
 guard's line, `Sign-in guard: verified=<bool> repeated=<bool> ms=<n>`: before a
 sign-in is published, the account's current store must hold the session and the
 transport must be bound to that store (`MobileSessionCoordinator`). The rounds
-step samples how many `*.binarycookies` files the App's `Library` holds and the
-newest one's modification time every 0.5 s. When the first open lands on
+step samples how many WebKit `*.binarycookies` files the App's `Library/WebKit`
+holds and the newest one's modification time every 0.5 s, and at the end how
+many other cookie files `Library` holds (Foundation's own among them). When the first open lands on
 avibe.bot's sign-in, the round does what a person does, once: Cancel on the
 banner (or Switch Instance), then the same row again, and records each step.
 Only `ios/scripts/first_open_rounds.py` prints about the rounds, in a closed
 alphabet: where each open landed and the second open's steps, the first load's
 path, the late-route and awaiting-the-user lines, the guard's line, the probes,
-WebKit Networking's process ids (a restart) and three line counts, the cookie
-files' modification time and count at the list, the tap and the landing, new
+WebKit Networking's process ids (a restart) and three line counts, WebKit's
+cookie files' modification time and count at the list, the tap and the landing,
+and the WebKit and other cookie file counts at the end, new
 WebKit Networking crash reports with integer time offsets, and summaries per arm
 (the guard's median and worst milliseconds, its repeats, and `met`: at most one
 sign-in landing in eight rounds); nothing is uploaded. The job also builds the

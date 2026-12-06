@@ -737,9 +737,12 @@ final class MobileSessionCoordinator {
     private let transportFactory: TransportFactory
     /// The sign-in guard's read of the current store's cookies (`SignInGuard.liveCookies`).
     private let readStoreCookies: @MainActor (WKWebsiteDataStore) async -> [HTTPCookie]?
-    /// Rotations of the store under way: from the release wait to the switch. No transport is made
-    /// meanwhile (`ensureTransport`), since the store it would bind is about to be retired.
-    private var pendingStoreRotations = 0
+    /// The generations whose store rotation is in its release wait. While the current generation's
+    /// is, no transport is made (`ensureTransport`): the store it would bind is about to be retired.
+    /// A rotation of an older generation never switches (it ends `stale` after its wait).
+    private var pendingRotationGenerations: [Int] = []
+    /// Reads waiting for that rotation to end (`transportAfterPendingRotation`).
+    private var storeRotationWaiters: [CheckedContinuation<Void, Never>] = []
     private let passkeyAuthenticator: MobilePasskeyAuthenticating
     private let webAuthenticator: MobileWebAuthenticating
     private let appleAuthorizer: MobileAppleAuthorizing
@@ -993,18 +996,18 @@ final class MobileSessionCoordinator {
 
     /// The one place a transport is made, and it is bound to the store it was made on. A
     /// transport is kept only while that store is still the account's current one; one on an older
-    /// store is let go, whoever calls. While a rotation is pending (`rotateWebsiteDataStore`, from
-    /// its release wait to the switch) none is made at all: the store it would bind is about to be
-    /// retired, and the rotation's caller makes the transport on the new store right after it.
-    /// Together with `requireTransport`, a sign-in therefore always runs in the account's current
-    /// store.
+    /// store is let go, whoever calls. While the current generation's rotation is in its release
+    /// wait (`rotateWebsiteDataStore`) none is made at all: the store it would bind is about to be
+    /// retired, and the rotation's caller makes the transport on the new store right after it. No
+    /// other suspension separates that wait from the switch. Together with `requireTransport`, a
+    /// sign-in therefore always runs in the account's current store.
     private func ensureTransport() {
         if let transport, transport.storeIdentifier == websiteDataStore.identifier {
             return
         }
         recordReleaseBarrier(transport?.invalidate())
         transport = nil
-        guard pendingStoreRotations == 0 else {
+        guard !rotationBlocksTransport else {
             return
         }
         transport = transportFactory(
@@ -1156,11 +1159,18 @@ final class MobileSessionCoordinator {
         if let advertisedProvidersRead {
             return advertisedProvidersRead
         }
-        guard let transport else {
+        guard transport != nil || rotationBlocksTransport else {
             return Task { nil }
         }
-        let read = Task { @MainActor [weak self] in
-            let methods = await transport.signInMethods()
+        let read = Task { @MainActor [weak self] () -> MobileSignInMethods? in
+            var methods: MobileSignInMethods?
+            // Asked while the store rotates, it is the transport made on the new store that
+            // answers; a transport let go at a rotation answers nothing, so its successor is asked.
+            for _ in 0..<2 {
+                guard let transport = await self?.transportAfterPendingRotation() else { break }
+                methods = await transport.signInMethods()
+                guard methods == nil, let self, self.transport !== transport else { break }
+            }
             guard let self else { return methods }
             self.advertisedProvidersRead = nil
             if let methods {
@@ -2519,6 +2529,19 @@ final class MobileSessionCoordinator {
         ensureTransport()
     }
 
+    private var rotationBlocksTransport: Bool {
+        pendingRotationGenerations.contains(generation)
+    }
+
+    /// The transport, once the current generation's rotation (if one is waiting) has switched the
+    /// store and its caller has made the transport on the new store. `nil` when there is none.
+    private func transportAfterPendingRotation() async -> MobileAuthTransporting? {
+        while transport == nil, rotationBlocksTransport {
+            await withCheckedContinuation { storeRotationWaiters.append($0) }
+        }
+        return transport
+    }
+
     /// The sign-in guard, between the session read that answered a sign-in and its publication:
     /// a signed-in answer is published only when the account's current store holds avibe.bot's
     /// session (`SignInGuard.holdsSession`) and the transport is bound to that store. One read of
@@ -2532,37 +2555,48 @@ final class MobileSessionCoordinator {
         guard case .signedIn = discovery else {
             return
         }
-        let read = try await sessionHeldByCurrentStore(generation: requestGeneration)
-        SignInGuard.emit(verified: read.verified, repeated: false, took: read.took)
-        guard read.verified else {
+        let read = try await readSessionBack(generation: requestGeneration)
+        SignInGuard.emit(verified: read.state == .held, repeated: false, took: read.took)
+        guard read.state == .held else {
             throw MobileAccountError.network
         }
     }
 
     /// `guardSignIn` for a password sign-in, whose credential is still in the call: when the store
-    /// does not hold the session, the sign-in is made once more, on a transport bound to the current
-    /// store, and read back again. Nothing new is kept for it.
+    /// was read and does not hold the session, the sign-in is made once more, on a transport bound
+    /// to the current store, and read back again. Nothing new is kept for it. A read that did not
+    /// answer, or a transport on another store, fails without a repeat; so does any failure of the
+    /// repeat itself, as the ordinary `network` failure.
     private func guardPasswordSignIn(
         _ first: MobilePasswordSignInDiscovery,
         email: String,
         password: String,
         generation requestGeneration: Int
     ) async throws -> MobilePasswordSignInDiscovery {
-        let read = try await sessionHeldByCurrentStore(generation: requestGeneration)
-        if read.verified {
-            SignInGuard.emit(verified: true, repeated: false, took: read.took)
+        let read = try await readSessionBack(generation: requestGeneration)
+        guard read.state == .absent else {
+            SignInGuard.emit(verified: read.state == .held, repeated: false, took: read.took)
+            guard read.state == .held else {
+                throw MobileAccountError.network
+            }
             return first
         }
         var took = read.took
         var verified = false
         defer { SignInGuard.emit(verified: verified, repeated: true, took: took) }
         ensureTransport()
-        let again = try await requireTransport().signInWithPassword(email: email, password: password)
+        let again: MobilePasswordSignInDiscovery
+        do {
+            again = try await requireTransport().signInWithPassword(email: email, password: password)
+        } catch {
+            try requireCurrentGeneration(requestGeneration)
+            throw MobileAccountError.network
+        }
         try requireCurrentGeneration(requestGeneration)
         if case .signedIn = again.discovery {
-            let second = try await sessionHeldByCurrentStore(generation: requestGeneration)
+            let second = try await readSessionBack(generation: requestGeneration)
             took += second.took
-            verified = second.verified
+            verified = second.state == .held
         }
         guard verified else {
             throw MobileAccountError.network
@@ -2570,14 +2604,24 @@ final class MobileSessionCoordinator {
         return again
     }
 
-    /// Whether the account's current store holds avibe.bot's session and the transport is bound to
-    /// it, and how long the read took. A transport on another store fails without a read.
-    private func sessionHeldByCurrentStore(
+    /// What the guard read back from the account's current store.
+    private enum SessionReadBack {
+        /// The store holds avibe.bot's session.
+        case held
+        /// The store answered, without the session.
+        case absent
+        /// No answer within the bound, or the transport is on another store (no read is made).
+        case unknown
+    }
+
+    /// Reads the account's current store's cookies, names and domains only, and says whether it
+    /// holds avibe.bot's session; with how long the read took.
+    private func readSessionBack(
         generation requestGeneration: Int
-    ) async throws -> (verified: Bool, took: Duration) {
+    ) async throws -> (state: SessionReadBack, took: Duration) {
         let identifier = websiteDataStore.identifier
         guard let transport, transport.storeIdentifier == identifier else {
-            return (false, .zero)
+            return (.unknown, .zero)
         }
         let clock = ContinuousClock()
         let started = clock.now
@@ -2585,9 +2629,10 @@ final class MobileSessionCoordinator {
         let took = started.duration(to: clock.now)
         try requireCurrentGeneration(requestGeneration)
         guard let cookies, websiteDataStore.identifier == identifier else {
-            return (false, took)
+            return (.unknown, took)
         }
-        return (SignInGuard.holdsSession(cookies, controlPlaneHost: controlPlane.baseURL.host), took)
+        let held = SignInGuard.holdsSession(cookies, controlPlaneHost: controlPlane.baseURL.host)
+        return (held ? .held : .absent, took)
     }
 
     private func recordReleaseBarrier(
@@ -2600,13 +2645,22 @@ final class MobileSessionCoordinator {
     }
 
     private func rotateWebsiteDataStore(generation requestGeneration: Int) async throws {
-        pendingStoreRotations += 1
-        defer { pendingStoreRotations -= 1 }
+        // Reads waiting for this rotation go on once its caller has made the new transport: they
+        // run at the caller's next suspension, after it.
+        defer {
+            let waiters = storeRotationWaiters
+            storeRotationWaiters = []
+            waiters.forEach { $0.resume() }
+        }
         // Waiters borrow barriers, never take them out of the shared registry.
         // Every concurrent rotation must still see all retained views.
+        pendingRotationGenerations.append(requestGeneration)
         _ = await WebsiteDataStoreReleaseBarrier.waitForRelease(
             of: pendingStoreReleaseBarriers
         )
+        if let index = pendingRotationGenerations.firstIndex(of: requestGeneration) {
+            pendingRotationGenerations.remove(at: index)
+        }
         pendingStoreReleaseBarriers.removeAll(where: \.isReleased)
         try requireCurrentGeneration(requestGeneration)
         await websiteDataStore.rotate(

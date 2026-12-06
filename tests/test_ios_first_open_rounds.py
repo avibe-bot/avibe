@@ -129,7 +129,8 @@ COOKIES_LINE = re.compile(
     r"failed_connection=[0-9]{1,4}|networking_pids=unknown networking_restart=unknown destroy_session=unknown "
     r"did_close=unknown failed_connection=unknown) "
     + f"cookie_file_mtime_offsets=({OFFSET};{OFFSET};{OFFSET}|unknown) "
-    + f"cookie_file_counts=({COUNT};{COUNT};{COUNT}|unknown) cookie_files=([0-9]{{1,3}}|unknown)"
+    + f"webkit_cookie_file_counts=({COUNT};{COUNT};{COUNT}|unknown) webkit_cookie_files={COUNT} "
+    + f"other_cookie_files={COUNT}"
 )
 COOKIES_SUMMARY = re.compile(
     r"\[rounds\] cookies " + ARM + r" n=[0-9]{1,2} signin=[0-9]{1,2} workbench=[0-9]{1,2} "
@@ -735,9 +736,9 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path, int]:
         f"{start + 9} none 0", f"{start + 10} none 0", f"{start + 12} {start + 11} 2",
         f"{start + 30} /Users/runner/Library/WebKit/WebsiteDataStore/0F3C9A2E-1B2C-4D5E-8F90-ABCDEF012345 1",
         f"{start + 35} {start + 11} owner@example.com", f"{start + 41} {start + 11} 2", "files 3 owner@example.com",
-        "files 1",
+        "files 1", "files 1 2", "files /Users/runner 1",
     ]) + "\n", encoding="utf-8")
-    (names_dir / "cookie-2.txt").write_text(f"{start + 170} {start + 171} 1\nfiles 0\n", encoding="utf-8")
+    (names_dir / "cookie-2.txt").write_text(f"{start + 170} {start + 171} 1\nfiles 0 1\n", encoding="utf-8")
     return crash_dir, names_dir, start
 
 
@@ -850,16 +851,18 @@ def test_the_report_prints_closed_lines_only(tmp_path, capsys):
         "[rounds] cookies round=1 arm=probes_off probe_signin=1:1:5 probe_tap=1:1:5 probe_first_load=0:0:0 "
         "sign_in_guard=true:false:41 networking_pids=2 networking_restart=true "
         "destroy_session=1 did_close=1 failed_connection=0 cookie_file_mtime_offsets=none;11;11 "
-        "cookie_file_counts=0;2;2 cookie_files=1"
+        "webkit_cookie_file_counts=0;2;2 webkit_cookie_files=1 other_cookie_files=2"
     )
     assert ("[rounds] cookies round=1 arm=probes_on probe_signin=none probe_tap=none probe_first_load=none "
             "sign_in_guard=false:true:7 networking_pids=unknown "
             "networking_restart=unknown destroy_session=unknown did_close=unknown failed_connection=unknown "
-            "cookie_file_mtime_offsets=unknown cookie_file_counts=unknown cookie_files=0") in lines
+            "cookie_file_mtime_offsets=unknown webkit_cookie_file_counts=unknown webkit_cookie_files=0 "
+            "other_cookie_files=1") in lines
     assert ("[rounds] cookies round=2 arm=probes_off probe_signin=unknown probe_tap=unknown probe_first_load=unknown "
             "sign_in_guard=unknown networking_pids=unknown "
             "networking_restart=unknown destroy_session=unknown did_close=unknown failed_connection=unknown "
-            "cookie_file_mtime_offsets=unknown cookie_file_counts=unknown cookie_files=unknown") in lines
+            "cookie_file_mtime_offsets=unknown webkit_cookie_file_counts=unknown webkit_cookie_files=unknown "
+            "other_cookie_files=unknown") in lines
     assert ("[rounds] awaiting round=1 arm=probes_on awaiting_line=absent store_current=none b_has_avibe_session=none "
             "b_has_sb_auth=none route_writes=none late_route=none") in lines
     assert ("[rounds] awaiting round=2 arm=probes_off awaiting_line=unknown store_current=none "
@@ -1028,7 +1031,7 @@ esac
         assert (temp / f"first-open-rounds/after-{seq}.txt").is_file()
         # The cookie files' samples (no data container from the stub: no file) end with their count.
         samples = (temp / f"first-open-rounds/cookie-{seq}.txt").read_text(encoding="utf-8").splitlines()
-        assert samples[-1] == "files 0" and all(re.fullmatch(r"[0-9]{9,11} none 0", line) for line in samples[:-1])
+        assert samples[-1] == "files 0 0" and all(re.fullmatch(r"[0-9]{9,11} none 0", line) for line in samples[:-1])
     # Only round 1's own marks were recorded.
     names = temp / "first-open-rounds"
     assert sorted(path.name for path in names.glob("marks-*.txt")) == ["marks-1.txt"]

@@ -5689,13 +5689,15 @@ final class MobileOnboardingTests: XCTestCase {
     /// One store by construction: an account page that appears while a signed-out store is being
     /// prepared (the bootstrap's `401` waits for the old store's views before it rotates) gets no
     /// transport on the store about to be retired. The transport is made on the new store once it
-    /// is current, and the sign-in that follows runs, and lands, there.
+    /// is current; Welcome's ways in, asked meanwhile, come from it, and the sign-in that follows
+    /// runs, and lands, there.
     func testATransportAskedForWhileTheStoreRotatesIsMadeOnTheNewStore() async throws {
         let defaults = makeDefaults()
         let store = makeAccountStore(defaults: defaults)
         let retiring = store.identifier
         let signedOut = FakeMobileAuthTransport()
         let signingIn = FakeMobileAuthTransport()
+        signingIn.advertised = [.google]
         let fresh = snapshot(accountID: "account-1")
         signingIn.signInWithPasswordHandler = { _, _ in
             MobilePasswordSignInDiscovery(discovery: .signedIn(fresh), weakPasswordReasons: nil)
@@ -5705,10 +5707,13 @@ final class MobileOnboardingTests: XCTestCase {
         var holds = true
         var coordinator: MobileSessionCoordinator?
         var askedWhileRotating = false
+        // Welcome asks for the ways in as it appears: the new store's transport answers.
+        var welcome: Task<MobileSignInMethods?, Never>?
         signedOut.onInvalidate = {
             Task { @MainActor in
                 askedWhileRotating = store.identifier == retiring
                 coordinator?.activateAccountSurface()
+                welcome = Task { await coordinator?.signInMethods(within: 10) }
             }
         }
         coordinator = makeCoordinator(
@@ -5729,6 +5734,8 @@ final class MobileOnboardingTests: XCTestCase {
         XCTAssertTrue(askedWhileRotating)
         XCTAssertNotEqual(store.identifier, retiring)
         XCTAssertEqual(signingIn.storeIdentifier, store.identifier)
+        let methods = await welcome?.value
+        XCTAssertEqual(methods?.providers, [.google])
         let result = try await account.signInWithPassword(email: "alex@example.com", password: "correct-horse")
         XCTAssertEqual(result.state, .signedIn(snapshot: fresh, selectedInstanceID: nil))
         XCTAssertEqual(signingIn.passwordAttempts.count, 1)
@@ -5736,31 +5743,39 @@ final class MobileOnboardingTests: XCTestCase {
     }
 
     /// The sign-in guard, password: published only once the account's current store holds
-    /// avibe.bot's session. The password is still in the call, so the sign-in is made once more on
-    /// the same store; when that does not hold either, the attempt fails as an ordinary sign-in
-    /// failure (`network`), nothing is published, and the store is retired.
+    /// avibe.bot's session. When the store answered without it, the password (still in the call)
+    /// signs in once more on the same store. A read that did not answer is not repeated, and a
+    /// repeat that fails or does not hold either fails as the ordinary sign-in failure (`network`):
+    /// nothing is published and the store is retired.
     func testPasswordSignInIsPublishedOnlyWhenTheCurrentStoreHoldsTheSession() async throws {
+        enum Case: CaseIterable {
+            case repeatHolds, repeatDoesNotHold, repeatFails, readDoesNotAnswer
+        }
         let fresh = snapshot(accountID: "account-1")
-        for repeatHolds in [true, false] {
+        for path in Case.allCases {
             let defaults = makeDefaults()
             let store = makeAccountStore(defaults: defaults)
             let transport = FakeMobileAuthTransport()
             transport.writesSessionCookies = false
             transport.signInWithPasswordHandler = { [unowned transport] _, _ in
                 if transport.passwordAttempts.count == 2 {
-                    transport.writesSessionCookies = repeatHolds
+                    if path == .repeatFails {
+                        throw MobileAccountError(code: "rate_limited", message: "Too many attempts.")
+                    }
+                    transport.writesSessionCookies = path == .repeatHolds
                 }
                 return MobilePasswordSignInDiscovery(discovery: .signedIn(fresh), weakPasswordReasons: nil)
             }
             let coordinator = makeCoordinator(
                 defaults: defaults,
                 websiteDataStore: store,
-                transports: [transport, FakeMobileAuthTransport()]
+                transports: [transport, FakeMobileAuthTransport()],
+                readStoreCookies: path == .readDoesNotAnswer ? { _ in nil } : nil
             )
             coordinator.activateAccountSurface()
             let signingStore = store.identifier
 
-            if repeatHolds {
+            if path == .repeatHolds {
                 let result = try await coordinator.signInWithPassword(email: "alex@example.com", password: "correct-horse")
                 XCTAssertEqual(result.state, .signedIn(snapshot: fresh, selectedInstanceID: nil))
                 XCTAssertEqual(store.identifier, signingStore)
@@ -5768,15 +5783,15 @@ final class MobileOnboardingTests: XCTestCase {
             } else {
                 do {
                     _ = try await coordinator.signInWithPassword(email: "alex@example.com", password: "correct-horse")
-                    XCTFail("Expected the sign-in to fail closed")
+                    XCTFail("Expected \(path) to fail closed")
                 } catch let error as MobileAccountError {
-                    XCTAssertEqual(error, .network)
+                    XCTAssertEqual(error, .network, "\(path)")
                 }
-                XCTAssertNil(coordinator.currentAccount)
-                XCTAssertNotEqual(store.identifier, signingStore)
-                XCTAssertTrue(transport.invalidated)
+                XCTAssertNil(coordinator.currentAccount, "\(path)")
+                XCTAssertNotEqual(store.identifier, signingStore, "\(path)")
+                XCTAssertTrue(transport.invalidated, "\(path)")
             }
-            XCTAssertEqual(transport.passwordAttempts.count, 2, "repeat holds: \(repeatHolds)")
+            XCTAssertEqual(transport.passwordAttempts.count, path == .readDoesNotAnswer ? 1 : 2, "\(path)")
         }
     }
 
@@ -7317,6 +7332,7 @@ final class MobileOnboardingTests: XCTestCase {
         websiteDataStore: AccountWebsiteDataStore? = nil,
         transports: [FakeMobileAuthTransport],
         cookieJar: FakeSessionCookieJar? = nil,
+        readStoreCookies: (@MainActor (WKWebsiteDataStore) async -> [HTTPCookie]?)? = nil,
         passkeyAuthenticator: MobilePasskeyAuthenticating? = nil,
         webAuthenticator: MobileWebAuthenticating? = nil,
         appleAuthorizer: MobileAppleAuthorizing? = nil,
@@ -7351,7 +7367,7 @@ final class MobileOnboardingTests: XCTestCase {
                 return transport
             },
             // The jar stands in for WebKit's cookie stores: what the current store holds.
-            readStoreCookies: { _ in jar.cookies[accountStore.identifier] ?? [] },
+            readStoreCookies: readStoreCookies ?? { _ in jar.cookies[accountStore.identifier] ?? [] },
             passkeyAuthenticator: passkeyAuthenticator ?? FakePasskeyAuthenticator(),
             webAuthenticator: webAuthenticator ?? FakeWebAuthenticator(),
             appleAuthorizer: appleAuthorizer ?? FakeAppleAuthorizer(),
