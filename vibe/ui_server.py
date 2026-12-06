@@ -16808,7 +16808,7 @@ async def sessions_messages_create(session_id: str):
     except PermissionError as err:
         if native_answer:
             return jsonify({"answer": answer.receipt("forbidden")}), 403
-        return _coded_error_response("agent_access_forbidden", str(err), 403)
+        return _coded_error_response("session_send_forbidden", str(err), 403)
 
     # A stale tab cannot start a turn in an archived or runtime-owned Session,
     # even though the reserved workspace-notifications row appears in the inbox.
@@ -16837,7 +16837,7 @@ async def sessions_messages_create(session_id: str):
         try:
             await _session_db(engine.connect, ensure_agent_selection_access, agent_id=continue_agent.id, user_context=user_context)
         except VibeAgentAccessError as err:
-            return _coded_error_response("agent_access_forbidden", str(err), 403)
+            return _coded_error_response("session_send_forbidden", str(err), 403)
         # The switch commits only with the controller there to run the input it
         # retries: committing it for a dispatch that cannot happen would move the
         # session for nothing.
@@ -17069,9 +17069,9 @@ async def sessions_messages_create(session_id: str):
         if native_answer:
             return jsonify({"answer": answer.receipt("forbidden")}), 403
         if answer is not None:
-            return _coded_error_response("agent_access_forbidden", str(err), 403)
+            return _coded_error_response("session_send_forbidden", str(err), 403)
         if continue_agent is None:
-            return _coded_error_response("agent_access_forbidden", str(err), 403)
+            return _coded_error_response("session_send_forbidden", str(err), 403)
         return jsonify({"error": str(err)}), 403
     if message is not None and "_response" in message:
         result = message["_response"]

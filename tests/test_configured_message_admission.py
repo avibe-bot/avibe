@@ -46,6 +46,28 @@ def test_refusal_copy_for_each_surface(tmp_path, monkeypatch, removed, named, st
         engine.dispose()
 
 
+def test_permission_refusal_is_send_specific(tmp_path, monkeypatch):
+    from vibe import api
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    ensure_sqlite_state()
+    client = ui_server.app.test_client()
+    headers = csrf_headers(client)
+
+    def deny(*args, **kwargs):
+        raise PermissionError('Access denied')
+
+    monkeypatch.setattr(ui_server, '_load_workbench_send_target', deny)
+    monkeypatch.setattr(api, 'update_vibe_agent', deny)
+    send = client.post('/api/sessions/ses_private/messages', headers=headers, json={'text': 'hello'})
+    reset = client.post('/api/sessions/ses_private/reset', headers=headers, json={})
+    edit = client.patch('/api/agents/reviewer', headers=headers, json={'description': 'updated'})
+    assert (send.status_code, reset.status_code, edit.status_code) == (403, 403, 403)
+    assert send.get_json()['error']['code'] == 'session_send_forbidden'
+    assert reset.get_json()['error']['code'] == 'agent_access_forbidden'
+    assert edit.get_json() == {'ok': False, 'code': 'agent_access_forbidden', 'message': 'Access denied'}
+
+
 @pytest.mark.parametrize('state', ['pinned-disabled', 'pinned-removed', 'default-disabled', 'removed-after-read', 'enabled'])
 def test_configured_message_admission(tmp_path, monkeypatch, state):
     monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
