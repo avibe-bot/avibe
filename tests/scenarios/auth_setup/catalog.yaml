@@ -1808,6 +1808,5 @@ scenarios:
       key asks for a code over TLS pinned to the instance key, a wrong code fails in place, the
       Owner redeems the shown code, the device then reports bound and authenticates its voice
       upgrade, a stale Unpair is refused and the conditional Unpair leaves the device only able to
-      ask for a new code. No code or key appears in any response or log. Requires the plugin's
-      v2 contract (avibe-bot/avibe#4971); before it is on master the case skips.
+      ask for a new code. No code or key appears in any response or log.
 next_priority: []

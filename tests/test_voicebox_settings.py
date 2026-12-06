@@ -235,12 +235,11 @@ def test_lan_address_is_private_ipv4_only(monkeypatch):
     assert voicebox_settings.lan_address() == "10.0.0.8"
 
 
-def test_real_plugin_contract_when_available(tmp_path, monkeypatch):
-    """Runs against the in-repo plugin once it exposes the v2 host contract (avibe-bot/avibe#4971)."""
+def test_real_plugin_contract(tmp_path, monkeypatch):
+    """The in-repo plugin exposes the v2 host contract this page needs."""
     monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "packaging" / "avibe-device"))
     service, reason = voicebox_settings.load_plugin()
-    if service is None:
-        pytest.skip(f"plugin contract unavailable here: {reason}")
+    assert service is not None, f"in-repo plugin does not satisfy the settings contract: {reason}"
     settings = voicebox_settings.VoiceboxSettings([{"handle": "main", "display_name": "Vibey"}],
                                                   root=tmp_path / "voicebox", address=lambda: None)
     status = settings.status()

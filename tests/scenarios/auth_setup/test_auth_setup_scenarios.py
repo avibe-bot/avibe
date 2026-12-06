@@ -7571,8 +7571,7 @@ def test_owner_pairs_voice_hardware_through_settings_closed_loop(monkeypatch, tm
     from vibe import voicebox_settings
 
     plugin, reason = voicebox_settings.load_plugin()
-    if plugin is None:
-        pytest.skip(f"plugin code-pairing contract unavailable here ({reason}); see avibe-bot/avibe#4971")
+    assert plugin is not None, f"in-repo plugin does not satisfy the settings contract: {reason}"
     import aiohttp
     from avibe_device.v2 import Identity
     from avibe_device.v2_server import serve_v2
