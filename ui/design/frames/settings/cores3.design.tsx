@@ -6,7 +6,7 @@ import { EXPERIMENTAL_PATH, SettingsVoiceboxPage, VOICEBOX_PATH } from '@/compon
 import { SOURCE_FILTER_HOOKS } from '@/components/settings/experimental/sourceFilterApi';
 
 import { frames, type FrameSpec, type FrameStep } from '../../frame';
-import { IPHONE_17_PRO } from '../../shell/fixtures';
+import { IPHONE_17_PRO, type WorkbenchFixtures } from '../../shell/fixtures';
 import { settingsFixtures } from './fixtures';
 
 // Shipped: Settings › Experimental › Voice hardware (docs/plans/cores3-experimental-settings.md),
@@ -22,7 +22,7 @@ const installed = (overrides: Status = {}): Status => ({
   ota_address: null, can_unpair: true, bots, ...overrides,
 });
 
-const fixtures = (status: Status, extra: Record<string, unknown> = {}) => settingsFixtures({
+const fixtures = (status: Status, extra: Record<string, unknown> = {}, shell: WorkbenchFixtures = {}) => settingsFixtures({
   '/api/settings/experimental/source-filter': {
     ok: true,
     enabled: false,
@@ -36,7 +36,7 @@ const fixtures = (status: Status, extra: Record<string, unknown> = {}) => settin
   },
   [API]: status,
   ...extra,
-});
+}, shell);
 
 const voiceboxFrame = () => (
   <Routes>
@@ -92,7 +92,19 @@ const designFrames = frames([
   // The one new Owner action: shown only when the pairing record and key no longer match.
   page('desktop-reset', '桌面 · 配对记录需要重置（仅异常时出现）', installed({ state_unavailable: true }), DESKTOP),
   list('phone-list', '手机 · 实验性列表', IPHONE_17_PRO),
+  {
+    ...list('phone-list-member', '手机 · 实验性列表（非 Owner，无语音硬件入口）', IPHONE_17_PRO),
+    fixtures: fixtures(installed(), {}, { instanceKind: 'organization', instanceRole: 'member' }),
+  },
+  page('phone-not-installed', '手机 · 还没装语音硬件支持', { ok: true, installed: false, reason: 'missing', bots }, IPHONE_17_PRO),
+  page('phone-pair-off', '手机 · 还没开启接入（配对的第一步）', installed(), IPHONE_17_PRO),
   page('phone-pair', '手机 · 配对（已看到码）', accepting, IPHONE_17_PRO),
+  page('phone-pair-error', '手机 · 配对（码不对或已过期）', accepting, IPHONE_17_PRO, {
+    click: wrongCode,
+    fixtures: fixtures(accepting, {
+      [`POST ${API}/bind`]: new Response(JSON.stringify({ ok: false, error: 'wrong_or_expired' }), { status: 422 }),
+    }),
+  }),
   page('phone-pair-narrow', '手机 · 320px 窄屏配对（六格码全部可见）', accepting, { width: 320, height: 760 }),
   page('phone-pair-guide', '手机 · 展开的流程引导（站在设备旁边时看的就是这屏）', accepting, { ...IPHONE_17_PRO, height: 1500 }, { click: openGuide }),
   page('phone-running', '手机 · 已配对并运行', installed({ running: true, paired: true, binding, ota_address: OTA }), IPHONE_17_PRO),
