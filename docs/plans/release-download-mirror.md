@@ -185,6 +185,25 @@ reconciles each mirrored repository against its own root:
    longer ships. Objects appear before the index names them and disappear only
    after it stops naming them.
 
+### First publication of Desktop assets
+
+`gh-v3.2.12rc3` is the last legacy RC. Starting with `gh-v3.2.12rc4`,
+`v3.2.12`, and subsequent releases, a new Desktop asset needs the target's
+extended `Avibe_<version>_<target>.SHA256SUMS` and its detached `.sig`.
+The mirror verifies the exact checksum bytes and trusted filename with the
+committed updater public key (`desktop/updater/public-key.txt`). The signed
+list must cover the producer's exact installer, updater and evidence names.
+It must also hash a `SOURCE.json` whose tag, source commit, Desktop version
+and target match the release. The checksums and their signature authenticate
+one another via signature verification, not self-referential checksum entries.
+
+Missing or invalid target evidence produces a warning: the new names are not
+uploaded, indexed, aliased or reserved. Core and other verified targets still
+proceed. When Stage 2 attaches the genuine set, the next pass can admit it.
+Older releases keep legacy behavior. Existing mirror pins still enforce the
+original SHA-256 and fail the root on replacement; this is not retroactive
+signature verification or an upstream release repair.
+
 Roots are disjoint, so a repository that fails does not stop the others; the
 run fails after all of them were tried.
 

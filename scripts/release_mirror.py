@@ -19,7 +19,8 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import cache
 from pathlib import Path
 from runpy import run_path
 from typing import Any, Mapping, Sequence
@@ -29,6 +30,9 @@ from urllib.parse import quote
 download_to_path = run_path(str(Path(__file__).with_name("release_asset_download.py")))["download_to_path"]
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+DESKTOP_PUBLIC_KEY = REPO_ROOT / "desktop" / "updater" / "public-key.txt"
+# gh-v3.2.12rc3 was the last legacy RC. The corresponding stable comes after all RCs.
+FIRST_SIGNED_DESKTOP_RC = (3, 2, 12, 4)
 # Bucket root of each mirrored repository. Avibe's own releases keep the bucket
 # root, where their mirror URLs were first published.
 REPOSITORIES = {
@@ -584,6 +588,45 @@ def read_retired(bucket: Bucket, key: str) -> dict[str, str]:
     return retired
 
 
+def requires_signed_desktop(tag: str) -> bool:
+    stable = _STABLE_TAG_RE.fullmatch(tag)
+    if stable:
+        return tuple(map(int, stable.groups())) >= FIRST_SIGNED_DESKTOP_RC[:3]
+    rc = _RC_TAG_RE.fullmatch(tag)
+    return rc is not None and tuple(map(int, rc.groups())) >= FIRST_SIGNED_DESKTOP_RC
+
+
+@cache
+def _desktop_admission_policy():
+    # Other release scripts load this file just to parse notes. Only the mirror
+    # of a post-cutover release needs the producer/verifier dependencies.
+    return run_path(str(Path(__file__).with_name("release_mirror_desktop.py")))["admitted_names"]
+
+
+def admit_desktop(release: Release, pinned_keys: set[str]) -> Release:
+    if not requires_signed_desktop(release.tag):
+        return release
+    assets = {a.name: a for a in release.assets}
+    pinned = {a.name for a in release.assets if release.key(a) in pinned_keys}
+
+    def read(name: str, limit: int) -> bytes:
+        asset = assets[name]
+        if not 0 < asset.size <= limit:
+            raise ValueError("invalid Desktop evidence size")
+        with tempfile.TemporaryDirectory(prefix="avibe-desktop-proof-") as temporary:
+            path = Path(temporary) / "evidence"
+            try:
+                download(asset, path)  # Length and SHA-256 must also match this GitHub snapshot.
+            except MirrorError as exc:
+                raise ValueError("Desktop evidence download failed") from exc
+            return path.read_bytes()
+
+    admitted = _desktop_admission_policy()(
+        release.tag, release.commit, {n: a.sha256 for n, a in assets.items()}, pinned, read, DESKTOP_PUBLIC_KEY,
+    )
+    return replace(release, assets=tuple(a for a in release.assets if a.name in admitted))
+
+
 def reconcile(repository: str, bucket: Bucket, *, keep_prereleases: int, dry_run: bool) -> int:
     payload = github_releases(repository)
     if repository in PINNED_BY_MANIFEST:
@@ -605,6 +648,11 @@ def reconcile(repository: str, bucket: Bucket, *, keep_prereleases: int, dry_run
     )
     history_key = f"{REPOSITORIES[repository]}{RETIRED_KEY}"
     retired = read_retired(bucket, history_key) if history_key in objects else {}
+    if repository == LATEST_REPOSITORY and any(requires_signed_desktop(r.tag) for r in releases):
+        # Pins bypass only first-publication admission, never the immutable digest
+        # and metadata checks below. Rejected new names never reach any sink.
+        pinned_keys = objects.keys() | retired.keys() | _indexed_digests(repository, previous_index).keys()
+        releases = [admit_desktop(release, pinned_keys) for release in releases]
     result = plan(repository, releases, objects, previous_index, latest, retired, ignored_only=ignored_only)
     if result.changed:
         raise AssetIntegrityError(repository, *result.changed)
