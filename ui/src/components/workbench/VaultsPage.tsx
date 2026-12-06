@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type CompositionEvent, type FocusEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { AlertTriangle, ChevronRight, ExternalLink, Eye, Globe, History, KeyRound, Link2, Loader2, Lock, MoreHorizontal, Pencil, Plus, Puzzle, RefreshCw, Search, Settings, ShieldCheck, Tag, Trash2, Wallet, WalletCards, X } from 'lucide-react';
+import { AlertTriangle, ChevronRight, ExternalLink, Eye, Globe, History, KeyRound, Link2, Loader2, Lock, MoreHorizontal, Pencil, Plus, Puzzle, RefreshCw, Settings, ShieldCheck, Tag, Trash2, Wallet, WalletCards, X } from 'lucide-react';
 import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
 import { CapabilityTabs } from './CapabilityTabs';
@@ -19,11 +19,10 @@ import { cn } from '../../lib/utils';
 import { isSkillTag, partitionTags, skillName, toSkillTag } from '../../lib/vaultTags';
 import { vaultDefaultField, vaultFieldFingerprint, vaultFieldNames, vaultHasNamedFieldShape, vaultRecordName } from '../../lib/vaultFields';
 import { vaultErrorMessage } from '../../lib/vaultErrors';
-import { isComposingKey } from '../../lib/imeComposition';
 import { matchesVaultQuery, vaultSearchTerms } from '../../lib/vaultSearch';
 import { formatRelativeTime } from '../../lib/relativeTime';
 import { useRouteSurfaceWindowEvent } from '../../lib/routeSurfaceActivity';
-import { Input } from '../ui/input';
+import { SearchBox } from '../ui/search-box';
 import { Select } from '../ui/select';
 import { SegmentedRadio } from '../ui/segmented';
 import { VaultFilterTag, VaultRowTags, VaultTagDropdown } from './VaultListTags';
@@ -466,12 +465,7 @@ export const VaultsPage: React.FC = () => {
   const [audit, setAudit] = useState<VaultAuditEvent[]>([]);
   // URL state has one owner; handoff and unrelated parameters are never rebuilt from scratch.
   const urlQuery = searchParams.get('q') ?? '';
-  // Local synchronous state owns the search input's value so React never snaps the DOM value back
-  // to a stale URL parameter while React Router's startTransition navigation is pending or during
-  // an active IME composition (which corrupts marked text in iOS/WebKit Pinyin keyboards).
-  const [searchDraft, setSearchDraft] = useState(urlQuery);
   const [query, setQuery] = useState(urlQuery);
-  const composingRef = useRef(false);
   const urlSyncTimerRef = useRef<number | undefined>(undefined);
   const desiredQueryRef = useRef(urlQuery);
   const pendingUrlWritesRef = useRef<string[]>([]);
@@ -522,55 +516,18 @@ export const VaultsPage: React.FC = () => {
       pending.length = 0;
       return;
     }
-    // External navigation (Back/Forward, shared link, saved view, or reveal handoff clearing filters):
-    // adopt the URL's query and drop any pending local write.
     cancelUrlSync();
     pending.length = 0;
-    composingRef.current = false;
     desiredQueryRef.current = urlQuery;
-    setSearchDraft(urlQuery);
     setQuery(urlQuery);
   }, [urlQuery, cancelUrlSync]);
-  const handleSearchChange = (event: ChangeEvent<HTMLInputElement>) => {
-    const next = event.target.value;
-    setSearchDraft(next);
-    if (composingRef.current || (event.nativeEvent as InputEvent | undefined)?.isComposing) {
-      return;
-    }
+  const handleQueryChange = (next: string) => {
     setQuery(next);
     desiredQueryRef.current = next;
     scheduleUrlSync(next);
-  };
-  const handleSearchCompositionStart = () => {
-    composingRef.current = true;
-    cancelUrlSync();
-  };
-  const handleSearchCompositionEnd = (event: CompositionEvent<HTMLInputElement>) => {
-    composingRef.current = false;
-    const next = event.currentTarget.value;
-    setSearchDraft(next);
-    setQuery(next);
-    desiredQueryRef.current = next;
-    scheduleUrlSync(next);
-  };
-  const handleSearchBlur = (event: FocusEvent<HTMLInputElement>) => {
-    if (composingRef.current) {
-      composingRef.current = false;
-      const next = event.currentTarget.value;
-      setSearchDraft(next);
-      setQuery(next);
-      desiredQueryRef.current = next;
-      syncQueryToUrl(next);
-      return;
-    }
-    if (urlSyncTimerRef.current !== undefined) {
-      syncQueryToUrl(desiredQueryRef.current);
-    }
   };
   const clearSearch = () => {
-    composingRef.current = false;
     desiredQueryRef.current = '';
-    setSearchDraft('');
     setQuery('');
     syncQueryToUrl('');
   };
@@ -775,9 +732,7 @@ export const VaultsPage: React.FC = () => {
   };
   const clearFilters = () => {
     cancelUrlSync();
-    composingRef.current = false;
     desiredQueryRef.current = '';
-    setSearchDraft('');
     setQuery('');
     setSearchParams((prev) => {
       if ((prev.get('q') ?? '') !== '' && pendingUrlWritesRef.current.at(-1) !== '') {
@@ -989,29 +944,20 @@ export const VaultsPage: React.FC = () => {
       )}
       <div className="flex flex-col gap-2">
         <div className="flex flex-wrap items-center gap-2">
-          <div className="relative min-w-48 flex-1">
-            <Search className="pointer-events-none absolute left-3 top-2.5 size-4 text-muted" />
-            <Input
-              ref={searchRef}
-              value={searchDraft}
-              onChange={handleSearchChange}
-              onCompositionStart={handleSearchCompositionStart}
-              onCompositionEnd={handleSearchCompositionEnd}
-              onBlur={handleSearchBlur}
-              onKeyDown={(event) => {
-                if (event.key === 'Escape' && !composingRef.current && !isComposingKey(event)) clearSearch();
-              }}
-              aria-label={t('vaults.search.label')}
-              placeholder={t('vaults.search.placeholder')}
-              className="h-9 pl-9 pr-16 text-[13px]"
-            />
-            {searchDraft ? (
-              <Button variant="ghost" size="icon" className="absolute right-8 top-0.5 size-8" aria-label={t('vaults.search.clear')} onClick={clearSearch}>
-                <X className="size-3.5" />
-              </Button>
-            ) : null}
-            <kbd aria-hidden className="pointer-events-none absolute right-3 top-2 rounded border border-edge px-1 text-xs text-muted shadow-elevation-0">/</kbd>
-          </div>
+          <SearchBox
+            ref={searchRef}
+            value={query}
+            onValueChange={handleQueryChange}
+            onCompositionStart={cancelUrlSync}
+            onBlur={() => { if (urlSyncTimerRef.current !== undefined) syncQueryToUrl(desiredQueryRef.current); }}
+            onClear={clearSearch}
+            clearOnEscape
+            clearLabel={t('vaults.search.clear')}
+            shortcut="/"
+            aria-label={t('vaults.search.label')}
+            placeholder={t('vaults.search.placeholder')}
+            className="min-w-48 flex-1"
+          />
           <VaultTagDropdown secrets={secrets} selected={selected} onToggle={toggleTag} onClear={() => updateView({ tag: [], skill: [] })} />
           <SegmentedRadio
             value={quick}

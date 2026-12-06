@@ -1560,7 +1560,6 @@
   font-weight: 500;
   line-height: 15px;
 }
-.model-hub-source-search { background: var(--model-hub-wash-05); }
 .model-hub-source-table { border-radius: var(--model-hub-source-radius); }
 /* Every band sits inside the same table edges and splits its cells by the same
    gap, whether or not it stands in the table's columns. */
@@ -2450,26 +2449,6 @@ a.model-hub-order-price:hover { text-decoration: underline; }
   border-radius: 10px;
   background: var(--surface);
   box-shadow: var(--model-hub-menu-shadow);
-}
-
-.model-hub-usage-filter-search {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 7px 8px;
-  border: 1px solid var(--input);
-  border-radius: 7px;
-  color: var(--muted);
-}
-
-.model-hub-usage-filter-search input {
-  min-width: 0;
-  flex: 1;
-  border: 0;
-  outline: 0;
-  background: transparent;
-  color: var(--foreground);
-  font-size: 12px;
 }
 
 .model-hub-usage-filter-option {
@@ -3523,18 +3502,6 @@ a.model-hub-order-price:hover { text-decoration: underline; }
 .model-hub-catalog-control {
   --model-hub-catalog-control-height: 40px;
   height: var(--model-hub-catalog-control-height);
-}
-
-.model-hub-catalog-search {
-  --model-hub-catalog-control-radius: 8px;
-  padding: 0 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--model-hub-catalog-control-radius);
-  background: var(--background);
-}
-.model-hub-catalog-search:focus-within {
-  border-color: var(--ring);
-  box-shadow: 0 0 0 1px var(--ring);
 }
 
 .model-hub-catalog-columns {

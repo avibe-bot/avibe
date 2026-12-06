@@ -350,7 +350,7 @@ describe('Session whitelist picker dialog contract', () => {
     expect(within(dialog).getByTestId('source-filter-picker-count').textContent).toBe('已选 2 个');
 
     // Search "Q4": matching non-Vibey Claude Code row must be disabled and non-selectable.
-    const searchInput = within(dialog).getByRole('searchbox', { name: '搜索会话' });
+    const searchInput = within(dialog).getByRole('textbox', { name: '搜索会话' });
     fireEvent.change(searchInput, { target: { value: 'Q4' } });
     const claudeRow = await within(dialog).findByRole('checkbox', { name: /Q4 research scripts/ });
     expect((claudeRow as HTMLButtonElement).disabled).toBe(true);
@@ -479,7 +479,7 @@ describe('Session whitelist picker dialog contract', () => {
     await renderPage(lng, true);
     fireEvent.click(await screen.findByRole('button', { name: choose }));
     const dialog = await screen.findByRole('dialog');
-    fireEvent.change(within(dialog).getByRole('searchbox', { name: searchLabel }), { target: { value: 'Q4' } });
+    fireEvent.change(within(dialog).getByRole('textbox', { name: searchLabel }), { target: { value: 'Q4' } });
 
     await within(dialog).findByText(heading);
     const vibeyDisabled = await within(dialog).findByRole('checkbox', { name: /Q4 disabled agent/ });
@@ -519,7 +519,7 @@ describe('Session whitelist picker dialog contract', () => {
     const dialog = await screen.findByRole('dialog');
     await within(dialog).findByText('Initial list item');
 
-    const searchInput = within(dialog).getByRole('searchbox', { name: 'Search sessions' });
+    const searchInput = within(dialog).getByRole('textbox', { name: 'Search sessions' });
     fireEvent.change(searchInput, { target: { value: 'Alpha' } });
     await waitFor(() => expect(resolveAlpha).toBeTypeOf('function'));
 
@@ -562,7 +562,7 @@ describe('Session whitelist picker dialog contract', () => {
     const dialog = await screen.findByRole('dialog');
     await within(dialog).findByText('Initial list item');
 
-    const searchInput = within(dialog).getByRole('searchbox', { name: 'Search sessions' });
+    const searchInput = within(dialog).getByRole('textbox', { name: 'Search sessions' });
     fireEvent.change(searchInput, { target: { value: 'Alpha' } });
     await within(dialog).findByText('Alpha Only Match');
 

@@ -80,7 +80,7 @@ describe('AddAssistantDialog', () => {
     expect(testBtn.disabled).toBe(false);
 
     // Filter to Cursor -> Gemini CLI is hidden, so Test connection disables again.
-    const search = within(dialog).getByRole('searchbox');
+    const search = within(dialog).getByRole('textbox');
     fireEvent.change(search, { target: { value: 'cursor' } });
     expect(dialog.querySelector('[data-preset-id="gemini"]')).toBeNull();
     expect(dialog.querySelector('[data-preset-id="cursor"]')).toBeTruthy();

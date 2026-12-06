@@ -36,6 +36,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
+import { SearchBox } from '@/components/ui/search-box';
 import { Label } from '@/components/ui/label';
 import { SegmentedRadio } from '@/components/ui/segmented';
 import { Select } from '@/components/ui/select';
@@ -1345,7 +1346,7 @@ export function PermissionsPage() {
               <h2 className="text-[15px] font-semibold">{t('permissions.projects.title')}</h2>
               <p className="mt-0.5 text-[12px] text-muted">{t('permissions.projects.description')}</p>
             </div>
-            <Input className="h-9 sm:w-64" value={search} onChange={(event) => setSearch(event.target.value)} placeholder={t('permissions.projects.searchPlaceholder')} />
+            <SearchBox className="sm:w-64" value={search} onValueChange={setSearch} placeholder={t('permissions.projects.searchPlaceholder')} />
           </div>
           {filteredProjects.length === 0 ? (
             <EmptyState icon={FolderKey} title={t('permissions.projects.emptyTitle')} body={t('permissions.projects.emptyBody')} />

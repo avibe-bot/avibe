@@ -124,6 +124,16 @@ const designFrames = frames([
     render: usage('24h'),
   },
   {
+    name: 'usage-filter-open',
+    title: '用量 · 筛选弹层（模型）',
+    width: 720,
+    height: 460,
+    status: 'shipped',
+    fixtures: { api: baseApi },
+    click: ['role=button[name="{t:settings.models.usage.filters.allModels}"]'],
+    render: usage('24h'),
+  },
+  {
     name: 'logs',
     title: '日志 · 最近切换',
     width: 1280,

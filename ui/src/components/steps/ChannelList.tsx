@@ -30,8 +30,9 @@ import { EyebrowBadge, PlatformIcon, WizardCard } from '../visual';
 import { RoutingConfigPanel } from '../shared/RoutingConfigPanel';
 import { scopeRouteSummary } from '../../lib/scopeRouteSummary';
 import { CHANNEL_SCOPE_FIELDS, scopeSettingsChange } from '../../lib/scopeSettingsPatch';
-import { CompactSelect, SearchField, ToggleSwitch } from '../settings/SettingsPrimitives';
+import { CompactSelect, ToggleSwitch } from '../settings/SettingsPrimitives';
 import { Button } from '../ui/button';
+import { SearchBox } from '../ui/search-box';
 import { TelegramTopicList } from './TelegramTopicList';
 
 const PLATFORM_BRAND_COLORS: Record<string, string> = {
@@ -1231,11 +1232,11 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
               <p className="text-[14px] leading-[1.55] text-muted">{t('channelList.subtitle')}</p>
             </div>
             <div className="flex items-center gap-2">
-              <SearchField
+              <SearchBox
                 value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
+                onValueChange={setSearchQuery}
                 placeholder={t('channelList.filterPlaceholder')}
-                className="w-full sm:w-[240px]"
+                className="w-full shrink sm:w-[240px]"
               />
               <Button
                 type="button"

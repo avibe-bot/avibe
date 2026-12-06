@@ -1,11 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
-import { Check, Info, Loader2, Search, Send, Terminal, Trash2 } from 'lucide-react';
+import { Check, Info, Loader2, Send, Terminal, Trash2 } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
+import { SearchBox } from '@/components/ui/search-box';
 import { SegmentedRadio } from '@/components/ui/segmented';
 import { useApi } from '@/context/ApiContext';
 import { useToast } from '@/context/ToastContext';
@@ -522,28 +523,21 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
 
               {!isEdit && mode === 'preset' ? (
                 <>
-                  <div className="relative shrink-0">
-                    <Search
-                      size={14}
-                      className="pointer-events-none absolute left-3 top-1/2 z-10 -translate-y-1/2 text-muted"
-                    />
-                    <Input
-                      type="search"
-                      value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
-                      placeholder={
-                        t('settings.backends.addAssistant.searchPlaceholder', {
-                          count: ACP_ASSISTANT_PRESETS.length,
-                        }) as string
-                      }
-                      aria-label={
-                        t('settings.backends.addAssistant.searchPlaceholder', {
-                          count: ACP_ASSISTANT_PRESETS.length,
-                        }) as string
-                      }
-                      className="h-9 pl-9 pr-3 text-[13px]"
-                    />
-                  </div>
+                  <SearchBox
+                    value={searchQuery}
+                    onValueChange={setSearchQuery}
+                    placeholder={
+                      t('settings.backends.addAssistant.searchPlaceholder', {
+                        count: ACP_ASSISTANT_PRESETS.length,
+                      }) as string
+                    }
+                    aria-label={
+                      t('settings.backends.addAssistant.searchPlaceholder', {
+                        count: ACP_ASSISTANT_PRESETS.length,
+                      }) as string
+                    }
+                    className="shrink-0"
+                  />
 
                   {filteredPresets.length === 0 ? (
                     <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-edge bg-surface px-4 py-8 text-center">
