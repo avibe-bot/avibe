@@ -128,15 +128,16 @@ only the releases that `vibe/ripgrep_runtime_manifest.json` and
 
 ### Retention
 
-- Avibe also copies the objects of canonical `model-hub-engine-vX.Y.Z-N`
-  releases (positive build number). These tags are not admin-only, but never
-  enter the release index, notifications or `latest/`. A look-alike engine
-  release may get a public URL; installing an engine still requires a signed
-  manifest that pins those bytes. Engine tags do not consume RC retention slots.
+- Avibe keeps canonical `model-hub-engine-vX.Y.Z-N`, `git-runtime-vX.Y.Z-N`
+  and `direct-transport-vX.Y.Z-N` releases as objects only (positive build
+  number). They never enter the release index, notifications or `latest/`, or
+  consume RC retention slots. Git and direct transport select archive URLs by
+  packaged manifest and verify their hashes; engines use the signed channel and
+  manifest. A matching tag is not authorization to install a runtime.
 - Other Avibe tags are named in a warning and skipped before asset validation.
-  Previously published objects under now-ignored tags (including old Git
-  runtime URLs) are left in place, not refreshed or advertised. Other
-  repositories retain their own selection policy.
+  Previously published objects under now-ignored tags (including Iroh Apple,
+  whose iOS build reads pinned GitHub URLs directly) are left in place, not
+  refreshed or advertised. Other repositories retain their own selection policy.
 - The newest 20 prereleases by `published_at` are kept. Older prereleases leave
   the mirror and the index; their downloads fall back to GitHub.
 - Drafts are never mirrored.

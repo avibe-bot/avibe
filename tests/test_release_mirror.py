@@ -785,7 +785,8 @@ def test_unsupported_avibe_tags_are_reported_before_looking_at_assets(mirror_cyc
     run, items, writes, blobs, digests = mirror_cycle
     denied = (
         "install-stable", "other", "v01.2.3", "v1.2.3rc1", "gh-v1.2.3", "gh-v1.2.3rc01",
-        "model-hub-engine-v8.1.12-3x", "model-hub-engine-v8.1.12-0", "git-runtime-v2.55.0-1",
+        "model-hub-engine-v8.1.12-3x", "model-hub-engine-v8.1.12-0",
+        "git-runtime-v02.55.0-1", "direct-transport-v0.1.0-01", "iroh-apple-v1.2.0-1",
     )
     items.extend({"tag_name": tag, "draft": False} for tag in denied)  # No assets or usable release metadata.
     legacy = f"releases/{denied[-1]}/archive.tgz"
@@ -805,28 +806,28 @@ def test_unsupported_avibe_tags_are_reported_before_looking_at_assets(mirror_cyc
     assert blobs[legacy] == b"already served"
 
 
-def test_engine_objects_are_immutable_but_never_update_candidates(mirror_cycle, capsys):
+@pytest.mark.parametrize("tag", ["model-hub-engine-v8.1.12-3", "git-runtime-v2.55.0-1", "direct-transport-v0.1.0-4"])
+def test_runtime_objects_are_immutable_but_never_update_candidates(mirror_cycle, capsys, tag):
     run, items, writes, blobs, _ = mirror_cycle
-    engine = "model-hub-engine-v8.1.12-3"
     rc = "gh-v1.2.4rc1"
     stable = "v1.2.3"
     # Even with installer-shaped filenames, a wheel and notification markers,
-    # an unpinned engine release cannot publish itself as an installer update.
+    # an unpinned runtime release cannot publish itself as an installer update.
     filenames = ("Avibe_1.2.3_aarch64-apple-darwin.dmg", "Avibe_1.2.3_x86_64-apple-darwin.dmg",
                  "Avibe_1.2.3_x86_64-pc-windows-msvc.exe")
     wheel = "avibe_os-99.0.0-py3-none-any.whl"
-    engine_item = github_release(engine, published_at="2026-01-03", prerelease=True, assets=(*filenames, wheel),
+    runtime_item = github_release(tag, published_at="2026-01-03", prerelease=True, assets=(*filenames, wheel),
                                  body="<!-- avibe:update-notification=none -->")
     items.extend([github_release(stable, published_at="2026-01-01"),
-                  github_release(rc, published_at="2026-01-02", prerelease=True), engine_item])
-    assert run(keep=1) == 0  # An engine marked prerelease must not evict the older real RC.
-    assert {key for key in writes if key.startswith(f"releases/{engine}/")} == {f"releases/{engine}/{n}" for n in (*filenames, wheel)}
+                  github_release(rc, published_at="2026-01-02", prerelease=True), runtime_item])
+    assert run(keep=1) == 0  # A runtime marked prerelease must not evict the older real RC.
+    assert {key for key in writes if key.startswith(f"releases/{tag}/")} == {f"releases/{tag}/{n}" for n in (*filenames, wheel)}
     assert not any(key.startswith("latest/") for key in writes)
     assert [r["tag"] for r in json.loads(blobs[mirror.INDEX_KEY])["releases"]] == [rc, stable]
-    engine_item["assets"][-1]["digest"] = "sha256:" + "1" * 64
+    runtime_item["assets"][-1]["digest"] = "sha256:" + "1" * 64
     assert run() == 1 and writes == []
-    assert capsys.readouterr().err == f"{REPOSITORY}: AssetDigestMismatch: {engine}/{wheel} {hashlib.sha256(wheel.encode()).hexdigest()} {'1' * 64}\n"
-    assert blobs[f"releases/{engine}/{wheel}"] == wheel.encode()
+    assert capsys.readouterr().err == f"{REPOSITORY}: AssetDigestMismatch: {tag}/{wheel} {hashlib.sha256(wheel.encode()).hexdigest()} {'1' * 64}\n"
+    assert blobs[f"releases/{tag}/{wheel}"] == wheel.encode()
 
 
 def test_notes_remain_mutable_and_stage_two_can_add_new_names(mirror_cycle):

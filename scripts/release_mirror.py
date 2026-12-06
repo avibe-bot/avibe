@@ -89,7 +89,7 @@ _COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 _VERSION = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
 _STABLE_TAG_RE = re.compile(rf"v{_VERSION}")
 _RC_TAG_RE = re.compile(rf"gh-v{_VERSION}rc(0|[1-9][0-9]*)")
-_ENGINE_TAG_RE = re.compile(rf"model-hub-engine-v{_VERSION}-[1-9][0-9]*")
+_OBJECT_ONLY_TAG_RE = re.compile(rf"(?:model-hub-engine|git-runtime|direct-transport)-v{_VERSION}-[1-9][0-9]*")
 _LATEST_INSTALLER_TARGETS = frozenset({
     "aarch64-apple-darwin.dmg",
     "x86_64-apple-darwin.dmg",
@@ -166,7 +166,7 @@ def asset_content_type(name: str) -> str:
 
 
 def avibe_asset_tag(tag: str) -> bool:
-    return any(pattern.fullmatch(tag) for pattern in (_STABLE_TAG_RE, _RC_TAG_RE, _ENGINE_TAG_RE))
+    return any(pattern.fullmatch(tag) for pattern in (_STABLE_TAG_RE, _RC_TAG_RE, _OBJECT_ONLY_TAG_RE))
 
 
 def parse_releases(
@@ -247,10 +247,10 @@ def pinned_releases(
 def select(releases: Sequence[Release], keep_prereleases: int) -> list[Release]:
     """Keep every full release and the newest prereleases, newest first."""
     ordered = sorted(releases, key=lambda release: (release.published_at, release.tag), reverse=True)
-    # Object-only engine tags are not administrator-protected and must never
-    # consume the prerelease retention slots used by installer discovery.
+    # Object-only runtime tags must never consume the prerelease retention
+    # slots used by installer discovery.
     def capped(release: Release) -> bool:
-        return release.prerelease and not (release.repository == LATEST_REPOSITORY and _ENGINE_TAG_RE.fullmatch(release.tag))
+        return release.prerelease and not (release.repository == LATEST_REPOSITORY and _OBJECT_ONLY_TAG_RE.fullmatch(release.tag))
 
     prereleases = [release for release in ordered if capped(release)][:keep_prereleases]
     return [release for release in ordered if not capped(release) or release in prereleases]
