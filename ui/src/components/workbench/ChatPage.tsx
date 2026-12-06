@@ -100,6 +100,8 @@ import { AGENT_BUBBLE, SYSTEM_BUBBLE, USER_BUBBLE } from './chatBubble';
 import { RoleAvatar } from './RoleAvatar';
 import { HARNESS_GROUP_RAIL, HarnessGroup, HarnessGroupCollapse } from './HarnessGroup';
 import { groupHarnessRuns, stableHarnessGroupKeys } from '../../lib/harnessGroups';
+import { NoticeFoldBar } from './NoticeFoldBar';
+import { findFoldedNoticeId, groupNoticeRuns, stableNoticeGroupKeys } from '../../lib/noticeGroups';
 import { SenderHead } from './SenderHead';
 import { useFileDrop } from '../../lib/useFileDrop';
 import { quoteText } from '../../lib/quoteText';
@@ -5949,29 +5951,58 @@ export const Transcript: React.FC<TranscriptProps> = ({
       />
     ) : null;
   // Runs of Harness input fold into one group (docs/plans/workbench-refinements.md
-  // §3). Which groups are open is this page's memory for the open Session only:
-  // a group is open while any of its members is in the set, so it stays open as
-  // it grows at either end, and a Session switch starts every group collapsed.
-  const transcriptItems = useMemo(
+  // §3), and runs of consecutive status/failure notices fold upward above their
+  // newest notice. Which groups are open is this page's memory for the open
+  // Session only: a group is open while any of its members is in the set, so it
+  // stays open as it grows at either end, and a Session switch starts every group
+  // collapsed.
+  const harnessItems = useMemo(
     () => groupHarnessRuns(messages, { hasOlder, hideHarness: !showHarnessMessages }),
     [messages, hasOlder, showHarnessMessages],
   );
+  const foldNotices = sessionReadOnlyReason(session) !== 'system';
+  const activityEnabled = Boolean(activity?.enabled);
+  const activityBeforeAnchor = activity?.beforeAnchor;
+  const activityAfterAnchor = activity?.afterAnchor;
+  const transcriptItems = useMemo(
+    () => groupNoticeRuns(harnessItems, {
+      enabled: foldNotices,
+      hasBeforeActivity: activityEnabled && activityBeforeAnchor
+        ? (id) => (activityBeforeAnchor.get(id)?.length ?? 0) > 0
+        : undefined,
+      hasAfterActivity: activityEnabled && activityAfterAnchor
+        ? (id) => (activityAfterAnchor.get(id)?.length ?? 0) > 0
+        : undefined,
+    }),
+    [harnessItems, foldNotices, activityEnabled, activityBeforeAnchor, activityAfterAnchor],
+  );
   // Group keys carried from the previous grouping, so a group keeps its element
-  // as it grows (see ``stableHarnessGroupKeys``). Updated during render, the
-  // React pattern for state derived from the previous render's state.
+  // as it grows (see ``stableHarnessGroupKeys`` / ``stableNoticeGroupKeys``).
+  // Updated during render, the React pattern for state derived from the previous
+  // render's state.
   const [harnessKeys, setHarnessKeys] = useState(() => ({
-    items: transcriptItems,
-    keys: stableHarnessGroupKeys(transcriptItems, new Map()),
+    items: harnessItems,
+    keys: stableHarnessGroupKeys(harnessItems, new Map()),
   }));
   let harnessGroupKeys = harnessKeys.keys;
-  if (harnessKeys.items !== transcriptItems) {
-    harnessGroupKeys = stableHarnessGroupKeys(transcriptItems, harnessKeys.keys);
-    setHarnessKeys({ items: transcriptItems, keys: harnessGroupKeys });
+  if (harnessKeys.items !== harnessItems) {
+    harnessGroupKeys = stableHarnessGroupKeys(harnessItems, harnessKeys.keys);
+    setHarnessKeys({ items: harnessItems, keys: harnessGroupKeys });
   }
-  // Two memories: which groups are open (a group is open while any member is in
-  // it) and which single Harness rows the reader opened to read their prompt.
+  const [noticeKeys, setNoticeKeys] = useState(() => ({
+    items: transcriptItems,
+    keys: stableNoticeGroupKeys(transcriptItems, new Map()),
+  }));
+  let noticeGroupKeys = noticeKeys.keys;
+  if (noticeKeys.items !== transcriptItems) {
+    noticeGroupKeys = stableNoticeGroupKeys(transcriptItems, noticeKeys.keys);
+    setNoticeKeys({ items: transcriptItems, keys: noticeGroupKeys });
+  }
+  // Memories for the open Session: which Harness groups, single Harness rows,
+  // and consecutive notice runs the reader has opened.
   const [openGroupIds, setGroupIdsOpen] = useSessionIdSet(session.id);
   const [openRowIds, setRowIdsOpen] = useSessionIdSet(session.id);
+  const [openNoticeGroupIds, setNoticeGroupIdsOpen] = useSessionIdSet(session.id);
   const setHarnessRowOpen = useCallback(
     (messageId: string, open: boolean) => setRowIdsOpen([messageId], open),
     [setRowIdsOpen],
@@ -5979,8 +6010,12 @@ export const Transcript: React.FC<TranscriptProps> = ({
   // A deep link or search hit opens the group it lands in, in the render that
   // carries it (so the jump below finds the row) and for good.
   if (jumpTarget && !openGroupIds.has(jumpTarget)) setGroupIdsOpen([jumpTarget], true);
-  // An active in-conversation Find match inside a collapsed Harness group or row
-  // opens it so the highlighted text is actually visible to the reader.
+  const foldedJumpNoticeId = findFoldedNoticeId(transcriptItems, jumpTarget);
+  if (foldedJumpNoticeId && !openNoticeGroupIds.has(foldedJumpNoticeId)) {
+    setNoticeGroupIdsOpen([foldedJumpNoticeId], true);
+  }
+  // An active in-conversation Find match inside a collapsed Harness group, row,
+  // or folded notice run opens it so the highlighted text is visible to the reader.
   const activeFindMessageId = find?.activeMatch?.messageId ?? null;
   if (activeFindMessageId && !openGroupIds.has(activeFindMessageId)) {
     const inGroup = transcriptItems.some(
@@ -5992,6 +6027,17 @@ export const Transcript: React.FC<TranscriptProps> = ({
     const activeRow = messages.find((m) => m.id === activeFindMessageId);
     if (activeRow && chatRowKind(activeRow).kind === 'harness') {
       setRowIdsOpen([activeFindMessageId], true);
+    }
+  }
+  const foldedFindNoticeId = findFoldedNoticeId(transcriptItems, activeFindMessageId);
+  const activeFindNoticeToken = foldedFindNoticeId
+    ? `${session.id}:${find?.scrollNonce ?? 0}:${foldedFindNoticeId}`
+    : null;
+  const [lastAutoOpenedNoticeFind, setLastAutoOpenedNoticeFind] = useState<string | null>(null);
+  if (activeFindNoticeToken !== lastAutoOpenedNoticeFind) {
+    setLastAutoOpenedNoticeFind(activeFindNoticeToken);
+    if (foldedFindNoticeId && !openNoticeGroupIds.has(foldedFindNoticeId)) {
+      setNoticeGroupIdsOpen([foldedFindNoticeId], true);
     }
   }
   // What the reader is reading is not folded away under them: a row they opened
@@ -6013,8 +6059,14 @@ export const Transcript: React.FC<TranscriptProps> = ({
   // it (done/failed, hugging the reply from above) and 'after' it (interrupted, or
   // a Turn that did not reply, just below its trigger). A Harness group draws its
   // members through this too, so an opened member looks exactly as it would alone.
-  const renderTranscriptRow = (message: WorkbenchMessage, index: number) => {
-    const before = activity?.enabled ? activity.beforeAnchor.get(message.id) : undefined;
+  const renderTranscriptRow = (
+    message: WorkbenchMessage,
+    index: number,
+    options?: { omitBeforeActivity?: boolean },
+  ) => {
+    const before = activity?.enabled && !options?.omitBeforeActivity
+      ? activity.beforeAnchor.get(message.id)
+      : undefined;
     const after = activity?.enabled ? activity.afterAnchor.get(message.id) : undefined;
     // A reply keeps the Agent that wrote it, which a switch may have replaced.
     // Never borrow the session's name for a reply marked removed without a
@@ -6205,8 +6257,22 @@ export const Transcript: React.FC<TranscriptProps> = ({
       // the scroll position could not take (a fraction of a device pixel) stays
       // owed, so fractions do not add up over a run of shifts; anything larger
       // (the position clamped) is dropped rather than retried on every commit.
+      // When the anchor itself stayed in view across the clamp (for example an
+      // upward notice expansion clamping at the bottom before async details
+      // finish growing the rows above it), keep holding that element at its
+      // current layout position instead of handing the anchor to the top row.
       if (Math.abs(delta - applied) >= 1) {
-        captureAnchor();
+        const viewport = el.getBoundingClientRect();
+        const targetRect = target.el.getBoundingClientRect();
+        if (targetRect.bottom > viewport.top && targetRect.top < viewport.bottom) {
+          anchorRef.current = {
+            ...target,
+            top: currentTop,
+            rowTop: target.rowTop === undefined ? undefined : target.rowTop + delta,
+          };
+        } else {
+          captureAnchor();
+        }
       } else {
         anchorRef.current = {
           ...target,
@@ -6396,7 +6462,7 @@ export const Transcript: React.FC<TranscriptProps> = ({
     const dropped = messages.length + OLDER_PAGE_SIZE - MAX_RETAINED_MESSAGES;
     if (dropped <= 0) return false;
     const id = messages[Math.max(0, messages.length - dropped)].id.replace(/["\\]/g, '\\$&');
-    const row = contentRef.current?.querySelector<HTMLElement>(`[data-message-id="${id}"], [data-harness-members~="${id}"]`);
+    const row = contentRef.current?.querySelector<HTMLElement>(`[data-message-id="${id}"], [data-harness-members~="${id}"], [data-notice-members~="${id}"]`);
     if (!row) return true;
     const viewport = el.getBoundingClientRect();
     return row.getBoundingClientRect().top < viewport.bottom + el.clientHeight;
@@ -6422,6 +6488,16 @@ export const Transcript: React.FC<TranscriptProps> = ({
     // The event of a write of ours (nothing moved since) is not the platform scrolling.
     const ownWrite = el.scrollTop >= 0 && el.scrollTop === lastScrollTopRef.current;
     if (!ownWrite) scrollingRef.current = true;
+    // If our own tail-pin write's queued scroll event lands after more async
+    // content already grew scrollHeight (e.g. expanded failure details), catch
+    // up to the new bottom instead of mistaking the gap for the reader leaving.
+    const recentOwnWrite = ownWrite
+      && lastWriteAtRef.current > lastInputAtRef.current
+      && now - lastWriteAtRef.current < SCROLLEND_AFTER_WRITE_MS;
+    if (recentOwnWrite && pinnedRef.current) {
+      restoreScrollPosition();
+      return;
+    }
     // iOS finishing a scroll animation of its own can put back the position from
     // before a write that held the reader's place (measured: the last pixel of
     // momentum, 80 ms after a page went in). With no finger down that is not the
@@ -6943,7 +7019,7 @@ export const Transcript: React.FC<TranscriptProps> = ({
           {skeleton && <TranscriptSkeleton older={transcriptItems.length > 0} />}
           {/* Degenerate null-anchor groups render at the TOP (never the tail). */}
           {activity?.enabled && activity.topGroups.map((group) => renderActivityChip(group))}
-          {transcriptItems.map((item) => {
+          {transcriptItems.flatMap((item) => {
             if (item.kind === 'harnessGroup') {
               const memberIds = item.members.map(({ message }) => message.id);
               const open = memberIds.some((id) => openGroupIds.has(id) || id === jumpTarget);
@@ -6958,7 +7034,7 @@ export const Transcript: React.FC<TranscriptProps> = ({
                 setRowIdsOpen(memberIds, false);
                 revealHarnessGroupRef.current = key;
               };
-              return (
+              return [
                 <HarnessGroupItem
                   key={key}
                   groupKey={key}
@@ -6966,11 +7042,46 @@ export const Transcript: React.FC<TranscriptProps> = ({
                   open={open}
                   onToggle={toggle}
                   renderRow={renderTranscriptRow}
-                />
-              );
+                />,
+              ];
+            }
+            if (item.kind === 'noticeGroup') {
+              const memberIds = item.members.map(({ message }) => message.id);
+              const earlier = item.members.slice(0, -1);
+              const latest = item.members[item.members.length - 1];
+              const open = memberIds.some((id) => openNoticeGroupIds.has(id));
+              const key = noticeGroupKeys.get(memberIds[0]) ?? `notice-group:${memberIds[0]}`;
+              const toggle = () => setNoticeGroupIdsOpen(memberIds, !open);
+              // Keep any Activity chip anchored before the run's first notice visible
+              // even while the earlier notices are folded, so collapsing notices never
+              // hides access to that turn's execution process.
+              const leadingBefore = activity?.enabled
+                ? activity.beforeAnchor.get(earlier[0].message.id)
+                : undefined;
+              return [
+                ...(leadingBefore?.map((group) => renderActivityChip(group)) ?? []),
+                ...(open
+                  ? earlier.map(({ message, index }, idx) => (
+                      <Fragment key={transcriptRowKey(message)}>
+                        {renderTranscriptRow(message, index, { omitBeforeActivity: idx === 0 })}
+                      </Fragment>
+                    ))
+                  : []),
+                <NoticeFoldBar
+                  key={key}
+                  groupKey={key}
+                  count={earlier.length}
+                  memberIds={memberIds}
+                  open={open}
+                  onToggle={toggle}
+                />,
+                <Fragment key={transcriptRowKey(latest.message)}>
+                  {renderTranscriptRow(latest.message, latest.index)}
+                </Fragment>,
+              ];
             }
             // Keyed so a sent row keeps its element from pending to the server's row.
-            return <Fragment key={transcriptRowKey(item.message)}>{renderTranscriptRow(item.message, item.index)}</Fragment>;
+            return [<Fragment key={transcriptRowKey(item.message)}>{renderTranscriptRow(item.message, item.index)}</Fragment>];
           })}
           {/* The transcript TAIL is reserved exclusively for the live running card
               (or the ThinkingBubble fallback) — never a settled/interrupted chip. */}

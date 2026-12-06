@@ -6292,6 +6292,10 @@
       "expand": "展开",
       "collapseCount": "收起这 {{count}} 条"
     },
+    "noticeGroup": {
+      "earlier_one": "更早的 {{count}} 条通知",
+      "earlier_other": "更早的 {{count}} 条通知"
+    },
     "turnInProgress": "当前回合还在进行中，请等待回复后再发送。",
     "stopFailed": "没能联系到 Agent 来停止，它可能还在运行。",
     "source": {

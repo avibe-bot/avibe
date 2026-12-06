@@ -153,6 +153,12 @@ function anchorAt(el: HTMLElement, rect: DOMRect, contentTop: number, content?: 
     // first message's row takes the head's place.
     anchor.rowId = el.dataset.harnessMembers.split(' ')[0];
     anchor.rowTop = anchor.top;
+  } else if (el.dataset.noticeMembers) {
+    // A notice fold bar sits directly above its newest member; should the run
+    // dissolve to a single notice, that newest row takes its place.
+    const members = el.dataset.noticeMembers.split(' ');
+    anchor.rowId = members[members.length - 1];
+    anchor.rowTop = anchor.top;
   }
   return anchor;
 }
@@ -196,6 +202,7 @@ export const resolveScrollAnchor = (anchor: ScrollAnchor, content: ParentNode): 
   const id = quoted(anchor.rowId);
   const row =
     byAttribute(content, `[data-message-id="${id}"]`) ??
-    byAttribute(content, `[data-harness-members~="${id}"]`);
+    byAttribute(content, `[data-harness-members~="${id}"]`) ??
+    byAttribute(content, `[data-notice-members~="${id}"]`);
   return row ? replacedBy(row, anchor.rowTop) : null;
 };
