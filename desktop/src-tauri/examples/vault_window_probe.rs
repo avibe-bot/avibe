@@ -2261,7 +2261,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
 
         /// Every native window that holds a child webview.
         fn children(&self) -> Vec<Seen> {
-            let seen = self.on_main_window("children.inspect", |main_window, main_webview| {
+            let seen: Vec<Seen> = self.on_main_window("children.inspect", |main_window, main_webview| {
                 let mtm = MainThreadMarker::new().expect("main thread");
                 // SAFETY: Main thread; every object is live for this closure.
                 unsafe {
