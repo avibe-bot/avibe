@@ -1713,23 +1713,29 @@ for 1 day; phase B's log is never printed or uploaded. The instance must run
 have Health not yet connected, and have a Main Bot with a working model.
 
 `.github/workflows/ios-first-open-rounds.yml` (same dispatch rules and
-environment; inputs `source_sha`, `instance_url`, `rounds` 1–12) measures where
-the first open of the instance lands after a fresh password sign-in, and where a
-second open lands after it. Each round reinstalls the Debug App, resets the
-simulator keychain, signs in and opens the instance (`FirstOpenRoundUITests`);
-when that open lands on avibe.bot's sign-in, the round does what a person does,
-once: Cancel on the banner (or Switch Instance), then the same row again. The
-`webkit` arm launches the App with the DEBUG-only `-AvibeDirectPathMode webkit`,
-which keeps the instance's host off the direct path's route for the process, so
-every load goes by WebKit's own path; the `automatic` arm passes nothing; the
-arms alternate. A DEBUG-only App log line (`route_before_first_load`) says
-which path each first load took. Only `ios/scripts/first_open_rounds.py` prints
-about the rounds, in a closed alphabet (where each open landed, the first load's
-path, the late-route log line, new WebKit Networking crash reports with integer
-time offsets, a per-arm summary); nothing is uploaded. The job also builds the
-Release App unsigned and fails if it contains either DEBUG-only hook
-(`-AvibeDirectPathMode`, and the unused `-AvibeDirectBindDelayMs`). Rounds take
-about 3 minutes each, two per `rounds`.
+environment; inputs `source_sha`, `instance_url`, `rounds` per arm 1–10, default
+8) measures where the first open of the instance lands after a fresh password
+sign-in, and where a second open lands after it. Each round reinstalls the Debug
+App, resets the simulator keychain, signs in and opens the instance
+(`FirstOpenRoundUITests`); the App launches with no DEBUG argument. The arm is
+`tap_delay`: the first open's row is tapped 0, 3 or 8 seconds after the row was
+first found in the list (the arms rotate 0, 3, 8, 0, 3, 8, …); nothing else
+differs. When that open lands on avibe.bot's sign-in, the round does what a
+person does, once: Cancel on the banner (or Switch Instance), then the same row
+again, and records each step (`cancel_found`, `back_via`, `back_at_list`,
+`row_found`, `row_tapped`, and the screen class at the end, `second_class`).
+Only `ios/scripts/first_open_rounds.py` prints about the rounds, in a closed
+alphabet: where each open landed and the second open's steps, the first load's
+path (a DEBUG-only App log line, `route_before_first_load`), the late-route log
+line, the App's awaiting-the-user line (whether the store held the
+`avibe_session` and Supabase auth cookies when the sign-in page had come, read
+by name and domain only), new WebKit Networking crash reports with integer time
+offsets, and a summary per `tap_delay`; nothing is uploaded. Read sign-in
+landings by `tap_delay`: a drop as the delay grows points at timing; a flat rate
+does not. The job also builds the Release App unsigned and fails if it contains
+either DEBUG-only hook (`-AvibeDirectPathMode`, `-AvibeDirectBindDelayMs`, both
+unused by the rounds). Rounds take about 2–3.5 minutes each, three per
+`rounds`, plus about 10–25 minutes of builds.
 
 Non-RC reviewed iOS methods remain accounted for in `ios/ci/reviewed-tests.tsv`,
 `ios/ci/rc-candidate-set.tsv`, and `ios/ci/test-owners.tsv` — they are not

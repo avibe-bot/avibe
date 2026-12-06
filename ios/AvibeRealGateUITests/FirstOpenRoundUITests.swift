@@ -3,24 +3,29 @@ import XCTest
 
 /// One round of `ios-first-open-rounds.yml`: a fresh install signs in with the CI account and opens
 /// the instance, and the round says where that first open landed and, when it landed on avibe.bot's
-/// sign-in, where a second open lands after what a person does about it.
+/// sign-in, where a second open lands after what a person does about it, step by step.
 ///
 /// The workflow uninstalls and reinstalls the App before every round, so each round starts from a
-/// new website data store, as a new user does. `ROUND_ARM` (`TEST_RUNNER_ROUND_ARM`) is `automatic`
-/// or `webkit`: the webkit arm launches the Debug App with `-AvibeDirectPathMode webkit`, which keeps
-/// the instance's host off the direct path's route for the process, so every load goes by WebKit's
-/// own path; the automatic arm passes nothing.
+/// new website data store, as a new user does. The App launches with no DEBUG argument. The arm is
+/// `ROUND_TAP_DELAY` (`TEST_RUNNER_ROUND_TAP_DELAY`), 0, 3 or 8: the first open's row is tapped no
+/// sooner than that many seconds after the instance row was first found in the list (a person
+/// reads the list before tapping; the test otherwise taps within a second). Nothing else differs
+/// between the arms.
 ///
-/// The second open, once, only after a first open that landed on sign-in: Cancel on the sign-in
-/// banner (or, with no banner, the toolbar's Switch Instance), the instance list, the same row
-/// again, and the same 60 s classification. After a first open that reached anything else the
-/// second is `none`.
+/// The second open, once, only after a first open that landed on sign-in, with no tap delay: Cancel
+/// on the sign-in banner (or, with no banner, the toolbar's Switch Instance), the instance list, the
+/// same row again, and the same 60 s classification. After a first open that reached anything else
+/// the second is `none`.
 ///
-/// The round prints ONE closed line, `[rounds] round=<k> arm=<automatic|webkit>
-/// first=<workbench|signin|other> second=<workbench|signin|other|none> fresh=<true|false>`, and never
-/// fails for where it landed: that is the measurement. It fails only when it could not measure
-/// (configuration, sign-in, the instance row of the first open). No screenshots, no attachments, no
-/// label text, host or address in any line.
+/// The round prints ONE closed line, `[rounds] round=<k> tap_delay=<0|3|8>
+/// first=<workbench|signin|other> second=<workbench|signin|other|none> fresh=<true|false>`, and,
+/// only when the first open landed on sign-in, each step of the second open after it:
+/// `cancel_found=<bool> back_via=<cancel|menu|none> back_at_list=<bool> row_found=<bool>
+/// row_tapped=<bool> second_class=<workbench|signin|instance-list|consent|error|unknown|none>`
+/// (`second_class` is the screen class at the end of the second open's wait, `none` when no way
+/// back was found). It never fails for where it landed: that is the measurement. It fails only when
+/// it could not measure (configuration, sign-in, the instance row of the first open). No
+/// screenshots, no attachments, no label text, host or address in any line.
 final class FirstOpenRoundUITests: RealGateUITestCase {
     override var capturesScreenshots: Bool { false }
 
@@ -30,6 +35,8 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
     static let signInHoldSeconds: TimeInterval = GateEvidence.awaitingUserSeconds
     /// After the way back from the sign-in page: how long to wait for the instance list and its row.
     static let backToListSeconds: TimeInterval = GateEvidence.reopenListSeconds
+    /// The arms: seconds between the instance row first found and the first open's tap.
+    static let tapDelays = [0, 3, 8]
 
     enum Landed: String {
         case workbench
@@ -37,12 +44,30 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
         case other
     }
 
+    /// What the wait for the instance row saw: the list's own markers, the row, and the tap.
+    struct RowWait {
+        var listSeen = false
+        var rowFound = false
+        var tapped = false
+    }
+
+    /// The second open, step by step; the strings are the printed values.
+    struct SecondOpen {
+        var landed: Landed = .other
+        var cancelFound = false
+        var backVia = "none"
+        var backAtList = false
+        var rowFound = false
+        var rowTapped = false
+        var screenClass = "none"
+    }
+
     func testOneRound() {
         let env = ProcessInfo.processInfo.environment
         let roundIndex = Int(env["ROUND_INDEX"] ?? env["TEST_RUNNER_ROUND_INDEX"] ?? "") ?? 0
-        let arm = env["ROUND_ARM"] ?? env["TEST_RUNNER_ROUND_ARM"] ?? ""
-        guard (1...12).contains(roundIndex), arm == "automatic" || arm == "webkit" else {
-            XCTFail("Stage 0 (config): ROUND_INDEX must be 1-12 and ROUND_ARM automatic or webkit")
+        let tapDelay = Int(env["ROUND_TAP_DELAY"] ?? env["TEST_RUNNER_ROUND_TAP_DELAY"] ?? "") ?? -1
+        guard (1...12).contains(roundIndex), Self.tapDelays.contains(tapDelay) else {
+            XCTFail("Stage 0 (config): ROUND_INDEX must be 1-12 and ROUND_TAP_DELAY 0, 3 or 8")
             return
         }
         let config = loadConfigOrFail()
@@ -50,9 +75,6 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
 
         let avibe = XCUIApplication(bundleIdentifier: avibeBundleID)
         avibe.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
-        if arm == "webkit" {
-            avibe.launchArguments += ["-AvibeDirectPathMode", "webkit"]
-        }
         avibe.launch()
         defer { avibe.terminate() }
         guard avibe.wait(for: .runningForeground, timeout: 30) else {
@@ -66,59 +88,101 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
         }
         let fresh = (signIn["alreadySignedIn"] as? Bool) == false
 
-        guard tapInstanceRow(in: avibe, host: config.instanceHost, deadline: deadline) else {
+        let firstRow = tapInstanceRow(in: avibe, host: config.instanceHost, deadline: deadline,
+                                      tapDelay: TimeInterval(tapDelay))
+        guard firstRow.tapped else {
             XCTFail("Stage 3 (open-instance): the instance row did not appear online within 90s")
             return
         }
         let first = waitForLanding(in: avibe, host: config.instanceHost)
-        let second: Landed? = first == .signin ? secondOpen(in: avibe, host: config.instanceHost, deadline: deadline) : nil
-        print("[rounds] round=\(roundIndex) arm=\(arm) first=\(first.rawValue) second=\(second?.rawValue ?? "none") fresh=\(fresh)")
+        let second: SecondOpen? = first == .signin ? secondOpen(in: avibe, host: config.instanceHost, deadline: deadline) : nil
+        var line = "[rounds] round=\(roundIndex) tap_delay=\(tapDelay) first=\(first.rawValue) second=\(second?.landed.rawValue ?? "none") fresh=\(fresh)"
+        if let second {
+            line += " cancel_found=\(second.cancelFound) back_via=\(second.backVia) back_at_list=\(second.backAtList) row_found=\(second.rowFound) row_tapped=\(second.rowTapped) second_class=\(second.screenClass)"
+        }
+        print(line)
     }
 
     /// What a person does on avibe.bot's sign-in page, once: Cancel on the banner (the button inside
     /// the banner element only, never a Cancel of the page) or, with no banner, Switch Instance in
     /// the runtime toolbar's menu; then the same row of the instance list again, and where that open
-    /// lands. No way back, or no row within 30 s, is `other`.
-    private func secondOpen(in app: XCUIApplication, host: String, deadline: Date) -> Landed {
+    /// lands. No way back, or no row within 30 s, is `other`. Each step is recorded; nothing is
+    /// tapped that v2 did not tap.
+    private func secondOpen(in app: XCUIApplication, host: String, deadline: Date) -> SecondOpen {
+        var result = SecondOpen()
         let banner = app.descendants(matching: .any)["runtime-open-awaiting-user"].firstMatch
         let cancel = banner.buttons["Cancel"].firstMatch
-        if banner.exists && cancel.exists && cancel.isHittable {
+        result.cancelFound = banner.exists && cancel.exists && cancel.isHittable
+        if result.cancelFound {
             cancel.tap()
+            result.backVia = "cancel"
         } else {
             // The App's own menu label; avibe.bot's sign-in page has no such button.
             let options = app.buttons["Instance options"].firstMatch
             guard options.exists && options.isHittable else {
-                return .other
+                return result
             }
             options.tap()
             let switchInstance = app.buttons["Switch Instance"].firstMatch
             guard switchInstance.waitForExistence(timeout: 5) && switchInstance.isHittable else {
-                return .other
+                return result
             }
             switchInstance.tap()
+            result.backVia = "menu"
         }
-        guard tapInstanceRow(in: app, host: host, deadline: min(deadline, Date().addingTimeInterval(Self.backToListSeconds))) else {
-            return .other
+        let row = tapInstanceRow(in: app, host: host, deadline: deadline, budget: Self.backToListSeconds, watchList: true)
+        result.backAtList = row.listSeen
+        result.rowFound = row.rowFound
+        result.rowTapped = row.tapped
+        if row.tapped {
+            result.landed = waitForLanding(in: app, host: host)
         }
-        return waitForLanding(in: app, host: host)
+        result.screenClass = screenClass(in: app)
+        return result
     }
 
-    /// Taps the instance's row once it is listed and not offline, refreshing the list every 6 s.
-    private func tapInstanceRow(in app: XCUIApplication, host: String, deadline: Date) -> Bool {
+    /// The gate's screen class, printed as the round line spells it.
+    private func screenClass(in app: XCUIApplication) -> String {
+        switch classifyGateScreen(in: app) {
+        case .signIn: return "signin"
+        case let screen: return screen.rawValue
+        }
+    }
+
+    /// Taps the instance's row once it is listed and not offline, refreshing the list every 6 s
+    /// while the row is missing or offline, and no sooner than `tapDelay` seconds after the row was
+    /// first found (while it waits out the delay nothing is tapped). With `watchList`, it also
+    /// records whether the instance list's own markers showed.
+    private func tapInstanceRow(in app: XCUIApplication, host: String, deadline: Date, budget: TimeInterval = 90,
+                                tapDelay: TimeInterval = 0, watchList: Bool = false) -> RowWait {
         let webView = app.webViews.firstMatch
-        let end = min(deadline, Date().addingTimeInterval(90))
+        let end = min(deadline, Date().addingTimeInterval(budget))
+        var result = RowWait()
+        var firstFound: Date?
         var lastRefreshAt = Date.distantPast
         while Date() < end {
             _ = dismissSystemAlertsIfPresent()
+            if watchList && !result.listSeen && isOnInstancesOrEmptyScreen(in: webView) {
+                result.listSeen = true
+            }
             if let row = findInstanceRow(matchingHost: host, in: webView) {
+                result.rowFound = true
+                let found = firstFound ?? Date()
+                firstFound = found
                 let label = row.label
                 if !label.localizedCaseInsensitiveContains("Offline ·") && !label.localizedCaseInsensitiveContains("is offline") {
+                    let wait = tapDelay - Date().timeIntervalSince(found)
+                    if wait > 0 {
+                        Thread.sleep(forTimeInterval: max(0, min(wait, end.timeIntervalSinceNow)))
+                        continue
+                    }
                     if !row.isHittable {
                         webView.swipeUp(velocity: .slow)
                         Thread.sleep(forTimeInterval: 0.3)
                     }
                     row.tap()
-                    return true
+                    result.tapped = true
+                    return result
                 }
             }
             if Date().timeIntervalSince(lastRefreshAt) >= 6 {
@@ -130,7 +194,7 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
             }
             Thread.sleep(forTimeInterval: 0.6)
         }
-        return false
+        return result
     }
 
     /// Where an open landed within `outcomeSeconds`: the workbench (seen steadily for 3 s,

@@ -82,6 +82,62 @@ def test_an_unknown_line_prints_nothing_and_poison_alone_prints_nothing():
     assert host_evidence.template_lines("\n".join(near)) == []
 
 
+AWAITING_SOURCE = ROOT / "ios/Avibe/AwaitingUserDiagnostics.swift"
+AWAITING = (
+    "2026-12-05 08:00:04.000 Df Avibe[4321:1f2e] [bot.avibe.ios:RuntimeOpen] "
+    "Runtime open: awaiting the user: store_current={store} b_has_avibe_session={session} "
+    "b_has_sb_auth={sb} route_writes_during_open={writes} late_route={late}"
+)
+
+
+def _awaiting(store="true", session="false", sb="true", writes="2", late="false") -> str:
+    return AWAITING.format(store=store, session=session, sb=sb, writes=writes, late=late)
+
+
+def test_the_apps_awaiting_line_is_the_one_the_template_reads():
+    """The App's line, its five interpolations filled with every closed value, is matched whole."""
+    source = AWAITING_SOURCE.read_text(encoding="utf-8")
+    body = source.split("var text: String {", 1)[1].split("}\n", 1)[0]
+    literal = "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', body))
+    holes = re.findall(r"\\\([^)]*\)", literal)
+    assert len(holes) == 5, literal
+    pattern = host_evidence.TEMPLATES["runtime awaiting_user"]
+    for values in (("true", "true", "true", "0", "true"), ("false", "false", "false", "123456", "false")):
+        message = literal
+        for hole, value in zip(holes, values):
+            message = message.replace(hole, value, 1)
+        assert pattern.fullmatch(message), message
+    assert 'subsystem: "bot.avibe.ios"' in source
+
+
+def test_the_awaiting_line_prints_only_its_closed_fields():
+    assert host_evidence.template_lines(_awaiting()) == [
+        "runtime awaiting_user store_current=true b_has_avibe_session=false b_has_sb_auth=true "
+        "route_writes_during_open=2 late_route=false"
+    ]
+    poisoned = [
+        # Another subsystem, no prefix, trailing or leading text, a cookie value, a URL, an email.
+        _awaiting().replace("bot.avibe.ios", "com.apple.WebKit"),
+        _awaiting().split("] ", 2)[2],
+        _awaiting() + " avibe_session=abc123",
+        _awaiting().replace("Runtime open:", "owner@example.com Runtime open:"),
+        _awaiting(session="abc123"),
+        _awaiting(session="avibe_session=abc123"),
+        _awaiting(sb="https://health-demo-app.avibe.bot/?token=s3cr3t"),
+        _awaiting(store="owner@example.com"),
+        # Outside the closed values: other spellings of a boolean, an overlong or non-ASCII count.
+        _awaiting(store="TRUE"),
+        _awaiting(late="1"),
+        _awaiting(writes="1234567"),
+        _awaiting(writes="-1"),
+        _awaiting(writes="\uff12"),
+        _awaiting(session="tru\u0435"),
+        _awaiting().replace("awaiting the user", "awaiting the\u00a0user"),
+    ]
+    for line in poisoned:
+        assert host_evidence.template_lines(line) == [], line
+
+
 def test_output_is_bounded():
     lines = host_evidence.template_lines("\n".join(LATE.format(ms=n) for n in range(100)))
     assert len(lines) == host_evidence.MAX_LOG_LINES

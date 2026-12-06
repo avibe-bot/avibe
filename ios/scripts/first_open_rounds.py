@@ -1,39 +1,47 @@
 #!/usr/bin/env python3
 """Plan and report the rounds of ``ios-first-open-rounds.yml``, in a closed alphabet.
 
-The workflow measures where the first open of the instance lands after a fresh sign-in, in the
-App's automatic path choice (arm ``automatic``) and with the instance's host kept off the direct
-path's route for the process by the DEBUG-only launch argument ``-AvibeDirectPathMode webkit`` (arm
-``webkit``, every load on WebKit's own path), and, when the first open landed on avibe.bot's
-sign-in, where a second open lands after a person's Cancel and tap. This one script is everything
-that workflow prints about the rounds:
+The workflow measures where the first open of the instance lands after a fresh sign-in, by how long
+the round waits between the instance row first found in the list and the tap that opens it (arm
+``tap_delay``: 0, 3 or 8 seconds; the App launches with no DEBUG argument), and, when the first
+open landed on avibe.bot's sign-in, where a second open lands after a person's Cancel and tap, step
+by step. This one script is everything that workflow prints about the rounds:
 
-* ``plan --rounds N`` writes the order of the rounds, one ``<k> <arm>`` line each: for k in 1..N,
-  ``automatic`` then ``webkit``, so any drift over the job hits both arms alike. N is 1..12.
-* ``report --records FILE --names DIR`` reads the records the rounds step wrote (``<seq> <k> <arm>
-  <landed> <second> <fresh> <stage> <start> <end> <ok>`` per line, every field matched whole; any
+* ``plan --rounds N`` writes the order of the rounds, one ``<k> <tap_delay>`` line each: for k in
+  1..N, ``0`` then ``3`` then ``8``, so any drift over the job hits every arm alike. N is the rounds
+  per arm, 1..10.
+* ``report --records FILE --names DIR`` reads the records the rounds step wrote (``<seq> <k>
+  <tap_delay> <landed> <second> <cancel_found> <back_via> <back_at_list> <row_found> <row_tapped>
+  <second_class> <fresh> <stage> <start> <end> <ok>`` per line, every field matched whole; any
   other line is only counted) and the lists of WebKit Networking crash report names the rounds step
   took before and after each round (``before-<seq>.txt``, ``after-<seq>.txt``; never printed), and
   prints, prefixed ``[rounds] ``:
 
-  - one line per round: where the first open landed, where the second landed (``none`` when there
-    was none), which path the first load took (``path_first_load``) and which mode the App ran in
-    (``mode_seen``), both from the App's DEBUG-only ``direct debug_open`` line, whether the round
-    had the late-route line (its ``ms``) - App log lines only through ``host_evidence.py``'s
+  - one line per round: its ``tap_delay``, where the first open landed, where the second landed
+    (``none`` when there was none) and, only when the first landed on sign-in, each step of the
+    second open (``cancel_found``, ``back_via``, ``back_at_list``, ``row_found``, ``row_tapped``,
+    ``second_class``), which path the first load took (``path_first_load``) and which mode the App
+    ran in (``mode_seen``), both from the App's DEBUG-only ``direct debug_open`` line, whether the
+    round had the late-route line (its ``ms``) - App log lines only through ``host_evidence.py``'s
     allowlisted templates - the crash reports that are new after the round (modern names counted as
     ``networking_crash_new``, any other name only as ``legacy_new``) with each one's modification
     time as integer seconds after the round's start, and the round's window as integer epoch seconds;
+  - one ``awaiting`` line per round: the round's first ``runtime awaiting_user`` App log line (the
+    App writes it when an open switches to awaiting the user, reading the store's cookies by name
+    and domain only, after the sign-in page has come): ``awaiting_line=present`` with its five
+    closed fields, ``absent`` with the fields ``none``, or ``unknown`` when the log was unavailable;
   - one ``shape`` line per round: how many App log lines in the window contain the words ``first
     bind was confirmed`` and how many of them matched the template;
   - one ``shape job`` line with the same two counts over the whole job (``--last``), so a per-round
     window that missed its lines shows;
-  - one summary line per arm (with the second opens counted over the rounds whose first open
-    landed on sign-in), the crash reports written in the job but in no round's window, and a count
-    of record lines that did not match.
+  - one summary line per ``tap_delay`` (with the second opens and the awaiting lines -
+    ``b_has_avibe_session`` false or true, or no line - counted over the rounds whose first open
+    landed on sign-in), the crash reports written in the job but in no round's window, and a
+    count of record lines that did not match.
 
 Nothing else is printed: no log text, cookie, URL, host, address, path, token or crash report name
 (only modern-shaped names are even recognised, by ``host_evidence.CRASH_NAME``; other names are
-counted). Every line passes one final filter (``PUBLIC_UNSAFE``, 360 characters). The script never
+counted). Every line passes one final filter (``PUBLIC_UNSAFE``, 480 characters). The script never
 fails its job and never prints an exception text. Nothing is uploaded.
 
 Environment for ``report``: ``SIMULATOR_ID``, ``JOB_START_EPOCH``; ``CRASH_REPORT_DIR`` is for
@@ -53,20 +61,29 @@ import time
 from typing import Callable
 
 PREFIX = "[rounds] "
-ARMS = ("automatic", "webkit")
-MAX_ROUNDS = 12
+# The arms: seconds between the instance row first found and the first open's tap, in plan order.
+TAP_DELAYS = ("0", "3", "8")
+# Rounds per arm.
+MAX_ROUNDS = 10
+MAX_RECORDS = len(TAP_DELAYS) * MAX_ROUNDS
 LANDED = ("workbench", "signin", "other", "none")
 SECOND = ("workbench", "signin", "other")
+# Each step of the second open, in the order the round line prints them; `none` in a record means
+# there was no second open.
+STEPS = ("cancel_found", "back_via", "back_at_list", "row_found", "row_tapped", "second_class")
 # The final filter every printed line passes, after the prefix: letters, digits and `_=;:.()+ -`.
 PUBLIC_UNSAFE = re.compile(r"[^A-Za-z0-9_=;:.()+ -]")
-LINE_LIMIT = 360
+LINE_LIMIT = 480
 KEYWORD = "first bind was confirmed"
 # A crash report written just after a round ended (ReportCrash takes a moment) still belongs to it.
 CRASH_GRACE_SECONDS = 15
 STAGES = ("none", "config", "sign-in", "open-instance", "other")
 RECORD = re.compile(
-    r"(?P<seq>[0-9]{1,2}) (?P<k>[0-9]{1,2}) (?P<arm>automatic|webkit) (?P<landed>workbench|signin|other|none) "
+    r"(?P<seq>[0-9]{1,2}) (?P<k>[0-9]{1,2}) (?P<tap_delay>0|3|8) (?P<landed>workbench|signin|other|none) "
     r"(?P<second>workbench|signin|other|none) "
+    r"(?P<cancel_found>true|false|none) (?P<back_via>cancel|menu|none) (?P<back_at_list>true|false|none) "
+    r"(?P<row_found>true|false|none) (?P<row_tapped>true|false|none) "
+    r"(?P<second_class>workbench|signin|instance-list|consent|error|unknown|none) "
     r"(?P<fresh>true|false|none) (?P<stage>none|config|sign-in|open-instance|other) "
     r"(?P<start>[0-9]{9,11}) (?P<end>[0-9]{9,11}) (?P<ok>[01])"
 )
@@ -83,18 +100,29 @@ def out(line: str) -> None:
 
 
 def round_order(rounds: int) -> list[tuple[int, str]]:
-    """(k, arm) for k in 1..rounds, automatic then webkit within each k."""
+    """(k, tap_delay) for k in 1..rounds, 0 then 3 then 8 within each k."""
     if not isinstance(rounds, int) or isinstance(rounds, bool) or not 1 <= rounds <= MAX_ROUNDS:
         raise ValueError(f"rounds must be an integer 1..{MAX_ROUNDS}")
-    return [(k, arm) for k in range(1, rounds + 1) for arm in ARMS]
+    return [(k, delay) for k in range(1, rounds + 1) for delay in TAP_DELAYS]
 
 
 class Record:
-    def __init__(self, seq: int, k: int, arm: str, landed: str, second: str, fresh: str, stage: str, start: int,
-                 end: int, ok: bool) -> None:
-        self.seq, self.k, self.arm, self.landed, self.second = seq, k, arm, landed, second
-        self.fresh, self.stage = fresh, stage
+    def __init__(self, seq: int, k: int, tap_delay: str, landed: str, second: str, steps: dict[str, str], fresh: str,
+                 stage: str, start: int, end: int, ok: bool) -> None:
+        self.seq, self.k, self.tap_delay, self.landed, self.second = seq, k, tap_delay, landed, second
+        self.steps, self.fresh, self.stage = steps, fresh, stage
         self.start, self.end, self.ok = start, end, ok
+
+
+def _steps_consistent(landed: str, steps: dict[str, str]) -> bool:
+    """Every step is `none` exactly when there was no second open (a first open not on sign-in);
+    after one, every step has a value, and no way back means no screen class."""
+    unset = [steps[name] == "none" for name in STEPS if name not in ("back_via", "second_class")]
+    if landed != "signin":
+        return all(steps[name] == "none" for name in STEPS)
+    if any(unset):
+        return False
+    return (steps["back_via"] == "none") == (steps["second_class"] == "none")
 
 
 def parse_records(text: str) -> tuple[list[Record], int]:
@@ -108,36 +136,47 @@ def parse_records(text: str) -> tuple[list[Record], int]:
         if (
             not match
             or not 1 <= int(match["k"]) <= MAX_ROUNDS
-            or not 1 <= int(match["seq"]) <= 2 * MAX_ROUNDS
+            or not 1 <= int(match["seq"]) <= MAX_RECORDS
             or int(match["end"]) < int(match["start"])
             # A second open follows only a first that landed on sign-in.
             or (match["second"] != "none" and match["landed"] != "signin")
+            or not _steps_consistent(match["landed"], {name: match[name] for name in STEPS})
         ):
             bad += 1
             continue
         records.append(Record(
-            int(match["seq"]), int(match["k"]), match["arm"], match["landed"], match["second"], match["fresh"],
-            match["stage"],
+            int(match["seq"]), int(match["k"]), match["tap_delay"], match["landed"], match["second"],
+            {name: match[name] for name in STEPS}, match["fresh"], match["stage"],
             int(match["start"]), int(match["end"]), match["ok"] == "1",
         ))
-    return records[: 2 * MAX_ROUNDS], min(bad, 999)
+    return records[:MAX_RECORDS], min(bad, 999)
 
 
 class LogFindings:
     def __init__(self, late: bool | None, ms: int | None, keyword_lines: int, template_matches: int,
-                 path_first_load: str = "unknown", mode_seen: str = "unknown") -> None:
+                 path_first_load: str = "unknown", mode_seen: str = "unknown",
+                 awaiting: dict[str, str] | None = None) -> None:
         self.late, self.ms = late, ms
         self.keyword_lines, self.template_matches = keyword_lines, template_matches
         self.path_first_load, self.mode_seen = path_first_load, mode_seen
+        self.awaiting = awaiting
 
 
 DEBUG_OPEN = re.compile(r"direct debug_open route_before_first_load=([01]) webkit_mode=([01])")
+AWAITING = re.compile(
+    r"runtime awaiting_user store_current=(?P<store_current>true|false) "
+    r"b_has_avibe_session=(?P<b_has_avibe_session>true|false) b_has_sb_auth=(?P<b_has_sb_auth>true|false) "
+    r"route_writes_during_open=(?P<route_writes>[0-9]{1,6}) late_route=(?P<late_route>true|false)"
+)
+# The awaiting line's printed fields, in order.
+AWAITING_FIELDS = ("store_current", "b_has_avibe_session", "b_has_sb_auth", "route_writes", "late_route")
 
 
 def analyze_log(text: str) -> LogFindings:
     """Through the allowlisted templates only: the late route, and the round's FIRST debug_open line
     (the first open's route preparation: a route before the first load is ``direct``, none is
-    ``webkit``); and the keyword and late-template counts."""
+    ``webkit``) and its FIRST awaiting_user line (the first open's switch to awaiting the user); and
+    the keyword and late-template counts."""
     keyword = [line for line in text.splitlines() if KEYWORD in line]
     templates = host_evidence.template_lines(text)
     late = [line for line in templates if line.startswith("direct late_route")]
@@ -150,7 +189,9 @@ def analyze_log(text: str) -> LogFindings:
     if opens:
         path = "direct" if opens[0].group(1) == "1" else "webkit"
         mode = "webkit" if opens[0].group(2) == "1" else "automatic"
-    return LogFindings(bool(late), ms, min(len(keyword), 999), min(len(late), 999), path, mode)
+    awaiting = [found.groupdict() for found in map(AWAITING.fullmatch, templates) if found]
+    return LogFindings(bool(late), ms, min(len(keyword), 999), min(len(late), 999), path, mode,
+                       awaiting[0] if awaiting else None)
 
 
 def crash_reports(directory: Path, since: float, until: float) -> list[int]:
@@ -243,9 +284,10 @@ def report(records: list[Record], bad: int, simulator: str, crash_dir: Path, nam
     if not records:
         out("no rounds recorded")
     windows: list[tuple[int, int]] = []
-    totals = {arm: {"n": 0, "workbench": 0, "signin": 0, "other": 0, "no_result": 0, "late_route": 0,
+    totals = {delay: {"n": 0, "workbench": 0, "signin": 0, "other": 0, "no_result": 0, "late_route": 0,
                     "networking_crash": 0, "second_workbench": 0, "second_signin": 0, "second_other": 0,
-                    "first_load_direct": 0, "first_load_webkit": 0} for arm in ARMS}
+                    "first_load_direct": 0, "first_load_webkit": 0, "awaiting_cookie_false": 0,
+                    "awaiting_cookie_true": 0, "awaiting_absent": 0} for delay in TAP_DELAYS}
     # One `log show` that times out means a wedged simulator: no further call is made, so the
     # report cannot run for (rounds + 1) x the per-call limit.
     log_wedged = False
@@ -273,18 +315,31 @@ def report(records: list[Record], bad: int, simulator: str, crash_dir: Path, nam
                           f"crash_offsets={offsets}")
         path = findings.path_first_load if findings else "unknown"
         mode = findings.mode_seen if findings else "unknown"
+        steps = ""
+        if record.landed == "signin":
+            steps = "".join(f"{name}={record.steps[name]} " for name in STEPS)
         out(
-            f"round={record.k} arm={record.arm} landed={record.landed} second={record.second} "
+            f"round={record.k} tap_delay={record.tap_delay} landed={record.landed} second={record.second} {steps}"
             f"path_first_load={path} mode_seen={mode} late_route={_bool(late)} ms={ms} "
             f"{crash_text} fresh={record.fresh} test={'passed' if record.ok else 'failed'} "
             f"stage={record.stage} start={record.start} end={record.end}"
         )
         if findings is None:
-            out(f"shape round={record.k} arm={record.arm} unified log unavailable")
+            awaiting_state = "unknown"
+            awaiting_text = " ".join(f"{name}=none" for name in AWAITING_FIELDS)
+        elif findings.awaiting is None:
+            awaiting_state = "absent"
+            awaiting_text = " ".join(f"{name}=none" for name in AWAITING_FIELDS)
         else:
-            out(f"shape round={record.k} arm={record.arm} keyword_lines={findings.keyword_lines} "
+            awaiting_state = "present"
+            awaiting_text = " ".join(f"{name}={findings.awaiting[name]}" for name in AWAITING_FIELDS)
+        out(f"awaiting round={record.k} tap_delay={record.tap_delay} awaiting_line={awaiting_state} {awaiting_text}")
+        if findings is None:
+            out(f"shape round={record.k} tap_delay={record.tap_delay} unified log unavailable")
+        else:
+            out(f"shape round={record.k} tap_delay={record.tap_delay} keyword_lines={findings.keyword_lines} "
                 f"template_matches={findings.template_matches}")
-        total = totals[record.arm]
+        total = totals[record.tap_delay]
         if record.landed == "none":
             total["no_result"] += 1
         else:
@@ -293,6 +348,10 @@ def report(records: list[Record], bad: int, simulator: str, crash_dir: Path, nam
         total["late_route"] += 1 if late else 0
         if record.landed == "signin" and record.second in SECOND:
             total[f"second_{record.second}"] += 1
+        if record.landed == "signin" and awaiting_state == "absent":
+            total["awaiting_absent"] += 1
+        elif record.landed == "signin" and awaiting_state == "present":
+            total[f"awaiting_cookie_{findings.awaiting['b_has_avibe_session']}"] += 1
         if path in ("direct", "webkit"):
             total[f"first_load_{path}"] += 1
         total["networking_crash"] += 1 if crashes and (crashes.modern or crashes.legacy) else 0
@@ -303,13 +362,14 @@ def report(records: list[Record], bad: int, simulator: str, crash_dir: Path, nam
         out(f"shape job keyword_lines={whole.keyword_lines} template_matches={whole.template_matches}")
     except Exception:  # noqa: BLE001
         out("shape job unified log unavailable")
-    for arm in ARMS:
-        t = totals[arm]
-        out(f"arm={arm} n={t['n']} signin={t['signin']} workbench={t['workbench']} other={t['other']} "
+    for delay in TAP_DELAYS:
+        t = totals[delay]
+        out(f"tap_delay={delay} n={t['n']} signin={t['signin']} workbench={t['workbench']} other={t['other']} "
             f"late_route={t['late_route']} networking_crash={t['networking_crash']} no_result={t['no_result']} "
             f"second_workbench={t['second_workbench']} second_signin={t['second_signin']} "
             f"second_other={t['second_other']} first_load_direct={t['first_load_direct']} "
-            f"first_load_webkit={t['first_load_webkit']}")
+            f"first_load_webkit={t['first_load_webkit']} awaiting_cookie_false={t['awaiting_cookie_false']} "
+            f"awaiting_cookie_true={t['awaiting_cookie_true']} awaiting_absent={t['awaiting_absent']}")
     try:
         outside = [t for t in crash_reports(crash_dir, job_start, now)
                    if not any(lo <= t <= hi for lo, hi in windows)]
@@ -338,8 +398,8 @@ def main(argv: list[str] | None = None) -> int:
         if not re.fullmatch(r"[0-9]{1,2}", args.rounds or "") or not 1 <= int(args.rounds) <= MAX_ROUNDS:
             out(f"rounds must be an integer 1..{MAX_ROUNDS}")
             return 2
-        for k, arm in round_order(int(args.rounds)):
-            print(f"{k} {arm}")
+        for k, delay in round_order(int(args.rounds)):
+            print(f"{k} {delay}")
         return 0
     if args.command == "report":
         try:
