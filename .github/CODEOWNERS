@@ -29,6 +29,7 @@
 /scripts/model_hub_engine_qualification.py @cyhhao
 /scripts/model_hub_engine_rehearsal.py @cyhhao
 /scripts/model_hub_engine_release_guard.py @cyhhao
+/scripts/model_hub_engine_signing_key.py @cyhhao
 /scripts/model_hub_hosted_wire_gate.py @cyhhao
 /scripts/prepare_legacy_pypi_shim.py @cyhhao
 /scripts/prepare_local_show_runtime_manifest.py @cyhhao
