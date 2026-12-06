@@ -10,6 +10,7 @@ from contextlib import contextmanager
 import os
 from pathlib import Path
 import shutil
+from statistics import median
 import subprocess
 import sys
 import tempfile
@@ -33,13 +34,16 @@ def noise(root, hz):
     stop = threading.Event()
 
     def churn():
-        count = 0
+        count = failures = 0
         while not stop.is_set():
             start = time.monotonic()
-            subprocess.run([sys.executable, '-ISB', str(entry)], cwd=other, env=env, check=True, timeout=5)
-            count += 1
+            try:
+                subprocess.run([sys.executable, '-ISB', str(entry)], cwd=other, env=env, check=True, timeout=5)
+                count += 1
+            except (OSError, subprocess.SubprocessError):
+                failures += 1  # Record and continue generating noise for the remaining starts.
             stop.wait(max(0, start + 1 / hz - time.monotonic()))
-        return count
+        return count, failures
 
     with ThreadPoolExecutor(1) as pool:
         start = time.monotonic()
@@ -48,7 +52,9 @@ def noise(root, hz):
             yield
         finally:
             stop.set()
-            print(f'noise_actual_hz={job.result() / (time.monotonic() - start):.2f}')
+            count, failures = job.result()
+            print(f'noise_actual_hz={count / (time.monotonic() - start):.2f} noise_failures={failures} '
+                  'noise_failure_policy=count-and-continue')
 
 
 def measure(root, args):
@@ -90,6 +96,15 @@ def measure(root, args):
         shutil.copytree(seed, registry.parent)
         prepare_storage = handoff.prepare_device_storage
         elapsed = None
+        doubts = Counter()
+        discover = handoff.processes.discover
+
+        def observed(**kwargs):
+            try:
+                return discover(**kwargs)
+            except handoff.processes.CoverageUnknown as exc:
+                doubts[exc.blocker.reason if exc.blocker else 'inventory'] += 1
+                raise
 
         def timed(**kwargs):
             nonlocal elapsed
@@ -100,33 +115,49 @@ def measure(root, args):
 
         try:
             with (patch.object(handoff, 'prepare_device_storage', timed),
+                  patch.object(handoff.processes, 'discover', observed),
                   patch.object(handoff, '_drained', wraps=handoff._drained) as census,
                   service._shipping_preparation() as prepare):
                 prepare(cfg)
             if prepare.device_storage.state == 'ready' and not census.called:
                 raise RuntimeError('READY start did not exercise the census')
-            return prepare.device_storage.state, elapsed
+            return prepare.device_storage.state, elapsed, doubts
         finally:
             runtime.release_service_instance_lock()
 
     print(f'entry={service.__file__} budget_s={handoff._BUDGET} noise_target_hz={args.noise_hz}', flush=True)
-    state, elapsed = start()
+    state, elapsed, _ = start()
     if state != 'ready':
         raise RuntimeError(f'unblocked preflight: expected ready, got {state} in {elapsed:.3f}s')
     counts = Counter()
+    reasons = Counter()
+    durations, waits = [], []
     with noise(root, args.noise_hz):
         for n in range(1, args.starts + 1):
-            state, elapsed = start()
-            print(f'start={n} state={state} boundary_s={elapsed:.3f}', flush=True)
+            state, elapsed, doubts = start()
+            reasons.update(doubts)
+            counts['ready-after-doubt'] += bool(doubts and state == 'ready')
+            durations.append(elapsed)
+            if state == 'waiting':
+                waits.append(elapsed)
+            print(f'start={n} state={state} boundary_s={elapsed:.3f} doubts={sum(doubts.values())}', flush=True)
             # Same scheduling tolerance as device_test_helpers.is_budget_exhausted_waiting.
             key = ('waiting-after-budget' if elapsed >= handoff._BUDGET - .5 else 'waiting-before-budget')
             counts[key if state == 'waiting' else state] += 1
     print(f'starts={args.starts} READY={counts["ready"]} WAITING-before-budget={counts["waiting-before-budget"]} '
-          f'WAITING-after-budget={counts["waiting-after-budget"]} UNUSABLE={counts["unusable"]}')
+          f'WAITING-after-budget={counts["waiting-after-budget"]} UNUSABLE={counts["unusable"]} '
+          f'doubts={sum(reasons.values())} READY-after-doubt={counts["ready-after-doubt"]} '
+          f'median_s={median(durations):.3f} max_s={max(durations):.3f} max_waiting_s={max(waits, default=0):.3f}')
+    if args.pre_fix:
+        races = reasons['argv_unavailable'] + reasons['identity_unverified']
+        if not races:
+            raise SystemExit('preflight=INVALID: pre-fix wheel saw no read-race doubt; no valid comparison on this machine')
+        print(f'preflight=valid pre_fix_read_race_doubts={races}')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--pre-fix', action='store_true', help='require a witnessed read race on the baseline wheel')
     parser.add_argument('--starts', type=int, default=200)
     parser.add_argument('--noise-hz', type=int, default=20, help='target short-lived interpreters/s (0 disables)')
     parser.add_argument('--checkout', type=Path, help='source root; otherwise use the installed wheel')

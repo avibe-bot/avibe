@@ -27,6 +27,7 @@ from vibe.device_storage_state import (
 )
 
 _BUDGET = 10.0
+_EXIT_SETTLE = 1.0  # Time for an exiting process to be reaped, shared by all read races in this start.
 
 
 def _page_record(pid, birth):
@@ -74,6 +75,17 @@ def _wait_for_page(page, deadline):
 def _drained(previous, deadline):
     live = set(previous)
     recheck = set()
+    settle = None
+
+    def retry_read():
+        nonlocal settle
+        now = time.monotonic()
+        if settle is None:
+            settle = min(deadline, now + _EXIT_SETTLE)
+        if now < settle:
+            time.sleep(min(.05, settle - now))
+        return time.monotonic() < settle
+
     now = time.monotonic()
     retirement_deadline = now + max(0., deadline - now) / 2
     while time.monotonic() < deadline:
@@ -87,9 +99,9 @@ def _drained(previous, deadline):
                 return False
             continue
         except processes.CoverageUnknown as doubt:
-            if doubt.blocker is None:
-                return False  # No process to re-observe (e.g. an incomplete inventory).
-            time.sleep(min(.05, max(0., deadline - time.monotonic())))
+            if (doubt.blocker is None or doubt.blocker.reason not in ('argv_unavailable', 'identity_unverified')
+                    or not retry_read()):
+                return False  # Stable entry, origin, home or inventory uncertainty will not settle on exit time.
             continue
         if not live:
             return time.monotonic() < deadline
@@ -105,7 +117,9 @@ def _drained(previous, deadline):
                     if not _current_page(page) and processes.has_listener(page) and not _current_page(page):
                         return False
                 except processes.CoverageUnknown:
-                    pass  # Only a positive listener identifies an already-serving page.
+                    if not retry_read():
+                        return False
+                    break  # Re-read listener / publication. Denial does not establish a late publisher.
                 if not _wait_for_page(page, deadline):
                     return False
                 live.discard(page)

@@ -128,13 +128,16 @@ def test_exit_between_status_and_birth_allows_same_start(monkeypatch, released_d
             runtime.release_service_instance_lock()
 
 
-@pytest.mark.parametrize('outcome', ['readable', 'zombie', 'reused', 'reused-unreadable', 'still-unreadable'])
-def test_unreadable_command_at_start(monkeypatch, released_device_data, outcome):
+@pytest.mark.parametrize('outcome', ['readable', 'zombie', 'reused', 'reused-unreadable', 'still-unreadable',
+                                    'structural', 'structural-quiet'])
+def test_command_doubt_at_start(monkeypatch, released_device_data, outcome):
     import main as service
 
-    cfg = _seed_predecessor(monkeypatch, released_device_data)
+    quiet = outcome == 'structural-quiet'
+    structural = outcome.startswith('structural')
+    cfg = _seed_predecessor(monkeypatch, (lambda: None) if quiet else released_device_data)
     private = paths.get_state_dir() / 'mobile' / 'mobile.sqlite3'
-    before = private.read_bytes()
+    before = None if quiet else private.read_bytes()
     psutil = handoff.processes.psutil
     pid = 2**30  # Synthetic; never look it up on the host.
     process, token = psutil.Process, runtime.process_start_token
@@ -145,6 +148,8 @@ def test_unreadable_command_at_start(monkeypatch, released_device_data, outcome)
 
     def command():
         reads.append(time.monotonic())
+        if structural:
+            return ['helper', '-c', 'pass', 'main.py']  # Stable argv, unresolved script argument.
         if outcome in ('readable', 'reused') and len(reads) > 1:
             return ['python', '-m', 'vibe.log_sink']
         raise psutil.AccessDenied(pid)
@@ -159,7 +164,7 @@ def test_unreadable_command_at_start(monkeypatch, released_device_data, outcome)
         births.append(None)
         return '5678.0' if outcome.startswith('reused') and len(births) > 1 else '1234.5'
 
-    proc = SimpleNamespace(cmdline=command, status=status, username=lambda: owner,
+    proc = SimpleNamespace(cmdline=command, status=status, username=lambda: owner, environ=dict,
                            uids=lambda: SimpleNamespace(real=os.getuid(), effective=os.getuid()))
     monkeypatch.setattr(psutil, 'Process', lambda p=None: proc if p == pid else process(p))
     # Omission from a later pid listing is not an exit witness.
@@ -168,23 +173,32 @@ def test_unreadable_command_at_start(monkeypatch, released_device_data, outcome)
     decisions = []
     drained = handoff._drained
     def observe_deadline(previous, deadline):
+        began = time.monotonic()
         result = drained(previous, deadline)
-        decisions.append((result, time.monotonic() >= deadline))
+        decisions.append((result, time.monotonic() - began))
         return result
     monkeypatch.setattr(handoff, '_drained', observe_deadline)
     try:
-        with measure_device_boundary(label='cutover_handoff:inaccessible') as timing:
+        with measure_device_boundary(label=f'cutover_handoff:{outcome}') as timing:
             with service._shipping_preparation() as prepare:
                 prepare(cfg)
-        timing.assert_within_budget(context='cutover_handoff:inaccessible')
-        if not outcome.endswith('unreadable'):
+        timing.assert_within_budget()
+        (clear, census_elapsed), = decisions
+        ordinary_boundary = timing.boundary_elapsed - census_elapsed  # Worker spawn / storage is not settling time.
+        blocked = structural or outcome.endswith('unreadable')
+        assert clear is not blocked
+        if not blocked:
             assert prepare.device_storage.state == 'ready'
             assert len(reads) == (1 if outcome == 'zombie' else 2)
-            assert decisions == [(True, False)]
         else:
-            assert len(reads) >= 2 and decisions == [(False, True)]
-            assert prepare.device_storage.state == 'waiting'
+            assert prepare.device_storage.state == 'waiting' and prepare.device_storage.quiet is quiet
             assert not getattr(prepare, 'device_staged_generation', None)
+            if structural:
+                assert len(reads) == 2  # Two argv reads in one observation; no later scan.
+                assert timing.boundary_elapsed < ordinary_boundary + handoff._EXIT_SETTLE / 2
+            else:
+                assert len(reads) >= 2 and census_elapsed >= handoff._EXIT_SETTLE
+                assert timing.boundary_elapsed < ordinary_boundary + 2 * handoff._EXIT_SETTLE
         assert runtime.current_process_owns_service_instance()
         with pytest.raises(cut.CutoverNotReady):
             handoff.current_guard()
@@ -193,9 +207,9 @@ def test_unreadable_command_at_start(monkeypatch, released_device_data, outcome)
             runtime.release_service_instance_lock()
     with closing(sqlite3.connect(paths.get_sqlite_state_path().as_uri() + '?mode=ro', uri=True)) as db:
         assert db.execute('SELECT 1 FROM state_meta WHERE key=?', (UNUSABLE_KEY,)).fetchone() is None
-        if outcome.endswith('unreadable'):
+        if blocked:
             assert cut._phase(db)['phase'] == 'uninspected'
-            assert private.read_bytes() == before
+            assert not private.exists() if quiet else private.read_bytes() == before
             assert not list(private.parent.glob('baseline-*'))
 
 

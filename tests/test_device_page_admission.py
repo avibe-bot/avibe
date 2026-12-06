@@ -102,6 +102,30 @@ def test_publication_race_uses_remaining_budget(monkeypatch,publishes):
     assert time.monotonic() >= (start+.22 if publishes else deadline)
 
 
+@pytest.mark.parametrize('publishes', [False, True])
+def test_denied_listener_gets_exit_settle_not_the_publication_window(monkeypatch, publishes):
+    page = inventory.Generation(37, '1234.5', 'ui')
+    clock = [0.0]
+    attempts = []
+    def denied(**_):
+        attempts.append(clock[0])
+        raise psutil.AccessDenied(page.pid)
+
+    proc = SimpleNamespace(status=lambda: psutil.STATUS_RUNNING, net_connections=denied)
+    monkeypatch.setattr(psutil, 'Process', lambda _: proc)
+    monkeypatch.setattr(runtime, 'process_start_token', lambda _: page.start)
+    monkeypatch.setattr(handoff, 'time', SimpleNamespace(monotonic=lambda: clock[0],
+                        sleep=lambda dt: clock.__setitem__(0, clock[0] + dt)))
+    monkeypatch.setattr(handoff, '_current_page', lambda g: bool(publishes and attempts))
+    monkeypatch.setattr(inventory, 'recorded_pids', set)
+    monkeypatch.setattr(inventory, 'discover', lambda **_: set() if handoff._current_page(page) else {page})
+    assert handoff._drained((), 10.) is publishes
+    if publishes:
+        assert len(attempts) == 1 and clock[0] < handoff._EXIT_SETTLE
+    else:
+        assert len(attempts) > 1 and clock[0] == handoff._EXIT_SETTLE
+
+
 @pytest.mark.no_sqlite_template
 def test_never_published_page_returns_quiet_with_time_to_spare(tmp_path, monkeypatch, released_device_data):
     cfg, registry, private = _init_precut_home(tmp_path, monkeypatch, released_device_data, with_health=False)
