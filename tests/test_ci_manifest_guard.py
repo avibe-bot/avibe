@@ -19,6 +19,36 @@ import pytest
 from scripts import ci_manifest_guard as guard
 
 
+def test_npm_publish_uses_only_the_admitted_dispatch_commit(tmp_path: Path) -> None:
+    path = Path(__file__).resolve().parents[1] / ".github/workflows/publish_npm.yml"
+    workflow = guard.read_yaml(path)
+    assert workflow["on"] == {"workflow_dispatch": ""}
+    assert "inputs.ref" not in path.read_text()
+    job = workflow["jobs"]["publish"]
+    assert job["environment"] == "npm"
+    admission, checkout, *_ = job["steps"]
+    assert admission["name"] == "Validate npm publish ref"
+    assert "if" not in admission and "continue-on-error" not in admission
+    assert checkout["uses"].startswith("actions/checkout@")
+    assert checkout["with"]["ref"] == "${{ github.sha }}"
+
+    bash = shutil.which("bash")
+    assert bash, "the npm publish guard runs on the Ubuntu runner with bash"
+    for ref, allowed in (
+        ("refs/heads/master", True), ("refs/tags/v12.3.45", True),
+        ("refs/heads/topic", False), ("refs/heads/v1.2.3", False),
+        ("refs/tags/master", False), ("refs/tags/v1.2.3rc1", False),
+        ("refs/tags/v1x2x3", False), ("refs/pull/1/merge", False),
+    ):
+        result = subprocess.run(
+            [bash, "-e", "-c", admission["run"]], cwd=tmp_path, timeout=5,
+            env={"GITHUB_REF": ref, "PATH": ""}, capture_output=True, text=True,
+        )
+        assert (result.returncode == 0) == allowed, ref
+        if not allowed:
+            assert "::error::" in result.stdout, ref
+
+
 def put(root: Path, name: str, content: str) -> Path:
     path = root / name
     path.parent.mkdir(parents=True, exist_ok=True)
