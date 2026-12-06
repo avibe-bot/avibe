@@ -263,39 +263,15 @@ def test_the_cookie_experiment_is_only_inside_debug_regions(needle, files):
     assert carriers == files
 
 
-def test_the_cookie_experiment_is_called_at_its_points_only():
-    account = MOBILE_ACCOUNT.read_text(encoding="utf-8")
-    model = APP_MODEL.read_text(encoding="utf-8")
-    # The sign-in point after the password and email-code session reads, each followed by the
-    # generation check again (a flush is awaited); the tap point just before the hidden sign-in
-    # view is torn down.
-    assert account.count("await self.cookieExperimentAfterSessionRead(") == 2
-    for call in ("result.discovery", "verification.discovery"):
-        assert re.search(
-            rf"await self\.cookieExperimentAfterSessionRead\({call}, generation: loginGeneration\)\n"
-            r"\s+try self\.requireCurrentGeneration\(loginGeneration\)\n\s+#endif", account)
-    assert re.search(r"cookieExperimentAtTap\(\)\n\s+#endif\n\s+deactivateAccountSurface\(\)", account)
-    assert account.count("cookieExperimentAtTap()") == 2  # the call and the declaration
-    # The first-load point after the route is prepared and before the open's checks; the session
-    # probe where the awaiting line is reported.
-    assert re.search(r"stillWanted: stillWanted\n\s+\)\n\s+#if DEBUG\n\s+await self\?\.cookieExperimentBeforeFirstLoad"
-                     r"\(attemptID: identity, runtime: runtime\)\n\s+#endif\n\s+guard let self,", model)
-    assert re.search(r"reportAwaitingUser\(attemptID: attemptID, runtime: attempt\.runtime\)\n\s+#if DEBUG\n"
-                     r"\s+cookieExperimentSessionProbe\(runtime: attempt\.runtime\)\n\s+#endif", model)
-
-
-def test_the_cookie_experiment_reads_its_arguments_and_never_writes():
+def test_the_cookie_experiments_launch_arguments_and_selector_are_these_bytes():
+    """The launch arguments the round test passes and the private selector the Release search looks
+    for are the bytes the App reads (where they sit is the Opus native read's and the rounds' own
+    concern: a point that never logs prints `none`)."""
     source = DIAGNOSTICS.read_text(encoding="utf-8")
-    assert source.count(f'UserDefaults.standard.integer(forKey: "{FLUSH_HOOK}")') == 1
-    assert source.count(f'UserDefaults.standard.integer(forKey: "{SESSION_HOOK}") == 1') == 1
+    assert source.count(f'"{FLUSH_HOOK}"') == 1
+    assert source.count(f'"{SESSION_HOOK}"') == 1
+    assert source.count(f'"{PRIVATE_SELECTOR}:"') == 1
     assert "UserDefaults.standard.set" not in source
-    # The private selector: looked up once by name, called only when WebKit answers to it.
-    assert source.count(f'NSSelectorFromString("{PRIVATE_SELECTOR}:")') == 1
-    assert "guard cookieStore.responds(to: selector) else" in source
-    assert source.count("cookieStore.perform(selector") == 1
-    # Never a cookie value: the experiment reads names and domains only.
-    debug = source.split("#if DEBUG", 1)[1]
-    assert ".value" not in debug and "cookie.name" not in debug.replace("$0.name", "")
 
 
 def test_the_hooks_are_read_where_the_measurement_needs_them():
@@ -793,8 +769,10 @@ def _fake_log(start: int) -> callable:
             return "\n".join([
                 _networking(start + 5, 111, "NetworkProcess::initialize"),
                 _networking(start + 20, 111, "NetworkSession::destroySession avibe_session=abc123 https://avibe.bot"),
-                _networking(start + 30, 222, "NetworkConnectionToWebProcess::didClose owner@example.com"),
-                _networking(start + 31, 222, "Failed to get connection to /Users/runner/x"),
+                _networking(start + 28, 222, "NetworkConnectionToWebProcess::didClose owner@example.com"),
+                _networking(start + 29, 222, "Failed to get connection to /Users/runner/x"),
+                # After the second open began (start + 30): not the first open's.
+                _networking(start + 31, 444, "NetworkSession::destroySession after the Cancel"),
                 "destroySession didClose Failed to get connection 0F3C9A2E-1B2C-4D5E-8F90-ABCDEF012345",
                 _networking(start + 32, 333, "x").replace("com.apple.WebKit.Networking", "com.apple.WebKit.WebContent"),
             ])

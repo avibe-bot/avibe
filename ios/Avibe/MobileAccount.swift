@@ -2748,7 +2748,8 @@ extension MobileSessionCoordinator {
 
     /// The tap on an instance, before the hidden sign-in view is torn down: a
     /// probe, and under `-AvibeCookieFlushBeforeSignedIn 2` a flush that is
-    /// asked for here and not waited for (the selection is synchronous).
+    /// sent here, before the teardown, and not waited for (the selection is
+    /// synchronous).
     fileprivate func cookieExperimentAtTap() {
         let tapGeneration = generation
         CookieExperiment.probe(.tap, controlPlaneHost: controlPlane.baseURL.host) { [weak self] in
@@ -2758,10 +2759,7 @@ extension MobileSessionCoordinator {
             return self.websiteDataStore.dataStore
         }
         if CookieExperiment.flushes(at: .tap) {
-            let store = websiteDataStore.dataStore
-            Task { @MainActor in
-                await CookieExperiment.flush(.tap, store: store)
-            }
+            _ = CookieExperiment.startFlush(.tap, store: websiteDataStore.dataStore)
         }
     }
 }

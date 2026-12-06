@@ -162,30 +162,64 @@ enum CookieExperiment {
     /// Asks WebKit (private SPI, DEBUG only) to write the store's cookies to
     /// disk and waits for its answer, at most 3 s; one `Cookie flush:` line.
     static func flush(_ point: Point, store: WKWebsiteDataStore) async {
+        await startFlush(point, store: store)?.wait()
+    }
+
+    /// Sends the flush request now, before the caller's next step, and
+    /// returns what to wait on (`nil` when WebKit does not answer to the
+    /// selector). The line is written when the answer or the 3 s bound comes,
+    /// whether or not anyone waits.
+    static func startFlush(_ point: Point, store: WKWebsiteDataStore) -> CookieFlush? {
         let cookieStore = store.httpCookieStore
         let selector = NSSelectorFromString("_flushCookiesToDiskWithCompletionHandler:")
         guard cookieStore.responds(to: selector) else {
             logger.notice("Cookie flush: point=\(point.rawValue, privacy: .public) unavailable")
-            return
+            return nil
         }
-        let started = ContinuousClock.now
-        let gate = FlushGate()
-        let done = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
-            gate.continuation = continuation
-            let completion: @convention(block) () -> Void = {
-                Task { @MainActor in gate.finish(true) }
-            }
-            _ = cookieStore.perform(selector, with: unsafeBitCast(completion, to: AnyObject.self))
-            Task { @MainActor in
-                try? await Task.sleep(for: .seconds(3))
-                gate.finish(false)
-            }
+        let flush = CookieFlush(point: point)
+        let completion: @convention(block) () -> Void = {
+            Task { @MainActor in flush.finish(done: true) }
         }
-        if done {
-            let ms = milliseconds(since: started)
-            logger.notice("Cookie flush: point=\(point.rawValue, privacy: .public) done ms=\(ms, privacy: .public)")
-        } else {
-            logger.notice("Cookie flush: point=\(point.rawValue, privacy: .public) timeout")
+        _ = cookieStore.perform(selector, with: unsafeBitCast(completion, to: AnyObject.self))
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(3))
+            flush.finish(done: false)
+        }
+        return flush
+    }
+
+    /// One flush request: its answer or its timeout, whichever comes first.
+    @MainActor
+    final class CookieFlush {
+        private let point: Point
+        private let started = ContinuousClock.now
+        private var finished = false
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+
+        init(point: Point) {
+            self.point = point
+        }
+
+        func finish(done: Bool) {
+            guard !finished else {
+                return
+            }
+            finished = true
+            if done {
+                let ms = CookieExperiment.milliseconds(since: started)
+                logger.notice("Cookie flush: point=\(self.point.rawValue, privacy: .public) done ms=\(ms, privacy: .public)")
+            } else {
+                logger.notice("Cookie flush: point=\(self.point.rawValue, privacy: .public) timeout")
+            }
+            waiters.forEach { $0.resume() }
+            waiters.removeAll()
+        }
+
+        func wait() async {
+            guard !finished else {
+                return
+            }
+            await withCheckedContinuation { waiters.append($0) }
         }
     }
 
@@ -199,16 +233,6 @@ enum CookieExperiment {
     static func milliseconds(since started: ContinuousClock.Instant) -> Int {
         let (seconds, attoseconds) = started.duration(to: .now).components
         return min(max(0, Int(clamping: seconds) &* 1_000 &+ Int(attoseconds / 1_000_000_000_000_000)), 999_999)
-    }
-
-    /// The flush's answer or its timeout, whichever comes first.
-    private final class FlushGate {
-        var continuation: CheckedContinuation<Bool, Never>?
-
-        func finish(_ done: Bool) {
-            continuation?.resume(returning: done)
-            continuation = nil
-        }
     }
 }
 #endif

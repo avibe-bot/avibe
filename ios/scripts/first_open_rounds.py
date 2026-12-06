@@ -503,17 +503,19 @@ def networking_log(simulator: str, start: int, end: int, run: Callable[[list[str
     ])
 
 
-def analyze_networking(text: str, after: int) -> Networking:
-    """Distinct process ids over the window; a restart is more than one id among the lines stamped at
-    or after `after` (epoch seconds: the instance row seen online, after the sign-in); and how many
-    lines contain each of `NETWORKING_WORDS`. Lines `NETWORKING_LINE` does not read are ignored."""
+def analyze_networking(text: str, after: int, until: int | None = None) -> Networking:
+    """Over the lines stamped before `until` (epoch seconds: the second open's start; `None` keeps
+    every line): distinct process ids; a restart is more than one id among those stamped at or after
+    `after` (epoch seconds: the instance row seen online, after the sign-in); and how many lines
+    contain each of `NETWORKING_WORDS`. Lines `NETWORKING_LINE` does not read are ignored."""
     cut = _local(after)
+    stop = None if until is None else _local(until)
     pids: set[str] = set()
     later: set[str] = set()
     counts = {name: 0 for name, _ in NETWORKING_WORDS}
     for raw in text.splitlines():
         found = NETWORKING_LINE.match(raw)
-        if not found:
+        if not found or (stop is not None and found["stamp"] >= stop):
             continue
         pids.add(found["pid"])
         if found["stamp"] >= cut:
@@ -663,7 +665,8 @@ def report(records: list[Record], bad: int, simulator: str, crash_dir: Path, nam
                 after = marks[0] if marks else record.start
                 # The first open's part of the round: up to the second open's start, when there was one.
                 until = record.second_from or record.end
-                networking = analyze_networking(networking_log(simulator, record.start, until, run), after)
+                networking = analyze_networking(networking_log(simulator, record.start, until, run), after,
+                                                record.second_from)
             except subprocess.TimeoutExpired:
                 log_wedged = True
             except Exception:  # noqa: BLE001 - never print an exception text
