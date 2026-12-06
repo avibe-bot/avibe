@@ -662,8 +662,8 @@ def test_concurrent_writers_never_bind_an_unredeemed_key(tmp_path):
     assert bound_rounds > 0  # The race was real: redemptions did happen.
 
 
-@pytest.mark.parametrize("damage", ["state_deleted", "state_unreadable", "identity_deleted", "identity_replaced",
-                                    "identity_key_damaged", "stale_null_fingerprint"])
+@pytest.mark.parametrize("damage", ["state_deleted", "state_unreadable", "state_undecodable", "identity_deleted",
+                                    "identity_replaced", "identity_key_damaged", "stale_null_fingerprint"])
 def test_a_damaged_pair_fails_closed_until_the_owner_resets(tmp_path, damage):
     from avibe_device import v2_service
     from avibe_device.v2 import Identity, PairingError, Store
@@ -676,6 +676,8 @@ def test_a_damaged_pair_fails_closed_until_the_owner_resets(tmp_path, damage):
         (root / "v2.json").unlink()
     elif damage == "state_unreadable":
         (root / "v2.json").write_text("{torn")
+    elif damage == "state_undecodable":
+        (root / "v2.json").write_bytes(b"{\xff}")
     elif damage == "identity_deleted":
         (root / "service-key.pem").unlink()
         (root / "service-cert.pem").unlink()
@@ -855,3 +857,55 @@ def test_cross_process_listener_claims_while_the_host_redeems_and_unpairs(short_
         assert bound_rounds > 0
     finally:
         v2_service.stop(short_root)
+
+
+def test_target_is_serialized_with_the_listener_lease(tmp_path):
+    from avibe_device import lifecycle, v2_service
+    from avibe_device.v2 import PairingError, Store
+
+    store = Store(tmp_path)
+    store.redeem(Device(fingerprint_of(tmp_path)).claim(store, {})["code"], "main")
+
+    class Lease:
+        root = tmp_path
+
+    with lifecycle.locked(Lease):
+        held = lifecycle.claim(Lease)  # A listener holds the lease (started between check and write).
+    try:
+        with pytest.raises(PairingError, match="stop_device_before_target_change"):
+            v2_service.target(tmp_path, bot="other")
+        assert store.status()["binding"]["bot"] == "main"
+    finally:
+        os.close(held)
+    assert v2_service.target(tmp_path, bot="other")["binding"]["bot"] == "other"
+
+
+def test_a_start_that_times_out_ends_its_own_child(tmp_path, monkeypatch):
+    import subprocess
+    from avibe_device import v2_service
+    from avibe_device.v2 import PairingError
+
+    fingerprint_of(tmp_path)
+    children = []
+
+    class SlowChild:
+        def __init__(self, *args, **kwargs):
+            self.terminated = False
+            children.append(self)
+
+        def poll(self):
+            return 0 if self.terminated else None
+
+        def terminate(self):
+            self.terminated = True
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            self.terminated = True
+
+    monkeypatch.setattr(subprocess, "Popen", SlowChild)
+    with pytest.raises(PairingError, match="listener_failed"):
+        v2_service.start(tmp_path, bind="127.0.0.1", port=_port(), timeout=0.2)
+    assert children and children[0].terminated  # A failed start can never come up later.

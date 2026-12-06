@@ -267,13 +267,13 @@ class Store:
     def _raw(self) -> dict | None:
         """The state file as stored, None if absent. A transient error is not a lost state."""
         try:
-            text = self.path.read_text()
+            data = self.path.read_bytes()
         except FileNotFoundError:
             return None
         except OSError:
             raise PairingError("state_io") from None
         try:
-            row = json.loads(text)
+            row = json.loads(data.decode("utf-8"))  # Undecodable bytes are damage, like bad JSON.
         except ValueError:
             raise PairingError("state_unavailable") from None
         if not isinstance(row, dict) or not isinstance(row.get("pepper"), str):

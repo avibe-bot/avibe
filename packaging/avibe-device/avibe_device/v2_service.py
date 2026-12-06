@@ -56,6 +56,13 @@ def start(root: Path, *, bind: str, port: int = DEFAULT_PORT, timeout: float = 8
         if child.poll() is not None:
             raise PairingError("listener_failed")
         time.sleep(0.05)
+    # A start reported as failed must never come up later: end this invocation's own child.
+    child.terminate()
+    try:
+        child.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait(timeout=5)
     raise PairingError("listener_failed")
 
 
@@ -73,17 +80,9 @@ def bind(root: Path, *, code: str, bot: str) -> dict:
     return status(root)
 
 
-def target(root: Path, *, bot: str) -> dict:
-    root = Path(root)
-    Store(root).set_bot(bot, running=listener(root) is not None)
-    return status(root)
-
-
-def reset(root: Path) -> dict:
-    """Owner reset of an unavailable pair. Takes the listener lease so it cannot race a start."""
+def _with_listener_lease(root: Path, busy: str, action) -> None:
+    """Run ``action`` holding the listener lease, so no listener can start meanwhile."""
     from . import lifecycle
-
-    root = Path(root).absolute()
 
     class _Lease:
         pass
@@ -93,11 +92,27 @@ def reset(root: Path) -> dict:
     with lifecycle.locked(lease):
         lock = lifecycle.claim(lease)
         if lock is None:
-            raise PairingError("stop_listener_first")
+            raise PairingError(busy)
         try:
-            Store(root).reset_unavailable(Identity(root))
+            action()
         finally:
             os.close(lock)
+
+
+def target(root: Path, *, bot: str) -> dict:
+    root = Path(root).absolute()
+    # Serialized with listener start: a running listener caches the Bot of admitted connections.
+    _with_listener_lease(root, "stop_device_before_target_change",
+                         lambda: Store(root).set_bot(bot, running=False))
+    return status(root)
+
+
+def reset(root: Path) -> dict:
+    """Owner reset of an unavailable pair. Takes the listener lease so it cannot race a start."""
+    from . import lifecycle
+
+    root = Path(root).absolute()
+    _with_listener_lease(root, "stop_listener_first", lambda: Store(root).reset_unavailable(Identity(root)))
     return status(root)
 
 
