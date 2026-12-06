@@ -213,7 +213,7 @@ Session reports it complete only after all of these hold:
   40 minutes later) publish from that tag; a failed Stage 2 is rerun or fixed
   at once, never left for later. Failure or cancellation before the announcement
   leaves the stable silent. After reading back the signed Desktop bytes and
-  checking the complete asset list (currently 33), Stage 2 removes only the
+  checking the complete asset list (36 with signed checksums), Stage 2 removes only the
   two leading silent marker lines unless the tag says `none`. With stable
   Desktop builds disabled the release stays silent. Recover by rerunning
   Stage 2, not by hand-editing the notes. After the flip do **not** rerun
@@ -267,6 +267,31 @@ manifest. Replaying a tag that predates this contract still runs its original
 builder with its original pin. Stage 2 attaches the verified signed desktop set to the same release.
 The updater and mirror each treat a partial desktop set as unavailable until
 Stage 2 completes.
+
+**Desktop assets per target.** `P` is `Avibe_<desktop-version>_<target>`.
+
+| Release asset | What it covers |
+| --- | --- |
+| `P.dmg` (macOS) or `P.exe` (Windows) | Manual installer |
+| `P.runtime-manifest.json`, `P.SOURCE.json`, `P.SIGNATURE` | Runtime metadata, source identity (`tag`, `version`, `target`, `source_sha`), and OS-signing **label**, respectively |
+| `P.SHA256SUMS` | SHA-256 and versioned filename for the installer and each of those three metadata files |
+| `P.SHA256SUMS.sig` (updater enabled) | Tauri/minisign signature of the exact checksum file bytes; authenticates the filename as well |
+| `desktop-update-<target>.json` and `.json.sig` (updater enabled) | Existing signed updater manifest; identifies and authenticates `P.app.tar.gz` on macOS or `P.exe` on Windows |
+
+For updater-enabled builds Stage 2 checks the compiled-in repository variable
+against `desktop/updater/public-key.txt` and verifies the checksum signature
+with that pin. It uploads missing files only, rejects changed existing bytes,
+then downloads and compares the complete set, including each `.SHA256SUMS.sig`.
+Do not regenerate signatures to repair a partial upload: retry with the same
+verified artifacts. The signed comment is `timestamp:<seconds><TAB>file:P.SHA256SUMS`.
+The installer is bound to the release through the signed digest of `P.SOURCE.json`.
+
+An updater-disabled RC still publishes its manual Desktop set to GitHub, with
+**no** `.SHA256SUMS.sig` and no updater signing secret in the producer. An absent
+signature is expected *only* for that build mode, never as a fallback when one
+target of a signed release is incomplete. Such unsigned sets are GitHub-only
+under signed mirror admission: not eligible for the bucket, index or `latest/`.
+Historical releases are not re-signed.
 
 The two release workflows may reuse a canonical Show Runtime bundle set from a
 previous successful release run when every identity field matches: trusted

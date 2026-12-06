@@ -117,6 +117,11 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
           key: ${{ runner.os }}-ci-manifests-${{ hashFiles('uv.lock', 'desktop/Cargo.lock') }}
+      - name: Check the Desktop updater public-key pin
+        if: github.repository == 'avibe-bot/avibe'
+        env:
+          AVIBE_DESKTOP_UPDATER_PUBLIC_KEY: ${{ vars.DESKTOP_UPDATER_PUBLIC_KEY }}
+        run: python scripts/desktop_updater.py check-key
       - name: Install locked Python test dependencies and pinned workflow validator
         shell: bash
         run: |

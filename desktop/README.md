@@ -705,7 +705,9 @@ The macOS app and DMG are Developer ID signed, notarized, and stapled as
 described above; Windows is signed as in the policy above. Each raw
 DMG/EXE download has a target-qualified `.SHA256SUMS`, `.SIGNATURE`,
 `.SOURCE.json`, and `.runtime-manifest.json` alongside it. `SIGNATURE` describes
-the verified layer; it is not a cryptographic signature. Hashes and source
+the verified layer; it is not a cryptographic signature. Updater-enabled builds
+also include `.SHA256SUMS.sig`, which authenticates the checksums for these files.
+Hashes and source
 metadata are checked before upload and downloaded desktop bytes are checked
 again before publication. New macOS `.SOURCE.json` records use schema 3, which
 requires the signed macOS layers; every macOS record includes the pinned Cua
@@ -1245,8 +1247,9 @@ never use the disposable test-fixture key for a release.
    `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (empty for an unencrypted key). These are
    Tauri/Minisign updater credentials, independent of Apple/Windows OS signing.
 2. Set repository variable `DESKTOP_UPDATER_PUBLIC_KEY` to the single-line
-   base64 Tauri public key. It is compiled into the app and used again by the
-   publication verifier. It is public and must be readable by the finalizer.
+   base64 Tauri public key, matching `desktop/updater/public-key.txt`. The
+   variable is compiled into the app; CI, packaging and publication reject a
+   mismatch. The pinned file is public and must be readable by the finalizer.
 3. After native acceptance, set repository variables `DESKTOP_UPDATER_TEST`
    and/or `DESKTOP_UPDATER_STABLE` to exactly `true`. Absent/false TEST builds
    remain manual-only; absent/false stable does not add desktop artifacts to
