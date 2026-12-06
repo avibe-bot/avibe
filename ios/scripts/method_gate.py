@@ -58,6 +58,16 @@ MODE_VERDICT_JOBS = {
     RC_DRILL_MODE: 'ios-gate-verdict',
     'optional-pr': 'ios-optional-pr-verdict',
 }
+MODE_INPUT_ARTIFACT_PREFIXES = {
+    'rc': candidate_proof.RC_INPUT_ARTIFACT_PREFIX,
+    RC_DRILL_MODE: candidate_proof.RC_INPUT_ARTIFACT_PREFIX,
+    'optional-pr': 'ios-optional-pr-input-',
+}
+MODE_EVIDENCE_ARTIFACT_PREFIXES = {
+    'rc': candidate_proof.RC_EVIDENCE_ARTIFACT_PREFIX,
+    RC_DRILL_MODE: candidate_proof.RC_EVIDENCE_ARTIFACT_PREFIX,
+    'optional-pr': 'ios-optional-pr-evidence-',
+}
 TRUSTED_REF = 'refs/heads/master'
 VERDICT_JOB = 'ios-gate-verdict'
 PACKAGE_LOCK = Path('ui/package-lock.json')
@@ -321,7 +331,7 @@ def load_plan(file, *, mac: bool, checkout_role: str = 'candidate', expected_bui
     mode = os.environ.get('IOS_GATE_MODE', '')
     if expected_build_attempt is not None:
         build_attempt = str(expected_build_attempt)
-    elif mode in RC_LIKE_MODES and os.environ.get('BUILD_ATTEMPT'):
+    elif mode in SHARDS and os.environ.get('BUILD_ATTEMPT'):
         build_attempt = os.environ['BUILD_ATTEMPT']
     else:
         build_attempt = os.environ['GITHUB_RUN_ATTEMPT']
@@ -398,7 +408,7 @@ def binding(plan, index, *, shard_attempt: str | None = None):
         products=plan['products'],
         products_id=artifact_id,
     )
-    if plan['identity']['mode'] in RC_LIKE_MODES:
+    if plan['identity']['mode'] in SHARDS:
         result['build_attempt'] = build_attempt
     nf = plan.get('node_fixture')
     if nf is not None and index in nf['shards'] and nf['archive'] is not None:
@@ -1372,8 +1382,12 @@ def resolve_evidence(temp: Path) -> dict:
         raise ValueError('Producer and every shard must have succeeded before resolving evidence')
     plan = load_plan(temp / 'gate-input/plan.json', mac=False, checkout_role='trusted')
     ident = plan['identity']
-    if ident['mode'] not in RC_LIKE_MODES:
-        raise ValueError(f'resolve-evidence is only valid for RC/drill modes, got {ident["mode"]!r}')
+    mode = ident['mode']
+    if mode not in MODE_INPUT_ARTIFACT_PREFIXES:
+        raise ValueError(f'resolve-evidence is not valid for mode {mode!r}')
+    is_rc_like = mode in RC_LIKE_MODES
+    input_prefix = MODE_INPUT_ARTIFACT_PREFIXES[mode]
+    evidence_prefix = MODE_EVIDENCE_ARTIFACT_PREFIXES[mode]
     token = os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN') or ''
     if not token:
         raise ValueError('GH_TOKEN is required for server-side cross-attempt evidence resolution')
@@ -1391,10 +1405,11 @@ def resolve_evidence(temp: Path) -> dict:
         expected_build_attempt=build_attempt,
         require_verdict_completed=False,
         allow_verdict_in_progress=True,
+        verdict_job_name=MODE_VERDICT_JOBS[mode],
     )
     artifacts = candidate_proof._paged(api, f'actions/runs/{run_id}/artifacts', query={})
 
-    input_art_name = f'{candidate_proof.RC_INPUT_ARTIFACT_PREFIX}{build_attempt}'
+    input_art_name = f'{input_prefix}{build_attempt}'
     input_arts = [
         a for a in artifacts
         if a.get('name') == input_art_name and not a.get('expired', False)
@@ -1409,7 +1424,7 @@ def resolve_evidence(temp: Path) -> dict:
     for index in range(len(plan['assignment']['shards'])):
         srv = resolved['shards'][index]
         p_att = srv['producing_attempt']
-        ev_name = f'{candidate_proof.RC_EVIDENCE_ARTIFACT_PREFIX}{p_att}-{index}'
+        ev_name = f'{evidence_prefix}{p_att}-{index}'
         ev_arts = [
             a for a in artifacts
             if a.get('name') == ev_name and not a.get('expired', False) and type(a.get('id')) is int
@@ -1423,7 +1438,7 @@ def resolve_evidence(temp: Path) -> dict:
         prior_enriched: list[dict] = []
         for prior in srv['prior_attempts']:
             prior_att = prior['attempt']
-            prior_ev_name = f'{candidate_proof.RC_EVIDENCE_ARTIFACT_PREFIX}{prior_att}-{index}'
+            prior_ev_name = f'{evidence_prefix}{prior_att}-{index}'
             prior_arts = [
                 a for a in artifacts
                 if a.get('name') == prior_ev_name and not a.get('expired', False) and type(a.get('id')) is int
@@ -1433,7 +1448,7 @@ def resolve_evidence(temp: Path) -> dict:
             prior_ev_id = prior_arts[0]['id'] if len(prior_arts) == 1 else None
             failed_methods: list[dict[str, str]] = []
             evidence_available = False
-            if prior_ev_id is not None:
+            if prior_ev_id is not None and is_rc_like:
                 raw_zip = api.get_bytes(f'actions/artifacts/{prior_ev_id}/zip')
                 failed_methods = candidate_proof.extract_prior_failed_methods_from_zip(raw_zip, strict=True)
                 evidence_available = True
@@ -1655,11 +1670,14 @@ def verdict(temp):
         raise ValueError('Missing, duplicate or extraneous shard evidence')
 
     if not is_rc_like:
-        # optional-pr mode: single-attempt, zero retries, schema v1.
+        # optional-pr mode: zero in-shard retries, schema v1, server-verified cross-attempt provenance.
+        prov = _load_and_validate_provenance(temp, plan)
         outcomes: dict[str, str] = {}
         for index in range(len(shards)):
+            sp = prov['shards'][str(index)]
+            p_att = sp['producing_attempt']
             shard_retries, shard_outcomes = verify_worker(
-                plan, index, root / str(index), shard_attempt=current_attempt,
+                plan, index, root / str(index), shard_attempt=str(p_att),
             )
             if shard_retries:
                 raise ValueError(f'Shard {index}: retries are forbidden in mode {mode!r}')
@@ -1680,6 +1698,7 @@ def verdict(temp):
             'event': ident['event'],
             'run_id': ident['run'],
             'run_attempt': current_attempt,
+            'build_attempt': str(prov['build_attempt']),
             'mode': mode,
             'source_sha': ident['source_sha'],
             'verdict_job': MODE_VERDICT_JOBS[mode],

@@ -623,6 +623,7 @@ def resolve_effective_job_attempts(
     expected_build_attempt: int | None = None,
     require_verdict_completed: bool = True,
     allow_verdict_in_progress: bool = False,
+    verdict_job_name: str = RC_VERDICT_JOB,
 ) -> dict[str, Any]:
     """Server-side resolver for latest *actually executed* attempt of ``gate-build`` and ``gate-shard (0..3)``.
 
@@ -640,6 +641,11 @@ def resolve_effective_job_attempts(
     if type(run_id) is not int or run_id < 1 or type(current_attempt) is not int or current_attempt < 1:
         raise IosCandidateProofError(f"Invalid run_id/current_attempt ({run_id!r}/{current_attempt!r})")
 
+    required_jobs = (
+        REQUIRED_RC_JOBS
+        if verdict_job_name == RC_VERDICT_JOB
+        else frozenset({RC_BUILD_JOB, *RC_SHARD_JOBS, verdict_job_name})
+    )
     tracked = (RC_BUILD_JOB, *RC_SHARD_JOBS)
     latest: dict[str, dict[str, Any]] = {}
     prior_executions: dict[str, list[dict[str, Any]]] = {name: [] for name in tracked}
@@ -661,7 +667,7 @@ def resolve_effective_job_attempts(
                 raise IosCandidateProofError(
                     f"ios-gate run {run_id} attempt {attempt} job {name!r} concluded {conclusion!r}"
                 )
-            if name in REQUIRED_RC_JOBS or name in {RC_ADJUDICATE_JOB, RC_RETRY_JOB}:
+            if name in required_jobs or name in {RC_ADJUDICATE_JOB, RC_RETRY_JOB}:
                 job_run_id = job.get("run_id")
                 if job_run_id is not None and job_run_id != run_id:
                     raise IosCandidateProofError(
@@ -725,7 +731,7 @@ def resolve_effective_job_attempts(
                     "job": curr,
                 }
 
-    missing_current = sorted(REQUIRED_RC_JOBS - set(current_attempt_jobs))
+    missing_current = sorted(required_jobs - set(current_attempt_jobs))
     if missing_current:
         raise IosCandidateProofError(
             f"ios-gate run {run_id} attempt {current_attempt} missing required jobs: {missing_current}"
@@ -772,29 +778,29 @@ def resolve_effective_job_attempts(
             "prior_attempts": list(prior_executions[shard_name]),
         }
 
-    verdict_job = current_attempt_jobs[RC_VERDICT_JOB]
+    verdict_job = current_attempt_jobs[verdict_job_name]
     verdict_job_id = verdict_job.get("id")
     if type(verdict_job_id) is not int or verdict_job_id < 1:
         raise IosCandidateProofError(
-            f"ios-gate run {run_id} attempt {current_attempt} job {RC_VERDICT_JOB!r} missing valid numeric id"
+            f"ios-gate run {run_id} attempt {current_attempt} job {verdict_job_name!r} missing valid numeric id"
         )
     v_status = verdict_job.get("status")
     v_conclusion = verdict_job.get("conclusion")
     if require_verdict_completed:
         if v_status != "completed" or v_conclusion != "success":
             raise IosCandidateProofError(
-                f"ios-gate run {run_id} attempt {current_attempt} job {RC_VERDICT_JOB!r} is "
+                f"ios-gate run {run_id} attempt {current_attempt} job {verdict_job_name!r} is "
                 f"{v_status}/{v_conclusion}, expected completed/success"
             )
     elif allow_verdict_in_progress:
         if v_conclusion in BAD_JOB_CONCLUSIONS or v_status not in {"queued", "in_progress", "completed"}:
             raise IosCandidateProofError(
-                f"ios-gate run {run_id} attempt {current_attempt} job {RC_VERDICT_JOB!r} has invalid live state "
+                f"ios-gate run {run_id} attempt {current_attempt} job {verdict_job_name!r} has invalid live state "
                 f"{v_status}/{v_conclusion}"
             )
         if v_status == "completed" and v_conclusion != "success":
             raise IosCandidateProofError(
-                f"ios-gate run {run_id} attempt {current_attempt} job {RC_VERDICT_JOB!r} concluded {v_conclusion!r}"
+                f"ios-gate run {run_id} attempt {current_attempt} job {verdict_job_name!r} concluded {v_conclusion!r}"
             )
 
     return {
