@@ -1326,7 +1326,7 @@ def test_the_signing_job_holds_no_bucket_credential_and_the_writer_holds_neither
     assert set(jobs) == {'prepare', 'sign', 'upload'}
     for name, job in jobs.items():
         assert job['runs-on'] == 'ubuntu-latest'
-        assert job.get('environment') == {'sign': producer.SIGNER_ENVIRONMENT, 'upload': producer.WRITER_ENVIRONMENT}.get(name)
+        assert job.get('environment') == {'sign': producer.SIGNER_ENVIRONMENT, 'upload': 'release-mirror'}.get(name)
         text = json.dumps(job)
         assert ('secrets.MODEL_HUB_ENGINE_CHANNEL_SIGNING_BUNDLE' in text) == (name == 'sign')
         assert ('secrets.R2_SECRET_ACCESS_KEY' in text) == (name == 'upload')
