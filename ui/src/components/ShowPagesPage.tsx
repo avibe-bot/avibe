@@ -22,6 +22,7 @@ import clsx from 'clsx';
 import { useDock } from '../context/DockContext';
 import { useWindowManager } from '../context/WindowManagerContext';
 import { copyTextToClipboard } from '../lib/utils';
+import { isConfiguredAssistantId } from '../lib/agentBackends';
 import { internalPwaLinkTarget, openLinkInNewContext } from '../lib/pwaNavigation';
 import { copyHref, displayLink } from '../lib/showPageLinks';
 import { type ShowPage, type ShowPagesController, type Visibility } from './useShowPages';
@@ -86,7 +87,13 @@ function ShowPageRow({
   const { t, i18n } = useTranslation();
   const status = STATUS[page.visibility];
   const label = page.title || page.session_id;
-  const sub = [page.platform ? t(`platform.${page.platform}.title`, { defaultValue: page.platform }) : null, page.agent]
+  const agentLabel =
+    page.agent && !isConfiguredAssistantId(page.agent)
+      ? page.agent
+      : page.agent_display_state === 'removed' || isConfiguredAssistantId(page.agent)
+        ? t('common.removedAssistant')
+        : null;
+  const sub = [page.platform ? t(`platform.${page.platform}.title`, { defaultValue: page.platform }) : null, agentLabel]
     .filter(Boolean)
     .join(' · ');
 

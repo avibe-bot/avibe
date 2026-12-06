@@ -1591,11 +1591,12 @@ describe('AgentRoutePicker direct assistant_trial catalog', () => {
     expect(activeView.container.textContent?.match(/Kimi 编程助手/g)?.length).toBe(1);
     activeView.unmount();
 
-    // Archived configured catalog row must not steal the session's preserved binding snapshot.
+    // Archived direct configured catalog row must prefer the session's preserved binding snapshot,
+    // or fall back to localized removed when no snapshot exists — never the deletion-time name.
     const archivedConfigured = agent({
       ...configured,
       display_name: '删除前最后名称',
-      backend_display_name: '删除前最后名称',
+      backend_display_name: null,
       archived: true,
       archived_at: '2026-12-05T00:00:00Z',
     });
@@ -1613,6 +1614,49 @@ describe('AgentRoutePicker direct assistant_trial catalog', () => {
     expect(archivedSnapshotView.container.textContent).not.toContain('删除前最后名称');
     expect(archivedSnapshotView.container.textContent).not.toContain(rawId);
     archivedSnapshotView.unmount();
+
+    const archivedNoSnapshotView = render(
+      <MemoryRouter>
+        <AgentRoutePicker
+          presentation="default"
+          value={{ ...baseValue, agent_display_name: null }}
+          agents={[archivedConfigured]}
+          onChange={vi.fn()}
+        />
+      </MemoryRouter>,
+    );
+    expect(archivedNoSnapshotView.container.textContent).toContain('common.removedAssistant');
+    expect(archivedNoSnapshotView.container.textContent).not.toContain('删除前最后名称');
+    expect(archivedNoSnapshotView.container.textContent).not.toContain(rawId);
+    archivedNoSnapshotView.unmount();
+
+    // Archived named custom Agent backed by a configured assistant keeps its own archived display_name ("worker"),
+    // never exposing its tombstoned routing name ("_worker-ab12").
+    const archivedNamedWorker = agent({
+      id: 'agt_worker',
+      name: '_worker-ab12',
+      display_name: 'worker',
+      backend: rawId,
+      backend_display_name: null,
+      source: 'custom',
+      archived: true,
+      archived_at: '2026-12-05T00:00:00Z',
+      model: null,
+      reasoning_effort: null,
+    });
+    const archivedWorkerView = render(
+      <MemoryRouter>
+        <AgentRoutePicker
+          presentation="default"
+          value={{ agent_name: '_worker-ab12', agent_id: 'agt_worker', agent_backend: rawId, model: null, reasoning_effort: null }}
+          agents={[archivedNamedWorker]}
+          onChange={vi.fn()}
+        />
+      </MemoryRouter>,
+    );
+    expect(archivedWorkerView.container.textContent).toContain('worker');
+    expect(archivedWorkerView.container.textContent).not.toContain('_worker-ab12');
+    archivedWorkerView.unmount();
 
     // Built-in claude Agent keeps its uppercase backend brand badge ("Claude Code"), not lowercase "claude".
     const builtinClaude = agent({

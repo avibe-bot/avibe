@@ -1517,7 +1517,9 @@ export type VibeAgentFull = VibeAgentBrief & {
 export type VibeAgentOnboardingItem = {
   id: string;
   name: string;
+  display_name?: string | null;
   backend: string;
+  backend_display_name?: string | null;
   source: string;
   enabled: boolean;
   status: 'not_onboarded' | 'private' | 'published' | 'managed_elsewhere';

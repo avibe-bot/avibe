@@ -4,13 +4,15 @@
 // Pure so the precedence is asserted without mounting the page
 // (see ChatArchivedReadOnly.test.tsx).
 import type { VibeAgentBrief, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
-import { agentDisplayLabel, isConfiguredAssistantId } from '../../lib/agentBackends';
+import { agentDisplayLabel, defaultRemovedAssistantLabel, isConfiguredAssistantId } from '../../lib/agentBackends';
 
-const isConfiguredAgentRow = (
-  agent: Pick<VibeAgentBrief, 'id' | 'name' | 'backend'>,
+// True ONLY for a direct configured-assistant routing row (`assistant-<16hex>` as id/name).
+// A named custom Agent whose backend happens to be a configured assistant is a distinct
+// Agent identity and keeps its own archived `display_name` (never `_worker-...` or removed).
+const isDirectConfiguredAgentRow = (
+  agent: Pick<VibeAgentBrief, 'id' | 'name'>,
 ): boolean => (
   isConfiguredAssistantId(agent.name)
-  || isConfiguredAssistantId(agent.backend)
   || isConfiguredAssistantId(agent.id)
 );
 
@@ -28,10 +30,12 @@ export function sessionAgentDisplayName(
     (session.agent_id ? agents.find((candidate) => candidate.id === session.agent_id) : undefined) ??
     agents.find((candidate) => candidate.name === agentName);
   if (agent) {
-    // An archived configured-assistant row carries the deletion-time name; never let it
-    // steal the Session's preserved binding snapshot.
-    if (agent.archived && isConfiguredAgentRow(agent) && snapshot && !isConfiguredAssistantId(snapshot)) {
-      return snapshot;
+    // An archived direct configured-assistant row carries the deletion-time name;
+    // prefer the Session's preserved binding snapshot, else localized removed — never
+    // fall back to the deletion-time name.
+    if (agent.archived && isDirectConfiguredAgentRow(agent)) {
+      if (snapshot && !isConfiguredAssistantId(snapshot)) return snapshot;
+      return removedFallback ?? defaultRemovedAssistantLabel();
     }
     return agentDisplayLabel(agent, removedFallback);
   }
@@ -92,8 +96,14 @@ export function messageAuthorAgent(
     (backendAuthorId ? agents.find((candidate) => candidate.id === backendAuthorId) : undefined)
     ?? (metaAgentId ? agents.find((candidate) => candidate.id === metaAgentId) : undefined);
   if (agent) {
-    if (agent.archived && isConfiguredAgentRow(agent) && authorName && !isConfiguredAssistantId(authorName)) {
-      return { displayName: authorName, backend: backend || agent.backend || null };
+    if (agent.archived && isDirectConfiguredAgentRow(agent)) {
+      if (authorName && !isConfiguredAssistantId(authorName)) {
+        return { displayName: authorName, backend: backend || agent.backend || null };
+      }
+      return {
+        displayName: removedFallback ?? defaultRemovedAssistantLabel(),
+        backend: backend || agent.backend || null,
+      };
     }
     return { displayName: agentDisplayLabel(agent, removedFallback), backend: backend || agent.backend || null };
   }

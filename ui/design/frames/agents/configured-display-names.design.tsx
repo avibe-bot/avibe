@@ -50,11 +50,11 @@ const configuredAgents = [
 ];
 
 // Real archived catalog row as returned by `/api/sessions/<id>/bootstrap` after removal:
-// carries deletion-time name (`代码评审 Pro`), which must NOT override the session's binding snapshot.
+// carries deletion-time `display_name` (`代码评审 Pro`) and no `backend_display_name`,
+// which must NOT override the session's binding snapshot.
 const archivedRemovedAssistant = agentBrief(REMOVED_ID, REMOVED_ID, {
   id: REMOVED_ID,
   display_name: '代码评审 Pro',
-  backend_display_name: '代码评审 Pro',
   backend_capabilities: { can_resume: true, offers_models: false },
   description: null,
   model: null,

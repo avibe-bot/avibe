@@ -1665,7 +1665,11 @@ const OrganizationAgentOnboarding: React.FC<OrganizationAgentOnboardingProps> = 
                       {agentDisplayLabel(agent, t('common.removedAssistant'))}
                     </div>
                     <div className="truncate font-mono text-[10px] text-muted">
-                      {backendDisplayLabel(agent.backend, null, t('common.removedAssistant'))} · {system ? t('agents.onboarding.system') : t('agents.onboarding.custom')}
+                      {backendDisplayLabel(
+                        agent.backend,
+                        agent.backend_display_name ?? (isConfiguredAssistantId(agent.backend) && agent.name === agent.backend ? agent.display_name : null),
+                        t('common.removedAssistant'),
+                      )} · {system ? t('agents.onboarding.system') : t('agents.onboarding.custom')}
                     </div>
                   </div>
                   <Badge variant={statusVariant} className="max-w-[45vw]">

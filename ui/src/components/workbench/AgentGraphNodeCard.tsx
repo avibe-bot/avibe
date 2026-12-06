@@ -55,7 +55,7 @@ export const AgentGraphNodeCard: React.FC<AgentGraphNodeCardProps> = ({
 
   const removedFallback = t('common.removedAssistant');
   const displayTitle = nodeDisplayTitle(node, removedFallback);
-  const agentLabel =
+  const agentName =
     node.agent_display_name && !isConfiguredAssistantId(node.agent_display_name)
       ? node.agent_display_name
       : node.agent_display_state === 'removed'
@@ -64,7 +64,7 @@ export const AgentGraphNodeCard: React.FC<AgentGraphNodeCardProps> = ({
           ? node.agent_name
           : isConfiguredAssistantId(node.agent_name) || isConfiguredAssistantId(node.agent_backend)
             ? removedFallback
-            : '—';
+            : null;
   const backendText =
     node.backend_display_name && !isConfiguredAssistantId(node.backend_display_name)
       ? node.backend_display_name
@@ -75,7 +75,9 @@ export const AgentGraphNodeCard: React.FC<AgentGraphNodeCardProps> = ({
             removedFallback,
           )
         : node.agent_backend || null;
-  const showBackendBadge = Boolean(backendText && backendText !== agentLabel);
+  const showBackendBadge = Boolean(
+    backendText && !(isConfiguredAssistantId(node.agent_backend) && backendText === agentName),
+  );
 
   return (
     <button
@@ -95,8 +97,8 @@ export const AgentGraphNodeCard: React.FC<AgentGraphNodeCardProps> = ({
       {/* Header: status glyph · agent · backend badge · visibility eye */}
       <div className="flex min-w-0 items-center gap-1.5">
         <StatusGlyph node={node} />
-        <span className="min-w-0 truncate text-[12px] font-semibold text-foreground" title={agentLabel}>
-          {agentLabel}
+        <span className="min-w-0 truncate text-[12px] font-semibold text-foreground" title={agentName ?? undefined}>
+          {agentName ?? '—'}
         </span>
         {showBackendBadge && backendText && (
           <span

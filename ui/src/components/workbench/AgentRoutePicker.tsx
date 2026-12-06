@@ -286,16 +286,20 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
   const lockedModel = agentLocked ? effectiveModel : null;
   const lockedModelLabel = useRememberedModelLabel(backend, lockedModel) ?? lockedModel;
   const snapshotAgentLabel = displayValue.agent_display_name?.trim() || null;
-  const displayedAgentIsArchivedConfigured = Boolean(
+  // Only a direct configured-assistant archived row yields to the Session's binding snapshot
+  // (or localized removed when no snapshot exists). A named custom Agent backed by a
+  // configured assistant keeps its own archived `display_name`.
+  const displayedAgentIsArchivedDirectConfigured = Boolean(
     displayedAgent?.archived && (
       isConfiguredAssistantId(displayedAgent.name)
-      || isConfiguredAssistantId(displayedAgent.backend)
       || isConfiguredAssistantId(displayedAgent.id)
     ),
   );
   const currentAgentLabel = displayedAgent
-    ? displayedAgentIsArchivedConfigured && snapshotAgentLabel && !isConfiguredAssistantId(snapshotAgentLabel)
-      ? snapshotAgentLabel
+    ? displayedAgentIsArchivedDirectConfigured
+      ? snapshotAgentLabel && !isConfiguredAssistantId(snapshotAgentLabel)
+        ? snapshotAgentLabel
+        : t('common.removedAssistant')
       : agentDisplayLabel(displayedAgent, t('common.removedAssistant'))
     : snapshotAgentLabel && !isConfiguredAssistantId(snapshotAgentLabel)
       ? snapshotAgentLabel
@@ -1042,13 +1046,16 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
           {/* The composer's quiet trigger names the route without the backend
               badge: the Agent name already implies it, and the menu shows it. */}
           {backend && !compact && (() => {
-            const customBackendLabel =
-              displayedAgent?.backend_display_name
-              ?? (isConfiguredAssistantId(backend) && displayedAgent && displayedAgent.name === backend ? displayedAgent.display_name : null)
-              ?? (isConfiguredAssistantId(backend) && displayValue.agent_name === backend ? displayValue.agent_display_name : null);
+            const customBackendLabel = displayedAgentIsArchivedDirectConfigured
+              ? (isConfiguredAssistantId(backend) && displayValue.agent_name === backend ? displayValue.agent_display_name : null)
+              : (
+                  displayedAgent?.backend_display_name
+                  ?? (isConfiguredAssistantId(backend) && displayedAgent && displayedAgent.name === backend ? displayedAgent.display_name : null)
+                  ?? (isConfiguredAssistantId(backend) && displayValue.agent_name === backend ? displayValue.agent_display_name : null)
+                );
             const hasCustomLabel = Boolean(customBackendLabel?.trim() && !isConfiguredAssistantId(customBackendLabel));
             const backendLabel = backendDisplayLabel(backend, customBackendLabel, t('common.removedAssistant'));
-            if (backendLabel === triggerLabel) return null;
+            if (isConfiguredAssistantId(backend) && backendLabel === triggerLabel) return null;
             return (
               <span
                 title={backendLabel}

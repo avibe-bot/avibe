@@ -223,7 +223,9 @@ export const AgentGraphDetail: React.FC<AgentGraphDetailProps> = ({
                     removedFallback,
                   )
                 : node.agent_backend || null;
-            const showBackendBadge = Boolean(backendText && backendText !== label);
+            const showBackendBadge = Boolean(
+              backendText && !(isConfiguredAssistantId(node.agent_backend) && backendText === label),
+            );
             return (
               <>
                 {label && (

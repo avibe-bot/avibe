@@ -5,6 +5,8 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AgentGraphTab } from './AgentGraphTab';
+import { AgentGraphDetail } from './AgentGraphDetail';
+import type { AgentGraphNode } from '../../lib/agentGraph';
 
 const api = {
   getAgentsGraph: vi.fn(),
@@ -91,5 +93,78 @@ describe('AgentGraphTab 活跃/含历史 mode', () => {
     first.unmount();
     renderTab();
     expect(showDisabled().getAttribute('aria-checked')).toBe('false');
+  });
+});
+
+describe('AgentGraphDetail backend badge deduplication scope', () => {
+  afterEach(() => {
+    cleanup();
+    vi.clearAllMocks();
+  });
+
+  const makeNode = (over: Partial<AgentGraphNode>): AgentGraphNode => ({
+    session_id: 'sesdetail01',
+    title: 'Detail check',
+    agent_name: 'claude',
+    agent_display_name: 'claude',
+    agent_backend: 'claude',
+    backend_display_name: null,
+    model: null,
+    reasoning_effort: null,
+    status: 'succeeded',
+    live: false,
+    scope_id: null,
+    project_id: null,
+    scope_label: 'avibe',
+    platform: 'avibe',
+    workdir: null,
+    openable_in_chat: true,
+    created_at: '2026-12-05T08:00:00Z',
+    last_active_at: '2026-12-05T08:05:00Z',
+    elapsed_seconds: null,
+    run_counts: { total: 1, running: 0 },
+    ...over,
+  });
+
+  it('keeps the backend badge for built-in backends even when equal to the Agent name, and deduplicates configured backends', () => {
+    const builtinNode = makeNode({ agent_name: 'claude', agent_display_name: 'claude', agent_backend: 'claude' });
+    const builtinView = render(
+      <MemoryRouter>
+        <AgentGraphDetail
+          node={builtinNode}
+          nodesById={new Map([[builtinNode.session_id, builtinNode]])}
+          edges={[]}
+          triggersById={new Map()}
+          onClose={vi.fn()}
+          onSelectNode={vi.fn()}
+          onRefresh={vi.fn()}
+        />
+      </MemoryRouter>,
+    );
+    expect(builtinView.getAllByText('claude')).toHaveLength(2);
+    builtinView.unmount();
+
+    const rawId = 'assistant-0123456789abcdef';
+    const configuredNode = makeNode({
+      agent_name: rawId,
+      agent_display_name: 'Kimi 编程助手',
+      agent_backend: rawId,
+      backend_display_name: 'Kimi 编程助手',
+    });
+    const configuredView = render(
+      <MemoryRouter>
+        <AgentGraphDetail
+          node={configuredNode}
+          nodesById={new Map([[configuredNode.session_id, configuredNode]])}
+          edges={[]}
+          triggersById={new Map()}
+          onClose={vi.fn()}
+          onSelectNode={vi.fn()}
+          onRefresh={vi.fn()}
+        />
+      </MemoryRouter>,
+    );
+    expect(configuredView.getAllByText('Kimi 编程助手')).toHaveLength(1);
+    expect(configuredView.container.textContent).not.toContain(rawId);
   });
 });

@@ -1883,7 +1883,9 @@ export const RunDetail: React.FC<RunDetailProps> = ({ run, agent }) => {
           const backendLabel = (run.backend_display_name || run.agent_backend)
             ? harnessBackendLabel(run.agent_backend, agent, t('common.removedAssistant'), run)
             : null;
-          const showBackend = Boolean(backendLabel && backendLabel !== displayName);
+          const showBackend = Boolean(
+            backendLabel && !(isConfiguredAssistantId(run.agent_backend) && backendLabel === displayName),
+          );
           return (
             <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
               <span className="min-w-0 max-w-full truncate text-[12px] text-foreground" title={displayName}>
@@ -2108,7 +2110,11 @@ const DetailAgent: React.FC<{
       : record?.agent_backend
         ? harnessBackendLabel(record.agent_backend, undefined, t('common.removedAssistant'), record)
         : null;
-  const distinctBackendLabel = backendLabel && backendLabel !== displayName ? backendLabel : null;
+  const rawBackend = agent?.backend ?? record?.agent_backend ?? null;
+  const distinctBackendLabel =
+    backendLabel && !(isConfiguredAssistantId(rawBackend) && backendLabel === displayName)
+      ? backendLabel
+      : null;
   const meta = [
     distinctBackendLabel,
     agent?.model,
@@ -2123,7 +2129,7 @@ const DetailAgent: React.FC<{
         {displayName}
       </span>
       {meta && (
-        <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-muted" title={meta}>
+        <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-muted">
           {meta}
         </span>
       )}

@@ -42,8 +42,17 @@ vi.mock('@/components/settings/models/useModelHubCapability', () => ({
 vi.mock('./useAppLaunch', () => ({
   useAppLaunch: () => launchAppSpy,
 }));
+let mockShowPages: {
+  session_id: string;
+  title: string | null;
+  platform: string | null;
+  agent: string | null;
+  agent_display_state?: string | null;
+  icon_version: string | null;
+}[] = [];
+
 vi.mock('../components/useShowPages', () => ({
-  useShowPages: () => ({ pages: [], loading: false, error: null, refresh: vi.fn() }),
+  useShowPages: () => ({ pages: mockShowPages, loading: false, error: null, refresh: vi.fn() }),
 }));
 vi.mock('../components/ShowPagesPage', () => ({
   ShowPagesView: () => <div data-testid="show-pages-view" />,
@@ -55,6 +64,7 @@ beforeEach(() => {
   dockState.order = ['files', 'terminal', 'editor', 'library'];
   dockState.pins = [];
   dockState.builtinIds = undefined;
+  mockShowPages = [];
   authState.capabilities = { can_manage_instance: true };
   modelHubEnabled = true;
   vi.clearAllMocks();
@@ -122,5 +132,20 @@ describe('LibraryApp Model Hub integration', () => {
     render(<LibraryApp />);
     expect(screen.getByText('apps.modelHub.label')).toBeTruthy();
     expect(screen.getByRole('button', { name: /library\.tab\.apps/ }).textContent).toContain('5');
+  });
+
+  it('uses localized removedAssistant on installed Show Pages only when removed without a binding snapshot', () => {
+    dockState.pins = [
+      { session_id: 'ses-snap', title_snapshot: 'Snapshot App', pinned_at: '2026-12-05T00:00:00Z' },
+      { session_id: 'ses-nosnap', title_snapshot: 'No Snapshot App', pinned_at: '2026-12-05T00:00:00Z' },
+    ];
+    mockShowPages = [
+      { session_id: 'ses-snap', title: 'Snapshot App', platform: 'web', agent: '旧版代码助手', agent_display_state: 'removed', icon_version: null },
+      { session_id: 'ses-nosnap', title: 'No Snapshot App', platform: 'web', agent: null, agent_display_state: 'removed', icon_version: null },
+    ];
+
+    render(<LibraryApp />);
+    expect(screen.getByText(/旧版代码助手/)).toBeTruthy();
+    expect(screen.getByText(/common\.removedAssistant/)).toBeTruthy();
   });
 });
