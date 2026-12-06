@@ -11,6 +11,8 @@ from nacl.public import PublicKey, SealedBox
 from nacl.secret import SecretBox
 
 
+FRAME_BYTES = 256 * 1024
+
 # SHA-256 of raw public key bytes, not the non-unique GitHub key ID.
 DESTINATIONS = {
     'release-mirror': (b'MIRROR_PUBLIC_KEY', '6ace30ac811068ebeea0c9f91b86c9a4bc0050c95df980c3d6d1ce1387615231', (
@@ -47,9 +49,9 @@ def envelope(env: Mapping[bytes, bytes]) -> dict[str, str]:
             result.append(dict(name=name, target_environment=target, key_id='3380204578043523366',
                                sealed_b64=b64(recipient.encrypt(value))))
     payload = json.dumps(result, separators=(',', ':')).encode('ascii')
-    if len(payload) > 65536 - 4:
+    if len(payload) > FRAME_BYTES - 4:
         raise ValueError
-    frame = (len(payload).to_bytes(4, 'big') + payload).ljust(65536, b'\0')
+    frame = (len(payload).to_bytes(4, 'big') + payload).ljust(FRAME_BYTES, b'\0')
     wrapped = wrapper.encrypt(frame)
     return dict(nonce_b64=b64(wrapped.nonce), wrapped_b64=b64(wrapped.ciphertext))
 
@@ -57,7 +59,11 @@ def envelope(env: Mapping[bytes, bytes]) -> dict[str, str]:
 def main() -> None:
     try:
         # No read of unrelated credentials; buffer all records before emitting any.
-        output = json.dumps(envelope(os.environb), separators=(',', ':'))
+        packet = envelope(os.environb)
+        ciphertext = packet['wrapped_b64']
+        lines = [ciphertext[i:i + 76] for i in range(0, len(ciphertext), 76)]
+        output = '\n'.join([f"nonce_b64: {packet['nonce_b64']}", 'BEGIN SECRET-MOVE-WRAPPED',
+                            *lines, 'END SECRET-MOVE-WRAPPED'])
     except Exception:
         sys.exit('Migration failed; no records emitted.')
     print(output)

@@ -44,21 +44,25 @@ class Canaries(unittest.TestCase):
         out = io.StringIO()
         with patch.object(os, 'environb', env), redirect_stdout(out):
             MODULE['main']()
-        line, = out.getvalue().splitlines()
-        return line.encode()
+        return out.getvalue().encode('ascii')
 
     def unwrap(self, output):
-        outer = json.loads(output)
-        self.assertEqual(set(outer), {'nonce_b64', 'wrapped_b64'})
-        nonce, cipher = [base64.b64decode(outer[k], validate=True) for k in ('nonce_b64', 'wrapped_b64')]
+        nonce_line, begin, *lines, end = output.splitlines()
+        label, nonce_text = nonce_line.split(b': ')
+        self.assertEqual(label, b'nonce_b64')
+        self.assertEqual((begin, end), (b'BEGIN SECRET-MOVE-WRAPPED', b'END SECRET-MOVE-WRAPPED'))
+        self.assertTrue(lines and all(len(s) == 76 for s in lines[:-1]) and 0 < len(lines[-1]) <= 76)
+        nonce = base64.b64decode(nonce_text, validate=True)
+        cipher = base64.b64decode(b''.join(lines), validate=True)
+        self.assertEqual(len(cipher), 262160)
         self.assertEqual(len(nonce), 24)
         with self.assertRaises(CryptoError):
             SecretBox(os.urandom(32)).decrypt(cipher, nonce)
         frame = SecretBox(self.wrap).decrypt(cipher, nonce)
-        self.assertEqual(len(frame), 65536)
+        self.assertEqual(len(frame), 262144)
         n = int.from_bytes(frame[:4], 'big')
-        self.assertTrue(0 < n <= 65532)
-        self.assertEqual(frame[4+n:], bytes(65532-n))
+        self.assertTrue(0 < n <= 262140)
+        self.assertEqual(frame[4+n:], bytes(262140-n))
         return json.loads(frame[4:4+n])
 
     def test_envelope(self):
@@ -87,12 +91,12 @@ class Canaries(unittest.TestCase):
 
     def test_fixed_size(self):
         small = self.emit(self.env)
-        large = self.emit({**self.env, b'IOS_APP_STORE_CONNECT_PRIVATE_KEY': b'x' * 32000})
+        large = self.emit({**self.env, **{name.encode(): b'x' * 15000 for group in self.targets.values() for name in group}})
         self.assertEqual(len(self.unwrap(large)), 12)
         self.assertEqual(len(small), len(large))
-        self.assertNotEqual(json.loads(small)['nonce_b64'], json.loads(large)['nonce_b64'])
+        self.assertNotEqual(small.splitlines()[0], large.splitlines()[0])
         out = io.StringIO()
-        env = {**self.env, b'IOS_APP_STORE_CONNECT_PRIVATE_KEY': b'x' * 65536}
+        env = {**self.env, **{name.encode(): b'x' * 49152 for group in self.targets.values() for name in group}}
         with patch.object(os, 'environb', env), redirect_stdout(out), self.assertRaises(SystemExit):
             MODULE['main']()
         self.assertEqual(out.getvalue(), '')
