@@ -1,0 +1,136 @@
+"""Host-facing contract for code pairing. Every caller is responsible for Owner admission first.
+
+The host imports this module; a host that cannot import it treats code pairing as unsupported.
+Results are allowlisted projections: never a key, counter, code, code hash or request.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import time
+
+from .v2 import DEFAULT_PORT, Identity, PairingError, Store, descriptor
+from .v2_server import check_bind, listener, stop_v2
+
+API_VERSION = 2
+OPERATIONS = ("status", "start", "stop", "bind", "target", "unpair", "reset")
+
+
+def status(root: Path) -> dict:
+    root = Path(root)
+    address = listener(root)
+    try:
+        projection = Store(root).status()
+    except PairingError as error:
+        if error.code != "state_unavailable":
+            raise  # Transient (state_io): this read fails, nothing suggests a reset.
+        return {"version": API_VERSION, "state": "unavailable", "paired": False, "binding": None,
+                "listener": address, "descriptor": None}
+    link = None
+    if address and address.get("host") and Identity(root).exists():
+        link = descriptor(address["host"], address["port"], Identity(root).fingerprint())
+    return {"version": API_VERSION, "state": "ok", **projection, "listener": address, "descriptor": link}
+
+
+def start(root: Path, *, bind: str, port: int = DEFAULT_PORT, timeout: float = 8.0) -> dict:
+    root = Path(root).absolute()  # The child's cwd and --state-dir must name the same directory.
+    check_bind(bind, port)
+    if listener(root) is not None:
+        return status(root)
+    if status(root).get("state") == "unavailable":
+        raise PairingError("state_unavailable")  # Only an explicit reset gets out of this.
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # A fixed argv: no shell, no caller-supplied program, no secret in the process list.
+    child = subprocess.Popen(
+        [sys.executable, "-m", "avibe_device.cli", "--state-dir", str(root), "serve-v2",
+         "--bind", bind, "--port", str(port)],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True, close_fds=True, cwd=str(root), env=dict(os.environ))
+    # The host never leaves a zombie behind: reap this child whenever it exits.
+    threading.Thread(target=child.wait, name="avibe-device-reaper", daemon=True).start()
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if listener(root) is not None:
+            return status(root)  # Ours, or a concurrent start that won the lease.
+        if child.poll() is not None and not _another_listener_may_start(root):
+            raise PairingError("listener_failed")
+        time.sleep(0.05)
+    # A start reported as failed must never come up later: end this invocation's own child.
+    child.terminate()
+    try:
+        child.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait(timeout=5)
+    raise PairingError("listener_failed")
+
+
+def _another_listener_may_start(root: Path) -> bool:
+    """Our child exited; a concurrent start may own the lease and still be binding."""
+    try:
+        owner = json.loads((root / "serve.lock").read_text())
+    except (OSError, ValueError):
+        return False
+    from .v2_server import _alive
+
+    return isinstance(owner, dict) and owner.get("pid") != os.getpid() and _alive(owner)
+
+
+def stop(root: Path) -> dict:
+    stop_v2(Path(root))
+    return status(root)
+
+
+def bind(root: Path, *, code: str, bot: str) -> dict:
+    root = Path(root)
+    if listener(root) is None:
+        # Only the running listener can have shown a live code; see Store.reset_requests.
+        raise PairingError("wrong_or_expired")
+    Store(root).redeem(code, bot)
+    return status(root)
+
+
+def _with_listener_lease(root: Path, busy: str, action) -> None:
+    """Run ``action`` holding the listener lease, so no listener can start meanwhile."""
+    from . import lifecycle
+
+    class _Lease:
+        pass
+
+    lease = _Lease()
+    lease.root = root
+    with lifecycle.locked(lease):
+        lock = lifecycle.claim(lease)
+        if lock is None:
+            raise PairingError(busy)
+        try:
+            (root / "listener.json").unlink(missing_ok=True)  # Hygiene; liveness decides readiness.
+            action()
+        finally:
+            os.close(lock)
+
+
+def target(root: Path, *, bot: str) -> dict:
+    root = Path(root).absolute()
+    # Serialized with listener start: a running listener caches the Bot of admitted connections.
+    _with_listener_lease(root, "stop_device_before_target_change",
+                         lambda: Store(root).set_bot(bot, running=False))
+    return status(root)
+
+
+def reset(root: Path) -> dict:
+    """Owner reset of an unavailable pair. Takes the listener lease so it cannot race a start."""
+    from . import lifecycle
+
+    root = Path(root).absolute()
+    _with_listener_lease(root, "stop_listener_first", lambda: Store(root).reset_unavailable(Identity(root)))
+    return status(root)
+
+
+def unpair(root: Path, *, binding_id: str) -> dict:
+    Store(Path(root)).unpair(binding_id)
+    return status(root)

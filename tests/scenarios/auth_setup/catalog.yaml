@@ -1769,4 +1769,28 @@ scenarios:
       the source phone, read returns the uploaded days, and disconnect --erase
       deletes them. A caller of another instance learns nothing about the request.
       Native consent, setup and callbacks stay with the iOS tests.
+  - id: AUTH-SETUP-937
+    name: The Owner pairs voice hardware by typing the code it shows, then the hardware authenticates voice
+    status: covered
+    kind: happy_path
+    layer: scenario
+    backend: voice-hardware
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_voice_hardware_code_pairing_closed_loop
+    reason: >-
+      A synthetic device with its own P-256 key reaches the real code-pairing listener over loopback
+      TLS pinned to the instance key, receives six digits, the Owner redeems them through the host
+      contract, the device's next poll reports bound after a listener restart, and its signed voice
+      upgrade records confirmation. No real device, LAN listener or Wi-Fi.
+  - id: AUTH-SETUP-938
+    name: Voice hardware pairing refuses replay, another instance and wrong codes, and binds only by Owner redemption
+    status: covered
+    kind: negative_path
+    layer: scenario
+    backend: voice-hardware
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_voice_hardware_pairing_refusals_closed_loop
+    reason: >-
+      Against the same real listener: a device pinned to another instance refuses before sending,
+      a replayed voice handshake and another instance's code are refused, five wrong codes lock
+      redemption and kill live codes, a second device cannot take a bound instance, and after a
+      conditional Unpair the old key can only ask for a new code; nothing binds without the Owner.
 next_priority: []

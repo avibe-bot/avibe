@@ -159,6 +159,11 @@ def main(argv=None) -> int:
     managed.add_argument("--bot", required=True)
     managed.add_argument("--bind", required=True)
     managed.add_argument("--port", required=True, type=int)
+    serve_v2_parser = commands.add_parser("serve-v2", help="Foreground code-pairing listener (pinned TLS)")
+    serve_v2_parser.add_argument("--bind", required=True)
+    serve_v2_parser.add_argument("--port", type=int, default=8766)
+    commands.add_parser("stop-v2")
+    commands.add_parser("v2-status")
     commands.add_parser("window-status")
     commands.add_parser("close-window").add_argument("--attempt-id", required=True)
     args = parser.parse_args(argv)
@@ -209,6 +214,27 @@ def main(argv=None) -> int:
                     checks.update(code=error.code, hint=TARGET_HINT)
             print(json.dumps(checks))
             return 0 if checks.get("target_available") else 1
+        elif args.command in {"serve-v2", "stop-v2", "v2-status"}:
+            from .v2 import PairingError
+            from . import v2_service
+
+            try:
+                if args.command == "serve-v2":
+                    from .codec import Codec
+                    from .v2_server import serve_v2
+
+                    Codec()  # Fail dependency checks before opening a listener.
+                    asyncio.run(serve_v2(args.state_dir, bind=args.bind, port=args.port))
+                    return 0
+                if args.command == "stop-v2":
+                    from .v2_server import stop_v2
+
+                    stop_v2(args.state_dir)
+                print(json.dumps(v2_service.status(args.state_dir)))
+                return 0
+            except PairingError as error:
+                print(json.dumps({"ok": False, "code": error.code}))
+                return 1
         elif args.command in {"window-status", "close-window"}:
             from .attempt import API_VERSION, attempt_status, close_attempt
 
