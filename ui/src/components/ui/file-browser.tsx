@@ -21,6 +21,7 @@ import clsx from 'clsx';
 import type { TranslationKey } from '../../i18n/types';
 import type { Favorite, FsEntry } from '../../lib/filesApi';
 import { Button } from './button';
+import { Input } from './input';
 import { MobileAppHeader } from '../apps/MobileAppHeader';
 
 export type FileBrowserRow = {
@@ -240,12 +241,13 @@ export const FileBrowser: React.FC<FileBrowserProps> = ({
               )}
             >
               {searchBusy ? <RefreshCw className="size-3.5 shrink-0 animate-spin text-muted" /> : <Search className="size-3.5 shrink-0 text-muted" />}
-              <input
+              <Input
+                variant="bare"
                 value={query}
                 onChange={(event) => onQueryChange(event.target.value)}
                 placeholder={t(searchMode === 'content' ? 'apps.fileBrowser.searchContentPlaceholder' : 'apps.fileBrowser.searchPlaceholder')}
                 className={clsx(
-                  'min-w-0 flex-1 bg-transparent text-[12px] text-foreground placeholder:text-muted focus:outline-none',
+                  'min-w-0 flex-1 text-[12px]',
                   !mobileRoute && 'w-28 flex-none',
                 )}
               />

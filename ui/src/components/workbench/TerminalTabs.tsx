@@ -8,6 +8,7 @@ import { useWindowState } from '../../context/WindowManagerContext';
 import { apiFetch } from '../../lib/apiFetch';
 import { acquireTerminalSlot, releaseTerminalSlot } from '../../lib/terminalSlots';
 import { MAX_RESTORED_TERMINAL_TABS, WINDOW_RESTORE_PARAM } from '../../lib/workbenchPersistence';
+import { Input } from '../ui/input';
 import type { TerminalStatus } from './TerminalView';
 import { useLatestRef } from '@/lib/useLatestRef';
 
@@ -242,8 +243,9 @@ export const TerminalTabs: React.FC<{
               {editing && editing.key === tab.key ? (
                 <span className="flex items-center gap-1.5">
                   <SquareTerminal className="size-3.5 shrink-0 text-mint-ink" />
-                  <input
+                  <Input
                     autoFocus
+                    variant="bare"
                     value={editing.value}
                     onChange={(e) => setEditing({ key: tab.key, value: e.target.value })}
                     onKeyDown={(e) => {
@@ -251,7 +253,7 @@ export const TerminalTabs: React.FC<{
                       else if (e.key === 'Escape') setEditing(null);
                     }}
                     onBlur={commitRename}
-                    className="w-20 bg-transparent text-[12px] text-foreground focus:outline-none"
+                    className="w-20 text-[12px]"
                   />
                 </span>
               ) : (

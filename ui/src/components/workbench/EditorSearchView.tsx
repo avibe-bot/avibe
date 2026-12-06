@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import clsx from 'clsx';
 
+import { Input } from '../ui/input';
 import {
   fileBrowserErrorMessage,
   replaceInFiles,
@@ -268,13 +269,14 @@ export const EditorSearchView: React.FC<Props> = ({ root, focusNonce, onOpenFold
           </button>
           <div className="flex min-w-0 flex-1 flex-col gap-1.5">
             <div className="flex items-center gap-1 rounded-md border border-cyan bg-surface-3 px-2 py-1 focus-within:border-cyan">
-              <input
+              <Input
                 ref={inputRef}
+                variant="bare"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder={t('apps.editor.search.placeholder')}
                 spellCheck={false}
-                className="min-w-0 flex-1 bg-transparent font-mono text-[12px] text-foreground placeholder:text-muted focus:outline-none"
+                className="min-w-0 flex-1 font-mono text-[12px]"
               />
               <Toggle on={caseSensitive} label={t('apps.editor.search.caseSensitive')} onClick={() => setCaseSensitive((v) => !v)}>
                 <CaseSensitive className="size-3.5" />
@@ -290,12 +292,13 @@ export const EditorSearchView: React.FC<Props> = ({ root, focusNonce, onOpenFold
               <div className="flex items-center gap-1">
                 <CornerDownRight className="size-3.5 shrink-0 text-muted" />
                 <div className="flex min-w-0 flex-1 items-center gap-1 rounded-md border border-edge bg-surface-3 px-2 py-1 shadow-elevation-0">
-                  <input
+                  <Input
+                    variant="bare"
                     value={replacement}
                     onChange={(e) => setReplacement(e.target.value)}
                     placeholder={t('apps.editor.search.replacePlaceholder')}
                     spellCheck={false}
-                    className="min-w-0 flex-1 bg-transparent font-mono text-[12px] text-foreground placeholder:text-muted focus:outline-none"
+                    className="min-w-0 flex-1 font-mono text-[12px]"
                   />
                   <button
                     type="button"
@@ -319,19 +322,21 @@ export const EditorSearchView: React.FC<Props> = ({ root, focusNonce, onOpenFold
             </button>
             {showScope && (
               <div className="flex flex-col gap-1.5">
-                <input
+                <Input
+                  variant="bare"
                   value={include}
                   onChange={(e) => setInclude(e.target.value)}
                   placeholder={t('apps.editor.search.include')}
                   spellCheck={false}
-                  className="rounded-md border border-field-edge px-2 py-1 font-mono text-[11px] text-foreground placeholder:text-muted focus:border-cyan focus:outline-none bg-field"
+                  className="rounded-md border border-field-edge bg-field px-2 py-1 font-mono text-[11px] focus:border-cyan"
                 />
-                <input
+                <Input
+                  variant="bare"
                   value={exclude}
                   onChange={(e) => setExclude(e.target.value)}
                   placeholder={t('apps.editor.search.exclude')}
                   spellCheck={false}
-                  className="rounded-md border border-field-edge px-2 py-1 font-mono text-[11px] text-foreground placeholder:text-muted focus:border-cyan focus:outline-none bg-field"
+                  className="rounded-md border border-field-edge bg-field px-2 py-1 font-mono text-[11px] focus:border-cyan"
                 />
               </div>
             )}

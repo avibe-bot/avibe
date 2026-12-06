@@ -26,6 +26,7 @@ import { Button } from './button';
 import { Dialog, DialogContent, DialogTitle } from './dialog';
 import { FileBrowser, type FileBrowserRow } from './file-browser';
 import { InlineNameInput } from './inline-name-input';
+import { Input } from './input';
 
 interface FolderBrowserProps {
   initialPath?: string;
@@ -451,8 +452,9 @@ export const FolderBrowser: React.FC<FolderBrowserProps> = ({ initialPath, onSel
             pathEditing ? (
               <div className="flex min-w-0 flex-1 flex-col gap-1">
                 <div className="flex min-w-0 items-center gap-1.5 rounded-lg border border-cyan/40 bg-cyan/[0.06] px-2 py-1">
-                  <input
+                  <Input
                     ref={pathInputRef}
+                    variant="bare"
                     type="text"
                     value={pathInput}
                     aria-label={t('directoryBrowser.editPath')}
@@ -470,7 +472,7 @@ export const FolderBrowser: React.FC<FolderBrowserProps> = ({ initialPath, onSel
                       }
                     }}
                     placeholder={t('directoryBrowser.editPathPlaceholder')}
-                    className="min-w-0 flex-1 bg-transparent font-mono text-[11px] text-foreground outline-none placeholder:text-muted"
+                    className="min-w-0 flex-1 font-mono text-[11px]"
                   />
                   <button
                     type="button"

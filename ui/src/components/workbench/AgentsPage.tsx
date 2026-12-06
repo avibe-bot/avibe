@@ -44,6 +44,7 @@ import { Button } from '../ui/button';
 import { Switch } from '../ui/switch';
 import { Combobox } from '../ui/combobox';
 import type { ComboboxOption } from '../ui/combobox';
+import { Input } from '../ui/input';
 import { Textarea } from '../ui/textarea';
 import { EditorDialog } from '../ui/editor-dialog';
 import { onPageReactivated } from '../../lib/pageActivity';
@@ -2202,7 +2203,8 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
                   </span>
                 ) : (
                   <>
-                    <input
+                    <Input
+                      variant="bare"
                       value={name}
                       size={Math.max(name.length, 1)}
                       aria-label={t('agents.detail.name')}
@@ -2216,7 +2218,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
                         if (e.key === 'Escape') cancelFieldEdit('name', serverSnapshotRef.current.name);
                       }}
                       disabled={renaming}
-                      className="field-sizing-content min-w-0 max-w-full rounded-md bg-transparent text-lg font-bold text-foreground outline-none transition hover:bg-wash focus:bg-surface-2 focus-visible:ring-2 focus-visible:ring-ring"
+                      className="field-sizing-content min-w-0 max-w-full rounded-md text-lg font-bold transition hover:bg-wash focus:bg-surface-2 focus-visible:ring-2 focus-visible:ring-ring"
                     />
                     <Pencil className="size-3 shrink-0 text-muted" aria-hidden="true" />
                   </>

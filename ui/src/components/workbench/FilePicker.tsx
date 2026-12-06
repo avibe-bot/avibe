@@ -19,6 +19,7 @@ import {
 } from '../../lib/filesApi';
 import { Button } from '../ui/button';
 import { Dialog, DialogTitle } from '../ui/dialog';
+import { Input } from '../ui/input';
 
 export type FilePickerMode = 'open-directory' | 'save-file';
 
@@ -258,8 +259,9 @@ export const FilePicker: React.FC<{
           {/* Listing — folders navigate on click; files are shown (dimmed) for context only. */}
           <div className="min-h-0 flex-1 overflow-y-auto p-1">
             {newFolder !== null && (
-              <input
+              <Input
                 autoFocus
+                variant="bare"
                 value={newFolder}
                 onChange={(e) => setNewFolder(e.target.value)}
                 onKeyDown={(e) => {
@@ -274,7 +276,7 @@ export const FilePicker: React.FC<{
                 // picker (which blurs the input first) can't silently makeDir a folder.
                 onBlur={() => setNewFolder(null)}
                 placeholder={t('apps.picker.newFolderName')}
-                className="mb-1 w-full rounded-md border border-cyan/50 px-2 py-1.5 text-[12.5px] text-foreground placeholder:text-muted focus:outline-none bg-field"
+                className="mb-1 w-full rounded-md border border-cyan/50 bg-field px-2 py-1.5 text-[12.5px]"
               />
             )}
             {loading && entries === null && (
@@ -309,16 +311,17 @@ export const FilePicker: React.FC<{
         {/* Footer: (save) filename input + Cancel / Confirm */}
         <div className="flex items-center gap-2 border-t border-border px-3.5 py-2.5">
           {mode === 'save-file' && (
-            <input
+            <Input
               // Autofocus so ⌘S-from-Monaco lands here, not behind the modal in the editor buffer.
               autoFocus
+              variant="bare"
               value={name}
               onChange={(e) => setName(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter') confirm();
               }}
               placeholder={t('apps.picker.fileName')}
-              className="min-w-0 flex-1 rounded-md border border-field-edge px-2.5 py-1.5 font-mono text-[12.5px] text-foreground placeholder:text-muted focus:border-cyan/60 focus:outline-none bg-field"
+              className="min-w-0 flex-1 rounded-md border border-field-edge bg-field px-2.5 py-1.5 font-mono text-[12.5px] focus:border-cyan/60"
             />
           )}
           {mode === 'open-directory' && <span className="flex-1" />}
