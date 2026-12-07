@@ -1731,15 +1731,30 @@ holds and the newest one's modification time every 0.5 s, and at the end how
 many other cookie files `Library` holds (Foundation's own among them). When the first open lands on
 avibe.bot's sign-in, the round does what a person does, once: Cancel on the
 banner (or Switch Instance), then the same row again, and records each step.
+When the first open lands on neither screen (`landed=other`), the round names
+what the App shows with one closed token, `other_view` (the first true of a fixed
+list in a fixed order, from existence queries on the App's own identifiers and the
+gate's screen class: `system-alert`, `not-foreground`, `health-consent`,
+`listener-failure`, `open-timeout`, `open-notice`, `loading`, `web-error`,
+`consent`, `instance-list`, `signin-page`, `onboarding-welcome`, `workbench`,
+`web-blank`, `no-webview`, or `none` when nothing in it was true) and how many were
+true, `other_view_count` (0–9). The repository is public: no screenshot, no
+attachment and no label text is taken or printed.
 Only `ios/scripts/first_open_rounds.py` prints about the rounds, in a closed
-alphabet: where each open landed and the second open's steps, the first load's
+alphabet: where each open landed, what the App showed after an `other`, and the second open's steps, the first load's
 path, the late-route and awaiting-the-user lines, the guard's line, the probes,
 WebKit Networking's process ids (a restart) and three line counts, WebKit's
 cookie files' modification time and count at the list, the tap and the landing,
 and the WebKit and other cookie file counts at the end, new
 WebKit Networking crash reports with integer time offsets, and summaries per arm
 (the guard's median and worst milliseconds, its repeats, and `met`: at most one
-sign-in landing in eight rounds); nothing is uploaded. The job also builds the
+sign-in landing in eight rounds; `networking_crash` is the rounds with a
+modern-named Networking crash report, as each round's `networking_crash_new`
+says, and `legacy_crash` the rounds with only a report of another name), and
+which process a round's new crash reports belong to: `crash_kinds`, from the start
+of each report's file name only (`avibe-app`, `webkit-networking`,
+`webkit-webcontent`, `webkit-gpu`, `xctest-runner`, `simulator-system`, `other`;
+no name, path, process id or content is printed), counted per arm; nothing is uploaded. The job also builds the
 Release App unsigned and fails if it contains any DEBUG-only hook or the probes'
 log text, and if any tracked file still carries the retired cookie experiment.
 Rounds take about 2–3.5 minutes each, two per `rounds`, plus about 10–25 minutes
