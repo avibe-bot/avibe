@@ -226,7 +226,16 @@ Because `core/controller.py`, `vibe/ui_server.py`, and `vibe remote pair` are se
 
 Most operators reach their Avibe instance exclusively over Remote Access (`vibe_cloud`). If `tunnel_token`, `instance_secret`, or `session_secret` ever enters a paused state waiting on a macOS Keychain dialog (or fails in `outside_gui_session`), the user is **locked out** and cannot even see the UI prompt or click Authorize. Likewise, an overnight auto-update that pauses IM bots until a human clicks a button is an update failure.
 
-Therefore, **whether and when macOS Keychain prompts must be measured, never assumed.** Before implementing cutover for Remote Access or unattended IM credentials, run a real signed-binary test matrix on a **dedicated macOS test guest (never the owner's production Mac)** covering all six scenarios:
+Therefore, **whether and when macOS Keychain prompts must be measured, never assumed.**
+
+**Observed macOS incident evidence (motivation for this gate):** A read-only audit of ~1 month of retained service logs on a real macOS installation (2026-11-09 through 2026-12-07) recorded three Keychain/session availability disruptions:
+- **2026-11-07** and **2026-11-09**: two macOS login-session invalidation incidents (`outside_gui_session`), making Keychain inaccessible to background service processes until an interactive desktop restart.
+- **2026-11-10**: one post-install Keychain authorization clearance (`avault_authorization` cleared only after an interactive desktop restart following an upgrade).
+- Over the subsequent ~27 days of retained logs (2026-11-10 through 2026-12-07), zero further `avault_authorization_required` events occurred.
+
+Those three real incidents prove that unattended Keychain unavailability is not merely theoretical: any credential required for remote reachability cannot rely on a Keychain-gated path without empirical proof.
+
+Before implementing cutover for Remote Access or unattended IM credentials, run a real signed-binary test matrix on a **dedicated macOS test guest (never the owner's production Mac)** covering all six scenarios:
 
 1. Fresh signed install
 2. `vibe runtime prepare` updating `avault` to a new signed release
@@ -277,17 +286,25 @@ All mutations — **live setup/settings saves, `vibe remote pair`, unpair/delete
    - **Stale-migration guard (background migration only):** verify the live field on disk still holds the exact plaintext snapshot captured before Step 1 (and has not been cleared, rotated, or migrated by a concurrent live writer). If it changed, unlink only the unused `<generation>` file and skip this field cleanly.
    - Record `<prev_gen>` currently referenced in `config.json` (if any).
    - Atomically commit `{<field>: "", <field>_ref: key, <field>_generation: generation, <field>_masked: mask(plaintext)}` to `config.json`.
-   - **On commit success (still holding lock):** unlink `<prev_gen>` envelope file if `prev_gen` existed and `prev_gen != generation`.
+   - **On commit success (still holding lock):** leave the superseded `<prev_gen>` file untouched for a short reader grace window (reaped by Orphan GC below once older than 10 minutes and unreferenced by `config.json`) so in-flight detached snapshot readers never hit `ENOENT` mid-rotation.
    - **On commit failure (still holding lock):** unlink **only** the newly staged `<generation>` file — never touch `<prev_gen>`.
 
 #### Delete / Unpair (`delete_and_commit`)
 1. **Inside cross-process config write lock (`config.lock`):**
    - Re-read current `config.json` and capture `<prev_gen>`.
    - Atomically commit clearing `<field>`, `<field>_ref`, `<field>_generation`, and `<field>_masked` in `config.json`.
-   - **Only after commit succeeds (still holding lock):** unlink **only** the exact `<prev_gen>` envelope file.
+   - **Only after commit succeeds (still holding lock):** unlink **only** the exact `<prev_gen>` envelope file immediately so explicitly removed credentials do not linger on disk.
 
-#### Orphan GC
-- If a process crashes after Step 1 (staging an immutable file) before acquiring the lock in Step 2, the live `config.json` is untouched and the orphaned `<generation>` file is harmless; background maintenance (under `config.lock`) safely removes any `.envelope.json` older than a grace window (e.g. 10 minutes) whose `generation` is not referenced by `config.json`.
+#### Reader Protocol (Detached Config Snapshots)
+Because `V2Config.load()` returns detached snapshots across separate processes (`core/controller.py` vs `vibe/ui_server.py`), a reader resolving `(key, generation)` handles concurrent rotation or unpair without false `needs_reentry` errors:
+1. Read `<instance>.<field>.<generation>.envelope.json` directly (no lock held during `avault` IPC).
+2. If opening the file raises `FileNotFoundError`, reload the live field metadata from `config.json` (up to 2 bounded retries):
+   - If the live config now references a newer `generation' != generation`, retry reading `generation'`.
+   - If the live config cleared `*_ref` (concurrent unpair/delete), treat the credential as unset rather than `envelope_missing`.
+   - Report `envelope_missing` / `needs_reentry` **only** when the file for the currently committed `generation` on disk is genuinely absent.
+
+#### Orphan & Superseded Envelope GC
+- Superseded `<prev_gen>` files from rotations and any orphaned `<generation>` files left by a crash between Step 1 and Step 2 are reaped by background maintenance under `config.lock`: remove any `.envelope.json` whose `mtime` exceeds the grace window (e.g. 10 minutes) and whose `generation` is not referenced by the live `config.json`.
 
 ### 5.4 No plaintext rollback backup & one-way manual downgrade
 
@@ -369,7 +386,7 @@ Internally delivered as ordered PRs, shipped externally as **one complete post-3
 3. **Automated test invariants:**
    - Persisted-shape fixtures for released plaintext `config.json` shapes across all in-scope areas.
    - Post-migration test asserting **zero plaintext values survive** in `config.json` and **zero plaintext `.bak` files** exist in `~/.avibe/config/`.
-   - Cross-process concurrency tests for §5.3: unpair vs concurrent pair, commit failure rollback vs concurrent writer, and background migration vs concurrent live edit.
+   - Cross-process concurrency tests for §5.3: unpair vs concurrent pair, commit failure rollback vs concurrent writer, background migration vs concurrent live edit, and detached snapshot reader encountering concurrent rotation or unpair (reloads live generation / unset state without falsely flagging `needs_reentry`).
    - Automatic rollback window test: confirm migration does not fire before health confirmation completes.
    - Fault-injection tests: auto-repair on missing/old `avault`, corrupt single envelope isolating only one platform, and hot recovery after macOS approval.
    - Strict isolation tests: system secrets never appear in `get_vault_secrets()`, `vibe vault list`, `vault_secrets` table, `vibe data query`, or Agent grant flows.
