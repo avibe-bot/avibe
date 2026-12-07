@@ -146,6 +146,7 @@ class MigrationPreflight:
     imports_complete: bool = False
     fresh_registry: bool = False
     move_after_parent: bool = False
+    committed_cut_hop: tuple[str, str] | None = None
     direct_backup_edge: DirectBackupEdge | None = None
 
 
@@ -610,25 +611,27 @@ def _run_migrations_locked(
             logger.warning("SQLite migration completed without expiry evidence; retaining backups", exc_info=True)
     if prune_backups_after_upgrade and not decision.skip_snapshot and not decision.backup_omitted:
         prune_state_backups(target_db.parent / "backups", json_retention=None)
+    final = decision
     if decision.move_after_parent:
-        # Both operations run under the caller's one registry lock. Only this
-        # frame has the attempt returned when the pre-cut copy was created.
         final = _run_migrations_locked(target_db, revision=revision, cfg=cfg,
                                        prune_backups_after_upgrade=prune_backups_after_upgrade)
-        if backup_attempt is not None and final.backup_omitted and binding is not None:
-            from storage.device_migration_target import device_boundary
-            from vibe.runtime import service_preparation_owns
+    if decision.backup_omitted and binding is not None:
+        from storage.device_migration_target import device_boundary
+        from vibe.runtime import service_preparation_owns
 
-            cut = device_boundary(_script_directory(cfg))
-            if (cut is not None and decision.effective_revision == cut.down_revision
-                    and final.stored_revisions == {cut.down_revision} and final.effective_revision == cut.revision
-                    and service_preparation_owns(target_db)):
-                binding.check()
-                info = target_db.stat()
-                return replace(final, direct_backup_edge=DirectBackupEdge(
-                    backup_attempt, cut.down_revision, cut.revision, (info.st_dev, info.st_ino)))
-        return final
-    return decision
+        cut = device_boundary(_script_directory(cfg))
+        if (cut is not None and decision.stored_revisions == {cut.down_revision}
+                and decision.effective_revision == cut.revision and service_preparation_owns(target_db)):
+            # This frame committed the no-copy hop; subsequent migrations returned successfully.
+            final = replace(final, committed_cut_hop=(cut.down_revision, cut.revision))
+    if backup_attempt is not None and binding is not None and final.committed_cut_hop is not None:
+        parent, cut_revision = final.committed_cut_hop
+        if decision.effective_revision == parent:
+            # Only the frame that made the copy owns its attempt, under the same migration lock.
+            info = binding.check()
+            return replace(final, direct_backup_edge=DirectBackupEdge(
+                backup_attempt, parent, cut_revision, (info.st_dev, info.st_ino)))
+    return final
 
 
 def _needs_hot_journal_recovery(exc: sqlite3.OperationalError, db_path: Path) -> bool:
