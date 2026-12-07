@@ -1745,7 +1745,8 @@ def _check_restore_boundaries(staged: Path, registry: Path) -> None:
     # Ordinary open preflight admits incomplete device storage. A restore must
     # independently establish that the image being installed predates the cut.
     try:
-        decision = preflight_database(staged, cfg=cfg, read_only=True)
+        # Stage a predecessor for the service to upgrade, not for head-model queries.
+        decision = preflight_database(staged, cfg=cfg, read_only=True, application_open=False)
         if epoch is not None:
             with closing(sqlite3.connect(staged.as_uri() + '?mode=ro', uri=True)) as db:
                 db.execute('BEGIN')

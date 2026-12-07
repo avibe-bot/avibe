@@ -102,7 +102,7 @@ def _create_sqlite_engine(db_path, *, read_only, binding=None, binding_read=Fals
                     cfg = alembic_config(original, binding=binding)
                     decision = preflight_for_write(path, cfg=cfg)
                 elif binding_read:
-                    decision = preflight_database(path, read_only=True, binding_read=True)
+                    decision = preflight_database(path, read_only=True, application_open=False)
                 else:
                     decision = preflight_database(path, read_only=True) if read_only else preflight_for_write(path)
             except sqlite3.Error as exc:
