@@ -221,8 +221,8 @@ type TempDialogSlots = {
 /**
  * Renders the REAL shipped `VaultSecretDialog` (and `VaultSecretForm`) for a temporary provision
  * request, applying ONLY the proposed temporary-secret changes via portals/DOM visibility:
- * hides the Standard/Protected tier chooser, replaces the 「尚未设置」 badge with 「临时密钥」, and
- * adds the single-line 「填写后 N 分钟自动删除」 footer inside the top name card.
+ * hides the Standard/Protected tier chooser and the Tags field, replaces the 「尚未设置」 badge with
+ * 「临时密钥」, and adds the single-line 「填写后 N 分钟自动删除」 footer inside the top name card.
  * The dialog title (`vaults.request.title`) comes from the frame's `copy` fixture.
  */
 export function TempSecretDialog({
@@ -285,9 +285,12 @@ export function TempSecretDialog({
           lifetime = lifetimeSlot;
         }
 
-        // 2. Protection tier chooser: hide the direct form section holding the two tier cards.
+        // 2. Hide the Tags field and the Protection tier chooser (temporary secrets have neither).
         for (const child of Array.from(form.children)) {
-          if (child instanceof HTMLElement && child.querySelector('button[aria-pressed]')) {
+          if (!(child instanceof HTMLElement)) continue;
+          if (child.querySelector('button[aria-pressed]')) {
+            hide(child);
+          } else if (!child.querySelector('button[aria-expanded]') && child.querySelector('[role="combobox"]')) {
             hide(child);
           }
         }

@@ -1,6 +1,6 @@
 // Vault temporary secrets (`vibe vault request NAME --temp [minutes]`, default 15 min, 5..1440):
 // (1) the pending request row marked temporary in Inbox and on the Vaults page;
-// (2) the one-time fill form (no tier chooser, one auto-delete line);
+// (2) the one-time fill form (no tier chooser, no tags field, one auto-delete line);
 // (3) the filled temporary secret counting down in the Vault list alongside ordinary secrets;
 // (4) the temporary secret's row menu (delete now only).
 //
@@ -36,7 +36,6 @@ const tempRequest: VaultRequest = {
     default_protection: 'standard',
     spec: {
       description: '预发环境一次性发布令牌',
-      tags: ['deploy'],
       policy: { allowed_hosts: ['staging.api.example.com'] },
     },
   },
@@ -76,7 +75,6 @@ const pendingRequests = [tempRequest, provisionRequest, protectedAccess];
 
 const tempSecret: VaultSecret = secret(TEMP_NAME, {
   description: '预发环境一次性发布令牌',
-  tags: ['deploy'],
   policy: { allowed_hosts: ['staging.api.example.com'] },
   // Filled 28 seconds ago: sorts first under the default `recent` order with 14:32 left.
   created_at: secondsAgo(28),
@@ -163,7 +161,7 @@ const designFrames = frames([
     title: '临时密钥 · 收件箱待处理请求（与普通填写请求、保护档请求并列）',
     width: 1440,
     height: 980,
-    status: 'proposed',
+    status: 'approved',
     themes: ['light', 'dark'],
     route: '/inbox',
     fixtures: inboxRequestFixtures,
@@ -174,7 +172,7 @@ const designFrames = frames([
     title: '临时密钥 · 收件箱待处理请求 · 手机',
     width: 390,
     height: 844,
-    status: 'proposed',
+    status: 'approved',
     themes: ['light', 'dark'],
     route: '/inbox',
     fixtures: inboxRequestFixtures,
@@ -185,7 +183,7 @@ const designFrames = frames([
     title: '临时密钥 · 保险库待处理请求',
     width: 1192,
     height: 1160,
-    status: 'proposed',
+    status: 'approved',
     themes: ['light', 'dark'],
     route: '/vaults',
     fixtures: vaultRequestFixtures,
@@ -196,7 +194,7 @@ const designFrames = frames([
     title: '临时密钥 · 保险库待处理请求 · 手机',
     width: 390,
     height: 844,
-    status: 'proposed',
+    status: 'approved',
     themes: ['light', 'dark'],
     route: '/vaults',
     fixtures: vaultRequestFixtures,
@@ -204,10 +202,10 @@ const designFrames = frames([
   },
   {
     name: 'form',
-    title: '临时密钥 · 填写表单（无档位选择，带「填写后 15 分钟自动删除」）',
+    title: '临时密钥 · 填写表单（无档位选择与标签，带「填写后 15 分钟自动删除」）',
     width: 1192,
     height: 920,
-    status: 'proposed',
+    status: 'approved',
     themes: ['light', 'dark'],
     route: '/vaults',
     fixtures: tempFormFixtures,
@@ -217,8 +215,8 @@ const designFrames = frames([
     name: 'form-phone',
     title: '临时密钥 · 填写表单 · 手机',
     width: 390,
-    height: 940,
-    status: 'proposed',
+    height: 844,
+    status: 'approved',
     themes: ['light', 'dark'],
     route: '/vaults',
     fixtures: tempFormFixtures,
@@ -229,7 +227,7 @@ const designFrames = frames([
     title: '临时密钥 · 保险库列表（倒计时样式与活跃授权一致，无档位标签）',
     width: 1192,
     height: 1020,
-    status: 'proposed',
+    status: 'approved',
     themes: ['light', 'dark'],
     route: '/vaults',
     fixtures: vaultListFixtures,
@@ -240,7 +238,7 @@ const designFrames = frames([
     title: '临时密钥 · 保险库列表 · 手机',
     width: 390,
     height: 844,
-    status: 'proposed',
+    status: 'approved',
     themes: ['light', 'dark'],
     route: '/vaults',
     fixtures: vaultListFixtures,
@@ -251,7 +249,7 @@ const designFrames = frames([
     title: '临时密钥 · 行菜单（仅「立即删除」）',
     width: 1192,
     height: 900,
-    status: 'proposed',
+    status: 'approved',
     themes: ['light', 'dark'],
     route: '/vaults',
     fixtures: vaultListFixtures,
@@ -263,7 +261,7 @@ const designFrames = frames([
     title: '临时密钥 · 行菜单 · 手机',
     width: 390,
     height: 844,
-    status: 'proposed',
+    status: 'approved',
     themes: ['light', 'dark'],
     route: '/vaults',
     fixtures: vaultListFixtures,
