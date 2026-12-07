@@ -515,17 +515,13 @@ def _restore_template_seeder_bindings(raw_ensure: object, *, wrapper: object | N
 def _sqlite_state_template_factory(tmp_path_factory):
     """Lazily build one empty SQLite database at the current migration head."""
 
-    template_path: Path | None = None
+    template_paths: dict[bool, Path] = {}
     build_lock = threading.Lock()
 
-    def get_template() -> Path:
-        nonlocal template_path
-        if template_path is not None:
-            return template_path
-
+    def get_template(*, pre_cut=False) -> Path:
         with build_lock:
-            if template_path is not None:
-                return template_path
+            if pre_cut in template_paths:
+                return template_paths[pre_cut]
 
             from sqlalchemy.exc import SAWarning
 
@@ -545,6 +541,9 @@ def _sqlite_state_template_factory(tmp_path_factory):
                     category=SAWarning,
                     message=r"Skipped unsupported reflection of expression-based index ix_agent_runs_.*",
                 )
+                if pre_cut:
+                    from storage.migrations import run_migrations
+                    run_migrations(built_path, revision='20261201_0106')
                 raw_ensure(
                     db_path=built_path,
                     state_dir=state_dir,
@@ -554,10 +553,28 @@ def _sqlite_state_template_factory(tmp_path_factory):
             # WAL first so no untracked -wal/-shm sidecars are needed by a clone.
             with closing(sqlite3.connect(built_path)) as connection:
                 connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            template_path = built_path
-            return template_path
+            template_paths[pre_cut] = built_path
+            return built_path
 
     return get_template
+
+
+@pytest.fixture
+def precut_registry(tmp_path, _sqlite_state_template_factory):
+    """Require the real epoch-3 parent. An optional second path is local to the test."""
+    from config import paths
+
+    def seed(path):
+        path = path.resolve()
+        path.relative_to(tmp_path.resolve())
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _seed_absent_sqlite_database(_sqlite_state_template_factory(pre_cut=True), path)
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+            assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0106',)]
+        return path
+
+    seed(paths.get_sqlite_state_path())
+    return seed
 
 
 @pytest.fixture
@@ -571,7 +588,7 @@ def restore_state_dir(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def sqlite_db_factory(tmp_path, _sqlite_state_template_factory):
+def sqlite_db_factory(tmp_path, _sqlite_state_template_factory, request):
     """Give behavioral tests independent, fully initialized state databases.
 
     This is opt-in: migration/import tests still initialize their own empty DBs.
@@ -583,7 +600,8 @@ def sqlite_db_factory(tmp_path, _sqlite_state_template_factory):
         db_path = db_path.resolve()
         db_path.relative_to(tmp_path.resolve())
         db_path.parent.mkdir(parents=True, exist_ok=True)
-        source_path = template if template is not None else _sqlite_state_template_factory()
+        source_path = template if template is not None else _sqlite_state_template_factory(
+            pre_cut='precut_registry' in request.fixturenames)
         with source_path.open("rb") as source, db_path.open("xb") as target:
             shutil.copyfileobj(source, target)
         return db_path
@@ -894,7 +912,9 @@ def _seed_sqlite_state_template(
         yield
         return
 
-    template_factory = _sqlite_state_template_factory
+    def template_factory():
+        return _sqlite_state_template_factory(pre_cut='precut_registry' in request.fixturenames)
+
     if _module_uses_default_sqlite_state(request):
         from config import paths
 

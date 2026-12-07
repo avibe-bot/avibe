@@ -106,7 +106,6 @@ from storage.models import (
     agent_events,
     agent_runs,
     agent_sessions,
-    metadata,
     messages,
     run_definitions,
     vault_requests,
@@ -1983,8 +1982,9 @@ def test_hfr_165_vault_scan_arms_exact_pending_expiry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    from storage.importer import ensure_sqlite_state
+    ensure_sqlite_state()
     engine = create_sqlite_engine()
-    metadata.create_all(engine)
     expires_at = datetime.now(timezone.utc) + timedelta(seconds=20)
     with engine.begin() as conn:
         conn.execute(

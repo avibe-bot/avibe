@@ -25,6 +25,8 @@ import textwrap
 from pathlib import Path
 
 import pytest
+
+from tests.fixtures.post_cut_graph import successor  # noqa: F401
 from alembic.script.revision import Revision
 
 from scripts import migration_release_guard as guard
@@ -1575,6 +1577,44 @@ def test_supported_releases_reach_head_over_populated_databases(capsys):
 
 
 @requires_release_history
+def test_post_cut_openers_on_installed_graph(tmp_path):
+    guard.run_probe(Path(sys.executable), 'post-cut-openers', tmp_path, current=True)
+
+
+def test_collect_problems_reports_failed_post_cut_probe(monkeypatch):
+    for name in ('releases_with_state_but_no_graph', 'rechained_revisions', 'edited_released_bodies',
+                 'spent_body_edit_declarations', 'migration_safety_problems', 'migration_compatibility_problems'):
+        monkeypatch.setattr(guard, name, lambda *args: [])
+    monkeypatch.setattr(guard, 'fresh_install_tables', lambda: guard.HEAD_TABLES)
+    monkeypatch.setattr(guard, 'new_slot_collisions', lambda baseline: {})
+    monkeypatch.setattr(guard, 'unrepairable_releases', lambda: ({}, {}))
+
+    def failed(python, action, home, *, current):
+        assert python == Path(sys.executable) and action == 'post-cut-openers' and current
+        raise RuntimeError('broken opener')
+
+    monkeypatch.setattr(guard, 'run_probe', failed)
+    assert guard.collect_problems('v0.0.0', include_upgrade=True)[1] == ['Post-cut application opener: broken opener']
+
+
+@requires_release_history
+@pytest.mark.no_sqlite_template
+@pytest.mark.parametrize('broken_fresh_open', [False, True])
+def test_release_proof_with_additive_successor(successor, monkeypatch, broken_fresh_open):
+    from config import paths
+    from scripts.migration_release_openers import check_openers
+    from storage import importer, migrations
+
+    successor()
+    home = paths.get_sqlite_state_path().parent.parent
+    if broken_fresh_open:
+        monkeypatch.setattr(importer, 'ensure_sqlite_state', lambda **kw: migrations.run_migrations(revision='20261201_0106'))
+        with pytest.raises(guard.MigrationGuardError, match='Fresh non-service open did not reach head'):
+            check_openers(home)
+    else:
+        check_openers(home)
+
+
 def test_post_cut_released_graph_refuses_plain_alembic(tmp_path):
     from storage.device_cutover_admission import CutoverNotReady
 

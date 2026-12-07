@@ -173,7 +173,10 @@ def run_migrations_online() -> None:
             if not step.is_upgrade or not heads.intersection(modern):
                 return
             from storage.compatibility import read_compatibility_epoch, require_supported_compatibility_epoch
-            from storage.migrations import alembic_config, declared_compatibility_epoch, _compatible_schema_problem
+            from storage.migrations import (
+                ServiceUpdatePending, _MissingApplicationSchema, _compatible_schema_problem,
+                alembic_config, declared_compatibility_epoch,
+            )
 
             raw = connection.connection.driver_connection
             epoch = read_compatibility_epoch(raw)
@@ -189,12 +192,14 @@ def run_migrations_online() -> None:
 
             installed_graph = set(ScriptDirectory.from_config(alembic_config()).get_heads()) == set(script.get_heads())
             boundary = device_boundary(script) if installed_graph else None
-            at_parent_target = (boundary is not None and heads == {boundary.down_revision}
-                                and context.get_revision_argument() == boundary.down_revision)
+            at_parent_target = (config.attributes.get('parent_ceiling') and boundary is not None
+                                and heads == {boundary.down_revision})
             if installed_graph and (heads == set(script.get_heads()) or at_parent_target):
                 require_supported_compatibility_epoch(epoch)
                 problem = _compatible_schema_problem(raw, script=script)
                 if problem:
+                    if at_parent_target and isinstance(problem, _MissingApplicationSchema):
+                        raise ServiceUpdatePending()
                     raise RuntimeError(problem)
 
         context.configure(

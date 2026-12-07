@@ -473,6 +473,11 @@ def _task_error_payload(exc: Exception, *, help_command: str | None = None) -> d
     # inherits the code instead of having to remember it, and adds no third copy of the
     # payload builder below.
     from core.scheduled_tasks import UnresolvableSessionTarget
+    from storage.migrations import ServiceUpdatePending
+
+    if isinstance(exc, ServiceUpdatePending):
+        return {"schema_version": 1, "ok": False, "kind": "error", "code": exc.code,
+                "error": str(exc), "execution": "not_executed"}
 
     if isinstance(exc, UnresolvableSessionTarget) and exc.reason == "reserved":
         exc = _reserved_session_cli_error(exc)
@@ -8657,6 +8662,10 @@ def cmd_data_retention(args):
             _print_data_retention_human(payload)
         return exit_code
     except Exception as exc:  # noqa: BLE001
+        from storage.migrations import ServiceUpdatePending
+
+        if isinstance(exc, ServiceUpdatePending):
+            raise
         print(f"Trace retention command failed: {str(exc)}", file=sys.stderr)
         return 1
     finally:
@@ -22524,7 +22533,14 @@ def main():
 
             sys.exit(mcp_cli.discover_main(argv[1:]))
         _require_command_admission(parser, args)
-        _dispatch_parsed_command(parser, args)
+        try:
+            _dispatch_parsed_command(parser, args)
+        except Exception as exc:
+            migrations = sys.modules.get("storage.migrations")
+            if migrations is not None and isinstance(exc, migrations.ServiceUpdatePending):
+                _print_task_error(exc)
+                sys.exit(1)
+            raise
 
 
 def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:

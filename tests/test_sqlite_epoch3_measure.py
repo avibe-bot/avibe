@@ -12,10 +12,11 @@ from storage import compatibility
 
 @pytest.mark.parametrize("group", ["cache", "vault", "skill"])
 @pytest.mark.parametrize("proof", [None, 3])
-def test_matched_workload_uses_real_stores_and_counts_all_pages(tmp_path, monkeypatch, group, proof):
+def test_matched_workload_uses_real_stores_and_counts_all_pages(tmp_path, monkeypatch, group, proof, precut_registry):
     # Distinct risk from writer tests: the acceptance harness must exercise real
     # stores successfully on both inline and compact paths, not measure no-ops.
     monkeypatch.setattr(compatibility, "VERIFIED_COMPACT_WRITER_EPOCH", proof)
+    precut_registry(tmp_path / 'state/vibe.sqlite')
     workload.seed(tmp_path)
     before = workload.history_facts(tmp_path)
     result = workload.workload(tmp_path, group, 3)

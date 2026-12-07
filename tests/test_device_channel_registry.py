@@ -232,7 +232,7 @@ def test_withdrawal_does_not_restart_the_issuance_window(engine):
 @pytest.mark.parametrize('engine', ['guarded'], indirect=True)
 @pytest.mark.parametrize('ships', [False, True])
 @pytest.mark.parametrize('operation', ['list', 'settings', 'cookie', 'binding'])
-def test_existing_registry_paths_use_only_legacy_sql(engine, monkeypatch, ships, operation):
+def test_existing_registry_paths_use_only_legacy_sql(engine, monkeypatch, ships, operation, precut_registry):
     """Positive SQL grammar: fail closed on new syntax in these pre-existing transactions."""
     import re
     from sqlalchemy import event

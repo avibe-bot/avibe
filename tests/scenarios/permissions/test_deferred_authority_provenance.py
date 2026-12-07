@@ -319,7 +319,6 @@ def test_permissions_024_auto_resume_runs_under_the_requesting_caller(monkeypatc
     ensure_sqlite_state()
     context = _remote()
     engine = create_sqlite_engine()
-    sqlite_metadata.create_all(engine)
     with engine.begin() as conn:
         vs.create_secret(conn, name="R_KEY", sealed=_sealed(), protection="protected")
         request = vs.create_access_request(
@@ -370,7 +369,6 @@ def test_permissions_024_a_local_requests_auto_resume_stays_local(monkeypatch, t
 
     ensure_sqlite_state()
     engine = create_sqlite_engine()
-    sqlite_metadata.create_all(engine)
     with engine.begin() as conn:
         vs.create_secret(conn, name="L_KEY", sealed=_sealed(), protection="protected")
         request = vs.create_access_request(

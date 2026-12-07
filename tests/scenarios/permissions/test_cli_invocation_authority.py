@@ -758,13 +758,11 @@ def test_permissions_026_an_existing_resource_guard_now_sees_the_invocation_call
     """
     from storage import vault_service as vs
     from storage.db import create_sqlite_engine
-    from storage.models import metadata as sqlite_metadata
     from storage.vault_crypto import Sealed
     from vibe.authorization import invocation_authority
 
     ensure_sqlite_state()
     engine = create_sqlite_engine()
-    sqlite_metadata.create_all(engine)
     with engine.begin() as conn:
         vs.create_secret(conn, name="EDIT_KEY", sealed=Sealed(ciphertext="ct", nonce="n", wrap_meta="wm"))
 
@@ -791,13 +789,11 @@ def test_permissions_026_an_explicit_context_still_outranks_the_invocation():
     """
     from storage import vault_service as vs
     from storage.db import create_sqlite_engine
-    from storage.models import metadata as sqlite_metadata
     from storage.vault_crypto import Sealed
     from vibe.authorization import instance_owner_context, invocation_authority
 
     ensure_sqlite_state()
     engine = create_sqlite_engine()
-    sqlite_metadata.create_all(engine)
     with engine.begin() as conn:
         vs.create_secret(conn, name="EXPLICIT_KEY", sealed=Sealed(ciphertext="ct", nonce="n", wrap_meta="wm"))
 

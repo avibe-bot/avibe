@@ -137,6 +137,10 @@ def exercise(home, role, guard=None):
     if role in ('v1-producer', 'v1-upgrade'):
         from tests.test_mobile_health import device_for, pair_device, upload_payload
         if role == 'v1-producer':
+            # This is an upgrade of an installation, not a private file beside
+            # a missing registry. Let the actual tagged build create both.
+            from storage.importer import ensure_sqlite_state
+            ensure_sqlite_state()
             store = mobile_store.MobileStore()
             phone, _ = pair_device(store, names=['steps'])
             ack = store.upload(device_for(store, phone), upload_payload(seq=14, names=('steps',)))

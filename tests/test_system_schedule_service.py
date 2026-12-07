@@ -75,7 +75,7 @@ def test_shared_contract_vectors_cover_closed_shapes_and_terminal_receipts():
 
 
 @pytest.fixture()
-def isolated_state(monkeypatch, tmp_path):
+def isolated_state(monkeypatch, tmp_path, precut_registry):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     ensure_sqlite_state()
     engine = create_sqlite_engine()

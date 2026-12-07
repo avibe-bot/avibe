@@ -73,7 +73,7 @@ def create_sqlite_engine(db_path: Path | None = None, *, read_only: bool = False
     return _create_sqlite_engine(db_path, read_only=read_only)
 
 
-def _create_sqlite_engine(db_path, *, read_only, binding=None) -> Engine:
+def _create_sqlite_engine(db_path, *, read_only, binding=None, binding_read=False) -> Engine:
     """Open normal state, or existing state without creation or journal changes."""
     from core import device_channel_release
 
@@ -101,6 +101,8 @@ def _create_sqlite_engine(db_path, *, read_only, binding=None) -> Engine:
                 if binding is not None:
                     cfg = alembic_config(original, binding=binding)
                     decision = preflight_for_write(path, cfg=cfg)
+                elif binding_read:
+                    decision = preflight_database(path, read_only=True, binding_read=True)
                 else:
                     decision = preflight_database(path, read_only=True) if read_only else preflight_for_write(path)
             except sqlite3.Error as exc:
@@ -112,7 +114,7 @@ def _create_sqlite_engine(db_path, *, read_only, binding=None) -> Engine:
                 ) from exc
             # Do not memoize pending copy-backed upgrades: a read-only open
             # must not authorize the later writer, and capacity is not stable.
-            if decision.backup_revisions is None or decision.compatible_open or decision.skip_snapshot:
+            if not binding_read and (decision.backup_revisions is None or decision.compatible_open or decision.skip_snapshot):
                 with _cached_engine_lock:
                     _checked_sqlite_paths[path] = identity
     if not read_only:
@@ -209,14 +211,14 @@ def retry_sqlite_write(operation: Callable[[], _T]) -> _T:
 
 
 _cached_engine_lock = RLock()
-_cached_engines: dict[tuple[Path, bool, bool], Engine] = {}
-_cached_bindings: dict[tuple[Path, bool, bool], RegistryBinding] = {}
+_cached_engines: dict[tuple[Path, bool, bool, bool], Engine] = {}
+_cached_bindings: dict[tuple[Path, bool, bool, bool], RegistryBinding] = {}
 # Same process-lifetime contract as importer.ensure_sqlite_state. A replacement
 # inode is rechecked; concurrently breaking upgrades require all writers stopped.
 _checked_sqlite_paths: dict[Path, tuple[int, int]] = {}
 
 
-def get_cached_sqlite_engine(db_path: Path | None = None, *, read_only: bool = False) -> Engine:
+def get_cached_sqlite_engine(db_path: Path | None = None, *, read_only: bool = False, binding_read: bool = False) -> Engine:
     """Return a process-local engine with a pool isolated by path and capability.
 
     ``create_sqlite_engine`` intentionally remains a fresh-engine factory for
@@ -229,7 +231,9 @@ def get_cached_sqlite_engine(db_path: Path | None = None, *, read_only: bool = F
 
     original = (db_path or paths.get_sqlite_state_path()).expanduser().absolute()
     bound = device_channel_release.SHIPS_V1 and not read_only
-    key = (original if bound else resolve_sqlite_path(original), read_only, bound)
+    if binding_read and not read_only:
+        raise ValueError('Binding admission is read-only')
+    key = (original if bound else resolve_sqlite_path(original), read_only, bound, binding_read)
     with _cached_engine_lock:
         engine = _cached_engines.get(key)
         if engine is None:
@@ -237,6 +241,8 @@ def get_cached_sqlite_engine(db_path: Path | None = None, *, read_only: bool = F
                 binding = RegistryBinding(original)
                 engine = _create_sqlite_engine(original, read_only=False, binding=binding)
                 _cached_bindings[key] = binding
+            elif binding_read:
+                engine = _create_sqlite_engine(key[0], read_only=True, binding_read=True)
             else:
                 engine = create_sqlite_engine(key[0], read_only=read_only)
             _cached_engines[key] = engine
@@ -257,7 +263,7 @@ def try_admitted_sqlite_writer():
     if not _cached_engine_lock.acquire(blocking=False):
         raise TimeoutError('database factory busy')
     try:
-        key = (original if bound else resolve_sqlite_path(original), False, bound)
+        key = (original if bound else resolve_sqlite_path(original), False, bound, False)
         binding = _cached_bindings.get(key)
         if bound and (binding is None or binding.identity is None):
             raise RuntimeError('database not yet admitted for writes')

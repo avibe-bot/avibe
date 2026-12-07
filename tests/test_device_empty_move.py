@@ -969,7 +969,7 @@ finally:
 
 
 @pytest.mark.no_sqlite_template
-def test_lazy_ensure_stays_at_parent_until_service_moves_empty_home(tmp_path, monkeypatch):
+def test_lazy_ensure_on_existing_parent_stays_until_service_moves_empty_home(tmp_path, monkeypatch):
     from storage import db as factory
     from storage.compatibility import read_compatibility_epoch
     from storage.device_cutover import require_completed_main
@@ -979,6 +979,7 @@ def test_lazy_ensure_stays_at_parent_until_service_moves_empty_home(tmp_path, mo
     home = tmp_path / 'ordinary-instance'
     monkeypatch.setenv('AVIBE_HOME', str(home))
     registry = paths.get_sqlite_state_path()
+    migrations.run_migrations(registry, revision='20261201_0106')
     ensure_sqlite_state()
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
     ensure_sqlite_state()

@@ -1,6 +1,8 @@
 """Fixtures for testing frozen pre-bridge migrations, not product downgrade APIs."""
 from contextlib import closing
 from datetime import datetime
+import json
+import re
 import sqlite3
 
 from alembic import command
@@ -17,20 +19,31 @@ def migration_seed_data(conn: sqlite3.Connection) -> list[str]:
     rather than dropping the whole epoch row from fixture-equivalence checks.
     """
     replacements = []
+    receipt = conn.execute("SELECT value_json, updated_at FROM state_meta WHERE key='device.storage.cut.v1'").fetchone()
+    if receipt is not None:
+        body = json.loads(receipt[0])
+        # Compare every field, with only the validated per-creation nonce and clock normalized.
+        assert set(body) == {'cut', 'phase'} and body['phase'] == 'uninspected'
+        assert re.fullmatch('[0-9a-f]{32}', body['cut'])
+        assert datetime.fromisoformat(receipt[1])
+        for value in receipt:
+            literal, = conn.execute('SELECT quote(?)', (value,)).fetchone()
+            normalized = literal.replace(body['cut'], '<fresh-cut>') if value == receipt[0] else "'<migration-time>'"
+            replacements.append(('device.storage.cut.v1', literal, normalized))
     for key, stamp in conn.execute(
         "SELECT key, updated_at FROM state_meta WHERE key IN "
         "('compatibility_epoch', 'vault_audit_snapshot_high_water', 'device.storage.new-registry.v1')"
     ):
         assert datetime.fromisoformat(stamp.replace("Z", "+00:00")).tzinfo is not None
         (literal,) = conn.execute("SELECT quote(?)", (stamp,)).fetchone()
-        replacements.append((key, literal))
+        replacements.append((key, literal, "'<epoch-migration-time>'"))
     rows = []
     for row in conn.iterdump():
         if not row.startswith("INSERT INTO"):
             continue
-        for key, literal in replacements:
+        for key, literal, normalized in replacements:
             if row.startswith(f'INSERT INTO "state_meta" VALUES(\'{key}\','):
-                row = row.replace(literal, "'<epoch-migration-time>'")
+                row = row.replace(literal, normalized)
         rows.append(row)
     return sorted(rows)
 

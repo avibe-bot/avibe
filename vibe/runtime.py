@@ -576,10 +576,26 @@ def _write_service_instance_lock_record(lock_file, phase: str) -> None:
 
 
 _PREPARING_SERVICE_REGISTRY = ContextVar('preparing_service_registry', default=None)
+_fresh_registry = threading.local()
+
+
+@contextmanager
+def preparing_fresh_registry(binding):
+    """Only the synchronous creation under the registry migration lock owns the edge."""
+    previous = getattr(_fresh_registry, 'binding', None)
+    _fresh_registry.binding = (os.getpid(), binding)
+    try:
+        yield
+    finally:
+        _fresh_registry.binding = previous
 
 
 def service_preparation_owns(path: Path) -> bool:
-    """An offline opener or a running page cannot migrate under an older live service."""
+    """An existing registry can cross only during its service's preparation."""
+    fresh = getattr(_fresh_registry, 'binding', None)
+    if fresh is not None and fresh[0] == os.getpid() and fresh[1].path == path.resolve():
+        fresh[1].check()
+        return True
     prepared = _PREPARING_SERVICE_REGISTRY.get()
     return prepared is not None and prepared == path.resolve() and current_process_owns_service_instance()
 

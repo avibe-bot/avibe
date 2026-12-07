@@ -2427,6 +2427,11 @@ def collect_problems(
     problems.extend(migration_compatibility_problems())
 
     if include_upgrade:
+        with tempfile.TemporaryDirectory() as workspace:
+            try:
+                run_probe(Path(sys.executable), 'post-cut-openers', Path(workspace), current=True)
+            except RuntimeError as exc:
+                problems.append(f'Post-cut application opener: {exc}')
         failures, refused = unrepairable_releases() if workers is None else unrepairable_releases(workers=workers)
         for tag, reasons in sorted(failures.items(), key=lambda item: version_key(item[0])):
             problems.extend(f"{tag}: {reason}" for reason in reasons)

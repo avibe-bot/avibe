@@ -205,7 +205,8 @@ def _probe_current_sqlite_state(db_path: Path | None, *, previously_ensured: boo
                 return False
             from storage.device_migration_target import cut_epoch, device_boundary
             from storage.migrations import alembic_config, _script_directory
-            cut = device_boundary(_script_directory(alembic_config(target_db)))
+            graph = _script_directory(alembic_config(target_db))
+            cut = device_boundary(graph)
             boundary_epoch = cut_epoch(cut) if cut is not None else None
             stamp, epoch = rows[0][0], parse_compatibility_epoch(rows[0][5])
             require_supported_compatibility_epoch(epoch)
@@ -216,6 +217,12 @@ def _probe_current_sqlite_state(db_path: Path | None, *, previously_ensured: boo
                 from storage.device_migration_target import live_guard
                 if live_guard(sqlite_url(target_db)) is not None:
                     return False
+                # Receipts at the ceiling do not establish that a later build's
+                # application schema exists. Let locked preflight classify it.
+                if not previously_ensured and set(graph.get_heads()) != {cut.revision}:
+                    from storage.migrations import _compatible_schema_problem
+                    if _compatible_schema_problem(conn, script=graph):
+                        return False
             elif stamp != _installed_schema_revision() or epoch != _installed_schema_epoch():
                 return False
             if stamp == '20261114_0089':
@@ -402,6 +409,9 @@ def repair_sqlite_state(
             else:
                 report = replace(report, backup_attempt_id=backup_attempt)
             prune_state_backups(target_state_dir / "backups")
+        elif decision.fresh_registry and report.backup_path is not None:
+            # The completed JSON import owns this snapshot, not the no-copy SQLite edge.
+            prune_state_backups(target_state_dir / "backups", sqlite_retention=None)
         with _ensured_lock:
             _remember_ensure(ensured_key, report)
         return report

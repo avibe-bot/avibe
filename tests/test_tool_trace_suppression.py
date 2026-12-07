@@ -31,6 +31,7 @@ from tests.test_vibey_agent import SESSION, engine, session  # noqa: F401 -- iso
     "supported", "unverified", "bridge-proof", "epoch-one", "unmarked", "unknown-version",
     "other-backend", "uncommitted", "malformed", "missing-response", "wrong-call", "wrong-session", "wrong-scope", "wrong-platform",
 ])
+@pytest.mark.usefixtures('precut_registry')
 async def test_writer_requires_epoch_proof_and_exact_committed_response(engine, session, monkeypatch, case):
     store = await _store(engine)
     mark = _mark()
@@ -84,6 +85,7 @@ async def test_writer_requires_epoch_proof_and_exact_committed_response(engine, 
             assert step["status"] == "completed" and step["started_at"] is None
 
 
+@pytest.mark.usefixtures('precut_registry')
 async def test_historical_fixture_helper_cannot_relabel_projection_data(engine, session):
     from tests.migration_helpers import downgrade_legacy_schema
 
@@ -133,7 +135,7 @@ os._exit(72)
 
 
 @pytest.mark.no_sqlite_template
-def test_verified_epoch_three_keeps_no_copy_for_subsequent_additive_upgrades(tmp_path, monkeypatch):
+def test_verified_epoch_three_keeps_no_copy_for_subsequent_additive_upgrades(tmp_path, monkeypatch, precut_registry):
     """Model the released, verified epoch-three graph, not the candidate's proof.
 
     The additive child extends the admitted epoch-three stamp. Keeping the later
@@ -145,7 +147,7 @@ def test_verified_epoch_three_keeps_no_copy_for_subsequent_additive_upgrades(tmp
     from storage import importer
     from tests.test_sqlite_readiness import COMPLETED, DATA_MARKER
 
-    path = tmp_path / "vibe.sqlite"
+    path = precut_registry(tmp_path / "vibe.sqlite")
     importer.ensure_sqlite_state(db_path=path, state_dir=path.parent)
     with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("INSERT INTO state_meta(key, value_json, updated_at) VALUES (?, ?, ?) "
