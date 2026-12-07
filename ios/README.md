@@ -1740,7 +1740,9 @@ gate's screen class: `system-alert`, `not-foreground`, `health-consent`,
 `web-blank`, `no-webview`, or `none` when nothing in it was true) and how many were
 true, `other_view_count` (0–9). If the test fails or does not produce a landing,
 `noresult_view` and `noresult_view_count` reuse those same queries before App
-termination, or say `unknown` and `0` if no complete observation is available.
+termination, or say `unknown` and `0` if no complete observation is available
+(including a failure after the landing line). An outer nine-minute timeout
+stops a wedged test invocation so the workflow can record the round and clean up.
 `noresult_app_log` counts only fixed first-open notices and runtime stage
 signposts (0–9 each); `noresult_app_log_lines` counts stamped App-subsystem
 entries in the round window (0–99). Both are `unknown` if the log is
@@ -1764,7 +1766,9 @@ which process a round's new crash reports belong to: `crash_kinds` uses closed
 process prefixes (`avibe-app`, `webkit-networking`, `webkit-webcontent`,
 `webkit-gpu`, `xctest-runner`, `simulator-system`), plus
 `webkit-networking-legacy-name` for a name containing `WebKit.Networking` without
-the modern prefix, and `other` for the rest. Only kind counts leave the runner;
+the modern prefix, and `other` for the rest. Crash-list entries are NUL-delimited
+so even a filename with a line break stays one entry. Only closed kinds and
+counts leave the runner;
 no name, path, process ID or report content is printed. The job also builds the
 Release App unsigned and fails if it contains any DEBUG-only hook or the probes'
 log text, and if any tracked file still carries the retired cookie experiment.

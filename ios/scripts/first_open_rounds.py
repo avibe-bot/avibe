@@ -254,8 +254,10 @@ def _other_view_consistent(landed: str, view: str, count: str) -> bool:
 
 
 def _noresult_view_consistent(ok: bool, landed: str, view: str, count: str) -> bool:
-    if ok and landed != "none":
-        return view == count == "none"
+    if landed != "none":
+        # Swift skips the no-result view read after emitting a landing. If XCTest later fails,
+        # the earlier landing is not a fresh observation of the failed round.
+        return (view, count) == (("none", "none") if ok else ("unknown", "0"))
     if view == "unknown":
         return count == "0"
     return view != "none" and count not in ("0", "none")
@@ -509,21 +511,18 @@ def crash_reports(directory: Path, since: float, until: float) -> list[int]:
 
 
 def _names(path: Path) -> set[str]:
-    """Base names from a `find -print` list; a line that is not a plain name under the directory is
-    kept by its last component only, and empty lines are dropped."""
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return set()
-    return {line.rsplit("/", 1)[-1] for line in text.splitlines() if line.strip()}
+    """Read one exact basename per NUL-delimited `find -print0` entry, even with line breaks."""
+    data = path.read_bytes()
+    if data and not data.endswith(b"\0"):
+        raise ValueError("incomplete report list")
+    return {os.fsdecode(entry.rsplit(b"/", 1)[-1]) for entry in data.split(b"\0") if entry}
 
 
 # Classify a basename without printing any of it. Networking matches its modern prefix first,
 # then the legacy embedded name; the remaining processes are identified by prefix alone.
 NETWORKING_REPORT = "WebKit.Networking"
+NETWORKING_PREFIX = re.compile(r"(?:com\.apple\.)?WebKit\.Networking")
 CRASH_KIND_RULES = (
-    ("webkit-networking", re.compile(r"(com\.apple\.)?WebKit\.Networking")),
-    ("webkit-networking-legacy-name", re.compile(r".*WebKit\.Networking")),
     ("xctest-runner", re.compile(r"(xctest|xctrunner|testmanagerd|AvibeRealGate)")),
     ("avibe-app", re.compile(r"Avibe(?![A-Za-z0-9])")),
     ("webkit-webcontent", re.compile(r"(com\.apple\.)?WebKit\.WebContent")),
@@ -539,6 +538,10 @@ def crash_kind(name: str) -> str | None:
     """The closed kind of a report name, `None` for a name that is not a report."""
     if not name or name.startswith("."):
         return None
+    if NETWORKING_PREFIX.match(name):
+        return "webkit-networking"
+    if NETWORKING_REPORT in name:
+        return "webkit-networking-legacy-name"
     for kind, rule in CRASH_KIND_RULES:
         if rule.match(name):
             return kind
@@ -557,10 +560,10 @@ def new_reports(names_dir: Path, seq: int, crash_dir: Path, start: int) -> NewRe
     whole) and others counted apart, each one's modification time as integer seconds after `start`
     (sorted); and the distinct kinds of all of them (`CRASH_KINDS`, in that order). `None` when a list
     is missing."""
-    before_path, after_path = names_dir / f"before-{seq}.txt", names_dir / f"after-{seq}.txt"
-    if not before_path.is_file() or not after_path.is_file():
+    try:
+        new = _names(names_dir / f"after-{seq}.txt") - _names(names_dir / f"before-{seq}.txt")
+    except (OSError, ValueError):
         return None
-    new = _names(after_path) - _names(before_path)
     # A Networking report is still any name that contains the words anywhere (a prefixed
     # `ExcUserFault_...` one too); the legacy-name kind does not change these counters.
     networking = {name for name in new if NETWORKING_REPORT in name}
