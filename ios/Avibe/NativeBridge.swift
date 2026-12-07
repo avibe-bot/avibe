@@ -1310,6 +1310,23 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
         }
     }
 
+    private static func isValidScheduleRequestID(_ value: String) -> Bool {
+        guard
+            value.hasPrefix("dreq_") || value.hasPrefix("ssr_"),
+            (1...128).contains(value.utf8.count)
+        else {
+            return false
+        }
+        return value.utf8.allSatisfy { byte in
+            (byte >= 0x30 && byte <= 0x39)
+                || (byte >= 0x41 && byte <= 0x5A)
+                || (byte >= 0x61 && byte <= 0x7A)
+                || byte == 0x2D
+                || byte == 0x5F
+                || byte == 0x2E
+        }
+    }
+
     private func handleDeviceOpenRequest(
         _ request: NativeBridgeRequest,
         sourceWebView: WKWebView?,
@@ -1323,8 +1340,7 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
         guard
             request.params.count == 1,
             let requestID = request.params["requestId"] as? String,
-            requestID.hasPrefix("dreq_") || requestID.hasPrefix("ssr_"),
-            DeviceRequestClaim.validIdentifier(requestID) != nil
+            Self.isValidScheduleRequestID(requestID)
         else {
             reply(
                 replyHandler,
