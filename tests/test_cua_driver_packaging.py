@@ -675,3 +675,21 @@ def test_released_profile_pairs_reject_any_byte_change(monkeypatch, tmp_path, ta
     monkeypatch.setitem(_SCRIPT["verify_released_profile_assets"].__globals__, "ROOT", tmp_path.parent)
     with pytest.raises(ValueError, match="released Computer Use"):
         _SCRIPT["verify_released_profile_assets"]()
+
+
+def test_runtime_verified_pairs_are_checked_out_byte_exact_on_every_platform() -> None:
+    """The shell hashes these files at runtime; a CRLF checkout would break Windows."""
+    root = _SCRIPT["ROOT"]
+    paths = [
+        root / "cua-driver" / name
+        for name in ("policy.yaml", "policy-macos.yaml", "tools-v0.31.0.json", "tools-windows-v0.31.0.json")
+    ]
+    for policy, _policy_digest, snapshot, _snapshot_digest in _SCRIPT["RELEASED_PROFILE_ASSETS"]:
+        paths.extend((policy, snapshot))
+    for path in sorted(set(paths)):
+        relative = path.relative_to(root.parent).as_posix()
+        attributes = subprocess.check_output(
+            ["git", "check-attr", "eol", "--", relative], cwd=root.parent, text=True
+        )
+        assert attributes.strip().endswith("eol: lf"), relative
+        assert b"\r" not in path.read_bytes(), relative

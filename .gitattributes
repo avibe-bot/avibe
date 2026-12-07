@@ -4,6 +4,12 @@ tests/fixtures/show_pages/router-history-pre-ssr.tsx text eol=lf
 desktop/cua-driver/patches/*.patch text eol=lf
 desktop/cua-driver/tools-v0.31.0.json text eol=lf
 desktop/cua-driver/tools-windows-v0.31.0.json text eol=lf
+# The shell verifies every selectable policy/snapshot pair by digest at runtime,
+# so packaged bytes must not depend on the checkout's line endings.
+desktop/cua-driver/policy.yaml text eol=lf
+desktop/cua-driver/policy-macos.yaml text eol=lf
+desktop/cua-driver/legacy/* text eol=lf
+desktop/cua-driver/menu/* text eol=lf
 tests/fixtures/computer_use/*.json text eol=lf
 # A reviewed engine candidate is identified by the digest of these exact bytes.
 patches/model-hub-engine-candidates/**/*.json text eol=lf
