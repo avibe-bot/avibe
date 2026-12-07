@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from core.handlers import devices, mobile_health
-from core.mobile_health_contract import LEGACY_METRICS, MobileError, validate_result, validate_upload
+from core.mobile_health_contract import LEGACY_METRICS, METRICS, MobileError, validate_result, validate_upload
 from storage import mobile_store
 from storage.mobile_store import MobileStore
 from tests.ui_server_test_helpers import _save_config, csrf_headers
@@ -1440,3 +1440,12 @@ def test_steps_rejects_invalid_counts(bad_count):
     with pytest.raises(MobileError) as error:
         validate_upload(payload, allowed_metrics=["steps"])
     assert (error.value.code, error.value.status) == ("invalid_payload", 422)
+
+
+def test_the_apps_real_shaped_upload_passes_the_contract_unchanged():
+    """The App's own serialised upload for real-phone shapes (fractional sums,
+    a midnight split, two sources, an empty and a very large day) is pinned to
+    this file by `HealthDataReaderTests`; the contract accepts it as it is."""
+    sent = json.loads((Path(__file__).parent / "fixtures" / "mobile_health_real_shaped_upload.json").read_text())
+    assert sent["window"]["metrics"] == list(METRICS)
+    assert validate_upload(json.loads(json.dumps(sent)), allowed_metrics=list(METRICS)) == sent

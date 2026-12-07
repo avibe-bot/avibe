@@ -4,7 +4,8 @@ import UIKit
 
 /// Test-only CI simulator helper that requests HealthKit write access and writes
 /// one deterministic closed day (yesterday) of step and sleep samples so the
-/// read-only Avibe App has known Health data to read and upload.
+/// read-only Avibe App has known Health data to read and upload, plus earlier
+/// days in the shapes a real phone produces (`realPhoneShapes`).
 /// Never embedded in or shipped with Avibe.app.
 @main
 final class HealthSeedAppDelegate: UIResponder, UIApplicationDelegate {
@@ -119,7 +120,13 @@ private final class HealthSeedRootViewController: UIViewController {
         let store = HKHealthStore()
         let stepType = HKQuantityType(.stepCount)
         let sleepType = HKCategoryType(.sleepAnalysis)
-        let shareTypes: Set<HKSampleType> = [stepType, sleepType]
+        // Every type the App reads that an app may write. Exercise time is
+        // HealthKit's own (no app may write it), so `activity` stays empty here.
+        let shapeTypes: [HKSampleType] = [
+            HKQuantityType(.activeEnergyBurned), HKQuantityType(.distanceWalkingRunning), HKObjectType.workoutType(),
+            HKQuantityType(.heartRate), HKQuantityType(.restingHeartRate), HKQuantityType(.heartRateVariabilitySDNN),
+        ]
+        let shareTypes = Set<HKSampleType>([stepType, sleepType] + shapeTypes)
         let readTypes: Set<HKObjectType> = []
 
         do {
@@ -141,7 +148,7 @@ private final class HealthSeedRootViewController: UIViewController {
         // seeded day stays exactly one write (the cumulative reads would otherwise double it).
         if UserDefaults.standard.bool(forKey: "SeedReplaceExisting") {
             do {
-                try await Self.deleteOwnSamples(of: [stepType, sleepType], from: store)
+                try await Self.deleteOwnSamples(of: [stepType, sleepType] + shapeTypes, from: store)
             } catch {
                 publish([
                     "done": true,
@@ -192,7 +199,7 @@ private final class HealthSeedRootViewController: UIViewController {
         )
 
         do {
-            try await Self.save([stepSample, sleepSample], to: store)
+            try await Self.save([stepSample, sleepSample] + Self.realPhoneShapes(todayStart: todayStart, calendar: calendar), to: store)
             let totalElapsedMs = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
             publish([
                 "done": true,
@@ -222,6 +229,73 @@ private final class HealthSeedRootViewController: UIViewController {
                 "error": String(reflecting: error),
             ])
         }
+    }
+
+    /// Earlier days as a real phone records them, never touching yesterday's
+    /// deterministic values: fractional quantities everywhere; steps that
+    /// cross midnight (HealthKit splits them into fractional day sums); two
+    /// overlapping recording devices (one app can only write as itself, so
+    /// they differ by `HKDevice`); an empty day; and a very large day.
+    /// Day -2: overlapping devices, a run, heart data. Day -3: the start of a
+    /// walk that crosses into day -2. Day -4: nothing. Day -5: very large.
+    private static func realPhoneShapes(todayStart: Date, calendar: Calendar) -> [HKObject] {
+        func at(_ daysAgo: Int, _ hour: Int, _ minute: Int = 0) -> Date {
+            let day = calendar.date(byAdding: .day, value: -daysAgo, to: todayStart)!
+            return calendar.date(byAdding: .minute, value: hour * 60 + minute, to: day)!
+        }
+        let watch = HKDevice(name: "Seed Watch", manufacturer: "Avibe CI", model: "Watch", hardwareVersion: nil,
+                             firmwareVersion: nil, softwareVersion: nil, localIdentifier: "seed-watch", udiDeviceIdentifier: nil)
+        let phone = HKDevice(name: "Seed iPhone", manufacturer: "Avibe CI", model: "iPhone", hardwareVersion: nil,
+                             firmwareVersion: nil, softwareVersion: nil, localIdentifier: "seed-phone", udiDeviceIdentifier: nil)
+        let bpm = HKUnit.count().unitDivided(by: .minute())
+        func quantity(_ identifier: HKQuantityTypeIdentifier, _ unit: HKUnit, _ value: Double,
+                      _ start: Date, _ end: Date, _ device: HKDevice = phone) -> HKQuantitySample {
+            HKQuantitySample(type: HKQuantityType(identifier), quantity: HKQuantity(unit: unit, doubleValue: value),
+                             start: start, end: end, device: device, metadata: nil)
+        }
+        func run(_ start: Date, seconds: TimeInterval, kcal: Double, meters: Double) -> HKWorkout {
+            HKWorkout(activityType: .running, start: start, end: start.addingTimeInterval(seconds), duration: seconds,
+                      totalEnergyBurned: HKQuantity(unit: .kilocalorie(), doubleValue: kcal),
+                      totalDistance: HKQuantity(unit: .meter(), doubleValue: meters), metadata: nil)
+        }
+        var samples: [HKObject] = [
+            // A walk from 23:40 on day -3 to 00:20 on day -2.
+            quantity(.stepCount, .count(), 1234.5, at(3, 23, 40), at(2, 0, 20)),
+            // The same morning recorded by two devices, overlapping.
+            quantity(.stepCount, .count(), 2000.5, at(2, 8), at(2, 9), watch),
+            quantity(.stepCount, .count(), 1500.25, at(2, 8, 30), at(2, 9, 30)),
+            quantity(.activeEnergyBurned, .kilocalorie(), 312.75, at(2, 7), at(2, 7, 42), watch),
+            run(at(2, 7), seconds: 2550, kcal: 402.5, meters: 6012.4),
+            quantity(.heartRate, bpm, 61.5, at(2, 6), at(2, 6), watch),
+            quantity(.heartRate, bpm, 72.25, at(2, 12), at(2, 12)),
+            quantity(.heartRate, bpm, 148.75, at(2, 7, 20), at(2, 7, 20), watch),
+            quantity(.restingHeartRate, bpm, 58.5, at(2, 9), at(2, 9), watch),
+            quantity(.heartRateVariabilitySDNN, .secondUnit(with: .milli), 41.375, at(2, 3), at(2, 3), watch),
+            quantity(.heartRateVariabilitySDNN, .secondUnit(with: .milli), 38.5, at(2, 4), at(2, 4), watch),
+            HKCategorySample(type: HKCategoryType(.sleepAnalysis), value: HKCategoryValueSleepAnalysis.asleepDeep.rawValue,
+                             start: at(3, 23, 30), end: at(2, 6, 15), device: watch, metadata: nil),
+            // Day -5: a very large day; its night is long and staged.
+            HKCategorySample(type: HKCategoryType(.sleepAnalysis), value: HKCategoryValueSleepAnalysis.asleepCore.rawValue,
+                             start: at(6, 20), end: at(5, 4, 30), device: watch, metadata: nil),
+            HKCategorySample(type: HKCategoryType(.sleepAnalysis), value: HKCategoryValueSleepAnalysis.awake.rawValue,
+                             start: at(5, 4, 30), end: at(5, 4, 45), device: watch, metadata: nil),
+            HKCategorySample(type: HKCategoryType(.sleepAnalysis), value: HKCategoryValueSleepAnalysis.asleepREM.rawValue,
+                             start: at(5, 4, 45), end: at(5, 9, 5), device: watch, metadata: nil),
+            quantity(.restingHeartRate, bpm, 49.5, at(5, 8), at(5, 8), watch),
+            quantity(.activeEnergyBurned, .kilocalorie(), 2875.125, at(5, 5), at(5, 21), watch),
+        ]
+        // 98765.5 steps in 16 hourly samples; heart rate every 5 minutes; 12 workouts.
+        for hour in 5..<21 {
+            samples.append(quantity(.stepCount, .count(), 98765.5 / 16, at(5, hour), at(5, hour + 1), watch))
+        }
+        for slot in 0..<288 {
+            let time = at(5, 0, slot * 5)
+            samples.append(quantity(.heartRate, bpm, 52.5 + Double(slot % 97) * 0.75, time, time, watch))
+        }
+        for index in 0..<12 {
+            samples.append(run(at(5, 6, index * 75), seconds: 3_330.5, kcal: 380.25, meters: 8_402.7))
+        }
+        return samples
     }
 
     private static func deleteOwnSamples(of types: [HKSampleType], from store: HKHealthStore) async throws {
