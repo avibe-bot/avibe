@@ -280,10 +280,11 @@ _PAYLOAD_SHAPES: dict[str, Check] = {
 
 def is_conversation_reset(row: ContextEntry) -> bool:
     """A full, silent drop. Its existing v1 payload remains readable on rollback."""
-    return (
-        row.kind == "compaction" and row.payload["mode"] == "dropped"
-        and row.payload["first_kept_seq"] == row.context_seq and not row.payload["summary"]
-    )
+    return row.kind == "compaction" and is_reset_payload(row.context_seq, row.payload)
+
+
+def is_reset_payload(seq: int, payload: Mapping[str, Any]) -> bool:
+    return payload.get("mode") == "dropped" and payload.get("first_kept_seq") == seq and payload.get("summary") == ""
 
 
 def _index_results(
