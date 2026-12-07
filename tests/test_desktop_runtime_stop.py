@@ -627,7 +627,10 @@ def _service_lock_held_for(child: subprocess.Popen | None):
         if child is not None:
             held.write(json.dumps({"pid": child.pid}))
             held.flush()
-            paths.get_runtime_pid_path().write_text(str(child.pid), encoding="utf-8")
+            # This fixture models a current desktop runtime. The test driver,
+            # not the child, holds the synthetic flock; publish its known birth
+            # in the normal PID companion rather than claiming a legacy lease.
+            runtime._write_runtime_pid(paths.get_runtime_pid_path(), child.pid)
         yield
 
 
