@@ -907,6 +907,7 @@ const NON_KEY_LITERALS = [
   'turn.end',
   'turn.start',
   'vaults.updated',
+  'device_requests.updated',
   'workbench.events.bridge.status',
   'voice.consent.updated',
   // Event-channel names on the vault sandbox bridge and the permissions surface.
@@ -941,6 +942,7 @@ const NON_KEY_LITERALS = [
   'device.describe',
   'device.linkChallenge',
   'device.linkRedeem',
+  'device.openRequest',
   'direct.handover',
   'direct.measure',
   'direct.preference',

@@ -307,7 +307,8 @@ def test_complete_registered_api_management_inventory():
     # + 8 native channel methods and 2 signed installation methods.
     # + 6 Owner-only Settings › Experimental › Voice hardware methods.
     # + 1 whole-device clear method (Editor; only an unusable device pool).
-    assert len(endpoints) == 423
+    # + 1 Viewer pending device schedule requests read (GET /api/devices/requests/pending; handler scopes strictly to caller's own linked devices).
+    assert len(endpoints) == 424
     assert ("POST", "/api/sessions/{session_id}/reset") in endpoints
     trial = ("POST", "/api/settings/assistants/trial")
     assert trial in endpoints
@@ -403,6 +404,7 @@ def test_complete_registered_api_management_inventory():
         "POST /api/devices/self/link": "viewer",
         "POST /api/devices/self/health-approval": "viewer",
         "GET /api/devices/activity": "viewer",
+        "GET /api/devices/requests/pending": "viewer",
         "POST /api/devices/health/clear": "viewer",
         "POST /api/devices/storage/clear": "editor",
         "GET /api/devices/example/health": "viewer",

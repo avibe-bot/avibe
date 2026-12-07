@@ -13,6 +13,7 @@ import { inboxCategory, isCategoryLoud, type InboxCategory } from '../../lib/not
 import type { InboxSession } from '../../context/ApiContext';
 import { InboxCard } from './InboxCard';
 import { usePendingVaultRequestsList } from '../../context/PendingVaultRequestsContext';
+import { livePendingDeviceRequests, usePendingDeviceRequestsList } from '../../context/PendingDeviceRequestsContext';
 import { liveVaultRequests } from '../../lib/vaultPendingRequests';
 import { VaultPendingRequests } from '../ui/vault-pending-requests';
 import { useMinute } from '../../lib/useMinute';
@@ -260,10 +261,20 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
   // answered here with the same rows and dialog as on Vaults (ui/design: inbox/approvals/desktop).
   // Entering the Inbox reads them again, so one that expired meanwhile leaves the list and the badge.
   const { requests: pendingRequests, refresh: refreshPendingRequests, forget: forgetPendingRequest } = usePendingVaultRequestsList();
+  const {
+    requests: pendingDeviceRequests,
+    currentDeviceId: linkedDeviceId,
+    refresh: refreshPendingDeviceRequests,
+  } = usePendingDeviceRequestsList();
   const waitingRequests = useMemo(() => liveVaultRequests(pendingRequests, minute * 60_000), [pendingRequests, minute]);
+  const waitingDeviceRequests = useMemo(
+    () => livePendingDeviceRequests(pendingDeviceRequests, minute * 60_000),
+    [pendingDeviceRequests, minute],
+  );
   useEffect(() => {
     refreshPendingRequests();
-  }, [location.key, refreshPendingRequests]);
+    refreshPendingDeviceRequests();
+  }, [location.key, refreshPendingRequests, refreshPendingDeviceRequests]);
   const onRequestSettled = useCallback((requestId: string) => {
     forgetPendingRequest(requestId);
     refreshPendingRequests();
@@ -395,7 +406,14 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
         </span>
       </Button>
 
-      <VaultPendingRequests surface="inbox" requests={waitingRequests} onSettled={onRequestSettled} />
+      <VaultPendingRequests
+        surface="inbox"
+        requests={waitingRequests}
+        deviceRequests={waitingDeviceRequests}
+        currentDeviceId={linkedDeviceId}
+        onSettled={onRequestSettled}
+        onDeviceRequestOpened={refreshPendingDeviceRequests}
+      />
 
       {/* Toolbar */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:gap-2">

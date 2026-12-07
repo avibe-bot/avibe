@@ -11,6 +11,7 @@ from typing import Any, Iterator, Mapping
 from core import device_channel_release
 from core.inbox_events import (
     DEFINITIONS_UPDATED_EVENT,
+    DEVICE_REQUESTS_UPDATED_EVENT,
     RUNS_UPDATED_EVENT,
     VAULTS_UPDATED_EVENT,
 )
@@ -66,6 +67,7 @@ _VIEWER_WORKBENCH_EVENTS = frozenset(
     {
         "authorization.changed",
         "connected",
+        DEVICE_REQUESTS_UPDATED_EVENT,
         "inbox.session.updated",
         "inbox.unread.changed",
         "notifications.preferences.updated",
@@ -454,6 +456,7 @@ _VIEWER_HTTP_RULES = tuple(
         r"^/api/session$",
         r"^/api/devices$",
         r"^/api/devices/activity$",
+        r"^/api/devices/requests/pending$",
         r"^/api/devices/[^/]+/health(?:/reads)?$",
         r"^/api/csrf-token$",
         r"^/api/config$",

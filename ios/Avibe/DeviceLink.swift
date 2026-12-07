@@ -660,6 +660,17 @@ enum DeviceLinkOutcome {
 struct DeviceLinkAdmission {
     let challenge: @MainActor () async -> DeviceLinkOutcome
     let redeem: @MainActor (_ attempt: String, _ code: String) async -> DeviceLinkOutcome
+    let openRequest: @MainActor (_ requestID: String) async -> Bool
+
+    init(
+        challenge: @escaping @MainActor () async -> DeviceLinkOutcome,
+        redeem: @escaping @MainActor (_ attempt: String, _ code: String) async -> DeviceLinkOutcome,
+        openRequest: @escaping @MainActor (_ requestID: String) async -> Bool = { _ in false }
+    ) {
+        self.challenge = challenge
+        self.redeem = redeem
+        self.openRequest = openRequest
+    }
 }
 
 /// What a link to this instance may take over: until Health moves onto the

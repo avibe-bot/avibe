@@ -79,7 +79,7 @@ enum SystemScheduleClaim {
     static func settles(_ receipt: [String: Any]) -> Bool {
         if receipt["state"] as? String == SystemScheduleState.staleContext.rawValue { return false }
         let code = (receipt["error"] as? [String: Any])?["code"] as? String
-        return !["confirmation_in_progress", "local_state_unavailable", "local_state_write_failed", "stale_context"]
+        return !["confirmation_in_progress", "deferred", "local_state_unavailable", "local_state_write_failed", "stale_context"]
             .contains(code ?? "")
     }
 }

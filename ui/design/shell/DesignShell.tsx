@@ -16,7 +16,8 @@ import { UnsavedChangesContext } from '@/context/unsavedChangesContext';
 import { WindowManagerContext, type WindowManagerValue } from '@/context/WindowManagerContext';
 import { WorkbenchInboxContext, type InboxState } from '@/context/WorkbenchInboxContext';
 import { PendingVaultRequestsContext, type PendingVaultRequests } from '@/context/PendingVaultRequestsContext';
-import type { VaultRequest } from '@/context/ApiContext';
+import { PendingDeviceRequestsContext, type PendingDeviceRequests } from '@/context/PendingDeviceRequestsContext';
+import type { PendingDeviceRequest, VaultRequest } from '@/context/ApiContext';
 import { isReviewableVaultRequest } from '@/lib/vaultPendingRequests';
 import { WorkbenchProjectsContext, type WorkbenchProjectsTree } from '@/context/WorkbenchProjectsContext';
 import { unreadByCategory } from '@/lib/notificationPreferences';
@@ -81,6 +82,20 @@ function inboxValue(fixtures: WorkbenchFixtures): InboxState {
 function pendingVaultRequestsValue(fixtures: WorkbenchFixtures): PendingVaultRequests {
   const listed = (fixtures.api?.['/api/vault/requests'] as { requests?: VaultRequest[] } | undefined)?.requests ?? [];
   return { requests: listed.filter(isReviewableVaultRequest), refresh: () => {}, forget: () => {} };
+}
+
+function pendingDeviceRequestsValue(fixtures: WorkbenchFixtures): PendingDeviceRequests {
+  const payload = fixtures.api?.['/api/devices/requests/pending'] as
+    | { requests?: PendingDeviceRequest[]; current_device_id?: string | null }
+    | undefined;
+  const listed = payload?.requests ?? [];
+  const currentDeviceId =
+    payload?.current_device_id !== undefined
+      ? payload.current_device_id
+      : fixtures.nativeShell?.deviceOpenRequest
+        ? (listed[0]?.device_id ?? null)
+        : null;
+  return { requests: listed, currentDeviceId, refresh: () => {}, forget: () => {} };
 }
 
 function statusValue(fixtures: WorkbenchFixtures) {
@@ -158,6 +173,7 @@ export function DesignShell({
   const inbox = useMemo(() => inboxValue(fixtures), [fixtures]);
   const initialToasts = useMemo(() => fixtures.toasts?.map((each) => ({ message: t(each.key, each.values), type: each.type })), [fixtures, t]);
   const pendingVaultRequests = useMemo(() => pendingVaultRequestsValue(fixtures), [fixtures]);
+  const pendingDeviceRequests = useMemo(() => pendingDeviceRequestsValue(fixtures), [fixtures]);
   const projects = useMemo(() => projectsValue(fixtures), [fixtures]);
   const status = useMemo(() => statusValue(fixtures), [fixtures]);
   const desktopNotifications = useMemo(() => notificationActions(fixtures.desktopNotifications), [fixtures.desktopNotifications]);
@@ -185,6 +201,7 @@ export function DesignShell({
               <WindowManagerContext.Provider value={inert<WindowManagerValue>({ windows: [], focusedId: null, gestureActive: false })}>
                 <WorkbenchInboxContext.Provider value={inbox}>
                   <PendingVaultRequestsContext.Provider value={pendingVaultRequests}>
+                  <PendingDeviceRequestsContext.Provider value={pendingDeviceRequests}>
                   <WorkbenchProjectsContext.Provider value={projects}>
                     <DockContext.Provider value={dock}>
                       <ShowPageDragContext.Provider value={showPageDrag}>
@@ -198,6 +215,7 @@ export function DesignShell({
                       </ShowPageDragContext.Provider>
                     </DockContext.Provider>
                   </WorkbenchProjectsContext.Provider>
+                  </PendingDeviceRequestsContext.Provider>
                   </PendingVaultRequestsContext.Provider>
                 </WorkbenchInboxContext.Provider>
               </WindowManagerContext.Provider>

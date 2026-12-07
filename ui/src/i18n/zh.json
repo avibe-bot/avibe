@@ -7171,7 +7171,14 @@
       "loadingFull": "正在读取请求…",
       "loadFullFailed": "无法读取该请求。请检查网络后重试。",
       "retry": "重试",
-      "detailsOnReview": "签名请求 · 点审阅查看详情"
+      "detailsOnReview": "签名请求 · 点审阅查看详情",
+      "deviceAlarm": "创建闹钟",
+      "deviceReminder": "添加提醒",
+      "deviceConfirm": "查看",
+      "deviceConfirmOn": "请在 {{device}} 上确认",
+      "deviceOpenUnavailable": "请在 {{device}} 上打开 Avibe 确认该请求。",
+      "deviceToday": "今天",
+      "deviceTomorrow": "明天"
     },
     "approval": {
       "accessTitle": "Agent 想使用一个密钥",

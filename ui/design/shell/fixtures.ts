@@ -322,6 +322,7 @@ export function botConversationApi(subject: Bot, bots: Bot[], messages: Workbenc
       can_use: true, can_manage: false, can_publish_public: false, group_ids: [],
     },
     '/api/vault/requests': { ok: true, requests: [] },
+    '/api/devices/requests/pending': { requests: [] },
     '/api/workbench/prefs': { ok: true, background_work_banner_enabled: true, fast_mode_default: false },
     '/api/asr/status': { available: false },
     '/api/models/agents/vibey/models': { ok: false },

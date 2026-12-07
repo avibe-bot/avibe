@@ -2846,6 +2846,68 @@ final class SystemScheduleTests: XCTestCase {
         XCTAssertEqual(notifications, [.screenChanged, .screenChanged])
     }
 
+    func testHeroDisplayHidesSameTimeZoneAndBadgesCrossTimeZone() throws {
+        let now = try parseVectorDate("2026-12-07T04:00:00.000Z")
+        let fireAt = try parseVectorDate("2026-12-07T04:40:00.000Z")
+        let shanghai = try XCTUnwrap(TimeZone(identifier: "Asia/Shanghai"))
+
+        let sameZone = SystemScheduleHeroDisplay.make(
+            fireAt: fireAt,
+            timeZoneIdentifier: "Asia/Shanghai",
+            now: now,
+            deviceTimeZone: shanghai,
+            locale: Locale(identifier: "en_US")
+        )
+        XCTAssertEqual(sameZone.timeText, "12:40")
+        XCTAssertNil(sameZone.crossTimeZoneBadge)
+
+        let crossZone = SystemScheduleHeroDisplay.make(
+            fireAt: fireAt,
+            timeZoneIdentifier: "America/New_York",
+            now: now,
+            deviceTimeZone: shanghai,
+            locale: Locale(identifier: "en_US")
+        )
+        XCTAssertEqual(crossZone.timeText, "23:40")
+        XCTAssertNotNil(crossZone.crossTimeZoneBadge)
+        XCTAssertTrue(crossZone.crossTimeZoneBadge?.contains("UTC-5") == true)
+    }
+
+    func testDeferredScheduleReceiptDoesNotSettleClaim() {
+        let deferred: [String: Any] = [
+            "state": SystemScheduleState.staleContext.rawValue,
+            "error": ["code": "deferred", "message": "Deferred by user."],
+        ]
+        XCTAssertFalse(SystemScheduleClaim.settles(deferred))
+
+        let request = SystemScheduleRequest(
+            requestID: "dreq_0123456789abcdef0123456789abcdef",
+            operationID: "op_1",
+            kind: .alarm,
+            title: "Morning",
+            fireAt: Date(timeIntervalSince1970: 1_900_000_000),
+            timeZoneIdentifier: "Asia/Shanghai",
+            instanceID: "inst_1",
+            sessionID: "ses_1",
+            expiresAt: Date(timeIntervalSince1970: 1_900_000_300)
+        )
+        let legacyConfirmation = SystemScheduleConfirmation(
+            id: UUID(),
+            request: request,
+            instanceName: "alex",
+            isSubmitting: false
+        )
+        XCTAssertFalse(legacyConfirmation.canDefer)
+        let deviceChannelConfirmation = SystemScheduleConfirmation(
+            id: UUID(),
+            request: request,
+            instanceName: "alex",
+            isSubmitting: false,
+            canDefer: true
+        )
+        XCTAssertTrue(deviceChannelConfirmation.canDefer)
+    }
+
     private func contractVectors() throws -> [String: Any] {
         let url = try XCTUnwrap(
             Bundle(for: Self.self).url(forResource: "system_schedule_contract_vectors", withExtension: "json")

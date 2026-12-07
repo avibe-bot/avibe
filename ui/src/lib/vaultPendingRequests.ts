@@ -114,7 +114,7 @@ export function resolveVaultPendingRequestsOpen(
  */
 export function useVaultPendingRequestsOpen(
   surface: VaultPendingRequestsSurface,
-  requests: readonly VaultRequest[],
+  requests: readonly { id: string }[],
 ): readonly [boolean, () => void] {
   const defaultOpen = defaultVaultPendingRequestsOpen(surface);
   const [fold, setFold] = useState<StoredPendingRequestsFold | null>(() => readVaultPendingRequestsFold(surface));

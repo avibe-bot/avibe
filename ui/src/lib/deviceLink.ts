@@ -90,6 +90,10 @@ type DocumentLinkState = {
   activeAttempt: symbol | null;
   /** Whether a reactivation arrived while an attempt was running. */
   pendingReactivation: boolean;
+  /** The instance-assigned device_id confirmed for this iPhone on the current principal. */
+  linkedDeviceId: string | null;
+  /** Subscribers notified when linkedDeviceId changes. */
+  linkedDeviceListeners: Set<() => void>;
 };
 
 /**
@@ -200,6 +204,18 @@ function resetProbeStore(store: VersionProbeStore): void {
   }
 }
 
+function setLinkedDeviceId(state: DocumentLinkState, next: string | null): void {
+  if (state.linkedDeviceId === next) return;
+  state.linkedDeviceId = next;
+  for (const listener of [...state.linkedDeviceListeners]) {
+    try {
+      listener();
+    } catch {
+      // Keep other subscribers running.
+    }
+  }
+}
+
 function documentLinkStateFor(native: object): DocumentLinkState {
   let state = bridgeStates.get(native);
   if (!state) {
@@ -214,10 +230,30 @@ function documentLinkStateFor(native: object): DocumentLinkState {
       retryNotBefore: 0,
       activeAttempt: null,
       pendingReactivation: false,
+      linkedDeviceId: null,
+      linkedDeviceListeners: new Set(),
     };
     bridgeStates.set(native, state);
   }
   return state;
+}
+
+/** Returns the instance-assigned device_id for this iPhone once linked in the current document. */
+export function getLinkedDeviceId(): string | null {
+  const native = typeof window !== 'undefined' ? window.avibeNative : undefined;
+  if (!native) return null;
+  return bridgeStates.get(native)?.linkedDeviceId ?? null;
+}
+
+/** Subscribes to changes in the current document's linked iPhone device_id. */
+export function subscribeLinkedDeviceId(listener: () => void): () => void {
+  const native = typeof window !== 'undefined' ? window.avibeNative : undefined;
+  if (!native) return () => {};
+  const state = documentLinkStateFor(native);
+  state.linkedDeviceListeners.add(listener);
+  return () => {
+    state.linkedDeviceListeners.delete(listener);
+  };
 }
 
 function resetAttemptState(state: DocumentLinkState, probeStore: VersionProbeStore): void {
@@ -231,6 +267,7 @@ function resetAttemptState(state: DocumentLinkState, probeStore: VersionProbeSto
   state.retryNotBefore = 0;
   state.activeAttempt = null;
   state.pendingReactivation = false;
+  setLinkedDeviceId(state, null);
   resetProbeStore(probeStore);
 }
 
@@ -1052,6 +1089,7 @@ export function startDeviceLinkSession(options: DeviceLinkSessionOptions): () =>
           state.autoRetryCount = 0;
           state.retryNotBefore = 0;
           state.terminal = 'linked';
+          setLinkedDeviceId(state, challengeAnswer.device_id);
           return;
         }
         if (challengeAnswer.state === 'unavailable') {
@@ -1112,6 +1150,7 @@ export function startDeviceLinkSession(options: DeviceLinkSessionOptions): () =>
           state.autoRetryCount = 0;
           state.retryNotBefore = 0;
           state.terminal = 'linked';
+          setLinkedDeviceId(state, redeemAnswer.device_id);
           return;
         }
         if (redeemAnswer.state === 'failed' && redeemAnswer.reason === 'link_exists') {

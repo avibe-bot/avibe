@@ -23,6 +23,7 @@ RUNTIME_ACTIVITY_EVENT = "runtime.activity"
 BOTS_CHANGED_EVENT = "bots.changed"
 RUNS_UPDATED_EVENT = "runs.updated"
 VAULTS_UPDATED_EVENT = "vaults.updated"
+DEVICE_REQUESTS_UPDATED_EVENT = "device_requests.updated"
 QUEUE_UPDATED_EVENT = "queue.updated"
 DEFINITIONS_UPDATED_EVENT = "definitions.updated"
 WORKBENCH_EVENTS_BRIDGE_STATUS_EVENT = "workbench.events.bridge.status"
@@ -272,3 +273,31 @@ def publish_definitions_updated(*, definition_type: str) -> None:
         )
     except Exception:
         logger.debug("definitions.updated bridge publish failed", exc_info=True)
+
+
+def publish_device_requests_updated() -> None:
+    """Publish a payload-free wake signal so browsers refetch pending device requests."""
+
+    payload: dict[str, Any] = {}
+    if is_controller_process():
+        bus.publish(DEVICE_REQUESTS_UPDATED_EVENT, payload)
+        return
+
+    from uuid import uuid4
+
+    from vibe.inbox_bridge import remember_local_event
+    from vibe.sse_broker import broker
+
+    event_id = uuid4().hex
+    remember_local_event(event_id)
+    broker.publish(DEVICE_REQUESTS_UPDATED_EVENT, payload)
+    try:
+        from vibe import internal_client
+
+        internal_client.publish_event_sync(
+            DEVICE_REQUESTS_UPDATED_EVENT,
+            {"_event_id": event_id},
+            timeout=1.5,
+        )
+    except Exception:
+        logger.debug("device_requests.updated bridge publish failed", exc_info=True)

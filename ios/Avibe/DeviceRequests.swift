@@ -324,6 +324,14 @@ final class DeviceRequestReporter {
         loop?.markClaimAgain(claim)
     }
 
+    /// The user deferred this confirmation ("Later"): hold this lease out of
+    /// background/foreground polling until its request deadline so it does not
+    /// pop up again uninvited, while still allowing an explicit exact claim
+    /// from the Inbox card or push notification.
+    func deferLease(_ claim: DeviceRequestClaim) {
+        loop?.markDeferred(claim)
+    }
+
     /// Health's signed approval for the request, consumed by its instance.
     func consent(
         _ claim: DeviceRequestClaim, metrics: [String], approval: String, notAfter: Date
@@ -666,6 +674,10 @@ final class DeviceRequestLoop {
         claimAgain.insert(claim.leaseKey)
     }
 
+    fileprivate func markDeferred(_ claim: DeviceRequestClaim) {
+        heldBack[claim.leaseKey] = max(claim.deadlineAt, holdBackUntil(claim))
+    }
+
     /// `POST /requests/consent {id, lease_token, metrics, approval}` over the
     /// claim's own link, under its floors and route. The approval never goes
     /// anywhere else and is never logged.
@@ -776,22 +788,36 @@ final class DeviceRequestLoop {
     /// its handler.
     func claimExact(
         requestID: String, instanceID: String, operation: DeviceRequestOperation? = nil,
+        allowedOperations: Set<DeviceRequestOperation>? = nil,
         target: (accountID: String, origin: String)? = nil,
         stillWanted: (@MainActor () -> Bool)? = nil
     ) async -> Bool {
+        let allowCreate: Bool
+        if let operation {
+            allowCreate = exactPresentable(instanceID, operation)
+        } else if let allowedOperations {
+            allowCreate = allowedOperations.contains { exactPresentable(instanceID, $0) }
+        } else {
+            allowCreate = presentable(instanceID)
+        }
         guard requestID.hasPrefix("dreq_") || requestID.hasPrefix("ssr_") || requestID.hasPrefix("mreq_"),
               DeviceRequestClaim.validIdentifier(requestID) != nil,
               let accountID = accountID(),
               let link = links.use(accountID: accountID, instanceID: instanceID),
               target.map({ $0.accountID == link.accountID && Self.sameOrigin($0.origin, link.origin) }) ?? true,
               stopped[instanceID]?.bearer != link.bearer,
-              let claims = await claim(link, wait: 0, allowCreate: operation.map { exactPresentable(instanceID, $0) } ?? presentable(instanceID), requestID: requestID),
-              // Exactly the request named, of the operation the notification
-              // named: anything else the instance answers with is not acted on.
-              let exact = claims.first(where: { $0.id == requestID && (operation == nil || $0.operation == operation) })
+              let claims = await claim(link, wait: 0, allowCreate: allowCreate, requestID: requestID),
+              // Exactly the request named, of the operation the caller
+              // permitted: anything else the instance answers with is not acted on.
+              let exact = claims.first(where: {
+                  $0.id == requestID
+                      && (operation == nil || $0.operation == operation)
+                      && (allowedOperations == nil || allowedOperations!.contains($0.operation))
+              })
         else {
             return false
         }
+        heldBack.removeValue(forKey: exact.leaseKey)
         return await dispatch(exact, still: { [weak self] in self?.isActive() == true && stillWanted?() != false })
     }
 
@@ -918,9 +944,9 @@ final class DeviceRequestLoop {
                     return
                 }
                 // Handed back without a receipt: not asked for again for a
-                // while (it stays this iPhone's lease), then offered again.
+                // while (or until deadline if explicitly deferred by the user).
                 let settled = (try? self.results.load())?.contains { $0.leaseKey == key } ?? true
-                if !settled {
+                if !settled, self.heldBack[key] == nil {
                     self.heldBack[key] = self.holdBackUntil(claim)
                 }
             }

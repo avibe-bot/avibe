@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useId, useState } from 'react';
-import { ChevronDown, Clock, ExternalLink, Inbox, KeyRound, Trash2, Wallet } from 'lucide-react';
+import { useCallback, useEffect, useId, useMemo, useState } from 'react';
+import { AlarmClock, CheckSquare, ChevronDown, Clock, ExternalLink, Inbox, KeyRound, Trash2, Wallet } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
-import { useApi, type VaultRequest } from '@/context/ApiContext';
+import { useApi, type PendingDeviceRequest, type VaultRequest } from '@/context/ApiContext';
 import { useToast } from '@/context/ToastContext';
 import { isChunkLoadError } from '@/lib/chunkLoadError';
+import { hasNativeCapability, nativeDeviceOpenRequest } from '@/lib/native';
 import { cn } from '@/lib/utils';
 import { openVaultsInBrowser, useVaultPasskeyHandoff } from '@/lib/vaultBrowserHandoff';
 import { vaultErrorMessage } from '@/lib/vaultErrors';
@@ -79,6 +80,128 @@ const RequestRow: React.FC<{ request: VaultRequest; onReview: (request: VaultReq
   );
 };
 
+function formatPendingScheduleTime(fireAt: string, timeZone: string, lang: string, todayLabel: string, tomorrowLabel: string): string {
+  const target = new Date(fireAt);
+  if (Number.isNaN(target.getTime())) return fireAt;
+  const locale = lang.startsWith('zh') ? 'zh-CN' : 'en-US';
+  const safeZone = (() => {
+    try {
+      new Intl.DateTimeFormat(locale, { timeZone }).format(target);
+      return timeZone;
+    } catch {
+      return undefined;
+    }
+  })();
+  const dayKey = (date: Date) =>
+    new Intl.DateTimeFormat('en-CA', { timeZone: safeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(date);
+  const timeText = new Intl.DateTimeFormat(locale, {
+    timeZone: safeZone,
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(target);
+  const now = new Date();
+  const tomorrow = new Date(now.getTime() + 86_400_000);
+  const targetDay = dayKey(target);
+  if (targetDay === dayKey(now)) return `${todayLabel} ${timeText}`;
+  if (targetDay === dayKey(tomorrow)) return `${tomorrowLabel} ${timeText}`;
+  const dateText = new Intl.DateTimeFormat(locale, {
+    timeZone: safeZone,
+    month: 'numeric',
+    day: 'numeric',
+  }).format(target);
+  return `${dateText} ${timeText}`;
+}
+
+/** A pending iPhone alarm/reminder creation request, drawn in the same row grammar as Vault requests. */
+const DeviceScheduleRequestRow: React.FC<{
+  request: PendingDeviceRequest;
+  currentDeviceId?: string | null;
+  onOpened?: () => void;
+}> = ({ request: r, currentDeviceId, onOpened }) => {
+  const { t, i18n } = useTranslation();
+  const { showToast } = useToast();
+  const [opening, setOpening] = useState(false);
+  const isAlarm = r.kind === 'alarm';
+  const Icon = isAlarm ? AlarmClock : CheckSquare;
+  const canOpenNatively =
+    hasNativeCapability('deviceOpenRequest', 1)
+    && Boolean(currentDeviceId && currentDeviceId === r.device_id);
+  const whenText = formatPendingScheduleTime(
+    r.fire_at,
+    r.time_zone,
+    i18n?.language ?? 'en',
+    t('vaults.requests.deviceToday'),
+    t('vaults.requests.deviceTomorrow'),
+  );
+  const session = r.session
+    ? {
+        id: r.session.id,
+        label: r.session.title?.trim() || r.session.label?.trim() || r.session.id,
+        isWorkbench: Boolean(r.session.is_workbench),
+        isIdFallback: !r.session.title?.trim() && (!r.session.label?.trim() || r.session.label.trim() === r.session.id),
+      }
+    : null;
+
+  const handleConfirm = async () => {
+    if (opening) return;
+    setOpening(true);
+    try {
+      const result = await nativeDeviceOpenRequest(r.id);
+      if (result?.opened) {
+        onOpened?.();
+      } else {
+        showToast(t('vaults.requests.deviceOpenUnavailable', { device: r.device_name }), 'warning');
+        onOpened?.();
+      }
+    } finally {
+      setOpening(false);
+    }
+  };
+
+  return (
+    <div className="flex items-center gap-3.5 rounded-xl border border-gold/40 bg-gold/[0.06] px-4 py-3">
+      <div
+        className={cn(
+          'flex size-9 shrink-0 items-center justify-center rounded-lg',
+          isAlarm ? 'bg-gold/10 text-gold-ink' : 'bg-cyan/15 text-cyan-ink',
+        )}
+      >
+        <Icon className="size-4" />
+      </div>
+      <div className="flex min-w-0 flex-1 flex-col gap-1">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="truncate text-sm font-semibold text-foreground">{r.title}</span>
+          <Badge variant="info">
+            {isAlarm ? t('vaults.requests.deviceAlarm') : t('vaults.requests.deviceReminder')}
+          </Badge>
+        </div>
+        <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted">
+          <Clock className="size-3 shrink-0" />
+          <span className="shrink-0 tabular-nums">{whenText}</span>
+          {session ? (
+            <>
+              <span aria-hidden className="size-[3px] shrink-0 rounded-full bg-current" />
+              <VaultRequestSessionLink session={session} />
+            </>
+          ) : null}
+        </span>
+      </div>
+      <div className="ml-auto shrink-0">
+        {canOpenNatively ? (
+          <Button size="sm" disabled={opening} onClick={() => { void handleConfirm(); }}>
+            {t('vaults.requests.deviceConfirm')}
+          </Button>
+        ) : (
+          <span className="text-xs font-medium text-muted">
+            {t('vaults.requests.deviceConfirmOn', { device: r.device_name })}
+          </span>
+        )}
+      </div>
+    </div>
+  );
+};
+
 /**
  * The pending requests agents are waiting on, as the Vaults page and the Inbox list them: a header,
  * one row per request, and the dialogs its Review opens (the one approval dialog, or the secret
@@ -89,7 +212,11 @@ type PendingRequestsProps = {
   /** Which page hosts this section: sets the default fold state and its separate storage key. */
   surface: VaultPendingRequestsSurface;
   requests: VaultRequest[];
+  deviceRequests?: PendingDeviceRequest[];
+  /** Linked device_id of the current iPhone; native open button is shown only for matching requests. */
+  currentDeviceId?: string | null;
   onSettled: (requestId: string) => void;
+  onDeviceRequestOpened?: () => void;
   /** A request to open on arrival, read in full by its id (an IM link or the desktop app's hand-off). */
   focusRequestId?: string | null;
   /** Open a focused provision request on the Protected tier (the desktop app's handoff). */
@@ -114,12 +241,18 @@ export const VaultPendingRequests: React.FC<PendingRequestsProps> = (props) => {
   const [reviewing, setReviewing] = useState<VaultRequest | null>(null);
   const [provisioning, setProvisioning] = useState<VaultRequest | null>(null);
   const [provisionStartsProtected, setProvisionStartsProtected] = useState(false);
-  const [expanded, toggleExpanded] = useVaultPendingRequestsOpen(props.surface, props.requests);
+  const deviceRequests = props.deviceRequests ?? [];
+  const allRequestKeys = useMemo(
+    () => [...deviceRequests, ...props.requests],
+    [deviceRequests, props.requests],
+  );
+  const [expanded, toggleExpanded] = useVaultPendingRequestsOpen(props.surface, allRequestKeys);
   // Nothing listed, open or to open: no section.
-  if (props.requests.length === 0 && !reviewing && !provisioning && !props.focusRequestId) return null;
+  if (props.requests.length === 0 && deviceRequests.length === 0 && !reviewing && !provisioning && !props.focusRequestId) return null;
   return (
     <PendingRequestsBody
       {...props}
+      deviceRequests={deviceRequests}
       expanded={expanded}
       onToggleExpanded={toggleExpanded}
       open={{ reviewing, setReviewing, provisioning, setProvisioning, provisionStartsProtected, setProvisionStartsProtected }}
@@ -128,11 +261,12 @@ export const VaultPendingRequests: React.FC<PendingRequestsProps> = (props) => {
 };
 
 const PendingRequestsBody: React.FC<PendingRequestsProps & {
+  deviceRequests: PendingDeviceRequest[];
   expanded: boolean;
   onToggleExpanded: () => void;
   open: OpenDialogs;
 }> = ({
-  requests, onSettled, focusRequestId, focusStartProtected = false, onFocusRequestOpened, className, expanded, onToggleExpanded, open,
+  requests, deviceRequests, currentDeviceId = null, onSettled, onDeviceRequestOpened, focusRequestId, focusStartProtected = false, onFocusRequestOpened, className, expanded, onToggleExpanded, open,
 }) => {
   const { t } = useTranslation();
   const api = useApi();
@@ -232,20 +366,22 @@ const PendingRequestsBody: React.FC<PendingRequestsProps & {
     [api, setProvisioning, showToast, t, onSettled],
   );
 
+  const totalCount = deviceRequests.length + requests.length;
+
   return (
     <div className={cn('flex flex-col gap-2', className)}>
-      {requests.length > 0 ? (
+      {totalCount > 0 ? (
         <button
           type="button"
           aria-expanded={expanded}
           aria-controls={expanded ? listId : undefined}
-          aria-label={t(expanded ? 'vaults.requests.collapse' : 'vaults.requests.expand', { count: requests.length })}
+          aria-label={t(expanded ? 'vaults.requests.collapse' : 'vaults.requests.expand', { count: totalCount })}
           onClick={onToggleExpanded}
           className="group flex min-h-9 w-full cursor-pointer items-center gap-2 rounded-lg px-1 py-1.5 text-left transition-colors hover:bg-wash active:bg-wash-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <Inbox className="size-4 shrink-0 text-gold-ink" aria-hidden="true" />
           <span className="text-sm font-semibold text-foreground">{t('vaults.requests.title')}</span>
-          <Badge variant="warning">{requests.length}</Badge>
+          <Badge variant="warning">{totalCount}</Badge>
           <span className="hidden min-w-0 truncate text-xs text-muted sm:inline">{t('vaults.requests.subtitle')}</span>
           <ChevronDown
             className={cn(
@@ -256,8 +392,16 @@ const PendingRequestsBody: React.FC<PendingRequestsProps & {
           />
         </button>
       ) : null}
-      {expanded && requests.length > 0 ? (
+      {expanded && totalCount > 0 ? (
         <div id={listId} className="flex flex-col gap-2">
+          {deviceRequests.map((r) => (
+            <DeviceScheduleRequestRow
+              key={r.id}
+              request={r}
+              currentDeviceId={currentDeviceId}
+              onOpened={onDeviceRequestOpened}
+            />
+          ))}
           {requests.map((r) => (
             <RequestRow key={r.id} request={r} onReview={(request) => openRequest(request)} />
           ))}
