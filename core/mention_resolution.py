@@ -784,8 +784,8 @@ def enrich_message_rows_in_conn(
       mentions. Unresolved or inaccessible ids are omitted so the client leaves
       them as plain text.
     * User-authored rows that already carry a composer ``references`` sidecar
-      have their Session titles and Bot display names refreshed to current
-      values, with ``openable`` set from live access checks.
+      have their Session titles, Bot display names, and Agent names refreshed to
+      current values, with ``openable`` set from live access checks.
     """
     if not rows:
         return
@@ -824,11 +824,17 @@ def enrich_message_rows_in_conn(
                 for ref in existing_refs
                 if isinstance(ref, dict) and ref.get("kind") == "bot" and ref.get("handle")
             ]
-            if not sids and not handles:
+            agents_list = [
+                str(ref.get("name")).strip()
+                for ref in existing_refs
+                if isinstance(ref, dict) and ref.get("kind") == "agent" and ref.get("name")
+            ]
+            if not sids and not handles and not agents_list:
                 continue
-            row_candidates.append((row, False, sids, handles, []))
+            row_candidates.append((row, False, sids, handles, agents_list))
             all_sessions.extend(sids)
             all_bots.extend(handles)
+            all_agents.extend(agents_list)
 
     if not row_candidates:
         return
@@ -908,6 +914,14 @@ def enrich_message_rows_in_conn(
                         changed = True
                     else:
                         updated_refs.append(ref)
+                elif kind == "agent" and ref.get("name"):
+                    norm = _normalize_agent_lookup(str(ref["name"]).strip())
+                    agent = resolved.agents.get(norm) if norm else None
+                    if agent is not None:
+                        updated_refs.append({**ref, "name": agent.name, "openable": True})
+                    else:
+                        updated_refs.append({**ref, "openable": False})
+                    changed = True
                 else:
                     updated_refs.append(ref)
             if changed:

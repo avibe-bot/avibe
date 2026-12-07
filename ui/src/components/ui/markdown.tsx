@@ -7,8 +7,6 @@ import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
 import { Check, Copy, WrapText } from 'lucide-react';
 
-import { Badge } from '@/components/ui/badge';
-import { inlineMentionChipClassName } from '@/components/ui/badge-variants';
 import { ChatImage, LinkedImageContent, LinkedImageProvider } from '@/components/ui/chat-image';
 import { FileCard } from '@/components/ui/file-card';
 import { SecretRequestCard } from '@/components/ui/secret-request-card';
@@ -32,7 +30,9 @@ import {
 import {
   MENTION_LINK_SCHEME,
   linkifyMentions,
+  normalizeAgentKey,
   parseMentionHref,
+  type AgentReference,
   type MentionReference,
   type SessionReference,
 } from '@/lib/mentions';
@@ -45,6 +45,7 @@ import {
   splitTextByFindRanges,
   type FindHighlightRange,
 } from '@/lib/chatFind';
+import { AgentMentionChip } from './agent-mention-chip';
 import { BotMentionChip } from './bot-mention-chip';
 import { SessionMentionChip } from './session-mention-chip';
 import { cn, copyTextToClipboard } from '@/lib/utils';
@@ -594,6 +595,17 @@ export const Markdown: React.FC<{
     }
     return map;
   }, [references]);
+  const agentRefMap = React.useMemo(() => {
+    const map = new Map<string, AgentReference>();
+    for (const ref of references ?? []) {
+      if (ref.kind === 'agent') {
+        map.set(ref.name, ref);
+        const norm = normalizeAgentKey(ref.name);
+        if (norm && !map.has(norm)) map.set(norm, ref);
+      }
+    }
+    return map;
+  }, [references]);
   // Mention markers are rewritten to `avibe-mention:` links BEFORE markdown sees
   // them, either when a sidecar is present or on Agent replies (`agentMentions`,
   // which only turns resolved Sessions and Bots into chips and escapes unresolved
@@ -698,12 +710,18 @@ export const Markdown: React.FC<{
       // clickable row (non-interactive).
       a: withSourceSpan(({ href, children, node }) => {
         const url = href ? String(href) : '';
-        // @-agent / #-session mention chips (see lib/mentions). Rendered in both
-        // interactive and non-interactive contexts — a chip is a span, safe inside
-        // a clickable row, and never triggers a fetch or navigation.
+        // @-bot / @-agent / #-session mention chips (see lib/mentions). Interactive
+        // contexts link live targets to their conversation or Agent page;
+        // non-interactive contexts (previews) and missing targets render a plain span.
         const mention = parseMentionHref(url);
         if (mention?.target === 'bot') {
-          return <BotMentionChip handle={mention.value} fallback={children} />;
+          return (
+            <BotMentionChip
+              handle={mention.value}
+              fallback={children}
+              interactive={interactive}
+            />
+          );
         }
         if (mention?.target === 'session') {
           const ref = sessionRefMap.get(mention.value);
@@ -717,14 +735,15 @@ export const Markdown: React.FC<{
             />
           );
         }
-        if (mention) {
+        if (mention?.target === 'agent') {
+          const ref = agentRefMap.get(mention.value) ?? agentRefMap.get(normalizeAgentKey(mention.value));
+          const canOpen = interactive && (ref ? ref.openable !== false : false);
           return (
-            <Badge
-              variant={mention.kind === '@' ? 'success' : 'info'}
-              className={inlineMentionChipClassName}
-            >
-              <span className="min-w-0 truncate">{children}</span>
-            </Badge>
+            <AgentMentionChip
+              name={ref?.name ?? mention.value}
+              fallback={children}
+              interactive={canOpen}
+            />
           );
         }
         // Vault `$<NAME>` dynamic-ask marker → inline secure-input card. Gated on
@@ -830,7 +849,7 @@ export const Markdown: React.FC<{
             ),
           }),
     }),
-    [interactive, secretRequests, prepared.binding, readOnly, localFileWorkdir, onOpenLocalFile, sessionRefMap],
+    [interactive, secretRequests, prepared.binding, readOnly, localFileWorkdir, onOpenLocalFile, sessionRefMap, agentRefMap],
   );
 
   const effectiveRehypePlugins = React.useMemo(

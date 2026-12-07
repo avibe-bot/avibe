@@ -6,6 +6,9 @@
 // - an id that does not resolve (exact plain text, no broken chip)
 // - the same reply formatted as a Slack IM message (clickable title links with public URL,
 //   and title alone when no public address is configured).
+import { Markdown } from '@/components/ui/markdown';
+import type { MentionReference } from '@/lib/mentions';
+
 import { frames } from '../../frame';
 import { SlackMentionPreview } from '../../kit/im-mention-preview';
 import { bot, demoBots } from '../../shell/fixtures';
@@ -149,6 +152,36 @@ const harnessChatFixtures = chatFixtures({
   extra: { bots: mentionBots },
 });
 
+const hoverChipRefs: MentionReference[] = [
+  { kind: 'bot', handle: 'main', display_name: '歪比' },
+  { kind: 'bot', handle: 'product', display_name: '产品伙伴' },
+  { kind: 'bot', handle: 'gone', display_name: '前任助理' },
+  { kind: 'session', session_id: 'sesw34zgzgcvp', title: '登录跳转修复', openable: true },
+  { kind: 'agent', name: 'vibey', openable: true },
+];
+
+const hoverComparisonFixtures = workbenchFixtures(
+  { '/api/config': { ...settingsConfig, language: 'zh' } },
+  { bots: mentionBots },
+);
+
+const chipHoverComparison = () => (
+  <div className="flex h-full items-center justify-center bg-bg p-6">
+    <div className="w-full rounded-2xl border border-edge bg-surface px-4 py-3 text-[14px] leading-relaxed text-foreground shadow-elevation-0">
+      <Markdown
+        content={[
+          '默认状态：@<bot:main>、#<sesw34zgzgcvp>、@<agent:vibey> 与已删除的 @<bot:gone>。',
+          '',
+          '悬停状态：请 @<bot:product> 复核 #<sesw34zgzgcvp> 的改动。',
+        ].join('\n')}
+        references={hoverChipRefs}
+        agentMentions
+        className="vr-markdown--inherit-size"
+      />
+    </div>
+  </div>
+);
+
 const imFixtures = workbenchFixtures({
   '/api/config': { ...settingsConfig, language: undefined },
 });
@@ -187,6 +220,16 @@ const designFrames = frames([
     fixtures: harnessChatFixtures,
     click: ['role=button[name=/The dispatched Turn/]'],
     render: chatPhone,
+  },
+  {
+    name: 'chip-hover',
+    title: '会话 · Bot 与 Session 提及芯片悬停对照',
+    width: 580,
+    height: 132,
+    status: 'shipped',
+    fixtures: hoverComparisonFixtures,
+    hover: 'a[data-bot-mention="product"]',
+    render: chipHoverComparison,
   },
   {
     name: 'im-slack',
