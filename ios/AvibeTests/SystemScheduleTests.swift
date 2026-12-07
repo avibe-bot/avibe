@@ -3031,6 +3031,7 @@ final class SystemScheduleTests: XCTestCase {
         }
 
         let owner = try XCTUnwrap(store.managementOwner(accountID: "account-1"))
+        // Initial `authenticated(accountID:instanceIDs:)` on sign-in advances `eraseGeneration` from 0 to 1.
         let link = DeviceLinkUse(
             accountID: "account-1",
             instanceID: "instance-1",
@@ -3038,7 +3039,7 @@ final class SystemScheduleTests: XCTestCase {
             bearer: bearer,
             deviceID: "dev_1",
             linkEpoch: testEpoch(3),
-            generation: 0
+            generation: 1
         )
         let context = SystemScheduleContext(owner: owner, link: link)
         let firstRequest = makeRequest(requestID: "dreq_11111111111111111111111111111111", operationID: "op-race-1")

@@ -435,7 +435,10 @@ final class DeviceRequestExactClaimTests: XCTestCase {
         XCTAssertEqual(claims(origin).count, 1)
 
         // Cooldown is isolated per account: another account is not blocked by account-1's miss.
-        store.records.append(
+        // Reset the link store cleanly before switching accounts so DeviceLinkCoordinator does not
+        // park instance-1 in `.recovering` awaiting withdrawal of account-1's link.
+        store.state = DeviceLinkState()
+        store.records = [
             DeviceLinkRecord(
                 accountID: "account-2", instanceID: "instance-1", origin: origin, installationID: "installation-2",
                 current: DeviceLinkCredential(
@@ -444,12 +447,12 @@ final class DeviceRequestExactClaimTests: XCTestCase {
                 ),
                 candidate: nil
             )
-        )
+        ]
         currentAccountID = "account-2"
         links.authenticated(accountID: "account-2", instanceIDs: ["instance-1"])
-        if let link2 = links.confirmationUse(accountID: "account-2", instanceID: "instance-1") {
-            links.confirm(link2, epoch: link2.linkEpoch)
-        }
+        let link2 = try XCTUnwrap(links.confirmationUse(accountID: "account-2", instanceID: "instance-1"))
+        links.confirm(link2, epoch: link2.linkEpoch)
+        XCTAssertNotNil(links.use(accountID: "account-2", instanceID: "instance-1"))
         let otherAccountMiss = await loop.claimExact(
             requestID: missing, instanceID: "instance-1",
             allowedOperations: [.alarmCreate, .reminderCreate],
@@ -459,11 +462,13 @@ final class DeviceRequestExactClaimTests: XCTestCase {
         XCTAssertEqual(claims(origin).count, 2, "account-2 must not be throttled by account-1's miss")
 
         // Switch back to account-1 and roll the wall clock backwards: monotonic cooldown is unaffected.
+        store.state = DeviceLinkState()
+        store.records = [record("instance-1", origin, bearer), record("instance-2", origin2, bearer2)]
         currentAccountID = "account-1"
         links.authenticated(accountID: "account-1", instanceIDs: ["instance-1", "instance-2"])
-        if let link1 = links.confirmationUse(accountID: "account-1", instanceID: "instance-1") {
-            links.confirm(link1, epoch: link1.linkEpoch)
-        }
+        let link1 = try XCTUnwrap(links.confirmationUse(accountID: "account-1", instanceID: "instance-1"))
+        links.confirm(link1, epoch: link1.linkEpoch)
+        XCTAssertNotNil(links.use(accountID: "account-1", instanceID: "instance-1"))
         clock = clock.addingTimeInterval(-300)
         let stillCooling = await loop.claimExact(
             requestID: missing, instanceID: "instance-1",
