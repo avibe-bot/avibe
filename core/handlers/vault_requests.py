@@ -77,7 +77,7 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
         method = cli._vault_fetch_method(args.method)
         host = cli._vault_fetch_host(args.url)
         with engine.connect() as conn:
-            record_meta = vault_service.get_secret_record_meta(conn, name)
+            record_meta = vault_service.get_secret_record_meta(conn, name, delivery_mode="fetch")
         name = str(record_meta["record_name"])
         request = cli._build_vault_fetch_request(
             engine, name=name, url=args.url, host=host, method=method,
@@ -95,6 +95,7 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
             headers=headers, body=args.body, help_command=HELP, record_meta=captured.metadata,
         )
         sealed = captured.envelope
+        cli._check_vault_temporary_handoff(engine, [captured.identity], mode="fetch")
         handoff_started = True
         if grant is not None:
             response = api.avault_agent_deliver_fetch(
@@ -146,7 +147,7 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
                 (vault_service.FieldsNotSupportedError, "fields_not_supported"),
                 (vault_service.UnsupportedProtectionError, "protected_tier_unavailable"),
             )
-            error = exc
+            error = cli._vault_expired_error(engine, exc, help_command=HELP) if isinstance(exc, vault_service.SecretExpiredError) else exc
             for error_type, code in codes:
                 if isinstance(exc, error_type):
                     text = f"secret '{args.auth}' not found" if code == "secret_not_found" else str(exc)
