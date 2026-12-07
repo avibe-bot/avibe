@@ -483,7 +483,12 @@ def test_ordinary_supervisor_retires_only_published_generations(tmp_path, monkey
         stopped = set()
 
         def own_stop(pid, *args, process=None, **kw):
-            assert pid in births and process is not None and process.pid == pid
+            assert pid in births
+            if (fd := kw.get('pidfd')) is not None:
+                assert sys.platform == 'linux' and pid == service_child.pid
+                assert f'Pid:\t{pid}' in Path(f'/proc/self/fdinfo/{fd}').read_text().splitlines()
+            else:
+                assert process is not None and process.pid == pid
             assert runtime.process_start_token(pid) == births[pid]
             stopped.add(pid)
             return real_stop(pid, *args, process=process, **kw)

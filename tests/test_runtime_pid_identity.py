@@ -110,8 +110,16 @@ def test_foreign_pid_survives_restart_stop(home, monkeypatch, role, legacy):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="models Linux procfs and pidfd signals")
-@pytest.mark.parametrize("evidence", ["holder", "other-home", "different-holder", "reused", "unavailable", "readable-foreign"])
-def test_restricted_legacy_stop_requires_this_homes_live_service(home, monkeypatch, evidence):
+@pytest.mark.parametrize("evidence,refusal", [
+    ("holder", None), ("package-entry", None), ("other-home", "holder_mismatch"),
+    ("different-holder", "holder_mismatch"), ("reused", "generation_mismatch"),
+    ("unavailable", "listing_unavailable"), ("readable-foreign", "holder_mismatch"),
+    ("stale-pidfile", "holder_mismatch"), ("maintenance", "role_unproved"),
+    ("symlink", "unsafe_lock_path"), ("hardlink", "unsafe_lock_path"),
+    ("ancestor-proc", "namespace_mismatch"), ("different-device", "holder_mismatch"),
+    ("generation-changed", "generation_mismatch"),
+])
+def test_restricted_legacy_stop_requires_this_homes_live_service(home, monkeypatch, caplog, evidence, refusal):
     # Model the Linux kernel boundary, not the stop decision. A real 3.2.10
     # home has a decimal pidfile AND a separate service.lock birth token.
     from pathlib import Path
@@ -119,18 +127,29 @@ def test_restricted_legacy_stop_requires_this_homes_live_service(home, monkeypat
 
     pid = fake_pid()
     path = paths.get_runtime_pid_path()
-    path.write_text(str(pid))
+    recorded = pid + 1 if evidence == "stale-pidfile" else pid
+    path.write_text(str(recorded))
     lock = runtime.get_service_lock_path()
     lock.write_text(json.dumps({"pid": pid, "start_token": "boot:11"}))
     other = home / "other.lock"
     other.touch()
-    st = (other if evidence in {"other-home", "readable-foreign"} else lock).stat()
-    inode = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
+    if evidence in {"symlink", "hardlink"}:
+        lock.replace(other)
+        if evidence == "symlink":
+            lock.symlink_to(other)
+        else:
+            os.link(other, lock)
+    st = (other if evidence in {"other-home", "readable-foreign", "stale-pidfile"} else lock).stat()
+    major = os.major(st.st_dev) + (evidence == "different-device")
+    inode = f"{major:02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
     holder = pid + 1 if evidence == "different-holder" else pid
     kernel_row = f"1: FLOCK ADVISORY WRITE {holder} {inode} 0 EOF\n"
     original_open = Path.open
 
     def open_path(path, *args, **kwargs):
+        if str(path) == "/proc/self/status":
+            ns = f"{os.getpid()}\t{os.getpid()}" if evidence == "ancestor-proc" else str(os.getpid())
+            return io.BytesIO(f"NSpid:\t{ns}\n".encode())
         if str(path) == "/proc/locks":
             if evidence == "unavailable":
                 raise PermissionError
@@ -151,20 +170,32 @@ def test_restricted_legacy_stop_requires_this_homes_live_service(home, monkeypat
         monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda: pid)
         monkeypatch.setattr(runtime, "pid_alive", lambda target: target == pid and not signals)
         monkeypatch.setattr(runtime, "get_process_command", lambda _: None)
-        monkeypatch.setattr(runtime, "process_start_token", lambda _: "boot:12" if evidence == "reused" else "boot:11")
+        tokens = iter(["boot:11", "boot:12"])
+        monkeypatch.setattr(runtime, "process_start_token", lambda _: next(tokens) if evidence == "generation-changed"
+                            else "boot:12" if evidence == "reused" else "boot:11")
+        argv = ["python", "-m", "vibe.service_main"]
+        if evidence == "maintenance":
+            argv = ["python", "-m", "vibe.cli", "maintenance"]
+        elif evidence == "package-entry":
+            entry = home / "vibe/service_main.py"
+            entry.parent.mkdir()
+            entry.touch()
+            (entry.parent / "runtime.py").touch()
+            argv = ["python", str(entry)]
         monkeypatch.setattr(runtime.psutil, "Process", lambda _: SimpleNamespace(
-            cmdline=lambda: ["python", "-m", "vibe.service_main"],
-            cwd=(lambda: str(other.parent)) if evidence == "readable-foreign" else denied,
+            cmdline=lambda: argv,
+            cwd=(lambda: str(other.parent)) if evidence in {"readable-foreign", "stale-pidfile"} else denied,
             is_running=lambda: True, send_signal=lambda sig: signals.append((None, sig)),
         ))
-        if evidence == "holder":
+        if refusal is None:
             assert runtime.stop_service()
             assert signals == [(os.fstat(read_fd), signal.SIGTERM)]
             assert not path.exists()
         else:
             assert not runtime.stop_service()
             assert signals == []
-            assert path.read_text() == str(pid)
+            assert path.read_text() == str(recorded)
+            assert refusal in caplog.text
     finally:
         os.close(read_fd)
         os.close(write_fd)

@@ -5,10 +5,12 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import signal
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1949,13 +1951,14 @@ class _RuntimePidRecord:
 
 def _runtime_stop_target(
     pid: int, role: str, record: _RuntimePidRecord | None,
-) -> psutil.Process | _RuntimePidRecord:
-    """Return a checked process, or a legacy record requiring a pinned Linux ownership check."""
-    # Capture the live generation *before* inspecting its token or command.
+) -> psutil.Process | None:
+    """None means this candidate still needs the Linux home-lock proof."""
+    if sys.platform == "linux" and role in {"service", "service-owner", "service-extra"} and (
+        (role == "service-owner" and record is None)
+        or (record and record.start_token is None and record.path == paths.get_runtime_pid_path())
+    ):
+        return None  # Neither the lock's contents nor a legacy pidfile are signal authority.
     process = psutil.Process(pid)
-    if (sys.platform == "linux" and role == "service" and record and record.start_token is None
-            and record.path == paths.get_runtime_pid_path()):
-        return record  # An argv, even when readable, cannot distinguish two homes.
     if record and record.start_token is not None:
         token = process_start_token(pid)
         if token is None:
@@ -1984,44 +1987,96 @@ def _runtime_stop_target(
                 matches = _command_looks_like_service_entry(command, cwd=cwd)
     if not matches or not process.is_running():
         raise psutil.NoSuchProcess(pid)
+    if sys.platform == "linux" and role == "service-extra" and not (record and record.start_token is not None) and (
+        _process_home_matches_current(process) is not True
+    ):
+        logger.warning("Refusing Linux service stop pid=%s: home_unproved", pid)
+        raise psutil.AccessDenied(pid)  # The scan may have seen an older process or stale lock contents.
     return process
 
 
-def _stop_linux_legacy_service(
-    record: _RuntimePidRecord, timeout: float, shutdown_reason: str, runtime_ids: frozenset[str],
-) -> bool:
-    # 3.2.10 wrote a decimal pidfile, but published its birth token in service.lock.
-    # A contended lock plus a PID in its contents is NOT proof of ownership:
-    # another checker or offline maintenance may hold a stale record.
-    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+def _linux_service_role(pid: int) -> bool:
+    argv = psutil.Process(pid).cmdline()
+    if not argv or not re.fullmatch(r"python(?:3(?:\.\d+)?t?)?", Path(argv[0]).name):
         return False
-    pid = record.pid
-    fd = os.pidfd_open(pid)
+    if argv[1:] == ["-m", "vibe.service_main"]:
+        return True
+    return len(argv) == 2 and Path(argv[1]).is_absolute() and _path_is_service_entry(Path(argv[1]), None)
+
+
+def _stop_linux_legacy_service(
+    pid: int, record: _RuntimePidRecord | None, timeout: float, shutdown_reason: str, runtime_ids: frozenset[str],
+) -> bool:
+    """A numeric-only service selection must prove role, home and generation before signalling."""
+    def refuse(reason: str) -> bool:
+        logger.warning("Refusing Linux service stop pid=%s: %s", pid, reason)
+        return False
+
+    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+        return refuse("pidfd_unavailable")
+    # NSpid is listed from this procfs mount's PID namespace to the caller's.
+    # Multiple entries (even equal numbers) mean procfs and pidfd_open disagree.
+    reason = "namespace_unavailable"
     try:
-        with get_service_lock_path().open(encoding="utf-8") as lock:
+        with Path("/proc/self/status").open("rb") as status:
+            ns = [b"NSpid:", str(os.getpid()).encode()]
+            if not any(line.split() == ns for line in status):
+                return refuse("namespace_mismatch")
+        reason = "pidfd_unavailable"
+        with ExitStack() as handles:
             try:
-                owner = json.load(lock)
-            except ValueError:
-                return False
-            if not isinstance(owner, dict) or owner.get("pid") != pid:
-                return False
-            token = owner.get("start_token")
-            if not isinstance(token, str) or not token or token != process_start_token(pid):
-                return False
-            st = os.fstat(lock.fileno())
+                fd = os.pidfd_open(pid)
+            except ProcessLookupError:
+                return True  # Absence from the verified PID namespace is authoritative.
+            handles.callback(os.close, fd)
+            reason = "generation_unavailable"
+            token = process_start_token(pid)
+            if not token:
+                return refuse(reason)
+            reason = "role_unproved"
+            if not _linux_service_role(pid):
+                return refuse(reason)
+
+            # Open below the trusted home without following either a redirected
+            # runtime directory or a redirected lock. Inspect the opened inode.
+            reason = "unsafe_lock_path"
+            lock_path = get_service_lock_path()
+            directory = os.open(lock_path.parent, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+            handles.callback(os.close, directory)
+            raw = os.open(lock_path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
+            lock = handles.enter_context(os.fdopen(raw, "r", encoding="utf-8"))
+            st = os.fstat(raw)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                return refuse(reason)
+            reason = "generation_mismatch"
+            # The holder writes a small JSON object. Do not read an arbitrarily
+            # large replacement into the updater just to deny a stop.
+            if st.st_size > 65536:
+                return refuse(reason)
+            owner = json.loads(lock.read(65537))
+            if not isinstance(owner, dict) or owner.get("pid") != pid or owner.get("start_token") != token:
+                return refuse(reason)
             inode = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
             held = ["FLOCK", "ADVISORY", "WRITE", str(pid), inode, "0", "EOF"]
+            reason = "listing_unavailable"
             with Path("/proc/locks").open(encoding="ascii") as locks:
                 if not any(line.split()[1:] == held for line in locks):
-                    return False
-        if _pid_stamp(record.path.stat()) != record.stamp:
-            return False  # Selection raced publication of a successor's record.
-        refuse_foreign_desktop_process(pid, "service", runtime_ids)
-        # Opened before the ownership checks, so neither TERM nor escalation
-        # can be delivered to a process that later reuses the PID.
-        return stop_pid(pid, timeout=timeout, pidfd=fd, shutdown_reason=shutdown_reason)
-    finally:
-        os.close(fd)
+                    return refuse("holder_mismatch")
+            reason = "unsafe_lock_path"
+            current = lock_path.lstat()
+            if (current.st_nlink != 1 or not os.path.samestat(st, current)
+                    or not os.path.samestat(os.fstat(directory), lock_path.parent.lstat())):
+                return refuse(reason)
+            reason = "record_changed"
+            if record and (record.pid != pid or _pid_stamp(record.path.stat()) != record.stamp):
+                return refuse(reason)
+            if process_start_token(pid) != token:
+                return refuse("generation_mismatch")
+            refuse_foreign_desktop_process(pid, "service", runtime_ids)
+            reason = "signal_unavailable"
+            return stop_pid(pid, timeout=timeout, pidfd=fd, shutdown_reason=shutdown_reason)
+    except (OSError, ValueError, psutil.Error):
+        return refuse(reason)
 
 
 def _stop_runtime_pid(
@@ -2030,10 +2085,10 @@ def _stop_runtime_pid(
 ) -> bool:
     try:
         target = _runtime_stop_target(pid, role, record)
-        if isinstance(target, _RuntimePidRecord):
-            stopped = target.pid == pid and _stop_linux_legacy_service(target, timeout, shutdown_reason, runtime_ids)
+        if target is None:
+            stopped = _stop_linux_legacy_service(pid, record, timeout, shutdown_reason, runtime_ids)
         else:
-            refuse_foreign_desktop_process(pid, role, runtime_ids)
+            refuse_foreign_desktop_process(pid, "service" if role in {"service-owner", "service-extra"} else role, runtime_ids)
             stopped = stop_pid(pid, timeout=timeout, process=target, shutdown_reason=shutdown_reason)
     except psutil.NoSuchProcess:
         stopped = True  # The intended execution is already gone.
@@ -3471,7 +3526,11 @@ def stop_service(
         if not target_pids:
             if record:
                 try:
-                    _runtime_stop_target(record.pid, "service", record)
+                    if _runtime_stop_target(record.pid, "service", record) is None:
+                        if not pid_alive(record.pid):
+                            record.forget()
+                        else:
+                            logger.warning("Refusing Linux service stop pid=%s: no_selected_owner", record.pid)
                 except psutil.NoSuchProcess:
                     record.forget()
                 except (psutil.Error, OSError):
@@ -3483,7 +3542,7 @@ def stop_service(
         stopped_all = True
         for pid in target_pids:
             stopped = _stop_runtime_pid(
-                pid, "service", record if record and record.pid == pid else None,
+                pid, "service-owner" if pid == owner_pid else "service-extra", record if record and record.pid == pid else None,
                 shutdown_reason="stop_pid" if shutdown_reason == "stop_service" else shutdown_reason,
                 runtime_ids=runtime_ids,
             )
