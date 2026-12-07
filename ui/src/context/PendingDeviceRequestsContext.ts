@@ -1,21 +1,24 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 
 import { useApi, type PendingDeviceRequest } from './ApiContext';
 import { useInstanceAuthorization } from './InstanceAuthorizationContext';
+import { getLinkedDeviceId, subscribeLinkedDeviceId } from '../lib/deviceLink';
 
 /**
  * Pending alarm / reminder creation requests for the current viewer's own linked devices, shown
- * alongside Vault requests in the Inbox's 「待处理请求」 section (ui/design: ios/schedule-confirmation/inbox-pending).
+ * alongside Vault requests in the Inbox's 「待处理请求」 section (ui/design: inbox/device-requests/mobile).
  */
 export interface PendingDeviceRequests {
   requests: PendingDeviceRequest[];
+  /** The instance-assigned device_id for this iPhone once linked; null on desktop/web or before link settles. */
+  currentDeviceId: string | null;
   refresh: () => void;
   forget: (requestId: string) => void;
 }
 
 const sameRequests = (a: PendingDeviceRequest[], b: PendingDeviceRequest[]) => JSON.stringify(a) === JSON.stringify(b);
 
-const NONE: PendingDeviceRequests = { requests: [], refresh: () => {}, forget: () => {} };
+const NONE: PendingDeviceRequests = { requests: [], currentDeviceId: null, refresh: () => {}, forget: () => {} };
 
 export const PendingDeviceRequestsContext = createContext<PendingDeviceRequests>(NONE);
 
@@ -35,10 +38,12 @@ export function usePendingDeviceRequestsSource(): PendingDeviceRequests {
   const api = useApi();
   const { capabilities } = useInstanceAuthorization();
   const enabled = capabilities.can_read_instance;
+  const currentDeviceId = useSyncExternalStore(subscribeLinkedDeviceId, getLinkedDeviceId, () => null);
   const [requests, setRequests] = useState<PendingDeviceRequest[]>([]);
   const seq = useRef(0);
 
   const read = useCallback(() => {
+    if (typeof api.getPendingDeviceRequests !== 'function') return Promise.resolve(null);
     const mine = (seq.current += 1);
     return api.getPendingDeviceRequests({ handleError: false }).then(
       (res) => (mine === seq.current ? (Array.isArray(res?.requests) ? res.requests : []) : null),
@@ -56,6 +61,7 @@ export function usePendingDeviceRequestsSource(): PendingDeviceRequests {
   useEffect(() => {
     if (!enabled) return undefined;
     load();
+    if (typeof api.connectWorkbenchEvents !== 'function') return undefined;
     return api.connectWorkbenchEvents({
       onConnected: load,
       onDeviceRequestsUpdated: load,
@@ -72,5 +78,8 @@ export function usePendingDeviceRequestsSource(): PendingDeviceRequests {
   }, []);
 
   const visible = enabled ? requests : NONE.requests;
-  return useMemo(() => ({ requests: visible, refresh: load, forget }), [visible, load, forget]);
+  return useMemo(
+    () => ({ requests: visible, currentDeviceId, refresh: load, forget }),
+    [visible, currentDeviceId, load, forget],
+  );
 }

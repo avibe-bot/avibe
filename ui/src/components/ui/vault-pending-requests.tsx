@@ -116,14 +116,17 @@ function formatPendingScheduleTime(fireAt: string, timeZone: string, lang: strin
 /** A pending iPhone alarm/reminder creation request, drawn in the same row grammar as Vault requests. */
 const DeviceScheduleRequestRow: React.FC<{
   request: PendingDeviceRequest;
+  currentDeviceId?: string | null;
   onOpened?: () => void;
-}> = ({ request: r, onOpened }) => {
+}> = ({ request: r, currentDeviceId, onOpened }) => {
   const { t, i18n } = useTranslation();
   const { showToast } = useToast();
   const [opening, setOpening] = useState(false);
   const isAlarm = r.kind === 'alarm';
   const Icon = isAlarm ? AlarmClock : CheckSquare;
-  const canOpenNatively = hasNativeCapability('deviceOpenRequest', 1);
+  const canOpenNatively =
+    hasNativeCapability('deviceOpenRequest', 1)
+    && Boolean(currentDeviceId && currentDeviceId === r.device_id);
   const whenText = formatPendingScheduleTime(
     r.fire_at,
     r.time_zone,
@@ -210,6 +213,8 @@ type PendingRequestsProps = {
   surface: VaultPendingRequestsSurface;
   requests: VaultRequest[];
   deviceRequests?: PendingDeviceRequest[];
+  /** Linked device_id of the current iPhone; native open button is shown only for matching requests. */
+  currentDeviceId?: string | null;
   onSettled: (requestId: string) => void;
   onDeviceRequestOpened?: () => void;
   /** A request to open on arrival, read in full by its id (an IM link or the desktop app's hand-off). */
@@ -261,7 +266,7 @@ const PendingRequestsBody: React.FC<PendingRequestsProps & {
   onToggleExpanded: () => void;
   open: OpenDialogs;
 }> = ({
-  requests, deviceRequests, onSettled, onDeviceRequestOpened, focusRequestId, focusStartProtected = false, onFocusRequestOpened, className, expanded, onToggleExpanded, open,
+  requests, deviceRequests, currentDeviceId = null, onSettled, onDeviceRequestOpened, focusRequestId, focusStartProtected = false, onFocusRequestOpened, className, expanded, onToggleExpanded, open,
 }) => {
   const { t } = useTranslation();
   const api = useApi();
@@ -390,7 +395,12 @@ const PendingRequestsBody: React.FC<PendingRequestsProps & {
       {expanded && totalCount > 0 ? (
         <div id={listId} className="flex flex-col gap-2">
           {deviceRequests.map((r) => (
-            <DeviceScheduleRequestRow key={r.id} request={r} onOpened={onDeviceRequestOpened} />
+            <DeviceScheduleRequestRow
+              key={r.id}
+              request={r}
+              currentDeviceId={currentDeviceId}
+              onOpened={onDeviceRequestOpened}
+            />
           ))}
           {requests.map((r) => (
             <RequestRow key={r.id} request={r} onReview={(request) => openRequest(request)} />

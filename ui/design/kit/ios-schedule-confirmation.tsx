@@ -69,7 +69,7 @@ export function ScheduleConfirmSheet({
 
         <div className="mt-5 flex items-end justify-between gap-3">
           <div>
-            <div className="tabular-nums text-[44px] font-bold leading-none tracking-tight text-foreground">
+            <div className="tabular-nums text-4xl font-bold leading-none tracking-tight text-foreground">
               {time}
             </div>
             <div className="mt-2 text-sm font-medium text-muted">{dateLabel}</div>
@@ -83,7 +83,7 @@ export function ScheduleConfirmSheet({
         </div>
 
         <div className="mt-5 rounded-xl border border-edge bg-surface px-4 py-3.5">
-          <div className="text-[15px] font-semibold leading-snug text-foreground">{title}</div>
+          <div className="text-base font-semibold leading-snug text-foreground">{title}</div>
           <div className="mt-1.5 flex items-center gap-1.5 text-xs text-muted">
             <span className="size-1.5 shrink-0 rounded-full bg-primary" aria-hidden="true" />
             <span>来自 {instanceName}</span>

@@ -2879,6 +2879,33 @@ final class SystemScheduleTests: XCTestCase {
             "error": ["code": "deferred", "message": "Deferred by user."],
         ]
         XCTAssertFalse(SystemScheduleClaim.settles(deferred))
+
+        let request = SystemScheduleRequest(
+            requestID: "dreq_0123456789abcdef0123456789abcdef",
+            operationID: "op_1",
+            kind: .alarm,
+            title: "Morning",
+            fireAt: Date(timeIntervalSince1970: 1_900_000_000),
+            timeZoneIdentifier: "Asia/Shanghai",
+            instanceID: "inst_1",
+            sessionID: "ses_1",
+            expiresAt: Date(timeIntervalSince1970: 1_900_000_300)
+        )
+        let legacyConfirmation = SystemScheduleConfirmation(
+            id: UUID(),
+            request: request,
+            instanceName: "alex",
+            isSubmitting: false
+        )
+        XCTAssertFalse(legacyConfirmation.canDefer)
+        let deviceChannelConfirmation = SystemScheduleConfirmation(
+            id: UUID(),
+            request: request,
+            instanceName: "alex",
+            isSubmitting: false,
+            canDefer: true
+        )
+        XCTAssertTrue(deviceChannelConfirmation.canDefer)
     }
 
     private func contractVectors() throws -> [String: Any] {

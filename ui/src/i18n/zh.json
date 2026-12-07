@@ -7174,7 +7174,7 @@
       "detailsOnReview": "签名请求 · 点审阅查看详情",
       "deviceAlarm": "创建闹钟",
       "deviceReminder": "添加提醒",
-      "deviceConfirm": "确认",
+      "deviceConfirm": "查看",
       "deviceConfirmOn": "请在 {{device}} 上确认",
       "deviceOpenUnavailable": "请在 {{device}} 上打开 Avibe 确认该请求。",
       "deviceToday": "今天",

@@ -347,7 +347,23 @@ it('renders pending device alarm and reminder rows alongside vault rows and invo
   expect(screen.queryByRole('button', { name: 'vaults.requests.deviceConfirm' })).toBeNull();
   desktopView.unmount();
 
-  // iOS shell advertising deviceOpenRequest:1 renders Confirm buttons that invoke device.openRequest.
+  const otherPhoneRequest = {
+    id: 'dreq_other_1',
+    operation: 'alarm.create' as const,
+    kind: 'alarm' as const,
+    title: '另一台手机闹钟',
+    fire_at: '2099-12-07T05:00:00Z',
+    time_zone: 'Asia/Shanghai',
+    device_id: 'dev_other',
+    device_name: 'iPhone 15',
+    state: 'waiting_for_device' as const,
+    created_at: '2026-12-07T04:29:00Z',
+    expires_at: '2099-12-07T05:00:00Z',
+    session: null,
+  };
+
+  // iOS shell advertising deviceOpenRequest:1 renders View buttons only for requests targeting
+  // the current linked device_id, and retains the confirm-on-device hint for other iPhones.
   const callMock = vi.fn().mockResolvedValue({ opened: true });
   const prevNative = (window as unknown as { avibeNative?: unknown }).avibeNative;
   (window as unknown as { avibeNative?: unknown }).avibeNative = {
@@ -365,15 +381,17 @@ it('renders pending device alarm and reminder rows alongside vault rows and invo
         <VaultPendingRequests
           surface="vaults"
           requests={[]}
-          deviceRequests={deviceRequests}
+          deviceRequests={[...deviceRequests, otherPhoneRequest]}
+          currentDeviceId="dev_1"
           onSettled={vi.fn()}
           onDeviceRequestOpened={onOpened}
         />
       </MemoryRouter>,
     );
-    const confirmButtons = screen.getAllByRole('button', { name: 'vaults.requests.deviceConfirm' });
-    expect(confirmButtons).toHaveLength(2);
-    fireEvent.click(confirmButtons[0]);
+    const viewButtons = screen.getAllByRole('button', { name: 'vaults.requests.deviceConfirm' });
+    expect(viewButtons).toHaveLength(2);
+    expect(screen.getAllByText('vaults.requests.deviceConfirmOn')).toHaveLength(1);
+    fireEvent.click(viewButtons[0]);
     await waitFor(() => expect(callMock).toHaveBeenCalledWith('device.openRequest', { requestId: 'dreq_alarm_1' }));
     await waitFor(() => expect(onOpened).toHaveBeenCalledTimes(1));
   } finally {

@@ -7174,7 +7174,7 @@
       "detailsOnReview": "Signing request · details on Review",
       "deviceAlarm": "Create alarm",
       "deviceReminder": "Add reminder",
-      "deviceConfirm": "Confirm",
+      "deviceConfirm": "View",
       "deviceConfirmOn": "Confirm on {{device}}",
       "deviceOpenUnavailable": "Open Avibe on {{device}} to confirm this request.",
       "deviceToday": "Today",

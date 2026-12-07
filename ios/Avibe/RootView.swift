@@ -210,6 +210,8 @@ private struct SystemScheduleConfirmationOverlay: View {
 
     private var isAlarm: Bool { confirmation.request.kind == .alarm }
 
+    private var canDefer: Bool { confirmation.canDefer && !confirmation.isSubmitting }
+
     private var headerTitleKey: String {
         isAlarm
             ? "system_schedule.confirm.alarm.action"
@@ -242,18 +244,22 @@ private struct SystemScheduleConfirmationOverlay: View {
             Color.black.opacity(0.28)
                 .ignoresSafeArea()
                 .onTapGesture {
-                    if !confirmation.isSubmitting {
+                    if canDefer {
                         deferConfirmation()
                     }
                 }
 
             VStack(alignment: .leading, spacing: 0) {
-                Capsule()
-                    .fill(Color.secondary.opacity(0.35))
-                    .frame(width: 40, height: 5)
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, 10)
-                    .padding(.bottom, 14)
+                if confirmation.canDefer {
+                    Capsule()
+                        .fill(Color.secondary.opacity(0.35))
+                        .frame(width: 40, height: 5)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 10)
+                        .padding(.bottom, 14)
+                } else {
+                    Spacer().frame(height: 20)
+                }
 
                 HStack(spacing: 10) {
                     ZStack {
@@ -268,7 +274,7 @@ private struct SystemScheduleConfirmationOverlay: View {
                         .font(.subheadline.weight(.semibold))
                         .accessibilityFocused($titleIsFocused)
                     Spacer(minLength: 8)
-                    if !confirmation.isSubmitting {
+                    if canDefer {
                         Button(action: deferConfirmation) {
                             Text("system_schedule.confirm.later")
                                 .font(.footnote.weight(.medium))
@@ -414,11 +420,11 @@ private struct SystemScheduleConfirmationOverlay: View {
             .gesture(
                 DragGesture(minimumDistance: 12)
                     .onChanged { value in
-                        guard !confirmation.isSubmitting else { return }
+                        guard canDefer else { return }
                         dragOffset = max(0, value.translation.height)
                     }
                     .onEnded { value in
-                        guard !confirmation.isSubmitting else {
+                        guard canDefer else {
                             dragOffset = 0
                             return
                         }

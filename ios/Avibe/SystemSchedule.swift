@@ -205,6 +205,21 @@ struct SystemScheduleConfirmation: Identifiable, Equatable {
     let request: SystemScheduleRequest
     let instanceName: String
     let isSubmitting: Bool
+    let canDefer: Bool
+
+    init(
+        id: UUID,
+        request: SystemScheduleRequest,
+        instanceName: String,
+        isSubmitting: Bool,
+        canDefer: Bool = false
+    ) {
+        self.id = id
+        self.request = request
+        self.instanceName = instanceName
+        self.isSubmitting = isSubmitting
+        self.canDefer = canDefer
+    }
 }
 
 struct SystemScheduleErrorDetail: Equatable {

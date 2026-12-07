@@ -85,8 +85,17 @@ function pendingVaultRequestsValue(fixtures: WorkbenchFixtures): PendingVaultReq
 }
 
 function pendingDeviceRequestsValue(fixtures: WorkbenchFixtures): PendingDeviceRequests {
-  const listed = (fixtures.api?.['/api/devices/requests/pending'] as { requests?: PendingDeviceRequest[] } | undefined)?.requests ?? [];
-  return { requests: listed, refresh: () => {}, forget: () => {} };
+  const payload = fixtures.api?.['/api/devices/requests/pending'] as
+    | { requests?: PendingDeviceRequest[]; current_device_id?: string | null }
+    | undefined;
+  const listed = payload?.requests ?? [];
+  const currentDeviceId =
+    payload?.current_device_id !== undefined
+      ? payload.current_device_id
+      : fixtures.nativeShell?.deviceOpenRequest
+        ? (listed[0]?.device_id ?? null)
+        : null;
+  return { requests: listed, currentDeviceId, refresh: () => {}, forget: () => {} };
 }
 
 function statusValue(fixtures: WorkbenchFixtures) {

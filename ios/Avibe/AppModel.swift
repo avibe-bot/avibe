@@ -1644,7 +1644,8 @@ final class AppModel: ObservableObject {
                 instanceName: context.link == nil
                     ? selectedInstanceName() ?? request.instanceID
                     : instanceName(id: request.instanceID) ?? request.instanceID,
-                isSubmitting: false
+                isSubmitting: false,
+                canDefer: context.link != nil
             )
             presented?()
             let delay = max(0, request.expiresAt.timeIntervalSince(now))
@@ -1896,7 +1897,8 @@ final class AppModel: ObservableObject {
             request: pending.request,
             instanceName: systemScheduleConfirmation?.instanceName
                 ?? pending.request.instanceID,
-            isSubmitting: true
+            isSubmitting: true,
+            canDefer: false
         )
         Task { @MainActor [weak self, weak pending] in
             guard let self, let pending else { return }
@@ -1941,7 +1943,8 @@ final class AppModel: ObservableObject {
     func deferSystemSchedule(id: UUID) {
         guard let pending = pendingSystemSchedule,
               pending.id == id,
-              !pending.isSubmitting
+              !pending.isSubmitting,
+              pending.context.link != nil
         else {
             return
         }

@@ -261,7 +261,11 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
   // answered here with the same rows and dialog as on Vaults (ui/design: inbox/approvals/desktop).
   // Entering the Inbox reads them again, so one that expired meanwhile leaves the list and the badge.
   const { requests: pendingRequests, refresh: refreshPendingRequests, forget: forgetPendingRequest } = usePendingVaultRequestsList();
-  const { requests: pendingDeviceRequests, refresh: refreshPendingDeviceRequests } = usePendingDeviceRequestsList();
+  const {
+    requests: pendingDeviceRequests,
+    currentDeviceId: linkedDeviceId,
+    refresh: refreshPendingDeviceRequests,
+  } = usePendingDeviceRequestsList();
   const waitingRequests = useMemo(() => liveVaultRequests(pendingRequests, minute * 60_000), [pendingRequests, minute]);
   const waitingDeviceRequests = useMemo(
     () => livePendingDeviceRequests(pendingDeviceRequests, minute * 60_000),
@@ -406,6 +410,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
         surface="inbox"
         requests={waitingRequests}
         deviceRequests={waitingDeviceRequests}
+        currentDeviceId={linkedDeviceId}
         onSettled={onRequestSettled}
         onDeviceRequestOpened={refreshPendingDeviceRequests}
       />
