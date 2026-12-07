@@ -2888,4 +2888,64 @@ describe('slide-to-Edit and slide-to-Lock arc', () => {
     expect(priorTake.setAside).toHaveBeenCalledTimes(1);
     expect(hold.outcome).toBe('kept');
   });
+
+  it('combines mixed non-live/live Cancel/Undo segments, detaches prior takes on unmount, and preserves Edit intent on retry', async () => {
+    const onEdit = vi.fn();
+    const el = await mountArc({ onEdit });
+
+    // Non-live take[0] -> Cancel -> Undo -> live take[1] -> Cancel -> Undo -> take[2] -> Send.
+    await startArcHold(el, 'touch');
+    const lock = pointOf('lock');
+    await act(async () => { pipeline.takes[0].input.onLiveChange?.(false); });
+    move(el, lock.y, lock.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: lock.x, clientY: lock.y });
+    act(() => hold.cancelLocked());
+    act(() => hold.undoCancel());
+    await elapse(0);
+    await flush();
+    await speak('第二段');
+    act(() => hold.cancelLocked());
+    act(() => hold.undoCancel());
+    await elapse(0);
+    await flush();
+    act(() => hold.sendLocked());
+    await act(async () => {
+      pipeline.takes[0].resolve('第一段');
+      pipeline.takes[2].resolve('第三段');
+    });
+    await flush();
+    expect(send).toHaveBeenCalledWith('第一段第二段第三段', { input: 'voice' });
+
+    // Edit on a non-live take fails transcription -> Retry lands in onEdit instead of sending.
+    send.mockClear();
+    await startArcHold(el, 'touch');
+    await elapse(600);
+    const editTake = pipeline.takes[pipeline.takes.length - 1];
+    const edit = pointOf('edit');
+    move(el, edit.y, edit.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: edit.x, clientY: edit.y });
+    editTake.retry.mockResolvedValue('重试后的编辑文字');
+    await act(async () => { editTake.reject(new VoiceTranscriptionError('failed', 'offline')); });
+    await flush();
+    expect(hold.phase).toBe('interrupted');
+    await act(async () => { hold.retry(); });
+    await flush();
+    expect(onEdit).toHaveBeenCalledWith('重试后的编辑文字');
+    expect(send).not.toHaveBeenCalled();
+
+    // Unmounting while a non-live Cancel -> Undo take is live detaches both replacement and priorTake.
+    await startArcHold(el, 'touch');
+    const priorForUnmount = pipeline.takes[pipeline.takes.length - 1];
+    await act(async () => { priorForUnmount.input.onLiveChange?.(false); });
+    move(el, lock.y, lock.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: lock.x, clientY: lock.y });
+    act(() => hold.cancelLocked());
+    act(() => hold.undoCancel());
+    await elapse(0);
+    await flush();
+    const replacementForUnmount = pipeline.takes[pipeline.takes.length - 1];
+    cleanup();
+    expect(priorForUnmount.detach).toHaveBeenCalledTimes(1);
+    expect(replacementForUnmount.detach).toHaveBeenCalledTimes(1);
+  });
 });

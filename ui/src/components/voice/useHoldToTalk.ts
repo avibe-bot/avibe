@@ -782,12 +782,8 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
   }, [end, landDetachedPriors, reset, setFinalizing, setSettleFor, toPhase, updateEditText, updateStash, updateText]);
 
   const resolveCombinedWords = useCallback(async (current: Take, words: string): Promise<string> => {
-    let prefix = current.prefixText;
-    if (!prefix && current.priorPromise) {
-      const prior = await current.priorPromise.catch(() => null);
-      if (prior) prefix = prior;
-    }
-    return joinVoiceText(prefix, words);
+    const prior = current.priorPromise ? (await current.priorPromise.catch(() => null))?.trim() ?? '' : '';
+    return joinVoiceText(joinVoiceText(prior, current.prefixText), words);
   }, []);
 
   const settle = useCallback((current: Take, words: string) => {
@@ -1385,13 +1381,19 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       prefixText = joinVoiceText(current.prefixText, currentHeard) || `${savedText}${savedStash}`.trim();
       if (!currentHeard && liveUnavailableRef.current && current.started) {
         // Non-live take with no preview yet: stop the microphone immediately and keep finalizing
-        // in the background during the 5-second undo window; compose with any earlier undo promise
-        // so repeated Cancel/Undo preserves every earlier segment.
+        // in the background during the 5-second undo window; fold any earlier prefixText into
+        // priorPromise so mixed live/non-live Cancel/Undo cycles stay strictly chronological.
         current.ending = 'undo-hold';
         const thisPromise = current.dictation.done.then((words) => words.trim() || null, () => null);
+        const earlierPrefix = prefixText;
+        prefixText = '';
         priorPromise = current.priorPromise
-          ? Promise.all([current.priorPromise, thisPromise]).then(([a, b]) => joinVoiceText(a ?? '', b ?? '') || null)
-          : thisPromise;
+          ? Promise.all([current.priorPromise, thisPromise]).then(
+            ([a, b]) => joinVoiceText(joinVoiceText(a ?? '', earlierPrefix), b ?? '') || null,
+          )
+          : earlierPrefix
+            ? thisPromise.then((b) => joinVoiceText(earlierPrefix, b ?? '') || null)
+            : thisPromise;
         priorTakes = [...existingPriors, current];
         current.dictation.finish();
       } else if (current.priorPromise) {
@@ -1680,14 +1682,23 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       saved.interruptedTake?.dictation.abort();
       saved.priorTakes?.forEach((prior) => prior.dictation.abort());
     }
-    for (const prior of detachedPriorsRef.current) prior.dictation.abort();
+    const keepDetached = phaseRef.current === 'interrupted';
+    for (const prior of detachedPriorsRef.current) {
+      if (keepDetached) prior.dictation.detach();
+      else prior.dictation.abort();
+    }
     detachedPriorsRef.current = [];
     const current = take.current;
     take.current = null;
     if (current) {
       if (current.adopt && !current.started) void nativeVoiceHoldReject(current.adopt);
-      if (current.started && current.ending !== 'cancel' && current.ending !== 'undo-hold') current.dictation.detach();
-      else current.dictation.abort();
+      if (current.started && current.ending !== 'cancel' && current.ending !== 'undo-hold') {
+        current.priorTakes?.forEach((prior) => prior.dictation.detach());
+        current.dictation.detach();
+      } else {
+        current.priorTakes?.forEach((prior) => prior.dictation.abort());
+        current.dictation.abort();
+      }
       current.ending = 'cancel';
     }
     if (clock.current) clearInterval(clock.current);
@@ -1955,10 +1966,11 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     const current = take.current;
     if (!desktopVoiceLock.allowed() || retryingKeptTake.current || phaseRef.current !== 'interrupted' || !current || !current.dictation.canRetry()) return;
     const lockToken = desktopVoiceLock.token();
+    const forEdit = current.ending === 'edit';
     retryingKeptTake.current = true;
-    current.ending = 'send';
+    current.ending = forEdit ? 'edit' : 'send';
     setFinalizing(true);
-    setSettleFor('send');
+    setSettleFor(forEdit ? 'edit' : 'send');
     toPhase('settling');
     void current.dictation.retry({ before: '', after: '' }).then(
       async (words) => {
@@ -1972,6 +1984,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
           return;
         }
         if (!combined.trim()) end('too-short');
+        else if (forEdit) landEdit(current, combined.trim());
         else void deliver(combined.trim());
       },
       (error: unknown) => {
@@ -1982,7 +1995,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
         interrupt(failureReason(current, error), textRef.current);
       },
     );
-  }, [deliver, end, interrupt, resolveCombinedWords, setFinalizing, setSettleFor, toPhase, updateStash, updateText]);
+  }, [deliver, end, interrupt, landEdit, resolveCombinedWords, setFinalizing, setSettleFor, toPhase, updateStash, updateText]);
 
   const discard = useCallback(() => {
     clearUndo(true);
