@@ -1412,22 +1412,23 @@ def test_heart_rounding_tolerance_never_hides_invalid_ranges(value):
     assert (error.value.code, error.value.status) == ("invalid_payload", 422)
 
 
-def test_steps_fractional_count_normalizes_to_whole_steps_on_upload(paired_store):
+@pytest.mark.parametrize("raw_count,expected", [
+    (4812.375, 4812),
+    (4812.5, 4812),
+    (4813.5, 4814),
+    (4812.6, 4813),
+    (-0.0, 0),
+    (float(2**53 - 1), 2**53 - 1),
+])
+def test_steps_fractional_count_normalizes_to_whole_steps_on_upload(paired_store, raw_count, expected):
     paired, _ = pair_device(paired_store, names=["steps"])
     device = device_for(paired_store, paired)
     payload = upload_payload(seq=1, day="2026-11-18", names=("steps",))
-    payload["items"][0]["value"] = {"count": 4812.375}
+    payload["items"][0]["value"] = {"count": raw_count}
     paired_store.upload(device, payload)
     result = paired_store.read(["steps"], "2026-11-18", "2026-11-18", caller="test")
     stored = result["metrics"]["steps"]["items"][0]["value"]["count"]
-    assert stored == 4812 and type(stored) is int
-
-    payload_up = upload_payload(seq=2, day="2026-11-18", names=("steps",))
-    payload_up["items"][0]["value"] = {"count": 4812.6}
-    paired_store.upload(device, payload_up)
-    result = paired_store.read(["steps"], "2026-11-18", "2026-11-18", caller="test")
-    stored = result["metrics"]["steps"]["items"][0]["value"]["count"]
-    assert stored == 4813 and type(stored) is int
+    assert stored == expected and type(stored) is int
 
 
 @pytest.mark.parametrize("bad_count", [
