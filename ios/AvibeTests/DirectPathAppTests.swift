@@ -1383,9 +1383,11 @@ final class DirectPathAppTests: XCTestCase {
                 case "network": answers.replace(with: .status(500))
                 default: break
                 }
+                // This fixture's document does not report an open finish.
+                // Its authentication assertions do not depend on the open clock.
                 let reopened = try await makeApp(directTransport: nil,
-                    sessionResponse: { answers.response }, systemSchedulePlatform: platform,
-                    systemScheduleNow: { now }, systemScheduleFileURL: url,
+                    sessionResponse: { answers.response }, runtimeOpenTiming: RuntimeOpenManualTiming(),
+                    systemSchedulePlatform: platform, systemScheduleNow: { now }, systemScheduleFileURL: url,
                     launchesWithInstanceOneSelected: true, beforeTheAppExists: {
                         self.appDefaults?.removeObject(forKey: Self.selectionKey)
                     })
@@ -1935,8 +1937,11 @@ final class DirectPathAppTests: XCTestCase {
             var failAt = Int.max
             let platform = RuntimeSystemSchedulePlatform()
             platform.holdBeforeSystemCreation = true
-            let app = try await makeApp(directTransport: nil, systemSchedulePlatform: platform,
-                systemScheduleNow: { now }, systemScheduleCheckpoint: {
+            // The fixture never reports a navigation finish to AppModel. Keep
+            // its open clock still so WebKit cannot time out the runtime and
+            // revoke schedule authority while this test exercises cancellation.
+            let app = try await makeApp(directTransport: nil, runtimeOpenTiming: RuntimeOpenManualTiming(),
+                systemSchedulePlatform: platform, systemScheduleNow: { now }, systemScheduleCheckpoint: {
                     if $0 == .beforeDirectorySync {
                         commits += 1
                         if commits >= failAt { throw CocoaError(.fileWriteUnknown) }
@@ -5743,9 +5748,12 @@ final class DirectPathAppTests: XCTestCase {
     func testAnAppAlivePastTheConfirmationsLifetimeClosesItsPageAndAsksFirst() async throws {
         let center = NotificationCenter()
         let session = SessionAnswerOverride()
+        // Session confirmation age is set below. An unrelated open deadline
+        // must not close the fixture page or drop the path before delivery.
         let app = try await makeApp(
             directTransport: nil,
             sessionResponse: { session.response },
+            runtimeOpenTiming: RuntimeOpenManualTiming(),
             runtimeOpenNotificationCenter: center
         )
         let defaults = try XCTUnwrap(appDefaults)
