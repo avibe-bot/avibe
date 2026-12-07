@@ -33,6 +33,29 @@ POLICY = ROOT / "cua-driver" / "policy-macos.yaml"
 WINDOWS_POLICY = ROOT / "cua-driver" / "policy.yaml"
 TOOL_SNAPSHOT = ROOT / "cua-driver" / "tools-v0.31.0.json"
 WINDOWS_TOOL_SNAPSHOT = ROOT / "cua-driver" / "tools-windows-v0.31.0.json"
+# Released policy/snapshot pairs the shell selects for a Runtime that does not
+# advertise the current profile. Bytes are frozen: these digests are what the
+# released Runtimes approve, so a change here can never be compatible.
+RELEASED_PROFILE_ASSETS = (
+    (
+        ROOT / "cua-driver" / "legacy" / "policy.yaml",
+        "8960af7f5151efdbf214ab154e47c5231b9683d2f9b9b5c9c6612df1f24e347b",
+        ROOT / "cua-driver" / "legacy" / "tools-v0.31.0.json",
+        "45e30d82b6744d334029fae30b350a9e611fe5fe6f90b403126f6a4d819dc456",
+    ),
+    (
+        ROOT / "cua-driver" / "legacy" / "policy.yaml",
+        "8960af7f5151efdbf214ab154e47c5231b9683d2f9b9b5c9c6612df1f24e347b",
+        ROOT / "cua-driver" / "legacy" / "tools-windows-v0.31.0.json",
+        "20bfe2c6c205c22e35465706736704f5f8effbab88a1e79357646f556d9a5cad",
+    ),
+    (
+        ROOT / "cua-driver" / "menu" / "policy.yaml",
+        "0e11b194cf279d08921d4c4802aa31b62a047538e4dc2d370015cc521b9508f6",
+        ROOT / "cua-driver" / "menu" / "tools-v0.31.0.json",
+        "3fe24ebf57c56f778e91cdba2ec77d4c3882e68477acb4919c6d3a25374eba97",
+    ),
+)
 
 
 def digest(path: Path) -> str:
@@ -138,7 +161,17 @@ def load_manifest(path: Path = SOURCES) -> dict:
         if not patch_path.is_file() or digest(patch_path) != entry["sha256"]:
             raise ValueError("pinned Windows Cua Driver patch chain hash mismatch")
     load_windows_snapshot(payload)
+    verify_released_profile_assets()
     return payload
+
+
+def verify_released_profile_assets() -> None:
+    for policy, policy_sha256, snapshot, snapshot_sha256 in RELEASED_PROFILE_ASSETS:
+        if not policy.is_file() or digest(policy) != policy_sha256:
+            raise ValueError(f"released Computer Use policy changed: {policy.relative_to(ROOT)}")
+        if not snapshot.is_file() or digest(snapshot) != snapshot_sha256:
+            raise ValueError(f"released Computer Use snapshot changed: {snapshot.relative_to(ROOT)}")
+        verify_managed_policy_surface(policy_path=policy, snapshot_path=snapshot)
 
 
 def load_windows_snapshot(manifest: dict) -> dict:

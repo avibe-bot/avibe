@@ -36,7 +36,9 @@ from vibe.i18n import t as i18n_t
 from core.computer_use import (
     COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS,
     ComputerUseState,
+    ComputerUseStateError,
     ComputerUseStatus,
+    ToolSnapshot,
     computer_use_state_path,
     effective_computer_use_status,
     read_computer_use_state,
@@ -515,12 +517,18 @@ class _SessionState:
     element_token_windows: dict[str, tuple[int, int]] = field(default_factory=dict)
 
 
-def _load_snapshot(
-    state_path: Path,
-) -> tuple[list[dict[str, Any]], set[str], frozenset[str]]:
-    state = read_computer_use_state(state_path)
-    if state is None:
-        raise RuntimeError("computer-use state is missing")
+_SurfaceKey = tuple[tuple[str, int], ToolSnapshot]
+
+
+@dataclass(frozen=True)
+class _ToolSurface:
+    key: _SurfaceKey
+    tools: list[dict[str, Any]]
+    accepts_session: frozenset[str]
+    names: frozenset[str]
+
+
+def _load_snapshot(state: ComputerUseState) -> _ToolSurface:
     try:
         snapshot_bytes = state.tool_snapshot.path.read_bytes()
     except OSError as exc:
@@ -571,7 +579,12 @@ def _load_snapshot(
         schema["required"] = [*dict.fromkeys([*required, "session"])]
         tool.pop("outputSchema", None)
         advertised.append(tool)
-    return advertised, accepted_session, frozenset(tool["name"] for tool in advertised)
+    return _ToolSurface(
+        (state.daemon_key, state.tool_snapshot),
+        advertised,
+        frozenset(accepted_session),
+        frozenset(tool["name"] for tool in advertised),
+    )
 
 
 def _bounded_diagnostic(value: Any) -> str | None:
@@ -1091,55 +1104,62 @@ class ComputerUseServer:
     ) -> None:
         self._state_path = state_path or computer_use_state_path()
         _remove_legacy_lease_files(self._state_path.parent)
-        (
-            self._tools,
-            self._upstream_accepts_session,
-            self._tool_names,
-        ) = _load_snapshot(self._state_path)
+        initial = read_computer_use_state(self._state_path)
+        if initial is None:
+            raise RuntimeError("computer-use state is missing")
+        self._surface = _load_snapshot(initial)
         self._status_reader = status_reader or (
             lambda: effective_computer_use_status(state_path=self._state_path)
         )
         self._upstream_factory = upstream_factory
         self._target_lock_manager = target_lock_manager or _TargetLockManager()
         self._upstream: Upstream | None = None
-        self._upstream_daemon_key: tuple[str, int] | None = None
+        self._upstream_key: _SurfaceKey | None = None
         self._upstream_lock = asyncio.Lock()
         self._session_locks: dict[str, asyncio.Lock] = {}
         self._sessions: dict[str, _SessionState] = {}
 
+    def _surface_for(self, state: ComputerUseState) -> _ToolSurface:
+        surface = self._surface
+        if surface.key != (state.daemon_key, state.tool_snapshot):
+            surface = self._surface = _load_snapshot(state)
+        return surface
+
     @property
     def tools(self) -> list[dict[str, Any]]:
-        return deepcopy(self._tools)
+        # Discovery needs the published surface, not a live socket or proxy.
+        try:
+            state = read_computer_use_state(self._state_path)
+            return deepcopy(self._surface_for(state).tools) if state is not None else []
+        except (OSError, RuntimeError, ComputerUseStateError):
+            return []
 
-    def _current_ready_daemon_key(self) -> tuple[str, int] | None:
+    def _revalidate_daemon_key(self, expected: _SurfaceKey) -> None:
         status = self._status_reader()
-        if status.status != "ready" or status.state is None:
-            return None
-        return status.state.daemon_key
-
-    def _revalidate_daemon_key(self, expected: tuple[str, int]) -> None:
-        if self._current_ready_daemon_key() != expected:
+        state = status.state
+        current = None if state is None else (state.daemon_key, state.tool_snapshot)
+        if status.status != "ready" or current != expected:
             raise _DaemonGenerationChanged(
                 "computer-use daemon generation changed before forwarding"
             )
 
     async def _ensure_upstream(self, state: ComputerUseState) -> Upstream:
         async with self._upstream_lock:
-            daemon_key = state.daemon_key
+            key = (state.daemon_key, state.tool_snapshot)
             if (
                 self._upstream is not None
                 and self._upstream.alive
-                and self._upstream_daemon_key == daemon_key
+                and self._upstream_key == key
             ):
                 return self._upstream
             previous = self._upstream
             self._upstream = None
-            self._upstream_daemon_key = None
+            self._upstream_key = None
             if previous is not None:
                 await previous.close()
             upstream = await self._upstream_factory(state)
             self._upstream = upstream
-            self._upstream_daemon_key = daemon_key
+            self._upstream_key = key
             for session_state in self._sessions.values():
                 session_state.active_proxy_serial = None
                 session_state.active_daemon_key = None
@@ -1154,7 +1174,7 @@ class ComputerUseServer:
             current = self._upstream is upstream
             if current:
                 self._upstream = None
-                self._upstream_daemon_key = None
+                self._upstream_key = None
                 for session_state in self._sessions.values():
                     session_state.active_proxy_serial = None
                     session_state.active_daemon_key = None
@@ -1312,7 +1332,8 @@ class ComputerUseServer:
                 dispatched=False,
             )
         session = session.strip()
-        if name not in self._tool_names or (name == "invoke_menu" and _windows_host()):
+        # Snapshot membership is checked per admission attempt below.
+        if name == "invoke_menu" and _windows_host():
             return _error_result("unknown_tool", dispatched=False, tool=name)
         if not isinstance(arguments, dict):
             return _error_result(
@@ -1363,6 +1384,18 @@ class ComputerUseServer:
                             reason=status.reason,
                         )
                     state = status.state
+                    # Pin membership and wire schema together on every attempt.
+                    try:
+                        surface = self._surface_for(state)
+                    except RuntimeError:
+                        return _error_result(
+                            "computer_use_unavailable",
+                            dispatched=False,
+                            status="unavailable",
+                            reason="snapshot_invalid",
+                        )
+                    if name not in surface.names:
+                        return _error_result("unknown_tool", dispatched=False, tool=name)
                     if launch_path is None and name == "launch_app" and _windows_host():
                         launch_path = await asyncio.to_thread(
                             _windows_executable_path, arguments.get("path")
@@ -1370,7 +1403,7 @@ class ComputerUseServer:
                     upstream = await self._ensure_upstream(state)
                     await asyncio.to_thread(
                         self._revalidate_daemon_key,
-                        state.daemon_key,
+                        surface.key,
                     )
                     session_state = self._sessions.setdefault(
                         session,
@@ -1392,7 +1425,7 @@ class ComputerUseServer:
                                 **discovery_arguments,
                                 "session": session,
                             }
-                            if discovery_tool not in self._upstream_accepts_session:
+                            if discovery_tool not in surface.accepts_session:
                                 forwarded_discovery.pop("session", None)
                             discovered = await self._upstream_call(
                                 upstream,
@@ -1433,7 +1466,7 @@ class ComputerUseServer:
                     if launch_path is not None:
                         forwarded["path"] = launch_path
                     forwarded["session"] = session
-                    if name not in self._upstream_accepts_session:
+                    if name not in surface.accepts_session:
                         forwarded.pop("session", None)
 
                     target_lock = await self._target_lock_manager.acquire(
@@ -1445,7 +1478,7 @@ class ComputerUseServer:
                     async with target_lock:
                         await asyncio.to_thread(
                             self._revalidate_daemon_key,
-                            state.daemon_key,
+                            surface.key,
                         )
                         pre_forward = False
                         result = await self._upstream_call(
@@ -1661,7 +1694,7 @@ class ComputerUseServer:
         async with self._upstream_lock:
             upstream = self._upstream
             self._upstream = None
-            self._upstream_daemon_key = None
+            self._upstream_key = None
         if upstream is not None:
             await upstream.close()
 

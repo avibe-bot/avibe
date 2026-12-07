@@ -6,6 +6,7 @@ import json
 import re
 import shlex
 import socket
+import sys
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -65,6 +66,9 @@ def test_parser_covers_the_allowlisted_driver_operations_without_session_id() ->
         (["computer", "observe", "apps"], ("observe", "apps")),
         (["computer", "observe", "windows"], ("observe", "windows")),
         (["computer", "observe", "window"], ("observe", "window")),
+        (["computer", "observe", "session"], ("observe", "session")),
+        (["computer", "cursor", "enabled"], ("cursor", "enabled")),
+        (["computer", "cursor", "theme"], ("cursor", "theme")),
         (["computer", "zoom"], ("zoom",)),
         (["computer", "activate"], ("activate",)),
         (["computer", "click"], ("click",)),
@@ -85,6 +89,8 @@ def test_parser_covers_the_allowlisted_driver_operations_without_session_id() ->
         args = parser.parse_args(argv)
         if path[0] == "observe":
             command_path = ("observe", args.computer_observe_command)
+        elif path[0] == "cursor":
+            command_path = ("cursor", args.computer_cursor_command)
         elif path[0] == "clipboard":
             command_path = ("clipboard", args.computer_clipboard_command)
         else:
@@ -133,6 +139,8 @@ def test_packaged_skill_examples_parse_and_match_the_pinned_driver_schema() -> N
             continue
         if args.computer_command == "observe":
             path = ("observe", args.computer_observe_command)
+        elif args.computer_command == "cursor":
+            path = ("cursor", args.computer_cursor_command)
         elif args.computer_command == "clipboard":
             path = ("clipboard", args.computer_clipboard_command)
         else:
@@ -141,7 +149,9 @@ def test_packaged_skill_examples_parse_and_match_the_pinned_driver_schema() -> N
         arguments = build_driver_arguments(args.args_json, args.arg)
         arguments = prepare_arguments_for_output(tool, arguments, args.output)
         errors = sorted(
-            Draft7Validator(schemas[tool]).iter_errors(arguments),
+            Draft7Validator(schemas[tool]).iter_errors(
+                {**arguments, "session": "example"} if "session" in schemas[tool].get("properties", {}) else arguments
+            ),
             key=lambda error: tuple(error.path),
         )
         assert not errors, f"{command}: {[error.message for error in errors]}"
@@ -726,6 +736,216 @@ def test_internal_client_treats_post_connect_transport_failure_as_ambiguous() ->
                     )
         finally:
             listener.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="real Unix control socket")
+async def test_session_commands_bind_only_public_settings_to_the_admitted_session(
+    tmp_path, monkeypatch, capsys,
+):
+    import uvicorn
+
+    from core.computer_server import ComputerUseServer
+    from core.computer_use import ComputerUseStatus
+    from tests.test_computer_server import FakeUpstream, _state
+
+    sessions = ("ses-one", "ses-two")
+    states = {
+        sid: {
+            "session": sid, "capture_scope": "auto", "effective_scope": "window",
+            "desktop_capture_authorized": False, "desktop_unlocked": False,
+            "escalation_reason": None, "escalation_detail": None,
+        }
+        for sid in sessions
+    }
+    states[sessions[1]].update(capture_scope="window")
+
+    class Driver(FakeUpstream):
+        async def request(self, method, params):
+            reply = await super().request(method, params)
+            if params["name"] == "get_session_state":
+                reply["result"] = _structured(states[params["arguments"]["session"]])
+            return reply
+
+    driver = Driver()
+    state_path, state = _state(tmp_path)
+    computer = ComputerUseServer(
+        state_path=state_path,
+        status_reader=lambda: ComputerUseStatus("ready", None, state),
+        upstream_factory=lambda _: asyncio.sleep(0, result=driver),
+    )
+    controller = SimpleNamespace(
+        controller_id="test", computer_use_server=computer,
+        _session_id_from_context=lambda context: context.platform_specific["agent_session_id"],
+    )
+    app = internal_server.create_app(controller)
+    tasks = [asyncio.create_task(asyncio.sleep(60)) for _ in sessions]
+    for sid, task in zip(sessions, tasks):
+        controller.session_turns.in_flight[sid] = session_turns.Turn(task=task, context=MessageContext(
+            user_id="user", channel_id="channel", platform="avibe",
+            platform_specific={"agent_session_id": sid, "turn_token": sid},
+        ))
+    parser = cli.build_parser()
+    with tempfile.TemporaryDirectory(prefix="cu-", dir="/tmp") as directory:
+        path = Path(directory) / "test.sock"
+        monkeypatch.setattr("vibe.internal_client.default_socket_path", lambda: path)
+        listener = _bind_socket(path)
+        server = uvicorn.Server(uvicorn.Config(app, log_config=None, lifespan="off"))
+        serving = asyncio.create_task(server.serve(sockets=[listener]))
+        try:
+            async def invoke(*args):
+                parsed = parser.parse_args(["computer", *args, "--json"])
+                status = await asyncio.to_thread(cli.cmd_computer, parsed)
+                return status, json.loads(capsys.readouterr().out)
+
+            expected = []
+            for sid, enabled in zip(sessions, (True, False)):
+                monkeypatch.setenv("AVIBE_SESSION_ID", sid)
+                status, body = await invoke("observe", "session")
+                assert status == 0 and body["result"]["structuredContent"] == states[sid]
+                assert (await invoke("cursor", "enabled", "--arg", f"enabled={json.dumps(enabled)}"))[0] == 0
+                assert (await invoke("cursor", "theme", "--arg", "theme_id=cua.default"))[0] == 0
+                expected.extend([
+                    ("start_session", {"session": sid}),
+                    ("get_session_state", {"session": sid}),
+                    ("set_agent_cursor_enabled", {"session": sid, "enabled": enabled}),
+                    ("set_agent_cursor_theme", {"session": sid, "theme_id": "cua.default"}),
+                ])
+
+            with pytest.raises(cli.TaskCliError) as refused:
+                await invoke("observe", "session", "--args-json", '{"session":"ses-one"}')
+            assert refused.value.code == "invalid_computer_use_arguments"
+            for key in ("_session_id", "_transport_session_id", "cursor_id", "capture_scope"):
+                status, body = await invoke("observe", "session", "--arg", f"{key}=ses-one")
+                assert (status, body["error"]) == (1, "invalid_arguments")
+            for tool in ("get_session_state", "set_agent_cursor_enabled", "set_agent_cursor_theme"):
+                for key, error in (("session", "session_argument_forbidden"), ("_session_id", "invalid_arguments")):
+                    reply = await asyncio.to_thread(computer_use_sync, caller_session_id=sessions[1],
+                                                    tool=tool, arguments={key: sessions[0]})
+                    assert (reply["status_code"], reply["body"]["error"]) == (400, error)
+            monkeypatch.setenv("AVIBE_SESSION_ID", "ses-inactive")
+            status, body = await invoke("observe", "session")
+            assert (status, body["error"]) == (1, "active_turn_required")
+            monkeypatch.delenv("AVIBE_SESSION_ID")
+            with pytest.raises(cli.TaskCliError) as missing:
+                await invoke("observe", "session")
+            assert missing.value.code == "missing_caller_session"
+            assert [(p["name"], p["arguments"]) for _, p in driver.calls] == expected
+        finally:
+            server.should_exit = True
+            await serving
+            listener.close()
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await computer.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="real Unix control socket")
+@pytest.mark.parametrize(
+    ("snapshot_dir", "has_session_state"), [("legacy", False), (".", True)],
+    ids=("legacy29", "current32"),
+)
+@pytest.mark.parametrize("filename", ["tools-v0.31.0.json", "tools-windows-v0.31.0.json"], ids=("mac", "windows"))
+async def test_shipped_snapshots_keep_an_existing_command_and_gate_the_new_one(
+    snapshot_dir: str,
+    has_session_state: bool,
+    filename: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A Member reaches the real CLI against each platform's shipped snapshots.
+
+    This exercises the parser, role floor, local socket, route, active-Turn
+    admission, and snapshot-backed server. The driver is a Python fake, so the
+    result says nothing about native driver negotiation or Controller caching.
+    """
+
+    import uvicorn
+
+    from core.computer_server import ComputerUseServer
+    from core.computer_use import ComputerUseStatus
+    from tests.scenarios.permissions.test_cli_invocation_authority import _caller_env, _pair_instance
+    from tests.test_computer_server import FakeUpstream, _state
+
+    _pair_instance()  # Test-owned config and SQLite pairing; use real CLI authority resolution.
+    snapshot_source = Path("desktop/cua-driver") / snapshot_dir / filename
+    driver = FakeUpstream()
+    driver.blocked_tools = set()
+    state_path, state = _state(tmp_path, snapshot_source=snapshot_source)
+    computer = ComputerUseServer(
+        state_path=state_path,
+        status_reader=lambda: ComputerUseStatus("ready", None, state),
+        upstream_factory=lambda _value: asyncio.sleep(0, result=driver),
+    )
+    controller = SimpleNamespace(
+        controller_id="test",
+        computer_use_server=computer,
+        _session_id_from_context=lambda context: context.platform_specific[
+            "agent_session_id"
+        ],
+    )
+    app = internal_server.create_app(controller)
+    task = asyncio.create_task(asyncio.sleep(60))
+    controller.session_turns.in_flight["ses_cli_caller"] = session_turns.Turn(
+        task=task,
+        context=MessageContext(
+            user_id="user",
+            channel_id="channel",
+            platform="avibe",
+            platform_specific={
+                "agent_session_id": "ses_cli_caller",
+                "turn_token": "turn-1",
+            },
+        ),
+    )
+    for name, value in _caller_env("member").items():
+        monkeypatch.setenv(name, value)
+    with tempfile.TemporaryDirectory(prefix="cu-", dir="/tmp") as directory:
+        path = Path(directory) / "test.sock"
+        monkeypatch.setattr("vibe.internal_client.default_socket_path", lambda: path)
+        listener = _bind_socket(path)
+        server = uvicorn.Server(uvicorn.Config(app, log_config=None, lifespan="off"))
+        serving = asyncio.create_task(server.serve(sockets=[listener]))
+        try:
+
+            def run(argv: list[str]) -> tuple[int, dict]:
+                monkeypatch.setattr(sys, "argv", ["vibe", *argv, "--json"])
+                with pytest.raises(SystemExit) as exited:
+                    cli.main()
+                return int(exited.value.code or 0), json.loads(capsys.readouterr().out)
+
+            status, body = await asyncio.to_thread(run, ["computer", "observe", "apps"])
+            assert status == 0
+            assert body["tool"] == "list_apps"
+            assert body["result"]["structuredContent"]["tool"] == "list_apps"
+
+            expected_calls = ["start_session", "list_apps"]
+            status, body = await asyncio.to_thread(
+                run,
+                ["computer", "observe", "session"],
+            )
+            if has_session_state:
+                assert status == 0
+                assert body["tool"] == "get_session_state"
+                expected_calls.append("get_session_state")
+            else:
+                assert status == 1
+                assert body["result"]["structuredContent"]["code"] == "unknown_tool"
+                assert body["result"]["structuredContent"]["dispatched"] is False
+            assert [params for _method, params in driver.calls] == [
+                {"name": name, "arguments": {"session": "ses_cli_caller"}} for name in expected_calls
+            ]
+        finally:
+            server.should_exit = True
+            await serving
+            listener.close()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await computer.close()
 
 
 def test_internal_route_binds_computer_use_to_the_active_session() -> None:

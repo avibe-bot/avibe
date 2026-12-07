@@ -12,7 +12,7 @@ from dataclasses import dataclass
 import secrets
 from typing import TYPE_CHECKING, Any, Callable
 
-from core.computer_cli import COMPUTER_CLI_TOOLS
+from core.computer_cli import COMPUTER_SHARED_TOOLS
 
 if TYPE_CHECKING:
     from core.session_turns import SessionTurnManager, Turn
@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 _MAX_SCRIPT_TIMEOUT_SECONDS = 3600.0
 _INVALID_BINDING_RETENTION_SECONDS = 60.0
-_SCRIPT_TOOLS = frozenset({*COMPUTER_CLI_TOOLS.values(), "double_click"})
+_SCRIPT_TOOLS = frozenset({*COMPUTER_SHARED_TOOLS.values(), "double_click"})
 
 
 class ComputerScriptSessionError(RuntimeError):

@@ -32,7 +32,7 @@ def test_controller_ipc_owns_desktop_capability_and_identity(monkeypatch, os_nam
     monkeypatch.setattr(computer_use.platform_module, "machine", lambda: "AMD64")
     response = client.get("/internal/desktop/capabilities")
     assert response.status_code == 200
-    expected = {"computer_use_schema": 1, "controller_id": "controller-test"}
+    expected = {"computer_use_schema": 1, "computer_use_tool_profile": "session-display-v1", "controller_id": "controller-test"}
     if os_name == "nt":
         expected["computer_use_windows_schema"] = windows_schema
     assert response.json() == expected
@@ -86,25 +86,31 @@ def test_internal_client_preserves_valid_windows_capability_and_refuses_malforme
         assert asyncio.run(internal_client.desktop_capabilities()) == payload
 
 
-def test_ui_desktop_capabilities_are_forwarded_from_controller(monkeypatch) -> None:
-    """The native shell receives the stable public contract over /api."""
+@pytest.mark.parametrize("profile", [None, "unknown", "session-display-v1", True, {"path": "/untrusted"}])
+def test_ui_desktop_capabilities_are_forwarded_from_controller(monkeypatch, profile) -> None:
+    """Only the exact profile crosses Controller IPC and the shell's HTTP boundary."""
+    legacy = {"computer_use_schema": 1, "controller_id": "controller-test"}
+    payload = {**legacy, "snapshot_path": "/untrusted"}
+    if profile is not None:
+        payload["computer_use_tool_profile"] = profile
+    endpoint = SimpleNamespace(base_url="http://controller", headers={}, descriptor=None)
 
-    async def capabilities():
-        return {
-            "computer_use_schema": 1,
-            "controller_id": "controller-test",
-        }
+    async def resolve(_socket_path):
+        return endpoint
 
-    monkeypatch.setattr(internal_client, "desktop_capabilities", capabilities)
+    monkeypatch.setattr(internal_client, "_resolve_endpoint_async", resolve)
+    monkeypatch.setattr(internal_client, "_async_transport", lambda _: httpx.MockTransport(
+        lambda _: httpx.Response(200, json=payload)
+    ))
     response = app.test_client().get(
         "/api/desktop/capabilities",
         base_url="http://127.0.0.1:5123",
     )
     assert response.status_code == 200
-    assert response.get_json() == {
-        "computer_use_schema": 1,
-        "controller_id": "controller-test",
-    }
+    expected = dict(legacy)
+    if profile == "session-display-v1":
+        expected["computer_use_tool_profile"] = profile
+    assert response.get_json() == expected
     assert response.headers["Cache-Control"] == "no-store"
 
 
