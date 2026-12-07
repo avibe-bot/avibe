@@ -87,7 +87,10 @@ The launcher (`desktop/show-entry/main.swift`) still opens only
 - `cargo test --test show_entry_launcher` compiles `Lifecycle.swift` with
   `LifecycleTests.swift`. It covers host crash, quit/handover, and an
   already-exited host, as well as Dock-click/⌘Tab hand-off decisions.
-- `python3 desktop/scripts/test-show-entry.py <launcher> [<previous launcher>]`
-  checks the real installer, including the outdated-launcher refresh.
+- `cargo test --test show_entry_launcher` also runs the real installer on a
+  synthetic entry with no launcher record (an earlier Avibe's entry). The refresh
+  restores the record and keeps identity, name and icon. A current entry is left
+  untouched, and a refresh never creates an entry.
+- `python3 desktop/scripts/test-show-entry.py <launcher>` still passes unchanged.
 - Real-install smoke (Agent, on the acceptance package) for the issue's five
   acceptance points.
