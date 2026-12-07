@@ -367,11 +367,37 @@ final class HealthDataReaderTests: XCTestCase {
         XCTAssertTrue(rows[0]["value"] is NSNull)
         XCTAssertTrue(rows[0]["latest_sample_end_at"] is NSNull)
         XCTAssertEqual(rows[1]["availability"] as? String, "ok")
-        XCTAssertEqual(try value(rows[1])["count"] as? Double, 0)
+        XCTAssertEqual(try value(rows[1])["count"] as? Int64, 0)
         XCTAssertEqual(rows[1]["latest_sample_end_at"] as? String, "2026-11-18T02:42:00Z")
         XCTAssertEqual(rows[1]["timezone"] as? String, "Asia/Shanghai")
         XCTAssertEqual(rows[0]["closed"] as? Bool, true)
         XCTAssertEqual(rows[1]["closed"] as? Bool, false)
+    }
+
+    // Observable contract: fractional HealthKit step sums (midnight splits /
+    // merged sources) serialize as whole integer counts matching the server contract.
+    // Credible regression: raw Double serializes with decimals and fails server 422.
+    func testFractionalStepSumsRoundToWholeIntegerCounts() throws {
+        let aggregation = try window(days: 3)
+        let end = date("2026-11-18T00:05:00+08:00")
+        let rows = aggregation.steps([
+            aggregation.days[0].start: .init(value: 4812.375, latestSampleEnd: end),
+            aggregation.days[1].start: .init(value: 4812.6, latestSampleEnd: end),
+            aggregation.days[2].start: .init(value: Double.nan, latestSampleEnd: end),
+        ], queriedAt: aggregation.now)
+        XCTAssertEqual(try value(rows[0])["count"] as? Int64, 4812)
+        XCTAssertEqual(try value(rows[1])["count"] as? Int64, 4813)
+        XCTAssertEqual(rows[2]["availability"] as? String, "empty")
+        XCTAssertTrue(rows[2]["value"] is NSNull)
+        XCTAssertTrue(rows[2]["latest_sample_end_at"] is NSNull)
+        let encoded = try XCTUnwrap(String(
+            data: try JSONSerialization.data(withJSONObject: rows, options: [.sortedKeys]),
+            encoding: .utf8
+        ))
+        XCTAssertTrue(encoded.contains("\"count\":4812"), encoded)
+        XCTAssertTrue(encoded.contains("\"count\":4813"), encoded)
+        XCTAssertFalse(encoded.contains("4812.375"), encoded)
+        XCTAssertFalse(encoded.contains("4812.6"), encoded)
     }
 
     func testActivityRequiresBothQuantitiesAndUsesTheirRealLatestSampleEnd() throws {

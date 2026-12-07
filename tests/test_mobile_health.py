@@ -1410,3 +1410,32 @@ def test_heart_rounding_tolerance_never_hides_invalid_ranges(value):
     with pytest.raises(MobileError) as error:
         validate_upload(payload, allowed_metrics=["heart_rate"])
     assert (error.value.code, error.value.status) == ("invalid_payload", 422)
+
+
+def test_steps_fractional_count_normalizes_to_whole_steps_on_upload(paired_store):
+    paired, _ = pair_device(paired_store, names=["steps"])
+    device = device_for(paired_store, paired)
+    payload = upload_payload(seq=1, day="2026-11-18", names=("steps",))
+    payload["items"][0]["value"] = {"count": 4812.375}
+    paired_store.upload(device, payload)
+    result = paired_store.read(["steps"], "2026-11-18", "2026-11-18", caller="test")
+    stored = result["metrics"]["steps"]["items"][0]["value"]["count"]
+    assert stored == 4812 and type(stored) is int
+
+    payload_up = upload_payload(seq=2, day="2026-11-18", names=("steps",))
+    payload_up["items"][0]["value"] = {"count": 4812.6}
+    paired_store.upload(device, payload_up)
+    result = paired_store.read(["steps"], "2026-11-18", "2026-11-18", caller="test")
+    stored = result["metrics"]["steps"]["items"][0]["value"]["count"]
+    assert stored == 4813 and type(stored) is int
+
+
+@pytest.mark.parametrize("bad_count", [
+    -0.5, -1, True, False, float("nan"), float("inf"), float("-inf"), float(2**53), "4812", None,
+])
+def test_steps_rejects_invalid_counts(bad_count):
+    payload = upload_payload(names=("steps",))
+    payload["items"][0]["value"] = {"count": bad_count}
+    with pytest.raises(MobileError) as error:
+        validate_upload(payload, allowed_metrics=["steps"])
+    assert (error.value.code, error.value.status) == ("invalid_payload", 422)
