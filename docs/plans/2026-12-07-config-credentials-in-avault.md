@@ -276,18 +276,18 @@ Locking only `update_config_fields()` leaves cross-process races (for example: u
 All mutations — **live setup/settings saves, `vibe remote pair`, unpair/delete, and background migration** — MUST use one shared protocol combining **immutable generation-stamped envelope files** with the **existing cross-process config write lock (`config.lock` used by `update_config_fields`)**:
 
 #### Write / Replace / Background Migration (`put_and_commit`)
-1. **Outside lock:**
+1. **Outside lock (no disk write yet):**
    - Validate raw plaintext format (e.g., `xoxb-` / `xapp-`).
    - Mint a fresh random `generation` (16 hex bytes).
-   - Call `avault` `system.seal(key, plaintext)` and immediately verify with `system.unseal(key, envelope)` (`unsealed == plaintext`, constant-time compare).
-   - Atomically write immutable envelope file `<instance>.<field>.<generation>.envelope.json` (mode `0600`, `tmp + fsync + os.replace`). Because the filename is unique to `generation`, this never clobbers any live envelope.
+   - Call `avault` `system.seal(key, plaintext)` and immediately verify with `system.unseal(key, envelope)` (`unsealed == plaintext`, constant-time compare), holding the verified envelope JSON in memory.
 2. **Inside cross-process config write lock (`config.lock`):**
    - Re-read current `config.json` from disk.
-   - **Stale-migration guard (background migration only):** verify the live field on disk still holds the exact plaintext snapshot captured before Step 1 (and has not been cleared, rotated, or migrated by a concurrent live writer). If it changed, unlink only the unused `<generation>` file and skip this field cleanly.
+   - **Stale-migration guard (background migration only):** verify the live field on disk still holds the exact plaintext snapshot captured before Step 1 (and has not been cleared, rotated, or migrated by a concurrent live writer). If it changed, skip this field cleanly without writing any file.
    - Record `<prev_gen>` currently referenced in `config.json` (if any).
+   - Atomically publish the immutable envelope file `<instance>.<field>.<generation>.envelope.json` (mode `0600`, `tmp + fsync + os.replace`). Because both publication and Orphan GC hold `config.lock`, GC can never observe or delete an envelope before `config.json` commits its reference.
    - Atomically commit `{<field>: "", <field>_ref: key, <field>_generation: generation, <field>_masked: mask(plaintext)}` to `config.json`.
-   - **On commit success (still holding lock):** leave the superseded `<prev_gen>` file untouched for a short reader grace window (reaped by Orphan GC below once older than 10 minutes and unreferenced by `config.json`) so in-flight detached snapshot readers never hit `ENOENT` mid-rotation.
-   - **On commit failure (still holding lock):** unlink **only** the newly staged `<generation>` file — never touch `<prev_gen>`.
+   - **On commit success (still holding lock):** leave the superseded `<prev_gen>` file untouched for the 10-minute reader grace window (reaped by Orphan GC below once unreferenced by `config.json`) so in-flight detached snapshot readers never hit `ENOENT` mid-rotation.
+   - **On commit failure (still holding lock):** unlink **only** the newly published `<generation>` file — never touch `<prev_gen>`.
 
 #### Delete / Unpair (`delete_and_commit`)
 1. **Inside cross-process config write lock (`config.lock`):**
@@ -304,7 +304,7 @@ Because `V2Config.load()` returns detached snapshots across separate processes (
    - Report `envelope_missing` / `needs_reentry` **only** when the file for the currently committed `generation` on disk is genuinely absent.
 
 #### Orphan & Superseded Envelope GC
-- Superseded `<prev_gen>` files from rotations and any orphaned `<generation>` files left by a crash between Step 1 and Step 2 are reaped by background maintenance under `config.lock`: remove any `.envelope.json` whose `mtime` exceeds the grace window (e.g. 10 minutes) and whose `generation` is not referenced by the live `config.json`.
+- Superseded `<prev_gen>` files from rotations and any orphaned `<generation>` files left by a crash between envelope publication and `config.json` replacement inside Step 2 are reaped by background maintenance under `config.lock`: remove any `.envelope.json` whose `mtime` exceeds the grace window (e.g. 10 minutes) and whose `generation` is not referenced by the live `config.json`. Because publication and commit occur within the same `config.lock` hold, a live writer paused in Step 1 has no file on disk to be prematurely deleted.
 
 ### 5.4 No plaintext rollback backup & one-way manual downgrade
 
@@ -389,7 +389,7 @@ Internally delivered as ordered PRs, shipped externally as **one complete post-3
 3. **Automated test invariants:**
    - Persisted-shape fixtures for released plaintext `config.json` shapes across all in-scope areas.
    - Post-migration test asserting **zero plaintext values survive** in `config.json`, **zero plaintext `.bak` files** exist in `~/.avibe/config/`, and (for the Model Hub PR) **zero provider API keys survive in plaintext** in engine credential JSON files or rendered `instance_dir / "config.yaml"` after engine startup and reload.
-   - Cross-process concurrency tests for §5.3: unpair vs concurrent pair, commit failure rollback vs concurrent writer, background migration vs concurrent live edit, and detached snapshot reader encountering concurrent rotation or unpair (reloads live generation / unset state without falsely flagging `needs_reentry`).
+   - Cross-process concurrency tests for §5.3: unpair vs concurrent pair, commit failure rollback vs concurrent writer, background migration vs concurrent live edit, GC running while a writer is paused between seal and lock acquisition (cannot delete an unpublished envelope or cause a dangling ref), and detached snapshot reader encountering concurrent rotation or unpair (reloads live generation / unset state without falsely flagging `needs_reentry`).
    - Automatic rollback window test: confirm migration does not fire before health confirmation completes.
    - Fault-injection tests: auto-repair on missing/old `avault`, corrupt single envelope isolating only one platform, and hot recovery after macOS approval.
    - Strict isolation tests: system secrets never appear in `get_vault_secrets()`, `vibe vault list`, `vault_secrets` table, `vibe data query`, or Agent grant flows.
