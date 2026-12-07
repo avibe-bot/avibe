@@ -3809,6 +3809,9 @@
     "record_mismatch": "保存期间字段记录发生变化，请刷新密钥后重试。",
     "secret_conflict": "此密钥已在其他位置修改。请检查刷新后的字段再试；你的修改尚未保存。",
     "secret_not_found": "此密钥已不存在。请刷新密钥库并选择其他密钥。",
+    "secret_expired": "该临时密钥已过期并自动删除。",
+    "temporary_secret_immutable": "临时密钥不能修改。如需更换，请删除后重新请求。",
+    "temporary_secret_delivery_forbidden": "临时密钥不支持此查看或投递方式。",
     "retry_not_available": "这条通知无法重试，可以发送消息继续。",
     "retry_stale": "会话已经开始了后续任务，如需继续请发送消息。",
     "retry_busy": "上一轮还在结束处理中，请稍后再试。",
@@ -7166,6 +7169,7 @@
       "sign": "签名",
       "delete": "删除请求",
       "provision": "填写密钥",
+      "tempDuration": "临时 · {{minutes}} 分钟",
       "approved": "已批准访问",
       "signed": "签名完成",
       "denied": "已拒绝请求",
@@ -7257,6 +7261,7 @@
       "expired": "该会话已归档，此请求已失效。",
       "fulfilled": "已提供",
       "title": "Agent 需要一个密钥",
+      "tempTitle": "Agent 需要一个临时密钥",
       "help": "提供这个值——它会进入保险库,绝不会进入聊天或模型。",
       "notSetYet": "尚未设置",
       "dismiss": "忽略",
@@ -7265,6 +7270,12 @@
       "saveAndWake": "保存并让 AI 继续",
       "ambiguousProvision": "有多个待处理请求都需要这个密钥。请在 Vaults 里打开对应请求的填写行，这样才能保留请求里的详细设置。",
       "saveFailed": "保存失败，请重试。"
+    },
+    "temp": {
+      "badge": "临时密钥",
+      "autoDeleteAfterFill": "填写后 {{minutes}} 分钟自动删除",
+      "deletesIn": "{{time}} 后删除",
+      "deleteNow": "立即删除"
     },
     "history": "历史",
     "audit": {

@@ -4,15 +4,13 @@
 // (3) the filled temporary secret counting down in the Vault list alongside ordinary secrets;
 // (4) the temporary secret's row menu (delete now only).
 //
-// Design-only frames: `InboxPage` and `VaultsPage` are the shipped components; `TempVaultPreview` and
-// `TempSecretDialog` in `kit/vault-temporary.tsx` mock only the unshipped temporary-secret affordances.
+// Rendered directly from the shipped `InboxPage`, `VaultsPage`, and `VaultSecretDialog` components.
 import type { VaultRequest, VaultSecret } from '@/context/ApiContext';
 import { InboxPage } from '@/components/workbench/InboxPage';
 import { VaultsPage } from '@/components/workbench/VaultsPage';
 import { VAULT_PENDING_REQUESTS_FOLD_STORAGE_KEYS } from '@/lib/vaultPendingRequests';
 
 import { frames } from '../../frame';
-import { TempSecretDialog, TempVaultPreview } from '../../kit/vault-temporary';
 import { DESIGN_NOW } from '../../shell/clock';
 import { DesktopScreen } from '../../shell/DesktopScreen';
 import { inboxRow } from '../../shell/fixtures';
@@ -22,13 +20,16 @@ import { accessRequest, provisionRequest, secret, vaultApi, vaultFixtures, vault
 
 const TEMP_NAME = 'STAGING_TOKEN';
 const TEMP_MINUTES = 15;
-const TEMP_COUNTDOWN = '14:32';
+const TEMP_REMAINING_SECONDS = 14 * 60 + 32;
 const secondsAgo = (seconds: number) => new Date(DESIGN_NOW - seconds * 1000).toISOString();
+const inSeconds = (seconds: number) => new Date(DESIGN_NOW + seconds * 1000).toISOString();
 
 const tempRequest: VaultRequest = {
   ...provisionRequest,
   id: 'vrq_temp_provision',
   secret_name: TEMP_NAME,
+  temporary: true,
+  temporary_minutes: TEMP_MINUTES,
   card: {
     request_type: 'provision',
     secret_name: TEMP_NAME,
@@ -74,6 +75,8 @@ const protectedAccess: VaultRequest = {
 const pendingRequests = [tempRequest, provisionRequest, protectedAccess];
 
 const tempSecret: VaultSecret = secret(TEMP_NAME, {
+  temporary: true,
+  expires_at: inSeconds(TEMP_REMAINING_SECONDS),
   description: '预发环境一次性发布令牌',
   policy: { allowed_hosts: ['staging.api.example.com'] },
   // Filled 28 seconds ago: sorts first under the default `recent` order with 14:32 left.
@@ -110,21 +113,6 @@ const vaultRequestFixtures = vaultFixtures({
   '/api/config': { ...settingsConfig, language: undefined },
 });
 
-const tempFormFixtures = vaultFixtures(
-  {
-    ...vaultApi({ requests: pendingRequests }),
-    '/api/config': { ...settingsConfig, language: undefined },
-  },
-  {
-    copy: {
-      'vaults.request.title': {
-        zh: 'Agent 需要一个临时密钥',
-        en: 'An agent needs a temporary secret',
-      },
-    },
-  },
-);
-
 const vaultListFixtures = vaultFixtures({
   ...vaultApi({
     secrets: [tempSecret, ...vaultSecrets],
@@ -133,26 +121,9 @@ const vaultListFixtures = vaultFixtures({
   '/api/config': { ...settingsConfig, language: undefined },
 });
 
-const inboxWithTempRequest = (
-  <TempVaultPreview tempRequestName={TEMP_NAME} tempRequestMinutes={TEMP_MINUTES}>
-    <InboxPage onOpenSearch={() => {}} />
-  </TempVaultPreview>
-);
-
-const vaultsWithTempRequest = (
-  <TempVaultPreview tempRequestName={TEMP_NAME} tempRequestMinutes={TEMP_MINUTES}>
-    <VaultsPage />
-  </TempVaultPreview>
-);
-
-const vaultsWithTempSecret = (
-  <TempVaultPreview tempSecretName={TEMP_NAME} tempSecretCountdown={TEMP_COUNTDOWN}>
-    <VaultsPage />
-  </TempVaultPreview>
-);
-
-const tempFormDialog = <TempSecretDialog request={tempRequest} minutes={TEMP_MINUTES} />;
-
+const inboxPage = <InboxPage onOpenSearch={() => {}} />;
+const vaultsPage = <VaultsPage />;
+const openTempForm = ['role=button[name="{t:vaults.requests.provideAction}"] >> nth=0'];
 const openTempMenu = [`li:has-text("${TEMP_NAME}") >> role=button[name="{t:vaults.rowActions}"]`];
 
 const designFrames = frames([
@@ -161,112 +132,114 @@ const designFrames = frames([
     title: '临时密钥 · 收件箱待处理请求（与普通填写请求、保护档请求并列）',
     width: 1440,
     height: 980,
-    status: 'approved',
+    status: 'shipped',
     themes: ['light', 'dark'],
     route: '/inbox',
     fixtures: inboxRequestFixtures,
-    render: () => <DesktopScreen page={inboxWithTempRequest} />,
+    render: () => <DesktopScreen page={inboxPage} />,
   },
   {
     name: 'request-inbox-phone',
     title: '临时密钥 · 收件箱待处理请求 · 手机',
     width: 390,
     height: 844,
-    status: 'approved',
+    status: 'shipped',
     themes: ['light', 'dark'],
     route: '/inbox',
     fixtures: inboxRequestFixtures,
-    render: phoneShell('/inbox', inboxWithTempRequest),
+    render: phoneShell('/inbox', inboxPage),
   },
   {
     name: 'request-vault',
     title: '临时密钥 · 保险库待处理请求',
     width: 1192,
     height: 1160,
-    status: 'approved',
+    status: 'shipped',
     themes: ['light', 'dark'],
     route: '/vaults',
     fixtures: vaultRequestFixtures,
-    render: consolePage(vaultsWithTempRequest),
+    render: consolePage(vaultsPage),
   },
   {
     name: 'request-vault-phone',
     title: '临时密钥 · 保险库待处理请求 · 手机',
     width: 390,
     height: 844,
-    status: 'approved',
+    status: 'shipped',
     themes: ['light', 'dark'],
     route: '/vaults',
     fixtures: vaultRequestFixtures,
-    render: phoneShell('/vaults', vaultsWithTempRequest),
+    render: phoneShell('/vaults', vaultsPage),
   },
   {
     name: 'form',
     title: '临时密钥 · 填写表单（无档位选择与标签，带「填写后 15 分钟自动删除」）',
     width: 1192,
     height: 920,
-    status: 'approved',
+    status: 'shipped',
     themes: ['light', 'dark'],
     route: '/vaults',
-    fixtures: tempFormFixtures,
-    render: consolePage(<><VaultsPage />{tempFormDialog}</>),
+    fixtures: vaultRequestFixtures,
+    click: openTempForm,
+    render: consolePage(vaultsPage),
   },
   {
     name: 'form-phone',
     title: '临时密钥 · 填写表单 · 手机',
     width: 390,
     height: 844,
-    status: 'approved',
+    status: 'shipped',
     themes: ['light', 'dark'],
     route: '/vaults',
-    fixtures: tempFormFixtures,
-    render: phoneShell('/vaults', <><VaultsPage />{tempFormDialog}</>),
+    fixtures: vaultRequestFixtures,
+    click: openTempForm,
+    render: phoneShell('/vaults', vaultsPage),
   },
   {
     name: 'list',
     title: '临时密钥 · 保险库列表（倒计时样式与活跃授权一致，无档位标签）',
     width: 1192,
     height: 1020,
-    status: 'approved',
+    status: 'shipped',
     themes: ['light', 'dark'],
     route: '/vaults',
     fixtures: vaultListFixtures,
-    render: consolePage(vaultsWithTempSecret),
+    render: consolePage(vaultsPage),
   },
   {
     name: 'list-phone',
     title: '临时密钥 · 保险库列表 · 手机',
     width: 390,
     height: 844,
-    status: 'approved',
+    status: 'shipped',
     themes: ['light', 'dark'],
     route: '/vaults',
     fixtures: vaultListFixtures,
-    render: phoneShell('/vaults', vaultsWithTempSecret),
+    render: phoneShell('/vaults', vaultsPage),
   },
   {
     name: 'row-menu',
     title: '临时密钥 · 行菜单（仅「立即删除」）',
     width: 1192,
     height: 900,
-    status: 'approved',
+    status: 'shipped',
     themes: ['light', 'dark'],
     route: '/vaults',
     fixtures: vaultListFixtures,
     click: openTempMenu,
-    render: consolePage(vaultsWithTempSecret),
+    render: consolePage(vaultsPage),
   },
   {
     name: 'row-menu-phone',
     title: '临时密钥 · 行菜单 · 手机',
     width: 390,
     height: 844,
-    status: 'approved',
+    status: 'shipped',
     themes: ['light', 'dark'],
     route: '/vaults',
     fixtures: vaultListFixtures,
     click: openTempMenu,
-    render: phoneShell('/vaults', vaultsWithTempSecret),
+    render: phoneShell('/vaults', vaultsPage),
   },
 ]);
 

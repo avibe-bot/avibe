@@ -3809,6 +3809,9 @@
     "record_mismatch": "This field changed while you were saving. Refresh the secret and try again.",
     "secret_conflict": "This secret changed elsewhere. Review the refreshed fields and try again; your change was not saved.",
     "secret_not_found": "This secret no longer exists. Refresh the vault and choose another secret.",
+    "secret_expired": "This temporary secret has expired and been deleted.",
+    "temporary_secret_immutable": "Temporary secrets cannot be edited. Delete it and request a new one if needed.",
+    "temporary_secret_delivery_forbidden": "This viewing or delivery method is not available for temporary secrets.",
     "retry_not_available": "This notice cannot be retried. Send a message to continue.",
     "retry_stale": "Newer work has already started. Send a message if you want to continue.",
     "retry_busy": "The previous turn is still settling. Try again after it stops.",
@@ -7166,6 +7169,7 @@
       "sign": "Sign",
       "delete": "Delete request",
       "provision": "Provide secret",
+      "tempDuration": "Temp · {{minutes}} min",
       "approved": "Access approved",
       "signed": "Signed",
       "denied": "Request denied",
@@ -7257,6 +7261,7 @@
       "expired": "This session is archived — this request has expired.",
       "fulfilled": "provided",
       "title": "Agent needs a secret",
+      "tempTitle": "An agent needs a temporary secret",
       "help": "Provide the value — it goes to the vault, never to the chat or model.",
       "notSetYet": "not set yet",
       "dismiss": "Dismiss",
@@ -7265,6 +7270,12 @@
       "saveAndWake": "Save & let the agent continue",
       "ambiguousProvision": "Multiple pending requests need this secret. Open the request-specific Provide secret row in Vaults so the requested details are preserved.",
       "saveFailed": "Couldn't save the secret. Please try again."
+    },
+    "temp": {
+      "badge": "Temporary",
+      "autoDeleteAfterFill": "Deletes automatically {{minutes}} min after saving",
+      "deletesIn": "Deletes in {{time}}",
+      "deleteNow": "Delete now"
     },
     "history": "History",
     "audit": {

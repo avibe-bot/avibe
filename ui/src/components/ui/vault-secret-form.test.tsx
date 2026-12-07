@@ -817,3 +817,50 @@ describe('the edit dialog saves its fields with its one Save', () => {
     expect(api.updateVaultSecretFields).not.toHaveBeenCalled();
   });
 });
+
+describe('temporary secret provision form', () => {
+  it.each(['en', 'zh'] as const)('omits tier chooser and tags, shows auto-delete notice in %s, and submits standard static without tags or lifetime fields', async (language) => {
+    await i18n.changeLanguage(language);
+    const copy = language === 'zh' ? zh : en;
+    const onCreated = vi.fn();
+    render(
+      form(
+        <VaultSecretForm
+          fixedName="STAGING_TOKEN"
+          provisionRequestId="vrq_temp_1"
+          temporaryMinutes={15}
+          defaultProtection="protected"
+          requestSpec={{ description: 'one-off token', tags: ['deploy'], protection: 'protected' }}
+          onCancel={vi.fn()}
+          onCreated={onCreated}
+        />,
+      ),
+    );
+
+    expect(screen.getByText(copy.vaults.temp.badge)).toBeTruthy();
+    expect(screen.getByText(copy.vaults.temp.autoDeleteAfterFill.replace('{{minutes}}', '15'))).toBeTruthy();
+    expect(screen.queryByText(copy.vaults.dialog.protection)).toBeNull();
+    expect(screen.queryByRole('button', { name: new RegExp(copy.vaults.dialog.protectedProtection) })).toBeNull();
+    expect(screen.queryByRole('combobox', { name: copy.vaults.dialog.tags })).toBeNull();
+
+    fireEvent.change(screen.getByPlaceholderText(copy.vaults.dialog.valuePlaceholder), { target: { value: 'temp-val-123' } });
+    const saveBtn = screen.getByRole('button', { name: copy.vaults.request.saveAndWake }) as HTMLButtonElement;
+    await waitFor(() => expect(saveBtn.disabled).toBe(false));
+    fireEvent.click(saveBtn);
+
+    await waitFor(() => expect(api.createVaultSecret).toHaveBeenCalledOnce());
+    const payload = api.createVaultSecret.mock.calls[0][0] as Record<string, unknown>;
+    expect(payload).toMatchObject({
+      name: 'STAGING_TOKEN',
+      protection: 'standard',
+      provision_request_id: 'vrq_temp_1',
+      description: 'one-off token',
+    });
+    expect(payload.tags).toBeUndefined();
+    expect(payload.links).toBeUndefined();
+    expect('temporary' in payload).toBe(false);
+    expect('temporary_minutes' in payload).toBe(false);
+    expect('expires_at' in payload).toBe(false);
+    expect(onCreated).toHaveBeenCalledWith('STAGING_TOKEN', 'created');
+  });
+});

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { AlertTriangle, ChevronRight, ExternalLink, Eye, Globe, History, KeyRound, Link2, Loader2, Lock, MoreHorizontal, Pencil, Plus, Puzzle, RefreshCw, Settings, ShieldCheck, Tag, Trash2, Wallet, WalletCards, X } from 'lucide-react';
+import { AlertTriangle, ChevronRight, Clock, ExternalLink, Eye, Globe, History, KeyRound, Link2, Loader2, Lock, MoreHorizontal, Pencil, Plus, Puzzle, RefreshCw, Settings, ShieldCheck, Tag, Trash2, Wallet, WalletCards, X } from 'lucide-react';
 import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
 import { CapabilityTabs } from './CapabilityTabs';
@@ -15,6 +15,7 @@ import { isHdWalletBlocked, pruneHdWalletBlocks, unblockHdWallet } from '@/lib/v
 import { AccountIndex, HdWalletBadges, VaultHdWalletDialog } from '../ui/vault-hd-wallet-detail';
 import { VaultLockIndicator } from '../ui/vault-lock-indicator';
 import { onPageReactivated } from '../../lib/pageActivity';
+import { useLatestRef } from '../../lib/useLatestRef';
 import { cn } from '../../lib/utils';
 import { isSkillTag, partitionTags, skillName, toSkillTag } from '../../lib/vaultTags';
 import { vaultDefaultField, vaultFieldFingerprint, vaultFieldNames, vaultHasNamedFieldShape, vaultRecordName } from '../../lib/vaultFields';
@@ -51,6 +52,7 @@ import {
   withoutVaultBrowserStep,
 } from '../../lib/vaultBrowserHandoff';
 import { isReviewableVaultRequest } from '../../lib/vaultPendingRequests';
+import { isTemporaryVaultSecret } from '../../lib/vaultTemporary';
 import { usePreparedRequest } from '../../lib/usePreparedRequest';
 import { vaultEntryIssue } from '../../lib/vaultEntry';
 import { VaultEntryNotice } from '../ui/vault-entry-notice';
@@ -61,6 +63,7 @@ import {
 } from '../../context/InstanceAuthorizationContext';
 
 const PENDING_REQUEST_EXPIRY_GRACE_MS = 100;
+const TEMP_SECRET_EXPIRY_GRACE_MS = 150;
 const SEARCH_URL_SETTLE_MS = 150;
 const MAX_BROWSER_TIMEOUT_MS = 2_147_483_647;
 // A reveal context stays valid for two minutes; the one an open row menu keeps ready for its click is
@@ -112,10 +115,14 @@ const SecretRow: React.FC<{
   // A wallet whose post-save address check failed stays blocked here until it is deleted.
   const walletBlocked = isWallet && isHdWalletBlocked(s.name);
   const accountName = useAccountName();
-  const isProtected = s.protection === 'protected';
+  const isTemporary = isTemporaryVaultSecret(s);
+  const tempRemaining = isTemporary && s.expires_at ? remaining(s.expires_at, now) : null;
+  const isProtected = !isTemporary && s.protection === 'protected';
   // Reveal is only meaningful for a protected static secret: its plaintext lives sealed and can be
   // shown in-sandbox. Standard values aren't sandbox-sealed, and a keypair has no plaintext value.
-  const canReveal = canUse && isProtected && !isKeypair;
+  // Temporary secrets never offer reveal or edit.
+  const canReveal = canUse && isProtected && !isKeypair && !isTemporary;
+  const canEdit = canManage && !isTemporary;
   const fields = vaultFieldNames(s);
   // The sandbox reveal needs its authorization window; a desktop app that cannot host it sends it to the browser.
   const entryIssue = canReveal ? vaultEntryIssue() : null;
@@ -134,7 +141,12 @@ const SecretRow: React.FC<{
       <div className="flex min-w-0 flex-1 flex-col gap-1">
         <div className="flex flex-wrap items-center gap-2">
           <span className="truncate font-mono text-sm font-semibold"><SearchHighlight text={s.name} terms={terms} /></span>
-          {isWallet ? <HdWalletBadges count={s.accounts?.length ?? 0} protectedWallet={isProtected} /> : isProtected ? (
+          {isTemporary ? (
+            <>
+              <Badge variant="secondary">{t('vaults.temp.badge')}</Badge>
+              {tempRemaining && !tempRemaining.expired ? <TemporaryCountdownChip rem={tempRemaining} /> : null}
+            </>
+          ) : isWallet ? <HdWalletBadges count={s.accounts?.length ?? 0} protectedWallet={isProtected} /> : isProtected ? (
             <Badge variant="warning">{t('vaults.protected')}</Badge>
           ) : (
             <Badge variant="secondary">{t('vaults.standard')}</Badge>
@@ -229,18 +241,20 @@ const SecretRow: React.FC<{
             ) : null}
             {canManage ? <>
             {canReveal ? <div className="my-1 h-px bg-border" /> : null}
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                setMenuOpen(false);
-                onEdit(s);
-              }}
-              className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-sm text-foreground transition-colors hover:bg-wash"
-            >
-              <Pencil className="size-4 text-muted" />
-              {t('vaults.editSecret')}
-            </button>
+            {canEdit ? (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMenuOpen(false);
+                  onEdit(s);
+                }}
+                className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-sm text-foreground transition-colors hover:bg-wash"
+              >
+                <Pencil className="size-4 text-muted" />
+                {t('vaults.editSecret')}
+              </button>
+            ) : null}
             <button
               type="button"
               role="menuitem"
@@ -251,7 +265,7 @@ const SecretRow: React.FC<{
               className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-sm text-destructive-ink transition-colors hover:bg-destructive/10"
             >
               <Trash2 className="size-4" />
-              {t('vaults.delete')}
+              {isTemporary ? t('vaults.temp.deleteNow') : t('vaults.delete')}
             </button>
             </> : null}
           </PopoverContent>
@@ -274,6 +288,21 @@ function isExpired(expiresAt: string, now: number): boolean {
   return !Number.isNaN(end) && end <= now;
 }
 
+function isExpiredTemporarySecret(secret: VaultSecret, now: number): boolean {
+  return isTemporaryVaultSecret(secret) && Boolean(secret.expires_at) && isExpired(secret.expires_at!, now);
+}
+
+function earliestTemporarySecretExpiry(secrets: VaultSecret[]): number | null {
+  let earliest: number | null = null;
+  for (const secret of secrets) {
+    if (!isTemporaryVaultSecret(secret) || !secret.expires_at) continue;
+    const expiresAt = Date.parse(secret.expires_at);
+    if (Number.isNaN(expiresAt)) continue;
+    earliest = earliest == null ? expiresAt : Math.min(earliest, expiresAt);
+  }
+  return earliest;
+}
+
 function earliestRequestExpiry(requests: VaultRequest[]): number | null {
   let earliest: number | null = null;
   for (const request of requests) {
@@ -290,6 +319,26 @@ function chipCountdown(rem: { h: number; m: number; s: number }): string {
   const pad = (n: number) => n.toString().padStart(2, '0');
   return rem.h > 0 ? `${rem.h}:${pad(rem.m)}:${pad(rem.s)}` : `${pad(rem.m)}:${pad(rem.s)}`;
 }
+
+/** Countdown chip on a temporary secret row, styled after GrantChip (ui/design: vault/temporary-secret/list). */
+const TemporaryCountdownChip: React.FC<{ rem: { h: number; m: number; s: number; urgent: boolean } }> = ({ rem }) => {
+  const { t } = useTranslation();
+  const countdown = chipCountdown(rem);
+  const parts = t('vaults.temp.deletesIn', { time: '\u0000' }).split('\u0000');
+  const timeNode = (
+    <span className={cn('font-mono font-semibold tabular-nums', rem.urgent && 'text-gold-ink')}>
+      {countdown}
+    </span>
+  );
+  return (
+    <span className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-mint/40 bg-mint-soft px-2.5 py-0.5 text-[11px] font-medium text-mint-ink">
+      <Clock className="size-3 shrink-0" />
+      <span>
+        {parts.length === 2 ? <>{parts[0]}{timeNode}{parts[1]}</> : t('vaults.temp.deletesIn', { time: countdown })}
+      </span>
+    </span>
+  );
+};
 
 /**
  * Icon + labels for an active grant. Builds from EVERY populated `source_selector` bucket
@@ -567,9 +616,11 @@ export const VaultsPage: React.FC = () => {
     try {
       const requestedAt = Date.now();
       const res = await api.listVaultSecrets();
-      setSecrets(res.secrets ?? []);
-      pruneHdWalletBlocks((res.secrets ?? []).map((secret) => secret.name), requestedAt);
-      setNow(Date.now());
+      const fetchedAt = Date.now();
+      const liveSecrets = (res.secrets ?? []).filter((s) => !isExpiredTemporarySecret(s, fetchedAt));
+      setSecrets(liveSecrets);
+      pruneHdWalletBlocks(liveSecrets.map((secret) => secret.name), requestedAt);
+      setNow(fetchedAt);
     } catch (err: unknown) {
       setError(messageFromError(t, err));
     } finally {
@@ -654,13 +705,26 @@ export const VaultsPage: React.FC = () => {
     };
   }, [eventBridgeConnected, refresh]);
 
-  // One page clock serves both grant countdowns and relative last-use labels.
-  // Live grants need seconds; an otherwise idle, SSE-connected inventory still
+  // One page clock serves grant countdowns, temporary secret countdowns, and relative last-use labels.
+  // Live grants and temporary secrets need seconds; an otherwise idle, SSE-connected inventory still
   // needs minutes even though it has neither countdowns nor fallback polling.
   const hasGrants = grants.length > 0;
+  const hasTemporarySecrets = secrets.some((secret) => isTemporaryVaultSecret(secret) && Boolean(secret.expires_at));
   const hasLastUse = secrets.some((secret) => Boolean(secret.last_used_at));
+  const secretsRef = useLatestRef(secrets);
+  const lastTempDeadlineRef = useRef<number | null>(null);
+  const tempGraceRefreshTimerRef = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(tempGraceRefreshTimerRef.current), []);
+  const scheduleTempExpiryRefresh = useCallback(() => {
+    if (tempGraceRefreshTimerRef.current !== undefined) return;
+    tempGraceRefreshTimerRef.current = window.setTimeout(() => {
+      tempGraceRefreshTimerRef.current = undefined;
+      void refresh();
+    }, TEMP_SECRET_EXPIRY_GRACE_MS);
+  }, [refresh]);
+
   useEffect(() => {
-    if (!hasGrants && !hasLastUse) return;
+    if (!hasGrants && !hasTemporarySecrets && !hasLastUse) return;
     const id = setInterval(() => {
       const t = Date.now();
       setNow(t);
@@ -668,21 +732,59 @@ export const VaultsPage: React.FC = () => {
         const live = prev.filter((g) => !isExpired(g.expires_at, t));
         return live.length === prev.length ? prev : live;
       });
-    }, hasGrants ? 1000 : 60_000);
+      if (secretsRef.current.some((s) => isExpiredTemporarySecret(s, t))) {
+        setSecrets((prev) => prev.filter((s) => !isExpiredTemporarySecret(s, t)));
+        scheduleTempExpiryRefresh();
+      }
+    }, hasGrants || hasTemporarySecrets ? 1000 : 60_000);
     return () => clearInterval(id);
-  }, [hasGrants, hasLastUse]);
+  }, [hasGrants, hasTemporarySecrets, hasLastUse, secretsRef, scheduleTempExpiryRefresh]);
+
+  // Refetch silently at the earliest temporary secret expiry so server state is reconciled without any toast.
+  const nextTempExpiry = useMemo(() => earliestTemporarySecretExpiry(secrets), [secrets]);
+  useEffect(() => {
+    if (nextTempExpiry == null || nextTempExpiry === lastTempDeadlineRef.current) return;
+    const delay = Math.min(
+      Math.max(0, nextTempExpiry - Date.now() + TEMP_SECRET_EXPIRY_GRACE_MS),
+      MAX_BROWSER_TIMEOUT_MS,
+    );
+    const timer = window.setTimeout(() => {
+      lastTempDeadlineRef.current = nextTempExpiry;
+      window.clearTimeout(tempGraceRefreshTimerRef.current);
+      tempGraceRefreshTimerRef.current = undefined;
+      const nowMs = Date.now();
+      setNow(nowMs);
+      setSecrets((prev) => {
+        const live = prev.filter((s) => !isExpiredTemporarySecret(s, nowMs));
+        return live.length === prev.length ? prev : live;
+      });
+      void refresh();
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [nextTempExpiry, refresh]);
+
+  // While a temporary secret is listed and SSE is connected, also reconcile on focus / page reactivation
+  // so rows that expired while the tab was backgrounded disappear promptly.
+  useEffect(() => {
+    if (!hasTemporarySecrets || !eventBridgeConnected) return;
+    return onPageReactivated(() => {
+      setNow(Date.now());
+      void refresh();
+    });
+  }, [hasTemporarySecrets, eventBridgeConnected, refresh]);
 
   const terms = useMemo(() => vaultSearchTerms(query), [query]);
   const selected = [...activeSkills.map(toSkillTag), ...activeTags];
   const visibleSecrets = useMemo(() => {
     const matches = secrets.filter((secret) => {
+      if (isExpiredTemporarySecret(secret, now)) return false;
       const parts = partitionTags(secret.tags);
       if (!activeTags.every((tag) => parts.tags.includes(tag)) || !activeSkills.every((skill) => parts.skills.includes(skill))) return false;
-      if (quick === 'protected' && secret.protection !== 'protected') return false;
+      if (quick === 'protected' && (isTemporaryVaultSecret(secret) || secret.protection !== 'protected')) return false;
       if (quick === 'signing' && secret.kind !== 'keypair') return false;
       if (quick === 'unused' && secret.last_used_at) return false;
       return matchesVaultQuery(secret, terms, [
-        t(secret.protection === 'protected' ? 'vaults.protected' : 'vaults.standard'),
+        t(isTemporaryVaultSecret(secret) ? 'vaults.temp.badge' : secret.protection === 'protected' ? 'vaults.protected' : 'vaults.standard'),
         t(secret.kind === 'keypair' ? 'vaults.dialog.kindKeypair' : 'vaults.dialog.kindStatic'),
         ...(secret.kind === 'keypair' ? [t('vaults.signing')] : []),
         // A Solana key is found by its chain as well as by its address.
@@ -701,7 +803,7 @@ export const VaultsPage: React.FC = () => {
       }
       return a.name.localeCompare(b.name);
     });
-  }, [secrets, activeTags, activeSkills, quick, sort, terms, t]);
+  }, [secrets, now, activeTags, activeSkills, quick, sort, terms, t]);
 
   // Explicit row handoffs win over a hiding view. Clear only the view filters,
   // preserve sort/unrelated params, and consume reveal/edit atomically. An Editor's
@@ -713,8 +815,8 @@ export const VaultsPage: React.FC = () => {
     const hidden = !visibleSecrets.some((entry) => entry.name === secret.name);
     if (step.kind === 'reveal') {
       // A link naming one field (older handoffs) opens the same menu: the window shows every field.
-      setMenuSecret(secret.name);
-    } else if (canManageVaultSecrets) {
+      if (!isTemporaryVaultSecret(secret)) setMenuSecret(secret.name);
+    } else if (canManageVaultSecrets && !isTemporaryVaultSecret(secret)) {
       setEditTarget(secret);
     }
     setSearchParams((prev) => {
@@ -760,6 +862,7 @@ export const VaultsPage: React.FC = () => {
 
   const [deleteTarget, setDeleteTarget] = useState<VaultSecret | null>(null);
   const [editTarget, setEditTarget] = useState<VaultSecret | null>(null);
+  const activeDeleteTarget = deleteTarget && secrets.some((entry) => entry.name === deleteTarget.name) ? deleteTarget : null;
   const activeEditSecret = editTarget
     ? secrets.find((entry) => entry.name === editTarget.name) ?? editTarget
     : null;
@@ -784,7 +887,7 @@ export const VaultsPage: React.FC = () => {
   const menuRevealKey = useMemo(() => {
     if (!canUseVaultSecrets || vaultEntryIssue()) return null;
     const secret = secrets.find((entry) => entry.name === menuSecret);
-    if (secret?.protection !== 'protected' || secret.kind === 'keypair') return null;
+    if (!secret || isTemporaryVaultSecret(secret) || secret.protection !== 'protected' || secret.kind === 'keypair') return null;
     return { name: secret.name, fields: vaultFieldNames(secret), version: vaultFieldFingerprint(secret) };
   }, [canUseVaultSecrets, secrets, menuSecret, passkeyHandoff]);
   const revealContext = usePreparedRequest(menuRevealKey, requestRevealContext, revealContextsIssued, PREPARED_REVEAL);
@@ -828,7 +931,7 @@ export const VaultsPage: React.FC = () => {
     [revealContext, vault, showToast, t],
   );
   const confirmDelete = async () => {
-    const secret = deleteTarget;
+    const secret = activeDeleteTarget;
     if (!secret) return;
     try {
       setError(null);
@@ -1067,18 +1170,18 @@ export const VaultsPage: React.FC = () => {
         }}
       /> : null}
       <ConfirmDialog
-        open={canManageVaultSecrets && deleteTarget != null}
+        open={canManageVaultSecrets && activeDeleteTarget != null}
         onOpenChange={(open) => {
           if (!open) setDeleteTarget(null);
         }}
         destructive
-        title={t('vaults.deleteDialog.title', { name: deleteTarget?.name ?? '' })}
+        title={t('vaults.deleteDialog.title', { name: activeDeleteTarget?.name ?? '' })}
         description={t('vaults.deleteDialog.description')}
         confirmLabel={t('common.delete')}
-        holdSeconds={deleteTarget?.kind === 'keypair' || deleteTarget?.protection === 'protected' ? 5 : 0}
+        holdSeconds={!isTemporaryVaultSecret(activeDeleteTarget) && (activeDeleteTarget?.kind === 'keypair' || activeDeleteTarget?.protection === 'protected') ? 5 : 0}
         onConfirm={confirmDelete}
       >
-        {deleteTarget?.kind === 'keypair' ? (
+        {activeDeleteTarget?.kind === 'keypair' ? (
           <div className="flex flex-col gap-2 rounded-[10px] border border-destructive/30 bg-destructive/5 px-3 py-2.5 text-[12.5px] leading-snug text-foreground">
             <span className="flex items-start gap-2">
               <AlertTriangle className="mt-0.5 size-4 shrink-0 text-destructive-ink" />
@@ -1090,7 +1193,7 @@ export const VaultsPage: React.FC = () => {
             </span>
           </div>
         ) : null}
-        {deleteTarget?.protection === 'protected' ? (
+        {!isTemporaryVaultSecret(activeDeleteTarget) && activeDeleteTarget?.protection === 'protected' ? (
           <div className="flex flex-col gap-2 rounded-[10px] border border-gold/30 bg-gold/5 px-3 py-2.5 text-[12.5px] leading-snug text-foreground">
             <span className="flex items-start gap-2">
               <ShieldCheck className="mt-0.5 size-4 shrink-0 text-gold-ink" />
