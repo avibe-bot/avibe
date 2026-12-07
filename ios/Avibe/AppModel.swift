@@ -1770,6 +1770,10 @@ final class AppModel: ObservableObject {
                 request, admission: .authorized(context),
                 presented: { Task { await reporter.presented(claim) } }
             )
+            if (receipt?["error"] as? [String: Any])?["code"] as? String == "deferred" {
+                reporter.deferLease(claim)
+                return
+            }
         } else if let cancel = SystemScheduleClaim.cancel(from: claim) {
             receipt = await cancelSystemSchedule(cancel, admission: .authorized(context), deadline: claim.deadlineAt)
         } else {
@@ -1930,6 +1934,25 @@ final class AppModel: ObservableObject {
                 state: .userDenied,
                 code: "user_denied",
                 message: "The user did not approve this system schedule."
+            )
+        )
+    }
+
+    func deferSystemSchedule(id: UUID) {
+        guard let pending = pendingSystemSchedule,
+              pending.id == id,
+              !pending.isSubmitting
+        else {
+            return
+        }
+        finishSystemSchedule(
+            pending,
+            receipt: systemScheduleCoordinator.finishWithoutEffect(
+                pending.request,
+                context: pending.context,
+                state: .staleContext,
+                code: "deferred",
+                message: "The user deferred this system schedule confirmation."
             )
         )
     }
@@ -4481,6 +4504,21 @@ final class AppModel: ObservableObject {
                     Task { await self.deviceRequests.linked(instanceID: context.instanceID) }
                 }
                 return outcome
+            },
+            openRequest: { [weak self] requestID in
+                guard let self, isCurrent() else { return false }
+                if self.systemScheduleConfirmation?.request.requestID == requestID,
+                   self.systemScheduleConfirmation?.request.instanceID == context.instanceID
+                {
+                    return true
+                }
+                return await self.deviceRequests.claimExact(
+                    requestID: requestID,
+                    instanceID: context.instanceID,
+                    allowedOperations: [.alarmCreate, .reminderCreate],
+                    target: (context.accountID, context.origin),
+                    stillWanted: isCurrent
+                )
             }
         )
     }

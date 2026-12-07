@@ -19,6 +19,7 @@ import { useApi, type MacOSLoginSessionStatus } from '../context/ApiContext';
 import { useStatus } from '../context/StatusContext';
 import { useWorkbenchInbox } from '../context/WorkbenchInboxContext';
 import { PendingVaultRequestsContext, usePendingVaultRequestsSource } from '../context/PendingVaultRequestsContext';
+import { PendingDeviceRequestsContext, usePendingDeviceRequestsSource } from '../context/PendingDeviceRequestsContext';
 import { useInstanceAuthorization } from '../context/InstanceAuthorizationContext';
 import { VersionBadge } from './VersionBadge';
 import { RunningStatus, SidebarStatusNotice, SidebarStatusRow } from './SidebarStatusRow';
@@ -230,6 +231,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   // The Vault requests waiting on this reader: the Inbox lists them, and its entry counts them with
   // unread (ui/design: inbox/approvals/desktop, inbox/approvals/phone). One read for the whole shell.
   const pendingVaultRequests = usePendingVaultRequestsSource();
+  const pendingDeviceRequests = usePendingDeviceRequestsSource();
   // The sidebar's own <aside> is hidden below md by CSS, which hides it without
   // unmounting it — so its inbox-feed and project-tree consumers would still
   // fetch on a phone. A demand gate keyed on mounting is only honest if mounting
@@ -478,7 +480,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   // (WorkbenchMobileTabBar). Capabilities routes to Agents and stays active
   // across the four capability pages.
   const workbenchTabs: ShellNavItem[] = [
-    { to: '/inbox', label: t('nav.inbox'), icon: Inbox, badge: totalUnread + pendingVaultRequests.requests.length },
+    { to: '/inbox', label: t('nav.inbox'), icon: Inbox, badge: totalUnread + pendingVaultRequests.requests.length + pendingDeviceRequests.requests.length },
     { to: '/projects', label: t('nav.workbench'), icon: FolderTree },
     ...(capabilities.can_use_agents || capabilities.can_use_skills || capabilities.can_use_vault_secrets ? [{
       to: capabilities.can_use_agents ? '/agents' : capabilities.can_use_skills ? '/skills' : '/vaults',
@@ -527,6 +529,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
     // pans the locked page to lift the focused composer above the keyboard.
     // Desktop: normal document flow.
     <PendingVaultRequestsContext.Provider value={pendingVaultRequests}>
+    <PendingDeviceRequestsContext.Provider value={pendingDeviceRequests}>
     <ShellSidebarContext.Provider value={shellDrawsSidebar}>
     <WebPushReconciler />
     <SystemScheduleForwarder />
@@ -812,6 +815,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
     </SettingsFocusHandoffContext.Provider>
     </SettingsOverlayNavigationBoundary>
     </ShellSidebarContext.Provider>
+    </PendingDeviceRequestsContext.Provider>
     </PendingVaultRequestsContext.Provider>
   );
 };

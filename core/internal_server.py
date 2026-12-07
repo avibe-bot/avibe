@@ -2064,6 +2064,7 @@ def create_app(
         from core.inbox_events import (
             BOTS_CHANGED_EVENT,
             DEFINITIONS_UPDATED_EVENT,
+            DEVICE_REQUESTS_UPDATED_EVENT,
             QUEUE_UPDATED_EVENT,
             RUNS_UPDATED_EVENT,
             VAULTS_UPDATED_EVENT,
@@ -2078,6 +2079,7 @@ def create_app(
         if event_type not in {
             BOTS_CHANGED_EVENT,
             DEFINITIONS_UPDATED_EVENT,
+            DEVICE_REQUESTS_UPDATED_EVENT,
             QUEUE_UPDATED_EVENT,
             RUNS_UPDATED_EVENT,
             VAULTS_UPDATED_EVENT,

@@ -7171,7 +7171,14 @@
       "loadingFull": "Loading the request…",
       "loadFullFailed": "Couldn’t load this request. Check your connection and try again.",
       "retry": "Try again",
-      "detailsOnReview": "Signing request · details on Review"
+      "detailsOnReview": "Signing request · details on Review",
+      "deviceAlarm": "Create alarm",
+      "deviceReminder": "Add reminder",
+      "deviceConfirm": "Confirm",
+      "deviceConfirmOn": "Confirm on {{device}}",
+      "deviceOpenUnavailable": "Open Avibe on {{device}} to confirm this request.",
+      "deviceToday": "Today",
+      "deviceTomorrow": "Tomorrow"
     },
     "approval": {
       "accessTitle": "Agent wants to use a secret",

@@ -293,6 +293,21 @@ export type VaultRequestSession = {
   is_workbench: boolean;
 };
 
+export type PendingDeviceRequest = {
+  id: string;
+  operation: 'alarm.create' | 'reminder.create';
+  kind: 'alarm' | 'reminder';
+  title: string;
+  fire_at: string;
+  time_zone: string;
+  device_id: string;
+  device_name: string;
+  state: 'waiting_for_device' | 'waiting_for_user';
+  created_at: string;
+  expires_at: string;
+  session?: VaultRequestSession | null;
+};
+
 export type VaultGenerateRecipe =
   | { type: 'password'; length?: number; digits?: boolean; symbols?: boolean; no_lookalikes?: boolean; field?: string }
   | { type: 'hex' | 'base64'; bytes?: number; field?: string };
@@ -1282,6 +1297,7 @@ export type ApiContextType = {
   ) => Promise<{ ok: boolean; request: VaultRequest | null; ambiguous?: boolean }>;
   getVaultProvisionRequestById: (requestId: string, opts?: { handleError?: boolean }) => Promise<{ ok: boolean; request: VaultRequest | null }>;
   getVaultRequests: (params?: { status?: string; type?: string; limit?: number; session?: string }, opts?: { handleError?: boolean }) => Promise<{ ok: boolean; requests: VaultRequest[] }>;
+  getPendingDeviceRequests: (opts?: { handleError?: boolean }) => Promise<{ requests: PendingDeviceRequest[] }>;
   /** One request in full, uncached (protected Bitcoin contract rev0.4 §4.3): a list may carry a
    *  proof-free summary, and every approval decision is made from this read instead. */
   getVaultRequest: (requestId: string, opts?: { signal?: AbortSignal }) => Promise<{ ok?: boolean; request?: VaultRequest; code?: string; message?: string }>;
@@ -1772,6 +1788,7 @@ export type WorkbenchEventHandlers = {
     grant_status?: string;
     secret_name?: string;
   }) => void;
+  onDeviceRequestsUpdated?: (data: Record<string, unknown>) => void;
   onRemoteAccessQuality?: (data: TunnelQualitySnapshot) => void;
   onAny?: (event: WorkbenchEventEnvelope) => void;
   onError?: (err: Event) => void;
@@ -4299,6 +4316,15 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         handlers.onVaultsUpdated?.(envelope.data);
       });
     });
+    source.addEventListener('device_requests.updated', (e: MessageEvent) => {
+      const envelope = parseWorkbenchEnvelope<Record<string, unknown>>(e.data);
+      if (!envelope) return;
+      clearReadCacheMatching((path) => path === '/api/devices/requests/pending');
+      dispatchToWorkbenchHandlers((handlers) => {
+        handlers.onAny?.(envelope);
+        handlers.onDeviceRequestsUpdated?.(envelope.data);
+      });
+    });
     source.addEventListener('remote_access.quality.changed', (e: MessageEvent) => {
       const envelope = parseWorkbenchEnvelope<TunnelQualitySnapshot>(e.data);
       if (!envelope) return;
@@ -6032,6 +6058,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const qs = search.toString();
       return getCachedJson(qs ? `/api/vault/requests?${qs}` : '/api/vault/requests', 1500, opts);
     },
+    getPendingDeviceRequests: (opts) => getCachedJson('/api/devices/requests/pending', 1500, opts),
     denyVaultRequest: (requestId) => postJson(`/api/vault/requests/${encodeURIComponent(requestId)}/deny`, {}),
     approveVaultDeleteRequest: (requestId) => postJson(`/api/vault/requests/${encodeURIComponent(requestId)}/approve-delete`, {}),
     fulfillVaultAccessRequest: (requestId, payload) =>

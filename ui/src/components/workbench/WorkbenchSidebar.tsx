@@ -32,6 +32,7 @@ import { useLatestRef } from '../../lib/useLatestRef';
 
 import { useWorkbenchInbox } from '../../context/WorkbenchInboxContext';
 import { usePendingVaultRequestsList } from '../../context/PendingVaultRequestsContext';
+import { usePendingDeviceRequestsList } from '../../context/PendingDeviceRequestsContext';
 import { useWorkbenchProjectsActions, useWorkbenchProjectsTree } from '../../context/WorkbenchProjectsContext';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useUnsavedChangesActionGuard } from '../../context/useUnsavedChangesActionGuard';
@@ -763,7 +764,8 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = ({ onOp
   // A Vault request waiting on the reader counts too, whatever the switches: it blocks an Agent until
   // answered (ui/design: inbox/approvals/desktop).
   const { requests: pendingVaultRequests } = usePendingVaultRequestsList();
-  const waitingRequests = pendingVaultRequests.length;
+  const { requests: pendingDeviceRequests } = usePendingDeviceRequestsList();
+  const waitingRequests = pendingVaultRequests.length + pendingDeviceRequests.length;
   const badgeCount = badgeTotal + waitingRequests;
   const badge = useMemo(() => {
     if (badgeCount <= 0) return null;

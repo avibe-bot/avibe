@@ -10,6 +10,7 @@ export type NativeCapability =
   | 'device'
   | 'deviceHealthApproval'
   | 'deviceLink'
+  | 'deviceOpenRequest'
   | 'health'
   | 'haptics'
   | 'instancePresentation'
@@ -413,6 +414,17 @@ export async function nativeDeviceLinkChallenge(): Promise<unknown> {
   const native = iosDeviceLinkBridge();
   if (!native) return null;
   return native.call<unknown>('device.linkChallenge', {});
+}
+
+/** Device channel v1: asks the iOS shell to open the native confirmation sheet for a pending request. */
+export async function nativeDeviceOpenRequest(requestId: string): Promise<{ opened: boolean } | null> {
+  try {
+    const res = await callNative<{ opened?: unknown }>('deviceOpenRequest', 'device.openRequest', { requestId });
+    if (!res) return null;
+    return { opened: res.opened === true };
+  } catch {
+    return null;
+  }
 }
 
 /** Device channel v1: hands the instance-issued code back to the iOS shell for the matching attempt. */

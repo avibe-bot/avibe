@@ -2846,6 +2846,41 @@ final class SystemScheduleTests: XCTestCase {
         XCTAssertEqual(notifications, [.screenChanged, .screenChanged])
     }
 
+    func testHeroDisplayHidesSameTimeZoneAndBadgesCrossTimeZone() throws {
+        let now = try parseVectorDate("2026-12-07T04:00:00.000Z")
+        let fireAt = try parseVectorDate("2026-12-07T04:40:00.000Z")
+        let shanghai = try XCTUnwrap(TimeZone(identifier: "Asia/Shanghai"))
+
+        let sameZone = SystemScheduleHeroDisplay.make(
+            fireAt: fireAt,
+            timeZoneIdentifier: "Asia/Shanghai",
+            now: now,
+            deviceTimeZone: shanghai,
+            locale: Locale(identifier: "en_US")
+        )
+        XCTAssertEqual(sameZone.timeText, "12:40")
+        XCTAssertNil(sameZone.crossTimeZoneBadge)
+
+        let crossZone = SystemScheduleHeroDisplay.make(
+            fireAt: fireAt,
+            timeZoneIdentifier: "America/New_York",
+            now: now,
+            deviceTimeZone: shanghai,
+            locale: Locale(identifier: "en_US")
+        )
+        XCTAssertEqual(crossZone.timeText, "23:40")
+        XCTAssertNotNil(crossZone.crossTimeZoneBadge)
+        XCTAssertTrue(crossZone.crossTimeZoneBadge?.contains("UTC-5") == true)
+    }
+
+    func testDeferredScheduleReceiptDoesNotSettleClaim() {
+        let deferred: [String: Any] = [
+            "state": SystemScheduleState.staleContext.rawValue,
+            "error": ["code": "deferred", "message": "Deferred by user."],
+        ]
+        XCTAssertFalse(SystemScheduleClaim.settles(deferred))
+    }
+
     private func contractVectors() throws -> [String: Any] {
         let url = try XCTUnwrap(
             Bundle(for: Self.self).url(forResource: "system_schedule_contract_vectors", withExtension: "json")

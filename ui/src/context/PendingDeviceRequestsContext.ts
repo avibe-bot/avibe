@@ -1,0 +1,76 @@
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+
+import { useApi, type PendingDeviceRequest } from './ApiContext';
+import { useInstanceAuthorization } from './InstanceAuthorizationContext';
+
+/**
+ * Pending alarm / reminder creation requests for the current viewer's own linked devices, shown
+ * alongside Vault requests in the Inbox's 「待处理请求」 section (ui/design: ios/schedule-confirmation/inbox-pending).
+ */
+export interface PendingDeviceRequests {
+  requests: PendingDeviceRequest[];
+  refresh: () => void;
+  forget: (requestId: string) => void;
+}
+
+const sameRequests = (a: PendingDeviceRequest[], b: PendingDeviceRequest[]) => JSON.stringify(a) === JSON.stringify(b);
+
+const NONE: PendingDeviceRequests = { requests: [], refresh: () => {}, forget: () => {} };
+
+export const PendingDeviceRequestsContext = createContext<PendingDeviceRequests>(NONE);
+
+export const usePendingDeviceRequestsList = (): PendingDeviceRequests => useContext(PendingDeviceRequestsContext);
+
+export function livePendingDeviceRequests(requests: PendingDeviceRequest[], now: number): PendingDeviceRequest[] {
+  return requests.filter((request) => {
+    const end = Date.parse(request.expires_at);
+    const fire = Date.parse(request.fire_at);
+    if (!Number.isNaN(end) && end <= now) return false;
+    if (!Number.isNaN(fire) && fire <= now) return false;
+    return true;
+  });
+}
+
+export function usePendingDeviceRequestsSource(): PendingDeviceRequests {
+  const api = useApi();
+  const { capabilities } = useInstanceAuthorization();
+  const enabled = capabilities.can_read_instance;
+  const [requests, setRequests] = useState<PendingDeviceRequest[]>([]);
+  const seq = useRef(0);
+
+  const read = useCallback(() => {
+    const mine = (seq.current += 1);
+    return api.getPendingDeviceRequests({ handleError: false }).then(
+      (res) => (mine === seq.current ? (Array.isArray(res?.requests) ? res.requests : []) : null),
+      () => null,
+    );
+  }, [api]);
+
+  const load = useCallback(() => {
+    if (!enabled) return;
+    void read().then((next) => {
+      if (next) setRequests((prev) => (sameRequests(prev, next) ? prev : next));
+    });
+  }, [enabled, read]);
+
+  useEffect(() => {
+    if (!enabled) return undefined;
+    load();
+    return api.connectWorkbenchEvents({
+      onConnected: load,
+      onDeviceRequestsUpdated: load,
+      onAuthorizationChanged: () => {
+        seq.current += 1;
+        setRequests([]);
+        load();
+      },
+    });
+  }, [api, enabled, load]);
+
+  const forget = useCallback((requestId: string) => {
+    setRequests((prev) => prev.filter((request) => request.id !== requestId));
+  }, []);
+
+  const visible = enabled ? requests : NONE.requests;
+  return useMemo(() => ({ requests: visible, refresh: load, forget }), [visible, load, forget]);
+}

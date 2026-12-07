@@ -32,8 +32,9 @@ _FAMILY = {True: " AND operation IN ('health.connect','health.refresh')",
 
 
 def changed():
-    from core.inbox_events import publish_definitions_updated
+    from core.inbox_events import publish_definitions_updated, publish_device_requests_updated
     publish_definitions_updated(definition_type='device-channel')
+    publish_device_requests_updated()
 
 
 def _epoch_status(registry, target, now):

@@ -1190,6 +1190,48 @@ final class DeviceLinkTests: XCTestCase {
         XCTAssertEqual(refused["code"] as? String, "forbidden")
     }
 
+    func testDeviceOpenRequestValidatesAndForwardsToAdmission() async throws {
+        var openedIDs: [String] = []
+        let webView = try await bridgeWebView(enabled: true) { _, _ in
+            DeviceLinkAdmission(
+                challenge: { .forbidden },
+                redeem: { _, _ in .forbidden },
+                openRequest: { id in
+                    openedIDs.append(id)
+                    return id == "dreq_0123456789abcdef0123456789abcdef"
+                }
+            )
+        }
+        let payload = try await run(
+            """
+            const info = await window.avibeNative.call("app.info");
+            const outcome = async (params) => {
+              try { return await window.avibeNative.call("device.openRequest", params); }
+              catch (error) { return {error: error.code}; }
+            };
+            return JSON.stringify({
+              cap: info.capabilities.deviceOpenRequest,
+              missing: await outcome({}),
+              badPrefix: await outcome({requestId: "mreq_0123456789abcdef0123456789abcdef"}),
+              extra: await outcome({requestId: "dreq_0123456789abcdef0123456789abcdef", x: 1}),
+              validOpened: await outcome({requestId: "dreq_0123456789abcdef0123456789abcdef"}),
+              validNotOpened: await outcome({requestId: "dreq_fedcba9876543210fedcba9876543210"})
+            });
+            """,
+            in: webView
+        )
+        XCTAssertEqual(payload["cap"] as? Int, 1)
+        XCTAssertEqual((payload["missing"] as? [String: Any])?["error"] as? String, "invalid_argument")
+        XCTAssertEqual((payload["badPrefix"] as? [String: Any])?["error"] as? String, "invalid_argument")
+        XCTAssertEqual((payload["extra"] as? [String: Any])?["error"] as? String, "invalid_argument")
+        XCTAssertEqual((payload["validOpened"] as? [String: Any])?["opened"] as? Bool, true)
+        XCTAssertEqual((payload["validNotOpened"] as? [String: Any])?["opened"] as? Bool, false)
+        XCTAssertEqual(openedIDs, [
+            "dreq_0123456789abcdef0123456789abcdef",
+            "dreq_fedcba9876543210fedcba9876543210",
+        ])
+    }
+
     // MARK: Helpers
 
     private func linkedRecord(

@@ -10973,6 +10973,36 @@ def device_activity_list(device_id=None):
         return jsonify({'error':exc.code}),exc.status
 
 
+@app.route('/api/devices/requests/pending', methods=['GET'])
+def device_pending_requests_list():
+    from storage import device_pending_requests
+    from storage.device_functions import DeviceError
+    from vibe.remote_access import pairing_epoch
+
+    viewer = _device_viewer()
+    if not viewer or not viewer[0]:
+        return jsonify({'error': 'device_access_forbidden'}), 403
+    if not device_channel_release.SHIPS_V1:
+        response = jsonify({'requests': []})
+        response.headers['Cache-Control'] = 'no-store'
+        return response
+    try:
+        with _paired_device_read(viewer) as (conn, context, scope, _identity):
+            config = _load_remote_access_config()
+            epoch = pairing_epoch(config) if config else None
+            if not epoch:
+                items = []
+            else:
+                items = device_pending_requests.list_pending(
+                    conn, viewer, context, *scope, pairing_epoch=epoch
+                )
+        response = jsonify({'requests': items})
+        response.headers['Cache-Control'] = 'no-store'
+        return response
+    except DeviceError as exc:
+        return jsonify({'error': exc.code}), exc.status
+
+
 @app.route('/api/devices/self', methods=['POST'])
 def device_self_description():
     from storage import device_registry

@@ -171,6 +171,8 @@ struct NativeShellMetadata: Equatable {
         if deviceLink {
             // `device.linkChallenge` and `device.linkRedeem` (#4510).
             capabilities["deviceLink"] = 1
+            // `device.openRequest` opens the native confirmation sheet for a pending schedule request.
+            capabilities["deviceOpenRequest"] = 1
             // This App asks the page for Health's signed approval:
             // `window.avibeDevice.healthApproval({id, metrics, display_id})`
             // (#4510 D7, part b). The page exposes it only when this is set.
@@ -315,6 +317,7 @@ enum NativeBridgeMethod: String, CaseIterable {
     case deviceDescribe = "device.describe"
     case deviceLinkChallenge = "device.linkChallenge"
     case deviceLinkRedeem = "device.linkRedeem"
+    case deviceOpenRequest = "device.openRequest"
     case directStatus = "direct.status"
     case directHandover = "direct.handover"
     case directPreference = "direct.preference"
@@ -1081,6 +1084,15 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
                 )
                 return
             }
+            if request.method == .deviceOpenRequest {
+                handleDeviceOpenRequest(
+                    request,
+                    sourceWebView: message.webView,
+                    instanceOrigin: policy.instanceOrigin,
+                    replyHandler: replyHandler
+                )
+                return
+            }
             if request.method == .systemScheduleCapabilities
                 || request.method == .systemScheduleRequest
                 || request.method == .systemScheduleCancel
@@ -1295,6 +1307,42 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
             case .forbidden: self.reply(replyHandler, error: .forbidden)
             case .busy: self.reply(replyHandler, error: .busy)
             }
+        }
+    }
+
+    private func handleDeviceOpenRequest(
+        _ request: NativeBridgeRequest,
+        sourceWebView: WKWebView?,
+        instanceOrigin: WebOrigin,
+        replyHandler: @escaping (Any?, String?) -> Void
+    ) {
+        guard metadata.deviceLink else {
+            reply(replyHandler, error: .unsupported)
+            return
+        }
+        guard
+            request.params.count == 1,
+            let requestID = request.params["requestId"] as? String,
+            requestID.hasPrefix("dreq_") || requestID.hasPrefix("ssr_"),
+            DeviceRequestClaim.validIdentifier(requestID) != nil
+        else {
+            reply(
+                replyHandler,
+                error: .invalidArgument("device.openRequest requires a valid schedule requestId.")
+            )
+            return
+        }
+        guard let sourceWebView, let admission = deviceLinkAdmission(sourceWebView, instanceOrigin) else {
+            reply(replyHandler, error: .forbidden)
+            return
+        }
+        Task { @MainActor [weak self] in
+            let opened = await admission.openRequest(requestID)
+            guard let self else {
+                replyHandler(nil, nil)
+                return
+            }
+            self.reply(replyHandler, result: ["opened": opened])
         }
     }
 
@@ -1947,7 +1995,7 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
             reply(replyHandler, result: ["ok": true])
         case .pushStatus, .pushSubscribe, .pushUnsubscribe, .pushOpenedAck,
              .systemScheduleCapabilities, .systemScheduleRequest,
-             .systemScheduleCancel, .deviceLinkChallenge, .deviceLinkRedeem:
+             .systemScheduleCancel, .deviceLinkChallenge, .deviceLinkRedeem, .deviceOpenRequest:
             reply(replyHandler, error: .unsupported)
         case .hapticsImpact:
             guard
