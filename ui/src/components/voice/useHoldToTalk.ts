@@ -255,6 +255,9 @@ type Take = {
    *  across repeated Cancel/Undo cycles; aborted if the 5 s undo window closes without Undo). */
   priorPromise?: Promise<string | null>;
   priorTakes?: Take[];
+  /** Set when a non-live undo-held prior take failed background transcription, so delivery detaches
+   *  it for recovery in pending voice items instead of deleting its audio with `landed()`. */
+  priorFailed?: boolean;
 };
 
 type UndoSnapshot = {
@@ -545,10 +548,14 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
   }, []);
 
   const detachedPriorsRef = useRef<Take[]>([]);
+  const settlePriorTake = (prior: Take) => {
+    if (prior.priorFailed) prior.dictation.detach();
+    else prior.dictation.landed();
+  };
   const landDetachedPriors = useCallback(() => {
     const priors = detachedPriorsRef.current;
     detachedPriorsRef.current = [];
-    for (const prior of priors) prior.dictation.landed();
+    for (const prior of priors) settlePriorTake(prior);
   }, []);
   const abortDetachedPriors = useCallback(() => {
     const priors = detachedPriorsRef.current;
@@ -735,7 +742,8 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     // The words landed: the kept copy goes, whether or not this surface is still here.
     if (ok) {
       landDetachedPriors();
-      current?.priorTakes?.forEach((prior) => prior.dictation.landed());
+      current?.priorTakes?.forEach(settlePriorTake);
+      if (current) current.priorTakes = undefined;
       current?.dictation.landed();
       reportHold('sent', current);
     }
@@ -765,7 +773,8 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     setSettleFor(null);
     if (latest.current.onEdit) {
       landDetachedPriors();
-      current?.priorTakes?.forEach((prior) => prior.dictation.landed());
+      current?.priorTakes?.forEach(settlePriorTake);
+      if (current) current.priorTakes = undefined;
       current?.dictation.landed();
       if (take.current === current) take.current = null;
       reset();
@@ -1371,10 +1380,11 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     let priorTakes: Take[] | undefined;
     if (at === 'interrupted') {
       interruptedTake = current;
-      if (detachedPriorsRef.current.length) {
-        priorTakes = detachedPriorsRef.current;
-        detachedPriorsRef.current = [];
-      }
+      const nested = current?.priorTakes ?? [];
+      if (current) current.priorTakes = undefined;
+      const combinedPriors = [...nested, ...detachedPriorsRef.current];
+      detachedPriorsRef.current = [];
+      if (combinedPriors.length) priorTakes = combinedPriors;
     } else if (current) {
       const existingPriors = current.priorTakes ?? [];
       const currentHeard = `${current.heard.text}${current.heard.stash}`.trim();
@@ -1384,7 +1394,13 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
         // in the background during the 5-second undo window; fold any earlier prefixText into
         // priorPromise so mixed live/non-live Cancel/Undo cycles stay strictly chronological.
         current.ending = 'undo-hold';
-        const thisPromise = current.dictation.done.then((words) => words.trim() || null, () => null);
+        const thisPromise = current.dictation.done.then(
+          (words) => words.trim() || null,
+          () => {
+            current.priorFailed = true;
+            return null;
+          },
+        );
         const earlierPrefix = prefixText;
         prefixText = '';
         priorPromise = current.priorPromise
@@ -1462,7 +1478,10 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
 
     if (saved.phase === 'interrupted') {
       take.current = saved.interruptedTake;
-      if (saved.priorTakes?.length) detachedPriorsRef.current = [...detachedPriorsRef.current, ...saved.priorTakes];
+      if (saved.priorTakes?.length) {
+        if (saved.interruptedTake) saved.interruptedTake.priorTakes = saved.priorTakes;
+        else detachedPriorsRef.current = [...detachedPriorsRef.current, ...saved.priorTakes];
+      }
       setInterruptReason(saved.interruptReason);
       updateText(saved.text);
       updateStash(saved.stash);
@@ -1692,11 +1711,11 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     take.current = null;
     if (current) {
       if (current.adopt && !current.started) void nativeVoiceHoldReject(current.adopt);
+      if (current.ending !== 'cancel') current.priorTakes?.forEach((prior) => prior.dictation.detach());
+      else current.priorTakes?.forEach((prior) => prior.dictation.abort());
       if (current.started && current.ending !== 'cancel' && current.ending !== 'undo-hold') {
-        current.priorTakes?.forEach((prior) => prior.dictation.detach());
         current.dictation.detach();
       } else {
-        current.priorTakes?.forEach((prior) => prior.dictation.abort());
         current.dictation.abort();
       }
       current.ending = 'cancel';

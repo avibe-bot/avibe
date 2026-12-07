@@ -2948,4 +2948,52 @@ describe('slide-to-Edit and slide-to-Lock arc', () => {
     expect(priorForUnmount.detach).toHaveBeenCalledTimes(1);
     expect(replacementForUnmount.detach).toHaveBeenCalledTimes(1);
   });
+
+  it('detaches a failed non-live prior segment on send and aborts interrupted nested priorTakes when undo expires', async () => {
+    const el = await mountArc({ inlineEdit: true });
+    await startArcHold(el, 'touch');
+    const lock = pointOf('lock');
+    const failedPrior = pipeline.takes[0];
+    await act(async () => { failedPrior.input.onLiveChange?.(false); });
+    move(el, lock.y, lock.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: lock.x, clientY: lock.y });
+    act(() => hold.cancelLocked());
+    act(() => hold.undoCancel());
+    await elapse(0);
+    await flush();
+    const secondTake = pipeline.takes[1];
+    act(() => hold.sendLocked());
+    await act(async () => {
+      failedPrior.reject(new VoiceTranscriptionError('failed', 'offline'));
+      secondTake.resolve('后半段成功了');
+    });
+    await flush();
+    expect(send).toHaveBeenCalledWith('后半段成功了', { input: 'voice' });
+    // Failed prior segment is detached for pending-voice recovery instead of deleted by landed().
+    expect(failedPrior.detach).toHaveBeenCalledTimes(1);
+    expect(failedPrior.landed).not.toHaveBeenCalled();
+
+    // Non-live Cancel -> Undo -> interrupted -> Cancel -> undo expires aborts nested priorTake too.
+    await startArcHold(el, 'touch');
+    const nestedPrior = pipeline.takes[pipeline.takes.length - 1];
+    await act(async () => { nestedPrior.input.onLiveChange?.(false); });
+    move(el, lock.y, lock.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: lock.x, clientY: lock.y });
+    act(() => hold.cancelLocked());
+    act(() => hold.undoCancel());
+    await elapse(0);
+    await flush();
+    const interruptedResumed = pipeline.takes[pipeline.takes.length - 1];
+    await act(async () => {
+      nestedPrior.resolve('前段');
+      interruptedResumed.reject(new VoiceTranscriptionError('failed', 'offline'));
+    });
+    await flush();
+    expect(hold.phase).toBe('interrupted');
+
+    act(() => hold.cancelLocked());
+    await elapse(5_000);
+    expect(nestedPrior.abort).toHaveBeenCalledTimes(1);
+    expect(interruptedResumed.abort).toHaveBeenCalledTimes(1);
+  });
 });
