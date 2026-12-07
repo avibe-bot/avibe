@@ -1,10 +1,11 @@
 import { CheckCircle, Download, RotateCcw, X, XCircle } from 'lucide-react';
-import type { ReactNode } from 'react';
+import { useLayoutEffect, useRef, type MouseEvent, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { Button } from '@/components/ui/button';
-import type { DownloadState } from '@/lib/attachmentDownload';
+import type { DownloadState, SavedAttachmentAction, SavedAttachmentActions } from '@/lib/attachmentDownload';
 import { formatBytes } from '@/lib/filePreview';
+import { isDesktopViewport } from '@/lib/useIsDesktop';
 import { cn } from '@/lib/utils';
 
 export function DownloadToastStack({ children, className }: { children: ReactNode; className?: string }) {
@@ -21,12 +22,20 @@ export function DownloadProgressToast({
   onDismiss,
   onAction,
   hitRegion,
+  completionActions,
+  actionUnavailable,
+  onCompletionAction,
+  onCompletionInteraction,
 }: {
   filename: string;
   state: DownloadState;
   onDismiss?: () => void;
   onAction?: () => void;
   hitRegion?: boolean;
+  completionActions?: SavedAttachmentActions;
+  actionUnavailable?: boolean;
+  onCompletionAction?: (id: string) => boolean;
+  onCompletionInteraction?: (id: string, paused: boolean) => void;
 }) {
   const { t } = useTranslation();
   const failed = state.kind === 'failed';
@@ -35,10 +44,56 @@ export function DownloadProgressToast({
   const total = state.kind === 'downloading' ? formatBytes(state.total) : '';
   const percent = state.kind === 'downloading' && state.received && state.total
     ? Math.floor(state.received * 100 / state.total) : null;
+  const card = useRef<HTMLDivElement>(null);
+  const interaction = useRef({ hovered: false, focused: false });
+  const completionId = state.kind === 'saved' ? completionActions?.id : undefined;
+  const actionable = completionId !== undefined;
+  const location = state.kind === 'saved'
+    ? state.inDownloads ? t('chat.media.progress.savedInDownloads')
+      : state.directory ? t('chat.media.progress.savedInDirectory', { directory: state.directory })
+        : state.location
+    : undefined;
+  // The anchor can unmount (including during a chat switch) while its owner
+  // stays alive. Release its hover/focus hold even if no leave/blur fires.
+  useLayoutEffect(() => {
+    if (!completionId) return;
+    // A pointer or keyboard focus can already be on the card when the bytes
+    // finish; no new enter/focus event is guaranteed at that transition.
+    const { hovered } = interaction.current;
+    const focused = card.current?.contains(document.activeElement) ?? false;
+    interaction.current.focused = focused;
+    onCompletionInteraction?.(completionId, hovered || focused);
+    return () => {
+      interaction.current = { hovered: false, focused: false };
+      onCompletionInteraction?.(completionId, false);
+    };
+  }, [completionId, onCompletionInteraction]);
+
+  const interact = (key: 'hovered' | 'focused', active: boolean) => {
+    interaction.current[key] = active;
+    if (completionId) onCompletionInteraction?.(completionId, interaction.current.hovered || interaction.current.focused);
+  };
+  const actionLink = (action: SavedAttachmentAction) => `avibe-app://attachment-action/${action}/${completionActions?.id}`;
+  const activate = (event: MouseEvent<HTMLAnchorElement>) => {
+    if (!event.nativeEvent.isTrusted || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
+        || !completionId || !isDesktopViewport() || navigator.userActivation?.isActive === false
+        || !onCompletionAction?.(completionId)) {
+      event.preventDefault();
+    }
+  };
 
   return (
     <div
+      ref={card}
       data-pet-hit={hitRegion || undefined}
+      onPointerEnter={(event) => { if (event.pointerType !== 'touch') interact('hovered', true); }}
+      onPointerLeave={() => interact('hovered', false)}
+      onFocus={() => interact('focused', true)}
+      onBlur={(event) => {
+        if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) {
+          interact('focused', false);
+        }
+      }}
       className={cn(
         'pointer-events-auto w-full shrink-0 rounded-lg border border-edge bg-popover px-4 py-3 shadow-elevation-2',
         failed
@@ -57,9 +112,9 @@ export function DownloadProgressToast({
               {t(`chat.media.progress.${state.kind}`)}
             </div>
             <div className="mt-0.5 line-clamp-2 break-all text-xs font-medium text-foreground">{filename}</div>
-            {state.kind === 'saved' && (state.inDownloads || state.location) && (
-              <div className="mt-1.5 break-all text-xs text-muted">
-                {state.inDownloads ? t('chat.media.progress.savedInDownloads') : state.location}
+            {location && (
+              <div className={cn('mt-1.5 break-all text-xs text-muted', actionable && 'md:hidden')}>
+                {location}
               </div>
             )}
             {state.kind === 'shareReady' && (
@@ -109,6 +164,29 @@ export function DownloadProgressToast({
           <X className="size-4" />
         </Button>
       </div>
+
+      {state.kind === 'saved' && completionActions && (
+        <div className="ml-8 mt-0.5 -mb-1 hidden min-w-0 items-center gap-2 md:flex">
+          <div className="min-w-0 flex-1 truncate text-xs text-muted" title={location}>
+            {location}
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Button asChild variant="ghost" size="2xs">
+              <a href={actionLink('reveal')} onClick={activate}>
+                {t(completionActions.platform === 'macos' ? 'chat.media.progress.revealFinder' : 'chat.media.progress.revealFolder')}
+              </a>
+            </Button>
+            {completionActions.open && (
+              <Button asChild size="2xs">
+                <a href={actionLink('open')} onClick={activate}>{t('chat.media.progress.open')}</a>
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
+      {actionUnavailable && (
+        <div role="status" className="mt-1.5 ml-8 text-xs text-muted">{t('chat.media.progress.actionUnavailable')}</div>
+      )}
 
       {(failed || state.kind === 'shareReady') && (
         <div className="-mx-4 -mb-3 mt-3 px-3 py-2 md:mx-0 md:mb-0 md:mt-2 md:flex md:justify-end md:p-0">

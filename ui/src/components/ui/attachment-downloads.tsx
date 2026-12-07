@@ -7,9 +7,12 @@ import {
   handoffAttachment, handoffBufferedAttachment, positiveBytes, progress, readNativeDownload, receiveAttachment,
   type Attachment, type DownloadState,
 } from '@/lib/attachmentDownload';
+import { isDesktopViewport, useIsDesktop } from '@/lib/useIsDesktop';
 
 const HANDOFF_MS = 3_000;
 const RESULT_MS = 6_000;
+const ACTIONABLE_RESULT_MS = 14_000;
+const ACTION_REPLY_MS = 1_500;
 const NATIVE_START_MS = 8_000;
 
 type Attempt = {
@@ -20,6 +23,9 @@ type Attempt = {
   abort: AbortController;
   nativePending: boolean;
   timer?: number;
+  completionClock?: { remaining: number; start?: number };
+  actionReply?: number;
+  actionUnavailable?: boolean;
   hidden?: boolean;
   shareFile?: File;
   sharing?: boolean;
@@ -33,6 +39,7 @@ export function AttachmentDownloads({ children, chatOnly = false, stackClassName
   hitRegion?: boolean;
 }) {
   const attempts = useRef(new Map<string, Attempt>());
+  const wide = useIsDesktop();
   const [visible, setVisible] = useState<Attempt[]>([]);
   const paint = useCallback(() => {
     setVisible([...attempts.current.values()].filter((entry) => !entry.hidden).map((entry) => ({ ...entry })));
@@ -41,11 +48,27 @@ export function AttachmentDownloads({ children, chatOnly = false, stackClassName
   const forget = useCallback((entry: Attempt) => {
     if (attempts.current.get(entry.key) !== entry) return;
     window.clearTimeout(entry.timer);
+    window.clearTimeout(entry.actionReply);
     entry.abort.abort();
     entry.shareFile = undefined;
     attempts.current.delete(entry.key);
     paint();
   }, [paint]);
+
+  const resumeCompletion = useCallback((entry: Attempt) => {
+    const clock = entry.completionClock;
+    if (!clock || clock.start !== undefined) return;
+    clock.start = performance.now();
+    entry.timer = window.setTimeout(() => forget(entry), clock.remaining);
+  }, [forget]);
+
+  const pauseCompletion = useCallback((entry: Attempt) => {
+    const clock = entry.completionClock;
+    if (!clock || clock.start === undefined) return;
+    clock.remaining = Math.max(0, clock.remaining - (performance.now() - clock.start));
+    clock.start = undefined;
+    window.clearTimeout(entry.timer);
+  }, []);
 
   const update = useCallback((entry: Attempt, state: DownloadState) => {
     if (attempts.current.get(entry.key) !== entry) return;
@@ -60,12 +83,51 @@ export function AttachmentDownloads({ children, chatOnly = false, stackClassName
         forget(entry);
         return;
       }
-      if (state.kind !== 'failed' && state.kind !== 'shareReady') {
+      if (state.kind === 'saved' && state.actions) {
+        entry.completionClock = { remaining: isDesktopViewport() ? ACTIONABLE_RESULT_MS : RESULT_MS };
+        resumeCompletion(entry);
+      } else if (state.kind !== 'failed' && state.kind !== 'shareReady') {
         entry.timer = window.setTimeout(() => forget(entry), state.kind === 'handoff' ? HANDOFF_MS : RESULT_MS);
       }
     }
     if (!entry.hidden) paint();
+  }, [forget, paint, resumeCompletion]);
+
+  const onCompletionInteraction = useCallback((id: string, paused: boolean) => {
+    const entry = [...attempts.current.values()].find((item) => item.state.kind === 'saved' && item.state.actions?.id === id);
+    if (!entry) return;
+    if (paused && isDesktopViewport()) pauseCompletion(entry);
+    else resumeCompletion(entry);
+  }, [pauseCompletion, resumeCompletion]);
+
+  useLayoutEffect(() => {
+    if (wide) return;
+    for (const entry of attempts.current.values()) {
+      if (!entry.completionClock) continue;
+      pauseCompletion(entry);
+      entry.completionClock.remaining = Math.min(entry.completionClock.remaining, RESULT_MS);
+      resumeCompletion(entry);
+    }
+  }, [wide, pauseCompletion, resumeCompletion]);
+
+  const finishAction = useCallback((entry: Attempt, ok: boolean) => {
+    if (attempts.current.get(entry.key) !== entry || entry.actionReply === undefined || entry.state.kind !== 'saved') return;
+    window.clearTimeout(entry.actionReply);
+    window.clearTimeout(entry.timer);
+    entry.actionReply = undefined;
+    entry.completionClock = undefined;
+    entry.state = { ...entry.state, actions: undefined };
+    entry.actionUnavailable = !ok;
+    entry.timer = window.setTimeout(() => forget(entry), RESULT_MS);
+    paint();
   }, [forget, paint]);
+
+  const startAction = useCallback((id: string) => {
+    const entry = [...attempts.current.values()].find((item) => item.state.kind === 'saved' && item.state.actions?.id === id);
+    if (!entry || entry.actionReply !== undefined) return false;
+    entry.actionReply = window.setTimeout(() => finishAction(entry, false), ACTION_REPLY_MS);
+    return true;
+  }, [finishAction]);
 
   const share = useCallback(async (entry: Attempt) => {
     const file = entry.shareFile;
@@ -185,22 +247,37 @@ export function AttachmentDownloads({ children, chatOnly = false, stackClassName
     const clear = () => {
       for (const entry of entries.values()) {
         window.clearTimeout(entry.timer);
+        window.clearTimeout(entry.actionReply);
         entry.abort.abort();
         entry.shareFile = undefined;
       }
       entries.clear();
     };
     const leavePage = () => { clear(); paint(); };
+    const receiveAction = (event: Event) => {
+      const detail: unknown = (event as CustomEvent<unknown>).detail;
+      if (!detail || typeof detail !== 'object') return;
+      const { id, ok } = detail as Record<string, unknown>;
+      if (typeof id !== 'string' || typeof ok !== 'boolean') return;
+      for (const entry of entries.values()) {
+        if (entry.state.kind === 'saved' && entry.state.actions?.id === id) {
+          finishAction(entry, ok);
+          return;
+        }
+      }
+    };
     window.__avibeOwnsAttachmentAttempt = owns;
     window.addEventListener(ATTACHMENT_PROGRESS_EVENT, receive);
+    window.addEventListener('avibe:attachment-action-result', receiveAction);
     window.addEventListener('pagehide', leavePage);
     return () => {
       clear();
       if (window.__avibeOwnsAttachmentAttempt === owns) delete window.__avibeOwnsAttachmentAttempt;
       window.removeEventListener(ATTACHMENT_PROGRESS_EVENT, receive);
+      window.removeEventListener('avibe:attachment-action-result', receiveAction);
       window.removeEventListener('pagehide', leavePage);
     };
-  }, [paint, update]);
+  }, [paint, update, finishAction]);
 
   const controls = useMemo(() => ({ start, chatOnly }), [start, chatOnly]);
   return (
@@ -217,6 +294,10 @@ export function AttachmentDownloads({ children, chatOnly = false, stackClassName
               } else forget(current);
             };
             return <DownloadProgressToast key={entry.id} filename={entry.attachment.filename} state={entry.state} hitRegion={hitRegion}
+              completionActions={wide && entry.state.kind === 'saved' ? entry.state.actions : undefined}
+              actionUnavailable={entry.actionUnavailable}
+              onCompletionAction={startAction}
+              onCompletionInteraction={onCompletionInteraction}
               onDismiss={dismiss}
               onAction={entry.state.kind === 'shareReady' || entry.state.kind === 'failed'
                 ? () => start(entry.attachment) : undefined}

@@ -74,7 +74,7 @@ tauri = { version = "2", features = ["tray-icon", "macos-private-api", "test"] }
 
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39"
-windows = { version = "0.62", features = ["Win32_Networking_WindowsWebServices", "Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Data_Xml_Dom", "UI_Notifications"] }
+windows = { version = "0.62", features = ["Win32_Networking_WindowsWebServices", "Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Data_Xml_Dom", "UI_Notifications", "Win32_Storage_FileSystem", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 keyring = { version = "3.6", features = ["windows-native"] }
 zeroize = "1"
 # Match Tauri's Known Folder lookup without initializing the GUI.

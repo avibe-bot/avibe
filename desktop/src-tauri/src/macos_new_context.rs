@@ -113,6 +113,12 @@ unsafe extern "C-unwind" fn decide_policy(
         )
     };
     let opens_new_context = target_main_frame.is_none();
+    if let Some(url) = &url {
+        if crate::instance_downloads::macos::completion_action(webview, action, url) {
+            handler.call((WKNavigationActionPolicy::Cancel,));
+            return;
+        }
+    }
     // Wry drops the initiating-frame identity before the generic navigation
     // callback. Reject presentation from embedded content at this native edge.
     if url.as_ref().is_some_and(|url| url.scheme() == "avibe")

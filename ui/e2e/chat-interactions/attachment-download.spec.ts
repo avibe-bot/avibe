@@ -74,7 +74,7 @@ async function attachmentServer(vite: string) {
 }
 
 test.beforeEach(async ({ page }) => {
-  await page.addInitScript(() => localStorage.setItem('i18nextLng', 'en'));
+  await page.addInitScript(() => localStorage.setItem('i18nextLng', new URLSearchParams(location.search).get('lang') ?? 'en'));
 });
 
 async function serveRoutedChats(page: Page) {
@@ -372,6 +372,155 @@ test('native events are isolated to the current attempt; phone Retry is full-wid
     await send({ id: freshId, kind: 'saved', location: 'previous-document-path' });
     await expect(page.getByText('Download complete')).toHaveCount(0);
     await expect(page.getByText('previous-document-path')).toHaveCount(0);
+  } finally {
+    http.stop();
+  }
+});
+
+test('desktop completion uses concise localized locations and only exposes receipted actions', async ({ page, baseURL }, testInfo) => {
+  test.skip(testInfo.project.name !== 'desktop', 'Wide desktop and responsive resize');
+  const http = await attachmentServer(baseURL!);
+  const receipt = '1234567890abcdef1234567890abcdef';
+  try {
+    await page.addInitScript(() => {
+      const config = new URLSearchParams(location.search);
+      Object.defineProperty(window, '__AVIBE_ATTACHMENT_PROGRESS__', { value: 1 });
+      if (config.has('desktop')) Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { value: true });
+      if (config.has('actions')) Object.defineProperty(window, '__AVIBE_ATTACHMENT_ACTIONS__', { value: 1 });
+      if (config.has('ios')) Object.defineProperty(window, 'avibeNative', {
+        value: { contract: 1, platform: 'ios', capabilities: {}, call: () => null, on: () => () => {} },
+      });
+      document.addEventListener('click', (event) => {
+        const link = event.target instanceof Element ? event.target.closest('a[href]') : null;
+        if (!(link instanceof HTMLAnchorElement)) return;
+        const url = new URL(link.href);
+        const id = url.searchParams.get('avibe_attempt');
+        if (id) {
+          document.body.dataset.attempt = id;
+          event.preventDefault();
+        } else if (url.host === 'attachment-action' && !event.defaultPrevented) {
+          event.preventDefault();
+          document.body.dataset.action = link.href;
+          window.dispatchEvent(new CustomEvent('avibe:attachment-action-result', {
+            detail: { id: url.pathname.split('/').at(-1), ok: false },
+          }));
+        }
+      });
+    });
+    const complete = async (flags: string, fields: Record<string, unknown>) => {
+      await page.goto(`${http.url}${fixture}&${flags}`);
+      await page.locator('a[download][href*="/known"]').click();
+      await expect(page.locator('body')).toHaveAttribute('data-attempt', /^[a-f0-9]{32}$/);
+      await page.evaluate((fields) => window.dispatchEvent(new CustomEvent('avibe:attachment-progress', {
+        detail: { id: document.body.dataset.attempt, kind: 'saved', ...fields },
+      })), fields);
+    };
+    const links = page.locator('a[href^="avibe-app://attachment-action/"]');
+    const mac = { id: receipt, platform: 'macos', open: true };
+    for (const flags of ['desktop&legacy', 'actions', 'desktop&actions&ios']) {
+      await complete(flags, { inDownloads: true, actions: mac });
+      await expect(page.getByText('Download complete')).toBeVisible();
+      await expect(links).toHaveCount(0);
+      await expect(page.getByText(/Finder|访达/)).toHaveCount(0);
+    }
+    await complete('desktop&actions', { inDownloads: true });
+    await expect(page.getByText('Saved to Downloads').filter({ visible: true })).toBeVisible();
+    await expect(links).toHaveCount(0);
+    await complete('desktop&actions', { inDownloads: true, actions: mac });
+    const open = page.getByRole('link', { name: 'Open', exact: true });
+    const finder = page.getByRole('link', { name: 'Show in Finder' });
+    for (const link of [open, finder]) expect((await link.boundingBox())!.height).toBe(24);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(links).toHaveCount(0);
+    await expect(page.getByText('Saved to Downloads')).toBeVisible();
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await expect(open).toBeVisible();
+    await open.evaluate((node: HTMLAnchorElement) => node.click());
+    await expect(page.locator('body')).not.toHaveAttribute('data-action', /.+/);
+    await open.focus();
+    await page.keyboard.press('Enter');
+    await expect(page.locator('body')).toHaveAttribute('data-action', `avibe-app://attachment-action/open/${receipt}`);
+    await expect(page.getByText('File action unavailable.')).toBeVisible();
+    await expect(page.getByText('Download complete')).toBeVisible();
+    await expect(links).toHaveCount(0);
+
+    const windows = { id: receipt, platform: 'windows', open: false };
+    await complete('desktop&actions', { inDownloads: true, actions: windows });
+    await expect(page.getByText('Saved to Downloads').filter({ visible: true })).toBeVisible();
+    await expect(page.getByRole('link', { name: 'Show in folder' })).toBeVisible();
+    await expect(open).toHaveCount(0);
+    await complete('desktop&actions', { directory: '评审材料', location: '评审材料', actions: windows });
+    await expect(page.getByText('Saved to “评审材料”').filter({ visible: true })).toBeVisible();
+    await complete('desktop&actions', { directory: 'Downloads', location: 'Downloads', actions: windows });
+    await expect(page.getByText('Saved to “Downloads”').filter({ visible: true })).toBeVisible();
+    await expect(page.getByText('Saved to Downloads')).toHaveCount(0);
+    await complete('desktop&actions', { directory: null, actions: windows });
+    await expect(page.getByText('Download complete')).toBeVisible();
+    await expect(page.getByText(/Saved to/)).toHaveCount(0);
+    await complete('desktop&actions&lang=zh', { directory: '评审材料', actions: windows });
+    await expect(page.getByText('已保存到“评审材料”').filter({ visible: true })).toBeVisible();
+    await expect(page.getByRole('link', { name: '在文件夹中显示' })).toBeVisible();
+    await complete('desktop&actions&lang=zh', { inDownloads: true, actions: mac });
+    await expect(page.getByRole('link', { name: '在访达中显示' })).toBeVisible();
+    await expect(page.getByRole('link', { name: '打开', exact: true })).toBeVisible();
+    await expect(page.getByText(/Finder/)).toHaveCount(0);
+  } finally {
+    http.stop();
+  }
+});
+
+test('an actionable completion counts only unhovered and unfocused time, including on resize', async ({ page, baseURL }, testInfo) => {
+  test.skip(testInfo.project.name !== 'desktop', 'Wide desktop and responsive resize');
+  const http = await attachmentServer(baseURL!);
+  try {
+    await page.clock.install();
+    await page.addInitScript(() => {
+      for (const [key, value] of Object.entries({
+        __AVIBE_ATTACHMENT_PROGRESS__: 1, __AVIBE_ATTACHMENT_ACTIONS__: 1, __AVIBE_DESKTOP_SHELL__: true,
+      })) Object.defineProperty(window, key, { value });
+      document.addEventListener('click', (event) => {
+        const link = event.target instanceof HTMLAnchorElement ? event.target : null;
+        const id = link && new URL(link.href).searchParams.get('avibe_attempt');
+        if (id) {
+          event.preventDefault();
+          window.dispatchEvent(new CustomEvent('avibe:attachment-progress', {
+            detail: { id, kind: 'saved', inDownloads: true, actions: {
+              id: 'abcdef1234567890abcdef1234567890', platform: 'macos', open: true,
+            } },
+          }));
+        }
+      });
+    });
+    await page.goto(http.url + fixture);
+    const card = page.locator('a[download][href*="/known"]');
+    const complete = page.getByText('Download complete');
+    const open = page.getByRole('link', { name: 'Open', exact: true });
+    await card.click();
+    await expect(complete).toBeVisible();
+    await page.clock.runFor(10_000);
+    await open.hover();
+    await open.focus();
+    await page.mouse.move(0, 0);
+    await page.clock.runFor(15_000);
+    await expect(complete).toBeVisible();
+    await open.hover();
+    await open.press('Tab');
+    await expect(open).not.toBeFocused();
+    await page.clock.runFor(15_000);
+    await expect(complete).toBeVisible();
+    await page.mouse.move(0, 0);
+    await page.clock.runFor(3_500);
+    await expect(complete).toBeVisible();
+    await page.clock.runFor(500);
+    await expect(complete).toHaveCount(0);
+
+    await card.click();
+    await open.hover();
+    await open.focus();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(page.locator('a[href^="avibe-app://attachment-action/"]')).toHaveCount(0);
+    await page.clock.runFor(6_100);
+    await expect(complete).toHaveCount(0);
   } finally {
     http.stop();
   }

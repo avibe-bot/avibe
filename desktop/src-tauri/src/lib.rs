@@ -3206,6 +3206,8 @@ pub fn run() {
                         }
                     }
                     if let RunEvent::WindowEvent { label, event: WindowEvent::Destroyed, .. } = event {
+                        #[cfg(any(windows, target_os = "macos"))]
+                        instance_downloads::view_destroyed(&label);
                         if label == MAIN_WINDOW { instance_client::window_destroyed(app); }
                     }
                     if let RunEvent::WindowEvent {

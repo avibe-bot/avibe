@@ -12,7 +12,7 @@ use objc2::{
     define_class, msg_send,
     rc::{Retained, Weak},
     runtime::{NSObject, ProtocolObject},
-    DefinedClass, MainThreadOnly,
+    sel, DefinedClass, MainThreadOnly,
 };
 use objc2_foundation::{
     NSData, NSError, NSHTTPURLResponse, NSObjectProtocol, NSProgressReporting, NSString, NSTimer, NSURLRequest,
@@ -58,6 +58,8 @@ pub(crate) fn invalidate(app: &AppHandle) {
             delegate.finish(&download, Err("interrupted"));
         }
     });
+    let owner = app.clone();
+    let _ = app.run_on_main_thread(move || super::actions::invalidate(&owner));
 }
 
 fn native_url(url: Option<Retained<NSURL>>) -> Option<Url> {
@@ -165,6 +167,44 @@ pub(crate) fn action(
     });
     unsafe { view.startDownloadUsingRequest_completionHandler(&request, &callback) };
     Some(WKNavigationActionPolicy::Cancel)
+}
+
+/// WKWebView still has the initiating frame and navigation gesture here.
+pub(crate) fn completion_action(view: &WKWebView, action: &WKNavigationAction, target: &Url) -> bool {
+    if !super::actions::action_url(target) {
+        return false;
+    }
+    let deliver = || {
+        let (_, app, label) = VIEWS.with_borrow(|views| {
+            views
+                .iter()
+                .find(|(weak, _, _)| weak.load().is_some_and(|v| std::ptr::eq(&*v, view)))
+                .cloned()
+        })?;
+        let current = native_url(unsafe { view.URL() })?;
+        let frame = unsafe { action.sourceFrame()? };
+        if !unsafe { frame.isMainFrame() && action.targetFrame().is_some_and(|frame| frame.isMainFrame()) }
+            || native_url(unsafe { frame.request().URL() }).is_none_or(|url| url.origin() != current.origin())
+        {
+            return None;
+        }
+        let receiver = app.get_webview(&label)?;
+        // LinkActivated classifies the navigation, not its user gesture (a
+        // script can click a link). WKNavigationAction's macOS SPI reports
+        // WebKit's processing-user-gesture bit. Fail closed if unavailable.
+        let user = unsafe {
+            action.navigationType() == objc2_web_kit::WKNavigationType::LinkActivated
+                && action.respondsToSelector(sel!(_isUserInitiated))
+                && {
+                    let initiated: objc2::runtime::Bool = msg_send![action, _isUserInitiated];
+                    initiated.as_bool()
+                }
+        };
+        super::actions::request(&receiver, &current, target, user);
+        Some(())
+    };
+    let _ = deliver();
+    true // Always consume this private route; never hand it to generic launch.
 }
 
 struct Fields {
@@ -304,21 +344,38 @@ impl Delegate {
         if let Some(timer) = state.timer.take() {
             timer.invalidate();
         }
-        let name = state.pending.take().and_then(|(temp, name)| {
+        let saved = state.pending.take().and_then(|(temp, name)| {
             if outcome.is_ok() && state.owner.current().is_some() {
-                publish(&temp, &name).ok()
+                let source = state
+                    .attempt
+                    .as_ref()
+                    .and_then(|_| std::fs::File::open(temp.path().join("attachment")).ok());
+                let name = publish(&temp, &name).ok()?;
+                let actions = state
+                    .attempt
+                    .as_ref()
+                    .zip(source.as_ref())
+                    .and_then(|(attempt, source)| {
+                        let receiver = state.owner.app.get_webview(attempt.document.label())?;
+                        let path = temp.path().parent()?.join(&name);
+                        Some(super::actions::remember(attempt, &receiver, path, Some(source)))
+                    });
+                Some((name, actions))
             } else {
                 None
             }
         });
         if state.attempt.is_some() {
-            if let Some(name) = &name {
-                self.report("saved", serde_json::json!({"inDownloads": true, "location": name}));
+            if let Some((name, actions)) = &saved {
+                self.report(
+                    "saved",
+                    serde_json::json!({"inDownloads": true, "location": name, "actions": actions}),
+                );
             } else {
                 self.report("failed", serde_json::json!({"reason": outcome.err().unwrap_or("save")}));
             }
         } else {
-            state.owner.report(name.as_deref());
+            state.owner.report(saved.as_ref().map(|(name, _)| name.as_str()));
         }
     }
 }

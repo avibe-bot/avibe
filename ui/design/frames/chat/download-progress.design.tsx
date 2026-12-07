@@ -7,7 +7,6 @@ import type { ReactNode } from 'react';
 import { DownloadProgressToast, DownloadToastStack } from '@/components/ui/download-progress-toast';
 import type { DownloadState } from '@/lib/attachmentDownload';
 import { frames } from '../../frame';
-import { DownloadCompletionWithActions } from '../../kit/download-completion-actions';
 import { agentSays, chatDesktop, chatFixtures, chatPhone, chatRoute, userSays } from './fixtures';
 
 const filename = 'customer-interview-archive.zip';
@@ -78,12 +77,12 @@ const designFrames = frames([
     title,
     width: 1192,
     height: 900,
-    status: name === 'saved' ? 'proposed' as const : 'shipped' as const,
+    status: 'shipped' as const,
     route: chatRoute(),
     fixtures,
-    render: withToast(desktop, name === 'saved'
-      ? <DownloadCompletionWithActions filename={filename} />
-      : <DownloadProgressToast filename={filename} state={state} />),
+    render: withToast(desktop, <DownloadProgressToast filename={filename} state={state}
+      completionActions={name === 'saved' ? { id: '1234567890abcdef1234567890abcdef', platform: 'macos', open: true } : undefined}
+    />),
   })),
   ...states.map(({ name, title, state }) => ({
     name: `phone-${name}`,

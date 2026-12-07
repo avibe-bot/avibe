@@ -7,6 +7,7 @@ import { isIosDevice, isStandalonePwa } from '@/lib/platform';
 declare global {
   interface Window {
     readonly __AVIBE_ATTACHMENT_PROGRESS__?: 1;
+    readonly __AVIBE_ATTACHMENT_ACTIONS__?: 1;
     /** The native observer checks this document owns the attempt before delivering any result. */
     __avibeOwnsAttachmentAttempt?: (id: string) => boolean;
   }
@@ -19,10 +20,12 @@ const BROWSER_BUFFER_SLOTS = 2;
 let browserBuffers = 0;
 
 export type Attachment = { filename: string; size?: number | null; href: string };
+export type SavedAttachmentAction = 'open' | 'reveal';
+export type SavedAttachmentActions = { id: string; platform: 'macos' | 'windows'; open: boolean };
 export type DownloadFailure = 'connection' | 'unavailable' | 'save' | 'share' | 'interrupted';
 export type DownloadState =
   | { kind: 'downloading'; received?: number; total?: number }
-  | { kind: 'saved'; location?: string; inDownloads?: boolean }
+  | { kind: 'saved'; location?: string; directory?: string; inDownloads?: boolean; actions?: SavedAttachmentActions }
   | { kind: 'failed'; reason: DownloadFailure }
   | { kind: 'handoff' | 'exportReady' | 'shareReady' | 'shared' | 'cancelled' };
 
@@ -69,6 +72,8 @@ export function readNativeDownload(detail: unknown): { id: string; state?: Downl
         kind: 'saved',
         inDownloads: event.inDownloads === true,
         location: typeof event.location === 'string' && event.location ? event.location : undefined,
+        directory: typeof event.directory === 'string' && event.directory ? event.directory : undefined,
+        actions: readSavedActions(event.actions),
       },
     };
     case 'failed': return {
@@ -79,6 +84,16 @@ export function readNativeDownload(detail: unknown): { id: string; state?: Downl
     case 'cancelled':
     case 'exportReady': return { id, state: { kind: event.kind } };
     default: return null;
+  }
+}
+
+function readSavedActions(value: unknown): SavedAttachmentActions | undefined {
+  if (window.__AVIBE_ATTACHMENT_ACTIONS__ !== 1 || isNativeShell()
+      || !isDesktopShell() || !value || typeof value !== 'object') return;
+  const { id, platform, open } = value as Record<string, unknown>;
+  if (typeof id === 'string' && /^[a-f0-9]{32}$/.test(id)
+      && (platform === 'macos' || platform === 'windows') && typeof open === 'boolean') {
+    return { id, platform, open };
   }
 }
 
