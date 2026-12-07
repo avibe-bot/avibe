@@ -473,6 +473,11 @@ def _task_error_payload(exc: Exception, *, help_command: str | None = None) -> d
     # inherits the code instead of having to remember it, and adds no third copy of the
     # payload builder below.
     from core.scheduled_tasks import UnresolvableSessionTarget
+    from storage.migrations import ServiceUpdatePending
+
+    if isinstance(exc, ServiceUpdatePending):
+        return {"schema_version": 1, "ok": False, "kind": "error", "code": exc.code,
+                "error": str(exc), "execution": "not_executed"}
 
     if isinstance(exc, UnresolvableSessionTarget) and exc.reason == "reserved":
         exc = _reserved_session_cli_error(exc)

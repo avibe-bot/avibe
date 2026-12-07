@@ -4206,8 +4206,11 @@ def handle_exception(e):
     ):
         logger.warning("Show server API admission failed (%s)", type(e).__name__)
         return _show_server_api_result(503)
+    from storage.migrations import ServiceUpdatePending
     from vibe.authorization import InstanceAuthorizationError
 
+    if isinstance(e, ServiceUpdatePending):
+        return _coded_error_response(e.code, t(e.message_key, _request_ui_language()), 409)
     if device_channel_release.SHIPS_V1:
         from core.mobile_health_contract import ChannelRegistryUnavailable
         if isinstance(e, ChannelRegistryUnavailable):
@@ -6849,8 +6852,12 @@ def settings_get():
 
 
 def _vault_error_response(exc):
+    from storage.migrations import ServiceUpdatePending
     from core.services import settings as settings_service
     from vibe import api
+
+    if isinstance(exc, ServiceUpdatePending):
+        return _coded_error_response(exc.code, t(exc.message_key, _request_ui_language()), 409)
 
     if isinstance(exc, api.VaultApiError):
         message = str(exc)

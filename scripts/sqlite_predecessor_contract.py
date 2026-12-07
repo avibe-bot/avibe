@@ -86,6 +86,11 @@ def _probe(action: str, home: Path) -> dict:
     except importlib.metadata.PackageNotFoundError:
         version = "source"
     identity = {"version": version, "storage": str(Path(storage.__file__).resolve())}
+    if action == 'post-cut-openers':
+        from scripts.migration_release_openers import check_openers
+
+        check_openers(home)
+        return identity
     if action == "prepare-head":
         _prepare_fixture_registry(home, db)
         return identity
@@ -617,7 +622,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--release-tag", help="Target being published (excluded from predecessor selection)")
     parser.add_argument("--activate", action="store_true", help="Fill both release build capability literals after verification")
     parser.add_argument("--require-refusal", action="store_true", help="Negative floor control: require unsupported-reader refusal, never activate")
-    parser.add_argument("--probe", choices=("identity", "prepare-head", "seed", "seed-head", "open", "exercise", "verify", "projection-seed", "projection-read",
+    parser.add_argument("--probe", choices=("identity", "prepare-head", "post-cut-openers", "seed", "seed-head", "open", "exercise", "verify", "projection-seed", "projection-read",
                                            "epoch3-prepare", "epoch3-seed", "epoch3-read", "epoch3-exercise", "epoch3-return"), help=argparse.SUPPRESS)
     parser.add_argument("--home", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)

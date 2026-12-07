@@ -25,6 +25,8 @@ import textwrap
 from pathlib import Path
 
 import pytest
+
+from tests.fixtures.post_cut_graph import successor  # noqa: F401
 from alembic.script.revision import Revision
 
 from scripts import migration_release_guard as guard
@@ -1575,6 +1577,23 @@ def test_supported_releases_reach_head_over_populated_databases(capsys):
 
 
 @requires_release_history
+@pytest.mark.no_sqlite_template
+@pytest.mark.parametrize('broken_fresh_open', [False, True])
+def test_release_proof_with_additive_successor(successor, monkeypatch, broken_fresh_open):
+    from config import paths
+    from scripts.migration_release_openers import check_openers
+    from storage import importer, migrations
+
+    successor()
+    home = paths.get_sqlite_state_path().parent.parent
+    if broken_fresh_open:
+        monkeypatch.setattr(importer, 'ensure_sqlite_state', lambda **kw: migrations.run_migrations(revision='20261201_0106'))
+        with pytest.raises(guard.MigrationGuardError, match='Fresh non-service open did not reach head'):
+            check_openers(home)
+    else:
+        check_openers(home)
+
+
 def test_post_cut_released_graph_refuses_plain_alembic(tmp_path):
     from storage.device_cutover_admission import CutoverNotReady
 

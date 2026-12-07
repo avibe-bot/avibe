@@ -144,6 +144,7 @@ class MigrationPreflight:
     clone_first_backup: bool = False
     backup_omitted: bool = False
     imports_complete: bool = False
+    fresh_registry: bool = False
     move_after_parent: bool = False
     direct_backup_edge: DirectBackupEdge | None = None
 
@@ -525,6 +526,15 @@ def _run_migrations_locked(
     from storage.migration_space import InsufficientMigrationSpaceError
 
     decision = preflight_for_write(target_db, cfg=cfg, revision=revision)
+    if decision.fresh_registry:
+        from vibe.runtime import preparing_fresh_registry, service_preparation_owns
+
+        if not service_preparation_owns(target_db):
+            # Only this creation, on this physical binding under the existing migration lock.
+            # A retry after a committed stamp is an existing database, not a new grant.
+            with preparing_fresh_registry(_migration_binding(target_db, cfg)):
+                return _run_migrations_locked(target_db, revision=revision, cfg=cfg,
+                                              prune_backups_after_upgrade=prune_backups_after_upgrade)
     if decision.compatible_open or (decision.compatibility_epoch is not None and decision.backup_revisions is None):
         return decision
     backup_revisions = decision.backup_revisions
@@ -709,7 +719,8 @@ def _open_existing_for_write(path: Path, binding: RegistryBinding | None) -> sql
 
 
 def preflight_database(
-    db_path: Path, *, cfg: Config | None = None, revision: str = "head", read_only: bool = False
+    db_path: Path, *, cfg: Config | None = None, revision: str = "head", read_only: bool = False,
+    binding_read: bool = False,
 ) -> MigrationPreflight:
     """Refuse incompatible state before backup, repair, import or index rebuild.
 
@@ -731,7 +742,7 @@ def preflight_database(
         selected = target(script, revision, db_path, moving=move_empty)
         if cut is not None and selected == cut.revision:
             return MigrationPreflight(effective_revision=cut.down_revision, move_after_parent=True)
-        return MigrationPreflight(effective_revision=selected)
+        return MigrationPreflight(effective_revision=selected, fresh_registry=cut is not None)
     installed_heads = set(script.get_heads())
     target_revisions: set[str] = set()
     current_revisions: set[str] = set()
@@ -758,6 +769,11 @@ def preflight_database(
             epoch = read_compatibility_epoch(conn)
             effective_revision = target(script, revision, db_path, db=conn, epoch=epoch, tables=tables,
                                         stamps=current_revisions, moving=move_empty)
+            fresh_registry = bool(cut and not current_revisions and not conn.execute(
+                "SELECT 1 FROM sqlite_schema WHERE tbl_name != 'alembic_version' LIMIT 1"
+            ).fetchone())
+            cfg.attributes['parent_ceiling'] = bool(cut and effective_revision == cut.down_revision and
+                                                    {r.revision for r in script.get_revisions(revision)} != {cut.down_revision})
             move_after_parent = False
             if cut is not None and effective_revision == cut.revision and current_revisions != {cut.revision}:
                 if current_revisions == {cut.down_revision}:
@@ -808,12 +824,16 @@ def preflight_database(
                 # required application schema only when opening current head.
                 boundary = device_boundary(script)
                 if current_revisions == installed_heads or (
-                    boundary is not None and current_revisions == target_revisions == {boundary.down_revision}
+                    boundary is not None and cfg.attributes['parent_ceiling']
+                    and current_revisions == target_revisions == {boundary.down_revision}
                 ):
                     require_supported_compatibility_epoch(epoch)
-                    problem = _compatible_schema_problem(conn, script=script)
-                    if problem:
-                        raise CompatibilityEpochError(problem)
+                    if current_revisions == installed_heads or not (binding_read and read_only):
+                        problem = _compatible_schema_problem(conn, script=script)
+                        if problem:
+                            if cfg.attributes['parent_ceiling'] and isinstance(problem, _MissingApplicationSchema):
+                                raise ServiceUpdatePending()
+                            raise CompatibilityEpochError(problem)
             elif BRIDGE_REVISION in installed_revisions:
                 bridge_descendants = {item.revision for item in script.walk_revisions(base=BRIDGE_REVISION)}
                 if current_revisions & bridge_descendants:
@@ -876,7 +896,7 @@ def preflight_database(
     return MigrationPreflight(
         effective_revision=effective_revision, stored_revisions=frozenset(current_revisions),
         compatibility_epoch=epoch, backup_revisions=backup, skip_snapshot=skip_snapshot,
-        imports_complete=imports_complete, move_after_parent=move_after_parent,
+        imports_complete=imports_complete, move_after_parent=move_after_parent, fresh_registry=fresh_registry,
         clone_first_backup=clone_first_backup, backup_omitted=backup_omitted,
     )
 
@@ -894,6 +914,20 @@ def _uses_sealed_schedule_schema(conn: sqlite3.Connection, script: ScriptDirecto
         script = _installed_script_directory(str(location), (location / 'versions').stat().st_mtime_ns)
     boundary = device_boundary(script)
     return boundary is not None and epoch >= cut_epoch(boundary)
+
+
+class ServiceUpdatePending(IncompatibleDatabaseRevisionError):
+    code = 'service_update_pending'
+    message_key = 'storage.update.serviceUpdatePending'
+
+    def __init__(self):
+        from vibe.i18n import t
+
+        super().__init__(t(self.message_key, 'en'))
+
+
+class _MissingApplicationSchema(str):
+    """A missing model table/column, distinct from an incompatible writer or index."""
 
 
 def _compatible_schema_problem(conn: sqlite3.Connection, *, script: ScriptDirectory | None = None) -> str | None:
@@ -915,11 +949,11 @@ def _compatible_schema_problem(conn: sqlite3.Connection, *, script: ScriptDirect
             if SHIPS_V1:
                 continue
         if name not in tables:
-            return f"compatible schema is missing table {name}"
+            return _MissingApplicationSchema(f"compatible schema is missing table {name}")
         columns = {row[1]: row for row in conn.execute(f'PRAGMA table_info("{name}")')}
         missing = set(table.columns.keys()) - columns.keys()
         if missing:
-            return f"compatible schema is missing {table.name} columns: {sorted(missing)}"
+            return _MissingApplicationSchema(f"compatible schema is missing {table.name} columns: {sorted(missing)}")
         for name in columns.keys() - set(table.columns.keys()):
             column = columns[name]
             if column[3] and (column[4] is None or str(column[4]).strip("() ").upper() == "NULL"):
