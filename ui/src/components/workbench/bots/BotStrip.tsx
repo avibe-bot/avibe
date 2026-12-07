@@ -496,6 +496,8 @@ const BotSlot: React.FC<BotSlotProps> = ({ bot, index, name, unread, status, scr
           <button
             type="button"
             data-bot-hold-anchor={bot.handle}
+            tabIndex={heldHere?.phase === 'locked' || heldHere?.phase === 'interrupted' ? -1 : undefined}
+            aria-hidden={heldHere?.phase === 'locked' || heldHere?.phase === 'interrupted' ? true : undefined}
             onPointerMove={hold?.onPointerMove}
             onPointerUp={hold?.onPointerUp}
             onPointerCancel={hold?.onPointerCancel}

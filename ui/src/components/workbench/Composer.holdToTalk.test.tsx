@@ -435,6 +435,16 @@ describe('what the composer shows', () => {
     expect(hookMock.undoCancel).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps Edit enabled while locked even when no live preview text has arrived yet', () => {
+    const editLocked = vi.fn();
+    hookMock.state = { phase: 'locked', text: '', stash: '', seconds: 5, editLocked };
+    renderComposer();
+    const editBtn = screen.getByRole('button', { name: en.voice.edit }) as HTMLButtonElement;
+    expect(editBtn.disabled).toBe(false);
+    fireEvent.click(editBtn);
+    expect(editLocked).toHaveBeenCalledTimes(1);
+  });
+
   it('exposes a VoiceOver hands-free action that starts directly in locked mode', async () => {
     renderComposer();
     await asrAvailable();

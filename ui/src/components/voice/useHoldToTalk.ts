@@ -251,10 +251,10 @@ type Take = {
   offsetSeconds: number;
   /** Words already heard before a cancel-undo resumed this take. */
   prefixText: string;
-  /** When a non-live locked take was cancelled with undo, its in-flight finalization (aborted if
-   *  the 5 s undo window closes without Undo). */
+  /** When a non-live locked take was cancelled with undo, its in-flight finalization (composed
+   *  across repeated Cancel/Undo cycles; aborted if the 5 s undo window closes without Undo). */
   priorPromise?: Promise<string | null>;
-  priorTake?: Take;
+  priorTakes?: Take[];
 };
 
 type UndoSnapshot = {
@@ -270,9 +270,9 @@ type UndoSnapshot = {
   interruptedTake: Take | null;
   /** Words heard before Cancel while locked, prepended if Undo resumes recording. */
   prefixText: string;
-  /** Background finalization of a non-live locked take cancelled with undo. */
+  /** Background finalization of non-live locked take(s) cancelled with undo. */
   priorPromise?: Promise<string | null>;
-  priorTake?: Take;
+  priorTakes?: Take[];
   timer: ReturnType<typeof setTimeout>;
 };
 
@@ -544,6 +544,18 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     if (mounted.current) setFinalizingState(next);
   }, []);
 
+  const detachedPriorsRef = useRef<Take[]>([]);
+  const landDetachedPriors = useCallback(() => {
+    const priors = detachedPriorsRef.current;
+    detachedPriorsRef.current = [];
+    for (const prior of priors) prior.dictation.landed();
+  }, []);
+  const abortDetachedPriors = useCallback(() => {
+    const priors = detachedPriorsRef.current;
+    detachedPriorsRef.current = [];
+    for (const prior of priors) prior.dictation.abort();
+  }, []);
+
   const clearUndo = useCallback((abortHeld = true) => {
     const saved = undoRef.current;
     undoRef.current = null;
@@ -551,7 +563,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       clearTimeout(saved.timer);
       if (abortHeld) {
         saved.interruptedTake?.dictation.abort();
-        saved.priorTake?.dictation.abort();
+        saved.priorTakes?.forEach((prior) => prior.dictation.abort());
       }
     }
     if (mounted.current) setCanUndoCancel(false);
@@ -662,7 +674,8 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     // Over before the page had taken the App's take: the App drops it now, not after its wait.
     if (take.current?.adopt && !take.current.started) void nativeVoiceHoldReject(take.current.adopt);
     // Nothing of the take is kept: its stored copy goes too (a no-op once it was discarded).
-    take.current?.priorTake?.dictation.abort();
+    abortDetachedPriors();
+    take.current?.priorTakes?.forEach((prior) => prior.dictation.abort());
     take.current?.dictation.abort();
     take.current = null;
     retryingKeptTake.current = false;
@@ -671,7 +684,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     reset();
     toPhase('idle');
     if (how && mounted.current) setOutcome(how);
-  }, [releasePointer, reset, toPhase]);
+  }, [abortDetachedPriors, releasePointer, reset, toPhase]);
 
   useEffect(() => desktopVoiceLock.onInvalidate(() => {
     // Retrying an already kept take owns no microphone; preserve that take but
@@ -721,7 +734,8 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     const ok = await latest.current.send(words, VOICE_MESSAGE_METADATA).catch(() => false);
     // The words landed: the kept copy goes, whether or not this surface is still here.
     if (ok) {
-      current?.priorTake?.dictation.landed();
+      landDetachedPriors();
+      current?.priorTakes?.forEach((prior) => prior.dictation.landed());
       current?.dictation.landed();
       reportHold('sent', current);
     }
@@ -737,7 +751,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     interrupt('send-failed', words);
     // A failed send has nothing to transcribe again: it is sent again.
     setCanRetry(false);
-  }, [interrupt, reset, setFinalizing, setSettleFor, toPhase, updateText]);
+  }, [interrupt, landDetachedPriors, reset, setFinalizing, setSettleFor, toPhase, updateText]);
 
   /** Finishes an Edit choice with the tidied (or raw fallback) words: composer lands in draft and
    *  returns to idle; avatar enters inline `editing` in the card. */
@@ -750,7 +764,8 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     setFinalizing(false);
     setSettleFor(null);
     if (latest.current.onEdit) {
-      current?.priorTake?.dictation.landed();
+      landDetachedPriors();
+      current?.priorTakes?.forEach((prior) => prior.dictation.landed());
       current?.dictation.landed();
       if (take.current === current) take.current = null;
       reset();
@@ -764,7 +779,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     updateText(cleaned);
     updateStash('');
     toPhase('editing');
-  }, [end, reset, setFinalizing, setSettleFor, toPhase, updateEditText, updateStash, updateText]);
+  }, [end, landDetachedPriors, reset, setFinalizing, setSettleFor, toPhase, updateEditText, updateStash, updateText]);
 
   const resolveCombinedWords = useCallback(async (current: Take, words: string): Promise<string> => {
     let prefix = current.prefixText;
@@ -867,7 +882,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     offsetSeconds?: number;
     prefixText?: string;
     priorPromise?: Promise<string | null>;
-    priorTake?: Take;
+    priorTakes?: Take[];
   };
   // The take's own start, for the one case where a take starts another (below).
   const restartTake = useRef<(granted: boolean, pressedAt: number) => void>(() => undefined);
@@ -936,7 +951,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       offsetSeconds,
       prefixText,
       ...(extra.priorPromise ? { priorPromise: extra.priorPromise } : {}),
-      ...(extra.priorTake ? { priorTake: extra.priorTake } : {}),
+      ...(extra.priorTakes?.length ? { priorTakes: extra.priorTakes } : {}),
       ...(adopt ? { adopt } : {}),
     };
     take.current = current;
@@ -1207,7 +1222,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     }
     if (how === 'cancel') {
       cancelFeedback();
-      current.priorTake?.dictation.abort();
+      current.priorTakes?.forEach((prior) => prior.dictation.abort());
       current.dictation.abort();
       end('cancelled');
       return;
@@ -1312,21 +1327,37 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     let interruptedTake: Take | null = null;
     let prefixText = '';
     let priorPromise: Promise<string | null> | undefined;
-    let priorTake: Take | undefined;
+    let priorTakes: Take[] | undefined;
     if (at === 'interrupted') {
       interruptedTake = current;
+      if (detachedPriorsRef.current.length) {
+        priorTakes = detachedPriorsRef.current;
+        detachedPriorsRef.current = [];
+      }
     } else if (current) {
-      prefixText = joinVoiceText(current.prefixText, `${current.heard.text}${current.heard.stash}`.trim()) || `${savedText}${savedStash}`.trim();
-      if (!prefixText && liveUnavailableRef.current && current.started) {
+      const existingPriors = current.priorTakes ?? [];
+      const currentHeard = `${current.heard.text}${current.heard.stash}`.trim();
+      prefixText = joinVoiceText(current.prefixText, currentHeard) || `${savedText}${savedStash}`.trim();
+      if (!currentHeard && liveUnavailableRef.current && current.started) {
         // Non-live take with no preview yet: stop the microphone immediately and keep finalizing
-        // in the background during the 5-second undo window; aborted if the window closes.
+        // in the background during the 5-second undo window; compose with any earlier undo promise
+        // so repeated Cancel/Undo preserves every earlier segment.
         current.ending = 'undo-hold';
-        priorTake = current;
-        priorPromise = current.dictation.done.then((words) => words.trim() || null, () => null);
+        const thisPromise = current.dictation.done.then((words) => words.trim() || null, () => null);
+        priorPromise = current.priorPromise
+          ? Promise.all([current.priorPromise, thisPromise]).then(([a, b]) => joinVoiceText(a ?? '', b ?? '') || null)
+          : thisPromise;
+        priorTakes = [...existingPriors, current];
         current.dictation.finish();
+      } else if (current.priorPromise) {
+        // Preserve any earlier non-live promise through the undo window; abort only the current take.
+        priorPromise = current.priorPromise;
+        priorTakes = existingPriors.length ? existingPriors : undefined;
+        current.ending = 'cancel';
+        current.dictation.abort();
       } else {
         current.ending = 'cancel';
-        current.priorTake?.dictation.abort();
+        existingPriors.forEach((prior) => prior.dictation.abort());
         current.dictation.abort();
       }
     }
@@ -1336,7 +1367,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       if (!saved || saved.timer !== timer) return;
       undoRef.current = null;
       saved.interruptedTake?.dictation.abort();
-      saved.priorTake?.dictation.abort();
+      saved.priorTakes?.forEach((prior) => prior.dictation.abort());
       if (mounted.current) {
         setCanUndoCancel(false);
         if (phaseRef.current === 'idle') setOutcome((prev) => (prev === 'cancelled' ? null : prev));
@@ -1355,7 +1386,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       interruptedTake,
       prefixText,
       priorPromise,
-      priorTake,
+      priorTakes,
       timer,
     };
 
@@ -1384,6 +1415,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
 
     if (saved.phase === 'interrupted') {
       take.current = saved.interruptedTake;
+      if (saved.priorTakes?.length) detachedPriorsRef.current = [...detachedPriorsRef.current, ...saved.priorTakes];
       setInterruptReason(saved.interruptReason);
       updateText(saved.text);
       updateStash(saved.stash);
@@ -1398,6 +1430,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     // restore the saved words as interrupted rather than clobbering the other capture or dropping words.
     if (saved.seconds >= LOCKED_MAX_SECONDS || isVoiceCaptureActive() || !desktopVoiceLock.allowed()) {
       const reason: HoldInterruptReason = saved.seconds >= LOCKED_MAX_SECONDS ? 'cap' : 'system';
+      if (saved.priorTakes?.length) detachedPriorsRef.current = [...detachedPriorsRef.current, ...saved.priorTakes];
       setInterruptReason(reason);
       updateText(saved.prefixText);
       updateStash('');
@@ -1417,7 +1450,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       offsetSeconds: saved.seconds,
       prefixText: saved.prefixText,
       priorPromise: saved.priorPromise,
-      priorTake: saved.priorTake,
+      priorTakes: saved.priorTakes,
     });
   }, [setGeo, startTake, toPhase, updateSeconds, updateStash, updateText]);
 
@@ -1600,8 +1633,10 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     if (saved) {
       clearTimeout(saved.timer);
       saved.interruptedTake?.dictation.abort();
-      saved.priorTake?.dictation.abort();
+      saved.priorTakes?.forEach((prior) => prior.dictation.abort());
     }
+    for (const prior of detachedPriorsRef.current) prior.dictation.abort();
+    detachedPriorsRef.current = [];
     const current = take.current;
     take.current = null;
     if (current) {
@@ -1881,16 +1916,18 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     setSettleFor('send');
     toPhase('settling');
     void current.dictation.retry({ before: '', after: '' }).then(
-      (words) => {
+      async (words) => {
+        if (take.current !== current) return;
+        const combined = await resolveCombinedWords(current, words);
         if (take.current !== current) return;
         retryingKeptTake.current = false;
         if (!desktopVoiceLock.current(lockToken)) {
-          if (desktopVoiceLock.allowed()) { updateText(words); updateStash(''); setCanRetry(false); }
-          else retainedRetryText.current = { take: current, text: words };
+          if (desktopVoiceLock.allowed()) { updateText(combined); updateStash(''); setCanRetry(false); }
+          else retainedRetryText.current = { take: current, text: combined };
           return;
         }
-        if (!words.trim()) end('too-short');
-        else void deliver(words.trim());
+        if (!combined.trim()) end('too-short');
+        else void deliver(combined.trim());
       },
       (error: unknown) => {
         if (take.current !== current) return;
@@ -1900,14 +1937,15 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
         interrupt(failureReason(current, error), textRef.current);
       },
     );
-  }, [deliver, end, interrupt, setFinalizing, setSettleFor, toPhase, updateStash, updateText]);
+  }, [deliver, end, interrupt, resolveCombinedWords, setFinalizing, setSettleFor, toPhase, updateStash, updateText]);
 
   const discard = useCallback(() => {
     clearUndo(true);
-    take.current?.priorTake?.dictation.abort();
+    abortDetachedPriors();
+    take.current?.priorTakes?.forEach((prior) => prior.dictation.abort());
     take.current?.dictation.abort();
     end(null);
-  }, [clearUndo, end]);
+  }, [abortDetachedPriors, clearUndo, end]);
 
   const dismiss = useCallback(() => {
     permissionAsk.current = null;

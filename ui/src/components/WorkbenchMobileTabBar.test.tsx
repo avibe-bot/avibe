@@ -225,9 +225,9 @@ describe('WorkbenchMobileTabBar', () => {
     const sendBtn = screen.getByRole('button', { name: 'voice.send' });
     fireEvent.click(sendBtn, { detail: 0 });
     expect(hold.sendLocked).toHaveBeenCalledTimes(1);
-    // Sibling nav tabs are inerted/dimmed while locked so taps cannot navigate away over the overlay.
+    // Sibling nav tabs are inerted/dimmed while locked so taps and keyboard focus cannot navigate away over the overlay.
     const nav = document.querySelector('[data-mobile-tab-bar]')!;
-    expect(nav.querySelectorAll('[aria-hidden="true"]').length).toBeGreaterThanOrEqual(2);
+    expect(nav.querySelectorAll('[inert]').length).toBeGreaterThanOrEqual(2);
 
     hold.phase = 'editing';
     hold.editText = 'Tidied avatar draft';

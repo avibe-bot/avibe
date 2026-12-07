@@ -296,7 +296,7 @@ export function BotHoldLayer({
               : 'scale-[1.08] shadow-glow-md-gold ring-[3px] ring-gold',
           )}
         >
-          <BotFace avatar={bot.avatar} name={bot.name} size={desktop ? 44 : 52} />
+          <BotFace avatar={bot.avatar} name={bot.name} size={anchor ? Math.max(36, Math.round(anchor.avatar.width - 4)) : 40} />
           <span className="absolute -bottom-1.5 -right-1.5 grid size-[22px] place-items-center rounded-full bg-mint text-primary-foreground shadow-sm">
             <Send className="size-3" />
           </span>

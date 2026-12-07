@@ -189,7 +189,9 @@ export function VoiceArcOverlay({
 
               const active = holding && over === key;
               const dimmed = holding && over !== 'home' && over !== key;
-              const editDisabled = isTapMode && key === 'edit' && !heard;
+              // Only interrupted takes (capture already stopped) disable Edit when empty; a locked
+              // take without live preview can still tap Edit to stop capture and transcribe.
+              const editDisabled = interrupted && key === 'edit' && !heard;
 
               const faceClass = clsx(
                 'relative flex size-full flex-col items-center justify-center gap-0.5 rounded-full border text-[11px] font-bold leading-none shadow-md transition duration-150',

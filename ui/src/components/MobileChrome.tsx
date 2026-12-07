@@ -231,11 +231,11 @@ export const MobileTabBar: React.FC<{ items: ShellNavItem[]; center?: CenterButt
   return (
     <nav data-mobile-tab-bar className={clsx(BAR, raised ? 'z-50' : 'z-40')}>
       <div className="flex items-end justify-between gap-1">
-        <div className={clsx('contents', shieldSiblings && '[&>*]:pointer-events-none [&>*]:opacity-35')} aria-hidden={shieldSiblings || undefined}>
+        <div className={clsx('contents', shieldSiblings && '[&>*]:pointer-events-none [&>*]:opacity-35')} inert={shieldSiblings || undefined}>
           {left.map((item) => <MobileNavLink key={item.to ?? item.label} item={item} />)}
         </div>
         {bot ? <MobileBotCenter {...bot} /> : center && <NewSessionCenter center={center} />}
-        <div className={clsx('contents', shieldSiblings && '[&>*]:pointer-events-none [&>*]:opacity-35')} aria-hidden={shieldSiblings || undefined}>
+        <div className={clsx('contents', shieldSiblings && '[&>*]:pointer-events-none [&>*]:opacity-35')} inert={shieldSiblings || undefined}>
           {right.map((item) => <MobileNavLink key={item.to ?? item.label} item={item} />)}
         </div>
       </div>

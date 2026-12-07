@@ -2786,4 +2786,62 @@ describe('slide-to-Edit and slide-to-Lock arc', () => {
     expect(hold.phase).toBe('idle');
     expect(hold.outcome).toBe('sent');
   });
+
+  it('preserves earlier non-live prior promises across repeated Cancel/Undo and combines prior words on retry', async () => {
+    const el = await mountArc({ inlineEdit: true });
+    await startArcHold(el, 'touch');
+    await act(async () => { pipeline.takes[0].input.onLiveChange?.(false); });
+    const lock = pointOf('lock');
+    move(el, lock.y, lock.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: lock.x, clientY: lock.y });
+    expect(hold.phase).toBe('locked');
+
+    // First Cancel → Undo (non-live take[0] finalizing in background).
+    act(() => hold.cancelLocked());
+    act(() => hold.undoCancel());
+    await elapse(0);
+    await flush();
+    expect(pipeline.takes).toHaveLength(2);
+    await act(async () => { pipeline.takes[1].input.onLiveChange?.(false); });
+
+    // Second Cancel → Undo (composes take[0] + take[1] promises).
+    act(() => hold.cancelLocked());
+    act(() => hold.undoCancel());
+    await elapse(0);
+    await flush();
+    expect(pipeline.takes).toHaveLength(3);
+
+    // Send on take[2]: all three segments combine in order and both prior takes are marked landed.
+    act(() => hold.sendLocked());
+    await act(async () => {
+      pipeline.takes[0].resolve('第一段');
+      pipeline.takes[1].resolve('第二段');
+      pipeline.takes[2].resolve('第三段');
+    });
+    await flush();
+    expect(send).toHaveBeenCalledWith('第一段第二段第三段', { input: 'voice' });
+    expect(pipeline.takes[0].landed).toHaveBeenCalledTimes(1);
+    expect(pipeline.takes[1].landed).toHaveBeenCalledTimes(1);
+    expect(pipeline.takes[2].landed).toHaveBeenCalledTimes(1);
+
+    // Retry after an undo-resumed take fails combines prior words with the retried words.
+    send.mockClear();
+    await startArcHold(el, 'touch');
+    await speak('前半句');
+    move(el, lock.y, lock.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: lock.x, clientY: lock.y });
+    act(() => hold.cancelLocked());
+    act(() => hold.undoCancel());
+    await elapse(0);
+    await flush();
+    const resumed = pipeline.takes[pipeline.takes.length - 1];
+    resumed.retry.mockResolvedValue('后半句');
+    await act(async () => { resumed.reject(new VoiceTranscriptionError('failed', 'offline')); });
+    await flush();
+    expect(hold.phase).toBe('interrupted');
+
+    await act(async () => { hold.retry(); });
+    await flush();
+    expect(send).toHaveBeenCalledWith('前半句后半句', { input: 'voice' });
+  });
 });
