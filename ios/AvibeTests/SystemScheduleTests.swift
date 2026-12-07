@@ -2859,7 +2859,17 @@ final class SystemScheduleTests: XCTestCase {
             locale: Locale(identifier: "en_US")
         )
         XCTAssertEqual(sameZone.timeText, "12:40")
+        XCTAssertTrue(sameZone.dateText.hasPrefix("Today · "), sameZone.dateText)
         XCTAssertNil(sameZone.crossTimeZoneBadge)
+
+        let sameZoneZh = SystemScheduleHeroDisplay.make(
+            fireAt: fireAt,
+            timeZoneIdentifier: "Asia/Shanghai",
+            now: now,
+            deviceTimeZone: shanghai,
+            locale: Locale(identifier: "zh_Hans")
+        )
+        XCTAssertTrue(sameZoneZh.dateText.hasPrefix("今天 · "), sameZoneZh.dateText)
 
         let crossZone = SystemScheduleHeroDisplay.make(
             fireAt: fireAt,
@@ -2906,6 +2916,172 @@ final class SystemScheduleTests: XCTestCase {
             canDefer: true
         )
         XCTAssertTrue(deviceChannelConfirmation.canDefer)
+    }
+
+    /// When a second claimed request arrives for the same operationID, intent,
+    /// and owner while the confirmation sheet is already presented on screen,
+    /// `requestSystemSchedule` must notify `presented` immediately so a
+    /// waiting `device.openRequest` does not hang until user action or expiry.
+    @MainActor
+    func testRequestSystemScheduleSameOperationIDRaceNotifiesPresentedImmediately() async throws {
+        let server = try LocalHTTPServer { request in
+            switch (request.method, request.path) {
+            case ("GET", "/api/config/auth"):
+                return .json("{}")
+            case ("GET", "/api/mobile/session"):
+                return .json(
+                    """
+                    {
+                      "account": {"id": "account-1", "email": "max@example.com"},
+                      "instances": [
+                        {"id": "instance-1", "name": "One", "host": "instance-one.example",
+                         "url": "https://instance-one.example", "relationship": "owner",
+                         "owner_email": "max@example.com", "available": true},
+                        {"id": "instance-2", "name": "Two", "host": "instance-two.example",
+                         "url": "https://instance-two.example", "relationship": "owner",
+                         "owner_email": "max@example.com", "available": true}
+                      ]
+                    }
+                    """
+                )
+            default:
+                return .status(404)
+            }
+        }
+        let baseURL = try await server.start()
+        addTeardownBlock { server.stop() }
+
+        let suiteName = "SystemScheduleRaceTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
+
+        let (directory, store) = try makeStore()
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+
+        let bearer = "bearer-race-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        let linkStore = MemoryDeviceLinkStore()
+        linkStore.records = [
+            DeviceLinkRecord(
+                accountID: "account-1",
+                instanceID: "instance-1",
+                origin: "https://instance-one.example",
+                installationID: "installation-race",
+                current: DeviceLinkCredential(
+                    bearer: bearer,
+                    deviceID: "dev_1",
+                    linkEpoch: testEpoch(3),
+                    shellVersion: "2.0 (100)"
+                ),
+                candidate: nil
+            )
+        ]
+        let channel = FakeDeviceChannel()
+        channel.respond = { request in
+            switch request.path {
+            case .manifest:
+                return DeviceChannelResponse(
+                    status: 200,
+                    body: ["device_channel": 1, "device_id": "dev_1", "link_epoch": testEpoch(3)],
+                    retryAfter: nil
+                )
+            case .claim:
+                return DeviceChannelResponse(status: 200, body: ["requests": []], retryAfter: nil)
+            case .result:
+                return DeviceChannelResponse(status: 200, body: ["state": "done"], retryAfter: nil)
+            default:
+                return DeviceChannelResponse(status: 200, body: ["ok": true], retryAfter: nil)
+            }
+        }
+
+        let platform = SystemSchedulePlatformSpy()
+        let appModel = AppModel(
+            defaults: defaults,
+            controlPlane: MobileControlPlaneConfiguration(testBaseURL: baseURL),
+            pushKeychain: InMemoryPushKeychainStore(),
+            pushGenerationStore: InMemoryPushGenerationStore(),
+            pushInstallationMarker: InMemoryPushInstallationMarkerStore(),
+            pushNotificationCenter: SystemScheduleRaceNotificationCenter(),
+            systemSchedulePlatform: platform,
+            systemScheduleStore: store,
+            systemScheduleNow: { self.now },
+            runtimeOpenTiming: WebKitReadiness.LaunchTolerantTiming(),
+            badgeCenter: SystemScheduleRaceBadgeCenter(),
+            deviceLinkStore: linkStore,
+            deviceChannelClient: channel,
+            deviceResultStore: DeviceResultMemoryStore(),
+            deviceChannelEnabled: true
+        )
+
+        try await WebKitReadiness.waitForSignedInFixture(
+            appModel,
+            accountID: "account-1",
+            instanceIDs: ["instance-1", "instance-2"],
+            requests: server.requests,
+            budget: WebKitReadiness.launchedTransportOperation
+        )
+
+        // Wait for startup activation to confirm the seeded link via manifest -> catch-up claim.
+        let confirmDeadline = ContinuousClock().now.advanced(by: .seconds(10))
+        while !channel.requests.contains(where: { $0.path == .claim }) {
+            guard ContinuousClock().now < confirmDeadline else {
+                XCTFail("Timed out waiting for seeded device link confirmation")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        let owner = try XCTUnwrap(store.managementOwner(accountID: "account-1"))
+        // Initial `authenticated(accountID:instanceIDs:)` on sign-in advances `eraseGeneration` from 0 to 1.
+        let link = DeviceLinkUse(
+            accountID: "account-1",
+            instanceID: "instance-1",
+            origin: "https://instance-one.example",
+            bearer: bearer,
+            deviceID: "dev_1",
+            linkEpoch: testEpoch(3),
+            generation: 1
+        )
+        let context = SystemScheduleContext(owner: owner, link: link)
+        let firstRequest = makeRequest(requestID: "dreq_11111111111111111111111111111111", operationID: "op-race-1")
+        let secondRequest = makeRequest(requestID: "dreq_22222222222222222222222222222222", operationID: "op-race-1")
+
+        var firstPresented = false
+        let firstTask = Task { @MainActor in
+            await appModel.requestSystemSchedule(
+                firstRequest,
+                admission: .authorized(context),
+                presented: { firstPresented = true }
+            )
+        }
+        for _ in 0..<200 where !(firstPresented && appModel.systemScheduleConfirmation != nil) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(firstPresented)
+        let confirmation = try XCTUnwrap(appModel.systemScheduleConfirmation)
+
+        // Second request with same operationID/intent/owner but different requestID joins the live sheet.
+        var secondPresented = false
+        let secondTask = Task { @MainActor in
+            await appModel.requestSystemSchedule(
+                secondRequest,
+                admission: .authorized(context),
+                presented: { secondPresented = true }
+            )
+        }
+        for _ in 0..<200 where !secondPresented {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(
+            secondPresented,
+            "joining an already-presented same-operationID sheet must notify presented immediately"
+        )
+        XCTAssertNotNil(appModel.systemScheduleConfirmation, "sheet is still awaiting user decision")
+
+        appModel.denySystemSchedule(id: confirmation.id)
+        let firstReceipt = await firstTask.value
+        let secondReceipt = await secondTask.value
+        XCTAssertEqual(firstReceipt["state"] as? String, SystemScheduleState.userDenied.rawValue)
+        XCTAssertEqual(secondReceipt["state"] as? String, SystemScheduleState.userDenied.rawValue)
     }
 
     private func contractVectors() throws -> [String: Any] {
@@ -3488,4 +3664,16 @@ private final class BoundaryListingFileManager: FileManager, @unchecked Sendable
         if failListing { throw CocoaError(.fileReadNoPermission) }
         return try super.contentsOfDirectory(at: url, includingPropertiesForKeys: keys, options: mask)
     }
+}
+
+private final class SystemScheduleRaceNotificationCenter: PushNotificationCentering {
+    func deliveredNotifications() async -> [PushNotificationCenterEntry] { [] }
+    func pendingNotificationRequests() async -> [PushNotificationCenterEntry] { [] }
+    func removeDeliveredNotifications(withIdentifiers identifiers: [String]) {}
+    func removePendingNotificationRequests(withIdentifiers identifiers: [String]) {}
+}
+
+private final class SystemScheduleRaceBadgeCenter: AppBadgeCentering {
+    func badgeAllowed() async -> Bool { true }
+    func setBadgeCount(_ count: Int) async throws {}
 }
