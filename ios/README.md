@@ -1738,8 +1738,17 @@ gate's screen class: `system-alert`, `not-foreground`, `health-consent`,
 `listener-failure`, `open-timeout`, `open-notice`, `loading`, `web-error`,
 `consent`, `instance-list`, `signin-page`, `onboarding-welcome`, `workbench`,
 `web-blank`, `no-webview`, or `none` when nothing in it was true) and how many were
-true, `other_view_count` (0–9). The repository is public: no screenshot, no
-attachment and no label text is taken or printed.
+true, `other_view_count` (0–9). If the test fails or does not produce a landing,
+`noresult_view` and `noresult_view_count` reuse those same queries before App
+termination, or say `unknown` and `0` if no complete observation is available.
+`noresult_app_log` counts only fixed first-open notices and runtime stage
+signposts (0–9 each); `noresult_app_log_lines` counts stamped App-subsystem
+entries in the round window (0–99). Both are `unknown` if the log is
+unavailable. A successful landing has `none` for all four fields; per-arm
+summaries count no-result rounds by stage and by view. The timeout notice is
+observed as a view; it has no separate App log marker.
+The repository and runner logs are public. The rounds do not take screenshots
+or attachments, print label text or raw App log lines, or upload anything.
 Only `ios/scripts/first_open_rounds.py` prints about the rounds, in a closed
 alphabet: where each open landed, what the App showed after an `other`, and the second open's steps, the first load's
 path, the late-route and awaiting-the-user lines, the guard's line, the probes,
@@ -1751,10 +1760,12 @@ WebKit Networking crash reports with integer time offsets, and summaries per arm
 sign-in landing in eight rounds; `networking_crash` is the rounds with a
 modern-named Networking crash report, as each round's `networking_crash_new`
 says, and `legacy_crash` the rounds with only a report of another name), and
-which process a round's new crash reports belong to: `crash_kinds`, from the start
-of each report's file name only (`avibe-app`, `webkit-networking`,
-`webkit-webcontent`, `webkit-gpu`, `xctest-runner`, `simulator-system`, `other`;
-no name, path, process id or content is printed), counted per arm; nothing is uploaded. The job also builds the
+which process a round's new crash reports belong to: `crash_kinds` uses closed
+process prefixes (`avibe-app`, `webkit-networking`, `webkit-webcontent`,
+`webkit-gpu`, `xctest-runner`, `simulator-system`), plus
+`webkit-networking-legacy-name` for a name containing `WebKit.Networking` without
+the modern prefix, and `other` for the rest. Only kind counts leave the runner;
+no name, path, process ID or report content is printed. The job also builds the
 Release App unsigned and fails if it contains any DEBUG-only hook or the probes'
 log text, and if any tracked file still carries the retired cookie experiment.
 Rounds take about 2–3.5 minutes each, two per `rounds`, plus about 10–25 minutes
