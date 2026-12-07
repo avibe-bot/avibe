@@ -497,6 +497,7 @@ final class DeviceRequestExactClaimTests: XCTestCase {
             awaitPresentation: true, throttled: true
         )
         XCTAssertFalse(whileBusy)
+        XCTAssertEqual(claims(origin).count, 1)
         exactAllows = true
 
         // 2. Transient 503 network error must not throttle immediate retry.
@@ -515,7 +516,11 @@ final class DeviceRequestExactClaimTests: XCTestCase {
             awaitPresentation: true, throttled: true
         )
         XCTAssertFalse(transient)
+        XCTAssertEqual(claims(origin).count, 2)
         channel.respond = baseRespond
+        // Advance only the wall clock past the server retry floor (`notBefore`);
+        // leave `monotonicClock` unchanged so any erroneously armed miss cooldown still fires.
+        clock = clock.addingTimeInterval(60)
 
         // 3. Superseded (`stillWanted == false`) must not throttle immediate retry.
         let superseded = await loop.claimExact(
@@ -525,21 +530,24 @@ final class DeviceRequestExactClaimTests: XCTestCase {
             awaitPresentation: true, throttled: true
         )
         XCTAssertFalse(superseded)
+        XCTAssertEqual(claims(origin).count, 3)
 
         // 4. Legitimate open succeeds immediately with zero cooldown wait, and a duplicate tap
-        // while in-flight also does not trigger cooldown once the first decision is deferred.
+        // while in-flight also does not trigger cooldown once the first decision finishes.
         let opened = await loop.claimExact(
             requestID: pending, instanceID: "instance-1",
             allowedOperations: [.alarmCreate, .reminderCreate],
             awaitPresentation: true, throttled: true
         )
         XCTAssertTrue(opened)
+        XCTAssertEqual(claims(origin).count, 4)
         let doubleTap = await loop.claimExact(
             requestID: pending, instanceID: "instance-1",
             allowedOperations: [.alarmCreate, .reminderCreate],
             awaitPresentation: true, throttled: true
         )
         XCTAssertFalse(doubleTap)
+        XCTAssertEqual(claims(origin).count, 5)
         handler.release()
         try await eventually { handler.finished == 1 }
 
@@ -549,6 +557,7 @@ final class DeviceRequestExactClaimTests: XCTestCase {
             awaitPresentation: true, throttled: true
         )
         XCTAssertTrue(reopenedImmediately, "none of busy, 503, superseded, or in-flight double-tap may arm miss cooldown")
+        XCTAssertEqual(claims(origin).count, 6)
         handler.release()
         try await eventually { handler.finished == 2 }
     }
