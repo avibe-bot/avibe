@@ -364,6 +364,10 @@ final class NativeHoldCapture {
     private let tapsLost: () -> String?
     private let sendHoldEvent: @MainActor (WKWebView?, [String: Any]) -> Void
     private let sendCaptureEvent: @MainActor (WKWebView?, String, Event) -> Void
+    private let setIdleTimerDisabled: @MainActor (Bool) -> Void
+    /// True while this capture holds `UIApplication.shared.isIdleTimerDisabled`
+    /// for a locked take; cleared on every take end and resign-active.
+    private var idleTimerHeld = false
 
     /// How long a press is held before it is a hold, and how far it may
     /// move first: the page's own numbers for a finger (`HOLD_GESTURE`).
@@ -404,7 +408,8 @@ final class NativeHoldCapture {
         tapsTotal: @escaping () -> String? = { NativeHoldTaps.total() },
         tapsLost: @escaping () -> String? = { NativeHoldTaps.lostTotal() },
         sendHoldEvent: (@MainActor (WKWebView?, [String: Any]) -> Void)? = nil,
-        sendCaptureEvent: (@MainActor (WKWebView?, String, Event) -> Void)? = nil
+        sendCaptureEvent: (@MainActor (WKWebView?, String, Event) -> Void)? = nil,
+        setIdleTimerDisabled: (@MainActor (Bool) -> Void)? = nil
     ) {
         self.audio = audio
         self.afterQueued = afterQueued
@@ -422,6 +427,7 @@ final class NativeHoldCapture {
         self.sendCaptureEvent = sendCaptureEvent ?? { webView, take, event in
             webView?.evaluateJavaScript(NativeHoldCapture.eventScript(take: take, event: event))
         }
+        self.setIdleTimerDisabled = setIdleTimerDisabled ?? { UIApplication.shared.isIdleTimerDisabled = $0 }
         // A hold is a finger on the screen: it never records in the
         // background, whatever the page managed to say before it hid.
         backgroundObserver = NotificationCenter.default.addObserver(
@@ -447,6 +453,7 @@ final class NativeHoldCapture {
     /// press that is not yet its page's take ends, and what it recorded is
     /// dropped. A take its page has is the page's to end, as today.
     func appWillResignActive() {
+        applyIdleTimer(false)
         if let take = running, take.hold != nil, !take.adopted {
             discard(take, why: "inactive")
         } else if let hold, !hold.begun {
@@ -1079,6 +1086,26 @@ final class NativeHoldCapture {
         )
     }
 
+    /// Keeps the screen awake while an adopted locked take runs for `webView`.
+    /// Turning it on without an active adopted take for `webView` is a no-op;
+    /// turning it off from a different page while another page's take runs is
+    /// also ignored. Every take end and resign-active restores the idle timer.
+    func setKeepAwake(_ enabled: Bool, webView: WKWebView) {
+        if enabled {
+            guard let running, running.adopted, running.webView === webView else { return }
+            applyIdleTimer(true)
+        } else {
+            if let running, running.webView !== webView { return }
+            applyIdleTimer(false)
+        }
+    }
+
+    private func applyIdleTimer(_ disabled: Bool) {
+        guard idleTimerHeld != disabled else { return }
+        idleTimerHeld = disabled
+        setIdleTimerDisabled(disabled)
+    }
+
     /// Stops `take` if it is the one running; its page hears the rest of its
     /// audio, then `ended`, once.
     func stop(take stopping: String) {
@@ -1113,6 +1140,7 @@ final class NativeHoldCapture {
     }
 
     private func end(reason: String?) {
+        applyIdleTimer(false)
         guard let take = running else { return }
         running = nil
         closing[take.id] = take

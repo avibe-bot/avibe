@@ -24,6 +24,7 @@ final class NativeHoldCaptureTests: XCTestCase {
         heard = []
         taps = []
         startsAtTouchDown = false
+        idleTimerValues = []
         super.tearDown()
     }
 
@@ -62,6 +63,8 @@ final class NativeHoldCaptureTests: XCTestCase {
     private let startDelay = TimeInterval(NativeHoldCapture.defaultStartAfterMs) / 1000
     /// The App's default is to start at touch-down; these tests say which.
     private var startsAtTouchDown = false
+    /// Every change `NativeHoldCapture` made to `isIdleTimerDisabled`.
+    private var idleTimerValues: [Bool] = []
 
     private func makeCapture(_ audio: FakeAudio) -> NativeHoldCapture {
         NativeHoldCapture(
@@ -92,7 +95,8 @@ final class NativeHoldCaptureTests: XCTestCase {
             tapsTotal: { [unowned self] in tapsTotal },
             tapsLost: { [unowned self] in tapsLost },
             sendHoldEvent: { [unowned self] _, detail in holdEvents.append(detail) },
-            sendCaptureEvent: { [unowned self] _, _, event in heard.append(event) }
+            sendCaptureEvent: { [unowned self] _, _, event in heard.append(event) },
+            setIdleTimerDisabled: { [unowned self] in idleTimerValues.append($0) }
         )
     }
 
@@ -165,11 +169,11 @@ final class NativeHoldCaptureTests: XCTestCase {
         work.forEach { $0() }
     }
 
-    func testTheShellAdvertisesVoiceCaptureAndItsThreeMethods() {
-        XCTAssertEqual(NativeShellMetadata.capabilities["voiceCapture"], 1)
+    func testTheShellAdvertisesVoiceCaptureAndItsMethods() {
+        XCTAssertEqual(NativeShellMetadata.capabilities["voiceCapture"], 2)
         XCTAssertEqual(
             NativeBridgeMethod.allCases.map(\.rawValue).filter { $0.hasPrefix("voice.capture") },
-            ["voice.capturePrepare", "voice.captureStart", "voice.captureStop"]
+            ["voice.capturePrepare", "voice.captureStart", "voice.captureStop", "voice.captureKeepAwake"]
         )
     }
 
@@ -2512,6 +2516,117 @@ final class NativeHoldCaptureTests: XCTestCase {
             contentWorld: .page
         )
         XCTAssertEqual(after as? String, #"[{"pcm":"AgA=","take":"t2"}]"#)
+    }
+
+    func testKeepAwakeHoldsIdleTimerOnlyForOwningAdoptedTakeAndAlwaysReleases() throws {
+        let audio = FakeAudio()
+        let (capture, page) = makeHoldCapture(audio)
+        let otherPage = WKWebView(frame: .zero)
+
+        // No running take: enabling keep-awake does nothing.
+        capture.setKeepAwake(true, webView: page)
+        XCTAssertEqual(idleTimerValues, [])
+
+        // Running take owned by `page`: only `page` may enable or disable it.
+        _ = try capture.start(take: "t1", webView: page) { _ in }.get()
+        capture.setKeepAwake(true, webView: otherPage)
+        XCTAssertEqual(idleTimerValues, [])
+
+        capture.setKeepAwake(true, webView: page)
+        capture.setKeepAwake(true, webView: page)
+        XCTAssertEqual(idleTimerValues, [true])
+
+        capture.setKeepAwake(false, webView: otherPage)
+        XCTAssertEqual(idleTimerValues, [true])
+
+        capture.setKeepAwake(false, webView: page)
+        XCTAssertEqual(idleTimerValues, [true, false])
+
+        // Re-enable, then stop the take: idle timer is always restored.
+        capture.setKeepAwake(true, webView: page)
+        capture.stop(take: "t1")
+        drain()
+        XCTAssertEqual(idleTimerValues, [true, false, true, false])
+
+        // System interruption restores the idle timer.
+        idleTimerValues = []
+        _ = try capture.start(take: "t2", webView: page) { _ in }.get()
+        capture.setKeepAwake(true, webView: page)
+        audio.onEnd?("interrupted")
+        drain()
+        XCTAssertEqual(idleTimerValues, [true, false])
+
+        // Backgrounding restores the idle timer.
+        idleTimerValues = []
+        _ = try capture.start(take: "t3", webView: page) { _ in }.get()
+        capture.setKeepAwake(true, webView: page)
+        NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        drain()
+        XCTAssertEqual(idleTimerValues, [true, false])
+
+        // Resign-active restores the idle timer even if the take is still running.
+        idleTimerValues = []
+        _ = try capture.start(take: "t4", webView: page) { _ in }.get()
+        capture.setKeepAwake(true, webView: page)
+        capture.appWillResignActive()
+        XCTAssertEqual(idleTimerValues, [true, false])
+        capture.stop(take: "t4")
+        drain()
+
+        // An unadopted App-recognised hold cannot enable keep-awake until adopted.
+        idleTimerValues = []
+        let holdTake = try hold(capture, in: page)
+        capture.setKeepAwake(true, webView: page)
+        XCTAssertEqual(idleTimerValues, [])
+        _ = try capture.adopt(take: holdTake, webView: page).get()
+        capture.setKeepAwake(true, webView: page)
+        XCTAssertEqual(idleTimerValues, [true])
+        capture.stop(webView: page)
+        drain()
+        XCTAssertEqual(idleTimerValues, [true, false])
+    }
+
+    func testBridgeKeepAwakeValidatesAndDrivesIdleTimer() async throws {
+        let audio = FakeAudio()
+        let capture = makeCapture(audio)
+        let webView = WKWebView(
+            frame: .zero,
+            configuration: NativeBridgeConfiguration.make(
+                instanceOrigin: instance,
+                setOuterScrollLocked: { _, _ in false },
+                voiceCapture: capture
+            )
+        )
+        let loader = FixtureDocumentLoadProbe()
+        webView.navigationDelegate = loader
+        try await loader.loadHTML(
+            #"<!doctype html><meta name="avibe-voice-consent" content="1"><title>t</title>"#,
+            baseURL: instance.url,
+            in: webView
+        )
+
+        let result = try await webView.callAsyncJavaScript(
+            """
+            const errors = [];
+            for (const bad of [{}, { enabled: 1 }, { enabled: "true" }, { enabled: true, extra: 1 }]) {
+              try {
+                await window.avibeNative.call("voice.captureKeepAwake", bad);
+                errors.push("ok");
+              } catch (e) {
+                errors.push(e.code);
+              }
+            }
+            await window.avibeNative.call("voice.captureStart", { take: "t1" });
+            await window.avibeNative.call("voice.captureKeepAwake", { enabled: true });
+            await window.avibeNative.call("voice.captureStop", { take: "t1" });
+            return JSON.stringify(errors);
+            """,
+            arguments: [:],
+            in: nil,
+            contentWorld: .page
+        )
+        XCTAssertEqual(result as? String, #"["invalid_argument","invalid_argument","invalid_argument","invalid_argument"]"#)
+        XCTAssertEqual(idleTimerValues, [true, false])
     }
 }
 

@@ -2499,6 +2499,7 @@ final class MobileOnboardingTests: XCTestCase {
             "systemSchedule.capabilities",
             "systemSchedule.request",
             "viewport.setOuterScrollLocked",
+            "voice.captureKeepAwake",
             "voice.capturePrepare",
             "voice.captureStart",
             "voice.captureStop",
