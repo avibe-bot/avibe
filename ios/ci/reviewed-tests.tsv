@@ -1202,7 +1202,7 @@ AvibeTests	NativeHoldCaptureTests	testTheInputStartsAtTheLaterOfPreparedAndItsTi
 AvibeTests	NativeHoldCaptureTests	testThePageHearsItsTakeAsEvents	NIGHTLY	3.6	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testThePressesWorkIsFinishedBeforeTheSessionsNextOwner	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testTheShellAdvertisesItsOwnHoldRecognition	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
-AvibeTests	NativeHoldCaptureTests	testTheShellAdvertisesVoiceCaptureAndItsThreeMethods	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
+AvibeTests	NativeHoldCaptureTests	testTheShellAdvertisesVoiceCaptureAndItsMethods	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testTheSurfacesArgumentIsAShortListOfPlainRectangles	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testTheSurfacesTimeOrTheAppsDefault	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testTheSwitchForStartingAtRecognitionIsOffAndForInternalBuildsOnly	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
