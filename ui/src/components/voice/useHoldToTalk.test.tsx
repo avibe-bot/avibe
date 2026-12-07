@@ -2996,4 +2996,85 @@ describe('slide-to-Edit and slide-to-Lock arc', () => {
     expect(nestedPrior.abort).toHaveBeenCalledTimes(1);
     expect(interruptedResumed.abort).toHaveBeenCalledTimes(1);
   });
+
+  it('awaits pending non-live prior transcription before landing Send or Edit after interrupted Undo fallback', async () => {
+    const onEdit = vi.fn();
+    const el = await mountArc({ onEdit });
+
+    // 1) Send path: non-live seg 1 -> Cancel -> Undo -> live seg 2 -> Cancel -> competing mic -> Undo -> immediate Send.
+    await startArcHold(el, 'touch');
+    const lock = pointOf('lock');
+    const priorForSend = pipeline.takes[pipeline.takes.length - 1];
+    await act(async () => { priorForSend.input.onLiveChange?.(false); });
+    move(el, lock.y, lock.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: lock.x, clientY: lock.y });
+    act(() => hold.cancelLocked());
+    act(() => hold.undoCancel());
+    await elapse(0);
+    await flush();
+    await speak('第二段');
+    act(() => hold.cancelLocked());
+
+    pipeline.captureActive = true;
+    try {
+      act(() => hold.undoCancel());
+      expect(hold.phase).toBe('interrupted');
+      expect(hold.text).toBe('第二段');
+
+      // Tap Send before segment 1's background HTTP transcription finishes: must wait in settling.
+      act(() => hold.sendLocked());
+      expect(hold.phase).toBe('settling');
+      expect(send).not.toHaveBeenCalled();
+      expect(priorForSend.landed).not.toHaveBeenCalled();
+
+      await act(async () => { priorForSend.resolve('第一段'); });
+      await flush();
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(send).toHaveBeenCalledWith('第一段第二段', { input: 'voice' });
+      expect(priorForSend.landed).toHaveBeenCalledTimes(1);
+      expect(hold.outcome).toBe('sent');
+    } finally {
+      pipeline.captureActive = false;
+    }
+
+    // 2) Edit path: same sequence, immediate Edit before segment 1 finishes; also survives another Cancel -> Undo.
+    send.mockClear();
+    onEdit.mockClear();
+    await startArcHold(el, 'touch');
+    const priorForEdit = pipeline.takes[pipeline.takes.length - 1];
+    await act(async () => { priorForEdit.input.onLiveChange?.(false); });
+    move(el, lock.y, lock.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: lock.x, clientY: lock.y });
+    act(() => hold.cancelLocked());
+    act(() => hold.undoCancel());
+    await elapse(0);
+    await flush();
+    await speak('后半句');
+    act(() => hold.cancelLocked());
+
+    pipeline.captureActive = true;
+    try {
+      act(() => hold.undoCancel());
+      expect(hold.phase).toBe('interrupted');
+      // Another Cancel -> Undo while interrupted keeps awaiting the pending prior promise.
+      act(() => hold.cancelLocked());
+      act(() => hold.undoCancel());
+      expect(hold.phase).toBe('interrupted');
+
+      act(() => hold.editLocked());
+      expect(hold.phase).toBe('settling');
+      expect(hold.settleFor).toBe('edit');
+      expect(onEdit).not.toHaveBeenCalled();
+      expect(priorForEdit.landed).not.toHaveBeenCalled();
+
+      await act(async () => { priorForEdit.resolve('前半句'); });
+      await flush();
+      expect(onEdit).toHaveBeenCalledTimes(1);
+      expect(onEdit).toHaveBeenCalledWith('前半句后半句');
+      expect(send).not.toHaveBeenCalled();
+      expect(priorForEdit.landed).toHaveBeenCalledTimes(1);
+    } finally {
+      pipeline.captureActive = false;
+    }
+  });
 });

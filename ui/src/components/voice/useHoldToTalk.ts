@@ -548,6 +548,18 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
   }, []);
 
   const detachedPriorsRef = useRef<Take[]>([]);
+  const pendingPriorRef = useRef<{ promise: Promise<string | null>; token: symbol } | null>(null);
+  const restoredSettleRef = useRef<symbol | null>(null);
+  const attachPendingPrior = useCallback((promise: Promise<string | null>) => {
+    const token = Symbol('restored-prior');
+    pendingPriorRef.current = { promise, token };
+    void promise.catch(() => null).then((prior) => {
+      if (pendingPriorRef.current?.token !== token) return;
+      pendingPriorRef.current = null;
+      if (!mounted.current || phaseRef.current !== 'interrupted') return;
+      if (prior?.trim()) updateText(joinVoiceText(prior.trim(), textRef.current));
+    });
+  }, [updateText]);
   const settlePriorTake = (prior: Take) => {
     if (prior.priorFailed) prior.dictation.detach();
     else prior.dictation.landed();
@@ -681,6 +693,8 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     // Over before the page had taken the App's take: the App drops it now, not after its wait.
     if (take.current?.adopt && !take.current.started) void nativeVoiceHoldReject(take.current.adopt);
     // Nothing of the take is kept: its stored copy goes too (a no-op once it was discarded).
+    pendingPriorRef.current = null;
+    restoredSettleRef.current = null;
     abortDetachedPriors();
     take.current?.priorTakes?.forEach((prior) => prior.dictation.abort());
     take.current?.dictation.abort();
@@ -1333,17 +1347,20 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
    *  enough stays on the device for the pending voice items (`kept`); a slip is discarded. */
   const cancelSettling = useCallback(() => {
     const current = take.current;
-    if (!current || phaseRef.current !== 'settling' || !finalizingRef.current) return;
-    current.ending = 'cancel';
-    const priors = current.priorTakes ?? [];
-    current.priorTakes = undefined;
+    const restoredToken = restoredSettleRef.current;
+    if ((!current && !restoredToken) || phaseRef.current !== 'settling' || !finalizingRef.current) return;
+    if (current) current.ending = 'cancel';
+    const priors = [...(current?.priorTakes ?? []), ...detachedPriorsRef.current];
+    if (current) current.priorTakes = undefined;
+    detachedPriorsRef.current = [];
     take.current = null;
+    restoredSettleRef.current = null;
     cancelFeedback();
     end(null);
     // Said once the take (and any retained undo-prior takes) is judged, releasing them to
     // pending voice items if they held speech long enough.
     void Promise.all([
-      current.dictation.setAside(),
+      ...(current ? [current.dictation.setAside()] : []),
       ...priors.map((prior) => prior.dictation.setAside()),
     ]).then((results) => {
       const kept = results.some(Boolean);
@@ -1385,6 +1402,10 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       const combinedPriors = [...nested, ...detachedPriorsRef.current];
       detachedPriorsRef.current = [];
       if (combinedPriors.length) priorTakes = combinedPriors;
+      if (pendingPriorRef.current) {
+        priorPromise = pendingPriorRef.current.promise;
+        pendingPriorRef.current = null;
+      }
     } else if (current) {
       const existingPriors = current.priorTakes ?? [];
       const currentHeard = `${current.heard.text}${current.heard.stash}`.trim();
@@ -1488,6 +1509,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       updateSeconds(saved.seconds);
       setCanRetry(saved.canRetry);
       toPhase('interrupted');
+      if (saved.priorPromise) attachPendingPrior(saved.priorPromise);
       return;
     }
 
@@ -1503,12 +1525,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       updateSeconds(Math.min(saved.seconds, LOCKED_MAX_SECONDS));
       setCanRetry(false);
       toPhase('interrupted');
-      if (saved.priorPromise) {
-        void saved.priorPromise.then((prior) => {
-          if (!mounted.current || phaseRef.current !== 'interrupted') return;
-          if (prior?.trim()) updateText(joinVoiceText(prior.trim(), textRef.current));
-        });
-      }
+      if (saved.priorPromise) attachPendingPrior(saved.priorPromise);
       return;
     }
     startTake(true, Date.now(), undefined, {
@@ -1518,7 +1535,46 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       priorPromise: saved.priorPromise,
       priorTakes: saved.priorTakes,
     });
-  }, [setGeo, startTake, toPhase, updateSeconds, updateStash, updateText]);
+  }, [attachPendingPrior, setGeo, startTake, toPhase, updateSeconds, updateStash, updateText]);
+
+  const settlePendingPrior = useCallback((mode: 'send' | 'edit', newerWords: string): boolean => {
+    const pending = pendingPriorRef.current;
+    if (!pending) return false;
+    pendingPriorRef.current = null;
+    const settleToken = Symbol(`restored-${mode}`);
+    restoredSettleRef.current = settleToken;
+    if (mode === 'edit') {
+      flushSync(() => {
+        setFinalizing(true);
+        setSettleFor('edit');
+        toPhase('settling');
+      });
+      latest.current.onEditStart?.();
+    } else {
+      setFinalizing(true);
+      setSettleFor('send');
+      toPhase('settling');
+    }
+    void pending.promise.catch(() => null).then((prior) => {
+      if (restoredSettleRef.current !== settleToken) return;
+      restoredSettleRef.current = null;
+      const combined = joinVoiceText(prior?.trim() ?? '', newerWords).trim();
+      if (!combined) {
+        if (detachedPriorsRef.current.some((p) => p.priorFailed)) {
+          interrupt('failed', '');
+          return;
+        }
+        end('too-short');
+        return;
+      }
+      if (mode === 'edit') {
+        landEdit(take.current, combined);
+        return;
+      }
+      void deliver(combined);
+    });
+    return true;
+  }, [deliver, end, interrupt, landEdit, setFinalizing, setSettleFor, toPhase]);
 
   /** Tap Send while locked or interrupted. */
   const sendLocked = useCallback(() => {
@@ -1529,10 +1585,11 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     }
     if (phaseRef.current === 'interrupted') {
       const words = textRef.current.trim();
+      if (settlePendingPrior('send', words)) return;
       if (!words) return;
       void deliver(words);
     }
-  }, [deliver, finishTake]);
+  }, [deliver, finishTake, settlePendingPrior]);
 
   /** Tap Edit while locked or interrupted. */
   const editLocked = useCallback(() => {
@@ -1543,13 +1600,14 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     }
     if (phaseRef.current === 'interrupted') {
       const words = textRef.current.trim();
+      if (settlePendingPrior('edit', words)) return;
       if (!words) return;
       flushSync(() => {
         landEdit(take.current, words);
       });
       latest.current.onEditStart?.();
     }
-  }, [finishTake, landEdit]);
+  }, [finishTake, landEdit, settlePendingPrior]);
 
   /** Sends the edited text from the avatar's inline edit card. */
   const sendEdited = useCallback(() => {
@@ -1701,7 +1759,11 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       saved.interruptedTake?.dictation.abort();
       saved.priorTakes?.forEach((prior) => prior.dictation.abort());
     }
-    const keepDetached = phaseRef.current === 'interrupted';
+    pendingPriorRef.current = null;
+    restoredSettleRef.current = null;
+    const keepDetached = phaseRef.current === 'interrupted'
+      || phaseRef.current === 'editing'
+      || phaseRef.current === 'settling';
     for (const prior of detachedPriorsRef.current) {
       if (keepDetached) prior.dictation.detach();
       else prior.dictation.abort();
@@ -1973,13 +2035,14 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
   const sendInterrupted = useCallback(() => {
     if (!desktopVoiceLock.allowed() || phaseRef.current !== 'interrupted') return;
     const words = textRef.current.trim();
+    if (settlePendingPrior('send', words)) return;
     if (!words) {
       take.current?.dictation.abort();
       end(null);
       return;
     }
     void deliver(words);
-  }, [deliver, end]);
+  }, [deliver, end, settlePendingPrior]);
 
   const retry = useCallback(() => {
     const current = take.current;
