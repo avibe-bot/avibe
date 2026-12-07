@@ -1089,7 +1089,12 @@ impl RuntimeState {
             instance_id: self.instance_id.clone(),
             generation: self.generation,
             driver_version: COMPUTER_USE_DRIVER_VERSION.to_owned(),
-            tool_snapshot: self.paths.tool_snapshot(self.profile),
+            tool_snapshot: self.paths.tool_snapshot(record_profile(
+                self.lifecycle.phase(),
+                self.profile,
+                &self.capabilities,
+                &self.version,
+            )),
             socket_path: ready.then(|| self.paths.socket.clone()),
             proxy_executable: ready.then(|| self.paths.driver.clone()),
             host_bundle_id: ready.then(|| self.host_bundle_id.clone()),
@@ -1463,6 +1468,29 @@ impl UnmarkedVersion {
 /// version outcome is settled; the start waits in the non-ready Starting phase.
 fn spawn_admitted(capabilities: &CapabilityCache, version: &UnmarkedVersion) -> bool {
     capabilities.profile() != Some(ToolProfile::Legacy) || version.settled_for(capabilities.controller_id())
+}
+
+/// The pair a written state record names.
+///
+/// Ready names the running driver's pair. Otherwise a settled selection is
+/// named; while the Runtime's profile is unknown or an unmarked version is
+/// unsettled, the frozen SessionDisplayV1 pair is named. No released Runtime
+/// approves it, so one that reads the record refuses to build (and cache) a
+/// server from it instead of pinning a provisional Legacy pair. Nothing is
+/// ever launched with it in that state: the start is held.
+fn record_profile(
+    phase: ComputerUsePhase,
+    running: ToolProfile,
+    capabilities: &CapabilityCache,
+    version: &UnmarkedVersion,
+) -> ToolProfile {
+    if phase == ComputerUsePhase::Ready {
+        return running;
+    }
+    match capabilities.profile() {
+        Some(selected) if spawn_admitted(capabilities, version) => selected,
+        _ => ToolProfile::SessionDisplayV1,
+    }
 }
 
 /// The Runtime's capability answer, with the tool profile resolved.
@@ -4451,16 +4479,45 @@ esac
         let mut cache = CapabilityCache::default();
         let mut lifecycle = ComputerUseLifecycle::off();
         let (mut daemon, shutdown) = (None, AtomicBool::new(false));
+        // What `current_record` would persist now; the shell's running pair
+        // stays Legacy until a driver is launched with another.
+        let record = |lifecycle: &ComputerUseLifecycle, cache: &CapabilityCache, version: &UnmarkedVersion| {
+            paths.tool_snapshot(record_profile(lifecycle.phase(), ToolProfile::Legacy, cache, version))
+        };
+        let v1 = paths.tool_snapshot(ToolProfile::SessionDisplayV1);
+        assert_eq!(v1.path, paths.snapshot);
+        assert_eq!(
+            v1.sha256,
+            "3a8b0f0c6a365601fe197ff0b49fdc117334e3ea4ee27637390f36a172835a25"
+        );
+        assert_eq!(
+            lower_hex(&Sha256::digest(std::fs::read(&v1.path).unwrap())),
+            v1.sha256,
+            "the record names the real frozen v1 file"
+        );
+        let unsettled = |lifecycle: &ComputerUseLifecycle, cache: &CapabilityCache, version: &UnmarkedVersion| {
+            assert_eq!(record(lifecycle, cache, version), v1, "{:?}", lifecycle.phase());
+            // An adoption's retraction of an earlier record names v1 too.
+            let mut adopted = cache.clone();
+            adopted.begin_adoption();
+            let mut retracted = lifecycle.clone();
+            retracted.capabilities(RuntimeSupport::Unknown, Grants::all());
+            assert_eq!(record(&retracted, &adopted, version), v1);
+        };
+        // Restored before any probe: the Runtime's profile is unknown.
+        unsettled(&lifecycle, &cache, &version);
 
         assert_eq!(
             cache.observe(probe_capabilities(&origin, &version).await),
             RuntimeSupport::Supported
         );
         assert_eq!(cache.profile(), Some(ToolProfile::Legacy));
+        unsettled(&lifecycle, &cache, &version);
         let directive = lifecycle.toggle_on(RuntimeSupport::Supported, Grants::all());
-        assert!(directive.spawn_daemon);
+        assert!(directive.spawn_daemon && directive.write_state);
         assert!(!spawn_admitted(&cache, &version), "the start is held for the version");
         assert_eq!(lifecycle.phase(), ComputerUsePhase::Starting);
+        unsettled(&lifecycle, &cache, &version);
 
         let mut now = start;
         let settled = loop {
@@ -4472,6 +4529,7 @@ esac
                     cache.observe(probe_capabilities(&origin, &version).await);
                     assert!(!spawn_admitted(&cache, &version));
                     assert_eq!(lifecycle.phase(), ComputerUsePhase::Starting);
+                    unsettled(&lifecycle, &cache, &version);
                     assert!(launches().is_empty());
                     assert_eq!(version.begin("old-runtime", now + wait - Duration::from_secs(1)), None);
                     now += wait;
@@ -4484,19 +4542,25 @@ esac
         assert!(spawn_admitted(&cache, &version));
         let profile = cache.profile().unwrap();
         assert_eq!(profile, expected);
+        let selected = paths.tool_snapshot(profile);
         match profile_revocation(&mut lifecycle, ToolProfile::Legacy, Some(profile)) {
             // MenuV1: the held start is replaced through the ordinary path.
+            // Its non-ready revoke record is the first one after settlement.
             Some(revoke) => {
-                assert!(!revoke.spawn_daemon);
+                assert!(revoke.write_state && !revoke.spawn_daemon);
+                assert_eq!(lifecycle.phase(), ComputerUsePhase::NeedsRuntime);
+                assert_eq!(record(&lifecycle, &cache, &version), selected);
                 assert!(daemon.is_none(), "no Legacy driver to stop");
-                assert!(
-                    lifecycle
-                        .capabilities(RuntimeSupport::Supported, Grants::all())
-                        .spawn_daemon
-                );
+                assert!(launches().is_empty());
+                let start = lifecycle.capabilities(RuntimeSupport::Supported, Grants::all());
+                assert!(start.spawn_daemon && start.write_state);
             }
+            // Legacy: the released start's Starting record is the first one.
             None => assert_eq!(lifecycle.phase(), ComputerUsePhase::Starting),
         }
+        assert_eq!(lifecycle.phase(), ComputerUsePhase::Starting);
+        assert_eq!(record(&lifecycle, &cache, &version), selected);
+        assert!(launches().is_empty(), "the record precedes the launch");
         let health = start_driver_once(
             &paths,
             profile,
@@ -4509,6 +4573,11 @@ esac
         assert_eq!(health, HealthResult::Pass);
         lifecycle.startup_health(health, Duration::ZERO);
         assert_eq!(lifecycle.phase(), ComputerUsePhase::Ready);
+        assert_eq!(
+            paths.tool_snapshot(record_profile(lifecycle.phase(), profile, &cache, &version)),
+            selected,
+            "Ready names the running pair"
+        );
         assert_eq!(launches(), vec![profile.asset_path(&paths.policy)]);
         assert_eq!(
             paths.tool_snapshot(profile),
@@ -4534,6 +4603,54 @@ esac
             .await
         );
         server.abort();
+    }
+
+    #[test]
+    fn record_names_the_running_pair_a_settled_selection_or_frozen_v1() {
+        use ComputerUsePhase::*;
+        let observed = |verdict| {
+            let mut cache = CapabilityCache::default();
+            cache.observe(CapabilityProbe {
+                controller_id: Some("c".to_owned()),
+                verdict,
+            });
+            cache
+        };
+        let (none, unsettled) = (CapabilityCache::default(), UnmarkedVersion::default());
+        let mut answered = UnmarkedVersion::default();
+        let read = answered.begin("c", Instant::now()).unwrap();
+        answered.finish(read, VersionOutcome::Answered(Some("3.2.11".into())), Instant::now());
+        for phase in [Off, NeedsRuntime, NeedsPermission, Starting, Error, Stopped] {
+            // Unknown Runtime, or an unmarked one still unsettled.
+            assert_eq!(
+                record_profile(phase, ToolProfile::Legacy, &none, &unsettled),
+                ToolProfile::SessionDisplayV1
+            );
+            let unmarked = observed(CapabilityVerdict::Supported);
+            assert_eq!(
+                record_profile(phase, ToolProfile::Legacy, &unmarked, &unsettled),
+                ToolProfile::SessionDisplayV1
+            );
+            assert_eq!(
+                record_profile(phase, ToolProfile::Legacy, &unmarked, &answered),
+                ToolProfile::Legacy
+            );
+            let menu = observed(CapabilityVerdict::SupportedMenuV1);
+            assert_eq!(
+                record_profile(phase, ToolProfile::Legacy, &menu, &unsettled),
+                ToolProfile::MenuV1
+            );
+            // A marked Runtime: a running Legacy driver's revoke names the new pair.
+            let marked = observed(CapabilityVerdict::SupportedSessionDisplayV1);
+            assert_eq!(
+                record_profile(phase, ToolProfile::Legacy, &marked, &unsettled),
+                ToolProfile::SessionDisplayV1
+            );
+        }
+        // Ready always names the pair the running driver was launched with.
+        for running in [ToolProfile::Legacy, ToolProfile::MenuV1, ToolProfile::SessionDisplayV1] {
+            assert_eq!(record_profile(Ready, running, &none, &unsettled), running);
+        }
     }
 
     #[tokio::test]
