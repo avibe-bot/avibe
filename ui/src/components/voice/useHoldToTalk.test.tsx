@@ -2844,4 +2844,48 @@ describe('slide-to-Edit and slide-to-Lock arc', () => {
     await flush();
     expect(send).toHaveBeenCalledWith('前半句后半句', { input: 'voice' });
   });
+
+  it('preserves restored words if Send arrives before replacement mic startup, and sets aside retained prior takes on cancelSettling', async () => {
+    const el = await mountArc({ inlineEdit: true });
+    await startArcHold(el, 'touch');
+    await speak('撤销前已经说完');
+    const lock = pointOf('lock');
+    move(el, lock.y, lock.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: lock.x, clientY: lock.y });
+    act(() => hold.cancelLocked());
+
+    // Delay replacement mic startup so Send arrives while !current.started.
+    pipeline.startMs = 200;
+    act(() => hold.undoCancel());
+    expect(hold.phase).toBe('locked');
+    act(() => hold.sendLocked());
+    await flush();
+    expect(send).toHaveBeenCalledWith('撤销前已经说完', { input: 'voice' });
+    expect(hold.outcome).toBe('sent');
+    await elapse(250);
+    await flush();
+    pipeline.startMs = 0;
+
+    // Non-live Cancel → Undo → Send → cancelSettling releases both replacement and retained prior take.
+    send.mockClear();
+    pipeline.keepOnSetAside = true;
+    await startArcHold(el, 'touch');
+    const priorTake = pipeline.takes[pipeline.takes.length - 1];
+    await act(async () => { priorTake.input.onLiveChange?.(false); });
+    move(el, lock.y, lock.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: lock.x, clientY: lock.y });
+    act(() => hold.cancelLocked());
+    act(() => hold.undoCancel());
+    await elapse(0);
+    await flush();
+    const replacement = pipeline.takes[pipeline.takes.length - 1];
+    act(() => hold.sendLocked());
+    expect(hold.phase).toBe('settling');
+
+    await act(async () => { hold.cancelSettling?.(); });
+    await flush();
+    expect(replacement.setAside).toHaveBeenCalledTimes(1);
+    expect(priorTake.setAside).toHaveBeenCalledTimes(1);
+    expect(hold.outcome).toBe('kept');
+  });
 });

@@ -965,7 +965,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     else if (adopt) toPhase('listening');
     void dictation.done.then((words) => settle(current, words), (error: unknown) => fail(current, error));
     void dictation.start().then(() => {
-      if (take.current !== current) {
+      if (take.current !== current || current.ending !== 'none') {
         dictation.abort();
         return;
       }
@@ -974,12 +974,6 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       // The take runs from here: setup time is not speech, so it cannot carry a slip past the
       // minimum. A take the App began has been recording since touch-down: it runs from its cue.
       if (!adopt) current.startedAt = Date.now();
-      // A release (or the system) may come before the microphone is ready.
-      if (current.ending === 'send' || current.ending === 'edit' || current.ending === 'system' || current.ending === 'cap') {
-        dictation.finish();
-        return;
-      }
-      if (current.ending !== 'none') return;
       // The speak-now cue (the haptic and the listening card) only now that the microphone is
       // capturing: on an iPhone it opens about 0.5 s (p90 1 s) after the hold, and words spoken at
       // an earlier cue were lost (11-20). Until then the press stays as it was, its ring full.
@@ -1212,6 +1206,51 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     current.ending = how;
     releasePointer();
     if (!current.started && how !== 'cancel') {
+      // Undo-resumed locked take ended (Send, Edit, or interruption) while the replacement
+      // microphone was still opening: abort only the unstarted replacement and settle/preserve the
+      // restored prior words instead of discarding them as a slip.
+      if (current.prefixText.trim() || current.priorPromise) {
+        stopClock();
+        armed.current = false;
+        setOver('home');
+        current.dictation.abort();
+        const settleRestored = (combined: string) => {
+          if (take.current !== current) return;
+          const trimmed = combined.trim();
+          if (!trimmed) {
+            end(how === 'system' || !current.granted ? 'asking' : 'too-short');
+            return;
+          }
+          if (how === 'edit') landEdit(current, trimmed);
+          else if (how === 'send') void deliver(trimmed);
+          else interrupt(how === 'cap' ? 'cap' : 'system', trimmed);
+        };
+        if (current.priorPromise) {
+          if (how === 'edit') {
+            flushSync(() => {
+              setFinalizing(true);
+              setSettleFor('edit');
+              toPhase('settling');
+            });
+            latest.current.onEditStart?.();
+          } else {
+            setFinalizing(true);
+            setSettleFor('send');
+            toPhase('settling');
+          }
+          void resolveCombinedWords(current, '').then(settleRestored);
+          return;
+        }
+        if (how === 'edit') {
+          flushSync(() => {
+            landEdit(current, current.prefixText);
+          });
+          latest.current.onEditStart?.();
+        } else {
+          settleRestored(current.prefixText);
+        }
+        return;
+      }
       // Over before the microphone opened: a permission prompt took the press, or it was a slip.
       // The system takes it for the prompt even when the query said granted: iOS asks again
       // once the microphone has been idle for about a minute.
@@ -1261,7 +1300,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       toPhase('settling');
     }
     current.dictation.finish();
-  }, [end, releasePointer, setFinalizing, setOver, setSettleFor, stopClock, toPhase]);
+  }, [deliver, end, interrupt, landEdit, releasePointer, resolveCombinedWords, setFinalizing, setOver, setSettleFor, stopClock, toPhase]);
   useEffect(() => {
     finishTakeRef.current = finishTake;
   }, [finishTake]);
@@ -1291,12 +1330,18 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     const current = take.current;
     if (!current || phaseRef.current !== 'settling' || !finalizingRef.current) return;
     current.ending = 'cancel';
+    const priors = current.priorTakes ?? [];
+    current.priorTakes = undefined;
     take.current = null;
     cancelFeedback();
     end(null);
-    // Said once the take is judged (at once, or when its last audio is in), unless a new press
-    // has begun meanwhile.
-    void current.dictation.setAside().then((kept) => {
+    // Said once the take (and any retained undo-prior takes) is judged, releasing them to
+    // pending voice items if they held speech long enough.
+    void Promise.all([
+      current.dictation.setAside(),
+      ...priors.map((prior) => prior.dictation.setAside()),
+    ]).then((results) => {
+      const kept = results.some(Boolean);
       reportHold(kept ? 'kept' : 'cancelled', current);
       if (mounted.current && !take.current && phaseRef.current === 'idle') setOutcome(kept ? 'kept' : 'cancelled');
     });
