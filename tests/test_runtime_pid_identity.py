@@ -1,4 +1,6 @@
 """Record-based stops never signal a different execution. Only test-owned children run here."""
+import io
+import json
 import os
 import signal
 import subprocess
@@ -10,6 +12,7 @@ from contextlib import contextmanager
 import pytest
 
 from config import paths
+from tests.fake_pid_helpers import fake_pid
 from vibe import restart_supervisor, runtime
 
 
@@ -100,7 +103,71 @@ def test_foreign_pid_survives_restart_stop(home, monkeypatch, role, legacy):
             monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda: foreign.pid)
             restart_supervisor._stop_service_for_restart(frozenset())
         assert foreign.poll() is None
-        assert not path.exists()
+        if role == "service" and legacy and sys.platform == "linux":
+            assert path.read_text() == str(foreign.pid)  # Unconfirmed live service, not a known dead generation.
+        else:
+            assert not path.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="models Linux procfs and pidfd signals")
+@pytest.mark.parametrize("evidence", ["holder", "other-home", "different-holder", "reused", "unavailable", "readable-foreign"])
+def test_restricted_legacy_stop_requires_this_homes_live_service(home, monkeypatch, evidence):
+    # Model the Linux kernel boundary, not the stop decision. A real 3.2.10
+    # home has a decimal pidfile AND a separate service.lock birth token.
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    pid = fake_pid()
+    path = paths.get_runtime_pid_path()
+    path.write_text(str(pid))
+    lock = runtime.get_service_lock_path()
+    lock.write_text(json.dumps({"pid": pid, "start_token": "boot:11"}))
+    other = home / "other.lock"
+    other.touch()
+    st = (other if evidence in {"other-home", "readable-foreign"} else lock).stat()
+    inode = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
+    holder = pid + 1 if evidence == "different-holder" else pid
+    kernel_row = f"1: FLOCK ADVISORY WRITE {holder} {inode} 0 EOF\n"
+    original_open = Path.open
+
+    def open_path(path, *args, **kwargs):
+        if str(path) == "/proc/locks":
+            if evidence == "unavailable":
+                raise PermissionError
+            return io.StringIO(kernel_row)
+        return original_open(path, *args, **kwargs)
+
+    def denied():
+        raise runtime.psutil.AccessDenied(pid)
+
+    signals = []
+    read_fd, write_fd = os.pipe()
+    try:
+        monkeypatch.setattr(runtime, "sys", SimpleNamespace(platform="linux"))
+        monkeypatch.setattr(Path, "open", open_path)
+        monkeypatch.setattr(os, "pidfd_open", lambda target: os.dup(read_fd) if target == pid else pytest.fail(), raising=False)
+        monkeypatch.setattr(signal, "pidfd_send_signal", lambda fd, sig: signals.append((os.fstat(fd), sig)), raising=False)
+        monkeypatch.setattr(os, "kill", lambda *_: pytest.fail("numeric PID must not receive a signal"))
+        monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda: pid)
+        monkeypatch.setattr(runtime, "pid_alive", lambda target: target == pid and not signals)
+        monkeypatch.setattr(runtime, "get_process_command", lambda _: None)
+        monkeypatch.setattr(runtime, "process_start_token", lambda _: "boot:12" if evidence == "reused" else "boot:11")
+        monkeypatch.setattr(runtime.psutil, "Process", lambda _: SimpleNamespace(
+            cmdline=lambda: ["python", "-m", "vibe.service_main"],
+            cwd=(lambda: str(other.parent)) if evidence == "readable-foreign" else denied,
+            is_running=lambda: True, send_signal=lambda sig: signals.append((None, sig)),
+        ))
+        if evidence == "holder":
+            assert runtime.stop_service()
+            assert signals == [(os.fstat(read_fd), signal.SIGTERM)]
+            assert not path.exists()
+        else:
+            assert not runtime.stop_service()
+            assert signals == []
+            assert path.read_text() == str(pid)
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
 
 
 @pytest.mark.parametrize("record_kind", ["legacy", "current", "stale"])
@@ -120,6 +187,12 @@ def test_service_stop_checks_generation_even_when_entry_matches(home, monkeypatc
                 runtime._record_service_pid_reservation(service.pid)
         else:
             runtime._record_service_pid_reservation(service.pid)
+        if record_kind == "legacy" and sys.platform == "linux":
+            # Even a genuine-looking checkout entry has no authority over this home.
+            assert not runtime.stop_service()
+            assert service.poll() is None
+            assert path.read_text() == str(service.pid)
+            return
         assert runtime.stop_service()
         if record_kind == "stale":
             assert service.poll() is None

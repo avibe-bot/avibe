@@ -1483,6 +1483,7 @@ def _pid_reservation_is_fresh(pid_path: Path, pid: int, *, max_age: float = SERV
 
 def stop_pid(
     pid: int, timeout: float = 5, *, shutdown_reason: str = "stop_pid", process: psutil.Process | None = None,
+    pidfd: int | None = None,
 ) -> bool:
     if not isinstance(pid, int) or pid <= 0:
         return False
@@ -1497,7 +1498,9 @@ def stop_pid(
     # psutil's send_signal checks the Process object's original birth time
     # before each signal, including escalation after the grace period.
     def send_signal(sig):
-        if process is not None:
+        if pidfd is not None:
+            signal.pidfd_send_signal(pidfd, sig)
+        elif process is not None:
             process.send_signal(sig)
         else:
             os.kill(pid, sig)
@@ -1944,9 +1947,15 @@ class _RuntimePidRecord:
                 pass
 
 
-def _runtime_stop_target(pid: int, role: str, record: _RuntimePidRecord | None) -> psutil.Process:
+def _runtime_stop_target(
+    pid: int, role: str, record: _RuntimePidRecord | None,
+) -> psutil.Process | _RuntimePidRecord:
+    """Return a checked process, or a legacy record requiring a pinned Linux ownership check."""
     # Capture the live generation *before* inspecting its token or command.
     process = psutil.Process(pid)
+    if (sys.platform == "linux" and role == "service" and record and record.start_token is None
+            and record.path == paths.get_runtime_pid_path()):
+        return record  # An argv, even when readable, cannot distinguish two homes.
     if record and record.start_token is not None:
         token = process_start_token(pid)
         if token is None:
@@ -1978,14 +1987,54 @@ def _runtime_stop_target(pid: int, role: str, record: _RuntimePidRecord | None) 
     return process
 
 
+def _stop_linux_legacy_service(
+    record: _RuntimePidRecord, timeout: float, shutdown_reason: str, runtime_ids: frozenset[str],
+) -> bool:
+    # 3.2.10 wrote a decimal pidfile, but published its birth token in service.lock.
+    # A contended lock plus a PID in its contents is NOT proof of ownership:
+    # another checker or offline maintenance may hold a stale record.
+    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+        return False
+    pid = record.pid
+    fd = os.pidfd_open(pid)
+    try:
+        with get_service_lock_path().open(encoding="utf-8") as lock:
+            try:
+                owner = json.load(lock)
+            except ValueError:
+                return False
+            if not isinstance(owner, dict) or owner.get("pid") != pid:
+                return False
+            token = owner.get("start_token")
+            if not isinstance(token, str) or not token or token != process_start_token(pid):
+                return False
+            st = os.fstat(lock.fileno())
+            inode = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
+            held = ["FLOCK", "ADVISORY", "WRITE", str(pid), inode, "0", "EOF"]
+            with Path("/proc/locks").open(encoding="ascii") as locks:
+                if not any(line.split()[1:] == held for line in locks):
+                    return False
+        if _pid_stamp(record.path.stat()) != record.stamp:
+            return False  # Selection raced publication of a successor's record.
+        refuse_foreign_desktop_process(pid, "service", runtime_ids)
+        # Opened before the ownership checks, so neither TERM nor escalation
+        # can be delivered to a process that later reuses the PID.
+        return stop_pid(pid, timeout=timeout, pidfd=fd, shutdown_reason=shutdown_reason)
+    finally:
+        os.close(fd)
+
+
 def _stop_runtime_pid(
     pid: int, role: str, record: _RuntimePidRecord | None, *, timeout: float = 5,
     shutdown_reason: str = "stop_pid", runtime_ids: frozenset[str] = frozenset(),
 ) -> bool:
     try:
-        process = _runtime_stop_target(pid, role, record)
-        refuse_foreign_desktop_process(pid, role, runtime_ids)
-        stopped = stop_pid(pid, timeout=timeout, process=process, shutdown_reason=shutdown_reason)
+        target = _runtime_stop_target(pid, role, record)
+        if isinstance(target, _RuntimePidRecord):
+            stopped = target.pid == pid and _stop_linux_legacy_service(target, timeout, shutdown_reason, runtime_ids)
+        else:
+            refuse_foreign_desktop_process(pid, role, runtime_ids)
+            stopped = stop_pid(pid, timeout=timeout, process=target, shutdown_reason=shutdown_reason)
     except psutil.NoSuchProcess:
         stopped = True  # The intended execution is already gone.
     except (psutil.Error, OSError):
