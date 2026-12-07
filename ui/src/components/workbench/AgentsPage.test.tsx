@@ -320,6 +320,11 @@ describe('AgentsPage contextual selection', () => {
     await waitFor(() => expect(
       within(card('Security lead')).getByText('settings.models.gateway.agentIssues.modelMissing'),
     ).toBeTruthy());
+    expect(within(card('Security lead')).getByText('Security lead').getAttribute('title')).toBe('Security lead');
+    expect(within(card('Security lead')).getByText('audits').getAttribute('title')).toBe('audits');
+    expect(
+      within(card('Security lead')).getByText('settings.models.gateway.agentIssues.modelMissing').getAttribute('title'),
+    ).toBe('settings.models.gateway.agentIssues.modelMissing');
     expect(within(card('vibey')).queryByText('settings.models.gateway.agentIssues.modelMissing')).toBeNull();
   });
 

@@ -1142,20 +1142,42 @@ test('Bot card chips stay inside the card and clear Add a Bot from 1024 to 1400 
       const r = el.getBoundingClientRect();
       return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
     });
-    const mainChipRect = await botCard.getByText('Main', { exact: true }).evaluate((el) => {
-      const r = (el.closest('.rounded-full') ?? el).getBoundingClientRect();
-      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+    const mainChip = await botCard.getByText('Main', { exact: true }).evaluate((el) => {
+      const chip = el.closest('.rounded-full') ?? el;
+      const r = chip.getBoundingClientRect();
+      return {
+        rect: { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height },
+        truncated: el.scrollWidth > el.clientWidth + 1,
+      };
     });
-    const missingChipRect = await botCard.getByText('No model selected', { exact: true }).evaluate((el) => {
-      const r = (el.closest('.rounded-full') ?? el).getBoundingClientRect();
-      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+    const missingChip = await botCard.getByText('No model selected', { exact: true }).evaluate((el) => {
+      const chip = el.closest('.rounded-full') ?? el;
+      const r = chip.getBoundingClientRect();
+      return {
+        rect: { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height },
+        truncated: el.scrollWidth > el.clientWidth + 1,
+      };
     });
-    return { cardRect, addRect, nameRect, mainChipRect, missingChipRect };
+    return {
+      cardRect,
+      addRect,
+      nameRect,
+      mainChipRect: mainChip.rect,
+      missingChipRect: missingChip.rect,
+      mainTruncated: mainChip.truncated,
+      missingTruncated: missingChip.truncated,
+    };
   };
+
+  // Truncated Bot name/role and chips expose full copy through title attributes.
+  await expect(botCard.getByText('Vibey', { exact: true })).toHaveAttribute('title', 'Vibey');
+  await expect(botCard.locator('span.text-muted')).toHaveAttribute('title', /\S+/);
+  await expect(botCard.getByText('Main', { exact: true }).locator('xpath=ancestor-or-self::*[contains(@class,"rounded-full")][1]')).toHaveAttribute('title', 'Main');
+  await expect(botCard.getByText('No model selected', { exact: true })).toHaveAttribute('title', 'No model selected');
 
   for (const width of [1024, 1100, 1200, 1280, 1400]) {
     await page.setViewportSize({ width, height: 900 });
-    const { cardRect, addRect, nameRect, mainChipRect, missingChipRect } = await measure();
+    const { cardRect, addRect, nameRect, mainChipRect, missingChipRect, mainTruncated, missingTruncated } = await measure();
     expect(nameRect.width, `Bot name collapsed at ${width}px`).toBeGreaterThan(20);
     expect(inside(nameRect, cardRect), `Bot name overflowed card at ${width}px`).toBe(true);
     expect(inside(mainChipRect, cardRect), `Main chip overflowed card at ${width}px`).toBe(true);
@@ -1163,6 +1185,8 @@ test('Bot card chips stay inside the card and clear Add a Bot from 1024 to 1400 
     expect(overlaps(mainChipRect, missingChipRect), `Chips overlapped at ${width}px`).toBe(false);
     expect(overlaps(missingChipRect, addRect), `No model selected chip overlapped Add a Bot at ${width}px`).toBe(false);
     expect(overlaps(mainChipRect, addRect), `Main chip overlapped Add a Bot at ${width}px`).toBe(false);
+    expect(missingTruncated, `No model selected chip truncated at ${width}px`).toBe(false);
+    if (width >= 1100) expect(mainTruncated, `Main chip truncated at ${width}px`).toBe(false);
   }
 
   // Phone width keeps the warning chip beside the Bot name on one row.
@@ -1177,6 +1201,71 @@ test('Bot card chips stay inside the card and clear Add a Bot from 1024 to 1400 
   expect(missingChipRect.left, 'Phone keeps No model selected to the right of Main').toBeGreaterThan(mainChipRect.right);
   expect(Math.abs((missingChipRect.top + missingChipRect.bottom) / 2 - (cardRect.top + cardRect.bottom) / 2)).toBeLessThan(8);
   expect(nameRect.width).toBeGreaterThan(20);
+
+  // A long Chinese Bot name and role also keep their chip inside the card and expose full titles.
+  const longZhBot: FixtureBot = {
+    handle: 'cso',
+    display_name: '首席安全与合规审查伙伴',
+    avatar: { kind: 'emoji', emoji: '🛡️', hue: 200 },
+    role: '负责依赖与权限的安全审计并每周汇报',
+  };
+  await page.route('**/api/bots', (route) => route.fulfill({ json: { ok: true, bots: [MAIN, longZhBot].map((bot) => payload(bot)) } }));
+  await page.route(
+    (url) => url.pathname === '/api/models/agents',
+    (route) => route.fulfill({ json: {
+      agents: [{
+        backend: 'vibey',
+        cli_present: false,
+        mode: 'hub',
+        menu_kind: 'fixed',
+        named_agents: [
+          { name: 'main', effective_model_id: null, supply_status: null },
+          { name: 'cso', effective_model_id: null, supply_status: null },
+          { name: 'vibey', effective_model_id: null, supply_status: null },
+        ],
+      }],
+    } }),
+  );
+  await page.setViewportSize({ width: 1100, height: 900 });
+  await open(page, '/agents?agent=vibey', { lang: 'en', theme: 'light' });
+  const zhCard = mainContent.getByRole('button', { name: /首席安全与合规审查伙伴.*No model selected/ });
+  await expect(zhCard).toBeVisible();
+  await expect(addBotCard).toBeVisible();
+  await expect(mainContent.locator('aside')).toBeVisible();
+  await expect(zhCard.getByText(longZhBot.display_name, { exact: true })).toHaveAttribute('title', longZhBot.display_name);
+  await expect(zhCard.getByText(longZhBot.role, { exact: true })).toHaveAttribute('title', longZhBot.role);
+  for (const width of [1024, 1100]) {
+    await page.setViewportSize({ width, height: 900 });
+    const zhBox = await zhCard.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+    });
+    const mainBox = await botCard.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+    });
+    const zhAddBox = await addBotCard.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+    });
+    const zhNameRect = await zhCard.getByText(longZhBot.display_name, { exact: true }).evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+    });
+    const zhMissing = await zhCard.getByText('No model selected', { exact: true }).evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return {
+        rect: { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height },
+        truncated: el.scrollWidth > el.clientWidth + 1,
+      };
+    });
+    expect(zhNameRect.width, `Chinese Bot name collapsed at ${width}px`).toBeGreaterThan(20);
+    expect(inside(zhNameRect, zhBox), `Chinese Bot name overflowed card at ${width}px`).toBe(true);
+    expect(inside(zhMissing.rect, zhBox), `Chinese Bot chip overflowed card at ${width}px`).toBe(true);
+    expect(overlaps(zhMissing.rect, mainBox), `Chinese Bot chip overlapped Main Bot at ${width}px`).toBe(false);
+    expect(overlaps(zhMissing.rect, zhAddBox), `Chinese Bot chip overlapped Add a Bot at ${width}px`).toBe(false);
+    expect(zhMissing.truncated, `Chinese Bot chip truncated at ${width}px`).toBe(false);
+  }
   expect(denied).toEqual([]);
 });
 
