@@ -10977,7 +10977,7 @@ def device_activity_list(device_id=None):
 def device_pending_requests_list():
     from storage import device_pending_requests
     from storage.device_functions import DeviceError
-    from vibe.remote_access import pairing_epoch
+    from vibe.account_session_revoke import pairing_epoch
 
     viewer = _device_viewer()
     if not viewer or not viewer[0]:
