@@ -1943,20 +1943,30 @@ final class DirectPathAppTests: XCTestCase {
                     }
                 })
             let runtime = try await select("instance-1", in: app)
-            let page = try await showRuntimePage(app, runtime)
+            // The fixture owns its document: no real load of the instance's
+            // HTTPS address races it.
+            let page = try await showRuntimePage(app, runtime, fixtureDocumentOnly: true)
             defer { platform.releasePermission(); page.close() }
             let origin = try XCTUnwrap(WebOrigin(url: runtime.instance.url))
             let admission = try XCTUnwrap(app.captureSystemScheduleAdmission(origin: origin))
             guard case .authorized(let context) = admission else {
                 return XCTFail("fixture must capture the actual document authority")
             }
-            let create = Task { @MainActor in
-                try await page.systemScheduleRequest(scheduleParams(
-                    requestID: "create-A", operationID: "operation-A", now: now))
+            // A's create is set-up, not what is asserted: it enters at the
+            // App's own entry point with the captured document authority, as
+            // the page bridge's would, without a WebKit script evaluation
+            // (one went unanswered for 140 s on CI three times). Only the
+            // bridge route's cancel below goes through the page.
+            let requestA = try XCTUnwrap(SystemScheduleRequest.parse(scheduleParams(
+                requestID: "create-A", operationID: "operation-A", now: now)))
+            var createEnded = false
+            let create = Task { @MainActor () -> [String: Any] in
+                let receipt = await app.requestSystemSchedule(requestA, admission: admission)
+                createEnded = true
+                return receipt
             }
-            try await eventually(timeout: WebKitReadiness.launchedTransportOperation) {
-                app.systemScheduleConfirmation != nil
-            }
+            try await eventually { app.systemScheduleConfirmation != nil || createEnded }
+            XCTAssertFalse(createEnded, "A's create ended before any confirmation was shown")
             app.confirmSystemSchedule(id: try XCTUnwrap(app.systemScheduleConfirmation).id)
             try await eventually { platform.isWaitingForPermission }
             let otherRequest = try XCTUnwrap(SystemScheduleRequest.parse(scheduleParams(
@@ -1999,10 +2009,13 @@ final class DirectPathAppTests: XCTestCase {
                 cancelReturned = true
                 return receipt
             }
-            try await eventually { cancelReturned || app.systemScheduleConfirmation == nil }
+            try await eventually(diagnostic: {
+                "route=\(route) terminated=\(page.webContentProcessTerminated) "
+                    + "trusted=\(page.hasTrustedScheduleSource(origin: origin))"
+            }) { cancelReturned || app.systemScheduleConfirmation == nil }
             XCTAssertNil(app.systemScheduleConfirmation, route)
             platform.releasePermission()
-            let createReceipt = try jsonObject(try await create.value)
+            let createReceipt = await create.value
             let cancelReceipt = try await cancel.value
             XCTAssertEqual(createReceipt["requestId"] as? String, "create-A")
             XCTAssertEqual(cancelReceipt["requestId"] as? String, "cancel-A")
