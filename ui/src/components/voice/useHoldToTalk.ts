@@ -1389,10 +1389,10 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       const existingPriors = current.priorTakes ?? [];
       const currentHeard = `${current.heard.text}${current.heard.stash}`.trim();
       prefixText = joinVoiceText(current.prefixText, currentHeard) || `${savedText}${savedStash}`.trim();
-      if (!currentHeard && liveUnavailableRef.current && current.started) {
-        // Non-live take with no preview yet: stop the microphone immediately and keep finalizing
-        // in the background during the 5-second undo window; fold any earlier prefixText into
-        // priorPromise so mixed live/non-live Cancel/Undo cycles stay strictly chronological.
+      if (!currentHeard && current.started) {
+        // Locked take cancelled before any live preview arrived (non-live or pre-preview window):
+        // stop the microphone immediately and keep finalizing in the background during the 5-second
+        // undo window; fold any earlier prefixText into priorPromise so mixed cycles stay ordered.
         current.ending = 'undo-hold';
         const thisPromise = current.dictation.done.then(
           (words) => words.trim() || null,

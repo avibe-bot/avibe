@@ -973,6 +973,7 @@ const NON_KEY_LITERALS = [
   'viewport.setOuterScrollLocked',
   'voice.permission',
   'voice.capture',
+  'voice.captureKeepAwake',
   'voice.capturePrepare',
   'voice.captureStart',
   'voice.captureStop',

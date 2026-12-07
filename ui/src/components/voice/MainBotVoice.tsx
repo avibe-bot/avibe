@@ -1,5 +1,5 @@
 import { useEffect, useRef, type RefObject } from 'react';
-import { ArrowUpRight, CloudOff, MicOff, RotateCcw, Undo2 } from 'lucide-react';
+import { ArrowUpRight, CloudOff, MicOff, RotateCcw, Send, Undo2 } from 'lucide-react';
 import clsx from 'clsx';
 import { useTranslation } from 'react-i18next';
 
@@ -7,6 +7,7 @@ import type { BotAvatar as BotAvatarSpec } from '@/lib/bots';
 import { isDesktopShell } from '@/lib/desktopShell';
 import { isApplePlatform } from '@/lib/platform';
 import { useIosKeyboardInset } from '@/lib/useIosKeyboardInset';
+import { useIsDesktop } from '@/lib/useIsDesktop';
 import type { VoiceLevelSource } from '@/lib/voiceLevel';
 import type { VoiceCaptureState } from '@/lib/voiceRecording';
 import { BotAvatar } from '../ui/bot-avatar';
@@ -73,6 +74,7 @@ export function MainBotHoldOverlay({
   editInputRef?: RefObject<HTMLTextAreaElement | null>;
 }) {
   const { t } = useTranslation();
+  const desktop = useIsDesktop();
   const editSurfaceRef = useRef<HTMLDivElement | null>(null);
   useIosKeyboardInset(editSurfaceRef);
   const { phase } = hold;
@@ -82,7 +84,7 @@ export function MainBotHoldOverlay({
     const sending = phase === 'settling' && hold.settleFor === 'edit-send';
     const settling = phase === 'settling' && hold.settleFor === 'edit';
     return (
-      <div className="md:hidden">
+      <div>
         <div className="fixed inset-0 z-40 touch-none" aria-hidden="true" />
         <div
           ref={editSurfaceRef}
@@ -111,6 +113,8 @@ export function MainBotHoldOverlay({
   const geo = hold.geo ?? fallbackVoiceArc('avatar', viewportArcRoot());
   const over: HoldOver = hold.over ?? (phase === 'armed' ? 'cancel' : 'home');
   const heard = Boolean(`${hold.text}${hold.stash}`.trim());
+  const showDesktopSend = desktop && (phase === 'locked' || (phase === 'interrupted' && heard));
+  const showRetry = phase === 'interrupted' && hold.canRetry;
   const card = (
     <VoiceCard
       to={{ name: bot.name, avatar: bot.avatar }}
@@ -124,11 +128,21 @@ export function MainBotHoldOverlay({
       captureState={hold.captureState}
       onCancel={hold.cancelSettling}
       actions={
-        phase === 'interrupted' && hold.canRetry ? (
-          <Button type="button" variant="outline" size="sm" className="gap-1.5" onClick={hold.retry}>
-            <RotateCcw className="size-3.5" />
-            {t('voice.retry')}
-          </Button>
+        showRetry || showDesktopSend ? (
+          <>
+            {showRetry && (
+              <Button type="button" variant="outline" size="sm" className="gap-1.5" onClick={hold.retry}>
+                <RotateCcw className="size-3.5" />
+                {t('voice.retry')}
+              </Button>
+            )}
+            {showDesktopSend && (
+              <Button type="button" size="sm" className="gap-1.5" onClick={() => hold.sendLocked?.()}>
+                <Send className="size-3.5" />
+                {t('voice.send')}
+              </Button>
+            )}
+          </>
         ) : undefined
       }
     />
@@ -136,7 +150,6 @@ export function MainBotHoldOverlay({
 
   return (
     <VoiceArcOverlay
-      className="md:hidden"
       geo={geo}
       phase={phase}
       over={over}

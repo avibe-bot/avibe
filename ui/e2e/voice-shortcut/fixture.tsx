@@ -163,7 +163,7 @@ export function MainBotCenterHarness() {
     onTap: open,
     context: () => ({ reply: 'Answer from ses_main', userPrevious: 'Question for ses_main' }),
   });
-  const phase = { idle: 'idle', pressing: 'pressed', listening: 'recording', recording: 'recording', armed: 'armed', settling: 'settling', interrupted: 'idle' } as const;
+  const phase = { idle: 'idle', pressing: 'pressed', listening: 'recording', recording: 'recording', armed: 'armed', locked: 'locked', settling: 'settling', editing: 'idle', interrupted: 'idle' } as const;
   return (
     <>
       <nav className="fixed inset-x-0 bottom-0 flex h-(--mobile-nav-height) justify-center border-t border-border bg-surface">
