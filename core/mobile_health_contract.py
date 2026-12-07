@@ -103,7 +103,19 @@ def _number(value: Any) -> None:
 def _metric_value(metric: str, value: Any) -> None:
     if metric == "steps":
         object_fields(value, {"count"})
-        integer(value["count"], 0, 2**53 - 1)
+        count = value["count"]
+        if type(count) is float:
+            # Older iOS builds (through 1.0 (78.1)) forwarded HealthKit's
+            # cumulativeSum Double directly, which is fractional when a step
+            # sample spans midnight or merges sources. Normalize finite
+            # non-negative counts to whole steps on ingress.
+            if not math.isfinite(count) or count < 0 or count > 2**53 - 1:
+                raise MobileError("invalid_payload")
+            count = int(round(count))
+            integer(count, 0, 2**53 - 1)
+            value["count"] = count
+        else:
+            integer(count, 0, 2**53 - 1)
     elif metric == "activity":
         object_fields(value, {"exercise_minutes", "active_energy_kcal"})
         for item in value.values():
