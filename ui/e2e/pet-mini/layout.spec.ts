@@ -251,7 +251,7 @@ test('the reply bubble names Vibey as written', async ({ page }) => {
   await expect(eyebrow).toBeVisible();
   // Retry for the rendered text: visibility can pass before the speech slot opens.
   // innerText applies text-transform, so this is what the user reads.
-  await expect(eyebrow).toContainText('Vibey', { useInnerText: true });
+  await expect(eyebrow).toContainText('Vibey', { useInnerText: true, timeout: 1000 });
 });
 
 test('expanded dismiss controls stay local to hover and focus', async ({ page }) => {
