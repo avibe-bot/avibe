@@ -1,40 +1,22 @@
 // Proposed temporary-secret UI pieces for the Vault (design frames only; no shipped product behavior).
-// Drawn strictly from shipped UI primitives and design tokens (`src/index.css`), and paired with the
-// real `InboxPage` and `VaultsPage` surfaces via `TempVaultPreview`. Delete this kit file when the
-// temporary-secret components ship in `src/`.
+// Every shipped surface (`InboxPage`, `VaultsPage`, `VaultSecretDialog` / `VaultSecretForm`) renders
+// unmodified; this kit supplies ONLY the unshipped temporary-secret affordances (request chip,
+// lifetime notice line, secret countdown badges, and delete-only row menu) via portals. Delete this
+// kit file when the temporary-secret components ship in `src/`.
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import {
-  Asterisk,
-  Check,
-  Clock,
-  Eye,
-  KeyRound,
-  MoreHorizontal,
-  Plus,
-  SlidersHorizontal,
-  Trash2,
-  X,
-} from 'lucide-react';
+import { Clock, MoreHorizontal, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
+import type { VaultRequest } from '@/context/ApiContext';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
-import { InfoHint } from '@/components/ui/info-hint';
-import { Input } from '@/components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
-import { SegmentedRadio } from '@/components/ui/segmented';
-import { TagInput } from '@/components/ui/tag-input';
-import { VaultFieldTemplateMenu } from '@/components/ui/vault-field-list';
-import { VaultGenerateControl } from '@/components/ui/vault-generate';
-import { DEFAULT_PASSWORD_RECIPE } from '@/lib/vaultGenerate';
-import { normalizeTagOrSkillEntry } from '@/lib/vaultTags';
+import { VaultSecretDialog } from '@/components/ui/vault-secret-dialog';
 
 import { useDraft } from './draft';
 
 const noop = () => {};
-const FIELD_LABEL = 'text-[13px] font-medium text-foreground';
 
 /** Request-row temporary marker chip, placed beside 「填写密钥」 in Inbox and Vaults pending lists. */
 export function TempRequestChip({ minutes }: { minutes: number }) {
@@ -231,163 +213,122 @@ export function TempVaultPreview({
   );
 }
 
+type TempDialogSlots = {
+  badge: HTMLSpanElement | null;
+  lifetime: HTMLDivElement | null;
+};
+
 /**
- * Proposed temporary-secret request dialog: mirrors the shipped `VaultSecretDialog` + `VaultSecretForm`
- * provision layout, removing the Standard/Protected tier chooser and adding the single auto-delete line.
+ * Renders the REAL shipped `VaultSecretDialog` (and `VaultSecretForm`) for a temporary provision
+ * request, applying ONLY the proposed temporary-secret changes via portals/DOM visibility:
+ * hides the Standard/Protected tier chooser, replaces the 「尚未设置」 badge with 「临时密钥」, and
+ * adds the single-line 「填写后 N 分钟自动删除」 footer inside the top name card.
+ * The dialog title (`vaults.request.title`) comes from the frame's `copy` fixture.
  */
 export function TempSecretDialog({
-  secretName,
+  request,
   minutes = 15,
-  description = '',
-  tags = [],
-  hasPrefilledAdvanced = false,
 }: {
-  secretName: string;
+  request: VaultRequest;
   minutes?: number;
-  description?: string;
-  tags?: string[];
-  hasPrefilledAdvanced?: boolean;
 }) {
   const { t } = useTranslation();
   const d = useDraft();
-  const title = d('Agent 需要一个临时密钥', 'An agent needs a temporary secret');
+  const [slots, setSlots] = useState<TempDialogSlots>({ badge: null, lifetime: null });
+
+  useEffect(() => {
+    const hiddenElements = new Set<HTMLElement>();
+    const wrappedCards = new Set<HTMLElement>();
+    const createdSlots = new Set<HTMLElement>();
+
+    const hide = (el: HTMLElement | null) => {
+      if (!el || hiddenElements.has(el)) return;
+      el.style.display = 'none';
+      hiddenElements.add(el);
+    };
+
+    const sync = () => {
+      let badge: HTMLSpanElement | null = null;
+      let lifetime: HTMLDivElement | null = null;
+
+      const form = document.querySelector<HTMLFormElement>('[role="dialog"] form');
+      if (form) {
+        // 1. Name highlight card (first child of the provision form): swap the trailing badge for
+        // 「临时密钥」 and append the hairline-separated lifetime line.
+        const nameCard = form.firstElementChild as HTMLElement | null;
+        if (nameCard) {
+          if (!wrappedCards.has(nameCard)) {
+            nameCard.style.flexWrap = 'wrap';
+            wrappedCards.add(nameCard);
+          }
+          const shippedBadge = nameCard.querySelector<HTMLElement>(':scope > span:not([data-design-temp-slot])');
+          hide(shippedBadge);
+
+          let badgeSlot = nameCard.querySelector<HTMLSpanElement>(':scope > span[data-design-temp-slot="badge"]');
+          if (!badgeSlot) {
+            badgeSlot = document.createElement('span');
+            badgeSlot.className = 'contents';
+            badgeSlot.dataset.designTempSlot = 'badge';
+            nameCard.appendChild(badgeSlot);
+            createdSlots.add(badgeSlot);
+          }
+          badge = badgeSlot;
+
+          let lifetimeSlot = nameCard.querySelector<HTMLDivElement>(':scope > div[data-design-temp-slot="lifetime"]');
+          if (!lifetimeSlot) {
+            lifetimeSlot = document.createElement('div');
+            lifetimeSlot.className = 'w-full';
+            lifetimeSlot.dataset.designTempSlot = 'lifetime';
+            nameCard.appendChild(lifetimeSlot);
+            createdSlots.add(lifetimeSlot);
+          }
+          lifetime = lifetimeSlot;
+        }
+
+        // 2. Protection tier chooser: hide the direct form section holding the two tier cards.
+        for (const child of Array.from(form.children)) {
+          if (child instanceof HTMLElement && child.querySelector('button[aria-pressed]')) {
+            hide(child);
+          }
+        }
+      }
+
+      setSlots((prev) => (prev.badge === badge && prev.lifetime === lifetime ? prev : { badge, lifetime }));
+    };
+
+    sync();
+    const observer = new MutationObserver(sync);
+    observer.observe(document.body, { childList: true, subtree: true });
+
+    return () => {
+      observer.disconnect();
+      for (const el of hiddenElements) el.style.display = '';
+      for (const card of wrappedCards) card.style.flexWrap = '';
+      for (const slot of createdSlots) slot.remove();
+    };
+  }, [request.id]);
 
   return (
-    <Dialog open onOpenChange={noop}>
-      <DialogContent keepOnOutsideClick>
-        <DialogTitle className="sr-only">{title}</DialogTitle>
-        <div className="flex min-w-0 items-start gap-3 pr-6">
-          <span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-accent/15 text-accent-ink">
-            <KeyRound className="size-5" />
-          </span>
-          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-            <span className="break-words text-[15px] font-semibold text-foreground [overflow-wrap:anywhere]">{title}</span>
-            <span className="break-words text-xs text-muted [overflow-wrap:anywhere]">{t('vaults.request.help')}</span>
-          </div>
-        </div>
-
-        <form className="flex min-w-0 flex-col gap-4" onSubmit={(event) => event.preventDefault()}>
-          {/* Name highlight + single-line temporary lifetime notice — one cohesive header card above the value input. */}
-          <div className="flex flex-col gap-2.5 rounded-xl bg-accent/15 p-3.5">
-            <div className="flex items-center gap-3">
-              <Asterisk className="size-[18px] shrink-0 text-accent-ink" />
-              <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                <span className="text-[10px] font-semibold uppercase tracking-wide text-muted">{t('vaults.dialog.nameUpper')}</span>
-                <span className="whitespace-normal break-all font-mono text-[15px] font-semibold text-foreground">{secretName}</span>
-              </div>
-              <Badge variant="success">{d('临时密钥', 'Temporary')}</Badge>
-            </div>
+    <>
+      <VaultSecretDialog
+        open
+        onOpenChange={noop}
+        request={request}
+        onCancel={noop}
+        cancelLabel={t('vaults.approval.close')}
+        onDeny={noop}
+        onCreated={noop}
+      />
+      {slots.badge ? createPortal(<Badge variant="success">{d('临时密钥', 'Temporary')}</Badge>, slots.badge) : null}
+      {slots.lifetime
+        ? createPortal(
             <div className="flex items-center gap-1.5 border-t border-accent/20 pt-2.5 text-xs font-medium text-mint-ink">
               <Clock className="size-3.5 shrink-0" />
               <span>{d(`填写后 ${minutes} 分钟自动删除`, `Deletes automatically ${minutes} min after saving`)}</span>
-            </div>
-          </div>
-
-          {/* Value — identical to shipped provision mode. */}
-          <div className="flex flex-col gap-1.5">
-            <div className="flex flex-col gap-1.5">
-              <span className={FIELD_LABEL}>{t('vaults.dialog.value')}</span>
-              <div className="flex flex-col gap-2">
-                <div className="self-start">
-                  <SegmentedRadio<'text' | 'file'>
-                    value="text"
-                    onChange={noop}
-                    ariaLabel={t('vaults.dialog.valueSource')}
-                    options={[
-                      { id: 'text', label: t('vaults.dialog.valueSourceText') },
-                      { id: 'file', label: t('vaults.dialog.valueSourceFile') },
-                    ]}
-                  />
-                </div>
-                <div className="flex items-start gap-2">
-                  <VaultGenerateControl
-                    recipe={DEFAULT_PASSWORD_RECIPE}
-                    onRecipeChange={noop}
-                    onValue={noop}
-                    open={false}
-                    onOpenChange={noop}
-                    labelled
-                    showLabel
-                  >
-                    <Input
-                      type="password"
-                      value=""
-                      onChange={noop}
-                      placeholder={t('vaults.dialog.valuePlaceholder')}
-                      spellCheck={false}
-                      autoComplete="off"
-                      aria-label={t('vaults.dialog.value')}
-                      className="min-w-0 flex-1 font-mono text-xs"
-                    />
-                  </VaultGenerateControl>
-                  <Button type="button" variant="ghost" size="icon" aria-label={t('vaults.dialog.showValue')}>
-                    <Eye className="size-4" />
-                  </Button>
-                </div>
-              </div>
-              <div className="-ml-2.5 flex flex-wrap items-center gap-0.5">
-                <span className="mr-1.5 flex items-center">
-                  <Button type="button" variant="ghost" size="xs" className="px-2.5 text-[13px] text-muted hover:text-foreground">
-                    <Plus />
-                    {t('vaults.fields.add')}
-                  </Button>
-                  <InfoHint hover content={t('vaults.fields.multiHint')} label={t('vaults.dialog.moreInfo')} />
-                </span>
-                <VaultFieldTemplateMenu onApply={noop} />
-              </div>
-            </div>
-            <span className="text-[11px] text-muted">{t('vaults.dialog.provisionValueHelp')}</span>
-          </div>
-
-          <label className="flex flex-col gap-1.5">
-            <span className={FIELD_LABEL}>{t('vaults.dialog.description')}</span>
-            <Input
-              value={description}
-              onChange={noop}
-              placeholder={t('vaults.dialog.descriptionPlaceholder')}
-            />
-          </label>
-
-          <div className="flex flex-col gap-1.5">
-            <span className={FIELD_LABEL}>{t('vaults.dialog.tags')}</span>
-            <TagInput
-              values={tags}
-              onChange={noop}
-              normalize={normalizeTagOrSkillEntry}
-              suggestions={[]}
-              placeholder={t('vaults.dialog.tagsPlaceholder')}
-              ariaLabel={t('vaults.dialog.tags')}
-              removeLabel={(value) => t('vaults.dialog.removeChip', { value })}
-            />
-            <span className="text-[11px] text-muted">{t('vaults.dialog.tagsHelp')}</span>
-          </div>
-
-          {/* No protection tier chooser: temporary secrets are always Standard tier. */}
-
-          {/* Advanced — collapsed proxy policy, identical to shipped provision mode. */}
-          <div className="flex flex-col overflow-hidden rounded-[10px] bg-surface-2">
-            <button type="button" aria-expanded={false} className="flex items-center gap-1.5 px-3 py-2.5 text-left">
-              <SlidersHorizontal className="size-3.5 text-muted" />
-              <span className="flex-1 text-xs font-semibold text-foreground">{t('vaults.dialog.advanced')}</span>
-              {hasPrefilledAdvanced ? <span className="size-1.5 rounded-full bg-mint" aria-hidden /> : null}
-            </button>
-          </div>
-
-          <div className="mt-1 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-end">
-            <Button type="button" variant="destructive-soft" className="w-full sm:mr-auto sm:w-auto">
-              <X className="size-3.5" />
-              {t('vaults.approval.deny')}
-            </Button>
-            <Button type="button" variant="ghost" className="w-full sm:w-auto">
-              {t('vaults.approval.close')}
-            </Button>
-            <Button type="submit" className="w-full sm:w-auto" disabled>
-              <Check className="size-4" />
-              {t('vaults.request.saveAndWake')}
-            </Button>
-          </div>
-        </form>
-      </DialogContent>
-    </Dialog>
+            </div>,
+            slots.lifetime,
+          )
+        : null}
+    </>
   );
 }

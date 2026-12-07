@@ -112,6 +112,21 @@ const vaultRequestFixtures = vaultFixtures({
   '/api/config': { ...settingsConfig, language: undefined },
 });
 
+const tempFormFixtures = vaultFixtures(
+  {
+    ...vaultApi({ requests: pendingRequests }),
+    '/api/config': { ...settingsConfig, language: undefined },
+  },
+  {
+    copy: {
+      'vaults.request.title': {
+        zh: 'Agent 需要一个临时密钥',
+        en: 'An agent needs a temporary secret',
+      },
+    },
+  },
+);
+
 const vaultListFixtures = vaultFixtures({
   ...vaultApi({
     secrets: [tempSecret, ...vaultSecrets],
@@ -138,15 +153,7 @@ const vaultsWithTempSecret = (
   </TempVaultPreview>
 );
 
-const tempFormDialog = (
-  <TempSecretDialog
-    secretName={TEMP_NAME}
-    minutes={TEMP_MINUTES}
-    description="预发环境一次性发布令牌"
-    tags={['deploy']}
-    hasPrefilledAdvanced
-  />
-);
+const tempFormDialog = <TempSecretDialog request={tempRequest} minutes={TEMP_MINUTES} />;
 
 const openTempMenu = [`li:has-text("${TEMP_NAME}") >> role=button[name="{t:vaults.rowActions}"]`];
 
@@ -203,7 +210,7 @@ const designFrames = frames([
     status: 'proposed',
     themes: ['light', 'dark'],
     route: '/vaults',
-    fixtures: vaultRequestFixtures,
+    fixtures: tempFormFixtures,
     render: consolePage(<><VaultsPage />{tempFormDialog}</>),
   },
   {
@@ -214,7 +221,7 @@ const designFrames = frames([
     status: 'proposed',
     themes: ['light', 'dark'],
     route: '/vaults',
-    fixtures: vaultRequestFixtures,
+    fixtures: tempFormFixtures,
     render: phoneShell('/vaults', <><VaultsPage />{tempFormDialog}</>),
   },
   {
