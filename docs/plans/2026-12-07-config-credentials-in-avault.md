@@ -29,7 +29,7 @@ Any migration or custody choice that can pause remote access unattended, break a
 | `GatewayConfig` | `workspace_token`, `client_secret` | In-process client | Must survive unattended restart |
 | `ClaudeConfig` / `CodexConfig` / `AntigravityConfig` | `api_key` | Child CLI env (or in-process handoff) | Must survive unattended restart |
 | `VibeCloudRemoteAccessConfig` | `tunnel_token`, `instance_secret`, `session_secret` | `tunnel_token`: child `cloudflared` env; `instance_secret` / `session_secret`: in-process service & UI server | **Hard lockout boundary (§5.1):** must never enter a locked/paused state unattended |
-| Model Hub engine store (`vibe/model_hub_runtime/state.py`) | Provider API keys referenced by `ModelHubSourceConfig.credential_ref` | Model Hub runtime | Included in the **same release** (final PR) so the highest-value API keys are not left in plaintext; if cut for schedule, release notes state only the actually migrated scope |
+| Model Hub runtime (`vibe/model_hub_runtime/state.py`, `config.py`, `supervisor.py`) | Provider API keys referenced by `ModelHubSourceConfig.credential_ref` (both engine credential JSON files and rendered `config.yaml` / `runtime-secrets.json`) | Model Hub runtime | Included in the **same release** (final PR) **together with non-persistent engine config handoff and cleanup of legacy `config.yaml` files** (§7 Phase 3); if engine-side non-persistent handoff cannot ship in time, release notes must explicitly narrow the plaintext-at-rest claim rather than claiming those keys are off disk |
 
 ### 1.3 Goals
 
@@ -378,14 +378,17 @@ Internally delivered as ordered PRs, shipped externally as **one complete post-3
 ### Phase 3 — Background Migration, Degraded UX, and Model Hub Cutover (`avibe-bot/avibe`)
 - Wire post-readiness / post-update-health-confirmation background migration (§5.2) + orphan GC + hot recovery.
 - Implement the 3-state health projection (§6.2) and Owner-approved copy (§6.3) across Web / Desktop / iPhone.
-- Migrate Model Hub engine credential files (`vibe/model_hub_runtime/state.py`) into `sys.model_hub.source.<source_id>.api_key` under the same store and protocol (final PR of the release).
+- **Model Hub cutover (final PR of the release):**
+  - Migrate per-source API key JSON files (`vibe/model_hub_runtime/state.py`) into `sys.model_hub.source.<source_id>.api_key` under the same store and §5.3 protocol (and avoid persisting reusable plaintext in `runtime-secrets.json`).
+  - **Rendered `instance_dir / "config.yaml"` handoff & cleanup:** Because `vibe/model_hub_runtime/config.py` and `supervisor.py` currently render non-search provider API keys into `instance_dir / "config.yaml"` on disk at engine start, migrating `state.py` alone does not remove those keys from disk. The Model Hub PR must also replace persistent plaintext `config.yaml` writes with a **non-persistent credential handoff** on startup and reload (e.g., booting from a provider-key-free bootstrap config and pushing credentials in-memory over loopback `/v0/management/config.yaml` without disk persistence, or passing secrets via engine-supported env placeholders / ephemeral pipe/fd) **and** remove/scrub legacy rendered `config.yaml` files on upgrade.
+  - **Honesty gate:** Verify against the pinned Model Hub engine build that the engine does not re-persist pushed provider keys back to `config.yaml`. If the pinned engine binary cannot operate without persisting plaintext `config.yaml`, either land engine-side non-persistent config support before closing Phase 3, or explicitly narrow the release notes and docs to exclude rendered non-search Model Hub `config.yaml` files from the plaintext-at-rest claim.
 
 ### Verification, Rehearsal, and Merge Gates
 1. **Installer-level rehearsal BEFORE final review:** Run full install, upgrade, automatic rollback simulation, reboot, and all 6 macOS scenarios on a signed macOS guest (not the owner's Mac), plus Linux local Incus upgrade regression.
 2. **Measured startup latency:** Report actual before/after startup time for single batched `system.unseal`, proving compliance with the <= 10s total startup budget.
 3. **Automated test invariants:**
    - Persisted-shape fixtures for released plaintext `config.json` shapes across all in-scope areas.
-   - Post-migration test asserting **zero plaintext values survive** in `config.json` and **zero plaintext `.bak` files** exist in `~/.avibe/config/`.
+   - Post-migration test asserting **zero plaintext values survive** in `config.json`, **zero plaintext `.bak` files** exist in `~/.avibe/config/`, and (for the Model Hub PR) **zero provider API keys survive in plaintext** in engine credential JSON files or rendered `instance_dir / "config.yaml"` after engine startup and reload.
    - Cross-process concurrency tests for §5.3: unpair vs concurrent pair, commit failure rollback vs concurrent writer, background migration vs concurrent live edit, and detached snapshot reader encountering concurrent rotation or unpair (reloads live generation / unset state without falsely flagging `needs_reentry`).
    - Automatic rollback window test: confirm migration does not fire before health confirmation completes.
    - Fault-injection tests: auto-repair on missing/old `avault`, corrupt single envelope isolating only one platform, and hot recovery after macOS approval.
