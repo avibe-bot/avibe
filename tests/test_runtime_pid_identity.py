@@ -117,7 +117,9 @@ def test_foreign_pid_survives_restart_stop(home, monkeypatch, role, legacy):
     ("stale-pidfile", "holder_mismatch"), ("maintenance", "role_unproved"),
     ("symlink", "unsafe_lock_path"), ("hardlink", "unsafe_lock_path"),
     ("ancestor-proc", "namespace_mismatch"), ("different-device", "holder_mismatch"),
-    ("generation-changed", "generation_mismatch"),
+    ("generation-changed", "generation_mismatch"), ("signal-denied", "signal_unavailable"),
+    ("docker-entry", None), ("restricted-relative", "role_unproved"), ("fd-mismatch", "descriptor_mismatch"),
+    ("recorded-extra", None),
 ])
 def test_restricted_legacy_stop_requires_this_homes_live_service(home, monkeypatch, caplog, evidence, refusal):
     # Model the Linux kernel boundary, not the stop decision. A real 3.2.10
@@ -145,6 +147,17 @@ def test_restricted_legacy_stop_requires_this_homes_live_service(home, monkeypat
     holder = pid + 1 if evidence == "different-holder" else pid
     kernel_row = f"1: FLOCK ADVISORY WRITE {holder} {inode} 0 EOF\n"
     original_open = Path.open
+    fd_dir = home / "fd"
+    fd_dir.mkdir()
+    (fd_dir / "3").symlink_to(other if evidence == "fd-mismatch" else lock)
+    scandir = os.scandir
+
+    def scan(path):
+        if str(path) == f"/proc/{pid}/fd":
+            if evidence in {"fd-mismatch", "package-entry"}:
+                return scandir(fd_dir)
+            raise PermissionError
+        return scandir(path)
 
     def open_path(path, *args, **kwargs):
         if str(path) == "/proc/self/status":
@@ -163,12 +176,26 @@ def test_restricted_legacy_stop_requires_this_homes_live_service(home, monkeypat
     read_fd, write_fd = os.pipe()
     try:
         monkeypatch.setattr(runtime, "sys", SimpleNamespace(platform="linux"))
+        monkeypatch.setattr(os, "scandir", scan)
         monkeypatch.setattr(Path, "open", open_path)
         monkeypatch.setattr(os, "pidfd_open", lambda target: os.dup(read_fd) if target == pid else pytest.fail(), raising=False)
-        monkeypatch.setattr(signal, "pidfd_send_signal", lambda fd, sig: signals.append((os.fstat(fd), sig)), raising=False)
+
+        def send(fd, sig):
+            if evidence == "signal-denied":
+                raise PermissionError
+            signals.append((os.fstat(fd), sig))
+
+        monkeypatch.setattr(signal, "pidfd_send_signal", send, raising=False)
         monkeypatch.setattr(os, "kill", lambda *_: pytest.fail("numeric PID must not receive a signal"))
         monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda: pid)
-        monkeypatch.setattr(runtime, "pid_alive", lambda target: target == pid and not signals)
+        if evidence == "ancestor-proc":
+            # Owner and an independently selected, unstamped extra. Namespace
+            # mismatch must refuse BOTH, not just the first candidate.
+            monkeypatch.setattr(runtime, "extra_service_process_pids", lambda **_: [pid + 2])
+        elif evidence == "recorded-extra":
+            monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda: None)
+            monkeypatch.setattr(runtime, "extra_service_process_pids", lambda **_: [pid])
+        monkeypatch.setattr(runtime, "pid_alive", lambda target: target in {pid, pid + 2} and not signals)
         monkeypatch.setattr(runtime, "get_process_command", lambda _: None)
         tokens = iter(["boot:11", "boot:12"])
         monkeypatch.setattr(runtime, "process_start_token", lambda _: next(tokens) if evidence == "generation-changed"
@@ -181,15 +208,22 @@ def test_restricted_legacy_stop_requires_this_homes_live_service(home, monkeypat
             entry.parent.mkdir()
             entry.touch()
             (entry.parent / "runtime.py").touch()
-            argv = ["python", str(entry)]
-        monkeypatch.setattr(runtime.psutil, "Process", lambda _: SimpleNamespace(
+            argv = ["python", "-IB", str(entry), "service-argument"]
+        elif evidence in {"docker-entry", "restricted-relative"}:
+            for marker in ("main.py", "core/controller.py", "vibe/runtime.py"):
+                (home / marker).parent.mkdir(exist_ok=True)
+                (home / marker).touch()
+            argv = ["python", "main.py"]
+        cwd_readable = evidence in {"readable-foreign", "stale-pidfile", "docker-entry", "recorded-extra"}
+        monkeypatch.setattr(runtime.psutil, "Process", lambda target: SimpleNamespace(
             cmdline=lambda: argv,
-            cwd=(lambda: str(other.parent)) if evidence in {"readable-foreign", "stale-pidfile"} else denied,
+            cwd=(lambda: str(home)) if target != pid or cwd_readable else denied,
+            environ=lambda: {"AVIBE_HOME": str(home)},
             is_running=lambda: True, send_signal=lambda sig: signals.append((None, sig)),
         ))
         if refusal is None:
             assert runtime.stop_service()
-            assert signals == [(os.fstat(read_fd), signal.SIGTERM)]
+            assert signals == [(None if evidence == "recorded-extra" else os.fstat(read_fd), signal.SIGTERM)]
             assert not path.exists()
         else:
             assert not runtime.stop_service()

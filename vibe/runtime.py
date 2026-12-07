@@ -1953,7 +1953,7 @@ def _runtime_stop_target(
     pid: int, role: str, record: _RuntimePidRecord | None,
 ) -> psutil.Process | None:
     """None means this candidate still needs the Linux home-lock proof."""
-    if sys.platform == "linux" and role in {"service", "service-owner", "service-extra"} and (
+    if sys.platform == "linux" and role in {"service", "service-owner"} and (
         (role == "service-owner" and record is None)
         or (record and record.start_token is None and record.path == paths.get_runtime_pid_path())
     ):
@@ -1996,12 +1996,62 @@ def _runtime_stop_target(
 
 
 def _linux_service_role(pid: int) -> bool:
-    argv = psutil.Process(pid).cmdline()
+    process = psutil.Process(pid)
+    argv = process.cmdline()
     if not argv or not re.fullmatch(r"python(?:3(?:\.\d+)?t?)?", Path(argv[0]).name):
         return False
-    if argv[1:] == ["-m", "vibe.service_main"]:
+    # Ignore only interpreter switches with no operand and no ability to pick
+    # another entry. Everything after the script belongs to that script.
+    args = argv[1:]
+    while args and re.fullmatch(r"-[BEIu]+", args[0]):
+        args = args[1:]
+    if args == ["-m", "vibe.service_main"]:
         return True
-    return len(argv) == 2 and Path(argv[1]).is_absolute() and _path_is_service_entry(Path(argv[1]), None)
+    if args == ["-m", "main"]:
+        entry = Path("main.py")
+    elif args and not args[0].startswith("-"):
+        entry = Path(args[0])
+    else:
+        return False
+    if not entry.is_absolute():
+        cwd = Path(process.cwd())  # The released Docker entry is python main.py.
+        if not cwd.is_absolute():
+            return False
+        entry = cwd / entry
+    return _path_is_service_entry(entry, None)
+
+
+def _service_stop_namespace_agrees() -> bool:
+    if os.name == "nt" or sys.platform != "linux":
+        return True
+    # Multiple NSpid entries (even equal numbers) mean this procfs was mounted
+    # by an ancestor PID namespace. Its numbers are not safe signal targets.
+    try:
+        with Path("/proc/self/status").open("rb") as status:
+            ns = [b"NSpid:", str(os.getpid()).encode()]
+            if any(line.split() == ns for line in status):
+                return True
+        reason = "namespace_mismatch"
+    except OSError:
+        reason = "namespace_unavailable"
+    logger.warning("Refusing Linux service stop: %s", reason)
+    return False
+
+
+def _linux_has_lock_descriptor(pid: int, lock_stat: os.stat_result) -> bool | None:
+    # Permission denial is normal in restricted containers. Only a readable
+    # inventory can contradict an otherwise verified holder.
+    try:
+        with os.scandir(f"/proc/{pid}/fd") as entries:
+            for entry in entries:
+                try:
+                    if os.path.samestat(entry.stat(), lock_stat):
+                        return True
+                except FileNotFoundError:
+                    continue  # An unrelated descriptor closed during the walk.
+    except PermissionError:
+        return None
+    return False
 
 
 def _stop_linux_legacy_service(
@@ -2014,15 +2064,8 @@ def _stop_linux_legacy_service(
 
     if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
         return refuse("pidfd_unavailable")
-    # NSpid is listed from this procfs mount's PID namespace to the caller's.
-    # Multiple entries (even equal numbers) mean procfs and pidfd_open disagree.
-    reason = "namespace_unavailable"
+    reason = "pidfd_unavailable"
     try:
-        with Path("/proc/self/status").open("rb") as status:
-            ns = [b"NSpid:", str(os.getpid()).encode()]
-            if not any(line.split() == ns for line in status):
-                return refuse("namespace_mismatch")
-        reason = "pidfd_unavailable"
         with ExitStack() as handles:
             try:
                 fd = os.pidfd_open(pid)
@@ -2062,6 +2105,9 @@ def _stop_linux_legacy_service(
             with Path("/proc/locks").open(encoding="ascii") as locks:
                 if not any(line.split()[1:] == held for line in locks):
                     return refuse("holder_mismatch")
+            reason = "descriptor_mismatch"
+            if _linux_has_lock_descriptor(pid, st) is False:
+                return refuse(reason)
             reason = "unsafe_lock_path"
             current = lock_path.lstat()
             if (current.st_nlink != 1 or not os.path.samestat(st, current)
@@ -2074,7 +2120,7 @@ def _stop_linux_legacy_service(
                 return refuse("generation_mismatch")
             refuse_foreign_desktop_process(pid, "service", runtime_ids)
             reason = "signal_unavailable"
-            return stop_pid(pid, timeout=timeout, pidfd=fd, shutdown_reason=shutdown_reason)
+            return stop_pid(pid, timeout=timeout, pidfd=fd, shutdown_reason=shutdown_reason) or refuse(reason)
     except (OSError, ValueError, psutil.Error):
         return refuse(reason)
 
@@ -2202,6 +2248,8 @@ def stop_process(pid_path, timeout=5, *, runtime_ids: frozenset[str] = frozenset
     if record is None:
         return False
     role = part if part != "process" else ("ui" if pid_path == paths.get_runtime_ui_pid_path() else "service")
+    if role == "service" and not _service_stop_namespace_agrees():
+        return False
     return _stop_runtime_pid(record.pid, role, record, timeout=timeout, runtime_ids=runtime_ids)
 
 
@@ -3515,6 +3563,8 @@ def stop_service(
     """
 
     with _SERVICE_LOCK:
+        if not _service_stop_namespace_agrees():
+            return False  # Preflight the whole set, before selection or any signal.
         pid_path = paths.get_runtime_pid_path()
         record = _RuntimePidRecord.read(pid_path)
         owner_pid = resolve_service_owner_pid()
