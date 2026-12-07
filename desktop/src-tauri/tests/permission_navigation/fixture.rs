@@ -119,6 +119,7 @@ struct RuntimeState {
     paths: Paths,
     lifecycle: ComputerUseLifecycle,
     capabilities: CapabilityCache,
+    version: UnmarkedVersion,
     origin: Option<LoopbackOrigin>,
     assets_valid: bool,
     setup_resume_armed: bool,
@@ -157,6 +158,9 @@ impl RuntimeState {
         assert!(!self.lifecycle.recovering());
     }
     async fn shutdown(&mut self) {}
+    async fn version_read(&mut self, _: u64, outcome: VersionOutcome) {
+        match outcome {}
+    }
     async fn tick(&mut self) {
         panic!("fixture must finish before the tick")
     }
@@ -176,7 +180,13 @@ impl RuntimeState {
         panic!("not exercised")
     }
 }
-async fn enable_support(cache: &mut CapabilityCache, _: Option<&LoopbackOrigin>) -> RuntimeSupport {
+struct UnmarkedVersion;
+enum VersionOutcome {}
+async fn enable_support(
+    cache: &mut CapabilityCache,
+    _: Option<&LoopbackOrigin>,
+    _: &UnmarkedVersion,
+) -> RuntimeSupport {
     cache.current()
 }
 // @SOURCE_HELPERS@
@@ -233,6 +243,7 @@ mod tests {
             },
             lifecycle,
             capabilities,
+            version: UnmarkedVersion,
             origin: None,
             assets_valid: true,
             setup_resume_armed: false,

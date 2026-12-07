@@ -939,10 +939,11 @@ def create_app(
 
     @app.get("/internal/desktop/capabilities")
     async def _desktop_capabilities() -> dict[str, Any]:
-        from core.computer_use import COMPUTER_USE_SCHEMA_VERSION, windows_computer_use_supported
+        from core.computer_use import COMPUTER_USE_SCHEMA_VERSION, COMPUTER_USE_TOOL_PROFILE, windows_computer_use_supported
 
         result = {
             "computer_use_schema": COMPUTER_USE_SCHEMA_VERSION,
+            "computer_use_tool_profile": COMPUTER_USE_TOOL_PROFILE,
             "controller_id": str(controller.controller_id),
         }
         if os.name == "nt":
@@ -960,7 +961,7 @@ def create_app(
         accepted as a client-presented capability.
         """
 
-        from core.computer_cli import COMPUTER_CLI_TOOLS
+        from core.computer_cli import COMPUTER_CLI_TOOLS, session_cli_arguments_allowed
 
         payload = await _safe_json(request)
         caller_session_id = payload.get("caller_session_id")
@@ -989,6 +990,15 @@ def create_app(
                 content={
                     "ok": False,
                     "error": "session_argument_forbidden",
+                    "params": {},
+                },
+            )
+        if not session_cli_arguments_allowed(tool, arguments):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "ok": False,
+                    "error": "invalid_arguments",
                     "params": {},
                 },
             )
