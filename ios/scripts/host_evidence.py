@@ -93,8 +93,8 @@ WORDS = ("signin", "tap", "before_first_load")
 # `log show --style compact`: "<date> <time>[<zone>] <type> <process>[<pid>:<tid>] [<subsystem>:<category>] <message>".
 # The subsystem group is required and must be the App's: a line from anything else prints nothing.
 LINE = re.compile(
-    r"^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]+(?:[+-][0-9]{4})? +\S+ +[^\[\]\s]+\[[0-9]+:[0-9a-fA-F]+\] "
-    r"\[(?P<subsystem>[A-Za-z0-9_.-]+):[A-Za-z0-9_.-]+\] (?P<message>.*)$"
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]+(?:[+-][0-9]{4})? +(?P<type>\S+) +[^\[\]\s]+\[[0-9]+:[0-9a-fA-F]+\] "
+    r"\[(?P<subsystem>[A-Za-z0-9_.-]+):(?P<category>[A-Za-z0-9_.-]+)\] (?P<message>.*)$"
 )
 
 
