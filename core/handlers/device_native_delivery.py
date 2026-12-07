@@ -46,11 +46,13 @@ def mixed_head(db, private, row, target, now, rows, *, exact=False, reconciled=F
     return None
 
 
-def hint(token, *, request_id=None, claim=None, open_source=None):
+def hint(token, *, request_id=None, claim=None, open_source=None, on_link=None):
     devices._enabled()
     with devices._preflight_read() as db:
         now = schedule.time.time()
         row = links.known_device(db, token, now)
+        if on_link is not None:
+            on_link(row)
         marker = schedule._incarnation(db)
         if marker is None:
             return None

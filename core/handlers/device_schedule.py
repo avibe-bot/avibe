@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 from config.v2_config import V2Config, config_file_lock
 from core import device_channel_contract as wire, device_poll_wake
 from core.handlers.device_schedule_admission import Admission, AcceptedReceipt, EvidenceRefusal, LeaseDeadline, checked, command_output, selected_link
-from core.mobile_health_contract import MobileError, integer, object_fields, text
+from core.mobile_health_contract import MobileError, at_field, integer, object_fields, text
 from storage import device_channel_registry as links, device_request_store as queue, workbench_sessions_service as sessions
 from storage.resource_access_service import metadata_with_resource_user_context
 from storage import device_legacy_attach as legacy
@@ -902,14 +902,15 @@ def progress(token, data, *, open_source=None):
         return {'state': req['state']}
 
 
-def result(token, data, *, open_source=None):
+def result(token, data, *, open_source=None, on_link=None):
     object_fields(data, {'id','lease_token','operation','item_id','generation','receipt'})
-    text(data['id']); integer(data['generation'],1,2**31-1)
-    _lease_input(data['lease_token'])
+    at_field('id', text, data['id'])
+    at_field('generation', integer, data['generation'], 1, 2**31-1)
+    at_field('lease_token', _lease_input, data['lease_token'])
     if not isinstance(data['operation'], str) or data['operation'] not in wire.SCHEDULE | wire.HEALTH:
-        raise MobileError('invalid_operation')
+        raise MobileError('invalid_operation', field='operation')
     if data['operation'] in wire.SCHEDULE:
-        text(data['item_id'])
+        at_field('item_id', text, data['item_id'])
         receipt = wire.parse_schedule_receipt(data['receipt'])
         if (receipt['requestId'], receipt['operationId'], receipt['kind']) != (
                 data['id'], data['item_id'], data['operation'].partition('.')[0]):
@@ -918,9 +919,9 @@ def result(token, data, *, open_source=None):
     else:
         wire.parse_health_receipt(data['receipt'], data['lease_token'])
         if data['item_id'] is not None:
-            raise MobileError('invalid_payload')
+            raise MobileError('invalid_payload', field='item_id')
     from core.handlers import device_native_delivery as native
-    selected = native.hint(token, request_id=data['id'], open_source=open_source)
+    selected = native.hint(token, request_id=data['id'], open_source=open_source, on_link=on_link)
     if selected and selected.operation in wire.HEALTH:
         return native.health_status_update(token, data, selected, progress=False, open_source=open_source)
     with _release(token=token, existing_queue=True, open_source=open_source) as (_, private, _, now, row):

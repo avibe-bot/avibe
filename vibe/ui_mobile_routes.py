@@ -13,6 +13,7 @@ from core.handlers.mobile_health import current_identity, request_metadata, cont
 from core.mobile_health_contract import (
     MAX_BODY_BYTES, MobileError, integer, object_fields, text,
 )
+from vibe.health_refusal_log import log_refusal
 from storage.mobile_store import MobileStore
 
 DEVICE_PREFIX = "/api/mobile/device/v1"
@@ -81,12 +82,13 @@ async def _body(request: Request, *, optional=False) -> dict:
 def register_mobile_routes(app) -> None:
     async def dispatch_device(request: Request):
         async def handler():
+            path = request.scope["path"]
+            device = None
             try:
                 if not canonical_device_route(request):
                     raise MobileError("device_unauthorized", 401)
                 store = await asyncio.to_thread(MobileStore)
                 payload = None
-                device = None
                 if request.url.path != f"{DEVICE_PREFIX}/pair":
                     authorization = request.headers.getlist("authorization")
                     if len(authorization) != 1 or not re.fullmatch(
@@ -103,7 +105,6 @@ def register_mobile_routes(app) -> None:
                     device = await asyncio.to_thread(store.authenticate, authorization[0][7:], identity)
                 if payload is None:
                     payload = await _body(request, optional=request.method == "DELETE")
-                path = request.scope["path"]
                 if path == f"{DEVICE_PREFIX}/pair":
                     from storage.device_health_registry import pair
                     result = await asyncio.to_thread(pair, store, payload, identity)
@@ -151,6 +152,9 @@ def register_mobile_routes(app) -> None:
                         result = {}
                 return JSONResponse(result, headers={"Cache-Control": "no-store"})
             except MobileError as error:
+                if path == f"{DEVICE_PREFIX}/health/days" or path.endswith('/result'):
+                    route = 'mobile_result' if path.endswith('/result') else 'mobile_upload'
+                    log_refusal(route, error, device and device['id'], device and device['app_version'])
                 return mobile_error_response(error)
 
         return await app.dispatch_native_request(request, handler, parse_json=False)

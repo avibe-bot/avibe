@@ -19,7 +19,8 @@ MAX_BODY_BYTES = 256 * 1024
 class MobileError(Exception):
     """Only fixed codes may cross the mobile boundary; never include input."""
 
-    def __init__(self, code: str, status: int = 422, *, details: dict | None = None):
+    def __init__(self, code: str, status: int = 422, *, details: dict | None = None, field: str | None = None):
+        self.field = field  # Internal diagnostic only; not part of the response.
         self.code = code
         self.status = status
         self.details = details
@@ -32,9 +33,19 @@ class ChannelRegistryUnavailable(MobileError):
         super().__init__('instance_eligibility_unavailable', 503)
 
 
+def at_field(field, check, *args, **kwargs):
+    """Keep the wire error intact; identify only the enclosing contract field."""
+    try:
+        return check(*args, **kwargs)
+    except MobileError as error:
+        error.field = field
+        raise
+
+
 def object_fields(value: Any, required: set[str], optional: set[str] = frozenset()) -> dict:
     if not isinstance(value, dict) or not required <= value.keys() or value.keys() - required - optional:
-        raise MobileError("invalid_payload")
+        missing = required - value.keys() if isinstance(value, dict) else set()
+        raise MobileError("invalid_payload", field=missing.pop() if len(missing) == 1 else None)
     return value
 
 
@@ -150,9 +161,9 @@ def validate_upload(payload: Any, *, allowed_metrics: list[str]) -> dict:
     stream = payload.get("stream") if isinstance(payload, dict) else None
     if stream == "history" and "window" not in payload:
         object_fields(payload, {"stream", "device_seq", "metrics", "complete"})
-        integer(payload["device_seq"], 1, 2**63 - 1)
+        at_field("device_seq", integer, payload["device_seq"], 1, 2**63 - 1)
         if payload["complete"] is not True:
-            raise MobileError("invalid_payload")
+            raise MobileError("invalid_payload", field="complete")
         if set(metrics(payload["metrics"])) != set(allowed_metrics):
             raise MobileError("unsupported_metric")
         return payload
@@ -162,31 +173,32 @@ def validate_upload(payload: Any, *, allowed_metrics: list[str]) -> dict:
     elif stream == "history":
         keys.update(("stream", "complete"))
         if type(payload.get("complete")) is not bool:
-            raise MobileError("invalid_payload")
+            raise MobileError("invalid_payload", field="complete")
     object_fields(payload, keys)
-    integer(payload["device_seq"], 1, 2**63 - 1)
-    timestamp(payload["computed_at"])
-    window = object_fields(payload["window"], {"metrics", "from", "to"})
+    at_field("device_seq", integer, payload["device_seq"], 1, 2**63 - 1)
+    at_field("computed_at", timestamp, payload["computed_at"])
+    window = at_field("window", object_fields, payload["window"], {"metrics", "from", "to"})
     names = metrics(window["metrics"])
     if not set(names) <= set(allowed_metrics):
         raise MobileError("unsupported_metric")
-    start, end = day(window["from"]), day(window["to"])
+    start, end = at_field("window", day, window["from"]), at_field("window", day, window["to"])
     if stream == "history" and set(names) != set(allowed_metrics):
         raise MobileError("unsupported_metric")
     limit = 8 if stream == "recent" else 30 if stream == "history" else 31
     if not 0 <= (end - start).days < limit:
-        raise MobileError("invalid_payload")
-    if not isinstance(payload["items"], list) or not isinstance(payload["failures"], list):
-        raise MobileError("invalid_payload")
+        raise MobileError("invalid_payload", field="window")
+    for field in ("items", "failures"):
+        if not isinstance(payload[field], list):
+            raise MobileError("invalid_payload", field=field)
     failed = set()
     for failure in payload["failures"]:
-        object_fields(failure, {"metric", "at", "code"})
+        at_field("failures", object_fields, failure, {"metric", "at", "code"})
         if failure["metric"] not in names or failure["metric"] in failed:
-            raise MobileError("invalid_payload")
-        if (text(failure["code"]) not in PHONE_ERRORS
+            raise MobileError("invalid_payload", field="failures")
+        if (at_field("failures", text, failure["code"]) not in PHONE_ERRORS
                 or stream == "history" and failure["code"] in ("protected_data_unavailable", "user_declined")):
-            raise MobileError("invalid_payload")
-        timestamp(failure["at"])
+            raise MobileError("invalid_payload", field="failures")
+        at_field("failures", timestamp, failure["at"])
         failed.add(failure["metric"])
     expected = {
         (metric, (start + timedelta(days=offset)).isoformat())
@@ -195,49 +207,50 @@ def validate_upload(payload: Any, *, allowed_metrics: list[str]) -> dict:
     }
     actual = set()
     for item in payload["items"]:
-        object_fields(item, {"metric", "day", "timezone", "availability", "value",
-                             "latest_sample_end_at", "queried_at", "closed"})
-        pair = (text(item["metric"]), day(item["day"]).isoformat())
+        at_field("items", object_fields, item, {"metric", "day", "timezone", "availability", "value",
+                                               "latest_sample_end_at", "queried_at", "closed"})
+        pair = (at_field("items", text, item["metric"]), at_field("items", day, item["day"]).isoformat())
         if pair not in expected or pair in actual:
             raise MobileError("incomplete_window")
         actual.add(pair)
-        timezone_name(item["timezone"])
-        timestamp(item["latest_sample_end_at"], nullable=True)
-        timestamp(item["queried_at"])
+        at_field("items", timezone_name, item["timezone"])
+        at_field("items", timestamp, item["latest_sample_end_at"], nullable=True)
+        at_field("items", timestamp, item["queried_at"])
         if type(item["closed"]) is not bool:
-            raise MobileError("invalid_payload")
+            raise MobileError("invalid_payload", field="items")
         if item["availability"] == "empty" and item["value"] is None:
             continue
         if item["availability"] != "ok":
-            raise MobileError("invalid_payload")
-        _metric_value(item["metric"], item["value"])
+            raise MobileError("invalid_payload", field="items")
+        # Membership in expected above proves this is one of the seven metric names.
+        at_field(item["metric"], _metric_value, item["metric"], item["value"])
     if actual != expected:
-        raise MobileError("incomplete_window")
+        raise MobileError("incomplete_window", field="items")
     return payload
 
 
 def validate_result(payload: Any, requested_metrics: list[str]) -> dict:
     object_fields(payload, {"claim_token", "outcome"}, {"result", "error"})
-    text(payload["claim_token"], limit=100)
-    if text(payload["outcome"]) not in {"succeeded", "failed"}:
-        raise MobileError("invalid_payload")
+    at_field("claim_token", text, payload["claim_token"], limit=100)
+    if at_field("outcome", text, payload["outcome"]) not in {"succeeded", "failed"}:
+        raise MobileError("invalid_payload", field="outcome")
     if "result" in payload:
-        result = object_fields(payload["result"], {"metrics"})["metrics"]
+        result = at_field("result", object_fields, payload["result"], {"metrics"})["metrics"]
         if not isinstance(result, dict) or not set(result) <= set(requested_metrics):
-            raise MobileError("invalid_payload")
+            raise MobileError("invalid_payload", field="result")
         if any(not isinstance(state, str) or state not in {"ok", "empty", *PHONE_ERRORS}
                for state in result.values()):
-            raise MobileError("invalid_payload")
+            raise MobileError("invalid_payload", field="result")
     if "error" in payload:
-        error = object_fields(payload["error"], {"code"})
-        if text(error["code"]) not in PHONE_ERRORS:
-            raise MobileError("invalid_payload")
+        error = at_field("error", object_fields, payload["error"], {"code"})
+        if at_field("error", text, error["code"]) not in PHONE_ERRORS:
+            raise MobileError("invalid_payload", field="error")
     if payload["outcome"] == "failed" and "error" not in payload:
-        raise MobileError("invalid_payload")
+        raise MobileError("invalid_payload", field="error")
     if payload["outcome"] == "succeeded" and (
         "error" in payload or "result" not in payload
         or set(payload["result"]["metrics"]) != set(requested_metrics)
         or any(state not in {"ok", "empty"} for state in payload["result"]["metrics"].values())
     ):
-        raise MobileError("invalid_payload")
+        raise MobileError("invalid_payload", field="result")
     return payload
