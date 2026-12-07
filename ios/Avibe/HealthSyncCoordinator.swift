@@ -1218,8 +1218,9 @@ final class HealthSyncCoordinator: ObservableObject {
                 try requireCurrent(token)
             } catch {
                 try requireCurrent(token)
-                // Network interruption keeps the upload/result dependency durable.
-                if store.state.completed[id]?.uploadID == nil {
+                // Network interruption keeps the upload/result dependency durable;
+                // a result its dropped upload already decided stays as it is.
+                if store.state.completed[id]?.uploadID == nil, store.state.completed[id]?.ready != true {
                     let code = Self.safeCode(error)
                     try store.update {
                         $0.completed[id] = HealthPendingResult(id: id, claimToken: claimToken,

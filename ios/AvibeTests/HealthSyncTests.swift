@@ -1420,6 +1420,46 @@ final class HealthSyncTests: XCTestCase {
         try await eventually { fixture.uploader.uploads.count == 2 }
     }
 
+    /// The same on the legacy request route: a new `health.refresh` claim whose
+    /// upload is refused keeps each metric's read state; only the top-level
+    /// error says `internal`.
+    @MainActor
+    func testARefusedRefreshUploadOnTheLegacyRouteKeepsItsReadStates() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true)
+        fixture.client.claims = [[[
+            "id": "refresh-1", "operation": "health.refresh", "claim_token": "claim-r",
+            "created_at": "2026-11-18T00:00:00Z", "expires_at": "2026-11-19T00:00:00Z",
+            "requires_user": false, "metrics": ["steps"],
+        ]]]
+        _ = Task { await fixture.coordinator.resume(foreground: true) }
+        func refreshUpload() -> String? {
+            try? HealthDeviceStore(directory: fixture.directory).state.completed["refresh-1"]?.uploadID
+        }
+        try await eventually { refreshUpload() != nil }
+        let refresh = try XCTUnwrap(refreshUpload())
+        // Entries queued ahead of it (the activation refresh) are acknowledged.
+        var acknowledged = Set<String>()
+        try await eventually(timeout: .seconds(10)) {
+            for upload in fixture.uploader.uploads where upload.id != refresh && !acknowledged.contains(upload.id) {
+                acknowledged.insert(upload.id)
+                Task { await fixture.uploader.acknowledge(upload) }
+            }
+            return fixture.uploader.uploads.contains { $0.id == refresh }
+        }
+        let upload = try XCTUnwrap(fixture.uploader.uploads.first { $0.id == refresh })
+        await fixture.uploader.fail(upload, HealthSyncError.http(422, "invalid_payload", nil))
+        try await eventually { fixture.client.results.contains { $0["claim_token"] as? String == "claim-r" } }
+        try await Task.sleep(for: .milliseconds(200))
+        let kept = try XCTUnwrap(try HealthDeviceStore(directory: fixture.directory).state.completed["refresh-1"])
+        XCTAssertEqual(kept.states, ["steps": "empty"], "the state it was read with")
+        XCTAssertEqual(kept.error, "internal")
+        XCTAssertEqual(kept.outcome, "failed")
+        for sent in fixture.client.results where sent["claim_token"] as? String == "claim-r" {
+            XCTAssertEqual((sent["result"] as? [String: Any])?["metrics"] as? [String: String], ["steps": "empty"])
+        }
+        XCTAssertFalse(try HealthDeviceStore(directory: fixture.directory).state.suspended)
+    }
+
     /// A phone an older build suspended on the device link for a refused
     /// upload (the only cause there) comes back by itself at its next launch.
     /// Off the link a suspension may be a 426 and stays until adoption
