@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { RotateCcw } from 'lucide-react';
+import { RotateCcw, Send } from 'lucide-react';
+import { clsx } from 'clsx';
 import { useTranslation } from 'react-i18next';
 
 import { useApi } from '../../../context/ApiContext';
 import { useBotOrderHold, useBots } from '../../../context/BotsContext';
 import { botSessionPath, type BotAvatar as BotAvatarSpec } from '@/lib/bots';
 import { useIsDesktop } from '@/lib/useIsDesktop';
+import { useIosKeyboardInset } from '@/lib/useIosKeyboardInset';
 import { loadVoiceContext } from '@/lib/voiceContext';
 import { Button } from '../../ui/button';
 import type { HoldPointer } from '../../voice/ComposerHold';
@@ -15,6 +17,7 @@ import { MOUSE_HOLD_GESTURE, useHoldToTalk, type HoldOver } from '../../voice/us
 import { fallbackVoiceArc, measureVoiceArc, viewportArcRoot } from '../../voice/voiceArc';
 import { VoiceArcOverlay } from '../../voice/VoiceArcOverlay';
 import { VoiceCard, VoiceEditCard } from '../../voice/VoiceCard';
+import { BotFace } from './BotFace';
 import { BotHoldContext, type BotAvatarHold, type BotHoldValue } from './BotHoldContext';
 
 // Hold a Bot's avatar to talk to it (docs/plans/bots.md D5): the hold-to-talk with 3-target arc
@@ -176,33 +179,57 @@ export function BotHoldLayer({
 }) {
   const { t } = useTranslation();
   const desktop = useIsDesktop();
+  const editSurfaceRef = useRef<HTMLDivElement | null>(null);
+  useIosKeyboardInset(editSurfaceRef);
   const { phase } = hold;
   const quiet = phase === 'interrupted' && hold.interruptReason === 'failed' && !hold.text.trim();
   if (phase === 'idle' || phase === 'pressing' || quiet) return null;
 
   const anchor = findAnchor(handle);
-  if (phase === 'editing' || (phase === 'settling' && hold.settleFor === 'edit')) {
-    const style: CSSProperties = desktop
-      ? { top: Math.max(16, (anchor?.avatar.top ?? 96) - 8) }
-      : { bottom: 'max(env(safe-area-inset-bottom, 0px), 12px)' };
+  if (phase === 'editing' || (phase === 'settling' && (hold.settleFor === 'edit' || hold.settleFor === 'edit-send'))) {
+    const sending = phase === 'settling' && hold.settleFor === 'edit-send';
+    const settling = phase === 'settling' && hold.settleFor === 'edit';
+    if (desktop) {
+      return (
+        <>
+          <div className="fixed inset-0 z-40 touch-none" aria-hidden="true" />
+          <div
+            style={{ top: Math.max(16, (anchor?.avatar.top ?? 96) - 8) }}
+            className="fixed left-[calc(var(--app-sidebar-w)+1rem)] z-50 w-full max-w-md"
+          >
+            <VoiceEditCard
+              to={{ name: bot.name, avatar: bot.avatar }}
+              value={hold.editText ?? hold.text}
+              onChange={(next) => hold.setEditText?.(next)}
+              settling={settling}
+              sending={sending}
+              onCancel={() => (hold.cancelEdit ? hold.cancelEdit() : hold.discard())}
+              onSend={() => hold.sendEdited?.()}
+              inputRef={editInputRef}
+            />
+          </div>
+        </>
+      );
+    }
     return (
       <>
         <div className="fixed inset-0 z-40 touch-none" aria-hidden="true" />
-        <div
-          style={style}
-          className={desktop
-            ? 'fixed left-[calc(var(--app-sidebar-w)+1rem)] z-50 w-full max-w-md'
-            : 'fixed inset-x-0 z-50 mx-auto w-full max-w-[560px] px-5'}
-        >
-          <VoiceEditCard
-            to={{ name: bot.name, avatar: bot.avatar }}
-            value={hold.editText ?? hold.text}
-            onChange={(next) => hold.setEditText?.(next)}
-            settling={phase === 'settling'}
-            onCancel={() => (hold.cancelEdit ? hold.cancelEdit() : hold.discard())}
-            onSend={() => hold.sendEdited?.()}
-            inputRef={editInputRef}
-          />
+        <div ref={editSurfaceRef} className="pointer-events-none fixed inset-0 z-50 flex flex-col justify-end">
+          <div
+            className="pointer-events-auto mx-auto w-full max-w-[560px] px-5"
+            style={{ paddingBottom: 'max(env(safe-area-inset-bottom, 0px), 12px)' }}
+          >
+            <VoiceEditCard
+              to={{ name: bot.name, avatar: bot.avatar }}
+              value={hold.editText ?? hold.text}
+              onChange={(next) => hold.setEditText?.(next)}
+              settling={settling}
+              sending={sending}
+              onCancel={() => (hold.cancelEdit ? hold.cancelEdit() : hold.discard())}
+              onSend={() => hold.sendEdited?.()}
+              inputRef={editInputRef}
+            />
+          </div>
         </div>
       </>
     );
@@ -224,6 +251,7 @@ export function BotHoldLayer({
       reason={hold.interruptReason ?? 'dropped'}
       level={hold.level}
       liveUnavailable={hold.liveUnavailable}
+      captureState={hold.captureState}
       onCancel={hold.cancelSettling}
       actions={
         phase === 'interrupted' && hold.canRetry ? (
@@ -236,18 +264,44 @@ export function BotHoldLayer({
     />
   );
 
+  const sendMode = phase === 'locked' || (phase === 'interrupted' && Boolean(hold.text.trim()));
   return (
-    <VoiceArcOverlay
-      geo={geo}
-      phase={phase}
-      over={over}
-      pointer={pointer}
-      seconds={hold.seconds}
-      heard={heard}
-      card={card}
-      onCancel={hold.cancelLocked ?? hold.discard}
-      onEdit={hold.editLocked}
-      dialogLabel={t('voice.to', { name: bot.name })}
-    />
+    <>
+      <VoiceArcOverlay
+        geo={geo}
+        phase={phase}
+        over={over}
+        pointer={pointer}
+        seconds={hold.seconds}
+        heard={heard}
+        interruptReason={hold.interruptReason}
+        card={card}
+        onCancel={hold.cancelLocked ?? hold.discard}
+        onEdit={hold.editLocked}
+        dialogLabel={t('voice.to', { name: bot.name })}
+      />
+      {sendMode && (
+        <button
+          type="button"
+          onClick={() => hold.sendLocked?.()}
+          aria-label={t('voice.send')}
+          style={{
+            left: anchor ? anchor.avatar.left + anchor.avatar.width / 2 : geo.rootLeft + geo.px,
+            top: anchor ? anchor.avatar.top + anchor.avatar.height / 2 : geo.rootBottom - geo.pb,
+          }}
+          className={clsx(
+            'fixed z-50 flex -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-surface transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+            phase === 'locked'
+              ? 'voice-avatar-breathe scale-[1.08] shadow-glow-xl-mint ring-[3px] ring-mint'
+              : 'scale-[1.08] shadow-glow-md-gold ring-[3px] ring-gold',
+          )}
+        >
+          <BotFace avatar={bot.avatar} name={bot.name} size={desktop ? 44 : 52} />
+          <span className="absolute -bottom-1.5 -right-1.5 grid size-[22px] place-items-center rounded-full bg-mint text-primary-foreground shadow-sm">
+            <Send className="size-3" />
+          </span>
+        </button>
+      )}
+    </>
   );
 }

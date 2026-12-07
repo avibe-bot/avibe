@@ -318,6 +318,7 @@ export function VoiceEditCard({
   value,
   onChange,
   settling,
+  sending = false,
   onCancel,
   onSend,
   inputRef,
@@ -326,6 +327,7 @@ export function VoiceEditCard({
   value: string;
   onChange: (next: string) => void;
   settling: boolean;
+  sending?: boolean;
   onCancel: () => void;
   onSend: () => void;
   inputRef?: React.RefObject<HTMLTextAreaElement | null>;
@@ -335,7 +337,7 @@ export function VoiceEditCard({
   const textareaRef = inputRef ?? localRef;
   // Once the tidied words land (leaving settling), focus with the caret at the end.
   useEffect(() => {
-    if (settling) return;
+    if (settling || sending) return;
     const frame = requestAnimationFrame(() => {
       const node = textareaRef.current;
       if (!node) return;
@@ -344,8 +346,9 @@ export function VoiceEditCard({
       node.scrollTop = node.scrollHeight;
     });
     return () => cancelAnimationFrame(frame);
-  }, [settling, textareaRef]);
+  }, [sending, settling, textareaRef]);
   const label = to.title ?? t('voice.to', { name: to.name });
+  const fieldLabel = to.name ? t('voice.editField', { name: to.name }) : label;
   return (
     <div className="relative isolate w-full" role="dialog" aria-label={label}>
       <div className="voice-card-halo" aria-hidden="true" />
@@ -370,10 +373,12 @@ export function VoiceEditCard({
         <textarea
           ref={textareaRef}
           rows={3}
+          aria-label={fieldLabel}
+          readOnly={sending}
           value={value}
           onChange={(event) => onChange(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && value.trim()) {
+            if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && value.trim() && !settling && !sending) {
               event.preventDefault();
               onSend();
             }
@@ -385,18 +390,19 @@ export function VoiceEditCard({
           <button
             type="button"
             aria-label={t('voice.cancel')}
+            disabled={sending}
             onClick={onCancel}
-            className="grid size-11 place-items-center rounded-full text-muted transition active:bg-field-hover"
+            className="grid size-11 place-items-center rounded-full text-muted transition active:bg-field-hover disabled:opacity-40"
           >
             <X className="size-5.5" />
           </button>
           <button
             type="button"
-            disabled={!value.trim() || settling}
+            disabled={!value.trim() || settling || sending}
             onClick={onSend}
             className="ml-auto inline-flex h-11 items-center gap-1.5 rounded-full bg-primary px-5 text-[15px] font-bold text-primary-foreground shadow-glow-sm-mint transition active:scale-96 disabled:opacity-40 disabled:shadow-none"
           >
-            <Send className="size-4" />
+            {sending ? <Loader2 className="size-4 animate-spin" /> : <Send className="size-4" />}
             {t('voice.send')}
           </button>
         </div>

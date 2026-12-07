@@ -4,7 +4,7 @@ import clsx from 'clsx';
 import { useTranslation } from 'react-i18next';
 
 import { LOCKED_WARN_SECONDS, type HoldOver, type VoiceArcGeo, type VoiceArcTarget } from './voiceArc';
-import type { HoldPhase } from './useHoldToTalk';
+import type { HoldInterruptReason, HoldPhase } from './useHoldToTalk';
 
 const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
 
@@ -22,6 +22,7 @@ export function VoiceArcOverlay({
   pointer,
   seconds,
   heard,
+  interruptReason,
   card,
   extraAboveArc,
   onCancel,
@@ -36,6 +37,8 @@ export function VoiceArcOverlay({
   seconds: number;
   /** Whether any words were heard (disables Edit tap button when interrupted with empty transcript). */
   heard: boolean;
+  /** Why an interrupted take ended, so the hint pill matches the card copy. */
+  interruptReason?: HoldInterruptReason | null;
   /** The VoiceCard element rendered above the arc. */
   card: ReactNode;
   /** Optional pill above the arc (e.g. staged composer attachments). */
@@ -54,8 +57,13 @@ export function VoiceArcOverlay({
   const shieldVisible = locked || interrupted || phase === 'settling';
 
   const hintText = (() => {
-    if (locked) return t('voice.hintLocked');
-    if (interrupted) return heard ? t('voice.hintInterrupted') : t('voice.hintInterruptedEmpty');
+    if (locked) return nearCap ? t('voice.hintLockedNearCap') : t('voice.hintLocked');
+    if (interrupted) {
+      if (interruptReason === 'cap') return heard ? t('voice.hintCap') : t('voice.hintCapEmpty');
+      if (interruptReason === 'send-failed') return t('voice.hintSendFailed');
+      if (interruptReason === 'failed' && !heard) return t('voice.hintFailed');
+      return heard ? t('voice.hintInterrupted') : t('voice.hintInterruptedEmpty');
+    }
     if (over === 'cancel' || over === 'away') return t('voice.hintCancel');
     if (over === 'edit') return t('voice.hintEdit');
     if (over === 'lock') return t('voice.hintLock');
@@ -98,7 +106,6 @@ export function VoiceArcOverlay({
         className={clsx('pointer-events-none fixed inset-0 z-50 overflow-hidden', className)}
         role="dialog"
         aria-label={dialogLabel}
-        aria-live="polite"
       >
         <div
           className="pointer-events-none absolute flex flex-col items-center gap-3"
@@ -127,6 +134,21 @@ export function VoiceArcOverlay({
               />
             </svg>
 
+            <div
+              data-voice-hint
+              className="pointer-events-none absolute -translate-x-1/2 translate-y-1/2"
+              style={{ left: geo.hint.x, bottom: geo.hint.b }}
+            >
+              <div
+                className={clsx(
+                  'relative inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-full border bg-popover px-3 text-xs font-bold shadow-sm transition-colors',
+                  hintTone,
+                )}
+              >
+                {hintText}
+              </div>
+            </div>
+
             {targets.map(({ key, icon, label }) => {
               const point = geo.t[key];
               if (key === 'lock' && isTapMode) {
@@ -140,7 +162,7 @@ export function VoiceArcOverlay({
                     role="status"
                     aria-label={interrupted ? t('voice.cutOff') : t('voice.lockedChip')}
                   >
-                    <span className="voice-overlay-halo" aria-hidden="true" />
+                    <span className="voice-target-halo" aria-hidden="true" />
                     <div
                       className={clsx(
                         'voice-target-snap relative flex size-full flex-col items-center justify-center gap-0.5 rounded-full border-2 leading-none font-bold',
@@ -170,7 +192,7 @@ export function VoiceArcOverlay({
               const editDisabled = isTapMode && key === 'edit' && !heard;
 
               const faceClass = clsx(
-                'relative flex size-full flex-col items-center justify-center gap-0.5 rounded-full border text-[11px] font-bold leading-none shadow-elevation-2 transition duration-150',
+                'relative flex size-full flex-col items-center justify-center gap-0.5 rounded-full border text-[11px] font-bold leading-none shadow-md transition duration-150',
                 isTapMode && 'voice-target-snap',
                 active
                   ? key === 'cancel'
@@ -178,8 +200,7 @@ export function VoiceArcOverlay({
                     : key === 'edit'
                       ? 'scale-[1.18] border-transparent bg-foreground text-background'
                       : 'scale-[1.18] border-transparent bg-accent text-accent-foreground'
-                  : 'border-border-strong bg-popover',
-                !active && (isTapMode ? 'text-foreground' : 'text-muted'),
+                  : 'border-border-strong bg-popover text-foreground',
                 dimmed && 'opacity-50',
                 editDisabled && 'opacity-40',
               );
@@ -204,7 +225,7 @@ export function VoiceArcOverlay({
                     className="pointer-events-auto absolute isolate -mb-[34px] -ml-[34px] size-[68px] cursor-pointer touch-manipulation active:scale-92 disabled:cursor-not-allowed"
                     style={{ left: point.x, bottom: point.b }}
                   >
-                    <span className="voice-overlay-halo" aria-hidden="true" />
+                    <span className="voice-target-halo" aria-hidden="true" />
                     <span className={faceClass}>
                       <span className={iconTone}>{icon}</span>
                       <span>{label}</span>
@@ -221,7 +242,7 @@ export function VoiceArcOverlay({
                   className="pointer-events-none absolute isolate -mb-[34px] -ml-[34px] size-[68px]"
                   style={{ left: point.x, bottom: point.b }}
                 >
-                  <span className="voice-overlay-halo" aria-hidden="true" />
+                  <span className="voice-target-halo" aria-hidden="true" />
                   <div className={faceClass}>
                     <span className={iconTone}>{icon}</span>
                     <span>{label}</span>
@@ -229,22 +250,6 @@ export function VoiceArcOverlay({
                 </div>
               );
             })}
-
-            <div
-              data-voice-hint
-              className="pointer-events-none absolute isolate -translate-x-1/2 translate-y-1/2"
-              style={{ left: geo.hint.x, bottom: geo.hint.b }}
-            >
-              <span className="voice-overlay-halo" aria-hidden="true" />
-              <div
-                className={clsx(
-                  'relative inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-full border bg-popover px-3 text-xs font-bold shadow-elevation-2 transition-colors',
-                  hintTone,
-                )}
-              >
-                {hintText}
-              </div>
-            </div>
           </>
         )}
       </div>

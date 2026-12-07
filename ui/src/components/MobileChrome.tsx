@@ -99,6 +99,8 @@ export type BotCenter = {
   onHandsFree?: () => void;
   /** Accessible label for the hands-free action. */
   handsFreeLabel?: string;
+  /** Whether tapping the raised center avatar sends (locked, or interrupted with heard words). */
+  canSend?: boolean;
   /** Hides the tab bar while the avatar's inline edit card owns the bottom of the screen. */
   hidden?: boolean;
 };
@@ -115,14 +117,17 @@ export const MobileBotCenter: React.FC<BotCenter> = ({
   avatarRef,
   onHandsFree,
   handsFreeLabel,
+  canSend = true,
 }) => {
   const { t } = useTranslation();
   const voice = phase === 'recording' || phase === 'away' || phase === 'armed' || phase === 'locked' || phase === 'interrupted' || phase === 'settling';
-  const sendMode = phase === 'locked' || phase === 'interrupted';
+  const sendMode = phase === 'locked' || (phase === 'interrupted' && canSend);
+  const blockedSend = phase === 'interrupted' && !canSend;
   return (
     <div className="relative flex min-w-0 flex-1 items-stretch justify-center self-stretch">
       <button
         type="button"
+        disabled={blockedSend}
         {...hold}
         // A press the hold answered (its tap opens the conversation) spends the click that follows;
         // any other click — the keyboard's, or a press the hold left alone — opens it here.
@@ -131,7 +136,7 @@ export const MobileBotCenter: React.FC<BotCenter> = ({
           if (!event.defaultPrevented) onClick();
         }}
         aria-label={sendMode ? t('voice.send') : label}
-        className="flex min-w-0 flex-1 flex-col items-center justify-between gap-1 self-stretch px-1 pb-2 text-2xs"
+        className="flex min-w-0 flex-1 flex-col items-center justify-between gap-1 self-stretch px-1 pb-2 text-2xs disabled:opacity-60"
       >
         {/* Lifted out of the row, so the bar keeps its height and the avatar rises above its edge by
             `--mobile-nav-center-rise` (past the bar's top padding and border), the room a sheet that
@@ -222,12 +227,17 @@ export const MobileTabBar: React.FC<{ items: ShellNavItem[]; center?: CenterButt
   // While editing in the avatar card, the tab bar hides so the card sits above the keyboard/safe area.
   if (bot?.hidden) return null;
   const raised = bot?.phase !== undefined && bot.phase !== 'idle';
+  const shieldSiblings = raised && bot?.phase !== 'pressed';
   return (
     <nav data-mobile-tab-bar className={clsx(BAR, raised ? 'z-50' : 'z-40')}>
       <div className="flex items-end justify-between gap-1">
-        {left.map((item) => <MobileNavLink key={item.to ?? item.label} item={item} />)}
+        <div className={clsx('contents', shieldSiblings && '[&>*]:pointer-events-none [&>*]:opacity-35')} aria-hidden={shieldSiblings || undefined}>
+          {left.map((item) => <MobileNavLink key={item.to ?? item.label} item={item} />)}
+        </div>
         {bot ? <MobileBotCenter {...bot} /> : center && <NewSessionCenter center={center} />}
-        {right.map((item) => <MobileNavLink key={item.to ?? item.label} item={item} />)}
+        <div className={clsx('contents', shieldSiblings && '[&>*]:pointer-events-none [&>*]:opacity-35')} aria-hidden={shieldSiblings || undefined}>
+          {right.map((item) => <MobileNavLink key={item.to ?? item.label} item={item} />)}
+        </div>
       </div>
     </nav>
   );

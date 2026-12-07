@@ -2704,4 +2704,86 @@ describe('slide-to-Edit and slide-to-Lock arc', () => {
     expect(pipeline.takes).toHaveLength(1);
     expect(native.keepAwake).toHaveBeenCalledWith(true);
   });
+
+  it('recovers pending prior words when an undo-resumed non-live take finishes silently', async () => {
+    const el = await mountArc({ inlineEdit: true });
+    await startArcHold(el, 'touch');
+    // Simulate live recognition unavailable so no interim text is present before cancel.
+    await act(async () => { pipeline.takes[0].input.onLiveChange?.(false); });
+    const lock = pointOf('lock');
+    move(el, lock.y, lock.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: lock.x, clientY: lock.y });
+    expect(hold.phase).toBe('locked');
+
+    act(() => hold.cancelLocked());
+    expect(hold.canUndoCancel).toBe(true);
+    // Undo resumes a fresh take while take[0] is still transcribing in the background.
+    act(() => hold.undoCancel());
+    await elapse(0);
+    await flush();
+    expect(hold.phase).toBe('locked');
+    expect(pipeline.takes).toHaveLength(2);
+
+    // User says nothing new and taps Send; take[1] rejects with empty, take[0] finishes with words.
+    act(() => hold.sendLocked());
+    await act(async () => {
+      pipeline.takes[1].reject(new VoiceTranscriptionError('empty', 'nothing heard'));
+      pipeline.takes[0].resolve('刚才那段没有丢');
+    });
+    await flush();
+    expect(send).toHaveBeenCalledWith('刚才那段没有丢', { input: 'voice' });
+    expect(hold.outcome).toBe('sent');
+  });
+
+  it('keeps kept recordings on empty interrupted sendLocked, keeps edit-send in edit card, and ignores IME Esc', async () => {
+    let resolveSend!: (ok: boolean) => void;
+    send.mockImplementation(() => new Promise<boolean>((r) => { resolveSend = r; }));
+
+    const el = await mountArc({ inlineEdit: true });
+    await startArcHold(el, 'touch');
+    // Drop with no words -> interrupted empty.
+    await act(async () => { pipeline.takes[0].reject(new VoiceTranscriptionError('failed', 'offline')); });
+    await flush();
+    expect(hold.phase).toBe('interrupted');
+    expect(hold.text).toBe('');
+    // Tapping sendLocked while empty must NOT abort the kept recording.
+    act(() => hold.sendLocked());
+    expect(pipeline.takes[0].abort).not.toHaveBeenCalled();
+    expect(hold.phase).toBe('interrupted');
+
+    // Esc on interrupted routes through cancelLocked (5s undo) instead of immediate permanent abort.
+    act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
+    expect(hold.phase).toBe('idle');
+    expect(hold.canUndoCancel).toBe(true);
+    act(() => hold.undoCancel());
+    expect(hold.phase).toBe('interrupted');
+    act(() => hold.discard());
+
+    // Edit-send stays in edit-send settling state until send completes, and ignores IME composing Esc.
+    await startArcHold(el, 'touch');
+    await speak('需要修改的句子');
+    const edit = pointOf('edit');
+    move(el, edit.y, edit.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: edit.x, clientY: edit.y });
+    await act(async () => pipeline.takes[1].resolve('需要修改的句子'));
+    await flush();
+    expect(hold.phase).toBe('editing');
+
+    // IME composing Esc must NOT cancel editing.
+    const imeEsc = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true });
+    Object.defineProperty(imeEsc, 'isComposing', { value: true });
+    act(() => { window.dispatchEvent(imeEsc); });
+    expect(hold.phase).toBe('editing');
+
+    act(() => hold.setEditText('改好了的句子'));
+    act(() => hold.sendEdited());
+    expect(hold.phase).toBe('settling');
+    expect(hold.settleFor).toBe('edit-send');
+    expect(hold.editText).toBe('改好了的句子');
+
+    await act(async () => { resolveSend(true); });
+    await flush();
+    expect(hold.phase).toBe('idle');
+    expect(hold.outcome).toBe('sent');
+  });
 });

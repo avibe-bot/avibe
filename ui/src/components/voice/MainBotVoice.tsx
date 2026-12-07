@@ -1,4 +1,4 @@
-import { useEffect, type RefObject } from 'react';
+import { useEffect, useRef, type RefObject } from 'react';
 import { ArrowUpRight, CloudOff, MicOff, RotateCcw, Undo2 } from 'lucide-react';
 import clsx from 'clsx';
 import { useTranslation } from 'react-i18next';
@@ -6,6 +6,7 @@ import { useTranslation } from 'react-i18next';
 import type { BotAvatar as BotAvatarSpec } from '@/lib/bots';
 import { isDesktopShell } from '@/lib/desktopShell';
 import { isApplePlatform } from '@/lib/platform';
+import { useIosKeyboardInset } from '@/lib/useIosKeyboardInset';
 import type { VoiceLevelSource } from '@/lib/voiceLevel';
 import type { VoiceCaptureState } from '@/lib/voiceRecording';
 import { BotAvatar } from '../ui/bot-avatar';
@@ -72,26 +73,36 @@ export function MainBotHoldOverlay({
   editInputRef?: RefObject<HTMLTextAreaElement | null>;
 }) {
   const { t } = useTranslation();
+  const editSurfaceRef = useRef<HTMLDivElement | null>(null);
+  useIosKeyboardInset(editSurfaceRef);
   const { phase } = hold;
   if (phase === 'idle' || phase === 'pressing' || failedQuietly(hold)) return null;
 
-  if (phase === 'editing' || (phase === 'settling' && hold.settleFor === 'edit')) {
+  if (phase === 'editing' || (phase === 'settling' && (hold.settleFor === 'edit' || hold.settleFor === 'edit-send'))) {
+    const sending = phase === 'settling' && hold.settleFor === 'edit-send';
+    const settling = phase === 'settling' && hold.settleFor === 'edit';
     return (
       <div className="md:hidden">
         <div className="fixed inset-0 z-40 touch-none" aria-hidden="true" />
         <div
-          className="fixed inset-x-0 z-50 mx-auto w-full max-w-[560px] px-5"
-          style={{ bottom: 'max(env(safe-area-inset-bottom, 0px), 12px)' }}
+          ref={editSurfaceRef}
+          className="pointer-events-none fixed inset-0 z-50 flex flex-col justify-end"
         >
-          <VoiceEditCard
-            to={{ name: bot.name, avatar: bot.avatar }}
-            value={hold.editText ?? hold.text}
-            onChange={(next) => hold.setEditText?.(next)}
-            settling={phase === 'settling'}
-            onCancel={() => (hold.cancelEdit ? hold.cancelEdit() : hold.discard())}
-            onSend={() => hold.sendEdited?.()}
-            inputRef={editInputRef}
-          />
+          <div
+            className="pointer-events-auto mx-auto w-full max-w-[560px] px-5"
+            style={{ paddingBottom: 'max(env(safe-area-inset-bottom, 0px), 12px)' }}
+          >
+            <VoiceEditCard
+              to={{ name: bot.name, avatar: bot.avatar }}
+              value={hold.editText ?? hold.text}
+              onChange={(next) => hold.setEditText?.(next)}
+              settling={settling}
+              sending={sending}
+              onCancel={() => (hold.cancelEdit ? hold.cancelEdit() : hold.discard())}
+              onSend={() => hold.sendEdited?.()}
+              inputRef={editInputRef}
+            />
+          </div>
         </div>
       </div>
     );
@@ -132,6 +143,7 @@ export function MainBotHoldOverlay({
       pointer={hold.pointer ?? 'touch'}
       seconds={hold.seconds}
       heard={heard}
+      interruptReason={hold.interruptReason}
       card={card}
       onCancel={hold.cancelLocked ?? hold.discard}
       onEdit={hold.editLocked}

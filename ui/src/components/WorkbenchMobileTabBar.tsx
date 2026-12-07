@@ -21,12 +21,16 @@ import { isAvatarEditing, useHoldToTalk, type HoldOver, type HoldPhase } from '.
 // with the main Bot's default name and mascot until the Bot list answers.
 export const WorkbenchMobileTabBar: React.FC<{
   items: ShellNavItem[];
+  /** Hides the bottom nav chrome (e.g. while the native keyboard is open) without unmounting an
+   *  in-progress main-Bot voice or inline-edit flow. */
+  barHidden?: boolean;
   /** Opens the new-session sheet; absent when this reader cannot start one. */
   onNewSession?: () => void;
-}> = ({ items, onNewSession }) => {
+}> = ({ items, barHidden = false, onNewSession }) => {
   const { t } = useTranslation();
   const { enabled } = useBots();
-  if (enabled) return <MainBotTabBar items={items} />;
+  if (enabled) return <MainBotTabBar items={items} barHidden={barHidden} />;
+  if (barHidden) return null;
   return (
     <MobileTabBar
       items={items}
@@ -49,7 +53,7 @@ function centerPhase(phase: HoldPhase, progress: number, over: HoldOver | undefi
 
 /** The Owner's bar: the main Bot in the middle, tap to open, hold to speak (with slide-to-Lock
  *  and slide-to-Edit). After a take the reader stays where they are; the toast's View opens it. */
-const MainBotTabBar: React.FC<{ items: ShellNavItem[] }> = ({ items }) => {
+const MainBotTabBar: React.FC<{ items: ShellNavItem[]; barHidden: boolean }> = ({ items, barHidden }) => {
   const { t } = useTranslation();
   const api = useApi();
   const navigate = useNavigate();
@@ -96,7 +100,10 @@ const MainBotTabBar: React.FC<{ items: ShellNavItem[] }> = ({ items }) => {
     };
   }, []);
   const editing = isAvatarEditing(hold);
-  const sendMode = hold.phase === 'locked' || hold.phase === 'interrupted';
+  const failedQuietly = hold.phase === 'interrupted' && hold.interruptReason === 'failed' && !hold.text.trim();
+  const canSend = hold.phase === 'locked' || (hold.phase === 'interrupted' && Boolean(hold.text.trim()));
+  const sendMode = canSend;
+  const barPhase: BotCenterPhase = failedQuietly ? 'idle' : centerPhase(hold.phase, hold.progress, hold.over);
   return (
     <>
       <MobileTabBar
@@ -107,10 +114,11 @@ const MainBotTabBar: React.FC<{ items: ShellNavItem[] }> = ({ items }) => {
           label: t('appShell.openMainBot', { name }),
           unread: unreadBySession[MAIN_BOT_SESSION_ID] ?? 0,
           running: statusBySession[MAIN_BOT_SESSION_ID] === 'running',
-          onClick: sendMode ? () => hold.sendLocked?.() : open,
-          phase: centerPhase(hold.phase, hold.progress, hold.over),
+          onClick: sendMode ? () => hold.sendLocked?.() : hold.phase === 'interrupted' && !failedQuietly ? () => undefined : open,
+          phase: barPhase,
+          canSend,
           avatarRef,
-          hidden: editing,
+          hidden: editing || barHidden,
           onHandsFree: hold.available !== false ? () => void hold.startLocked?.() : undefined,
           handsFreeLabel: t('voice.recordHandsFreeTo', { name }),
           // The whole button is the hold's: the iOS App may recognise a hold on it itself.

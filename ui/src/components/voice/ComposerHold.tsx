@@ -159,6 +159,7 @@ export function ComposerHoldCard({
         pointer={pointer}
         seconds={hold.seconds}
         heard={heard}
+        interruptReason={hold.interruptReason}
         card={cardNode}
         extraAboveArc={attachmentBadge}
         onCancel={hold.cancelLocked ?? hold.discard}
@@ -338,7 +339,7 @@ export function ComposerHoldSurface({
     return (
       <div
         className={clsx(
-          'pointer-events-none absolute -inset-px z-10 flex items-center gap-2.5 rounded-2xl border-2 bg-surface-2 pl-3.5 pr-1.5 transition-colors',
+          'pointer-events-auto absolute -inset-px z-10 flex items-center gap-2.5 rounded-2xl border-2 bg-surface-2 pl-3.5 pr-1.5 transition-colors',
           cut
             ? 'border-gold text-gold-ink'
             : nearCap

@@ -96,13 +96,13 @@ const inbox = (unreadBySession: Record<string, number>) => ({ unreadBySession })
 
 const ChatProbe = () => <div data-testid="chat">{useParams().sessionId}</div>;
 
-function barView(state: BotsState, unread: Record<string, number> = {}, onNewSession?: () => void) {
+function barView(state: BotsState, unread: Record<string, number> = {}, onNewSession?: () => void, barHidden = false) {
   return (
     <BotsContext.Provider value={state}>
       <WorkbenchInboxContext.Provider value={inbox(unread)}>
         <MemoryRouter initialEntries={['/projects']}>
           <Routes>
-            <Route path="/projects" element={<WorkbenchMobileTabBar items={[{ to: '/inbox', label: 'nav.inbox', icon: Inbox }]} onNewSession={onNewSession} />} />
+            <Route path="/projects" element={<WorkbenchMobileTabBar items={[{ to: '/inbox', label: 'nav.inbox', icon: Inbox }]} barHidden={barHidden} onNewSession={onNewSession} />} />
             <Route path="/chat/:sessionId" element={<ChatProbe />} />
           </Routes>
         </MemoryRouter>
@@ -225,6 +225,9 @@ describe('WorkbenchMobileTabBar', () => {
     const sendBtn = screen.getByRole('button', { name: 'voice.send' });
     fireEvent.click(sendBtn, { detail: 0 });
     expect(hold.sendLocked).toHaveBeenCalledTimes(1);
+    // Sibling nav tabs are inerted/dimmed while locked so taps cannot navigate away over the overlay.
+    const nav = document.querySelector('[data-mobile-tab-bar]')!;
+    expect(nav.querySelectorAll('[aria-hidden="true"]').length).toBeGreaterThanOrEqual(2);
 
     hold.phase = 'editing';
     hold.editText = 'Tidied avatar draft';
@@ -233,5 +236,10 @@ describe('WorkbenchMobileTabBar', () => {
     expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('Tidied avatar draft');
     fireEvent.click(screen.getByRole('button', { name: 'voice.send' }));
     expect(hold.sendEdited).toHaveBeenCalledTimes(1);
+
+    // Keeping the bar mounted with barHidden (when native keyboard opens) keeps the edit card alive.
+    rerender(barView(bots({}), {}, vi.fn(), true));
+    expect(document.querySelector('[data-mobile-tab-bar]')).toBeNull();
+    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('Tidied avatar draft');
   });
 });

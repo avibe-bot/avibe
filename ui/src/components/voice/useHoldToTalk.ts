@@ -1,5 +1,6 @@
 import { desktopVoiceLock } from '../../lib/desktopVoiceLock';
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react';
+import { flushSync } from 'react-dom';
 
 import { apiFetch } from '../../lib/apiFetch';
 import { primeCloudToken } from '../../lib/avibeFetch';
@@ -80,8 +81,9 @@ export type HoldPhase = 'idle' | 'pressing' | 'listening' | 'recording' | 'armed
  *  or a locked take reached its 5-minute limit (`cap`). */
 export type HoldInterruptReason = 'dropped' | 'failed' | 'system' | 'send-failed' | 'cap';
 
-/** What a settling take is finishing for: sending immediately, or landing tidied text to edit. */
-export type HoldSettleFor = 'send' | 'edit';
+/** What a settling take is finishing for: sending immediately, landing tidied text to edit, or
+ *  sending the user's edited text from the avatar inline edit card. */
+export type HoldSettleFor = 'send' | 'edit' | 'edit-send';
 
 /** How the last press ended, for the surface's toast or note. `kept`: cancelled while its words
  *  were finalized, and its recording kept on the device for the pending voice items. `too-short`:
@@ -183,8 +185,8 @@ export type HoldToTalkOptions = {
 };
 
 /** Whether an avatar hold is in its in-place edit flow (hides the phone tab bar). */
-export const isAvatarEditing = (hold: { phase: HoldPhase; settleFor?: 'send' | 'edit' | null }) => (
-  hold.phase === 'editing' || (hold.phase === 'settling' && hold.settleFor === 'edit')
+export const isAvatarEditing = (hold: { phase: HoldPhase; settleFor?: HoldSettleFor | null }) => (
+  hold.phase === 'editing' || (hold.phase === 'settling' && (hold.settleFor === 'edit' || hold.settleFor === 'edit-send'))
 );
 
 const HOLD_STYLE: CSSProperties = {
@@ -710,11 +712,11 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     toPhase('interrupted');
   }, [level, releasePointer, setFinalizing, setOver, setSettleFor, stopClock, toPhase, updateStash, updateText]);
 
-  const deliver = useCallback(async (words: string) => {
+  const deliver = useCallback(async (words: string, mode: 'send' | 'edit-send' = 'send') => {
     const current = take.current;
     // The words are on their way as a message: a cancel could no longer take it back.
     setFinalizing(false);
-    setSettleFor('send');
+    setSettleFor(mode);
     toPhase('settling');
     const ok = await latest.current.send(words, VOICE_MESSAGE_METADATA).catch(() => false);
     // The words landed: the kept copy goes, whether or not this surface is still here.
@@ -811,31 +813,54 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       // this page forgets it (as before), a later page keeps it.
       if (microphoneFailure(error) === 'denied') noteMicOpened(false);
       else micOpenedHere = false;
+      // If this was an undo-resumed take that already carried prior words, keep them as
+      // interrupted instead of dropping them when restarting the microphone fails.
+      if (current.prefixText.trim() || current.priorPromise) {
+        if (current.priorPromise) {
+          void resolveCombinedWords(current, '').then((combined) => {
+            if (take.current !== current) return;
+            if (combined.trim()) interrupt('system', combined.trim());
+            else end(microphoneFailure(error));
+          });
+          return;
+        }
+        interrupt('system', current.prefixText.trim());
+        return;
+      }
       end(microphoneFailure(error));
       return;
     }
-    const rawHeard = joinVoiceText(current.prefixText, `${current.heard.text}${current.heard.stash}`.trim());
-    // Edit fallback: if the tidy pass fails, land the raw words already heard.
-    if (current.ending === 'edit' && rawHeard) {
-      landEdit(current, rawHeard);
-      return;
-    }
-    // Nothing recognized in a take the microphone heard as silence: if an undo-resumed take
-    // already had prior words, deliver/edit them instead of dropping them as silence.
-    if (error instanceof VoiceTranscriptionError && error.code === 'empty' && !current.dictation.voiced()) {
-      if (current.prefixText.trim()) {
-        if (current.ending === 'edit') landEdit(current, current.prefixText);
-        else if (current.ending === 'send') void deliver(current.prefixText.trim());
-        else interrupt(current.ending === 'cap' ? 'cap' : 'system', current.prefixText.trim());
+    const localRaw = `${current.heard.text}${current.heard.stash}`.trim();
+    const handleResolvedFailure = (combined: string) => {
+      if (take.current !== current || current.ending === 'cancel' || current.ending === 'undo-hold') return;
+      const trimmed = combined.trim();
+      // Edit fallback: if the tidy pass fails, land the raw words already heard.
+      if (current.ending === 'edit' && trimmed) {
+        landEdit(current, trimmed);
         return;
       }
-      // A microphone that delivered no sound at all, or one the system held, is not a silence.
-      const delivered = current.dictation.captureClass();
-      end(delivered === 'no_frames' ? 'no-sound' : delivered === 'muted' ? 'mic-busy' : 'too-short');
+      // Nothing recognized in a take the microphone heard as silence: if an undo-resumed take
+      // already had prior words, deliver/edit them instead of dropping them as silence.
+      if (error instanceof VoiceTranscriptionError && error.code === 'empty' && !current.dictation.voiced()) {
+        if (trimmed) {
+          if (current.ending === 'edit') landEdit(current, trimmed);
+          else if (current.ending === 'send') void deliver(trimmed);
+          else interrupt(current.ending === 'cap' ? 'cap' : 'system', trimmed);
+          return;
+        }
+        // A microphone that delivered no sound at all, or one the system held, is not a silence.
+        const delivered = current.dictation.captureClass();
+        end(delivered === 'no_frames' ? 'no-sound' : delivered === 'muted' ? 'mic-busy' : 'too-short');
+        return;
+      }
+      interrupt(failureReason(current, error), trimmed);
+    };
+    if (current.priorPromise) {
+      void resolveCombinedWords(current, localRaw).then(handleResolvedFailure);
       return;
     }
-    interrupt(failureReason(current, error), rawHeard);
-  }, [deliver, end, interrupt, landEdit]);
+    handleResolvedFailure(joinVoiceText(current.prefixText, localRaw));
+  }, [deliver, end, interrupt, landEdit, resolveCombinedWords]);
 
   type StartTakeExtra = {
     locked?: boolean;
@@ -1206,12 +1231,19 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     armed.current = false;
     setOver('home');
     impactFeedback(how === 'cap' ? 'rigid' : 'light');
-    setFinalizing(true);
-    setSettleFor(how === 'edit' ? 'edit' : 'send');
-    toPhase('settling');
     if (how === 'edit') {
-      // Called synchronously inside the release/tap gesture so iOS can raise the keyboard.
+      // Commit the settling-edit state synchronously inside the release/tap gesture so avatar
+      // edit cards already have their textarea mounted when `onEditStart` focuses it for iOS.
+      flushSync(() => {
+        setFinalizing(true);
+        setSettleFor('edit');
+        toPhase('settling');
+      });
       latest.current.onEditStart?.();
+    } else {
+      setFinalizing(true);
+      setSettleFor('send');
+      toPhase('settling');
     }
     current.dictation.finish();
   }, [end, releasePointer, setFinalizing, setOver, setSettleFor, stopClock, toPhase]);
@@ -1362,13 +1394,22 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     }
 
     // Locked take: resume hands-free recording from where it stopped, keeping prior words & clock.
-    if (saved.seconds >= LOCKED_MAX_SECONDS) {
-      setInterruptReason('cap');
+    // If another capture took the microphone meanwhile or the take already hit the 5-minute cap,
+    // restore the saved words as interrupted rather than clobbering the other capture or dropping words.
+    if (saved.seconds >= LOCKED_MAX_SECONDS || isVoiceCaptureActive() || !desktopVoiceLock.allowed()) {
+      const reason: HoldInterruptReason = saved.seconds >= LOCKED_MAX_SECONDS ? 'cap' : 'system';
+      setInterruptReason(reason);
       updateText(saved.prefixText);
       updateStash('');
-      updateSeconds(LOCKED_MAX_SECONDS);
+      updateSeconds(Math.min(saved.seconds, LOCKED_MAX_SECONDS));
       setCanRetry(false);
       toPhase('interrupted');
+      if (saved.priorPromise) {
+        void saved.priorPromise.then((prior) => {
+          if (!mounted.current || phaseRef.current !== 'interrupted') return;
+          if (prior?.trim()) updateText(joinVoiceText(prior.trim(), textRef.current));
+        });
+      }
       return;
     }
     startTake(true, Date.now(), undefined, {
@@ -1389,14 +1430,10 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     }
     if (phaseRef.current === 'interrupted') {
       const words = textRef.current.trim();
-      if (!words) {
-        take.current?.dictation.abort();
-        end(null);
-        return;
-      }
+      if (!words) return;
       void deliver(words);
     }
-  }, [deliver, end, finishTake]);
+  }, [deliver, finishTake]);
 
   /** Tap Edit while locked or interrupted. */
   const editLocked = useCallback(() => {
@@ -1408,8 +1445,10 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     if (phaseRef.current === 'interrupted') {
       const words = textRef.current.trim();
       if (!words) return;
+      flushSync(() => {
+        landEdit(take.current, words);
+      });
       latest.current.onEditStart?.();
-      landEdit(take.current, words);
     }
   }, [finishTake, landEdit]);
 
@@ -1418,16 +1457,17 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     if (!desktopVoiceLock.allowed() || phaseRef.current !== 'editing') return;
     const words = editTextRef.current.trim();
     if (!words) return;
-    void deliver(words);
+    void deliver(words, 'edit-send');
   }, [deliver]);
 
   /** Cancels the avatar's inline edit card (or a settling edit) without undo. */
   const cancelEdit = useCallback(() => {
     const at = phaseRef.current;
     if (at !== 'editing' && at !== 'settling') return;
+    if (at === 'settling' && settleFor === 'edit-send') return;
     cancelFeedback();
     end('cancelled');
-  }, [end]);
+  }, [end, settleFor]);
 
   /** VoiceOver / Switch Control accessibility action: starts a take directly in the locked state
    *  (all tap buttons, no slide needed). */
@@ -1440,9 +1480,13 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     }
     clearUndo(true);
     setOutcome(null);
+    const coarse = typeof window !== 'undefined' && Boolean(window.matchMedia?.('(pointer: coarse)').matches);
+    const nextPointer: 'touch' | 'mouse' = coarse ? 'touch' : 'mouse';
+    pointerRef.current = nextPointer;
+    setPointerState(nextPointer);
     const anchor = latest.current.arcAnchor?.() ?? latest.current.bounds?.() ?? null;
     if (anchor) {
-      setGeo(measureVoiceArc(anchor, viewportArcRoot()));
+      setGeo(measureVoiceArc(anchor, viewportArcRoot(), { wide: !coarse }));
     }
     const consent = await resolveVoicePress();
     if (!mounted.current || phaseRef.current !== 'idle') return;
@@ -1510,26 +1554,26 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
   useEffect(() => {
     if (phase !== 'editing' && phase !== 'interrupted') return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
+      if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229) return;
       event.preventDefault();
       if (phaseRef.current === 'editing') cancelEdit();
-      else {
-        take.current?.dictation.abort();
-        end('cancelled');
-      }
+      else cancelLocked();
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [cancelEdit, end, phase]);
+  }, [cancelEdit, cancelLocked, phase]);
   useEffect(() => {
     if (!live) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
+      if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229) return;
       event.preventDefault();
-      if (take.current) finishTake('cancel');
+      if (phaseRef.current === 'locked') cancelLocked();
+      else if (take.current) finishTake('cancel');
       else end(null);
     };
     const onHidden = () => {
+      // Desktop locked takes survive switching tabs or windows; phone/touch backgrounding ends them keeping words.
+      if (phaseRef.current === 'locked' && pointerRef.current === 'mouse') return;
       if (document.visibilityState === 'hidden') systemTook();
     };
     const onBlur = () => {
@@ -1545,7 +1589,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       window.removeEventListener('blur', onBlur);
       document.removeEventListener('visibilitychange', onHidden);
     };
-  }, [end, finishTake, live, systemTook]);
+  }, [cancelLocked, end, finishTake, live, systemTook]);
 
   // Leaving the page ends the take; nothing is sent from a surface that is gone. What was said
   // is not lost with it: a take the user meant to keep (recording, settling, or cut off) stays
