@@ -345,6 +345,8 @@ final class HealthSyncCoordinator: ObservableObject {
     private var foregroundUpload: String?
     /// The wake that last asked for a recent upload to seed the frontier.
     private var seedWake: String?
+    /// The wake in which the instance refused a history slice (422).
+    private var historyRejectedWake: String?
     private var retryTask: Task<Void, Never>?
     // One convergence pass at a time per epoch; requests during a pass coalesce.
     private var convergeTask: Task<Void, Never>?
@@ -790,7 +792,7 @@ final class HealthSyncCoordinator: ObservableObject {
                     } else { _ = try await self.synchronize(requestID: requestID, waitForUpload: false) }
                 } catch { await self.handle(error, expectedEpoch: workEpoch) }
                 guard self.epoch == workEpoch else { return }
-                // A 422/426 on that upload or its result suspends sync and stops
+                // A 426 on that upload or its result suspends sync and stops
                 // observers; registering them now would undo that.
                 if recentFirst, self.store?.state.suspended != true { await self.registerObservers() }
                 // Polling, the manifest and any unready reservation converge whatever the first sync did.
@@ -1457,16 +1459,8 @@ final class HealthSyncCoordinator: ObservableObject {
             let terminal = (Self.isTerminal(error) && Self.httpStatus(error) != 426)
                 || (error as? HealthSyncError)?.code == "stale_seq"
             if terminal, let store, store.state.uploads.first == id {
-                try? store.removeUpload(id) {
-                    for key in $0.completed.keys where $0.completed[key]?.uploadID == id {
-                        $0.completed[key]?.uploadID = nil
-                        $0.completed[key]?.outcome = "failed"
-                        $0.completed[key]?.error = "internal"
-                        if let states = $0.completed[key]?.states {
-                            $0.completed[key]?.states = states.mapValues { _ in "internal" }
-                        }
-                    }
-                }
+                Self.logRejection(error, file: store.file(id))
+                try? store.removeUpload(id) { Self.failDropped(id, in: &$0) }
             }
             finishWaiters(id, result: .failure(error))
             // The entry belonged to a retired grant: block its stamp and drop
@@ -1579,7 +1573,9 @@ final class HealthSyncCoordinator: ObservableObject {
             if let error = result.error { body["error"] = ["code": error] }
             do { _ = try await request("POST", "requests/\(result.id)/result", body) }
             catch {
-                if ["claim_mismatch", "request_terminal"].contains((error as? HealthSyncError)?.code ?? "") {
+                // A refused result is not sent again either.
+                if ["claim_mismatch", "request_terminal"].contains((error as? HealthSyncError)?.code ?? "")
+                    || Self.httpStatus(error) == 422 {
                     try requireCurrent(token)
                     try store.update {
                         if $0.completed[result.id]?.claimToken == result.claimToken { $0.completed[result.id]?.acknowledged = true }
@@ -1638,12 +1634,15 @@ final class HealthSyncCoordinator: ObservableObject {
         } else if status == 401 || ["device_unauthorized", "device_revoked", "instance_not_eligible"].contains(error.code) {
             beginCleanup(unregister: false, expectedEpoch: expectedEpoch)
             return true
-        } else if status == 422 || status == 426 || error.code == "contract_unsupported"
-                    || ["invalid_payload", "incomplete_window"].contains(error.code) {
-            notice = status == 426 || error.code == "contract_unsupported" ? "health.update_required" : "health.connection_failed"
+        } else if status == 426 || error.code == "contract_unsupported" {
+            notice = "health.update_required"
             try? store?.update { $0.suspended = true }
             reader.stopObserving()
             stopForegroundWork()
+        } else if status == 422 || ["invalid_payload", "incomplete_window"].contains(error.code) {
+            // A refused payload: that one is dropped where it was refused, and
+            // the phone keeps observing; the next wake or refresh reads again.
+            notice = "health.connection_failed"
         } else if case .http(let status, _, let delay) = error, [429, 503].contains(status) {
             retryAfter = now().addingTimeInterval(max(1, delay ?? 30))
         }
@@ -1793,18 +1792,32 @@ final class HealthSyncCoordinator: ObservableObject {
     /// Drops a queued recent upload locally: its waiters fail and any request
     /// it would have answered reads failed. None of it succeeds.
     private func discardUpload(_ id: String, store: HealthDeviceStore, error: Error) throws {
-        try store.removeUpload(id) {
-            for key in $0.completed.keys where $0.completed[key]?.uploadID == id {
-                $0.completed[key]?.uploadID = nil
-                $0.completed[key]?.outcome = "failed"
-                $0.completed[key]?.error = "internal"
-                if let states = $0.completed[key]?.states {
-                    $0.completed[key]?.states = states.mapValues { _ in "internal" }
-                }
-            }
-        }
+        try store.removeUpload(id) { Self.failDropped(id, in: &$0) }
         uploadingIDs.remove(id)
         finishWaiters(id, result: .failure(error))
+    }
+
+    /// A request answered by a dropped upload reads failed (`internal`, the
+    /// receipt grammar's only code for it); each metric keeps the state it
+    /// was read with.
+    private static func failDropped(_ id: String, in state: inout HealthSyncState) {
+        for key in state.completed.keys where state.completed[key]?.uploadID == id {
+            state.completed[key]?.uploadID = nil
+            state.completed[key]?.outcome = "failed"
+            state.completed[key]?.error = "internal"
+        }
+    }
+
+    /// One line, closed fields only, for an upload the instance refused as a
+    /// payload: its status, the instance's code (`other` outside the closed
+    /// set) and how many metrics it carried. No value, URL or identifier.
+    private static func logRejection(_ error: Error, file: URL) {
+        guard case .http(let status, let code, _) = error as? HealthSyncError,
+              status == 422 || ["invalid_payload", "incomplete_window"].contains(code) else { return }
+        let known = ["invalid_payload", "incomplete_window", "unsupported_metric"].contains(code) ? code : "other"
+        let body = (try? Data(contentsOf: file)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        let metrics = ((body?["window"] as? [String: Any])?["metrics"] ?? body?["metrics"]) as? [String]
+        logger.error("Health upload rejected: status=\(status, privacy: .public) code=\(known, privacy: .public) metrics=\(metrics?.count ?? 0, privacy: .public)")
     }
 
     /// Entries stamped with a grant other than the current one (or stamped
@@ -2024,7 +2037,9 @@ final class HealthSyncCoordinator: ObservableObject {
             if Self.isTerminal(error) || code == "invalid_ack" {
                 // A conflict, a stale sequence or a changed scope: resume
                 // from the instance's progress, never a guessed window.
-                // Other refusals (a 422 shape error) also suspend through the policy.
+                // A refused slice is read again in the next wake, not this one.
+                Self.logRejection(error, file: store.file(id))
+                if Self.httpStatus(error) == 422, code != "unsupported_metric" { historyRejectedWake = wakeID }
                 try? self.store?.removeHistoryUploads()
                 markManifestDue()
                 if code == "grant_retired" { noteGrantRetired(stamp: stamp) }
@@ -2054,6 +2069,7 @@ final class HealthSyncCoordinator: ObservableObject {
               !grantIsRetired,
               // A metric that failed in this wake is tried again in the next one.
               history.countedWake != wakeID || history.failedWakes.isEmpty,
+              historyRejectedWake != wakeID,
               authorizedIdentity != nil, protectedDataAvailable() else { return }
         let token = epoch
         let wake = wakeID

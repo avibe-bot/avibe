@@ -1057,6 +1057,26 @@ final class HealthSyncTests: XCTestCase {
         init(offer: [String: Any]) { self.offer = offer }
     }
 
+    // Observable contract: a history slice the instance refuses (422) is
+    // dropped alone; the walk is neither suspended nor read again in the same
+    // wake (where it would be refused again at once); the next wake reads it.
+    @MainActor
+    func testARefusedHistorySliceIsReadAgainInTheNextWakeNotThisOne() async throws {
+        let offer: [String: Any] = ["version": 1, "from": "2026-11-11", "complete": false, "accepted_seq": 0]
+        let fixture = try await linkedHistoryFixture(answer: LinkAnswer(offer: offer), oldest: "2026-01-01")
+        try await eventually { fixture.uploader.uploads.count == 1 }
+        XCTAssertEqual(fixture.uploader.payload(fixture.uploader.uploads[0])["stream"] as? String, "history")
+        await fixture.uploader.fail(fixture.uploader.uploads[0], HealthSyncError.http(422, "invalid_payload", nil))
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(fixture.uploader.uploads.count, 1, "not again in this wake")
+        XCTAssertEqual(fixture.reader.slices.count, 1)
+        XCTAssertFalse(try HealthDeviceStore(directory: fixture.directory).state.suspended)
+        XCTAssertNotNil(fixture.reader.observer)
+        await fixture.coordinator.resume(foreground: false)
+        try await eventually { fixture.uploader.uploads.count == 2 }
+        XCTAssertEqual(fixture.reader.slices.count, 2)
+    }
+
     /// Health's device already on the link of its instance (grant A named, no
     /// adoption owed), restored; the link's manifest hook answers with `answer`
     /// as the App's hook does (the convergence pass asks for it before any
@@ -1350,20 +1370,76 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.directory.path))
     }
 
+    /// A refusal (422) never silences the phone: it keeps observing and the
+    /// next wake asks again. Only a 426 (update required) suspends.
     @MainActor
-    func testUnrecognized422And426StillSuspendInsteadOfRetrying() async throws {
+    func testA422IsTriedAgainAtTheNextWakeWhileA426StillSuspends() async throws {
         for status in [422, 426] {
             let fixture = try coordinatorFixture(savedIdentity: true)
             fixture.client.manifestError = HealthSyncError.http(status, "future_server_code", nil)
             await fixture.coordinator.resume(foreground: false)
             let calls = fixture.client.calls.count
-            XCTAssertTrue(try HealthDeviceStore(directory: fixture.directory).state.suspended)
-            XCTAssertNil(fixture.reader.observer)
+            XCTAssertEqual(try HealthDeviceStore(directory: fixture.directory).state.suspended, status == 426)
+            XCTAssertEqual(fixture.reader.observer == nil, status == 426)
             XCTAssertEqual(fixture.coordinator.notice, status == 426 ? "health.update_required" : "health.connection_failed")
             await fixture.coordinator.resume(foreground: true)
-            XCTAssertEqual(fixture.client.calls.count, calls)
-            XCTAssertTrue(fixture.reader.days.isEmpty)
+            if status == 426 {
+                XCTAssertEqual(fixture.client.calls.count, calls)
+                XCTAssertTrue(fixture.reader.days.isEmpty)
+            } else {
+                XCTAssertTrue(fixture.client.calls.dropFirst(calls).contains { $0.path.hasSuffix("manifest") })
+                XCTAssertFalse(fixture.reader.days.isEmpty)
+            }
         }
+    }
+
+    /// The owner's phone (rc4, 78.1): its fractional steps were refused, and
+    /// that dropped upload suspended Health for good. Now the upload alone is
+    /// dropped; its request reads failed with each metric's real read state;
+    /// the phone keeps observing and the next delivery uploads again.
+    @MainActor
+    func testARefusedUploadIsDroppedAloneAndTheNextDeliveryUploadsAgain() async throws {
+        let fixture = try coordinatorFixture()
+        let connecting = fixture.connect()
+        try await eventually { fixture.coordinator.consent != nil }
+        fixture.coordinator.answerConsent(true)
+        _ = await connecting.value
+        try await eventually { fixture.uploader.uploads.count == 1 }
+        await fixture.uploader.fail(fixture.uploader.uploads[0], HealthSyncError.http(422, "invalid_payload", nil))
+        try await eventually { fixture.client.results.count == 1 }
+        XCTAssertEqual(fixture.client.results[0]["outcome"] as? String, "failed")
+        XCTAssertEqual((fixture.client.results[0]["error"] as? [String: Any])?["code"] as? String, "internal")
+        let result = try XCTUnwrap(fixture.client.results[0]["result"] as? [String: Any])
+        XCTAssertEqual(result["metrics"] as? [String: String], ["steps": "empty"], "the state it was read with")
+        let state = try HealthDeviceStore(directory: fixture.directory).state
+        XCTAssertFalse(state.suspended)
+        XCTAssertTrue(state.uploads.isEmpty)
+        XCTAssertEqual(fixture.coordinator.notice, "health.connection_failed")
+        let observer = try XCTUnwrap(fixture.reader.observer, "still observing")
+        await observer()
+        try await eventually { fixture.uploader.uploads.count == 2 }
+    }
+
+    /// A phone an older build suspended on the device link for a refused
+    /// upload (the only cause there) comes back by itself at its next launch.
+    /// Off the link a suspension may be a 426 and stays until adoption
+    /// (`testALinkThatNamesNoGrantAdoptsNothing`).
+    @MainActor
+    func testAnOnLinkSuspensionAnOlderBuildLeftIsLiftedAtTheNextLaunch() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true)
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        // What an older build left: adopted onto the link, then a refused upload.
+        try HealthDeviceStore(directory: fixture.directory).update {
+            $0.channelLink = "dev_1#3"
+            $0.channelGrant = String(repeating: "b", count: 32)
+            $0.suspended = true
+        }
+        await fixture.coordinator.resume(foreground: false)
+        XCTAssertTrue(fixture.coordinator.isOnLink)
+        XCTAssertNotNil(fixture.reader.observer, "observing again")
+        let observer = try XCTUnwrap(fixture.reader.observer)
+        await observer()
+        try await eventually { !fixture.uploader.uploads.isEmpty }
     }
 
     @MainActor
@@ -2525,7 +2601,7 @@ final class HealthSyncTests: XCTestCase {
                 XCTAssertEqual(state.confirmedMetrics ?? HealthQueryWindow.legacyMetrics, HealthQueryWindow.legacyMetrics)
                 if status == 404 || status == 410 { XCTAssertNil(state.pendingConsent) }
                 else {
-                    XCTAssertTrue(state.suspended, "Unsupported contracts/payloads suspend existing sync")
+                    XCTAssertEqual(state.suspended, status == 426, "Only an unsupported contract suspends existing sync")
                     XCTAssertEqual(fixture.coordinator.notice, status == 426 ? "health.update_required" : "health.connection_failed")
                 }
             }
@@ -3261,7 +3337,7 @@ final class HealthSyncTests: XCTestCase {
     func testASuspendedDeviceReconnectedInTheSameForegroundPollsAgain() async throws {
         let fixture = try coordinatorFixture(savedIdentity: true)
         fixture.client.claims = []
-        fixture.client.manifestErrors = [HealthSyncError.http(422, "invalid_payload", nil)]
+        fixture.client.manifestErrors = [HealthSyncError.http(426, "contract_unsupported", nil)]
         await fixture.coordinator.resume(foreground: true)
         XCTAssertTrue(try HealthDeviceStore(directory: fixture.directory).state.suspended)
         let claimsBefore = fixture.client.pendingClaims.count
