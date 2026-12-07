@@ -2719,7 +2719,7 @@ def test_run_migrations_creates_initial_schema(tmp_path: Path) -> None:
         }
         assert "deleted_at" in background_columns
         version = conn.execute("select version_num from alembic_version").fetchone()
-        assert version == (HEAD_REVISION,)
+        assert version == (ScriptDirectory.from_config(migrations.alembic_config(db_path)).get_current_head(),)
 
 
 def test_show_dispatch_state_removal_migration_preserves_existing_events(
@@ -3990,7 +3990,7 @@ def test_run_migrations_allows_source_checkout_with_explicit_avibe_home(monkeypa
 
     with sqlite3.connect(db_path) as conn:
         version = conn.execute("select version_num from alembic_version").fetchone()
-    assert version == (HEAD_REVISION,)
+    assert version == (ScriptDirectory.from_config(migrations.alembic_config(db_path)).get_current_head(),)
 
 
 def test_initial_migration_is_schema_snapshot() -> None:
@@ -7376,7 +7376,7 @@ def test_state_under_any_directory_name_migrates_in_place(tmp_path: Path) -> Non
     run_migrations(db_path)
 
     with closing(sqlite3.connect(db_path)) as conn:
-        assert conn.execute("select version_num from alembic_version").fetchall() == [(HEAD_REVISION,)]
+        assert conn.execute("select version_num from alembic_version").fetchall() == [(ScriptDirectory.from_config(cfg).get_current_head(),)]
     assert sorted(p.relative_to(tmp_path) for p in tmp_path.rglob("*.sqlite")) == [
         db_path.relative_to(tmp_path)
     ]

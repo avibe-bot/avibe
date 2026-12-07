@@ -409,6 +409,9 @@ def repair_sqlite_state(
             else:
                 report = replace(report, backup_attempt_id=backup_attempt)
             prune_state_backups(target_state_dir / "backups")
+        elif decision.fresh_registry and report.backup_path is not None:
+            # The completed JSON import owns this snapshot, not the no-copy SQLite edge.
+            prune_state_backups(target_state_dir / "backups", sqlite_retention=None)
         with _ensured_lock:
             _remember_ensure(ensured_key, report)
         return report

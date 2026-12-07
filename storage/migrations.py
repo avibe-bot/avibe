@@ -533,8 +533,11 @@ def _run_migrations_locked(
             # Only this creation, on this physical binding under the existing migration lock.
             # A retry after a committed stamp is an existing database, not a new grant.
             with preparing_fresh_registry(_migration_binding(target_db, cfg)):
-                return _run_migrations_locked(target_db, revision=revision, cfg=cfg,
-                                              prune_backups_after_upgrade=prune_backups_after_upgrade)
+                result = _run_migrations_locked(target_db, revision=revision, cfg=cfg,
+                                                prune_backups_after_upgrade=prune_backups_after_upgrade)
+                # Preserve the creation fact across the intervening parent commit. The
+                # final edge's no-copy policy does not own a new import's JSON backups.
+                return replace(result, fresh_registry=True)
     if decision.compatible_open or (decision.compatibility_epoch is not None and decision.backup_revisions is None):
         return decision
     backup_revisions = decision.backup_revisions

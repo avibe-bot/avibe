@@ -8662,6 +8662,10 @@ def cmd_data_retention(args):
             _print_data_retention_human(payload)
         return exit_code
     except Exception as exc:  # noqa: BLE001
+        from storage.migrations import ServiceUpdatePending
+
+        if isinstance(exc, ServiceUpdatePending):
+            raise
         print(f"Trace retention command failed: {str(exc)}", file=sys.stderr)
         return 1
     finally:
@@ -22529,7 +22533,14 @@ def main():
 
             sys.exit(mcp_cli.discover_main(argv[1:]))
         _require_command_admission(parser, args)
-        _dispatch_parsed_command(parser, args)
+        try:
+            _dispatch_parsed_command(parser, args)
+        except Exception as exc:
+            migrations = sys.modules.get("storage.migrations")
+            if migrations is not None and isinstance(exc, migrations.ServiceUpdatePending):
+                _print_task_error(exc)
+                sys.exit(1)
+            raise
 
 
 def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:

@@ -278,6 +278,10 @@ def test_newer_graph_distinguishes_head_refusal_from_epoch3_writer_proof(tmp_pat
             # The narrow reader must actually refuse the newer epoch on open;
             # changing just its reported identity would make the test circular.
             if not current and not admitted_head:
+                from core import device_channel_release
+                # Model the reader's graph policy as well as its epoch set: the
+                # real epoch-3 binary cannot create an epoch-4 main on seed.
+                env.setattr(device_channel_release, 'SHIPS_V1', False)
                 reader_epochs = frozenset({1, 2, 3})
                 env.setattr(migrations, 'alembic_dir', lambda: installed_dir)
                 env.setattr(compatibility, 'SUPPORTED_COMPATIBILITY_EPOCHS', reader_epochs)

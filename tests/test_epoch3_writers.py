@@ -26,9 +26,8 @@ from tests.test_vault_audit_snapshots import _member, _secret_snapshot
 
 
 @pytest.fixture
-def db(tmp_path, monkeypatch):
-    path = tmp_path / "writers.sqlite"
-    migrations.run_migrations(path)
+def db(tmp_path, monkeypatch, precut_registry):
+    path = precut_registry(tmp_path / "writers.sqlite")
     engine = create_sqlite_engine(path)
     monkeypatch.setattr(compatibility, "VERIFIED_COMPACT_WRITER_EPOCH", 3)
     yield engine
@@ -36,7 +35,7 @@ def db(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-async def cache_backend(monkeypatch):
+async def cache_backend(monkeypatch, precut_registry):
     monkeypatch.setattr(compatibility, "VERIFIED_COMPACT_WRITER_EPOCH", 3)
     backend = _SQLite(adapter=False)
     await _started(backend)

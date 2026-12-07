@@ -17,7 +17,7 @@ from vibe import runtime
 
 
 @pytest.fixture
-def service():
+def service(precut_registry):
     ensure_sqlite_state()
     with ExitStack() as lifetime:
         lifetime.callback(runtime.release_service_instance_lock)

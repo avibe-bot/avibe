@@ -73,7 +73,7 @@ def test_service_is_born_pinned_then_becomes_the_same_ordinary_acquisition(monke
     assert runtime.service_instance_lock_available()[0] is True
 
 
-def test_process_thread_lease_and_registry_binding(monkeypatch, tmp_path):
+def test_process_thread_lease_and_registry_binding(monkeypatch, tmp_path, precut_registry):
     from sqlalchemy import create_engine
 
     ensure_sqlite_state()

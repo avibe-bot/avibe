@@ -7,7 +7,7 @@ from alembic import command
 from storage.migrations import alembic_config
 
 
-def test_ordered_run_index_survives_rollback_walk(tmp_path, sqlite_db_factory):
+def test_ordered_run_index_survives_rollback_walk(tmp_path, sqlite_db_factory, precut_registry):
     path = sqlite_db_factory(tmp_path / "ordered.sqlite")
     cfg = alembic_config(path)
     with closing(sqlite3.connect(path)) as db, db:

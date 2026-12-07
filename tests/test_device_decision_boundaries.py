@@ -52,6 +52,7 @@ def test_rotation_classifies_saved_epoch_before_consumption(engine,saved,status)
     assert redeem(engine,code,new,old=old,now=104)['link_epoch'] == epoch
 
 
+@pytest.mark.usefixtures('precut_registry')
 @pytest.mark.parametrize('ships,stage,channel', [(True,'reserve','started'),(True,'publish','started'),
                                                (False,'off','released')], indirect=['channel'])
 def test_live_health_reconciles_independently_of_channel_reader(channel,request,monkeypatch,ships,stage):
@@ -86,7 +87,7 @@ def test_live_health_reconciles_independently_of_channel_reader(channel,request,
 
 @pytest.mark.parametrize('ships', [False, True])
 @pytest.mark.parametrize('entry', ['list','single','bulk'])
-def test_settings_registry_failure_is_retryable_only_on_enabled_build(install,monkeypatch,ships,entry):
+def test_settings_registry_failure_is_retryable_only_on_enabled_build(install,monkeypatch,ships,entry,precut_registry):
     pair_health_install(install,monkeypatch)
     owner, _, _ = phone(install,'owner-a')
     _, _, target = phone(install,'owner-b')

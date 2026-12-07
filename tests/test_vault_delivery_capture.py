@@ -110,6 +110,7 @@ def test_capture_keeps_identity_envelope_and_acl_in_one_snapshot(delivery_db, mo
     ("protected", False, True),
     ("protected", True, False),
 ])
+@pytest.mark.usefixtures('precut_registry')
 def test_delivery_keeps_resolved_evidence_after_name_replacement(
     delivery_db, monkeypatch, tmp_path, capfd, mode, protection, one_shot, shared, proof,
 ):

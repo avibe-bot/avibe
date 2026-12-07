@@ -9,20 +9,30 @@ from storage import migrations
 from storage.device_migration_target import device_boundary
 
 
+@pytest.mark.parametrize('existing', [False, True], ids=['fresh', 'existing-parent'])
 @pytest.mark.parametrize('requested', ['head', 'explicit-cut'])
-def test_bare_candidate_stops_at_exact_released_parent(tmp_path, requested):
+def test_bare_candidate_opens_only_fresh_at_head(tmp_path, requested, existing):
     db = tmp_path / 'state' / 'vibe.sqlite'
     graph = ScriptDirectory.from_config(migrations.alembic_config(db))
     cut = device_boundary(graph)
     assert cut is not None and isinstance(cut.down_revision, str)
+    if existing:
+        migrations.run_migrations(db, revision=cut.down_revision)
     migrations.run_migrations(db, revision=cut.revision if requested == 'explicit-cut' else requested)
     with closing(sqlite3.connect(db)) as conn:
-        assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [(cut.down_revision,)]
-        assert conn.execute("SELECT value_json FROM state_meta WHERE key='compatibility_epoch'").fetchall() == [('3',)]
-        assert not conn.execute("SELECT 1 FROM state_meta WHERE key='device.storage.cut.v1'").fetchall()
-        assert not conn.execute("SELECT 1 FROM sqlite_schema WHERE name GLOB 'device_sealed_*'").fetchall()
+        stamp = cut.down_revision if existing else cut.revision if requested == 'explicit-cut' else graph.get_current_head()
+        assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [(stamp,)]
+        epoch = migrations.declared_compatibility_epoch(graph, {stamp})
+        assert conn.execute("SELECT value_json FROM state_meta WHERE key='compatibility_epoch'").fetchall() == [(str(epoch),)]
+        receipt = conn.execute("SELECT value_json FROM state_meta WHERE key='device.storage.cut.v1'").fetchone()
+        if existing:
+            assert receipt is None
+        else:
+            import json
+            assert json.loads(receipt[0])['phase'] == 'uninspected'
+        assert bool(conn.execute("SELECT 1 FROM sqlite_schema WHERE name GLOB 'device_sealed_*'").fetchone()) is not existing
         before = list(conn.iterdump())
-    decision = migrations.run_migrations(db)
+    decision = migrations.run_migrations(db, revision=cut.revision if requested == 'explicit-cut' else requested)
     assert decision.backup_revisions is None
     assert not (db.parent / 'mobile').exists()
     assert not (db.parent / 'backups').exists()
@@ -128,7 +138,8 @@ def test_first_transaction_crash_leaves_a_recoverable_registry(tmp_path, monkeyp
     assert os.path.samestat(original, db.stat()) == (not missing_main)
     graph = ScriptDirectory.from_config(migrations.alembic_config(db))
     with closing(sqlite3.connect(db)) as conn:
-        assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [(device_boundary(graph).down_revision,)]
+        expected = graph.get_current_head() if ships else device_boundary(graph).down_revision
+        assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [(expected,)]
         assert not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='not_committed'").fetchone()
     assert not db.with_name('vibe.sqlite-journal').exists()
 
@@ -429,7 +440,7 @@ def test_new_connection_on_cached_engine_rechecks_in_place_partial_evidence(tmp_
 
     monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'home'))
     db = paths.get_sqlite_state_path()
-    migrations.run_migrations(db)
+    migrations.run_migrations(db, revision=device_boundary(ScriptDirectory.from_config(migrations.alembic_config(db))).down_revision)
     engine = get_cached_sqlite_engine(db, read_only=read_only)
     physical_opens = 0
 
@@ -498,7 +509,7 @@ def test_partial_evidence_never_treated_as_an_uncut_parent(tmp_path, monkeypatch
     graph = ScriptDirectory.from_config(migrations.alembic_config(db))
     boundary = device_boundary(graph)
     assert boundary is not None and isinstance(boundary.down_revision, str)
-    migrations.run_migrations(db)
+    migrations.run_migrations(db, revision=boundary.down_revision)
     with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True)) as conn:
         conn.execute('BEGIN')
         assert cut.verified_predecessor(conn) is True

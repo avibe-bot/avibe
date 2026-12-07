@@ -127,6 +127,7 @@ def test_proxy_candidate_read_uses_the_turns_frozen_enabled_executor_list(enable
 
 @pytest.mark.parametrize("platform,language", [("avibe", "en"), ("telegram", "zh")])
 @pytest.mark.parametrize("budget,failures", [("normal", 4), ("elapsed", 3), ("long-call", 2), ("cap", 1)])
+@pytest.mark.usefixtures('precut_registry')
 async def test_actual_continuations_switch_keep_proxy_for_later_hops_and_reset_next_turn(
     engine, session, tmp_path, published, continuation_policy, monkeypatch, budget, failures, platform, language,
 ):

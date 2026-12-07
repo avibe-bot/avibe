@@ -20,7 +20,7 @@ import pytest
 from sqlalchemy import select
 
 from storage import resource_access_service, vault_hd, vault_protected_hd, vault_service, vault_setup
-from storage.models import metadata, resource_access_policies, state_meta, vault_audit, vault_auth_factors, vault_requests, vault_secrets
+from storage.models import resource_access_policies, state_meta, vault_audit, vault_auth_factors, vault_requests, vault_secrets
 from storage.vault_crypto import Sealed
 from tests.ui_server_test_helpers import csrf_headers
 from tests.vault_webauthn_helpers import WebAuthnTestCredential
@@ -277,14 +277,15 @@ def test_reconciliation_is_read_only_and_ignores_cosmetic_settings(monkeypatch):
     initial = api.create_vault_secret(value)["reconciliation"]
     api.update_vault_hd_account(value["name"], {})
     api.update_vault_hd_account(value["name"], {"name": "Daily"}, account=1)
-    with api._vault_engine().connect() as conn:
-        before = {table.name: list(conn.execute(select(table)).mappings()) for table in metadata.tables.values()}
+    def snapshot():
+        with api._vault_engine().connect() as conn:
+            return tuple(conn.connection.driver_connection.iterdump())
+
+    before = snapshot()
     publish = Mock(side_effect=AssertionError("GET must not publish or mutate"))
     monkeypatch.setattr(api, "_publish_vaults_updated", publish)
     assert api.get_vault_hd_reconciliation(value["name"])["reconciliation"] == initial
-    with api._vault_engine().connect() as conn:
-        after = {table.name: list(conn.execute(select(table)).mappings()) for table in metadata.tables.values()}
-    assert after == before
+    assert snapshot() == before
     publish.assert_not_called()
 
 

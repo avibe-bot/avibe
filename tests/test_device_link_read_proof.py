@@ -151,6 +151,7 @@ def test_refresh_selects_usable_witness_without_substituting_on_validation(chann
     assert proof.prepare_schedule_proof() and validated(cfg).witness_device == 'second'
 
 
+@pytest.mark.usefixtures('precut_registry')
 @pytest.mark.parametrize('channel', ['released'], indirect=True)
 def test_link_only_refresh_and_rotation_never_open_health(channel, monkeypatch):
     cfg, _, calls = channel
@@ -216,6 +217,7 @@ def test_unpublished_grant_fields_cannot_endorse_legacy_enrollment(channel, stor
     assert proof.local_result(lambda *_: pytest.fail('link columns without published consent')) is None
 
 
+@pytest.mark.usefixtures('precut_registry')
 @pytest.mark.parametrize('channel', ['released'], indirect=True)
 def test_issued_proof_is_ignored_by_an_off_build(channel, monkeypatch):
     cfg, _, calls = channel
@@ -295,6 +297,7 @@ def test_link_only_sweep_installed_only_while_needed(channel, tmp_path, monkeypa
     asyncio.run(exercise())
 
 
+@pytest.mark.usefixtures('precut_registry')
 @pytest.mark.parametrize('channel', ['released'], indirect=True)
 def test_index_rollback_preserves_live_links(channel):
     from alembic import command

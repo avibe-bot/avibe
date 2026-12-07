@@ -2953,7 +2953,11 @@ def enforce_instance_role_capabilities():
 
 
 def _permissions_error_response(error: Exception):
+    from storage.migrations import ServiceUpdatePending
     from vibe import permissions
+
+    if isinstance(error, ServiceUpdatePending):
+        raise error
 
     if isinstance(error, permissions.PermissionsNotPairedError):
         return jsonify({"ok": False, "error": "permissions_not_paired"}), 409
@@ -15511,7 +15515,11 @@ async def show_page_icon_upload(session_id: str, starlette_request: FastAPIReque
             return _show_page_icon_upload_error(code, exc.message)
         except ShowPageError as exc:
             return _show_page_icon_upload_error(getattr(exc, "code", "invalid_icon"), str(exc))
-        except Exception:
+        except Exception as exc:
+            from storage.migrations import ServiceUpdatePending
+
+            if isinstance(exc, ServiceUpdatePending):
+                raise
             # A genuine server-side write fault (disk full, permission). The icon is
             # decorative, so answer a clear 4xx (never 500 per §7.1j) and log the cause.
             logger.exception("show page icon upload failed")
@@ -16082,7 +16090,11 @@ async def sessions_attachments_create(session_id: str, starlette_request: FastAP
             return await _workbench_attachment_error(code, exc.status_code)
         except StarletteHTTPException:
             return await _workbench_attachment_error("invalid_upload", 400)
-        except Exception:
+        except Exception as exc:
+            from storage.migrations import ServiceUpdatePending
+
+            if isinstance(exc, ServiceUpdatePending):
+                raise
             logger.exception("workbench attachment upload failed for session %s", session_id)
             return await _workbench_attachment_error("upload_failed", 500)
         finally:
