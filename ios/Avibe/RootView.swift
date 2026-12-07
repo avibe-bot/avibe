@@ -210,6 +210,7 @@ private struct SystemScheduleConfirmationOverlay: View {
     let cancel: () -> Void
     let deferConfirmation: () -> Void
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @AccessibilityFocusState private var titleIsFocused: Bool
     @State private var dragOffset: CGFloat = 0
     private let accessibilityAnnouncer =
@@ -261,6 +262,53 @@ private struct SystemScheduleConfirmationOverlay: View {
                     }
                 }
             }
+    }
+
+    @ViewBuilder
+    private func declineButton(fullWidth: Bool) -> some View {
+        Button(action: cancel) {
+            Text("system_schedule.confirm.decline")
+                .font(.body.weight(.medium))
+                .foregroundStyle(.primary)
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
+                .minimumScaleFactor(0.85)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .frame(
+                    minWidth: fullWidth ? nil : 96,
+                    maxWidth: fullWidth ? .infinity : nil,
+                    minHeight: 48,
+                    maxHeight: .infinity
+                )
+                .background(
+                    Color(uiColor: .secondarySystemBackground),
+                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                )
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("system-schedule-cancel")
+    }
+
+    @ViewBuilder
+    private var confirmButton: some View {
+        Button(action: confirm) {
+            Text(LocalizedStringKey(actionKey))
+                .font(.body.weight(.semibold))
+                .foregroundStyle(AvibeStyle.onAccent)
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
+                .minimumScaleFactor(0.85)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .frame(maxWidth: .infinity, minHeight: 48, maxHeight: .infinity)
+                .background(
+                    AvibeStyle.accent,
+                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                )
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("system-schedule-confirm")
     }
 
     @ViewBuilder
@@ -373,38 +421,17 @@ private struct SystemScheduleConfirmationOverlay: View {
                         in: RoundedRectangle(cornerRadius: 14, style: .continuous)
                     )
                     .accessibilityIdentifier("system-schedule-submitting")
+                } else if dynamicTypeSize.isAccessibilitySize {
+                    VStack(spacing: 10) {
+                        confirmButton
+                        declineButton(fullWidth: true)
+                    }
                 } else {
                     HStack(spacing: 10) {
-                        Button(action: cancel) {
-                            Text("system_schedule.confirm.decline")
-                                .font(.body.weight(.medium))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                                .padding(.horizontal, 18)
-                                .frame(minWidth: 96, minHeight: 48)
-                                .background(
-                                    Color(uiColor: .secondarySystemBackground),
-                                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                )
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("system-schedule-cancel")
-
-                        Button(action: confirm) {
-                            Text(LocalizedStringKey(actionKey))
-                                .font(.body.weight(.semibold))
-                                .foregroundStyle(AvibeStyle.onAccent)
-                                .padding(.horizontal, 16)
-                                .frame(maxWidth: .infinity, minHeight: 48)
-                                .background(
-                                    AvibeStyle.accent,
-                                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                )
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("system-schedule-confirm")
+                        declineButton(fullWidth: false)
+                        confirmButton
                     }
+                    .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .padding(.top, 16)

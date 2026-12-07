@@ -1581,6 +1581,9 @@ final class AppModel: ObservableObject {
                         postWriteFence: { [weak self] in self?.systemSchedulePostWriteFence(pending) ?? .staleContext }
                     ).jsonObject
                 }
+                if systemScheduleConfirmation?.id == pending.id {
+                    presented?()
+                }
                 let receipt = await withCheckedContinuation {
                     (continuation: CheckedContinuation<SystemScheduleReceipt, Never>) in
                     pending.retryContinuations.append(

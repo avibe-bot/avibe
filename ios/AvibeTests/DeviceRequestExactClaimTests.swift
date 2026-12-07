@@ -22,7 +22,9 @@ final class DeviceRequestExactClaimTests: XCTestCase {
     private var links: DeviceLinkCoordinator!
     private var open: String? = "instance-2"
     private var exactAllows = true
+    private var currentAccountID: String? = "account-1"
     private var clock = Date(timeIntervalSince1970: 1_000_000)
+    private var monotonicClock: TimeInterval = 1_000
     /// What the instance still holds, by request ID: the lease it would hand out.
     private var held: [String: (operation: String, lease: String)] = [:]
 
@@ -47,6 +49,8 @@ final class DeviceRequestExactClaimTests: XCTestCase {
         }
         open = "instance-2"
         exactAllows = true
+        currentAccountID = "account-1"
+        monotonicClock = 1_000
         held = [pending: ("alarm.create", "lease-1")]
         // The instance: it answers a claim naming a request with that request
         // if it still holds it, honours `exclude` and `allow_create`, and
@@ -91,10 +95,14 @@ final class DeviceRequestExactClaimTests: XCTestCase {
         ]
     }
 
-    private func makeLoop(_ handler: DeviceRequestHandling) -> DeviceRequestLoop {
+    private func makeLoop(
+        _ handler: DeviceRequestHandling,
+        results overrideResults: DeviceResultStoring? = nil,
+        presentationWaitTimeout: Duration = .seconds(5)
+    ) -> DeviceRequestLoop {
         let loop = DeviceRequestLoop(
-            links: links, client: channel, route: { _ in .normal }, results: results,
-            accountID: { "account-1" },
+            links: links, client: channel, route: { _ in .normal }, results: overrideResults ?? results,
+            accountID: { [weak self] in self?.currentAccountID },
             openInstanceID: { [weak self] in self?.open },
             isActive: { true },
             // Only the open instance's poll and catch-up may lease a create.
@@ -102,6 +110,8 @@ final class DeviceRequestExactClaimTests: XCTestCase {
             exactPresentable: { [weak self] _, _ in self?.exactAllows ?? false },
             manifestBody: { ["capabilities": ["alarm": "authorized"]] },
             now: { [weak self] in self?.clock ?? Date() },
+            monotonicNow: { [weak self] in self?.monotonicClock ?? 1_000 },
+            presentationWaitTimeout: presentationWaitTimeout,
             sleep: { _ in try await Task.sleep(for: .milliseconds(10)) }
         )
         loop.register(handler)
@@ -424,15 +434,173 @@ final class DeviceRequestExactClaimTests: XCTestCase {
         XCTAssertFalse(second)
         XCTAssertEqual(claims(origin).count, 1)
 
-        // Once cooldown elapses, a fresh claim is permitted again.
-        clock = clock.addingTimeInterval(DeviceRequestLoop.openRequestMissCooldownSeconds + 0.1)
+        // Cooldown is isolated per account: another account is not blocked by account-1's miss.
+        store.records.append(
+            DeviceLinkRecord(
+                accountID: "account-2", instanceID: "instance-1", origin: origin, installationID: "installation-2",
+                current: DeviceLinkCredential(
+                    bearer: "bearer-acct2-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                    deviceID: "dev_2", linkEpoch: testEpoch(3), shellVersion: "2.0 (100)"
+                ),
+                candidate: nil
+            )
+        )
+        currentAccountID = "account-2"
+        links.authenticated(accountID: "account-2", instanceIDs: ["instance-1"])
+        if let link2 = links.confirmationUse(accountID: "account-2", instanceID: "instance-1") {
+            links.confirm(link2, epoch: link2.linkEpoch)
+        }
+        let otherAccountMiss = await loop.claimExact(
+            requestID: missing, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            awaitPresentation: true, throttled: true
+        )
+        XCTAssertFalse(otherAccountMiss)
+        XCTAssertEqual(claims(origin).count, 2, "account-2 must not be throttled by account-1's miss")
+
+        // Switch back to account-1 and roll the wall clock backwards: monotonic cooldown is unaffected.
+        currentAccountID = "account-1"
+        links.authenticated(accountID: "account-1", instanceIDs: ["instance-1", "instance-2"])
+        if let link1 = links.confirmationUse(accountID: "account-1", instanceID: "instance-1") {
+            links.confirm(link1, epoch: link1.linkEpoch)
+        }
+        clock = clock.addingTimeInterval(-300)
+        let stillCooling = await loop.claimExact(
+            requestID: missing, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            awaitPresentation: true, throttled: true
+        )
+        XCTAssertFalse(stillCooling)
+        XCTAssertEqual(claims(origin).count, 2)
+
+        // Once monotonic cooldown elapses (even with wall clock rolled back), a fresh claim is permitted.
+        monotonicClock += DeviceRequestLoop.openRequestMissCooldownSeconds + 0.1
         let third = await loop.claimExact(
             requestID: missing, instanceID: "instance-1",
             allowedOperations: [.alarmCreate, .reminderCreate],
             awaitPresentation: true, throttled: true
         )
         XCTAssertFalse(third)
-        XCTAssertEqual(claims(origin).count, 2)
+        XCTAssertEqual(claims(origin).count, 3)
+    }
+
+    func testClaimExactDoesNotThrottleBusyTransientErrorSupersededOrInFlight() async throws {
+        let handler = PresentationScriptedHandler()
+        handler.mode = .presentAndHold
+        let loop = makeLoop(handler)
+
+        // 1. Busy confirmation sheet (`allowCreate == false`) must not throttle immediate retry once free.
+        exactAllows = false
+        let whileBusy = await loop.claimExact(
+            requestID: pending, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            awaitPresentation: true, throttled: true
+        )
+        XCTAssertFalse(whileBusy)
+        exactAllows = true
+
+        // 2. Transient 503 network error must not throttle immediate retry.
+        let baseRespond = channel.respond
+        var failOnce = true
+        channel.respond = { request in
+            if request.path == .claim, failOnce {
+                failOnce = false
+                return DeviceChannelResponse(status: 503, body: nil, retryAfter: nil)
+            }
+            return try baseRespond(request)
+        }
+        let transient = await loop.claimExact(
+            requestID: pending, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            awaitPresentation: true, throttled: true
+        )
+        XCTAssertFalse(transient)
+        channel.respond = baseRespond
+
+        // 3. Superseded (`stillWanted == false`) must not throttle immediate retry.
+        let superseded = await loop.claimExact(
+            requestID: pending, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            stillWanted: { false },
+            awaitPresentation: true, throttled: true
+        )
+        XCTAssertFalse(superseded)
+
+        // 4. Legitimate open succeeds immediately with zero cooldown wait, and a duplicate tap
+        // while in-flight also does not trigger cooldown once the first decision is deferred.
+        let opened = await loop.claimExact(
+            requestID: pending, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            awaitPresentation: true, throttled: true
+        )
+        XCTAssertTrue(opened)
+        let doubleTap = await loop.claimExact(
+            requestID: pending, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            awaitPresentation: true, throttled: true
+        )
+        XCTAssertFalse(doubleTap)
+        handler.release()
+        try await eventually { handler.finished == 1 }
+
+        let reopenedImmediately = await loop.claimExact(
+            requestID: pending, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            awaitPresentation: true, throttled: true
+        )
+        XCTAssertTrue(reopenedImmediately, "none of busy, 503, superseded, or in-flight double-tap may arm miss cooldown")
+        handler.release()
+        try await eventually { handler.finished == 2 }
+    }
+
+    func testClaimExactAwaitingPresentationTimesOutWhenHandlerNeverPresents() async throws {
+        let handler = PresentationScriptedHandler()
+        handler.mode = .hangWithoutPresenting
+        let loop = makeLoop(handler, presentationWaitTimeout: .milliseconds(50))
+
+        let opened = await loop.claimExact(
+            requestID: pending, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            awaitPresentation: true, throttled: true
+        )
+        XCTAssertFalse(opened, "awaitPresentation must fail closed on its bounded timeout rather than hang")
+        XCTAssertEqual(handler.finished, 0)
+
+        handler.release()
+        try await eventually { handler.finished == 1 }
+    }
+
+    func testDispatchPreservesDeferredHoldBackWhenResultStoreReadFails() async throws {
+        let faultingStore = FaultingDeviceResultStore(inner: results)
+        let handler = PresentationScriptedHandler()
+        let loop = makeLoop(handler, results: faultingStore)
+
+        // Step 1: defer the lease until deadline.
+        handler.mode = .deferLease
+        let initial = await loop.claimExact(
+            requestID: pending, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate]
+        )
+        XCTAssertTrue(initial)
+        try await eventually { handler.finished == 1 }
+
+        // Step 2: re-open fails without presenting AND results.load() fails on post-handle check.
+        handler.mode = .failWithoutPresenting
+        handler.onBeforeReturn = { faultingStore.failNextLoad = true }
+        let reopened = await loop.claimExact(
+            requestID: pending, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            awaitPresentation: true
+        )
+        XCTAssertFalse(reopened)
+        try await eventually { handler.finished == 2 }
+        handler.onBeforeReturn = nil
+
+        // Step 3: past 30s ordinary hold-back, the original deferral must still be intact.
+        clock = clock.addingTimeInterval(DeviceRequestLoop.heldBackSeconds + 30)
+        await loop.activated()
+        let catchUp = claims(origin).last(where: { $0.body?["request_id"] == nil })
+        XCTAssertEqual(catchUp?.body?["exclude"] as? [String], ["lease-1"])
     }
 
     // MARK: Helpers
@@ -463,10 +631,12 @@ private final class PresentationScriptedHandler: DeviceRequestHandling {
         case deferLease
         case failWithoutPresenting
         case presentAndHold
+        case hangWithoutPresenting
     }
 
     let operations: Set<DeviceRequestOperation> = Set(DeviceRequestOperation.allCases)
     var mode: Mode = .failWithoutPresenting
+    var onBeforeReturn: (@MainActor () -> Void)?
     private(set) var finished = 0
     private var continuation: CheckedContinuation<Void, Never>?
 
@@ -482,7 +652,12 @@ private final class PresentationScriptedHandler: DeviceRequestHandling {
             await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
                 continuation = cont
             }
+        case .hangWithoutPresenting:
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                continuation = cont
+            }
         }
+        onBeforeReturn?()
         finished += 1
     }
 
@@ -490,5 +665,26 @@ private final class PresentationScriptedHandler: DeviceRequestHandling {
         let cont = continuation
         continuation = nil
         cont?.resume()
+    }
+}
+
+private final class FaultingDeviceResultStore: DeviceResultStoring {
+    private let inner: DeviceResultStoring
+    var failNextLoad = false
+
+    init(inner: DeviceResultStoring) {
+        self.inner = inner
+    }
+
+    func load() throws -> [DeviceResultEntry] {
+        if failNextLoad {
+            failNextLoad = false
+            throw CocoaError(.fileReadUnknown)
+        }
+        return try inner.load()
+    }
+
+    func save(_ entries: [DeviceResultEntry]) throws {
+        try inner.save(entries)
     }
 }
