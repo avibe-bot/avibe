@@ -2593,8 +2593,15 @@ fn receive_native_deep_link(app: &AppHandle, arguments: impl IntoIterator<Item =
     }
     let mut updates_requested = false;
     let mut workbench_arguments = Vec::new();
+    // Only launcher activations that brought their Show window forward: the
+    // main window must not flash in front of it.
+    let mut focused_only = !arguments.is_empty();
     for argument in arguments {
         let argument: &str = argument.as_ref();
+        if show_entry::focus(app, argument) {
+            continue;
+        }
+        focused_only = false;
         if show_entry::receive(app, argument) {
             continue;
         } else if argument == updater::OPEN_URL {
@@ -2605,6 +2612,9 @@ fn receive_native_deep_link(app: &AppHandle, arguments: impl IntoIterator<Item =
             }
             workbench_arguments.push(argument.to_owned());
         }
+    }
+    if focused_only {
+        return;
     }
     if updates_requested {
         request_desktop_updates(app);
@@ -3303,6 +3313,7 @@ pub fn run() {
             show_entry::desktop_show_status
         ])
         .setup(|app| {
+            show_entry::refresh_installed(app.handle());
             #[cfg(feature = "bundled-runtime")]
             let bootstrap_log = BootstrapLog::at(app.path().app_local_data_dir()?.join(BOOTSTRAP_LOG_NAME));
             let host = {

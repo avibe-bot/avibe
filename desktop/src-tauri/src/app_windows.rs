@@ -836,16 +836,50 @@ pub(crate) async fn open_legacy(view: &Webview, request: Request) -> Result<(), 
 }
 /// System launchers must observe stale/failure, rather than treating either as
 /// a successful legacy request or navigating the Workbench as a fallback.
+/// An opened entry also names the window that shows it, which its launcher follows.
 pub(crate) async fn open_system_entry(
     view: &Webview,
     request: Request,
     receipt: avibe_runtime_host::instance_client::coordinator::ShowReceipt,
-) -> Status {
+) -> (Status, Option<String>) {
     let Some(source) = Source::capture(view) else {
-        return Status::Stale;
+        return (Status::Stale, None);
     };
     let _launch = LAUNCH_LOCK.lock().await;
-    launch_owned(&source, &request, false, Some(receipt)).await
+    let status = launch_owned(&source, &request, false, Some(receipt)).await;
+    let label = match (status, request.target(false)) {
+        (Status::Opened, Ok(target)) => {
+            reusable(source.view.app_handle(), &target, &source.runtime).map(|(label, _)| label)
+        }
+        _ => None,
+    };
+    (status, label)
+}
+/// Bring an open, unretired app window to the front, as a launch that reuses it does.
+pub(crate) fn focus(app: &AppHandle, label: &str) -> bool {
+    let live = registry(app)
+        .0
+        .lock()
+        .expect("app windows")
+        .windows
+        .get(label)
+        .is_some_and(|entry| !entry.retired.load(Ordering::SeqCst));
+    live && app.get_webview_window(label).is_some_and(|window| activate(&window))
+}
+/// The open window a non-new-window launch of `target` from `runtime` reuses.
+fn reusable(app: &AppHandle, target: &AppWindowTarget, runtime: &AppRuntime) -> Option<(String, Arc<AppWindow>)> {
+    let reg = registry(app);
+    let reg = reg.0.lock().expect("app windows");
+    let mut matches: Vec<_> = reg
+        .windows
+        .iter()
+        .filter(|(_, e)| !e.retired.load(Ordering::SeqCst) && &e.target == target && e.runtime.same_document(runtime))
+        .map(|(label, e)| (label.clone(), e.clone()))
+        .collect();
+    matches.sort_by_key(|(label, _)| (label != &target.base_label(), label.clone()));
+    matches
+        .into_iter()
+        .find(|(label, _)| app.get_webview_window(label).is_some())
 }
 pub(crate) struct ShowLaunch {
     source: Source,
@@ -1010,20 +1044,7 @@ async fn launch_owned(
     let existing = if request.new_window {
         None
     } else {
-        let reg = registry(app);
-        let reg = reg.0.lock().expect("app windows");
-        let mut matches: Vec<_> = reg
-            .windows
-            .iter()
-            .filter(|(_, e)| {
-                !e.retired.load(Ordering::SeqCst) && e.target == target && e.runtime.same_document(&source.runtime)
-            })
-            .map(|(label, e)| (label.clone(), e.clone()))
-            .collect();
-        matches.sort_by_key(|(label, _)| (label != &target.base_label(), label.clone()));
-        matches
-            .into_iter()
-            .find(|(label, _)| app.get_webview_window(label).is_some())
+        reusable(app, &target, &source.runtime)
     };
     if let Some((label, entry)) = existing {
         let window = app.get_webview_window(&label).expect("registered app window");
@@ -1308,6 +1329,8 @@ async fn launch_owned(
             // and directory until the existing retirement operation completes.
             drop(begin_retirement(&cleanup_app, &cleanup_label, &cleanup_entry));
             crate::direct::shell::poke(&cleanup_app);
+            // Its Mac App launcher quits with the last window it follows.
+            crate::show_entry::detach(&cleanup_app, &cleanup_label);
         }
     });
     let projected = if source.runtime.disposable {
@@ -1391,6 +1414,9 @@ fn begin_retirement(app: &AppHandle, label: &str, entry: &Arc<AppWindow>) -> Cle
         let mut reg = reg.0.lock().expect("app windows");
         reg.retired_work.register(label, entry, &entry.retired, &entry.cleanup);
     }
+    // Retirement hides the window before its store completes and it is
+    // destroyed; its Mac App launcher stops standing for it now.
+    crate::show_entry::detach(app, label);
     let app_owned = app.clone();
     let label_owned = label.to_owned();
     let owned = entry.clone();
