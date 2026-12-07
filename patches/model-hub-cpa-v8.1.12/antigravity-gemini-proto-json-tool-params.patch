@@ -1,5 +1,5 @@
 diff --git a/internal/runtime/executor/antigravity_executor_request.go b/internal/runtime/executor/antigravity_executor_request.go
-index 7ea04a3e7..b378748fb 100644
+index 7ea04a3e..b378748f 100644
 --- a/internal/runtime/executor/antigravity_executor_request.go
 +++ b/internal/runtime/executor/antigravity_executor_request.go
 @@ -1293,18 +1293,24 @@ var antigravityDeclarationContainers = []string{"functionDeclarations", "functio
@@ -76,7 +76,7 @@ index 7ea04a3e7..b378748fb 100644
  	var doc *ojson.Doc
  	changed := false
 diff --git a/internal/runtime/executor/antigravity_preupstream_rewrite_legacy_oracle_test.go b/internal/runtime/executor/antigravity_preupstream_rewrite_legacy_oracle_test.go
-index c1917ff64..82dfba867 100644
+index c1917ff6..82dfba86 100644
 --- a/internal/runtime/executor/antigravity_preupstream_rewrite_legacy_oracle_test.go
 +++ b/internal/runtime/executor/antigravity_preupstream_rewrite_legacy_oracle_test.go
 @@ -206,13 +206,22 @@ func legacySanitizeAntigravityRequestSchemas(payloadStr string, useAntigravitySc
@@ -132,7 +132,7 @@ index c1917ff64..82dfba867 100644
  			continue
  		}
 diff --git a/internal/runtime/executor/antigravity_schema_sanitize_test.go b/internal/runtime/executor/antigravity_schema_sanitize_test.go
-index 77fcb888d..ca38b82dc 100644
+index 77fcb888..ca38b82d 100644
 --- a/internal/runtime/executor/antigravity_schema_sanitize_test.go
 +++ b/internal/runtime/executor/antigravity_schema_sanitize_test.go
 @@ -102,8 +102,11 @@ func TestSanitizeAntigravityRequestSchemasStillCleansSchemas(t *testing.T) {
@@ -348,7 +348,7 @@ index 77fcb888d..ca38b82dc 100644
 +}
 diff --git a/internal/util/gemini_proto_json.go b/internal/util/gemini_proto_json.go
 new file mode 100644
-index 000000000..3703a89eb
+index 00000000..3703a89e
 --- /dev/null
 +++ b/internal/util/gemini_proto_json.go
 @@ -0,0 +1,211 @@
@@ -565,10 +565,10 @@ index 000000000..3703a89eb
 +}
 diff --git a/internal/util/gemini_proto_json_test.go b/internal/util/gemini_proto_json_test.go
 new file mode 100644
-index 000000000..5f7d5f8be
+index 00000000..9af39d44
 --- /dev/null
 +++ b/internal/util/gemini_proto_json_test.go
-@@ -0,0 +1,237 @@
+@@ -0,0 +1,242 @@
 +package util
 +
 +import (
@@ -774,7 +774,7 @@ index 000000000..5f7d5f8be
 +}
 +
 +func TestCleanJSONSchemaForAntigravityGeminiProtoToolKeepsAGYConstraints(t *testing.T) {
-+	input := `{"type":"object","title":"drop","$comment":"drop","properties":{"Action":{"type":"string","enum":["list","kill"],"minLength":1},"n":{"type":"number","enum":[1,2]}},"required":["Action"]}`
++	input := `{"type":"object","title":"drop","$comment":"drop","properties":{"Action":{"type":"string","enum":["list","kill"],"minLength":1},"n":{"type":"number","enum":[1,2]},"range":{"type":"number","minimum":0,"maximum":10}},"required":["Action"]}`
 +	got := ojson.Parse(CleanJSONSchemaForAntigravityGeminiProtoTool(input, false))
 +	if got.Get("title").Exists() || got.Get("$comment").Exists() {
 +		t.Fatalf("unsupported metadata survived: %s", got.Raw)
@@ -802,12 +802,17 @@ index 000000000..5f7d5f8be
 +			t.Fatalf("enum member is not a string: %s", n.Raw)
 +		}
 +	}
++	rangeSchema := got.Get("properties.range")
++	if rangeSchema.Get("minimum").Type != ojson.Number || rangeSchema.Get("minimum").Raw != "0" ||
++		rangeSchema.Get("maximum").Type != ojson.Number || rangeSchema.Get("maximum").Raw != "10" {
++		t.Fatalf("Schema proto minimum/maximum must stay numeric: %s", rangeSchema.Raw)
++	}
 +	if recleaned := CleanJSONSchemaForAntigravityGeminiProtoTool(got.Raw, false); recleaned != got.Raw {
 +		t.Fatalf("gemini proto tool cleaner is not idempotent:\nfirst:  %s\nsecond: %s", got.Raw, recleaned)
 +	}
 +}
 diff --git a/internal/util/gemini_schema.go b/internal/util/gemini_schema.go
-index 5269345a8..1d5a59fac 100644
+index 5269345a..a4310237 100644
 --- a/internal/util/gemini_schema.go
 +++ b/internal/util/gemini_schema.go
 @@ -43,6 +43,9 @@ type jsonSchemaCleanOptions struct {
@@ -858,7 +863,7 @@ index 5269345a8..1d5a59fac 100644
  	jsonStr = dropIgnoredEnumsToHints(jsonStr, options)
  	jsonStr = applyStrippedEnumHints(jsonStr, strippedEnumHints)
  	if !options.preserveAdditionalPropertiesFalse && !options.preserveAllAdditionalProperties {
-@@ -2035,9 +2060,33 @@ func constraintKeywords(options jsonSchemaCleanOptions) []string {
+@@ -2035,9 +2060,35 @@ func constraintKeywords(options jsonSchemaCleanOptions) []string {
  	if options.antigravitySemantics {
  		keywords = append(keywords, "minimum", "maximum", "multipleOf")
  	}
@@ -887,6 +892,8 @@ index 5269345a8..1d5a59fac 100644
 +	"maxProperties": {},
 +	"pattern":       {},
 +	"format":        {},
++	"minimum":       {},
++	"maximum":       {},
 +}
 +
  func moveConstraintsToDescription(jsonStr string, options jsonSchemaCleanOptions) string {

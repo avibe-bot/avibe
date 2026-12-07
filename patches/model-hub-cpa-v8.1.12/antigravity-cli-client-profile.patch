@@ -1,0 +1,413 @@
+diff --git a/config.example.yaml b/config.example.yaml
+index af33435..fb28c77 100644
+--- a/config.example.yaml
++++ b/config.example.yaml
+@@ -1361,6 +1361,7 @@ oauth:
+       # gzip-request-min-bytes: -1              # -1 disables compression; 0 considers every generation body
+       # preserve-stream-usage-metadata: false   # preserve intermediate usage in upstream SSE frames
+       # user-agent-platform: darwin/arm64       # host or an explicit Go OS/architecture pair
++      # client-profile: hub                      # upstream client family: hub (default) or cli (imitate agy)
+       # strict-hub-envelope: false              # generate session-scoped Hub request IDs
+       # Set connection-pool.reuse-within-turn to true to reuse one connection across legs without cross-turn pooling.
+       # Set connection-pool.share-with-probes to true to share an enabled credential pool with discovery.
+diff --git a/internal/config/antigravity_parity_test.go b/internal/config/antigravity_parity_test.go
+index 25ffd99..55cb4ca 100644
+--- a/internal/config/antigravity_parity_test.go
++++ b/internal/config/antigravity_parity_test.go
+@@ -17,6 +17,7 @@ func TestAntigravityOptInSettingsSurviveLoading(t *testing.T) {
+       gzip-request-min-bytes: 0
+       preserve-stream-usage-metadata: true
+       user-agent-platform: linux/amd64
++      client-profile: cli
+       strict-hub-envelope: true
+       connection-pool:
+         share-with-probes: true
+@@ -29,7 +30,7 @@ func TestAntigravityOptInSettingsSurviveLoading(t *testing.T) {
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	for _, setting := range []string{"refresh-mode: lazy", "refresh-lead: 250s", "gzip-request-min-bytes: 0", "preserve-stream-usage-metadata: true", "user-agent-platform: linux/amd64", "strict-hub-envelope: true", "share-with-probes: true"} {
++	for _, setting := range []string{"refresh-mode: lazy", "refresh-lead: 250s", "gzip-request-min-bytes: 0", "preserve-stream-usage-metadata: true", "user-agent-platform: linux/amd64", "client-profile: cli", "strict-hub-envelope: true", "share-with-probes: true"} {
+ 		if !strings.Contains(string(raw), setting) {
+ 			t.Errorf("runtime configuration dropped %q", setting)
+ 		}
+diff --git a/internal/config/config_normalization.go b/internal/config/config_normalization.go
+index 9ea238f..c589ee8 100644
+--- a/internal/config/config_normalization.go
++++ b/internal/config/config_normalization.go
+@@ -543,6 +543,12 @@ func (cfg AntigravityConfig) Validate() error {
+ 		return fmt.Errorf("invalid %suser-agent-platform %q: expected host or a Go OS/architecture pair", prefix, cfg.UserAgentPlatform)
+ 	}
+ 
++	switch strings.ToLower(strings.TrimSpace(cfg.ClientProfile)) {
++	case "", "hub", "cli":
++	default:
++		return fmt.Errorf("invalid %sclient-profile %q: expected hub or cli", prefix, cfg.ClientProfile)
++	}
++
+ 	switch raw := strings.TrimSpace(cfg.TOSPauseWindow); strings.ToLower(raw) {
+ 	case "", "0", "off", "false", "none", "disabled":
+ 	default:
+diff --git a/internal/config/config_types.go b/internal/config/config_types.go
+index d4f46f4..0125cca 100644
+--- a/internal/config/config_types.go
++++ b/internal/config/config_types.go
+@@ -307,7 +307,10 @@ type AntigravityConfig struct {
+ 	GzipRequestMinBytes         *int   `yaml:"gzip-request-min-bytes,omitempty" json:"gzip-request-min-bytes,omitempty"`
+ 	PreserveStreamUsageMetadata bool   `yaml:"preserve-stream-usage-metadata,omitempty" json:"preserve-stream-usage-metadata,omitempty"`
+ 	UserAgentPlatform           string `yaml:"user-agent-platform,omitempty" json:"user-agent-platform,omitempty"`
+-	StrictHubEnvelope           bool   `yaml:"strict-hub-envelope,omitempty" json:"strict-hub-envelope,omitempty"`
++	// ClientProfile selects the upstream client family the executor imitates:
++	// "hub" (default, Antigravity desktop app) or "cli" (Antigravity CLI / agy).
++	ClientProfile     string `yaml:"client-profile,omitempty" json:"client-profile,omitempty"`
++	StrictHubEnvelope bool   `yaml:"strict-hub-envelope,omitempty" json:"strict-hub-envelope,omitempty"`
+ 
+ 	// SensitiveWords is a list of words to obfuscate with invisible combining grapheme joiners in system instructions.
+ 	SensitiveWords []string `yaml:"sensitive-words,omitempty" json:"sensitive-words,omitempty"`
+diff --git a/internal/misc/antigravity_version.go b/internal/misc/antigravity_version.go
+index 1763b72..2699ebf 100644
+--- a/internal/misc/antigravity_version.go
++++ b/internal/misc/antigravity_version.go
+@@ -244,6 +244,35 @@ func antigravityEffectiveVersion() string {
+ 	return version
+ }
+ 
++// Antigravity CLI (agy) identity. Unlike the Hub desktop application, the CLI
++// identifies itself as antigravity/cli/<version>, reports os_type/arch platform
++// metadata and appends the OAuth auth method. Keep the version/CL pair in sync
++// with the agy release Avibe tracks; an explicit credential user_agent still
++// takes precedence over both profiles.
++const (
++	AntigravityCLIVersion    = "1.5.25"
++	AntigravityCLIChangelist = "1036773067"
++	AntigravityCLIAuthMethod = "consumer"
++)
++
++// AntigravityCLIUserAgent returns the User-Agent the Antigravity CLI sends on
++// generate, stream, token-count and model requests.
++func AntigravityCLIUserAgent() string { return AntigravityCLIUserAgentForPlatform("") }
++
++// AntigravityCLIUserAgentForPlatform is AntigravityCLIUserAgent with an
++// explicit host or Go OS/architecture pair, mirroring AntigravityUserAgentForPlatform.
++func AntigravityCLIUserAgentForPlatform(platform string) string {
++	platformLabel := "os_type=" + runtime.GOOS + "; arch=" + runtime.GOARCH
++	platform = strings.TrimSpace(platform)
++	if platform != "" && platform != "host" {
++		if osName, arch, ok := strings.Cut(platform, "/"); ok && osName != "" && arch != "" {
++			platformLabel = "os_type=" + osName + "; arch=" + arch
++		}
++	}
++	return fmt.Sprintf("antigravity/cli/%s (aidev_client; %s; cl=%s; auth_method=%s)",
++		AntigravityCLIVersion, platformLabel, AntigravityCLIChangelist, AntigravityCLIAuthMethod)
++}
++
+ // AntigravityUserAgent returns the User-Agent string used by the Antigravity Hub family.
+ func AntigravityUserAgent() string { return AntigravityUserAgentForPlatform("") }
+ 
+diff --git a/internal/runtime/executor/antigravity_cli_client_profile_test.go b/internal/runtime/executor/antigravity_cli_client_profile_test.go
+new file mode 100644
+index 0000000..cf0babc
+--- /dev/null
++++ b/internal/runtime/executor/antigravity_cli_client_profile_test.go
+@@ -0,0 +1,135 @@
++package executor
++
++import (
++	"context"
++	"runtime"
++	"strconv"
++	"strings"
++	"testing"
++
++	"github.com/MoeForge/moego/ojson"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
++	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
++)
++
++func antigravityCLIProfilePayload() []byte {
++	return []byte(`{
++		"request": {
++			"contents": [
++				{"role": "user", "parts": [{"text": "<USER_REQUEST>\nReply only OK.\n</USER_REQUEST>"}]}
++			],
++			"systemInstruction": {"role": "user", "parts": [{"text": "<System Prompt>\nYou are a minimal agent.\n</System Prompt>"}]},
++			"tools": [{"functionDeclarations": [{"name": "call_mcp_tool", "description": "Call a lazy-loaded MCP tool.", "parameters": {"type": "OBJECT", "properties": {"ServerName": {"type": "STRING"}}, "required": ["ServerName"]}}]}],
++			"generationConfig": {"maxOutputTokens": 262144, "thinkingConfig": {"includeThoughts": true, "thinkingLevel": "HIGH"}}
++		}
++	}`)
++}
++
++func TestAntigravityCLIClientProfileMatchesCLIEnvelope(t *testing.T) {
++	auth := &cliproxyauth.Auth{ID: t.Name(), Provider: "antigravity", Metadata: map[string]any{"project_id": "aicode-consumers"}}
++	cliproxyauth.StoreAntigravityModelEnums(context.Background(), auth, map[string]string{"gemini-4-neon-high": "MODEL_PLACEHOLDER_M532"})
++	e := &AntigravityExecutor{cfg: &config.Config{Antigravity: config.AntigravityConfig{ClientProfile: "cli"}}}
++	req, body, errBuild := e.buildRequestDoc(context.Background(), auth, "token", "gemini-4-neon-high", ojson.NewDoc(antigravityCLIProfilePayload()), true, "", "https://daily-cloudcode-pa.googleapis.com")
++	if errBuild != nil {
++		t.Fatal(errBuild)
++	}
++
++	wantUA := "antigravity/cli/1.5.25 (aidev_client; os_type=" + runtime.GOOS + "; arch=" + runtime.GOARCH + "; cl=1036773067; auth_method=consumer)"
++	if got := req.Header.Get("User-Agent"); got != wantUA {
++		t.Fatalf("User-Agent = %q, want %q", got, wantUA)
++	}
++	if got := ojson.GetBytes(body, "userAgent").String(); got != "antigravity" {
++		t.Fatalf("userAgent = %q, want antigravity", got)
++	}
++	if got := ojson.GetBytes(body, "requestType").String(); got != "custom_agent" {
++		t.Fatalf("requestType = %q, want custom_agent", got)
++	}
++	requestID := ojson.GetBytes(body, "requestId").String()
++	segments := strings.Split(requestID, "/")
++	if len(segments) != 5 || segments[0] != "custom_agent" || segments[4] != "1" {
++		t.Fatalf("requestId = %q, want custom_agent/<cascade>/<ms>/<trajectory>/1", requestID)
++	}
++	labels := ojson.GetBytes(body, "request.labels")
++	for key, want := range map[string]string{
++		"cascade_id":               segments[1],
++		"root_cascade_id":          segments[1],
++		"trajectory_id":            segments[3],
++		"request_id":               segments[3] + "-0",
++		"last_step_index":          "0",
++		"trajectory_source":        "CORTEX_TRAJECTORY_SOURCE_CLI",
++		"used_claude":              "false",
++		"used_claude_conservative": "false",
++		"used_non_gemini_model":    "false",
++	} {
++		if got := labels.Get(key).Str; got != want {
++			t.Errorf("label %s = %q, want %q", key, got, want)
++		}
++	}
++	sessionID := ojson.GetBytes(body, "request.sessionId").String()
++	if parsed, errParse := strconv.ParseInt(sessionID, 10, 64); errParse != nil || parsed < 0 {
++		t.Fatalf("sessionId = %q, want a positive signed 64-bit decimal", sessionID)
++	}
++	if got := ojson.GetBytes(body, "request.generationConfig.maxOutputTokens").Int(); got != 262144 {
++		t.Fatalf("maxOutputTokens = %d, want 262144", got)
++	}
++	if got := ojson.GetBytes(body, "request.generationConfig.thinkingConfig.thinkingLevel").String(); got != "HIGH" {
++		t.Fatalf("thinkingLevel = %q, want HIGH", got)
++	}
++	if got := ojson.GetBytes(body, "request.generationConfig.thinkingConfig.includeThoughts"); got.Type != ojson.True {
++		t.Fatalf("includeThoughts = %s, want true", got.Raw)
++	}
++	// Label key order is part of the native wire format.
++	raw := string(body)
++	order := []string{"\"cascade_id\"", "\"last_step_index\"", "\"model_enum\"", "\"request_id\"", "\"root_cascade_id\"", "\"trajectory_id\"", "\"trajectory_source\"", "\"used_claude\"", "\"used_claude_conservative\"", "\"used_non_gemini_model\""}
++	last := -1
++	for _, key := range order {
++		idx := strings.Index(raw, key)
++		if idx < 0 {
++			t.Fatalf("label %s missing from payload: %s", key, raw)
++		}
++		if idx < last {
++			t.Fatalf("label %s is out of wire order: %s", key, raw)
++		}
++		last = idx
++	}
++}
++
++func TestAntigravityHubClientProfileIsUnchanged(t *testing.T) {
++	auth := &cliproxyauth.Auth{ID: t.Name(), Provider: "antigravity", Metadata: map[string]any{"project_id": "aicode-consumers"}}
++	e := &AntigravityExecutor{cfg: &config.Config{Antigravity: config.AntigravityConfig{ClientProfile: "hub"}}}
++	req, body, errBuild := e.buildRequestDoc(context.Background(), auth, "token", "gemini-3-flash", ojson.NewDoc(antigravityCLIProfilePayload()), true, "", "https://daily-cloudcode-pa.googleapis.com")
++	if errBuild != nil {
++		t.Fatal(errBuild)
++	}
++	if got := req.Header.Get("User-Agent"); !strings.HasPrefix(got, "antigravity/hub/") {
++		t.Fatalf("User-Agent = %q, want the Hub family", got)
++	}
++	if got := ojson.GetBytes(body, "requestType").String(); got != "agent" {
++		t.Fatalf("requestType = %q, want agent", got)
++	}
++	if got := ojson.GetBytes(body, "request.labels.trajectory_source"); got.Exists() {
++		t.Fatalf("hub profile must not add trajectory_source: %s", got.Raw)
++	}
++	if got := ojson.GetBytes(body, "request.generationConfig.maxOutputTokens"); got.Exists() {
++		t.Fatalf("hub profile keeps stripping maxOutputTokens for non-Claude models: %s", got.Raw)
++	}
++}
++
++func TestAntigravityExplicitHubUserAgentKeepsHubEnvelope(t *testing.T) {
++	auth := &cliproxyauth.Auth{ID: t.Name(), Provider: "antigravity", Metadata: map[string]any{"project_id": "aicode-consumers"}}
++	auth.Attributes = map[string]string{"user_agent": "antigravity/hub/2.37.0 (aidev_client; os_type=darwin; arch=arm64; cl=1033035865)"}
++	e := &AntigravityExecutor{cfg: &config.Config{Antigravity: config.AntigravityConfig{ClientProfile: "cli"}}}
++	req, body, errBuild := e.buildRequestDoc(context.Background(), auth, "token", "gemini-3-flash", ojson.NewDoc(antigravityCLIProfilePayload()), true, "", "https://daily-cloudcode-pa.googleapis.com")
++	if errBuild != nil {
++		t.Fatal(errBuild)
++	}
++	if got := req.Header.Get("User-Agent"); got != auth.Attributes["user_agent"] {
++		t.Fatalf("User-Agent = %q, want the explicit credential UA", got)
++	}
++	if got := ojson.GetBytes(body, "requestType").String(); got != "agent" {
++		t.Fatalf("requestType = %q, want agent", got)
++	}
++	if got := ojson.GetBytes(body, "request.labels.trajectory_source"); got.Exists() {
++		t.Fatalf("explicit Hub UA must not add trajectory_source: %s", got.Raw)
++	}
++}
+diff --git a/internal/runtime/executor/antigravity_executor_request.go b/internal/runtime/executor/antigravity_executor_request.go
+index 7ea04a3..7750aa9 100644
+--- a/internal/runtime/executor/antigravity_executor_request.go
++++ b/internal/runtime/executor/antigravity_executor_request.go
+@@ -710,7 +710,8 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
+ 	// rather than overwritten by freshly generated defaults.
+ 	helps.CanonicalizeAntigravitySessionIDDoc(doc)
+ 	helps.CanonicalizeAntigravityLabelsDoc(doc)
+-	isAgent := geminiToAntigravityDocForAuthWithFailover(doc, selection, projectID, auth, reqOpts.preserveSafetySettings, reqOpts.crossAccountFailover, e.cfg != nil && e.cfg.Antigravity.StrictHubEnvelope, derivedSessionIDs...)
++	cliClientProfile := antigravityCLIProfileActive(auth, e.cfg)
++	isAgent := geminiToAntigravityDocForAuthWithClientProfile(doc, selection, projectID, auth, reqOpts.preserveSafetySettings, reqOpts.crossAccountFailover, e.cfg != nil && e.cfg.Antigravity.StrictHubEnvelope, cliClientProfile, derivedSessionIDs...)
+ 	if useAICode {
+ 		if !reqOpts.preserveSafetySettings {
+ 			_ = doc.Delete("request.safety_settings")
+@@ -783,9 +784,16 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
+ 					_ = doc.Set("request.toolConfig.functionCallingConfig.mode", "VALIDATED")
+ 				}
+ 			}
+-		} else if selection.MaxOutputTokens == 0 {
++		} else if selection.MaxOutputTokens == 0 && !cliClientProfile {
++			// The CLI always states an output limit; keep a caller-provided one
++			// instead of deleting it when the catalog offers no variant limit.
+ 			stripAntigravityMaxOutputTokensDoc(doc)
+ 		}
++		if cliClientProfile {
++			if level := doc.Get("request.generationConfig.thinkingConfig.thinkingLevel"); level.Exists() && strings.TrimSpace(level.String()) != "" {
++				_ = doc.Set("request.generationConfig.thinkingConfig.includeThoughts", true)
++			}
++		}
+ 	}
+ 
+ 	applyAntigravityNativeSignatureReplayIfNeededDoc(modelName, doc)
+@@ -1744,15 +1752,72 @@ func resolveHost(base string) string {
+ 	return strings.TrimPrefix(strings.TrimPrefix(base, "https://"), "http://")
+ }
+ 
++const (
++	antigravityClientProfileHub = "hub"
++	antigravityClientProfileCLI = "cli"
++)
++
++// antigravityClientProfile returns the upstream client family the executor
++// imitates for this request. The default stays the Hub desktop application;
++// "cli" switches generate/stream/token/model calls to the Antigravity CLI
++// (agy) identity and envelope.
++func antigravityClientProfile(cfg *config.Config) string {
++	if cfg == nil {
++		return antigravityClientProfileHub
++	}
++	if strings.EqualFold(strings.TrimSpace(cfg.Antigravity.ClientProfile), antigravityClientProfileCLI) {
++		return antigravityClientProfileCLI
++	}
++	return antigravityClientProfileHub
++}
++
++func isAntigravityCLIClientProfile(cfg *config.Config) bool {
++	return antigravityClientProfile(cfg) == antigravityClientProfileCLI
++}
++
++// antigravityCLIProfileActive reports whether this request uses the CLI
++// identity. An explicit credential user_agent is authoritative: an
++// antigravity/cli/... UA selects the CLI profile, while any other explicit UA
++// keeps the Hub envelope.
++func antigravityCLIProfileActive(auth *cliproxyauth.Auth, cfg *config.Config) bool {
++	if configured := strings.ToLower(strings.TrimSpace(antigravityConfiguredUserAgent(auth))); configured != "" {
++		return strings.HasPrefix(configured, "antigravity/cli/")
++	}
++	return isAntigravityCLIClientProfile(cfg)
++}
++
+ func resolveUserAgent(auth *cliproxyauth.Auth, cfgs ...*config.Config) string {
+-	if len(cfgs) > 0 && cfgs[0] != nil && cfgs[0].Antigravity.UserAgentPlatform != "" && antigravityConfiguredUserAgent(auth) == "" {
+-		return misc.AntigravityUserAgentForPlatform(cfgs[0].Antigravity.UserAgentPlatform)
++	if configured := strings.TrimSpace(antigravityConfiguredUserAgent(auth)); configured != "" {
++		return misc.AntigravityRequestUserAgent(configured)
+ 	}
+-	return misc.AntigravityRequestUserAgent(antigravityConfiguredUserAgent(auth))
++	var cfg *config.Config
++	if len(cfgs) > 0 {
++		cfg = cfgs[0]
++	}
++	platform := ""
++	if cfg != nil {
++		platform = cfg.Antigravity.UserAgentPlatform
++	}
++	if isAntigravityCLIClientProfile(cfg) {
++		return misc.AntigravityCLIUserAgentForPlatform(platform)
++	}
++	if cfg != nil && platform != "" {
++		return misc.AntigravityUserAgentForPlatform(platform)
++	}
++	return misc.AntigravityUserAgent()
+ }
+ 
+ func resolveLoadCodeAssistUserAgent(auth *cliproxyauth.Auth, cfgs ...*config.Config) string {
+-	return misc.AntigravityLoadCodeAssistUserAgent(resolveUserAgent(auth, cfgs...))
++	// Account/project negotiation stays on the Hub identity even under the CLI
++	// profile: it decides entitlement, and no CLI capture covers it yet.
++	if configured := strings.TrimSpace(antigravityConfiguredUserAgent(auth)); configured != "" {
++		return misc.AntigravityLoadCodeAssistUserAgent(configured)
++	}
++	platform := ""
++	if len(cfgs) > 0 && cfgs[0] != nil {
++		platform = cfgs[0].Antigravity.UserAgentPlatform
++	}
++	return misc.AntigravityLoadCodeAssistUserAgent(misc.AntigravityUserAgentForPlatform(platform))
+ }
+ 
+ func antigravityConfiguredUserAgent(auth *cliproxyauth.Auth) string {
+@@ -1896,6 +1961,10 @@ func geminiToAntigravityDocForAuthWithOptions(doc *ojson.Doc, selection cliproxy
+ }
+ 
+ func geminiToAntigravityDocForAuthWithFailover(doc *ojson.Doc, selection cliproxyauth.AntigravityModelSelection, projectID string, auth *cliproxyauth.Auth, preserveSafetySettings, crossAccountFailover, strict bool, derivedSessionIDs ...string) bool {
++	return geminiToAntigravityDocForAuthWithClientProfile(doc, selection, projectID, auth, preserveSafetySettings, crossAccountFailover, strict, false, derivedSessionIDs...)
++}
++
++func geminiToAntigravityDocForAuthWithClientProfile(doc *ojson.Doc, selection cliproxyauth.AntigravityModelSelection, projectID string, auth *cliproxyauth.Auth, preserveSafetySettings, crossAccountFailover, strict, cliClientProfile bool, derivedSessionIDs ...string) bool {
+ 	if doc == nil {
+ 		return false
+ 	}
+@@ -1919,6 +1988,10 @@ func geminiToAntigravityDocForAuthWithFailover(doc *ojson.Doc, selection cliprox
+ 	case !reqTypeRes.Exists() || (reqTypeRes.Type == ojson.String && strings.TrimSpace(reqTypeRes.Str) == ""):
+ 		if isImageModel {
+ 			reqType = "image_gen"
++		} else if cliClientProfile {
++			// The Antigravity CLI runs a custom agent: its request type is
++			// custom_agent, and requestId uses the same prefix.
++			reqType = "custom_agent"
+ 		} else {
+ 			reqType = "agent"
+ 		}
+@@ -2022,6 +2095,12 @@ func geminiToAntigravityDocForAuthWithFailover(doc *ojson.Doc, selection cliprox
+ 					_ = doc.Set("request.sessionId", helps.HashAntigravitySessionID([]byte(effectiveCascade)))
+ 				}
+ 			}
++			if cliClientProfile {
++				// The CLI always sends a positive signed 64-bit sessionId and
++				// tags its own trajectory source.
++				_ = doc.Set("request.sessionId", positiveAntigravitySessionID(doc.Get("request.sessionId").String()))
++				_ = doc.Set("request.labels.trajectory_source", "CORTEX_TRAJECTORY_SOURCE_CLI")
++			}
+ 		} else {
+ 			if strings.TrimSpace(doc.Get("request.labels.request_id").String()) == "" {
+ 				if aicodeReqID := strings.TrimSpace(doc.Get("request.labels." + ojson.Escape("X-Aicode-Request-Id")).String()); aicodeReqID != "" {
+@@ -2079,6 +2158,21 @@ func scopeIncomingAntigravitySessionID(authID, incomingSessionID, derivedSession
+ 	return helps.ScopeAntigravitySessionIDForAuth(authID, incomingSessionID)
+ }
+ 
++// positiveAntigravitySessionID mirrors the Antigravity CLI's sessionId format:
++// a positive signed 64-bit decimal. Non-decimal values pass through unchanged.
++func positiveAntigravitySessionID(sessionID string) string {
++	sessionID = strings.TrimSpace(sessionID)
++	n, errParse := strconv.ParseInt(sessionID, 10, 64)
++	if errParse != nil || n >= 0 {
++		return sessionID
++	}
++	masked := n & 0x7FFFFFFFFFFFFFFF
++	if masked == 0 {
++		masked = 1
++	}
++	return strconv.FormatInt(masked, 10)
++}
++
+ func generateImageGenRequestID() string {
+ 	return fmt.Sprintf("image_gen/%d/%s/0", time.Now().UnixMilli(), uuid.NewString())
+ }

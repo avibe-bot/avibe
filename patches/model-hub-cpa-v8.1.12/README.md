@@ -56,17 +56,38 @@ the [v8.0.63 patch set](../model-hub-cpa-v8.0.63/README.md).
    `FunctionDeclaration.parameters` and `.response` as Gemini proto Schema
    JSON, matching AGY's `custom_agent` capture on `gemini-4-neon-high`:
    uppercase `type` (`OBJECT`/`STRING`), string int64 constraints
-   (`minLength: "1"`), and retained `enum`/`pattern`/`format`. Client
-   property names stay as sent (they are map keys, not proto fields). Claude
-   VALIDATED keeps the stricter JSON Schema dialect. JSON Schema carriers
-   (`parametersJsonSchema`, `parameters_json_schema`, `responseJsonSchema`)
-   are unchanged. Check `TestEncodeJSONSchemaAsGeminiProtoJSONMatchesAGYFunctionParameters`,
+   (`minLength: "1"`), and retained `enum`/`pattern`/`format` plus the
+   numeric `minimum`/`maximum` fields. Client property names stay as sent
+   (they are map keys, not proto fields). Claude VALIDATED keeps the stricter
+   JSON Schema dialect. The legacy `parametersJsonSchema` carrier is renamed
+   to `parameters` and encoded as proto; the snake_case
+   `parameters_json_schema` and `responseJsonSchema` carriers stay JSON
+   Schema. Check `TestEncodeJSONSchemaAsGeminiProtoJSONMatchesAGYFunctionParameters`,
    `TestCleanJSONSchemaForAntigravityGeminiProtoToolKeepsAGYConstraints`,
    `TestSanitizeAntigravityGeminiParametersMatchAGYProtoJSON`, and
    `TestSanitizeAntigravityClaudeParametersKeepValidatedJSONSchemaDialect`.
    Drop when upstream emits protojson Schema on Gemini Antigravity function
    declarations. This patch is not in `model-hub-engine-v8.1.12-1`; the next
    engine rebuild must apply it before the binaries change.
+9. **Antigravity CLI client profile.** Add the opt-in
+   `oauth.providers.antigravity.client-profile: hub|cli` setting. `cli`
+   switches the inference identity from the Hub desktop app to the
+   Antigravity CLI (agy) captured on `gemini-4-neon-high`:
+   `antigravity/cli/<version> (aidev_client; os_type=...; arch=...;
+   cl=...; auth_method=consumer)`, default `requestType: custom_agent` and a
+   matching `requestId` prefix, `labels.trajectory_source:
+   CORTEX_TRAJECTORY_SOURCE_CLI`, a positive signed 64-bit `sessionId`,
+   retention of a caller-provided `maxOutputTokens`, and `includeThoughts`
+   when a thinking level is present. `hub` stays the default. An explicit
+   `antigravity/cli/...` credential `user_agent` selects the CLI profile;
+   any other explicit UA keeps the Hub envelope. `loadCodeAssist` and model
+   discovery stay on the Hub identity. The version/CL constants track agy
+   releases. Check `TestAntigravityCLIClientProfileMatchesCLIEnvelope`,
+   `TestAntigravityHubClientProfileIsUnchanged`, and
+   `TestAntigravityExplicitHubUserAgentKeepsHubEnvelope`. Drop when upstream
+   provides a configurable Antigravity client profile. Not in
+   `model-hub-engine-v8.1.12-1`; enable with `client-profile: cli` after the
+   next engine rebuild.
 
 The primary retry-header checks on the patched source are
 `TestClaudeExecutor_ErrorCarriesRetryHeaders`,
