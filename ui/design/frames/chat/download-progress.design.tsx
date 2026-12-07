@@ -7,6 +7,7 @@ import type { ReactNode } from 'react';
 import { DownloadProgressToast, DownloadToastStack } from '@/components/ui/download-progress-toast';
 import type { DownloadState } from '@/lib/attachmentDownload';
 import { frames } from '../../frame';
+import { DownloadCompletionWithActions } from '../../kit/download-completion-actions';
 import { agentSays, chatDesktop, chatFixtures, chatPhone, chatRoute, userSays } from './fixtures';
 
 const filename = 'customer-interview-archive.zip';
@@ -33,14 +34,12 @@ const fixtures = chatFixtures({
   api,
 });
 
-function withToast(page: ReactNode, state: DownloadState) {
+function withToast(page: ReactNode, toast: ReactNode) {
   return () => (
     <div className="relative h-full">
       {page}
       <div className="pointer-events-none fixed inset-x-0 bottom-32 z-[100] md:bottom-28">
-        <DownloadToastStack>
-          <DownloadProgressToast filename={filename} state={state} />
-        </DownloadToastStack>
+        <DownloadToastStack>{toast}</DownloadToastStack>
       </div>
     </div>
   );
@@ -79,10 +78,12 @@ const designFrames = frames([
     title,
     width: 1192,
     height: 900,
-    status: 'shipped' as const,
+    status: name === 'saved' ? 'proposed' as const : 'shipped' as const,
     route: chatRoute(),
     fixtures,
-    render: withToast(desktop, state),
+    render: withToast(desktop, name === 'saved'
+      ? <DownloadCompletionWithActions filename={filename} />
+      : <DownloadProgressToast filename={filename} state={state} />),
   })),
   ...states.map(({ name, title, state }) => ({
     name: `phone-${name}`,
@@ -92,7 +93,7 @@ const designFrames = frames([
     status: 'shipped' as const,
     route: chatRoute(),
     fixtures,
-    render: withToast(phone, state),
+    render: withToast(phone, <DownloadProgressToast filename={filename} state={state} />),
   })),
 ]);
 
