@@ -234,6 +234,173 @@ private struct SystemScheduleConfirmationOverlay: View {
         isAlarm ? .orange : .cyan
     }
 
+    private var sheetDragGesture: some Gesture {
+        DragGesture(minimumDistance: 12)
+            .onChanged { value in
+                guard canDefer else { return }
+                dragOffset = max(0, value.translation.height)
+            }
+            .onEnded { value in
+                guard canDefer else {
+                    dragOffset = 0
+                    return
+                }
+                if value.translation.height > 72 || value.predictedEndTranslation.height > 140 {
+                    dragOffset = 0
+                    deferConfirmation()
+                } else {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                        dragOffset = 0
+                    }
+                }
+            }
+    }
+
+    @ViewBuilder
+    private func sheetBody(hero: SystemScheduleHeroDisplay) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(iconTint.opacity(0.14))
+                        .frame(width: 32, height: 32)
+                    Image(systemName: isAlarm ? "alarm.fill" : "checklist")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(iconTint)
+                }
+                Text(LocalizedStringKey(headerTitleKey))
+                    .font(.subheadline.weight(.semibold))
+                    .accessibilityFocused($titleIsFocused)
+                Spacer(minLength: 8)
+                if canDefer {
+                    Button(action: deferConfirmation) {
+                        Text("system_schedule.confirm.later")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(
+                                Color(uiColor: .secondarySystemBackground),
+                                in: Capsule()
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("system-schedule-defer")
+                }
+            }
+
+            HStack(alignment: .lastTextBaseline, spacing: 12) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(hero.timeText)
+                        .font(.system(size: 44, weight: .bold, design: .rounded).monospacedDigit())
+                        .foregroundStyle(.primary)
+                    Text(hero.dateText)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                if let badge = hero.crossTimeZoneBadge {
+                    HStack(spacing: 4) {
+                        Image(systemName: "clock")
+                            .font(.caption2.weight(.semibold))
+                        Text(badge)
+                            .font(.caption.weight(.medium))
+                    }
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(.orange.opacity(0.12), in: Capsule())
+                    .overlay(
+                        Capsule().stroke(.orange.opacity(0.35), lineWidth: 1)
+                    )
+                }
+            }
+            .padding(.top, 18)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(confirmation.request.title)
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(3)
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(AvibeStyle.accent)
+                        .frame(width: 6, height: 6)
+                    Text(
+                        String.localizedStringWithFormat(
+                            String(localized: "system_schedule.confirm.from_instance"),
+                            confirmation.instanceName
+                        )
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(14)
+            .background(
+                Color(uiColor: .secondarySystemBackground),
+                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            )
+            .padding(.top, 18)
+
+            Text(LocalizedStringKey(disclosureKey))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 12)
+
+            Group {
+                if confirmation.isSubmitting {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                            .tint(AvibeStyle.onAccent)
+                        Text("system_schedule.confirm.submitting")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(AvibeStyle.onAccent)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 48)
+                    .background(
+                        AvibeStyle.accent.opacity(0.85),
+                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    )
+                    .accessibilityIdentifier("system-schedule-submitting")
+                } else {
+                    HStack(spacing: 10) {
+                        Button(action: cancel) {
+                            Text("system_schedule.confirm.decline")
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .frame(maxWidth: .infinity, minHeight: 48)
+                                .background(
+                                    Color(uiColor: .secondarySystemBackground),
+                                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .frame(maxWidth: 112)
+                        .accessibilityIdentifier("system-schedule-cancel")
+
+                        Button(action: confirm) {
+                            Text(LocalizedStringKey(actionKey))
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(AvibeStyle.onAccent)
+                                .frame(maxWidth: .infinity, minHeight: 48)
+                                .background(
+                                    AvibeStyle.accent,
+                                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("system-schedule-confirm")
+                    }
+                }
+            }
+            .padding(.top, 16)
+        }
+    }
+
     var body: some View {
         let hero = SystemScheduleHeroDisplay.make(
             fireAt: confirmation.request.fireAt,
@@ -249,195 +416,50 @@ private struct SystemScheduleConfirmationOverlay: View {
                     }
                 }
 
-            VStack(alignment: .leading, spacing: 0) {
-                if confirmation.canDefer {
-                    Capsule()
-                        .fill(Color.secondary.opacity(0.35))
-                        .frame(width: 40, height: 5)
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 10)
-                        .padding(.bottom, 14)
-                } else {
-                    Spacer().frame(height: 20)
-                }
-
-                HStack(spacing: 10) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(iconTint.opacity(0.14))
-                            .frame(width: 32, height: 32)
-                        Image(systemName: isAlarm ? "alarm.fill" : "checklist")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(iconTint)
-                    }
-                    Text(LocalizedStringKey(headerTitleKey))
-                        .font(.subheadline.weight(.semibold))
-                        .accessibilityFocused($titleIsFocused)
-                    Spacer(minLength: 8)
-                    if canDefer {
-                        Button(action: deferConfirmation) {
-                            Text("system_schedule.confirm.later")
-                                .font(.footnote.weight(.medium))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(
-                                    Color(uiColor: .secondarySystemBackground),
-                                    in: Capsule()
-                                )
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("system-schedule-defer")
-                    }
-                }
-
-                HStack(alignment: .lastTextBaseline, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(hero.timeText)
-                            .font(.system(size: 44, weight: .bold, design: .rounded).monospacedDigit())
-                            .foregroundStyle(.primary)
-                        Text(hero.dateText)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 8)
-                    if let badge = hero.crossTimeZoneBadge {
-                        HStack(spacing: 4) {
-                            Image(systemName: "clock")
-                                .font(.caption2.weight(.semibold))
-                            Text(badge)
-                                .font(.caption.weight(.medium))
-                        }
-                        .foregroundStyle(.orange)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(.orange.opacity(0.12), in: Capsule())
-                        .overlay(
-                            Capsule().stroke(.orange.opacity(0.35), lineWidth: 1)
-                        )
-                    }
-                }
-                .padding(.top, 18)
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(confirmation.request.title)
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(3)
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(AvibeStyle.accent)
-                            .frame(width: 6, height: 6)
-                        Text(
-                            String.localizedStringWithFormat(
-                                String(localized: "system_schedule.confirm.from_instance"),
-                                confirmation.instanceName
-                            )
-                        )
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(14)
-                .background(
-                    Color(uiColor: .secondarySystemBackground),
-                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                )
-                .padding(.top, 18)
-
-                Text(LocalizedStringKey(disclosureKey))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.top, 12)
-
-                Group {
-                    if confirmation.isSubmitting {
-                        HStack(spacing: 10) {
-                            ProgressView()
-                                .tint(AvibeStyle.onAccent)
-                            Text("system_schedule.confirm.submitting")
-                                .font(.body.weight(.semibold))
-                                .foregroundStyle(AvibeStyle.onAccent)
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 48)
-                        .background(
-                            AvibeStyle.accent.opacity(0.85),
-                            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        )
-                        .accessibilityIdentifier("system-schedule-submitting")
+            GeometryReader { geometry in
+                VStack(alignment: .leading, spacing: 0) {
+                    if confirmation.canDefer {
+                        Capsule()
+                            .fill(Color.secondary.opacity(0.35))
+                            .frame(width: 40, height: 5)
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 10)
+                            .padding(.bottom, 14)
+                            .contentShape(Rectangle())
+                            .gesture(sheetDragGesture)
                     } else {
-                        HStack(spacing: 10) {
-                            Button(action: cancel) {
-                                Text("system_schedule.confirm.decline")
-                                    .font(.body.weight(.medium))
-                                    .foregroundStyle(.primary)
-                                    .frame(maxWidth: .infinity, minHeight: 48)
-                                    .background(
-                                        Color(uiColor: .secondarySystemBackground),
-                                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                            .frame(maxWidth: 112)
-                            .accessibilityIdentifier("system-schedule-cancel")
+                        Spacer().frame(height: 20)
+                    }
 
-                            Button(action: confirm) {
-                                Text(LocalizedStringKey(actionKey))
-                                    .font(.body.weight(.semibold))
-                                    .foregroundStyle(AvibeStyle.onAccent)
-                                    .frame(maxWidth: .infinity, minHeight: 48)
-                                    .background(
-                                        AvibeStyle.accent,
-                                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityIdentifier("system-schedule-confirm")
+                    ViewThatFits(in: .vertical) {
+                        sheetBody(hero: hero)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .gesture(sheetDragGesture)
+                        ScrollView {
+                            sheetBody(hero: hero)
                         }
+                        .scrollBounceBehavior(.basedOnSize)
                     }
                 }
-                .padding(.top, 16)
+                .padding(.horizontal, 20)
+                .padding(.bottom, 16)
+                .frame(maxWidth: 500)
+                .frame(maxHeight: max(0, geometry.size.height - 20))
+                .background {
+                    UnevenRoundedRectangle(
+                        topLeadingRadius: 28,
+                        bottomLeadingRadius: 0,
+                        bottomTrailingRadius: 0,
+                        topTrailingRadius: 28,
+                        style: .continuous
+                    )
+                    .fill(Color(uiColor: .systemBackground))
+                    .ignoresSafeArea(edges: .bottom)
+                    .shadow(color: .black.opacity(0.22), radius: 28, y: -8)
+                }
+                .offset(y: max(0, dragOffset))
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             }
-            .padding(.horizontal, 20)
-            .padding(.bottom, 16)
-            .frame(maxWidth: 500)
-            .background {
-                UnevenRoundedRectangle(
-                    topLeadingRadius: 28,
-                    bottomLeadingRadius: 0,
-                    bottomTrailingRadius: 0,
-                    topTrailingRadius: 28,
-                    style: .continuous
-                )
-                .fill(Color(uiColor: .systemBackground))
-                .ignoresSafeArea(edges: .bottom)
-                .shadow(color: .black.opacity(0.22), radius: 28, y: -8)
-            }
-            .offset(y: max(0, dragOffset))
-            .gesture(
-                DragGesture(minimumDistance: 12)
-                    .onChanged { value in
-                        guard canDefer else { return }
-                        dragOffset = max(0, value.translation.height)
-                    }
-                    .onEnded { value in
-                        guard canDefer else {
-                            dragOffset = 0
-                            return
-                        }
-                        if value.translation.height > 72 || value.predictedEndTranslation.height > 140 {
-                            dragOffset = 0
-                            deferConfirmation()
-                        } else {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                                dragOffset = 0
-                            }
-                        }
-                    }
-            )
         }
         .accessibilityIdentifier("system-schedule-confirmation")
         .accessibilityAddTraits(.isModal)
