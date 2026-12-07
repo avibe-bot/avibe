@@ -193,8 +193,8 @@ def test_batch_rejects_changed_preflight_before_grant_resolution(delivery_db, mo
         original_id = _create(conn, "KEY")
     capture = cli._capture_vault_batch
 
-    def change_after_capture(*args):
-        result = capture(*args)
+    def change_after_capture(*args, **kwargs):
+        result = capture(*args, **kwargs)
         with delivery_db.begin() as conn:
             if change == "identity":
                 vs.delete_secret(conn, "KEY")

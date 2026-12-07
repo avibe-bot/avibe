@@ -1818,10 +1818,6 @@ vault_secrets = Table(
     # JSON array of extra named field envelopes. The default field remains in the
     # legacy ciphertext/nonce/wrap_meta columns for released-version compatibility.
     Column("fields", Text, nullable=True),
-    # Hide temporary sealed material from older readers of the same DB.
-    Column("temporary_envelopes", Text, nullable=True),
-    Column("temporary_expires_at", String, nullable=True),
-    Column("temporary_session_id", String, nullable=True),
     Column("public_meta", Text, nullable=True),  # JSON: desc / pubkey / address / op:// uri
     Column("policy", Text, nullable=True),  # JSON: allowed modes, allowed hosts, always_ask
     Column("last_used_at", String, nullable=True),
@@ -1832,8 +1828,18 @@ vault_secrets = Table(
     Index("ix_vault_secrets_name_kind", "name", "kind"),
 )
 Index("uq_vault_secrets_name_folded", func.lower(vault_secrets.c.name), unique=True)
-Index("ix_vault_secrets_temporary_expiry", vault_secrets.c.temporary_expires_at,
-      sqlite_where=vault_secrets.c.temporary_expires_at.is_not(None))
+
+# This side row is value-free. The opaque envelope stays behind the existing
+# vault_secrets data-query fence, including when running a released predecessor.
+vault_temporary_lifetimes = Table(
+    "vault_temporary_lifetimes",
+    metadata,
+    Column("secret_id", String, primary_key=True),
+    Column("request_id", String, nullable=False, unique=True),
+    Column("expires_at", String, nullable=False),
+    Column("parent_updated_at", String, nullable=False),
+    Index("ix_vault_temporary_lifetimes_expiry", "expires_at"),
+)
 
 # One queue for everything that needs a human: P0 uses ``provision`` (dynamic ask via
 # ``$<NAME>``); ``access``/``sign``/``proxy``/``keygen`` are P1+.
@@ -1850,7 +1856,6 @@ vault_requests = Table(
     Column("created_at", String, nullable=False),
     Column("decided_at", String, nullable=True),
     Column("expires_at", String, nullable=True),
-    Column("temporary_minutes", Integer, nullable=True),
     # Auto-resume callback bookkeeping: set to "pending" when a request transitions to a
     # terminal state (approved/denied/fulfilled/failed/expired) so the daemon sweep enqueues
     # exactly one callback turn to the requesting session, then "sent"/"skipped". NULL = no
@@ -1858,40 +1863,7 @@ vault_requests = Table(
     Column("callback_status", String, nullable=True),
     Index("ix_vault_requests_status_created", "status", "created_at"),
     Index("ix_vault_requests_callback_status", "callback_status", "decided_at"),
-    Index("ix_vault_requests_pending_temporary", "secret_name",
-          sqlite_where=text("request_type = 'provision' AND status = 'pending' AND temporary_minutes IS NOT NULL")),
 )
-
-# Required even when an older CLI can open this additive migration. It may
-# delete a row but cannot restore a usable ordinary envelope or fulfill a
-# live temporary form as a permanent secret.
-VAULT_TEMPORARY_TRIGGERS = (
-    """CREATE TRIGGER IF NOT EXISTS trg_vault_temporary_provision
-    BEFORE INSERT ON vault_secrets
-    WHEN NEW.temporary_expires_at IS NULL AND EXISTS (
-        SELECT 1 FROM vault_requests WHERE request_type = 'provision' AND status = 'pending'
-        AND temporary_minutes IS NOT NULL AND secret_name = NEW.name
-        AND julianday(expires_at) > julianday('now')
-    ) BEGIN SELECT RAISE(ABORT, 'temporary vault request requires temporary fulfillment'); END""",
-    """CREATE TRIGGER IF NOT EXISTS trg_vault_temporary_immutable
-    BEFORE UPDATE ON vault_secrets
-    WHEN OLD.temporary_expires_at IS NOT NULL AND (
-        NEW.name IS NOT OLD.name OR NEW.kind IS NOT OLD.kind OR NEW.protection IS NOT OLD.protection
-        OR NEW.tags IS NOT OLD.tags OR NEW.signer_kind IS NOT OLD.signer_kind OR NEW.policy IS NOT OLD.policy
-        OR NEW.public_meta IS NOT OLD.public_meta OR NEW.ciphertext IS NOT NULL OR NEW.nonce IS NOT NULL
-        OR NEW.wrap_meta IS NOT NULL OR NEW.fields IS NOT NULL OR NEW.updated_at IS NOT OLD.updated_at
-        OR NEW.temporary_envelopes IS NOT OLD.temporary_envelopes OR NEW.source IS NOT OLD.source
-        OR NEW.temporary_expires_at IS NOT OLD.temporary_expires_at
-        OR NEW.temporary_session_id IS NOT OLD.temporary_session_id
-    ) BEGIN SELECT RAISE(ABORT, 'temporary vault secret is immutable'); END""",
-)
-
-
-@event.listens_for(metadata, "after_create")
-def _create_vault_temporary_triggers(_metadata, connection, *, tables, **_kwargs):
-    if {vault_requests, vault_secrets}.issubset(tables):
-        for statement in VAULT_TEMPORARY_TRIGGERS:
-            connection.exec_driver_sql(statement)
 
 event.listen(
     vault_requests,

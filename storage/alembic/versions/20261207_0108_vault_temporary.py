@@ -1,27 +1,28 @@
-"""Keep temporary Vault envelopes unavailable to pre-feature readers."""
+"""Track standalone temporary Vault lifecycles without changing legacy tables."""
 from alembic import op
-from sqlalchemy import Column, Integer, String, Text, text
+import sqlalchemy as sa
 
 revision = "20261207_0108"
 down_revision = "20261201_0107"
 branch_labels = None
 depends_on = None
 MIGRATION_SAFETY = "additive"
+MIGRATION_COMPATIBILITY = "additive"
 
 
 def upgrade() -> None:
-    from storage.models import VAULT_TEMPORARY_TRIGGERS
-
-    op.add_column("vault_secrets", Column("temporary_envelopes", Text))
-    op.add_column("vault_secrets", Column("temporary_expires_at", String))
-    op.add_column("vault_secrets", Column("temporary_session_id", String))
-    op.add_column("vault_requests", Column("temporary_minutes", Integer))
-    op.create_index("ix_vault_secrets_temporary_expiry", "vault_secrets", ["temporary_expires_at"],
-                    sqlite_where=text("temporary_expires_at IS NOT NULL"))
-    op.create_index("ix_vault_requests_pending_temporary", "vault_requests", ["secret_name"],
-                    sqlite_where=text("request_type = 'provision' AND status = 'pending' AND temporary_minutes IS NOT NULL"))
-    for statement in VAULT_TEMPORARY_TRIGGERS:
-        op.execute(statement)
+    op.create_table(
+        "vault_temporary_lifetimes",
+        sa.Column("secret_id", sa.String(), primary_key=True),
+        sa.Column("request_id", sa.String(), nullable=False, unique=True),
+        sa.Column("expires_at", sa.String(), nullable=False),
+        sa.Column("parent_updated_at", sa.String(), nullable=False),
+        if_not_exists=True,
+    )
+    op.create_index(
+        "ix_vault_temporary_lifetimes_expiry", "vault_temporary_lifetimes", ["expires_at"],
+        unique=False, if_not_exists=True,
+    )
 
 
 def downgrade() -> None:
