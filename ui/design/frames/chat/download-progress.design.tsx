@@ -81,7 +81,7 @@ const designFrames = frames([
     route: chatRoute(),
     fixtures,
     render: withToast(desktop, <DownloadProgressToast filename={filename} state={state}
-      completionActions={name === 'saved' ? { id: '1234567890abcdef1234567890abcdef', platform: 'macos', open: true } : undefined}
+      completionActions={name === 'saved' ? { id: '1234567890abcdef1234567890abcdef', platform: 'macos' } : undefined}
     />),
   })),
   ...states.map(({ name, title, state }) => ({

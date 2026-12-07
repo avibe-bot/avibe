@@ -3,13 +3,18 @@ import { useLayoutEffect, useRef, type MouseEvent, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next';
 
 import { Button } from '@/components/ui/button';
-import type { DownloadState, SavedAttachmentAction, SavedAttachmentActions } from '@/lib/attachmentDownload';
+import type { DownloadState, SavedAttachmentActions } from '@/lib/attachmentDownload';
 import { formatBytes } from '@/lib/filePreview';
 import { isDesktopViewport } from '@/lib/useIsDesktop';
 import { cn } from '@/lib/utils';
+import { avoidMiniOcclusion } from '@/lib/attachmentToastPlacement';
 
-export function DownloadToastStack({ children, className }: { children: ReactNode; className?: string }) {
-  return <div className={cn(
+export function DownloadToastStack({ children, className, avoidMini }: { children: ReactNode; className?: string; avoidMini?: boolean }) {
+  const stack = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (avoidMini && stack.current) return avoidMiniOcclusion(stack.current);
+  }, [avoidMini]);
+  return <div ref={stack} className={cn(
     'pointer-events-none absolute right-3 bottom-full left-3 z-[100] flex max-h-[55dvh] flex-col gap-2 overflow-y-auto p-1 md:right-3 md:left-auto md:w-98',
     className,
   )}>{children}</div>;
@@ -73,7 +78,6 @@ export function DownloadProgressToast({
     interaction.current[key] = active;
     if (completionId) onCompletionInteraction?.(completionId, interaction.current.hovered || interaction.current.focused);
   };
-  const actionLink = (action: SavedAttachmentAction) => `avibe-app://attachment-action/${action}/${completionActions?.id}`;
   const activate = (event: MouseEvent<HTMLAnchorElement>) => {
     if (!event.nativeEvent.isTrusted || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
         || !completionId || !isDesktopViewport() || navigator.userActivation?.isActive === false
@@ -170,18 +174,11 @@ export function DownloadProgressToast({
           <div className="min-w-0 flex-1 truncate text-xs text-muted" title={location}>
             {location}
           </div>
-          <div className="flex shrink-0 items-center gap-1.5">
-            <Button asChild variant="ghost" size="2xs">
-              <a href={actionLink('reveal')} onClick={activate}>
-                {t(completionActions.platform === 'macos' ? 'chat.media.progress.revealFinder' : 'chat.media.progress.revealFolder')}
-              </a>
-            </Button>
-            {completionActions.open && (
-              <Button asChild size="2xs">
-                <a href={actionLink('open')} onClick={activate}>{t('chat.media.progress.open')}</a>
-              </Button>
-            )}
-          </div>
+          <Button asChild variant="ghost" size="2xs" className="shrink-0">
+            <a href={`avibe-app://attachment-action/reveal/${completionActions.id}`} onClick={activate}>
+              {t(completionActions.platform === 'macos' ? 'chat.media.progress.revealFinder' : 'chat.media.progress.revealFolder')}
+            </a>
+          </Button>
         </div>
       )}
       {actionUnavailable && (

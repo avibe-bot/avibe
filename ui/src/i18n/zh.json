@@ -6443,7 +6443,6 @@
         "saved": "下载完成",
         "savedInDownloads": "已保存到“下载”",
         "savedInDirectory": "已保存到“{{directory}}”",
-        "open": "打开",
         "revealFinder": "在访达中显示",
         "revealFolder": "在文件夹中显示",
         "actionUnavailable": "无法执行此文件操作。",

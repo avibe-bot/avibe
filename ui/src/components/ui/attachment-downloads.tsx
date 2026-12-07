@@ -283,7 +283,7 @@ export function AttachmentDownloads({ children, chatOnly = false, stackClassName
   return (
     <AttachmentDownloadContext.Provider value={controls}>
       <AttachmentDownloadStackContext.Provider value={visible.length > 0 ? (
-        <DownloadToastStack className={stackClassName}>
+        <DownloadToastStack className={stackClassName} avoidMini={!hitRegion}>
           {visible.map((entry) => {
             const dismiss = () => {
               const current = attempts.current.get(entry.key);

@@ -36,6 +36,8 @@ mod notifications;
 mod paste_code;
 mod pet;
 mod pet_native;
+#[cfg(any(windows, target_os = "macos"))]
+mod pet_occlusion;
 mod show_entry;
 mod show_links;
 mod show_share;
@@ -2133,7 +2135,9 @@ fn build_main_window(
     };
     #[cfg(any(windows, target_os = "macos"))]
     let builder = if instance_client::enabled(app) {
-        builder.initialization_script(instance_downloads::MARKER)
+        builder
+            .initialization_script(instance_downloads::MARKER)
+            .initialization_script(pet_occlusion::MARKER)
     } else {
         builder
     };
@@ -2307,7 +2311,9 @@ fn build_main_child(
     }
     #[cfg(any(windows, target_os = "macos"))]
     {
-        builder = builder.initialization_script(instance_downloads::MARKER);
+        builder = builder
+            .initialization_script(instance_downloads::MARKER)
+            .initialization_script(pet_occlusion::MARKER);
     }
     let size = physical
         .inner_size()
@@ -2528,6 +2534,8 @@ fn main_document_finished(webview: &tauri::Webview) {
     #[cfg(target_os = "macos")]
     macos_title_bar::sync(webview);
     instance_client::page_loaded(webview.app_handle());
+    #[cfg(any(windows, target_os = "macos"))]
+    pet_occlusion::changed(webview.app_handle());
     if instance_client::enabled(webview.app_handle())
         && !webview
             .url()
@@ -3237,6 +3245,12 @@ pub fn run() {
                     {
                         if label == pet::PET_WINDOW {
                             pet::window_moved(app);
+                        }
+                    }
+                    #[cfg(any(windows, target_os = "macos"))]
+                    if let RunEvent::WindowEvent { label, event: WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Focused(_) | WindowEvent::Destroyed, .. } = event {
+                        if label == MAIN_WINDOW || label == pet::PET_WINDOW {
+                            pet_occlusion::changed(app);
                         }
                     }
                     if let RunEvent::ExitRequested { api, code, .. } = event {

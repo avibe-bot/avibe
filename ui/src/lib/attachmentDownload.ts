@@ -20,8 +20,7 @@ const BROWSER_BUFFER_SLOTS = 2;
 let browserBuffers = 0;
 
 export type Attachment = { filename: string; size?: number | null; href: string };
-export type SavedAttachmentAction = 'open' | 'reveal';
-export type SavedAttachmentActions = { id: string; platform: 'macos' | 'windows'; open: boolean };
+export type SavedAttachmentActions = { id: string; platform: 'macos' | 'windows' };
 export type DownloadFailure = 'connection' | 'unavailable' | 'save' | 'share' | 'interrupted';
 export type DownloadState =
   | { kind: 'downloading'; received?: number; total?: number }
@@ -90,10 +89,10 @@ export function readNativeDownload(detail: unknown): { id: string; state?: Downl
 function readSavedActions(value: unknown): SavedAttachmentActions | undefined {
   if (window.__AVIBE_ATTACHMENT_ACTIONS__ !== 1 || isNativeShell()
       || !isDesktopShell() || !value || typeof value !== 'object') return;
-  const { id, platform, open } = value as Record<string, unknown>;
+  const { id, platform } = value as Record<string, unknown>;
   if (typeof id === 'string' && /^[a-f0-9]{32}$/.test(id)
-      && (platform === 'macos' || platform === 'windows') && typeof open === 'boolean') {
-    return { id, platform, open };
+      && (platform === 'macos' || platform === 'windows')) {
+    return { id, platform };
   }
 }
 

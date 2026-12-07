@@ -427,28 +427,29 @@ test('desktop completion uses concise localized locations and only exposes recei
     await expect(page.getByText('Saved to Downloads').filter({ visible: true })).toBeVisible();
     await expect(links).toHaveCount(0);
     await complete('desktop&actions', { inDownloads: true, actions: mac });
-    const open = page.getByRole('link', { name: 'Open', exact: true });
     const finder = page.getByRole('link', { name: 'Show in Finder' });
-    for (const link of [open, finder]) expect((await link.boundingBox())!.height).toBe(24);
+    await expect(links).toHaveCount(1); // Old native still advertises `open: true`.
+    await expect(page.getByRole('link', { name: 'Open', exact: true })).toHaveCount(0);
+    expect((await finder.boundingBox())!.height).toBe(24);
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(links).toHaveCount(0);
     await expect(page.getByText('Saved to Downloads')).toBeVisible();
     await page.setViewportSize({ width: 1280, height: 720 });
-    await expect(open).toBeVisible();
-    await open.evaluate((node: HTMLAnchorElement) => node.click());
+    await expect(finder).toBeVisible();
+    await finder.evaluate((node: HTMLAnchorElement) => node.click());
     await expect(page.locator('body')).not.toHaveAttribute('data-action', /.+/);
-    await open.focus();
+    await finder.focus();
     await page.keyboard.press('Enter');
-    await expect(page.locator('body')).toHaveAttribute('data-action', `avibe-app://attachment-action/open/${receipt}`);
+    await expect(page.locator('body')).toHaveAttribute('data-action', `avibe-app://attachment-action/reveal/${receipt}`);
     await expect(page.getByText('File action unavailable.')).toBeVisible();
     await expect(page.getByText('Download complete')).toBeVisible();
     await expect(links).toHaveCount(0);
 
-    const windows = { id: receipt, platform: 'windows', open: false };
+    const windows = { id: receipt, platform: 'windows' };
     await complete('desktop&actions', { inDownloads: true, actions: windows });
     await expect(page.getByText('Saved to Downloads').filter({ visible: true })).toBeVisible();
     await expect(page.getByRole('link', { name: 'Show in folder' })).toBeVisible();
-    await expect(open).toHaveCount(0);
+    await expect(links).toHaveCount(1);
     await complete('desktop&actions', { directory: '评审材料', location: '评审材料', actions: windows });
     await expect(page.getByText('Saved to “评审材料”').filter({ visible: true })).toBeVisible();
     await complete('desktop&actions', { directory: 'Downloads', location: 'Downloads', actions: windows });
@@ -462,7 +463,7 @@ test('desktop completion uses concise localized locations and only exposes recei
     await expect(page.getByRole('link', { name: '在文件夹中显示' })).toBeVisible();
     await complete('desktop&actions&lang=zh', { inDownloads: true, actions: mac });
     await expect(page.getByRole('link', { name: '在访达中显示' })).toBeVisible();
-    await expect(page.getByRole('link', { name: '打开', exact: true })).toBeVisible();
+    await expect(page.getByRole('link', { name: '打开', exact: true })).toHaveCount(0);
     await expect(page.getByText(/Finder/)).toHaveCount(0);
   } finally {
     http.stop();
@@ -485,7 +486,7 @@ test('an actionable completion counts only unhovered and unfocused time, includi
           event.preventDefault();
           window.dispatchEvent(new CustomEvent('avibe:attachment-progress', {
             detail: { id, kind: 'saved', inDownloads: true, actions: {
-              id: 'abcdef1234567890abcdef1234567890', platform: 'macos', open: true,
+              id: 'abcdef1234567890abcdef1234567890', platform: 'macos',
             } },
           }));
         }
@@ -494,18 +495,18 @@ test('an actionable completion counts only unhovered and unfocused time, includi
     await page.goto(http.url + fixture);
     const card = page.locator('a[download][href*="/known"]');
     const complete = page.getByText('Download complete');
-    const open = page.getByRole('link', { name: 'Open', exact: true });
+    const reveal = page.getByRole('link', { name: 'Show in Finder' });
     await card.click();
     await expect(complete).toBeVisible();
     await page.clock.runFor(10_000);
-    await open.hover();
-    await open.focus();
+    await reveal.hover();
+    await reveal.focus();
     await page.mouse.move(0, 0);
     await page.clock.runFor(15_000);
     await expect(complete).toBeVisible();
-    await open.hover();
-    await open.press('Tab');
-    await expect(open).not.toBeFocused();
+    await reveal.hover();
+    await reveal.press('Tab');
+    await expect(reveal).not.toBeFocused();
     await page.clock.runFor(15_000);
     await expect(complete).toBeVisible();
     await page.mouse.move(0, 0);
@@ -515,12 +516,131 @@ test('an actionable completion counts only unhovered and unfocused time, includi
     await expect(complete).toHaveCount(0);
 
     await card.click();
-    await open.hover();
-    await open.focus();
+    await reveal.hover();
+    await reveal.focus();
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(page.locator('a[href^="avibe-app://attachment-action/"]')).toHaveCount(0);
     await page.clock.runFor(6_100);
     await expect(complete).toHaveCount(0);
+  } finally {
+    http.stop();
+  }
+});
+
+test('the toast follows visible Mini regions, keeps the composer gap and still dispatches Reveal', async ({ page, baseURL }, testInfo) => {
+  test.skip(testInfo.project.name !== 'desktop', 'Desktop shell geometry fixture');
+  const http = await attachmentServer(baseURL!);
+  const receipt = '1234567890abcdef1234567890abcdef';
+  try {
+    await page.addInitScript((receiptId) => {
+      for (const [key, value] of Object.entries({
+        __AVIBE_ATTACHMENT_PROGRESS__: 1, __AVIBE_ATTACHMENT_ACTIONS__: 1,
+        __AVIBE_DESKTOP_SHELL__: true, __AVIBE_MINI_OCCLUSION__: 1,
+      })) Object.defineProperty(window, key, { value });
+      document.addEventListener('click', (event) => {
+        const link = event.target instanceof Element ? event.target.closest('a[href]') : null;
+        if (!(link instanceof HTMLAnchorElement)) return;
+        const url = new URL(link.href);
+        const id = url.searchParams.get('avibe_attempt');
+        if (id) {
+          event.preventDefault();
+          window.dispatchEvent(new CustomEvent('avibe:attachment-progress', {
+            detail: { id, kind: 'saved', inDownloads: true, actions: { id: receiptId, platform: 'macos' } },
+          }));
+        } else if (url.host === 'attachment-action' && !event.defaultPrevented) {
+          event.preventDefault();
+          document.body.dataset.action = link.href;
+          document.body.dataset.trusted = String(event.isTrusted);
+          window.dispatchEvent(new CustomEvent('avibe:attachment-action-result', { detail: { id: receiptId, ok: true } }));
+        }
+      });
+    }, receipt);
+    // Model actual native hit regions as independent overlays that take
+    // pointer input. Their coordinates match the native projection envelope.
+    type Rect = [number, number, number, number];
+    const projectMini = (rects: Rect[], scale = 1) => page.evaluate(({ rects, scale }) => {
+      document.querySelectorAll('[data-test-mini]').forEach((element) => element.remove());
+      for (const [left, top, right, bottom] of rects) {
+        const overlay = Object.assign(document.createElement('div'), { textContent: 'Mini' });
+        overlay.dataset.testMini = '';
+        Object.assign(overlay.style, {
+          position: 'fixed', left: `${left}px`, top: `${top}px`, width: `${right - left}px`,
+          height: `${bottom - top}px`, zIndex: '9999', background: '#303242', color: '#fff',
+          borderRadius: '12px', textAlign: 'center',
+        });
+        document.body.append(overlay);
+      }
+      window.__avibeMiniOcclusion = {
+        sequence: (window.__avibeMiniOcclusion?.sequence ?? 0) + 1,
+        geometry: { width: window.innerWidth * scale, rects: rects.map((rect) => rect.map((n) => n * scale)) },
+      };
+      window.dispatchEvent(new Event('avibe:mini-occlusion'));
+    }, { rects, scale });
+    await page.goto(http.url + fixture);
+    await page.locator('a[download][href*="/known"]').click();
+    const reveal = page.getByRole('link', { name: 'Show in Finder' });
+    const toast = reveal.locator('../..');
+    const bounds = async () => (await toast.boundingBox())!;
+    await expect(reveal).toBeVisible();
+    const baseline = await bounds();
+    const composer = (await page.locator('[data-fixture-composer]').boundingBox())!;
+    expect(baseline.y + baseline.height).toBeLessThan(composer.y);
+    const right = baseline.x + baseline.width;
+    const base = baseline.y + baseline.height;
+
+    await projectMini([]);
+    expect(await bounds()).toEqual(baseline);
+    await capture(page, 'mini-hidden.png');
+    await projectMini([[30, baseline.y, 120, base]]);
+    expect(await bounds()).toEqual(baseline);
+    await capture(page, 'mini-no-overlap.png');
+
+    // Avatar without an overlapping bubble: no speculative displacement.
+    await projectMini([[right - 105, base + 10, right, base + 125]]);
+    expect(await bounds()).toEqual(baseline);
+    await capture(page, 'avatar-only.png');
+
+    const badge: Rect = [right - 34, base - 22, right, base + 10];
+    await projectMini([badge], 2);
+    const besideBadge = await bounds();
+    expect(besideBadge.x + besideBadge.width).toBeLessThanOrEqual(badge[0] - 8);
+    expect(besideBadge.y).toBe(baseline.y);
+    await capture(page, 'badge-overlap.png');
+
+    const bubble: Rect = [right - 274, baseline.y - 15, right + 12, base];
+    await projectMini([bubble, badge]);
+    const besideBubble = await bounds();
+    expect(besideBubble.x + besideBubble.width).toBeLessThanOrEqual(bubble[0] - 8);
+    expect(besideBubble.y + besideBubble.height).toBeLessThan(composer.y);
+    await capture(page, 'default-right-corner.png');
+
+    // A wide occupied panel leaves nowhere on either side at the same height.
+    const expanded: Rect = [baseline.width - 60, baseline.y - 120, right + 12, base];
+    await projectMini([expanded]);
+    const above = await bounds();
+    expect(above.x).toBe(baseline.x);
+    expect(above.y + above.height).toBeLessThanOrEqual(expanded[1] - 8);
+    await capture(page, 'expanded-vertical-fallback.png');
+    await projectMini([]);
+    expect(await bounds()).toEqual(baseline);
+
+    await page.setViewportSize({ width: 800, height: 620 });
+    const narrow = await bounds();
+    const narrowMini: Rect = [narrow.x - 40, narrow.y - 100, 800, narrow.y + narrow.height];
+    await projectMini([narrowMini]);
+    const narrowAbove = await bounds();
+    expect(narrowAbove.x).toBe(narrow.x);
+    expect(narrowAbove.y + narrowAbove.height).toBeLessThanOrEqual(narrowMini[1] - 8);
+    expect(narrowAbove.y).toBeGreaterThanOrEqual(8);
+    await capture(page, 'narrow-desktop-fallback.png');
+    await projectMini([]);
+    expect(await bounds()).toEqual(narrow);
+
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await projectMini([bubble, badge]);
+    await reveal.click();
+    await expect(page.locator('body')).toHaveAttribute('data-action', `avibe-app://attachment-action/reveal/${receipt}`);
+    await expect(page.locator('body')).toHaveAttribute('data-trusted', 'true');
   } finally {
     http.stop();
   }

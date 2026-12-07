@@ -15,12 +15,6 @@ use crate::{
     instance_client::{app_runtime_at, AppRuntime},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Action {
-    Open,
-    Reveal,
-}
-
 const TTL: Duration = Duration::from_secs(60);
 const CAPACITY: usize = 32;
 
@@ -28,7 +22,7 @@ pub(crate) fn action_url(url: &Url) -> bool {
     url.scheme() == "avibe-app" && url.host_str() == Some("attachment-action")
 }
 
-fn parse(url: &Url) -> Option<(Action, &str)> {
+fn parse(url: &Url) -> Option<&str> {
     if !action_url(url)
         || !url.username().is_empty()
         || url.password().is_some()
@@ -38,137 +32,8 @@ fn parse(url: &Url) -> Option<(Action, &str)> {
     {
         return None;
     }
-    let (action, id) = url.path().strip_prefix('/')?.split_once('/')?;
-    let action = match action {
-        "open" => Action::Open,
-        "reveal" => Action::Reveal,
-        _ => return None,
-    };
-    (id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).then_some((action, id))
-}
-
-// Open is a positive list of ordinary file associations, never executables,
-// scripts, installers, macro-enabled documents, shortcuts or unknown binaries.
-// A visible executable suffix before the last suffix also makes a name ambiguous.
-fn open_extension(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-        return false;
-    };
-    let name = name.to_ascii_lowercase();
-    let mut parts = name.split('.');
-    if parts.next().is_none_or(str::is_empty) {
-        return false;
-    }
-    let Some(ext) = parts.next_back() else { return false };
-    !parts.any(|part| {
-        matches!(
-            part.trim(),
-            "app"
-                | "pkg"
-                | "dmg"
-                | "mpkg"
-                | "command"
-                | "sh"
-                | "bash"
-                | "zsh"
-                | "fish"
-                | "ksh"
-                | "csh"
-                | "exe"
-                | "bat"
-                | "cmd"
-                | "com"
-                | "msi"
-                | "msp"
-                | "msix"
-                | "msixbundle"
-                | "appx"
-                | "appxbundle"
-                | "ps1"
-                | "psm1"
-                | "psd1"
-                | "lnk"
-                | "url"
-                | "scpt"
-                | "scptd"
-                | "workflow"
-                | "jar"
-                | "vbs"
-                | "vbe"
-                | "js"
-                | "mjs"
-                | "cjs"
-                | "jse"
-                | "wsf"
-                | "wsh"
-                | "scr"
-                | "hta"
-                | "cpl"
-                | "py"
-                | "pyw"
-                | "rb"
-                | "pl"
-                | "dll"
-                | "reg"
-                | "desktop"
-                | "webloc"
-                | "terminal"
-                | "service"
-                | "application"
-                | "bundle"
-                | "apk"
-                | "deb"
-                | "rpm"
-                | "run"
-                | "pif"
-                | "sct"
-                | "shb"
-                | "shs"
-        )
-    }) && matches!(
-        ext,
-        "pdf"
-            | "txt"
-            | "md"
-            | "csv"
-            | "tsv"
-            | "log"
-            | "rtf"
-            | "json"
-            | "png"
-            | "jpg"
-            | "jpeg"
-            | "gif"
-            | "webp"
-            | "heic"
-            | "tif"
-            | "tiff"
-            | "bmp"
-            | "mp3"
-            | "wav"
-            | "flac"
-            | "m4a"
-            | "aac"
-            | "ogg"
-            | "mp4"
-            | "mov"
-            | "webm"
-            | "mkv"
-            | "docx"
-            | "xlsx"
-            | "pptx"
-            | "odt"
-            | "ods"
-            | "odp"
-            | "zip"
-            | "7z"
-            | "rar"
-            | "tar"
-            | "gz"
-            | "bz2"
-            | "xz"
-            | "tgz"
-    )
+    let id = url.path().strip_prefix("/reveal/")?;
+    (id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).then_some(id)
 }
 
 #[cfg(target_os = "macos")]
@@ -358,24 +223,11 @@ fn identity(file: &File) -> Option<(u64, u64)> {
     ))
 }
 
-fn can_open(path: &Path, metadata: &Metadata) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if metadata.mode() & 0o111 != 0 {
-            return false;
-        }
-    }
-    let _ = metadata;
-    open_extension(path)
-}
-
 struct SavedFile {
     path: PathBuf,
     // Pin the object, so an unlinked file's identity cannot be recycled.
     pin: File,
     metadata: Metadata,
-    open: bool,
 }
 
 impl SavedFile {
@@ -390,12 +242,7 @@ impl SavedFile {
         if published_source.is_some_and(|source| identity(source) != Some(key)) {
             return None;
         }
-        let file = Self {
-            open: can_open(&path, &metadata),
-            path,
-            pin,
-            metadata,
-        };
+        let file = Self { path, pin, metadata };
         file.recheck(&file.path, false)?;
         Some(file)
     }
@@ -408,20 +255,16 @@ impl SavedFile {
             && !is_link(&meta)
             && identity(&file)? == identity(&self.pin)?
             && meta.len() == self.metadata.len()
-            && meta.modified().ok()? == self.metadata.modified().ok()?
-            && (!self.open || can_open(path, &meta)))
+            && meta.modified().ok()? == self.metadata.modified().ok()?)
         .then_some(file)
     }
 
-    fn dispatch(&self, action: Action, shell: impl FnOnce(Action, &Self) -> bool) -> bool {
-        if action == Action::Open && !self.open {
-            return false;
-        }
+    fn reveal(&self, select: impl FnOnce(&Self) -> bool) -> bool {
         // Hold the second check's handle through dispatch (denies delete/write on Windows).
         let Some(_checked) = self.recheck(&self.path, true) else {
             return false;
         };
-        shell(action, self)
+        select(self)
     }
 }
 
@@ -518,11 +361,10 @@ pub(super) fn remember(
     let Some(file) = SavedFile::capture(path, source) else {
         return serde_json::Value::Null;
     };
-    let open = file.open;
     let id = SAVED.with_borrow_mut(|saved| saved.insert(owner, file, Instant::now()));
     schedule_expiry(view.app_handle());
     let platform = if cfg!(target_os = "macos") { "macos" } else { "windows" };
-    serde_json::json!({"id": id, "platform": platform, "open": open})
+    serde_json::json!({"id": id, "platform": platform})
 }
 
 pub(crate) fn document_changed(view: &Webview) {
@@ -543,7 +385,7 @@ pub(super) fn invalidate(app: &AppHandle) {
 
 /// Only called by the native navigation hook, after it has cancelled the URL.
 pub(super) fn request(view: &Webview, current: &Url, target: &Url, user: bool) {
-    let Some((action, id)) = parse(target) else { return };
+    let Some(id) = parse(target) else { return };
     if !crate::device_description::workbench_route(current.path()) {
         return;
     }
@@ -558,11 +400,10 @@ pub(super) fn request(view: &Webview, current: &Url, target: &Url, user: bool) {
     let receipt = user
         .then(|| SAVED.with_borrow_mut(|saved| saved.take(id, now, |saved| saved.same(&owner))))
         .flatten();
-    let success = receipt.is_some_and(|receipt| {
-        receipt.owner.current(view.app_handle()) && receipt.file.dispatch(action, platform_action)
-    });
+    let success =
+        receipt.is_some_and(|receipt| receipt.owner.current(view.app_handle()) && receipt.file.reveal(platform_reveal));
     // Only an in-page pending action with this id will display a failure.
-    // Opening is single-use, so a replay cannot produce another native launch.
+    // The receipt is single-use, so a replay cannot select the file again.
     if owner.current(view.app_handle()) {
         let origin = serde_json::json!(current.origin().ascii_serialization());
         let detail = serde_json::json!({"id": id, "ok": success});
@@ -584,21 +425,20 @@ mod tests {
     }
 
     #[test]
-    fn navigation_payload_is_a_finite_action_and_an_opaque_receipt_only() {
+    fn navigation_payload_only_accepts_reveal_and_an_opaque_receipt() {
         let id = "1234567890abcdef1234567890abcdef";
         let prefix = "avibe-app://attachment-action";
-        let open = format!("{prefix}/open/{id}");
         let reveal = format!("{prefix}/reveal/{id}");
-        assert_eq!(parse(&Url::parse(&open).unwrap()), Some((Action::Open, id)));
-        assert_eq!(parse(&Url::parse(&reveal).unwrap()), Some((Action::Reveal, id)));
+        assert_eq!(parse(&Url::parse(&reveal).unwrap()), Some(id));
         for input in [
-            format!("{open}?path=%2Ftmp%2Ftest.txt"),
+            format!("{prefix}/open/{id}"),
+            format!("{reveal}?path=%2Ftmp%2Ftest.txt"),
             format!("{reveal}?args=x"),
-            format!("{open}#x"),
-            format!("{open}/extra"),
+            format!("{reveal}#x"),
+            format!("{reveal}/extra"),
             format!("{prefix}/execute/{id}"),
-            format!("{prefix}/open/not-a-receipt"),
-            format!("avibe-app://owner@attachment-action/open/{id}"),
+            format!("{prefix}/reveal/not-a-receipt"),
+            format!("avibe-app://owner@attachment-action/reveal/{id}"),
         ] {
             assert!(parse(&Url::parse(&input).unwrap()).is_none(), "{input}");
         }
@@ -621,8 +461,7 @@ mod tests {
         }
         assert!(records.take("unknown", now, |_| true).is_none());
         let record = records.take(&id, now, |value| *value == owner).unwrap();
-        assert!(record.file.dispatch(Action::Open, |action, file| {
-            assert_eq!(action, Action::Open);
+        assert!(record.file.reveal(|file| {
             assert_eq!(file.path, expected);
             true
         }));
@@ -633,36 +472,20 @@ mod tests {
     }
 
     #[test]
-    fn only_ordinary_suffixes_open_and_replaced_files_never_dispatch() {
+    fn reveal_never_selects_a_replaced_file_or_link() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         #[cfg(windows)]
         let root = PathBuf::from(root.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
-        for name in ["notes.txt", "photo.JPG", "slides.pptx", "archive.tar.gz", "report.PDF"] {
-            assert!(open_extension(Path::new(name)));
-        }
-        for ext in [
-            "app", "PKG", "command", "sh", "exe", "bat", "cmd", "com", "msi", "ps1", "lnk", "url", "scpt", "workflow",
-            "jar", "vbs", "js", "wsf", "scr", "hta", "cpl", "bin", "unknown",
-        ] {
-            let file = make_file(&root, &format!("fixture.{ext}"));
-            assert!(!file.dispatch(Action::Open, |_, _| panic!("privileged launch for {ext}")));
-            assert!(file.dispatch(Action::Reveal, |action, observed| {
-                assert_eq!(action, Action::Reveal);
-                assert_eq!(observed.path, root.join(format!("fixture.{ext}")));
-                true
-            }));
-        }
-        assert!(!open_extension(Path::new("fixture.exe.pdf")));
         let file = make_file(&root, "replace.txt");
         fs::rename(&file.path, root.join("old.txt")).unwrap();
         fs::write(&file.path, b"fixture").unwrap();
-        assert!(!file.dispatch(Action::Reveal, |_, _| panic!("replacement must not reach the OS")));
+        assert!(!file.reveal(|_| panic!("replacement must not reach the OS")));
         #[cfg(target_os = "macos")]
         {
             fs::remove_file(&file.path).unwrap();
             std::os::unix::fs::symlink(root.join("old.txt"), &file.path).unwrap();
-            assert!(!file.dispatch(Action::Open, |_, _| panic!("link must not reach the OS")));
+            assert!(!file.reveal(|_| panic!("link must not reach the OS")));
             assert!(SavedFile::capture(file.path.clone(), None).is_none());
         }
     }
@@ -700,22 +523,19 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn appkit_receives_a_valid_file_reference_without_launching_an_app() {
+    fn finder_receives_a_valid_file_reference() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let file = make_file(&root, "Review notes.txt");
-        for requested in [Action::Open, Action::Reveal] {
-            assert!(file.dispatch(requested, |selected, retained| {
-                assert_eq!(selected, requested);
-                let url = macos_file_reference(retained).expect("AppKit file reference");
-                assert!(url.isFileReferenceURL());
-                assert_eq!(
-                    url.filePathURL().unwrap().path().unwrap().to_string(),
-                    file.path.to_str().unwrap()
-                );
-                true
-            }));
-        }
+        assert!(file.reveal(|retained| {
+            let url = macos_file_reference(retained).expect("AppKit file reference");
+            assert!(url.isFileReferenceURL());
+            assert_eq!(
+                url.filePathURL().unwrap().path().unwrap().to_string(),
+                file.path.to_str().unwrap()
+            );
+            true
+        }));
     }
 }
 
@@ -723,7 +543,7 @@ mod tests {
 fn macos_file_reference(file: &SavedFile) -> Option<objc2::rc::Retained<objc2_foundation::NSURL>> {
     use objc2_foundation::NSURL;
     let reference = NSURL::from_path(&file.path, false, None)?.fileReferenceURL()?;
-    // Finder/Launch Services receive a file identity URL, not a lookup of an
+    // Finder receives a file identity URL, not a lookup of an
     // unchecked replacement at the original pathname.
     let resolved = reference.filePathURL()?.path()?;
     if Path::new(&resolved.to_string()) != file.path || file.recheck(&file.path, false).is_none() {
@@ -733,48 +553,32 @@ fn macos_file_reference(file: &SavedFile) -> Option<objc2::rc::Retained<objc2_fo
 }
 
 #[cfg(target_os = "macos")]
-fn platform_action(action: Action, file: &SavedFile) -> bool {
+fn platform_reveal(file: &SavedFile) -> bool {
     use objc2_app_kit::NSWorkspace;
     use objc2_foundation::NSArray;
     let Some(reference) = macos_file_reference(file) else {
         return false;
     };
-    let workspace = NSWorkspace::sharedWorkspace();
-    match action {
-        Action::Open => workspace.openURL(&reference),
-        Action::Reveal => {
-            workspace.activateFileViewerSelectingURLs(&NSArray::from_slice(&[&*reference]));
-            true // AppKit does not report whether Finder selected it.
-        }
-    }
+    NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&NSArray::from_slice(&[&*reference]));
+    true // AppKit does not report whether Finder selected it.
 }
 
 #[cfg(windows)]
-fn platform_action(action: Action, file: &SavedFile) -> bool {
+fn platform_reveal(file: &SavedFile) -> bool {
     use std::os::windows::ffi::OsStrExt;
     use windows::{
-        core::{w, PCWSTR},
-        Win32::UI::{
-            Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems, ShellExecuteW},
-            WindowsAndMessaging::SW_SHOWNORMAL,
-        },
+        core::PCWSTR,
+        Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems},
     };
     let path: Vec<u16> = file.path.as_os_str().encode_wide().chain([0]).collect();
     let path = PCWSTR(path.as_ptr());
     unsafe {
-        match action {
-            Action::Open => {
-                ShellExecuteW(None, w!("open"), path, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL).0 as isize > 32
-            }
-            Action::Reveal => {
-                let item = ILCreateFromPathW(path);
-                if item.is_null() {
-                    return false;
-                }
-                let selected = SHOpenFolderAndSelectItems(item, None, 0).is_ok();
-                ILFree(Some(item));
-                selected
-            }
+        let item = ILCreateFromPathW(path);
+        if item.is_null() {
+            return false;
         }
+        let selected = SHOpenFolderAndSelectItems(item, None, 0).is_ok();
+        ILFree(Some(item));
+        selected
     }
 }
