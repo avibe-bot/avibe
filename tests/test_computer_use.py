@@ -308,3 +308,29 @@ def test_effective_status_table_is_total(
     )
     assert status.enabled is expected_enabled
     assert status.as_dict()["enabled"] is expected_enabled
+
+
+def test_profile_marker_names_frozen_approved_snapshots_on_both_platforms() -> None:
+    """A Runtime advertising a marker must approve exactly the bytes a shell sends for it."""
+    from core.computer_use import COMPUTER_USE_TOOL_PROFILE, COMPUTER_USE_TOOL_PROFILE_SNAPSHOTS
+
+    frozen = COMPUTER_USE_TOOL_PROFILE_SNAPSHOTS[COMPUTER_USE_TOOL_PROFILE]
+    shipped = {
+        "macos": hashlib.sha256(Path("desktop/cua-driver/tools-v0.31.0.json").read_bytes()).hexdigest(),
+        "windows": hashlib.sha256(Path("desktop/cua-driver/tools-windows-v0.31.0.json").read_bytes()).hexdigest(),
+    }
+    assert shipped == dict(frozen), (
+        "The current snapshot changed: add a new profile marker and keep the "
+        f"{COMPUTER_USE_TOOL_PROFILE!r} pair as frozen files."
+    )
+    assert (COMPUTER_USE_TOOL_SNAPSHOT_SHA256, COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256) == (
+        frozen["macos"], frozen["windows"]
+    )
+    for digest in frozen.values():
+        assert digest in COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS
+    assert frozen["windows"] in COMPUTER_USE_WINDOWS_APPROVED_TOOL_SNAPSHOT_SHA256
+    # The shell selects the same pair from its own frozen copy.
+    shell = Path("desktop/runtime-host/src/computer_use.rs").read_text(encoding="utf-8")
+    assert f'"{COMPUTER_USE_TOOL_PROFILE}"' in shell
+    for digest in frozen.values():
+        assert f'"{digest}"' in shell

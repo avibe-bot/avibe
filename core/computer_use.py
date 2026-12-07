@@ -37,6 +37,15 @@ COMPUTER_USE_SCHEMA_VERSION = 1
 # Advertised by this Runtime: it approves the current shipped policy/snapshot
 # pair. A Desktop shell selects that pair only on this exact marker.
 COMPUTER_USE_TOOL_PROFILE = "session-display-v1"
+# Frozen snapshot digests each released profile marker names. A Desktop shell
+# writes exactly these bytes to a Runtime that advertises the marker, so the
+# current snapshot may change only together with a new marker.
+COMPUTER_USE_TOOL_PROFILE_SNAPSHOTS: Mapping[str, Mapping[str, str]] = {
+    "session-display-v1": {
+        "macos": "3a8b0f0c6a365601fe197ff0b49fdc117334e3ea4ee27637390f36a172835a25",
+        "windows": "c5f50fec2b23ef918e8b38f22db3f747cbeaa549140c8fa817c3a7c66484abbb",
+    },
+}
 # Windows Preview's single availability/rollback guard. Setting this to zero
 # disables admission, JS and Settings without changing macOS or saved opt-in.
 COMPUTER_USE_WINDOWS_SCHEMA_VERSION = 1

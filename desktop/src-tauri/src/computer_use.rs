@@ -463,6 +463,8 @@ struct RuntimeState {
     lifecycle: ComputerUseLifecycle,
     capabilities: CapabilityCache,
     version: UnmarkedVersion,
+    /// A lifecycle start held until the unmarked Runtime's profile settles.
+    deferred_spawn: bool,
     profile: ToolProfile,
     origin: Option<LoopbackOrigin>,
     daemon: Option<Daemon>,
@@ -505,6 +507,7 @@ impl RuntimeState {
             lifecycle,
             capabilities: CapabilityCache::default(),
             version: UnmarkedVersion::default(),
+            deferred_spawn: false,
             profile: ToolProfile::Legacy,
             origin: None,
             daemon: None,
@@ -615,6 +618,7 @@ impl RuntimeState {
 
     async fn disable(&mut self) -> Result<(), String> {
         self.invalidate_start_retry();
+        self.deferred_spawn = false;
         let directive = self.lifecycle.toggle_off();
         if self.apply_state(directive).await {
             Ok(())
@@ -639,6 +643,7 @@ impl RuntimeState {
             self.invalidate_start_retry();
             self.capabilities.begin_adoption();
             self.version.reset();
+            self.deferred_spawn = false;
             let directive = self.lifecycle.capabilities(RuntimeSupport::Unknown, silent_grants());
             self.apply(directive).await;
         }
@@ -709,12 +714,24 @@ impl RuntimeState {
             }
         }
         self.diagnostics.record("computer-use.tool-profile", &fields);
-        // A non-Legacy answer re-enters the ordinary probe so the profile
-        // change goes through stop-before-publish.
-        if matches!(settled, VersionSettled::Definitive(profile, _) if profile != ToolProfile::Legacy) {
-            if let Some(origin) = self.origin.clone() {
-                self.runtime_ready(origin, false).await;
-            }
+        if matches!(settled, VersionSettled::Transient(Some(_))) {
+            return; // Still pending; a later tick retries after the backoff.
+        }
+        // Settled. Re-enter the ordinary probe so a non-Legacy answer goes
+        // through stop-before-publish, then release a start held for it.
+        if let Some(origin) = self.origin.clone() {
+            self.runtime_ready(origin, false).await;
+        }
+        if self.deferred_spawn
+            && self.lifecycle.enabled()
+            && self.lifecycle.phase() == ComputerUsePhase::Starting
+            && spawn_admitted(&self.capabilities, &self.version)
+        {
+            self.apply(LifecycleDirective {
+                spawn_daemon: true,
+                ..LifecycleDirective::default()
+            })
+            .await;
         }
     }
 
@@ -733,6 +750,7 @@ impl RuntimeState {
         }
         self.capabilities.begin_adoption();
         self.version.reset();
+        self.deferred_spawn = false;
         let directive = self.lifecycle.capabilities(RuntimeSupport::Unknown, silent_grants());
         self.apply(directive).await;
     }
@@ -856,9 +874,14 @@ impl RuntimeState {
         if self.lifecycle.recovering() {
             self.invalidate_start_retry();
         }
-        let spawn_daemon = directive.spawn_daemon;
+        let mut spawn_daemon = directive.spawn_daemon;
         directive.spawn_daemon = false;
-        if spawn_daemon {
+        if spawn_daemon && !spawn_admitted(&self.capabilities, &self.version) {
+            spawn_daemon = false;
+            self.deferred_spawn = true;
+            self.request_version_read();
+        } else if spawn_daemon {
+            self.deferred_spawn = false;
             self.generation = self.generation.saturating_add(1);
         }
         if !self.apply_state(directive).await {
@@ -1046,6 +1069,7 @@ impl RuntimeState {
 
     async fn shutdown(&mut self) {
         self.invalidate_start_retry();
+        self.deferred_spawn = false;
         let directive = self.lifecycle.quit();
         if directive.write_state {
             let _ = self.write_current_state();
@@ -1329,10 +1353,10 @@ async fn reclaim_endpoint(socket: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// A released standalone Runtime's `/api/version` may wait on its own
-/// release-index fetch (10 s upstream timeout), so this read gets more time
-/// than the capability probe and runs off the worker loop.
-const VERSION_TIMEOUT: Duration = Duration::from_secs(15);
+/// A released standalone Runtime's `/api/version` may first spend a
+/// release-index fetch and a 10 s PyPI read before answering, so this read gets
+/// far more time than the capability probe and runs off the worker loop.
+const VERSION_TIMEOUT: Duration = Duration::from_secs(30);
 /// Waits after the first, second and third transient failure; after a fourth
 /// the adoption stays on Legacy without further reads.
 const VERSION_RETRY_BACKOFF: [Duration; 3] = [
@@ -1379,6 +1403,14 @@ impl UnmarkedVersion {
         };
     }
 
+    /// Whether this Controller's profile is final: answered, or the transient
+    /// budget is spent (Legacy).
+    fn settled_for(&self, controller_id: Option<&str>) -> bool {
+        controller_id.is_some()
+            && self.controller_id.as_deref() == controller_id
+            && (self.answer.is_some() || self.failures > VERSION_RETRY_BACKOFF.len())
+    }
+
     fn answer_for(&self, controller_id: Option<&str>) -> Option<ToolProfile> {
         self.answer
             .filter(|_| controller_id.is_some() && self.controller_id.as_deref() == controller_id)
@@ -1422,6 +1454,15 @@ impl UnmarkedVersion {
             }
         }
     }
+}
+
+/// Whether a lifecycle start may launch the driver now.
+///
+/// A released rc1-rc6 Runtime fixes its snapshot when its server starts, so an
+/// unmarked eligible Runtime must not see a Ready Legacy driver before its
+/// version outcome is settled; the start waits in the non-ready Starting phase.
+fn spawn_admitted(capabilities: &CapabilityCache, version: &UnmarkedVersion) -> bool {
+    capabilities.profile() != Some(ToolProfile::Legacy) || version.settled_for(capabilities.controller_id())
 }
 
 /// The Runtime's capability answer, with the tool profile resolved.
@@ -4214,7 +4255,7 @@ esac
     async fn version_read_separates_answers_from_transient_failures() {
         // The read outlasts a released Runtime's 10 s upstream fetch; the
         // ordinary capability probe keeps its short limit.
-        assert!(VERSION_TIMEOUT > Duration::from_secs(10));
+        assert_eq!(VERSION_TIMEOUT, Duration::from_secs(30));
         assert_eq!(CAPABILITY_TIMEOUT, Duration::from_secs(2));
         let ok = |body: &str| Some(("200 OK", body.to_owned()));
         for (answer, expected) in [
@@ -4381,11 +4422,15 @@ esac
         }
     }
 
-    /// The worker's sequence for an unmarked 3.2.12rc3 Runtime whose first
-    /// version read fails: Legacy runs, the retry waits for its backoff, the
-    /// answer switches to MenuV1 through stop-before-publish exactly once.
-    #[tokio::test]
-    async fn transient_version_then_answer_replaces_the_legacy_daemon_once() {
+    /// The worker's sequence for an unmarked eligible Runtime: the enable
+    /// request's start is held in Starting (never Ready, no driver) until the
+    /// version outcome settles, then exactly one driver launches with the
+    /// settled pair.
+    async fn unmarked_launches_after_version(
+        versions: Vec<Option<(&'static str, String)>>,
+        expected: ToolProfile,
+        expected_reads: usize,
+    ) {
         let temporary = tempfile::Builder::new()
             .prefix("avibe-cua-")
             .tempdir_in("/tmp")
@@ -4393,14 +4438,14 @@ esac
         let root = temporary.path();
         let paths = recovery_paths(root);
         let diagnostics = BootstrapLog::at(root.join(BOOTSTRAP_LOG_NAME));
-        let (origin, version_reads, server) = serve_runtime(
-            UNMARKED.to_owned(),
-            vec![
-                Some(("503 Service Unavailable", "{}".to_owned())),
-                Some(("200 OK", r#"{"current":"3.2.12rc3"}"#.to_owned())),
-            ],
-        )
-        .await;
+        let (origin, version_reads, server) = serve_runtime(UNMARKED.to_owned(), versions).await;
+        let launches = || {
+            std::fs::read_to_string(root.join("launches"))
+                .unwrap_or_default()
+                .lines()
+                .map(PathBuf::from)
+                .collect::<Vec<_>>()
+        };
         let start = Instant::now();
         let mut version = UnmarkedVersion::default();
         let mut cache = CapabilityCache::default();
@@ -4411,74 +4456,50 @@ esac
             cache.observe(probe_capabilities(&origin, &version).await),
             RuntimeSupport::Supported
         );
-        let mut active = cache.profile().unwrap();
-        assert_eq!(active, ToolProfile::Legacy);
-        assert!(
-            lifecycle
-                .toggle_on(RuntimeSupport::Supported, Grants::all())
-                .spawn_daemon
-        );
-        let health = start_driver_once(
-            &paths,
-            active,
-            "bot.avibe.desktop.test",
-            &mut daemon,
-            &shutdown,
-            &diagnostics,
-        )
-        .await;
-        lifecycle.startup_health(health, Duration::ZERO);
-        assert_eq!(lifecycle.phase(), ComputerUsePhase::Ready);
+        assert_eq!(cache.profile(), Some(ToolProfile::Legacy));
+        let directive = lifecycle.toggle_on(RuntimeSupport::Supported, Grants::all());
+        assert!(directive.spawn_daemon);
+        assert!(!spawn_admitted(&cache, &version), "the start is held for the version");
+        assert_eq!(lifecycle.phase(), ComputerUsePhase::Starting);
 
-        let read = version.begin("old-runtime", start).unwrap();
-        let outcome = runtime_version(&origin, VERSION_TIMEOUT).await;
-        assert_eq!(
-            version.finish(read, outcome, start),
-            Some(VersionSettled::Transient(Some(Duration::from_secs(30))))
-        );
-        // Still Legacy; polling inside the backoff does not touch the Runtime.
-        for second in [2, 4, 29] {
-            assert_eq!(version.begin("old-runtime", start + Duration::from_secs(second)), None);
-            cache.observe(probe_capabilities(&origin, &version).await);
-            assert!(profile_revocation(&mut lifecycle, active, cache.profile()).is_none());
-        }
-        assert_eq!(version_reads.load(Ordering::SeqCst), 1);
-
-        let read = version.begin("old-runtime", start + Duration::from_secs(30)).unwrap();
-        let outcome = runtime_version(&origin, VERSION_TIMEOUT).await;
-        assert_eq!(
-            version.finish(read, outcome, start + Duration::from_secs(30)),
-            Some(VersionSettled::Definitive(ToolProfile::MenuV1, VERSION_MAPPED_REASON))
-        );
+        let mut now = start;
+        let settled = loop {
+            let read = version.begin("old-runtime", now).expect("due read");
+            let outcome = runtime_version(&origin, VERSION_TIMEOUT).await;
+            match version.finish(read, outcome, now).unwrap() {
+                VersionSettled::Transient(Some(wait)) => {
+                    // Still pending: no launch, nothing Ready, no early retry.
+                    cache.observe(probe_capabilities(&origin, &version).await);
+                    assert!(!spawn_admitted(&cache, &version));
+                    assert_eq!(lifecycle.phase(), ComputerUsePhase::Starting);
+                    assert!(launches().is_empty());
+                    assert_eq!(version.begin("old-runtime", now + wait - Duration::from_secs(1)), None);
+                    now += wait;
+                }
+                settled => break settled,
+            }
+        };
+        assert!(launches().is_empty(), "nothing launched before {settled:?}");
         cache.observe(probe_capabilities(&origin, &version).await);
-        let revoke = profile_revocation(&mut lifecycle, active, cache.profile()).expect("profile change");
-        assert!(revoke.write_state && revoke.stop_daemon && !revoke.spawn_daemon);
-        let old_pid = daemon.as_ref().and_then(|daemon: &Daemon| daemon.child.id()).unwrap();
-        assert!(
-            stop_daemon_process(
-                daemon.take().unwrap(),
-                &paths.socket,
-                &diagnostics,
-                PROCESS_STOP_TIMEOUT
-            )
-            .await
-        );
-        let alive = std::process::Command::new("/bin/kill")
-            .args(["-0", &old_pid.to_string()])
-            .stderr(std::process::Stdio::null())
-            .status()
-            .unwrap()
-            .success();
-        assert!(!alive, "the Legacy daemon is gone before MenuV1 is published");
-        assert!(
-            lifecycle
-                .capabilities(RuntimeSupport::Supported, Grants::all())
-                .spawn_daemon
-        );
-        active = cache.profile().unwrap();
+        assert!(spawn_admitted(&cache, &version));
+        let profile = cache.profile().unwrap();
+        assert_eq!(profile, expected);
+        match profile_revocation(&mut lifecycle, ToolProfile::Legacy, Some(profile)) {
+            // MenuV1: the held start is replaced through the ordinary path.
+            Some(revoke) => {
+                assert!(!revoke.spawn_daemon);
+                assert!(daemon.is_none(), "no Legacy driver to stop");
+                assert!(
+                    lifecycle
+                        .capabilities(RuntimeSupport::Supported, Grants::all())
+                        .spawn_daemon
+                );
+            }
+            None => assert_eq!(lifecycle.phase(), ComputerUsePhase::Starting),
+        }
         let health = start_driver_once(
             &paths,
-            active,
+            profile,
             "bot.avibe.desktop.test",
             &mut daemon,
             &shutdown,
@@ -4486,29 +4507,23 @@ esac
         )
         .await;
         assert_eq!(health, HealthResult::Pass);
-        let launches = std::fs::read_to_string(root.join("launches")).unwrap();
-        let launches: Vec<_> = launches.lines().map(PathBuf::from).collect();
+        lifecycle.startup_health(health, Duration::ZERO);
+        assert_eq!(lifecycle.phase(), ComputerUsePhase::Ready);
+        assert_eq!(launches(), vec![profile.asset_path(&paths.policy)]);
         assert_eq!(
-            launches,
-            vec![
-                ToolProfile::Legacy.asset_path(&paths.policy),
-                ToolProfile::MenuV1.asset_path(&paths.policy)
-            ]
-        );
-        assert_eq!(
-            paths.tool_snapshot(active),
+            paths.tool_snapshot(profile),
             ToolSnapshot {
-                path: ToolProfile::MenuV1.asset_path(&paths.snapshot),
-                sha256: ToolProfile::MenuV1.snapshot_sha256(false).unwrap().to_owned(),
+                path: profile.asset_path(&paths.snapshot),
+                sha256: profile.snapshot_sha256(false).unwrap().to_owned(),
             }
         );
-        // The answer is final for this Controller: no more reads, no flip back.
-        for second in [31, 600, 86_400] {
-            assert_eq!(version.begin("old-runtime", start + Duration::from_secs(second)), None);
+        // Final for this Controller: no more reads, no switch.
+        for later in [Duration::from_secs(600), Duration::from_secs(86_400)] {
+            assert_eq!(version.begin("old-runtime", now + later), None);
             cache.observe(probe_capabilities(&origin, &version).await);
-            assert!(profile_revocation(&mut lifecycle, active, cache.profile()).is_none());
+            assert!(profile_revocation(&mut lifecycle, profile, cache.profile()).is_none());
         }
-        assert_eq!(version_reads.load(Ordering::SeqCst), 2);
+        assert_eq!(version_reads.load(Ordering::SeqCst), expected_reads);
         assert!(
             stop_daemon_process(
                 daemon.take().unwrap(),
@@ -4519,6 +4534,18 @@ esac
             .await
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn unmarked_runtime_launches_only_its_settled_pair() {
+        let unavailable = || Some(("503 Service Unavailable", "{}".to_owned()));
+        let current = |version: &str| Some(("200 OK", format!(r#"{{"current":"{version}"}}"#)));
+        // A transient failure, then 3.2.12rc3: the only launch is MenuV1.
+        unmarked_launches_after_version(vec![unavailable(), current("3.2.12rc3")], ToolProfile::MenuV1, 2).await;
+        // The retry budget runs out: one Legacy launch after four reads.
+        unmarked_launches_after_version(vec![unavailable()], ToolProfile::Legacy, 4).await;
+        // A stable release answers at once: one Legacy launch.
+        unmarked_launches_after_version(vec![current("3.2.11")], ToolProfile::Legacy, 1).await;
     }
 
     #[tokio::test]
