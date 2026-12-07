@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it } from 'vitest';
-import { act, render } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { act, cleanup, fireEvent, render } from '@testing-library/react';
+import { MemoryRouter, useLocation } from 'react-router-dom';
 import { I18nextProvider } from 'react-i18next';
 
 import i18n from '@/i18n';
@@ -11,30 +11,49 @@ import { ToastProvider } from '@/context/ToastProvider';
 import { MessageRow } from '@/components/workbench/ChatPage';
 import { clearLiveSessionTitles, setLiveSessionTitle } from '@/lib/liveSessionTitles';
 import type { MentionReference } from '@/lib/mentions';
+import { AgentMentionChip } from './agent-mention-chip';
+import { BotMentionChip } from './bot-mention-chip';
 import { Markdown } from './markdown';
+
+const LocationProbe = () => {
+  const { pathname, search } = useLocation();
+  return <output data-testid="location">{`${pathname}${search}`}</output>;
+};
+
+const mainBot = {
+  handle: 'main',
+  display_name: '奶酪包',
+  avatar: { kind: 'mascot' as const },
+  role: '',
+  agent_name: 'main',
+  session_id: 'ses_main',
+  builtin: true,
+  hide_details: true,
+};
+
+const productBot = {
+  handle: 'product',
+  display_name: '产品伙伴',
+  avatar: null,
+  role: '',
+  agent_name: 'product',
+  session_id: 'ses_product',
+  builtin: false,
+  hide_details: true,
+};
 
 const mockBotsState: BotsState = {
   enabled: true,
-  bots: [
-    {
-      handle: 'product',
-      display_name: '产品伙伴',
-      avatar: null,
-      agent_name: 'product',
-      session_id: 'ses_product',
-      builtin: false,
-      hide_details: true,
-    },
-  ],
+  bots: [mainBot, productBot],
   loaded: true,
   listed: true,
-  mainBot: null,
+  mainBot,
   limit: null,
   atLimit: false,
   statusBySession: {},
-  botForSession: (sessionId) => (sessionId === 'ses_product' ? mockBotsState.bots[0] : undefined),
+  botForSession: (sessionId) => mockBotsState.bots.find((bot) => bot.session_id === sessionId),
   botForAgent: () => undefined,
-  botForHandle: (handle) => (handle === 'product' ? mockBotsState.bots[0] : undefined),
+  botForHandle: (handle) => mockBotsState.bots.find((bot) => bot.handle === handle),
   displayName: (bot) => bot.display_name || bot.handle,
   afterWrite: async () => undefined,
   holdOrder: () => () => undefined,
@@ -45,6 +64,7 @@ const mockBotsState: BotsState = {
 };
 
 afterEach(() => {
+  cleanup();
   clearLiveSessionTitles();
 });
 
@@ -99,9 +119,27 @@ describe('Agent reply Session & Bot mentions in Markdown', () => {
     // Code span stays literal.
     expect(container.querySelector('code')?.textContent).toBe('#<sesw34zgzgcvp>');
 
-    // Bot and Agent mentions render as chips; unresolved @<agent:ghost> stays literal.
-    expect(container.textContent).toContain('@产品伙伴');
-    expect(container.textContent).toContain('@vibey');
+    // Bot and Agent mentions render as clickable chips matching Session chips;
+    // unresolved @<agent:ghost> stays literal.
+    const botLink = container.querySelector('a[data-bot-mention="product"]');
+    expect(botLink).not.toBeNull();
+    expect(botLink?.getAttribute('href')).toBe('/chat/ses_product');
+    expect(botLink?.getAttribute('title')).toBe('产品伙伴');
+    expect(botLink?.textContent).toContain('@产品伙伴');
+    expect(botLink?.className).toContain('hover:bg-mint/20');
+    expect(botLink?.className).toContain('focus-visible:ring-2');
+    expect(botLink?.className).toContain('focus-visible:ring-ring');
+    expect(botLink?.querySelector('.bot-avatar')?.getAttribute('aria-hidden')).toBe('true');
+
+    const agentLink = container.querySelector('a[data-agent-mention="vibey"]');
+    expect(agentLink).not.toBeNull();
+    expect(agentLink?.getAttribute('href')).toBe('/agents?tab=definitions&agent=vibey');
+    expect(agentLink?.getAttribute('title')).toBe('vibey');
+    expect(agentLink?.textContent).toBe('@vibey');
+    expect(agentLink?.className).toContain('hover:bg-mint/20');
+    expect(agentLink?.className).toContain('focus-visible:ring-2');
+    expect(agentLink?.className).toContain('focus-visible:ring-ring');
+
     expect(container.textContent).toContain('@<agent:ghost>');
   });
 
@@ -204,20 +242,130 @@ describe('Agent reply Session & Bot mentions in Markdown', () => {
     expect(outerLink?.textContent).toBe('notes for #<sesw34zgzgcvp>');
   });
 
-  it('renders a non-interactive span when interactive={false}', () => {
+  it('renders non-interactive spans for Session, Bot, and Agent chips when interactive={false}', () => {
     const references: MentionReference[] = [
       { kind: 'session', session_id: 'sesw34zgzgcvp', title: 'Auth Fix', openable: true },
+      { kind: 'bot', handle: 'product', display_name: '产品伙伴' },
+      { kind: 'agent', name: 'vibey', openable: true },
     ];
     const { container } = render(
       <I18nextProvider i18n={i18n}>
         <MemoryRouter>
-          <Markdown content="See #<sesw34zgzgcvp>." references={references} agentMentions interactive={false} />
+          <BotsContext.Provider value={mockBotsState}>
+            <Markdown
+              content="See #<sesw34zgzgcvp>, @<bot:product>, and @<agent:vibey>."
+              references={references}
+              agentMentions
+              interactive={false}
+            />
+          </BotsContext.Provider>
         </MemoryRouter>
       </I18nextProvider>,
     );
 
     expect(container.querySelector('a[data-session-mention]')).toBeNull();
-    expect(container.querySelector('span[data-session-mention="sesw34zgzgcvp"]')?.textContent).toBe('#Auth Fix');
+    expect(container.querySelector('a[data-bot-mention]')).toBeNull();
+    expect(container.querySelector('a[data-agent-mention]')).toBeNull();
+
+    const sessionSpan = container.querySelector('span[data-session-mention="sesw34zgzgcvp"]');
+    const botSpan = container.querySelector('span[data-bot-mention="product"]');
+    const agentSpan = container.querySelector('span[data-agent-mention="vibey"]');
+    expect(sessionSpan?.textContent).toBe('#Auth Fix');
+    expect(botSpan?.textContent).toContain('@产品伙伴');
+    expect(botSpan?.querySelector('.bot-avatar')).not.toBeNull();
+    expect(botSpan?.className).not.toContain('cursor-pointer');
+    expect(botSpan?.className).not.toContain('hover:bg-mint/20');
+    expect(agentSpan?.textContent).toBe('@vibey');
+    expect(agentSpan?.className).not.toContain('cursor-pointer');
+    expect(agentSpan?.className).not.toContain('hover:bg-mint/20');
+  });
+
+  it('opens a live Bot chip on its Bot conversation route and keeps a missing Bot as a plain chip', () => {
+    const references: MentionReference[] = [
+      { kind: 'bot', handle: 'main', display_name: '奶酪包' },
+      { kind: 'bot', handle: 'gone', display_name: '前任助理' },
+    ];
+    const { container, getByTestId } = render(
+      <I18nextProvider i18n={i18n}>
+        <MemoryRouter initialEntries={['/chat/ses_other']}>
+          <BotsContext.Provider value={mockBotsState}>
+            <LocationProbe />
+            <Markdown content="同步给 @<bot:main> 与 @<bot:gone>。" references={references} />
+          </BotsContext.Provider>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+
+    const liveBotLink = container.querySelector('a[data-bot-mention="main"]') as HTMLAnchorElement | null;
+    expect(liveBotLink).not.toBeNull();
+    expect(liveBotLink?.getAttribute('href')).toBe('/chat/ses_main');
+    expect(liveBotLink?.textContent).toContain('@奶酪包');
+
+    fireEvent.click(liveBotLink!);
+    expect(getByTestId('location').textContent).toBe('/chat/ses_main');
+
+    expect(container.querySelector('a[data-bot-mention="gone"]')).toBeNull();
+    const missingBotSpan = container.querySelector('span[data-bot-mention="gone"]');
+    expect(missingBotSpan?.textContent).toBe('@前任助理');
+    expect(missingBotSpan?.className).not.toContain('cursor-pointer');
+    expect(missingBotSpan?.className).not.toContain('hover:bg-mint/20');
+    expect(missingBotSpan?.className).not.toContain('focus-visible:ring-2');
+  });
+
+  it('renders BotMentionChip as a plain chip off the Owner surface and as an <a> outside a router', () => {
+    const outsideOwner = render(
+      <I18nextProvider i18n={i18n}>
+        <BotMentionChip handle="main" fallback="@奶酪包" />
+      </I18nextProvider>,
+    );
+    expect(outsideOwner.container.querySelector('a')).toBeNull();
+    expect(outsideOwner.container.querySelector('span[data-bot-mention="main"]')?.textContent).toBe('@奶酪包');
+    outsideOwner.unmount();
+
+    const outsideRouter = render(
+      <I18nextProvider i18n={i18n}>
+        <BotsContext.Provider value={mockBotsState}>
+          <BotMentionChip handle="main" fallback="@奶酪包" />
+        </BotsContext.Provider>
+      </I18nextProvider>,
+    );
+    const anchor = outsideRouter.container.querySelector('a[data-bot-mention="main"]');
+    expect(anchor?.getAttribute('href')).toBe('/chat/ses_main');
+    outsideRouter.unmount();
+  });
+
+  it('opens an existing Agent chip on the Agents page and keeps a deleted or non-interactive Agent chip plain', () => {
+    const references: MentionReference[] = [
+      { kind: 'agent', name: 'my helper', openable: true },
+      { kind: 'agent', name: 'deleted-agent', openable: false },
+    ];
+    const { container, getByTestId } = render(
+      <I18nextProvider i18n={i18n}>
+        <MemoryRouter initialEntries={['/chat/ses_other']}>
+          <LocationProbe />
+          <Markdown
+            content="Run @<agent:my helper> instead of @<agent:deleted-agent>."
+            references={references}
+          />
+          <AgentMentionChip name="vibey" interactive={false} />
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+
+    const liveAgentLink = container.querySelector('a[data-agent-mention="my helper"]') as HTMLAnchorElement | null;
+    expect(liveAgentLink).not.toBeNull();
+    expect(liveAgentLink?.getAttribute('href')).toBe('/agents?tab=definitions&agent=my%20helper');
+    fireEvent.click(liveAgentLink!);
+    expect(getByTestId('location').textContent).toBe('/agents?tab=definitions&agent=my%20helper');
+
+    expect(container.querySelector('a[data-agent-mention="deleted-agent"]')).toBeNull();
+    const deletedSpan = container.querySelector('span[data-agent-mention="deleted-agent"]');
+    expect(deletedSpan?.textContent).toBe('@deleted-agent');
+    expect(deletedSpan?.className).not.toContain('cursor-pointer');
+    expect(deletedSpan?.className).not.toContain('hover:bg-mint/20');
+
+    expect(container.querySelector('a[data-agent-mention="vibey"]')).toBeNull();
+    expect(container.querySelector('span[data-agent-mention="vibey"]')?.textContent).toBe('@vibey');
   });
 
   it('renders Harness bubble header, collapsed preview, and expanded body with Session & Bot chips and without SecretRequestCard', () => {
@@ -316,7 +464,9 @@ describe('Agent reply Session & Bot mentions in Markdown', () => {
     expect(bodySessionChips).toHaveLength(2);
     expect(bodySessionChips[0].getAttribute('href')).toBe('/chat/sesw34zgzgcvp');
     expect(bodySessionChips[0].textContent).toBe('#登录跳转修复');
-    expect(expandedContainer.textContent).toContain('@产品伙伴');
+    const bodyBotChip = expandedContainer.querySelector('a[data-bot-mention="product"]');
+    expect(bodyBotChip?.getAttribute('href')).toBe('/chat/ses_product');
+    expect(bodyBotChip?.textContent).toContain('@产品伙伴');
     expect(expandedContainer.textContent).toContain('#<sesmissing99>');
     expect(expandedContainer.querySelector('[data-secret-name]')).toBeNull();
   });

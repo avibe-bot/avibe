@@ -402,6 +402,60 @@ def test_transcript_and_inbox_previews_enrich_mentions_per_reader(tmp_path, monk
         )
 
 
+def test_user_message_agent_references_mark_openable_from_live_agents(tmp_path, monkeypatch):
+    db_path, engine = _setup_db(tmp_path, monkeypatch)
+    with engine.begin() as conn:
+        _, scope_a = _seed_project_session(
+            conn,
+            project_name="Main",
+            folder=str(tmp_path / "main"),
+            session_id="sesmain00001",
+            title="Main Chat",
+        )
+    store = VibeAgentStore(db_path)
+    store.create(name="vibey", backend="vibey")
+    store.create(name="retired", backend="vibey")
+    store.remove("retired")
+    with engine.begin() as conn:
+        messages_service.append(
+            conn,
+            scope_id=scope_a,
+            session_id="sesmain00001",
+            platform="avibe",
+            author="user",
+            source="web",
+            message_type="text",
+            text="Ask @<agent:vibey> and @<agent:retired>.",
+            content={
+                "references": [
+                    {"kind": "agent", "name": "vibey"},
+                    {"kind": "agent", "name": "retired"},
+                ]
+            },
+        )
+
+    with engine.connect() as conn:
+        owner_transcript = messages_service.list_session_messages(
+            conn,
+            session_id="sesmain00001",
+            authorization_context=_owner_context(),
+        )
+        assert owner_transcript["messages"][0]["content"]["references"] == [
+            {"kind": "agent", "name": "vibey", "openable": True},
+            {"kind": "agent", "name": "retired", "openable": False},
+        ]
+
+        viewer_transcript = messages_service.list_session_messages(
+            conn,
+            session_id="sesmain00001",
+            authorization_context=_viewer_context("viewer-1"),
+        )
+        assert viewer_transcript["messages"][0]["content"]["references"] == [
+            {"kind": "agent", "name": "vibey", "openable": False},
+            {"kind": "agent", "name": "retired", "openable": False},
+        ]
+
+
 def test_im_delivery_formats_links_per_platform_and_public_url(tmp_path, monkeypatch):
     db_path, engine = _setup_db(tmp_path, monkeypatch)
     with engine.begin() as conn:
