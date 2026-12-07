@@ -3621,3 +3621,33 @@ def test_invoke_menu_folding_preserves_level_choices_execution_and_restoration(n
     assert params["diagnostics"] == diagnostics
     assert ("dispatched" in payload) is (dispatched is False)
     assert json.loads(result["content"][0]["text"]) == payload
+
+
+def test_released_runtime_cannot_pin_a_provisional_pair_while_the_shell_settles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A released rc Runtime builds and caches its server from whatever pair is published.
+
+    While the shell settles an unmarked Runtime's version it publishes the
+    session-display-v1 pair, which no released Runtime approves: construction
+    fails (released Controllers then answer 503 and cache nothing), and the
+    next call after settlement loads the selected menu pair.
+    """
+    from core import computer_server
+    from core.computer_use import COMPUTER_USE_MACOS_TOOL_NAMES, COMPUTER_USE_TOOL_NAMES
+
+    released_rc = {
+        "3fe24ebf57c56f778e91cdba2ec77d4c3882e68477acb4919c6d3a25374eba97": frozenset(COMPUTER_USE_MACOS_TOOL_NAMES),
+        "45e30d82b6744d334029fae30b350a9e611fe5fe6f90b403126f6a4d819dc456": frozenset(COMPUTER_USE_TOOL_NAMES),
+    }
+    monkeypatch.setattr(computer_server, "COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS", released_rc)
+    pending_dir, settled_dir = tmp_path / "pending", tmp_path / "settled"
+    pending_dir.mkdir()
+    settled_dir.mkdir()
+    pending_path, _ = _state(pending_dir, snapshot_source=Path("desktop/cua-driver/tools-v0.31.0.json"))
+    with pytest.raises(RuntimeError, match="not approved"):
+        ComputerUseServer(state_path=pending_path)
+    settled_path, _ = _state(settled_dir, snapshot_source=Path("desktop/cua-driver/menu/tools-v0.31.0.json"))
+    assert {tool["name"] for tool in ComputerUseServer(state_path=settled_path).tools} == set(
+        COMPUTER_USE_MACOS_TOOL_NAMES
+    )
