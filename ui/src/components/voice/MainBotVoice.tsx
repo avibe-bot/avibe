@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, type RefObject } from 'react';
 import { ArrowUpRight, CloudOff, MicOff, RotateCcw, Undo2 } from 'lucide-react';
 import clsx from 'clsx';
 import { useTranslation } from 'react-i18next';
@@ -9,21 +9,44 @@ import { isApplePlatform } from '@/lib/platform';
 import type { VoiceLevelSource } from '@/lib/voiceLevel';
 import type { VoiceCaptureState } from '@/lib/voiceRecording';
 import { BotAvatar } from '../ui/bot-avatar';
-import type { useHoldToTalk } from './useHoldToTalk';
-import { VoiceCancelTarget, VoiceCard, VoiceInterruptedActions, VoiceClose } from './VoiceCard';
+import { Button } from '../ui/button';
+import {
+  UNDO_CANCEL_WINDOW_MS,
+  type HoldOver,
+  type HoldSettleFor,
+  type VoiceArcGeo,
+  type useHoldToTalk,
+} from './useHoldToTalk';
+import { fallbackVoiceArc, viewportArcRoot } from './voiceArc';
+import { VoiceArcOverlay } from './VoiceArcOverlay';
+import { VoiceCard, VoiceClose, VoiceEditCard } from './VoiceCard';
 import { VoiceMark } from './VoiceMark';
 
 // Holding the main Bot in the middle of the phone's tab bar (ui/design: mobile/main-bot-voice/*):
-// the take's card above the bar with the cancel target under it, and afterwards one toast
-// above the bar that says what happened. The hold itself is `useHoldToTalk`.
+// the take's card above the 3-target arc (Lock up-left, Cancel straight up, Edit up-right), the
+// in-place editable card when Edit is chosen, and afterwards one toast above the bar (including
+// 「已取消 · 撤销」 for 5 s after cancelling a locked take).
 
 /** What the overlay and the toast draw from a hold: its state and the choices it offers. */
 export type HoldView = Pick<
   ReturnType<typeof useHoldToTalk>,
   'phase' | 'interruptReason' | 'text' | 'stash' | 'seconds' | 'outcome' | 'canRetry' | 'sendInterrupted' | 'retry' | 'discard' | 'dismiss'
 > & {
+  over?: HoldOver;
+  settleFor?: HoldSettleFor | null;
+  editText?: string;
+  setEditText?: (next: string) => void;
+  geo?: VoiceArcGeo | null;
+  canUndoCancel?: boolean;
+  pointer?: 'touch' | 'mouse';
   /** Stops waiting for a finishing take's words (the card's ×); absent or null when it cannot. */
   cancelSettling?: (() => void) | null;
+  sendLocked?: () => void;
+  cancelLocked?: () => void;
+  editLocked?: () => void;
+  undoCancel?: () => void;
+  sendEdited?: () => void;
+  cancelEdit?: () => void;
   /** The microphone's loudness for the card's meter. */
   level?: VoiceLevelSource | null;
   /** Live recognition is not working for this take. */
@@ -37,39 +60,83 @@ type MainBot = { name: string; avatar: BotAvatarSpec | null };
 /** A take with nothing heard that could not be transcribed: the design's toast, not the card. */
 const failedQuietly = (hold: Hold) => hold.phase === 'interrupted' && hold.interruptReason === 'failed' && !hold.text.trim();
 
-/** The card while the take runs, settles, or waits after being cut off. */
-export function MainBotHoldOverlay({ hold, bot }: { hold: Hold; bot: MainBot }) {
+/** The card, 3-target arc, or inline edit card while the take runs, locks, edits, settles, or
+ *  waits after being cut off. */
+export function MainBotHoldOverlay({
+  hold,
+  bot,
+  editInputRef,
+}: {
+  hold: Hold;
+  bot: MainBot;
+  editInputRef?: RefObject<HTMLTextAreaElement | null>;
+}) {
   const { t } = useTranslation();
   const { phase } = hold;
   if (phase === 'idle' || phase === 'pressing' || failedQuietly(hold)) return null;
-  const holding = phase === 'listening' || phase === 'recording' || phase === 'armed';
-  return (
-    <div className="md:hidden" role="dialog" aria-label={t('voice.to', { name: bot.name })}>
-      <div className="fixed inset-x-0 bottom-(--mobile-nav-height) z-50 flex flex-col items-center gap-5 px-5 pb-10">
-        <VoiceCard
-          to={{ name: bot.name, avatar: bot.avatar }}
-          phase={phase}
-          text={hold.text}
-          stash={hold.stash}
-          seconds={hold.seconds}
-          reason={hold.interruptReason ?? 'dropped'}
-          level={hold.level}
-          liveUnavailable={hold.liveUnavailable}
-          captureState={hold.captureState}
-          onCancel={hold.cancelSettling}
-          actions={
-            <VoiceInterruptedActions
-              canRetry={hold.canRetry}
-              canSend={Boolean(hold.text.trim())}
-              onDiscard={hold.discard}
-              onRetry={hold.retry}
-              onSend={hold.sendInterrupted}
-            />
-          }
-        />
-        {holding && <VoiceCancelTarget armed={phase === 'armed'} />}
+
+  if (phase === 'editing' || (phase === 'settling' && hold.settleFor === 'edit')) {
+    return (
+      <div className="md:hidden">
+        <div className="fixed inset-0 z-40 touch-none" aria-hidden="true" />
+        <div
+          className="fixed inset-x-0 z-50 mx-auto w-full max-w-[560px] px-5"
+          style={{ bottom: 'max(env(safe-area-inset-bottom, 0px), 12px)' }}
+        >
+          <VoiceEditCard
+            to={{ name: bot.name, avatar: bot.avatar }}
+            value={hold.editText ?? hold.text}
+            onChange={(next) => hold.setEditText?.(next)}
+            settling={phase === 'settling'}
+            onCancel={() => (hold.cancelEdit ? hold.cancelEdit() : hold.discard())}
+            onSend={() => hold.sendEdited?.()}
+            inputRef={editInputRef}
+          />
+        </div>
       </div>
-    </div>
+    );
+  }
+
+  const geo = hold.geo ?? fallbackVoiceArc('avatar', viewportArcRoot());
+  const over: HoldOver = hold.over ?? (phase === 'armed' ? 'cancel' : 'home');
+  const heard = Boolean(`${hold.text}${hold.stash}`.trim());
+  const card = (
+    <VoiceCard
+      to={{ name: bot.name, avatar: bot.avatar }}
+      phase={phase}
+      text={hold.text}
+      stash={hold.stash}
+      seconds={hold.seconds}
+      reason={hold.interruptReason ?? 'dropped'}
+      level={hold.level}
+      liveUnavailable={hold.liveUnavailable}
+      captureState={hold.captureState}
+      onCancel={hold.cancelSettling}
+      actions={
+        phase === 'interrupted' && hold.canRetry ? (
+          <Button type="button" variant="outline" size="sm" className="gap-1.5" onClick={hold.retry}>
+            <RotateCcw className="size-3.5" />
+            {t('voice.retry')}
+          </Button>
+        ) : undefined
+      }
+    />
+  );
+
+  return (
+    <VoiceArcOverlay
+      className="md:hidden"
+      geo={geo}
+      phase={phase}
+      over={over}
+      pointer={hold.pointer ?? 'touch'}
+      seconds={hold.seconds}
+      heard={heard}
+      card={card}
+      onCancel={hold.cancelLocked ?? hold.discard}
+      onEdit={hold.editLocked}
+      dialogLabel={t('voice.to', { name: bot.name })}
+    />
   );
 }
 
@@ -82,14 +149,38 @@ const TOAST_MS = 4_000;
  *  go (bottom right). */
 export function MainBotVoiceToast({ hold, bot, onView, placement = 'bar' }: { hold: Hold; bot: MainBot; onView: () => void; placement?: 'bar' | 'shell' }) {
   const { t } = useTranslation();
-  const { outcome, dismiss } = hold;
+  const { outcome, dismiss, canUndoCancel = false } = hold;
   const failed = failedQuietly(hold);
+  const undoable = outcome === 'cancelled' && canUndoCancel && Boolean(hold.undoCancel);
   useEffect(() => {
     if (!outcome) return;
-    const timer = setTimeout(dismiss, TOAST_MS);
+    const timer = setTimeout(dismiss, undoable ? UNDO_CANCEL_WINDOW_MS : TOAST_MS);
     return () => clearTimeout(timer);
-  }, [outcome, dismiss]);
+  }, [outcome, dismiss, undoable]);
   if (!outcome && !failed) return null;
+  if (undoable) {
+    return (
+      <div
+        className={clsx(
+          'pointer-events-none fixed inset-x-0 bottom-(--mobile-nav-height) z-50 flex justify-center px-4 pb-9',
+          placement === 'bar' ? 'md:hidden' : 'md:inset-x-auto md:right-4 md:bottom-4 md:w-sm md:px-0 md:pb-0',
+        )}
+        role="status"
+      >
+        <div className="pointer-events-auto flex w-full max-w-sm items-center gap-2.5 rounded-2xl border border-border-strong bg-surface-2 px-3.5 py-3 text-xs leading-relaxed shadow-elevation-2">
+          <span className="font-bold text-foreground">{t('voice.cancelledShort')}</span>
+          <button
+            type="button"
+            onClick={hold.undoCancel}
+            className="-my-3 ml-auto flex min-h-11 shrink-0 items-center gap-1 px-1.5 font-bold text-mint-ink"
+          >
+            <Undo2 className="size-3.5" />
+            {t('voice.undo')}
+          </button>
+        </div>
+      </div>
+    );
+  }
   const tone = outcome === 'denied' || failed ? 'border-destructive/35' : outcome === 'sent' ? 'border-mint/40 shadow-glow-md-mint' : 'border-edge';
   return (
     <div

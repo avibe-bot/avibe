@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { CloudOff, Loader2, Mic, MicOff, Paperclip, PenLine, RotateCcw, Send, Trash2, Undo2, X } from 'lucide-react';
+import { CloudOff, Loader2, Mic, MicOff, Paperclip, RotateCcw, Send, Undo2, X } from 'lucide-react';
 import clsx from 'clsx';
 import { Trans, useTranslation } from 'react-i18next';
 
@@ -8,22 +8,46 @@ import { isApplePlatform } from '@/lib/platform';
 import type { VoiceLevelSource } from '@/lib/voiceLevel';
 import type { VoiceCaptureState } from '@/lib/voiceRecording';
 import { Button } from '../ui/button';
-import type { HoldOutcome, useHoldToTalk } from './useHoldToTalk';
+import {
+  LOCKED_WARN_SECONDS,
+  UNDO_CANCEL_WINDOW_MS,
+  type HoldOutcome,
+  type HoldOver,
+  type HoldSettleFor,
+  type VoiceArcGeo,
+  type useHoldToTalk,
+} from './useHoldToTalk';
+import { fallbackVoiceArc, viewportArcRoot } from './voiceArc';
 import { PendingVoiceTakes } from './PendingVoiceTakes';
-import { VoiceCancelTarget, VoiceCard, VoiceHalo, VoiceClose, type VoiceTarget } from './VoiceCard';
+import { VoiceArcOverlay } from './VoiceArcOverlay';
+import { VoiceCard, VoiceHalo, VoiceClose, type VoiceTarget } from './VoiceCard';
+import { VoiceMeter } from './VoiceMeter';
 
 // Holding an empty composer to talk (ui/design: composer/hold-desktop/*, composer/hold-mobile/*):
-// the take's card above the composer, what the composer itself shows while it is held, and the
-// note a press that sent nothing leaves behind. The hold itself is `useHoldToTalk`; the composer
-// decides when a press may become one.
+// the take's card above the 3-target arc (Lock up-left, Cancel straight up, Edit up-right), the
+// composer box itself as a live recorder bar (with Send on the right when locked), and the note
+// a press that sent nothing leaves behind (including 5s undo after cancelling a locked take).
 
 /** What these parts draw from a hold. */
 export type ComposerHoldView = Pick<
   ReturnType<typeof useHoldToTalk>,
   'phase' | 'interruptReason' | 'text' | 'stash' | 'seconds' | 'progress' | 'outcome' | 'canRetry' | 'sendInterrupted' | 'retry' | 'discard' | 'dismiss'
 > & {
+  /** Which target the pointer is over while holding. */
+  over?: HoldOver;
+  /** What a settling take is finishing for (`send` or `edit`). */
+  settleFor?: HoldSettleFor | null;
+  /** Measured arc geometry for the live hold; falls back to viewport defaults in static frames. */
+  geo?: VoiceArcGeo | null;
+  /** True during the 5-second undo window after tapping Cancel while locked or interrupted. */
+  canUndoCancel?: boolean;
   /** Stops waiting for a finishing take's words (the card's ×); absent or null when it cannot. */
   cancelSettling?: (() => void) | null;
+  /** Tap actions in locked / interrupted states. */
+  sendLocked?: () => void;
+  cancelLocked?: () => void;
+  editLocked?: () => void;
+  undoCancel?: () => void;
   /** The microphone's loudness for the card's meter. */
   level?: VoiceLevelSource | null;
   /** Live recognition is not working for this take. */
@@ -32,16 +56,17 @@ export type ComposerHoldView = Pick<
   captureState?: VoiceCaptureState;
 };
 
-/** What pressed: a mouse (the ring, leave-to-cancel, Esc) or a finger or pen (slide up). */
+/** What pressed: a mouse (the ring, arc + leave-to-cancel, Esc) or a finger or pen (slide arc). */
 export type HoldPointer = 'mouse' | 'touch';
 
 const live = (phase: ComposerHoldView['phase']) => phase === 'listening' || phase === 'recording' || phase === 'armed';
+const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
 
 // How long a note that needs nothing stays up.
 const NOTE_MS = 3_000;
 
-/** Above the composer: the take's card, what goes with it, and how to cancel; or the note a
- *  press left. Anchored to the composer's top edge. */
+/** Above the composer: the take's card, the 3-target arc (or locked tap buttons), attachments
+ *  badge, and one hint line; or the note a press left (including 「已取消 · 撤销」 for 5 s). */
 export function ComposerHoldCard({
   hold,
   pointer,
@@ -55,7 +80,7 @@ export function ComposerHoldCard({
   to: VoiceTarget;
   /** The names of the files staged in the composer: they go with the spoken message. */
   attachments?: string[];
-  /** An interrupted take's text, into the draft to edit before sending. */
+  /** Fallback for putting an interrupted take's text into the draft when `editLocked` is absent. */
   onEditFirst: () => void;
   /** The takes kept on this device for this conversation whose words have not landed
    *  (ui/design: composer/pending-voice/*), shown while no take or note is. */
@@ -66,14 +91,14 @@ export function ComposerHoldCard({
   };
 }) {
   const { t, i18n } = useTranslation();
-  const { phase, outcome, dismiss } = hold;
+  const { phase, outcome, dismiss, canUndoCancel = false } = hold;
   const quiet = outcome === 'cancelled' || outcome === 'kept' || outcome === 'too-short' || outcome === 'asking';
   useEffect(() => {
     if (!quiet) return;
-    const timer = setTimeout(dismiss, NOTE_MS);
+    const timer = setTimeout(dismiss, outcome === 'cancelled' && canUndoCancel ? UNDO_CANCEL_WINDOW_MS : NOTE_MS);
     return () => clearTimeout(timer);
-  }, [quiet, dismiss]);
-  const card = live(phase) || phase === 'settling' || phase === 'interrupted';
+  }, [canUndoCancel, dismiss, outcome, quiet]);
+  const card = live(phase) || phase === 'locked' || phase === 'settling' || phase === 'interrupted';
   const note = !card && outcome && outcome !== 'sent' ? outcome : null;
   if (!card && !note) {
     if (!pending?.target) return null;
@@ -83,73 +108,82 @@ export function ComposerHoldCard({
       </div>
     );
   }
-  const heard = hold.text.trim().length > 0;
-  const mouse = pointer === 'mouse';
-  return (
-    <div
-      className={clsx('absolute inset-x-0 bottom-full z-50 mb-3 flex flex-col items-center', mouse ? 'gap-3' : 'gap-5')}
-      role={card ? 'dialog' : undefined}
-      aria-label={card ? to.title ?? t('voice.to', { name: to.name }) : undefined}
-    >
-      {card && (
-        <div className={clsx('flex w-full flex-col items-center', mouse && 'max-w-xl')}>
-          <VoiceCard
-            to={to}
-            phase={phase as Exclude<ComposerHoldView['phase'], 'idle' | 'pressing'>}
-            text={hold.text}
-            stash={hold.stash}
-            seconds={hold.seconds}
-            reason={hold.interruptReason ?? 'dropped'}
-            level={hold.level}
-            liveUnavailable={hold.liveUnavailable}
-            captureState={hold.captureState}
-            onCancel={hold.cancelSettling}
-            actions={
-              <>
-                <Button type="button" variant="ghost" size="icon" className="mr-auto size-8 text-muted" aria-label={t('voice.discard')} onClick={hold.discard}>
-                  <Trash2 className="size-4" />
-                </Button>
-                <Button type="button" variant="ghost" size="sm" className="gap-1.5" disabled={!heard} onClick={onEditFirst}>
-                  <PenLine className="size-3.5" />
-                  {t('voice.composer.editFirst')}
-                </Button>
-                {hold.canRetry && (
-                  <Button type="button" variant="outline" size="sm" className="gap-1.5" onClick={hold.retry}>
-                    <RotateCcw className="size-3.5" />
-                    {t('voice.retry')}
-                  </Button>
-                )}
-                <Button type="button" variant="brand" size="sm" className="gap-1.5" disabled={!heard} onClick={hold.sendInterrupted}>
-                  <Send className="size-3.5" />
-                  {t('voice.send')}
-                </Button>
-              </>
-            }
-          />
-        </div>
-      )}
-      {card && attachments.length > 0 && (
-        <VoiceHalo>
-          <span className="flex max-w-full items-center gap-1.5 rounded-full border border-edge px-3 py-1 text-xs text-muted shadow-elevation-2 bg-popover">
-            <Paperclip className="size-3.5 shrink-0" />
-            <span className="min-w-0 truncate">
-              <Trans
-                i18nKey="voice.composer.withAttachments"
-                values={{ names: new Intl.ListFormat(i18n.language, { style: 'short', type: 'conjunction' }).format(attachments) }}
-                components={{ names: <span className="font-medium text-foreground" /> }}
-              />
-            </span>
+  const heard = Boolean(`${hold.text}${hold.stash}`.trim());
+  const over: HoldOver = hold.over ?? (phase === 'armed' ? (pointer === 'mouse' ? 'away' : 'cancel') : 'home');
+  const label = to.title ?? t('voice.to', { name: to.name });
+
+  if (card) {
+    const geo = hold.geo ?? fallbackVoiceArc('composer', viewportArcRoot());
+    const cardNode = (
+      <VoiceCard
+        to={to}
+        phase={phase as Exclude<ComposerHoldView['phase'], 'idle' | 'pressing' | 'editing'>}
+        text={hold.text}
+        stash={hold.stash}
+        seconds={hold.seconds}
+        reason={hold.interruptReason ?? 'dropped'}
+        level={hold.level}
+        liveUnavailable={hold.liveUnavailable}
+        captureState={hold.captureState}
+        onCancel={hold.cancelSettling}
+        actions={
+          phase === 'interrupted' && hold.canRetry ? (
+            <Button type="button" variant="outline" size="sm" className="gap-1.5" onClick={hold.retry}>
+              <RotateCcw className="size-3.5" />
+              {t('voice.retry')}
+            </Button>
+          ) : undefined
+        }
+      />
+    );
+    const attachmentBadge = attachments.length > 0 ? (
+      <VoiceHalo>
+        <span className="flex max-w-full items-center gap-1.5 rounded-full border border-edge bg-popover px-3 py-1 text-xs text-muted shadow-elevation-2">
+          <Paperclip className="size-3.5 shrink-0" />
+          <span className="min-w-0 truncate">
+            <Trans
+              i18nKey="voice.composer.withAttachments"
+              values={{ names: new Intl.ListFormat(i18n.language, { style: 'short', type: 'conjunction' }).format(attachments) }}
+              components={{ names: <span className="font-medium text-foreground" /> }}
+            />
           </span>
-        </VoiceHalo>
+        </span>
+      </VoiceHalo>
+    ) : undefined;
+
+    return (
+      <VoiceArcOverlay
+        geo={geo}
+        phase={phase as Exclude<ComposerHoldView['phase'], 'idle' | 'pressing' | 'editing'>}
+        over={over}
+        pointer={pointer}
+        seconds={hold.seconds}
+        heard={heard}
+        card={cardNode}
+        extraAboveArc={attachmentBadge}
+        onCancel={hold.cancelLocked ?? hold.discard}
+        onEdit={hold.editLocked ?? onEditFirst}
+        dialogLabel={label}
+      />
+    );
+  }
+
+  return (
+    <div className="absolute inset-x-0 bottom-full z-50 mb-3 flex flex-col items-center">
+      {note && (
+        <HoldNote
+          note={note}
+          pointer={pointer}
+          canUndoCancel={canUndoCancel}
+          onUndoCancel={hold.undoCancel}
+          onDismiss={dismiss}
+        />
       )}
-      {live(phase) && (mouse ? <MouseHint armed={phase === 'armed'} /> : <VoiceCancelTarget armed={phase === 'armed'} />)}
-      {note && <HoldNote note={note} pointer={pointer} onDismiss={dismiss} />}
     </div>
   );
 }
 
-/** With a mouse there is nothing to slide to: release sends, leaving the box or Esc cancels.
- *  `box` is what is held, which the hint names: the composer, or a Bot's avatar. */
+/** Kept for callers that render a standalone mouse hint outside the arc. */
 export function MouseHint({ armed, box = 'composer' }: { armed: boolean; box?: 'composer' | 'avatar' }) {
   const { t } = useTranslation();
   return (
@@ -174,8 +208,38 @@ export function MouseHint({ armed, box = 'composer' }: { armed: boolean; box?: '
 }
 
 /** What a press that sent nothing leaves: one line where the card was; typing is always the way on. */
-function HoldNote({ note, pointer, onDismiss }: { note: Exclude<HoldOutcome, 'sent'>; pointer: HoldPointer; onDismiss: () => void }) {
+function HoldNote({
+  note,
+  pointer,
+  canUndoCancel,
+  onUndoCancel,
+  onDismiss,
+}: {
+  note: Exclude<HoldOutcome, 'sent'>;
+  pointer: HoldPointer;
+  canUndoCancel?: boolean;
+  onUndoCancel?: () => void;
+  onDismiss: () => void;
+}) {
   const { t } = useTranslation();
+  if (note === 'cancelled' && canUndoCancel && onUndoCancel) {
+    return (
+      <div
+        role="status"
+        className="flex w-full max-w-sm items-center gap-2.5 rounded-2xl border border-border-strong bg-surface-2 px-3.5 py-3 text-xs leading-relaxed shadow-elevation-2"
+      >
+        <span className="font-bold text-foreground">{t('voice.cancelledShort')}</span>
+        <button
+          type="button"
+          onClick={onUndoCancel}
+          className="-my-3 ml-auto flex min-h-11 shrink-0 items-center gap-1 px-1.5 font-bold text-mint-ink"
+        >
+          <Undo2 className="size-3.5" />
+          {t('voice.undo')}
+        </button>
+      </div>
+    );
+  }
   return (
     <div
       role="status"
@@ -214,34 +278,46 @@ function HoldNote({ note, pointer, onDismiss }: { note: Exclude<HoldOutcome, 'se
   );
 }
 
-/** In the composer's box while it is held. Pressing, from the gesture's ring delay (100 ms; a tap
- *  shows nothing): a mouse sees a ring fill at the pointer; a finger sees the box light up. Then the whole box is the
- *  button the finger is on, "Release to send", red once a release would cancel; settling, it
- *  waits for the message to go. */
+/** In the composer's box while it is held, locked, interrupted, or settling.
+ *  - Pressing: touch glow / desktop PressRing from 100 ms.
+ *  - Holding: live recorder bar (pulsing mic badge, live 24-bar level, mono clock); dims when
+ *    sliding onto an arc target, turns red when a mouse leaves both box and arc.
+ *  - Locked / Interrupted: blinking rec dot (static gold when cut), live/still level, and the
+ *    44 px mint Send button at the right end of the box. */
 export function ComposerHoldSurface({
   phase,
   pointer,
   progress,
   point,
+  over = 'home',
+  seconds = 0,
+  level,
+  canSend = true,
+  onSendLocked,
 }: {
   phase: ComposerHoldView['phase'];
   pointer: HoldPointer;
   progress: number;
   /** Where the press is, in the box's own coordinates (the ring sits there). */
   point: { x: number; y: number } | null;
+  over?: HoldOver;
+  seconds?: number;
+  level?: VoiceLevelSource | null;
+  canSend?: boolean;
+  onSendLocked?: () => void;
 }) {
   const { t } = useTranslation();
-  if (phase === 'idle' || phase === 'interrupted') return null;
+  if (phase === 'idle' || phase === 'editing') return null;
   if (phase === 'pressing') {
     if (progress <= 0) return null;
-    if (pointer === 'touch') return <div className="pointer-events-none absolute inset-0 rounded-2xl bg-mint/10 ring-2 ring-mint/45" aria-hidden="true" />;
+    if (pointer === 'touch') return <div className="pointer-events-none absolute -inset-px z-10 rounded-2xl bg-mint/10 ring-2 ring-mint/45" aria-hidden="true" />;
     return (
-      <div className="pointer-events-none absolute inset-0 rounded-2xl ring-2 ring-mint/45" aria-hidden="true">
+      <div className="pointer-events-none absolute -inset-px z-10 rounded-2xl ring-2 ring-mint/45" aria-hidden="true">
         <span
           className="absolute flex -translate-x-1/2 -translate-y-1/2 flex-col items-center"
           style={{ left: point?.x ?? '50%', top: point?.y ?? '50%' }}
         >
-          <span className="absolute bottom-full mb-4 whitespace-nowrap rounded-full border border-edge px-2.5 py-1 text-xs font-semibold text-foreground shadow-elevation-2 bg-popover">
+          <span className="absolute bottom-full mb-4 whitespace-nowrap rounded-full border border-edge bg-popover px-2.5 py-1 text-xs font-semibold text-foreground shadow-elevation-2">
             {t('voice.composer.keepHolding')}
           </span>
           <PressRing progress={progress} />
@@ -251,22 +327,91 @@ export function ComposerHoldSurface({
   }
   if (phase === 'settling') {
     return (
-      <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-2xl border border-edge bg-surface-2 text-muted shadow-elevation-0" aria-hidden="true">
+      <div className="pointer-events-none absolute -inset-px z-10 flex items-center justify-center rounded-2xl border border-border-strong bg-surface-2 text-muted shadow-elevation-0" aria-hidden="true">
         <Loader2 className="size-4 animate-spin" />
       </div>
     );
   }
-  const armed = phase === 'armed';
+  if (phase === 'locked' || phase === 'interrupted') {
+    const cut = phase === 'interrupted';
+    const nearCap = phase === 'locked' && seconds >= LOCKED_WARN_SECONDS;
+    return (
+      <div
+        className={clsx(
+          'pointer-events-none absolute -inset-px z-10 flex items-center gap-2.5 rounded-2xl border-2 bg-surface-2 pl-3.5 pr-1.5 transition-colors',
+          cut
+            ? 'border-gold text-gold-ink'
+            : nearCap
+              ? 'border-gold text-gold-ink shadow-glow-md-gold'
+              : 'voice-box-breathe border-mint text-mint-ink shadow-glow-md-mint',
+        )}
+      >
+        <span
+          className={clsx(
+            'size-2.5 shrink-0 rounded-full',
+            cut
+              ? 'bg-gold'
+              : nearCap
+                ? 'voice-rec-dot bg-gold shadow-glow-dot-gold'
+                : 'voice-rec-dot bg-mint shadow-glow-xs-mint',
+          )}
+          aria-hidden="true"
+        />
+        <div className="mx-auto min-w-0 max-w-[520px] flex-1">
+          <VoiceMeter level={level} mode={cut ? 'still' : 'live'} fill className="h-5" />
+        </div>
+        <button
+          type="button"
+          aria-label={t('voice.send')}
+          disabled={cut && !canSend}
+          onClick={onSendLocked}
+          className="voice-target-snap pointer-events-auto grid size-11 shrink-0 place-items-center rounded-full bg-primary text-primary-foreground shadow-glow-md-mint transition active:scale-92 disabled:opacity-40 disabled:shadow-none"
+        >
+          <Send className="size-5" />
+        </button>
+      </div>
+    );
+  }
+
+  // Holding: the box itself becomes a live recorder bar (pulsing mic, level, clock).
+  const awayMouse = over === 'away';
+  const offHome = !awayMouse && (over !== 'home' || phase === 'armed');
   return (
     <div
       className={clsx(
-        'pointer-events-none absolute inset-0 flex items-center justify-center gap-2 rounded-2xl border-2 bg-surface-2 text-sm font-semibold transition',
-        armed ? 'border-destructive/70 text-destructive-ink' : 'border-mint text-mint-ink shadow-glow-md-mint',
+        'pointer-events-none absolute -inset-px z-10 flex items-center gap-3 rounded-2xl border-2 px-3.5 text-sm font-semibold transition-colors',
+        awayMouse
+          ? 'border-destructive/70 bg-[color-mix(in_srgb,var(--destructive)_10%,var(--surface-2))] text-destructive-ink shadow-[0_0_0_5px_color-mix(in_srgb,var(--destructive)_16%,transparent)]'
+          : offHome
+            ? 'border-border-strong bg-surface-2 text-muted'
+            : 'border-mint bg-[color-mix(in_srgb,var(--mint)_12%,var(--surface-2))] text-mint-ink shadow-[0_0_0_5px_color-mix(in_srgb,var(--mint)_18%,transparent),var(--shadow-glow-md-mint)]',
       )}
       aria-hidden="true"
     >
-      {armed ? <X className="size-4" /> : <Mic className="size-4" />}
-      {armed ? t('voice.releaseToCancel') : t('voice.composer.releaseToSend')}
+      <span
+        className={clsx(
+          'relative grid size-[34px] shrink-0 place-items-center rounded-full',
+          awayMouse
+            ? 'bg-destructive text-destructive-foreground'
+            : offHome
+              ? 'bg-field-hover text-muted'
+              : 'bg-mint text-primary-foreground',
+        )}
+      >
+        {!offHome && (
+          <span
+            className={clsx(
+              'voice-ring-ping pointer-events-none absolute inset-0 rounded-full border-2',
+              awayMouse ? 'border-destructive' : 'border-mint',
+            )}
+          />
+        )}
+        {awayMouse ? <X className="size-4" /> : <Mic className="size-4" />}
+      </span>
+      <div className="mx-auto min-w-0 max-w-[520px] flex-1">
+        <VoiceMeter level={level} mode={awayMouse ? 'armed' : offHome ? 'still' : 'live'} fill className="h-5" />
+      </div>
+      <span className="shrink-0 font-mono text-[13px] font-semibold">{clock(seconds)}</span>
     </div>
   );
 }

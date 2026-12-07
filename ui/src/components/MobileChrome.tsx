@@ -2,7 +2,7 @@ import React, { type CSSProperties } from 'react';
 import { Link, NavLink, useLocation } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
-import { ChevronDown, Loader2, Mic } from 'lucide-react';
+import { ChevronDown, Loader2, Mic, Send, X } from 'lucide-react';
 
 import { Button } from './ui/button';
 import { InstallHint } from './InstallHint';
@@ -66,8 +66,9 @@ export const MobileNavLink: React.FC<{ item: ShellNavItem }> = ({ item }) => {
 export type CenterButton = { label: string; icon: React.ComponentType<{ className?: string }>; to?: string; onClick?: () => void };
 
 /** Where a press on the center is (ui/design: mobile/main-bot-voice/*): resting, pressed (not
- *  yet a hold), recording, recording with the finger in the cancel zone, or released and settling. */
-export type BotCenterPhase = 'idle' | 'pressed' | 'recording' | 'armed' | 'settling';
+ *  yet a hold), recording, away (finger slid onto an arc target), armed (mouse off-box cancel),
+ *  locked / interrupted (avatar is now Send), or released and settling. */
+export type BotCenterPhase = 'idle' | 'pressed' | 'recording' | 'away' | 'armed' | 'locked' | 'interrupted' | 'settling';
 
 /** The pointer handlers a press-and-hold puts on the center (`useHoldToTalk().bind`). */
 export type BotCenterHold = Pick<
@@ -92,56 +93,106 @@ export type BotCenter = {
   onClick: () => void;
   phase?: BotCenterPhase;
   hold?: BotCenterHold;
+  /** Ref attached to the circular avatar span so the 3-target arc centers on it. */
+  avatarRef?: React.Ref<HTMLSpanElement>;
+  /** VoiceOver / Switch Control action: starts a take already locked (all tap buttons). */
+  onHandsFree?: () => void;
+  /** Accessible label for the hands-free action. */
+  handsFreeLabel?: string;
+  /** Hides the tab bar while the avatar's inline edit card owns the bottom of the screen. */
+  hidden?: boolean;
 };
 
-export const MobileBotCenter: React.FC<BotCenter> = ({ avatar, name, label, unread, running, onClick, phase = 'idle', hold }) => {
-  const voice = phase === 'recording' || phase === 'armed' || phase === 'settling';
+export const MobileBotCenter: React.FC<BotCenter> = ({
+  avatar,
+  name,
+  label,
+  unread,
+  running,
+  onClick,
+  phase = 'idle',
+  hold,
+  avatarRef,
+  onHandsFree,
+  handsFreeLabel,
+}) => {
+  const { t } = useTranslation();
+  const voice = phase === 'recording' || phase === 'away' || phase === 'armed' || phase === 'locked' || phase === 'interrupted' || phase === 'settling';
+  const sendMode = phase === 'locked' || phase === 'interrupted';
   return (
-    <button
-      type="button"
-      {...hold}
-      // A press the hold answered (its tap opens the conversation) spends the click that follows;
-      // any other click — the keyboard's, or a press the hold left alone — opens it here.
-      onClick={(event) => {
-        hold?.onClick?.(event);
-        if (!event.defaultPrevented) onClick();
-      }}
-      aria-label={label}
-      className="flex min-w-0 flex-1 flex-col items-center justify-between gap-1 self-stretch px-1 pb-2 text-2xs"
-    >
-      {/* Lifted out of the row, so the bar keeps its height and the avatar rises above its edge by
-          `--mobile-nav-center-rise` (past the bar's top padding and border), the room a sheet that
-          ends at the bar keeps for it. The name stays level with the other tabs' labels below.
-          The avatar fills the button to its ring: one circle, the Bot's face in it. A flex box,
-          so the face sets its height alone: no line box (whose depth varies with the font)
-          makes the ring taller than wide or the button taller than the tabs. */}
-      <span
-        className={clsx(
-          'relative flex -mt-[calc(var(--mobile-nav-center-rise)+0.5rem+1px)] rounded-full bg-surface transition',
-          // At rest it is lit the way a selected Bot is (`.bot-avatar-selected`): a bright fine
-          // edge and the theme's halo; the running dot says it is working.
-          phase === 'idle' && 'bot-avatar-selected',
-          phase === 'pressed' && 'scale-95 shadow-glow-md-mint ring-2 ring-mint',
-          phase === 'recording' && 'scale-110 shadow-glow-xl-mint ring-4 ring-mint',
-          phase === 'armed' && 'scale-105 opacity-70 ring-4 ring-destructive/70',
-          phase === 'settling' && 'shadow-glow-lg-mint ring-2 ring-mint',
-        )}
+    <div className="relative flex min-w-0 flex-1 items-stretch justify-center self-stretch">
+      <button
+        type="button"
+        {...hold}
+        // A press the hold answered (its tap opens the conversation) spends the click that follows;
+        // any other click — the keyboard's, or a press the hold left alone — opens it here.
+        onClick={(event) => {
+          hold?.onClick?.(event);
+          if (!event.defaultPrevented) onClick();
+        }}
+        aria-label={sendMode ? t('voice.send') : label}
+        className="flex min-w-0 flex-1 flex-col items-center justify-between gap-1 self-stretch px-1 pb-2 text-2xs"
       >
-        {phase === 'recording' && <span className="absolute -inset-2 animate-ping rounded-full border-2 border-mint/50 motion-reduce:animate-none" aria-hidden="true" />}
-        <BotFace avatar={avatar} name={name} size={54} unread={voice ? 0 : unread} running={phase === 'idle' && running} />
-        {(phase === 'recording' || phase === 'armed') && (
-          <span className={clsx('absolute -bottom-1 -right-1 grid size-5 place-items-center rounded-full text-primary-foreground', phase === 'armed' ? 'bg-destructive' : 'bg-mint')}>
-            <Mic className="size-3" />
-          </span>
-        )}
-        {phase === 'settling' && (
-          <span className="absolute -bottom-1 -right-1 grid size-5 place-items-center rounded-full bg-surface text-mint-ink">
-            <Loader2 className="size-3.5 animate-spin" />
-          </span>
-        )}
-      </span>
-      <span className={clsx('max-w-full truncate font-semibold', running || voice ? 'text-mint-ink' : 'text-foreground')}>{name}</span>
-    </button>
+        {/* Lifted out of the row, so the bar keeps its height and the avatar rises above its edge by
+            `--mobile-nav-center-rise` (past the bar's top padding and border), the room a sheet that
+            ends at the bar keeps for it. The name stays level with the other tabs' labels below.
+            The avatar fills the button to its ring: one circle, the Bot's face in it. A flex box,
+            so the face sets its height alone: no line box (whose depth varies with the font)
+            makes the ring taller than wide or the button taller than the tabs. */}
+        <span
+          ref={avatarRef}
+          className={clsx(
+            'relative flex -mt-[calc(var(--mobile-nav-center-rise)+0.5rem+1px)] rounded-full bg-surface transition',
+            // At rest it is lit the way a selected Bot is (`.bot-avatar-selected`): a bright fine
+            // edge and the theme's halo; the running dot says it is working.
+            phase === 'idle' && 'bot-avatar-selected',
+            phase === 'pressed' && 'scale-95 shadow-glow-md-mint ring-2 ring-mint',
+            phase === 'recording' && 'scale-110 shadow-glow-xl-mint ring-4 ring-mint',
+            phase === 'away' && 'scale-[1.02] opacity-70 ring-[3px] ring-border-strong',
+            phase === 'armed' && 'scale-[1.02] opacity-70 ring-4 ring-destructive/70',
+            phase === 'locked' && 'voice-avatar-breathe scale-[1.08] shadow-glow-xl-mint ring-[3px] ring-mint',
+            phase === 'interrupted' && 'scale-[1.08] shadow-glow-md-gold ring-[3px] ring-gold',
+            phase === 'settling' && 'shadow-glow-lg-mint ring-2 ring-mint',
+          )}
+        >
+          {phase === 'recording' && <span className="voice-ring-ping pointer-events-none absolute -inset-2 rounded-full border-2 border-mint/50" aria-hidden="true" />}
+          <BotFace avatar={avatar} name={name} size={54} unread={voice ? 0 : unread} running={phase === 'idle' && running} />
+          {phase === 'recording' && (
+            <span className="absolute -bottom-1.5 -right-1.5 grid size-[22px] place-items-center rounded-full bg-mint text-primary-foreground">
+              <Mic className="size-3" />
+            </span>
+          )}
+          {phase === 'armed' && (
+            <span className="absolute -bottom-1.5 -right-1.5 grid size-[22px] place-items-center rounded-full bg-destructive text-destructive-foreground">
+              <X className="size-3" />
+            </span>
+          )}
+          {sendMode && (
+            <span className="absolute -bottom-1.5 -right-1.5 grid size-[22px] place-items-center rounded-full bg-mint text-primary-foreground">
+              <Send className="size-3" />
+            </span>
+          )}
+          {phase === 'settling' && (
+            <span className="absolute -bottom-1.5 -right-1.5 grid size-[22px] place-items-center rounded-full bg-surface text-mint-ink">
+              <Loader2 className="size-3.5 animate-spin" />
+            </span>
+          )}
+        </span>
+        <span className={clsx('max-w-full truncate font-semibold', running || voice ? 'text-mint-ink' : 'text-foreground')}>
+          {sendMode ? t('voice.send') : name}
+        </span>
+      </button>
+      {onHandsFree && phase === 'idle' && (
+        <button
+          type="button"
+          onClick={onHandsFree}
+          aria-label={handsFreeLabel ?? t('voice.recordHandsFreeTo', { name })}
+          className="sr-only focus:not-sr-only focus:absolute focus:-top-10 focus:left-1/2 focus:-translate-x-1/2 focus:whitespace-nowrap focus:rounded-full focus:border focus:border-edge focus:bg-popover focus:px-3 focus:py-1 focus:text-xs focus:font-semibold focus:text-foreground focus:shadow-elevation-2"
+        >
+          {handsFreeLabel ?? t('voice.recordHandsFreeTo', { name })}
+        </button>
+      )}
+    </div>
   );
 };
 
@@ -167,7 +218,9 @@ export const MobileTabBar: React.FC<{ items: ShellNavItem[]; center?: CenterButt
   const half = Math.ceil(items.length / 2);
   const left = items.slice(0, half);
   const right = items.slice(half);
-  // While the main Bot is held the bar rises above the take's scrim, so the held avatar stays bright.
+  // While the main Bot is held or locked, the bar rises above the take's shield, so the avatar stays bright.
+  // While editing in the avatar card, the tab bar hides so the card sits above the keyboard/safe area.
+  if (bot?.hidden) return null;
   const raised = bot?.phase !== undefined && bot.phase !== 'idle';
   return (
     <nav data-mobile-tab-bar className={clsx(BAR, raised ? 'z-50' : 'z-40')}>

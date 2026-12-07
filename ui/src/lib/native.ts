@@ -703,6 +703,18 @@ export async function nativeVoiceCaptureStop(take: string): Promise<void> {
   }
 }
 
+/** Keeps the phone's screen awake while a locked voice take runs (`voiceCapture` 2); a no-op
+ *  outside the iOS App or on builds before `voiceCapture` 2. */
+export async function nativeVoiceCaptureKeepAwake(enabled: boolean): Promise<boolean> {
+  if (!hasNativeCapability('voiceCapture', 2)) return false;
+  try {
+    await callNative('voiceCapture', 'voice.captureKeepAwake', { enabled });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Listens to the App's capture events; null without a native shell. */
 export function onNativeVoiceCapture(handler: (event: NativeVoiceCaptureEvent) => void): (() => void) | null {
   const native = bridge();

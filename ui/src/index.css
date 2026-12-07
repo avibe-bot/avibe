@@ -1889,6 +1889,69 @@ pre,
     radial-gradient(50% 22px at 50% calc(100% - 24px), var(--voice-overlay-halo-fade));
   inset: -44px -72px -16px;
 }
+
+/* Locked hold-to-talk edge glow, pulsing recording sign, and snap-in tap targets. */
+@keyframes voice-edge-pulse {
+  50% { opacity: 0.45; }
+}
+@keyframes voice-rec-blink {
+  50% { opacity: 0.25; }
+}
+@keyframes voice-target-snap {
+  from { transform: scale(0.6); opacity: 0; }
+  60% { transform: scale(1.12); }
+}
+@keyframes voice-ring-ping {
+  0% { transform: scale(0.92); opacity: 0.9; }
+  75%, 100% { transform: scale(1.35); opacity: 0; }
+}
+@keyframes voice-box-breathe {
+  50% { box-shadow: var(--shadow-glow-sm-mint); }
+}
+@keyframes voice-avatar-breathe {
+  50% { box-shadow: 0 0 0 3px var(--mint), var(--shadow-glow-md-mint); }
+}
+.voice-edge-live {
+  box-shadow:
+    inset 0 0 0 2px color-mix(in srgb, var(--mint) 55%, transparent),
+    inset 0 0 40px -6px color-mix(in srgb, var(--mint) 38%, transparent);
+  animation: voice-edge-pulse 2.4s ease-in-out infinite;
+}
+.voice-edge-warn {
+  box-shadow:
+    inset 0 0 0 2px color-mix(in srgb, var(--gold) 60%, transparent),
+    inset 0 0 40px -6px color-mix(in srgb, var(--gold) 40%, transparent);
+  animation: voice-edge-pulse 2.4s ease-in-out infinite;
+}
+.voice-edge-cut {
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--gold) 55%, transparent);
+}
+.voice-rec-dot {
+  animation: voice-rec-blink 1.1s ease-in-out infinite;
+}
+.voice-target-snap {
+  animation: voice-target-snap 0.3s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+.voice-ring-ping {
+  animation: voice-ring-ping 1.5s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+.voice-box-breathe {
+  animation: voice-box-breathe 2.2s ease-in-out infinite;
+}
+.voice-avatar-breathe {
+  animation: voice-avatar-breathe 2.2s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .voice-edge-live,
+  .voice-edge-warn,
+  .voice-rec-dot,
+  .voice-target-snap,
+  .voice-ring-ping,
+  .voice-box-breathe,
+  .voice-avatar-breathe {
+    animation: none !important;
+  }
+}
 .bot-strip-scroller {
   margin: -14px 0 0 -12px;
   padding: 20px 2px 2px 14px;

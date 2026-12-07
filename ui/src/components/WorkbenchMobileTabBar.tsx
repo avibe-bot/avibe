@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { Plus } from 'lucide-react';
@@ -11,7 +11,7 @@ import { MAIN_BOT_SESSION_ID, botSessionPath, type BotAvatar as BotAvatarSpec } 
 import { loadVoiceContext } from '../lib/voiceContext';
 import { MobileTabBar, type BotCenterPhase, type ShellNavItem } from './MobileChrome';
 import { MainBotHoldOverlay, MainBotVoiceToast } from './voice/MainBotVoice';
-import { useHoldToTalk, type HoldPhase } from './voice/useHoldToTalk';
+import { isAvatarEditing, useHoldToTalk, type HoldOver, type HoldPhase } from './voice/useHoldToTalk';
 
 // The Workbench's phone tab bar and what sits in its middle. For the Owner it is
 // the main Bot: a tap opens its conversation (ui/design: mobile/workbench-tab/team),
@@ -35,18 +35,20 @@ export const WorkbenchMobileTabBar: React.FC<{
   );
 };
 
-const CENTER_PHASE: Record<HoldPhase, BotCenterPhase> = {
-  idle: 'idle',
-  pressing: 'pressed',
-  listening: 'recording',
-  recording: 'recording',
-  armed: 'armed',
-  settling: 'settling',
-  interrupted: 'idle',
-};
+function centerPhase(phase: HoldPhase, progress: number, over: HoldOver | undefined): BotCenterPhase {
+  if (phase === 'pressing') return progress <= 0 ? 'idle' : 'pressed';
+  if (phase === 'listening' || phase === 'recording') {
+    return over && over !== 'home' ? 'away' : 'recording';
+  }
+  if (phase === 'armed') return over === 'away' ? 'armed' : 'away';
+  if (phase === 'locked') return 'locked';
+  if (phase === 'interrupted') return 'interrupted';
+  if (phase === 'settling') return 'settling';
+  return 'idle';
+}
 
-/** The Owner's bar: the main Bot in the middle, tap to open, hold to speak. After a take the
- *  reader stays where they are; the toast's View opens the conversation. */
+/** The Owner's bar: the main Bot in the middle, tap to open, hold to speak (with slide-to-Lock
+ *  and slide-to-Edit). After a take the reader stays where they are; the toast's View opens it. */
 const MainBotTabBar: React.FC<{ items: ShellNavItem[] }> = ({ items }) => {
   const { t } = useTranslation();
   const api = useApi();
@@ -55,6 +57,9 @@ const MainBotTabBar: React.FC<{ items: ShellNavItem[] }> = ({ items }) => {
   const { unreadBySession } = useWorkbenchInbox({ feed: false });
   const name = mainBot ? displayName(mainBot) : t('bots.mainDefaultName');
   const avatar: BotAvatarSpec | null = mainBot ? mainBot.avatar : { kind: 'mascot' };
+  const avatarRef = useRef<HTMLSpanElement | null>(null);
+  const editInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const pendingFocusRef = useRef(false);
   const open = () => navigate(botSessionPath({ session_id: MAIN_BOT_SESSION_ID }));
   const hold = useHoldToTalk({
     send: async (text, metadata) => {
@@ -62,6 +67,13 @@ const MainBotTabBar: React.FC<{ items: ShellNavItem[] }> = ({ items }) => {
       return true;
     },
     onTap: open,
+    arcAnchor: () => avatarRef.current?.getBoundingClientRect() ?? null,
+    inlineEdit: true,
+    onEditStart: () => {
+      pendingFocusRef.current = true;
+      editInputRef.current?.focus({ preventScroll: true });
+    },
+    onSystemInterrupt: 'interrupt',
     context: () => loadVoiceContext(api.listSessionMessages, MAIN_BOT_SESSION_ID),
     // Kept on the device until sent; if it cannot be, it waits in the main Bot's composer.
     keep: () => ({ target: MAIN_BOT_SESSION_ID }),
@@ -69,6 +81,22 @@ const MainBotTabBar: React.FC<{ items: ShellNavItem[] }> = ({ items }) => {
     startsAtRecognition: mainBotStartsAtRecognition,
     holdSurface: 'main_bot_tab',
   });
+  // iOS raises the keyboard only inside a user-activation event: retry focus on touchend / click.
+  useEffect(() => {
+    const retry = () => {
+      if (!pendingFocusRef.current) return;
+      pendingFocusRef.current = false;
+      editInputRef.current?.focus({ preventScroll: true });
+    };
+    window.addEventListener('touchend', retry, true);
+    window.addEventListener('click', retry, true);
+    return () => {
+      window.removeEventListener('touchend', retry, true);
+      window.removeEventListener('click', retry, true);
+    };
+  }, []);
+  const editing = isAvatarEditing(hold);
+  const sendMode = hold.phase === 'locked' || hold.phase === 'interrupted';
   return (
     <>
       <MobileTabBar
@@ -79,14 +107,17 @@ const MainBotTabBar: React.FC<{ items: ShellNavItem[] }> = ({ items }) => {
           label: t('appShell.openMainBot', { name }),
           unread: unreadBySession[MAIN_BOT_SESSION_ID] ?? 0,
           running: statusBySession[MAIN_BOT_SESSION_ID] === 'running',
-          onClick: open,
-          // Pressed from the gesture's ring delay (100 ms), as every hold surface is: a tap does not flash.
-          phase: hold.phase === 'pressing' && hold.progress <= 0 ? 'idle' : CENTER_PHASE[hold.phase],
+          onClick: sendMode ? () => hold.sendLocked?.() : open,
+          phase: centerPhase(hold.phase, hold.progress, hold.over),
+          avatarRef,
+          hidden: editing,
+          onHandsFree: hold.available !== false ? () => void hold.startLocked?.() : undefined,
+          handsFreeLabel: t('voice.recordHandsFreeTo', { name }),
           // The whole button is the hold's: the iOS App may recognise a hold on it itself.
           hold: { ...hold.bind, ref: hold.attachSurface },
         }}
       />
-      <MainBotHoldOverlay hold={hold} bot={{ name, avatar }} />
+      <MainBotHoldOverlay hold={hold} bot={{ name, avatar }} editInputRef={editInputRef} />
       <MainBotVoiceToast hold={hold} bot={{ name, avatar }} onView={open} />
     </>
   );

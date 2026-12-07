@@ -79,7 +79,7 @@ export function ShippedTabBar({ inboxBadge = 0 }: { inboxBadge?: number }) {
 
 /** The Owner's bar with the main Bot in one phase of a press (WorkbenchMobileTabBar draws the same
  *  center from a live hold). */
-export function BotCenterTabBar({ inboxBadge = 0, phase }: { inboxBadge?: number; phase: BotCenterPhase }) {
+export function BotCenterTabBar({ inboxBadge = 0, phase, hidden = false }: { inboxBadge?: number; phase: BotCenterPhase; hidden?: boolean }) {
   const { t } = useTranslation();
   const items = useShippedTabs(inboxBadge);
   const { mainBot, displayName, statusBySession } = useBots();
@@ -97,6 +97,7 @@ export function BotCenterTabBar({ inboxBadge = 0, phase }: { inboxBadge?: number
         running: statusBySession[mainBot.session_id] === 'running',
         onClick: () => {},
         phase,
+        hidden,
       }}
     />
   );
@@ -108,13 +109,24 @@ export function MainBotVoiceLayer({ hold }: { hold: Partial<HoldView> }) {
   if (!mainBot) return null;
   const view: HoldView = {
     phase: 'idle',
+    over: 'home',
+    settleFor: null,
     interruptReason: null,
     text: '',
     stash: '',
+    editText: '',
+    setEditText: () => {},
     seconds: 0,
     outcome: null,
+    canUndoCancel: false,
     canRetry: true,
     sendInterrupted: () => {},
+    sendLocked: () => {},
+    cancelLocked: () => {},
+    editLocked: () => {},
+    undoCancel: () => {},
+    sendEdited: () => {},
+    cancelEdit: () => {},
     retry: () => {},
     discard: () => {},
     dismiss: () => {},
