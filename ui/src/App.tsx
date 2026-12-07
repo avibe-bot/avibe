@@ -10,6 +10,7 @@ import {
   useNavigate,
 } from 'react-router-dom';
 import { AppShell } from './components/AppShell';
+import { AttachmentDownloads } from './components/ui/attachment-downloads';
 import { ErrorBoundary } from './components/ui/error-boundary';
 import { PetWindow } from './pet/PetWindow';
 import { Workbench } from './components/Workbench';
@@ -58,6 +59,7 @@ import { StatusProvider } from './context/StatusProvider';
 import { ApiProvider, useApi, ApiError } from './context/ApiContext';
 import type { SessionInfo } from './context/ApiContext';
 import { InstanceAuthorizationProvider } from './context/InstanceAuthorizationProvider';
+import { useInstanceAuthorization } from './context/InstanceAuthorizationContext';
 import { BootSkeleton } from './components/BootSkeleton';
 import { BotsProvider } from './context/BotsProvider';
 import { BotHoldProvider } from './components/workbench/bots/BotHold';
@@ -1006,6 +1008,7 @@ const settingsRoute = () => (
 
 const WorkbenchRouteSurface = () => {
   const navigate = useNavigate();
+  const { readerPrincipal } = useInstanceAuthorization();
   // Keep mounting/focusing Search inside the tap so mobile keyboards can open.
   // This must use the data-route navigate: descendant <Routes> drop flushSync.
   const openSearch = () => { void navigate('/search', { flushSync: true }); };
@@ -1013,7 +1016,9 @@ const WorkbenchRouteSurface = () => {
   // so while a page's code is still on its way this boundary keeps the current
   // screen up instead of a fallback; only the very first render, before any
   // page has drawn, shows the empty fallback.
-  return <Suspense fallback={null}><SettingsOverlayRouteSurface
+  // Inside AuthGuard's instance/authorization lifetime, but above both routed
+  // roots and the chat bootstrap: changing the visible chat is not signing out.
+  return <AttachmentDownloads key={readerPrincipal} chatOnly><Suspense fallback={null}><SettingsOverlayRouteSurface
     fallbackElement={<Navigate to="/" replace />}
   >
     <Route path="/setup" element={<Wizard />} />
@@ -1096,7 +1101,7 @@ const WorkbenchRouteSurface = () => {
     {LEGACY_SETTINGS_REDIRECTS.map(({ from, to }) => (
       <Route key={from} path={from} element={<LegacySettingsRedirectRoute to={to} />} />
     ))}
-  </SettingsOverlayRouteSurface></Suspense>;
+  </SettingsOverlayRouteSurface></Suspense></AttachmentDownloads>;
 };
 
 function RouterRoot() {

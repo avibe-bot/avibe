@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 
 import { Button } from '../ui/button';
 import { Skeleton, SkeletonShimmer } from '../ui/skeleton';
+import { AttachmentDownloadAnchor } from '../ui/attachment-downloads';
 
 // A conversation opened before its messages arrived (ui/design: chat/skeleton/*).
 // What the page already knows is drawn as itself; only what it does not know is
@@ -110,11 +111,11 @@ export function ChatPageSkeleton({ onBack }: { onBack: () => void }) {
           <TranscriptSkeleton />
         </div>
       </div>
-      <div className="shrink-0 px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-3 md:px-8 md:pb-4">
+      <AttachmentDownloadAnchor className="relative shrink-0 px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-3 md:px-8 md:pb-4">
         <div className="mx-auto w-full max-w-(--chat-column-w)">
           <Skeleton className="h-[104px] w-full rounded-2xl" />
         </div>
-      </div>
+      </AttachmentDownloadAnchor>
     </div>
   );
 }

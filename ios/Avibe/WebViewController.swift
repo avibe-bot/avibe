@@ -643,6 +643,28 @@ final class WebViewController: UIViewController {
     private struct DownloadContext {
         let sourceOrigin: WebOrigin?
         let trustedMainFrame: Bool
+        var attachment: AttachmentAttempt?
+    }
+
+    private struct AttachmentAttempt {
+        let id: String
+        let url: URL
+        let document: UInt64
+
+        static func id(in url: URL) -> String? {
+            guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                  parts.user == nil, parts.password == nil,
+                  parts.percentEncodedPath.range(of: #"^/api/media/[A-Za-z0-9_-]+$"#, options: .regularExpression) != nil,
+                  let query = parts.queryItems,
+                  query.contains(where: { $0.name == "download" && $0.value == "1" })
+            else { return nil }
+            let markers = query.filter { $0.name == "avibe_attempt" }
+            guard markers.count == 1, let id = markers.first?.value,
+                  id.utf8.count == 32,
+                  id.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
+            else { return nil }
+            return id
+        }
     }
 
     private final class PendingJavaScriptDialog {
@@ -903,6 +925,8 @@ final class WebViewController: UIViewController {
     private var popupRecords: [ObjectIdentifier: PopupRecord] = [:]
     private var activeDownloads: [ObjectIdentifier: WKDownload] = [:]
     private var downloadContexts: [ObjectIdentifier: DownloadContext] = [:]
+    private var attachmentDocument: UInt64 = 0
+    private var attachmentObservers: [ObjectIdentifier: Task<Void, Never>] = [:]
     private var downloadDestinations: [ObjectIdentifier: URL] = [:]
     private var cancelledDownloads: Set<ObjectIdentifier> = []
     private var pendingDownloadedFiles: [URL] = []
@@ -2558,10 +2582,58 @@ final class WebViewController: UIViewController {
         activeDownloads[identifier] = download
         downloadContexts[identifier] = context
         download.delegate = self
+        reportAttachment(for: download, kind: "started")
+    }
+
+    @discardableResult
+    private func reportAttachment(
+        for download: WKDownload, kind: String, fields: [String: Any] = [:]
+    ) -> Bool {
+        guard let attempt = downloadContexts[ObjectIdentifier(download)]?.attachment else { return false }
+        guard acceptsRuntimeCallback(from: download), attempt.document == attachmentDocument,
+              let webView = retainedWebView, mainFrameIsTrusted(in: webView),
+              let bytes = try? JSONSerialization.data(withJSONObject: fields.merging([
+                "id": attempt.id, "kind": kind,
+              ], uniquingKeysWith: { _, new in new })),
+              let detail = String(data: bytes, encoding: .utf8),
+              let originJSON = try? JSONEncoder().encode(instanceOrigin.serialized),
+              let origin = String(data: originJSON, encoding: .utf8)
+        else { return true }
+        webView.evaluateJavaScript("""
+          ((d) => {
+            if (location.origin === \(origin) && window.__avibeOwnsAttachmentAttempt?.(d.id) === true)
+              window.dispatchEvent(new CustomEvent('avibe:attachment-progress', {detail: d}));
+          })(\(detail));
+          """)
+        return true
+    }
+
+    private func observeAttachment(_ download: WKDownload, response: URLResponse) {
+        let identifier = ObjectIdentifier(download)
+        guard downloadContexts[identifier]?.attachment != nil else { return }
+        // Foundation's download progress count is in bytes; response length is
+        // the total only when it is positive and describes the unencoded body.
+        let total = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Encoding") == nil
+            ? response.expectedContentLength : -1
+        attachmentObservers[identifier] = Task { @MainActor [weak self, weak download] in
+            var last: Int64 = 0
+            while !Task.isCancelled {
+                guard let self, let download, self.acceptsRuntimeCallback(from: download),
+                      self.downloadContexts[identifier]?.attachment?.document == self.attachmentDocument
+                else { return }
+                let received = download.progress.completedUnitCount
+                if received > last {
+                    last = received
+                    self.reportAttachment(for: download, kind: "progress", fields: ["received": received, "total": total])
+                }
+                do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+            }
+        }
     }
 
     private func cancelDownload(_ download: WKDownload) {
         let identifier = ObjectIdentifier(download)
+        attachmentObservers.removeValue(forKey: identifier)?.cancel()
         activeDownloads.removeValue(forKey: identifier)
         downloadContexts.removeValue(forKey: identifier)
         cancelledDownloads.remove(identifier)
@@ -2596,6 +2668,7 @@ final class WebViewController: UIViewController {
     @discardableResult
     private func discardDownloadState(for download: WKDownload) -> URL? {
         let identifier = ObjectIdentifier(download)
+        attachmentObservers.removeValue(forKey: identifier)?.cancel()
         activeDownloads.removeValue(forKey: identifier)
         downloadContexts.removeValue(forKey: identifier)
         cancelledDownloads.remove(identifier)
@@ -3104,13 +3177,17 @@ extension WebViewController: WKNavigationDelegate {
             cancelDownload(download)
             return
         }
-        registerDownload(
-            download,
-            context: downloadContext(
-                for: webView,
-                sourceOrigin: webOrigin(for: navigationAction.sourceFrame.securityOrigin)
-            )
+        let sourceOrigin = webOrigin(for: navigationAction.sourceFrame.securityOrigin)
+        var context = downloadContext(
+            for: webView, sourceOrigin: sourceOrigin
         )
+        if isPrimaryWebView(webView), context.trustedMainFrame, navigationAction.sourceFrame.isMainFrame,
+           sourceOrigin == instanceOrigin, let url = navigationAction.request.url,
+           WebOrigin(url: url, requiresHTTPS: false) == instanceOrigin,
+           let id = AttachmentAttempt.id(in: url) {
+            context.attachment = AttachmentAttempt(id: id, url: url, document: attachmentDocument)
+        }
+        registerDownload(download, context: context)
     }
 
     func webView(
@@ -3207,6 +3284,9 @@ extension WebViewController: WKNavigationDelegate {
         NativeHoldCapture.shared.stop(webView: webView)
         retainedWebViewFactory?.resetForNavigationCommit(in: webView)
         if isPrimaryWebView(webView) {
+            attachmentDocument &+= 1
+            for task in attachmentObservers.values { task.cancel() }
+            attachmentObservers.removeAll()
             verifyCommittedDocument(
                 in: webView,
                 live: (navigation == nil || navigation !== cachedNavigation)
@@ -3633,14 +3713,24 @@ extension WebViewController: WKDownloadDelegate {
             completionHandler(nil)
             return
         }
+        if let attempt = downloadContexts[ObjectIdentifier(download)]?.attachment,
+           !((response as? HTTPURLResponse)?.statusCode == 200
+             && response.url == attempt.url && isAttachment(response)) {
+            reportAttachment(for: download, kind: "failed", fields: ["reason": "unavailable"])
+            _ = discardDownloadState(for: download)
+            completionHandler(nil)
+            return
+        }
         do {
             let destination = try downloadDestination(for: suggestedFilename)
             downloadDestinations[ObjectIdentifier(download)] = destination
             completionHandler(destination)
+            observeAttachment(download, response: response)
         } catch {
+            let tracked = reportAttachment(for: download, kind: "failed", fields: ["reason": "save"])
             _ = discardDownloadState(for: download)
             completionHandler(nil)
-            presentDownloadFailure()
+            if !tracked { presentDownloadFailure() }
         }
     }
 
@@ -3703,6 +3793,11 @@ extension WebViewController: WKDownloadDelegate {
             }
             return
         }
+        if downloadDestinations[ObjectIdentifier(download)] != nil {
+            reportAttachment(for: download, kind: "exportReady")
+        } else {
+            reportAttachment(for: download, kind: "failed", fields: ["reason": "save"])
+        }
         guard let destination = discardDownloadState(for: download) else {
             return
         }
@@ -3722,14 +3817,16 @@ extension WebViewController: WKDownloadDelegate {
         }
         let identifier = ObjectIdentifier(download)
         let wasCancelled = cancelledDownloads.contains(identifier)
+        let nsError = error as NSError
+        let userCancelled = nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled
+        let tracked = wasCancelled
+            ? reportAttachment(for: download, kind: "failed", fields: ["reason": "unavailable"])
+            : reportAttachment(for: download, kind: userCancelled ? "cancelled" : "failed",
+                               fields: ["reason": nsError.domain == NSURLErrorDomain ? "connection" : "save"])
         if let destination = discardDownloadState(for: download) {
             removeDownloadedFile(at: destination)
         }
-        if wasCancelled {
-            return
-        }
-        let error = error as NSError
-        if error.domain == NSURLErrorDomain && error.code == NSURLErrorCancelled {
+        if wasCancelled || userCancelled || tracked {
             return
         }
         presentDownloadFailure()

@@ -62,6 +62,7 @@ struct NativeShellMetadata: Equatable {
         "app": 1,
         "showHomeScreen": 1,
         "appLock": 1,
+        "attachmentProgress": 1,
         "badge": 1,
         "c1.share_draft": 1,
         "device": 1,

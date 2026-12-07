@@ -9,6 +9,7 @@ import { isProxyMediaUrl } from '@/lib/mediaProxy';
 import { handleMediaDownloadClick, mediaDownloadHref } from '@/lib/downloadMedia';
 import { useFileViewer } from '@/components/ui/file-viewer-context';
 import { useMediaSession } from '@/components/ui/media-session-context';
+import { AttachmentDownloadContext } from '@/components/ui/attachment-download-context';
 import { beginLocalStoreRead, readLocalStoreMediaMeta, recordLocalStoreMediaMeta } from '@/lib/localStore';
 import { mediaKind, previewRenderKind, formatBytes } from '@/lib/filePreview';
 import { cn } from '@/lib/utils';
@@ -51,6 +52,7 @@ export const FileCard: React.FC<{ href: string; children?: React.ReactNode }> = 
   const { t } = useTranslation();
   const viewer = useFileViewer();
   const sessionId = useMediaSession();
+  const downloadAttachment = React.useContext(AttachmentDownloadContext);
   const label = nodeText(children).trim();
   // Metadata is keyed by the URL it describes: a reused card whose ``href`` changes must not render the
   // previous attachment's kind (e.g. mount a player on an unrelated token) before its own /meta lands.
@@ -139,7 +141,15 @@ export const FileCard: React.FC<{ href: string; children?: React.ReactNode }> = 
             <a
               href={mediaDownloadHref(href)}
               download
-              onClick={(e) => handleMediaDownloadClick(e, href, meta?.name || label)}
+              onClick={(e) => {
+                if (e.defaultPrevented) return;
+                if (proxy && downloadAttachment && (!downloadAttachment.chatOnly || sessionId)
+                    && downloadAttachment.start({ href, filename: meta?.name || label || t('chat.media.attachment'), size: meta?.size })) {
+                  e.preventDefault();
+                } else {
+                  handleMediaDownloadClick(e, href, meta?.name || label);
+                }
+              }}
             >
               <Download className="size-4" />
             </a>

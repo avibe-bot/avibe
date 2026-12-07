@@ -440,6 +440,38 @@ pub(crate) fn document_load(view: &Webview, doc: &Arc<Document>, started: bool) 
     if started {
         doc.generation.fetch_add(1, Ordering::SeqCst);
         doc.outcomes.lock().expect("outcomes").clear();
+        #[cfg(any(windows, target_os = "macos"))]
+        crate::instance_downloads::document_changed(view);
+    }
+}
+
+/// Non-authorizing snapshot: download policy is decided by each native observer.
+#[cfg(any(windows, target_os = "macos"))]
+#[derive(Clone)]
+pub(crate) struct DownloadDocument {
+    view: Webview,
+    doc: Arc<Document>,
+    generation: u64,
+}
+#[cfg(any(windows, target_os = "macos"))]
+impl DownloadDocument {
+    pub(crate) fn capture(view: &Webview) -> Option<Self> {
+        let reg = registry(view.app_handle());
+        let doc = reg.0.lock().ok()?.documents.get(view.label())?.clone();
+        doc.owns(view).then(|| Self {
+            view: view.clone(),
+            generation: doc.generation.load(Ordering::SeqCst),
+            doc,
+        })
+    }
+    pub(crate) fn current(&self) -> bool {
+        self.doc.owns(&self.view) && self.doc.generation.load(Ordering::SeqCst) == self.generation
+    }
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.doc, &other.doc) && self.generation == other.generation
+    }
+    pub(crate) fn label(&self) -> &str {
+        self.view.label()
     }
 }
 struct AppWindow {
