@@ -2859,7 +2859,17 @@ final class SystemScheduleTests: XCTestCase {
             locale: Locale(identifier: "en_US")
         )
         XCTAssertEqual(sameZone.timeText, "12:40")
+        XCTAssertTrue(sameZone.dateText.hasPrefix("Today · "), sameZone.dateText)
         XCTAssertNil(sameZone.crossTimeZoneBadge)
+
+        let sameZoneZh = SystemScheduleHeroDisplay.make(
+            fireAt: fireAt,
+            timeZoneIdentifier: "Asia/Shanghai",
+            now: now,
+            deviceTimeZone: shanghai,
+            locale: Locale(identifier: "zh_Hans")
+        )
+        XCTAssertTrue(sameZoneZh.dateText.hasPrefix("今天 · "), sameZoneZh.dateText)
 
         let crossZone = SystemScheduleHeroDisplay.make(
             fireAt: fireAt,

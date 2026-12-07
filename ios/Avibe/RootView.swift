@@ -86,6 +86,7 @@ struct RootView: View {
             if let confirmation = appModel.systemScheduleConfirmation {
                 SystemScheduleConfirmationOverlay(
                     confirmation: confirmation,
+                    now: appModel.currentSystemScheduleDate,
                     confirm: {
                         appModel.confirmSystemSchedule(id: confirmation.id)
                     },
@@ -161,12 +162,17 @@ struct SystemScheduleHeroDisplay: Equatable {
         let formattedDay = dayFormatter.string(from: fireAt)
 
         let dateText: String
-        if calendar.isDate(fireAt, inSameDayAs: now) {
-            dateText = "\(String(localized: "system_schedule.confirm.today")) · \(formattedDay)"
-        } else if let tomorrow = calendar.date(byAdding: .day, value: 1, to: now),
-                  calendar.isDate(fireAt, inSameDayAs: tomorrow)
-        {
-            dateText = "\(String(localized: "system_schedule.confirm.tomorrow")) · \(formattedDay)"
+        let isToday = calendar.isDate(fireAt, inSameDayAs: now)
+        let isTomorrow = calendar.date(byAdding: .day, value: 1, to: now)
+            .map { calendar.isDate(fireAt, inSameDayAs: $0) } ?? false
+        if isToday || isTomorrow {
+            let relativeFormatter = RelativeDateTimeFormatter()
+            relativeFormatter.locale = locale
+            relativeFormatter.dateTimeStyle = .named
+            relativeFormatter.unitsStyle = .full
+            let rawRelative = relativeFormatter.localizedString(from: DateComponents(day: isToday ? 0 : 1))
+            let relativeDay = rawRelative.prefix(1).uppercased(with: locale) + rawRelative.dropFirst()
+            dateText = "\(relativeDay) · \(formattedDay)"
         } else {
             dateText = formattedDay
         }
@@ -199,6 +205,7 @@ struct SystemScheduleHeroDisplay: Equatable {
 
 private struct SystemScheduleConfirmationOverlay: View {
     let confirmation: SystemScheduleConfirmation
+    let now: Date
     let confirm: () -> Void
     let cancel: () -> Void
     let deferConfirmation: () -> Void
@@ -372,20 +379,23 @@ private struct SystemScheduleConfirmationOverlay: View {
                             Text("system_schedule.confirm.decline")
                                 .font(.body.weight(.medium))
                                 .foregroundStyle(.primary)
-                                .frame(maxWidth: .infinity, minHeight: 48)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 18)
+                                .frame(minWidth: 96, minHeight: 48)
                                 .background(
                                     Color(uiColor: .secondarySystemBackground),
                                     in: RoundedRectangle(cornerRadius: 14, style: .continuous)
                                 )
                         }
                         .buttonStyle(.plain)
-                        .frame(maxWidth: 112)
                         .accessibilityIdentifier("system-schedule-cancel")
 
                         Button(action: confirm) {
                             Text(LocalizedStringKey(actionKey))
                                 .font(.body.weight(.semibold))
                                 .foregroundStyle(AvibeStyle.onAccent)
+                                .padding(.horizontal, 16)
                                 .frame(maxWidth: .infinity, minHeight: 48)
                                 .background(
                                     AvibeStyle.accent,
@@ -404,7 +414,8 @@ private struct SystemScheduleConfirmationOverlay: View {
     var body: some View {
         let hero = SystemScheduleHeroDisplay.make(
             fireAt: confirmation.request.fireAt,
-            timeZoneIdentifier: confirmation.request.timeZoneIdentifier
+            timeZoneIdentifier: confirmation.request.timeZoneIdentifier,
+            now: now
         )
 
         ZStack(alignment: .bottom) {
@@ -420,7 +431,7 @@ private struct SystemScheduleConfirmationOverlay: View {
                 VStack(alignment: .leading, spacing: 0) {
                     if confirmation.canDefer {
                         Capsule()
-                            .fill(Color.secondary.opacity(0.35))
+                            .fill(Color.secondary.opacity(confirmation.isSubmitting ? 0.18 : 0.35))
                             .frame(width: 40, height: 5)
                             .frame(maxWidth: .infinity)
                             .padding(.top, 10)
@@ -428,7 +439,7 @@ private struct SystemScheduleConfirmationOverlay: View {
                             .contentShape(Rectangle())
                             .gesture(sheetDragGesture)
                     } else {
-                        Spacer().frame(height: 20)
+                        Spacer().frame(height: 29)
                     }
 
                     ViewThatFits(in: .vertical) {

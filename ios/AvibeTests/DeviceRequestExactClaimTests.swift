@@ -360,6 +360,81 @@ final class DeviceRequestExactClaimTests: XCTestCase {
         XCTAssertTrue(channel.requests.isEmpty, "no request leaves for any of them")
     }
 
+    func testClaimExactAwaitingPresentationReturnsFalseAndPreservesDeferredHoldBackWhenNotPresented() async throws {
+        let handler = PresentationScriptedHandler()
+        let loop = makeLoop(handler)
+        // Step 1: initial claim is deferred by user ("Later"), holding the lease until deadline.
+        handler.mode = .deferLease
+        let initial = await loop.claimExact(
+            requestID: pending, instanceID: "instance-1", allowedOperations: [.alarmCreate, .reminderCreate]
+        )
+        XCTAssertTrue(initial)
+        try await eventually { handler.finished == 1 }
+
+        // Step 2: page invokes device.openRequest (awaitPresentation: true), but presentation fails
+        // (e.g. confirmation_in_progress / expired / local_state_unavailable) without calling didPresent.
+        handler.mode = .failWithoutPresenting
+        let reopened = await loop.claimExact(
+            requestID: pending, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            awaitPresentation: true
+        )
+        XCTAssertFalse(reopened, "openRequest must not report opened:true when no sheet was presented")
+        try await eventually { handler.finished == 2 }
+
+        // Step 3: advance past the 30s ordinary hold-back (still before deadline). Background poll
+        // must STILL exclude the deferred lease instead of popping it up again unexpectedly.
+        clock = clock.addingTimeInterval(DeviceRequestLoop.heldBackSeconds + 30)
+        await loop.activated()
+        let catchUp = claims(origin).last(where: { $0.body?["request_id"] == nil })
+        XCTAssertEqual(catchUp?.body?["exclude"] as? [String], ["lease-1"])
+
+        // Step 4: explicit re-open that DOES present returns true right on presentation while still waiting.
+        handler.mode = .presentAndHold
+        let presented = await loop.claimExact(
+            requestID: pending, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            awaitPresentation: true
+        )
+        XCTAssertTrue(presented)
+        XCTAssertEqual(handler.finished, 2, "must return true upon presentation without waiting for user decision")
+        handler.release()
+        try await eventually { handler.finished == 3 }
+    }
+
+    func testClaimExactThrottlesRepeatedMissesWithinCooldown() async throws {
+        let handler = RecordingHandler()
+        let loop = makeLoop(handler)
+        let missing = "dreq_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+        let first = await loop.claimExact(
+            requestID: missing, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            awaitPresentation: true, throttled: true
+        )
+        XCTAssertFalse(first)
+        XCTAssertEqual(claims(origin).count, 1)
+
+        // Repeated calls within cooldown return false immediately without sending POST /requests/claim.
+        let second = await loop.claimExact(
+            requestID: missing, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            awaitPresentation: true, throttled: true
+        )
+        XCTAssertFalse(second)
+        XCTAssertEqual(claims(origin).count, 1)
+
+        // Once cooldown elapses, a fresh claim is permitted again.
+        clock = clock.addingTimeInterval(DeviceRequestLoop.openRequestMissCooldownSeconds + 0.1)
+        let third = await loop.claimExact(
+            requestID: missing, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            awaitPresentation: true, throttled: true
+        )
+        XCTAssertFalse(third)
+        XCTAssertEqual(claims(origin).count, 2)
+    }
+
     // MARK: Helpers
 
     private func eventually(_ condition: @MainActor () -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
@@ -379,5 +454,41 @@ private final class SettlingHandler: DeviceRequestHandling {
         handled += 1
         _ = await reporter.settle(claim, receipt: ["state": "cancelled"])
         finished += 1
+    }
+}
+
+@MainActor
+private final class PresentationScriptedHandler: DeviceRequestHandling {
+    enum Mode {
+        case deferLease
+        case failWithoutPresenting
+        case presentAndHold
+    }
+
+    let operations: Set<DeviceRequestOperation> = Set(DeviceRequestOperation.allCases)
+    var mode: Mode = .failWithoutPresenting
+    private(set) var finished = 0
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    func handle(_ claim: DeviceRequestClaim, reporter: DeviceRequestReporter) async {
+        switch mode {
+        case .deferLease:
+            reporter.didPresent(claim)
+            reporter.deferLease(claim)
+        case .failWithoutPresenting:
+            break
+        case .presentAndHold:
+            reporter.didPresent(claim)
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                continuation = cont
+            }
+        }
+        finished += 1
+    }
+
+    func release() {
+        let cont = continuation
+        continuation = nil
+        cont?.resume()
     }
 }
