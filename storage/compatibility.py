@@ -35,15 +35,18 @@ BRIDGE_REVISION = "20261108_0076"
 PRE_BRIDGE_REVISION = "20261107_0075"
 # Published-predecessor proof for the migration snapshot policy at the graph head.
 VERIFIED_PREDECESSOR_EPOCH: int | None = None
-# Separately verified on a database held at epoch 3, even if head is newer.
-# CI checks both source claims; the publisher fills (or clears) each before build.
-VERIFIED_COMPACT_WRITER_EPOCH: int | None = 3
+# A published writer proof authorizes compact application writes only. The cut
+# candidate is not a writer on a held, schema-incomplete parent.
+VERIFIED_COMPACT_WRITER_EPOCH: int | None = None
+# The reviewed pre-cut migration policy is retained independently: eligibility
+# still requires the exact clone-first edge or additive path and import receipts.
+VERIFIED_PRE_CUT_NO_COPY_EPOCH: int | None = 3
 COORDINATED_WRITER_EPOCH = 3
 
 
 def epoch3_parent_proven() -> bool:
-    """The held-parent released-reader proof, independent of the graph-head proof."""
-    return VERIFIED_COMPACT_WRITER_EPOCH == 3
+    """Authorize only the independently verified pre-cut migration policy."""
+    return VERIFIED_PRE_CUT_NO_COPY_EPOCH == 3
 
 
 def permits_compact_writes(conn: Connection) -> bool:

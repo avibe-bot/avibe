@@ -169,8 +169,8 @@ def test_predecessor_download_replaces_partial_file_but_never_retries_contract(f
     def broken_candidate(python, action, home, *, current=False):
         if action == "identity":
             return {"version": "3.2.4", "storage": str(python.parent.parent / "storage"), "supported_epochs": [1, 2, 3]}
-        assert current and action == "epoch3-prepare"
-        raise RuntimeError("candidate fixture unavailable")
+        assert action == 'contract-profile'
+        raise RuntimeError('candidate fixture unavailable')
 
     monkeypatch.setattr(contract, "run_probe", broken_candidate)
     monkeypatch.setattr(contract, "_verify_migration", lambda *_args: None)

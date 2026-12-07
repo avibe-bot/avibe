@@ -51,9 +51,11 @@ def test_shared_gate_requires_both_proof_and_boundary(db, monkeypatch, proof, ep
     # Give the migration proof the opposite answer. It cannot authorize or
     # disable any of these writes, including when a later head is refused.
     monkeypatch.setattr(compatibility, "VERIFIED_PREDECESSOR_EPOCH", None if proof == 3 else 3)
+    monkeypatch.setattr(compatibility, 'VERIFIED_PRE_CUT_NO_COPY_EPOCH', None if proof == 3 else 3)
     monkeypatch.setattr(compatibility, "VERIFIED_COMPACT_WRITER_EPOCH", proof)
+    assert compatibility.epoch3_parent_proven() is (proof != 3)
     with db.begin() as conn:
-        conn.execute(state_meta.update().where(state_meta.c.key == "compatibility_epoch").values(value_json=str(epoch)))
+        conn.execute(state_meta.update().where(state_meta.c.key == 'compatibility_epoch').values(value_json=str(epoch)))
         assert compatibility.permits_compact_writes(conn) is compact
         snapshot = _secret_snapshot(conn)
         vault_service.audit(conn, "proxied", secret_name="KEY", access_snapshot=snapshot)

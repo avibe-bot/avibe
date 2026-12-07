@@ -96,6 +96,8 @@ WINDOWS_SERVICE_START_PATHS = frozenset({
     # Scripts executing real service startup and predecessor migration contracts.
     'scripts/migration_release_guard.py',
     'scripts/sqlite_predecessor_contract.py',
+    'scripts/sqlite_epoch3_probe.py',
+    'scripts/sqlite_cut_release_probe.py',
 })
 
 
