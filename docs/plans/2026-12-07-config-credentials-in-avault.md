@@ -1,41 +1,49 @@
-# System Credentials in Avibe Vault (`config.json` Migration)
+# System Credentials in Avibe Vault (`config.json` & Model Hub Migration)
 
-**Status:** Proposed design (ready for implementation slicing)  
+**Status:** Proposed design (updated after Codex & Product review; pending Phase 0 macOS measurement)  
 **Related:** `avibe-bot/avibe#4696`, `avault/docs/DESIGN.md`, `docs/plans/avault-custody-core.md`, `docs/plans/config-cross-process-write-serialization.md`  
-**Repositories:** `avibe-bot/avault` (custody contract), `avibe-bot/avibe` (store, config, migration, degraded UX)
+**Repositories:** `avibe-bot/avault` (custody contract), `avibe-bot/avibe` (store, config, migration, degraded UX)  
+**Target release:** Post-3.2.12 (single complete external release; not split across compatibility-only releases)
 
 ---
 
 ## 1. Problem, Scope, and Non-Goals
 
-Avibe currently persists runtime credentials as plaintext in `~/.avibe/config/config.json` (mode `0600`, written via `V2Config.save` / `update_config_fields` in `config/v2_config.py`). Because Agent Sessions run shell commands as the same OS user as the Avibe service, a single `cat` or `grep` against `config.json` exposes every token, and plaintext values leak into config backups, diffs, and diagnostic copies.
+Avibe currently persists runtime credentials as plaintext in `~/.avibe/config/config.json` (mode `0600`, written via `V2Config.save` / `update_config_fields` in `config/v2_config.py`) and Model Hub API keys as plaintext JSON files in the engine state directory (`vibe/model_hub_runtime/state.py`). Because Agent Sessions run shell commands as the same OS user as the Avibe service, a single `cat` or `grep` exposes tokens, and plaintext lands verbatim in config backups, diffs, and diagnostic copies.
 
-### 1.1 Secret-bearing fields in scope (V2 config schema)
+### 1.1 Hard availability invariant (governs every decision below)
 
-| Config section (`config/v2_config.py`) | Secret fields | Consumer mode |
-| --- | --- | --- |
-| `SlackConfig` | `bot_token`, `app_token`, `signing_secret` | In-process SDK |
-| `DiscordConfig` | `bot_token` | In-process SDK |
-| `TelegramConfig` | `bot_token`, `webhook_secret_token` | In-process SDK |
-| `LarkConfig` | `app_secret` | In-process SDK |
-| `WeChatConfig` | `bot_token` | In-process SDK |
-| `GatewayConfig` | `workspace_token`, `client_secret` | In-process client |
-| `ClaudeConfig` / `CodexConfig` / `AntigravityConfig` | `api_key` | Child CLI env (or in-process auth handoff) |
-| `VibeCloudRemoteAccessConfig` | `tunnel_token`, `instance_secret`, `session_secret` | `tunnel_token`: child `cloudflared` env; `instance_secret` / `session_secret`: in-process service & UI server |
+> **Service usability and remote reachability outrank credential-store state. Startup, restart, and automatic updates must never fail or lock the user out of their instance.**
 
-### 1.2 Goals
+Any migration or custody choice that can pause remote access unattended, break automatic update rollback, or stall boot beyond budget is rejected by design.
 
-1. Remove all plaintext credentials above from `config.json`, keeping only opaque Vault references and masked display values (mirroring `ModelHubSourceConfig.credential_ref` / `masked_credential`).
-2. Reuse `avault` custody completely (same binary, master-key store, envelope crypto, resident agent, and Keychain authorization contract) with zero parallel crypto implementation in Python.
-3. Isolate Avibe system credentials strictly from user Vault secrets across cryptography, storage, UI, CLI, and Agent grant surfaces. Users never see or manage Avibe internal credentials inside their Vault.
-4. Store credentials at fine-grained per-field granularity under structured groups so future splitting, rotation, multi-account IM, or per-platform cleanup requires no re-packing or re-encryption of unrelated secrets.
-5. Guarantee zero-bricking upgrades for existing installations: preflight before migrating, atomic round-trip verification per field, fault-isolated runtime degradation, automatic hot recovery after authorization, and actionable user guidance for every failure mode.
+### 1.2 Secret-bearing fields in scope
 
-### 1.3 Threat boundary and explicit non-goals
+| Config / state area | Secret fields | Consumer mode | Remote-lockout / unattended constraint |
+| --- | --- | --- | --- |
+| `SlackConfig` (`config/v2_config.py`) | `bot_token`, `app_token`, `signing_secret` | In-process SDK | Must survive unattended overnight auto-update |
+| `DiscordConfig` | `bot_token` | In-process SDK | Must survive unattended overnight auto-update |
+| `TelegramConfig` | `bot_token`, `webhook_secret_token` | In-process SDK | Must survive unattended overnight auto-update |
+| `LarkConfig` | `app_secret` | In-process SDK | Must survive unattended overnight auto-update |
+| `WeChatConfig` | `bot_token` | In-process SDK | Must survive unattended overnight auto-update |
+| `GatewayConfig` | `workspace_token`, `client_secret` | In-process client | Must survive unattended restart |
+| `ClaudeConfig` / `CodexConfig` / `AntigravityConfig` | `api_key` | Child CLI env (or in-process handoff) | Must survive unattended restart |
+| `VibeCloudRemoteAccessConfig` | `tunnel_token`, `instance_secret`, `session_secret` | `tunnel_token`: child `cloudflared` env; `instance_secret` / `session_secret`: in-process service & UI server | **Hard lockout boundary (§5.1):** must never enter a locked/paused state unattended |
+| Model Hub engine store (`vibe/model_hub_runtime/state.py`) | Provider API keys referenced by `ModelHubSourceConfig.credential_ref` | Model Hub runtime | Included in the **same release** (final PR) so the highest-value API keys are not left in plaintext; if cut for schedule, release notes state only the actually migrated scope |
 
-- **Protects against:** plaintext at rest in `config.json`; accidental `cat`/`grep`/diff/backup/transcript exposure; cross-contamination with User Vault listings, `$NAME` requests, `vibe data query`, or Agent grants.
-- **Does not protect against:** a deliberately adversarial process running with full shell access under the same OS UID when the machine-rooted standard-tier store is unlocked (see `avault/docs/DESIGN.md` §3–4.1). Stronger isolation requires a separate OS service user or hardware-enforced per-binary ACLs, which are out of scope here.
-- **Deferred follow-ups:** migrating `vibe/model_hub_runtime/state.py` engine credential files into the same `sys.model_hub.*` namespace is intentionally kept out of the initial cut to bound blast radius, though the key namespace reserves `sys.model_hub.<source_id>.api_key` for it.
+### 1.3 Goals
+
+1. Move plaintext runtime credentials out of `config.json` (and Model Hub engine credential files) into `avault`-backed custody, leaving only opaque references (`*_ref`, `*_generation`) and masked display values (`*_masked`) in config.
+2. Reuse `avault` custody completely (same binary, master-key store, envelope crypto, resident agent, and Keychain authorization contract) with zero parallel cryptography in Python.
+3. Strictly isolate Avibe system credentials from User Vault secrets across the three agreed layers (cryptographic AAD, physical storage, and config/API surface) so users never see or manage internal credentials in their Vault.
+4. Store every credential field as its own independent envelope under structured groups so future splitting, rotation, multi-account IM, or per-platform cleanup never touches unrelated secrets.
+5. Guarantee zero-bricking upgrades and automatic rollback safety: never migrate on the startup path or during the post-update rollback window; verify macOS unattended behavior empirically before migrating remote-access or unattended IM credentials.
+
+### 1.4 Honest threat boundary and layer restraint
+
+- **Protects against:** plaintext at rest in `config.json` and engine credential files; accidental `cat`/`grep`/diff/backup/transcript exposure; leakage into User Vault UI, `vibe vault list`, `$NAME` requests, `vibe data query`, or Agent grants.
+- **Does not protect against:** a deliberately adversarial process running with full shell access under the same OS UID while the machine-rooted standard-tier store is unlocked (see `avault/docs/DESIGN.md` §3–4.1). Stronger isolation requires a separate OS service user or hardware-enforced per-binary ACLs, which are out of scope here.
+- **Restraint rule:** Do **not** add extra security/isolation layers beyond the three layers in §3. Under a same-UID threat model, every additional mechanism must explicitly answer "who else does this stop?" before it is accepted.
 
 ---
 
@@ -43,25 +51,25 @@ Avibe currently persists runtime credentials as plaintext in `~/.avibe/config/co
 
 ### 2.1 Avibe Service as an `avault` principal
 
-`avault` is the sole holder of key material and the sole cryptography engine. Python's role depends on whose secret is being handled:
+`avault` remains the sole holder of key material and the sole cryptography engine. Python's boundary depends on whose secret is handled:
 
 - **User Vault secrets:** Python is an **orchestrator**. It stores metadata and sealed envelopes, passes blind boxes and envelopes to `avault`, and **never receives user secret plaintext**.
-- **Avibe system credentials:** The Avibe runtime (`core/controller.py`, `vibe/ui_server.py`, `vibe/remote_access.py`) is an **authorized end-user (principal)** of those credentials — analogous to a child process receiving an injected secret from `avault deliver run`.
+- **Avibe system credentials:** The Avibe runtime (`core/controller.py`, `vibe/ui_server.py`, `vibe/remote_access.py`) is an **authorized end-user (principal)** of its own system credentials — equivalent to a child process receiving an injected secret from `avault deliver run`.
 
-Allowing `avault` to unseal **system-scoped** envelopes for Avibe does not weaken the custody boundary:
+This preserves `avault`'s custody boundary:
 
-1. Python still **never holds the master key**, **never performs encryption/decryption**, and **never decrypts any User Vault secret**.
-2. Plaintext system tokens are held only in the consuming process's memory for the active client/request, never written back to disk, never emitted in `/api/config` responses, and redacted from logs.
-3. Credentials consumed solely by a child subprocess (notably `cloudflared`'s `TUNNEL_TOKEN`, `vibe/remote_access.py`) can continue to use direct child-process environment injection (`avault deliver run` or an equivalent system-scoped env runner) when practical so plaintext does not even enter Python memory.
+1. Python **never holds the master key**, **never performs cryptography**, and **never decrypts any User Vault secret**.
+2. Plaintext system credentials live only transiently in the consuming process's memory, never touch `config.json`, never appear in `/api/config` responses, and are redacted from logs.
+3. Credentials consumed solely by child subprocesses (such as `cloudflared`'s `TUNNEL_TOKEN` when migrated) prefer direct child env injection where practical so plaintext stays out of Python memory.
 
 ### 2.2 Complete custody reuse
 
 System credentials reuse 100% of `avault`'s existing custody stack:
 
-- Same binary resolved via `_resolve_avault_cli_path()` and managed by `vibe runtime prepare` / `ensure_avault_installed`.
+- Same binary resolved via `_resolve_avault_cli_path()` and updated automatically with Avibe via `ensure_avault_installed`.
 - Same standard-tier machine master key (`--store auto`: macOS Keychain -> Linux TPM2 -> `0600` file + `mlock` floor).
-- Same AES-256-GCM envelope encryption with a random per-secret DEK wrapped under the machine master key, zeroized in Rust.
-- Same resident `avault agent` Unix socket lifecycle (`vibe/avault_agent.py`) and one-time macOS Keychain authorization state (`vibe/avault_authorization.py`).
+- Same AES-256-GCM envelope encryption with a random per-secret DEK wrapped under the machine master key and zeroized in Rust.
+- Same resident `avault agent` Unix socket (`vibe/avault_agent.py`) and one-time macOS Keychain authorization state (`vibe/avault_authorization.py`).
 
 ---
 
@@ -79,9 +87,9 @@ Every system credential key follows a fixed, validated grammar:
 sys.<domain>.<provider>.<instance>.<field>
 ```
 
-Allowed characters per segment: `[a-z0-9_-]+`, max 5 segments, always starting with `sys.`.
+Allowed characters per segment: `[a-z0-9_-]+`, exactly 5 dot-separated segments, always starting with `sys.`.
 
-| Group (`<domain>.<provider>`) | Instance | Key (`*_ref` value in `config.json`) |
+| Group (`<domain>.<provider>`) | Instance | Key (`*_ref` value) |
 | --- | --- | --- |
 | `im.slack` | `default` | `sys.im.slack.default.bot_token`<br>`sys.im.slack.default.app_token`<br>`sys.im.slack.default.signing_secret` |
 | `im.discord` | `default` | `sys.im.discord.default.bot_token` |
@@ -92,18 +100,16 @@ Allowed characters per segment: `[a-z0-9_-]+`, max 5 segments, always starting w
 | `agent.claude` | `default` | `sys.agent.claude.default.api_key` |
 | `agent.codex` | `default` | `sys.agent.codex.default.api_key` |
 | `agent.antigravity` | `default` | `sys.agent.antigravity.default.api_key` |
-| `remote.vibe_cloud` | `default` | `sys.remote.vibe_cloud.default.tunnel_token`<br>`sys.remote.vibe_cloud.default.instance_secret`<br>`sys.remote.vibe_cloud.default.session_secret` |
-| *(reserved)* `model_hub.source` | `<source_id>` | `sys.model_hub.source.<source_id>.api_key` |
+| `remote.vibe_cloud` | `default` | `sys.remote.vibe_cloud.default.tunnel_token`<br>`sys.remote.vibe_cloud.default.instance_secret`<br>`sys.remote.vibe_cloud.default.session_secret` *(gated by §5.1)* |
+| `model_hub.source` | `<source_id>` | `sys.model_hub.source.<source_id>.api_key` |
 
-Future multi-account IM support (e.g., multiple Slack workspaces) simply replaces `default` with `<account_id>` with zero migration of existing keys.
+Future multi-account IM support (e.g., multiple Slack workspaces) replaces `default` with `<account_id>` with zero migration of existing keys.
 
 ### 3.3 Layer 1 — Cryptographic isolation (`avault` AAD domain separation)
 
-User Vault envelopes in `avault-core` authenticate with either:
-- `p1_aad`: `name || scheme || version_byte` (standard tier), or
-- `protected_record_aad`: `{"domain":"avault:protected-record:aad:v2",...}` (protected tier).
+User Vault envelopes in `avault-core` authenticate with `p1_aad` (`name || scheme || version_byte`) or `protected_record_aad` (`{"domain":"avault:protected-record:aad:v2",...}`).
 
-System credential envelopes authenticate with a **distinct, non-overlapping canonical JSON AAD**:
+System credential envelopes authenticate with a **distinct canonical JSON AAD**:
 
 ```json
 {"domain":"avault:system-secret:aad:v1","key":"sys.im.slack.default.bot_token","scheme":"machine-aesgcm-v1","version":1}
@@ -111,37 +117,35 @@ System credential envelopes authenticate with a **distinct, non-overlapping cano
 
 Invariants enforced inside `avault`:
 
-1. `system seal` and `system unseal` reject any key that does not match the `sys.<domain>.<provider>.<instance>.<field>` grammar.
-2. `system unseal` authenticates **only** with `avault:system-secret:aad:v1` (no legacy empty-AAD fallback, no P1 user AAD fallback).
-3. User Vault delivery commands (`deliver run`, `deliver fetch`, `deliver inject`, `sign`) never accept `avault:system-secret:aad:v1` envelopes.
+1. `system seal` and `system unseal` reject any key that does not match `sys.<domain>.<provider>.<instance>.<field>`.
+2. `system unseal` authenticates **only** with `avault:system-secret:aad:v1` (no empty-AAD fallback, no P1 user AAD fallback).
+3. User Vault delivery verbs (`deliver run`, `deliver fetch`, `deliver inject`, `sign`) never accept `avault:system-secret:aad:v1` envelopes.
 
-Even if raw ciphertext bytes are copied between the two stores, AES-GCM authentication mathematically prevents cross-domain decryption.
+Even if ciphertext bytes are copied between stores, AES-GCM authentication prevents cross-domain decryption.
 
 ### 3.4 Layer 2 — Physical storage isolation (outside `vault_secrets`)
 
-System credential envelopes are **never** inserted into `vibe.db`'s `vault_secrets` table (`storage/models.py`). Instead, Avibe stores them in a dedicated directory under the existing Vault state tree:
+System credential envelopes are **never** inserted into `vibe.db`'s `vault_secrets` table (`storage/models.py`). They live in a dedicated directory under the Vault state tree, with **generation-stamped immutable filenames**:
 
 ```text
 ~/.avibe/state/vault/system/
   im.slack/
-    default.bot_token.envelope.json        (0600)
-    default.app_token.envelope.json        (0600)
-    default.signing_secret.envelope.json   (0600)
-  remote.vibe_cloud/
-    default.tunnel_token.envelope.json     (0600)
-    default.instance_secret.envelope.json  (0600)
-    default.session_secret.envelope.json   (0600)
+    default.bot_token.<gen_hex>.envelope.json        (0600)
+    default.app_token.<gen_hex>.envelope.json        (0600)
+  model_hub.source/
+    src_abc123.api_key.<gen_hex>.envelope.json       (0600)
   ...
 ```
 
-Directory mode is `0700`; every envelope file is `0600` and written atomically via `<name>.<pid>.<rand>.tmp` -> `fsync` -> `os.replace`.
+Directory mode is `0700`; every file is `0600`, written atomically via `<name>.<pid>.<rand>.tmp` -> `fsync` -> `os.replace`, and **never mutated in place** once written.
 
-Each envelope file stores:
+Envelope file schema:
 
 ```json
 {
   "schema_version": 1,
   "key": "sys.im.slack.default.bot_token",
+  "generation": "9f3c2a1b4e8d7c6a",
   "envelope": {
     "v": 1,
     "domain": "system",
@@ -154,41 +158,41 @@ Each envelope file stores:
 }
 ```
 
-**Why separate per-secret files beat storing system rows in `vibe.db`:**
+**Why separate immutable per-secret files beat `vibe.db` rows:**
 
-1. **Isolation by construction:** `storage/vault_service.py`, Web Vault pages, `vibe vault list`, `$NAME` dynamic ask, `vault_grants`, and `vibe data query` never read this directory. A forgotten `WHERE` clause cannot leak system credentials into User Vault UI or Agent listings.
-2. **Boot-order and disaster-recovery decoupling:** In `main.py`, `load_config()` runs **before** `prepare_sqlite_state()`. Moreover, `vibe/ui_server.py` and `vibe remote pair` run in separate processes and may need `session_secret`/`instance_secret` even while `vibe.db` is under repair or refused for disk-full protection.
-3. **Zero cross-process write contention:** Updating `im.slack/default.bot_token` from the Web UI never locks or races with `vibe remote pair` updating `remote.vibe_cloud/default.tunnel_token`.
-4. **Trivial per-field health inspection and cleanup:** Missing or corrupt envelope files can be diagnosed per group/field without decrypting anything, and unpairing or removing a platform deletes only its files.
+1. **Isolation by construction:** `storage/vault_service.py`, Web Vault pages, `vibe vault list`, `$NAME` requests, `vault_grants`, and `vibe data query` never touch this directory.
+2. **Boot-order and recovery decoupling:** `main.py` calls `load_config()` before `prepare_sqlite_state()`, and `vibe/ui_server.py` / `vibe remote pair` run in separate processes that must stay functional even while `vibe.db` is under repair or disk-full refusal.
+3. **Race-free cross-process replacement (§5.3):** Immutable generation-stamped files cannot be overwritten in place by a concurrent writer or unlinked prematurely by an older unpair transaction.
 
-### 3.5 Layer 3 — `config.json` schema and passive reader invariants
+### 3.5 Layer 3 — `config.json` schema and zero-decrypt passive reads
 
-For each secret field `<field>` (e.g. `bot_token`), its dataclass gains two persisted sidecar fields:
+For each migrated field `<field>` (e.g. `bot_token`), its dataclass adds three persisted sidecar fields:
 
-- `<field>_ref: Optional[str] = None` — the `sys.*` key when sealed in Vault.
-- `<field>_masked: Optional[str] = None` — display-only masked hint (e.g., `xoxb-****7a9c`, or `****` for short values <= 8 chars; never more than prefix + last 4 chars for recognized prefixes, or last 4 chars only, and empty string when unset).
+- `<field>_ref: Optional[str] = None` — the `sys.*` key.
+- `<field>_generation: Optional[str] = None` — opaque hex ID matching the active immutable envelope file (`<instance>.<field>.<generation>.envelope.json`).
+- `<field>_masked: Optional[str] = None` — display-only masked hint (never raw plaintext).
 
-**Critical compatibility invariants for `config/v2_config.py` and `vibe/api.py`:**
+**Critical compatibility invariants (`config/v2_config.py`, `vibe/api.py`):**
 
-1. **Persisted-shape compatibility:** `V2Config.from_payload()` accepts legacy plaintext-only configs, migrated ref-only configs, and mixed configs (during partial migration). On mixed configs for the same field, non-empty plaintext takes precedence until migration clears it, or explicit write replaces both.
-2. **Zero-decrypt passive reads:** Calling `V2Config.load()`, `/api/config`, `is_runtime_paired()`, `platform_has_credentials()`, `configured_platforms()`, or `setup_state()` **must never invoke `avault` or decrypt**.
-   - `VibeCloudRemoteAccessConfig.is_runtime_paired()` treats non-empty `instance_secret_ref` **or** non-empty `instance_secret` (alongside `backend_url` and `instance_id`) as paired.
-   - `platform_has_credentials(platform)` treats non-empty `<required_token>_ref` **or** non-empty `<required_token>` as configured so a temporarily locked Vault never bounces an existing installation back to the setup wizard.
-   - `_agent_payload()` and `_project_secret_fields()` in `vibe/api.py` compute `has_<field>` from `bool(plaintext or ref)` and surface `<field>_masked` (never returning plaintext when `include_secrets=False`).
-3. **Validation timing:** Format checks (`SlackConfig.validate()` checking `xoxb-`/`xapp-`, `DiscordConfig.validate()`, `TelegramConfig.validate()`) validate raw plaintext **on write before sealing** and when legacy plaintext is still present; they must allow empty plaintext when `<field>_ref` is set and syntactically valid (`sys.*`).
+1. **Persisted-shape compatibility:** `V2Config.from_payload()` accepts legacy plaintext-only configs, migrated ref-only configs, and partially migrated configs.
+2. **Zero-decrypt passive reads:** `V2Config.load()`, `/api/config`, `is_runtime_paired()`, `platform_has_credentials()`, `configured_platforms()`, and `setup_state()` **never invoke `avault` or decrypt**:
+   - `VibeCloudRemoteAccessConfig.is_runtime_paired()` treats non-empty `instance_secret_ref` (with `instance_secret_generation`) **or** non-empty `instance_secret` as paired.
+   - `platform_has_credentials(platform)` treats non-empty `<required_token>_ref` **or** non-empty `<required_token>` as configured so a temporarily unavailable Vault never bounces an existing installation back into setup.
+   - `_agent_payload()` and `_project_secret_fields()` in `vibe/api.py` compute `has_<field>` from `bool(plaintext or ref)` and surface `<field>_masked`.
+3. **Validation timing:** Format checks (`SlackConfig.validate()`, `DiscordConfig.validate()`, `TelegramConfig.validate()`) run on raw plaintext **at write time before sealing** and when legacy plaintext is still present; they accept empty plaintext when `<field>_ref` and `<field>_generation` are set and syntactically valid.
 
 ---
 
 ## 4. `avault` Custody Contract (Minimal Additive Surface)
 
-Requires bumping `avault` past the current pinned `0.1.14` (`AVAULT_SYSTEM_SECRETS_MIN_VERSION`, e.g. `0.1.15`). Both `avault/docs/DESIGN.md` and `avibe/docs/plans/avault-custody-core.md` must be updated in lockstep with the contract below.
+Requires bumping `avault` past the pinned `0.1.14` (`AVAULT_SYSTEM_SECRETS_MIN_VERSION`, e.g. `0.1.15`). Both `avault/docs/DESIGN.md` and `avibe/docs/plans/avault-custody-core.md` must be updated in lockstep.
 
 ### 4.1 One-shot CLI verbs (stdin/stdout, never argv)
 
 ```text
 avault [--store auto|keychain|tpm|file|file-passphrase] system seal --key <sys.*>
-  stdin:  raw UTF-8/binary secret bytes (bounded by MAX_STDIN_SECRET_BYTES)
-  stdout: JSON envelope object (with "domain": "system", "key": "<sys.*>", ...)
+  stdin:  raw secret bytes (bounded by MAX_STDIN_SECRET_BYTES)
+  stdout: JSON envelope object ("domain": "system", "key": "<sys.*>", ...)
   exit:   0 on success; 77 on keychain_authorization_required; 70 on other error
 
 avault [--store auto|keychain|tpm|file|file-passphrase] system unseal --key <sys.*>
@@ -197,9 +201,9 @@ avault [--store auto|keychain|tpm|file|file-passphrase] system unseal --key <sys
   exit:   0 on success; 77 on keychain_authorization_required; 70 on other error
 ```
 
-### 4.2 Resident `avault agent` socket RPCs
+### 4.2 Resident `avault agent` socket RPCs (batched startup unseal)
 
-Used by the Avibe service and UI server to avoid spawning one subprocess per secret during startup and config reload:
+To stay well within the **<= 10s total startup latency budget**, service startup performs **one single batched `system.unseal` call** over the resident `avault agent` Unix socket instead of spawning per-secret subprocesses:
 
 - **`system.seal`**:
   - Request: `{"type": "system.seal", "key": "sys.im.slack.default.bot_token", "plaintext_b64": "<b64>"}`
@@ -207,144 +211,166 @@ Used by the Avibe service and UI server to avoid spawning one subprocess per sec
 - **`system.unseal` (batched)**:
   - Request: `{"type": "system.unseal", "items": [{"key": "sys...", "envelope": {...}}, ...]}`
   - Response: `{"ok": true, "result": {"items": [{"key": "sys...", "ok": true, "plaintext_b64": "<b64>"}, {"key": "sys...", "ok": false, "code": "corrupt_envelope", "error": "..."}]}}`
-  - **Per-item error reporting** is required so one corrupted envelope file never fails the entire batch and breaks unrelated platforms.
-  - Master-key-level failures (e.g. `keychain_authorization_required`) still fail the frame with `"ok": false, "code": "keychain_authorization_required"` so the caller enters global locked-vault handling cleanly.
+  - **Per-item results** ensure one corrupt envelope never breaks unrelated platforms in the same batch.
+  - Master-key-level failures (such as `keychain_authorization_required`) return frame-level `"ok": false, "code": "keychain_authorization_required"`.
 
 ### 4.3 Socket peer authorization
 
-Because `core/controller.py`, `vibe/ui_server.py`, and `vibe remote pair` run as separate processes under the same OS user, `avault agent` retains its existing kernel peer-credential check (`authorize_same_uid_peer` in `avault-store/src/lib.rs`). No shared on-disk token file is added (consistent with `avault-store`'s explicit rule against shared socket tokens). If Avibe later runs the service under a dedicated OS user, `authorize_same_uid_peer` automatically enforces OS-level process isolation without changing the wire protocol.
+Because `core/controller.py`, `vibe/ui_server.py`, and `vibe remote pair` are separate processes under the same OS UID, `avault agent` keeps its existing kernel `authorize_same_uid_peer` check (`avault-store/src/lib.rs`) with no on-disk shared token file.
 
 ---
 
-## 5. Zero-Bricking Migration and Write Flows
+## 5. Phase 0 Gate, Post-Readiness Migration, and Serialized Transactions
 
-### 5.1 Where and when migration runs
+### 5.1 Phase 0 Empirical Gate — Remote Access & Unattended macOS Proof (Mandatory Before Implementation Cutover)
 
-- **Never** inside passive `V2Config.load()`, CLI inspection commands, or UI read handlers.
-- Executed **only** by the service startup owner in `main.py` **after** `acquire_service_instance_lock()` and `setup_logging()`, and **before** platform/tunnel connectors start.
-- Completely idempotent: running migration on an already-migrated config is a fast no-op (zero `avault` calls).
+Most operators reach their Avibe instance exclusively over Remote Access (`vibe_cloud`). If `tunnel_token`, `instance_secret`, or `session_secret` ever enters a paused state waiting on a macOS Keychain dialog (or fails in `outside_gui_session`), the user is **locked out** and cannot even see the UI prompt or click Authorize. Likewise, an overnight auto-update that pauses IM bots until a human clicks a button is an update failure.
 
-### 5.2 Four-stage idempotent migration state machine
+Therefore, **whether and when macOS Keychain prompts must be measured, never assumed.** Before implementing cutover for Remote Access or unattended IM credentials, run a real signed-binary test matrix on a **dedicated macOS test guest (never the owner's production Mac)** covering all six scenarios:
 
-1. **Preflight (non-destructive)**
-   - Scan loaded config for any non-empty plaintext secret field. If none exist, exit immediately (`state = "clean"`).
-   - Verify `avault` binary exists and `_probe_avault_version(path) >= AVAULT_SYSTEM_SECRETS_MIN_VERSION`.
-   - Run an **in-memory round-trip probe** (`system.seal` + `system.unseal` with a synthetic key `sys.internal.preflight.default.probe` and random nonce; nothing written to disk).
-   - **If any preflight step fails** (missing binary, old version, `keychain_authorization_required`, `outside_gui_session`, store mismatch, I/O error):
-     - **Abort migration without touching `config.json` or writing any envelope file.**
-     - Record structured migration status (`deferred`, reason code) in memory / runtime health state.
-     - **Continue starting Avibe normally using the existing plaintext values.** Migration retries automatically on the next startup.
+1. Fresh signed install
+2. `vibe runtime prepare` updating `avault` to a new signed release
+3. Avibe automatic update (full installer/updater path)
+4. Machine reboot before desktop user login
+5. Locked screen
+6. `launchd` service start outside a GUI login session (`outside_gui_session`)
 
-2. **One-time pre-migration backup**
-   - Before modifying `config.json` for the first time, if `~/.avibe/config/config.json.pre-vault-migration.bak` does not already exist, atomically copy the original `config.json` to that path with mode `0600`.
-   - Never overwrite an existing `.pre-vault-migration.bak` on retry so the original pre-upgrade snapshot is preserved.
+**Binding design gate from Phase 0 results:**
 
-3. **Per-field seal, verify, and atomic write**
-   - For each non-empty plaintext field:
-     1. Call `avault` (`system.seal`) for its `sys.*` key.
-     2. Immediately call `avault` (`system.unseal`) on the returned envelope and verify `unsealed_bytes == original_plaintext_bytes` (constant-time compare).
-     3. Atomically write `~/.avibe/state/vault/system/<group>/<instance>.<field>.envelope.json` (mode `0600`, `fsync` + `os.replace`).
-     4. Stage `{<field>: "" (or None), <field>_ref: key, <field>_masked: mask(plaintext)}` into the pending config patch.
-   - If an individual field fails (e.g., transient I/O error), log the sanitized key name + error code and omit that field from the patch — other verified fields still succeed cleanly, and the failed field stays plaintext for next retry.
+- **`remote.vibe_cloud` (`tunnel_token`, `instance_secret`, `session_secret`) is NEVER allowed to enter `paused_awaiting_vault`.**
+- If Phase 0 shows **any** unattended scenario where the Keychain-backed store fails or requires interactive approval:
+  - Remote Access credentials **must not depend on a Keychain-gated master key**. Either (a) system credentials use an unattended-guaranteed custody backing proven prompt-free across all 6 scenarios, or (b) `remote.vibe_cloud` remains **unmigrated** in this release and is documented plainly as "not migrated" until an unattended-safe backing exists.
+- The same unattended auto-update bar applies to IM channels: an automatic update must not leave IM bots silent overnight.
 
-4. **Atomic config rewrite**
-   - Commit the staged patch via `update_config_fields()` (under the cross-process config file lock) so concurrent non-secret edits are never lost.
-   - Only fields whose envelope files were verified and persisted in Step 3 have their plaintext cleared.
+### 5.2 Migration Timing — Off the Startup Path & After Update Health Confirmation
 
-### 5.3 Crash and rollback safety matrix
+Migration **never** runs inside `V2Config.load()`, **never** runs on the critical startup path, and **never** runs during a newly updated version's first boot before update health confirmation passes.
 
-| Crash point | On-disk state | Behavior on next restart |
-| --- | --- | --- |
-| During Preflight | `config.json` untouched; no envelope files | Retries preflight; falls back to plaintext if still unavailable |
-| After writing envelope file, before Step 4 commit | Envelope file exists; `config.json` still holds plaintext | Re-seals & atomically replaces envelope file, then commits Step 4 (idempotent, zero loss) |
-| After Step 4 commit | Envelope file exists; `config.json` holds `*_ref` + `*_masked` | Normal Vault-backed resolution |
-| User downgrades to older Avibe release | Older Avibe ignores unknown `*_ref` keys and sees empty plaintext | Does not crash; operator can restore `config.json.pre-vault-migration.bak` if intentionally rolling back across the feature boundary. Release notes document this clearly. |
+**Why:**
 
-### 5.4 Live write paths (Web Settings, IM setup, `vibe remote pair`, OAuth/QR login)
+1. **Automatic update rollback safety:** Avibe's auto-updater rolls back automatically to the previous release if a new build fails health confirmation within the first few minutes. If first boot rewrote `config.json` to `*_ref`, the rolled-back older release would see empty tokens, breaking every IM channel and Remote Access with no human present to recover it.
+2. **Startup latency budget:** Service boot stays fast (<= 10s total added startup time budget). On first boot after upgrade, the service starts immediately using existing plaintext with zero migration delay.
 
-All mutation paths that store or rotate a secret field go through a single shared helper `SystemSecretStore.put_and_patch(...)`:
+**Background migration lifecycle:**
 
-1. Validate plaintext format (e.g., `xoxb-` prefix) **before** sealing.
-2. Seal via `avault` and round-trip verify.
-3. Write new envelope atomically (`0600`) to `~/.avibe/state/vault/system/...` (keeping a brief in-memory rollback handle if replacing an existing file).
-4. Commit `*_ref` + `*_masked` (and clear any legacy plaintext) via `update_config_fields()`.
-   - If `config.json` commit fails, restore the previous envelope (or delete newly created orphan envelope) so config and store never diverge.
-   - Plaintext **never** touches `config.json` on any new setup, settings edit, or pairing flow.
-5. On explicit secret removal / unpairing: commit clearing `*_ref` + `*_masked` in `config.json` first, then unlink the corresponding envelope file (so a crash mid-delete never leaves a dangling ref).
-6. If `avault` is unavailable during a brand-new write on an unmigrated/degraded install: fail closed with the structured error code and user guidance below rather than silently regressing back to writing plaintext (unless an explicit operator flag or pre-migration compatibility mode is active — see §6.3).
+1. Service starts normally with existing plaintext (or with a single batched `system.unseal` for already-migrated fields; log measured startup unseal duration).
+2. Wait until **both** (a) service readiness is established **and** (b) post-update health confirmation has passed (past the automatic rollback window).
+3. Launch an asynchronous background migration pass (only in the service instance-lock owner; idempotent no-op when zero plaintext fields remain):
+   - **Preflight:** verify `avault >= AVAULT_SYSTEM_SECRETS_MIN_VERSION` (auto-updating `avault` via `ensure_avault_installed` if outdated) and run an in-memory `system.seal` -> `system.unseal` probe (`sys.internal.preflight.default.probe`, nothing written to disk). If preflight fails, log `plaintext_deferred` and exit silently — **never touch `config.json`**, retry on next cycle/restart.
+   - **Per-field migration:** migrate each plaintext field through the exact same cross-process serialized transaction in §5.3.
+   - **Hot switch:** subsystems continue running seamlessly with their active in-memory tokens and pick up the committed `*_ref` on subsequent reloads/restarts (or refresh in place).
+
+### 5.3 Cross-Process Serialized Envelope + Config Transaction (Shared by Live Writes, Deletes, and Background Migration)
+
+Locking only `update_config_fields()` leaves cross-process races (for example: unpair clears `*_ref`, concurrent pair writes a new envelope and commits `*_ref`, then the first unpair unlinks the newly committed envelope; or a failed write's rollback overwrites another writer's commit).
+
+All mutations — **live setup/settings saves, `vibe remote pair`, unpair/delete, and background migration** — MUST use one shared protocol combining **immutable generation-stamped envelope files** with the **existing cross-process config write lock (`config.lock` used by `update_config_fields`)**:
+
+#### Write / Replace / Background Migration (`put_and_commit`)
+1. **Outside lock:**
+   - Validate raw plaintext format (e.g., `xoxb-` / `xapp-`).
+   - Mint a fresh random `generation` (16 hex bytes).
+   - Call `avault` `system.seal(key, plaintext)` and immediately verify with `system.unseal(key, envelope)` (`unsealed == plaintext`, constant-time compare).
+   - Atomically write immutable envelope file `<instance>.<field>.<generation>.envelope.json` (mode `0600`, `tmp + fsync + os.replace`). Because the filename is unique to `generation`, this never clobbers any live envelope.
+2. **Inside cross-process config write lock (`config.lock`):**
+   - Re-read current `config.json` from disk.
+   - **Stale-migration guard (background migration only):** verify the live field on disk still holds the exact plaintext snapshot captured before Step 1 (and has not been cleared, rotated, or migrated by a concurrent live writer). If it changed, unlink only the unused `<generation>` file and skip this field cleanly.
+   - Record `<prev_gen>` currently referenced in `config.json` (if any).
+   - Atomically commit `{<field>: "", <field>_ref: key, <field>_generation: generation, <field>_masked: mask(plaintext)}` to `config.json`.
+   - **On commit success (still holding lock):** unlink `<prev_gen>` envelope file if `prev_gen` existed and `prev_gen != generation`.
+   - **On commit failure (still holding lock):** unlink **only** the newly staged `<generation>` file — never touch `<prev_gen>`.
+
+#### Delete / Unpair (`delete_and_commit`)
+1. **Inside cross-process config write lock (`config.lock`):**
+   - Re-read current `config.json` and capture `<prev_gen>`.
+   - Atomically commit clearing `<field>`, `<field>_ref`, `<field>_generation`, and `<field>_masked` in `config.json`.
+   - **Only after commit succeeds (still holding lock):** unlink **only** the exact `<prev_gen>` envelope file.
+
+#### Orphan GC
+- If a process crashes after Step 1 (staging an immutable file) before acquiring the lock in Step 2, the live `config.json` is untouched and the orphaned `<generation>` file is harmless; background maintenance (under `config.lock`) safely removes any `.envelope.json` older than a grace window (e.g. 10 minutes) whose `generation` is not referenced by `config.json`.
+
+### 5.4 No plaintext rollback backup & one-way manual downgrade
+
+- **Zero plaintext `.bak` files:** Migration does **not** create or retain a plaintext `config.json.pre-vault-migration.bak`. Keeping a copy of every original plaintext token next to `config.json` directly violates the goal of removing plaintext from the config directory.
+- **Why no `.bak` is needed:**
+  - Automatic update rollback happens *before* background migration runs, so rolled-back releases always see intact plaintext.
+  - Mid-migration crashes are completely lossless under §5.3 (every state is either intact plaintext or a verified envelope + committed ref).
+  - Manual downgrade *after* background migration has completed is explicitly **one-way** (stated in one line in release notes, matching Avibe's device-storage migration policy).
+- **No two-release compatibility shell:** This feature ships completely in one release rather than splitting into a "read-compat only" release followed by a separate migration release.
 
 ---
 
-## 6. Runtime Degradation, Fault Isolation, and User Guidance
+## 6. Runtime Degradation, Minimal Health Model, and User Copy
 
 ### 6.1 Startup and runtime resilience invariants
 
-1. **Avibe Web UI always starts:** Local workbench UI, health endpoints, and Settings/Dependencies pages do not require external IM tokens or remote tunnel secrets. Even if `avault` is completely unreadable, the service **must not crash-loop or exit**.
-2. **Per-subsystem fault isolation:** Each IM platform, gateway client, agent backend, and remote-access connector resolves only its own keys. A missing or corrupt Slack envelope transitions **only Slack** to `degraded (needs_reconfig)`; Discord, Telegram, Feishu/Lark, WeChat, Vibe Cloud, and Web UI continue operating normally.
-3. **Locked Vault state + automatic hot recovery:**
-   - When `system.unseal` returns `keychain_authorization_required` (exit 77 or resident-agent error code):
-     - Record the shared state via `avault_authorization.record_authorization_required()` (reusing existing `~/.avibe/state/avault_authorization.json`).
-     - Dependent IM platforms and remote-access tunnel enter `paused_awaiting_vault`. **Never clear `*_ref`, `*_masked`, or pairing metadata.**
-   - When the user later completes authorization (via Web UI "Authorize avault" action or terminal `avault key authorize`), `avault_authorization` clears the record and notifies the controller (or a lightweight watcher detects `authorization_required() == False` / successful probe), which **automatically unseals and starts all `paused_awaiting_vault` subsystems in-place without requiring a service restart**.
-4. **No secret leakage in errors or logs:** Error details and `vibe doctor` output include only stable error codes, `sys.*` key names, and sanitized `avault` stderr (`_avault_detail`), never plaintext, base64 payloads, or ciphertext blobs.
+1. **Web UI always boots:** Local workbench UI and Settings pages never depend on external IM tokens. Service startup never crash-loops on credential errors.
+2. **Per-subsystem fault isolation:** Each IM platform, gateway, agent backend, and Model Hub source resolves only its own keys. One missing/corrupt envelope affects **only** that single integration; all other integrations and Web UI keep running.
+3. **Auto-repair before bothering the user:** If the custody binary is missing or outdated, Avibe attempts silent automatic repair (`ensure_avault_installed`) first. Only if auto-repair fails does any user-facing notice appear (and per §5.1, Remote Access is never taken down behind it).
+4. **Automatic hot recovery after macOS approval:** If any platform enters `needs_mac_approval`, its config/refs are never cleared. On Desktop App, the approval action triggers macOS's confirmation directly inside the app's GUI session (no Terminal required). Once approved, paused platforms resume automatically without restarting Avibe.
+5. **Secret-free logs:** Structured logs record internal reason codes and `sys.*` key names only; never plaintext, base64 payloads, or ciphertext blobs.
 
-### 6.2 Structured health model
+### 6.2 Minimal external health model (3 states only)
 
-Expose a read-only `system_secrets` block in runtime status / `/api/health` (and `vibe status` / `vibe doctor`):
+User-facing surfaces (`/api/health`, Web, Desktop, iPhone) expose **only three states**:
 
-```json
-{
-  "status": "ready | plaintext_deferred | vault_locked | avault_unavailable | partially_degraded",
-  "migration": {
-    "pending_plaintext_count": 0,
-    "last_attempt_at": "2026-12-07T14:45:00Z",
-    "deferred_reason": null
-  },
-  "locked_reason": null,
-  "degraded_items": [
-    {
-      "group": "im.slack",
-      "key": "sys.im.slack.default.bot_token",
-      "code": "envelope_missing",
-      "affected_surface": "slack"
-    }
-  ]
-}
-```
+1. **`ok`（正常）** — all active credentials ready (including silent `plaintext_deferred` before background migration completes, which goes to logs only).
+2. **`needs_mac_approval`（等这台 Mac 确认一次）** — one or more integrations are waiting on a one-time macOS approval; lists only the affected platform IDs.
+3. **`needs_reentry`（某个平台要重填）** — one or more specific integrations cannot read their stored credential and require re-entering the token; lists only the affected platform IDs.
 
-### 6.3 Error codes, fallback behavior, and user guidance copy
+Internal states (`plaintext_deferred`, exact error codes, per-key diagnostics) remain in structured logs only.
 
-| Failure code | When it happens | Runtime fallback | User guidance copy (EN / ZH) |
-| --- | --- | --- | --- |
-| `migration_deferred_avault_unavailable` | First upgrade: `avault` missing or `< MIN_VERSION`, config still plaintext | **Skip migration; keep running normally on plaintext.** Retry next start. | **Settings · Dependencies notice:**<br>EN: `Platform credentials are still stored in config.json. Update avault to enable encrypted storage automatically.` + `[Update avault]` (`vibe runtime prepare`)<br>ZH: `当前平台凭据仍以明文保存在 config.json 中。更新 avault 后将自动启用加密托管。` + `[更新 avault]` |
-| `avault_unavailable` | Post-migration: `avault` missing or `< MIN_VERSION` when unsealing `*_ref` | Web UI starts normally; dependent IM platforms & remote tunnel pause (`paused_awaiting_vault`). Config untouched. | **Top banner (actionable):**<br>EN: `avault is missing or outdated. External chat channels and remote access are paused (your settings are intact). Repair avault to resume.` + `[Repair avault]` (`vibe runtime prepare --repair-avault`)<br>ZH: `加密组件 avault 缺失或版本过旧，已暂停外部聊天通道与远程访问（配置未丢失）。修复依赖后将自动恢复。` + `[修复依赖]` |
-| `keychain_authorization_required` (GUI session) | macOS Keychain needs one-time approval for newly installed/re-signed `avault` | Web UI starts normally; dependent channels pause (`paused_awaiting_vault`); auto-resumes as soon as authorized. | **Top banner + Settings card:**<br>EN: `macOS Keychain needs a one-time approval so Avibe can unlock encrypted platform credentials. Channels will resume automatically once approved.` + `[Authorize now]` (or run `avault key authorize`)<br>ZH: `升级后 macOS 钥匙串需要你确认一次信任，以读取已加密的平台凭据。完成后所有通道会自动恢复。` + `[立即授权]` |
-| `outside_gui_session` | macOS Keychain needs approval while service runs over SSH / headless `launchd` / locked screen | Same paused state; **no interactive button that would hang**, no retry loop. | **Status notice (CLI & Web):**<br>EN: `Avibe is running outside a macOS desktop session and cannot show the Keychain prompt. Open Terminal on the Mac desktop and run: avault key authorize. Channels will resume automatically.`<br>ZH: `当前服务运行在无桌面会话中，无法弹出钥匙串确认框。请在运行 Avibe 的 Mac 桌面打开终端执行：avault key authorize，完成后服务将自动恢复。` |
-| `master_key_conflict` | `avault` `--store auto` detects mismatched file key vs Keychain/TPM key, or unreadable key store | Web UI starts normally; dependent channels pause. **Never overwrite or regenerate the master key automatically.** | **Alert banner:**<br>EN: `Avibe detected a conflict between local Vault master keys and paused encrypted credentials to prevent data loss. Run "vibe doctor" to inspect; do not delete ~/.avibe/state/vault/.`<br>ZH: `检测到本地加密主密钥存在冲突，为防止凭据丢失已暂停加载。请运行 vibe doctor 查看详情，切勿手动删除 ~/.avibe/state/vault/。` |
-| `envelope_missing` / `envelope_corrupt` | Single envelope file deleted, truncated, or fails AEAD/AAD verification | **Only that platform/module** enters `needs_reconfig`; all other platforms and Web UI stay online. | **Per-platform Settings card:**<br>EN: `Encrypted credential for this integration is missing or damaged. Re-enter and save the token to reconnect (other integrations are unaffected).`<br>ZH: `该平台的加密凭据已丢失或损坏，请重新输入并保存凭据以恢复连接（不影响其他平台）。` |
+### 6.3 User-facing copy rules (Chinese authoritative, English paired; final approval by Owner)
+
+**Copy rules:**
+- **If the user does not need to take action, show nothing in the UI.**
+- **Never mention internal components, crypto terms, CLI tools, or file paths** (no `avault`, `envelope` / `信封`, `AAD`, `vibe doctor`, or `~/.avibe/state/vault/`).
+- Unified copy across Web, Desktop, and iPhone; shown **only on the affected platform's card** (no unnecessary global banners).
+
+| Situation | UI visibility & placement | Copy (ZH authoritative / EN paired) |
+| --- | --- | --- |
+| Background migration deferred (e.g., component updating) | **None** (silent log only; auto-retries) | — |
+| Custody dependency missing/outdated after auto-repair fails | Single concise notice on affected platform card(s) only | ZH: `本地加密组件异常，请重新安装或更新 Avibe 后重试。`<br>EN: `Local encryption component is unavailable. Reinstall or update Avibe and try again.` |
+| One-time macOS approval needed (only if a platform is actually paused) | **Affected platform card only** — one sentence + one `[立即确认]` / `[Approve now]` button (Desktop triggers OS prompt directly) | ZH: `需要在运行 Avibe 的 Mac 上确认一次权限，确认后该平台会自动恢复连接。`<br>EN: `One-time permission on the Mac running Avibe is needed. This platform will reconnect automatically once approved.` |
+| Unrecoverable master-key conflict or missing/corrupt platform credential | **Affected platform card only** — direct user to the only actionable fix | ZH: `这个平台的令牌读不出来了，请重新填写。`<br>EN: `Couldn't read this platform's token. Please enter it again.` |
+
+*(Eliminated by design per §5.1: `outside_gui_session` Terminal instructions are not a UI state — unattended credentials must not rely on a Keychain prompt that cannot be shown.)*
 
 ---
 
-## 7. Phased Delivery Plan and Acceptance Gates
+## 7. Phased Delivery Plan, Rehearsal, and Acceptance Gates
 
-### Phase 1 — `avault` custody core (`avibe-bot/avault`)
-- Implement `avault:system-secret:aad:v1` canonical AAD and strict `sys.*` key validation in `avault-core`.
+Internally delivered as ordered PRs, shipped externally as **one complete post-3.2.12 release**:
+
+### Phase 0 — Empirical macOS Keychain Proof (Pre-cutover gate)
+- Execute the 6-scenario signed macOS test matrix (§5.1) on a dedicated macOS guest (never the owner's production Mac).
+- Record exact pass/prompt outcomes and lock the decision on `remote.vibe_cloud` and unattended IM custody backing before writing migration code.
+
+### Phase 1 — `avault` Custody Core (`avibe-bot/avault`)
+- Implement `avault:system-secret:aad:v1` canonical AAD and strict 5-segment `sys.*` key validation in `avault-core`.
 - Add `avault system seal --key` / `avault system unseal --key` CLI verbs and resident-agent `system.seal` / batched `system.unseal` RPCs (with per-item error results and exit 77 / `keychain_authorization_required` propagation).
 - Unit tests proving cross-domain rejection (user ciphertext rejected by `system.unseal`; system ciphertext rejected by user `deliver`), wrong-key AAD rejection, and zeroized buffers.
-- Update `avault/docs/DESIGN.md` and cut release `>= 0.1.15`.
+- Update `avault/docs/DESIGN.md` and release `>= 0.1.15`.
 
-### Phase 2 — `avibe` store, config refs, and write paths (`avibe-bot/avibe`)
-- Bump `AVAULT_SYSTEM_SECRETS_MIN_VERSION` and add `vibe/system_secrets.py` (`SystemSecretStore` for atomic per-field files under `~/.avibe/state/vault/system/` + batched resolution client).
-- Add `*_ref` and `*_masked` fields to all 8 config sections in `config/v2_config.py`; update `is_runtime_paired()`, `platform_has_credentials()`, `validate()`, and `vibe/api.py` projections so passive reads never decrypt.
-- Switch Web setup/settings, IM setup flows, and `vibe remote pair` to write through `SystemSecretStore` (plaintext never written to `config.json`).
+### Phase 2 — `avibe` Store, Config Refs, and Live Write Paths (`avibe-bot/avibe`)
+- Bump `AVAULT_SYSTEM_SECRETS_MIN_VERSION` and add `vibe/system_secrets.py` (`SystemSecretStore` implementing §5.3 generation-stamped immutable files + `config.lock` serialization + single batched startup `system.unseal`).
+- Add `*_ref`, `*_generation`, and `*_masked` fields to all in-scope config sections in `config/v2_config.py`; update `is_runtime_paired()`, `platform_has_credentials()`, `validate()`, and `vibe/api.py` so passive reads never decrypt.
+- Switch Web setup/settings, IM setup flows, and `vibe remote pair` (per Phase 0 gate) to write through `SystemSecretStore` without writing plaintext to `config.json`.
 - Update `docs/plans/avault-custody-core.md`.
 
-### Phase 3 — `avibe` idempotent migration, degraded UX, and verification (`avibe-bot/avibe`)
-- Wire startup preflight + per-field round-trip migration + `.pre-vault-migration.bak` into `main.py` under the service instance lock.
-- Wire per-subsystem fault isolation, `paused_awaiting_vault`, hot recovery on authorization completion, `/api/health` `system_secrets` projection, and Web UI / CLI banners & copy.
-- Verification gates:
-  - Persisted-shape load fixtures covering released `config.json` shapes with plaintext for all 8 areas.
-  - Migration test asserting **zero plaintext values survive** in `config.json` after migration, while every subsystem resolves identical original bytes.
-  - Fault-injection tests: missing/old `avault`, simulated exit-77 `keychain_authorization_required` (both GUI and `outside_gui_session`), crash between envelope write and config commit, corrupt single envelope isolating only one IM platform, and hot recovery after authorization clears.
-  - Isolation tests: system secrets never appear in `get_vault_secrets()`, `vibe vault list`, `vault_secrets` SQLite table, `vibe data query`, or Agent grant flows.
-  - Local Incus upgrade regression exercising an existing plaintext-configured installation upgrading in place and restarting unattended with all IM platforms and remote access online.
+### Phase 3 — Background Migration, Degraded UX, and Model Hub Cutover (`avibe-bot/avibe`)
+- Wire post-readiness / post-update-health-confirmation background migration (§5.2) + orphan GC + hot recovery.
+- Implement the 3-state health projection (§6.2) and Owner-approved copy (§6.3) across Web / Desktop / iPhone.
+- Migrate Model Hub engine credential files (`vibe/model_hub_runtime/state.py`) into `sys.model_hub.source.<source_id>.api_key` under the same store and protocol (final PR of the release).
+
+### Verification, Rehearsal, and Merge Gates
+1. **Installer-level rehearsal BEFORE final review:** Run full install, upgrade, automatic rollback simulation, reboot, and all 6 macOS scenarios on a signed macOS guest (not the owner's Mac), plus Linux local Incus upgrade regression.
+2. **Measured startup latency:** Report actual before/after startup time for single batched `system.unseal`, proving compliance with the <= 10s total startup budget.
+3. **Automated test invariants:**
+   - Persisted-shape fixtures for released plaintext `config.json` shapes across all in-scope areas.
+   - Post-migration test asserting **zero plaintext values survive** in `config.json` and **zero plaintext `.bak` files** exist in `~/.avibe/config/`.
+   - Cross-process concurrency tests for §5.3: unpair vs concurrent pair, commit failure rollback vs concurrent writer, and background migration vs concurrent live edit.
+   - Automatic rollback window test: confirm migration does not fire before health confirmation completes.
+   - Fault-injection tests: auto-repair on missing/old `avault`, corrupt single envelope isolating only one platform, and hot recovery after macOS approval.
+   - Strict isolation tests: system secrets never appear in `get_vault_secrets()`, `vibe vault list`, `vault_secrets` table, `vibe data query`, or Agent grant flows.
+4. **Release sign-off:** Credential-boundary merges require Product go + Owner walkthrough on his own instance after signed-guest rehearsal is clean.
