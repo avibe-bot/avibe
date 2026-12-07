@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from functools import partial
 from sqlite3 import DatabaseError as SQLiteError
 
 from fastapi import Request
@@ -11,6 +12,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from starlette.responses import JSONResponse, Response
 
 from core.mobile_health_contract import MobileError, object_fields
+from vibe.health_refusal_log import log_refusal
 from storage import device_channel_registry as registry
 from storage.compatibility import CompatibilityEpochError
 from storage.db import get_cached_sqlite_engine
@@ -117,7 +119,6 @@ def guard_workbench_document(scope, send):
 
 
 async def _attached_claim(request, operation, token, data, *, open_source, ticket):
-    from functools import partial
     from anyio import from_thread, to_thread
     from core.handlers.device_schedule import PollAttachment
     from vibe.ui_server import device_listener_ticket
@@ -152,6 +153,12 @@ def register_device_channel_routes(app):
             path = request.scope['path']
             native = (request.method, path) in CHANNEL_NATIVE_ROUTES
             proved = False
+            link = None
+
+            def remember_link(row):
+                # Reuse the credential lookup; malformed requests must not trigger another one.
+                nonlocal link
+                link = {'device_id': row['device_id'], 'manifest': row['manifest']}
 
             def reply(payload, status=200, headers=NO_STORE):
                 if native and proved:
@@ -189,14 +196,14 @@ def register_device_channel_routes(app):
                     token = credential(request)
                     data = await body(request, limit=256 * 1024 if path == DAYS_PATH else 16384)
                     operation = {MANIFEST_PATH: devices.report_manifest, CONSENT_PATH: devices.consume_health_consent,
-                                 DAYS_PATH: devices.upload_health_days}[path]
+                                 DAYS_PATH: partial(devices.upload_health_days, on_link=remember_link)}[path]
                     result = await asyncio.to_thread(operation, token, data, open_source=open_paired_source)
                 elif path in {CLAIM_PATH, PROGRESS_PATH, RESULT_PATH}:
                     from core.handlers import device_schedule
                     token = credential(request)
                     data = await body(request)
                     operation = {CLAIM_PATH: device_schedule.claim_once, PROGRESS_PATH: device_schedule.progress,
-                                 RESULT_PATH: device_schedule.result}[path]
+                                 RESULT_PATH: partial(device_schedule.result, on_link=remember_link)}[path]
                     if path == CLAIM_PATH:
                         result = await _attached_claim(request, operation, token, data, open_source=open_paired_source, ticket=ticket)
                     else:
@@ -211,6 +218,16 @@ def register_device_channel_routes(app):
                     return Response(status_code=204, headers=NO_STORE)
                 return reply(result)
             except MobileError as err:
+                if path in {DAYS_PATH, RESULT_PATH} and 400 <= err.status < 500:
+                    from storage.device_health_data import stored_manifest
+                    version = None
+                    if link is not None:
+                        try:
+                            version = stored_manifest(link).get('app_version')
+                        except MobileError:
+                            pass  # Diagnostics must not replace the original refusal.
+                    log_refusal('device_upload' if path == DAYS_PATH else 'device_result', err,
+                                link['device_id'] if link is not None else None, version)
                 if err.code == 'device_channel_not_ready':
                     answer = {'ok': False, 'code': err.code, 'device_channel': 0}
                     from vibe.device_quiet_home import restart_hint

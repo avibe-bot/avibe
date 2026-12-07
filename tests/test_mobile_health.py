@@ -284,6 +284,69 @@ def upload_days(phone, ctx, grant, payload=None):
     assert (ack["accepted_seq"], ack["grant_id"]) == (body["device_seq"], grant)
 
 
+def test_health_refusal_warning_on_device_ingress(channel_owner, monkeypatch, caplog):
+    from tests.fixtures.device_serving_origin import paired_http_client
+    from tests.test_device_health_service import connect
+    from vibe.ui_device_channel_routes import DAYS_PATH, RESULT_PATH
+
+    phone, ctx, config, _ = channel_owner()
+    grant = connect(phone, ctx, ['steps'])
+    headers = {'Authorization': 'Bearer ' + phone.token}
+    body = dict(upload_payload(seq=2, names=['steps']), stream='recent', grant_id=grant)
+    prefix = f'health_refused route=device_upload status=422 code=invalid_payload device={phone.device[:8]} '
+    with paired_http_client(monkeypatch, config) as client:
+        caplog.clear()
+        body['items'][0]['value']['count'] = -2.5  # Fractional and remains invalid if positive fractions normalize.
+        response = client.put(DAYS_PATH, headers=headers, json=body)
+        assert (response.status_code, response.json()) == (422, {'ok': False, 'code': 'invalid_payload', 'device_channel': 1})
+        assert caplog.record_tuples == [('vibe.health_refusal_log', 30, prefix + 'app_version=1 field=steps')]
+
+        caplog.clear()
+        body['items'][0]['value']['count'] = 3
+        assert client.put(DAYS_PATH, headers=headers, json=body).status_code == 200
+        assert not caplog.records
+
+        caplog.clear()
+        response = client.post(RESULT_PATH, headers=headers, json={
+            'id': 'unused', 'lease_token': 'a' * 43, 'generation': 1, 'operation': 'health.refresh',
+            'item_id': None, 'receipt': {'outcome': 'private@example.test'},
+        })
+        assert response.status_code == 422
+        # The receipt grammar precedes credential lookup. Don't identify a phone from request data.
+        assert caplog.record_tuples == [('vibe.health_refusal_log', 30, 'health_refused route=device_result status=422 '
+                                        'code=invalid_payload device=unknown app_version=unknown field=outcome')]
+
+
+def test_legacy_health_refusals_hide_untrusted_input(paired_store, monkeypatch, caplog):
+    from vibe import ui_mobile_routes as routes
+    from vibe.ui_compat import CompatApp
+
+    # Exercise the legacy handler without changing the shipping retirement fence.
+    app = CompatApp()
+    routes.register_mobile_routes(app)
+    monkeypatch.setattr(routes, 'MobileStore', lambda: paired_store)
+    monkeypatch.setattr(routes, 'current_identity', lambda _: IDENTITY)
+    paired, req = pair_device(paired_store)
+    headers = {'Authorization': 'Bearer ' + paired['credential']}
+    hostile = 'unknown_metric_private@example.test' + 'x' * 1000
+    with paired_store.transaction() as db:
+        db.execute('UPDATE devices SET app_version=? WHERE id=?', (hostile, paired['device_id']))
+    client = app.test_client()
+    payload = upload_payload()
+    payload['window']['metrics'] = [hostile]
+    payload['items'][0]['value'] = 'private@example.test'
+    caplog.clear()
+    assert client.put(routes.DEVICE_PREFIX + '/health/days', headers=headers, json=payload).status_code == 422
+    assert caplog.record_tuples == [('vibe.health_refusal_log', 30, 'health_refused route=mobile_upload status=422 '
+                                    f'code=unsupported_metric device={paired["device_id"][:8]} app_version=unknown field=unknown')]
+    caplog.clear()
+    result = client.post(f'{routes.DEVICE_PREFIX}/requests/{req["id"]}/result', headers=headers,
+                         json={'outcome': hostile, 'claim_token': 'unused'})
+    assert result.status_code == 422
+    assert caplog.record_tuples == [('vibe.health_refusal_log', 30, 'health_refused route=mobile_result status=422 '
+                                    f'code=invalid_payload device={paired["device_id"][:8]} app_version=unknown field=outcome')]
+
+
 def test_refresh_timeout_retains_existing_data_and_never_reports_success(channel_owner):
     from tests.test_device_health_service import connect
 
