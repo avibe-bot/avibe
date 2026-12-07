@@ -1,0 +1,894 @@
+diff --git a/internal/runtime/executor/antigravity_executor_request.go b/internal/runtime/executor/antigravity_executor_request.go
+index 7ea04a3e7..b378748fb 100644
+--- a/internal/runtime/executor/antigravity_executor_request.go
++++ b/internal/runtime/executor/antigravity_executor_request.go
+@@ -1293,18 +1293,24 @@ var antigravityDeclarationContainers = []string{"functionDeclarations", "functio
+ // array elements) survive verbatim, and changed nodes go through the same
+ // sjson edits, scoped to one declaration.
+ func sanitizeAntigravityToolSchemaDocumentForModel(payloadStr string, useAntigravitySchema, isClaudeModel bool) string {
+-	toolSchemaCleaner := func(schema string, isParameterSchema bool) string {
++	toolSchemaCleaner := func(schema string, schemaKey string) string {
+ 		// Only declaration parameter schemas become Claude custom.input_schema upstream,
+ 		// so only they need Claude union flattening. Function return schemas keep the
+ 		// union-preserving cleaning like every other response-side schema.
+-		if isClaudeModel && isParameterSchema {
++		if isClaudeModel && isParameterSchemaPath(schemaKey) {
+ 			return util.CleanJSONSchemaForAntigravityClaudeTool(schema, useAntigravitySchema)
+ 		}
++		// Gemini FunctionDeclaration.parameters and .response are proto Schema.
++		// AGY encodes those as protojson; JSON Schema carriers (*JsonSchema) stay
++		// on the JSON Schema dialect.
++		if isGeminiProtoSchemaPath(schemaKey) {
++			return util.CleanJSONSchemaForAntigravityGeminiProtoTool(schema, useAntigravitySchema)
++		}
+ 		return util.CleanJSONSchemaForAntigravityTool(schema, useAntigravitySchema)
+ 	}
+-	cleanNestedToolSchema := func(schemaRaw string, isParameterSchema bool) string {
++	cleanNestedToolSchema := func(schemaRaw string, schemaKey string) string {
+ 		return cleanNestedSchema(func(schema string) string {
+-			return toolSchemaCleaner(schema, isParameterSchema)
++			return toolSchemaCleaner(schema, schemaKey)
+ 		}, util.DedupeJSONSchemaRequired(schemaRaw))
+ 	}
+ 
+@@ -1417,7 +1423,7 @@ func joinAntigravityElements(arrayIndex int, elements []ojson.Result, edits []an
+ // the rename and schema cleaning to each declaration in isolation. It
+ // reports whether any declaration actually changed so callers can keep the
+ // original bytes when the array is already clean.
+-func sanitizeAntigravityDeclarations(decls ojson.Result, clean func(schemaRaw string, isParameterSchema bool) string) (string, bool) {
++func sanitizeAntigravityDeclarations(decls ojson.Result, clean func(schemaRaw string, schemaKey string) string) (string, bool) {
+ 	elements := make([]ojson.Result, 0)
+ 	edits := make([]antigravityElementEdit, 0)
+ 	decls.ForEach(func(_, decl ojson.Result) bool {
+@@ -1441,7 +1447,7 @@ func sanitizeAntigravityDeclarations(decls ojson.Result, clean func(schemaRaw st
+ // used to run against the whole tools document: parametersJsonSchema is
+ // renamed onto parameters first, then every object schema is cleaned in
+ // place. Failed edits keep the declaration as-is and are only logged.
+-func sanitizeAntigravityDeclaration(decl ojson.Result, clean func(schemaRaw string, isParameterSchema bool) string) string {
++func sanitizeAntigravityDeclaration(decl ojson.Result, clean func(schemaRaw string, schemaKey string) string) string {
+ 	declRaw := decl.Raw
+ 	if decl.Get("parametersJsonSchema").Exists() {
+ 		renamed, errRename := util.RenameKey(declRaw, "parametersJsonSchema", "parameters")
+@@ -1459,7 +1465,7 @@ func sanitizeAntigravityDeclaration(decl ojson.Result, clean func(schemaRaw stri
+ 		if !schema.IsObject() {
+ 			continue
+ 		}
+-		cleanedSchema := clean(schema.Raw, isParameterSchemaPath(key))
++		cleanedSchema := clean(schema.Raw, key)
+ 		if cleanedSchema == schema.Raw {
+ 			continue
+ 		}
+@@ -1544,6 +1550,16 @@ func isParameterSchemaPath(schemaPath string) bool {
+ 	return strings.HasPrefix(key, "parameters")
+ }
+ 
++// isGeminiProtoSchemaPath reports FunctionDeclaration fields whose wire type is
++// proto Schema (protojson), not a JSON Schema carrier (*JsonSchema).
++func isGeminiProtoSchemaPath(schemaPath string) bool {
++	key := schemaPath
++	if idx := strings.LastIndex(schemaPath, "."); idx >= 0 {
++		key = schemaPath[idx+1:]
++	}
++	return key == "parameters" || key == "response"
++}
++
+ func cleanAntigravitySchemasAtPaths(payloadStr string, schemaPaths []string, clean func(string) string) string {
+ 	var doc *ojson.Doc
+ 	changed := false
+diff --git a/internal/runtime/executor/antigravity_preupstream_rewrite_legacy_oracle_test.go b/internal/runtime/executor/antigravity_preupstream_rewrite_legacy_oracle_test.go
+index c1917ff64..82dfba867 100644
+--- a/internal/runtime/executor/antigravity_preupstream_rewrite_legacy_oracle_test.go
++++ b/internal/runtime/executor/antigravity_preupstream_rewrite_legacy_oracle_test.go
+@@ -206,13 +206,22 @@ func legacySanitizeAntigravityRequestSchemas(payloadStr string, useAntigravitySc
+ 		payloadStr = renamed
+ 	}
+ 
+-	toolSchemaCleaner := util.CleanJSONSchemaForGemini
+-	if useAntigravitySchema {
+-		toolSchemaCleaner = util.CleanJSONSchemaForAntigravity
+-	}
+ 	responseSchemaCleaner := util.CleanJSONSchemaForAntigravityResponse
+-	cleanNestedToolSchema := func(schemaRaw string) string {
+-		return cleanNestedSchema(toolSchemaCleaner, schemaRaw)
++	cleanNestedToolSchema := func(schemaPath, schemaRaw string) string {
++		key := schemaPath
++		if idx := strings.LastIndex(schemaPath, "."); idx >= 0 {
++			key = schemaPath[idx+1:]
++		}
++		cleaner := util.CleanJSONSchemaForGemini
++		switch {
++		case key == "parameters" || key == "response":
++			cleaner = func(schema string) string {
++				return util.CleanJSONSchemaForAntigravityGeminiProtoTool(schema, useAntigravitySchema)
++			}
++		case useAntigravitySchema:
++			cleaner = util.CleanJSONSchemaForAntigravity
++		}
++		return cleanNestedSchema(cleaner, schemaRaw)
+ 	}
+ 	payloadStr = legacyCleanAntigravitySchemasAtPaths(
+ 		payloadStr,
+@@ -222,17 +231,19 @@ func legacySanitizeAntigravityRequestSchemas(payloadStr string, useAntigravitySc
+ 	return legacyCleanAntigravitySchemasAtPaths(
+ 		payloadStr,
+ 		antigravityGenerationSchemaPaths(payloadStr),
+-		responseSchemaCleaner,
++		func(_ string, schemaRaw string) string {
++			return responseSchemaCleaner(schemaRaw)
++		},
+ 	)
+ }
+ 
+-func legacyCleanAntigravitySchemasAtPaths(payloadStr string, schemaPaths []string, clean func(string) string) string {
++func legacyCleanAntigravitySchemasAtPaths(payloadStr string, schemaPaths []string, clean func(schemaPath, schemaRaw string) string) string {
+ 	for _, schemaPath := range schemaPaths {
+ 		schema := ojson.Get(payloadStr, schemaPath)
+ 		if !schema.Exists() {
+ 			continue
+ 		}
+-		updated, errSet := ojson.SetRawBytes([]byte(payloadStr), schemaPath, []byte(clean(schema.Raw)))
++		updated, errSet := ojson.SetRawBytes([]byte(payloadStr), schemaPath, []byte(clean(schemaPath, schema.Raw)))
+ 		if errSet != nil {
+ 			continue
+ 		}
+diff --git a/internal/runtime/executor/antigravity_schema_sanitize_test.go b/internal/runtime/executor/antigravity_schema_sanitize_test.go
+index 77fcb888d..ca38b82dc 100644
+--- a/internal/runtime/executor/antigravity_schema_sanitize_test.go
++++ b/internal/runtime/executor/antigravity_schema_sanitize_test.go
+@@ -102,8 +102,11 @@ func TestSanitizeAntigravityRequestSchemasStillCleansSchemas(t *testing.T) {
+ 	if items.Get("title").Exists() {
+ 		t.Errorf("schema keyword title was not removed: %s", items.Raw)
+ 	}
+-	if items.Get("properties.title.minLength").Exists() {
+-		t.Errorf("unsupported keyword minLength was not removed: %s", items.Raw)
++	if got := items.Get("properties.title.minLength"); !got.Exists() || got.String() != "3" {
++		t.Errorf("Gemini proto Schema minLength should be kept as string 3, got %s: %s", got.Raw, items.Raw)
++	}
++	if schema.Get("type").String() != "OBJECT" || items.Get("type").String() != "OBJECT" {
++		t.Errorf("Gemini proto Schema types should be uppercase: %s", schema.Raw)
+ 	}
+ 	if !items.Get("properties.title").Exists() {
+ 		t.Errorf("schema property named title must be preserved: %s", items.Raw)
+@@ -224,14 +227,13 @@ func TestSanitizeAntigravityRequestSchemasMatchesWholePayloadCleaning(t *testing
+ 
+ 	for _, useAntigravitySchema := range []bool{false, true} {
+ 		for name, schema := range shapes {
+-			doc := `{"request":{"tools":[{"functionDeclarations":[{"name":"t","parameters":` + schema + `}]}]}}`
+-			whole := util.CleanJSONSchemaForAntigravityTool(doc, useAntigravitySchema)
+-			want := ojson.Get(whole, schemaPath).Raw
+-			got := ojson.Get(sanitizeAntigravityRequestSchemas(doc, useAntigravitySchema), schemaPath).Raw
+-			if want != got {
+-				t.Errorf("%s (antigravity=%v) diverged from whole-payload cleaning.\nwant: %s\ngot:  %s",
+-					name, useAntigravitySchema, want, got)
+-			}
++			t.Run(fmt.Sprintf("%s/antigravity=%v", name, useAntigravitySchema), func(t *testing.T) {
++				doc := `{"request":{"tools":[{"functionDeclarations":[{"name":"t","parameters":` + schema + `}]}]}}`
++				wrapped := `{"schema":` + schema + `}`
++				want := ojson.Get(util.CleanJSONSchemaForAntigravityGeminiProtoTool(wrapped, useAntigravitySchema), "schema").Raw
++				got := ojson.Get(sanitizeAntigravityRequestSchemas(doc, useAntigravitySchema), schemaPath).Raw
++				compareAntigravitySchemaJSON(t, want, got)
++			})
+ 		}
+ 	}
+ 
+@@ -333,8 +335,11 @@ func TestSanitizeAntigravityRequestSchemasProjectsUnionsAndPreservesEnumTypes(t
+ 	if !toolSchema.Get("properties.variant.anyOf.1.properties.audio").Exists() {
+ 		t.Errorf("tool multi-branch variant.anyOf lost audio branch: %s", toolSchema.Raw)
+ 	}
+-	if gotType := toolSchema.Get("properties.level.type").String(); gotType != "number" {
+-		t.Errorf("tool enum type = %q, want number: %s", gotType, toolSchema.Raw)
++	if gotType := toolSchema.Get("properties.level.type").String(); gotType != "NUMBER" {
++		t.Errorf("tool enum type = %q, want NUMBER: %s", gotType, toolSchema.Raw)
++	}
++	if gotBranches := len(toolSchema.Get("properties.level.enum").Array()); gotBranches != 2 {
++		t.Errorf("tool numeric enum was dropped: %s", toolSchema.Raw)
+ 	}
+ }
+ 
+@@ -351,7 +356,7 @@ func TestSanitizeAntigravityToolSchemasKeepNativeTypeAndNullableOnBothPaths(t *t
+ 	for _, requirePlaceholder := range []bool{false, true} {
+ 		got := sanitizeAntigravityRequestSchemas(payload, requirePlaceholder)
+ 		schema := ojson.Get(got, "request.tools.0.functionDeclarations.0.parameters")
+-		if schema.Get("properties.level.type").String() != "number" {
++		if schema.Get("properties.level.type").String() != "NUMBER" {
+ 			t.Fatalf("placeholder=%v changed numeric tool argument type: %s", requirePlaceholder, schema.Raw)
+ 		}
+ 		for _, member := range schema.Get("properties.level.enum").Array() {
+@@ -494,17 +499,24 @@ func TestSanitizeAntigravityRequestSchemasIsIdempotent(t *testing.T) {
+ 
+ 	once := sanitizeAntigravityRequestSchemas(payload, false)
+ 	twice := sanitizeAntigravityRequestSchemas(once, false)
++	if once != twice {
++		t.Fatalf("Gemini proto tool sanitizing is not idempotent.\nonce:  %s\ntwice: %s", once, twice)
++	}
+ 
+ 	base := "request.tools.0.functionDeclarations.0.parameters.properties."
+ 	for _, prop := range []string{"withDesc", "bare", "compound"} {
+ 		descPath := base + prop + ".description"
+-		first, second := ojson.Get(once, descPath).String(), ojson.Get(twice, descPath).String()
+-		if first != second {
+-			t.Errorf("%s: cleaning is not idempotent.\nonce:  %s\ntwice: %s", prop, first, second)
+-		}
+-		if strings.Count(second, "Allowed:") != 1 {
++		second := ojson.Get(once, descPath).String()
++		if strings.Count(second, "Allowed:") > 1 {
+ 			t.Errorf("%s: hint duplicated: %s", prop, second)
+ 		}
++		enumPath := base + prop + ".enum"
++		if !ojson.Get(once, enumPath).Exists() {
++			t.Errorf("%s: Gemini proto Schema enum was dropped: %s", prop, ojson.Get(once, strings.TrimSuffix(enumPath, ".enum")).Raw)
++		}
++	}
++	if got := ojson.Get(once, base+"compound.minLength"); !got.Exists() || got.String() != "1" {
++		t.Fatalf("compound minLength should be protojson string 1, got %s", got.Raw)
+ 	}
+ }
+ 
+@@ -634,7 +646,7 @@ func TestSanitizeAntigravityRequestSchemasStripsEncryptedMetadata(t *testing.T)
+ 				t.Errorf("declContainer=%s antigravity=%v: 'encrypted' marker survived sanitization: %s", declContainer, useAntigravitySchema, got)
+ 			}
+ 			schema := ojson.Get(got, "request.tools.0."+declContainer+".0.parameters")
+-			if !schema.Get("properties.key.type").Exists() || schema.Get("properties.key.type").String() != "string" {
++			if !schema.Get("properties.key.type").Exists() || !strings.EqualFold(schema.Get("properties.key.type").String(), "string") {
+ 				t.Errorf("declContainer=%s antigravity=%v: key property was corrupted: %s", declContainer, useAntigravitySchema, schema.Raw)
+ 			}
+ 		}
+@@ -931,7 +943,7 @@ func TestSanitizeAntigravityRequestSchemasScalesLinearlyWithDeclarations(t *test
+ 		fmt.Fprintf(&input, `{"name":"tool_%d","description":"%s","parametersJsonSchema":{"type":"object","$id":"drop","properties":{"q":{"type":"string"}}}}`, i, strings.Repeat("x", 4096))
+ 		// The schema has no required properties, so the Claude VALIDATED
+ 		// placeholder is inserted even on the Gemini path (antigravity=true).
+-		fmt.Fprintf(&want, `{"name":"tool_%d","description":"%s","parameters":{"type":"object","properties":{"q":{"type":"string"},"_":{"type":"boolean"}},"required":["_"]}}`, i, strings.Repeat("x", 4096))
++		fmt.Fprintf(&want, `{"name":"tool_%d","description":"%s","parameters":{"type":"OBJECT","properties":{"q":{"type":"STRING"},"_":{"type":"BOOLEAN"}},"required":["_"]}}`, i, strings.Repeat("x", 4096))
+ 	}
+ 	input.WriteString(`]}]}}`)
+ 	want.WriteString(`]}]}}`)
+@@ -989,7 +1001,10 @@ func TestSanitizeAntigravityRequestSchemasPreservesToolArrayWhitespace(t *testin
+ 	// inter-element whitespace, the comma, and the newline.
+ 	want := strings.Replace(input,
+ 		`{"name": "a", "parametersJsonSchema": {"type": "object", "$id": "drop", "properties": {"q": {"type": "string"}}}}`,
+-		`{"name": "a","parameters":{"type": "object", "properties": {"q": {"type": "string"},"_":{"type":"boolean"}},"required":["_"]}}`, 1)
++		`{"name": "a","parameters":{"type": "OBJECT", "properties": {"q": {"type": "STRING"},"_":{"type":"BOOLEAN"}},"required":["_"]}}`, 1)
++	want = strings.Replace(want,
++		`{"name": "b", "parameters": {"type": "object", "required": ["q"], "properties": {"q": {"type": "string"}}}}`,
++		`{"name": "b", "parameters": {"type": "OBJECT", "required": ["q"], "properties": {"q": {"type": "STRING"}}}}`, 1)
+ 	if want == input {
+ 		t.Fatal("test fixture is broken: declaration a was not replaced in the expected value")
+ 	}
+@@ -1038,9 +1053,9 @@ func TestSanitizeAntigravityRequestSchemasNormalizesNumericProtoTypesInWrappedDe
+ 		{"parameters_json_schema.properties.tags.items.type", "string"},
+ 		{"parameters_json_schema.properties.emptyObj.type", "object"},
+ 		{"parameters_json_schema.properties.emptyObj.properties.reason.type", "string"},
+-		{"response.type", "object"},
+-		{"response.properties.matches.type", "array"},
+-		{"response.properties.matches.items.type", "string"},
++		{"response.type", "OBJECT"},
++		{"response.properties.matches.type", "ARRAY"},
++		{"response.properties.matches.items.type", "STRING"},
+ 	} {
+ 		val := decl.Get(tc.path)
+ 		if val.Type != ojson.String || val.String() != tc.want {
+@@ -1048,3 +1063,78 @@ func TestSanitizeAntigravityRequestSchemasNormalizesNumericProtoTypesInWrappedDe
+ 		}
+ 	}
+ }
++
++func TestSanitizeAntigravityGeminiParametersMatchAGYProtoJSON(t *testing.T) {
++	payload := `{"request":{"tools":[{"functionDeclarations":[{
++	  "name": "send_message",
++	  "parametersJsonSchema": {
++	    "type": "object",
++	    "properties": {
++	      "Message": {"type": "string", "description": "Content of the message.", "minLength": 1},
++	      "Recipient": {"type": "string", "description": "Conversation ID of the agent to message.", "minLength": 1}
++	    },
++	    "required": ["Recipient", "Message"]
++	  }
++	}]}]}}`
++
++	got := sanitizeAntigravityRequestSchemasForModel(payload, false, false)
++	schema := ojson.Get(got, "request.tools.0.functionDeclarations.0.parameters")
++	if ojson.Get(got, "request.tools.0.functionDeclarations.0.parametersJsonSchema").Exists() {
++		t.Fatalf("parametersJsonSchema was not renamed: %s", got)
++	}
++	compareAntigravitySchemaJSON(t, `{
++  "type": "OBJECT",
++  "properties": {
++    "Message": {"type": "STRING", "description": "Content of the message.", "minLength": "1"},
++    "Recipient": {"type": "STRING", "description": "Conversation ID of the agent to message.", "minLength": "1"}
++  },
++  "required": ["Recipient", "Message"]
++}`, schema.Raw)
++}
++
++func TestSanitizeAntigravityClaudeParametersKeepValidatedJSONSchemaDialect(t *testing.T) {
++	payload := `{"request":{"tools":[{"functionDeclarations":[{
++	  "name": "send_message",
++	  "parameters": {
++	    "type": "object",
++	    "properties": {
++	      "Message": {"type": "string", "minLength": 1, "enum": ["a", "b"]}
++	    },
++	    "required": ["Message"]
++	  }
++	}]}]}}`
++
++	got := sanitizeAntigravityRequestSchemasForModel(payload, true, true)
++	schema := ojson.Get(got, "request.tools.0.functionDeclarations.0.parameters")
++	if schema.Get("type").String() != "object" {
++		t.Fatalf("Claude parameters should stay JSON Schema typed, got %s", schema.Raw)
++	}
++	if schema.Get("properties.Message.minLength").Exists() {
++		t.Fatalf("Claude VALIDATED should still strip minLength: %s", schema.Raw)
++	}
++	if schema.Get("properties.Message.enum").Exists() {
++		t.Fatalf("Claude VALIDATED should still drop enums: %s", schema.Raw)
++	}
++}
++
++func compareAntigravitySchemaJSON(t *testing.T, expectedJSON, actualJSON string) {
++	t.Helper()
++	var expMap, actMap map[string]any
++	if err := json.Unmarshal([]byte(expectedJSON), &expMap); err != nil {
++		t.Fatalf("expected: %v", err)
++	}
++	if err := json.Unmarshal([]byte(actualJSON), &actMap); err != nil {
++		t.Fatalf("actual: %v", err)
++	}
++	if !jsonEqual(expMap, actMap) {
++		expBytes, _ := json.MarshalIndent(expMap, "", "  ")
++		actBytes, _ := json.MarshalIndent(actMap, "", "  ")
++		t.Errorf("schema mismatch:\nwant:\n%s\ngot:\n%s", expBytes, actBytes)
++	}
++}
++
++func jsonEqual(a, b any) bool {
++	ab, errA := json.Marshal(a)
++	bb, errB := json.Marshal(b)
++	return errA == nil && errB == nil && string(ab) == string(bb)
++}
+diff --git a/internal/util/gemini_proto_json.go b/internal/util/gemini_proto_json.go
+new file mode 100644
+index 000000000..3703a89eb
+--- /dev/null
++++ b/internal/util/gemini_proto_json.go
+@@ -0,0 +1,211 @@
++package util
++
++import (
++	"strconv"
++	"strings"
++
++	"github.com/MoeForge/moego/ojson"
++)
++
++// Gemini protojson encodes Schema.type as the enum name (OBJECT, STRING) and
++// int64 constraints as decimal strings. AGY's cloudcode function declarations
++// use that dialect in FunctionDeclaration.parameters; JSON Schema lowercase
++// types unmarshall as TYPE_UNSPECIFIED.
++//
++// Property names are map keys, not proto fields: they stay as the client sent
++// them. AGY native tools look PascalCase because those schemas were generated
++// from proto messages; MCP argument objects in the same capture keep keys such
++// as "path".
++
++var geminiProtoJSONTypeNames = map[string]string{
++	"string":  "STRING",
++	"number":  "NUMBER",
++	"integer": "INTEGER",
++	"boolean": "BOOLEAN",
++	"array":   "ARRAY",
++	"object":  "OBJECT",
++	"null":    "NULL",
++}
++
++var geminiProtoJSONTypeByNumber = map[int64]string{
++	1: "STRING",
++	2: "NUMBER",
++	3: "INTEGER",
++	4: "BOOLEAN",
++	5: "ARRAY",
++	6: "OBJECT",
++	7: "NULL",
++}
++
++var geminiProtoJSONInt64Keywords = map[string]struct{}{
++	"minLength":     {},
++	"maxLength":     {},
++	"minItems":      {},
++	"maxItems":      {},
++	"minProperties": {},
++	"maxProperties": {},
++}
++
++var geminiProtoJSONLiteralKeys = map[string]struct{}{
++	"default":  {},
++	"example":  {},
++	"examples": {},
++	"const":    {},
++	"enum":     {},
++}
++
++type protoJSONEdit struct {
++	offset      int
++	end         int
++	replacement string
++}
++
++// EncodeJSONSchemaAsGeminiProtoJSON rewrites a JSON Schema document into the
++// protojson Schema dialect AGY sends on Antigravity Gemini function declarations.
++// It is idempotent and preserves key order and surrounding bytes.
++func EncodeJSONSchemaAsGeminiProtoJSON(jsonStr string) string {
++	root := ojson.Parse(jsonStr)
++	if !root.IsObject() {
++		return jsonStr
++	}
++	doc := root.Raw
++	root.Index = 0
++	var edits []protoJSONEdit
++	collectGeminiProtoJSONEdits(doc, root, &edits)
++	if len(edits) == 0 {
++		return jsonStr
++	}
++	return applyProtoJSONEdits(doc, edits)
++}
++
++func collectGeminiProtoJSONEdits(doc string, node ojson.Result, edits *[]protoJSONEdit) {
++	if !node.IsObject() {
++		return
++	}
++	node.ForEach(func(key, val ojson.Result) bool {
++		keyStr := key.String()
++		if _, literal := geminiProtoJSONLiteralKeys[keyStr]; literal {
++			return true
++		}
++		switch keyStr {
++		case "type":
++			if repl, ok := geminiProtoJSONTypeReplacement(val); ok {
++				appendProtoJSONEdit(doc, val, repl, edits)
++			}
++		default:
++			if _, isInt64 := geminiProtoJSONInt64Keywords[keyStr]; isInt64 {
++				if repl, ok := geminiProtoJSONInt64Replacement(val); ok {
++					appendProtoJSONEdit(doc, val, repl, edits)
++				}
++			}
++		}
++		switch keyStr {
++		case "properties", "patternProperties", "dependentSchemas", "dependencies", "$defs", "definitions":
++			if val.IsObject() {
++				val.ForEach(func(_, propVal ojson.Result) bool {
++					collectGeminiProtoJSONEdits(doc, propVal, edits)
++					return true
++				})
++			}
++		case "additionalProperties", "additionalItems", "unevaluatedProperties", "unevaluatedItems",
++			"if", "then", "else", "not", "contains", "propertyNames", "contentSchema":
++			collectGeminiProtoJSONEdits(doc, val, edits)
++		case "items":
++			if val.IsObject() {
++				collectGeminiProtoJSONEdits(doc, val, edits)
++			} else if val.IsArray() {
++				val.ForEach(func(_, item ojson.Result) bool {
++					collectGeminiProtoJSONEdits(doc, item, edits)
++					return true
++				})
++			}
++		case "prefixItems", "anyOf", "oneOf", "allOf":
++			if val.IsArray() {
++				val.ForEach(func(_, item ojson.Result) bool {
++					collectGeminiProtoJSONEdits(doc, item, edits)
++					return true
++				})
++			}
++		default:
++			// Recurse into unknown object values so a wrapped schema
++			// document ({"schema": {...}}) still encodes. Literal-value
++			// keywords are skipped above and never reach here.
++			collectGeminiProtoJSONEdits(doc, val, edits)
++		}
++		return true
++	})
++}
++
++func geminiProtoJSONTypeReplacement(val ojson.Result) (string, bool) {
++	switch val.Type {
++	case ojson.String:
++		encoded, ok := geminiProtoJSONTypeNames[strings.ToLower(val.String())]
++		if !ok {
++			return "", false
++		}
++		want := `"` + encoded + `"`
++		if val.Raw == want {
++			return "", false
++		}
++		return want, true
++	case ojson.Number:
++		n, err := strconv.ParseInt(val.Raw, 10, 64)
++		if err != nil {
++			return "", false
++		}
++		encoded, ok := geminiProtoJSONTypeByNumber[n]
++		if !ok {
++			return "", false
++		}
++		return `"` + encoded + `"`, true
++	default:
++		return "", false
++	}
++}
++
++func geminiProtoJSONInt64Replacement(val ojson.Result) (string, bool) {
++	if val.Type != ojson.Number {
++		return "", false
++	}
++	n, ok := parseSchemaNonNegativeInt(val.Raw)
++	if !ok {
++		return "", false
++	}
++	return strconv.Quote(strconv.FormatInt(n, 10)), true
++}
++
++func appendProtoJSONEdit(doc string, val ojson.Result, replacement string, edits *[]protoJSONEdit) {
++	end := val.Index + len(val.Raw)
++	if val.Index < 0 || end > len(doc) || doc[val.Index:end] != val.Raw {
++		return
++	}
++	*edits = append(*edits, protoJSONEdit{offset: val.Index, end: end, replacement: replacement})
++}
++
++func applyProtoJSONEdits(doc string, edits []protoJSONEdit) string {
++	if len(edits) == 0 {
++		return doc
++	}
++	// Offsets are collected in walk order, which is not always document order.
++	ordered := append([]protoJSONEdit(nil), edits...)
++	for i := 1; i < len(ordered); i++ {
++		j := i
++		for j > 0 && ordered[j].offset < ordered[j-1].offset {
++			ordered[j], ordered[j-1] = ordered[j-1], ordered[j]
++			j--
++		}
++	}
++	var sb strings.Builder
++	sb.Grow(len(doc) + 16)
++	cursor := 0
++	for _, edit := range ordered {
++		if edit.offset < cursor || edit.end > len(doc) {
++			return doc
++		}
++		sb.WriteString(doc[cursor:edit.offset])
++		sb.WriteString(edit.replacement)
++		cursor = edit.end
++	}
++	sb.WriteString(doc[cursor:])
++	return sb.String()
++}
+diff --git a/internal/util/gemini_proto_json_test.go b/internal/util/gemini_proto_json_test.go
+new file mode 100644
+index 000000000..5f7d5f8be
+--- /dev/null
++++ b/internal/util/gemini_proto_json_test.go
+@@ -0,0 +1,237 @@
++package util
++
++import (
++	"testing"
++
++	"github.com/MoeForge/moego/ojson"
++)
++
++func TestEncodeJSONSchemaAsGeminiProtoJSONMatchesAGYFunctionParameters(t *testing.T) {
++	// Captured from AGY custom_agent streamGenerateContent (gemini-4-neon-high):
++	// send_message, call_mcp_tool, manage_task. Input is the JSON Schema CPA
++	// receives from clients; output must match AGY's protojson Schema dialect.
++	cases := []struct {
++		name  string
++		input string
++		want  string
++	}{
++		{
++			name: "send_message",
++			input: `{
++  "type": "object",
++  "properties": {
++    "Message": {
++      "type": "string",
++      "description": "Content of the message.",
++      "minLength": 1
++    },
++    "Recipient": {
++      "type": "string",
++      "description": "Conversation ID of the agent to message.",
++      "minLength": 1
++    }
++  },
++  "required": [
++    "Recipient",
++    "Message"
++  ]
++}`,
++			want: `{
++  "type": "OBJECT",
++  "properties": {
++    "Message": {
++      "type": "STRING",
++      "description": "Content of the message.",
++      "minLength": "1"
++    },
++    "Recipient": {
++      "type": "STRING",
++      "description": "Conversation ID of the agent to message.",
++      "minLength": "1"
++    }
++  },
++  "required": [
++    "Recipient",
++    "Message"
++  ]
++}`,
++		},
++		{
++			name: "call_mcp_tool",
++			input: `{
++  "type": "object",
++  "properties": {
++    "Arguments": {
++      "description": "Arguments to pass to the tool."
++    },
++    "ServerName": {
++      "type": "STRING",
++      "description": "Name of the MCP server."
++    },
++    "ToolName": {
++      "type": "string",
++      "description": "Name of the tool to call."
++    }
++  },
++  "required": [
++    "ServerName",
++    "ToolName",
++    "Arguments"
++  ]
++}`,
++			want: `{
++  "type": "OBJECT",
++  "properties": {
++    "Arguments": {
++      "description": "Arguments to pass to the tool."
++    },
++    "ServerName": {
++      "type": "STRING",
++      "description": "Name of the MCP server."
++    },
++    "ToolName": {
++      "type": "STRING",
++      "description": "Name of the tool to call."
++    }
++  },
++  "required": [
++    "ServerName",
++    "ToolName",
++    "Arguments"
++  ]
++}`,
++		},
++		{
++			name: "manage_task_keeps_enum",
++			input: `{
++  "type": "object",
++  "properties": {
++    "Action": {
++      "type": "string",
++      "description": "'list' reports the running tasks; the other actions operate on the task named in TaskId.",
++      "enum": ["list", "kill", "status", "send_input"]
++    },
++    "Input": {
++      "type": "string",
++      "description": "Input to deliver to the task. Required for 'send_input'."
++    },
++    "TaskId": {
++      "type": "string",
++      "description": "Task to manage, as reported by 'list'. Required for 'kill', 'status' and 'send_input'."
++    }
++  },
++  "required": ["Action"]
++}`,
++			want: `{
++  "type": "OBJECT",
++  "properties": {
++    "Action": {
++      "type": "STRING",
++      "description": "'list' reports the running tasks; the other actions operate on the task named in TaskId.",
++      "enum": ["list", "kill", "status", "send_input"]
++    },
++    "Input": {
++      "type": "STRING",
++      "description": "Input to deliver to the task. Required for 'send_input'."
++    },
++    "TaskId": {
++      "type": "STRING",
++      "description": "Task to manage, as reported by 'list'. Required for 'kill', 'status' and 'send_input'."
++    }
++  },
++  "required": ["Action"]
++}`,
++		},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			got := EncodeJSONSchemaAsGeminiProtoJSON(tc.input)
++			compareJSON(t, tc.want, got)
++			if recoded := EncodeJSONSchemaAsGeminiProtoJSON(got); recoded != got {
++				t.Fatalf("encode is not idempotent:\nfirst:  %s\nsecond: %s", got, recoded)
++			}
++		})
++	}
++}
++
++func TestEncodeJSONSchemaAsGeminiProtoJSONKeepsClientPropertyNames(t *testing.T) {
++	input := `{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"number"}},"required":["command"]}`
++	got := ojson.Parse(EncodeJSONSchemaAsGeminiProtoJSON(input))
++	if got.Get("type").String() != "OBJECT" {
++		t.Fatalf("type = %q, want OBJECT", got.Get("type").String())
++	}
++	if !got.Get("properties.command").Exists() || got.Get("properties.Command").Exists() {
++		t.Fatalf("property names should stay as sent: %s", got.Raw)
++	}
++	if got.Get("properties.command.type").String() != "STRING" || got.Get("properties.timeout.type").String() != "NUMBER" {
++		t.Fatalf("nested types not encoded: %s", got.Raw)
++	}
++}
++
++func TestEncodeJSONSchemaAsGeminiProtoJSONNumericProtoTypes(t *testing.T) {
++	input := `{"type":6,"properties":{"query":{"type":1},"tags":{"type":5,"items":{"type":1},"minItems":1}}}`
++	got := EncodeJSONSchemaAsGeminiProtoJSON(input)
++	parsed := ojson.Parse(got)
++	for path, want := range map[string]string{
++		"type":                       "OBJECT",
++		"properties.query.type":      "STRING",
++		"properties.tags.type":       "ARRAY",
++		"properties.tags.items.type": "STRING",
++		"properties.tags.minItems":   "1",
++	} {
++		val := parsed.Get(path)
++		if val.Type == ojson.String {
++			if val.String() != want {
++				t.Errorf("%s = %q, want %q (%s)", path, val.String(), want, got)
++			}
++			continue
++		}
++		t.Errorf("%s = %s, want string %q (%s)", path, val.Raw, want, got)
++	}
++}
++
++func TestEncodeJSONSchemaAsGeminiProtoJSONThroughSchemaWrapper(t *testing.T) {
++	wrapped := `{"schema":{"type":"object","properties":{"q":{"type":"string","minLength":1}}}}`
++	got := ojson.Parse(EncodeJSONSchemaAsGeminiProtoJSON(wrapped)).Get("schema")
++	if got.Get("type").String() != "OBJECT" || got.Get("properties.q.type").String() != "STRING" {
++		t.Fatalf("wrapper inner schema was not encoded: %s", got.Raw)
++	}
++	if got.Get("properties.q.minLength").String() != "1" {
++		t.Fatalf("wrapper minLength was not string-encoded: %s", got.Raw)
++	}
++}
++
++func TestCleanJSONSchemaForAntigravityGeminiProtoToolKeepsAGYConstraints(t *testing.T) {
++	input := `{"type":"object","title":"drop","$comment":"drop","properties":{"Action":{"type":"string","enum":["list","kill"],"minLength":1},"n":{"type":"number","enum":[1,2]}},"required":["Action"]}`
++	got := ojson.Parse(CleanJSONSchemaForAntigravityGeminiProtoTool(input, false))
++	if got.Get("title").Exists() || got.Get("$comment").Exists() {
++		t.Fatalf("unsupported metadata survived: %s", got.Raw)
++	}
++	if got.Get("type").String() != "OBJECT" {
++		t.Fatalf("type = %q, want OBJECT: %s", got.Get("type").String(), got.Raw)
++	}
++	action := got.Get("properties.Action")
++	if action.Get("type").String() != "STRING" || action.Get("minLength").String() != "1" {
++		t.Fatalf("Action proto fields: %s", action.Raw)
++	}
++	enums := action.Get("enum").Array()
++	if len(enums) != 2 || enums[0].String() != "list" || enums[1].String() != "kill" {
++		t.Fatalf("string enum was dropped: %s", action.Raw)
++	}
++	n := got.Get("properties.n")
++	if n.Get("type").String() != "NUMBER" {
++		t.Fatalf("numeric enum type rewritten: %s", n.Raw)
++	}
++	if len(n.Get("enum").Array()) != 2 {
++		t.Fatalf("numeric enum members dropped: %s", n.Raw)
++	}
++	for _, member := range n.Get("enum").Array() {
++		if member.Type != ojson.String {
++			t.Fatalf("enum member is not a string: %s", n.Raw)
++		}
++	}
++	if recleaned := CleanJSONSchemaForAntigravityGeminiProtoTool(got.Raw, false); recleaned != got.Raw {
++		t.Fatalf("gemini proto tool cleaner is not idempotent:\nfirst:  %s\nsecond: %s", got.Raw, recleaned)
++	}
++}
+diff --git a/internal/util/gemini_schema.go b/internal/util/gemini_schema.go
+index 5269345a8..1d5a59fac 100644
+--- a/internal/util/gemini_schema.go
++++ b/internal/util/gemini_schema.go
+@@ -43,6 +43,9 @@ type jsonSchemaCleanOptions struct {
+ 	preserveAdditionalPropertiesFalse bool
+ 	preserveAllAdditionalProperties   bool
+ 	preserveStandardConstraints       bool
++	// keepProtoSchemaConstraints leaves Gemini Schema proto fields in place
++	// (minLength, pattern, format, ...) so they can be protojson-encoded.
++	keepProtoSchemaConstraints bool
+ }
+ 
+ // CleanJSONSchemaForAntigravity transforms a tool schema to be compatible with Antigravity API.
+@@ -70,6 +73,24 @@ func CleanJSONSchemaForAntigravityClaudeTool(jsonStr string, requirePlaceholder
+ 	return cleanJSONSchemaForAntigravityTool(jsonStr, requirePlaceholder, true)
+ }
+ 
++// CleanJSONSchemaForAntigravityGeminiProtoTool is the Antigravity Gemini tool
++// cleaner. It keeps proto Schema constraints and enums that AGY sends, then
++// encodes the document as Gemini protojson (uppercase types, string int64s).
++// Claude VALIDATED continues to use CleanJSONSchemaForAntigravityClaudeTool.
++func CleanJSONSchemaForAntigravityGeminiProtoTool(jsonStr string, requirePlaceholder bool) string {
++	cleaned := cleanJSONSchema(jsonStr, jsonSchemaCleanOptions{
++		addPlaceholder:             requirePlaceholder,
++		addMissingArrayItems:       true,
++		antigravitySemantics:       true,
++		removeToolTitle:            !requirePlaceholder,
++		flattenUnions:              true,
++		flattenMultiBranchUnions:   false,
++		dropAllEnums:               false,
++		keepProtoSchemaConstraints: true,
++	})
++	return EncodeJSONSchemaAsGeminiProtoJSON(cleaned)
++}
++
+ func cleanJSONSchemaForAntigravityTool(jsonStr string, requirePlaceholder, flattenMultiBranchUnions bool) string {
+ 	return cleanJSONSchema(jsonStr, jsonSchemaCleanOptions{
+ 		addPlaceholder:           requirePlaceholder,
+@@ -182,7 +203,11 @@ func cleanJSONSchema(jsonStr string, options jsonSchemaCleanOptions) string {
+ 	jsonStr = convertConstToEnum(jsonStr)
+ 	var strippedEnumHints []strippedEnumHint
+ 	jsonStr, strippedEnumHints = convertEnumValuesToStringsAndCollectHints(jsonStr, options.forceEnumStringType, options.antigravitySemantics)
+-	jsonStr = addEnumHints(jsonStr)
++	if !options.keepProtoSchemaConstraints {
++		// AGY keeps enum on Gemini proto Schema and does not duplicate the
++		// values into description. Hints exist to replace dropped enums.
++		jsonStr = addEnumHints(jsonStr)
++	}
+ 	jsonStr = dropIgnoredEnumsToHints(jsonStr, options)
+ 	jsonStr = applyStrippedEnumHints(jsonStr, strippedEnumHints)
+ 	if !options.preserveAdditionalPropertiesFalse && !options.preserveAllAdditionalProperties {
+@@ -2035,9 +2060,33 @@ func constraintKeywords(options jsonSchemaCleanOptions) []string {
+ 	if options.antigravitySemantics {
+ 		keywords = append(keywords, "minimum", "maximum", "multipleOf")
+ 	}
++	if options.keepProtoSchemaConstraints {
++		filtered := make([]string, 0, len(keywords))
++		for _, key := range keywords {
++			if _, keep := geminiProtoSchemaConstraintKeywords[key]; keep {
++				continue
++			}
++			filtered = append(filtered, key)
++		}
++		return filtered
++	}
+ 	return keywords
+ }
+ 
++// geminiProtoSchemaConstraintKeywords are fields on Google's Schema proto.
++// AGY keeps minLength/enum/pattern on Gemini function declarations; stripping
++// them is a Claude VALIDATED workaround, not a Gemini wire requirement.
++var geminiProtoSchemaConstraintKeywords = map[string]struct{}{
++	"minLength":     {},
++	"maxLength":     {},
++	"minItems":      {},
++	"maxItems":      {},
++	"minProperties": {},
++	"maxProperties": {},
++	"pattern":       {},
++	"format":        {},
++}
++
+ func moveConstraintsToDescription(jsonStr string, options jsonSchemaCleanOptions) string {
+ 	constraints := constraintKeywords(options)
+ 	if len(constraints) == 0 {

@@ -52,6 +52,21 @@ the [v8.0.63 patch set](../model-hub-cpa-v8.0.63/README.md).
    [v8.1.7 comparability adapter](../model-hub-cpa-v8.1.7/README.md), retiring
    it as a separate patch. Drop when upstream ships equivalent behavior for
    both retry headers and error comparison.
+8. **Antigravity Gemini protojson tool parameters.** Encode
+   `FunctionDeclaration.parameters` and `.response` as Gemini proto Schema
+   JSON, matching AGY's `custom_agent` capture on `gemini-4-neon-high`:
+   uppercase `type` (`OBJECT`/`STRING`), string int64 constraints
+   (`minLength: "1"`), and retained `enum`/`pattern`/`format`. Client
+   property names stay as sent (they are map keys, not proto fields). Claude
+   VALIDATED keeps the stricter JSON Schema dialect. JSON Schema carriers
+   (`parametersJsonSchema`, `parameters_json_schema`, `responseJsonSchema`)
+   are unchanged. Check `TestEncodeJSONSchemaAsGeminiProtoJSONMatchesAGYFunctionParameters`,
+   `TestCleanJSONSchemaForAntigravityGeminiProtoToolKeepsAGYConstraints`,
+   `TestSanitizeAntigravityGeminiParametersMatchAGYProtoJSON`, and
+   `TestSanitizeAntigravityClaudeParametersKeepValidatedJSONSchemaDialect`.
+   Drop when upstream emits protojson Schema on Gemini Antigravity function
+   declarations. This patch is not in `model-hub-engine-v8.1.12-1`; the next
+   engine rebuild must apply it before the binaries change.
 
 The primary retry-header checks on the patched source are
 `TestClaudeExecutor_ErrorCarriesRetryHeaders`,
