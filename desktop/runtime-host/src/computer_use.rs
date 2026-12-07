@@ -84,8 +84,10 @@ impl ToolProfile {
             (Self::Legacy, true) => Some("20bfe2c6c205c22e35465706736704f5f8effbab88a1e79357646f556d9a5cad"),
             (Self::MenuV1, false) => Some("3fe24ebf57c56f778e91cdba2ec77d4c3882e68477acb4919c6d3a25374eba97"),
             (Self::MenuV1, true) => None,
-            (Self::SessionDisplayV1, false) => Some(COMPUTER_USE_TOOL_SNAPSHOT_SHA256),
-            (Self::SessionDisplayV1, true) => Some(COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256),
+            // Frozen with the `session-display-v1` marker, independent of the
+            // moving current constants.
+            (Self::SessionDisplayV1, false) => Some("3a8b0f0c6a365601fe197ff0b49fdc117334e3ea4ee27637390f36a172835a25"),
+            (Self::SessionDisplayV1, true) => Some("c5f50fec2b23ef918e8b38f22db3f747cbeaa549140c8fa817c3a7c66484abbb"),
         }
     }
 
@@ -1181,6 +1183,51 @@ mod tests {
             &ToolProfile::MenuV1.asset_path(&snapshot),
             true
         ));
+    }
+
+    /// `session-display-v1` names exactly one pair per OS. The shipped
+    /// current files must keep matching it; a different snapshot is a new
+    /// profile, never a silent redefinition of v1.
+    #[test]
+    fn shipped_current_files_are_the_frozen_session_display_v1_pair() {
+        use crate::hashing::lower_hex;
+        use sha2::{Digest, Sha256};
+        const MESSAGE: &str = "the shipped current policy/snapshot changed: add a new tool-profile marker and \
+            ToolProfile variant, and keep session-display-v1 as a frozen pair (move its files to a subdirectory)";
+        for (windows, policy, snapshot, policy_v1, snapshot_v1) in [
+            (
+                false,
+                include_bytes!("../../cua-driver/policy-macos.yaml").as_slice(),
+                include_bytes!("../../cua-driver/tools-v0.31.0.json").as_slice(),
+                "cb476b280f141ff1d478a8fdc99587a73b08b4ebf5096f280695a5dc7e79dee7",
+                "3a8b0f0c6a365601fe197ff0b49fdc117334e3ea4ee27637390f36a172835a25",
+            ),
+            (
+                true,
+                include_bytes!("../../cua-driver/policy.yaml").as_slice(),
+                include_bytes!("../../cua-driver/tools-windows-v0.31.0.json").as_slice(),
+                "364c37cfd7d859da7a167d97b414c898184886772077754a2d9d3c32027e67cb",
+                "c5f50fec2b23ef918e8b38f22db3f747cbeaa549140c8fa817c3a7c66484abbb",
+            ),
+        ] {
+            assert_eq!(ToolProfile::SessionDisplayV1.policy_sha256(windows), Some(policy_v1));
+            assert_eq!(
+                ToolProfile::SessionDisplayV1.snapshot_sha256(windows),
+                Some(snapshot_v1)
+            );
+            assert_eq!(lower_hex(&Sha256::digest(policy)), policy_v1, "{MESSAGE}");
+            assert_eq!(lower_hex(&Sha256::digest(snapshot)), snapshot_v1, "{MESSAGE}");
+        }
+        assert_eq!(
+            COMPUTER_USE_TOOL_SNAPSHOT_SHA256,
+            ToolProfile::SessionDisplayV1.snapshot_sha256(false).unwrap(),
+            "{MESSAGE}"
+        );
+        assert_eq!(
+            COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256,
+            ToolProfile::SessionDisplayV1.snapshot_sha256(true).unwrap(),
+            "{MESSAGE}"
+        );
     }
 
     #[test]
