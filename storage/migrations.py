@@ -723,13 +723,15 @@ def _open_existing_for_write(path: Path, binding: RegistryBinding | None) -> sql
 
 def preflight_database(
     db_path: Path, *, cfg: Config | None = None, revision: str = "head", read_only: bool = False,
-    binding_read: bool = False,
+    application_open: bool = True,
 ) -> MigrationPreflight:
     """Refuse incompatible state before backup, repair, import or index rebuild.
 
     The caller holds the existing migration lock when it will mutate state.
     Compatible-open is deliberately read-only *initialization*, not a read-only
     database: supported application readers/writers may operate afterwards.
+    A non-application inspection of the capped parent need not use head models;
+    this exception is read-only and never applies to an unknown or installed head.
     """
     from storage.device_migration_target import device_boundary, target
 
@@ -831,7 +833,7 @@ def preflight_database(
                     and current_revisions == target_revisions == {boundary.down_revision}
                 ):
                     require_supported_compatibility_epoch(epoch)
-                    if current_revisions == installed_heads or not (binding_read and read_only):
+                    if current_revisions == installed_heads or application_open or not read_only:
                         problem = _compatible_schema_problem(conn, script=script)
                         if problem:
                             if cfg.attributes['parent_ceiling'] and isinstance(problem, _MissingApplicationSchema):
