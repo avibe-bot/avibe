@@ -75,7 +75,9 @@ struct NativeShellMetadata: Equatable {
         "systemSchedule": 1,
         "viewport": 1,
         "voice": 1,
-        "voiceCapture": 1,
+        // 2: adds `voice.captureKeepAwake` to keep the screen awake while a
+        // locked take runs.
+        "voiceCapture": 2,
         // The App recognises a hold on the page's surfaces itself
         // (`voice.holdSurfaces`, `voice.holdAdopt`, `voice.holdReject`).
         // 2: a tap is never taken for a hold, however late the App learns
@@ -347,6 +349,7 @@ enum NativeBridgeMethod: String, CaseIterable {
     case voiceCapturePrepare = "voice.capturePrepare"
     case voiceCaptureStart = "voice.captureStart"
     case voiceCaptureStop = "voice.captureStop"
+    case voiceCaptureKeepAwake = "voice.captureKeepAwake"
     case voiceHoldSurfaces = "voice.holdSurfaces"
     case voiceHoldAdopt = "voice.holdAdopt"
     case voiceHoldReject = "voice.holdReject"
@@ -2012,6 +2015,7 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
                 result: ["state": microphonePermissionState()]
             )
         case .voiceCapturePrepare, .voiceCaptureStart, .voiceCaptureStop,
+             .voiceCaptureKeepAwake,
              .voiceHoldSurfaces, .voiceHoldAdopt, .voiceHoldReject:
             handleVoiceCapture(request, sourceWebView: sourceWebView, replyHandler: replyHandler)
         }
@@ -2156,6 +2160,16 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
                 return
             }
             capture.reject(take: take, webView: sourceWebView)
+            reply(replyHandler, result: NSNull())
+        case .voiceCaptureKeepAwake:
+            guard request.params.count == 1,
+                  let flag = request.params["enabled"] as? NSNumber,
+                  CFGetTypeID(flag) == CFBooleanGetTypeID()
+            else {
+                reply(replyHandler, error: .invalidArgument("voice.captureKeepAwake requires enabled."))
+                return
+            }
+            capture.setKeepAwake(flag.boolValue, webView: sourceWebView)
             reply(replyHandler, result: NSNull())
         default:
             guard request.params.count == 1, let take = NativeHoldCapture.isValidTake(request.params["take"]) else {
