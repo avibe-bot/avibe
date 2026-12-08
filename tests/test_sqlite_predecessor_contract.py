@@ -384,7 +384,7 @@ def _source_control(monkeypatch, home, loss, *, supported=True, deferred=False):
             for key, value in contract._probe_env(root).items():
                 env.setenv(key, value)
             env.setattr(compatibility, 'VERIFIED_COMPACT_WRITER_EPOCH', 3 if historical else None)
-            if fallback and not supported and action == 'open':
+            if fallback and not supported and action == 'open-read-only':
                 env.setattr(compatibility, 'supported_reader_epochs', lambda: frozenset({1, 2, 3}))
             try:
                 result = contract._probe(action, root)

@@ -30,7 +30,10 @@ from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
 FUTURE_REVISION = "20991231_9999"
-BULK_MESSAGES = 2304
+# Text is persisted twice (plain and rich message content). Keep enough real
+# allocated data to exceed the floor and gap, without an unbounded seed WAL.
+BULK_MESSAGES = 1152
+BULK_BATCH = 32
 BULK_TEXT = 'synthetic release proof. ' * 7000
 COMPACT_HISTORY_TAG = 'v3.2.11'
 ADDITIVE_WRITER_TAG = 'v3.2.9'
@@ -168,9 +171,14 @@ def _probe(action: str, home: Path) -> dict:
             raise RuntimeError('Additive parent upgrade did not take the no-copy path')
         _require_position(db, cut.down_revision, 3)
         return {**identity, 'revision': cut.down_revision, 'pid': os.getpid()}
-    if action == 'open':
+    if action in ('open', 'open-read-only'):
         try:
-            migrations.run_migrations(db)
+            if action == 'open-read-only':
+                # Exercise old admission without writing its PID lock. This is
+                # only the rehearsal control, not a released writer claim.
+                migrations.preflight_database(db, read_only=True)
+            else:
+                migrations.run_migrations(db)
         except migrations.IncompatibleDatabaseRevisionError as exc:
             return {**identity, 'refused': True, 'reason': str(exc)}
         return {**identity, "refused": False}
@@ -249,11 +257,14 @@ def _probe(action: str, home: Path) -> dict:
                 finally:
                     sessions.close()
                 ids = []
-                with engine.begin() as conn:
-                    for n in range(BULK_MESSAGES):
-                        row = messages_service.append(conn, scope_id=None, session_id=session, platform='slack',
-                                                       author='agent', message_type='output', text=text(n))
-                        ids.append(row['id'])
+                for start in range(0, BULK_MESSAGES, BULK_BATCH):
+                    # The historical wheel writes every row. Commit batches so
+                    # WAL allocation does not scale with the entire fixture.
+                    with engine.begin() as conn:
+                        for n in range(start, min(start + BULK_BATCH, BULK_MESSAGES)):
+                            row = messages_service.append(conn, scope_id=None, session_id=session, platform='slack',
+                                                           author='agent', message_type='output', text=text(n))
+                            ids.append(row['id'])
                 bulk.write_text(json.dumps(ids))
             ids = json.loads(bulk.read_text())
             if len(ids) != BULK_MESSAGES or len(set(ids)) != BULK_MESSAGES:
@@ -869,11 +880,14 @@ def _cross_and_reopen(python, candidate, home, reader, *, strict, seed, source, 
     if head[1] not in reader['supported_epochs']:
         if strict:
             raise RuntimeError(f'Required stable v3.2.12 cannot admit crossed candidate epoch {head[1]}')
-        before = _protected_bytes(home)
-        refusal = probe('open', 'fallback')
+        # A read-only WAL connection may update the transient shared-memory
+        # index. This historical negative control protects logical data and
+        # backups; the candidate's ordinary refusal has the byte-level check.
+        before = _logical_db(db), _artifacts(home)
+        refusal = probe('open-read-only', 'fallback')
         if (refusal.get('refused') is not True
                 or f'unsupported compatibility_epoch {head[1]};' not in refusal.get('reason', '')
-                or _protected_bytes(home) != before):
+                or (_logical_db(db), _artifacts(home)) != before):
             raise RuntimeError('Unsupported predecessor failed the exact-head no-mutation refusal control')
         _require_same_inodes(home, source)
         print(json.dumps({'cut_release_run': run_id, 'crossed_round_trip': 'not proved',
@@ -1137,16 +1151,16 @@ def _seed_on_bootstrap(repo: str, tag: str | None, work: Path) -> None:
         history_python = _install_wheel(history_wheel, work / 'compact-writer')
     candidate = _build_candidate(work)
     seed = _seed_cut(candidate, history_python, work / 'state-proof')
-    additive = _seed_pre_cut(repo, work)
     volume = _capacity_volume()
     db = work / 'state-proof/state/vibe.sqlite'
     allocated = allocated_main(db, volume.stat().st_dev)
+    print(json.dumps({'bootstrap_capacity': volume_numbers(volume, seed['floor'], allocated)}), flush=True)
+    additive = _seed_pre_cut(repo, work)
     with db.open('rb') as file:
         digest = hashlib.file_digest(file, 'sha256').hexdigest()
     record = dict(seed=seed, additive=additive, release=release['tag_name'], asset=asset, history_asset=history_asset,
                   history_venv=history_python.parent.parent.name, allocated_main=allocated, main_sha256=digest)
     (work / 'bootstrap.json').write_text(json.dumps(record))
-    print(json.dumps({'bootstrap_capacity': volume_numbers(volume, seed['floor'], allocated)}), flush=True)
 
 
 def _exercise_from_seed(repo: str, tag: str | None, work: Path) -> tuple[BuildCapabilities, str]:
@@ -1188,7 +1202,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--release-tag", help="Target being published (excluded from predecessor selection)")
     parser.add_argument('--activate', action='store_true', help='Fill independently proven release build capability literals')
     parser.add_argument("--require-refusal", action="store_true", help="Negative floor control: require unsupported-reader refusal, never activate")
-    parser.add_argument('--probe', choices=('identity', 'prepare-head', 'post-cut-openers', 'seed', 'seed-head', 'open',
+    parser.add_argument('--probe', choices=('identity', 'prepare-head', 'post-cut-openers', 'seed', 'seed-head',
+                                            'open', 'open-read-only',
                                             'exercise', 'verify', 'projection-seed', 'projection-read', 'write-head',
                                             'epoch3-prepare', 'epoch3-seed', 'epoch3-read', 'epoch3-exercise', 'epoch3-return',
                                             'seed-pairing', 'read-pairing', 'service-ready', 'contract-profile', 'read-seed',
