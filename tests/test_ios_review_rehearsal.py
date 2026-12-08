@@ -404,7 +404,7 @@ def test_system_python_sources_fit_python_39():
     sources = {name: (SCRIPT.parent / name).read_text() for name in re.findall(
         r'git show "\$GITHUB_SHA:ios/scripts/([a-z_]+\.py)"', workflow_text
     )}
-    assert set(sources) == {"review_rehearsal.py", "review_voice_probe.py"}
+    assert set(sources) == {"review_rehearsal.py", "review_voice_probe.py", "check_rehearsal_instance_copy.py"}
     # The same interpreter executes the inline dispatch check and simulator selection.
     inline = re.findall(r"/usr/bin/python3 -I - <<'PY'\n(.*?)^          PY$", workflow_text, flags=re.M | re.S)
     inline += re.findall(r"/usr/bin/python3 -I -c '([^']+)'", workflow_text)
@@ -741,6 +741,7 @@ def test_verify_checkout_stages_workflow_revision_tools(tmp_path, wrong_revision
     staged_names = {
         "review_rehearsal.py": "report.py",
         "review_voice_probe.py": "voice.py",
+        "check_rehearsal_instance_copy.py": "check-copy.py",
     }
     for tree, marker in ((checkout, "selected source revision"), (trusted, "trusted workflow revision")):
         scripts = tree / "ios/scripts"
@@ -749,6 +750,9 @@ def test_verify_checkout_stages_workflow_revision_tools(tmp_path, wrong_revision
             script = f"# {marker}: {name}\n"
             if name == "review_rehearsal.py":
                 script += "import sys\nassert sys.argv[1:] == ['allow-dispatch-origin']\n"
+            if name == "check_rehearsal_instance_copy.py":
+                script += ("import sys\nassert sys.argv[1:] == "
+                           "['ios/AvibeRealGateUITests/ReviewRehearsalUITests.swift', 'ui/src/i18n']\n")
             (scripts / name).write_text(script, encoding="utf-8")
     driver = checkout / "ios/AvibeRealGateUITests/ReviewRehearsalUITests.swift"
     driver.parent.mkdir()

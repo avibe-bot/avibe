@@ -84,11 +84,13 @@ jobs:
           # Use trusted workflow-revision scripts, not scripts from the selected source.
           git show "$GITHUB_SHA:ios/scripts/review_rehearsal.py" > "$PRIVATE_DIR/report.py"
           git show "$GITHUB_SHA:ios/scripts/review_voice_probe.py" > "$PRIVATE_DIR/voice.py"
+          git show "$GITHUB_SHA:ios/scripts/check_rehearsal_instance_copy.py" > "$PRIVATE_DIR/check-copy.py"
           /usr/bin/python3 -I "$PRIVATE_DIR/report.py" allow-dispatch-origin
           # The driver, shared AX predicates and fixture must match the reviewed workflow revision.
           git diff --quiet "$GITHUB_SHA" HEAD -- ios/AvibeRealGateUITests/ReviewRehearsalUITests.swift \
             ios/AvibeRealGateUITests/SendProbeUITests.swift ios/AvibeSheetFixture/SheetFixtureApp.swift
           [ -f ios/AvibeRealGateUITests/ReviewRehearsalUITests.swift ]
+          /usr/bin/python3 -I "$PRIVATE_DIR/check-copy.py" ios/AvibeRealGateUITests/ReviewRehearsalUITests.swift ui/src/i18n
           [ -d "$DEVELOPER_DIR" ]
           [ "$(xcodebuild -version | sed -n '1p')" = "Xcode 27.2" ]
           [ "$(xcrun --sdk iphonesimulator --show-sdk-version)" = "27.2" ]
