@@ -9,8 +9,11 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import shlex
+import signal
 import subprocess
 import sys
+import time
 import zlib
 
 import pytest
@@ -620,14 +623,139 @@ def test_workflow_secret_environment_and_no_media_or_upload():
     assert '"$GITHUB_SHA:ios/scripts/review_voice_probe.py"' in steps[2]["run"]
     assert 'git diff --quiet "$GITHUB_SHA" HEAD -- ios/AvibeRealGateUITests/ReviewRehearsalUITests.swift' in steps[2]["run"]
     assert '"$PRIVATE_DIR/voice.log" 2>/dev/null' in steps[transcribe]["run"]
-    assert 'scan-password "$PRIVATE_DIR"' in steps[sign_in]["run"]
-    assert "trap cleanup EXIT" in steps[sign_in]["run"]
-    assert "INT TERM HUP" in steps[sign_in]["run"]
-    assert '"$PRIVATE_DIR/Rehearsal.xcresult" "$PRIVATE_DIR/raw-rehearsal.log"' in steps[sign_in]["run"]
-    assert "raw-rehearsal.log\" 2>&1" in steps[sign_in]["run"]
     assert steps[-1]["if"] == "${{ always() }}"
-    assert 'rm -rf -- "$PRIVATE_DIR"' in steps[-1]["run"]
-    assert 'simctl delete "$SIMULATOR_ID"' in steps[-1]["run"]
+
+
+@pytest.fixture
+def credential_step(tmp_path):
+    # Use the real shell step and redirect only platform tool calls. No test
+    # hooks in the workflow, no simulator, and no inherited credentials.
+    private = tmp_path / "evidence"
+    private.mkdir()
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    for name, script in {
+        "xcodebuild": """#!/bin/bash
+set -eu
+/bin/mkdir "$PRIVATE_DIR/Rehearsal.xcresult"
+printf '%s\\n' "$TEST_RUNNER_REHEARSAL_PASSWORD" > "$PRIVATE_DIR/Rehearsal.xcresult/private"
+printf '%s\\n' "$TEST_RUNNER_REHEARSAL_PASSWORD"
+if [[ "$PAUSE_AT" == xcodebuild ]]; then
+  trap 'printf "terminated\\n" > "$STOPPED"; exit 143' TERM
+  : > "$READY"
+  while :; do /bin/sleep 0.05; done
+fi
+exit "$XCODE_STATUS"
+""",
+        "scan": """#!/bin/bash
+set -eu
+[[ -n "$TEST_RUNNER_REHEARSAL_PASSWORD" && -f "$PRIVATE_DIR/raw-rehearsal.log" ]] || exit 2
+if [[ "$PAUSE_AT" == scan ]]; then
+  printf 'partial private verdict\\n'
+  trap 'printf "terminated\\n" > "$STOPPED"; exit 143' TERM
+  : > "$READY"
+  while :; do /bin/sleep 0.05; done
+fi
+printf '%s\\n' "$SCAN_VERDICT"
+[[ "$SCAN_VERDICT" == false ]]
+""",
+        "xcrun": """#!/bin/bash
+set -eu
+[[ "$1" == simctl && "$3" == synthetic-simulator ]] || exit 2
+[[ -z "${TEST_RUNNER_REHEARSAL_PASSWORD+x}" ]] || { printf 'secret environment\\n' >> "$SIM_CALLS"; exit 2; }
+[[ ! -e "$PRIVATE_DIR/Rehearsal.xcresult" && ! -e "$PRIVATE_DIR/raw-rehearsal.log" && ! -e "$PRIVATE_DIR/password-verdict" ]] || {
+  printf 'private evidence still present\\n' >> "$SIM_CALLS"; exit 2;
+}
+printf '%s\\n' "$2" >> "$SIM_CALLS"
+[[ "$2" != delete || "$DELETE_STATUS" == 0 ]]
+""",
+    }.items():
+        tool = tools / name
+        tool.write_text(script)
+        tool.chmod(0o700)
+    env = {
+        "PATH": f"{tools}:/usr/bin:/bin", "PRIVATE_DIR": str(private), "SIMULATOR_ID": "synthetic-simulator",
+        "TEST_RUNNER_REHEARSAL_PASSWORD": MARKER, "SCAN_PYTHON": str(tools / "scan"),
+        "GITHUB_OUTPUT": str(tmp_path / "output"), "GITHUB_ENV": str(tmp_path / "env"),
+        "SIM_CALLS": str(tmp_path / "sim-calls"), "READY": str(tmp_path / "ready"), "STOPPED": str(tmp_path / "stopped"),
+        "PAUSE_AT": "", "XCODE_STATUS": "0", "SCAN_VERDICT": "false", "DELETE_STATUS": "0",
+    }
+    steps = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)["jobs"]["rehearsal"]["steps"]
+    sign_in, = (step["run"] for step in steps if step.get("id") == "signin")
+    for name in ("xcodebuild", "xcrun"):
+        sign_in = sign_in.replace(f"/usr/bin/{name}", shlex.quote(str(tools / name)))
+    return env, sign_in, steps[-1]["run"]
+
+
+def assert_credential_cleanup(env, rc, stdout, stderr, *, scan, status, delete=True):
+    assert rc == int((scan, status) != ("false", "passed"))
+    assert stdout == f"[rehearsal] password_in_results={scan}\n"
+    assert stderr == ""
+    assert Path(env["GITHUB_OUTPUT"]).read_text() == f"password_scan={scan}\ntest_status={status}\n"
+    assert Path(env["SIM_CALLS"]).read_text().splitlines() == ["terminate", "uninstall", "shutdown", "delete"]
+    assert list(Path(env["PRIVATE_DIR"]).iterdir()) == []
+    if delete:
+        assert Path(env["GITHUB_ENV"]).read_text() == "SIMULATOR_ID=\n"
+    else:
+        assert not Path(env["GITHUB_ENV"]).exists()
+
+
+@pytest.mark.parametrize(("tool_result", "scan", "status"), [
+    ({}, "false", "passed"),
+    ({"XCODE_STATUS": "9"}, "false", "failed"),
+    ({"SCAN_VERDICT": "true"}, "true", "passed"),
+    ({"SCAN_VERDICT": "synthetic private line"}, "unknown", "passed"),
+    ({"DELETE_STATUS": "1"}, "false", "failed"),
+])
+def test_credential_step_removes_private_evidence_and_preserves_closed_status(credential_step, tool_result, scan, status):
+    env, sign_in, _ = credential_step
+    env.update(tool_result)
+    run = subprocess.run(["/bin/bash", "-c", sign_in], env=env, text=True, capture_output=True, timeout=8)
+    assert_credential_cleanup(env, run.returncode, run.stdout, run.stderr,
+                              scan=scan, status=status, delete=env["DELETE_STATUS"] == "0")
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
+@pytest.mark.parametrize("phase", ["xcodebuild", "scan"])
+def test_credential_step_cleans_up_when_interrupted(credential_step, signum, phase):
+    env, sign_in, _ = credential_step
+    env["PAUSE_AT"] = phase
+    with subprocess.Popen(["/bin/bash", "-c", sign_in], env=env, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True, start_new_session=True) as shell:
+        try:
+            deadline = time.monotonic() + 4
+            while not Path(env["READY"]).exists() and shell.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert Path(env["READY"]).exists()
+            shell.send_signal(signum)
+            stdout, stderr = shell.communicate(timeout=4)
+            # File removal alone does not prove that the active tool was stopped.
+            deadline = time.monotonic() + 2
+            while not Path(env["STOPPED"]).exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert Path(env["STOPPED"]).read_text() == "terminated\n"
+        except BaseException:
+            # On failure, stop only the isolated test process group.
+            try:
+                os.killpg(shell.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            raise
+    assert_credential_cleanup(env, shell.returncode, stdout, stderr, scan="unknown", status="failed")
+
+
+def test_final_cleanup_sweeps_interrupted_run_even_when_simulator_delete_fails(credential_step):
+    env, _, final = credential_step
+    env.pop("TEST_RUNNER_REHEARSAL_PASSWORD")
+    env["DELETE_STATUS"] = "1"
+    private = Path(env["PRIVATE_DIR"])
+    (private / "Rehearsal.xcresult").mkdir()
+    (private / "raw-rehearsal.log").write_text(MARKER)
+    (private / "password-verdict").write_text(MARKER)
+    run = subprocess.run(["/bin/bash", "-c", final], env=env, text=True, capture_output=True, timeout=8)
+    assert (run.returncode, run.stdout, run.stderr) == (1, "", "")
+    assert not private.exists()
+    assert Path(env["SIM_CALLS"]).read_text().splitlines() == ["terminate", "uninstall", "shutdown", "delete"]
 
 
 @pytest.mark.parametrize(("sha", "valid"), [
