@@ -17,7 +17,7 @@ from core import device_channel_release
 from storage import device_cutover_admission as admission
 from tests.fake_pid_helpers import fake_pid
 from tests.fixtures.device_handoff_entry import fixture_birth, prior_install, runtime_overlay, settle_launch_files
-from tests.fixtures.registry_positions import seed_empty_predecessor
+from tests.fixtures.registry_positions import installed_head, seed_empty_predecessor
 from tests.fixtures.device_test_helpers import measure_device_boundary, reap_child
 from vibe import device_cutover_handoff as handoff, runtime
 from vibe.device_storage_state import UNUSABLE_KEY
@@ -195,7 +195,7 @@ def test_missing_registry_and_unattributed_sidecar_start_as_off(monkeypatch, tmp
                 target_at_admission, = created
                 assert os.path.samestat(path.lstat(), link) and path.readlink() == target
                 assert os.path.samestat(path.stat(), target_at_admission) and path.samefile(target)
-            expected_version = [('20261201_0107',)]
+            expected_version = [(installed_head(),)]
         else:
             assert main.prepare_sqlite_state(config).db_path == target
             expected_version = [('20261201_0106',)]
@@ -374,14 +374,25 @@ with main._shipping_preparation() as prepare:
         runtime.release_service_instance_lock()
 
 
-@pytest.mark.parametrize('when', ['in-census', 'before-repair', 'after-repair'])
-def test_lost_physical_service_lock_waits_and_preserves_successor(tmp_path, monkeypatch, when, released_device_data):
+@pytest.mark.parametrize(('when', 'registry_shape'), [
+    pytest.param('in-census', 'installed', id='in-census'),
+    pytest.param('before-repair', 'installed', id='before-repair'),
+    pytest.param('before-repair', 'table', id='before-repair-table-successor'),
+    pytest.param('after-repair', 'installed', id='after-repair'),
+], indirect=['registry_shape'])
+def test_lost_physical_service_lock_waits_and_preserves_successor(tmp_path, monkeypatch, when, registry_shape, released_device_data):
     import main
+
+    from storage import migrations
+    from storage.device_migration_target import device_boundary
 
     config, path = _seed_predecessor_home(tmp_path)
     released_device_data()
     private = path.parent / 'mobile' / 'mobile.sqlite3'
     before_health = private.read_bytes()
+    graph = migrations._script_directory(migrations.alembic_config(path))
+    refused = when == 'before-repair' and graph.get_current_head() != device_boundary(graph).revision
+    before_registry = path.read_bytes() if refused else None
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
     lock = runtime.get_service_lock_path()
     pid = paths.get_runtime_pid_path()
@@ -407,13 +418,21 @@ def test_lost_physical_service_lock_waits_and_preserves_successor(tmp_path, monk
         with main._shipping_preparation() as prepare:
             if when == 'before-repair':
                 replace()
-            assert prepare(config).db_path == path
+            if refused:
+                with pytest.raises(migrations.ServiceUpdatePending) as pending:
+                    prepare(config)
+                assert pending.value.code == 'service_update_pending'
+                assert not hasattr(prepare, 'device_storage')
+            else:
+                assert prepare(config).db_path == path
+                assert prepare.device_storage.state == 'waiting'
         assert not runtime.current_process_owns_service_instance()
-        assert prepare.device_storage.state == 'waiting'
         assert not getattr(prepare, 'device_staged_generation', None)
     finally:
         runtime.release_service_instance_lock(verify_owner=True)
     assert pid.read_text() == successor_pid and lock.read_text() == 'successor-generation'
+    if refused:
+        assert path.read_bytes() == before_registry
     assert private.read_bytes() == before_health
     assert not list(private.parent.glob('baseline-*'))
     if when == 'before-repair':
@@ -545,7 +564,7 @@ def test_published_child_can_register_while_deferred_service_prepares_and_runs(m
             assert events == ['restore polls', 'recover owners']
             assert child.stdout.readline().strip() == 'registered'
             with closing(sqlite3.connect(report.db_path)) as db:
-                assert db.execute('SELECT version_num FROM alembic_version').fetchone()[0] == '20261201_0107'
+                assert db.execute('SELECT version_num FROM alembic_version').fetchone()[0] == installed_head()
             assert private.read_bytes() == before_health
             assert not list(report.db_path.parent.glob('mobile/baseline-*'))
         finally:
