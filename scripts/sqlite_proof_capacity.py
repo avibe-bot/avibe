@@ -9,6 +9,7 @@ import sys
 
 MIB = 1024 * 1024
 # Enough separation to tell a full allocated main image from available space.
+MIN_PRODUCT_FLOOR = 256 * MIB
 MAIN_GAP = 64 * MIB
 FLOOR_HEADROOM = 4 * MIB
 
@@ -25,6 +26,12 @@ def _mounts():
 def verify_volume(volume: Path) -> int:
     if sys.platform != 'linux' or os.getuid() == 0 or os.geteuid() != os.getuid():
         raise RuntimeError('The capacity proof needs an unprivileged Linux runner')
+    status = dict(line.split(':', 1) for line in Path('/proc/self/status').read_text().splitlines())
+    if (status.get('NoNewPrivs', '').strip() != '1'
+            or any(int(status.get(key, '1'), 16) for key in ('CapEff', 'CapPrm', 'CapAmb'))):
+        raise RuntimeError('The capacity proof must run without effective or obtainable privileges')
+    if any(key in ('GH_TOKEN', 'GITHUB_TOKEN') or key.startswith(('ACTIONS_', 'OIDC')) for key in os.environ):
+        raise RuntimeError('A credential variable reached the capacity proof')
     volume = volume.resolve(strict=True)
     entry = volume.stat()
     device = f'{os.major(entry.st_dev)}:{os.minor(entry.st_dev)}'
@@ -76,6 +83,8 @@ def allocated_main(db: Path, device: int) -> int:
 
 
 def check_window(volume: Path, db: Path, floor: int) -> dict:
+    if type(floor) is not int or floor < MIN_PRODUCT_FLOOR:
+        raise RuntimeError('The measured floor is below the product minimum')
     allocated = allocated_main(db, volume.stat().st_dev)
     numbers = volume_numbers(volume, floor, allocated)
     free, _, unit = _space(volume)
@@ -87,6 +96,8 @@ def check_window(volume: Path, db: Path, floor: int) -> dict:
 @contextmanager
 def constrain(volume: Path, home: Path, env: dict, *, floor: int):
     """Leave a narrow free-space window, without filling any backing filesystem."""
+    if type(floor) is not int or floor < MIN_PRODUCT_FLOOR:
+        raise RuntimeError('The measured floor is below the product minimum')
     volume = volume.resolve(strict=True)
     device = verify_volume(volume)
     _check_destinations(volume, home, env, device)

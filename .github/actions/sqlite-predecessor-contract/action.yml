@@ -1,11 +1,11 @@
 name: Verify published SQLite predecessor
 
-description: Verify migration and compact-writer capabilities against the released wheel before packaging
+description: Verify constrained SQLite upgrade and published fallback before packaging
 
 inputs:
   release-tag:
-    description: Release tag whose immediately previous published binary is verified
-    required: true
+    description: Release qualification tag (required to activate; empty is rehearsal only)
+    required: false
   activate:
     description: Apply the proven build literals (false for rehearsal)
     default: 'true'
@@ -21,13 +21,21 @@ runs:
         ACTIVATE: ${{ inputs.activate }}
       run: |
         set -euo pipefail
-        args=(--repo "$GITHUB_REPOSITORY" --release-tag "$RELEASE_TAG")
+        args=(--repo "$GITHUB_REPOSITORY")
+        if [[ -n "$RELEASE_TAG" ]]; then args+=(--release-tag "$RELEASE_TAG"); fi
         case "$ACTIVATE" in
-          true) args+=(--activate) ;;
+          true) [[ -n "$RELEASE_TAG" ]]; args+=(--activate) ;;
           false) ;;
           *) exit 2 ;;
         esac
-        env -i PATH="$PATH" RUNNER_TEMP="$RUNNER_TEMP" \
-          AVIBE_BUILD_TAG="${AVIBE_BUILD_TAG:-}" \
-          SETUPTOOLS_SCM_PRETEND_VERSION="${SETUPTOOLS_SCM_PRETEND_VERSION:-}" \
-          AVIBE_DISPOSABLE_SQLITE_RUNNER=1 bash scripts/run_sqlite_predecessor_contract.sh "${args[@]}"
+        bounded_runner() {
+          env -i PATH="$PATH" RUNNER_TEMP="$RUNNER_TEMP" \
+            AVIBE_BUILD_TAG="${AVIBE_BUILD_TAG:-}" \
+            SETUPTOOLS_SCM_PRETEND_VERSION="${SETUPTOOLS_SCM_PRETEND_VERSION:-}" \
+            AVIBE_DISPOSABLE_SQLITE_RUNNER=1 bash --noprofile --norc scripts/run_sqlite_predecessor_contract.sh "$@"
+        }
+        # Exercise the actual launch boundary with synthetic inputs only.
+        GH_TOKEN=planted GITHUB_TOKEN=planted ACTIONS_RUNTIME_TOKEN=planted \
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN=planted ACTIONS_ID_TOKEN_REQUEST_URL=planted \
+          OIDC_TOKEN=planted bounded_runner --check-env
+        bounded_runner "${args[@]}"

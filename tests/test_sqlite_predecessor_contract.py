@@ -8,6 +8,7 @@ from pathlib import Path
 import runpy
 import sqlite3
 from types import SimpleNamespace
+from urllib.error import HTTPError
 
 import pytest
 
@@ -30,7 +31,6 @@ def test_selects_immediately_previous_publication_including_same_graph_rcs(monke
         _release('git-runtime-v2.55.0-1', '2026-11-10T05:00:00Z'),
     ]
     monkeypatch.setattr(contract, '_release_pages', lambda *_: [releases[:2], releases[2:]])
-    assert contract.previous_release('test/repo')['tag_name'] == 'gh-v3.2.5rc20'
     assert contract.previous_release('test/repo', release_tag='gh-v3.2.5rc25')['tag_name'] == 'gh-v3.2.5rc20'
     assert contract.previous_release('test/repo', release_tag='gh-v3.2.5rc20')['tag_name'] == 'gh-v3.2.5rc19'
     with pytest.raises(RuntimeError, match='No published predecessor'):
@@ -50,6 +50,30 @@ def test_exact_predecessor_never_uses_a_preview_or_draft(monkeypatch, target):
             contract.previous_release('test/repo', release_tag=target)
     releases.append(stable)
     assert contract.previous_release('test/repo', release_tag=target) == stable
+
+
+@pytest.mark.parametrize('status', [404, 403])
+def test_preview_uses_last_stable_only_on_unpublished_exact_predecessor(monkeypatch, status):
+    stable = _release('v3.2.11', '2026-12-07T00:00:00Z', prerelease=False)
+    calls = []
+
+    def lookup(repo, tail):
+        calls.append(tail)
+        if tail == '/tags/v3.2.12':
+            raise HTTPError('https://api.github.com', status, 'fixture', None, None)
+        assert tail == '/tags/v3.2.11'
+        return stable, ''
+
+    monkeypatch.setattr(contract, '_github_releases', lookup)
+    if status == 403:
+        with pytest.raises(HTTPError):
+            contract.previous_release('test/repo')
+        assert calls == ['/tags/v3.2.12']
+    else:
+        assert contract.previous_release('test/repo') == stable
+        with pytest.raises(RuntimeError, match=r'3\.2\.13 fall-back: NOT PROVED'):
+            contract.previous_release('test/repo', release_tag='gh-v3.2.13rc1')
+        assert calls == ['/tags/v3.2.12', '/tags/v3.2.11', '/tags/v3.2.12']
 
 
 @pytest.mark.parametrize('failure', [None, 'transport', 'digest'])
@@ -315,6 +339,9 @@ def _source_control(monkeypatch, home, loss, *, supported=True, deferred=False):
     from storage import compatibility, importer, migrations
     from storage.db import dispose_cached_sqlite_engines
 
+    from tests.fixtures.registry_positions import parent_writer_context
+    from contextlib import nullcontext
+
     candidate = contract.ROOT / 'bin/python'
     predecessor = home / 'fallback/bin/python'
     writer = home / 'historic-compact/bin/python'
@@ -338,7 +365,9 @@ def _source_control(monkeypatch, home, loss, *, supported=True, deferred=False):
             pytest.fail('only the historical writer can write compact data on the held parent')
         if fallback and action == 'epoch3-read' and loss == 'bad-output':
             return {**identity, 'verdict': 'unknown'}
-        with monkeypatch.context() as env:
+        fixture_root = root / 'historical-graphs' / action
+        graph = parent_writer_context(monkeypatch, fixture_root) if historical else nullcontext()
+        with graph, monkeypatch.context() as env:
             for key, value in contract._probe_env(root).items():
                 env.setenv(key, value)
             env.setattr(compatibility, 'VERIFIED_COMPACT_WRITER_EPOCH', 3 if historical else None)
@@ -384,9 +413,8 @@ def _source_control(monkeypatch, home, loss, *, supported=True, deferred=False):
         source['inodes']['private'] = [st.st_dev, st.st_ino]
         assert source_probe(candidate, 'read-pairing', root)['pairing'] == pairing
         return {'source_bytes': source['bytes'], 'images': {}, 'max_image_bytes': 0,
-                'total_image_bytes': 0, 'manifest_bytes': 0, 'retained': False}
+                'total_image_bytes': 0, 'manifest_bytes': 0, 'retained': False, 'missing_device_control': 'source fixture'}
 
-    from contextlib import nullcontext
     from scripts import sqlite_proof_capacity as capacity
 
     real_run_path = runpy.run_path

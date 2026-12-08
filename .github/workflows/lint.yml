@@ -1034,15 +1034,8 @@ jobs:
                    'tests/test_epoch3_low_space.py::test_low_space_released_home_reaches_cut_after_required_parent_backup[v3.2.9]' \
                    'tests/test_device_guarded_restart.py::test_upgrade_job_stops_and_starts_without_a_device_census[v3.2.7]'
 
-      - name: Exercise the immediately previous published SQLite reader and writer
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          python scripts/prepare_local_show_runtime_manifest.py
-          time env -i PATH="$PATH" RUNNER_TEMP="$RUNNER_TEMP" AVIBE_DISPOSABLE_SQLITE_RUNNER=1 \
-            bash scripts/run_sqlite_predecessor_contract.sh --repo "$GITHUB_REPOSITORY"
-
+      # The separate, credential-free rehearsal owns the bounded live-wheel proof.
+      # This job still checks historical source/tag migrations and owns their JUnit evidence.
       # Read by scenario-evidence, which proves each covered scenario row's
       # evidence ran (scripts/ci_scenario_evidence.py).
       - name: Upload junit reports

@@ -3,6 +3,18 @@
 set -euo pipefail
 umask 077
 
+# The composite calls the same env-clearing launcher with planted variables
+# before the proof. Never print a variable's value, even on failure.
+for name in $(compgen -e); do
+    case "$name" in
+        GH_TOKEN|GITHUB_TOKEN|ACTIONS_*|OIDC*|*OIDC_TOKEN*)
+            echo 'Credential variable reached the SQLite proof launcher' >&2; exit 1 ;;
+    esac
+done
+if [[ ${1:-} == --check-env && $# == 1 ]]; then
+    echo 'Planted GitHub, Actions runtime and OIDC variables were absent after launch'
+    exit 0
+fi
 # Private mount/PID namespace setup, invoked with an empty environment.
 if [[ ${1:-} == --namespace ]]; then
     shift
@@ -39,12 +51,13 @@ if [[ ${1:-} == --namespace ]]; then
     mount --bind "$volume" "$root/proof"
     mount -o remount,bind,rw,nodev,nosuid "$root/proof"
     mount -o remount,ro "$root"
-    exec chroot "$root" /usr/bin/setpriv --reuid "$uid" --regid "$gid" --clear-groups --no-new-privs \
+    exec chroot "$root" /usr/bin/setpriv --reuid "$uid" --regid "$gid" --clear-groups \
+        --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs \
         /usr/bin/env -i "PATH=${uv%/*}:${python%/*}:/usr/bin:/bin" HOME=/proof/home TMPDIR=/proof/tmp \
         UV_CACHE_DIR=/proof/cache UV_NO_PYTHON_DOWNLOADS=1 PYTHONNOUSERSITE=1 \
         AVIBE_SQLITE_PROOF_VOLUME=/proof "AVIBE_BUILD_TAG=${1}" \
         "SETUPTOOLS_SCM_PRETEND_VERSION=${2}" /bin/bash -c \
-        'cd /src; exec "$@"' bash "$python" -B /src/scripts/sqlite_predecessor_contract.py "${@:3}" </dev/null
+        'cd /src; exec "$@"' bash "$python" -IB /src/scripts/sqlite_predecessor_contract.py "${@:3}" </dev/null
 fi
 
 [[ $(uname -s) == Linux && $EUID != 0 ]] || { echo 'SQLite proof needs a disposable, unprivileged Linux VM' >&2; exit 1; }
@@ -62,6 +75,14 @@ args=()
 for arg; do
     if [[ $arg == --activate ]]; then activate=1; else args+=("$arg"); fi
 done
+if (( activate )); then
+    # Parse before provisioning; no untagged or malformed activation path.
+    release_tag=
+    for ((i=0; i<${#args[@]}; i++)); do
+        if [[ ${args[i]} == --release-tag ]]; then release_tag=${args[i+1]:-}; fi
+    done
+    [[ -n $release_tag && $release_tag == "${AVIBE_BUILD_TAG:-}" ]]
+fi
 scratch=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/sqlite-proof.XXXXXXXX")
 bootstrap=$scratch/bootstrap final=$scratch/final jail=$scratch/jail
 mkdir "$bootstrap" "$final" "$jail"
@@ -113,13 +134,15 @@ used = sum(f.lstat().st_blocks * 512 for f in p.rglob('*') if not f.is_symlink()
 main = r['allocated_main']
 if type(main) is not int or not 0 < main <= used or type(r['seed']['floor']) is not int:
     raise SystemExit('Invalid seeded capacity measurement')
-print(math.ceil((used + r['seed']['floor']) / 1048576) + 128)
+other = used - main
+print(math.ceil((main + other + r['seed']['floor']) / 1048576) + 128)
 PY
 )
 make_volume "$final" "$size"
 cp -a --reflink=never --sparse=never -- "$bootstrap/work" "$final/work"
 priv umount "$bootstrap"
 rm -- "$bootstrap.img"
+rmdir "$bootstrap"
 run_phase exercise "$final" --proof-result /proof/verified.json
 if (( activate )); then
     # Only the parent applies the three validated literals. All fixture and
@@ -128,6 +151,9 @@ if (( activate )); then
 import json, pathlib, sys
 from scripts.sqlite_predecessor_contract import BuildCapabilities, activate_build
 facts = BuildCapabilities(**json.loads(pathlib.Path(sys.argv[1]).read_text()))
+if (type(facts.predecessor_epoch) is not int or facts.predecessor_epoch < 4
+        or facts.compact_writer_epoch is not None or facts.pre_cut_no_copy_epoch != 3):
+    raise SystemExit('Incomplete constrained SQLite release evidence; nothing activated')
 activate_build(facts)
 print(json.dumps({'activated': True, 'verified_capabilities': facts._asdict()}))
 PY

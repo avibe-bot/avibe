@@ -11,13 +11,14 @@ on:
       - 'scripts/sqlite_device_v1_oracle.py'
       - 'scripts/sqlite_epoch3_probe.py'
       - 'scripts/sqlite_proof_capacity.py'
+      - 'storage/compatibility.py'
       - 'tests/test_sqlite_predecessor_contract.py'
       - 'tests/test_release_verification.py'
   workflow_dispatch:
     inputs:
       release-tag:
-        description: Version to pin for the rehearsal (does not create a tag)
-        required: true
+        description: Release tag for strict rehearsal (empty uses the latest stable predecessor; never creates a tag)
+        required: false
         type: string
 
 permissions:
@@ -55,9 +56,13 @@ jobs:
         run: python scripts/prepare_local_show_runtime_manifest.py
       - name: Pin package version to rehearsal tag
         env:
-          RELEASE_TAG: ${{ inputs.release-tag || 'gh-v3.2.13rc1' }}
+          RELEASE_TAG: ${{ inputs.release-tag }}
         run: |
-          PACKAGE_VERSION="$(python scripts/release_package_version.py "$RELEASE_TAG")"
+          if [[ -n "$RELEASE_TAG" ]]; then
+            PACKAGE_VERSION="$(python scripts/release_package_version.py "$RELEASE_TAG")"
+          else
+            PACKAGE_VERSION=3.2.13.dev0
+          fi
           echo "SETUPTOOLS_SCM_PRETEND_VERSION=$PACKAGE_VERSION" >> "$GITHUB_ENV"
           echo "SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AVIBE_OS=$PACKAGE_VERSION" >> "$GITHUB_ENV"
           echo "AVIBE_BUILD_TAG=$RELEASE_TAG" >> "$GITHUB_ENV"
@@ -69,5 +74,5 @@ jobs:
       - name: Rehearse the shared predecessor guard without activation
         uses: ./.github/actions/sqlite-predecessor-contract
         with:
-          release-tag: ${{ inputs.release-tag || 'gh-v3.2.13rc1' }}
+          release-tag: ${{ inputs.release-tag }}
           activate: 'false'

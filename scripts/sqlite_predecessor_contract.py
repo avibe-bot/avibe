@@ -34,6 +34,8 @@ BULK_MESSAGES = 2304
 BULK_TEXT = 'synthetic release proof. ' * 7000
 COMPACT_HISTORY_TAG = 'v3.2.11'
 ADDITIVE_WRITER_TAG = 'v3.2.9'
+STRICT_PREDECESSOR = 'v3.2.12'
+PREVIEW_LIMIT = '3.2.13 fall-back: NOT PROVED (stable v3.2.12 unpublished)'
 EXTRA = {"opaque": ["future", {"value": 7}]}
 TABLES = ("scope_settings", "agent_sessions", "runtime_records", "run_definitions", "messages", "agent_events", "state_meta")
 
@@ -531,14 +533,25 @@ def _release_pages(repo: str):
     raise RuntimeError('Public release list exceeded the proof pagination limit')
 
 
+def _published_3212(repo: str) -> dict | None:
+    try:
+        return _stable_release(repo, STRICT_PREDECESSOR)
+    except HTTPError as exc:
+        if exc.code != 404:
+            raise
+        return None
+
+
 def previous_release(repo: str, *, release_tag: str | None = None) -> dict:
-    if _requires_3212(release_tag):
-        try:
-            return _stable_release(repo, 'v3.2.12')
-        except HTTPError as exc:
-            if exc.code != 404:
-                raise
-            raise RuntimeError('Required stable predecessor v3.2.12 is not published; an RC cannot satisfy this release proof') from exc
+    if release_tag is None or _requires_3212(release_tag):
+        release = _published_3212(repo)
+        if release is not None:
+            return release
+        if release_tag is not None:
+            raise RuntimeError(f'{PREVIEW_LIMIT}; an RC cannot satisfy this release proof')
+        # Rehearse this release chain with the last stable before v3.2.12.
+        # No RC appears in either slot, even if published more recently.
+        return _stable_release(repo, COMPACT_HISTORY_TAG)
     pages = _release_pages(repo)
     # The repository also publishes managed-runtime assets (model-hub-engine-v*,
     # git-runtime-v*); they carry no Avibe wheel and are never a predecessor.
@@ -775,6 +788,13 @@ def _seed_cut(candidate: Path, history_python: Path, home: Path) -> dict:
     return dict(profile=profile, history=history, run_id=run_id, pairing=pairing, paired_device=paired_device, floor=floor)
 
 
+def _require_same_inodes(home: Path, source: dict) -> None:
+    for role, path in [('main', home / 'state/vibe.sqlite'), ('private', home / 'state/mobile/mobile.sqlite3')]:
+        state = path.lstat()
+        if path.is_symlink() or [state.st_dev, state.st_ino] != source['inodes'][role]:
+            raise RuntimeError(f'Proof no longer uses the original {role} database inode')
+
+
 def _verify_cut_release(python: Path, candidate: Path, home: Path, reader: dict, *, strict: bool, seed: dict) -> int | None:
     from scripts.sqlite_proof_capacity import check_window, constrain, used_bytes
 
@@ -803,19 +823,19 @@ def _verify_cut_release(python: Path, candidate: Path, home: Path, reader: dict,
         raise RuntimeError('Device move floor changed after transplanting the seed')
     env = _probe_env(home)
     (home / 'state/backups').mkdir(exist_ok=True)
-    with constrain(volume, home, env, floor=floor):
+    with constrain(volume, home, env, floor=floor) as baseline:
+        print(json.dumps({'cut_release_run': run_id, 'exercise_capacity': baseline}), flush=True)
         before_used = used_bytes(volume)
         refused = _ordinary_command(candidate, home, required=strict or bool(missing))
         after_used = used_bytes(volume)
         if refused and before_used != after_used:
             raise RuntimeError('Refused ordinary command changed the bounded volume used bytes')
-        for role, path in [('main', db), ('private', home / 'state/mobile/mobile.sqlite3')]:
-            if [path.stat().st_dev, path.stat().st_ino] != source['inodes'][role]:
-                raise RuntimeError(f'Ordinary command replaced the original {role} database')
+        _require_same_inodes(home, source)
         _require_position(db, profile['parent'], 3)
-        capacity = check_window(volume, db, floor)
-        print(json.dumps({'cut_release_run': run_id, 'capacity': capacity,
-                          'refusal_used_bytes': [before_used, after_used] if refused else None}), flush=True)
+        check_window(volume, db, floor)
+        print(json.dumps({'cut_release_run': run_id,
+                          'ordinary_command': 'service_update_pending/not_executed' if refused else 'admitted (schema-complete; not refusal evidence)',
+                          'ordinary_used_bytes': [before_used, after_used]}), flush=True)
         return _cross_and_reopen(python, candidate, home, reader, strict=strict, seed=seed, source=source,
                                  probe=probe, head=head, refused=refused, probe_tools=probe_tools)
 
@@ -825,9 +845,11 @@ def _cross_and_reopen(python, candidate, home, reader, *, strict, seed, source, 
     db = home / 'state/vibe.sqlite'
     projection = _run_candidate_service(candidate, home, expected_position=head, pairing=pairing, source=source)
     _require_position(db, *head)
+    _require_same_inodes(home, source)
     probe_tools['integrity'](db)
     print(json.dumps({'cut_release_run': run_id, 'paired_projection': {
-        key: projection[key] for key in ('source_bytes', 'images', 'max_image_bytes', 'total_image_bytes', 'manifest_bytes')},
+        key: projection[key] for key in ('source_bytes', 'images', 'max_image_bytes', 'total_image_bytes',
+                                         'manifest_bytes', 'missing_device_control')},
         'fixed_image_bounds': probe_tools['PROJECTION_MAX']}), flush=True)
     integrity = probe_tools['integrity']
     for action in ('read-seed', 'read-bulk-history', 'epoch3-read', 'projection-read', 'write-head'):
@@ -835,12 +857,17 @@ def _cross_and_reopen(python, candidate, home, reader, *, strict, seed, source, 
     print(json.dumps({'cut_release_run': run_id, 'held_refusal': refused, 'served_under_capacity_limit': True,
                       'revision': head[0], 'epoch': head[1]}), flush=True)
     if head[1] not in reader['supported_epochs']:
-        before = _logical_db(db), _artifacts(home)
-        if probe('open', 'fallback').get('refused') is not True or (_logical_db(db), _artifacts(home)) != before:
-            raise RuntimeError('Unsupported predecessor failed the exact-head no-mutation refusal control')
         if strict:
             raise RuntimeError(f'Required stable v3.2.12 cannot admit crossed candidate epoch {head[1]}')
-        print(json.dumps({'cut_release_run': run_id, 'crossed_round_trip': 'unsupported-epoch (negative control)'}), flush=True)
+        before = _protected_bytes(home)
+        refusal = probe('open', 'fallback')
+        if (refusal.get('refused') is not True
+                or f'unsupported compatibility_epoch {head[1]};' not in refusal.get('reason', '')
+                or _protected_bytes(home) != before):
+            raise RuntimeError('Unsupported predecessor failed the exact-head no-mutation refusal control')
+        _require_same_inodes(home, source)
+        print(json.dumps({'cut_release_run': run_id, 'crossed_round_trip': 'not proved',
+                          'preview_unsupported_epoch_refusal': 'passed', 'previous_version': reader['version']}), flush=True)
         return None
     # Prove the exact candidate revision before any synthetic future-schema control.
     before, backups = _logical_db(db), _artifacts(home)
@@ -854,16 +881,13 @@ def _cross_and_reopen(python, candidate, home, reader, *, strict, seed, source, 
     probe('exercise', 'fallback')
     for action in ('verify', 'epoch3-read', 'projection-read'):
         probe(action, 'candidate')
-    if [db.stat().st_dev, db.stat().st_ino] != source['inodes']['main']:
-        raise RuntimeError('Fallback replaced the crossed main database')
-    private = home / 'state/mobile/mobile.sqlite3'
-    if [private.stat().st_dev, private.stat().st_ino] != source['inodes']['private']:
-        raise RuntimeError('Fallback replaced the crossed private database')
+    _require_same_inodes(home, source)
     if probe('read-pairing', 'candidate')['pairing'] != pairing:
         raise RuntimeError('Crossed round trip changed the released pairing')
     _require_position(db, *head)
     integrity(db)
     _verify_future_schema(python, home, reader['supported_epochs'], head[1], candidate=candidate, history=True)
+    _require_same_inodes(home, source)
     print(json.dumps({'cut_release_run': run_id, 'crossed_round_trip': 'passed'}), flush=True)
     return head[1]
 
@@ -1090,6 +1114,9 @@ def _seed_on_bootstrap(repo: str, tag: str | None, work: Path) -> None:
     from scripts.sqlite_proof_capacity import allocated_main, volume_numbers
 
     release = previous_release(repo, release_tag=tag)
+    if tag is None and release['tag_name'] == COMPACT_HISTORY_TAG:
+        print(f'Latest published stable predecessor for rehearsal: {COMPACT_HISTORY_TAG}', flush=True)
+        print(PREVIEW_LIMIT, flush=True)
     wheel, asset = _published_wheel(repo, release, work)
     _install_wheel(wheel, work / 'venv')
     history = release if release['tag_name'] == COMPACT_HISTORY_TAG else _stable_release(repo, COMPACT_HISTORY_TAG)
@@ -1112,7 +1139,7 @@ def _seed_on_bootstrap(repo: str, tag: str | None, work: Path) -> None:
     print(json.dumps({'bootstrap_capacity': volume_numbers(volume, seed['floor'], allocated)}), flush=True)
 
 
-def _exercise_from_seed(repo: str, tag: str | None, work: Path) -> BuildCapabilities:
+def _exercise_from_seed(repo: str, tag: str | None, work: Path) -> tuple[BuildCapabilities, str]:
     from scripts.release_package_version import package_version_from_release_tag
     from scripts.sqlite_proof_capacity import allocated_main
 
@@ -1140,7 +1167,7 @@ def _exercise_from_seed(repo: str, tag: str | None, work: Path) -> BuildCapabili
         raise RuntimeError('Published compact-history wheel changed during verification')
     if record['additive']['asset'] not in _stable_release(repo, ADDITIVE_WRITER_TAG).get('assets', ()):
         raise RuntimeError('Published below-parent wheel changed during verification')
-    return proofs
+    return proofs, record['release']
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1190,7 +1217,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.capacity_phase != 'exercise' or args.proof_result != volume / 'verified.json':
         parser.error('Run the two-volume proof via scripts/run_sqlite_predecessor_contract.sh')
-    proofs = _exercise_from_seed(args.repo, args.release_tag, work)
+    proofs, predecessor = _exercise_from_seed(args.repo, args.release_tag, work)
     strict = _requires_3212(args.release_tag)
     from storage.compatibility import VERIFIED_COMPACT_WRITER_EPOCH, VERIFIED_PRE_CUT_NO_COPY_EPOCH, VERIFIED_PREDECESSOR_EPOCH
 
@@ -1203,8 +1230,9 @@ def main(argv: list[str] | None = None) -> int:
         raise RuntimeError('This source enables compact writes without a passing epoch-3 writer contract')
     if proofs.pre_cut_no_copy_epoch != VERIFIED_PRE_CUT_NO_COPY_EPOCH or proofs.pre_cut_no_copy_epoch != 3:
         raise RuntimeError('Missing independent pre-cut no-copy and clone/space proof')
-    if args.release_tag and proofs.predecessor_epoch is None:
+    if proofs.predecessor_epoch is None and (args.release_tag or predecessor != COMPACT_HISTORY_TAG):
         raise RuntimeError('Missing crossed published-predecessor proof')
+    print('Capacity proof: update completed below main-DB allocation; smaller temporary files are not excluded.', flush=True)
     with args.proof_result.open('x') as file:
         json.dump(proofs._asdict(), file)
     print(json.dumps({'verified_capabilities': proofs._asdict(), 'activated': False}), flush=True)

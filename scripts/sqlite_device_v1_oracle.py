@@ -109,14 +109,34 @@ def _typed_rows(rows):
     return Counter(tuple((type(value), value) for value in row) for row in rows)
 
 
-def verify_rows(image: Path, role: str, sections: dict) -> None:
+class MissingProjectionRow(RuntimeError):
+    pass
+
+
+def _verify_rows(db, role, sections):
     layout = LAYOUT[role]
+    expected = {(kind, name, sql) for section, (columns, index) in layout.items()
+                for kind, name, sql in [('table', section, f'CREATE TABLE {section}({columns})'),
+                                        ('index', f'idx_{section}', f'CREATE INDEX idx_{section} ON {section}({index})')]}
+    if sections.keys() != layout.keys() or set(db.execute('SELECT type,name,sql FROM sqlite_schema')) != expected:
+        raise RuntimeError(f'{role} projection does not match the independent format-v1 layout')
+    for section, (columns, _) in layout.items():
+        if _typed_rows(db.execute(f'SELECT {columns} FROM {section}')) != _typed_rows(sections[section]):
+            raise MissingProjectionRow(f'{role} projection dropped or changed released rows in {section}')
+
+
+def verify_rows(image: Path, role: str, sections: dict, *, omit_device: str | None = None) -> None:
     with closing(sqlite3.connect(image.as_uri() + '?mode=ro&immutable=1', uri=True)) as db:
-        expected = {(kind, name, sql) for section, (columns, index) in layout.items()
-                    for kind, name, sql in [('table', section, f'CREATE TABLE {section}({columns})'),
-                                            ('index', f'idx_{section}', f'CREATE INDEX idx_{section} ON {section}({index})')]}
-        if sections.keys() != layout.keys() or set(db.execute('SELECT type,name,sql FROM sqlite_schema')) != expected:
-            raise RuntimeError(f'{role} projection does not match the independent format-v1 layout')
-        for section, (columns, _) in layout.items():
-            if _typed_rows(db.execute(f'SELECT {columns} FROM {section}')) != _typed_rows(sections[section]):
-                raise RuntimeError(f'{role} projection dropped or changed released rows in {section}')
+        _verify_rows(db, role, sections)
+        if omit_device is not None:
+            # Run the control against an in-memory mutation of the real small
+            # image, never against the cut home or the committed projection.
+            with closing(sqlite3.connect(':memory:')) as control:
+                db.backup(control)
+                if control.execute('DELETE FROM devices WHERE id=?', (omit_device,)).rowcount != 1:
+                    raise RuntimeError('Projection omission control did not remove exactly one paired device')
+                try:
+                    _verify_rows(control, role, sections)
+                except MissingProjectionRow:
+                    return
+                raise RuntimeError('Projection oracle accepted a missing paired device')

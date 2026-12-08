@@ -155,6 +155,7 @@ def projection_files(home: Path, source: dict) -> dict:
     if digest != receipt.get('manifest'):
         raise RuntimeError('Device evidence manifest is not bound to the cut receipt')
     sizes = {}
+    oracle = runpy.run_path(str(Path(__file__).with_name('sqlite_device_v1_oracle.py')))
     for role in PROJECTION_MAX:
         image = directory / (role + '.sqlite3')
         info = manifest['images'][role]
@@ -164,8 +165,8 @@ def projection_files(home: Path, source: dict) -> dict:
         if hashlib.sha256(image.read_bytes()).hexdigest() != info['sha256']:
             raise RuntimeError(f'{role} projection does not match the committed manifest')
         verify_projection_image(image, role, info['sections'])
-        oracle = runpy.run_path(str(Path(__file__).with_name('sqlite_device_v1_oracle.py')))
-        oracle['verify_rows'](image, role, source['sections'][role])
+        oracle['verify_rows'](image, role, source['sections'][role],
+                              omit_device=source['paired_device'] if role == 'private' else None)
         sizes[role] = {'bytes': size, 'tables': sorted(info['sections']), 'sections': info['sections']}
     for role, path in [('main', main), ('private', mobile / 'mobile.sqlite3')]:
         if [path.stat().st_dev, path.stat().st_ino] != source['inodes'][role]:
@@ -173,7 +174,8 @@ def projection_files(home: Path, source: dict) -> dict:
     verify_paired_device(home, source)
     return {'stage': str(stage), 'published': str(directory), 'retained': _retained(receipt), 'images': sizes,
             'source_bytes': source['bytes'], 'max_image_bytes': max(i['bytes'] for i in sizes.values()),
-            'total_image_bytes': sum(i['bytes'] for i in sizes.values()), 'manifest_bytes': len(raw)}
+            'total_image_bytes': sum(i['bytes'] for i in sizes.values()), 'manifest_bytes': len(raw),
+            'missing_device_control': 'rejected'}
 
 
 def service_ready(home: Path) -> dict:
@@ -203,8 +205,7 @@ def service_ready(home: Path) -> dict:
             raise RuntimeError('Candidate control socket belongs to a different process')
         health = internal_client.health_identity_sync(path)
         if health is not None and record == runtime.read_service_instance_lock_record():
-            if health.get('device_storage') != 'ready' or not health.get('device_staged_generation'):
-                raise RuntimeError('Candidate answered health but device storage did not become ready')
-            return {'pid': pid, 'position': position(home / 'state/vibe.sqlite'), 'pairing': pairing(home)}
+            if health.get('device_storage') == 'ready' and health.get('device_staged_generation'):
+                return {'pid': pid, 'position': position(home / 'state/vibe.sqlite'), 'pairing': pairing(home)}
         time.sleep(.25)
     raise RuntimeError('Candidate Controller did not own the home and answer its normal health endpoint')

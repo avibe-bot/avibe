@@ -425,7 +425,7 @@ def test_shared_predecessor_action_propagates_contract_failure(tmp_path, status,
     action = yaml.safe_load(
         (ROOT / ".github/actions/sqlite-predecessor-contract/action.yml").read_text(encoding="utf-8")
     )
-    assert action["inputs"]["release-tag"]["required"] is True
+    assert action["inputs"]["release-tag"]["required"] is False
     assert action["inputs"]["activate"]["default"] == "true"
     assert action["runs"]["using"] == "composite"
     step, = action["runs"]["steps"]
@@ -435,9 +435,10 @@ def test_shared_predecessor_action_propagates_contract_failure(tmp_path, status,
     scripts = tmp_path / "scripts"
     scripts.mkdir()
     planted = dict.fromkeys(("GH_TOKEN", "GITHUB_TOKEN", "ACTIONS_RUNTIME_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
-                            "ACTIONS_ID_TOKEN_REQUEST_URL", "UNRELATED_SECRET"), "planted-negative-control")
+                            "ACTIONS_ID_TOKEN_REQUEST_URL", "OIDC_TOKEN", "UNRELATED_SECRET"), "planted-negative-control")
     (scripts / "run_sqlite_predecessor_contract.sh").write_text(
         "set -eu\n" + "\n".join(f'test -z "${{{key}+present}}"' for key in planted) + "\n"
+        'if [[ "$1" == --check-env ]]; then exit 0; fi\n'
         'printf "%s\\n" "$@" > arguments.txt\n'
         f"exit {status}\n"
     )
@@ -472,6 +473,8 @@ def test_predecessor_rehearsal_has_no_publish_authority():
     assert checkout['with'] == {'ref': '${{ github.event.pull_request.head.sha || github.sha }}', 'persist-credentials': False}
     gate = job['steps'][-1]
     assert gate['uses'] == './.github/actions/sqlite-predecessor-contract' and gate['with']['activate'] == 'false'
+    assert gate['with']['release-tag'] == '${{ inputs.release-tag }}'
+    assert workflow[True]['workflow_dispatch']['inputs']['release-tag']['required'] is False
     assert not re.search(r'\b(?:git push|gh release|python -m build|--activate)\b', text)
 
 
