@@ -37,7 +37,10 @@ async def test_switched_scheduler_does_not_spend_a_released_callback(monkeypatch
     request_id = json.loads((released.parent / 'cancelled-request.json').read_text())
     private = mobile_store_path()
     assert private.is_relative_to(home) and not private.samefile(released / 'state/mobile/mobile.sqlite3')
-    prepare_uninspected_main(V2Config.load(), paths.get_sqlite_state_path())
+    assert paths.get_config_path().resolve().is_relative_to(home.resolve())
+    cfg = V2Config.default()
+    cfg.save()
+    prepare_uninspected_main(cfg, paths.get_sqlite_state_path())
     before_runs = runs()
     def saved():
         # Observe the released file read-only, independently of either product opener.

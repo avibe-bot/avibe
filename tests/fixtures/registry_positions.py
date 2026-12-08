@@ -18,25 +18,50 @@ def sqlite_file_snapshot(db: Path):
     return {path.name: path.read_bytes() for path in files if path.exists()}
 
 
-def parent_missing_application_schema(path: Path) -> bool:
-    """Decide the ordinary non-owner expectation from the closed parent's tables/columns."""
-    from storage import migrations
-
-    graph = migrations._script_directory(migrations.alembic_config(path))
+def _schema_inventory(path: Path, revision: str):
+    # 0107 renames these two tables. Neither rename adds an ordinary application
+    # table; columns subsequently added to either still have to be compared.
+    renames = {'device_sealed_system_schedule_operations': 'system_schedule_operations',
+               'device_sealed_system_schedule_attempts': 'system_schedule_attempts'}
     with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
         db.execute('BEGIN')
+        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(revision,)]
+        return {(renames.get(table, table), column) for table, column in db.execute(
+            "SELECT t.name, c.name FROM sqlite_schema AS t JOIN pragma_table_xinfo(t.name) AS c "
+            "WHERE t.type='table' AND t.name NOT GLOB 'sqlite_*'"
+        )}
+
+
+@lru_cache(maxsize=8)
+def _installed_schema_added(graph_dir: Path, head: str) -> bool:
+    from storage.migrations import run_migrations
+
+    # Distinct fresh databases; never migrate the subject to determine what it should do.
+    # Cache by graph location as well as stamp: test graphs can share revision IDs.
+    with TemporaryDirectory(prefix='avibe-admission-inventory-') as root:
+        parent_db, head_db = (Path(root) / name for name in ('parent.sqlite', 'head.sqlite'))
+        run_migrations(parent_db, revision=PARENT)
+        run_migrations(head_db, revision=head)
+        return bool(_schema_inventory(head_db, head) - _schema_inventory(parent_db, PARENT))
+
+
+def parent_missing_application_schema(path: Path, *, shape='installed') -> bool:
+    """Expected refusal from the fixture contract, never from the admission checker."""
+    from storage.migrations import alembic_dir
+
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
         assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(PARENT,)]
-        problem = migrations._compatible_schema_problem(db, script=graph)
-    assert problem is None or isinstance(problem, migrations._MissingApplicationSchema), problem
-    return problem is not None
+    if shape == 'installed':
+        return _installed_schema_added(alembic_dir().resolve(), installed_head())
+    return {'table': True, 'column': True, 'index': False, 'data': False}[shape]
 
 
 @contextmanager
-def ordinary_parent_open(path: Path):
+def ordinary_parent_open(path: Path, *, shape='installed'):
     from storage.migrations import ServiceUpdatePending
     import pytest
 
-    if parent_missing_application_schema(path):
+    if parent_missing_application_schema(path, shape=shape):
         with pytest.raises(ServiceUpdatePending) as refused:
             yield
         assert refused.value.code == 'service_update_pending'

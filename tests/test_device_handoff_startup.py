@@ -386,20 +386,14 @@ def test_lost_physical_service_lock_waits_and_preserves_successor(tmp_path, monk
     import main
 
     from storage import migrations
-    from tests.fixtures.registry_positions import sqlite_file_snapshot
+    from tests.fixtures.registry_positions import parent_missing_application_schema, sqlite_file_snapshot
 
     config, path = _seed_predecessor_home(tmp_path)
     released_device_data()
     private = path.parent / 'mobile' / 'mobile.sqlite3'
     before_health = sqlite_file_snapshot(private)
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
-    graph = migrations._script_directory(migrations.alembic_config(path))
-    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
-        problem = migrations._compatible_schema_problem(db, script=graph)
-    assert problem is None or isinstance(problem, migrations._MissingApplicationSchema)
-    if registry_shape in ('table', 'column', 'index'):
-        assert (problem is None) == (registry_shape == 'index')
-    refused = when == 'before-repair' and problem is not None
+    refused = when == 'before-repair' and parent_missing_application_schema(path, shape=registry_shape)
     before_registry = sqlite_file_snapshot(path) if refused else None
     lock = runtime.get_service_lock_path()
     pid = paths.get_runtime_pid_path()
