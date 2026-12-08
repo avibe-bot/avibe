@@ -253,6 +253,39 @@ def test_run_approval_wait_does_not_use_a_replacement_temporary_name(vault, monk
     handoff.assert_not_called()
 
 
+def test_run_cache_recovery_pins_temporary_members_in_approval_callback(vault, monkeypatch, capsys):
+    _request_and_save(vault)
+    with vault.begin() as conn:
+        provision_id = conn.execute(select(vault_temporary_lifetimes.c.request_id)).scalar_one()
+        vs.create_secret(conn, name="PROTECTED_TEST", protection="protected", sealed=_sealed("PROTECTED_TEST"))
+        requester = {"source": "cli", "session_id": "ses_requester"}
+        initial = vs.create_access_request(conn, "PROTECTED_TEST", requester=requester, delivery={"mode": "run"})
+        option = initial["card"]["grant_options"][0]
+        vs.create_grant(conn, member_names=option["member_snapshot"], source_selector=option["source_selector"],
+                        purpose="run", session_id="ses_requester", request_id=initial["id"])
+
+    resident = Mock(side_effect=api.AvaultError("grant is missing or expired"))
+    standalone = Mock()
+    monkeypatch.setattr(api, "avault_agent_deliver_run", resident)
+    monkeypatch.setattr(api, "avault_deliver_run", standalone)
+    args = _parse("run", "--no-approval-wait", "--env", "PROTECTED_TEST", "--env", "TEMP_TEST", "--", "true")
+    assert cli.cmd_vault_run(args) == 1
+    assert json.loads(capsys.readouterr().err)["code"] == "approval_required"
+    resident.assert_called_once()
+    standalone.assert_not_called()
+
+    with vault.begin() as conn:
+        [pending] = vs.list_requests(conn, status="pending")
+        renewed = vs.get_request(conn, pending["id"])
+        assert renewed["delivery"]["temporary_provision_request_ids"] == [provision_id]
+        option = renewed["card"]["grant_options"][0]
+        vs.create_grant(conn, member_names=option["member_snapshot"], source_selector=option["source_selector"],
+                        purpose="run", session_id="ses_requester", request_id=renewed["id"])
+        row = next(row for row in vs.list_pending_request_callbacks(conn) if row["id"] == renewed["id"])
+        callback = vs.resolve_request_callback(row)
+        assert f"--provision-request-id {provision_id}" in callback.message
+
+
 @pytest.mark.parametrize("permitted", [False, True])
 def test_expiry_tombstone_requires_live_equivalent_use_authority(vault, monkeypatch, permitted):
     secret = _request_and_save(vault)

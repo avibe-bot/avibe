@@ -11166,6 +11166,12 @@ def _finish_one_shot_after_avault_error(
         _consume_after_possible_use(grants, reason=reason, engine=engine)
 
 
+def _pin_vault_run_approval(delivery: dict, identities: list[DeliveryIdentity]) -> None:
+    request_pins = list(dict.fromkeys(item.provision_request_id for item in identities if item.provision_request_id))
+    if request_pins:
+        delivery["temporary_provision_request_ids"] = request_pins
+
+
 def _resolve_vault_run_delivery(
     engine,
     mapping: dict[str, str],
@@ -11190,9 +11196,7 @@ def _resolve_vault_run_delivery(
             if captured.identity.expires_at is not None
         })
     audit_identities = [capture.identity for capture in captures.values()]
-    request_pins = list(dict.fromkeys(item.provision_request_id for item in audit_identities if item.provision_request_id))
-    if request_pins:
-        delivery["temporary_provision_request_ids"] = request_pins
+    _pin_vault_run_approval(delivery, audit_identities)
     protected_names = [
         name
         for name in dict.fromkeys(_record_secret_name(record) for record in mapping.values())
@@ -11761,6 +11765,7 @@ def cmd_vault_run(args):
                 [one_shot_grant for one_shot_grant in one_shot_grants if one_shot_grant.get("id") != grant.get("id")],
             )
             requester, delivery, _session_id = _vault_cli_delivery_context(args, mode="run", command=command_argv)
+            _pin_vault_run_approval(delivery, audit_identities)
             protected_names = [
                 _record_secret_name(secret["name"])
                 for secret in secrets

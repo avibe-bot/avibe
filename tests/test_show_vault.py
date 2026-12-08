@@ -367,7 +367,9 @@ async def test_cancelled_snapshot_preparation_lands_cleanup_and_preserves_cancel
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(not NODE, reason="Node is required for the shipped server adapter")
-@pytest.mark.parametrize("outcome", ["approved", "malformed", "lost", "wrong_execution", "abort", "preabort"])
+@pytest.mark.parametrize("outcome", [
+    "approved", "approved_pinned", "malformed", "invalid_pin", "null_pin", "lost", "wrong_execution", "abort", "preabort",
+])
 async def test_node_approval_continuation_validates_ownership_and_aborts_ipc(tmp_path, monkeypatch, outcome):
     """Only confirmed owning approval sends fetch again; abort closes real IPC."""
     snapshot = ShowVaultSnapshot(tmp_path)
@@ -395,6 +397,9 @@ async def test_node_approval_continuation_validates_ownership_and_aborts_ipc(tmp
             elif len(requests) == 1:
                 response = result({"ok": False, "kind": "error", "code": "approval_required"}, execution="not_executed")
                 response["approval"] = {"auth": "CANONICAL", "request_id": "request-1", "timeout": 5}
+                pins = {"approved_pinned": "vrq_0123456789ab", "invalid_pin": " ", "null_pin": None}
+                if outcome in pins:
+                    response["approval"]["provision_request_id"] = pins[outcome]
                 if outcome == "malformed":
                     del response["approval"]["auth"]
             else:
@@ -439,19 +444,25 @@ async def test_node_approval_continuation_validates_ownership_and_aborts_ipc(tmp
             child.stdin.write(b"abort\n")
             await child.stdin.drain()
         response = json.loads(await asyncio.wait_for(child.stdout.readline(), 10))
-        if outcome == "approved":
+        if outcome in {"approved", "approved_pinned"}:
             assert response["payload"]["body"] == "approved body"
             assert [request["operation"] for request in requests] == ["vault.fetch", "vault.fetch.await", "vault.fetch"]
-            assert requests[2]["arguments"]["auth"] == "CANONICAL"
-            assert requests[2]["arguments"]["body_b64"] == requests[0]["arguments"]["body_b64"]
-            assert requests[2]["arguments"]["no_approval_wait"] is True
+            assert all("provision_request_id" not in request["arguments"] for request in requests[:2])
+            replay = requests[2]["arguments"]
+            if outcome == "approved_pinned":
+                assert replay["provision_request_id"] == "vrq_0123456789ab"
+            else:
+                assert "provision_request_id" not in replay
+            assert replay["auth"] == "CANONICAL"
+            assert replay["body_b64"] == requests[0]["arguments"]["body_b64"]
+            assert replay["no_approval_wait"] is True
             assert all(request["caller_env"] == {"AVIBE_SESSION_ID": "session-1"} for request in requests)
         elif outcome == "preabort":
             assert response["execution"] == "not_executed"
             assert requests == []
         else:
             assert response["execution"] == "execution_unknown"
-            assert len(requests) == (1 if outcome == "malformed" else 2)
+            assert len(requests) == (1 if outcome in {"malformed", "invalid_pin", "null_pin"} else 2)
             if outcome == "abort":
                 await asyncio.wait_for(disconnected.wait(), 5)
         assert "synthetic-token" not in json.dumps(response)
