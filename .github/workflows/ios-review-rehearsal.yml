@@ -134,7 +134,8 @@ jobs:
         id: debug-build
         run: |
           set -euo pipefail
-          DEBUG_ONLY_HOOKS=(AvibeDirectBindDelayMs AvibeDirectPathMode AvibeCookieProbes "Cookie probe:")
+          DEBUG_ONLY_HOOKS=(AvibeDirectBindDelayMs AvibeDirectPathMode AvibeCookieProbes "Cookie probe:"
+            AvibeRehearsalStageProbe RehearsalStageProbe "Review stage: seq=")
           xcodebuild \
             -project ios/Avibe.xcodeproj \
             -scheme AvibeRealGate \
@@ -190,7 +191,13 @@ jobs:
             exit 1
           fi
           echo "[release-proof] tree excludes the retired experiment=true"
-          DEBUG_ONLY_HOOKS=(AvibeDirectBindDelayMs AvibeDirectPathMode AvibeCookieProbes "Cookie probe:")
+          if ! /usr/bin/python3 -I "$PRIVATE_DIR/report.py" prove-stage-source ios/Avibe; then
+            echo "::error::The rehearsal stage probe is not strictly DEBUG-only in App source"
+            exit 1
+          fi
+          echo "[release-proof] rehearsal stage probe source is DEBUG-only=true"
+          DEBUG_ONLY_HOOKS=(AvibeDirectBindDelayMs AvibeDirectPathMode AvibeCookieProbes "Cookie probe:"
+            AvibeRehearsalStageProbe RehearsalStageProbe "Review stage: seq=")
           xcodebuild \
             -project ios/Avibe.xcodeproj \
             -scheme Avibe \
@@ -462,6 +469,10 @@ jobs:
           }
           trap 'cleanup 2>/dev/null' EXIT
           trap 'interrupted=1; scan=unknown; status=failed; exit 1' INT TERM HUP
+          # Bound the app log query to this launch and the private open-step receipt.
+          # A missing timestamp only degrades diagnostics to unknown.
+          REHEARSAL_STARTED_S=$(unset TEST_RUNNER_REHEARSAL_PASSWORD; /bin/date +%s 2>/dev/null) || REHEARSAL_STARTED_S=
+          export REHEARSAL_STARTED_S
           # Only the prebuilt XCTest invocation and the private in-memory scanner receive the password.
           env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_STEP_SUMMARY -u GITHUB_PATH -u GITHUB_STATE /usr/bin/xcodebuild \
             -xctestrun "$PRIVATE_DIR/RealGateDerivedData/Build/Products/ReviewRehearsal.xctestrun" \

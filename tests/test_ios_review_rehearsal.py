@@ -41,6 +41,9 @@ LINE = re.compile(
     r" consent_tapped=(?:true|false) consent_outcome=(?:passed|not_passed|not_shown)(?: landing_reads=[1-3])?)?"
     r"(?: landing=(?:workbench|sign_in_page|welcome_or_list|consent_page|other|unread)"
     r"(?: account_signed_in=(?:true|false|unknown))?(?: observation=(?:valid|ax_issue))?)?"
+    r"(?: store_same=(?:true|false|unknown) route_open=(?:true|false|unknown)"
+    r" doc=(?:none|started|committed|failed|unknown) auth_nav_seen=(?:true|false|unknown)"
+    r" cookie_present=(?:true|false|unknown))?"
 )
 SUMMARY = re.compile(
     r"\[rehearsal\] overall=(?:passed|failed) failed_step=(?:none|voice_transcribe|preflight_not_clean|"
@@ -58,6 +61,7 @@ CANDIDATES = [
     for step in STEPS
 ]
 OPEN_INSTANCE = STEPS.index("open_instance")
+UNKNOWN_STAGE_SUFFIX = " store_same=unknown route_open=unknown doc=unknown auth_nav_seen=unknown cookie_present=unknown"
 COMMAND_FILES = ("GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_STEP_SUMMARY", "GITHUB_PATH", "GITHUB_STATE")
 POISONS = (
     b"canary@example.invalid", b"https://secret.invalid/path", b"private-message-title", b"ses_ABC123",
@@ -80,8 +84,11 @@ def _run_report(tmp_path, contents, status="passed", *, preflight="success", voi
     for step, line in zip(STEPS, lines[2:-1], strict=True):
         assert LINE.fullmatch(line)
         assert f" step={step} " in line
+        if step != "open_instance":
+            assert " store_same=" not in line
     assert SUMMARY.fullmatch(lines[-1])
-    return rc, lines[2:]
+    # Existing tests assert the original step contract independently of the new diagnostic suffix.
+    return rc, [line.removesuffix(UNKNOWN_STAGE_SUFFIX) for line in lines[2:]]
 
 
 @pytest.mark.parametrize("detail", ("unavailable", "consent_state_unproven", "consent_granted"))
@@ -119,7 +126,9 @@ def test_scan_and_publish_closed_instance_landing(tmp_path, detail, phase, landi
     assert report.stdout == (tmp_path / "public-report.log").read_bytes()
     lines = report.stdout.splitlines(keepends=True)
     assert lines[0] == b"[rehearsal] password_preflight_result=" + (b"clean\n" if preflight == "success" else b"not_clean\n")
-    assert [line for line in lines if line.startswith(b"[rehearsal] step=open_instance ")] == [row]
+    assert [line for line in lines if line.startswith(b"[rehearsal] step=open_instance ")] == [
+        row.removesuffix(b"\n") + UNKNOWN_STAGE_SUFFIX.encode() + b"\n"
+    ]
     assert report.stdout.endswith(b"overall=failed failed_step=open_instance\n")
 
 
@@ -426,7 +435,9 @@ def test_credential_report_publishes_only_the_scanned_candidate(tmp_path, passwo
     assert report.stdout.startswith(b"[rehearsal] password_preflight_result=" + (b"clean\n" if preflight == "success" else b"not_clean\n"))
     if scan == b"false":
         assert report.returncode == (preflight != "success") and candidate.read_bytes() == report.stdout
-        assert all(line in report.stdout for line in CANDIDATES)
+        expected = CANDIDATES.copy()
+        expected[OPEN_INSTANCE] = expected[OPEN_INSTANCE].removesuffix(b"\n") + UNKNOWN_STAGE_SUFFIX.encode() + b"\n"
+        assert all(line in report.stdout for line in expected)
         if preflight != "success":
             assert report.stdout.endswith(b"[rehearsal] overall=failed failed_step=preflight_not_clean\n")
     else:
@@ -434,6 +445,101 @@ def test_credential_report_publishes_only_the_scanned_candidate(tmp_path, passwo
         assert b"detail=password_scan_blocked" in report.stdout
         assert b"42" not in report.stdout
     assert MARKER.encode() not in report.stdout
+
+
+STAGE_SIMULATOR = "f43af7ae-378f-4d06-82db-50894c29475e"
+STAGE_START = 1796716800  # 2026-12-08 08:00:00 UTC
+STAGE_END = STAGE_START * 1000 + 1500
+STAGE_RECEIPT = f"[rehearsal-stage-window] end_ms={STAGE_END}\n".encode()
+
+
+def stage_record(seq, *, time="01.100+0000", pid=4321, doc="none", route="unknown", auth="unknown", cookie="unknown"):
+    return (f"2026-12-08 08:00:{time} Df Avibe[{pid}:1f2e] [bot.avibe.ios:RehearsalStageProbe] "
+            f"Review stage: seq={seq} store_same=true route_open={route} doc={doc} "
+            f"auth_nav_seen={auth} cookie_present={cookie}\n").encode()
+
+
+@pytest.mark.parametrize("log", [
+    b"", stage_record(2), stage_record(1) + stage_record(3), stage_record(1) * 2,
+    stage_record(1) + stage_record(2, pid=4322), stage_record(1) + stage_record(2, time="01.099+0000"),
+    stage_record(1)[:-1], stage_record(1).replace(b"Avibe[", b"OtherApp["),
+    stage_record(1).replace(b"doc=none", b"doc=https://private.invalid"),
+    stage_record(1).replace(b"08:00:01", b"08:00:99"), stage_record(1) + b"x" * 65536 + b"\n",
+])
+def test_stage_log_rejects_ambiguous_or_unreadable_evidence(log):
+    assert rehearsal.parse_stage_log(log, STAGE_START, STAGE_END) == ("unknown",) * 5
+
+
+@pytest.mark.parametrize("receipt", [
+    b"", STAGE_RECEIPT * 2, STAGE_RECEIPT[:-1], b"not a line\r" + STAGE_RECEIPT,
+    b"[rehearsal-stage-window] end_ms=1\n",
+    f"[rehearsal-stage-window] end_ms={STAGE_START * 1000 - 1}\n".encode(),
+    f"[rehearsal-stage-window] end_ms={STAGE_START * 1000 + 722000}\n".encode(),
+])
+def test_stage_capture_needs_one_bounded_private_window(tmp_path, monkeypatch, receipt):
+    (tmp_path / "raw-rehearsal.log").write_bytes(receipt)
+    monkeypatch.setattr(rehearsal.subprocess, "run", lambda *args, **kwargs: pytest.fail("unexpected log query"))
+    assert rehearsal.collect_stage(tmp_path, STAGE_SIMULATOR, str(STAGE_START)) == ("unknown",) * 5
+
+
+@pytest.mark.parametrize("password", (MARKER, "doc=started"))
+def test_stage_capture_is_scanned_before_publication(tmp_path, monkeypatch, capsysbinary, password):
+    raw = tmp_path / "raw-rehearsal.log"
+    raw.write_bytes(b"".join(CANDIDATES[:OPEN_INSTANCE]) + STAGE_RECEIPT + b"".join(CANDIDATES[OPEN_INSTANCE:]))
+    (tmp_path / "voice.log").write_bytes(VOICE_PASS)
+    monkeypatch.setenv("TEST_RUNNER_REHEARSAL_PASSWORD", password)
+    monkeypatch.setenv("SIMULATOR_ID", STAGE_SIMULATOR)
+    monkeypatch.setenv("REHEARSAL_STARTED_S", str(STAGE_START))
+    monkeypatch.setenv("PREFLIGHT", "success")
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary"))
+
+    def query(args, *, stdout, stderr, timeout, check, env):
+        assert args[:8] == ["/usr/bin/xcrun", "simctl", "spawn", STAGE_SIMULATOR, "log", "show", "--style", "compact"]
+        assert args[8:14] == ["--timezone", "UTC", "--start", f"@{STAGE_START}", "--end", f"@{STAGE_START + 2}"]
+        assert args[14:] == ["--predicate", 'process == "Avibe" AND subsystem == "bot.avibe.ios" '
+                             'AND category == "RehearsalStageProbe"']
+        assert stdout == subprocess.PIPE and stderr == subprocess.DEVNULL and check and 0 < timeout <= 8
+        assert set(env) <= {"PATH", "DEVELOPER_DIR"}
+        return subprocess.CompletedProcess(args, 0, b"".join([
+            b"Timestamp Type Process\n",
+            stage_record(99, time="00.999+0000").replace(b"08:00:", b"07:59:"),
+            stage_record(1), stage_record(2, time="01.499+0000", doc="started", route="true", auth="false"),
+            stage_record(3, time="01.500+0000", doc="committed", route="true", auth="true", cookie="true"),
+            b"2026-12-08 08:00:01.700 Df Avibe[4321:1f2e] [bot.avibe.ios:Other] https://private.invalid/\n",
+        ]))
+
+    monkeypatch.setattr(rehearsal.subprocess, "run", query)
+    blocked = password != MARKER
+    assert rehearsal.main(["scan-password", str(tmp_path), "passed"]) == int(blocked)
+    assert capsysbinary.readouterr() == (b"true\n" if blocked else b"false\n", b"")
+    candidate = tmp_path / "public-report.log"
+    scanned = None if blocked else candidate.read_bytes()
+    assert candidate.exists() != blocked
+    raw.unlink()
+    (tmp_path / "voice.log").unlink()
+    assert rehearsal.main(["report", str(tmp_path), "success", "success", "true" if blocked else "false"]) == int(blocked)
+    public, stderr = capsysbinary.readouterr()
+    assert not stderr and b"https://private.invalid/" not in public and b"seq=" not in public and b"end_ms=" not in public
+    assert not (tmp_path / "summary").exists()
+    if blocked:
+        assert b"store_same=" not in public and b"password_scan_blocked" in public
+    else:
+        assert public == scanned
+        expected = (b" store_same=true route_open=true doc=started auth_nav_seen=false cookie_present=unknown\n")
+        assert [row for row in public.splitlines(keepends=True) if b"store_same=" in row] == [
+            CANDIDATES[OPEN_INSTANCE].removesuffix(b"\n") + expected
+        ]
+
+
+@pytest.mark.parametrize(("source", "expected"), [
+    ("#if DEBUG\n#if os(iOS)\n{tokens}\n#endif\n#endif\n", 0),
+    ("{tokens}\n", 1), ("#if DEBUG\n#else\n{tokens}\n#endif\n", 1),
+    ("#if DEBUG || os(iOS)\n{tokens}\n#endif\n", 1), ("#if DEBUG\n#endif\n", 1),
+])
+def test_stage_source_proof_rejects_release_references(tmp_path, source, expected):
+    tokens = 'enum RehearsalStageProbe {}\nlet prefix = "Review stage: seq="'
+    (tmp_path / "App.swift").write_text(source.format(tokens=tokens))
+    assert rehearsal.main(["prove-stage-source", str(tmp_path)]) == expected
 
 
 def test_workflow_secret_environment_and_no_media_or_upload():

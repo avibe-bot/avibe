@@ -208,7 +208,10 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             guard let password = env["REHEARSAL_PASSWORD"], !password.isEmpty else {
                 return (.failed, .config)
             }
-            app.launchArguments = Self.launchLanguage
+            app.launchArguments = Self.launchLanguage + [
+                "-AvibeRehearsalStageProbe", "1",
+                "-AvibeCookieProbes", "1",
+            ]
             app.launch() // Do not put credentials in the App's launch environment.
             launched = true
             return signIn(app, web: web, password: password)
@@ -219,11 +222,15 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         }
         var openObservation: OpenInstanceObservation?
         step(.openInstance, suffix: { openObservation?.suffix ?? "" }) {
+            defer {
+                activeOpenIssuePhase = nil
+                let endMs = Int64((Date().timeIntervalSince1970 * 1_000).rounded(.down))
+                print("[rehearsal-stage-window] end_ms=\(endMs)")
+            }
             let beforeTapIssues = issueCount
             firstOpenIssuePhase = nil
             firstOpenIssueType = nil
             activeOpenIssuePhase = .rowLookup
-            defer { activeOpenIssuePhase = nil }
 
             var consent = OAuthConsentTrace()
             var tapInitiated = false

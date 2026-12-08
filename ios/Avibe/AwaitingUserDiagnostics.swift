@@ -182,6 +182,7 @@ enum CookieProbes {
     static func probe(
         _ point: Point,
         controlPlaneHost: String?,
+        onResult: (@MainActor (_ hasAvibeSession: Bool, _ hasSupabaseAuth: Bool) -> Void)? = nil,
         store: @escaping @MainActor () -> WKWebsiteDataStore?
     ) {
         guard enabled, let cookieStore = store()?.httpCookieStore else {
@@ -194,10 +195,12 @@ enum CookieProbes {
                 guard store() != nil else {
                     return
                 }
-                let session = AwaitingUserCookieCheck.hasAvibeSession(cookies, controlPlaneHost: host) ? 1 : 0
-                let supabase = AwaitingUserCookieCheck.hasSupabaseAuth(
+                let hasAvibeSession = AwaitingUserCookieCheck.hasAvibeSession(cookies, controlPlaneHost: host)
+                let hasSupabaseAuth = AwaitingUserCookieCheck.hasSupabaseAuth(
                     cookies, authenticationHosts: authenticationHosts
-                ) ? 1 : 0
+                )
+                let session = hasAvibeSession ? 1 : 0
+                let supabase = hasSupabaseAuth ? 1 : 0
                 let onControlPlane = min(cookies.filter { cookie in
                     var domain = cookie.domain.lowercased()
                     if domain.hasPrefix(".") {
@@ -208,8 +211,258 @@ enum CookieProbes {
                 logger.notice(
                     "Cookie probe: point=\(point.rawValue, privacy: .public) b_has_avibe_session=\(session, privacy: .public) b_has_sb_auth=\(supabase, privacy: .public) cp_cookies=\(onControlPlane, privacy: .public)"
                 )
+                onResult?(hasAvibeSession, hasSupabaseAuth)
             }
         }
+    }
+}
+#endif
+
+#if DEBUG
+/// DEBUG builds only, and only under `-AvibeRehearsalStageProbe 1` (off by default):
+/// closed stage snapshots for the first explicit instance open after a verified password
+/// sign-in. Emits only on state changes and stops at `seq=99`. Never logs URLs, hosts,
+/// queries, store identifiers, timestamps, app IDs, or cookie names/domains/values/counts.
+@MainActor
+enum RehearsalStageProbe {
+    enum TriState: String {
+        case `true`
+        case `false`
+        case unknown
+    }
+
+    enum DocStage: String {
+        case none
+        case started
+        case committed
+        case failed
+        case unknown
+    }
+
+    private struct Snapshot: Equatable {
+        var storeSame: TriState = .unknown
+        var routeOpen: TriState = .unknown
+        var doc: DocStage = .unknown
+        var authNavSeen: TriState = .unknown
+        var cookiePresent: TriState = .unknown
+    }
+
+    private struct SignInCommit {
+        let generation: Int
+        let storeIdentifier: UUID
+    }
+
+    private struct PendingSelection {
+        let generation: Int
+        let storeIdentifier: UUID
+    }
+
+    private static let logger = Logger(subsystem: "bot.avibe.ios", category: "RehearsalStageProbe")
+    private static let maxSeq = 99
+    private static let productionAuthAuthorizeOrigin = WebOrigin.parseConfigured("https://avibe.bot")
+    private static let productionAuthAuthorizePath = "/oauth/authorize"
+
+    private static var lastPasswordSignIn: SignInCommit?
+    private static var pendingSelection: PendingSelection?
+    private static var firstExplicitSelectionSeen = false
+    private static var claimedAttemptID: Int?
+    private static var claimedStoreID: UUID?
+    private static weak var boundController: AnyObject?
+    private static var hasClaimedDocNavigation = false
+    private static weak var trackedDocNavigation: WKNavigation?
+    private static var state = Snapshot()
+    private static var lastEmitted: Snapshot?
+    private static var seq = 0
+
+    /// `-AvibeRehearsalStageProbe 1`.
+    static var enabled: Bool {
+        UserDefaults.standard.integer(forKey: "AvibeRehearsalStageProbe") == 1
+    }
+
+    static func recordPasswordSignInCommitted(generation: Int, storeIdentifier: UUID) {
+        guard enabled, !firstExplicitSelectionSeen else {
+            return
+        }
+        lastPasswordSignIn = SignInCommit(generation: generation, storeIdentifier: storeIdentifier)
+    }
+
+    static func beginExplicitSelection(generation: Int, storeIdentifier: UUID) {
+        guard enabled, !firstExplicitSelectionSeen else {
+            return
+        }
+        firstExplicitSelectionSeen = true
+        pendingSelection = PendingSelection(generation: generation, storeIdentifier: storeIdentifier)
+    }
+
+    static func endExplicitSelection() {
+        pendingSelection = nil
+    }
+
+    static func claimFirstExplicitOpenIfPending(
+        attemptID: Int,
+        runtimeStoreID: UUID,
+        currentStoreID: UUID
+    ) {
+        guard enabled, claimedAttemptID == nil, let pending = pendingSelection else {
+            return
+        }
+        pendingSelection = nil
+        claimedAttemptID = attemptID
+        claimedStoreID = runtimeStoreID
+        if let signIn = lastPasswordSignIn {
+            let matches = signIn.generation == pending.generation
+                && signIn.storeIdentifier == pending.storeIdentifier
+                && signIn.storeIdentifier == runtimeStoreID
+                && signIn.storeIdentifier == currentStoreID
+            state.storeSame = matches ? .true : .false
+        } else {
+            state.storeSame = .unknown
+        }
+        state.doc = .none
+        emitIfChanged()
+    }
+
+    static func recordLoadGate(attemptID: Int, isOpen: Bool) {
+        guard enabled, attemptID == claimedAttemptID else {
+            return
+        }
+        if isOpen {
+            state.routeOpen = .true
+        } else if state.routeOpen != .true {
+            state.routeOpen = .false
+        }
+        emitIfChanged()
+    }
+
+    static func recordBeforeFirstLoadCookies(
+        attemptID: Int,
+        storeID: UUID,
+        bothPresent: Bool
+    ) {
+        guard enabled,
+              attemptID == claimedAttemptID,
+              storeID == claimedStoreID,
+              state.cookiePresent == .unknown else {
+            return
+        }
+        state.cookiePresent = bothPresent ? .true : .false
+        emitIfChanged()
+    }
+
+    static func attachRuntimeController(
+        _ controller: AnyObject,
+        attemptID: Int,
+        runtimeStoreID: UUID
+    ) {
+        guard enabled,
+              attemptID == claimedAttemptID,
+              runtimeStoreID == claimedStoreID,
+              boundController == nil else {
+            return
+        }
+        boundController = controller
+        if state.authNavSeen == .unknown {
+            state.authNavSeen = .false
+        }
+        emitIfChanged()
+    }
+
+    static func recordPrimaryMainFrameNavigation(
+        controller: AnyObject,
+        url: URL
+    ) {
+        guard enabled,
+              let boundController,
+              boundController === controller,
+              state.authNavSeen != .true else {
+            return
+        }
+        if isProductionOAuthAuthorize(url) {
+            state.authNavSeen = .true
+            emitIfChanged()
+        }
+    }
+
+    static func recordPrimaryNavigationStarted(
+        controller: AnyObject,
+        navigation: WKNavigation?,
+        isInstanceDestination: Bool,
+        fromCache: Bool
+    ) {
+        guard enabled,
+              let boundController,
+              boundController === controller,
+              !hasClaimedDocNavigation,
+              !fromCache,
+              isInstanceDestination else {
+            return
+        }
+        hasClaimedDocNavigation = true
+        guard let navigation else {
+            trackedDocNavigation = nil
+            state.doc = .unknown
+            emitIfChanged()
+            return
+        }
+        trackedDocNavigation = navigation
+        state.doc = .started
+        emitIfChanged()
+    }
+
+    static func recordPrimaryNavigationCommitted(
+        controller: AnyObject,
+        navigation: WKNavigation?,
+        isInstanceOrigin: Bool
+    ) {
+        guard enabled,
+              let boundController,
+              boundController === controller,
+              let navigation,
+              let trackedDocNavigation,
+              navigation === trackedDocNavigation,
+              isInstanceOrigin,
+              state.doc == .started else {
+            return
+        }
+        state.doc = .committed
+        emitIfChanged()
+    }
+
+    static func recordPrimaryNavigationFailed(
+        controller: AnyObject,
+        navigation: WKNavigation?
+    ) {
+        guard enabled,
+              let boundController,
+              boundController === controller,
+              let navigation,
+              let trackedDocNavigation,
+              navigation === trackedDocNavigation,
+              state.doc == .started else {
+            return
+        }
+        state.doc = .failed
+        emitIfChanged()
+    }
+
+    private static func isProductionOAuthAuthorize(_ url: URL) -> Bool {
+        guard let expectedOrigin = productionAuthAuthorizeOrigin,
+              WebOrigin(url: url, requiresHTTPS: true) == expectedOrigin,
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return false
+        }
+        return components.percentEncodedPath == productionAuthAuthorizePath
+    }
+
+    private static func emitIfChanged() {
+        guard enabled, claimedAttemptID != nil, seq < maxSeq, state != lastEmitted else {
+            return
+        }
+        seq += 1
+        lastEmitted = state
+        logger.notice(
+            "Review stage: seq=\(seq, privacy: .public) store_same=\(state.storeSame.rawValue, privacy: .public) route_open=\(state.routeOpen.rawValue, privacy: .public) doc=\(state.doc.rawValue, privacy: .public) auth_nav_seen=\(state.authNavSeen.rawValue, privacy: .public) cookie_present=\(state.cookiePresent.rawValue, privacy: .public)"
+        )
     }
 }
 #endif

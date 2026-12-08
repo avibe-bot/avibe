@@ -4,13 +4,16 @@
 from __future__ import annotations
 
 import base64
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
 import plistlib
 import re
 import secrets
+import subprocess
 import sys
+import time
 from typing import BinaryIO, Iterator
 from urllib.parse import quote, quote_plus
 
@@ -55,6 +58,21 @@ VOICE_LINE = re.compile(
 )
 LINE_LIMIT = 256
 MAX_LOG = 32 * 1024 * 1024
+STAGE_KEYS = ("store_same", "route_open", "doc", "auth_nav_seen", "cookie_present")
+UNKNOWN_STAGE = ("unknown",) * len(STAGE_KEYS)
+STAGE_WINDOW_PREFIX = b"[rehearsal-stage-window]"
+STAGE_WINDOW = re.compile(rb"\[rehearsal-stage-window\] end_ms=([1-9][0-9]{12})")
+STAGE_CATEGORY = b"[bot.avibe.ios:RehearsalStageProbe]"
+STAGE_BOOL = rb"(true|false|unknown)"
+STAGE_LOG_LINE = re.compile(
+    rb"(?P<date>[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2})\.(?P<fraction>[0-9]{1,9})(?:\+0000)? +\S+ +"
+    rb"Avibe\[(?P<pid>[1-9][0-9]{0,8}):[0-9a-fA-F]+\] " + re.escape(STAGE_CATEGORY)
+    + rb" Review stage: seq=(?P<seq>[1-9][0-9]?) store_same=" + STAGE_BOOL + rb" route_open=" + STAGE_BOOL
+    + rb" doc=(none|started|committed|failed|unknown) auth_nav_seen=" + STAGE_BOOL
+    + rb" cookie_present=" + STAGE_BOOL
+)
+STAGE_LOG_LIMIT = 64 * 1024
+STAGE_SOURCE_TOKENS = (b"RehearsalStageProbe", b"Review stage: seq=")
 
 
 def allowed_origin(value: str) -> bool:
@@ -193,8 +211,99 @@ def read_voice(log: Path) -> tuple[str, int, int, str, int, str]:
         return failure("missing_evidence")
 
 
+def stage_window_end(log: Path) -> int | None:
+    with log.open("rb") as stream:
+        text = stream.read(MAX_LOG + 1)
+    if len(text) > MAX_LOG:
+        return None
+    rows = text.split(b"\n")
+    if rows[-1].startswith(STAGE_WINDOW_PREFIX):
+        return None  # An unterminated receipt cannot establish the boundary.
+    receipts = [row for row in rows[:-1] if row.startswith(STAGE_WINDOW_PREFIX)]
+    if len(receipts) != 1:
+        return None
+    match = STAGE_WINDOW.fullmatch(receipts[0])
+    return int(match[1]) if match else None
+
+
+def parse_stage_log(log: bytes, start_s: int, end_ms: int) -> tuple[str, ...]:
+    if len(log) > STAGE_LOG_LIMIT or not log.endswith(b"\n"):
+        return UNKNOWN_STAGE
+    start = datetime.fromtimestamp(start_s, tz=timezone.utc)
+    end = datetime.fromtimestamp(0, tz=timezone.utc) + timedelta(milliseconds=end_ms)
+    pid = None
+    last_time = start
+    stage = UNKNOWN_STAGE
+    sequence = 0
+    for row in log.split(b"\n"):
+        if STAGE_CATEGORY not in row:
+            continue  # The scoped query also emits a header and filter description.
+        match = STAGE_LOG_LINE.fullmatch(row)
+        if not match:
+            return UNKNOWN_STAGE
+        try:
+            stamp = datetime.fromisoformat(match["date"].decode("ascii")).replace(
+                tzinfo=timezone.utc, microsecond=int(match["fraction"][:6].ljust(6, b"0")),
+            )
+        except ValueError:
+            return UNKNOWN_STAGE
+        if not start <= stamp < end:
+            continue  # The log query rounds its inclusive end up to a whole second.
+        if pid not in (None, match["pid"]) or stamp < last_time or int(match["seq"]) != sequence + 1:
+            return UNKNOWN_STAGE
+        pid, last_time = match["pid"], stamp
+        sequence += 1
+        stage = tuple(value.decode("ascii") for value in match.groups()[4:])
+    return stage
+
+
+def collect_stage(directory: Path, simulator: str, started: str) -> tuple[str, ...]:
+    if not (re.fullmatch(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}", simulator)
+            and re.fullmatch(r"[1-9][0-9]{9}", started)):
+        return UNKNOWN_STAGE
+    try:
+        start_s = int(started)
+        end_ms = stage_window_end(directory / "raw-rehearsal.log")
+        if end_ms is None or not 0 < end_ms - start_s * 1000 <= 12 * 60 * 1000 or end_ms > time.time_ns() // 1000000:
+            return UNKNOWN_STAGE
+        # Like first-open rounds, query inside the dedicated simulator. Restrict
+        # both the query and the parser; stdout is private memory and stderr discarded.
+        result = subprocess.run([
+            "/usr/bin/xcrun", "simctl", "spawn", simulator, "log", "show", "--style", "compact", "--timezone", "UTC",
+            "--start", f"@{start_s}", "--end", f"@{(end_ms + 999) // 1000}",
+            "--predicate", 'process == "Avibe" AND subsystem == "bot.avibe.ios" AND category == "RehearsalStageProbe"',
+        ], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8, check=True,
+            env={key: os.environ[key] for key in ("PATH", "DEVELOPER_DIR") if key in os.environ})
+        return parse_stage_log(result.stdout, start_s, end_ms)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return UNKNOWN_STAGE
+
+
+def source_excludes_stage_probe(app_source: Path) -> bool:
+    """Require every production probe reference to sit inside a positive DEBUG branch."""
+    seen = set()
+    for source in app_source.rglob("*.swift"):
+        debug_branches = []
+        for raw in source.read_bytes().split(b"\n"):
+            line = raw.strip()
+            directive = line.split(maxsplit=1)
+            if directive[:1] == [b"#if"]:
+                debug_branches.append(directive[1:] == [b"DEBUG"])
+            elif directive[:1] in ([b"#else"], [b"#elseif"]):
+                debug_branches[-1] = False
+            elif directive[:1] == [b"#endif"]:
+                debug_branches.pop()
+            hits = {token for token in STAGE_SOURCE_TOKENS if token in line}
+            if hits and not any(debug_branches):
+                return False
+            seen.update(hits)
+        if debug_branches:
+            return False
+    return seen == set(STAGE_SOURCE_TOKENS)
+
+
 def render_report(directory: Path, preflight: str, voice_status: str, status: str, password_scan: str,
-                  *, use_private: bool = True) -> tuple[bytes, int]:
+                  *, use_private: bool = True, stage: tuple[str, ...] = UNKNOWN_STAGE) -> tuple[bytes, int]:
     # If sign-in never ran, no credential-aware step scanned the report. Do not
     # publish even a well-formed voice line from that path: use fixed rows instead.
     inspect_private = use_private and voice_status == "success" and password_scan == "false"
@@ -232,6 +341,8 @@ def render_report(directory: Path, preflight: str, voice_status: str, status: st
             result, ms, detail = "failed", 0, diagnostic
         if result == "failed":
             ui_failure = step
+        if inspect_private and step == "open_instance" and index < len(records) and result != "skipped":
+            observation += "".join(f" {key}={value}" for key, value in zip(STAGE_KEYS, stage, strict=True))
         rows.append(f"[rehearsal] step={step} result={result} ms={ms} detail={detail}{observation}\n")
     failed_step = VOICE_STEP if voice == "failed" else ui_failure
     if failed_step == "none" and preflight != "success":
@@ -352,6 +463,11 @@ def configure_test_run(products: Path) -> None:
 
 
 def main(args: list[str]) -> int:
+    if len(args) == 2 and args[0] == "prove-stage-source":
+        try:
+            return int(not source_excludes_stage_probe(Path(args[1])))
+        except (IndexError, OSError):
+            return 1
     if len(args) == 2 and args[0] == "configure-test-run":
         try:
             configure_test_run(Path(args[1]))
@@ -395,7 +511,8 @@ def main(args: list[str]) -> int:
         directory = Path(args[1])
         result = "unknown"
         try:
-            candidate, _ = render_report(directory, os.environ.get("PREFLIGHT", ""), "success", args[2], "false")
+            stage = collect_stage(directory, os.environ.get("SIMULATOR_ID", ""), os.environ.get("REHEARSAL_STARTED_S", ""))
+            candidate, _ = render_report(directory, os.environ.get("PREFLIGHT", ""), "success", args[2], "false", stage=stage)
             result = output_scan(candidate + b"[rehearsal] password_in_public_output=false\npassword_scan=false\n",
                                  password)
             if result == "false":

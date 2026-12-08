@@ -2407,6 +2407,12 @@ final class WebViewController: UIViewController {
             primaryLoadFailed = true
             updatePageColorScheme()
         }
+        #if DEBUG
+        RehearsalStageProbe.recordPrimaryNavigationFailed(
+            controller: self,
+            navigation: navigation
+        )
+        #endif
         didFailLoading()
         runtimeNavigationChanged(
             RuntimeNavigationEvent(
@@ -3060,6 +3066,9 @@ extension WebViewController: WKNavigationDelegate {
         let decision = mainFrameNavigationDecision(for: url, in: webView)
         if isPrimaryWebView(webView), decision == .allow {
             primaryNavigationDestination = navigationPolicy.destination(for: url)
+            #if DEBUG
+            RehearsalStageProbe.recordPrimaryMainFrameNavigation(controller: self, url: url)
+            #endif
         }
         decisionHandler(decision)
     }
@@ -3237,11 +3246,20 @@ extension WebViewController: WKNavigationDelegate {
             accountFallbackVisibilityChanged(false)
             primaryLoadFailed = false
             updatePageColorScheme()
+            let fromCache = navigation != nil && navigation === cachedNavigation
+            #if DEBUG
+            RehearsalStageProbe.recordPrimaryNavigationStarted(
+                controller: self,
+                navigation: navigation,
+                isInstanceDestination: destination == .instance,
+                fromCache: fromCache
+            )
+            #endif
             runtimeNavigationChanged(
                 RuntimeNavigationEvent(
                     stage: .started,
                     destination: destination,
-                    fromCache: navigation != nil && navigation === cachedNavigation
+                    fromCache: fromCache
                 )
             )
             didStartLoading()
@@ -3254,6 +3272,11 @@ extension WebViewController: WKNavigationDelegate {
     ) {
         guard acceptsRuntimeCallback(from: webView), isPrimaryWebView(webView) else { return }
         primaryNavigationRedirects += 1
+        #if DEBUG
+        if let url = webView.url {
+            RehearsalStageProbe.recordPrimaryMainFrameNavigation(controller: self, url: url)
+        }
+        #endif
     }
 
     /// A committed primary document counts as live only once it is known
@@ -3315,6 +3338,13 @@ extension WebViewController: WKNavigationDelegate {
                     for: url
                 )
             }
+            #if DEBUG
+            RehearsalStageProbe.recordPrimaryNavigationCommitted(
+                controller: self,
+                navigation: navigation,
+                isInstanceOrigin: webView.url.flatMap { WebOrigin(url: $0, requiresHTTPS: false) } == instanceOrigin
+            )
+            #endif
             runtimeNavigationChanged(
                 RuntimeNavigationEvent(
                     stage: .committed,

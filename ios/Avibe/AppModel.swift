@@ -1349,6 +1349,13 @@ final class AppModel: ObservableObject {
             return
         }
         runtimeController = controller
+        #if DEBUG
+        RehearsalStageProbe.attachRuntimeController(
+            controller,
+            attemptID: attemptID,
+            runtimeStoreID: runtime.websiteDataStoreID
+        )
+        #endif
     }
 
     func recordRuntimeReleaseBarrier(
@@ -4026,6 +4033,13 @@ final class AppModel: ObservableObject {
             for: runtime,
             phase: directPathController == nil ? .connecting : .preparingRoute
         )
+        #if DEBUG
+        RehearsalStageProbe.claimFirstExplicitOpenIfPending(
+            attemptID: identity,
+            runtimeStoreID: runtime.websiteDataStoreID,
+            currentStoreID: websiteDataStore.identifier
+        )
+        #endif
         let resolvedLoadReason: DirectPathUse.PageLoadReason
         if !hasOpenedFirstRuntime {
             hasOpenedFirstRuntime = true
@@ -4111,6 +4125,9 @@ final class AppModel: ObservableObject {
         directPathController.settleRecordedFault()
         switch directPathController.loadGate(for: runtime) {
         case .open:
+            #if DEBUG
+            RehearsalStageProbe.recordLoadGate(attemptID: identity, isOpen: true)
+            #endif
             deferredOpen = nil
             setRuntimeOpenPhase(.connecting, attemptID: identity)
             route = .browser(runtime)
@@ -4119,6 +4136,9 @@ final class AppModel: ObservableObject {
                 directPathController.runtimeDidOpen(runtime)
             }
         case .held, .fault:
+            #if DEBUG
+            RehearsalStageProbe.recordLoadGate(attemptID: identity, isOpen: false)
+            #endif
             // No WebView is made against a port the App does not hold. The
             // open's own line, long-wait row and budget apply meanwhile.
             deferredOpen = (runtime, identity)
@@ -4978,12 +4998,26 @@ extension AppModel {
     /// After the route is prepared, before the instance's view is made.
     fileprivate func cookieProbeBeforeFirstLoad(attemptID: Int, runtime: MobileRuntimeContext) {
         let store = runtime.websiteDataStoreID
-        CookieProbes.probe(.beforeFirstLoad, controlPlaneHost: controlPlane.baseURL.host) { [weak self] in
-            guard let self, self.runtimeOpenAttempt?.id == attemptID, self.websiteDataStore.identifier == store else {
-                return nil
+        CookieProbes.probe(
+            .beforeFirstLoad,
+            controlPlaneHost: controlPlane.baseURL.host,
+            onResult: { [weak self] hasAvibeSession, hasSupabaseAuth in
+                guard let self, self.runtimeOpenAttempt?.id == attemptID, self.websiteDataStore.identifier == store else {
+                    return
+                }
+                RehearsalStageProbe.recordBeforeFirstLoadCookies(
+                    attemptID: attemptID,
+                    storeID: store,
+                    bothPresent: hasAvibeSession && hasSupabaseAuth
+                )
+            },
+            store: { [weak self] in
+                guard let self, self.runtimeOpenAttempt?.id == attemptID, self.websiteDataStore.identifier == store else {
+                    return nil
+                }
+                return self.websiteDataStore.dataStore
             }
-            return self.websiteDataStore.dataStore
-        }
+        )
     }
 }
 #endif

@@ -1383,8 +1383,17 @@ final class MobileSessionCoordinator {
                 self.secondFactorEmail = normalizedEmail
                 // Password sign-in only authenticates an existing account; it
                 // never sets `accountCreatedGeneration`.
+                let committedState = try self.state(for: result.discovery)
+                #if DEBUG
+                if case .signedIn = committedState {
+                    RehearsalStageProbe.recordPasswordSignInCommitted(
+                        generation: loginGeneration,
+                        storeIdentifier: self.websiteDataStore.identifier
+                    )
+                }
+                #endif
                 return MobilePasswordSignInResult(
-                    state: try self.state(for: result.discovery),
+                    state: committedState,
                     weakPasswordReasons: result.weakPasswordReasons
                 )
             } catch {
@@ -1754,14 +1763,20 @@ final class MobileSessionCoordinator {
         cookieProbeAtTap()
         #endif
         deactivateAccountSurface()
-        onOpenRuntime(
-            MobileRuntimeContext(
-                account: snapshot.account,
-                instance: instance,
-                generation: generation,
-                websiteDataStoreIdentifier: websiteDataStore.identifier
-            )
+        let runtime = MobileRuntimeContext(
+            account: snapshot.account,
+            instance: instance,
+            generation: generation,
+            websiteDataStoreIdentifier: websiteDataStore.identifier
         )
+        #if DEBUG
+        RehearsalStageProbe.beginExplicitSelection(
+            generation: generation,
+            storeIdentifier: websiteDataStore.identifier
+        )
+        defer { RehearsalStageProbe.endExplicitSelection() }
+        #endif
+        onOpenRuntime(runtime)
         return instance
     }
 
