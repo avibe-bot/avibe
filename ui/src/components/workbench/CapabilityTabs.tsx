@@ -17,7 +17,7 @@ const TABS = [
 // a capability page and this strip switches between Agents / Skills / Harness /
 // Vaults (ui/design: agents/agents-page/phone).
 export const CapabilityTabs: React.FC = () => {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { pathname } = useLocation();
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const activeTabRef = useRef<HTMLAnchorElement | null>(null);
@@ -44,15 +44,26 @@ export const CapabilityTabs: React.FC = () => {
   useEffect(() => {
     activeTabRef.current?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
     updateFade();
-  }, [pathname, tabs.length, updateFade]);
+  }, [pathname, tabs.length, i18n.language, updateFade]);
 
   useEffect(() => {
     const el = scrollerRef.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(updateFade);
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [updateFade]);
+    if (!el) return;
+    let active = true;
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(updateFade);
+      observer.observe(el);
+      for (const child of Array.from(el.children)) observer.observe(child);
+    }
+    void document.fonts?.ready?.then(() => {
+      if (active) updateFade();
+    });
+    return () => {
+      active = false;
+      observer?.disconnect();
+    };
+  }, [tabs.length, updateFade]);
 
   const fadeClass = fade.left && fade.right
     ? 'capability-tabs-fade-both'

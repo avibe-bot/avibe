@@ -1725,4 +1725,32 @@ it('keeps the mobile page glow on the non-scrolling shell instead of the scrolli
   expect(homeShell.className).not.toContain('page-glow-');
   expect(homeMain.className.split(/\s+/)).toContain('bg-background');
   expect(homeMain.className).not.toContain('page-glow-');
+  cleanup();
+
+  // Settings opened over Home must still take the settings glow on phones.
+  const homeOrigin = {
+    historyIndex: 0,
+    location: { pathname: '/', search: '', hash: '', state: null, key: 'home-origin' },
+  };
+  const settingsOverHome = render(
+    <MemoryRouter
+      initialEntries={[
+        '/',
+        { pathname: '/settings/general', state: settingsOverlayStateForOrigin(homeOrigin, null) },
+      ]}
+      initialIndex={1}
+    >
+      <Routes>
+        <Route element={<AppShell />}>
+          <Route path="settings/general" element={<div />} />
+        </Route>
+      </Routes>
+    </MemoryRouter>,
+  );
+  const settingsMain = settingsOverHome.container.querySelector('main#app-shell-scroll')!;
+  const settingsShell = settingsMain.parentElement!;
+  expect(settingsShell.className.split(/\s+/)).toContain('max-md:page-glow-settings');
+  expect(settingsShell.className.split(/\s+/)).toContain('md:bg-background');
+  expect(settingsMain.className.split(/\s+/)).toContain('md:page-glow-settings');
+  expect(settingsMain.className.split(/\s+/)).not.toContain('page-glow-settings');
 });

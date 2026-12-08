@@ -527,6 +527,15 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   // the surface location, so Settings opened over the home keeps the home's own
   // background behind the overlay.
   const isWorkbenchHome = surfaceLocation.pathname === '/';
+  // Single source of truth for the shell (< md) and <main> (md+) page glow so
+  // Settings always takes precedence over Home at every viewport width.
+  const pageGlow = chromeless
+    ? null
+    : isSettings
+      ? 'settings'
+      : isWorkbenchHome
+        ? 'flat'
+        : 'console';
 
   const showBottomNav = !isFullScreenMobile && !chromeless && location.pathname !== '/setup';
   const bottomNavVisible = showBottomNav && !nativeKeyboardOpen;
@@ -571,9 +580,11 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
     <div
       className={clsx(
         'flex h-[var(--app-shell-h)] flex-col overflow-hidden text-foreground',
-        !chromeless && !isWorkbenchHome
-          ? (isSettings ? 'max-md:page-glow-settings md:bg-background' : 'max-md:page-glow-console md:bg-background')
-          : 'bg-background',
+        pageGlow === 'settings'
+          ? 'max-md:page-glow-settings md:bg-background'
+          : pageGlow === 'console'
+            ? 'max-md:page-glow-console md:bg-background'
+            : 'bg-background',
         !chromeless && 'md:block md:h-auto md:min-h-screen md:overflow-visible'
       )}
     >
@@ -726,11 +737,13 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
           // the flatness is the decision, and a computed `background-image: none`
           // is what a test can hold it to. Below md the non-scrolling shell
           // above owns the aurora so `<main>` stays transparent while scrolling.
-          !chromeless && (
-            isSettings ? 'md:page-glow-settings'
-              : isWorkbenchHome ? 'bg-background'
-                : 'md:page-glow-console'
-          )
+          pageGlow === 'settings'
+            ? 'md:page-glow-settings'
+            : pageGlow === 'flat'
+              ? 'bg-background'
+              : pageGlow === 'console'
+                ? 'md:page-glow-console'
+                : undefined
         )}
       >
         <MacOSLoginSessionNotice overlay={(isChat || isSearch) && !isDesktop} />
