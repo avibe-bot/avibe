@@ -41,15 +41,26 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         case unknown
     }
 
+    private enum OpenIssuePhase: String {
+        case none
+        case rowLookup = "row_lookup"
+        case tap
+        case landingProbe = "landing_probe"
+    }
+
     private struct OpenInstanceObservation {
-        let landing: OpenLanding
+        let issuePhase: OpenIssuePhase
+        let landing: OpenLanding?
         let accountSignedIn: AccountSignedIn?
 
         var suffix: String {
-            guard landing != .workbench, let accountSignedIn else {
-                return " landing=\(landing.rawValue)"
+            var parts = " issue_phase=\(issuePhase.rawValue)"
+            guard let landing else { return parts }
+            parts += " landing=\(landing.rawValue)"
+            if landing != .workbench, let accountSignedIn {
+                parts += " account_signed_in=\(accountSignedIn.rawValue)"
             }
-            return " landing=\(landing.rawValue) account_signed_in=\(accountSignedIn.rawValue)"
+            return parts
         }
     }
 
@@ -63,6 +74,8 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     private var failed = false
     private var issueCount = 0
     private var diagnosticObservationActive = false
+    private var activeOpenIssuePhase: OpenIssuePhase?
+    private var firstOpenIssuePhase: OpenIssuePhase?
 
     private final class IssueFlag: @unchecked Sendable {
         var raised = false
@@ -71,6 +84,9 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     override func record(_ issue: XCTIssue) {
         if !diagnosticObservationActive {
             issueCount += 1
+            if firstOpenIssuePhase == nil, let phase = activeOpenIssuePhase {
+                firstOpenIssuePhase = phase
+            }
         }
         super.record(issue)
     }
@@ -133,32 +149,59 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         var openObservation: OpenInstanceObservation?
         step(.openInstance, suffix: { openObservation?.suffix ?? "" }) {
             let beforeTapIssues = issueCount
-            var tapped = false
-            guard awaitCondition(30, {
+            firstOpenIssuePhase = nil
+            activeOpenIssuePhase = .rowLookup
+            defer { activeOpenIssuePhase = nil }
+
+            var tapInitiated = false
+            _ = awaitCondition(30) {
                 guard let row = instanceRow(in: web, onlineOnly: true), hittable(row) else { return false }
+                guard issueCount == beforeTapIssues else { return false }
+                activeOpenIssuePhase = .tap
+                tapInitiated = true
                 row.tap()
-                tapped = true
                 return true
-            }), tapped else { return (.failed, .notHittable) }
-            if waitForWorkbench(app) {
-                openObservation = OpenInstanceObservation(landing: .workbench, accountSignedIn: nil)
+            }
+            guard tapInitiated else {
+                let hadIssue = issueCount != beforeTapIssues
+                let phase: OpenIssuePhase = hadIssue ? (firstOpenIssuePhase ?? .rowLookup) : .none
+                openObservation = OpenInstanceObservation(issuePhase: phase, landing: nil, accountSignedIn: nil)
+                return hadIssue ? (.failed, .testIssue) : (.failed, .notHittable)
+            }
+
+            var enteredLandingProbe = false
+            let reachedWorkbench: Bool
+            if issueCount == beforeTapIssues {
+                activeOpenIssuePhase = .landingProbe
+                enteredLandingProbe = true
+                reachedWorkbench = waitForWorkbench(app)
+            } else {
+                reachedWorkbench = false
+            }
+            activeOpenIssuePhase = nil
+
+            if reachedWorkbench && issueCount == beforeTapIssues {
+                openObservation = OpenInstanceObservation(issuePhase: .none, landing: .workbench, accountSignedIn: nil)
                 return (.passed, .ok)
             }
-            guard issueCount == beforeTapIssues else {
-                openObservation = OpenInstanceObservation(landing: .other, accountSignedIn: .unknown)
-                return (.failed, .testIssue)
-            }
-            // The open already failed cleanly (`wrong_landing`). Isolate extra read-only
+
+            let hadIssue = issueCount != beforeTapIssues
+            // The open already failed (`wrong_landing` or `test_issue`). Isolate extra read-only
             // observations in narrow non-strict XCTExpectFailure scopes so diagnostic AX issues
-            // cannot overwrite `wrong_landing` with `test_issue`.
+            // cannot overwrite `wrong_landing` with `test_issue` or alter the recorded `issue_phase`.
             let landing = runDiagnosticObservation(fallback: OpenLanding.other) { _ in
-                classifyFailedOpenLanding(in: app, web: web)
+                classifyFailedOpenLanding(in: app, web: web, allowWorkbench: hadIssue)
             }
-            let signedIn = runDiagnosticObservation(fallback: AccountSignedIn.unknown) { flag in
-                observeAccountSignedIn(in: app, web: web, issueFlag: flag)
-            }
-            openObservation = OpenInstanceObservation(landing: landing, accountSignedIn: signedIn)
-            return (.failed, .wrongLanding)
+            let signedIn: AccountSignedIn? = landing == .workbench
+                ? nil
+                : runDiagnosticObservation(fallback: AccountSignedIn.unknown) { flag in
+                    observeAccountSignedIn(in: app, web: web, issueFlag: flag)
+                }
+            let phase: OpenIssuePhase = hadIssue
+                ? (firstOpenIssuePhase ?? (enteredLandingProbe ? .landingProbe : .tap))
+                : .none
+            openObservation = OpenInstanceObservation(issuePhase: phase, landing: landing, accountSignedIn: signedIn)
+            return hadIssue ? (.failed, .testIssue) : (.failed, .wrongLanding)
         }
         step(.openConversation) {
             openNewConversation(in: web)
@@ -408,8 +451,13 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             && web.buttons["Continue with email"].firstMatch.exists
     }
 
-    private func classifyFailedOpenLanding(in app: XCUIApplication, web: XCUIElement) -> OpenLanding {
+    private func classifyFailedOpenLanding(
+        in app: XCUIApplication,
+        web: XCUIElement,
+        allowWorkbench: Bool = false
+    ) -> OpenLanding {
         guard web.exists else { return .other }
+        if allowWorkbench, workbenchComposer(in: web) != nil { return .workbench }
         // Do not infer `sign_in_page` from `runtime-open-awaiting-user` alone: `AppModel` enters
         // `.awaitingUser` for any `.authentication` finish (including OIDC consent). Use actual
         // login markers and `classifyRehearsalScreen`.
