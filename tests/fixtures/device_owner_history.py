@@ -8,9 +8,10 @@ from core.handlers import devices
 def owner_phones(prepare, monkeypatch):
     cfg = _config()
     def configure():
-        pair_health_install(cfg, monkeypatch)
+        cfg.save()
         return cfg
     moved = prepare('empty-file', configure=configure)
+    pair_health_install(cfg, monkeypatch)
     env = signed_phones(cfg)
     def add(name, names=('steps',)):
         phone, _ = env.add(name)

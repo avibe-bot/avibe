@@ -87,7 +87,8 @@ def test_live_health_reconciles_independently_of_channel_reader(channel,request,
 
 @pytest.mark.parametrize('ships', [False, True])
 @pytest.mark.parametrize('entry', ['list','single','bulk'])
-def test_settings_registry_failure_is_retryable_only_on_enabled_build(install,monkeypatch,ships,entry,precut_registry):
+@pytest.mark.usefixtures('historical_parent_writer')
+def test_settings_registry_failure_is_retryable_only_on_enabled_build(install,monkeypatch,ships,entry):
     pair_health_install(install,monkeypatch)
     owner, _, _ = phone(install,'owner-a')
     _, _, target = phone(install,'owner-b')

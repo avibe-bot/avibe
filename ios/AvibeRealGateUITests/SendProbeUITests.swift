@@ -25,6 +25,42 @@ struct SendControlProbe {
 }
 
 extension RealGateUITestCase {
+    /// Fixed canonical order of known Workbench/ChatPage chrome controls (existence queries only).
+    enum KnownBarKind: String {
+        case back, switchBot = "switch-bot", actions, attach, voice, send
+        case mainBot = "main-bot", new, inbox, workbench, projects, capabilities, apps, settings, account
+    }
+
+    /// Fixed-order existence predicates for known Workbench/ChatPage chrome controls only.
+    /// Never enumerates or reads arbitrary button labels from user content.
+    var knownBarControls: [(KnownBarKind, NSPredicate)] {
+        [
+            (.back, NSPredicate(format: "label == %@ OR label == %@ OR label == %@",
+                                "Back", "Back to Inbox", "Back to providers")),
+            (.switchBot, NSPredicate(format: "label ENDSWITH %@ OR label ENDSWITH %@",
+                                     ", switch Bot", "，切换伙伴")),
+            (.actions, NSPredicate(format: "label == %@", "Session actions")),
+            (.attach, NSPredicate(format: "label == %@", "Attach files")),
+            (.voice, NSPredicate(format: "label == %@ OR label == %@ OR label == %@",
+                                 "Voice input", "Finish recording", "Cancel recording")),
+            (.send, NSPredicate(format: "label == %@ OR label == %@ OR label == %@",
+                                "Send", "Send to queue", "Stop")),
+            (.mainBot, NSPredicate(format: "label ENDSWITH %@ OR label ENDSWITH %@",
+                                   ": tap to open, hold to speak", "：点一下打开对话，按住说话")),
+            (.new, NSPredicate(format: "label == %@ OR label == %@", "New", "New chat")),
+            (.inbox, NSPredicate(format: "label == %@ OR label MATCHES %@", "Inbox", "^Inbox [0-9]+\\+?$")),
+            (.workbench, NSPredicate(format: "label == %@", "Workbench")),
+            (.projects, NSPredicate(format: "label == %@", "Projects")),
+            (.capabilities, NSPredicate(format: "label == %@", "Capabilities")),
+            (.apps, NSPredicate(format: "label == %@", "Apps")),
+            (.settings, NSPredicate(format: "label == %@ OR label == %@ OR label == %@",
+                                    "Settings", "Settings…", "More Settings")),
+            (.account, NSPredicate(format: "label == %@ OR label == %@ OR label == %@ OR label BEGINSWITH %@ OR label ENDSWITH %@",
+                                   "Account", "Account and Avibes", "Sign out", "Account (",
+                                   ", current instance. Switch instance")),
+        ]
+    }
+
     func sendMatches(in webView: XCUIElement) -> [XCUIElement] {
         webView.buttons.matching(NSPredicate(format: "label == %@", "Send")).allElementsBoundByIndex
     }
@@ -84,11 +120,7 @@ final class SendProbeUITests: RealGateUITestCase {
     }
     private enum Tap: String { case hittable, coordinate, none }
     private enum Verdict: String { case reachable, covered, notFound = "not_found", blocked }
-    /// Fixed canonical order of known Workbench/ChatPage chrome controls (existence queries only).
-    private enum BarKind: String {
-        case back, switchBot = "switch-bot", actions, attach, voice, send
-        case mainBot = "main-bot", new, inbox, workbench, projects, capabilities, apps, settings, account
-    }
+    private typealias BarKind = KnownBarKind
     private struct PageDiagnostics {
         let barKinds: [BarKind]
         let composerExists: Bool
@@ -494,36 +526,6 @@ final class SendProbeUITests: RealGateUITestCase {
     private func mainBotButtons(in webView: XCUIElement) -> XCUIElementQuery {
         webView.buttons.matching(NSPredicate(format: "label ENDSWITH %@ OR label ENDSWITH %@",
                                              ": tap to open, hold to speak", "：点一下打开对话，按住说话"))
-    }
-
-    /// Fixed-order existence predicates for known Workbench/ChatPage chrome controls only.
-    /// Never enumerates or reads arbitrary button labels from user content.
-    private var knownBarControls: [(BarKind, NSPredicate)] {
-        [
-            (.back, NSPredicate(format: "label == %@ OR label == %@ OR label == %@",
-                                "Back", "Back to Inbox", "Back to providers")),
-            (.switchBot, NSPredicate(format: "label ENDSWITH %@ OR label ENDSWITH %@",
-                                     ", switch Bot", "，切换伙伴")),
-            (.actions, NSPredicate(format: "label == %@", "Session actions")),
-            (.attach, NSPredicate(format: "label == %@", "Attach files")),
-            (.voice, NSPredicate(format: "label == %@ OR label == %@ OR label == %@",
-                                 "Voice input", "Finish recording", "Cancel recording")),
-            (.send, NSPredicate(format: "label == %@ OR label == %@ OR label == %@",
-                                "Send", "Send to queue", "Stop")),
-            (.mainBot, NSPredicate(format: "label ENDSWITH %@ OR label ENDSWITH %@",
-                                   ": tap to open, hold to speak", "：点一下打开对话，按住说话")),
-            (.new, NSPredicate(format: "label == %@ OR label == %@", "New", "New chat")),
-            (.inbox, NSPredicate(format: "label == %@ OR label MATCHES %@", "Inbox", "^Inbox [0-9]+\\+?$")),
-            (.workbench, NSPredicate(format: "label == %@", "Workbench")),
-            (.projects, NSPredicate(format: "label == %@", "Projects")),
-            (.capabilities, NSPredicate(format: "label == %@", "Capabilities")),
-            (.apps, NSPredicate(format: "label == %@", "Apps")),
-            (.settings, NSPredicate(format: "label == %@ OR label == %@ OR label == %@",
-                                    "Settings", "Settings…", "More Settings")),
-            (.account, NSPredicate(format: "label == %@ OR label == %@ OR label == %@ OR label BEGINSWITH %@ OR label ENDSWITH %@",
-                                   "Account", "Account and Avibes", "Sign out", "Account (",
-                                   ", current instance. Switch instance")),
-        ]
     }
 
     /// Existence/count queries only; never read or print element labels.

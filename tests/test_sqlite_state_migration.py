@@ -2762,6 +2762,7 @@ def test_run_migrations_creates_initial_schema(tmp_path: Path) -> None:
         assert version == (ScriptDirectory.from_config(migrations.alembic_config(db_path)).get_current_head(),)
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_show_dispatch_state_removal_migration_preserves_existing_events(
     tmp_path: Path,
     monkeypatch,
@@ -3085,6 +3086,7 @@ def test_retirement_reason_migration_preserves_legacy_unknowns(tmp_path: Path) -
     assert version == (HEAD_REVISION,)
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_orphaned_owner_task_migration_marks_unbound_definitions(tmp_path: Path) -> None:
     """0052 blocks every resumable orphan and stops the ones still enabled."""
     db_path = tmp_path / "vibe.sqlite"
@@ -3201,6 +3203,7 @@ def test_orphaned_owner_task_migration_marks_unbound_definitions(tmp_path: Path)
         assert owner_marker(task_id) is None
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_show_annotation_migration_changes_only_the_user_send_index(
     tmp_path: Path,
 ) -> None:
@@ -3355,6 +3358,7 @@ def test_session_pinning_migration_preserves_existing_sessions_as_unpinned(tmp_p
     assert version == (HEAD_REVISION,)
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_session_visibility_migration_reparents_legacy_runs_and_self_anchors(tmp_path: Path) -> None:
     db_path = tmp_path / "vibe.sqlite"
     _seed_revision(db_path, "20260721_0031")
@@ -3600,6 +3604,7 @@ def _inbound_foreign_key_tables(target: str) -> set[str]:
     }
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_scope_id_nullability_repair_preserves_rows_and_references(
     tmp_path: Path,
 ) -> None:
@@ -4538,6 +4543,7 @@ def test_background_store_repairs_indexes_on_an_already_ready_schema(tmp_path: P
     )
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_run_migrations_adds_agent_events_from_previous_head(tmp_path: Path) -> None:
     db_path = tmp_path / "vibe.sqlite"
 
@@ -4565,6 +4571,7 @@ def test_run_migrations_adds_agent_events_from_previous_head(tmp_path: Path) -> 
     assert "ix_agent_events_turn_sequence_id" in agent_event_indexes
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_run_migrations_rebuilds_inbox_indexes_for_harness_inputs(tmp_path: Path) -> None:
     db_path = tmp_path / "vibe.sqlite"
 
@@ -4583,6 +4590,7 @@ def test_run_migrations_rebuilds_inbox_indexes_for_harness_inputs(tmp_path: Path
         assert "author = 'harness'" in _index_sql(conn, "ix_messages_inbox_user_send")
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_run_migrations_backfills_legacy_harness_prompt_identity(tmp_path: Path) -> None:
     db_path = tmp_path / "vibe.sqlite"
 
@@ -4622,6 +4630,7 @@ def test_run_migrations_backfills_legacy_harness_prompt_identity(tmp_path: Path)
     assert row == ("harness", "harness", "harness")
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_run_migrations_strips_vault_secret_preview_metadata(tmp_path: Path) -> None:
     db_path = tmp_path / "vibe.sqlite"
 
@@ -4668,6 +4677,7 @@ def test_run_migrations_strips_vault_secret_preview_metadata(tmp_path: Path) -> 
     assert "9999" not in json.dumps(rows)
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_vault_snapshot_uses_final_grant_id_readiness_model(tmp_path: Path) -> None:
     db_path = tmp_path / "vibe.sqlite"
 
@@ -4705,6 +4715,7 @@ def test_vault_snapshot_uses_final_grant_id_readiness_model(tmp_path: Path) -> N
     assert "scope_ref" not in columns
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_vault_links_are_preserved_as_skill_tags_before_drop(tmp_path: Path) -> None:
     db_path = tmp_path / "vibe.sqlite"
     _seed_revision(db_path, "20260627_0025")
@@ -4763,6 +4774,7 @@ def test_vault_links_are_preserved_as_skill_tags_before_drop(tmp_path: Path) -> 
     assert json.loads(rows["B_KEY"]) == ["skill:deploy"]
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_run_migrations_expires_legacy_pending_access_cards(tmp_path: Path) -> None:
     db_path = tmp_path / "vibe.sqlite"
     _seed_revision(db_path, "20260627_0025")
@@ -4820,6 +4832,7 @@ def test_run_migrations_expires_legacy_pending_access_cards(tmp_path: Path) -> N
     assert rows["req_sign"] == ("pending", None)
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_run_migrations_adds_case_folded_vault_secret_name_index(tmp_path: Path) -> None:
     db_path = tmp_path / "vibe.sqlite"
     _seed_revision(db_path, "20260703_0026")
@@ -5015,6 +5028,7 @@ def test_scope_agent_backfill_ignores_backend_only_routes(tmp_path: Path) -> Non
     assert row == ("", "legacy-subagent", "", "")
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_run_migrations_deletes_historical_message_tool_calls(tmp_path: Path) -> None:
     db_path = tmp_path / "vibe.sqlite"
 
@@ -5094,6 +5108,7 @@ def test_run_migrations_deletes_historical_message_tool_calls(tmp_path: Path) ->
     assert media_refs == [("media_result", "msg_result"), ("media_tool", None)]
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_run_migrations_deletes_tool_calls_when_stamping_unversioned_head_schema(tmp_path: Path) -> None:
     db_path = tmp_path / "vibe.sqlite"
     _seed_revision(db_path, "20260729_0042")
@@ -5372,6 +5387,7 @@ def test_run_migrations_repairs_head_columns_before_stamping_head(tmp_path: Path
     assert background_tables_ready(db_path) is True
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_background_tables_ready_requires_messages_type(tmp_path: Path) -> None:
     """A DB at the prior (20260530_0009) head — full tables but no messages.type —
     must report NOT ready so SQLiteBackgroundTaskStore triggers the migration;
@@ -6202,6 +6218,7 @@ def _insert_agent_session(
     )
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_run_migrations_session_anchor_unique_strips_dedups_and_reattaches(tmp_path: Path) -> None:
     # Build the pre-0011 schema, seed the exact legacy states 0011 must handle,
     # then upgrade to head and assert the three guarantees: OpenCode cwd anchors
@@ -7048,6 +7065,7 @@ def _write_discovered_chats(path: Path) -> None:
     )
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_media_reference_migration_derives_no_rows_from_existing_data(tmp_path: Path) -> None:
     """The revision creates the table. Nothing in the graph reads history to fill it.
 
@@ -7132,6 +7150,7 @@ def test_media_reference_migration_derives_no_rows_from_existing_data(tmp_path: 
     assert version == (HEAD_REVISION,)
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_background_tables_ready_requires_project_acl_and_media_references(tmp_path: Path) -> None:
     db_path = tmp_path / "vibe.sqlite"
     _seed_revision(db_path, "20260725_0035")
@@ -7143,6 +7162,7 @@ def test_background_tables_ready_requires_project_acl_and_media_references(tmp_p
     assert background_tables_ready(db_path) is True
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_run_migrations_upgrades_released_0030_to_acl_head(tmp_path: Path) -> None:
     db_path = tmp_path / "vibe.sqlite"
 

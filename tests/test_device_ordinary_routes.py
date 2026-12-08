@@ -10,7 +10,7 @@ from config.v2_config import V2Config
 from storage.lock import MigrationFileLock
 from tests.fixtures.device_serving_origin import serving_prepared_origin
 from tests.test_device_legacy_cut import released_home
-from tests.test_instance_address import OLD, address  # noqa: F401
+from tests.test_instance_address import OLD, predecessor_address  # noqa: F401
 from vibe import api, device_cutover_processes, runtime
 
 
@@ -22,7 +22,7 @@ def test_ordinary_routes_do_not_depend_on_private_storage(tmp_path, monkeypatch,
         released_home(tmp_path, 'v3.2.10', monkeypatch, 'released_schedule_items.py', '--empty')
     else:
         released_home(tmp_path, 'v3.2.10', monkeypatch, 'released_health_phone.py', 'pair')
-    request.getfixturevalue('address')
+    request.getfixturevalue('predecessor_address')
     cfg = V2Config.load()
     cfg.remote_access.vibe_cloud.backend_url = 'https://avibe.bot'
     cfg.save()

@@ -37,7 +37,7 @@ def _normalized_sql(value: str | None) -> str | None:
     )
 
 
-def test_definition_status_index_upgrades_and_downgrades_cleanly(tmp_path: Path) -> None:
+def test_definition_status_index_upgrades_and_downgrades_cleanly(tmp_path: Path, historical_parent_graph) -> None:
     path = tmp_path / "state.sqlite"
     migrations.run_migrations(path, revision=_REVISION.down_revision)
     assert _index_sql(path, _REVISION._INDEX) is None

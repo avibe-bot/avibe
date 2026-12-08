@@ -9,8 +9,8 @@ import asyncio
 from copy import deepcopy
 from datetime import datetime, timezone
 import json
+from contextlib import nullcontext
 from pathlib import Path
-from unittest.mock import patch
 
 
 def run(action: str, home: Path, *, expect) -> None:
@@ -73,12 +73,12 @@ def run(action: str, home: Path, *, expect) -> None:
             observation["metadata"]["observed_at"] = skills.timestamp(now)
             second = deepcopy(observation)
             second["id"] += "-shared"
-            with patch("storage.compatibility.VERIFIED_COMPACT_WRITER_EPOCH", 3):
+            with nullcontext():  # Use only the installed build's writer capability.
                 response = asyncio.run(store.append_response(session, message, final=True, cache=record))
                 asyncio.run(store.append_audit(session, "attempt", {"version": 1, "cache": record, "cache_state": [record]}))
                 with engine.begin() as conn:
                     raw = conn.execute(select(messages.c.content_json).where(messages.c.id == response.row_id)).scalar_one()
-                    assert "prefix" not in json.loads(raw)["model"]["cache"], "candidate wrote inline cache state"
+                    assert "prefix" not in json.loads(raw)["model"]["cache"], "released writer did not emit compact cache state"
                     for item in (observation, second):
                         assert skills.record(conn, item, enabled=lambda: True, now=now) == "accepted"
                     assert all("entries_ref" in json.loads(raw) for _, raw in raw_events(conn, [observation["id"], second["id"]]))
@@ -143,7 +143,7 @@ def run(action: str, home: Path, *, expect) -> None:
                 assert set(fixture["visible"]).issubset(row["id"] for row in vault.list_audit(conn, user_context=member))
                 high = conn.execute(select(state_meta.c.value_json).where(state_meta.c.key == "vault_audit_snapshot_high_water")).scalar_one()
                 assert int(high) >= 2
-            with patch("storage.compatibility.VERIFIED_COMPACT_WRITER_EPOCH", 3):
+            with nullcontext():  # Use only the installed build's writer capability.
                 asyncio.run(store.append_audit(session, "attempt", {"version": 1, "cache": record, "cache_state": [newer]}))
                 assert asyncio.run(restored(session)) == [newer]
                 with engine.begin() as conn:

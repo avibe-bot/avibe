@@ -81,7 +81,6 @@ def test_signed_catalog_and_exact_cleanup_keep_neighbors(tmp_path, tagged_device
     monkeypatch.setenv('AVIBE_HOME', str(home))
     did = json.loads((released.parent / 'phone.json').read_text())['target']
     install = V2Config.load()
-    pair_health_install(install, monkeypatch)
     path = mobile_store_path()
     assert path.is_relative_to(home) and not path.samefile(released / 'state/mobile/mobile.sqlite3')
     with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True)) as db, db:
@@ -91,6 +90,7 @@ def test_signed_catalog_and_exact_cleanup_keep_neighbors(tmp_path, tagged_device
         add_neighbor(db,'other-instance','other',False)
         add_neighbor(db,'ended',install.remote_access.vibe_cloud.instance_id,True)
     with serving_paired_origin(monkeypatch, install):
+        pair_health_install(install, monkeypatch)
         with closing(sqlite3.connect(paths.get_sqlite_state_path().as_uri() + '?mode=ro', uri=True)) as reg:
             reg.execute('BEGIN')
             cut.require_completed_main(reg)

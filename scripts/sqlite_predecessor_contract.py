@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Exercise one published predecessor before enabling migration or writer capabilities.
+"""Verify released predecessor storage behavior and independent build capabilities.
 
-CI checks both source claims. The publisher independently fills or clears both
-literals before packaging. There is no runtime lookup or persistent proof store.
-The --probe subprocess mode must not add this checkout to sys.path: -I imports the
-actual previous wheel, not today's editable/source implementation.
+Ordinary CI labels the published binary it tested. The 3.2.13 release promise
+requires stable v3.2.12, the real service and a same-home write round trip.
+Only then may publishing stamp the verified predecessor epoch. Isolated -I probe
+children import the selected wheel, not this checkout's product modules.
 """
 from __future__ import annotations
 
 import argparse
 from contextlib import closing
+import errno
 import hashlib
 import importlib.metadata
 import json
@@ -17,14 +18,36 @@ import os
 from pathlib import Path
 import re
 import runpy
+import shutil
 import sqlite3
+import stat
+import struct
 import subprocess
 import sys
 import tempfile
-from typing import NamedTuple
+from typing import NamedTuple, TypedDict
+from urllib.error import HTTPError
+from urllib.parse import quote
+from urllib.request import Request
+from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
 FUTURE_REVISION = "20991231_9999"
+# Text is persisted twice (plain and rich message content). Keep enough real
+# allocated data to exceed the floor and gap, without an unbounded seed WAL.
+BULK_MESSAGES = 1152
+BULK_BATCH = 32
+BULK_TEXT = 'synthetic release proof. ' * 7000
+COMPACT_HISTORY_TAG = 'v3.2.11'
+ADDITIVE_WRITER_TAG = 'v3.2.9'
+REGISTRY_WAL = 'state/vibe.sqlite-wal'
+REGISTRY_SHM = 'state/vibe.sqlite-shm'
+REGISTRY_JOURNAL = 'state/vibe.sqlite-journal'
+MIGRATION_LOCK = 'state/migration.lock'
+WAL_HEADER_BYTES = 32
+SHM_REGION_BYTES = 32 * 1024
+STRICT_PREDECESSOR = 'v3.2.12'
+PREVIEW_LIMIT = '3.2.13 fall-back: NOT PROVED (stable v3.2.12 unpublished)'
 EXTRA = {"opaque": ["future", {"value": 7}]}
 TABLES = ("scope_settings", "agent_sessions", "runtime_records", "run_definitions", "messages", "agent_events", "state_meta")
 
@@ -102,11 +125,77 @@ def _probe(action: str, home: Path) -> dict:
                 raise
             return {**identity, "supported_epochs": []}
         return {**identity, "supported_epochs": sorted(SUPPORTED_COMPATIBILITY_EPOCHS)}
-    if action == "open":
+    if action in ('seed-pairing', 'read-pairing', 'service-ready', 'contract-profile', 'seed-phone', 'projection-files'):
+        if action == 'contract-profile':
+            from alembic.script import ScriptDirectory
+            from storage import compatibility
+
+            graph = ScriptDirectory.from_config(migrations.alembic_config(db))
+            try:
+                from storage.device_migration_target import device_boundary
+            except ModuleNotFoundError as exc:
+                if exc.name != 'storage.device_migration_target':
+                    raise
+                return {**identity, 'cut': None, 'compact': getattr(compatibility, 'VERIFIED_COMPACT_WRITER_EPOCH', None)}
+            cut = device_boundary(graph)
+            if cut is None:
+                return {**identity, 'cut': None, 'compact': getattr(compatibility, 'VERIFIED_COMPACT_WRITER_EPOCH', None)}
+            from core import device_channel_release
+
+            revision = graph.get_current_head() if device_channel_release.SHIPS_V1 else cut.down_revision
+            return {**identity, "cut": cut.revision, "parent": cut.down_revision, "revision": revision,
+                    "epoch": migrations.declared_compatibility_epoch(graph, {revision}),
+                    "compact": compatibility.VERIFIED_COMPACT_WRITER_EPOCH}
+        probe = runpy.run_path(str(Path(__file__).with_name("sqlite_cut_release_probe.py")))
+        if action == 'service-ready':
+            return {**identity, **probe['service_ready'](home)}
+        if action == 'seed-phone':
+            return {**identity, **probe['seed_phone'](home)}
+        if action == 'projection-files':
+            source = json.loads((home / 'projection-sources.json').read_text())
+            return {**identity, **probe['projection_files'](home, source)}
+        return {**identity, "pairing": probe["pairing"](home, seed=action == "seed-pairing")}
+    if action == 'device-floor':
+        from storage.device_move_space import MOVE_FLOOR, _health_bytes
+
+        return {**identity, 'floor_bytes': max(MOVE_FLOOR, _health_bytes(home / 'state/mobile'))}
+    if action == 'parent-upgrade-path':
+        from alembic.script import ScriptDirectory
+        from storage.device_migration_target import device_boundary
+
+        graph = ScriptDirectory.from_config(migrations.alembic_config(db))
+        cut = device_boundary(graph)
+        head = graph.get_current_head()
+        if cut is None or head is None:
+            raise RuntimeError('Expected one installed cut-bearing head')
+        # Graph only: no SQLite open on the held home before the ordinary
+        # command. Its actual stamp and epoch are verified before service.
+        pending = [item.revision for item in graph.iterate_revisions(head, cut.down_revision)]
+        if not pending or pending[-1] != cut.revision:
+            raise RuntimeError('Installed upgrade path does not cross the device cut from the held parent')
+        return {**identity, 'parent_revision': cut.down_revision, 'candidate_head': head, 'pending_application': pending[:-1]}
+    if action == 'additive-parent':
+        from storage.device_migration_target import device_boundary
+
+        cut = device_boundary(migrations._script_directory(migrations.alembic_config(db)))
+        decision = migrations.preflight_database(db, revision=cut.down_revision, read_only=True)
+        if not decision.skip_snapshot or decision.stored_revisions == {cut.down_revision}:
+            raise RuntimeError('Released below-parent home did not qualify for the additive no-copy path')
+        result = migrations.run_migrations(db, revision=cut.down_revision)
+        if not result.skip_snapshot:
+            raise RuntimeError('Additive parent upgrade did not take the no-copy path')
+        _require_position(db, cut.down_revision, 3)
+        return {**identity, 'revision': cut.down_revision, 'pid': os.getpid()}
+    if action in ('open', 'open-read-only'):
         try:
-            migrations.run_migrations(db)
-        except migrations.IncompatibleDatabaseRevisionError:
-            return {**identity, "refused": True}
+            if action == 'open-read-only':
+                # Exercise old admission without writing its PID lock. This is
+                # only the rehearsal control, not a released writer claim.
+                migrations.preflight_database(db, read_only=True)
+            else:
+                migrations.run_migrations(db)
+        except migrations.IncompatibleDatabaseRevisionError as exc:
+            return {**identity, 'refused': True, 'reason': str(exc)}
         return {**identity, "refused": False}
 
     if action == "epoch3-prepare":
@@ -114,10 +203,15 @@ def _probe(action: str, home: Path) -> dict:
         from alembic.script import ScriptDirectory
         from storage.compatibility import BRIDGE_REVISION
 
-        from storage.device_migration_target import device_boundary
-
         graph = ScriptDirectory.from_config(migrations.alembic_config(db))
-        boundary = device_boundary(graph)
+        try:
+            from storage.device_migration_target import device_boundary
+        except ModuleNotFoundError as exc:
+            if exc.name != 'storage.device_migration_target':
+                raise
+            boundary = None
+        else:
+            boundary = device_boundary(graph)
         if boundary is not None:
             # Certify the actual last additive stamp, not just any epoch-3
             # ancestor. A stale/deferred fixture must fail before a reader runs.
@@ -156,8 +250,61 @@ def _probe(action: str, home: Path) -> dict:
 
     owner = AuthorizationContext(instance_role="owner")
     fixture_file = home / "rows.json"
-    if action in ("seed", "seed-head"):
-        importer.repair_sqlite_state(db_path=db, state_dir=db.parent)
+    run_file = home / 'proof-id'
+    run_id = run_file.read_text() if run_file.exists() else None
+    write_text = f'{run_id}:candidate' if action == 'write-head' else f'{run_id}:released' if run_id else 'new runtime'
+    previous_text = f'{run_id}:previous' if run_id else 'previous writer'
+    old_rows = home / 'released-rows.json'
+    if action in ('seed-bulk-history', 'read-bulk-history'):
+        # Keep capacity history in a separate session, so pagination in the
+        # ordinary round-trip fixture still exercises exactly the same rows.
+        engine = create_sqlite_engine(db)
+        bulk = home / 'bulk-rows.json'
+        def text(n):
+            return f'Isolated release history {run_id}/{n:04d}\n' + BULK_TEXT
+        try:
+            if action == 'seed-bulk-history':
+                sessions = SQLiteSessionsService(db)
+                try:
+                    session = sessions.reserve_standalone_agent_session(
+                        agent_backend='codex', session_anchor='capacity-history', workdir=str(home / 'workspace'),
+                        authorization_context=owner)
+                finally:
+                    sessions.close()
+                ids = []
+                for start in range(0, BULK_MESSAGES, BULK_BATCH):
+                    # The historical wheel writes every row. Commit batches so
+                    # WAL allocation does not scale with the entire fixture.
+                    with engine.begin() as conn:
+                        for n in range(start, min(start + BULK_BATCH, BULK_MESSAGES)):
+                            row = messages_service.append(conn, scope_id=None, session_id=session, platform='slack',
+                                                           author='agent', message_type='output', text=text(n))
+                            ids.append(row['id'])
+                bulk.write_text(json.dumps(ids))
+            ids = json.loads(bulk.read_text())
+            if len(ids) != BULK_MESSAGES or len(set(ids)) != BULK_MESSAGES:
+                raise RuntimeError('Incomplete released bulk-history witness')
+            with engine.connect() as conn:
+                for n, key in enumerate(ids):
+                    row = messages_service.get_message(conn, key)
+                    if row is None or row['text'] != text(n):
+                        raise RuntimeError('Released bulk history lost or changed a message')
+        finally:
+            engine.dispose()
+        return {**identity, 'new_messages': len(ids)}
+    if action == 'write-head':
+        old_rows.write_text(fixture_file.read_text())
+    if action in ('seed', 'seed-head', 'write-head'):
+        if action == 'seed-head':
+            # Prepare before attempting an ordinary open on the released home.
+            from alembic.script import ScriptDirectory
+
+            _prepare_fixture_registry(home, db)
+            graph = ScriptDirectory.from_config(migrations.alembic_config(db))
+            head = graph.get_current_head()
+            _require_position(db, head, migrations.declared_compatibility_epoch(graph, {head}))
+        if action != 'write-head':
+            importer.repair_sqlite_state(db_path=db, state_dir=db.parent)
         settings = SQLiteSettingsService(db)
         sessions = SQLiteSessionsService(db)
         harness = SQLiteBackgroundTaskStore(db)
@@ -191,25 +338,17 @@ def _probe(action: str, home: Path) -> dict:
             with sessions.engine.begin() as conn:
                 message = messages_service.append(
                     conn, scope_id=None, session_id=session, platform="slack", author="agent", message_type="output",
-                    content={"text": "new runtime", "reader_contract_extra": EXTRA},
+                    content={"text": write_text, "reader_contract_extra": EXTRA},
                 )
                 event = agent_events_service.append(
                     conn, scope_id=None, session_id=session, platform="slack", event_type="tool_call",
                     text="new tool trace", content={"reader_contract_extra": EXTRA},
                 )
-            fixture_file.write_text(json.dumps({"session": session, "message": message["id"], "event": event["id"]}))
+            fixture_file.write_text(json.dumps({"session": session, "message": message["id"], "event": event["id"], "text": write_text}))
         finally:
             settings.close()
             sessions.close()
             harness.close()
-        if action == "seed-head":
-            # A deferred seed at the parent isn't evidence about the graph head.
-            from alembic.script import ScriptDirectory
-
-            _prepare_fixture_registry(home, db)
-            graph = ScriptDirectory.from_config(migrations.alembic_config(db))
-            head = graph.get_current_head()
-            _require_position(db, head, migrations.declared_compatibility_epoch(graph, {head}))
         return identity
 
     fixture = json.loads(fixture_file.read_text())
@@ -228,10 +367,13 @@ def _probe(action: str, home: Path) -> dict:
         assert watch is not None and not watch["enabled"]
         with engine.connect() as conn:
             message = messages_service.get_message(conn, fixture["message"])
-            assert message["type"] == "output" and message["text"] == "new runtime"
+            assert message["type"] == "output" and message["text"] == fixture["text"]
             assert message["content"]["reader_contract_extra"] == EXTRA
             history = messages_service.list_session_messages(conn, session_id=fixture["session"], authorization_context=owner)
             assert any(row["id"] == fixture["message"] for row in history["messages"])
+            if old_rows.exists():
+                original = json.loads(old_rows.read_text())
+                assert any(row['id'] == original['message'] and row['text'] == original['text'] for row in history['messages'])
         if action == "exercise":
             state.channels["slack::reader-contract"].require_mention = True
             settings.save_state(state, user_context=owner)
@@ -242,7 +384,7 @@ def _probe(action: str, home: Path) -> dict:
             with engine.begin() as conn:
                 messages_service.append(
                     conn, scope_id=None, session_id=fixture["session"], platform="slack", author="agent",
-                    message_type="output", text="previous writer",
+                    message_type="output", text=previous_text,
                 )
                 agent_events_service.append(
                     conn, scope_id=None, session_id=fixture["session"], platform="slack",
@@ -253,8 +395,8 @@ def _probe(action: str, home: Path) -> dict:
             assert watch["name"] == "previous writer"
             with engine.connect() as conn:
                 history = messages_service.list_session_messages(conn, session_id=fixture["session"], authorization_context=owner)
-                assert any(row["text"] == "previous writer" for row in history["messages"])
-        else:
+                assert any(row["text"] == previous_text for row in history["messages"])
+        elif action != 'read-seed':
             raise ValueError(f"unknown probe action {action}")
     finally:
         settings.close()
@@ -306,7 +448,6 @@ def _projection_probe(action: str, home: Path) -> None:
     try:
         if action == "projection-seed":
             import asyncio
-            from unittest.mock import patch
 
             from core.agent_core.messages import AssistantMessage, Origin, ToolCallBlock, ToolResultMessage, UserMessage, text
             from core.message_mirror import persist_agent_message
@@ -335,18 +476,15 @@ def _projection_probe(action: str, home: Path) -> None:
                                                                               is_error=bool(index)), details={})
                 return responses
             responses = asyncio.run(seed())
-            with patch("core.message_mirror.get_cached_sqlite_engine", return_value=engine), \
-                    patch("core.message_mirror._activity_streaming_enabled", return_value=False), \
-                    patch("storage.compatibility.VERIFIED_COMPACT_WRITER_EPOCH", 3):
-                context = MessageContext(user_id="contract", channel_id="contract", platform="avibe",
-                                         platform_specific={"agent_session_id": session, "suppress_delivery": True})
-                with engine.connect() as conn:
-                    steps = tool_activity_service.response_steps(conn, session_id=session, response_ids=responses)
-                assert len(steps) == 2
-                for step in steps:
-                    errors = []
-                    persist_agent_message(context, "toolcall", step["text"], metadata=step["metadata"], error_sink=errors)
-                    assert not errors, errors
+            context = MessageContext(user_id="contract", channel_id="contract", platform="avibe",
+                                     platform_specific={"agent_session_id": session, "suppress_delivery": True})
+            with engine.connect() as conn:
+                steps = tool_activity_service.response_steps(conn, session_id=session, response_ids=responses)
+            assert len(steps) == 2
+            for step in steps:
+                errors = []
+                persist_agent_message(context, "toolcall", step["text"], metadata=step["metadata"], error_sink=errors)
+                assert not errors, errors
             fixture_path.write_text(json.dumps({"responses": responses}))
         fixture = json.loads(fixture_path.read_text())
         with engine.connect() as conn:
@@ -378,12 +516,6 @@ def _projection_probe(action: str, home: Path) -> None:
 
 
 def _run(*args: str, **kwargs) -> str:
-    if args[:2] == ("gh", "api") or args[:3] == ("gh", "release", "download"):
-        # Lazy import: isolated --probe processes must import only the actual
-        # predecessor wheel, not this checkout's scripts or dependencies.
-        from scripts.release_asset_download import run_gh_read
-
-        return run_gh_read(*args[1:], **kwargs)
     result = subprocess.run(args, check=True, capture_output=True, text=True, **kwargs)
     return result.stdout
 
@@ -398,8 +530,55 @@ def _is_avibe_release(tag: str) -> bool:
     return True
 
 
+def _requires_3212(tag: str | None) -> bool:
+    if tag is None:
+        return False
+    from scripts.release_package_version import package_version_from_release_tag
+
+    return re.match(r'^3\.2\.13(?:$|\D)', package_version_from_release_tag(tag)) is not None
+
+
+def _github_releases(repo: str, tail: str):
+    from scripts.release_asset_download import retry_urlopen
+
+    if not re.fullmatch(r'[\w.-]+/[\w.-]+', repo, re.ASCII):
+        raise RuntimeError('Invalid public releases repository')
+    request = Request(f'https://api.github.com/repos/{repo}/releases{tail}',
+                      headers={'Accept': 'application/vnd.github+json', 'User-Agent': 'avibe-sqlite-proof'})
+    return retry_urlopen(request, lambda response: (json.load(response), response.headers.get('Link', '')))
+
+
+def _release_pages(repo: str):
+    for page in range(1, 101):
+        entries, links = _github_releases(repo, f'?per_page=100&page={page}')
+        if not isinstance(entries, list):
+            raise RuntimeError('Public releases API did not return a release list')
+        yield entries
+        if 'rel="next"' not in links:
+            return
+    raise RuntimeError('Public release list exceeded the proof pagination limit')
+
+
+def _published_3212(repo: str) -> dict | None:
+    try:
+        return _stable_release(repo, STRICT_PREDECESSOR)
+    except HTTPError as exc:
+        if exc.code != 404:
+            raise
+        return None
+
+
 def previous_release(repo: str, *, release_tag: str | None = None) -> dict:
-    pages = json.loads(_run("gh", "api", f"repos/{repo}/releases?per_page=100", "--paginate", "--slurp"))
+    if release_tag is None or _requires_3212(release_tag):
+        release = _published_3212(repo)
+        if release is not None:
+            return release
+        if release_tag is not None:
+            raise RuntimeError(f'{PREVIEW_LIMIT}; an RC cannot satisfy this release proof')
+        # Rehearse this release chain with the last stable before v3.2.12.
+        # No RC appears in either slot, even if published more recently.
+        return _stable_release(repo, COMPACT_HISTORY_TAG)
+    pages = _release_pages(repo)
     # The repository also publishes managed-runtime assets (model-hub-engine-v*,
     # git-runtime-v*); they carry no Avibe wheel and are never a predecessor.
     releases = [item for page in pages for item in page if not item["draft"] and item.get("published_at")
@@ -420,23 +599,26 @@ def _probe_env(home: Path, *, tmpdir: str | None = None) -> dict[str, str]:
     env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "LANG") if key in os.environ}
     for name, subdir in {
         "HOME": "home", "AVIBE_HOME": ".", "XDG_CONFIG_HOME": "config", "XDG_DATA_HOME": "data",
-        "XDG_STATE_HOME": "xdg-state", "XDG_CACHE_HOME": "cache", "TMPDIR": "tmp",
+        "XDG_STATE_HOME": "xdg-state", "XDG_CACHE_HOME": "cache", "XDG_RUNTIME_DIR": "xdg-runtime",
+        "TMPDIR": "tmp", "SQLITE_TMPDIR": "tmp",
     }.items():
-        path = Path(tmpdir) if name == "TMPDIR" and tmpdir else home / subdir
+        path = Path(tmpdir) if tmpdir and name in ('TMPDIR', 'SQLITE_TMPDIR') else home / subdir
         path.mkdir(parents=True, exist_ok=True)
         env[name] = str(path)
     return env
 
 
 def run_probe(python: Path, action: str, home: Path, *, current: bool = False) -> dict:
-    command = [str(python), "-I"]
+    command = [str(python), "-IB"]
     arguments = [str(Path(__file__).resolve()), "--probe", action, "--home", str(home)]
     if current:
         # Only the candidate process gets source imports. The released binary
         # always executes the external script with isolated site-packages.
         command += ["-c", f"import sys,runpy;sys.path.insert(0,{str(ROOT)!r});sys.argv=sys.argv[1:];runpy.run_path(sys.argv[0],run_name='__main__')"]
+    env = _probe_env(home)
     try:
-        result = _run(*command, *arguments, cwd=home, env=_probe_env(home, tmpdir=os.environ.get("TMPDIR")))
+        timeout = 300 if action in ('seed-bulk-history', 'read-bulk-history') else 75
+        result = _run(*command, *arguments, cwd=home, env=env, timeout=timeout)
     except subprocess.CalledProcessError as exc:
         # These subprocesses receive only the sanitized fixture environment.
         raise RuntimeError(f"Isolated {action} probe failed:\n{exc.stderr[-6000:]}") from exc
@@ -451,7 +633,10 @@ def _artifacts(home: Path) -> dict[str, bytes]:
 
 def _logical_db(db: Path) -> str:
     with closing(sqlite3.connect(db)) as conn:
-        return "\n".join(conn.iterdump())
+        digest = hashlib.sha256()
+        for statement in conn.iterdump():
+            digest.update(statement.encode('utf-8') + b'\n')
+        return digest.hexdigest()
 
 
 def _column_values(conn: sqlite3.Connection, table: str) -> dict[tuple, tuple]:
@@ -464,84 +649,397 @@ def _column_values(conn: sqlite3.Connection, table: str) -> dict[tuple, tuple]:
 
 class BuildCapabilities(NamedTuple):
     predecessor_epoch: int | None
-    compact_writer_epoch: int | None
+    pre_cut_no_copy_epoch: int | None = None
 
 
 def _require_position(db: Path, revision: str, epoch: int) -> None:
-    with closing(sqlite3.connect(db)) as conn:
+    with closing(sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
+        conn.execute('BEGIN')
         stamps = conn.execute("SELECT version_num FROM alembic_version").fetchall()
         marker = conn.execute("SELECT value_json FROM state_meta WHERE key='compatibility_epoch'").fetchone()
     if stamps != [(revision,)] or marker != (str(epoch),):
         raise RuntimeError(f"Expected fixture at {revision} epoch {epoch}; found {stamps}, {marker}")
 
 
-def _verify_compact_writers(python: Path, home: Path, reader: dict) -> int | None:
-    """No subprocess/fixture exception is a completed reader verdict."""
-    db = home / "state" / "vibe.sqlite"
-    candidate = Path(sys.executable)
-    prepared = run_probe(candidate, "epoch3-prepare", home, current=True)
-    revision = prepared["revision"]
-    if set(prepared) != {"storage", "version", "revision"} or not isinstance(revision, str) or not revision:
-        raise RuntimeError(f"Unexpected epoch3-prepare result: {prepared}")
-    candidate_identity = {key: prepared[key] for key in ("storage", "version")}
-    reader_identity = {key: reader[key] for key in candidate_identity}
-    _require_position(db, revision, 3)
+def _protected_bytes(home: Path, *, ignore: set[str]) -> dict[str, str]:
+    paths = [*(home / 'state').rglob('*'), *(home / 'config').rglob('*')]
+    result = {}
+    for path in paths:
+        relative = str(path.relative_to(home))
+        if relative in ignore:
+            continue
+        if path.is_symlink():
+            value = 'link:' + os.readlink(path)
+        elif path.is_dir():
+            value = 'directory'
+        elif path.is_file():
+            with path.open('rb') as file:
+                value = hashlib.file_digest(file, 'sha256').hexdigest()
+        else:
+            value = 'special'
+        result[relative] = value
+    return result
 
-    def passed(action: str, *, current: bool, stamp: str = revision) -> bool:
-        read_only = action in ("epoch3-read", "projection-read")
-        before = (_logical_db(db), _artifacts(home)) if read_only else None
-        result = run_probe(candidate if current else python, action, home, current=current)
-        expected = {**(candidate_identity if current else reader_identity), "stage": action}
-        verdict = result.get("verdict")
-        if result != {**expected, "verdict": verdict} or not (
-            verdict == "passed" or (not current and verdict in READER_FACTS[action])
-        ):
-            raise RuntimeError(f"Unexpected {action} probe result: {result}")
-        _require_position(db, stamp, 3)
-        if read_only and before != (_logical_db(db), _artifacts(home)):
-            verdict = "read-only state changed"
-        if verdict == "passed":
-            return True
-        warning = (f"Released SQLite reader failed {action} ({verdict}); withholding both the migration "
-                   "and compact-writer capabilities. Snapshots and verbose writes remain enabled.")
-        print(f"WARNING: {warning}", file=sys.stderr, flush=True)
-        if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
-            with Path(summary).open("a", encoding="utf-8") as stream:
-                print(f"- **Warning:** {warning}", file=stream)
+
+def _valid_wal_header(header: bytes) -> bool:
+    # Eight big-endian words. The magic selects the byte order of the
+    # checksum input, not of the two stored checksum words.
+    if len(header) != WAL_HEADER_BYTES:
         return False
+    magic, version, page_size, _, _, _, first, second = struct.unpack('>8I', header)
+    if (magic not in (0x377F0682, 0x377F0683) or version != 3007000
+            or not 512 <= page_size <= 65536 or page_size & (page_size - 1)):
+        return False
+    words = struct.unpack('<6I' if magic == 0x377F0682 else '>6I', header[:24])
+    s0 = s1 = 0
+    for a, b in zip(words[::2], words[1::2]):
+        s0 = (s0 + a + s1) & 0xFFFFFFFF
+        s1 = (s1 + b + s0) & 0xFFFFFFFF
+    return (s0, s1) == (first, second)
 
-    for action, current in (("epoch3-seed", True), ("epoch3-read", False), ("epoch3-exercise", False),
-                            ("epoch3-return", True), ("projection-seed", True), ("projection-read", False)):
-        if not passed(action, current=current):
-            return None
-    # Keep the projection compatible-open control. No further writer uses this DB.
-    with closing(sqlite3.connect(db)) as conn, conn:
-        conn.execute("UPDATE alembic_version SET version_num=?", (FUTURE_REVISION,))
-    if not passed("projection-read", current=False, stamp=FUTURE_REVISION):
+
+def _refusal_sidecar_allocation(home: Path, block_size: int) -> int:
+    if os.path.lexists(home / REGISTRY_JOURNAL):
+        raise RuntimeError('Rollback journal present around the refused ordinary command')
+    total = 0
+    for name, max_size in ((REGISTRY_WAL, WAL_HEADER_BYTES), (REGISTRY_SHM, SHM_REGION_BYTES)):
+        path = home / name
+        try:
+            entry = path.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+            raise RuntimeError(f'Unexpected SQLite side-file type: {name}')
+        if name == REGISTRY_WAL and entry.st_size and (
+            entry.st_size != WAL_HEADER_BYTES or not _valid_wal_header(path.read_bytes())
+        ):
+            raise RuntimeError('Refusal WAL is not empty or a valid zero-frame header')
+        allocated = entry.st_blocks * 512
+        rounded_limit = ((entry.st_size + block_size - 1) // block_size) * block_size
+        if entry.st_size > max_size or allocated > rounded_limit:
+            raise RuntimeError(f'SQLite side file exceeds its refusal allocation bound: {name}')
+        total += allocated
+    return total
+
+
+def _migration_lock_stamp(home: Path, block_size: int) -> tuple[tuple, int] | None:
+    path = home / MIGRATION_LOCK
+    try:
+        entry = path.lstat()
+    except FileNotFoundError:
         return None
-    print(json.dumps({"compact_writer_contract": "passed", "revision": revision, "verified_epoch": 3}), flush=True)
-    return 3
+    allocated = entry.st_blocks * 512
+    if (not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1 or not 1 <= entry.st_size <= 10
+            or allocated > block_size or not re.fullmatch(rb'[1-9][0-9]*', path.read_bytes())):
+        raise RuntimeError('Refusal migration.lock is not a regular, single-link PID stamp')
+    return ((entry.st_dev, entry.st_ino, entry.st_mode, entry.st_uid, entry.st_gid), allocated)
 
 
-def verify_predecessor(python: Path, home: Path, *, expected_version: str, require_refusal: bool = False) -> BuildCapabilities:
+def _run_ordinary_cli(python: Path, home: Path, env: dict) -> subprocess.CompletedProcess:
+    return subprocess.run([str(python), '-B', str(python.parent / 'vibe'), 'task', 'list', '--global'],
+                          cwd=home, env=env, capture_output=True, timeout=30)
+
+
+def _ordinary_command(python: Path, home: Path, *, required: bool, block_size: int) -> int:
+    """Enforce the selected CLI outcome and return permitted physical growth."""
+    env = _probe_env(home)
+    ignored = {REGISTRY_WAL, REGISTRY_SHM}
+    if required:
+        ignored.add(MIGRATION_LOCK)
+    before = _protected_bytes(home, ignore=ignored)
+    before_allocated = _refusal_sidecar_allocation(home, block_size)
+    before_lock = _migration_lock_stamp(home, block_size) if required else None
+    result = _run_ordinary_cli(python, home, env)
+    if not required:
+        if result.returncode != 0:
+            raise RuntimeError(f'Schema-complete ordinary opener was not admitted: {result.stderr!r}')
+        if before != _protected_bytes(home, ignore=ignored):
+            raise RuntimeError('Admitted ordinary read changed protected bytes')
+        return max(0, _refusal_sidecar_allocation(home, block_size) - before_allocated)
+    try:
+        reason = json.loads(result.stderr)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        reason = None
+    if result.returncode != 1 or result.stdout or not isinstance(reason, dict) or (
+        reason.get('schema_version'), reason.get('ok'), reason.get('kind'), reason.get('code'), reason.get('execution')
+    ) != (1, False, 'error', 'service_update_pending', 'not_executed'):
+        raise RuntimeError(f'Candidate ordinary command did not refuse with service_update_pending: '
+                           f'exit={result.returncode}, stdout={result.stdout!r}, stderr={result.stderr!r}')
+    after_allocated = _refusal_sidecar_allocation(home, block_size)
+    if _protected_bytes(home, ignore=ignored) != before:
+        raise RuntimeError('Refused ordinary command changed protected bytes')
+    after_lock = _migration_lock_stamp(home, block_size)
+    if before_lock is not None and (after_lock is None or after_lock[0] != before_lock[0]):
+        raise RuntimeError('Refusal removed, replaced or changed metadata of migration.lock')
+    return max(0, after_allocated + (after_lock[1] if after_lock else 0)
+                  - before_allocated - (before_lock[1] if before_lock else 0))
+
+
+def _run_candidate_service(python: Path, home: Path, *, expected_position: tuple, pairing: dict,
+                           source: dict) -> dict:
+    env = _probe_env(home)
+    with (home / 'service.out').open('w+') as log:
+        process = subprocess.Popen(
+            [str(python), '-IB', '-m', 'vibe.service_main'],
+            cwd=home, env=env, stdout=log, stderr=subprocess.STDOUT,
+        )
+        try:
+            ready = run_probe(python, 'service-ready', home)
+            if process.poll() is not None or ready['pid'] != process.pid:
+                raise RuntimeError('The answering service was not the launched candidate')
+            if tuple(ready['position']) != expected_position or ready['pairing'] != pairing:
+                raise RuntimeError('Serving candidate did not reach head with the released pairing intact')
+        except Exception:
+            log.seek(0)
+            print(log.read()[-6000:], file=sys.stderr, flush=True)
+            raise
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=20)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=10)
+        if not ready.get('storage') or not Path(ready['storage']).is_relative_to(python.parent.parent):
+            raise RuntimeError('Readiness client imported the wrong binary')
+        if process.returncode != 0:
+            raise RuntimeError(f'Candidate service terminated with exit {process.returncode}')
+    (home / 'projection-sources.json').write_text(json.dumps(source, ensure_ascii=False))
+    projection = run_probe(python, 'projection-files', home)
+    if (projection.get('storage'), projection.get('version')) != (ready['storage'], ready['version']):
+        raise RuntimeError('Device evidence verification imported the wrong candidate wheel')
+    return projection
+
+
+def _copy_build_source(source: Path, destination: Path) -> None:
+    # ui/dist is a mandatory wheel input. Discard only root packaging output,
+    # not other directories with that name.
+    def ignored(path, names):
+        excluded = {'node_modules', '.venv', '.pytest_cache', '__pycache__'}
+        if Path(path) == source:
+            excluded.update(('dist', 'release-automation', 'runtime-artifacts', 'ci-junit'))
+        return excluded.intersection(names)
+
+    shutil.copytree(source, destination, symlinks=True, ignore=ignored)
+
+
+def _build_candidate(work: Path) -> Path:
+    wheel_dir = work / 'candidate-wheel'
+    # Hatch's VCS hook writes vibe/_version.py; build in the bounded mount,
+    # never make the release checkout writable to the proof processes.
+    build_source = work.parent / 'build-source'
+    _copy_build_source(ROOT, build_source)
+    try:
+        _run('uv', 'build', '--wheel', '--out-dir', str(wheel_dir), cwd=build_source, timeout=180)
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(f'Candidate wheel build failed before the release proof:\n{exc.stderr[-4000:]}') from exc
+    finally:
+        shutil.rmtree(build_source)
+    [wheel] = wheel_dir.glob('avibe_os-*-py3-none-any.whl')
+    venv = work / 'candidate'
+    _run('uv', 'venv', '--python', sys.executable, str(venv), timeout=60)
+    python = venv / 'bin/python'
+    _run('uv', 'pip', 'install', '--python', str(python), str(wheel), timeout=180)
+    version = wheel.name.split('-')[1]
+    print(json.dumps({'candidate_wheel': wheel.name, 'version': version,
+                      'digest': 'sha256:' + hashlib.sha256(wheel.read_bytes()).hexdigest(),
+                      'source_sha': _run('git', '-C', str(ROOT), 'rev-parse', 'HEAD').strip()}), flush=True)
+    return python
+
+
+def _capacity_volume() -> Path:
+    from scripts.sqlite_proof_capacity import verify_volume
+
+    root = os.environ.get('AVIBE_SQLITE_PROOF_VOLUME')
+    if not root:
+        raise RuntimeError('Missing dedicated SQLite release-proof volume')
+    volume = Path(root).resolve(strict=True)
+    verify_volume(volume)
+    return volume
+
+
+def _cut_probe(action: str, interpreter: Path, identity: dict, home: Path) -> dict:
+    result = run_probe(interpreter, action, home)
+    if any(result.get(key) != identity[key] for key in ('version', 'storage')):
+        raise RuntimeError(f'{action}: probe imported the wrong installed binary')
+    if action in ('epoch3-read', 'epoch3-seed', 'epoch3-exercise', 'epoch3-return', 'projection-seed', 'projection-read'):
+        if set(result) != {'version', 'storage', 'stage', 'verdict'} or result.get('stage') != action:
+            raise RuntimeError(f'Unexpected {action} probe result: {result}')
+        if result['verdict'] != 'passed':
+            raise RuntimeError(f'{action}: {result["verdict"]}')
+    return result
+
+
+def _seed_cut(candidate: Path, history_python: Path, home: Path) -> dict:
+    profile = run_probe(candidate, 'contract-profile', home)
+    # Only the released seed writer's compact setting is evidence.
+    profile.pop('compact', None)
+    if not Path(profile['storage']).is_relative_to(candidate.parent.parent) or not profile['cut']:
+        raise RuntimeError(f'Candidate proof did not import the installed cut-bearing wheel: {profile}')
+    history = run_probe(history_python, 'contract-profile', home)
+    if not Path(history['storage']).is_relative_to(history_python.parent.parent) or history.get('compact') != 3:
+        raise RuntimeError(f'Released compact-history writer is not authorized at epoch 3: {history}')
+    run_id = uuid4().hex
+    (home / 'proof-id').write_text(run_id)
+    db = home / 'state/vibe.sqlite'
+
+    def probe(action):
+        return _cut_probe(action, history_python, history, home)
+
+    probe('epoch3-prepare')
+    _require_position(db, profile['parent'], 3)
+    probe('seed')
+    pairing = probe('seed-pairing')['pairing']
+    paired_device = probe('seed-phone')['paired_device']
+    for action in ('epoch3-seed', 'projection-seed', 'epoch3-read', 'projection-read'):
+        probe(action)
+    if probe('seed-bulk-history')['new_messages'] != BULK_MESSAGES:
+        raise RuntimeError('Bulk fixture must be committed by the released application writer')
+    # Do not reopen SQLite after the final released writer closes. That could
+    # create side files which would then be copied into the exercise baseline.
+    floor = _cut_probe('device-floor', candidate, profile, home)['floor_bytes']
+    return dict(profile=profile, history=history, run_id=run_id, pairing=pairing, paired_device=paired_device, floor=floor)
+
+
+def _require_same_inodes(home: Path, source: dict) -> None:
+    for role, path in [('main', home / 'state/vibe.sqlite'), ('private', home / 'state/mobile/mobile.sqlite3')]:
+        state = path.lstat()
+        if path.is_symlink() or [state.st_dev, state.st_ino] != source['inodes'][role]:
+            raise RuntimeError(f'Proof no longer uses the original {role} database inode')
+
+
+def _verify_cut_release(python: Path, candidate: Path, home: Path, reader: dict, *, strict: bool, seed: dict) -> int | None:
+    from scripts.sqlite_proof_capacity import check_window, constrain
+
+    volume = _capacity_volume()
+    profile, run_id = (seed[key] for key in ('profile', 'run_id'))
+    db = home / 'state/vibe.sqlite'
+    print(json.dumps({'cut_release_run': run_id, 'installed_candidate': profile,
+                      'installed_fallback': reader, 'installed_compact_history_writer': seed['history']}), flush=True)
+
+    def probe(action, role):
+        interpreter, identity = (candidate, profile) if role == 'candidate' else (python, reader)
+        return _cut_probe(action, interpreter, identity, home)
+
+    path = probe('parent-upgrade-path', 'candidate')
+    head = profile['revision'], profile['epoch']
+    if (head[0] == profile['parent'] or head[1] < 4
+            or path['parent_revision'] != profile['parent'] or path['candidate_head'] != head[0]):
+        raise RuntimeError('Candidate and released seed do not match the cut-bearing service target')
+    refusal_required = bool(path['pending_application'])
+    print(json.dumps({'cut_release_run': run_id, 'seed_revision': profile['parent'],
+                      'candidate_head': head[0], 'pending_application': path['pending_application']}), flush=True)
+    if not refusal_required:
+        print('candidate adds no pending schema: refusal not applicable', flush=True)
+    probe_tools = runpy.run_path(str(Path(__file__).with_name('sqlite_cut_release_probe.py')))
+    inodes = {role: [entry.st_dev, entry.st_ino] for role, entry in (
+        ('main', db.lstat()), ('private', (home / 'state/mobile/mobile.sqlite3').lstat()),
+    )}
+    floor = probe('device-floor', 'candidate')['floor_bytes']
+    if floor != seed['floor']:
+        raise RuntimeError('Device move floor changed after transplanting the seed')
+    env = _probe_env(home)
+    (home / 'state/backups').mkdir(exist_ok=True)
+    with constrain(volume, home, env, floor=floor) as baseline:
+        print(json.dumps({'cut_release_run': run_id, 'exercise_capacity': baseline}), flush=True)
+        before_used = baseline['used_bytes_before']
+        # No verifier opens either held DB before these two physical samples.
+        allowed_growth = _ordinary_command(candidate, home, required=refusal_required,
+                                           block_size=baseline['filesystem_block_bytes'])
+        refused = refusal_required
+        after_open = check_window(volume, db, floor, stage='after ordinary opener')
+        after_used = after_open['used_bytes_before']
+        print(json.dumps({'cut_release_run': run_id, 'capacity_after_ordinary_opener': after_open,
+                          'ordinary_command': 'service_update_pending/not_executed' if refused else 'admitted (schema-complete; not refusal evidence)',
+                          'ordinary_used_bytes': [before_used, after_used],
+                          'ordinary_allowed_allocation_growth_bytes': allowed_growth}), flush=True)
+        if after_used - before_used > allowed_growth:
+            raise RuntimeError('Ordinary command grew the bounded volume beyond SQLite side-file and permitted PID stamp allocation')
+        _require_same_inodes(home, {'inodes': inodes})
+        _require_position(db, profile['parent'], 3)
+        source = probe_tools['source_facts'](home, seed['paired_device'])
+        remaining = check_window(volume, db, floor, stage='after held position verification')
+        print(json.dumps({'cut_release_run': run_id, 'capacity_after_position_check': remaining}), flush=True)
+        if not refused:
+            print(json.dumps({'cut_release_run': run_id,
+                              'free_bytes_after_ordinary_admission': after_open['available_bytes']}), flush=True)
+        return _cross_and_reopen(python, candidate, home, reader, strict=strict, seed=seed, source=source,
+                                 probe=probe, head=head, refused=refused, probe_tools=probe_tools)
+
+
+def _cross_and_reopen(python, candidate, home, reader, *, strict, seed, source, probe, head, refused, probe_tools):
+    run_id, pairing = seed['run_id'], seed['pairing']
+    db = home / 'state/vibe.sqlite'
+    projection = _run_candidate_service(candidate, home, expected_position=head, pairing=pairing, source=source)
+    _require_position(db, *head)
+    _require_same_inodes(home, source)
+    probe_tools['integrity'](db)
+    print(json.dumps({'cut_release_run': run_id, 'paired_projection': {
+        key: projection[key] for key in ('source_bytes', 'images', 'max_image_bytes', 'total_image_bytes',
+                                         'manifest_bytes', 'missing_device_control')},
+        'fixed_image_bounds': probe_tools['PROJECTION_MAX']}), flush=True)
+    integrity = probe_tools['integrity']
+    for action in ('read-seed', 'read-bulk-history', 'epoch3-read', 'projection-read', 'write-head'):
+        probe(action, 'candidate')
+    print(json.dumps({'cut_release_run': run_id, 'held_refusal': refused, 'served_under_capacity_limit': True,
+                      'revision': head[0], 'epoch': head[1]}), flush=True)
+    if head[1] not in reader['supported_epochs']:
+        if strict:
+            raise RuntimeError(f'Required stable v3.2.12 cannot admit crossed candidate epoch {head[1]}')
+        # A read-only WAL connection may update the transient shared-memory
+        # index. This historical negative control protects logical data and
+        # backups; the candidate's ordinary refusal has the byte-level check.
+        before = _logical_db(db), _artifacts(home)
+        refusal = probe('open-read-only', 'fallback')
+        if (refusal.get('refused') is not True
+                or f'unsupported compatibility_epoch {head[1]};' not in refusal.get('reason', '')
+                or (_logical_db(db), _artifacts(home)) != before):
+            raise RuntimeError('Unsupported predecessor failed the exact-head no-mutation refusal control')
+        _require_same_inodes(home, source)
+        print(json.dumps({'cut_release_run': run_id, 'crossed_round_trip': 'not proved',
+                          'preview_unsupported_epoch_refusal': 'passed', 'previous_version': reader['version']}), flush=True)
+        return None
+    # Prove the exact candidate revision before any synthetic future-schema control.
+    before, backups = _logical_db(db), _artifacts(home)
+    released_open = probe('open', 'fallback')
+    if released_open.get('refused') is not False:
+        raise RuntimeError(f'Released predecessor refused the real crossed candidate revision: {released_open.get("reason")}')
+    for action in ('epoch3-read', 'projection-read', 'read-seed', 'read-bulk-history'):
+        probe(action, 'fallback')
+    if (_logical_db(db), _artifacts(home)) != (before, backups):
+        raise RuntimeError('Released predecessor read mutated the crossed home')
+    probe('exercise', 'fallback')
+    for action in ('verify', 'epoch3-read', 'projection-read'):
+        probe(action, 'candidate')
+    _require_same_inodes(home, source)
+    if probe('read-pairing', 'candidate')['pairing'] != pairing:
+        raise RuntimeError('Crossed round trip changed the released pairing')
+    _require_position(db, *head)
+    integrity(db)
+    _verify_future_schema(python, home, reader['supported_epochs'], head[1], candidate=candidate, history=True)
+    _require_same_inodes(home, source)
+    print(json.dumps({'cut_release_run': run_id, 'crossed_round_trip': 'passed'}), flush=True)
+    return head[1]
+
+
+def verify_predecessor(python: Path, home: Path, *, expected_version: str, require_refusal: bool = False,
+                       history_python: Path | None = None, candidate: Path | None = None,
+                       strict: bool = False, release_mode: bool = False, seed: dict | None = None) -> BuildCapabilities:
     identity = run_probe(python, "identity", home)
     if identity["version"] != expected_version or not Path(identity["storage"]).is_relative_to(python.parent.parent):
         raise RuntimeError(f"Probe imported the wrong predecessor: {identity}")
     print(json.dumps({"previous_binary": identity}), flush=True)
+    if not require_refusal and (release_mode or strict or candidate is not None or history_python is not None):
+        if candidate is None or history_python is None:
+            raise RuntimeError('The cut proof needs both an installed candidate and a released compact-history writer')
+        seed = seed if seed is not None else _seed_cut(candidate, history_python, home)
+        epoch = _verify_cut_release(python, candidate, home, identity, strict=strict, seed=seed)
+        return BuildCapabilities(epoch)
     predecessor_epoch = _verify_migration(python, home, identity["supported_epochs"])
-    if require_refusal:
-        # A disabled literal is not evidence the released binary refused head.
-        if predecessor_epoch is not None:
-            raise RuntimeError("The negative floor control unexpectedly admitted the candidate")
-        return BuildCapabilities(None, None)
-    compact_epoch = None
-    if 3 in identity["supported_epochs"]:
-        compact_epoch = _verify_compact_writers(python, home / "compact", identity)
-        if compact_epoch is None:
-            # Even a later same-epoch RC can have inherited compact history.
-            # Disabling future compact writes does not make rollback safe.
-            predecessor_epoch = None
-    proofs = BuildCapabilities(predecessor_epoch, compact_epoch)
+    if require_refusal and predecessor_epoch is not None:
+        raise RuntimeError('The negative floor control unexpectedly admitted the candidate')
+    proofs = BuildCapabilities(predecessor_epoch)
     print(json.dumps({"verified_capabilities": proofs._asdict()}), flush=True)
     return proofs
 
@@ -555,18 +1053,31 @@ def _verify_migration(python: Path, home: Path, supported_epochs: list[int]) -> 
         epoch = json.loads(conn.execute("SELECT value_json FROM state_meta WHERE key='compatibility_epoch'").fetchone()[0])
     if epoch not in supported_epochs:
         # Test the actual candidate revision, not just an artificial future stamp.
-        # This is the trace-only floor refusal, before backup/import/repair.
+        # This is the unsupported-epoch refusal, before backup/import/repair.
         before, artifacts = _logical_db(db), _artifacts(home)
         assert run_probe(python, "open", home)["refused"]
         assert _logical_db(db) == before and _artifacts(home) == artifacts
         print(json.dumps({"reader_contract": "not-applicable", "reason": "predecessor lacks this epoch", "epoch": epoch}), flush=True)
         return None
+    return _verify_future_schema(python, home, supported_epochs, epoch)
+
+
+def _verify_future_schema(python: Path, home: Path, supported_epochs: list[int], epoch: int,
+                          *, candidate: Path | None = None, history: bool = False) -> int:
+    db = home / 'state/vibe.sqlite'
     with closing(sqlite3.connect(db)) as conn, conn:
         conn.execute("UPDATE alembic_version SET version_num=?", (FUTURE_REVISION,))
         for table in TABLES:
             conn.execute(f'ALTER TABLE "{table}" ADD COLUMN reader_contract_optional TEXT')
             conn.execute(f'ALTER TABLE "{table}" ADD COLUMN reader_contract_default INTEGER NOT NULL DEFAULT 17')
-            conn.execute(f'UPDATE "{table}" SET reader_contract_optional=?, reader_contract_default=23', (table,))
+            if table == 'messages' and history:
+                # Only the conversation fixture needs non-default values. Do
+                # not rewrite the capacity history just to set a test column.
+                witness = json.loads((home / 'rows.json').read_text())['session']
+                conn.execute('UPDATE messages SET reader_contract_optional=?, reader_contract_default=23 WHERE session_id=?',
+                             (table, witness))
+            else:
+                conn.execute(f'UPDATE "{table}" SET reader_contract_optional=?, reader_contract_default=23', (table,))
         conn.execute("CREATE TABLE reader_contract_independent(id TEXT PRIMARY KEY, body TEXT)")
         conn.execute("INSERT INTO reader_contract_independent VALUES ('new', 'preserve')")
         before_columns = {table: _column_values(conn, table) for table in TABLES}
@@ -574,10 +1085,15 @@ def _verify_migration(python: Path, home: Path, supported_epochs: list[int]) -> 
                                 "('compatibility_epoch', 'json_import_completed_at', 'background_json_import_completed_at') "
                                 "ORDER BY key").fetchall()
     artifacts, before = _artifacts(home), _logical_db(db)
-    assert not run_probe(python, "open", home)["refused"]
+    assert not run_probe(python, 'open', home)['refused']
+    if history:
+        for action in ('epoch3-read', 'projection-read'):
+            result = run_probe(python, action, home)
+            if result.get('verdict') != 'passed' or result.get('stage') != action:
+                raise RuntimeError(f'{action} on compatible future stamp failed: {result}')
     assert _logical_db(db) == before and _artifacts(home) == artifacts
     run_probe(python, "exercise", home)
-    run_probe(Path(sys.executable), "verify", home, current=True)
+    run_probe(candidate or Path(sys.executable), 'verify', home, current=candidate is None)
     with closing(sqlite3.connect(db)) as conn:
         assert conn.execute("SELECT version_num FROM alembic_version").fetchall() == [(FUTURE_REVISION,)]
         assert conn.execute("SELECT key, value_json, updated_at FROM state_meta WHERE key IN "
@@ -592,6 +1108,11 @@ def _verify_migration(python: Path, home: Path, supported_epochs: list[int]) -> 
         payload = conn.execute("SELECT metadata_json FROM agent_sessions WHERE id=?", (session,)).fetchone()[0]
         assert json.loads(payload)["reader_contract_extra"] == EXTRA
     assert _artifacts(home) == artifacts
+    if history:
+        result = run_probe(python, 'epoch3-exercise', home)
+        if result.get('verdict') != 'passed':
+            raise RuntimeError(f'Historical duplicate/catalog cleanup failed after the round trip: {result}')
+        run_probe(candidate, 'epoch3-return', home)
     # A real protocol reader also refuses unsupported epochs without mutations.
     with closing(sqlite3.connect(db)) as conn, conn:
         conn.execute("UPDATE state_meta SET value_json=? WHERE key='compatibility_epoch'", (str(max(supported_epochs) + 1),))
@@ -603,15 +1124,298 @@ def _verify_migration(python: Path, home: Path, supported_epochs: list[int]) -> 
 
 
 def activate_build(proofs: BuildCapabilities) -> None:
-    path = ROOT / "storage" / "compatibility.py"
-    source = path.read_text(encoding="utf-8")
-    for name, epoch in (("VERIFIED_PREDECESSOR_EPOCH", proofs.predecessor_epoch),
-                        ("VERIFIED_COMPACT_WRITER_EPOCH", proofs.compact_writer_epoch)):
-        prefix = f"{name}: int | None = "
-        source, count = re.subn(rf"(?m)^{re.escape(prefix)}(?:None|[1-9][0-9]*)$", prefix + repr(epoch), source)
-        if count != 1 or len(re.findall(rf"(?m)^{name}\b", source)) != 1:
-            raise RuntimeError(f"Missing/ambiguous build capability literal: {name}")
-    path.write_text(source, encoding="utf-8")
+    name, epoch = 'VERIFIED_PREDECESSOR_EPOCH', proofs.predecessor_epoch
+    if epoch is not None and (type(epoch) is not int or epoch < 1):
+        raise RuntimeError('Invalid SQLite predecessor epoch')
+    path = ROOT / 'storage' / 'compatibility.py'
+    source = path.read_text(encoding='utf-8')
+    prefix = f'{name}: int | None = '
+    source, count = re.subn(rf'(?m)^{re.escape(prefix)}(?:None|[1-9][0-9]*)$', prefix + repr(epoch), source)
+    if count != 1 or len(re.findall(rf'(?m)^{name}\b', source)) != 1:
+        raise RuntimeError(f'Missing/ambiguous build capability literal: {name}')
+    path.write_text(source, encoding='utf-8')
+
+
+class PublishedWheelIdentity(TypedDict):
+    tag: str
+    release_id: int
+    name: str
+    asset_id: int
+    digest: str
+
+
+def _published_wheel_identity(release: dict, role: str,
+                              *, expected: PublishedWheelIdentity | None = None) -> PublishedWheelIdentity:
+    from scripts.release_package_version import package_version_from_release_tag
+
+    tag = release.get('tag_name')
+    if not isinstance(tag, str):
+        raise RuntimeError(f'Published {role} release tag is missing or invalid')
+    if expected is not None and tag != expected['tag']:
+        raise RuntimeError(f'Published {role} release selection changed')
+    release_id = release.get('id')
+    if type(release_id) is not int or release_id <= 0:
+        raise RuntimeError(f'Published {role} release ID is missing or invalid')
+    if expected is not None and release_id != expected['release_id']:
+        raise RuntimeError(f'Published {role} release ID changed')
+    if expected is None:
+        try:
+            version = package_version_from_release_tag(tag)
+        except ValueError:
+            raise RuntimeError(f'Published {role} release tag is missing or invalid') from None
+        name = f'avibe_os-{version}-py3-none-any.whl'
+    else:
+        name = expected['name']
+    assets = release.get('assets')
+    if not isinstance(assets, list):
+        raise RuntimeError(f'Published {role} wheel asset list is missing or invalid')
+    matches = [asset for asset in assets if isinstance(asset, dict) and asset.get('name') == name]
+    if not matches:
+        raise RuntimeError(f'Published {role} wheel is missing')
+    if len(matches) != 1:
+        raise RuntimeError(f'Published {role} wheel name is ambiguous')
+    asset = matches[0]
+    asset_id = asset.get('id')
+    if type(asset_id) is not int or asset_id <= 0:
+        raise RuntimeError(f'Published {role} wheel asset ID is missing or invalid')
+    if expected is not None and asset_id != expected['asset_id']:
+        raise RuntimeError(f'Published {role} wheel asset ID changed')
+    digest = asset.get('digest')
+    if not isinstance(digest, str) or not re.fullmatch(r'sha256:[0-9a-f]{64}', digest):
+        raise RuntimeError(f'Published {role} wheel SHA-256 is missing or invalid')
+    if expected is not None and digest != expected['digest']:
+        raise RuntimeError(f'Published {role} wheel SHA-256 changed')
+    # Snapshot only identity, not counters or presentation fields that can
+    # change between requests (including as a result of our own download).
+    return dict(tag=tag, release_id=release_id, name=name, asset_id=asset_id, digest=digest)
+
+
+def _published_wheel(repo: str, release: dict, directory: Path, *,
+                     role: str = 'predecessor') -> tuple[Path, PublishedWheelIdentity]:
+    from scripts.release_asset_download import retry_urlopen
+
+    identity = _published_wheel_identity(release, role)
+    tag, name = identity['tag'], identity['name']
+    wheel = directory / name
+    url = f'https://github.com/{repo}/releases/download/{quote(tag, safe="")}/{quote(name, safe="")}'
+
+    temporary = wheel.with_suffix('.whl.part')
+    try:
+        def save(response):
+            with temporary.open('wb') as file:
+                shutil.copyfileobj(response, file)
+
+        retry_urlopen(Request(url, headers={'User-Agent': 'avibe-sqlite-proof'}), save)
+        with temporary.open('rb') as file:
+            digest = 'sha256:' + hashlib.file_digest(file, 'sha256').hexdigest()
+        if digest != identity['digest']:
+            raise RuntimeError(f'Published {role} wheel checksum mismatch: {tag} {name}')
+        temporary.replace(wheel)
+    finally:
+        temporary.unlink(missing_ok=True)
+    print(json.dumps({'previous_release': tag, 'published_at': release['published_at'], 'release_id': identity['release_id'],
+                      'wheel': name, 'asset_id': identity['asset_id'], 'digest': digest}), flush=True)
+    return wheel, identity
+
+
+def _stable_release(repo: str, tag: str) -> dict:
+    release, _ = _github_releases(repo, f'/tags/{quote(tag, safe="")}')
+    if (release.get('tag_name') != tag or not release.get('published_at')
+            or release.get('draft') is not False or release.get('prerelease') is not False):
+        raise RuntimeError(f'The SQLite proof needs the published stable {tag} wheel')
+    return release
+
+
+def _install_wheel(wheel: Path, venv: Path) -> Path:
+    _run('uv', 'venv', '--python', sys.executable, str(venv), timeout=60)
+    python = venv / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+    try:
+        _run('uv', 'pip', 'install', '--python', str(python), str(wheel), timeout=180)
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(f'Failed to install proof wheel {wheel.name}:\n{exc.stderr[-4000:]}') from exc
+    return python
+
+
+def _seed_pre_cut(repo: str, work: Path) -> dict:
+    release = _stable_release(repo, ADDITIVE_WRITER_TAG)
+    wheel, identity = _published_wheel(repo, release, work, role='below-parent')
+    venv = work / 'pre-cut-writer'
+    old = _install_wheel(wheel, venv)
+    home = work / 'pre-cut-home'
+    binary = run_probe(old, 'identity', home)
+    if binary['version'] != '3.2.9' or not Path(binary['storage']).is_relative_to(venv):
+        raise RuntimeError(f'Wrong binary for the independent pre-cut proof: {binary}')
+    (home / 'proof-id').write_text(uuid4().hex)
+    _cut_probe('seed', old, binary, home)
+    pairing = _cut_probe('seed-pairing', old, binary, home)['pairing']
+    if _cut_probe('seed-bulk-history', old, binary, home)['new_messages'] != BULK_MESSAGES:
+        raise RuntimeError('Independent additive proof did not populate released history')
+    return {'pairing': pairing, 'wheel': identity}
+
+
+def _verify_pre_cut(work: Path, candidate: Path, parent_reader: Path, seed: dict) -> int:
+    from scripts.sqlite_proof_capacity import constrain
+
+    home = work / 'pre-cut-home'
+    before = _artifacts(home)
+    (home / 'state/backups').mkdir(exist_ok=True)
+    with constrain(_capacity_volume(), home, _probe_env(home), floor=256 * 1024 * 1024) as capacity:
+        print(json.dumps({'additive_parent_capacity': capacity}), flush=True)
+        profile = run_probe(candidate, 'additive-parent', home)
+    if not Path(profile['storage']).is_relative_to(candidate.parent.parent):
+        raise RuntimeError('Independent additive proof ran the wrong candidate binary')
+    if before != _artifacts(home):
+        raise RuntimeError('The low-space additive parent path changed backups')
+    db = home / 'state/vibe.sqlite'
+    _require_position(db, profile['revision'], 3)
+    contents = _logical_db(db)
+    run_probe(parent_reader, 'read-seed', home)
+    run_probe(parent_reader, 'read-bulk-history', home)
+    if run_probe(parent_reader, 'read-pairing', home)['pairing'] != seed['pairing'] or _logical_db(db) != contents:
+        raise RuntimeError('The additive parent reader changed released data or pairing')
+    # Separate historical edge: clone-first, capacity refusal/omission and rollback.
+    # These are exact-graph mechanism controls, not a wheel or rollback claim.
+    run = subprocess.run([sys.executable, '-m', 'pytest', '-p', 'no:asyncio', '-p', 'no:cacheprovider', '-q',
+        'tests/test_epoch3_low_space.py::test_exact_boundary_clones_before_reserve_or_copies_or_omits',
+        'tests/test_epoch3_low_space.py::test_real_clone_errors_never_authorize_omission',
+        'tests/test_epoch3_low_space.py::test_unproved_paths_keep_reserve_before_any_clone',
+        'tests/test_epoch3_low_space.py::test_partial_conversion_rolls_back_schema_epoch_and_notice'], cwd=ROOT, timeout=180)
+    if run.returncode:
+        raise RuntimeError('Historical 0088→0089 clone/space/rollback control failed')
+    print(json.dumps({'pre_cut_no_copy_epoch': 3, 'additive_parent': profile['revision'],
+                      'historical_clone_controls': 'passed'}), flush=True)
+    return 3
+
+
+def _seed_on_bootstrap(repo: str, tag: str | None, work: Path) -> None:
+    from scripts.sqlite_proof_capacity import allocated_main, volume_numbers
+
+    release = previous_release(repo, release_tag=tag)
+    if tag is None and release['tag_name'] == COMPACT_HISTORY_TAG:
+        print(f'Latest published stable predecessor for rehearsal: {COMPACT_HISTORY_TAG}', flush=True)
+        print(PREVIEW_LIMIT, flush=True)
+    wheel, predecessor = _published_wheel(repo, release, work)
+    _install_wheel(wheel, work / 'venv')
+    if predecessor['tag'] == COMPACT_HISTORY_TAG:
+        history_python, history_wheel = work / 'venv/bin/python', predecessor
+    else:
+        history = _stable_release(repo, COMPACT_HISTORY_TAG)
+        path, history_wheel = _published_wheel(repo, history, work, role='compact-history')
+        history_python = _install_wheel(path, work / 'compact-writer')
+    candidate = _build_candidate(work)
+    seed = _seed_cut(candidate, history_python, work / 'state-proof')
+    volume = _capacity_volume()
+    db = work / 'state-proof/state/vibe.sqlite'
+    allocated = allocated_main(db, volume.stat().st_dev)
+    print(json.dumps({'bootstrap_capacity': volume_numbers(volume, seed['floor'], allocated)}), flush=True)
+    additive = _seed_pre_cut(repo, work)
+    with db.open('rb') as file:
+        digest = hashlib.file_digest(file, 'sha256').hexdigest()
+    record = dict(seed=seed, additive=additive, predecessor=predecessor, history_wheel=history_wheel,
+                  history_venv=history_python.parent.parent.name, allocated_main=allocated, main_sha256=digest)
+    (work / 'bootstrap.json').write_text(json.dumps(record))
+
+
+def _exercise_from_seed(repo: str, tag: str | None, work: Path) -> tuple[BuildCapabilities, str]:
+    from scripts.release_package_version import package_version_from_release_tag
+    from scripts.sqlite_proof_capacity import allocated_main
+
+    record = json.loads((work / 'bootstrap.json').read_text())
+    volume = _capacity_volume()
+    db = work / 'state-proof/state/vibe.sqlite'
+    allocated_main(db, volume.stat().st_dev)
+    with db.open('rb') as file:
+        if hashlib.file_digest(file, 'sha256').hexdigest() != record['main_sha256']:
+            raise RuntimeError('Transplanted main database differs from the released seed')
+    candidate = work / 'candidate/bin/python'
+    predecessor = record['predecessor']
+    proofs = verify_predecessor(work / 'venv/bin/python', work / 'state-proof',
+                                expected_version=package_version_from_release_tag(predecessor['tag']),
+                                candidate=candidate, history_python=work / record['history_venv'] / 'bin/python',
+                                strict=_requires_3212(tag), release_mode=bool(tag), seed=record['seed'])
+    tools = runpy.run_path(str(Path(__file__).with_name('sqlite_cut_release_probe.py')))
+    proof_home = work / 'state-proof'
+    tools['verify_paired_device'](proof_home, json.loads((proof_home / 'projection-sources.json').read_text()))
+    proofs = proofs._replace(pre_cut_no_copy_epoch=_verify_pre_cut(
+        work, candidate, work / record['history_venv'] / 'bin/python', record['additive']))
+    _published_wheel_identity(previous_release(repo, release_tag=tag), 'predecessor', expected=predecessor)
+    _published_wheel_identity(_stable_release(repo, COMPACT_HISTORY_TAG), 'compact-history', expected=record['history_wheel'])
+    _published_wheel_identity(_stable_release(repo, ADDITIVE_WRITER_TAG), 'below-parent', expected=record['additive']['wheel'])
+    return proofs, predecessor['tag']
+
+
+def _no_shm_observation(work: Path, volume: Path) -> dict:
+    # This is the bootstrap copy, after the independent final volume was
+    # transplanted. No diagnostic can change the timed service fixture.
+    record = json.loads((work / 'bootstrap.json').read_text())
+    profile = record['seed']['profile']
+    home = work / 'state-proof'
+    candidate = work / 'candidate/bin/python'
+    path = _cut_probe('parent-upgrade-path', candidate, profile, home)
+    facts = {'candidate_version': profile['version'], 'candidate_head': path['candidate_head'],
+             'pending_application': path['pending_application'], 'required_shm_bytes': SHM_REGION_BYTES}
+    if not path['pending_application']:
+        return dict(facts, status='not applicable: candidate adds no pending schema')
+    if path['parent_revision'] != profile['parent'] or path['candidate_head'] != profile['revision']:
+        raise RuntimeError('Diagnostic does not use the expected installed upgrade path')
+    db = home / 'state/vibe.sqlite'
+    _require_position(db, profile['parent'], 3)
+    # Quiesce only this disposable copy through SQLite, before restricting
+    # capacity. Neither the required refusal nor this CLI is patched.
+    with closing(sqlite3.connect(db.as_uri() + '?mode=rw', uri=True)) as conn:
+        if conn.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone() != (0, 0, 0):
+            raise RuntimeError('Could not checkpoint the disposable diagnostic fixture')
+    with db.open('rb') as file:
+        header = file.read(20)
+    if header[18:20] != b'\x02\x02' or any(os.path.lexists(home / name) for name in (REGISTRY_WAL, REGISTRY_SHM, REGISTRY_JOURNAL)):
+        raise RuntimeError('Diagnostic needs a quiescent WAL-mode home without preallocated side files')
+    env = _probe_env(home)
+    ballast = volume / '.no-shm-reserve'
+
+    def available() -> int:
+        fs = os.statvfs(volume)
+        return fs.f_bavail * fs.f_frsize
+
+    with ballast.open('xb') as file:
+        # Leave two filesystem blocks for incidental metadata. Large extent
+        # allocation may itself use blocks; back off on ENOSPC and resample.
+        unit = os.statvfs(volume).f_frsize
+        offset = 0
+        chunk = available()
+        while available() >= SHM_REGION_BYTES:
+            length = min(chunk, max(unit, available() - 2 * unit))
+            if length < unit:
+                raise RuntimeError('Could not obtain the diagnostic no-SHM range')
+            try:
+                os.posix_fallocate(file.fileno(), offset, length)
+            except OSError as exc:
+                if exc.errno != errno.ENOSPC:
+                    raise
+                chunk = (length // unit // 2) * unit
+            else:
+                offset += length
+        os.fsync(file.fileno())
+        free = available()
+        if not 0 <= free < SHM_REGION_BYTES:
+            raise RuntimeError('Diagnostic volume can still allocate SHM')
+        facts.update(available_bytes_before=free, filesystem_block_bytes=unit, shm_absent_before=True)
+        try:
+            result = _run_ordinary_cli(candidate, home, env)
+            output = dict(status='observed', exit_code=result.returncode, stdout=result.stdout, stderr=result.stderr)
+        except subprocess.TimeoutExpired as exc:
+            output = dict(status='timed out', exit_code=None, stdout=exc.stdout or b'', stderr=exc.stderr or b'')
+        shm = home / REGISTRY_SHM
+        try:
+            entry = shm.lstat()
+        except FileNotFoundError:
+            entry = None
+        facts.update(available_bytes_after=available(), shm_size_after=entry.st_size if entry else None,
+                     shm_allocated_bytes_after=entry.st_blocks * 512 if entry else 0)
+    ballast.unlink()
+    # surrogateescape plus JSON ASCII escaping preserves even non-UTF8 output.
+    for stream in ('stdout', 'stderr'):
+        output[stream] = output[stream].decode('utf-8', errors='surrogateescape')
+    return {**facts, **output}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -620,54 +1424,74 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", default="avibe-bot/avibe")
     parser.add_argument("--release-tag", help="Target being published (excluded from predecessor selection)")
-    parser.add_argument("--activate", action="store_true", help="Fill both release build capability literals after verification")
+    parser.add_argument('--activate', action='store_true', help='Stamp the proven predecessor epoch in the release build')
     parser.add_argument("--require-refusal", action="store_true", help="Negative floor control: require unsupported-reader refusal, never activate")
-    parser.add_argument("--probe", choices=("identity", "prepare-head", "post-cut-openers", "seed", "seed-head", "open", "exercise", "verify", "projection-seed", "projection-read",
-                                           "epoch3-prepare", "epoch3-seed", "epoch3-read", "epoch3-exercise", "epoch3-return"), help=argparse.SUPPRESS)
+    parser.add_argument('--probe', choices=('identity', 'prepare-head', 'post-cut-openers', 'seed', 'seed-head',
+                                            'open', 'open-read-only',
+                                            'exercise', 'verify', 'projection-seed', 'projection-read', 'write-head',
+                                            'epoch3-prepare', 'epoch3-seed', 'epoch3-read', 'epoch3-exercise', 'epoch3-return',
+                                            'seed-pairing', 'read-pairing', 'service-ready', 'contract-profile', 'read-seed',
+                                            'additive-parent', 'parent-upgrade-path', 'seed-phone', 'seed-bulk-history', 'read-bulk-history',
+                                            'device-floor', 'projection-files'),
+                        help=argparse.SUPPRESS)
+    parser.add_argument('--capacity-phase', choices=('seed', 'exercise', 'diagnostic'), help=argparse.SUPPRESS)
+    parser.add_argument('--proof-result', type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--home", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    if args.require_refusal and args.activate:
-        parser.error("--require-refusal cannot activate a build")
     if args.probe:
         print(json.dumps(_probe(args.probe, args.home)))
         return 0
     sys.path.insert(0, str(ROOT))
+    if args.activate and not args.release_tag:
+        parser.error('--activate requires an explicit release tag')
+    if args.require_refusal and (_requires_3212(args.release_tag) or args.activate):
+        parser.error('--require-refusal cannot be a release-qualification run')
     from scripts.release_package_version import package_version_from_release_tag
 
-    release = previous_release(args.repo, release_tag=args.release_tag)
-    tag = release["tag_name"]
-    version = package_version_from_release_tag(tag)
-    name = f"avibe_os-{version}-py3-none-any.whl"
-    asset = next((asset for asset in release["assets"] if asset["name"] == name), None)
-    if asset is None or not re.fullmatch(r"sha256:[0-9a-f]{64}", asset.get("digest") or ""):
-        raise RuntimeError(f"Published predecessor {tag} lacks a checksummed {name}")
-    with tempfile.TemporaryDirectory(prefix="sqlite-predecessor-") as directory:
-        home = Path(directory).resolve()
-        _run("gh", "release", "download", tag, "--repo", args.repo, "--pattern", name, "--dir", str(home), "--clobber")
-        wheel = home / name
-        digest = "sha256:" + hashlib.sha256(wheel.read_bytes()).hexdigest()
-        if digest != asset["digest"]:
-            raise RuntimeError("Published predecessor wheel checksum mismatch")
-        print(json.dumps({"previous_release": tag, "published_at": release["published_at"], "wheel": name, "digest": digest}), flush=True)
-        venv = home / "venv"
-        _run("uv", "venv", "--python", sys.executable, str(venv))
-        python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-        _run("uv", "pip", "install", "--python", str(python), str(wheel))
-        proofs = verify_predecessor(python, home, expected_version=version, require_refusal=args.require_refusal)
-        if previous_release(args.repo, release_tag=args.release_tag)["tag_name"] != tag:
-            raise RuntimeError("Published predecessor changed during verification; rerun against the actual predecessor")
-    if args.require_refusal:
-        return 0
-    from storage.compatibility import VERIFIED_COMPACT_WRITER_EPOCH, VERIFIED_PREDECESSOR_EPOCH
-
-    # Publishing reruns the tests, not the decision to drop a reviewed source
-    # claim. A deliberate fallback must first be reflected in source and CI.
-    if VERIFIED_PREDECESSOR_EPOCH is not None and VERIFIED_PREDECESSOR_EPOCH != proofs.predecessor_epoch:
-        raise RuntimeError("This source enables no-copy without a passing published-predecessor contract")
-    if VERIFIED_COMPACT_WRITER_EPOCH is not None and VERIFIED_COMPACT_WRITER_EPOCH != proofs.compact_writer_epoch:
-        raise RuntimeError("This source enables compact writes without a passing epoch-3 writer contract")
     if args.activate:
-        activate_build(proofs)
+        parser.error('--activate must be handled by scripts/run_sqlite_predecessor_contract.sh after both capacity phases')
+    if args.require_refusal:
+        release = previous_release(args.repo, release_tag=args.release_tag)
+        with tempfile.TemporaryDirectory(prefix='sqlite-predecessor-refusal-') as directory:
+            home = Path(directory).resolve()
+            wheel, _ = _published_wheel(args.repo, release, home)
+            verify_predecessor(_install_wheel(wheel, home / 'venv'), home / 'state-proof',
+                               expected_version=package_version_from_release_tag(release['tag_name']), require_refusal=True)
+        return 0
+    volume = _capacity_volume()
+    work = volume / 'work'
+    if args.capacity_phase == 'seed':
+        work.mkdir()
+        _seed_on_bootstrap(args.repo, args.release_tag, work)
+        return 0
+    if args.capacity_phase == 'diagnostic':
+        try:
+            info = _no_shm_observation(work, volume)
+        except (OSError, RuntimeError, sqlite3.Error) as exc:
+            info = {'status': 'not observed: diagnostic setup or collection failed', 'error': str(exc)}
+        receipt = json.dumps({'informational_only': True, 'command': 'vibe task list --global', **info})
+        print(receipt, flush=True)
+        return 0
+    if args.capacity_phase != 'exercise' or args.proof_result != volume / 'verified.json':
+        parser.error('Run the two-volume proof via scripts/run_sqlite_predecessor_contract.sh')
+    proofs, predecessor = _exercise_from_seed(args.repo, args.release_tag, work)
+    strict = _requires_3212(args.release_tag)
+    from storage.compatibility import VERIFIED_PREDECESSOR_EPOCH
+
+    if strict and proofs.predecessor_epoch != 4:
+        raise RuntimeError('Missing exact stable v3.2.12 crossed read/write proof')
+    # Publishing reruns the tests, not the decision to drop a reviewed source claim.
+    if VERIFIED_PREDECESSOR_EPOCH is not None and VERIFIED_PREDECESSOR_EPOCH != proofs.predecessor_epoch:
+        raise RuntimeError('This source enables head no-copy without a passing published-predecessor contract')
+    # Pre-cut no-copy remains a required observation, never a source stamp.
+    if type(proofs.pre_cut_no_copy_epoch) is not int or proofs.pre_cut_no_copy_epoch != 3:
+        raise RuntimeError('Missing independent pre-cut no-copy and clone/space proof')
+    if proofs.predecessor_epoch is None and (args.release_tag or predecessor != COMPACT_HISTORY_TAG):
+        raise RuntimeError('Missing crossed published-predecessor proof')
+    print('Capacity proof: update completed below main-DB allocation; smaller temporary files are not excluded.', flush=True)
+    with args.proof_result.open('x') as file:
+        json.dump(proofs._asdict(), file)
+    print(json.dumps({'verified_capabilities': proofs._asdict(), 'activated': False}), flush=True)
     return 0
 
 

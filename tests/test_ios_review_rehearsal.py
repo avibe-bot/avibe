@@ -39,8 +39,10 @@ LINE = re.compile(
     r"password_field_not_focused|new_conversation_unavailable)"
     r"(?: issue_phase=(?:none|row_lookup|tap|landing_probe) issue_type=(?:assertion|thrown|system|timeout|other|none)"
     r" consent_tapped=(?:true|false) consent_outcome=(?:passed|not_passed|not_shown)(?: landing_reads=[1-3])?)?"
-    r"(?: landing=(?:workbench|sign_in_page|welcome_or_list|consent_page|other|unread)"
-    r"(?: account_signed_in=(?:true|false|unknown))?(?: observation=(?:valid|ax_issue))?)?"
+    r"(?: landing=(?:workbench|workbench_member|sign_in_page|welcome_or_list|consent_page|other|unread)"
+    r"(?: account_signed_in=(?:true|false|unknown))?(?: observation=(?:valid|ax_issue)"
+    r"(?: bar_kinds=[a-z,-]+ nav_kinds=[a-z,]+ composer_exists=(?:true|false) keyboard_up=(?:true|false)"
+    r" listener_failure=(?:true|false) open_timeout=(?:true|false) web_error=(?:true|false))?)?)?"
 )
 SUMMARY = re.compile(
     r"\[rehearsal\] overall=(?:passed|failed) failed_step=(?:none|voice_transcribe|preflight_not_clean|"
@@ -164,10 +166,80 @@ def test_instance_observation_rejects_poison(tmp_path, field, poison):
 INSTANCE_ISSUE = " issue_phase=landing_probe issue_type=system consent_tapped=false consent_outcome=not_shown"
 
 
+PAGE_IDENTITY = (
+    " bar_kinds=back,switch-bot,actions,attach,voice,send,main-bot,new,inbox,workbench,projects,capabilities,apps,settings,account"
+    " nav_kinds=inbox,workbench,capabilities,apps composer_exists=true keyboard_up=false"
+    " listener_failure=true open_timeout=false web_error=true"
+)
+MAX_OPEN_FAILURE = (
+    "[rehearsal] step=open_instance result=failed ms=999999 detail=test_issue"
+    " issue_phase=landing_probe issue_type=assertion consent_tapped=false consent_outcome=not_passed"
+    " landing_reads=3 landing=welcome_or_list account_signed_in=unknown observation=ax_issue"
+    + PAGE_IDENTITY
+)
+
+
+@pytest.mark.parametrize("approved", (False, True))
+def test_member_workbench_passes_with_or_without_previously_granted_oauth(tmp_path, approved):
+    rows = CANDIDATES.copy()
+    row = rows[OPEN_INSTANCE].replace(b"landing=workbench", b"landing=workbench_member")
+    if approved:
+        row = row.replace(b"consent_tapped=false consent_outcome=not_shown", b"consent_tapped=true consent_outcome=passed")
+    rows[OPEN_INSTANCE] = row
+    rc, parsed = _run_report(tmp_path, b"".join(rows))
+    assert rc == 0 and parsed[OPEN_INSTANCE].encode() + b"\n" == row
+    assert parsed[OPEN_INSTANCE + 1].startswith("[rehearsal] step=open_conversation result=passed ")
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    ("back,switch-bot", "switch-bot,back"), ("back,switch-bot", "back,back"), ("back,switch-bot", "logout"),
+    ("back,switch-bot", "none,back"), ("inbox,workbench,capabilities,apps composer", "workbench,inbox composer"),
+    ("inbox,workbench,capabilities,apps composer", "inbox,projects composer"),
+    ("composer_exists=true", "composer_exists=unknown"), ("keyboard_up=false", "keyboard_up=1"),
+    ("listener_failure=true", "listener_failure=host.private"), ("open_timeout=false", "open_timeout=12"),
+    ("web_error=true", "web_error=::warning::private"), (" open_timeout=false", ""),
+    ("bar_kinds=back", "bar_kinds=private@example.invalid"), ("observation=ax_issue ", ""),
+])
+def test_failed_open_page_identity_rejects_poison_or_ambiguous_lists(tmp_path, old, new):
+    bad = MAX_OPEN_FAILURE.replace(old, new)
+    rc, lines = _run_report(tmp_path, b"".join(CANDIDATES[:OPEN_INSTANCE]) + bad.encode() + b"\n")
+    assert rc == 1 and lines[OPEN_INSTANCE].endswith("detail=missing_evidence")
+
+
+@pytest.mark.parametrize("password", (MARKER, "nav_kinds=inbox,workbench,capabilities,apps"))
+def test_maximal_open_identity_is_scanned_then_published_without_private_logs(tmp_path, password):
+    row = MAX_OPEN_FAILURE.encode() + b"\n"
+    assert len(row) > 256
+    raw = tmp_path / "raw-rehearsal.log"
+    voice = tmp_path / "voice.log"
+    raw.write_bytes(b"".join(CANDIDATES[:OPEN_INSTANCE]) + row)
+    voice.write_bytes(VOICE_PASS)
+    env = {"TEST_RUNNER_REHEARSAL_PASSWORD": password, "PREFLIGHT": "success"}
+    scan = subprocess.run([sys.executable, "-I", str(SCRIPT), "scan-password", str(tmp_path), "failed"],
+                          env=env, capture_output=True, check=False)
+    blocked = password != MARKER
+    verdict = "true" if blocked else "false"
+    assert (scan.returncode, scan.stdout, scan.stderr) == (int(blocked), verdict.encode() + b"\n", b"")
+    raw.unlink()
+    voice.unlink()
+    report = subprocess.run([sys.executable, "-I", str(SCRIPT), "report", str(tmp_path), "success", "success", verdict],
+                            capture_output=True, check=False)
+    assert (report.returncode, report.stderr) == (1, b"")
+    if blocked:
+        assert b"bar_kinds=" not in report.stdout and b"password_scan_blocked" in report.stdout
+    else:
+        assert report.stdout == (tmp_path / "public-report.log").read_bytes()
+        assert [line for line in report.stdout.splitlines(keepends=True) if b"step=open_instance " in line] == [row]
+
+
 @pytest.mark.parametrize(("result", "detail", "suffix"), [
     ("passed", "ok", " landing=workbench"),
     ("passed", "ok", NO_ISSUE + " landing=workbench account_signed_in=true"),
     ("passed", "ok", NO_ISSUE + " landing=consent_page"),
+    ("passed", "ok", NO_ISSUE.replace("not_shown", "not_passed") + " landing=workbench_member"),
+    ("passed", "ok", NO_ISSUE + " landing=workbench_member observation=valid" + PAGE_IDENTITY),
+    ("failed", "wrong_landing", NO_ISSUE + " landing=workbench_member observation=valid" + PAGE_IDENTITY),
+    ("failed", "test_issue", INSTANCE_ISSUE + " landing_reads=2 landing=workbench_member account_signed_in=unknown observation=valid"),
     ("passed", "ok", NO_ISSUE.replace("not_shown", "passed") + " landing=workbench"),
     ("passed", "ok", NO_ISSUE.replace("not_shown", "not_passed") + " landing=workbench"),
     ("failed", "wrong_landing", NO_ISSUE + " landing=consent_page account_signed_in=unknown observation=valid"),
@@ -189,7 +261,8 @@ def test_instance_observation_rejects_inconsistent_outcomes(tmp_path, result, de
     assert rc == 1 and lines[OPEN_INSTANCE].endswith("ms=0 detail=missing_evidence")
 
 
-@pytest.mark.parametrize("suffix", (NO_ISSUE.encode(), b" landing=workbench"))
+@pytest.mark.parametrize("suffix", (NO_ISSUE.encode(), b" landing=workbench",
+                                    b" landing=other account_signed_in=unknown observation=valid" + PAGE_IDENTITY.encode()))
 def test_instance_observation_rejects_fields_on_other_steps(tmp_path, suffix):
     first = CANDIDATES[0].rstrip(b"\n") + suffix + b"\n"
     rc, lines = _run_report(tmp_path, first + b"".join(CANDIDATES[1:]))
@@ -201,6 +274,7 @@ def test_instance_observation_rejects_fields_on_other_steps(tmp_path, suffix):
     ("landing_probe", "system", " landing_reads=1 landing=unread account_signed_in=unknown observation=ax_issue"),
     ("landing_probe", "system", " landing_reads=1 landing=unread account_signed_in=true observation=ax_issue"),
     ("landing_probe", "timeout", " landing_reads=2 landing=sign_in_page account_signed_in=unknown observation=valid"),
+    ("landing_probe", "other", " landing_reads=2 landing=workbench_member observation=valid" + PAGE_IDENTITY),
     ("landing_probe", "assertion", " landing_reads=3 landing=welcome_or_list account_signed_in=unknown observation=ax_issue"),
     ("landing_probe", "other", " landing_reads=3 landing=unread account_signed_in=unknown observation=valid"),
 ])
@@ -561,7 +635,8 @@ case "$1" in
   diff)
     [[ "$2:$3:$4:$5" == "--quiet:$GITHUB_SHA:HEAD:--" ]]
     [[ "$6" == ios/AvibeRealGateUITests/ReviewRehearsalUITests.swift ]]
-    [[ "$7" == ios/AvibeSheetFixture/SheetFixtureApp.swift ]]
+    [[ "$7" == ios/AvibeRealGateUITests/SendProbeUITests.swift ]]
+    [[ "$8" == ios/AvibeSheetFixture/SheetFixtureApp.swift ]]
     printf 'matching driver and fixture\\n' >> "$GIT_CHECKS" ;;
   *) exit 2 ;;
 esac

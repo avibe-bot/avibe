@@ -35,10 +35,13 @@ disabled (``CI_UNIT_TEST_NO_PREFORK=1``), it falls back to spawning ``LANES``
 from __future__ import annotations
 
 from collections import deque
+import contextlib
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import errno
 import faulthandler
 import gc
+import logging
 import os
 from pathlib import Path
 import random
@@ -54,6 +57,9 @@ import time
 LANE_RUNNER = Path(__file__).with_name("ci_unit_tests.sh")
 DEFAULT_TMPFS_DIR = "/dev/shm"
 MIN_TMPFS_FREE_BYTES = 2 * 1024**3
+MAX_FAILURE_LOG_LINES = 200
+MAX_FAILURE_LOG_LINE_CHARS = 4000
+_MAX_RAW_BUFFERED_LINE_CHARS = 65536
 # Test files that depend on default disk filesystem semantics (user.* xattr
 # support and ext4 relatime st_atime_ns preservation; Linux 6.x /dev/shm tmpfs
 # alters st_atime_ns on reads even when user.* xattrs are supported).
@@ -341,6 +347,298 @@ def _preimport_safe_modules() -> bool:
     return True
 
 
+def _utc_timestamp(epoch_seconds: float | None = None) -> str:
+    dt = datetime.fromtimestamp(time.time() if epoch_seconds is None else epoch_seconds, tz=timezone.utc)
+    return f"{dt.strftime('%Y-%m-%dT%H:%M:%S')}.{dt.microsecond // 1000:03d}Z"
+
+
+def _redact_failure_log_text(text: str) -> str:
+    """Apply Avibe's provider/diagnostic redaction to rendered failure logs on failure only."""
+    repo_root = str(Path(__file__).resolve().parents[1])
+    added_root = repo_root not in sys.path
+    if added_root:
+        sys.path.append(repo_root)
+    try:
+        from core.agent_core.ai.errors import redact_provider_text
+
+        return redact_provider_text(text)
+    except Exception:
+        return text
+    finally:
+        if added_root:
+            try:
+                sys.path.remove(repo_root)
+            except ValueError:
+                pass
+
+
+class _BoundedFailureLogHandler(logging.Handler):
+    """Capture INFO+ log records in a bounded ring buffer for failed tests."""
+
+    def __init__(self, max_lines: int = MAX_FAILURE_LOG_LINES) -> None:
+        super().__init__(level=logging.INFO)
+        self._max_lines = max(1, max_lines)
+        self._lines: deque[str] = deque(maxlen=self._max_lines)
+        self._total_lines = 0
+
+    def _format_record(self, record: logging.LogRecord) -> str:
+        ts = _utc_timestamp(record.created)
+        msg = record.getMessage()
+        if record.exc_info and (not isinstance(record.exc_info, tuple) or record.exc_info[0] is not None):
+            exc_text = record.exc_text or logging.Formatter().formatException(record.exc_info)
+            if exc_text:
+                msg = f"{msg}\n{exc_text}" if msg else exc_text
+        if record.stack_info:
+            msg = f"{msg}\n{record.stack_info}" if msg else record.stack_info
+        return f"{ts} {record.levelname} {record.name}: {msg}"
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            formatted = self._format_record(record)
+        except Exception:
+            return
+        for raw_line in formatted.splitlines() or [""]:
+            if len(raw_line) > _MAX_RAW_BUFFERED_LINE_CHARS:
+                raw_line = raw_line[: _MAX_RAW_BUFFERED_LINE_CHARS - 3] + "..."
+            self._total_lines += 1
+            self._lines.append(raw_line)
+
+    def reset(self) -> None:
+        self.acquire()
+        try:
+            self._lines.clear()
+            self._total_lines = 0
+        finally:
+            self.release()
+
+    def drain_bounded(self) -> str:
+        self.acquire()
+        try:
+            if not self._lines:
+                return ""
+            if self._total_lines <= self._max_lines:
+                lines = list(self._lines)
+            else:
+                keep = max(0, self._max_lines - 1)
+                kept = list(self._lines)[-keep:] if keep else []
+                omitted = self._total_lines - len(kept)
+                lines = [
+                    f"... ({omitted} earlier log line(s) omitted; showing last {len(kept)} of {self._total_lines}) ...",
+                    *kept,
+                ]
+            self._lines.clear()
+            self._total_lines = 0
+        finally:
+            self.release()
+        redacted = _redact_failure_log_text("\n".join(lines))
+        bounded = [
+            line[: MAX_FAILURE_LOG_LINE_CHARS - 3] + "..." if len(line) > MAX_FAILURE_LOG_LINE_CHARS else line
+            for line in redacted.splitlines()
+        ]
+        return "\n".join(bounded[: self._max_lines])
+
+
+def _inherits_root_threshold(logger: logging.Logger) -> bool:
+    """Return True iff ``logger`` has no explicit level override and propagates to root."""
+    cur: logging.Logger | None = logger
+    while cur is not None:
+        if cur.parent is None:
+            return True
+        if cur.level != logging.NOTSET or not cur.propagate:
+            return False
+        cur = cur.parent
+    return False
+
+
+def _reaches_root(logger: logging.Logger) -> bool:
+    """Return True iff records emitted by ``logger`` propagate to the root logger."""
+    cur: logging.Logger | None = logger
+    while cur is not None:
+        if cur.parent is None:
+            return True
+        if not cur.propagate:
+            return False
+        cur = cur.parent
+    return False
+
+
+def _make_failure_info_log_plugin(max_lines: int = MAX_FAILURE_LOG_LINES):
+    """Build a pytest plugin that attaches bounded INFO+ logs only to failed test reports.
+
+    Instead of mutating ``root.level`` or existing handlers (which perturbs
+    ``caplog`` defaults, logger-scoped ``caplog.at_level(...)`` contexts, and
+    root-level snapshots), observe ``INFO+`` logs passively at ``logging.Logger``:
+    - records that are already enabled are mirrored at ``callHandlers``;
+    - ``INFO+`` records that would be dropped only because a propagating logger
+      inherits a stricter root threshold are recorded directly into the bounded
+      failure-only buffer without entering ``caplog`` or other handlers.
+    """
+    import pytest
+
+    class _FailureInfoLogPlugin:
+        def __init__(self) -> None:
+            self._handler = _BoundedFailureLogHandler(max_lines=max_lines)
+            self._active = False
+            self._installed: tuple | None = None
+
+        def _record_dropped(
+            self,
+            logger: logging.Logger,
+            level: int,
+            msg,
+            args: tuple,
+            kwargs: dict,
+        ) -> None:
+            if (
+                not self._active
+                or logger.disabled
+                or logger.manager.disable >= level
+                or not _inherits_root_threshold(logger)
+            ):
+                return
+            try:
+                exc_info = kwargs.get("exc_info")
+                if exc_info:
+                    if isinstance(exc_info, BaseException):
+                        exc_info = (type(exc_info), exc_info, exc_info.__traceback__)
+                    elif not isinstance(exc_info, tuple):
+                        exc_info = sys.exc_info()
+                sinfo = None
+                if kwargs.get("stack_info"):
+                    try:
+                        stacklevel = kwargs.get("stacklevel", 1)
+                        effective_stacklevel = (
+                            max(1, stacklevel) + 2
+                            if isinstance(stacklevel, int) and not isinstance(stacklevel, bool)
+                            else 3
+                        )
+                        _, _, _, sinfo = logger.findCaller(True, effective_stacklevel)
+                    except Exception:
+                        sinfo = None
+                record = logger.makeRecord(
+                    logger.name,
+                    level,
+                    "(captured)",
+                    0,
+                    msg,
+                    args,
+                    exc_info,
+                    "(captured)",
+                    kwargs.get("extra"),
+                    sinfo,
+                )
+                cur: logging.Logger | None = logger
+                while cur is not None:
+                    if not cur.filter(record):
+                        return
+                    cur = cur.parent if cur.propagate else None
+                self._handler.handle(record)
+            except Exception:
+                return
+
+        def pytest_configure(self, config) -> None:
+            if self._installed is not None:
+                return
+            plugin = self
+            orig_info = logging.Logger.info
+            orig_log = logging.Logger.log
+            orig_call_handlers = logging.Logger.callHandlers
+
+            def _bump_stacklevel(kwargs: dict) -> dict:
+                stacklevel = kwargs.get("stacklevel", 1)
+                if isinstance(stacklevel, int) and not isinstance(stacklevel, bool):
+                    return {**kwargs, "stacklevel": max(1, stacklevel) + 1}
+                return kwargs
+
+            def _wrapped_info(logger: logging.Logger, msg, *args, **kwargs) -> None:
+                if logger.isEnabledFor(logging.INFO):
+                    orig_info(logger, msg, *args, **_bump_stacklevel(kwargs))
+                    return
+                plugin._record_dropped(logger, logging.INFO, msg, args, kwargs)
+
+            def _wrapped_log(logger: logging.Logger, level, msg, *args, **kwargs) -> None:
+                if isinstance(level, int) and level >= logging.INFO and not logger.isEnabledFor(level):
+                    plugin._record_dropped(logger, level, msg, args, kwargs)
+                    return
+                orig_log(logger, level, msg, *args, **_bump_stacklevel(kwargs))
+
+            def _wrapped_call_handlers(logger: logging.Logger, record: logging.LogRecord) -> None:
+                if plugin._active and record.levelno >= logging.INFO and _reaches_root(logger):
+                    plugin._handler.handle(record)
+                orig_call_handlers(logger, record)
+
+            logging.Logger.info = _wrapped_info
+            logging.Logger.log = _wrapped_log
+            logging.Logger.callHandlers = _wrapped_call_handlers
+            self._installed = (
+                orig_info,
+                orig_log,
+                orig_call_handlers,
+                _wrapped_info,
+                _wrapped_log,
+                _wrapped_call_handlers,
+            )
+
+        def pytest_unconfigure(self, config) -> None:
+            self._active = False
+            if self._installed is None:
+                return
+            (
+                orig_info,
+                orig_log,
+                orig_call_handlers,
+                wrapped_info,
+                wrapped_log,
+                wrapped_call_handlers,
+            ) = self._installed
+            if logging.Logger.info is wrapped_info:
+                logging.Logger.info = orig_info
+            if logging.Logger.log is wrapped_log:
+                logging.Logger.log = orig_log
+            if logging.Logger.callHandlers is wrapped_call_handlers:
+                logging.Logger.callHandlers = orig_call_handlers
+            self._installed = None
+
+        @contextlib.contextmanager
+        def _capture_phase(self, *, is_setup: bool = False):
+            if is_setup:
+                self._handler.reset()
+            prev_active = self._active
+            self._active = True
+            try:
+                yield
+            finally:
+                self._active = prev_active
+
+        @pytest.hookimpl(wrapper=True, trylast=True)
+        def pytest_runtest_setup(self, item):
+            with self._capture_phase(is_setup=True):
+                return (yield)
+
+        @pytest.hookimpl(wrapper=True, trylast=True)
+        def pytest_runtest_call(self, item):
+            with self._capture_phase():
+                return (yield)
+
+        @pytest.hookimpl(wrapper=True, trylast=True)
+        def pytest_runtest_teardown(self, item):
+            with self._capture_phase():
+                return (yield)
+
+        @pytest.hookimpl(wrapper=True)
+        def pytest_runtest_makereport(self, item, call):
+            report = yield
+            if report.failed:
+                section = self._handler.drain_bounded()
+                if section:
+                    report.sections.append((f"Captured INFO log {report.when}", section))
+            if call.when == "teardown":
+                self._handler.reset()
+            return report
+
+    return _FailureInfoLogPlugin()
+
+
 def _run_child_test_file(
     item: _PlannedFile,
     stdout_w: int,
@@ -400,7 +698,8 @@ def _run_child_test_file(
         argv.append(f"--basetemp={child_tmp / 'pytest'}")
     sys.argv = ["pytest", *argv]
     metrics = FileMetrics(item.path, started_at)
-    exit_code = int(pytest.main(argv, plugins=[metrics]))
+    failure_logs = _make_failure_info_log_plugin()
+    exit_code = int(pytest.main(argv, plugins=[metrics, failure_logs]))
     metrics.emit(diagnostics, exit_code)
     try:
         diagnostics.flush()
@@ -477,7 +776,7 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
 
     slot_passed = [0] * effective_lanes
     slot_empty: list[list[str]] = [[] for _ in range(effective_lanes)]
-    slot_failed: list[list[str]] = [[] for _ in range(effective_lanes)]
+    slot_failed: list[list[tuple[str, int]]] = [[] for _ in range(effective_lanes)]
     selected = 0
     cancelled_signal: int | None = None
 
@@ -533,11 +832,6 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
                 slot = free_slots.popleft()
                 item = pending.popleft()
                 selected += 1
-                if item.baseline:
-                    start_msg = f"Starting {item.path} (timeout {item.budget}s, budgeted from its recorded {item.baseline}s).\n"
-                else:
-                    start_msg = f"Starting {item.path} (timeout {item.budget}s).\n"
-                _write_lane_line(out_buf, slot, start_msg.encode())
 
                 child_tmp: Path | None = None
                 if _use_tmpfs_for_file(item.path, tmpfs_root=tmpfs_root):
@@ -560,6 +854,7 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
 
                 sys.stdout.flush()
                 sys.stderr.flush()
+                started_wall = _utc_timestamp()
                 started_at = time.monotonic()
                 pid = os.fork()
                 if pid == 0:
@@ -570,6 +865,18 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
                 os.close(stderr_w)
                 os.set_blocking(stdout_r, False)
                 os.set_blocking(stderr_r, False)
+                if item.baseline:
+                    start_msg = (
+                        f"Starting {item.path} "
+                        f"(slot={slot}, pid={pid}, started={started_wall}, timeout {item.budget}s, "
+                        f"budgeted from its recorded {item.baseline}s).\n"
+                    )
+                else:
+                    start_msg = (
+                        f"Starting {item.path} "
+                        f"(slot={slot}, pid={pid}, started={started_wall}, timeout {item.budget}s).\n"
+                    )
+                _write_lane_line(out_buf, slot, start_msg.encode())
                 child = _RunningChild(
                     slot=slot,
                     pid=pid,
@@ -682,7 +989,7 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
                 elif rc == 5:
                     slot_empty[child.slot].append(child.item.path)
                 else:
-                    slot_failed[child.slot].append(child.item.path)
+                    slot_failed[child.slot].append((child.item.path, child.pid))
                 free_slots.append(child.slot)
     finally:
         if os.getpid() == coordinator_pid:
@@ -721,13 +1028,22 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
                 _write_lane_line(out_buf, slot, f"  {f}\n".encode())
         if slot_failed[slot]:
             _write_lane_line(out_buf, slot, b"FAILED files:\n")
-            for f in slot_failed[slot]:
+            for f, _pid in slot_failed[slot]:
                 _write_lane_line(out_buf, slot, f"  {f}\n".encode())
             codes[slot] = 1
         elif ran_in_slot > 0 and slot_passed[slot] > 0:
             _write_lane_line(out_buf, slot, b"All unit test files passed.\n")
 
+    failed_entries = [
+        (slot, path, pid)
+        for slot in range(effective_lanes)
+        for path, pid in slot_failed[slot]
+    ]
     if total_passed == 0:
+        if failed_entries:
+            print("FAILED files:", flush=True)
+            for slot, path, pid in failed_entries:
+                print(f"  slot={slot} file={path} pid={pid}", flush=True)
         print("No unit file passed in this shard", file=sys.stderr)
         return 1
 
@@ -738,6 +1054,9 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
     )
     if failed:
         print(f"Failed lane(s): {failed}.", flush=True)
+        print("FAILED files:", flush=True)
+        for slot, path, pid in failed_entries:
+            print(f"  slot={slot} file={path} pid={pid}", flush=True)
         return 1
     return 0
 
