@@ -78,7 +78,9 @@ final class SendProbeUITests: RealGateUITestCase {
 
     private enum Device: String { case iphone17e = "iphone-17e", proMax = "iphone-18-pro-max", ipad = "ipad-a16" }
     private enum Stage: String {
-        case config, geometry, signIn = "sign-in", openInstance = "open-instance", conversation, composer, keyboard, send, confirmation
+        case config, geometry, signIn = "sign-in", openInstance = "open-instance"
+        case mainBotTab = "main_bot_tab", conversationMarker = "conversation_marker"
+        case composer, keyboard, send, confirmation
     }
     private enum Tap: String { case hittable, coordinate, none }
     private enum Verdict: String { case reachable, covered, notFound = "not_found", blocked }
@@ -102,6 +104,7 @@ final class SendProbeUITests: RealGateUITestCase {
     private var app: XCUIApplication?
     // (0, 0) is reserved for geometry not observed; no origins or physical pixel sizes are emitted.
     private var screen = (w: 0, h: 0)
+    private var conversationCounts: (mainBot: Int, bar: Int)?
     private var keyboard = false
     private var control: SendControlProbe?
     private var tap: Tap = .none
@@ -111,7 +114,16 @@ final class SendProbeUITests: RealGateUITestCase {
     override func tearDown() {
         if let device {
             func flag(_ value: Bool?) -> String { value.map { String($0) } ?? "unknown" }
-            let blocked = verdict == .blocked ? " stage=\(stage.rawValue)" : ""
+            let blocked: String
+            if verdict == .blocked {
+                if (stage == .mainBotTab || stage == .conversationMarker), let counts = conversationCounts {
+                    blocked = " stage=\(stage.rawValue) main_bot_buttons=\(counts.mainBot) bar_buttons=\(counts.bar)"
+                } else {
+                    blocked = " stage=\(stage.rawValue)"
+                }
+            } else {
+                blocked = ""
+            }
             print("[send-probe] device=\(device.rawValue) keyboard=\(keyboard) " +
                 "send_found=\((control?.sendMatches ?? 0) > 0) send_enabled=\(control?.enabled ?? false) " +
                 "send_hittable=\(control?.hittable ?? false) intersects_keyboard=\(flag(control?.intersectsKeyboard)) " +
@@ -145,9 +157,17 @@ final class SendProbeUITests: RealGateUITestCase {
         let open = runOpenInstanceStage(in: app, host: config.instanceHost, deadline: deadline)
         guard (open["ok"] as? Bool) == true else { return }
         let webView = app.webViews.firstMatch
-        stage = .conversation
         let conversation = conversationMarker(in: webView)
-        guard openMainBot(in: webView), conversation.waitForExistence(timeout: 25) else { return }
+        stage = .mainBotTab
+        guard openMainBot(in: webView) else {
+            recordConversationCounts(in: webView)
+            return
+        }
+        stage = .conversationMarker
+        guard conversation.waitForExistence(timeout: 25) else {
+            recordConversationCounts(in: webView)
+            return
+        }
 
         stage = .composer
         let views = webView.textViews.matching(editorName)
@@ -289,10 +309,25 @@ final class SendProbeUITests: RealGateUITestCase {
                                              ", switch Bot", "，切换伙伴")).firstMatch
     }
 
+    private func mainBotButtons(in webView: XCUIElement) -> XCUIElementQuery {
+        webView.buttons.matching(NSPredicate(format: "label ENDSWITH %@ OR label ENDSWITH %@",
+                                             ": tap to open, hold to speak", "：点一下打开对话，按住说话"))
+    }
+
+    /// Existence/count queries only; never read or print element labels.
+    private func recordConversationCounts(in webView: XCUIElement) {
+        guard webView.exists else {
+            conversationCounts = (mainBot: 0, bar: 0)
+            return
+        }
+        let mainBot = min(max(mainBotButtons(in: webView).count, 0), 9)
+        let bar = min(max(webView.buttons.count, 0), 99)
+        conversationCounts = (mainBot: mainBot, bar: bar)
+    }
+
     private func openMainBot(in webView: XCUIElement) -> Bool {
         // The owner tab bar's center opens the Main Bot (the home composer is not the test).
-        let mainBot = webView.buttons.matching(NSPredicate(format: "label ENDSWITH %@ OR label ENDSWITH %@",
-                                                           ": tap to open, hold to speak", "：点一下打开对话，按住说话")).firstMatch
+        let mainBot = mainBotButtons(in: webView).firstMatch
         return wait(until: 25) {
             guard mainBot.exists, mainBot.isHittable else { return false }
             mainBot.tap()
