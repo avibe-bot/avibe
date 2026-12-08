@@ -1,5 +1,6 @@
 /* @vitest-environment jsdom */
 
+import { useEffect } from 'react';
 import { cleanup, fireEvent, render } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
@@ -177,5 +178,35 @@ describe('the hold every Bot avatar shares', () => {
     const viewEditor = render(view([pm, cso], capabilitiesFor('editor')));
     expect(hold.options?.holdSurface).toBe('bot_avatar');
     viewEditor.unmount();
+  });
+
+  it('keeps children mounted without remounting when an asynchronous non-owner roster enables Bot holds', () => {
+    let mounts = 0;
+    const ShellChild = () => {
+      useEffect(() => { mounts += 1; }, []);
+      return <Avatar of={pm} />;
+    };
+    const editorCaps = capabilitiesFor('editor');
+    const tree = (enabled: boolean) => (
+      <MemoryRouter>
+        <InstanceAuthorizationContext.Provider
+          value={{ remote: false, instanceKind: null, instanceRole: null, capabilities: editorCaps }}
+        >
+          <BotsContext.Provider value={{ ...state(enabled ? [pm, cso] : [], false), enabled }}>
+            <BotHoldProvider>
+              <ShellChild />
+            </BotHoldProvider>
+          </BotsContext.Provider>
+        </InstanceAuthorizationContext.Provider>
+      </MemoryRouter>
+    );
+
+    const rendered = render(tree(false));
+    expect(mounts).toBe(1);
+    expect(hold.options).toBeNull();
+
+    rendered.rerender(tree(true));
+    expect(mounts).toBe(1);
+    expect(hold.options?.holdSurface).toBe('bot_avatar');
   });
 });
