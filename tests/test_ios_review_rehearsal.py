@@ -268,6 +268,33 @@ def test_credential_report_publishes_only_the_scanned_candidate(tmp_path, passwo
     assert MARKER.encode() not in report.stdout
 
 
+@pytest.mark.parametrize(("device", "geometry", "password", "scan", "published"), [
+    ("ipad-a16", b"[rehearsal] screen_w=390 screen_h=844\n", MARKER, b"false", b"390 screen_h=844"),
+    ("ipad-a16", b"", MARKER, b"false", b"0 screen_h=0"),
+    ("ipad-a16", b"[rehearsal] screen_w=390 screen_h=844 PRIVATE\n", MARKER, b"false", b"0 screen_h=0"),
+    ("ipad-a16", b"[rehearsal] screen_w=390 screen_h=4097\n", MARKER, b"false", b"0 screen_h=0"),
+    ("ipad-a16", b"[rehearsal] screen_w=390 screen_h=844\n", "844", b"true", b"0 screen_h=0"),
+    ("iphone-17e", b"", MARKER, b"false", None),
+])
+def test_ipad_geometry_is_closed_and_part_of_scanned_report(tmp_path, device, geometry, password, scan, published):
+    (tmp_path / "raw-rehearsal.log").write_bytes(geometry + b"".join(CANDIDATES))
+    (tmp_path / "voice.log").write_bytes(VOICE_PASS)
+    env = {"REHEARSAL_DEVICE": device}
+    args = [sys.executable, "-I", str(SCRIPT)]
+    result = subprocess.run([*args, "scan-password", str(tmp_path), "passed"],
+                            env={**env, "TEST_RUNNER_REHEARSAL_PASSWORD": password}, capture_output=True, check=False)
+    assert (result.returncode, result.stdout, result.stderr) == (int(scan != b"false"), scan + b"\n", b"")
+    report = subprocess.run([*args, "report", str(tmp_path), "success", "success", scan.decode()],
+                            env=env, capture_output=True, check=False)
+    assert report.stderr == b"" and b"PRIVATE" not in report.stdout
+    geometry_lines = [line for line in report.stdout.splitlines() if b"screen_w=" in line]
+    assert geometry_lines == ([b"[rehearsal] screen_w=" + published] if published else [])
+    if not geometry and device == "ipad-a16":
+        assert b"overall=failed failed_step=screen_geometry" in report.stdout
+        assert all(line in report.stdout for line in CANDIDATES)
+    assert report.returncode == int(published == b"0 screen_h=0")
+
+
 def test_workflow_secret_environment_and_no_media_or_upload():
     text = WORKFLOW.read_text(encoding="utf-8")
     assert not re.search(r"upload-artifact|screenshot|attach|recordVideo|\$\{?GITHUB_STEP_SUMMARY", text, re.I)
@@ -292,7 +319,10 @@ def test_workflow_secret_environment_and_no_media_or_upload():
     }
     inputs = workflow["on"]["workflow_dispatch"]["inputs"]
     assert inputs["credential_run"]["type"] == "boolean" and inputs["credential_run"]["default"] == "false"
-    assert "destination" not in inputs
+    assert "destination" not in inputs and inputs["device"] == {
+        "description": "Pinned rehearsal destination", "type": "choice", "required": "true",
+        "default": "iphone-17e", "options": ["iphone-17e", "ipad-a16"],
+    }
     voice = inputs["voice_consent_probe"]
     assert voice["type"] == "boolean" and voice["default"] == "false"
     assert len(re.findall(r"\$\{\{\s*secrets\b", text)) == 2
@@ -355,6 +385,7 @@ def test_verify_checkout_stages_workflow_revision_tools(tmp_path, wrong_revision
     staged_names = {
         "review_rehearsal.py": "report.py",
         "review_voice_probe.py": "voice.py",
+        "select_simulator.py": "select_simulator.py",
     }
     for tree, marker in ((checkout, "selected source revision"), (trusted, "trusted workflow revision")):
         scripts = tree / "ios/scripts"
@@ -425,6 +456,64 @@ esac
         assert_trusted_bytes()
 
 
+SIMULATOR_UUID = "12345678-aaaa-0000-bbbb-123456789abc"
+SIMULATOR_RUNTIME = "com.apple.CoreSimulator.SimRuntime.iOS-27-2"
+
+
+def stage_selector(directory, xcrun):
+    helper = SCRIPT.with_name("select_simulator.py").read_text()
+    (directory / "select_simulator.py").write_text(helper.replace('"/usr/bin/xcrun"', repr(str(xcrun))))
+
+
+@pytest.mark.parametrize(("token", "model", "fault", "calls"), [
+    ("iphone-17e", "iPhone 17e", "", ["shutdown", "erase", "bootstatus"]),
+    ("ipad-a16", "iPad (A16)", "", ["shutdown", "erase", "bootstatus"]),
+    ("ipad-a16", "iPad (A16)", "unavailable", []),
+    ("ipad-a16", "iPad (A16)", "erase", ["shutdown", "erase"]),
+    ("ipad-a16", "iPad (A16)", "bootstatus", ["shutdown", "erase", "bootstatus"]),
+])
+def test_simulator_step_uses_only_pinned_inventory_and_registers_before_erase(tmp_path, token, model, fault, calls):
+    private = tmp_path / "private"
+    private.mkdir()
+    xcrun = tmp_path / "xcrun"
+    xcrun.write_text('''#!/bin/bash
+set -eu
+[[ "$1" == simctl ]] || exit 2
+if [[ "$2" == list ]]; then
+  /bin/cat "$INVENTORY/$3.json"
+  exit
+fi
+[[ "$3" == "$EXPECTED_UUID" && "$(< "$GITHUB_ENV")" == "SIMULATOR_ID=$EXPECTED_UUID" ]] || exit 2
+[[ "$2" != bootstatus || "$4" == -b ]] || exit 2
+printf '%s\\n' "$2" >> "$SIM_CALLS"
+[[ "$2" != "$FAULT" ]]
+''')
+    xcrun.chmod(0o700)
+    stage_selector(private, xcrun)
+    (tmp_path / "devicetypes.json").write_text(json.dumps({"devicetypes": [{"name": model, "identifier": "approved"}]}))
+    same_name = {"name": model, "isAvailable": True, "deviceTypeIdentifier": "approved", "udid": SIMULATOR_UUID}
+    fallback = {**same_name, "udid": "00000000-0000-0000-0000-000000000001"}
+    (tmp_path / "devices.json").write_text(json.dumps({"devices": {
+        "other-runtime": [fallback],
+        SIMULATOR_RUNTIME: [{**fallback, "name": "lookalike"}, {**fallback, "deviceTypeIdentifier": "wrong"},
+                            {**fallback, "isAvailable": False},
+                            {**same_name, "isAvailable": fault != "unavailable"}],
+    }}))
+    steps = yaml.load(WORKFLOW.read_text(), Loader=yaml.BaseLoader)["jobs"]["rehearsal"]["steps"]
+    block = next(step["run"] for step in steps if step.get("id") == "simulator")
+    block = block.replace("/usr/bin/python3", shlex.quote(sys.executable)).replace("/usr/bin/xcrun", shlex.quote(str(xcrun)))
+    log, github_env = tmp_path / "calls", tmp_path / "env"
+    result = subprocess.run(["/bin/bash", "-c", block], capture_output=True, timeout=8, env={
+        "PATH": "/usr/bin:/bin", "PRIVATE_DIR": str(private), "INVENTORY": str(tmp_path), "FAULT": fault,
+        "REHEARSAL_DEVICE": token, "GITHUB_ENV": str(github_env), "SIM_CALLS": str(log), "EXPECTED_UUID": SIMULATOR_UUID,
+    })
+    expected = {"unavailable": "unavailable", "erase": "erase_failed", "bootstatus": "boot_failed"}
+    output = f"[rehearsal] device={token}\n" + (f"[rehearsal] simulator={expected[fault]}\n" if fault else "")
+    assert (result.returncode, result.stdout.decode(), result.stderr) == (bool(fault), output, b"")
+    assert (log.read_text().splitlines() if log.exists() else []) == calls
+    assert github_env.exists() == bool(calls)
+
+
 @pytest.fixture
 def credential_step(tmp_path):
     # Use the real shell step and redirect only platform tool calls. No test
@@ -437,6 +526,7 @@ def credential_step(tmp_path):
         "xcodebuild": """#!/bin/bash
 set -eu
 [[ -z "${GITHUB_OUTPUT+x}${GITHUB_ENV+x}${GITHUB_STEP_SUMMARY+x}${GITHUB_PATH+x}${GITHUB_STATE+x}" ]] || exit 2
+[[ "$TEST_RUNNER_REHEARSAL_DEVICE" == "$REHEARSAL_DEVICE" ]] || exit 2
 /bin/mkdir "$PRIVATE_DIR/Rehearsal.xcresult"
 printf '%s\\n' "$TEST_RUNNER_REHEARSAL_PASSWORD" >&2
 printf '%s\\n' "$TEST_RUNNER_REHEARSAL_PASSWORD" > "$PRIVATE_DIR/Rehearsal.xcresult/private"
@@ -474,14 +564,14 @@ printf '%s\\n' "$SCAN_VERDICT"
 """,
         "xcrun": """#!/bin/bash
 set -eu
-[[ "$1" == simctl && "$3" == synthetic-simulator ]] || exit 2
+[[ "$1" == simctl && "$3" == "$SIMULATOR_ID" ]] || exit 2
 [[ -z "${TEST_RUNNER_REHEARSAL_PASSWORD+x}" ]] || { printf 'secret environment\\n' >> "$SIM_CALLS"; exit 2; }
-if [[ "$2" == delete && "$WRITE_AT_DELETE" == 1 ]]; then
+if [[ "$2" == erase && "$WRITE_AT_CLEANUP" == 1 ]]; then
   /bin/mkdir -p "$PRIVATE_DIR/Rehearsal.xcresult"
   printf 'synthetic simulator tail\\n' > "$PRIVATE_DIR/Rehearsal.xcresult/late"
 fi
 printf '%s\\n' "$2" >> "$SIM_CALLS"
-[[ "$2" != delete || "$DELETE_STATUS" == 0 ]]
+[[ "$2" != erase || "$ERASE_STATUS" == 0 ]]
 """,
         "rm": """#!/bin/bash
 set -eu
@@ -497,20 +587,22 @@ fi
         tool.write_text(script)
         tool.chmod(0o700)
     env = {
-        "PATH": f"{tools}:/usr/bin:/bin", "PRIVATE_DIR": str(private), "SIMULATOR_ID": "synthetic-simulator",
+        "PATH": f"{tools}:/usr/bin:/bin", "PRIVATE_DIR": str(private), "SIMULATOR_ID": SIMULATOR_UUID,
+        "REHEARSAL_DEVICE": "iphone-17e",
         "TEST_RUNNER_REHEARSAL_PASSWORD": MARKER, "TEST_PYTHON": sys.executable,
         **{key: str(tmp_path / key) for key in COMMAND_FILES},
         "SIM_CALLS": str(tmp_path / "sim-calls"), "READY": str(tmp_path / "ready"), "STOPPED": str(tmp_path / "stopped"),
-        "PAUSE_AT": "", "REWRITE_ON_TERM": "0", "WRITE_AT_DELETE": "0", "REWRITE_ON_FIRST_SWEEP": "0",
+        "PAUSE_AT": "", "REWRITE_ON_TERM": "0", "WRITE_AT_CLEANUP": "0", "REWRITE_ON_FIRST_SWEEP": "0",
         "REWROTE": str(tmp_path / "rewrote"),
-        "XCODE_STATUS": "0", "SCAN_VERDICT": "false", "DELETE_STATUS": "0",
+        "XCODE_STATUS": "0", "SCAN_VERDICT": "false", "ERASE_STATUS": "0",
     }
     steps = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)["jobs"]["rehearsal"]["steps"]
     sign_in, = (step["run"] for step in steps if step.get("id") == "signin")
-    for name in ("xcodebuild", "xcrun"):
-        sign_in = sign_in.replace(f"/usr/bin/{name}", shlex.quote(str(tools / name)))
-    sign_in = sign_in.replace("/usr/bin/python3", shlex.quote(str(tools / "scan")))
-    return env, sign_in, steps[-1]["run"]
+    stage_selector(private, tools / "xcrun")
+    sign_in = sign_in.replace("/usr/bin/xcodebuild", shlex.quote(str(tools / "xcodebuild")))
+    sign_in = sign_in.replace('/usr/bin/python3 -I "$PRIVATE_DIR/report.py"', shlex.quote(str(tools / "scan")))
+    python = shlex.quote(sys.executable)
+    return env, sign_in.replace("/usr/bin/python3", python), steps[-1]["run"].replace("/usr/bin/python3", python)
 
 
 @pytest.mark.parametrize(("credential_run", "missing_receipt", "poison_public"), [
@@ -563,15 +655,15 @@ fi
         assert (result.returncode, result.stdout) == (0, prefix + b"[rehearsal] password_preflight=clean\n")
 
 
-def assert_credential_cleanup(env, rc, stdout, stderr, *, scan, status, delete=True):
+def assert_credential_cleanup(env, rc, stdout, stderr, *, scan, status, erased=True):
     assert rc == int((scan, status) != ("false", "passed"))
     assert stdout == f"[rehearsal] password_in_public_output={scan}\n"
     assert stderr == ""
     assert Path(env["GITHUB_OUTPUT"]).read_text() == f"password_scan={scan}\n"
     assert not any(Path(env[key]).exists() for key in COMMAND_FILES if key not in {"GITHUB_OUTPUT", "GITHUB_ENV"})
-    assert Path(env["SIM_CALLS"]).read_text().splitlines() == ["terminate", "uninstall", "shutdown", "delete"]
-    assert list(Path(env["PRIVATE_DIR"]).iterdir()) == []
-    if delete:
+    assert Path(env["SIM_CALLS"]).read_text().splitlines() == ["shutdown", "erase"] * (1 if erased else 2)
+    assert sorted(p.name for p in Path(env["PRIVATE_DIR"]).iterdir()) == ["select_simulator.py"]
+    if erased:
         assert Path(env["GITHUB_ENV"]).read_text() == "SIMULATOR_ID=\n"
     else:
         assert not Path(env["GITHUB_ENV"]).exists()
@@ -582,8 +674,8 @@ def assert_credential_cleanup(env, rc, stdout, stderr, *, scan, status, delete=T
     ({"XCODE_STATUS": "9"}, "false", "failed"),
     ({"SCAN_VERDICT": "true"}, "true", "passed"),
     ({"SCAN_VERDICT": "synthetic private line"}, "unknown", "passed"),
-    ({"DELETE_STATUS": "1"}, "unknown", "failed"),
-    ({"WRITE_AT_DELETE": "1"}, "false", "passed"),
+    ({"ERASE_STATUS": "1"}, "unknown", "failed"),
+    ({"WRITE_AT_CLEANUP": "1"}, "false", "passed"),
     ({"REWRITE_ON_FIRST_SWEEP": "1"}, "unknown", "passed"),
 ])
 def test_credential_step_removes_private_evidence_and_preserves_closed_status(credential_step, tool_result, scan, status):
@@ -591,7 +683,7 @@ def test_credential_step_removes_private_evidence_and_preserves_closed_status(cr
     env.update(tool_result)
     run = subprocess.run(["/bin/bash", "-c", sign_in], env=env, text=True, capture_output=True, timeout=8)
     assert_credential_cleanup(env, run.returncode, run.stdout, run.stderr,
-                              scan=scan, status=status, delete=env["DELETE_STATUS"] == "0")
+                              scan=scan, status=status, erased=env["ERASE_STATUS"] == "0")
 
 
 @pytest.mark.parametrize(("signum", "phase", "rewrite"), [
@@ -625,18 +717,18 @@ def test_credential_step_cleans_up_when_interrupted(credential_step, signum, pha
     assert_credential_cleanup(env, shell.returncode, stdout, stderr, scan="unknown", status="failed")
 
 
-def test_final_cleanup_sweeps_interrupted_run_even_when_simulator_delete_fails(credential_step):
+def test_final_cleanup_sweeps_interrupted_run_even_when_simulator_erase_fails(credential_step):
     env, _, final = credential_step
     env.pop("TEST_RUNNER_REHEARSAL_PASSWORD")
-    env["DELETE_STATUS"] = "1"
+    env["ERASE_STATUS"] = "1"
     private = Path(env["PRIVATE_DIR"])
     (private / "Rehearsal.xcresult").mkdir()
     (private / "raw-rehearsal.log").write_text(MARKER)
     (private / "password-verdict").write_text(MARKER)
     run = subprocess.run(["/bin/bash", "-c", final], env=env, text=True, capture_output=True, timeout=8)
-    assert (run.returncode, run.stdout, run.stderr) == (1, "", "")
+    assert (run.returncode, run.stdout, run.stderr) == (1, "[rehearsal] simulator=erase_failed\n", "")
     assert not private.exists()
-    assert Path(env["SIM_CALLS"]).read_text().splitlines() == ["terminate", "uninstall", "shutdown", "delete"]
+    assert Path(env["SIM_CALLS"]).read_text().splitlines() == ["shutdown", "erase"] * 2
 
 
 @pytest.mark.parametrize(("sha", "valid"), [
@@ -648,8 +740,9 @@ def test_dispatch_sha_gate_executes_before_checkout_and_never_echoes_rejected_in
     event.write_text(json.dumps({"inputs": {"source_sha": sha}}))
     output, workflow_env = (tmp_path / name for name in ("output", "env"))
     workflow = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    script = workflow["jobs"]["rehearsal"]["steps"][0]["run"].replace("/usr/bin/python3", shlex.quote(sys.executable))
     run = subprocess.run(
-        ["/bin/bash"], input=workflow["jobs"]["rehearsal"]["steps"][0]["run"], text=True, capture_output=True,
+        ["/bin/bash"], input=script, text=True, capture_output=True,
         env={**os.environ, "GITHUB_EVENT_PATH": str(event), "GITHUB_REF": "refs/heads/master", "RUNNER_DEBUG": "0",
              "GITHUB_OUTPUT": str(output), "GITHUB_ENV": str(workflow_env), "RUNNER_TEMP": str(tmp_path)}, check=False,
     )
@@ -657,9 +750,28 @@ def test_dispatch_sha_gate_executes_before_checkout_and_never_echoes_rejected_in
     if valid:
         assert run.returncode == 0 and run.stderr == ""
         assert output.read_text() == f"source_sha={sha}\n"
+        assert workflow_env.read_text().splitlines()[0] == "REHEARSAL_DEVICE=iphone-17e"
     else:
         assert run.returncode != 0 and run.stderr == "Invalid dispatch SHA\n"
         assert not output.exists()
+
+
+@pytest.mark.parametrize(("device", "valid"), [("ipad-a16", True), ("iphone-18-pro-max", False),
+                                               ("ipad-a16\n::warning::private", False), (None, False)])
+def test_dispatch_rejects_non_allowlisted_device_before_checkout(tmp_path, device, valid):
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"inputs": {"source_sha": "a" * 40, "device": device}}))
+    output, workflow_env = (tmp_path / name for name in ("output", "env"))
+    steps = yaml.load(WORKFLOW.read_text(), Loader=yaml.BaseLoader)["jobs"]["rehearsal"]["steps"]
+    block = steps[0]["run"].replace("/usr/bin/python3", shlex.quote(sys.executable))
+    run = subprocess.run(["/bin/bash", "-c", block], capture_output=True, timeout=8, env={
+        "PATH": "/usr/bin:/bin", "GITHUB_EVENT_PATH": str(event), "GITHUB_REF": "refs/heads/master",
+        "GITHUB_OUTPUT": str(output), "GITHUB_ENV": str(workflow_env), "RUNNER_TEMP": str(tmp_path),
+    })
+    assert (run.returncode, run.stdout, run.stderr) == (not valid, b"", b"" if valid else b"Invalid rehearsal device\n")
+    assert output.exists() == workflow_env.exists() == valid
+    if valid:
+        assert workflow_env.read_text().splitlines()[0] == "REHEARSAL_DEVICE=ipad-a16"
 
 
 def test_workflow_shell_blocks_parse_and_executable_inputs_are_guarded():

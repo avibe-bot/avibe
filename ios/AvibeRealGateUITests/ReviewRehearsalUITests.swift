@@ -197,8 +197,9 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     }
 
     private func signIn(_ app: XCUIApplication, web: XCUIElement, password: String) -> Outcome {
-        guard app.wait(for: .runningForeground, timeout: 30),
-              tap(web.buttons["Continue with email"].firstMatch, within: 90),
+        guard app.wait(for: .runningForeground, timeout: 30) else { return (.failed, .notHittable) }
+        reportIPadWindowSizeIfNeeded(in: app)
+        guard tap(web.buttons["Continue with email"].firstMatch, within: 90),
               tap(web.buttons["Sign in with password"].firstMatch, within: 25, scroll: web)
         else { return (.failed, .notHittable) }
         let email = web.textFields["Email"].firstMatch
@@ -446,6 +447,32 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
 
     private func hittable(_ element: XCUIElement) -> Bool {
         element.exists && element.isHittable && element.isEnabled
+    }
+
+    /// Measure the App's own portrait window (not the iPad panel or test runner screen) right after
+    /// first launch before any keyboard appears, matching `SendProbeUITests.measureScreen`.
+    private func reportIPadWindowSizeIfNeeded(in app: XCUIApplication) {
+        let env = ProcessInfo.processInfo.environment
+        let device = env["REHEARSAL_DEVICE"].flatMap { $0.isEmpty ? nil : $0 }
+            ?? env["TEST_RUNNER_REHEARSAL_DEVICE"]
+        guard device == "ipad-a16" else { return }
+        if let size = measurePortraitWindow(in: app) {
+            print("[rehearsal] screen_w=\(size.width) screen_h=\(size.height)")
+        }
+    }
+
+    private func measurePortraitWindow(in app: XCUIApplication) -> (width: Int, height: Int)? {
+        let window = app.windows.firstMatch
+        var measured: (width: Int, height: Int)?
+        _ = awaitCondition(10) {
+            guard window.exists else { return false }
+            let size = window.frame.size
+            let w = size.width.rounded(), h = size.height.rounded()
+            guard w.isFinite, h.isFinite, (1...4096).contains(w), (1...4096).contains(h), w < h else { return false }
+            measured = (Int(w), Int(h))
+            return true
+        }
+        return measured
     }
 
     private func validFrame(_ frame: CGRect) -> Bool {

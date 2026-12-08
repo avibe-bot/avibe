@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import json
+from itertools import chain
 import os
 from pathlib import Path
 import plistlib
@@ -32,6 +33,7 @@ FAILURES = {
     "delete_account_entry": "not_found",
 }
 PREFIX = b"[rehearsal] "
+SCREEN = re.compile(rb"\[rehearsal\] screen_w=([1-9][0-9]{0,3}) screen_h=([1-9][0-9]{0,3})")
 RECEIPT = PREFIX + b"synthetic_input=received"
 EXPECTED_FAILURE = PREFIX + b"synthetic_case=expected_failure"
 LINE = re.compile(
@@ -77,10 +79,10 @@ def private_lines(stream: BinaryIO) -> Iterator[bytes]:
             raise ValueError
 
 
-def read_steps(stream: BinaryIO) -> list[tuple[str, int, str]]:
+def read_steps(lines: Iterator[bytes]) -> list[tuple[str, int, str]]:
     records = []
     failed = False
-    for raw in private_lines(stream):
+    for raw in lines:
         match = LINE.fullmatch(raw)
         if match is None or len(records) >= len(STEPS):
             break
@@ -146,7 +148,7 @@ def read_voice(log: Path) -> tuple[str, int, int, str, int, str]:
 
 
 def render_report(directory: Path, preflight: str, voice_status: str, status: str, password_scan: str,
-                  *, use_private: bool = True) -> tuple[bytes, int]:
+                  *, use_private: bool = True, ipad: bool = False) -> tuple[bytes, int]:
     # If sign-in never ran, no credential-aware step scanned the report. Do not
     # publish even a well-formed voice line from that path: use fixed rows instead.
     inspect_private = use_private and preflight == "success" and voice_status == "success" and password_scan == "false"
@@ -158,13 +160,24 @@ def render_report(directory: Path, preflight: str, voice_status: str, status: st
     rows = [f"[rehearsal] step={VOICE_STEP} result={voice} http={http} chars={chars} "
             f"words_match={words} ms={ms} detail={detail}\n"]
     records = []
+    size = None
     diagnostic = "missing_evidence"
     if inspect_private:
         try:
             with (directory / "raw-rehearsal.log").open("rb") as stream:
-                records = read_steps(stream)
+                lines = private_lines(stream)
+                if ipad:
+                    # The only geometry receipt precedes the first sign-in result.
+                    first = next(lines, b"")
+                    if match := SCREEN.fullmatch(first):
+                        width, height = map(int, match.groups())
+                        if 0 < width < height <= 4096:
+                            size = (width, height)
+                    else:
+                        lines = chain((first,), lines)
+                records = read_steps(lines)
         except (OSError, ValueError):
-            pass
+            size = None
         if status != "passed":
             diagnostic = "test_error"
             if len(records) == len(STEPS) and all(result != "failed" for result, _, _ in records):
@@ -184,6 +197,11 @@ def render_report(directory: Path, preflight: str, voice_status: str, status: st
             ui_failure = step
         rows.append(f"[rehearsal] step={step} result={result} ms={ms} detail={detail}\n")
     failed_step = VOICE_STEP if voice == "failed" else ui_failure
+    if ipad:
+        width, height = size or (0, 0)
+        rows.append(f"[rehearsal] screen_w={width} screen_h={height}\n")
+        if failed_step == "none" and size is None:
+            failed_step = "screen_geometry"
     overall = "passed" if failed_step == "none" else "failed"
     rows.append(f"[rehearsal] overall={overall} failed_step={failed_step}\n")
     return "".join(rows).encode("ascii"), int(failed_step != "none")
@@ -197,7 +215,8 @@ def publish_report(directory: Path, preflight: str, voice_status: str, password_
             return int(not candidate.endswith(b"[rehearsal] overall=passed failed_step=none\n"))
         except OSError:
             password_scan = "unknown"
-    candidate, status = render_report(directory, preflight, voice_status, "failed", password_scan, use_private=False)
+    candidate, status = render_report(directory, preflight, voice_status, "failed", password_scan, use_private=False,
+                                      ipad=os.environ.get("REHEARSAL_DEVICE") == "ipad-a16")
     sys.stdout.buffer.write(candidate)
     return status
 
@@ -299,7 +318,8 @@ def main(args: list[str]) -> int:
         directory = Path(args[1])
         result = "unknown"
         try:
-            candidate, _ = render_report(directory, "success", "success", args[2], "false")
+            candidate, _ = render_report(directory, "success", "success", args[2], "false",
+                                         ipad=os.environ.get("REHEARSAL_DEVICE") == "ipad-a16")
             result = output_scan(candidate + b"[rehearsal] password_in_public_output=false\npassword_scan=false\n",
                                  password)
             if result == "false":
