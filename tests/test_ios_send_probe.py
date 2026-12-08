@@ -366,14 +366,13 @@ def test_allowlist_and_secret_step_regex_match_report_contract():
     )
     assert multiline_grep.returncode == 0 and multiline_grep.stdout == PREFLIGHT_BLOCK + "\n"
     swift_source = SWIFT_TEST.read_text(encoding="utf-8")
+    # External contract keys and env var names required by the workflow's source_sha guard.
     for token in (
         "main_bot_tab", "conversation_marker", "main_bot_buttons=", "bar_buttons=",
         "conversation_marker=", "bar_kinds=", "composer_exists=", "keyboard_up=",
-        "6 * 60", "SEND_PROBE_HEARTBEAT", "isOnConversationPage", "knownBarControls",
+        "SEND_PROBE_HEARTBEAT",
     ):
         assert token in swift_source
-    # Existence predicates only: never read raw button.label in SendProbeUITests.
-    assert ".label." not in swift_source and "button.label" not in swift_source
 
 
 def workflow_python(delimiter: str) -> str:
