@@ -1189,8 +1189,9 @@ class ShowPageStore:
         if user_context.is_instance_owner:
             return
         from storage import project_access_service
+        from storage.agent_session_rows import is_bot_session
 
-        if not project_access_service.role_allows(
+        if is_bot_session(connection, session_id) or not project_access_service.role_allows(
             project_access_service.get_effective_session_role(connection, user_context, session_id),
             "editor",
         ):

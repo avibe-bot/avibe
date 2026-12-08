@@ -2277,14 +2277,7 @@ class SessionTurnManager:
             return error.code
         if context is None or not context.can_chat:
             return "remote_chat_access_forbidden"
-        if not project_access_service.role_allows(
-            project_access_service.get_effective_session_role(
-                conn,
-                context,
-                str(delivery["session_id"]),
-            ),
-            "editor",
-        ):
+        if not project_access_service.can_chat_session(conn, context, str(delivery["session_id"])):
             return "remote_project_access_forbidden"
         try:
             session = workbench_sessions_service.get_session(

@@ -13,7 +13,7 @@ from sqlalchemy import delete, insert, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
 
-from storage.agent_session_rows import is_bot_session
+from storage.agent_session_rows import is_bot_session, is_bot_session_id, visible_bot_session_agent_id
 from storage.models import (
     agent_sessions,
     project_access_bindings,
@@ -372,17 +372,23 @@ def get_effective_session_role(
     context: AuthorizationContext,
     session_id: str,
 ) -> str | None:
+    if is_bot_session_id(session_id):
+        if visible_bot_session_agent_id(conn, session_id) is not None:
+            return context.instance_role if context.can_read_instance else None
+        if is_bot_session(conn, session_id):
+            return None
     project_id = get_session_project_id(conn, session_id)
     if project_id is None:
         if context.is_instance_owner:
             return "owner"
-        if is_bot_session(conn, session_id):
-            # Bots are the Owner's (``docs/plans/bots.md`` D1): no other member reaches a Bot's Session.
-            return None
         if context.can_manage_instance and session_exists(conn, session_id):
             return context.instance_role
         return None
     return get_effective_project_role(conn, context, project_id)
+
+
+def can_chat_session(conn: Connection, context: AuthorizationContext, session_id: str) -> bool:
+    return context.can_chat and role_allows(get_effective_session_role(conn, context, session_id), "editor")
 
 
 def get_session_project_id(conn: Connection, session_id: str) -> str | None:

@@ -10,6 +10,7 @@ from typing import Any, Iterator, Mapping
 
 from core import device_channel_release
 from core.inbox_events import (
+    BOTS_CHANGED_EVENT,
     DEFINITIONS_UPDATED_EVENT,
     DEVICE_REQUESTS_UPDATED_EVENT,
     RUNS_UPDATED_EVENT,
@@ -66,6 +67,7 @@ _RESOURCE_USE_MINIMUM_ROLES = {
 _VIEWER_WORKBENCH_EVENTS = frozenset(
     {
         "authorization.changed",
+        BOTS_CHANGED_EVENT,
         "connected",
         DEVICE_REQUESTS_UPDATED_EVENT,
         "inbox.session.updated",
@@ -421,6 +423,11 @@ def require_instance_role(
     return resolved
 
 
+def require_instance_read(context: AuthorizationContext) -> None:
+    if not context.can_read_instance:
+        raise InstanceAuthorizationError("viewer")
+
+
 def required_workbench_event_role(event_type: str) -> str:
     """Return the minimum role for a browser workbench event.
 
@@ -465,6 +472,7 @@ _VIEWER_HTTP_RULES = tuple(
         r"^/api/projects(?:/[^/]+)?$",
         r"^/api/workbench/prefs$",
         r"^/api/workbench/projects-bootstrap$",
+        r"^/api/bots(?:/[^/]+/avatar)?$",
         r"^/api/sessions$",
         r"^/api/sessions/[^/]+$",
         r"^/api/sessions/[^/]+/(?:bootstrap|messages(?:/find)?|activity|turn-state)$",
@@ -794,6 +802,8 @@ def http_authorization_policy(
     if _http_rule_matches(normalized_method, path, _MEMBER_HTTP_RULES):
         return HttpAuthorizationPolicy("member", direct_loopback_only=path == "/api/desktop/update/idle")
 
+    if normalized_method in {"GET", "HEAD", "OPTIONS"} and path == "/api/sessions/main":
+        return HttpAuthorizationPolicy("owner")
     # Default deny: an unclassified /api route is Owner-only, so adding the
     # member rank cannot widen a route nobody listed. See _MEMBER_HTTP_RULES.
     minimum_role = "owner"
