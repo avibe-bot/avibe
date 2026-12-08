@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+from itertools import combinations
 import json
 import os
 from pathlib import Path
@@ -64,7 +66,14 @@ VOICE_LINE = re.compile(
 LINE_LIMIT = 256
 STEP_LINE_LIMIT = 576  # The closed maximum with 15 bar and 4 nav tokens is 519 bytes including LF.
 MAX_LOG = 32 * 1024 * 1024
-SCAN_REASONS = {"raw_log_missing", "raw_log_unreadable", "password_found", "scanner_crashed", "cleanup_overwrote", "other"}
+SCAN_CLEAN_LINE = b"[rehearsal] password_in_public_output=false\n"
+SIMULATOR_CLEARED = b"SIMULATOR_ID=\n"
+# The shell emits this fixed sequence after cleanup. No path or diagnostic text
+# from cleanup is ever appended to the scanned report.
+CLEANUP_TOKENS = ("simulator_terminate", "simulator_uninstall", "simulator_shutdown", "simulator_delete", "github_env",
+                  "evidence_remove", "evidence_remains")
+VOICE_OUTPUT_ERROR = PREFIX + b"voice_delivery=github_output"
+PUBLIC_REPORT_LIMIT = 16 * 1024  # Must match the shell's bounded read, including its overflow sentinel.
 
 
 class LogTooLarge(ValueError):
@@ -238,51 +247,54 @@ def parse_voice(raw: bytes) -> tuple[str, int, int, str, int, str] | None:
 MISSING_VOICE = ("failed", 0, 0, "false", 0, "missing_evidence")
 
 
-def read_voice(log: Path) -> tuple[tuple[str, int, int, str, int, str], int]:
+def read_voice(log: Path) -> tuple[tuple[str, int, int, str, int, str], int, bool]:
     voice = None
     withheld = 0
+    output_failed = False
     try:
         with open_log(log) as stream:
             for raw in private_lines(stream, records_only=False):
+                if raw == VOICE_OUTPUT_ERROR and voice is not None and not output_failed:
+                    output_failed = True
+                    continue
                 parsed = parse_voice(raw) if voice is None else None
                 if parsed is None:
                     withheld = min(99, withheld + 1)
                 else:
                     voice = parsed
     except FileNotFoundError:
-        pass  # No voice evidence; a readable UI log can still be reported.
-    return voice or MISSING_VOICE, withheld
+        pass  # Voice is independent of the UI evidence.
+    except (OSError, LogTooLarge):
+        return ("failed", 0, 0, "false", 0, "unreadable_evidence"), 0, False
+    return voice or MISSING_VOICE, withheld, output_failed
 
 
-def render_report(directory: Path, preflight: str, voice_status: str, status: str, password_scan: str,
-                  *, reason: str = "other") -> tuple[bytes, int]:
-    # Fall back to fixed rows unless the credential-aware caller can read and scan evidence.
-    inspect_private = voice_status == "success" and password_scan == "false"
+def render_report(directory: Path, preflight: str, status: str) -> bytes:
+    # Called only by the scanner. Voice can produce evidence even if its
+    # consent gate prevented XCTest from running.
     records = {}
     withheld = 0
-    voice_data = MISSING_VOICE
-    runner_failed = status != "passed"
-    if inspect_private:
+    ui_ran = status != "voice_gate"
+    if ui_ran:
         with open_log(directory / "raw-rehearsal.log") as stream:
             records, withheld = read_steps(stream)
-        voice_data, voice_withheld = read_voice(directory / "voice.log")
-        withheld = min(99, withheld + voice_withheld)
+    voice_data, voice_withheld, voice_output_failed = read_voice(directory / "voice.log")
+    withheld = min(99, withheld + voice_withheld)
     voice, http, chars, words, ms, detail = voice_data
     preflight_result = "clean" if preflight == "success" else "not_clean"
     rows = [f"[rehearsal] password_preflight_result={preflight_result}\n",
             f"[rehearsal] step={VOICE_STEP} result={voice} http={http} chars={chars} "
             f"words_match={words} ms={ms} detail={detail}\n"]
+    if voice_output_failed:
+        rows.append(VOICE_OUTPUT_ERROR.decode("ascii") + "\n")
+    if not ui_ran:
+        rows.append("[rehearsal] ui_not_run=voice_gate\n")
+    if status == "timeout":
+        rows.append("[rehearsal] xctest=timeout\n")
     ui_failure = "none"
-    for index, step in enumerate(STEPS):
-        observation = ""
-        if inspect_private:
-            result, ms, detail, observation = records.get(step, ("failed", 0, "missing_evidence", ""))
-        elif voice_status != "success" or index > 0:
-            result, ms, detail = "skipped", 0, "after_failure"
-        else:
-            result, ms, detail = "failed", 0, "password_scan_blocked"
-            closed_reason = "password_found" if password_scan == "true" else reason if reason in SCAN_REASONS else "other"
-            observation = f" reason={closed_reason}"
+    for step in STEPS:
+        result, ms, detail, observation = (records.get(step, ("failed", 0, "missing_evidence", "")) if ui_ran
+                                           else ("skipped", 0, "after_failure", ""))
         if result == "failed" and ui_failure == "none":
             ui_failure = step
         rows.append(f"[rehearsal] step={step} result={result} ms={ms} detail={detail}{observation}\n")
@@ -291,30 +303,15 @@ def render_report(directory: Path, preflight: str, voice_status: str, status: st
     failed_step = VOICE_STEP if voice == "failed" else ui_failure
     if failed_step == "none" and preflight != "success":
         failed_step = "preflight_not_clean"
-    if failed_step == "none" and runner_failed:
-        failed_step = "test_error"
+    if failed_step == "none" and voice_output_failed:
+        failed_step = VOICE_STEP
+    if failed_step == "none" and status != "passed":
+        failed_step = "test_error" if ui_ran else "voice_gate"
     if failed_step == "none" and withheld:
         failed_step = "lines_withheld"
     overall = "passed" if failed_step == "none" else "failed"
     rows.append(f"[rehearsal] overall={overall} failed_step={failed_step}\n")
-    return "".join(rows).encode("ascii"), int(failed_step != "none")
-
-
-def publish_report(directory: Path, preflight: str, voice_status: str, password_scan: str, reason: str = "other") -> int:
-    if password_scan == "false":
-        try:
-            with open_log(directory / "public-report.log") as stream:
-                candidate = stream.read(MAX_LOG + 1)
-            if not candidate or len(candidate) > MAX_LOG:
-                raise OSError
-        except (OSError, LogTooLarge):
-            password_scan, reason = "unknown", "cleanup_overwrote"
-        else:
-            sys.stdout.buffer.write(candidate)
-            return int(not candidate.endswith(b"[rehearsal] overall=passed failed_step=none\n"))
-    candidate, status = render_report(directory, preflight, voice_status, "failed", password_scan, reason=reason)
-    sys.stdout.buffer.write(candidate)
-    return status
+    return "".join(rows).encode("ascii")
 
 
 def transformed_passwords(password: str) -> tuple[bytes, ...]:
@@ -332,6 +329,22 @@ def output_scan(candidate: bytes, password: str) -> str:
     if not password or not candidate or len(candidate) > MAX_LOG:
         return "unknown"
     return "true" if any(value in candidate for value in transformed_passwords(password)) else "false"
+
+
+def scan_publication(candidate: bytes, password: str) -> str:
+    if not password or not 0 < len(candidate) < PUBLIC_REPORT_LIMIT:
+        return "unknown"
+    spellings = transformed_passwords(password)
+    if any(value in SIMULATOR_CLEARED for value in spellings):
+        return "true"
+    # Cleanup runs after the scanner. Certify every possible successful-scan
+    # publication, including the separators between its fixed lines and report.
+    for size in range(len(CLEANUP_TOKENS) + 1):
+        for tokens in combinations(CLEANUP_TOKENS, size):
+            cleanup = PREFIX + b"cleanup=" + (",".join(tokens) or "ok").encode("ascii") + b"\n"
+            if any(value in SCAN_CLEAN_LINE + cleanup + candidate for value in spellings):
+                return "true"
+    return "false"
 
 
 def preflight(directory: Path, marker: str, status: str, expected: str, candidate: bytes) -> str:
@@ -428,8 +441,6 @@ def main(args: list[str]) -> int:
             return int(not isinstance(value, str) or not allowed_origin(value))
         except (KeyError, OSError, TypeError, ValueError):
             return 1
-    if len(args) == 6 and args[0] == "report":
-        return publish_report(Path(args[1]), *args[2:])
     if args == ["synthetic-password"]:
         print('Aa9!/"\\?>' + secrets.token_urlsafe(27))
         return 0
@@ -457,26 +468,29 @@ def main(args: list[str]) -> int:
         password = os.environ.pop("TEST_RUNNER_REHEARSAL_PASSWORD", "")
         directory = Path(args[1])
         result, reason = "unknown", "scanner_crashed"
+        attestation = ""
         try:
-            try:
-                candidate, _ = render_report(directory, os.environ.get("PREFLIGHT", ""), "success", args[2], "false")
-            except FileNotFoundError:
-                reason = "raw_log_missing"
-            except (OSError, LogTooLarge):
-                reason = "raw_log_unreadable"
+            if password and args[2] in {"passed", "failed", "timeout", "voice_gate"}:
+                try:
+                    candidate = render_report(directory, os.environ.get("PREFLIGHT", ""), args[2])
+                except FileNotFoundError:
+                    reason = "raw_log_missing"
+                except (OSError, LogTooLarge):
+                    reason = "raw_log_unreadable"
+                else:
+                    result = scan_publication(candidate, password)
+                    if result == "false":
+                        with (directory / "public-report.log").open("xb") as output:
+                            if output.write(candidate) != len(candidate):
+                                raise OSError
+                        attestation = hashlib.sha256(candidate).hexdigest()
             else:
-                reason = "raw_log_unreadable" if password else "other"
-                if candidate:
-                    result = output_scan(candidate + b"[rehearsal] password_in_public_output=false\npassword_scan=false\n",
-                                         password)
-                if result == "false":
-                    with (directory / "public-report.log").open("xb") as output:
-                        if output.write(candidate) != len(candidate):
-                            raise OSError
+                reason = "other"
         except Exception:
             # No traceback or exception message may reach this credentialed command's output.
             result, reason = "unknown", "scanner_crashed"
-        print(f"unknown {reason}" if result == "unknown" else result, flush=True)
+        print(f"false {attestation}" if result == "false" else f"unknown {reason}" if result == "unknown" else result,
+              flush=True)
         return int(result != "false")
     return 1
 
