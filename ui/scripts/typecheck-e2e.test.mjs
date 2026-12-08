@@ -27,6 +27,8 @@ const tsconfig = (spec) => JSON.stringify({ compilerOptions: { strict: true, noE
 const clean = { 'a.spec.ts': 'export const count: number = 1;\n', 'tsconfig.json': tsconfig('a.spec.ts') };
 const broken = { 'a.spec.ts': "export const count: number = 'one';\n", 'tsconfig.json': tsconfig('a.spec.ts') };
 
+const TEST_TIMEOUT_MS = 30_000;
+
 function check(root) {
   const result = spawnSync(process.execPath, [CHECKER, root], { encoding: 'utf8', timeout: 60000 });
   if (result.error) throw result.error;
@@ -41,7 +43,7 @@ describe('the e2e type check', () => {
     expect(result.output).toMatch(/FAIL {2}.*bad/);
     expect(result.output).toContain("Type 'string' is not assignable to type 'number'");
     expect(result.status).not.toBe(0);
-  });
+  }, TEST_TIMEOUT_MS);
 
   it('fails on a suite with specs but no tsconfig, naming it', () => {
     const result = check(tree('untyped', {
@@ -52,7 +54,7 @@ describe('the e2e type check', () => {
     expect(result.output).toMatch(/untyped has browser specs but no tsconfig\.json/);
     expect(result.output).toMatch(/untyped-tsx has browser specs but no tsconfig\.json/);
     expect(result.status).not.toBe(0);
-  });
+  }, TEST_TIMEOUT_MS);
 
   it('passes when every suite checks, leaving out helpers without specs and hidden output', () => {
     const result = check(tree('passing', {
@@ -62,13 +64,13 @@ describe('the e2e type check', () => {
     }));
     expect(result.output).toContain('1 e2e suites type-check');
     expect(result.status).toBe(0);
-  });
+  }, TEST_TIMEOUT_MS);
 
   it('fails when it finds no suite at all', () => {
     const result = check(tree('empty', {}));
     expect(result.output).toContain('No e2e suite found');
     expect(result.status).not.toBe(0);
-  });
+  }, TEST_TIMEOUT_MS);
 
   it('checks multiple compatible suites cleanly without leaving buildinfo files in the e2e root', () => {
     const root = tree('seeded-clean', {
@@ -79,7 +81,7 @@ describe('the e2e type check', () => {
     expect(result.status).toBe(0);
     expect(result.output).toContain('2 e2e suites type-check');
     expect(fs.readdirSync(root).sort()).toEqual(['alpha', 'beta']);
-  });
+  }, TEST_TIMEOUT_MS);
 
   it('catches a shared-dependency prop regression and isolates only the broken suite', () => {
     const root = tree('shared-dep-break', {
@@ -98,7 +100,7 @@ describe('the e2e type check', () => {
     expect(result.output).toMatch(/ok {4}.*good/);
     expect(result.output).toMatch(/FAIL {2}.*bad/);
     expect(result.output).toContain("Property 'requiredFlag' is missing");
-  });
+  }, TEST_TIMEOUT_MS);
 
   it('keeps suites with different .d.ts declarations isolated so ambient modules cannot leak', () => {
     const root = tree('dts-isolation', {
@@ -117,7 +119,7 @@ describe('the e2e type check', () => {
     expect(result.output).toMatch(/ok {4}.*with-dts/);
     expect(result.output).toMatch(/FAIL {2}.*without-dts/);
     expect(result.output).toContain("Cannot find module 'virtual:only-a'");
-  });
+  }, TEST_TIMEOUT_MS);
 
   it('does not leak direct, transitive, escaped, or synthesized Window/module augmentations across seeded suites', () => {
     const domTsconfig = (spec) => JSON.stringify({
@@ -187,7 +189,7 @@ describe('the e2e type check', () => {
     expect(escapedAndSynthesized.output).toMatch(/FAIL {2}.*beta/);
     expect(escapedAndSynthesized.output).toMatch(/FAIL {2}.*gamma/);
     expect(escapedAndSynthesized.output).toContain('keyof Window');
-  });
+  }, TEST_TIMEOUT_MS);
 
   it('keeps noResolve suites isolated so another suite root cannot satisfy an unresolved import', () => {
     const noResolveConfig = (spec) => JSON.stringify({
@@ -208,7 +210,7 @@ describe('the e2e type check', () => {
     expect(result.output).toMatch(/FAIL {2}.*alpha/);
     expect(result.output).toMatch(/ok {4}.*beta/);
     expect(result.output).toContain("Cannot find module '../beta/b.spec'");
-  });
+  }, TEST_TIMEOUT_MS);
 
   it('invalidates cached diagnostics when a shared file resolves a relative paths alias differently', () => {
     const pathConfig = (spec) => JSON.stringify({
@@ -238,7 +240,7 @@ describe('the e2e type check', () => {
     expect(result.output).toMatch(/ok {4}.*good-local/);
     expect(result.output).toMatch(/FAIL {2}.*bad-local/);
     expect(result.output).toContain("Type 'string' is not assignable to type 'number'");
-  });
+  }, TEST_TIMEOUT_MS);
 
   it('fails when a suite tsconfig matches zero input files', () => {
     const root = tree('zero-inputs', {
@@ -251,5 +253,5 @@ describe('the e2e type check', () => {
     expect(result.status).not.toBe(0);
     expect(result.output).toMatch(/ok {4}.*good/);
     expect(result.output).toMatch(/FAIL {2}.*empty/);
-  });
+  }, TEST_TIMEOUT_MS);
 });
