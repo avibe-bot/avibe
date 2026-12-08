@@ -12,10 +12,13 @@ import stat
 import threading
 import uuid
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+from config import paths
 from config.atomic_io import write_atomic
+from config.credential_fields import validate_system_key, valid_generation
 from config.v2_config import (
     GEMINI_NATIVE_BASE_URL,
     normalize_model_hub_base_url,
@@ -25,6 +28,8 @@ from config.v2_config import (
 from core import private_fs
 from core.handlers.model_hub.events import contains_credential_material
 from core.handlers.model_hub.identifiers import model_id_without_credential_address
+from storage.lock import MigrationFileLock
+from vibe import system_secrets
 from vibe.model_hub_runtime.api_key_vendors import (
     google_api_base_url,
     official_api_key_base_url,
@@ -57,8 +62,8 @@ class EngineStateContentError(EngineStateError):
 
 @dataclass(frozen=True)
 class RuntimeSecrets:
-    management_key: str
-    gateway_token: str
+    management_key: str = field(repr=False)
+    gateway_token: str = field(repr=False)
     # Public identity of this managed installation, independent of its credentials.
     server_id: str = field(default_factory=lambda: str(uuid.uuid4()))
 
@@ -219,7 +224,7 @@ class EngineStateStore:
     def oauth_staging_dir(self) -> Path:
         return self.root / "oauth-staging"
 
-    def prepare_instance(self, install_id: str, *, rotate: bool = False) -> tuple[Path, RuntimeSecrets]:
+    def prepare_instance(self, install_id: str) -> tuple[Path, RuntimeSecrets]:
         with self._lock:
             self._ensure_private_dir(self.root)
             self.audit_auth_permissions()
@@ -228,32 +233,21 @@ class EngineStateStore:
             self._ensure_private_dir(instance_dir / ENGINE_LOG_DIR)
             self._remove_obsolete_instances(instance_dir)
             secrets_path = instance_dir / "runtime-secrets.json"
-            if not rotate:
-                self._assert_private_file(secrets_path, "runtime secret permissions are unsafe")
-                existing = self._read_json(secrets_path)
-                if existing:
-                    management_key = existing.get("management_key")
-                    gateway_token = existing.get("gateway_token")
-                    if isinstance(management_key, str) and isinstance(gateway_token, str):
-                        if "server_id" in existing:
-                            server_id = existing["server_id"]
-                            try:
-                                parsed = uuid.UUID(server_id) if isinstance(server_id, str) else None
-                            except ValueError:
-                                parsed = None
-                            if parsed is None or not parsed.int or str(parsed) != server_id:
-                                raise EngineStateError("invalid engine server identity")
-                            return instance_dir, RuntimeSecrets(management_key, gateway_token, server_id)
-                        # Upgrade a pre-8.1.2 record without changing either live credential.
-                        migrated = RuntimeSecrets(management_key, gateway_token)
-                        self._secure_write_json(secrets_path, {**existing, "server_id": migrated.server_id})
-                        return instance_dir, migrated
-            generated = RuntimeSecrets(
-                management_key=secrets.token_urlsafe(48),
-                gateway_token=secrets.token_urlsafe(48),
-            )
-            self._secure_write_json(secrets_path, asdict(generated))
-            return instance_dir, generated
+            self._assert_private_file(secrets_path, "runtime secret permissions are unsafe")
+            existing = self._read_json(secrets_path) or {}
+            server_id = existing["server_id"] if "server_id" in existing else str(uuid.uuid4())
+            try:
+                parsed = uuid.UUID(server_id) if isinstance(server_id, str) else None
+            except ValueError:
+                parsed = None
+            if parsed is None or not parsed.int or str(parsed) != server_id:
+                raise EngineStateError("invalid engine server identity")
+            # A start reaps any prior engine rather than reconnecting to it. Only
+            # its public identity must survive; strip both legacy credentials.
+            identity = {"server_id": server_id}
+            if existing != identity:
+                self._secure_write_json(secrets_path, identity)
+            return instance_dir, RuntimeSecrets(secrets.token_urlsafe(48), secrets.token_urlsafe(48), server_id)
 
     def list_sources(self) -> list[SourceRecord]:
         with self._lock:
@@ -309,27 +303,139 @@ class EngineStateStore:
             try:
                 if on_reserved is not None:
                     on_reserved(credential_ref)
-                self._write_reserved_json(
-                    credential_path,
-                    {
-                        "kind": "api_key",
-                        "vendor": normalized_vendor,
-                        "protocol": protocol,
-                        "base_url": normalized_base_url,
-                        "value": value,
-                        **({"auth_scheme": auth_scheme} if auth_scheme is not None else {}),
-                    },
-                    temporary_path=credential_tmp,
-                    credential_ref=credential_ref,
-                )
+                record = {
+                    "kind": "api_key", "vendor": normalized_vendor, "protocol": protocol,
+                    "base_url": normalized_base_url, "value": value,
+                    **({"auth_scheme": auth_scheme} if auth_scheme is not None else {}),
+                }
+                envelope = self._prepare_api_key(credential_ref, value) if system_secrets.live_sealing_enabled() else None
+                with self._credential_write_lock():
+                    self._commit_api_key(
+                        credential_ref, record, envelope,
+                        lambda data: self._write_reserved_json(
+                            credential_path, data, temporary_path=credential_tmp, credential_ref=credential_ref,
+                        ),
+                    )
                 self._remove_private_file_if_present(stage_path)
                 self._remove_private_file_if_present(stage_tmp)
             except BaseException:
-                self._cleanup_private_paths(
-                    (credential_path, credential_tmp, stage_path, stage_tmp)
-                )
+                with self._credential_write_lock():
+                    live = self._read_json(credential_path) or {}
+                    self._cleanup_private_paths((credential_path, credential_tmp, stage_path, stage_tmp))
+                    if live.get("kind") == "api_key" and (identity := _sealed_identity(credential_ref, live)):
+                        self._remove_private_file_if_present(self._envelope_path(credential_ref, identity[1]))
                 raise
             return credential_ref
+
+    def _credential_write_lock(self) -> MigrationFileLock:
+        # One metadata index per engine state root. Also fences a separate
+        # background migration worker against a live revoke or Gemini rebind.
+        path = self.root / "credential-write.lock"
+        if self.root.is_symlink():
+            raise EngineStateError("engine state path is unsafe")
+
+        def open_private(target):
+            if os.name == "nt":
+                fd = private_fs.windows_security().open_private_lock_file(target, allow_repair=False)
+            else:
+                fd = os.open(target, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            return os.fdopen(fd, "r+", encoding="ascii")
+
+        def valid(handle):
+            info = os.fstat(handle.fileno())
+            return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and os.path.samestat(info, path.lstat())
+                    and private_fs.is_private(path, info.st_mode, fd=handle.fileno()))
+
+        return MigrationFileLock(path, _handle_opener=open_private, _handle_validator=valid)
+
+    @staticmethod
+    def _envelope_dir() -> Path:
+        return paths.get_state_dir() / "vault" / "system" / "model_hub.source"
+
+    def _envelope_path(self, ref: str, generation: str) -> Path:
+        if self._envelope_dir().is_symlink() or self._envelope_dir().parent.is_symlink():
+            raise EngineStateError("unsafe system credential directory")
+        return self._envelope_dir() / f"{ref}.api_key.{generation}.envelope.json"
+
+    @staticmethod
+    def _prepare_api_key(ref: str, value: str) -> dict:
+        key = _source_key(ref)
+        try:
+            return system_secrets._verify(key, value.encode("utf-8"))
+        except Exception:
+            raise EngineStateError("unable to seal API key credential") from None
+
+    def _commit_api_key(self, ref: str, record: dict, envelope: dict | None, commit: Callable[[dict], None]) -> None:
+        if envelope is None:
+            commit(record)
+            return
+        key = _source_key(ref)
+        generation = secrets.token_hex(16)
+        directory = self._envelope_dir()
+        self._ensure_private_dir(directory.parent)
+        self._ensure_private_dir(directory)
+        path = self._envelope_path(ref, generation)
+        if path.exists() or path.is_symlink():
+            raise EngineStateError("system credential generation collision")
+        self._secure_write_json(path, {
+            "schema_version": 1, "key": key, "generation": generation, "envelope": envelope,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        })
+        metadata = {k: v for k, v in record.items() if k != "value"}
+        try:
+            commit({**metadata, "system_secret_key": key, "system_secret_generation": generation})
+        except BaseException:
+            # A metadata rename may already have happened (e.g. fsync failed).
+            # Never unlink an envelope that a committed record still names.
+            live = self._read_json(self._credential_path(ref)) or {}
+            if live.get("system_secret_generation") != generation:
+                self._remove_private_file_if_present(path)
+            raise
+
+    def _remove_api_key_envelopes(self, ref: str) -> None:
+        # Called after the metadata unlink, even on retry when its contents
+        # are gone. Never derive a deletion target from damaged JSON.
+        prefix, suffix = f"{ref}.api_key.", ".envelope.json"
+        directory = self._envelope_dir()
+        if directory.is_symlink() or directory.parent.is_symlink():
+            raise EngineStateError("unsafe system credential directory")
+        for path in directory.glob(f"{prefix}*{suffix}"):
+            if valid_generation(path.name[len(prefix):-len(suffix)]):
+                self._remove_private_file_if_present(path)
+        # A previous unlink may already have removed the last matching name
+        # before the directory fsync failed; the retry must fence that too.
+        if directory.exists():
+            self._fsync_directory(directory)
+
+    def migrate_plaintext_api_keys(self) -> int:
+        """Post-readiness migration. Return the number deferred, not the values or refs."""
+        deferred = 0
+        available = None
+        directory = self.root / "credentials"
+        if not self._private_credential_directory_present(directory):
+            return 0
+        for path in directory.glob("cred_*.json"):
+            try:
+                ref = path.stem
+                snapshot = self.credential_metadata_if_present(ref) or {}
+                if snapshot.get("kind") != "api_key" or not isinstance(value := snapshot.get("value"), str) or not value:
+                    continue
+                if available is None:
+                    available = False
+                    if system_secrets.live_sealing_enabled():
+                        system_secrets._verify("sys.internal.preflight.default.probe", secrets.token_bytes(32))
+                        available = True
+                if not available:
+                    deferred += 1
+                    continue
+                envelope = self._prepare_api_key(ref, value)
+                with self._lock, self._credential_write_lock():
+                    if self.credential_metadata_if_present(ref) != snapshot:
+                        continue  # Revoked, rebound or already migrated since preparation.
+                    self._commit_api_key(ref, snapshot, envelope, lambda data: self._secure_write_json(path, data))
+            except Exception:
+                deferred += 1  # Never include provider diagnostics or plaintext in logs.
+        return deferred
 
     def bind_oauth_credential(self, source_id: str, vendor: str, auth_name: str) -> str:
         _validated_source_id(source_id)
@@ -795,10 +901,15 @@ class EngineStateStore:
             )
         ):
             return credential
-        moved = {**credential, "protocol": protocol, "base_url": base_url}
-        with self._lock:
+        with self._lock, self._credential_write_lock():
+            current = self.credential_metadata(credential_ref)
+            if current != credential:
+                # Custody migration may have replaced the secret since sync read
+                # it. Re-evaluate the binding; never write stale plaintext back.
+                return self._follow_native_gemini(credential_ref, current, vendor, protocol, base_url)
+            moved = {**current, "protocol": protocol, "base_url": base_url}
             self._secure_write_json(self._credential_path(credential_ref), moved)
-        return moved
+            return moved
 
     def credential_metadata(self, credential_ref: str) -> dict[str, Any]:
         payload = self.credential_metadata_if_present(credential_ref)
@@ -958,11 +1069,18 @@ class EngineStateStore:
                     normalized_vendor, protocol, normalized_base_url,
                     payload.get("value"), payload.get("auth_scheme"),
                 )
+                identity = _sealed_identity(credential_ref, payload)
+                if identity:
+                    path = self._envelope_path(credential_ref, identity[1])
+                    mode = path.lstat().st_mode
+                    if not stat.S_ISREG(mode) or not private_fs.is_private(path, mode):
+                        return False
                 return (
                     payload.get("protocol") == protocol
                     and payload.get("base_url") == normalized_base_url
-                    and isinstance(payload.get("value"), str)
-                    and bool(payload["value"].strip())
+                    and (identity is not None or (
+                        isinstance(payload.get("value"), str) and bool(payload["value"].strip())
+                    ))
                 )
             auth_name = payload.get("auth_name")
             return (
@@ -1001,7 +1119,9 @@ class EngineStateStore:
             raise EngineStateError("credential is still bound to a source")
 
     def revoke_credential(self, credential_ref: str) -> None:
-        with self._lock:
+        _credential_ref_auth_scheme(credential_ref)
+        self._ensure_private_dir(self.root)
+        with self._lock, self._credential_write_lock():
             self.assert_credential_unbound(credential_ref)
             path, temporary_path, stage_path, stage_temporary_path = (
                 self._credential_namespace_paths(credential_ref)
@@ -1011,6 +1131,7 @@ class EngineStateStore:
             self._remove_private_file_if_present(stage_temporary_path)
             self._remove_private_file_if_present(temporary_path)
             self._remove_private_file_if_present(path)
+            self._remove_api_key_envelopes(credential_ref)
 
     def revoke_search_credential(self, credential_ref: str) -> None:
         """Retire a search-only namespace even after its document disappeared."""
@@ -1027,7 +1148,10 @@ class EngineStateStore:
         document is missing/content-corrupt. Readable identity conflicts still
         reject. Exact private namespace ownership does not depend on a secret.
         """
-        with self._lock:
+        _credential_ref_auth_scheme(credential_ref)
+        if not self.root.exists():
+            return
+        with self._lock, self._credential_write_lock():
             self.assert_credential_unbound(credential_ref)
             self.credential_auth_scheme(credential_ref)
             paths = self._credential_namespace_paths(credential_ref, create=False)
@@ -1043,18 +1167,18 @@ class EngineStateStore:
             for path in reversed(paths):
                 if path.parent in present_directories:
                     self._remove_private_file_if_present(path)
+            self._remove_api_key_envelopes(credential_ref)
 
     def clear_runtime_configs(self, *, keep: Path | None = None) -> None:
-        """Remove persisted engine configs after any credential is revoked.
+        """Remove rendered configs after a confirmed stop or from non-live instances.
 
-        ``keep`` names the live instance directory whose config was just
-        re-rendered without the revoked credential.
+        ``keep`` names the live instance being re-rendered after revocation.
         """
         with self._lock:
-            self._ensure_private_dir(self.root)
             instances_dir = self.root / "instances"
             if not instances_dir.exists():
                 return
+            self._ensure_private_dir(self.root)
             self._ensure_private_dir(instances_dir)
             for instance_dir in instances_dir.iterdir():
                 mode = instance_dir.lstat().st_mode
@@ -1062,21 +1186,67 @@ class EngineStateStore:
                     raise EngineStateError("engine instance directory is unsafe")
                 if keep is not None and instance_dir == keep:
                     continue
-                config_path = instance_dir / "config.yaml"
-                try:
-                    config_mode = config_path.lstat().st_mode
-                except FileNotFoundError:
-                    continue
-                if not stat.S_ISREG(config_mode):
-                    raise EngineStateError("engine config path is unsafe")
-                config_path.unlink()
+                # PutConfigYAML also writes a validation copy before reloading.
+                # A hard-killed engine can leave that copy behind.
+                for config_path in (instance_dir / "config.yaml", *instance_dir.glob("config-validate-*.yaml")):
+                    try:
+                        config_mode = config_path.lstat().st_mode
+                    except FileNotFoundError:
+                        continue
+                    if not stat.S_ISREG(config_mode):
+                        raise EngineStateError("engine config path is unsafe")
+                    config_path.unlink(missing_ok=True)
 
     def read_api_key(self, credential_ref: str) -> str:
-        payload = self.credential_metadata(credential_ref)
-        value = payload.get("value") if payload.get("kind") == "api_key" else None
-        if not isinstance(value, str) or not value:
+        values = self.read_api_keys([credential_ref])
+        if credential_ref not in values:
             raise EngineStateError("API key credential is unavailable")
-        return value
+        return values[credential_ref]
+
+    def read_api_keys(self, refs: Sequence[str]) -> dict[str, str]:
+        """Resolve one render's API keys together. OAuth grants never enter this batch."""
+        values, pending = {}, {}
+        items = []
+        for ref in dict.fromkeys(refs):
+            payload = self.credential_metadata(ref)
+            if payload["kind"] != "api_key":
+                continue
+            identity = _sealed_identity(ref, payload)
+            if identity is None:
+                value = payload.get("value")
+                if not isinstance(value, str) or not value:
+                    raise EngineStateError("API key credential is unavailable")
+                values[ref] = value
+                continue
+            key, generation = identity
+            try:
+                path = self._envelope_path(ref, generation)
+                doc = json.loads(self._read_private_bytes(path, "unsafe envelope"))
+                if (doc["schema_version"] != 1 or doc["key"] != key or doc["generation"] != generation
+                        or not isinstance(doc["envelope"], dict)):
+                    raise ValueError
+            except (KeyError, ValueError, TypeError, OSError, EngineStateError, RecursionError):
+                raise EngineStateError("API key credential is unavailable") from None
+            pending[key] = ref, payload
+            items.append({"key": key, "envelope": doc["envelope"]})
+        if items:
+            try:
+                for result in system_secrets._unseal(items):
+                    ref, payload = pending.pop(result["key"])
+                    if not result["ok"]:
+                        raise ValueError
+                    value = result["plaintext_bytes"].decode("utf-8")
+                    if not value:
+                        raise ValueError
+                    validate_api_key_auth_scheme(
+                        payload.get("vendor"), payload.get("protocol"), payload.get("base_url"), value, payload.get("auth_scheme"),
+                    )
+                    values[ref] = value
+                if pending:
+                    raise ValueError
+            except Exception:
+                raise EngineStateError("API key credential is unavailable") from None
+        return values
 
     def oauth_auth_name(self, credential_ref: str) -> str | None:
         payload = self.credential_metadata(credential_ref)
@@ -1136,8 +1306,7 @@ class EngineStateStore:
         try:
             credential = self.credential_metadata(source.credential_ref)
             if credential.get("kind") == "api_key":
-                value = credential.get("value")
-                return (value, source.prefix, source.credential_ref) if isinstance(value, str) and value else ()
+                return self.read_api_key(source.credential_ref), source.prefix, source.credential_ref
             bound = self._bound_oauth_file(
                 source.credential_ref, source_id=source.source_id, vendor=source.vendor,
                 auth_provider=_oauth_provider_for_vendor(source.vendor),
@@ -1687,6 +1856,24 @@ def _credential_ref_auth_scheme(credential_ref: str) -> str | None:
     return None
 
 
+def _source_key(ref: str) -> str:
+    key = f"sys.model_hub.source.{ref}.api_key"
+    try:
+        validate_system_key(key)
+    except ValueError:
+        raise EngineStateError("invalid system credential reference") from None
+    return key
+
+
+def _sealed_identity(ref: str, payload: dict) -> tuple[str, str] | None:
+    if "system_secret_key" not in payload and "system_secret_generation" not in payload:
+        return None
+    key, generation = _source_key(ref), payload.get("system_secret_generation")
+    if payload.get("system_secret_key") != key or not valid_generation(generation) or "value" in payload:
+        raise EngineStateError("invalid system credential reference")
+    return key, generation
+
+
 def _validate_credential_auth_scheme(
     credential_ref: str,
     payload: dict[str, Any],
@@ -1704,6 +1891,8 @@ def _validate_credential_auth_scheme(
         if scheme is not None:
             raise EngineStateError("unsupported API key authentication scheme")
         return
+    if require_secret and _sealed_identity(credential_ref, payload):
+        require_secret = False  # The active consumer validates the unsealed bytes.
     try:
         # Metadata-only replacement validates transport independently of the
         # old value. The new value must pass ordinary provisioning/discovery.

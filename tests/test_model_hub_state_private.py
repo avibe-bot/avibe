@@ -37,8 +37,10 @@ def _private(path: Path) -> bool:
 def test_windows_engine_start_and_api_key_source_keep_secrets_private(root):
     store = EngineStateStore(root / "state")
     instance_dir, secrets = store.prepare_instance("install-1")
-    # The second start reads the runtime secret back through its private-file check.
-    assert store.prepare_instance("install-1") == (instance_dir, secrets)
+    # A second launch reads only the stable identity through the private-file check.
+    _, next_launch = store.prepare_instance("install-1")
+    assert next_launch.server_id == secrets.server_id
+    assert next_launch.gateway_token != secrets.gateway_token
     reference = store.store_api_key("sk-synthetic-windows", base_url="https://example.invalid/v1")
     assert store.read_api_key(reference) == "sk-synthetic-windows"
 
