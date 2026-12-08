@@ -37,6 +37,7 @@ function useReadableBotRoster(canRead: boolean, canManage: boolean) {
   // The list's own order, as the last read returned it.
   const orderRef = useRef<string[]>([]);
   const readRef = useRef(0);
+  const pendingStatusReconcileRef = useRef(false);
   const sessionIdsRef = useRef<Set<string>>(new Set());
   const streamLiveRef = useRef(false);
 
@@ -60,18 +61,20 @@ function useReadableBotRoster(canRead: boolean, canManage: boolean) {
   );
 
   const refresh = useCallback(async (options?: { refreshStatuses?: boolean }) => {
-    if (!canRead) return [] as string[];
+    if (!canRead) return;
+    if (options?.refreshStatuses) pendingStatusReconcileRef.current = true;
     const read = ++readRef.current;
     try {
       const { bots: next, limit } = await api.listBots({ cache: false });
-      if (read !== readRef.current) return [] as string[];
+      if (read !== readRef.current) return;
+      const refreshStatuses = pendingStatusReconcileRef.current;
+      pendingStatusReconcileRef.current = false;
       setBots(next);
       orderRef.current = next.map((bot) => bot.handle);
       setLimit(canManage ? limit : null);
       setDenied(false);
       setListed(true);
       const known = sessionIdsRef.current;
-      const refreshStatuses = options?.refreshStatuses === true;
       const seeded: Record<string, BotRuntimeStatus> = {};
       const needsFetch: string[] = [];
       for (const bot of next) {
@@ -96,10 +99,10 @@ function useReadableBotRoster(canRead: boolean, canManage: boolean) {
         });
       }
       sessionIdsRef.current = new Set(next.map((bot) => bot.session_id));
-      if (!refreshStatuses && needsFetch.length > 0) void readStatuses(needsFetch);
-      return needsFetch;
+      if (needsFetch.length > 0) void readStatuses(needsFetch);
     } catch (err) {
       if (!canManage && err instanceof ApiError && err.status === 403) {
+        pendingStatusReconcileRef.current = false;
         setBots([]);
         orderRef.current = [];
         sessionIdsRef.current = new Set();
@@ -107,7 +110,6 @@ function useReadableBotRoster(canRead: boolean, canManage: boolean) {
         setDenied(true);
       }
       // Keep the last list on transient errors: a failed refetch is not "no Bots".
-      return [] as string[];
     } finally {
       if (read === readRef.current) setLoaded(true);
     }
@@ -118,6 +120,7 @@ function useReadableBotRoster(canRead: boolean, canManage: boolean) {
       // A reader who cannot read the instance gets nothing (the value below withholds
       // it), and a read still in flight for an earlier session is dropped.
       readRef.current += 1;
+      pendingStatusReconcileRef.current = false;
       sessionIdsRef.current = new Set();
       return;
     }
@@ -133,9 +136,7 @@ function useReadableBotRoster(canRead: boolean, canManage: boolean) {
       onConnected: () => {
         // Nothing replays the gap: re-read the list, and fetch statuses only for rows
         // whose roster payload omitted `agent_status` (the Owner's shape).
-        void refresh({ refreshStatuses: true }).then((missing) => {
-          if (missing.length > 0) void readStatuses(missing);
-        });
+        void refresh({ refreshStatuses: true });
       },
       onBotsChanged: () => {
         void refresh();

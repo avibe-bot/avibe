@@ -297,7 +297,7 @@ const transcript: WorkbenchMessage[] = [
   },
 ];
 
-function setupCapability(level: 'viewer' | 'editor' | 'owner', running = false) {
+function setupCapability(level: 'viewer' | 'member' | 'owner', running = false) {
   const caps = capabilitiesFor(level);
   mocks.capabilities = caps;
   mocks.auth = { capabilities: caps };
@@ -442,7 +442,7 @@ describe('Bot conversation capabilities (reads only, reads and chats, owner)', (
   });
 
   it('reads and chats: renders composer with @ Bot candidates, hides route picker, Stop, and Bot management actions', async () => {
-    setupCapability('editor', true);
+    setupCapability('member', true);
     renderBotChat();
 
     await screen.findByText('依赖审计已完成，无高危项。');

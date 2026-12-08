@@ -292,12 +292,12 @@ describe('WorkbenchMobileTabBar', () => {
 
   it('reads and chats: shows the main Bot in the center with both tap and hold-to-talk enabled', async () => {
     api.sendSessionMessage.mockResolvedValue({ id: 'msg-2' });
-    const editorCaps = capabilitiesFor('editor');
+    const memberCaps = capabilitiesFor('member');
     renderBar(
       bots({ enabled: true, canManage: false }),
       { ses_main: 1 },
       vi.fn(),
-      editorCaps,
+      memberCaps,
     );
 
     expect(screen.getByRole('button', { name: 'appShell.openMainBot:{"name":"Vibey"}' })).toBeTruthy();
@@ -313,7 +313,7 @@ describe('WorkbenchMobileTabBar', () => {
       bots({ enabled: true, canManage: false, bots: [], mainBot: null }),
       {},
       onNewSession,
-      capabilitiesFor('editor'),
+      capabilitiesFor('member'),
     );
 
     expect(screen.queryByRole('button', { name: /appShell\.openMainBot/ })).toBeNull();

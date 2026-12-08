@@ -175,9 +175,9 @@ describe('the hold every Bot avatar shares', () => {
     expect(hold.options).toBeNull();
     viewViewer.unmount();
 
-    const viewEditor = render(view([pm, cso], capabilitiesFor('editor')));
+    const viewMember = render(view([pm, cso], capabilitiesFor('member')));
     expect(hold.options?.holdSurface).toBe('bot_avatar');
-    viewEditor.unmount();
+    viewMember.unmount();
   });
 
   it('keeps children mounted without remounting when an asynchronous non-owner roster enables Bot holds', () => {
@@ -186,11 +186,11 @@ describe('the hold every Bot avatar shares', () => {
       useEffect(() => { mounts += 1; }, []);
       return <Avatar of={pm} />;
     };
-    const editorCaps = capabilitiesFor('editor');
+    const memberCaps = capabilitiesFor('member');
     const tree = (enabled: boolean) => (
       <MemoryRouter>
         <InstanceAuthorizationContext.Provider
-          value={{ remote: false, instanceKind: null, instanceRole: null, capabilities: editorCaps }}
+          value={{ remote: false, instanceKind: null, instanceRole: null, capabilities: memberCaps }}
         >
           <BotsContext.Provider value={{ ...state(enabled ? [pm, cso] : [], false), enabled }}>
             <BotHoldProvider>

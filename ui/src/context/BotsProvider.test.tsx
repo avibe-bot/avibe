@@ -396,7 +396,7 @@ describe('publishing the Bot list to the Inbox', () => {
     });
 
     it('reads and chats: loads slim roster and voice vocabulary while keeping management inert', async () => {
-      const { api, latestRef } = mountWithCapabilities(capabilitiesFor('editor'));
+      const { api, latestRef } = mountWithCapabilities(capabilitiesFor('member'));
       await flush();
 
       expect(latestRef.current?.enabled).toBe(true);
@@ -432,7 +432,7 @@ describe('publishing the Bot list to the Inbox', () => {
     });
 
     it('degrades cleanly on 403 for a non-owner (older backend): keeps enabled false and publishes known empty BotRoster', async () => {
-      const { api, published, latestRef } = mountWithCapabilities(capabilitiesFor('editor'));
+      const { api, published, latestRef } = mountWithCapabilities(capabilitiesFor('member'));
       api.listBots.mockRejectedValueOnce(new ApiError('Forbidden', 403, 'forbidden'));
       await flush();
 
@@ -441,6 +441,38 @@ describe('publishing the Bot list to the Inbox', () => {
       expect(latestRef.current?.bots).toEqual([]);
       expect(published.at(-1)).toMatchObject({ known: true });
       expect(published.at(-1)?.sessionIds.size).toBe(0);
+    });
+
+    it('preserves reconnect status reconciliation when an overlapping bots.changed refresh supersedes it', async () => {
+      const { api, stream, latestRef } = mountWithCapabilities(capabilitiesFor('owner'));
+      api.getSession.mockResolvedValue({ agent_status: 'running' });
+      await flush();
+      expect(latestRef.current?.statusBySession.ses_cso).toBe('running');
+
+      let resolveReconnect!: (value: { bots: Bot[]; limit: { count: number; max: number } | null }) => void;
+      let resolveChanged!: (value: { bots: Bot[]; limit: { count: number; max: number } | null }) => void;
+      api.listBots
+        .mockImplementationOnce(() => new Promise((resolve) => { resolveReconnect = resolve; }))
+        .mockImplementationOnce(() => new Promise((resolve) => { resolveChanged = resolve; }));
+      api.getSession.mockClear();
+      api.getSession.mockResolvedValue({ agent_status: 'idle' });
+
+      // Reconnect starts a status-reconciling list read; bots.changed supersedes it before it settles.
+      act(() => {
+        stream.handlers?.onConnected?.();
+        stream.handlers?.onBotsChanged?.();
+      });
+
+      await act(async () => {
+        resolveReconnect({ bots: [MAIN, CSO], limit: { count: 1, max: 5 } });
+        resolveChanged({ bots: [MAIN, { ...CSO, display_name: 'CSO Renamed' }], limit: { count: 1, max: 5 } });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await flush();
+
+      expect(api.getSession).toHaveBeenCalledWith('ses_cso', { cache: false, handleError: false });
+      expect(latestRef.current?.statusBySession.ses_cso).toBe('idle');
     });
   });
 });
