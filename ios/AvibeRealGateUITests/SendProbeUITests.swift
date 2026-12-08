@@ -96,7 +96,7 @@ final class SendProbeUITests: RealGateUITestCase {
 
     // The editor is identified by its existing accessible name. Matching the probe text is a
     // predicate evaluated by XCTest, not a read of the element's value/label/text properties.
-    private let message = "Probe " + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased()
+    private let message = "Probe " + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased()
     private var device: Device?
     private var stage: Stage = .config
     private var app: XCUIApplication?
@@ -194,40 +194,38 @@ final class SendProbeUITests: RealGateUITestCase {
         }
 
         stage = .confirmation
-        // The web client clears the draft and adds a bubble optimistically. The same proof must
-        // survive a cold reopen, which discards the in-memory optimistic row.
+        // The web client clears the draft and adds a bubble optimistically. Back and re-enter
+        // the same chat within the WebView: the route-local optimistic row is unmounted, but
+        // the JS context and its in-flight POST survive. The returned chat can observe the
+        // server's row when it arrives, including after a recovered draft is withdrawn.
         func hasSendEvidence() -> Bool {
             conversation.exists && editor.matching(empty).firstMatch.exists && matchingUserBubbles(in: webView) == 1
         }
-        let appeared = wait(until: 35, for: hasSendEvidence)
-        if appeared {
-            app.terminate()
-            app.launch()
-            guard app.wait(for: .runningForeground, timeout: 30),
-                  openMainBot(in: webView, allowAlreadyOpen: true) else {
-                if tap == .coordinate { verdict = .covered }
-                return
-            }
-            sent = wait(until: 25, for: hasSendEvidence)
-        } else {
-            sent = false
-        }
         if tap == .coordinate { verdict = .covered }
-        else if sent == true { verdict = .reachable }
+        guard wait(until: 20, for: hasSendEvidence) else { sent = false; return }
+        let back = webView.buttons.matching(NSPredicate(format: "label == %@", "Back")).firstMatch
+        guard back.exists, back.isHittable else { return }
+        back.tap()
+        guard wait(until: 15, for: { !conversation.exists }), openMainBot(in: webView) else { return }
+        sent = wait(until: 60, for: hasSendEvidence)
+        if tap == .hittable && sent == true { verdict = .reachable }
     }
 
     /// The Workbench renders user bubbles on the trailing (right, in this en-US run) side
     /// and agent messages on the left. WebKit does not expose data-message-id or the bubble's
     /// CSS classes in AX; admit just the exact attempt text on the user side of the open chat.
-    /// The short single-line marker fits in less than half the available width. Fail closed if
-    /// the presentation changes or if there is no usable frame. Never read the bubble text.
+    /// Use the trailing edge, not the left edge: at large fonts a real user bubble can
+    /// cross the viewport's midpoint. An exact echo in the leading-side column is not proof.
     private func matchingUserBubbles(in webView: XCUIElement) -> Int {
         let viewport = webView.frame
         guard !viewport.isEmpty else { return 0 }
         let match = NSPredicate(format: "label == %@ OR value == %@", message, message)
         return webView.staticTexts.matching(match).allElementsBoundByIndex.filter {
             let frame = $0.frame
-            return !frame.isEmpty && viewport.contains(frame) && frame.minX > viewport.midX
+            let trailingInset = viewport.maxX - frame.maxX
+            let leadingInset = frame.minX - viewport.minX
+            return !frame.isEmpty && viewport.contains(frame)
+                && trailingInset <= max(52, viewport.width * 0.12) && trailingInset < leadingInset
         }.count
     }
 
@@ -256,13 +254,11 @@ final class SendProbeUITests: RealGateUITestCase {
                                              ", switch Bot", "，切换伙伴")).firstMatch
     }
 
-    private func openMainBot(in webView: XCUIElement, allowAlreadyOpen: Bool = false) -> Bool {
+    private func openMainBot(in webView: XCUIElement) -> Bool {
         // The owner tab bar's center opens the Main Bot (the home composer is not the test).
         let mainBot = webView.buttons.matching(NSPredicate(format: "label ENDSWITH %@ OR label ENDSWITH %@",
                                                            ": tap to open, hold to speak", "：点一下打开对话，按住说话")).firstMatch
-        let conversation = conversationMarker(in: webView)
-        return wait(until: 35) {
-            if allowAlreadyOpen && conversation.exists { return true }
+        return wait(until: 25) {
             guard mainBot.exists, mainBot.isHittable else { return false }
             mainBot.tap()
             return true

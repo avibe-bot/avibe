@@ -1786,7 +1786,8 @@ only if the iPad App window measures 375 × 667.
 It signs in and opens the demo instance, then navigates to the Main Bot's
 conversation rather than sending from Home. A pass requires that the software
 keyboard is up, a normal Send tap works, and an empty editor and that attempt's
-matching user-side bubble are observed after a cold reopen. The test never dismisses the
+matching user-side bubble are observed after leaving and reopening the Main Bot route without
+restarting the App. The test never dismisses the
 keyboard to recover. A safe coordinate tap is diagnostic only and still fails.
 The public report contains one closed line per device and `all_reachable`; a
 blocked stage, absent simulator, or unsuccessful measurement makes the job red.
