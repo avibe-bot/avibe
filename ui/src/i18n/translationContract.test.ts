@@ -10,7 +10,9 @@ import { FilesApiError, fileBrowserErrorMessage } from '../lib/filesApi';
 import { platformText } from '../lib/platforms';
 import { desktopEn as en, desktopZh as zh } from './desktop';
 import type { TranslationKey } from './types';
-import type { TranslationPaths } from './resourceTypes';
+import type { ResourceTextPaths, TranslationPaths } from './resourceTypes';
+import type baseEn from './en.json';
+import type accountEn from './desktop/en.json';
 
 // Compiled by typecheck:tests, not executed. These are real consuming prop/data
 // types: broadening a carrier or t makes an expect-error unused and fails CI.
@@ -43,6 +45,10 @@ function compilerContract(t: TFunction, key: TranslationKey) {
   t('common', { returnObjects: true }).map((line: string) => line);
   // @ts-expect-error unknown direct name needs an explicit fallback
   t('common.svae');
+  // @ts-expect-error object prefix cannot be translated as plain text without returnObjects
+  t('common');
+  // @ts-expect-error unknown returnObjects key needs an explicit fallback
+  t('common.svae', { returnObjects: true });
   const fallback: string = t('deliberately.absent', { defaultValue: 'Fallback' });
   const parent: string = t('settings.models.addKey.field.vendor');
   const child: string = t('settings.models.addKey.field.vendor.search');
@@ -59,11 +65,25 @@ function compilerContract(t: TFunction, key: TranslationKey) {
 void compilerContract;
 
 const collision = { leaf: { title: 'Nested' }, 'leaf.title': ['Literal'] };
-function collisionContract(value: TranslationPaths<typeof collision>['leaf.title']) {
+const reverseCollision = {
+  list: { title: ['Nested'] },
+  'list.title': 'Literal',
+  nested: { title: { sub: 'Deep' } },
+  'nested.title': 'Literal',
+};
+function collisionContract(
+  value: TranslationPaths<typeof collision>['leaf.title'],
+  nestedText: ResourceTextPaths<typeof collision>,
+  reverseText: ResourceTextPaths<typeof reverseCollision>,
+  disjointBundles: keyof typeof baseEn & keyof typeof accountEn,
+) {
   const text: string = value;
+  const nestedLeaf: 'leaf.title' = nestedText;
+  const reverseLeaf: 'nested.title.sub' = reverseText;
+  const noOverlap: never = disjointBundles;
   // @ts-expect-error nested path wins: the literal sibling cannot make this an array
   value.map((line: string) => line);
-  return text;
+  return [text, nestedLeaf, reverseLeaf, noOverlap];
 }
 void collisionContract;
 
