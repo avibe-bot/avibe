@@ -456,8 +456,15 @@ def test_ui_checks_run_once_without_fencing_artifact_consumers() -> None:
     check_steps = [step for step in checks["steps"] if "run" in step]
     ui_check_steps = [step for step in check_steps if step.get("working-directory") == "ui"]
     desktop_check_steps = [step for step in check_steps if step.get("working-directory") == "desktop"]
+    python_contract_steps = [
+        step for step in check_steps
+        if step.get("name") == "Verify UI-wide Python contracts when Python shards are skipped"
+    ]
     build_steps = [step for step in build["steps"] if step.get("working-directory") == "ui"]
-    assert len(ui_check_steps) + len(desktop_check_steps) == len(check_steps)
+    assert len(ui_check_steps) + len(desktop_check_steps) + len(python_contract_steps) == len(check_steps)
+    assert len(python_contract_steps) == 1
+    assert python_contract_steps[0]["if"] == "fromJSON(needs.changes.outputs.dispatch_jobs)['unit-test-shards'] != 'run'"
+    assert not python_contract_steps[0].get("continue-on-error")
     assert len(desktop_check_steps) == 1
     desktop_step = desktop_check_steps[0]
     assert desktop_step["if"] == "needs.changes.outputs.desktop_bootstrap == 'run'"
@@ -487,6 +494,7 @@ def test_ui_checks_run_once_without_fencing_artifact_consumers() -> None:
     assert ui_scripts["typecheck:e2e"] == "node scripts/typecheck-e2e.mjs"
     assert build_commands.count("npm run build") == 1
     assert "npm ci" in build_commands
+    python_fallback_if = "fromJSON(needs.changes.outputs.dispatch_jobs)['unit-test-shards'] != 'run'"
     for name, job in (("ui-checks", checks), ("build-linux-artifacts", build)):
         assert job["if"] == f"fromJSON(needs.changes.outputs.dispatch_jobs)['{name}'] == 'run'"
         assert not job.get("continue-on-error")
@@ -494,7 +502,7 @@ def test_ui_checks_run_once_without_fencing_artifact_consumers() -> None:
         assert all(
             not step.get("if")
             for step in job["steps"]
-            if not (name == "ui-checks" and step is desktop_step)
+            if not (name == "ui-checks" and (step is desktop_step or step.get("if") == python_fallback_if))
         )
     assert browsers["if"] == "fromJSON(needs.changes.outputs.dispatch_jobs)['ui-browser-checks'] == 'run'"
     assert not browsers.get("continue-on-error")

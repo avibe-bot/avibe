@@ -45,9 +45,16 @@ UI_PYTHON_CONTRACT_FILES = frozenset({
     'ui/src/components/steps/WeChatConfig.tsx',
     'ui/src/components/workbench/harnessLifecycle.ts',
     'ui/src/context/ApiContext.tsx',
+    'ui/src/lib/addressRetired.ts',
     'ui/src/lib/agentBackendCatalog.generated.ts',
+    'ui/src/lib/bootSession.ts',
     'ui/src/lib/effortOptions.ts',
+    'ui/src/lib/localStore/index.ts',
     'ui/src/lib/platforms.ts',
+    'ui/src/lib/signOutGeneration.ts',
+    'ui/src/lib/support.ts',
+    'ui/e2e/address-retired/write_fixture.py',
+    'ui/e2e/event-transport/.build/fixture.js',
 })
 UI_PYTHON_CONTRACT_PREFIXES = (
     'ui/src/i18n/',
@@ -67,18 +74,24 @@ DESKTOP_PYTHON_CONTRACT_FILES = frozenset({
     'desktop/src-tauri/examples/dsmoke_runner.rs',
     'desktop/src-tauri/examples/support/fixture_native_update.rs',
     'desktop/src-tauri/tests/run_desktop_main_flow_smoke.py',
+    'desktop/runtime-host/src/update.rs',
     'desktop/runtime-sources.json',
     'desktop/tauri.release.conf.json',
     'desktop/updater/public-key.txt',
 })
 DESKTOP_PYTHON_CONTRACT_PREFIXES = (
+    'desktop/cua-driver/',
     'desktop/scripts/',
+    'desktop/runtime-host/tests/fixtures/',
     'desktop/src-tauri/binaries/',
     'desktop/src-tauri/resources/',
     'desktop/src-tauri/tests/native_update/',
 )
 
 # Exact external paths outside ui/ that ui-checks or ui-tests read.
+# Covering the entire tests/fixtures/ prefix guarantees every shared contract
+# fixture (citations, vault signing/bitcoin, message answers, device storage,
+# self-update) exercises its Vitest consumer.
 UI_EXTERNAL_INPUT_FILES = frozenset({
     'Dockerfile',
     'assets/mascot/cloud-tuanzi-v2.png',
@@ -88,20 +101,21 @@ UI_EXTERNAL_INPUT_FILES = frozenset({
     'desktop/vite.config.ts',
     'desktop/src-tauri/src/direct/page_bridge.js',
     'desktop/src-tauri/src/direct/page_delivery.js',
+    'desktop/src-tauri/src/lib.rs',
     'desktop/src-tauri/src/open_updates.js',
     'desktop/src-tauri/src/workbench-routes.json',
     'desktop/src-tauri/tauri.conf.json',
     'ios/Avibe/Resources/Localizable.xcstrings',
-    'tests/fixtures/device_storage/answers.json',
-    'tests/fixtures/vault_signing/hd-seed-corpus.json',
-    'tests/fixtures/windows_pip_self_update.json',
+    'vibe/backend_model_catalog.py',
     'vibe/message_types.json',
+    'vibe/model_hub_client.py',
     'vibe/ui_server.py',
 }) | DESKTOP_BOOTSTRAP_BUILD_FILES | DESKTOP_BOOTSTRAP_CI_FILES
 UI_EXTERNAL_INPUT_PREFIXES = (
     'ui/',
     'desktop/account/',
     'desktop/src/',
+    'tests/fixtures/',
     'vibe/data/',
     'vibe/i18n/',
 )

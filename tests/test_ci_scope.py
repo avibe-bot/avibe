@@ -471,7 +471,7 @@ def test_real_scope_cli_routes_docs_and_non_ios_pr_checks_from_the_same_git_diff
     expected_linux = {
         "ui/src/App.tsx": {"ui-checks", "ui-tests", "build-linux-artifacts"},
         "ios/Avibe/NavigationPolicy.swift": {"unit-test-shards"},
-        "tests/fixtures/device_channel_wire/redeem.json": {"ruff", "unit-test-shards"},
+        "tests/fixtures/device_channel_wire/redeem.json": {"ruff", "unit-test-shards", "ui-checks", "ui-tests"},
         "storage/alembic/env.py": {"ruff", "unit-test-shards", "migration-release-guard", "build-linux-artifacts"},
     }.get(path, LINUX)
     expected_dispatch = set() if docs else expected_linux | extras
@@ -2621,16 +2621,42 @@ def test_domain_isolated_pr_routing_and_artifact_dependency_completeness():
     assert selected(scope("ui/src/App.tsx")) == (set(), {"ui-checks", "ui-tests", "build-linux-artifacts"})
     assert browser_smoke_routes("PR", scope("ui/src/App.tsx"), False) == ("run", "run")
 
-    # 3. UI file read by Python unit tests keeps unit-test-shards.
-    assert "unit-test-shards" in selected(scope("ui/src/context/ApiContext.tsx"))[1]
-    assert "unit-test-shards" in selected(scope("ui/src/lib/hostedActivity.fixture.json"))[1]
+    # 3. UI files read by Python unit tests (including write-fence sources & fixtures) keep unit-test-shards.
+    for ui_contract_path in (
+        "ui/src/context/ApiContext.tsx",
+        "ui/src/lib/hostedActivity.fixture.json",
+        "ui/src/lib/signOutGeneration.ts",
+        "ui/src/lib/localStore/index.ts",
+        "ui/src/lib/bootSession.ts",
+        "ui/src/lib/addressRetired.ts",
+        "ui/src/lib/support.ts",
+    ):
+        assert "unit-test-shards" in selected(scope(ui_contract_path))[1], ui_contract_path
+
+    # 3b. Shared contract fixtures & cross-language mirror files trigger ui-checks and ui-tests.
+    for shared_ui_input in (
+        "tests/fixtures/citation_consumer_bridge.json",
+        "tests/fixtures/citation_body_digest.json",
+        "tests/fixtures/link_destination_matrix.json",
+        "tests/fixtures/message_answer_contract_vectors.json",
+        "vibe/backend_model_catalog.py",
+        "vibe/model_hub_client.py",
+        "desktop/src-tauri/src/lib.rs",
+    ):
+        assert {"ui-checks", "ui-tests"} <= selected(scope(shared_ui_input))[1], shared_ui_input
 
     # 4. Pure Desktop Rust PR skips all 8 Linux jobs and browser smoke; runs desktop-shell only.
     assert selected(scope("desktop/src-tauri/src/computer_use.rs")) == ({"desktop"}, {"desktop-shell"})
     assert browser_smoke_routes("PR", scope("desktop/src-tauri/src/computer_use.rs"), False) == ("skip", "skip")
 
-    # 5. Desktop file read by Python unit tests keeps unit-test-shards alongside desktop-shell.
-    assert selected(scope("desktop/src-tauri/src/updater.rs")) == ({"desktop"}, {"desktop-shell", "unit-test-shards"})
+    # 5. Desktop files read by Python unit tests keep unit-test-shards alongside desktop-shell.
+    for desk_contract in (
+        "desktop/src-tauri/src/updater.rs",
+        "desktop/runtime-host/src/update.rs",
+        "desktop/cua-driver/sources.json",
+        "desktop/runtime-host/tests/fixtures/recurring-command-run.json",
+    ):
+        assert {"desktop-shell", "unit-test-shards"} <= selected(scope(desk_contract))[1], desk_contract
 
     # 6. Pure Python backend PR skips UI checks/tests, migration-release-guard, show-router, npm-wrapper, build-artifacts, U1.
     assert selected(scope("core/handlers/model_hub/gateway.py")) == (set(), {"ruff", "unit-test-shards"})
