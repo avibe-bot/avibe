@@ -314,6 +314,11 @@ def test_prefork_failure_diagnostics_dispatch_info_logs_and_summary(tmp_path: Pa
                 "    assert caplog.records == []\n"
                 "    logging.getLogger('diag.caplog').warning('CAPLOG_EXPECTED_WARNING')\n"
                 "    assert [r.getMessage() for r in caplog.records] == ['CAPLOG_EXPECTED_WARNING']\n"
+                "def test_caplog_logger_scoped_info_ignores_unrelated_loggers(caplog):\n"
+                "    with caplog.at_level('INFO', logger='diag.scoped'):\n"
+                "        logging.getLogger('diag.scoped').info('SCOPED_ALLOWED_INFO')\n"
+                "        logging.getLogger('diag.unrelated').info('UNRELATED_INFO_MUST_NOT_LEAK')\n"
+                "    assert [r.getMessage() for r in caplog.records] == ['SCOPED_ALLOWED_INFO']\n"
             ),
             "test_failing_fixture_info.py": (
                 "import logging, os, pathlib, pytest\n"
@@ -359,12 +364,15 @@ def test_prefork_failure_diagnostics_dispatch_info_logs_and_summary(tmp_path: Pa
     assert "test_pass_quiet PASSED" in result.stdout
     assert "test_caplog_fixture_opt_in_still_captures_info PASSED" in result.stdout
     assert "test_caplog_keeps_default_warning_threshold PASSED" in result.stdout
+    assert "test_caplog_logger_scoped_info_ignores_unrelated_loggers PASSED" in result.stdout
     assert "PASSING_INFO_MUST_NOT_APPEAR" not in result.stdout
     assert "PASSING_INFO_MUST_NOT_APPEAR" not in result.stderr
     assert "CAPLOG_OPTIN_INFO" not in result.stdout
     assert "CAPLOG_OPTIN_INFO" not in result.stderr
     assert "CAPLOG_UNREQUESTED_INFO" not in result.stdout
     assert "CAPLOG_UNREQUESTED_INFO" not in result.stderr
+    assert "SCOPED_ALLOWED_INFO" not in result.stdout
+    assert "UNRELATED_INFO_MUST_NOT_LEAK" not in result.stdout
 
     # Final FAILED files summary names slot, file, and worker pid.
     fail_slot = dispatches["tests/test_failing_fixture_info.py"]["slot"]

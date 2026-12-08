@@ -412,15 +412,49 @@ class _BoundedFailureLogHandler(logging.Handler):
             self.release()
 
 
+def _effective_level_with_root(logger_name: str, simulated_root_level: int) -> int:
+    """Return the effective level a logger would have if the root logger were at ``simulated_root_level``."""
+    if not logger_name or logger_name == "root":
+        return simulated_root_level
+    logger_dict = logging.Logger.manager.loggerDict
+    name = logger_name
+    while name:
+        entry = logger_dict.get(name)
+        if isinstance(entry, logging.Logger) and entry.level != logging.NOTSET:
+            return entry.level
+        dot = name.rfind(".")
+        if dot == -1:
+            break
+        name = name[:dot]
+    return simulated_root_level
+
+
+class _RootThresholdRestoringFilter(logging.Filter):
+    """Prevent lowered root INFO capture from leaking unrelated INFO logs into existing handlers."""
+
+    def __init__(self, root_level_ref: list[int]) -> None:
+        super().__init__()
+        self._root_level_ref = root_level_ref
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        simulated_root_level = self._root_level_ref[0]
+        if record.levelno >= simulated_root_level:
+            return True
+        return record.levelno >= _effective_level_with_root(record.name, simulated_root_level)
+
+
 def _make_failure_info_log_plugin(max_lines: int = MAX_FAILURE_LOG_LINES):
     """Build a pytest plugin that attaches bounded INFO+ logs only to failed test reports."""
     import pytest
+
+    _missing = object()
 
     class _FailureInfoLogPlugin:
         def __init__(self) -> None:
             self._handler = _BoundedFailureLogHandler(max_lines=max_lines)
             self._item_clamped: dict[logging.Handler, tuple[int, int]] = {}
             self._item_saved_root_level: int | None = None
+            self._item_explicit_root_level: int | None = None
 
         @contextlib.contextmanager
         def _capture_phase(self, *, is_setup: bool = False, is_teardown: bool = False):
@@ -429,20 +463,47 @@ def _make_failure_info_log_plugin(max_lines: int = MAX_FAILURE_LOG_LINES):
                 self._handler.reset()
                 self._item_clamped.clear()
                 self._item_saved_root_level = None
+                self._item_explicit_root_level = None
 
             orig_root_level = root.level
             phase_clamped: list[tuple[logging.Handler, int, int]] = []
+            phase_filtered: list[tuple[logging.Handler, logging.Filter]] = []
             lowered_root = False
+            orig_instance_set_level = _missing
+            tracked_set_level = None
+
             if orig_root_level > logging.INFO:
+                simulated_root = (
+                    self._item_explicit_root_level
+                    if self._item_explicit_root_level is not None
+                    else orig_root_level
+                )
+                root_level_ref = [simulated_root]
+                restoring_filter = _RootThresholdRestoringFilter(root_level_ref)
                 for existing in root.handlers:
-                    if existing is not self._handler and existing.level == logging.NOTSET:
+                    if existing is self._handler:
+                        continue
+                    if existing.level == logging.NOTSET:
                         existing.setLevel(orig_root_level)
                         phase_clamped.append((existing, logging.NOTSET, orig_root_level))
                         self._item_clamped.setdefault(existing, (logging.NOTSET, orig_root_level))
-                root.setLevel(logging.INFO)
+                    existing.addFilter(restoring_filter)
+                    phase_filtered.append((existing, restoring_filter))
+
+                orig_set_level = root.setLevel
+                orig_set_level(logging.INFO)
                 lowered_root = True
                 if self._item_saved_root_level is None:
                     self._item_saved_root_level = orig_root_level
+
+                def _tracked_set_level(level) -> None:
+                    orig_set_level(level)
+                    root_level_ref[0] = root.level
+                    self._item_explicit_root_level = root.level
+
+                orig_instance_set_level = root.__dict__.get("setLevel", _missing)
+                tracked_set_level = _tracked_set_level
+                root.setLevel = tracked_set_level
 
             added_handler = self._handler not in root.handlers
             if added_handler:
@@ -452,6 +513,13 @@ def _make_failure_info_log_plugin(max_lines: int = MAX_FAILURE_LOG_LINES):
             finally:
                 if added_handler:
                     root.removeHandler(self._handler)
+                if tracked_set_level is not None and root.__dict__.get("setLevel") is tracked_set_level:
+                    if orig_instance_set_level is _missing:
+                        root.__dict__.pop("setLevel", None)
+                    else:
+                        root.__dict__["setLevel"] = orig_instance_set_level
+                for existing, restoring_filter in phase_filtered:
+                    existing.removeFilter(restoring_filter)
                 if lowered_root and root.level == logging.INFO:
                     root.setLevel(orig_root_level)
                 for existing, prev_level, clamped_level in phase_clamped:
@@ -465,6 +533,7 @@ def _make_failure_info_log_plugin(max_lines: int = MAX_FAILURE_LOG_LINES):
                     if self._item_saved_root_level is not None and root.level == logging.INFO:
                         root.setLevel(self._item_saved_root_level)
                     self._item_saved_root_level = None
+                    self._item_explicit_root_level = None
 
         @pytest.hookimpl(wrapper=True, trylast=True)
         def pytest_runtest_setup(self, item):
