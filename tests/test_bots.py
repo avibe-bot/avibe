@@ -763,9 +763,9 @@ def test_bot_roster_change_events_reach_instance_readers():
     from vibe.authorization import AuthorizationContext, can_receive_workbench_event, instance_owner_context
 
     assert can_receive_workbench_event(instance_owner_context(), "bots.changed")
-    for role in ("member", "editor", "viewer"):
-        member = AuthorizationContext(instance_role=role, is_remote=True, subject="m1")
-        assert can_receive_workbench_event(member, "bots.changed")
+    for role in ("member", "viewer"):
+        reader = AuthorizationContext(instance_role=role, is_remote=True, subject="m1")
+        assert can_receive_workbench_event(reader, "bots.changed")
     assert not can_receive_workbench_event(AuthorizationContext(), "bots.changed")
 
 

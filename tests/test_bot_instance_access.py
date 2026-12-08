@@ -333,6 +333,55 @@ def test_bot_failure_retry_respects_unmaterialized_input_boundary(installed_stat
         assert SessionTurnManager._remote_delivery_execution_denial(conn, without_binding) is not None
 
 
+def test_signed_owner_replays_materialized_bot_retry(installed_state, monkeypatch):
+    """A Bot Retry whose first response was lost still resolves to the owner's accepted input."""
+    import httpx
+
+    from core import internal_server
+    from storage import message_deliveries
+    from tests.backend_failure_retry_helpers import seed_failed_notice
+    from tests.test_internal_server import _bind_test_native_start, _build_controller_double
+
+    session_id = "ses_visible"
+    engine = create_sqlite_engine()
+    with engine.begin() as conn:
+        notice, _, _ = seed_failed_notice(conn, session_id=session_id, backend="vibey")
+
+    controller = _build_controller_double()
+    app = internal_server.create_app(controller)
+    manager = controller.session_turns
+    starts = []
+
+    async def accept_start(sid, context, text, *, logical_turn_id=None, **kwargs):
+        starts.append(sid)
+        _bind_test_native_start(engine, context)
+        manager._terminalize_durable_turn(
+            logical_turn_id, "completed", settled_by="terminal_result", evidence_kind="test_terminal",
+        )
+
+    async def dispatch(payload):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as internal:
+            response = await internal.post("/internal/dispatch_async", json=payload)
+        return {"status_code": response.status_code, "body": response.json()}
+
+    manager._run = accept_start
+    monkeypatch.setattr(internal_client, "dispatch_async", dispatch)
+    owner = signed_client(installed_state, "owner")
+    route = f"/api/sessions/{session_id}/messages"
+    payload = {"retry_for": notice["id"]}
+    first = call(owner, "POST", route, json=payload)
+    assert first.status_code == 201, first.get_json()
+    delivery_id = first.get_json()["id"]
+    with engine.connect() as conn:
+        accepted = message_deliveries.get_delivery(conn, delivery_id)
+        assert accepted["state"] == "accepted" and accepted["snapshot_json"] is None
+    replay = call(owner, "POST", route, json=payload)
+    assert replay.status_code == 201, replay.get_json()
+    assert replay.get_json()["id"] == delivery_id
+    assert starts == [session_id]
+
+
 def test_revision_drift_retires_claimed_bot_steer_without_native_write(installed_state, monkeypatch):
     from core.session_turns import SessionTurnManager
     from storage import message_deliveries
