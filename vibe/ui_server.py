@@ -4856,7 +4856,9 @@ def _project_session_access_allowed(context: Any, session_id: str, minimum_role:
         return False
     if _has_runtime_management_access(context):
         return True
-    if not context.has_role(minimum_role):
+    # Project access keeps its own editor tier; it is not an instance floor.
+    instance_floor = "member" if minimum_role == "editor" else minimum_role
+    if not context.has_role(instance_floor):
         return False
     engine = _projects_engine()
     with engine.connect() as conn:
